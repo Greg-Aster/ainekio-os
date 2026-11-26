@@ -3,7 +3,7 @@ import { readRobotStatusLive } from '../../robot-status-live.js';
 import { serializeContext } from '../../context-serialization.js';
 import { selectedEnvironmentRoutes } from './context-routing.js';
 import { resolveMemoryWork } from '../memory/memory-router.node.js';
-import { compactLocomotionMeasurement } from '../utility/execution-context.node.js';
+import { compactLocomotionMeasurement, filterExecutionLoopChurn } from '../utility/execution-context.node.js';
 import { getTriggerConfigService } from '../../queue/trigger-config-service.js';
 import { defineNode } from '../types.js';
 import { withVisualObservationSchema } from '../../visual-observation.js';
@@ -509,10 +509,10 @@ export const environmentContextBuilderNode = defineNode({
         });
       };
       const hasCurrentEnvironment = Boolean(returned?.currentEnvironment || evidence.currentEnvironment);
-      const includeTelemetrySnapshots = !hasCurrentEnvironment;
+      const includeTelemetrySnapshots = inputs.routingAnalysis?.needsExecutionContext === true || !hasCurrentEnvironment;
       const compactExecution = (exec: unknown) => {
         if (!isRecord(exec) || !Array.isArray(exec.events)) return exec;
-        const events = exec.events
+        const events = filterExecutionLoopChurn(exec.events as any[])
           .filter(event => {
             if (includeTelemetrySnapshots || !isRecord(event)) return true;
             if (event.kind === 'perception_received') return false;
@@ -611,6 +611,13 @@ export const environmentContextBuilderNode = defineNode({
 
     const delegation = properties?.purpose === 'task' && properties.planningDelegation === true;
     const readableContext = JSON.parse(message);
+    if (properties?.purpose === 'task' && isRecord(readableContext.execution) && Array.isArray(readableContext.execution.events)) {
+      readableContext.execution = {
+        ...readableContext.execution,
+        events: filterExecutionLoopChurn(readableContext.execution.events as any[]),
+      };
+      message = JSON.stringify(readableContext);
+    }
     if (properties?.purpose === 'task' && readableContext.currentEnvironment) {
       readableContext.currentEnvironment = compactEnvironmentPayload(readableContext.currentEnvironment, {
         includeExpressions: true,

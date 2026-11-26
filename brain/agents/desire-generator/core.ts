@@ -32,6 +32,7 @@ import {
   getTargetUser,
   withUserContext,
   submitInnerReflection,
+  deliverTTSOutput,
   loadPersonaCore,
   readDesireOperationalContext,
   getStandingPersonaGoals,
@@ -1412,6 +1413,47 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
       desiresActivated: activated.length,
       sources: [...new Set(candidatesToCreate.map(c => c.source))],
     });
+
+    if (created.length > 0 || activated.length > 0) {
+      const seenDesireIds = new Set<string>();
+      const desireThoughts: Array<{ desireId: string; text: string }> = [];
+      for (const item of created) {
+        if (seenDesireIds.has(item.desireId)) continue;
+        seenDesireIds.add(item.desireId);
+        desireThoughts.push({
+          desireId: item.desireId,
+          text: `I want to ${item.title}: ${item.reason}`,
+        });
+      }
+      for (const item of activated) {
+        if (seenDesireIds.has(item.desireId)) continue;
+        seenDesireIds.add(item.desireId);
+        const reason = reinforcements.get(item.desireId)?.reason
+          || nurturableDesires.find(d => d.id === item.desireId)?.reason
+          || 'recent experience reinforced it.';
+        desireThoughts.push({
+          desireId: item.desireId,
+          text: `I want to ${item.title}: ${reason}`,
+        });
+      }
+      const selectedThoughts = desireThoughts.slice(0, 2);
+      if (selectedThoughts.length > 0) {
+        const thoughtText = selectedThoughts.map(item => item.text).join(' ');
+        await submitInnerReflection(username, thoughtText, {
+          dialogueSource: 'desire-thought',
+          displayColor: '#10b981',
+          type: 'desire_thought',
+          tags: ['desire-thought', 'inner'],
+          desireIds: selectedThoughts.map(item => item.desireId),
+        });
+        await deliverTTSOutput({
+          text: thoughtText,
+          mode: 'inner',
+          source: 'desire-generator',
+          userId: username,
+        }).catch(() => {});
+      }
+    }
   }
 
   return created.length + nurtureResult.reinforced.length + activated.length;

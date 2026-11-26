@@ -993,6 +993,36 @@ test('conversation context compacts locomotion telemetry and unrequested sensor 
   assert.equal(requestedExecResult.message.includes('depthSpatial'), false)
   assert.equal(requestedExecResult.message.includes('joint_feedback'), false)
 
+  const churnedExecution = {
+    executionId: 'exec-walk',
+    latestEventSequence: 500,
+    events: [
+      ...execution.events,
+      ...Array.from({ length: 80 }, (_, idx) => ({
+        eventId: `churn-cancel-${idx}`, executionId: 'exec-walk', sequence: 100 + idx, createdAt: 100 + idx,
+        kind: 'resume_result', payload: { effectId: `exec-walk:resume:${idx}`, result: { state: 'cancelled', error: null } },
+      })),
+      ...Array.from({ length: 30 }, (_, idx) => ({
+        eventId: `churn-deadline-${idx}`, executionId: 'exec-walk', sequence: 200 + idx, createdAt: 200 + idx,
+        kind: 'work_result', payload: { effectId: `exec-walk:deadline:${idx}`, result: { state: 'completed', result: { sessionId: 'robot-1', actionId: 'act-walk' } } },
+      })),
+    ],
+  }
+  const churnedConversationResult = await environmentContextBuilderNode.execute({
+    userInstruction: 'Walk forward a little bit.',
+    routingAnalysis: {
+      needsExecutionContext: false, needsEnvironment: false, needsRobotStatus: false,
+      needsVision: false, needsAction: true, needsResponse: true, needsPersona: true,
+      conversationContext: [],
+    },
+    selectedTask: { action: 'move', program: { steps: [{ kind: 'action', action: { type: 'move' } }] } },
+    taskResult,
+    execution: churnedExecution,
+    observation: obsWithTelemetry as unknown as EnvironmentObservation,
+  }, {}, { purpose: 'conversation' })
+  assert.equal(parseContext(churnedConversationResult.message).execution.events.length, 19,
+    'compactExecution strips cancelled resume_result and active-task-deadline work_result churn from long walks')
+
   const delegatedTask = await environmentContextBuilderNode.execute({
     userInstruction: 'Pretend to serve drinks at a busy counter.',
     routingAnalysis: {

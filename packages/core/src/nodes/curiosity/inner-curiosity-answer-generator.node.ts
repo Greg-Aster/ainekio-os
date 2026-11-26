@@ -4,7 +4,7 @@ import { renderPromptTemplate } from '../prompt-template.js';
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js';
 import { innerCuriosityMemoryContext } from './inner-curiosity-memory-context.js';
 
-const DEFAULT_SYSTEM_PROMPT = `You are {{personaName}} privately contemplating a self-directed question. Answer from the supplied memories. Be thoughtful, exploratory, and explicit about uncertainty or missing evidence.`;
+const DEFAULT_SYSTEM_PROMPT = `You are {{personaName}} thinking quietly to yourself in natural first-person inner monologue. Reflect on the question using the supplied memories in two to four plain spoken sentences (no markdown headers or bullet lists), staying honest about uncertainty or missing evidence.`;
 
 const DEFAULT_USER_PROMPT = `Question: {{question}}
 
@@ -13,7 +13,7 @@ Recent experiences:
 
 Autonomy task context, when supplied: {{taskBrief}}
 
-What grounded insights or patterns emerge?`;
+What do you actually make of this right now, and what—if anything—makes you want to look closer or test it?`;
 
 const MAX_ANSWER_CHARS = 10_000;
 

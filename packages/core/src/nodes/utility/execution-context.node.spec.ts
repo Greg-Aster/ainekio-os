@@ -262,6 +262,59 @@ test('executionEventContext strips raw telemetry grids and diffs repeated percep
   assert.deepEqual(events, original, 'durable input events are not mutated')
 })
 
+test('executionContextNode filters cancelled resume_result churn, superseded locomotion resumes, and active-task-deadline ticks', async () => {
+  const churnEvents: any[] = [
+    {
+      eventId: 'ev-accept', executionId: 'exec-long-walk', sequence: 1, createdAt: 1, kind: 'action_accepted',
+      actionId: 'act-walk-1', payload: { action: { type: 'move', goal: { forwardMetres: 1.8 } } },
+    },
+    ...Array.from({ length: 120 }, (_, idx) => ({
+      eventId: `ev-cancel-${idx}`, executionId: 'exec-long-walk', sequence: 2 + idx, createdAt: 2 + idx, kind: 'resume_result',
+      payload: { effectId: `exec-long-walk:step:0:resume:${idx}`, result: { state: 'cancelled', error: null } },
+    })),
+    ...Array.from({ length: 15 }, (_, idx) => ({
+      eventId: `ev-loco-${idx}`, executionId: 'exec-long-walk', sequence: 200 + idx, createdAt: 200 + idx, kind: 'resume_result',
+      payload: { effectId: `exec-long-walk:step:0:resume:locomotion:${idx}`, result: { state: 'completed', result: { status: idx === 14 ? 'completed' : 'waiting' } } },
+    })),
+    ...Array.from({ length: 20 }, (_, idx) => ({
+      eventId: `ev-deadline-${idx}`, executionId: 'exec-long-walk', sequence: 300 + idx, createdAt: 300 + idx, kind: 'work_result',
+      payload: {
+        effectId: `exec-long-walk:deadline:${idx}`,
+        result: idx % 2 === 0
+          ? { state: 'completed', result: { sessionId: 'robot-1', actionId: 'act-walk-1' } }
+          : { state: 'cancelled', error: null },
+      },
+    })),
+    {
+      eventId: 'ev-dup-commit', executionId: 'exec-long-walk', sequence: 400, createdAt: 400, kind: 'resume_result',
+      payload: { effectId: 'exec-long-walk:step:0:resume:dup', result: { state: 'completed', result: { alreadyCommitted: true } } },
+    },
+    {
+      eventId: 'ev-real-work', executionId: 'exec-long-walk', sequence: 401, createdAt: 401, kind: 'work_result',
+      payload: { effectId: 'eff-vision', result: { state: 'completed', result: { vision: { operation: 'depthDemand', enabled: true } } } },
+    },
+    {
+      eventId: 'ev-phys-done', executionId: 'exec-long-walk', sequence: 402, createdAt: 402, kind: 'physical_result',
+      actionId: 'act-walk-1', payload: { feedback: { type: 'completed', actionId: 'act-walk-1', movedMetres: 1.8 } },
+    },
+  ]
+  const res = await executionContextNode.execute({}, {
+    graphExecution: {
+      executionId: 'exec-long-walk',
+      task: () => null,
+      events: () => churnEvents,
+      activeExecutions: () => [],
+    },
+  } as any, {})
+
+  assert.equal(res.context.latestEventSequence, 402, 'cursor retains true durable latest sequence')
+  assert.deepEqual(
+    res.context.events.map((event: any) => event.eventId),
+    ['ev-accept', 'ev-loco-14', 'ev-real-work', 'ev-phys-done'],
+    'internal scheduler wakeup and deadline churn is stripped while preserving real action, latest locomotion resume, work, and physical receipts',
+  )
+})
+
 test('executionEventContext diffs same-length object arrays by element and strips duplicate nested feedback observations', () => {
   const mkEpisodes = (firstAge: number) => Array.from({ length: 8 }, (_, idx) => ({
     index: idx,

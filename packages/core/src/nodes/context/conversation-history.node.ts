@@ -130,6 +130,7 @@ export const ConversationHistoryNode: NodeDefinition = defineNode({
     messages = messages.filter((message: any) => {
       if (message.role === 'user' || message.meta?.source === 'user') return true
       const meta = message.meta
+      if (meta?.dialogueSource === 'desire-thought') return true
       return !(typeof meta?.type === 'string' && meta.type.startsWith('desire_'))
         && !(Array.isArray(meta?.tags) && meta.tags.includes('agency'))
     })

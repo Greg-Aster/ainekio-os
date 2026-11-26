@@ -90,6 +90,55 @@ export function compactLocomotionMeasurement(measurement: unknown): unknown {
   }
 }
 
+function isDeadlineWatchdogWorkResult(payload: unknown): boolean {
+  if (!isPlainObject(payload) || !isPlainObject(payload.result)) return false
+  const result = payload.result
+  if (Array.isArray(result.graphResults) && result.graphResults.length > 0) return false
+  if (result.state === 'cancelled' && result.error == null && result.result == null) return true
+  if (result.state === 'completed' && isPlainObject(result.result)) {
+    const keys = Object.keys(result.result)
+    return keys.length > 0 && keys.every(key => key === 'sessionId' || key === 'actionId')
+  }
+  return false
+}
+
+/**
+ * Strips internal durable-scheduler loop churn (cancelled/duplicate wakeups,
+ * superseded intermediate locomotion polling resumes, and 2s active-task-deadline
+ * watchdog ticks) from model-facing execution context while preserving all real
+ * actions, observations, perception diffs, physical receipts, and specialist results.
+ */
+export function filterExecutionLoopChurn(events: ExecutionEvent[]): ExecutionEvent[] {
+  const latestLocomotionResumeByPrefix = new Map<string, number>()
+  events.forEach((event, index) => {
+    if (event?.kind !== 'resume_result' || !isPlainObject(event.payload)) return
+    const effectId = typeof event.payload.effectId === 'string' ? event.payload.effectId : ''
+    const markerIndex = effectId.indexOf(':resume:locomotion:')
+    if (markerIndex === -1) return
+    if (isPlainObject(event.payload.result) && event.payload.result.state === 'cancelled') return
+    latestLocomotionResumeByPrefix.set(effectId.slice(0, markerIndex), index)
+  })
+
+  return events.filter((event, index) => {
+    if (!event || !isPlainObject(event.payload)) return true
+    if (event.kind === 'resume_result') {
+      const result = isPlainObject(event.payload.result) ? event.payload.result : undefined
+      if (result?.state === 'cancelled') return false
+      if (isPlainObject(result?.result) && result.result.alreadyCommitted === true) return false
+      const effectId = typeof event.payload.effectId === 'string' ? event.payload.effectId : ''
+      const markerIndex = effectId.indexOf(':resume:locomotion:')
+      if (markerIndex !== -1) {
+        return latestLocomotionResumeByPrefix.get(effectId.slice(0, markerIndex)) === index
+      }
+      return true
+    }
+    if (event.kind === 'work_result' && isDeadlineWatchdogWorkResult(event.payload)) {
+      return false
+    }
+    return true
+  })
+}
+
 export function executionEventContext(events: ExecutionEvent[]) {
   let previousObservation: unknown
   let previousMeasurement: unknown
@@ -225,7 +274,7 @@ export const executionContextNode = defineNode({
         ...(responseEntry ? { responseEntry } : {}),
         latestEventSequence: events.at(-1)?.sequence ?? 0,
         observationEncoding: EXECUTION_OBSERVATION_ENCODING,
-        events: executionEventContext(events) },
+        events: executionEventContext(filterExecutionLoopChurn(events)) },
       task,
       hasActiveTask,
       awaitContext: hasReviewableGoal && awaitingInput,
