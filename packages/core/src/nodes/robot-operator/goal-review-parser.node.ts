@@ -1,7 +1,8 @@
 import { defineNode, NodeInputValidationError } from '../types.js'
 import { visualObservationOutput } from '../environment/visual-observation-output.js'
+import { getOperatorMode } from '../../active-operator/mode-controller.js'
 
-const OUTCOMES = ['complete', 'wait', 'request_user', 'abandon'] as const
+const OUTCOMES = ['complete', 'continue', 'wait', 'request_user', 'abandon'] as const
 const COMPLETION_BASES = [
   'action_result',
   'visual_observation',
@@ -12,27 +13,61 @@ const FIELDS = new Set([
   'outcome', 'reason', 'objective', 'completionCriteria', 'requiredCompletionBasis',
   'observationSummary', 'completionEvidence',
 ])
+const OPTIONAL_FIELDS = new Set(['visualObservation', 'nextStepInstruction'])
 
 export function buildRobotGoalReviewJsonSchema() {
-  return { anyOf: [false, true].map(complete => ({
-    type: 'object',
-    additionalProperties: false,
-    required: [...FIELDS],
-    properties: {
-      outcome: {
-        type: 'string',
-        enum: complete ? ['complete'] : OUTCOMES.filter(outcome => outcome !== 'complete'),
-        description: 'Internal objective-lifecycle decision.',
+  const baseProps = {
+    reason: { type: 'string', minLength: 1, maxLength: 500 },
+    objective: { type: 'string', minLength: 1, maxLength: 1_000 },
+    completionCriteria: { type: 'string', minLength: 1, maxLength: 2_000 },
+    requiredCompletionBasis: { type: 'string', enum: [...COMPLETION_BASES] },
+    observationSummary: { type: 'string', minLength: 1, maxLength: 500 },
+  }
+  const nextStepDesc = 'High-level intention for the next step of this objective; required to be non-empty only when outcome is continue, otherwise empty string.'
+  return {
+    anyOf: [
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: [...FIELDS, 'nextStepInstruction'],
+        properties: {
+          ...baseProps,
+          outcome: { type: 'string', enum: ['complete'] as string[], description: 'Internal objective-lifecycle decision.' },
+          completionEvidence: {
+            type: 'string', minLength: 1, maxLength: 1_000,
+            description: 'Concrete supplied evidence establishing completion; required to be non-empty only for outcome complete.',
+          },
+          nextStepInstruction: { type: 'string', maxLength: 1_000, description: nextStepDesc },
+        },
       },
-      reason: { type: 'string', minLength: 1, maxLength: 500 },
-      objective: { type: 'string', minLength: 1, maxLength: 1_000 },
-      completionCriteria: { type: 'string', minLength: 1, maxLength: 2_000 },
-      requiredCompletionBasis: { type: 'string', enum: [...COMPLETION_BASES] },
-      observationSummary: { type: 'string', minLength: 1, maxLength: 500 },
-      completionEvidence: { type: 'string', maxLength: 1_000, ...(complete ? { minLength: 1 } : {}),
-        description: 'Concrete supplied evidence establishing completion; required to be non-empty only for outcome complete.' },
-    },
-  })) }
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: [...FIELDS, 'nextStepInstruction'],
+        properties: {
+          ...baseProps,
+          outcome: { type: 'string', enum: ['continue'] as string[], description: 'Internal objective-lifecycle decision.' },
+          completionEvidence: { type: 'string', maxLength: 1_000 },
+          nextStepInstruction: { type: 'string', minLength: 1, maxLength: 1_000, description: nextStepDesc },
+        },
+      },
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: [...FIELDS, 'nextStepInstruction'],
+        properties: {
+          ...baseProps,
+          outcome: {
+            type: 'string',
+            enum: OUTCOMES.filter(outcome => outcome !== 'complete' && outcome !== 'continue') as string[],
+            description: 'Internal objective-lifecycle decision.',
+          },
+          completionEvidence: { type: 'string', maxLength: 1_000 },
+          nextStepInstruction: { type: 'string', maxLength: 1_000, description: nextStepDesc },
+        },
+      },
+    ],
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -77,15 +112,16 @@ export const robotGoalReviewParserNode = defineNode({
     { name: 'visualObservation', type: 'object', description: 'Optional image interpretation independent of goal progress' },
     { name: 'taskDecision', type: 'object', description: 'Validated LLM assessment persisted to Robot Status' },
     { name: 'assessment', type: 'object', description: 'Goal assessment and evidence for the final conversation context' },
+    { name: 'continuation', type: 'object', optional: true, description: 'Next-step autonomous continuation context when outcome is continue' },
   ],
   properties: {},
   propertySchemas: {},
-  description: 'Validates confirmation of the current objective without selecting another activity.',
-  async execute(inputs) {
+  description: 'Validates assessment of the current objective and emits optional next-step continuation context.',
+  async execute(inputs, context) {
     const parsed = parseJson(inputs.response)
     const invalid = (error: string): never => { throw new NodeInputValidationError('response', error) }
     if (!isRecord(parsed)) return invalid('Robot goal review was not a JSON object.')
-    if ([...FIELDS].some(field => !(field in parsed)) || Object.keys(parsed).some(field => !FIELDS.has(field) && field !== 'visualObservation')) {
+    if ([...FIELDS].some(field => !(field in parsed)) || Object.keys(parsed).some(field => !FIELDS.has(field) && !OPTIONAL_FIELDS.has(field))) {
       return invalid('Robot goal review contains unexpected or missing fields.')
     }
 
@@ -96,6 +132,7 @@ export const robotGoalReviewParserNode = defineNode({
     const requiredCompletionBasis = cleanText(parsed.requiredCompletionBasis, 80)
     const observationSummary = cleanText(parsed.observationSummary, 500)
     const completionEvidence = cleanText(parsed.completionEvidence, 1_000)
+    const nextStepInstruction = cleanText(parsed.nextStepInstruction, 1_000)
     if (!OUTCOMES.includes(outcome as typeof OUTCOMES[number])) return invalid('Robot goal review outcome is not supported.')
     const objectiveComplete = outcome === 'complete'
     if (!currentObjective(inputs.execution)) throw new Error('Robot goal review requires one current execution objective.')
@@ -107,6 +144,24 @@ export const robotGoalReviewParserNode = defineNode({
     if (outcome === 'complete' && !completionEvidence) {
       return invalid('A completed goal review requires supplied completion evidence.')
     }
+    if (outcome === 'continue' && !nextStepInstruction) {
+      return invalid('A continued goal review requires a non-empty nextStepInstruction.')
+    }
+    const effectiveMode = typeof context?.operatorMode === 'string' ? context.operatorMode : getOperatorMode()
+    const continuation = outcome === 'continue' && effectiveMode !== 'reactive'
+      ? {
+          autonomy: true,
+          robotOperatorContext: {
+            ...(isRecord(context?.robotOperatorContext) ? context.robotOperatorContext : {}),
+            plannerDecision: {
+              instruction: nextStepInstruction,
+              reason,
+              observed: observationSummary,
+              decidedAt: new Date().toISOString(),
+            },
+          },
+        }
+      : null
     return {
       visualObservation: visualObservationOutput(parsed.visualObservation, inputs.frames),
       taskDecision: {
@@ -118,8 +173,10 @@ export const robotGoalReviewParserNode = defineNode({
         requiredCompletionBasis,
         observationSummary,
         completionEvidence,
+        ...(nextStepInstruction ? { nextStepInstruction } : {}),
       },
       assessment: parsed,
+      continuation,
     }
   },
 })

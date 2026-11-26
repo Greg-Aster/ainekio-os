@@ -992,4 +992,71 @@ test('conversation context compacts locomotion telemetry and unrequested sensor 
     'requested executionContext keeps compacted/diffed trajectory ticks')
   assert.equal(requestedExecResult.message.includes('depthSpatial'), false)
   assert.equal(requestedExecResult.message.includes('joint_feedback'), false)
+
+  const delegatedTask = await environmentContextBuilderNode.execute({
+    userInstruction: 'Pretend to serve drinks at a busy counter.',
+    routingAnalysis: {
+      needsAction: true, needsResponse: true,
+      taskContext: ['environment'], conversationContext: ['persona.personality'],
+    },
+    observation: {
+      ...structuredClone(obsWithTelemetry),
+      capabilities: {
+        actions: ['faceExpression', 'requestMotion', 'stop', 'move', 'captureImage'],
+        visual: true,
+        movement: true,
+        locomotion: { commands: ['walk', 'crawl', 'run', 'crab'], goalKinds: ['distance', 'relativeTurn', 'approach', 'follow', 'visual'], lateral: true },
+        expressionLibrary: [
+          { name: 'happy', label: 'Warm smile', group: 'Expressions', builtin: true },
+          { name: 'surprised', label: 'Wide-eyed surprise', group: 'Expressions', builtin: true },
+        ],
+      },
+      state: {
+        ...structuredClone(obsWithTelemetry.state),
+        gateway: {
+          robots: {
+            body: {
+              epoch: 1, model: 'v2-12servo', profile: 'home', mode: 'active', connection_state: 'online',
+              posture: 'stand', active_walk: null,
+              status: {
+                output_ready: true, output_armed: true, output_fault: 0, status_received_at: '2026-11-12T01:00:08Z',
+                imu: { covariance: Array.from({ length: 36 }, (_, i) => i * 0.01) },
+                locomotionMeasurement: finalMeasurement,
+              },
+            },
+          },
+        },
+        spatialCuriosity: { headingDeg: 90, sectors: Array.from({ length: 8 }, (_, i) => ({ sector: i, visits: i })) },
+        lastAudioResult: { ok: true },
+        lastAudioUtterance: { durationMs: 1200 },
+        recognition: {
+          enabled: true, visionOperations: ['release', 'search', 'select'],
+          processedFps: 0.95, freshFps: 0.95, receivedFrames: 184, queueWaitMs: 2.6,
+        },
+      },
+    } as unknown as EnvironmentObservation,
+  }, {}, { purpose: 'task', planningDelegation: true, systemPrompt: 'Task system', specialistPrompt: 'Delegate visual tasks.' })
+
+  const specialistPayload = parseContext(delegatedTask.messages[1].content as string)
+  const planningPayload = parseContext(delegatedTask.planningMessages[1].content as string)
+  assert.equal(specialistPayload.currentEnvironment.state.gateway.selectedRobot.status, undefined)
+  assert.deepEqual(specialistPayload.currentEnvironment.state.gateway.selectedRobot.motorOutput, {
+    output_ready: true, servoPwmOutputEnabled: true, output_fault: 0, timestamp: '2026-11-12T01:00:08Z',
+  })
+  assert.equal(specialistPayload.currentEnvironment.state.spatialCuriosity, undefined)
+  assert.equal(specialistPayload.currentEnvironment.state.freestyleMovement, undefined)
+  assert.equal(specialistPayload.currentEnvironment.state.lastAudioResult, undefined)
+  assert.equal(specialistPayload.currentEnvironment.state.lastAudioUtterance, undefined)
+  assert.equal(specialistPayload.currentEnvironment.state.recognition.processedFps, undefined)
+  assert.deepEqual(specialistPayload.currentEnvironment.state.recognition.visionOperations, ['release', 'search', 'select'])
+  assert.equal(specialistPayload.currentEnvironment.state.locomotionMeasurement.position.xMetres, 0.45)
+  assert.equal(specialistPayload.currentEnvironment.state.locomotionMeasurement.position.depthSpatial, undefined)
+  assert.equal(specialistPayload.currentEnvironment.capabilities.locomotion.programSteps, undefined,
+    'Specialist receives schema constraints via response_format rather than duplicating 8 KB of programSteps AST')
+  assert.ok(Array.isArray(planningPayload.currentEnvironment.capabilities.locomotion.programSteps),
+    'Delegated larger-model planningMessages retain inline programSteps schema')
+  assert.deepEqual(specialistPayload.currentEnvironment.capabilities.expressionLibrary, [
+    { name: 'happy', label: 'Warm smile' },
+    { name: 'surprised', label: 'Wide-eyed surprise' },
+  ])
 })

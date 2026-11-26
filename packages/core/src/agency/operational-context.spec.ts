@@ -59,6 +59,59 @@ test('receipt projection preserves uncertain outcomes and frame identity without
   assert.equal(result.events[0].eventId, 'event-1')
 })
 
+test('execution evidence strips duplicate expressionLibrary from per-execution observations while retaining capabilities', () => {
+  const events = [event('observation_received', {
+    environmentObservation: {
+      id: 'obs-1',
+      timestamp: '2026-11-25T17:00:00Z',
+      capabilities: {
+        movement: true,
+        actions: ['move', 'speak'],
+        expressionLibrary: [{ name: 'happy', label: 'Happy' }],
+      },
+      state: { adapterConnected: true },
+    },
+  })]
+  const result = projectDesireExecutionEvidence(record, {}, null, events, [])
+  const obs = (result.events[0].payload as any).environmentObservation
+  assert.equal(obs.capabilities.movement, true)
+  assert.deepEqual(obs.capabilities.actions, ['move', 'speak'])
+  assert.equal('expressionLibrary' in obs.capabilities, false)
+
+  const floodEvents = [
+    event('observation_received', { environmentObservation: { id: 'obs-start', timestamp: '2026-11-25T17:00:00Z', state: { adapterConnected: true } } }, 1),
+    ...Array.from({ length: 40 }, (_, idx) => event('perception_received', { sessionId: 'robot-1', locomotionMeasurement: { yaw: { available: true, degrees: idx, observedAt: '2026-11-25T17:00:01Z' } } }, idx + 2)),
+    ...Array.from({ length: 40 }, (_, idx) => event('resume_result', { effectId: `eff-${idx}`, result: { done: false } }, idx + 42)),
+    event('observation_received', { environmentObservation: { id: 'obs-heartbeat', timestamp: '2026-11-25T17:00:02Z', state: { adapterConnected: true } } }, 82),
+    event('physical_result', { action: { type: 'move' }, feedback: { id: 'fb-1', actionId: 'a-1', type: 'completed' } }, 83),
+    event('observation_received', { environmentObservation: { id: 'obs-end', timestamp: '2026-11-25T17:00:03Z', state: { adapterConnected: true } } }, 84),
+  ]
+  const projectedFlood = projectDesireExecutionEvidence(record, {}, null, floodEvents, [])
+  assert.equal(projectedFlood.events.some(e => e.kind === 'resume_result'), false, 'internal loop wakeups must not bloat Desire evidence')
+  assert.equal(projectedFlood.events.filter(e => e.kind === 'perception_received').length, 1, 'only final perception state is needed in Desire evidence')
+  assert.equal(projectedFlood.events.filter(e => e.kind === 'physical_result').length, 1, 'all physical receipts remain intact')
+  assert.deepEqual(
+    projectedFlood.events.filter(e => e.kind === 'observation_received').map(e => e.eventId),
+    ['event-1', 'event-84'],
+  )
+
+  const duplicateReceiptEvents: ExecutionEvent[] = [
+    { ...event('action_accepted', { feedback: { actionId: 'ui-face-1', type: 'accepted', data: { command: 'faceExpression' } } }, 1), actionId: 'ui-face-1' },
+    { ...event('physical_result', { action: { type: 'faceExpression', expression: 'confused', displayToken: 'tok-1' }, feedback: { actionId: 'ui-face-1', type: 'completed' } }, 2), actionId: 'ui-face-1' },
+    { ...event('work_result', { result: { state: 'completed', result: { deliveryStatus: 'completed', feedback: { actionId: 'ui-face-1', type: 'completed' } } } }, 3) },
+    { ...event('action_accepted', { feedback: { actionId: 'move-1', type: 'accepted' } }, 4), actionId: 'move-1' },
+    { ...event('physical_result', { action: { type: 'move', direction: 'walk' }, feedback: { actionId: 'move-1', type: 'completed' } }, 5), actionId: 'move-1' },
+    { ...event('work_result', { result: { state: 'completed', result: { deliveryStatus: 'completed', feedback: { actionId: 'move-1', type: 'completed' } } } }, 6) },
+    { ...event('action_accepted', { feedback: { actionId: 'inflight-2', type: 'accepted' } }, 7), actionId: 'inflight-2' },
+  ]
+  const deduped = projectDesireExecutionEvidence(record, {}, null, duplicateReceiptEvents, [])
+  assert.deepEqual(
+    deduped.events.map(e => `${e.kind}:${e.actionId ?? ''}`),
+    ['physical_result:move-1', 'action_accepted:inflight-2'],
+    'superseded action_accepted/work_result wrappers and transient displayToken chrome are omitted while real receipts and in-flight actions survive',
+  )
+})
+
 test('checkpoint projection retains repeated occurrences without decoding unrelated state or pending writes', async () => {
   const { ExecutionStore } = await import('../durable-execution/store.js')
   const { ExecutionCheckpointer } = await import('../durable-execution/checkpointer.js')

@@ -1,26 +1,26 @@
 {
-  "version": 26,
+  "version": 27,
   "owner": "environment-action-selector",
-  "sourceCaseCount": 661,
-  "recordCount": 2941,
+  "sourceCaseCount": 677,
+  "recordCount": 3392,
   "foldCount": 4,
   "specialists": {
     "intent": {
-      "records": 1372,
-      "regressionRecords": 49,
-      "evaluationRecords": 421
+      "records": 1519,
+      "regressionRecords": 61,
+      "evaluationRecords": 460
     },
     "task": {
-      "records": 1569,
-      "regressionRecords": 85,
-      "evaluationRecords": 393
+      "records": 1873,
+      "regressionRecords": 107,
+      "evaluationRecords": 466
     }
   },
-  "datasetDigest": "b390029bdf6fa73bb5aa275484e0601fcf1b8f0caa3db81f0aba42f4a19e0fb2",
-  "evaluationDigest": "fac15f7596875247892f522d55521368d5c46c92aadce13a4c6af4ccd4d31f4a",
-  "regressionDigest": "c505ed1e3faa89afab81e8a5a83ccfdac781581e97b625e72d020d794c4f4adc",
-  "developmentSourceDigest": "9dd3c3dad9cd6142e234d81f2abe3c0ce30225b4a5936dba0852f2ca71e314b3",
-  "graphPropertiesDigest": "9d33e2774f4cb5bb31e5cff6383e4ab3c92634fbe6bd1acd1f3bcb44ecc701ec",
+  "datasetDigest": "cc0b8f43fc3d5bdb19412033b7facf0d3b858cef62887a17aae08ae544000b6b",
+  "evaluationDigest": "260fbabcea21893fe97845b95469ea901100ad3d73277dfe6fe4fb6f156afa1d",
+  "regressionDigest": "886120e03ee03efcf6bb85a28ba32cb1af485bfffc9cc64cffc274ca11e2ea3f",
+  "developmentSourceDigest": "4160ade97c91b0043e0312e69e4829b93337f4efcde4631c5f008dae63ff54ab",
+  "graphPropertiesDigest": "4122636483dfe14692703d00eecaedd59ff973d62859837ce711172f1b23ba89",
   "priorLockedDigest": "6735070303a1bf95e64aca7bca35c4007fc29e614ce3bcd42c49b0b88a7194f6",
   "priorLockedCaseCount": 16,
   "priorOneShotCompletedAt": "2026-08-05T19:30:14.258Z",

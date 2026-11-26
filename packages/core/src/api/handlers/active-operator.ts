@@ -176,7 +176,6 @@ export async function handleUpdateActiveOperatorConfig(req: UnifiedRequest): Pro
     const body = {
       ...(input.autonomyMode !== undefined ? { autonomyMode: input.autonomyMode } : {}),
       ...(input.semiAssessmentMinutes !== undefined ? { semiAssessmentMinutes: input.semiAssessmentMinutes } : {}),
-      ...(input.boredomInactivityMinutes !== undefined ? { boredomInactivityMinutes: input.boredomInactivityMinutes } : {}),
     };
     const requestedMode = body.autonomyMode as AutonomyMode | undefined;
     if (requestedMode && !['reactive', 'semi', 'full'].includes(requestedMode)) {
@@ -185,10 +184,6 @@ export async function handleUpdateActiveOperatorConfig(req: UnifiedRequest): Pro
     if (body.semiAssessmentMinutes !== undefined && (typeof body.semiAssessmentMinutes !== 'number'
       || !Number.isFinite(body.semiAssessmentMinutes) || body.semiAssessmentMinutes <= 0)) {
       return { status: 400, error: 'semiAssessmentMinutes must be a positive number' };
-    }
-    if (body.boredomInactivityMinutes !== undefined && (typeof body.boredomInactivityMinutes !== 'number'
-      || !Number.isFinite(body.boredomInactivityMinutes) || body.boredomInactivityMinutes <= 0)) {
-      return { status: 400, error: 'boredomInactivityMinutes must be a positive number' };
     }
     const config = updateActiveOperatorConfig(body);
     if (requestedMode) {

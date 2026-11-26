@@ -112,6 +112,23 @@ test('Robot Status awareness strips full desires, strength, and behavioral text 
   assert.deepEqual(summary, [{ id: pending.id, title: pending.title, status: 'questioning', nextAction: 'owner_input', updatedAt: pending.updatedAt }])
   assert.doesNotMatch(JSON.stringify(summary), /slowly|rationale|instruction|strength/)
   assert.ok(JSON.stringify(summary).length < JSON.stringify(pending).length / 4)
+
+  const nascent = { ...approvalCandidate('nascent'), id: 'nascent-1', title: 'Explore curious floor object', strength: 0.65 }
+  const controllerSummary = projectDesireAwareness([nascent, pending], 5, { includeNascent: true, includeStrength: true })
+  assert.deepEqual(controllerSummary, [
+    { id: 'nascent-1', title: 'Explore curious floor object', status: 'nascent', strength: 0.65, nextAction: 'desire-agent', updatedAt: nascent.updatedAt },
+    { id: pending.id, title: pending.title, status: 'questioning', strength: 0.8, nextAction: 'owner_input', updatedAt: pending.updatedAt },
+  ])
+
+  const awaitingReview = { ...approvalCandidate('awaiting_review'), id: 'review-1', title: 'Review finished routine', strength: 0.85 }
+  const withOps = projectDesireAwareness([nascent, awaitingReview, pending], 5, {
+    includeNascent: true,
+    includeStrength: true,
+    includeRecommendedOperation: true,
+  })
+  assert.equal(withOps[0]?.recommendedOperation, 'nurture')
+  assert.equal(withOps[1]?.recommendedOperation, 'review')
+  assert.equal(withOps[2]?.recommendedOperation, null)
 })
 
 test('reduced inhibition does not bypass finite plan eligibility', () => {

@@ -28,5 +28,20 @@ test('robot speech transport preserves a multi-minute reply without clipping', (
   const metadata = JSON.parse(packet.toString('utf8', 12, 12 + metadataBytes));
   assert.equal(metadata.durationMs, durationMs);
   assert.equal(metadata.pcmBytes, pcm.length);
+  assert.equal(metadata.text, undefined);
   assert.deepEqual(packet.subarray(12 + metadataBytes), pcm);
+});
+
+test('robot speech packet includes optional spoken text for room chat echo', () => {
+  const pcm = Buffer.alloc(640, 3);
+  const packet = encodeRobotSpeechMessage({
+    sessionId: 'ainekio-01',
+    actionId: 'action-chat',
+    durationMs: 20,
+    artifact: { id: 'speech-chat', pcm, durationMs: 20 },
+    text: '  Hello from the observatory!  ',
+  });
+  const metadataBytes = packet.readUInt32LE(8);
+  const metadata = JSON.parse(packet.toString('utf8', 12, 12 + metadataBytes));
+  assert.equal(metadata.text, 'Hello from the observatory!');
 });

@@ -25,5 +25,14 @@ export {
   getOperatorMode,
 } from './mode-controller.js';
 
-// Embodied curiosity (System 1 single-hop & System 2 discovery escalation)
-export * from './embodied-curiosity.js';
+export {
+  selectActivatedOperations,
+  extractEnvironmentalConditionSnapshot,
+  detectEnvironmentalConditionTrigger,
+  SEMI_ENVIRONMENTAL_DEBOUNCE_MS,
+  type ActivationAssessment,
+  type ActivationUpdate,
+  type AutonomyMemoryRequest,
+  type AutonomyTarget,
+  type EnvironmentalConditionSnapshot,
+} from './activation.js';

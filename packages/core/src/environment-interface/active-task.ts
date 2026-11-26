@@ -10,8 +10,8 @@ export function normalizeLocomotionGoal(value: unknown): EnvironmentLocomotionGo
   const positive = (v: unknown) => number(v) && (v as number) > 0
   if (!g || typeof g !== 'object') throw new Error('Locomotion requires locomotionGoal')
   if (g.kind === 'distance' && ['forward', 'back', 'left', 'right'].includes(g.direction)
-    && positive(g.metres) && positive(g.tolerance)) return { kind: g.kind, direction: g.direction, metres: g.metres, tolerance: g.tolerance }
-  if (g.kind === 'relativeTurn' && number(g.degrees) && positive(g.tolerance))
+    && positive(g.metres) && positive(g.tolerance) && g.tolerance < g.metres) return { kind: g.kind, direction: g.direction, metres: g.metres, tolerance: g.tolerance }
+  if (g.kind === 'relativeTurn' && number(g.degrees) && g.degrees !== 0 && positive(g.tolerance) && g.tolerance < Math.abs(g.degrees))
     return { kind: g.kind, degrees: g.degrees, tolerance: g.tolerance }
   if (g.kind === 'visual' && typeof g.target === 'string' && g.target.trim()
     && typeof g.completionCriteria === 'string' && g.completionCriteria.trim())
@@ -206,7 +206,9 @@ export function evaluateLocomotionGoal(goal: EnvironmentLocomotionGoal, measurem
     if (!valid(y) || !start || ![y?.degrees, start.degrees].every(v => typeof v === 'number' && Number.isFinite(v)) || y!.referenceId !== start.referenceId || y!.robotId !== start.robotId)
       return unavailable(y?.reason ?? 'Orientation evidence unavailable or reference changed')
     const turnedDegrees = y!.degrees - start.degrees, remainingDegrees = goal.degrees - turnedDegrees
-    return { reached: Math.abs(remainingDegrees) <= goal.tolerance, forward: 0, turn: Math.sign(remainingDegrees) * 100,
+    const reached = Math.abs(remainingDegrees) <= goal.tolerance
+    const turnMagnitude = reached ? 0 : Math.max(25, Math.min(100, Math.round(Math.abs(remainingDegrees) * 1.25)))
+    return { reached, forward: 0, turn: Math.sign(remainingDegrees) * turnMagnitude,
       progress: { turnedDegrees, remainingDegrees, measurement } }
   }
   if (goal.kind === 'visual') return { reached: false, progress: { measurement } }

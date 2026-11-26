@@ -214,7 +214,7 @@ export async function buildDevelopmentManifest(records: ActionSelectorTrainingRe
   const evaluation = await buildDevelopmentRecords(EVALUATION_CASES)
   const regression = await buildDevelopmentRecords(REGRESSION_CASES)
   return {
-    version: 26, owner: 'environment-action-selector', sourceCaseCount: DEVELOPMENT_CASES.length,
+    version: 27, owner: 'environment-action-selector', sourceCaseCount: DEVELOPMENT_CASES.length,
     recordCount: records.length, foldCount: DEVELOPMENT_FOLD_COUNT,
     specialists: Object.fromEntries(['intent', 'task'].map(specialist => [specialist, {
       records: records.filter(item => item.metadata.specialist === specialist).length,

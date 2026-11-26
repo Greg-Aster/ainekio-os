@@ -119,6 +119,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export interface DesireGeneratorOptions {
   username?: string;
+  taskBrief?: string;
   signal?: AbortSignal;
 }
 
@@ -519,13 +520,17 @@ async function loadCuriosityQuestions(): Promise<CuriosityQuestion[]> {
 /**
  * Load recent reflections
  */
-async function loadReflections(count: number = 5): Promise<ReflectionSummary[]> {
+async function loadReflections(count: number = 8): Promise<ReflectionSummary[]> {
   const documents = await loadEpisodicDocuments();
-  return documents.flatMap(document => {
+  const allowedTags = new Set(['idle-thought', 'train-of-thought', 'inner-curiosity', 'daydream', 'visual-observation']);
+  const episodicItems: ReflectionSummary[] = documents.flatMap(document => {
     const tags = Array.isArray(document.tags)
       ? document.tags.filter(tag => typeof tag === 'string') as string[]
       : [];
-    if (document.type !== 'inner_dialogue' || !tags.includes('idle-thought')) return [];
+    const docType = String(document.type ?? '');
+    if (!['inner_dialogue', 'daydream', 'reasoning'].includes(docType)
+      || !tags.some(tag => allowedTags.has(tag))
+      || tags.includes('autonomy-intention')) return [];
     if (typeof document.timestamp !== 'string' || !Number.isFinite(Date.parse(document.timestamp))) {
       throw new Error(`Reflection has no valid timestamp: ${document.__file}`);
     }
@@ -535,7 +540,39 @@ async function loadReflections(count: number = 5): Promise<ReflectionSummary[]> 
       timestamp: document.timestamp,
       tags,
     }];
-  }).sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, count);
+  });
+
+  const username = getUserContext()?.username;
+  const bufferItems: ReflectionSummary[] = username
+    ? loadBufferForUser(username, 'inner').messages.flatMap((msg, idx) => {
+        const content = typeof msg.content === 'string' ? msg.content.trim() : '';
+        if (!content) return [];
+        const tags = isRecord(msg.meta) && Array.isArray(msg.meta.tags)
+          ? msg.meta.tags.filter((t: unknown): t is string => typeof t === 'string')
+          : [];
+        if (!tags.some(tag => allowedTags.has(tag)) || tags.includes('autonomy-intention')) return [];
+        const tsIso = typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
+          ? new Date(msg.timestamp).toISOString()
+          : typeof msg.timestamp === 'string' && Number.isFinite(Date.parse(msg.timestamp))
+            ? new Date(msg.timestamp).toISOString()
+            : null;
+        if (!tsIso) return [];
+        const rawKey = isRecord(msg.meta) && typeof msg.meta.idempotencyKey === 'string' && msg.meta.idempotencyKey.trim()
+          ? msg.meta.idempotencyKey.trim()
+          : `inner-buffer:${createHash('sha256').update(`${idx}\n${tsIso}\n${content}`).digest('hex').slice(0, 20)}`;
+        return [{ id: rawKey, content, timestamp: tsIso, tags }];
+      })
+    : [];
+
+  const seenIds = new Set<string>();
+  return [...bufferItems, ...episodicItems]
+    .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+    .filter(item => {
+      if (!item.id || seenIds.has(item.id)) return false;
+      seenIds.add(item.id);
+      return true;
+    })
+    .slice(0, count);
 }
 
 /**
@@ -695,6 +732,7 @@ async function runDesireGenerationGraph(
   inputs: DesireGeneratorInputs,
   existingDesires: Desire[] = [],
   signal?: AbortSignal,
+  taskBrief?: string,
 ): Promise<Record<string, unknown>> {
   const target = getTargetUser()
   if (!target) throw new Error('Desire Generator graph requires an authenticated user context')
@@ -712,6 +750,7 @@ async function runDesireGenerationGraph(
       userId: target.userId,
       cognitiveMode: 'agent',
       desireGeneratorInput: { operation, inputs, existingDesires },
+      ...(taskBrief ? { taskBrief } : {}),
       abortSignal: signal,
     },
   })
@@ -764,8 +803,9 @@ function readModelCallReport(
 export async function identifyDesires(
   inputs: DesireGeneratorInputs,
   signal?: AbortSignal,
+  taskBrief?: string,
 ): Promise<{ candidates: DesireCandidate[]; modelCall: AgencyModelCallReport | null }> {
-  const output = await runDesireGenerationGraph('generate', inputs, [], signal)
+  const output = await runDesireGenerationGraph('generate', inputs, [], signal, taskBrief)
   if (!Array.isArray(output.candidates)) {
     throw new Error('Desire Generator graph returned invalid candidates')
   }
@@ -787,11 +827,12 @@ async function identifyReinforcedDesires(
   existingDesires: Desire[],
   inputs: DesireGeneratorInputs,
   signal?: AbortSignal,
+  taskBrief?: string,
 ): Promise<{
   reinforcements: Map<string, DesireReinforcementDecision>;
   modelCall: AgencyModelCallReport | null;
 }> {
-  const output = await runDesireGenerationGraph('reinforce', inputs, existingDesires, signal)
+  const output = await runDesireGenerationGraph('reinforce', inputs, existingDesires, signal, taskBrief)
   if (!Array.isArray(output.reinforcements)) {
     throw new Error('Desire Generator graph returned invalid reinforcements')
   }
@@ -834,12 +875,18 @@ function inputEvidenceToken(prefix: string, item: { id: string; attribution?: Me
   return `${prefix}:${item.id}:${contentHash}`
 }
 
-function operationalEvidenceTokens(inputs: DesireGeneratorInputs): Array<{ reference: string; token: string }> {
+function operationalEvidenceTokens(
+  inputs: DesireGeneratorInputs,
+): Array<{ executionId: string; reference: string; token: string }> {
   return (inputs.operationalContext?.executions ?? []).flatMap(execution => {
     if (!execution.task?.objectiveId) return []
     return execution.events.filter(event => event.kind === 'physical_result' || event.kind === 'action_accepted').map(event => {
       const reference = `operational:execution:${execution.executionId}:event:${event.eventId}`
-      return { reference, token: `execution_task:${execution.task!.objectiveId}:${event.eventId}:${createHash('sha256').update(JSON.stringify(event)).digest('hex').slice(0, 20)}` }
+      return {
+        executionId: execution.executionId,
+        reference,
+        token: `execution_task:${execution.task!.objectiveId}:${event.eventId}:${createHash('sha256').update(JSON.stringify(event)).digest('hex').slice(0, 20)}`,
+      }
     })
   })
 }
@@ -857,7 +904,7 @@ function inputEvidenceTokens(inputs: DesireGeneratorInputs): string[] {
   ].sort()
 }
 
-async function filterFreshGeneratorInputs(
+export async function filterFreshGeneratorInputs(
   username: string,
   inputs: DesireGeneratorInputs,
 ): Promise<{ inputs: DesireGeneratorInputs; tokens: string[] }> {
@@ -868,11 +915,30 @@ async function filterFreshGeneratorInputs(
   const filter = <T extends { id: string }>(prefix: string, items: T[]): T[] =>
     items.filter(item => fresh.has(inputEvidenceToken(prefix, item)))
   const recentMemories = filter('memory_pattern', inputs.recentMemories)
+  const freshOperational = operational.filter(item => fresh.has(item.token))
+  const liveExecutionIds = (inputs.operationalContext?.robotStatus?.executions ?? [])
+    .filter(execution => execution.status === 'running' || execution.status === 'waiting')
+    .map(execution => execution.executionId)
+  const retainedExecutionIds = new Set<string>([
+    ...liveExecutionIds,
+    ...recentMemories.flatMap(memory => memory.attribution?.executionId ? [memory.attribution.executionId] : []),
+    ...freshOperational.map(item => item.executionId),
+  ])
   return {
     tokens: freshTokens,
     inputs: {
       ...inputs,
-      ...(inputs.operationalContext ? { operationalContext: { ...inputs.operationalContext, freshEventReferences: operational.filter(item => fresh.has(item.token)).map(item => item.reference) } } : {}),
+      ...(inputs.operationalContext
+        ? {
+            operationalContext: {
+              ...inputs.operationalContext,
+              executions: inputs.operationalContext.executions.filter(
+                execution => retainedExecutionIds.has(execution.executionId),
+              ),
+              freshEventReferences: freshOperational.map(item => item.reference),
+            },
+          }
+        : {}),
       userRequests: filter('user_request', inputs.userRequests),
       personaGoals: filter('persona_goal', inputs.personaGoals),
       urgentTasks: filter('urgent_task', inputs.urgentTasks),
@@ -1137,7 +1203,7 @@ export function formatAgencyReview(report: AgencyReviewReport): string {
 /**
  * Generate desires for a single user
  */
-export async function generateDesiresForUser(username: string, signal?: AbortSignal): Promise<number> {
+export async function generateDesiresForUser(username: string, signal?: AbortSignal, taskBrief?: string): Promise<number> {
   console.log(`${LOG_PREFIX} Processing user: ${username}`);
 
   // Check if agency is enabled
@@ -1189,8 +1255,8 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
   ])
   const hasFreshEvidence = fresh.tokens.length > 0
   const desiresToReinforce = nurturableDesires
-  const reinforcementDecision = desiresToReinforce.length > 0 && hasFreshEvidence
-    ? await identifyReinforcedDesires(desiresToReinforce, inputs, signal)
+  const reinforcementDecision = desiresToReinforce.length > 0 && (hasFreshEvidence || Boolean(taskBrief?.trim()))
+    ? await identifyReinforcedDesires(desiresToReinforce, inputs, signal, taskBrief)
     : { reinforcements: new Map<string, DesireReinforcementDecision>(), modelCall: null }
   const reinforcements = reinforcementDecision.reinforcements
 
@@ -1201,7 +1267,7 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
   const maxOpenDesires = config.limits.maxActiveDesires + config.limits.maxPendingDesires
   const canGenerate = projectedOpenCount < maxOpenDesires
   const generationDecision = hasGenerationInputs && canGenerate
-    ? await identifyDesires({ ...inputs, activeDesires: nurturableDesires.map(d => ({ id: d.id, title: d.title, source: d.source, status: d.status, strength: d.strength, outcomeKey: d.outcomeKey, completionCriteria: d.completionCriteria })), relevanceAssessments: [...reinforcements.values()] }, signal)
+    ? await identifyDesires({ ...inputs, activeDesires: nurturableDesires.map(d => ({ id: d.id, title: d.title, source: d.source, status: d.status, strength: d.strength, outcomeKey: d.outcomeKey, completionCriteria: d.completionCriteria })), relevanceAssessments: [...reinforcements.values()] }, signal, taskBrief)
     : { candidates: [] as DesireCandidate[], modelCall: null }
   const candidates = generationDecision.candidates
 
@@ -1393,7 +1459,7 @@ export async function runCycle(options: DesireGeneratorOptions = {}): Promise<De
         { userId: user.userId, username: user.username, role: user.role },
         async () => {
           if (options.signal?.aborted) throw options.signal.reason || new DOMException('Desire generation cancelled', 'AbortError');
-          return generateDesiresForUser(user!.username, options.signal);
+          return generateDesiresForUser(user!.username, options.signal, options.taskBrief);
         }
       );
 
@@ -1492,10 +1558,32 @@ export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentRe
   };
 }
 
-export function parseDesireGeneratorArgs(args: string[]): DesireGeneratorOptions {
-  if (args.length === 0) return {};
+function readTaskBriefFromEnv(environment: NodeJS.ProcessEnv): string | undefined {
+  const raw = environment.MH_TASK_PAYLOAD?.trim();
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!isRecord(parsed)) return undefined;
+    if (isRecord(parsed.graphContext) && typeof parsed.graphContext.taskBrief === 'string' && parsed.graphContext.taskBrief.trim()) {
+      return parsed.graphContext.taskBrief.trim();
+    }
+    if (isRecord(parsed.plannerDecision)) {
+      return JSON.stringify(parsed.plannerDecision);
+    }
+  } catch {
+    // Ignore malformed non-task environment payloads
+  }
+  return undefined;
+}
+
+export function parseDesireGeneratorArgs(
+  args: string[],
+  environment: NodeJS.ProcessEnv = process.env,
+): DesireGeneratorOptions {
+  const taskBrief = readTaskBriefFromEnv(environment);
+  if (args.length === 0) return taskBrief ? { taskBrief } : {};
   if (args.length !== 2 || args[0] !== '--username' || !args[1]?.trim()) {
     throw new Error('Desire Generator accepts only --username <profile>');
   }
-  return { username: args[1].trim() };
+  return { username: args[1].trim(), ...(taskBrief ? { taskBrief } : {}) };
 }

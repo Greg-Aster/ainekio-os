@@ -10,6 +10,16 @@ import { defineNode, type NodeDefinition } from '../types.js';
 import { loadChatSettingsForUser } from '../../chat-settings.js';
 import { loadBufferForUser } from '../../conversation-buffer.js';
 
+export function isMeaningfulInnerThought(msg: any): boolean {
+  if (!msg || typeof msg.content !== 'string') return false;
+  const text = msg.content.trim();
+  if (!text || text.startsWith('[Observed]')) return false;
+  const meta = msg.meta && typeof msg.meta === 'object' ? msg.meta : {};
+  if (meta.dialogueSource === 'robot-autonomy-controller' || meta.dialogueSource === 'agency-system') return false;
+  if (Array.isArray(meta.tags) && meta.tags.includes('autonomy-intention')) return false;
+  return true;
+}
+
 export const ConversationHistoryNode: NodeDefinition = defineNode({
   id: 'conversation_history',
   name: 'Buffer History',
@@ -92,6 +102,7 @@ export const ConversationHistoryNode: NodeDefinition = defineNode({
               const innerParsed = loadBufferForUser(username, 'inner');
               const innerLimit = 10;
               const innerMessages = innerParsed.messages
+                .filter(isMeaningfulInnerThought)
                 .slice(-innerLimit)
                 .map((msg: any) => ({
                   ...msg,

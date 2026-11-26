@@ -7,16 +7,45 @@ export const EXECUTION_OBSERVATION_ENCODING = 'First observation is complete; la
 
 // Lossless changes avoid repeating an entire capability/body envelope after
 // every action. This is a model-context representation, not another event store.
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
 function observationChanges(before: any, after: any, path: string[] = []): Array<Record<string, unknown>> {
   if (isDeepStrictEqual(before, after)) return []
-  if (before && after && typeof before === 'object' && typeof after === 'object'
-    && !Array.isArray(before) && !Array.isArray(after)) {
+  if (isPlainObject(before) && isPlainObject(after)) {
     return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap(key => (
       key in after ? observationChanges(before[key], after[key], [...path, key])
         : [{ path: [...path, key], removed: true }]
     ))
   }
+  if (Array.isArray(before) && Array.isArray(after)
+    && before.length === after.length && before.length > 0
+    && before.every(isPlainObject) && after.every(isPlainObject)) {
+    return before.flatMap((item, index) => observationChanges(item, after[index], [...path, String(index)]))
+  }
   return [{ path, value: after }]
+}
+
+function compactFeedbackEntry(feedback: unknown): unknown {
+  if (!isPlainObject(feedback) || !isPlainObject(feedback.data) || !isPlainObject(feedback.data.observation)) {
+    return feedback
+  }
+  const nestedObs = feedback.data.observation
+  if ('joints' in nestedObs || 'imu' in nestedObs || 'capabilities' in nestedObs || 'state' in nestedObs) {
+    const obsRef: Record<string, unknown> = {}
+    for (const key of ['id', 'sessionId', 'timestamp', 'epoch', 'mode', 'posture'] as const) {
+      if (nestedObs[key] !== undefined) obsRef[key] = nestedObs[key]
+    }
+    return {
+      ...feedback,
+      data: {
+        ...feedback.data,
+        observation: obsRef,
+      },
+    }
+  }
+  return feedback
 }
 
 // Execution text carries camera references. Pixel bytes remain in durable
@@ -27,7 +56,7 @@ export function executionPayloadContext(value: any): any {
   const isFrame = typeof value.id === 'string' && typeof value.timestamp === 'string'
     && ('dataUrl' in value || typeof value.mimeType === 'string' && value.mimeType.startsWith('image/'))
   return Object.fromEntries(Object.entries(value)
-    .filter(([key, child]) => !isFrame || key !== 'dataUrl'
+    .filter(([key, child]) => !(isFrame && key === 'dataUrl')
       && !(key === 'url' && typeof child === 'string' && child.startsWith('data:image/')))
     .map(([key, child]) => [key, executionPayloadContext(child)]))
 }
@@ -67,6 +96,12 @@ export function executionEventContext(events: ExecutionEvent[]) {
   return events.map(event => {
     let payload = executionPayloadContext(event.payload) as Record<string, any>
     event = { ...event, payload }
+    if (event.kind === 'autonomy_trigger' && isPlainObject(payload?.robotOperatorContext)
+      && 'selectedContext' in payload.robotOperatorContext) {
+      const { selectedContext: _selectedContext, ...robotOperatorContext } = payload.robotOperatorContext
+      payload = { ...payload, robotOperatorContext }
+      event = { ...event, payload }
+    }
     if (event.kind === 'work_result') {
       const processResult = payload?.result?.result
       if (payload?.result?.graphResults?.length && processResult && typeof processResult === 'object') {
@@ -99,6 +134,13 @@ export function executionEventContext(events: ExecutionEvent[]) {
         event = { ...event, payload }
       }
     }
+    if (event.kind === 'physical_result' && isPlainObject(payload?.feedback)) {
+      const compacted = compactFeedbackEntry(payload.feedback)
+      if (compacted !== payload.feedback) {
+        payload = { ...payload, feedback: compacted }
+        event = { ...event, payload }
+      }
+    }
     if (event.kind === 'perception_received' && payload?.locomotionMeasurement !== undefined) {
       const current = compactLocomotionMeasurement(payload.locomotionMeasurement)
       const projected = previousMeasurement
@@ -110,11 +152,23 @@ export function executionEventContext(events: ExecutionEvent[]) {
     const observation = payload?.environmentObservation
     if (!observation) return event
     const projectedState = projectSelectorState(observation.state)
-    const state = projectedState && typeof projectedState === 'object'
+    let state = projectedState && typeof projectedState === 'object'
       && 'locomotionMeasurement' in projectedState && projectedState.locomotionMeasurement !== undefined
       ? { ...projectedState, locomotionMeasurement: compactLocomotionMeasurement(projectedState.locomotionMeasurement) }
       : projectedState
-    const current = { ...observation, state }
+    if (isPlainObject(state) && isPlainObject(state.gateway) && isPlainObject(state.gateway.selectedRobot)
+      && 'status' in state.gateway.selectedRobot) {
+      const { status: _rawStatus, ...selectedRobot } = state.gateway.selectedRobot
+      state = { ...state, gateway: { ...state.gateway, selectedRobot } }
+    }
+    const feedback = Array.isArray(observation.feedback)
+      ? observation.feedback.map(compactFeedbackEntry)
+      : observation.feedback
+    const current = {
+      ...observation,
+      state,
+      ...(feedback !== undefined ? { feedback } : {}),
+    }
     const projected = previousObservation
       ? { ...payload, environmentObservation: undefined, observationChanges: observationChanges(previousObservation, current) }
       : { ...payload, environmentObservation: current }
@@ -157,7 +211,8 @@ export const executionContextNode = defineNode({
     const hasReviewableGoal = hasActiveTask && !task?.desireId
     const responseEntry = inputs.responseEntry ?? context.environmentResponseEntry
     const routingAnalysis = inputs.routingAnalysis ?? context.environmentRoutingAnalysis
-    const needsGoalReview = routingAnalysis?.needsGoalReview === true && hasReviewableGoal
+    const needsGoalReview = (routingAnalysis?.needsGoalReview === true || context.autonomy === true || Boolean(context.robotOperatorContext?.plannerDecision))
+      && hasReviewableGoal
       && !awaitingInput && (!inputs.taskResult || inputs.taskResult.done === true)
     return {
       reviewContext: { ...inputs.resultContext,

@@ -210,7 +210,7 @@
     "boredom-movement": {
       "id": "boredom-movement",
       "displayName": "Boredom Movement",
-      "description": "Triggers the editable Boredom Movement workflow, which prompts Robot Autonomy Executor to select one advertised movement.",
+      "description": "Authors one expressive, playful, or exploratory physical action—including Freestyle body expressions (requestMotion such as stretching, wiggling, bowing, dancing, or acting out a gesture), walking, turning, or approaching an object—for Robot Autonomy Executor.",
       "enabled": true,
       "type": "manual",
       "lifecycle": "workflow",
@@ -428,7 +428,7 @@
       "id": "system-code-review",
       "displayName": "System Code Review",
       "description": "Reviews unresolved technical errors from chat and system execution, investigates their causes through an editable node workflow and Codex, and records findings and repair outcomes. Source repairs depend on the current trust authorization.",
-      "enabled": true,
+      "enabled": false,
       "type": "manual",
       "lifecycle": "scheduled-work",
       "handler": "agent.system-code-review",

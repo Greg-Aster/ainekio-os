@@ -14,11 +14,21 @@ const commands: Array<[string, string[]]> = [
  ['turn left ninety degrees', ['Rotate one quarter-circle left.', 'Please face ninety degrees to your left.', 'Make a ninety-degree turn to the left.', 'Turn left through a right angle.']],
  ['turn right ninety degrees', ['Rotate one quarter-circle right.', 'Please face ninety degrees to your right.', 'Make a ninety-degree turn to the right.', 'Turn right through a right angle.']],
 ]
-for (const [command, texts] of commands) add('expanded-indirect-command', texts, task(texts[0]!, [action(command)]))
+const commandObjectives: Record<string, string> = {
+  stand: 'Stand up.',
+  sit: 'Sit down.',
+  wave: 'Perform a wave.',
+  bow: 'Perform a bow.',
+  nod: 'Perform a nod.',
+  pushup: 'Perform one pushup.',
+  'turn left ninety degrees': 'Turn left ninety degrees.',
+  'turn right ninety degrees': 'Turn right ninety degrees.',
+}
+for (const [command, texts] of commands) add('expanded-indirect-command', texts, task(commandObjectives[command]!, [action(command)]))
 for (const [command, texts] of commands.slice(0, 6)) add('expanded-mixed-response', texts.map((text, i) => [
  `${text} Also tell me your name.`, `${text} Then describe your values.`,
  `${text} In your response, report the battery level.`, `${text} And say hello to me.`,
-][i]!), task(texts[0]!, [action(command)]), [...movement,'needsResponse'])
+][i]!), task(commandObjectives[command]!, [action(command)]), [...movement,'needsResponse'])
 const sequences = [
  ['stand','bow','wave'], ['sit','stand','nod'], ['wave','nod','bow'], ['turn right ninety degrees','wave','sit'],
  ['pushup','pushup','stand'], ['bow','bow','wave'], ['nod','stand','sit'], ['sit','stand','bow'],

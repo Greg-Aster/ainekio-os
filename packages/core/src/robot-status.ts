@@ -400,6 +400,37 @@ export function parseRobotStatusSituation(value: unknown, allowEmpty = false): R
   }
 }
 
+/** Omit hardcoded always-false sensor placeholders when projecting live status into model context. */
+export function compactLiveRobotStatusForModel(value: unknown): unknown {
+  if (!isRecord(value)) return value
+  const next: Record<string, unknown> = { ...value }
+  if (isRecord(next.movement)) {
+    const movement: Record<string, unknown> = { ...next.movement }
+    if (isRecord(movement.measuredPhysicalMotion) && movement.measuredPhysicalMotion.available === false) {
+      delete movement.measuredPhysicalMotion
+    }
+    if (movement.physicalRestConfirmed === false) {
+      delete movement.physicalRestConfirmed
+    }
+    next.movement = movement
+  }
+  if (isRecord(next.sensing)) {
+    const sensing: Record<string, unknown> = { ...next.sensing }
+    if (isRecord(sensing.distance) && sensing.distance.available === false) {
+      delete sensing.distance
+    }
+    if (isRecord(sensing.obstacleClearance) && sensing.obstacleClearance.available === false) {
+      delete sensing.obstacleClearance
+    }
+    if (isRecord(sensing.orientation) && sensing.orientation.headingReference === 'none') {
+      const { headingReference: _hr, ...restOrientation } = sensing.orientation
+      sensing.orientation = restOrientation
+    }
+    next.sensing = sensing
+  }
+  return next
+}
+
 /** Shared model projection: keep recorded interpretation separate from live observations. */
 export function projectRobotStatusContext(value: unknown, includeAgencyPurpose = true): Record<string, unknown> | null {
   if (!isRecord(value)) return null
@@ -409,7 +440,7 @@ export function projectRobotStatusContext(value: unknown, includeAgencyPurpose =
   const agency = isRecord(value.agency) ? value.agency : null
   const task = isRecord(value.task) ? value.task : null
   return {
-    ...(value.live ? { live: value.live } : {}),
+    ...(value.live ? { live: compactLiveRobotStatusForModel(value.live) } : {}),
     version: value.version,
     projection: value.projection,
     updatedAt: value.updatedAt,

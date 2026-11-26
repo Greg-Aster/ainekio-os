@@ -305,14 +305,19 @@ export function parseTrainOfThoughtArgs(
   environment: NodeJS.ProcessEnv = process.env,
 ): TrainOfThoughtOptions {
   const payload = parseTaskPayload(environment)
+  const plannerDecision = payload.plannerDecision && typeof payload.plannerDecision === 'object' && !Array.isArray(payload.plannerDecision)
+    ? payload.plannerDecision as Record<string, unknown>
+    : null
+  const plannerSeed = typeof plannerDecision?.instruction === 'string' ? plannerDecision.instruction : undefined
+  const triggeredBy = typeof payload.triggeredBy === 'string' ? payload.triggeredBy : undefined
   const options: TrainOfThoughtOptions = {
     username: environment.MH_TRIGGER_USERNAME?.trim() || undefined,
     executionId: typeof payload.executionId === 'string' && payload.executionId.trim()
       ? payload.executionId.trim()
       : environment.MH_TASK_ID?.trim() || undefined,
     executionTimestamp: environment.MH_TASK_CREATED_AT?.trim() || undefined,
-    seed: typeof payload.seed === 'string' ? payload.seed : undefined,
-    sourceAgent: typeof payload.sourceAgent === 'string' ? payload.sourceAgent : undefined,
+    seed: typeof payload.seed === 'string' ? payload.seed : plannerSeed,
+    sourceAgent: typeof payload.sourceAgent === 'string' ? payload.sourceAgent : triggeredBy,
   }
 
   for (let index = 0; index < args.length; index += 1) {

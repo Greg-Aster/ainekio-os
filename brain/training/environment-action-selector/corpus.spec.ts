@@ -384,10 +384,10 @@ test('fresh intent evaluation is separate from development and the old regressio
       && !record.metadata.suite.startsWith('goal-routing-'))
   assert.equal(previousIntent(development).length, 844, 'Core Intent development families after composition deduplication')
   assert.equal(previousIntent(evaluation).length, 161, 'Core Intent evaluation families after composition deduplication')
-  assert.equal(intent(development).length, 1084)
-  assert.equal(new Set(intent(development).map(record => record.user)).size, 1084)
-  assert.equal(intent(evaluation).length, 275)
-  assert.equal(intent(regression).length, 49)
+  assert.equal(intent(development).length, 1231)
+  assert.equal(new Set(intent(development).map(record => record.user)).size, 1231)
+  assert.equal(intent(evaluation).length, 314)
+  assert.equal(intent(regression).length, 61)
   const liveVisionFailure = intent(regression).find(record => record.user === 'Current user message: What can you see in front of you right now?')!
   assert.ok(liveVisionFailure)
   assert.ok(JSON.parse(liveVisionFailure.output).conversationContext.includes('vision'))
@@ -671,17 +671,48 @@ test('equivalent Semi and Full context requests do not teach mode alone to exclu
 })
 
 test('embodied enactment separates physical roleplay and expressive motion from verbal imagination and fact lookup without fitting live regressions', async () => {
-  const { LIVE_RESTAURANT_TEA_REGRESSION, LIVE_HAPPY_DANCE_REGRESSION, LIVE_FACT_LOOKUP_REGRESSION } = await import('./embodied-enactment-cases.js')
+  const {
+    LIVE_RESTAURANT_TEA_REGRESSION,
+    LIVE_BUSY_BARTENDER_REGRESSION,
+    LIVE_HAPPY_DANCE_REGRESSION,
+    LIVE_FACT_LOOKUP_REGRESSION,
+    LIVE_RIGHT_PAW_REGRESSION,
+    LIVE_ALTERNATING_FEET_REGRESSION,
+    LIVE_MIXED_PI_HAND_REGRESSION,
+    LIVE_PRETEND_WASHING_DISHES_REGRESSION,
+    LIVE_MIME_WASHING_DISHES_REGRESSION,
+    LIVE_WALK_TEN_STEPS_REGRESSION,
+    LIVE_WALK_TEN_METERS_REGRESSION,
+    LIVE_WALK_FEW_STEPS_REGRESSION,
+    LIVE_WALK_BACK_FEW_STEPS_REGRESSION,
+    LIVE_TURN_RIGHT_NINETY_REGRESSION,
+    enactmentMotionDescription,
+  } = await import('./embodied-enactment-cases.js')
   const development = (await recordsPromise).filter(row => row.metadata.suite.startsWith('embodied-'))
   const evaluation = (await buildDevelopmentRecords(EVALUATION_CASES)).filter(row => row.metadata.suite.startsWith('embodied-'))
   const regression = (await buildDevelopmentRecords(REGRESSION_CASES)).filter(row => row.metadata.suite.startsWith('embodied-'))
-  assert.equal(development.filter(r => r.metadata.specialist === 'intent').length, 56)
-  assert.equal(evaluation.filter(r => r.metadata.specialist === 'intent').length, 18)
-  assert.equal(regression.length, 6)
+  assert.equal(development.filter(r => r.metadata.specialist === 'intent').length, 203)
+  assert.equal(evaluation.filter(r => r.metadata.specialist === 'intent').length, 57)
+  assert.equal(regression.length, 40)
   const extractText = (row: typeof development[number]) => row.metadata.specialist === 'task'
     ? JSON.parse(row.user).currentInstruction : row.user.slice('Current user message: '.length)
   const fittedTexts = new Set((await recordsPromise).map(extractText))
-  for (const live of [LIVE_RESTAURANT_TEA_REGRESSION, LIVE_HAPPY_DANCE_REGRESSION, LIVE_FACT_LOOKUP_REGRESSION]) {
+  for (const live of [
+    LIVE_RESTAURANT_TEA_REGRESSION,
+    LIVE_BUSY_BARTENDER_REGRESSION,
+    LIVE_HAPPY_DANCE_REGRESSION,
+    LIVE_FACT_LOOKUP_REGRESSION,
+    LIVE_RIGHT_PAW_REGRESSION,
+    LIVE_ALTERNATING_FEET_REGRESSION,
+    LIVE_MIXED_PI_HAND_REGRESSION,
+    LIVE_PRETEND_WASHING_DISHES_REGRESSION,
+    LIVE_MIME_WASHING_DISHES_REGRESSION,
+    LIVE_WALK_TEN_STEPS_REGRESSION,
+    LIVE_WALK_TEN_METERS_REGRESSION,
+    LIVE_WALK_FEW_STEPS_REGRESSION,
+    LIVE_WALK_BACK_FEW_STEPS_REGRESSION,
+    LIVE_TURN_RIGHT_NINETY_REGRESSION,
+  ]) {
     assert.ok(!fittedTexts.has(live), `Live failure must stay outside training: ${live}`)
   }
   for (const row of [...evaluation, ...regression]) {
@@ -689,22 +720,53 @@ test('embodied enactment separates physical roleplay and expressive motion from 
   }
   for (const row of [...development, ...evaluation, ...regression].filter(r => r.metadata.specialist === 'intent')) {
     const out = JSON.parse(row.output)
-    const isEnactment = /embodied-(roleplay-situated-scene|roleplay-hospitality|roleplay-creature|expressive-celebration-dance|expressive-reaction-pantomime|live-restaurant-tea)$/.test(row.metadata.suite)
+    const isVisualNav = row.metadata.suite === 'embodied-visual-navigation'
+    const isEnactment = /embodied-(roleplay-situated-scene|roleplay-hospitality|roleplay-creature|roleplay-narrative-arc|limb-and-pose-gesture|sequential-limb-choreography|expressive-celebration-dance|expressive-reaction-pantomime|everyday-activity-pantomime|natural-gait|metric-locomotion|visual-navigation|live-restaurant-tea|live-busy-bartender|live-happy-dance|live-right-paw|live-alternating-feet|live-mixed-pi-hand|live-pretend-dishes|live-mime-dishes|live-walk-ten-steps|live-walk-ten-meters|live-walk-few-steps|live-walk-back-few-steps|live-turn-right-ninety)$/.test(row.metadata.suite)
     const isLookup = /embodied-(fact-lookup-delegation|live-fact-lookup)$/.test(row.metadata.suite)
     assert.equal(out.needsAction, isEnactment, row.metadata.recordId)
     assert.equal(out.needsToolUse, isLookup, row.metadata.recordId)
     assert.ok(!out.taskContext.includes('persona.personality'), row.metadata.recordId)
-    if (isEnactment) assert.deepEqual(out.taskContext, ['environment'], row.metadata.recordId)
+    if (isVisualNav) {
+      assert.deepEqual(out.taskContext, ['environment', 'vision'], row.metadata.recordId)
+      assert.equal(out.taskPlanner, 'vision', row.metadata.recordId)
+    } else if (isEnactment) {
+      assert.deepEqual(out.taskContext, ['environment'], row.metadata.recordId)
+    }
   }
   for (const row of [...development, ...evaluation, ...regression].filter(r => r.metadata.specialist === 'task')) {
     const out = JSON.parse(row.output)
-    const isEnactment = /embodied-(roleplay-situated-scene|roleplay-hospitality|roleplay-creature|expressive-celebration-dance|expressive-reaction-pantomime|live-restaurant-tea|live-happy-dance)$/.test(row.metadata.suite)
-    if (isEnactment) {
+    const isMixedSpeech = /embodied-(mixed-limb-speech|live-mixed-pi-hand)$/.test(row.metadata.suite)
+    const isVisualNav = row.metadata.suite === 'embodied-visual-navigation'
+    const isMetricLoco = /^embodied-(metric-locomotion|live-walk-ten-meters|live-turn-right-ninety)/.test(row.metadata.suite)
+    const isEnactment = /embodied-(roleplay-situated-scene|roleplay-hospitality|roleplay-creature|roleplay-narrative-arc|limb-and-pose-gesture|sequential-limb-choreography|expressive-celebration-dance|expressive-reaction-pantomime|everyday-activity-pantomime|natural-gait|live-restaurant-tea|live-busy-bartender|live-happy-dance|live-right-paw|live-alternating-feet|live-pretend-dishes|live-mime-dishes|live-walk-ten-steps|live-walk-few-steps|live-walk-back-few-steps)$/.test(row.metadata.suite)
+    if (isVisualNav) {
+      assert.deepEqual(out, { delegatePlanning: true }, row.metadata.recordId)
+    } else if (isMetricLoco) {
       assert.equal(out.taskDecision.outcome, 'act', row.metadata.recordId)
+      assert.equal(out.program.steps.length, 1, row.metadata.recordId)
+      const move = out.program.steps[0].action
+      assert.equal(move.type, 'move', row.metadata.recordId)
+      if (move.locomotionGoal.kind === 'distance') {
+        assert.ok(move.locomotionGoal.tolerance < move.locomotionGoal.metres, row.metadata.recordId)
+      } else {
+        assert.ok(move.locomotionGoal.tolerance < Math.abs(move.locomotionGoal.degrees), row.metadata.recordId)
+      }
+    } else if (isEnactment || isMixedSpeech) {
+      assert.equal(out.taskDecision.outcome, 'act', row.metadata.recordId)
+      assert.equal(out.program.steps.length, 1, `${row.metadata.recordId}: multi-beat enactment must stay one Freestyle requestMotion step`)
       assert.equal(out.program.steps[0].action.type, 'requestMotion', row.metadata.recordId)
-      assert.equal(out.program.steps[0].action.description, extractText(row), row.metadata.recordId)
+      if (!isMixedSpeech) {
+        assert.equal(out.program.steps[0].action.description, enactmentMotionDescription(extractText(row)), row.metadata.recordId)
+      }
+      assert.doesNotMatch(out.program.steps[0].action.description, /^(?:(?:can|could|would)\s+you|i\s+would\s+like\s+to\s+see\s+you|let\s+(?:me|us)\s+see\s+you)\b/i, row.metadata.recordId)
     } else {
       assert.equal(out.program, null, row.metadata.recordId)
+    }
+  }
+  for (const row of (await recordsPromise).filter(r => r.metadata.specialist === 'task')) {
+    const out = JSON.parse(row.output)
+    if (out.taskDecision?.objective) {
+      assert.doesNotMatch(out.taskDecision.objective, /^(?:can|could|would)\s+you\b/i, row.metadata.recordId)
     }
   }
 })

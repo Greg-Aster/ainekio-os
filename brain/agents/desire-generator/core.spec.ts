@@ -177,3 +177,19 @@ test('Agency Review narrative stays compact while operational detail remains in 
   assert.ok(content.length < 400)
   assert.doesNotMatch(content, /qwen|4239|Please learn|Understand the owner|0\.1888/)
 })
+
+test('filterFreshGeneratorInputs prunes already-analyzed historical executions while retaining live and fresh-evidence executions', () => {
+  const source = fs.readFileSync(path.join(ROOT, 'brain/agents/desire-generator/core.ts'), 'utf8')
+  assert.match(source, /const retainedExecutionIds = new Set<string>\(\[/)
+  assert.match(source, /executions: inputs\.operationalContext\.executions\.filter\(/)
+})
+
+test('parseDesireGeneratorArgs extracts Active Operator taskBrief from MH_TASK_PAYLOAD', () => {
+  const brief = JSON.stringify({ instruction: 'Form a desire from the spotted yellow duck', reason: 'Idle curiosity' })
+  assert.deepEqual(parseDesireGeneratorArgs([], {
+    MH_TASK_PAYLOAD: JSON.stringify({ graphContext: { taskBrief: brief } }),
+  }), { taskBrief: brief })
+  assert.deepEqual(parseDesireGeneratorArgs(['--username', 'Ainekio'], {
+    MH_TASK_PAYLOAD: JSON.stringify({ plannerDecision: { instruction: 'Inspect plant', reason: 'Curiosity' } }),
+  }), { username: 'Ainekio', taskBrief: JSON.stringify({ instruction: 'Inspect plant', reason: 'Curiosity' }) })
+})

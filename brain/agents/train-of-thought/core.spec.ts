@@ -193,4 +193,20 @@ test('Train of Thought CLI parsing consumes coordinator identity and seeded payl
     () => parseTrainOfThoughtArgs(['--source-agent', 'Not Valid'], {}),
     /must be kebab-case/,
   )
+
+  assert.deepEqual(parseTrainOfThoughtArgs([], {
+    MH_TRIGGER_USERNAME: 'test-user',
+    MH_TASK_ID: 'task-auto-1',
+    MH_TASK_CREATED_AT: NOW,
+    MH_TASK_PAYLOAD: JSON.stringify({
+      triggeredBy: 'robot-autonomy-controller',
+      plannerDecision: { instruction: 'Ponder why the proving lab has a rubber duck under a starry sky.' },
+    }),
+  }), {
+    username: 'test-user',
+    executionId: 'task-auto-1',
+    executionTimestamp: NOW,
+    seed: 'Ponder why the proving lab has a rubber duck under a starry sky.',
+    sourceAgent: 'robot-autonomy-controller',
+  })
 })

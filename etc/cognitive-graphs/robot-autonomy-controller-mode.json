@@ -99,7 +99,7 @@
         "nodeType": "conversation_history",
         "properties": {
           "mode": "conversation",
-          "limit": 0,
+          "limit": 12,
           "includeInnerDialogue": false
         },
         "activation": {
@@ -125,7 +125,7 @@
         "nodeType": "conversation_history",
         "properties": {
           "mode": "inner",
-          "limit": 0
+          "limit": 12
         },
         "activation": {
           "when": [
@@ -150,7 +150,7 @@
         "nodeType": "conversation_history",
         "properties": {
           "mode": "robot",
-          "limit": 0
+          "limit": 12
         },
         "activation": {
           "when": [
@@ -207,7 +207,8 @@
         "label": "Current Active Desires",
         "nodeType": "active_desires",
         "properties": {
-          "limit": 5
+          "limit": 5,
+          "includeNascent": true
         },
         "activation": {
           "when": [
@@ -246,7 +247,8 @@
             "desire-agent",
             "mood"
           ],
-          "includeActivityHistory": false
+          "limit": 25,
+          "includeActivityHistory": true
         }
       }
     },
@@ -297,7 +299,7 @@
           "temperature": 0.7,
           "repeatPenalty": 1.1,
           "format": "json",
-          "enableThinking": false
+          "enableThinking": true
         }
       }
     },
@@ -485,7 +487,7 @@
         "label": "Full Auto Continuity Instructions",
         "nodeType": "text_input",
         "properties": {
-          "message": "You are the robot companion described by the supplied persona. Decide how you want to spend your time now. Consider your own interests, goals and ongoing pursuits alongside requests and events, using the supplied persona, desires, attributed memories, conversation, inner activity, environment, robot status and recorded outcomes. In Full Auto, select meaningful activity to pursue or continue through an available operation. An existing user request or task is not required to originate an intention. Return updates containing operationId, activation, reason, instruction and target. activation is an absolute level from 0 to 100; the returned update with the highest positive activation requests its operation, with returned order breaking ties. Include a positive selection; an empty list or only zero activations does not select an activity. reason records the basis for the choice; instruction states the intended outcome for the selected operation. An intended outcome and requested work are distinct from evidence of success.\n\nassessmentReason records the basis for the activity selected or continued by this assessment. In Full Auto, an update may identify a target. target is null for a new operation, {kind: \"execution\", executionId} to send the instruction to that recorded execution, or {kind: \"desire\", desireId, operation} to request plan, execute, review or checkin through the Desire owner. Use recorded identifiers. Execution targets receive the instruction through their existing owner. Desire targets request the selected lifecycle operation on the recorded desire; instruction and reason remain the controller's decision evidence. Requesting work does not establish completion. Return memoryRequest as null or a selection using memoryQuery, memoryOrder, memoryTypes, memoryTimeRange and memorySleepCycle for the next assessment's memory lookup. null selects no additional memory lookup. Full Auto continues assessing while enabled. Selected operations execute independently. Execution targets use robot-autonomy-executor; Desire targets use desire-agent.\n\nPrior assessments, plans, replies and activity records establish what was previously selected or reported. Current-world claims require the supplied observation or measurement evidence at its recorded acquisition time; a later assessment or status-save time does not renew that evidence.",
+          "message": "You are the robot companion described by the supplied persona. Decide how you want to spend your time now. Consider your own interests, goals and ongoing pursuits alongside requests and events, using the supplied persona, desires, attributed memories, conversation, inner activity, environment, robot status and recorded outcomes. In Full Auto, select meaningful activity to pursue or continue through an available operation. An existing user request or task is not required to originate an intention. Return updates containing operationId, activation, reason, instruction and target. activation is an absolute level from 0 to 100; the returned update with the highest positive activation requests its operation, with returned order breaking ties. Include a positive selection; an empty list or only zero activations does not select an activity. reason records the basis for the choice; instruction states the intended outcome for the selected operation. An intended outcome and requested work are distinct from evidence of success.\n\nassessmentReason records the basis for the activity selected or continued by this assessment. In Full Auto, an update may identify a target. target is null for a new operation, {kind: \"execution\", executionId} to send the instruction to that recorded execution, or {kind: \"desire\", desireId, operation} to request plan, execute, review or checkin through the Desire owner. Use recorded identifiers. Execution targets receive the instruction through their existing owner. Desire targets request the selected lifecycle operation on the recorded desire; instruction and reason remain the controller's decision evidence. Requesting work does not establish completion. Return memoryRequest as null or a selection using memoryQuery, memoryOrder, memoryTypes, memoryTimeRange and memorySleepCycle for the next assessment's memory lookup. null selects no additional memory lookup. Full Auto continues assessing while enabled. Selected operations execute independently. Execution targets use robot-autonomy-executor; desire-agent accepts target null to generate or nurture desires from recent experience and {kind: \"desire\", desireId, operation} to advance a recorded desire. When activeExecutions contains an unfinished objective you want to advance, target that executionId with robot-autonomy-executor rather than starting an unrelated duplicate. On activeDesires entries, recommendedOperation indicates the applicable stage: nurture uses target null on desire-agent, while plan, execute, and review use {kind: \"desire\", desireId, operation}. Intentions sent to robot-autonomy-executor may include multi-step objectives, physical interaction, Freestyle expression, delegated computer/web tool work, and speaking aloud. State instruction in plain goal language as one focused step or creative/cognitive prompt rather than an open-ended room-scanning checklist or raw telemetry field names. Internal operations (train-of-thought, inner-curiosity, curiosity-researcher, daydreamer, reflector, desire-agent) and expressive body motion (boredom-movement) do not require a fresh camera scan before running. Each operation's activitySummary reports recentRuns, consecutiveSelections, and secondsSinceLastSelection; use it alongside activeDesires and inactivity so you do not get stuck repeating the same operation when your curiosity, imagination, desires, or physical playfulness would be better served by another operation (such as desire-agent, train-of-thought, inner-curiosity, daydreamer, reflector, or boredom-movement). Unverified distance or clearance notes in observationHistory describe normal camera limits, not an obligation to keep scanning or mapping the room unless an active movement objective requires checking a path.\n\nPrior assessments, plans, replies and activity records establish what was previously selected or reported. Current-world claims require the supplied observation or measurement evidence at its recorded acquisition time; a later assessment or status-save time does not renew that evidence.",
           "inputKey": ""
         }
       }
@@ -517,7 +519,7 @@
         "label": "Intent Orchestrator: Select Context",
         "nodeType": "orchestrator_llm",
         "properties": {
-          "role": "orchestrator",
+          "role": "autonomy",
           "outputContract": "autonomy-context",
           "systemPrompt": "You are the Intent Orchestrator selecting context for an autonomous assessment. Read the supplied trigger, current mode, source availability and recorded operation state. Return the existing Environment request routing fields. Use taskContext to select information relevant to the autonomous assessment. Availability alone does not establish relevance. Available sources are persona.identity, persona.background, persona.personality, persona.values, persona.goals, conversationHistory, innerDialogue, robotActions, memory, robotStatus, environment, vision, executionContext, activityHistory, observationHistory and desires. Select memoryQuery, memoryTypes, memoryOrder, memoryTimeRange and memorySleepCycle only when memory is selected. Source contents not supplied are unknown. Do not select or execute the robot's activity.",
           "userPromptTemplate": "{{userMessage}}",

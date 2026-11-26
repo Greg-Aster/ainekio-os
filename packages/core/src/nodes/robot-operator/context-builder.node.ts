@@ -379,9 +379,7 @@ async function buildRobotOperatorContext(
           sessionId: observation.sessionId,
           timestamp: observation.timestamp,
           metadata: observation.metadata,
-          ...(isRecord(observation.state) && observation.state.spatialCuriosity !== undefined
-            ? { state: { spatialCuriosity: observation.state.spatialCuriosity } }
-            : {}),
+          ...(observation.capabilities ? { capabilities: observation.capabilities } : {}),
         } : undefined;
         delete inputs.bridgeSummary;
       }
@@ -495,7 +493,11 @@ async function buildRobotOperatorContext(
       : null;
     const activeDesires = (outputContract === 'autonomy_controller' || outputContract === 'goal_review')
       && Array.isArray(inputs.activeDesires)
-      ? projectDesireAwareness(inputs.activeDesires)
+      ? projectDesireAwareness(inputs.activeDesires, 5, {
+          includeNascent: outputContract === 'autonomy_controller',
+          includeStrength: outputContract === 'autonomy_controller',
+          includeRecommendedOperation: outputContract === 'autonomy_controller',
+        })
       : [];
     const availableTasks = outputContract === 'autonomy_controller' && Array.isArray(inputs.availableTasks)
       ? inputs.availableTasks.filter(isRecord).map(({ id, name, description, kind }) => ({ id, name, description, kind }))
@@ -758,11 +760,11 @@ function fixedContextNode(
           timeZone: nodeInputs.activationState?.timeZone,
           bodyConnection: nodeInputs.activationState?.bodyConnection,
           ...(nodeInputs.activationState?.inactivity !== undefined ? { inactivity: nodeInputs.activationState.inactivity } : {}),
-          spatialCuriosity: nodeInputs.observation?.state?.spatialCuriosity ?? null,
           systemIssues: summarizeSystemIssues(nodeInputs.activationState?.systemIssues),
           activePersona: typeof nodeInputs.personaText === 'string' ? nodeInputs.personaText.trim() || null : null,
           operations: nodeInputs.activationState?.operations?.map((operation: any) => ({ id: operation.id, name: operation.name,
-            activation: operation.activation, assessedAt: operation.lastAssessment?.assessedAt })),
+            activation: operation.activation, assessedAt: operation.lastAssessment?.assessedAt,
+            ...(operation.activitySummary ? { activitySummary: operation.activitySummary } : {}) })),
           sourceAvailability: { persona: Boolean(nodeInputs.personaText?.trim()), conversationHistory: true, innerDialogue: true, robotActions: true,
             memory: true, robotStatus: true, environment: Boolean(nodeInputs.observation),
             vision: nodeInputs.observation?.state?.camera?.ready ?? nodeInputs.observation?.capabilities?.actions?.includes('captureImage') ?? false,

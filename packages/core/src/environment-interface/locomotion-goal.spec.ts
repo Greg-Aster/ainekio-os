@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { normalizeLocomotionGoal, evaluateLocomotionGoal, summarizeDepthSpatialClearance, trackLocomotionProgress } from './active-task.js'
 import type { EnvironmentLocomotionMeasurement } from './types.js'
-import { buildEnvironmentSelectorJsonSchema } from './task-selection.js'
+import { buildEnvironmentSelectorJsonSchema, validateEnvironmentSelectorOutput } from './task-selection.js'
 
 const observedAt = new Date().toISOString()
 const evidence = { available: true, source: 'calibrated-ground-plane', robotId: 'robot', referenceId: 'reference', observedAt }
@@ -16,12 +16,21 @@ test('distance uses initial body heading and current position in the same measur
   assert.equal(result.progress.targetY, 4)
   assert.equal(evaluateLocomotionGoal(goal, { position: { ...measured.position, referenceId: 'new-calibration' } }, start).reached, false)
   assert.match(evaluateLocomotionGoal(goal, {}, start).reason!, /unavailable/)
+  assert.throws(() => normalizeLocomotionGoal({ kind: 'distance', direction: 'forward', metres: 10, tolerance: 10 }), /Invalid locomotionGoal/)
+  assert.throws(() => normalizeLocomotionGoal({ kind: 'relativeTurn', degrees: 45, tolerance: 45 }), /Invalid locomotionGoal/)
 })
 test('relative turn uses accumulated orientation with its own reference independently of camera calibration', () => {
   const initial = { yaw: { ...evidence, source: 'imu', degrees: 350, uncertaintyDegrees: null } }
   const goal = normalizeLocomotionGoal({ kind: 'relativeTurn', degrees: 450, tolerance: 2 })
-  assert.equal(evaluateLocomotionGoal(goal, { yaw: { ...initial.yaw, degrees: 440 } }, initial).reached, false)
-  assert.equal(evaluateLocomotionGoal(goal, { yaw: { ...initial.yaw, degrees: 800 } }, initial).reached, true)
+  const far = evaluateLocomotionGoal(goal, { yaw: { ...initial.yaw, degrees: 440 } }, initial)
+  assert.equal(far.reached, false)
+  assert.equal(far.turn, 100)
+  const near = evaluateLocomotionGoal(goal, { yaw: { ...initial.yaw, degrees: 780 } }, initial)
+  assert.equal(near.reached, false)
+  assert.equal(near.turn, 25, 'proportional turn deceleration prevents full-speed gait coast overshoot near target')
+  const arrived = evaluateLocomotionGoal(goal, { yaw: { ...initial.yaw, degrees: 800 } }, initial)
+  assert.equal(arrived.reached, true)
+  assert.equal(arrived.turn, 0)
   assert.match(evaluateLocomotionGoal(goal, { yaw: { ...initial.yaw, referenceId: 'reboot' } }, initial).reason!, /reference/)
 })
 test('metric proximity requires exact selected ground point; follow relationship never claims endpoint completion', () => {
@@ -49,6 +58,12 @@ test('schema requires locomotionGoal on move while retaining description-based g
   assert.ok(objects.some(v => v.properties?.type?.enum?.includes('requestMotion') && v.required?.includes('description')))
   for (const node of objects.filter(v => v.properties?.type?.enum?.includes('move') || v.properties?.type?.const === 'move')) {
     assert.ok(node.required?.includes('locomotionGoal'))
+    const keys = Object.keys(node.properties)
+    const ordered = ['gait', 'speed', 'continuous', 'lateral', 'forward', 'turn', 'locomotionGoal']
+    for (let i = 1; i < ordered.length; i += 1) {
+      assert.ok(keys.indexOf(ordered[i - 1]) < keys.indexOf(ordered[i]),
+        `expected ${ordered[i - 1]} before ${ordered[i]} for llama.cpp GBNF property order`)
+    }
   }
 })
 
@@ -161,4 +176,28 @@ test('trackLocomotionProgress ignores duplicate frames, resets on metric progres
   const finalStuck = stepSample(6, 6600, 3.065, 4)
   tracked = trackLocomotionProgress(goal, finalStuck.evalRes.progress, finalStuck.measurement, tracked.tracker, finalStuck.nowMs)
   assert.match(tracked.stalledReason!, /Locomotion progress stalled \(4 consecutive measurements.*stalledJointsMask=4/)
+})
+
+test('selector output requires move direction and relativeTurn degrees sign to agree', () => {
+  const decision = {
+    objective: 'Turn 90 degrees.',
+    completionCriteria: 'Attributed yaw estimates establish the requested relative turn.',
+    outcome: 'act',
+    reason: 'Requested turn.',
+    continuationPolicy: 'none',
+    requiredCompletionBasis: 'environment_state',
+  }
+  const makePayload = (direction: string, degrees: number) => JSON.stringify({
+    taskDecision: decision,
+    program: {
+      steps: [{
+        kind: 'action',
+        action: { type: 'move', direction, locomotionGoal: { kind: 'relativeTurn', degrees, tolerance: 3 }, gait: 'walk', speed: 100, continuous: true },
+      }],
+    },
+  })
+  assert.equal(validateEnvironmentSelectorOutput(makePayload('right', -90), undefined, [], false).valid, true)
+  assert.equal(validateEnvironmentSelectorOutput(makePayload('left', 90), undefined, [], false).valid, true)
+  assert.equal(validateEnvironmentSelectorOutput(makePayload('right', 90), undefined, [], false).valid, false)
+  assert.equal(validateEnvironmentSelectorOutput(makePayload('left', -90), undefined, [], false).valid, false)
 })

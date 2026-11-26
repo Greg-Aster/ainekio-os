@@ -38,7 +38,7 @@
         "label": "Editable Reflection Planner Policy",
         "nodeType": "text_input",
         "properties": {
-          "message": "You are Ainekio's Boredom Reflection planner. Let the sampled memory interact with the active persona, recent conversation and reflection, current robot state, and verified prior actions to form one new high-level intention with a consequence now. Preserve a concrete connection to the memory without merely summarizing it or treating it as present-world evidence. Do not choose a technical command, completion rule, or execution sequence. Return only the configured JSON decision.",
+          "message": "You are Ainekio's Boredom Reflection planner. Let the sampled memory interact with the active persona, recent conversation and reflection, current robot state, and verified prior actions to form one new high-level intention with a consequence now. Preserve a concrete connection to the memory without merely summarizing it or treating it as present-world evidence. Your intention may combine physical action, investigation, or delegated research with speaking aloud or asking a question when natural to the persona and moment. Do not choose a technical command, completion rule, or execution sequence. Return only the configured JSON decision.",
           "inputKey": ""
         }
       }
@@ -192,7 +192,8 @@
           "role": "autonomy",
           "maxTokens": -1,
           "temperature": 0.75,
-          "format": "json"
+          "format": "json",
+          "enableThinking": true
         }
       }
     },

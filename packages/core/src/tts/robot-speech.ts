@@ -146,7 +146,8 @@ export async function* prepareRobotSpeechChunks(
     count++;
     yield { action: { type: 'speak', sessionId, speechArtifactId: artifact.id,
       speechDurationMs: artifact.durationMs, metadata: { owner: 'tts-out',
-        speechRequestId: options.requestId, speechChunkIndex: chunk.index, speechChunkCount: chunk.total } },
+        speechRequestId: options.requestId, speechChunkIndex: chunk.index, speechChunkCount: chunk.total,
+        ...(count === 1 ? { speechText: text.slice(0, 2000) } : {}) } },
       index: chunk.index, totalChunks: chunk.total };
   }
   if (!count) throw new Error('Kokoro returned no robot audio');

@@ -1,3 +1,5 @@
+import { admitBufferEntry } from '../../conversation-buffer.js'
+import { parseRobotObserverCycle } from '../../robot-operator.js'
 import { saveVisualObservationSchema } from './observation.schemas.js'
 import { defineNode } from '../types.js'
 import type { EnvironmentObservation, EnvironmentVisualFrame } from '../../environment-interface/types.js'
@@ -23,6 +25,25 @@ export const saveVisualObservationNode = defineNode({
     }
     context.graphExecution.recordFrames(selected)
     context.graphExecution.recordObservation(observation)
+    const robotObserver = parseRobotObserverCycle(context.robotOperatorContext?.robotObserver)
+    const isAutonomous = Boolean(context.graphExecution.task?.()?.desireId) || robotObserver?.triggerSource === 'autonomy'
+    const username = typeof context.username === 'string' ? context.username.trim() : ''
+    if (isAutonomous && username && typeof context.graphExecution.dispatch === 'function') {
+      const content = visual.changes
+        ? `[Observed] ${visual.summary} (${visual.changes})`
+        : `[Observed] ${visual.summary}`
+      await admitBufferEntry(username, 'inner', {
+        role: 'thought',
+        content,
+        meta: {
+          source: 'save_visual_observation',
+          observationId: observation.observationId,
+          frameIds: visual.frameIds,
+          ...(robotObserver?.cycleId ? { correlationId: robotObserver.cycleId } : {}),
+          tags: ['autonomy', 'visual-observation', 'inner'],
+        },
+      }, context.graphExecution)
+    }
     return { observation, saved: true }
   },
 })

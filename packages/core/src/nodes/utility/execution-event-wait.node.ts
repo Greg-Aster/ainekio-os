@@ -1,6 +1,8 @@
 import { defineNode } from '../types.js'
 import { getOperatorMode } from '../../active-operator/mode-controller.js'
 
+export const MAX_GOAL_CONTINUATION_STEPS = 4
+
 export const executionEventWaitNode = defineNode({
   id: 'execution_event_wait', name: 'Wait for Continuation', category: 'utility',
   execution: { eventInput: true },
@@ -8,6 +10,7 @@ export const executionEventWaitNode = defineNode({
   inputs: [
     { name: 'receivedInput', type: 'object', optional: true, description: 'Input received during preceding work, delivered once before checking newer events' },
     { name: 'workResult', type: 'object', optional: true, description: 'Completed task evidence for the next decision in this execution' },
+    { name: 'goalContinuation', type: 'object', optional: true, description: 'Next-step continuation emitted by Goal Review when an objective continues' },
     { name: 'instructionEntry', type: 'message', optional: true, description: 'Original admitted instruction retained across an internal result handoff' },
     { name: 'evidence', type: 'object', optional: true, description: 'Returned result context for input received after that result' },
   ],
@@ -31,7 +34,6 @@ export const executionEventWaitNode = defineNode({
       || (inputs.instructionEntry ?? context.userMessageEntry)?.role === 'user'
     const finiteAutonomousInvocation = (
       Boolean(context.bodyEventDecision)
-      || context.robotOperatorContext?.embodiedCuriosityFiniteStep === true
       || context.graphExecution.task?.()?.decision.continuationPolicy === 'none'
     ) && !hasUserInput
     if (properties?.drain || finiteAutonomousInvocation) {
@@ -39,6 +41,12 @@ export const executionEventWaitNode = defineNode({
       // consume only newly admitted events, never the earlier input again.
       const supplied = context._graphExecutorIteration === 1 ? inputs.receivedInput : null
       const workResult = context._graphExecutorIteration === 1 ? inputs.workResult : null
+      const rawGoalCont = context._graphExecutorIteration === 1 ? inputs.goalContinuation : null
+      const prevGoalSteps = typeof context.goalReviewContinuationStep === 'number' ? context.goalReviewContinuationStep : 0
+      const goalContinuation = rawGoalCont && typeof rawGoalCont === 'object' && prevGoalSteps < MAX_GOAL_CONTINUATION_STEPS
+        && getOperatorMode() !== 'reactive'
+        ? rawGoalCont as Record<string, unknown>
+        : null
       let kind = supplied ? 'user_steering' : ''
       let payload = supplied ?? {}
       const events = [...(supplied?.executionEvents ?? inputs.evidence?.executionEvents ?? [])]
@@ -60,6 +68,14 @@ export const executionEventWaitNode = defineNode({
         graph: properties?.resultGraph ?? 'environment',
         context: { ...workResult, executionEvents: events,
           userMessageEntry: inputs.instructionEntry ?? context.userMessageEntry,
+          environmentInterpretation: undefined, precomputedEnvironmentPlan: undefined, pendingInstructionTurns: undefined },
+      } }
+      if (!kind && goalContinuation) return { invocation: {
+        graph: properties?.resultGraph ?? 'environment',
+        context: { ...inputs.evidence, ...goalContinuation,
+          goalReviewContinuationStep: prevGoalSteps + 1,
+          executionEvents: events,
+          userMessage: null, conversationInput: null, userMessageEntry: null,
           environmentInterpretation: undefined, precomputedEnvironmentPlan: undefined, pendingInstructionTurns: undefined },
       } }
       return { invocation: kind ? {

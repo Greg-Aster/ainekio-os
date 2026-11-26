@@ -443,3 +443,48 @@ test('Semi adjustment and Full activity instructions reach their model with inde
   assert.ok(environment.nodes.filter((item: any) => item.data.nodeType === 'execution_event_wait')
     .every((item: any) => item.data.properties.autonomyGraph === 'environment'))
 })
+
+test('Semi environmental condition trigger detects novel objects, faults, events, and respects debounce', async () => {
+  const { extractEnvironmentalConditionSnapshot, detectEnvironmentalConditionTrigger } = await import('./activation.js')
+  const baseBridge = {
+    sessions: {
+      'ainekio-01': {
+        sessionId: 'ainekio-01',
+        status: 'connected',
+        latestObservation: {
+          state: {
+            body: { robotId: 'ainekio-v2-sim' },
+            gateway: { robots: { 'ainekio-v2-sim': { posture: 'stand', mode: 'idle', status: { output_fault: false } } } },
+            spatialCuriosity: {
+              secondsStationary: 10,
+              sectors: [{ sector: 0, objects: ['clock'] }],
+            },
+          },
+          feedback: [{ id: 'fb-1', type: 'completed', data: { command: 'face' } }],
+        },
+      },
+    },
+  }
+  const snap1 = extractEnvironmentalConditionSnapshot(baseBridge, 'ainekio-01')
+  assert.deepEqual(snap1.detectedObjects, ['clock'])
+  assert.equal(detectEnvironmentalConditionTrigger(snap1, snap1, 100_000, 50_000), null)
+
+  // Novel object detected after debounce window
+  const novelBridge = structuredClone(baseBridge)
+  novelBridge.sessions['ainekio-01'].latestObservation.state.spatialCuriosity.sectors.push({ sector: 1, objects: ['person', 'mug'] })
+  const snapNovel = extractEnvironmentalConditionSnapshot(novelBridge, 'ainekio-01')
+  assert.equal(detectEnvironmentalConditionTrigger(snap1, snapNovel, 65_000, 50_000), null, 'Debounced within 20s')
+  assert.equal(detectEnvironmentalConditionTrigger(snap1, snapNovel, 75_000, 50_000), 'novel_objects:mug,person')
+
+  // Prolonged stationary milestone
+  const idleBridge = structuredClone(baseBridge)
+  idleBridge.sessions['ainekio-01'].latestObservation.state.spatialCuriosity.secondsStationary = 190
+  const snapIdle = extractEnvironmentalConditionSnapshot(idleBridge, 'ainekio-01')
+  assert.equal(detectEnvironmentalConditionTrigger(snap1, snapIdle, 80_000, 50_000), 'prolonged_stationary:180s')
+
+  // Body event feedback
+  const eventBridge = structuredClone(baseBridge)
+  eventBridge.sessions['ainekio-01'].latestObservation.feedback.push({ id: 'fb-wake-2', type: 'wake', data: { command: 'wake' } })
+  const snapEvent = extractEnvironmentalConditionSnapshot(eventBridge, 'ainekio-01')
+  assert.equal(detectEnvironmentalConditionTrigger(snap1, snapEvent, 80_000, 50_000), 'body_event:fb-wake-2')
+})

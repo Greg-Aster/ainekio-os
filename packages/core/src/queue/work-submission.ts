@@ -115,9 +115,11 @@ export function buildAgentFollowOnTaskInput(input: AgentFollowOnSubmission): Tas
     throw new Error(`No maintained executable for follow-on agent: ${agentId}`);
   }
 
+  const embodiedWorkflows = new Set(['boredom-observer', 'boredom-movement', 'boredom-reflection']);
+  const isEmbodiedWorkflow = embodiedWorkflows.has(agentId);
   return {
     type: 'generic',
-    handler: `agent.${agentId}`,
+    handler: isEmbodiedWorkflow ? `workflow.${agentId}` : `agent.${agentId}`,
     resource: 'local-llm',
     source: 'autonomy',
     username,
@@ -129,6 +131,15 @@ export function buildAgentFollowOnTaskInput(input: AgentFollowOnSubmission): Tas
       executionId,
       triggeredBy: 'agent-follow-on',
       args: [],
+      ...(isEmbodiedWorkflow
+        ? {
+            plannerDecision: {
+              instruction: seed,
+              reason: `Embodied follow-on seeded by ${sourceAgent}`,
+              decidedAt: new Date().toISOString(),
+            },
+          }
+        : {}),
     },
     parentTaskId: input.parentTaskId,
     correlationId: input.correlationId,

@@ -8,7 +8,8 @@ This reference is not a runtime prompt or an instruction to operate the robot.
 
 Navigate: [Purpose](#purpose) · [Functions](#robot-functions) ·
 [Design priorities](#design-priorities) · [System map](#system-map) ·
-[Maintenance](#working-on-the-robot) · [Evidence](#qualification-and-history).
+[Maintenance](#working-on-the-robot) · [Diagnostics](#diagnostic-data) ·
+[Evidence](#qualification-and-history).
 
 ## Purpose
 
@@ -104,6 +105,41 @@ then follow its implementation in the [architecture](SYSTEM_ARCHITECTURE.md).
 hardware and protocol specifications. The [repair design](../technical/REFACTOR_BLUEPRINT.md#repair-design)
 owns the change method; [qualification walkthroughs](QUALIFICATION.md#maintenance-walkthroughs)
 connect each repair to its existing checks.
+
+### Diagnostic data
+
+To review what the robot actually requested, generated, measured and completed
+without scanning raw SQLite tables, read the compact recent-episodes projection first:
+
+- **Local CLI (agents and shell):** in `Ainekio`, run
+  `PYTHONPATH=Master:Slave/software python3 -m gateway.episodes --data-dir build/gateway/physical --limit 20`
+  (use `--types motion` for movement/stop episodes, `--include-faces` to include
+  expression changes, or `--id <episode-or-job-id>` for step-by-step detail).
+- **Body Control HTTP API:** authenticated `GET /api/episodes?limit=20` on the
+  Body Control dashboard server (`:8791`, supporting `limit`, `robot_id`,
+  `types`, `include_faces`, `since` and `id`).
+
+Each episode joins the correlated Environment Bridge action receipt, Freestyle
+program and LoRA adapter metadata, start/end IMU roll-pitch-yaw and unwrapped
+turn angle, worst fourth-wire joint tracking error, stall bitmask, and terminal
+outcome.
+
+To inspect live Ainekio OS autonomy, desire lifecycle and execution state
+alongside Body Control episodes:
+
+- **Live bridge and robot status state:** `logs/run/environment-bridge-state.json`,
+  `logs/run/robot-operator-state.json`, and profile `state/robot-status.json`
+  (authenticated body link, observation summary, and active robot executions).
+- **Environment Training rollouts:** profile `memory/training/environment/`
+  (Intent and Task decision rollouts recorded by `environment_training_output`).
+- **Agency desires and rolling buffers:** profile `state/agency/` (desires, plans,
+  reviews, metrics and analyzed generator input tokens) and
+  `state/conversation-buffer-{conversation,inner,robot}.json` (dialogue, inner
+  reflections/autonomous intentions and robot action ledger).
+- **Underlying durable stores:** Body Control `environment-actions.sqlite`,
+  `freestyle-recordings.sqlite`, `freestyle-inference.sqlite` and `operations.jsonl`,
+  plus Ainekio OS profile `state/sessions/executions.sqlite` and `logs/audit/`; follow
+  [State, memory and learning](SYSTEM_ARCHITECTURE.md#state-memory-and-learning).
 
 ## Keeping the reference coherent
 

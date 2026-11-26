@@ -7,6 +7,8 @@ import {
   readActiveQueueItems, loadRobotOperatorConfig, onAuthenticatedSessionChange, robotOperatorChildGraph,
   loadGraphForMode, SLEEP_RUNTIME_FILE, systemPaths, writeRobotOperatorRuntimeState,
   loadActiveOperatorConfig, readRobotOperatorBodyConnection,
+  extractEnvironmentalConditionSnapshot, detectEnvironmentalConditionTrigger, SEMI_ENVIRONMENTAL_DEBOUNCE_MS,
+  type EnvironmentalConditionSnapshot,
   type RobotOperatorChildRuntimeState, type RobotOperatorStimulusAgent,
 } from '@metahuman/core'
 import { submitCoordinatorWork } from '@metahuman/core/queue'
@@ -29,7 +31,13 @@ export async function run(): Promise<void> {
   let assessmentWasActive = false
   let assessmentTimer: ReturnType<typeof setTimeout> | undefined
   let lastPublishedKey: string | undefined
-  let lastBodyConnectionKey: string | undefined
+  let lastEnvironmentalSnapshot: EnvironmentalConditionSnapshot | null = null
+  let pendingEnvironmentalTriggerReason: string | null = null
+  const readBridgeStateFile = (): unknown => {
+    const file = path.join(systemPaths.run, 'environment-bridge-state.json')
+    if (!fs.existsSync(file)) return null
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return null }
+  }
   const clearAssessmentTimer = () => {
     if (assessmentTimer) clearTimeout(assessmentTimer)
     assessmentTimer = undefined
@@ -50,6 +58,7 @@ export async function run(): Promise<void> {
   const waitForSemiAssessment = () => {
     const mode = getOperatorMode()
     if (mode !== 'semi') return false
+    if (pendingEnvironmentalTriggerReason) return false
     const minutes = loadActiveOperatorConfig().semiAssessmentMinutes
     const due = semiAssessmentSince + minutes * 60_000
     const remaining = due - Date.now()
@@ -80,10 +89,15 @@ export async function run(): Promise<void> {
       const user = getCurrentlyActiveUser()
       if (!user || user.role !== 'owner') { semiAssessmentSince = Date.now(); publish('dormant', 'No active installation owner'); return }
       const connection = readRobotOperatorBodyConnection(config.sessionId)
-      lastBodyConnectionKey = JSON.stringify(connection)
+      lastEnvironmentalSnapshot = extractEnvironmentalConditionSnapshot(readBridgeStateFile(), config.sessionId)
       const queue = readActiveQueueItems()
+      const inFlightAutonomyDelivery = mode === 'full' && queue.some(task => task.username === user.username
+        && ['queued', 'leased'].includes(task.state)
+        && (task.metadata?.producer === 'robot-autonomy-controller'
+          || ['environment.command', 'environment.conversation', 'tts.robot-speech'].includes(task.handler)))
       const evaluating = queue.some(task => task.username === user.username && task.handler === `workflow.${CONTROLLER}`
         && ['queued', 'leased', 'waiting'].includes(task.state))
+        || inFlightAutonomyDelivery
         || activeRobotExecutions(user.username).some(
           execution => execution.stimulusAgent === CONTROLLER
             && (execution.waitingReason !== 'user_or_autonomy' || execution.resumePending)
@@ -96,14 +110,19 @@ export async function run(): Promise<void> {
       if (stopped || getOperatorMode() === 'reactive') return
       const currentConnection = readRobotOperatorBodyConnection(connection.sessionId ?? undefined)
       if (waitForSemiAssessment()) return
+      const triggerReason = pendingEnvironmentalTriggerReason
+      pendingEnvironmentalTriggerReason = null
+      semiAssessmentSince = Date.now()
       const cycleId = randomUUID()
-      publish('admitting', 'Activation assessment')
+      publish('admitting', triggerReason ? `Activation assessment (${triggerReason})` : 'Activation assessment')
       const task = await submitCoordinatorWork({ type: 'generic', handler: `workflow.${CONTROLLER}`,
         resource: 'local-llm', source: 'autonomy', priority: 'background', username: user.username,
         cognitiveMode: 'environment', input: { agentId: CONTROLLER, triggeredBy: SERVICE_ID, cycleId,
-          sessionId: currentConnection.sessionId ?? undefined }, correlationId: cycleId,
+          sessionId: currentConnection.sessionId ?? undefined,
+          ...(triggerReason ? { environmentalCondition: triggerReason } : {}) }, correlationId: cycleId,
         idempotencyKey: `${SERVICE_ID}:assessment:${user.username}:${cycleId}`, maxAttempts: 1,
-        metadata: { producer: SERVICE_ID, childAgent: CONTROLLER, admission: 'activation-assessment' } })
+        metadata: { producer: SERVICE_ID, childAgent: CONTROLLER, admission: 'activation-assessment',
+          ...(triggerReason ? { environmentalCondition: triggerReason } : {}) } })
       lastTaskId = task.id
       lastAdmittedAt = new Date().toISOString()
       assessmentWasActive = true
@@ -161,13 +180,32 @@ export async function run(): Promise<void> {
   watchDirectory(systemPaths.run, (_event, name) => {
     if (name?.toString() !== 'environment-bridge-state.json') return
     const config = loadRobotOperatorConfig()
-    if (!config.enabled || getOperatorMode() === 'reactive' || isSleepRuntimeActive() || !isRobotOperatorChildEnabled(CONTROLLER)) return
-    const currentKey = JSON.stringify(readRobotOperatorBodyConnection(config.sessionId))
-    if (currentKey === lastBodyConnectionKey) return
-    lastBodyConnectionKey = currentKey
+    const mode = getOperatorMode()
+    if (!config.enabled || mode === 'reactive' || isSleepRuntimeActive() || !isRobotOperatorChildEnabled(CONTROLLER)) return
+    const nextSnapshot = extractEnvironmentalConditionSnapshot(readBridgeStateFile(), config.sessionId)
+    const lastAssessedMs = lastAdmittedAt ? Date.parse(lastAdmittedAt) : 0
+    const condition = detectEnvironmentalConditionTrigger(
+      lastEnvironmentalSnapshot,
+      nextSnapshot,
+      Date.now(),
+      Number.isFinite(lastAssessedMs) ? lastAssessedMs : 0,
+      SEMI_ENVIRONMENTAL_DEBOUNCE_MS,
+    )
+    lastEnvironmentalSnapshot = nextSnapshot
+    if (!condition) return
+    if (mode === 'semi') pendingEnvironmentalTriggerReason = condition
     void assess()
   })
-  watchDirectory(bufferNotificationsDir, () => void assess())
+  watchDirectory(bufferNotificationsDir, (_event, name) => {
+    const filename = name?.toString() ?? ''
+    if (getOperatorMode() === 'semi' && (filename.includes('conversation') || filename.includes('inner'))) {
+      const lastAssessedMs = lastAdmittedAt ? Date.parse(lastAdmittedAt) : 0
+      if (!Number.isFinite(lastAssessedMs) || Date.now() - lastAssessedMs >= SEMI_ENVIRONMENTAL_DEBOUNCE_MS) {
+        pendingEnvironmentalTriggerReason = `activity_update:${filename || 'buffer'}`
+      }
+    }
+    void assess()
+  })
   watchFilesInDir(path.dirname(SLEEP_RUNTIME_FILE), [path.basename(SLEEP_RUNTIME_FILE)])
   watchFilesInDir(systemPaths.etc, ['active-operator.json', 'services.json', 'agents.json'])
   watchDirectory(getQueueStateDir(), () => void assess())

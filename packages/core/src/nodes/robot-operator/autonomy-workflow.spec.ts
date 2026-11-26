@@ -185,7 +185,7 @@ test('activation workflow reads current evidence and dispatches an independent i
   const overrides: Record<string, NodeExecutor> = {
     orchestrator_llm: async (inputs, _context, properties) => {
       order.push('select');
-      assert.equal(properties?.role, 'orchestrator');
+      assert.equal(properties?.role, 'autonomy');
       assert.equal(properties?.outputContract, 'autonomy-context');
       assert.doesNotMatch(inputs.message, /Complete record/);
       const request = JSON.parse(inputs.message)
@@ -426,6 +426,49 @@ test('autonomous visual planning uses the selected vision role with the existing
   await simulate({ action: true, response: true, visionPlanner: true })
 })
 
+test('Goal Review outcome continue emits next-step continuation in Semi/Full and suppresses it in Reactive', async () => {
+  const { robotGoalReviewParserNode } = await import('./goal-review-parser.node.js')
+  const execution = { task: { objective: 'Approach red drawer and inspect TAG-00' } }
+  const payload = {
+    outcome: 'continue',
+    objective: 'Approach red drawer and inspect TAG-00',
+    completionCriteria: 'Close view of TAG-00 acquired and remarked upon',
+    requiredCompletionBasis: 'visual_observation',
+    reason: 'Turned left and spotted the red drawer; still need to walk closer and speak.',
+    observationSummary: 'Red drawer visible ahead at medium range.',
+    completionEvidence: '',
+    nextStepInstruction: 'Walk closer to the red drawer, inspect TAG-00, and comment aloud on what you see.',
+  }
+  const fullOut = await robotGoalReviewParserNode.execute(
+    { response: JSON.stringify(payload), execution },
+    { operatorMode: 'full' } as any,
+    {},
+  )
+  assert.equal(fullOut.taskDecision.outcome, 'continue')
+  assert.equal(fullOut.taskDecision.objectiveComplete, false)
+  assert.equal(fullOut.continuation?.autonomy, true)
+  assert.equal(
+    fullOut.continuation?.robotOperatorContext?.plannerDecision?.instruction,
+    payload.nextStepInstruction,
+  )
+
+  const reactiveOut = await robotGoalReviewParserNode.execute(
+    { response: JSON.stringify(payload), execution },
+    { operatorMode: 'reactive' } as any,
+    {},
+  )
+  assert.equal(reactiveOut.continuation, null)
+
+  await assert.rejects(
+    () => robotGoalReviewParserNode.execute(
+      { response: JSON.stringify({ ...payload, nextStepInstruction: '' }), execution },
+      { operatorMode: 'full' } as any,
+      {},
+    ),
+    /non-empty nextStepInstruction/,
+  )
+})
+
 test('Observer capture replaces old trigger evidence through the actual handoff into both consumer contexts', async () => {
   const observer = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/boredom-observer-mode.json', import.meta.url), 'utf8'))
   const { environmentBridgeInputNode } = await import('../environment/bridge-input.node.js')
@@ -657,4 +700,99 @@ test('controller selection summarizes systemIssues compactly while assessment pr
     assert.deepEqual(projected.errorEvidence, source.errorEvidence)
     assert.equal('history' in projected, false)
   }
+})
+
+test('Active Operator preserves body capabilities when environment state is unselected and exposes factual activitySummary', async () => {
+  const { buildAutonomyOperations } = await import('./task-catalog.node.js')
+  const nowIso = '2026-10-08T18:05:00.000Z'
+  const operations = buildAutonomyOperations([
+    { id: 'robot-autonomy-executor', name: 'Environment Mode', description: 'Embodied execution', kind: 'environment-executor', handler: 'environment.observation', taskType: 'generic', priority: 'normal', tags: [] },
+    { id: 'train-of-thought', name: 'Train of Thought', description: 'Inner reasoning', kind: 'agent', handler: 'agent.train-of-thought', taskType: 'generic', priority: 'normal', tags: [] },
+  ], null, [
+    { taskId: 'run-3', capabilityId: 'robot-autonomy-executor', createdAt: '2026-10-08T18:04:00.000Z', state: 'completed' } as any,
+    { taskId: 'run-2', capabilityId: 'robot-autonomy-executor', createdAt: '2026-10-08T18:03:00.000Z', state: 'completed' } as any,
+    { taskId: 'run-1', capabilityId: 'train-of-thought', createdAt: '2026-10-08T18:01:00.000Z', state: 'completed' } as any,
+  ], Date.parse(nowIso))
+  const executorOp = operations.find(op => op.id === 'robot-autonomy-executor')!
+  const thoughtOp = operations.find(op => op.id === 'train-of-thought')!
+  assert.deepEqual(executorOp.activitySummary, {
+    recentRuns: 2,
+    consecutiveSelections: 2,
+    lastSelectedAt: '2026-10-08T18:04:00.000Z',
+    secondsSinceLastSelection: 60,
+    lastState: 'completed',
+  })
+  assert.deepEqual(thoughtOp.activitySummary, {
+    recentRuns: 1,
+    consecutiveSelections: 0,
+    lastSelectedAt: '2026-10-08T18:01:00.000Z',
+    secondsSinceLastSelection: 240,
+    lastState: 'completed',
+  })
+
+  const contextNode = nodeRegistry.get('robot_autonomy_controller_context')!
+  const activationState = {
+    mode: 'full',
+    assessedAt: nowIso,
+    localTime: '11:05:00',
+    timeZone: 'America/Los_Angeles',
+    bodyConnection: { connected: true, sessionId: observation.sessionId },
+    systemIssues: [],
+    operations,
+  }
+  const selection = await contextNode.execute({ activationState, observation }, {} as any, { contextPurpose: 'selection' })
+  const parsedSelection = JSON.parse(selection.request)
+  assert.equal(parsedSelection.operations[0].activitySummary.consecutiveSelections, 2)
+
+  const assessment = await contextNode.execute({
+    instruction: 'Assess operations.',
+    fullInstruction: 'Assess Full Autonomy operations.',
+    observation,
+    activationState,
+    contextSelection: { contextSources: ['innerDialogue'] },
+  }, {} as any, { contextPurpose: 'assessment' })
+  assert.equal(assessment.valid, true)
+  const envelope = parseContext(assessment.messages[1].content)
+  assert.ok(Array.isArray(envelope.robotStimulus.capabilities.actions))
+  assert.ok(envelope.robotStimulus.capabilities.actions.length > 0, 'Body capabilities must remain visible even when environment state is omitted')
+  assert.equal(envelope.robotStimulus.state, null)
+  assert.equal(envelope.activeOperator.operations[0].activitySummary.consecutiveSelections, 2)
+})
+
+test('Save Visual Observation records inner experiential takeaway on autonomous runs only', async () => {
+  const { saveVisualObservationNode } = await import('../environment/save-visual-observation.node.js')
+  const frame = { id: 'frame-auto-1', timestamp: '2026-10-08T18:05:00.000Z', source: 'robot-camera' }
+  const dispatches: any[] = []
+  const makeExec = () => ({
+    executionId: 'exec-auto-1',
+    occurrenceId: 'occ-auto-1',
+    recordFrames: () => {},
+    recordObservation: () => {},
+    task: () => null,
+    dispatch: (intent: any) => { dispatches.push(intent); return { effectId: 'eff-1', ...intent } },
+  })
+  await saveVisualObservationNode.execute({
+    visualObservation: { summary: 'A bright green bar beside the red drawer unit', frameIds: ['frame-auto-1'], uncertainties: [] },
+    frames: [frame],
+    observation,
+  }, {
+    username: 'fixture',
+    graphExecution: makeExec(),
+    robotOperatorContext: { robotObserver },
+  } as any)
+  assert.equal(dispatches.length, 1)
+  assert.equal(dispatches[0].kind, 'buffer_entry')
+  assert.equal(dispatches[0].payload.mode, 'inner')
+  assert.match(dispatches[0].payload.message.content, /\[Observed\] A bright green bar/)
+
+  dispatches.length = 0
+  await saveVisualObservationNode.execute({
+    visualObservation: { summary: 'User requested look', frameIds: ['frame-auto-1'], uncertainties: [] },
+    frames: [frame],
+    observation,
+  }, {
+    username: 'fixture',
+    graphExecution: makeExec(),
+  } as any)
+  assert.equal(dispatches.length, 0)
 })

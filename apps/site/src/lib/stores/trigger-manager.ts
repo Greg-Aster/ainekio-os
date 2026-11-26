@@ -85,12 +85,32 @@ export const triggerManagerConnection = coordinatorConnection;
 export const triggerManagerError = writable('');
 
 let releaseCoordinator: (() => void) | undefined;
+let releaseOwnerSubscription: (() => void) | undefined;
 let users = 0;
 
 function applySnapshot(snapshot: TriggerManagerSnapshot | undefined): void {
   if (!snapshot) return;
   triggerManagerSnapshot.set(snapshot);
   triggerManagerError.set('');
+}
+
+function syncCoordinatorAttachment(): void {
+  if (users > 0 && get(isOwner)) {
+    if (!releaseCoordinator) {
+      const unsubscribeSnapshot = coordinatorSnapshot.subscribe(snapshot => applySnapshot(snapshot?.triggerManager));
+      const unsubscribeError = coordinatorError.subscribe(error => triggerManagerError.set(error));
+      const release = useWorkCoordinator();
+      releaseCoordinator = () => {
+        unsubscribeSnapshot();
+        unsubscribeError();
+        release();
+        triggerManagerSnapshot.set(null);
+      };
+    }
+  } else if (releaseCoordinator) {
+    releaseCoordinator();
+    releaseCoordinator = undefined;
+  }
 }
 
 async function refreshTriggerManager(): Promise<TriggerManagerSnapshot> {
@@ -105,18 +125,11 @@ async function refreshTriggerManager(): Promise<TriggerManagerSnapshot> {
 }
 
 export function useTriggerManager(): () => void {
-  if (!get(isOwner)) return () => {};
   users += 1;
   if (users === 1) {
-    const unsubscribeSnapshot = coordinatorSnapshot.subscribe(snapshot => applySnapshot(snapshot?.triggerManager));
-    const unsubscribeError = coordinatorError.subscribe(error => triggerManagerError.set(error));
-    const release = useWorkCoordinator();
-    releaseCoordinator = () => {
-      unsubscribeSnapshot();
-      unsubscribeError();
-      release();
-      triggerManagerSnapshot.set(null);
-    };
+    releaseOwnerSubscription = isOwner.subscribe(() => syncCoordinatorAttachment());
+  } else {
+    syncCoordinatorAttachment();
   }
   let released = false;
   return () => {
@@ -124,8 +137,9 @@ export function useTriggerManager(): () => void {
     released = true;
     users = Math.max(0, users - 1);
     if (users === 0) {
-      releaseCoordinator?.();
-      releaseCoordinator = undefined;
+      releaseOwnerSubscription?.();
+      releaseOwnerSubscription = undefined;
+      syncCoordinatorAttachment();
     }
   };
 }

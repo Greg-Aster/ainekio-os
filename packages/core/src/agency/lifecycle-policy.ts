@@ -65,27 +65,56 @@ export function isActiveDesire(desire: Pick<Desire, 'status'>): boolean {
 }
 
 /** Awareness only. Full intentions and plans belong to the selected Agency workflow. */
+export type DesireRecommendedOperation = 'nurture' | 'plan' | 'execute' | 'review' | null
+
 export interface DesireAwareness {
   id: string
   title: string
   status: DesireStatus
+  strength?: number
   nextAction: 'desire-agent' | 'owner_input' | 'execution_result'
+  recommendedOperation?: DesireRecommendedOperation
   updatedAt: string
 }
 
-export function projectDesireAwareness(value: unknown, limit = 5): DesireAwareness[] {
+function recommendedOperationForStatus(status: DesireStatus): DesireRecommendedOperation {
+  if (status === 'nascent') return 'nurture'
+  if (['pending', 'evaluating', 'planning', 'reviewing'].includes(status)) return 'plan'
+  if (status === 'approved') return 'execute'
+  if (status === 'awaiting_review') return 'review'
+  return null
+}
+
+export function projectDesireAwareness(
+  value: unknown,
+  limit = 5,
+  options?: { includeNascent?: boolean; includeStrength?: boolean; includeRecommendedOperation?: boolean },
+): DesireAwareness[] {
   if (!Array.isArray(value)) return []
   const text = (v: unknown, length: number) => typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, length) : ''
+  const includeNascent = options?.includeNascent === true
+  const includeStrength = options?.includeStrength === true
+  const includeRecommendedOperation = options?.includeRecommendedOperation === true
   return value.flatMap(item => {
-    if (!item || typeof item !== 'object' || !isActiveDesire(item)) return []
-    const id = text(item.id, 160)
-    const title = text(item.title, 120)
+    if (!item || typeof item !== 'object') return []
+    const allowed = isActiveDesire(item as Pick<Desire, 'status'>)
+      || (includeNascent && (item as Pick<Desire, 'status'>).status === 'nascent')
+    if (!allowed) return []
+    const id = text((item as Record<string, unknown>).id, 160)
+    const title = text((item as Record<string, unknown>).title, 120)
     if (!id || !title) return []
+    const status = (item as Pick<Desire, 'status'>).status
+    const rawStrength = includeStrength ? (item as Record<string, unknown>).strength : undefined
+    const strength = typeof rawStrength === 'number' && Number.isFinite(rawStrength)
+      ? Math.round(rawStrength * 1000) / 1000
+      : undefined
     return [{
-      id, title, status: item.status as DesireStatus,
-      nextAction: NEEDS_ACTION_DESIRE_STATUSES.includes(item.status) ? 'owner_input' as const
-        : item.status === 'executing' ? 'execution_result' as const : 'desire-agent' as const,
-      updatedAt: text(item.updatedAt, 80),
+      id, title, status,
+      ...(strength !== undefined ? { strength } : {}),
+      nextAction: NEEDS_ACTION_DESIRE_STATUSES.includes(status) ? 'owner_input' as const
+        : status === 'executing' ? 'execution_result' as const : 'desire-agent' as const,
+      ...(includeRecommendedOperation ? { recommendedOperation: recommendedOperationForStatus(status) } : {}),
+      updatedAt: text((item as Record<string, unknown>).updatedAt, 80),
     }]
   }).slice(0, limit)
 }

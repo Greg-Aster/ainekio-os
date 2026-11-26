@@ -145,6 +145,9 @@ export const nodeSchemas: NodeSchema[] = [
     description: 'Receives user or autonomy events for an execution awaiting new input.',
     inputs: [
       { name: 'receivedInput', type: 'object', optional: true, description: 'Input received during preceding work, delivered once before checking newer events' },
+      { name: 'workResult', type: 'object', optional: true, description: 'Completed task evidence for the next decision in this execution' },
+      { name: 'goalContinuation', type: 'object', optional: true, description: 'Next-step continuation emitted by Goal Review when an objective continues' },
+      { name: 'instructionEntry', type: 'message', optional: true, description: 'Original admitted instruction retained across an internal result handoff' },
       { name: 'evidence', type: 'object', optional: true, description: 'Returned result context for input received after that result' },
     ],
     outputs: [
@@ -1744,7 +1747,7 @@ export const nodeSchemas: NodeSchema[] = [
         label: 'Task Receipt Limit',
         description: 'Maximum prior Controller-selected task receipts supplied to this decision',
         min: 1,
-        max: 20,
+        max: 25,
         step: 1,
       },
     },
@@ -2237,11 +2240,17 @@ export const nodeSchemas: NodeSchema[] = [
         "name": "assessment",
         "type": "object",
         "description": "Goal assessment and evidence for the final conversation context"
+      },
+      {
+        "name": "continuation",
+        "type": "object",
+        "optional": true,
+        "description": "Next-step autonomous continuation context when outcome is continue"
       }
     ],
     "properties": {},
     "propertySchemas": {},
-    "description": "Validates confirmation of the current objective without selecting another activity."
+    "description": "Validates assessment of the current objective and emits optional next-step continuation context."
   }),
   defineSchema({
     id: 'robot_autonomy_task_catalog',
@@ -2268,7 +2277,7 @@ export const nodeSchemas: NodeSchema[] = [
       limit: {
         type: 'slider', default: 10, label: 'Task Receipt Limit',
         description: 'Maximum prior Controller-selected task receipts supplied to this decision',
-        min: 1, max: 20, step: 1,
+        min: 1, max: 25, step: 1,
       },
     },
     description: 'Loads configured Active Operator operations from the canonical Agent Catalog without choosing or starting a task.',

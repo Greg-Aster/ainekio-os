@@ -62,12 +62,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export const autonomyActivityLimitSchema = {
   type: 'slider' as const, default: 10, label: 'Task Receipt Limit',
   description: 'Maximum prior Controller-selected task receipts supplied to this decision',
-  min: 1, max: 20, step: 1,
+  min: 1, max: 25, step: 1,
 }
 
 export function autonomyActivityHistoryLimit(value: unknown): number {
   const parsed = typeof value === 'number' ? value : Number(value)
-  return Number.isFinite(parsed) ? Math.max(1, Math.min(20, Math.trunc(parsed))) : 10
+  return Number.isFinite(parsed) ? Math.max(1, Math.min(25, Math.trunc(parsed))) : 10
 }
 
 function selectedWork(value: unknown): value is TaskInput {

@@ -7,8 +7,6 @@ import { autonomyActivityLimitSchema, autonomyActivityHistoryLimit, readRobotAut
 import { readActivationAssessmentsFromStore } from '../../active-operator/activation-history.js'
 import type { ActivationAssessment } from '../../active-operator/activation.js'
 import { getOperatorMode } from '../../active-operator/mode-controller.js'
-import { loadConfig as loadActiveOperatorConfig } from '../../active-operator/state-persister.js'
-import { DEFAULT_BOREDOM_INACTIVITY_MINUTES } from '../../active-operator/types.js'
 import { loadBufferForUser } from '../../conversation-buffer.js'
 import { getLatestEnvironmentObservation } from '../../environment-interface/store.js'
 import type { EnvironmentObservation } from '../../environment-interface/types.js'
@@ -19,7 +17,6 @@ import { getQueueManager } from '../../queue/unified-queue-manager.js'
 import { collectSystemReviewIssues } from '../../help-tickets/code-review.js'
 import { defineNode } from '../types.js'
 import {
-  BOREDOM_ENRICHMENT_TASK_IDS,
   DEFAULT_ROBOT_AUTONOMY_TASK_IDS,
   ROBOT_AUTONOMY_EXECUTOR_TASK_ID,
   ROBOT_AUTONOMY_LIFECYCLE_TASK_IDS,
@@ -90,21 +87,49 @@ function resolveAvailableAutonomyTasks(taskIdsValue: unknown): {
   return { tasks, unavailableTaskIds }
 }
 
-function buildAutonomyOperations(
+export function buildAutonomyOperations(
   tasks: RobotAutonomyTaskDescriptor[],
   previous: ActivationAssessment | null,
   activity: RobotAutonomyActivityRecord[],
+  nowMs = Date.now(),
 ) {
-  return tasks.map(task => ({
-    id: task.id,
-    name: task.name,
-    description: task.description,
-    kind: task.kind,
-    activation: previous?.levels[task.id]?.activation ?? 0,
-    activationThreshold: 100,
-    lastAssessment: previous?.levels[task.id] ?? null,
-    recordedActivity: activity.filter(item => item.capabilityId === task.id),
-  }))
+  const sortedActivity = [...activity].sort((a, b) => {
+    const ta = Date.parse(a.createdAt)
+    const tb = Date.parse(b.createdAt)
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0)
+  })
+  const leadingCapabilityId = sortedActivity[0]?.capabilityId
+  let leadingConsecutive = 0
+  if (leadingCapabilityId) {
+    for (const item of sortedActivity) {
+      if (item.capabilityId !== leadingCapabilityId) break
+      leadingConsecutive += 1
+    }
+  }
+  return tasks.map(task => {
+    const recorded = sortedActivity.filter(item => item.capabilityId === task.id)
+    const latest = recorded[0] ?? null
+    const latestMs = latest ? Date.parse(latest.createdAt) : NaN
+    return {
+      id: task.id,
+      name: task.name,
+      description: task.description,
+      kind: task.kind,
+      activation: previous?.levels[task.id]?.activation ?? 0,
+      activationThreshold: 100,
+      lastAssessment: previous?.levels[task.id] ?? null,
+      activitySummary: {
+        recentRuns: recorded.length,
+        consecutiveSelections: task.id === leadingCapabilityId ? leadingConsecutive : 0,
+        lastSelectedAt: latest?.createdAt ?? null,
+        secondsSinceLastSelection: Number.isFinite(latestMs)
+          ? Math.round(Math.max(0, (nowMs - latestMs) / 1000))
+          : null,
+        lastState: latest?.state ?? null,
+      },
+      recordedActivity: recorded,
+    }
+  })
 }
 
 function readControllerCatalogProperties(graphKey: string): Record<string, unknown> | undefined {
@@ -199,12 +224,6 @@ export async function readActiveOperatorCatalogStatus(
   }
 }
 
-function resolveBoredomInactivityMinutes(configured?: number): number {
-  return typeof configured === 'number' && Number.isFinite(configured) && configured > 0
-    ? configured
-    : DEFAULT_BOREDOM_INACTIVITY_MINUTES
-}
-
 export function measureSecondsSinceHumanInteraction(
   username: string | undefined,
   observation: EnvironmentObservation | undefined,
@@ -234,37 +253,6 @@ export function measureSecondsSinceHumanInteraction(
     }
   }
   return candidates.length > 0 ? Math.min(...candidates) : null
-}
-
-function gateBoredomEnrichmentTasks(options: {
-  tasks: RobotAutonomyTaskDescriptor[]
-  unavailableTaskIds: string[]
-  mode: string
-  bodyConnected: boolean
-  boredomInactivityMinutes: number
-  secondsSinceHumanInteraction: number | null
-  secondsStationary: number | null
-}): { tasks: RobotAutonomyTaskDescriptor[]; unavailableTaskIds: string[] } {
-  const thresholdSec = options.boredomInactivityMinutes * 60
-  const allowEnrichment = options.mode === 'full' && options.bodyConnected
-    ? (options.secondsSinceHumanInteraction === null || options.secondsSinceHumanInteraction >= thresholdSec)
-      && (options.secondsStationary ?? 0) >= thresholdSec
-    : !(options.secondsSinceHumanInteraction !== null && options.secondsSinceHumanInteraction < thresholdSec)
-
-  if (allowEnrichment) {
-    return { tasks: options.tasks, unavailableTaskIds: options.unavailableTaskIds }
-  }
-
-  const gatedTasks: RobotAutonomyTaskDescriptor[] = []
-  const unavailable = [...options.unavailableTaskIds]
-  for (const task of options.tasks) {
-    if (BOREDOM_ENRICHMENT_TASK_IDS.has(task.id)) {
-      if (!unavailable.includes(task.id)) unavailable.push(task.id)
-    } else {
-      gatedTasks.push(task)
-    }
-  }
-  return { tasks: gatedTasks, unavailableTaskIds: unavailable }
 }
 
 export const robotAutonomyTaskCatalogNode = defineNode({
@@ -298,8 +286,7 @@ export const robotAutonomyTaskCatalogNode = defineNode({
   },
   description: 'Loads the configured Active Operator operations from the canonical Agent Catalog. It advertises capabilities to the LLM but does not choose or start a task.',
   async execute(_inputs, context, properties) {
-    const resolved = resolveAvailableAutonomyTasks(properties?.taskIds)
-    const boredomInactivityMinutes = resolveBoredomInactivityMinutes(loadActiveOperatorConfig().boredomInactivityMinutes)
+    const { tasks, unavailableTaskIds } = resolveAvailableAutonomyTasks(properties?.taskIds)
     const mode = getOperatorMode()
     const bodyConnection = readRobotOperatorBodyConnection(context.robotOperatorContext?.sessionId)
     const observation = getLatestEnvironmentObservation(bodyConnection.sessionId ?? undefined)
@@ -308,15 +295,6 @@ export const robotAutonomyTaskCatalogNode = defineNode({
     const secondsStationary = typeof rawStationary === 'number' && Number.isFinite(rawStationary) && rawStationary >= 0
       ? rawStationary
       : null
-    const { tasks, unavailableTaskIds } = gateBoredomEnrichmentTasks({
-      tasks: resolved.tasks,
-      unavailableTaskIds: resolved.unavailableTaskIds,
-      mode,
-      bodyConnected: bodyConnection.connected === true,
-      boredomInactivityMinutes,
-      secondsSinceHumanInteraction,
-      secondsStationary,
-    })
     let previous: ActivationAssessment | null = null
     let activity: Awaited<ReturnType<typeof readRobotAutonomyActivity>> = []
     if (context.username) {
@@ -337,7 +315,6 @@ export const robotAutonomyTaskCatalogNode = defineNode({
       mode, assessedAt: new Date().toISOString(), previous,
       bodyConnection,
       inactivity: {
-        boredomInactivityMinutes,
         secondsSinceHumanInteraction,
         secondsStationary,
       },

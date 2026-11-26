@@ -280,6 +280,7 @@ export const OrchestratorLLMNode: NodeDefinition = defineNode({
     maxTokens: 768,
   },
   propertySchemas: {
+    autonomyRole: { ...modelRouterDefinition.propertySchemas.role, default: '', label: 'Autonomy Model Role', description: 'Optional semantic role used when autonomy=true; defaults to role when empty.' },
     autonomySystemPrompt: { type: 'text_multiline', default: '', label: 'Autonomy System Prompt', rows: 16 },
     autonomyUserPromptTemplate: { type: 'text_multiline', default: '', label: 'Autonomy Input Template', rows: 4 },
     enableThinking: reasoningProperty,
@@ -430,9 +431,12 @@ Adjust your routing based on this feedback. If memory search already failed, con
         { role: 'user' as const, content: userPrompt },
       ];
 
+      const effectiveRole = (inputs.autonomy === true && typeof properties?.autonomyRole === 'string' && properties.autonomyRole.trim())
+        ? properties.autonomyRole.trim()
+        : (properties?.role || 'orchestrator');
       const response = await callLLM({
         signal: context.abortSignal,
-        role: properties?.role || 'orchestrator',
+        role: effectiveRole,
         userId: context.userId || context.username,
         messages,
         cognitiveMode: context.cognitiveMode,

@@ -494,11 +494,18 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
 
       let sending = false;
       try {
+        const actionMeta = action.metadata && typeof action.metadata === 'object'
+          ? action.metadata as Record<string, unknown>
+          : undefined;
+        const speechText = typeof actionMeta?.speechText === 'string'
+          ? actionMeta.speechText
+          : undefined;
         const packet = encodeRobotSpeechMessage({
           sessionId: diagnosticSessionId || String(action.sessionId || ''),
           actionId,
           durationMs,
           artifact,
+          ...(speechText ? { text: speechText } : {}),
         });
         sending = true;
         await new Promise<void>((resolve, reject) => {

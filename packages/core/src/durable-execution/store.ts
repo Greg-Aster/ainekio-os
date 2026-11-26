@@ -1479,8 +1479,9 @@ export class ExecutionStore {
     const strings = new Map<string, string>()
     const objects = new WeakMap<object, { val: any; len: number }>()
     const reference = (item: unknown): string => {
-      const hash = contentHash(item)
-      if (!blobs.has(hash)) blobs.set(hash, this.codec.encode(item))
+      const encoded = this.codec.encode(item)
+      const hash = createHash('sha256').update(encoded).digest('hex')
+      if (!blobs.has(hash)) blobs.set(hash, encoded)
       return `${BLOB_REF_PREFIX}${hash}`
     }
     const packNode = (item: any): { val: any; len: number } => {

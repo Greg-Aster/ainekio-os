@@ -262,6 +262,84 @@ test('executionEventContext strips raw telemetry grids and diffs repeated percep
   assert.deepEqual(events, original, 'durable input events are not mutated')
 })
 
+test('executionEventContext diffs same-length object arrays by element and strips duplicate nested feedback observations', () => {
+  const mkEpisodes = (firstAge: number) => Array.from({ length: 8 }, (_, idx) => ({
+    index: idx,
+    elapsedSec: idx === 0 ? firstAge : 0,
+    status: 'completed',
+  }))
+  const nestedObs = {
+    id: 'obs-nested-1',
+    sessionId: 'robot-1',
+    timestamp: '2026-11-25T17:00:00Z',
+    capabilities: { movement: true, expressionLibrary: Array.from({ length: 40 }, (_, i) => ({ name: `expr-${i}`, label: `Expr ${i}` })) },
+    state: { body: { robotId: 'ainekio-v2' } },
+  }
+  const events: any[] = [
+    {
+      eventId: 'obs-1', executionId: 'exec-arr', sequence: 1, createdAt: 1, kind: 'observation_received',
+      payload: { environmentObservation: { id: 'obs-1', sessionId: 'robot-1', timestamp: '2026-11-25T17:00:00Z', state: { gateway: { episodes: mkEpisodes(0.2) } }, feedback: [{ id: 'fb-1', actionId: 'act-1', type: 'completed', data: { observation: nestedObs } }] } },
+    },
+    {
+      eventId: 'obs-2', executionId: 'exec-arr', sequence: 2, createdAt: 2, kind: 'observation_received',
+      payload: { environmentObservation: { id: 'obs-2', sessionId: 'robot-1', timestamp: '2026-11-25T17:00:01Z', state: { gateway: { episodes: mkEpisodes(1.2) } }, feedback: [{ id: 'fb-1', actionId: 'act-1', type: 'completed', data: { observation: nestedObs } }] } },
+    },
+    {
+      eventId: 'phys-1', executionId: 'exec-arr', sequence: 3, createdAt: 3, kind: 'physical_result',
+      payload: { action: { type: 'move' }, feedback: { id: 'fb-1', actionId: 'act-1', type: 'completed', data: { command: 'walk', observation: nestedObs } } },
+    },
+  ]
+  const projected = executionEventContext(events)
+  const changes = (projected[1].payload as any).observationChanges as Array<{ path: string[]; value: unknown }>
+  assert.ok(changes.some(c => c.path.join('.') === 'state.gateway.episodes.0.elapsedSec' && c.value === 1.2))
+  assert.equal(changes.some(c => c.path.join('.') === 'state.gateway.episodes'), false, 'unchanged episodes 1..7 must not be re-emitted as a full array')
+  assert.deepEqual((projected[2].payload as any).feedback.data.observation, {
+    id: 'obs-nested-1',
+    sessionId: 'robot-1',
+    timestamp: '2026-11-25T17:00:00Z',
+  })
+  assert.equal(JSON.stringify(projected).includes('expr-39'), false, 'nested feedback observation must not duplicate full capability/state payload')
+
+  const servoFeedbackEvents: any[] = [
+    {
+      eventId: 'obs-servo-1', executionId: 'exec-servo', sequence: 1, createdAt: 1, kind: 'observation_received',
+      payload: {
+        environmentObservation: {
+          id: 'obs-s1', sessionId: 'robot-1', timestamp: '2026-11-25T17:00:00Z',
+          state: {
+            body: { robotId: 'ainekio-v2' },
+            gateway: {
+              robots: {
+                'ainekio-v2': {
+                  epoch: 1,
+                  connection_state: 'online',
+                  status: { output_ready: true, output_armed: true, imu: { joint_feedback: { sampled_us: [1, 2, 3] } } },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      eventId: 'phys-servo-1', executionId: 'exec-servo', sequence: 2, createdAt: 2, kind: 'physical_result',
+      payload: {
+        action: { type: 'requestMotion' },
+        feedback: {
+          id: 'fb-s1', actionId: 'act-s1', type: 'completed',
+          data: { epoch: 1, observation: { epoch: 1, joints: { rear_left_shoulder: { feedback_range_deg: [-158, 1640] } } } },
+        },
+      },
+    },
+  ]
+  const projectedServo = executionEventContext(servoFeedbackEvents)
+  const servoText = JSON.stringify(projectedServo)
+  assert.equal(servoText.includes('sampled_us'), false, 'raw selectedRobot.status.imu telemetry must be stripped')
+  assert.equal(servoText.includes('feedback_range_deg'), false, 'raw 12-servo joints calibration dump in feedback.data.observation must be stripped')
+  assert.equal((projectedServo[0].payload as any).environmentObservation.state.gateway.selectedRobot.motorOutput.output_ready, true)
+  assert.deepEqual((projectedServo[1].payload as any).feedback.data.observation, { epoch: 1 })
+})
+
 test('one-shot autonomous invocations with continuationPolicy none drain without parking while bounded and human goals still wait', async () => {
   const pending: any[] = []
   let task: any = {
@@ -301,4 +379,31 @@ test('one-shot autonomous invocations with continuationPolicy none drain without
   task = { source: 'user', decision: { outcome: 'request_user', objectiveComplete: false, continuationPolicy: 'none', requiredCompletionBasis: 'user_input' } }
   await assert.rejects(executionEventWaitNode.execute({}, { ...autonomousCtx, userMessage: 'Keep talking with me.' }, properties),
     /waiting for user_or_autonomy/, 'Human conversational objectives with continuationPolicy=none still wait for user replies')
+})
+
+test('executionEventContext strips image_url data URIs and autonomy_trigger selectedContext caches from model text', () => {
+  const triggerEvent: ExecutionEvent = {
+    eventId: 'auto-1',
+    executionId: 'exec-1',
+    sequence: 1,
+    createdAt: 1,
+    kind: 'autonomy_trigger',
+    payload: {
+      imagePart: { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/hugebase64payload' } },
+      robotOperatorContext: {
+        plannerDecision: { instruction: 'Walk closer to the potted plant', reason: 'Inspect details', observed: 'Plant ahead' },
+        frames: [frame],
+        selectedContext: {
+          images: [{ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/hugebase64payload' } }],
+          innerHistory: Array.from({ length: 20 }, (_, i) => ({ content: `entry-${i}` })),
+        },
+      },
+    },
+  }
+  const projected = executionEventContext([triggerEvent])
+  const serialized = JSON.stringify(projected)
+  assert.equal(serialized.includes('data:image/'), false, 'Base64 image data URIs must never leak into execution event JSON')
+  assert.equal('selectedContext' in (projected[0].payload as any).robotOperatorContext, false, 'Internal selectedContext cache must be omitted from execution.events')
+  assert.equal((projected[0].payload as any).robotOperatorContext.plannerDecision.instruction, 'Walk closer to the potted plant')
+  assert.equal((projected[0].payload as any).robotOperatorContext.frames[0].id, frame.id)
 })

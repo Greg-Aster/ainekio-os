@@ -138,6 +138,21 @@
       }
     },
     {
+      "id": "tts",
+      "type": "outputNode",
+      "position": { "x": 2390, "y": 40 },
+      "width": 190,
+      "height": 80,
+      "data": {
+        "label": "TTS Output",
+        "nodeType": "tts",
+        "properties": {
+          "source": "train-of-thought",
+          "defaultMode": "inner"
+        }
+      }
+    },
+    {
       "id": "task-brief",
       "type": "default",
       "position": {
@@ -251,6 +266,14 @@
       "sourceHandle": "saved",
       "targetHandle": "status",
       "data": { "type": "boolean", "comment": "Audit only confirmed long-term persistence without copying private content" }
+    },
+    {
+      "id": "e-memory-tts-inner-dialogue",
+      "source": "memory",
+      "target": "tts",
+      "sourceHandle": "text",
+      "targetHandle": "innerDialogue",
+      "data": { "type": "string", "comment": "Voice only the durably saved reasoning chain as inner dialogue" }
     },
     {
       "id": "delegated-task-context",

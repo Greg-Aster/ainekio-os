@@ -415,8 +415,8 @@ export function listUserConfigs(username?: string): string[] {
 
 export interface CuriosityConfig {
   maxOpenQuestions: number;          // 0 = off, 1 = gentle, 3 = chatty
-  researchMode: 'off' | 'local';
-  innerQuestionMode: 'off' | 'local';
+  researchMode: 'off' | 'local' | 'web';
+  innerQuestionMode: 'off' | 'local' | 'web';
   minTrustLevel: TrustLevel;
 }
 
@@ -460,13 +460,13 @@ export function parseCuriosityConfig(value: unknown, options: { allowLegacy?: bo
   if (!Number.isInteger(raw.maxOpenQuestions) || (raw.maxOpenQuestions as number) < 0 || (raw.maxOpenQuestions as number) > 5) {
     throw new Error('maxOpenQuestions must be an integer between 0 and 5');
   }
-  if (raw.researchMode !== 'off' && raw.researchMode !== 'local') {
-    throw new Error('researchMode must be off or local');
+  if (raw.researchMode !== 'off' && raw.researchMode !== 'local' && raw.researchMode !== 'web') {
+    throw new Error('researchMode must be off, local, or web');
   }
   const innerQuestionMode = raw.innerQuestionMode
     ?? (options.allowLegacy ? getDefaultCuriosityConfig().innerQuestionMode : undefined);
-  if (innerQuestionMode !== 'off' && innerQuestionMode !== 'local') {
-    throw new Error('innerQuestionMode must be off or local');
+  if (innerQuestionMode !== 'off' && innerQuestionMode !== 'local' && innerQuestionMode !== 'web') {
+    throw new Error('innerQuestionMode must be off, local, or web');
   }
   if (!CURIOSITY_TRUST_LEVELS.has(raw.minTrustLevel as CuriosityConfig['minTrustLevel'])) {
     throw new Error('minTrustLevel is not a supported trust level');

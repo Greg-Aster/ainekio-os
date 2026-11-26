@@ -16,11 +16,6 @@ export const ACTIVE_OPERATOR_CONFIG_FILE = path.join(systemPaths.etc, 'active-op
 
 function normalizeConfig(loaded: Partial<ActiveOperatorConfig> & { semiInactivityMinutes?: number }): ActiveOperatorConfig {
   const interval = loaded.semiAssessmentMinutes ?? loaded.semiInactivityMinutes;
-  const boredomInactivityMinutes = typeof loaded.boredomInactivityMinutes === 'number'
-    && Number.isFinite(loaded.boredomInactivityMinutes)
-    && loaded.boredomInactivityMinutes > 0
-    ? loaded.boredomInactivityMinutes
-    : undefined;
   return {
     autonomyMode: ['reactive', 'semi', 'full'].includes(loaded.autonomyMode || '')
       ? loaded.autonomyMode!
@@ -28,7 +23,6 @@ function normalizeConfig(loaded: Partial<ActiveOperatorConfig> & { semiInactivit
     semiAssessmentMinutes: typeof interval === 'number'
       && Number.isFinite(interval) && interval > 0
       ? interval : DEFAULT_CONFIG.semiAssessmentMinutes,
-    ...(boredomInactivityMinutes !== undefined ? { boredomInactivityMinutes } : {}),
   };
 }
 

@@ -22,15 +22,6 @@ export const DEFAULT_ROBOT_AUTONOMY_TASK_IDS = [
   'mood',
 ] as const
 
-export const BOREDOM_ENRICHMENT_TASK_IDS = new Set([
-  'reflector',
-  'daydreamer',
-  'curiosity',
-  'curiosity-researcher',
-  'inner-curiosity',
-  'train-of-thought',
-])
-
 export const ROBOT_AUTONOMY_TASK_OPTIONS = [
   {
     value: ROBOT_AUTONOMY_EXECUTOR_TASK_ID,

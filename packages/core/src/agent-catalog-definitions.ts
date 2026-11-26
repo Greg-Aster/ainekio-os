@@ -135,7 +135,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
   daydreamer: {
     id: 'daydreamer',
     displayName: 'Daydreamer',
-    description: 'Creates brief internal daydreams during idle periods.',
+    description: 'Imagines a brief story, playful scenario, or creative daydream from recent experiences and memories in inner dialogue.',
     lifecycle: 'scheduled-work',
     usesLLM: true,
     priority: 'low',
@@ -254,7 +254,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
   'boredom-movement': {
     id: 'boredom-movement',
     displayName: 'Boredom Movement',
-    description: 'Uses persona, current state, bounded context, and advertised capabilities to author an embodied intention for Robot Autonomy Executor.',
+    description: 'Authors one expressive, playful, or exploratory physical action—including Freestyle body expressions (requestMotion such as stretching, wiggling, bowing, dancing, or acting out a gesture), walking, turning, or approaching an object—for Robot Autonomy Executor.',
     lifecycle: 'workflow',
     handler: 'workflow.boredom-movement',
     taskType: 'generic',
@@ -306,7 +306,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
   'inner-curiosity': {
     id: 'inner-curiosity',
     displayName: 'Inner Curiosity',
-    description: 'Generates and investigates self-directed questions as private inner dialogue.',
+    description: 'Wonders about a self-directed question sparked by recent observations, conversations, or memories, investigates local memory, and records its conclusion in inner dialogue.',
     lifecycle: 'scheduled-work',
     taskType: 'inner_curiosity',
     usesLLM: true,
@@ -430,7 +430,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
   'train-of-thought': {
     id: 'train-of-thought',
     displayName: 'Train of Thought',
-    description: 'Extends a supplied thought or bounded memory seed through related historical memories and persists one reasoning chain.',
+    description: 'Pursues an associative chain of private inner thoughts from the supplied intention or a recent observation/memory, connecting ideas and recording a new insight in inner dialogue.',
     lifecycle: 'scheduled-work',
     usesLLM: true,
     priority: 'low',

@@ -690,3 +690,48 @@ test('status stays stale (not unavailable) across non-visual observations and ac
   assert.equal(stalled.recognition.status, 'stale')
   assert.equal(stalled.camera.receivingFrames, false, 'stalling well past frame cadence must report receivingFrames: false')
 })
+
+test('model context projection omits hardcoded always-false sensor placeholders while preserving live diagnostics', async () => {
+  const now = Date.now()
+  const source = reset(observation(now))
+  const { recordEnvironmentRobotStatus } = await import('./environment-interface/store.js')
+  recordEnvironmentRobotStatus(source.sessionId, {
+    robot_id: 'p4',
+    epoch: 1,
+    imu: {
+      available: true,
+      fresh: true,
+      calibration_applied: true,
+      timestamp_us: 1000,
+      age_us: 100,
+      received_at: new Date(now).toISOString(),
+      frame: 'body_nominal',
+      orientation_wxyz: [1, 0, 0, 0],
+    },
+  })
+  const raw = await readRobotStatusLive('status-user', source.sessionId, now)
+  assert.equal(raw.movement.measuredPhysicalMotion.available, false)
+  assert.equal(raw.movement.physicalRestConfirmed, false)
+  assert.equal(raw.sensing.distance.available, false)
+  assert.equal(raw.sensing.obstacleClearance.available, false)
+  assert.equal(raw.sensing.orientation.available, true)
+  assert.equal('headingReference' in raw.sensing.orientation ? raw.sensing.orientation.headingReference : null, 'none')
+
+  const statusOut: any = await robotStatusNode.execute({}, { username: 'status-user', environmentObservation: source } as any, {})
+  assert.equal('measuredPhysicalMotion' in statusOut.context.live.movement, false)
+  assert.equal('physicalRestConfirmed' in statusOut.context.live.movement, false)
+  assert.equal('distance' in statusOut.context.live.sensing, false)
+  assert.equal('obstacleClearance' in statusOut.context.live.sensing, false)
+  assert.equal('headingReference' in statusOut.context.live.sensing.orientation, false)
+  assert.equal(statusOut.context.live.sensing.orientation.available, true)
+
+  const envOut: any = await environmentContextBuilderNode.execute({
+    userInstruction: 'Check robot status',
+    observation: source,
+    sourceObservation: source,
+    robotStatus: statusOut.context,
+    selectedTask: { program: null, taskDecision: null },
+    routingAnalysis: { needsResponse: true, needsAction: false, taskContext: ['robotStatus'], conversationContext: ['robotStatus'] },
+  }, { username: 'status-user', sessionId: source.sessionId } as any, { purpose: 'conversation' })
+  assert.doesNotMatch(envOut.message, /measuredPhysicalMotion|physicalRestConfirmed|obstacleClearance|headingReference/)
+})

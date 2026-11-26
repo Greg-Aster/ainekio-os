@@ -24,19 +24,31 @@ export class ModeController extends EventEmitter {
   }
 
   get mode(): AutonomyMode {
-    return this.currentMode;
+    return this.syncConfiguredModeIfChanged();
   }
 
   get isActive(): boolean {
-    return this.currentMode === 'full';
+    return this.mode === 'full';
   }
 
   get isRunning(): boolean {
-    return this.currentMode !== 'reactive';
+    return this.mode !== 'reactive';
   }
 
   get shutdownRequested(): boolean {
-    return this.currentMode === 'reactive';
+    return this.mode === 'reactive';
+  }
+
+  private syncConfiguredModeIfChanged(): AutonomyMode {
+    if (this.applying) return this.currentMode;
+    const configured = loadConfig().autonomyMode;
+    if (configured !== this.currentMode) {
+      this.currentMode = configured;
+      void this.applyMode(configured, readLastActiveUsername() || 'system', false).catch(error => {
+        console.error('[mode-controller] Failed to apply configured autonomy mode:', error);
+      });
+    }
+    return this.currentMode;
   }
 
   async applyConfiguredMode(username?: string): Promise<AutonomyMode> {
@@ -119,6 +131,7 @@ export class ModeController extends EventEmitter {
   }
 
   getStatus() {
+    const mode = this.syncConfiguredModeIfChanged();
     const manager = getQueueManager();
     const robotAutonomyWork = (task: { source: string; handler: string; input: Record<string, any> }) => (
       task.source === 'autonomy'
@@ -126,19 +139,19 @@ export class ModeController extends EventEmitter {
     );
     const currentTask = manager.getAllTasks().find(task => robotAutonomyWork(task) && task.state === 'leased');
     const runtime = readRobotOperatorRuntimeState();
-    const runtimeHealthy = this.currentMode === 'reactive'
-      || Boolean(runtime && runtime.mode === this.currentMode && !['failed', 'stopped'].includes(runtime.lifecycle));
+    const runtimeHealthy = mode === 'reactive'
+      || Boolean(runtime && runtime.mode === mode && !['failed', 'stopped'].includes(runtime.lifecycle));
     return {
-      mode: this.currentMode,
+      mode,
       isExecuting: Boolean(currentTask),
       currentTask: currentTask || undefined,
       queueLength: manager.getAllTasks().length,
       lastActivityAt: manager.getHistory()[0]?.completedAt || new Date().toISOString(),
       health: runtimeHealthy ? 'healthy' as const : 'degraded' as const,
       healthMessage: !runtimeHealthy
-        ? runtime?.mode === this.currentMode && runtime.lifecycle === 'failed'
+        ? runtime?.mode === mode && runtime.lifecycle === 'failed'
           ? runtime.reason
-          : `${this.currentMode} autonomy is selected, but Active Operator has not published an active runtime for that mode`
+          : `${mode} autonomy is selected, but Active Operator has not published an active runtime for that mode`
         : undefined,
     };
   }

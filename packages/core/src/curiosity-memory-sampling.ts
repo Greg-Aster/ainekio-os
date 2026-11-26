@@ -3,6 +3,7 @@
 import fs from 'node:fs/promises'
 import type { Dirent } from 'node:fs'
 import path from 'node:path'
+import { loadBufferForUser } from './conversation-buffer.js'
 import { storageClient } from './storage-client.js'
 
 export const DEFAULT_CURIOSITY_SAMPLE_SIZE = 5
@@ -248,6 +249,38 @@ export async function sampleCuriosityMemories(
       ...(typeof metadata.source === 'string' ? { source: metadata.source } : {}),
       ...(typeof metadata.cognitiveMode === 'string' ? { cognitiveMode: metadata.cognitiveMode } : {}),
     })
+  }
+
+  try {
+    const innerMessages = loadBufferForUser(username, 'inner').messages
+    for (const msg of innerMessages.slice(-20)) {
+      const tags = msg.meta && typeof msg.meta === 'object' && Array.isArray(msg.meta.tags)
+        ? msg.meta.tags
+        : []
+      if (!tags.includes('visual-observation')) continue
+      const content = typeof msg.content === 'string' ? msg.content.trim() : ''
+      const tsIso = typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
+        ? new Date(msg.timestamp).toISOString()
+        : typeof msg.timestamp === 'string' && !Number.isNaN(Date.parse(msg.timestamp))
+          ? new Date(msg.timestamp).toISOString()
+          : ''
+      if (!content || !tsIso) continue
+      const id = typeof msg.meta?.idempotencyKey === 'string' && msg.meta.idempotencyKey.trim()
+        ? msg.meta.idempotencyKey.trim()
+        : `inner-obs:${tsIso}`
+      if (candidates.some(c => c.id === id)) continue
+      candidates.push({
+        __memoryId: id,
+        id,
+        timestamp: tsIso,
+        type: 'observation',
+        content,
+        source: 'autonomy',
+        cognitiveMode: 'environment',
+      })
+    }
+  } catch {
+    // Profile inner buffer may not exist in isolated unit-test fixtures
   }
 
   candidates.sort((left, right) => right.timestamp.localeCompare(left.timestamp))

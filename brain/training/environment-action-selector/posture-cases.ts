@@ -3,23 +3,40 @@ import { createHash } from 'node:crypto'
 
 // Synthetic fixture identity and state for posture and expression examples.
 const expressions = [
+  { name: 'default', label: 'Default', group: 'Expressions' },
+  { name: 'idle', label: 'Idle', group: 'Expressions' },
   { name: 'neutral', label: 'Neutral resting face', group: 'Expressions' },
   { name: 'happy', label: 'Warm cheerful face', group: 'Expressions' },
   { name: 'curious', label: 'Attentive curious face', group: 'Expressions' },
   { name: 'surprised', label: 'Startled wide-eyed face', group: 'Expressions' },
+  { name: 'thinking', label: 'Focused thinking face', group: 'Expressions' },
+  { name: 'excited', label: 'Bright excited face', group: 'Expressions' },
+  { name: 'sleep', label: 'Sleepy resting face', group: 'Expressions' },
+  { name: 'sad', label: 'Gentle sad face', group: 'Expressions' },
 ]
 
 export function bodyObservation() {
   return { adapter: 'synthetic-body', environmentId: 'training-room', sessionId: 'training-body', timestamp: TIME,
-    capabilities: { actions: ['requestMotion', 'captureImage', 'stop', 'faceExpression'],
+    capabilities: { actions: ['faceExpression', 'requestMotion', 'stop', 'move', 'captureImage'],
       movement: true, visual: true,
+      locomotion: { commands: ['walk', 'crawl', 'run', 'crab'], goalKinds: ['distance', 'relativeTurn', 'approach', 'follow', 'visual'], lateral: true },
       expressionLibrary: structuredClone(expressions),
     },
-    state: { body: { robotId: 'training-body', authenticated: true, motionAvailable: true },
-      posture: 'stand', gateway: { selectedRobot: { robot_id: 'training-body', model: 'v2-12servo',
-        commandedPose: { reference: 'stand', sourceActionId: 'prior-command', updatedAt: TIME },
-        posture: null,
-      } },
+    state: {
+      transport: 'protocol-v1', safety: 'body-owned', adapterConnected: true,
+      body: { robotId: 'training-body', authenticated: true, motionAvailable: true, motionSystem: 'freestyle' },
+      posture: 'stand',
+      activeMovementUpdates: { version: 1, available: true, controls: ['speed', 'stride', 'rate', 'forward', 'lateral', 'turn'] },
+      locomotionMeasurement: {
+        position: { available: false, reason: 'ground_reference_unset', robotId: 'training-body', observedAt: TIME },
+        yaw: { available: true, source: 'body-imu', robotId: 'training-body', referenceId: 'training-boot', observedAt: TIME, degrees: 0, uncertaintyDegrees: 1 },
+      },
+      gateway: { robots: { 'training-body': {
+        robot_id: 'training-body', epoch: 1, model: 'v2-12servo', profile: 'home', mode: 'active',
+        connection_state: 'online', active_walk: null, posture: 'stand',
+        status: { output_ready: true, output_armed: true, output_fault: 0, status_received_at: TIME,
+          imu: { timestamp_us: 1000000 }, servo_feedback: { enabled: true, usable: true } },
+      } } },
     },
   }
 }

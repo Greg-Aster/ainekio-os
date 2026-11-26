@@ -11,6 +11,30 @@ type SavedNode = {
 }
 type SavedCheckpoint = { namespace: string; checkpointId: string; nodes: Array<[string, SavedNode]> }
 
+function compactDesireCapabilities(caps: unknown): unknown {
+  if (!caps || typeof caps !== 'object' || Array.isArray(caps)) return caps
+  const { expressionLibrary: _expressionLibrary, ...rest } = caps as Record<string, unknown>
+  const locomotion = rest.locomotion && typeof rest.locomotion === 'object' && !Array.isArray(rest.locomotion)
+    ? (() => {
+        const { programSteps: _programSteps, ...restLocomotion } = rest.locomotion as Record<string, unknown>
+        return restLocomotion
+      })()
+    : rest.locomotion
+  return {
+    ...rest,
+    ...(locomotion !== undefined ? { locomotion } : {}),
+  }
+}
+
+function isDisplayIndicatorChrome(payload: Record<string, any> | undefined): boolean {
+  const action = payload?.action
+  if (action && typeof action === 'object' && action.type === 'faceExpression' && Boolean(action.displayToken || action.displayIfToken)) {
+    return true
+  }
+  const command = payload?.feedback?.data?.command
+  return command === 'faceExpression' && payload?.feedback?.type === 'accepted'
+}
+
 /** Project retained decisions separately from their actual returned evidence. */
 export function projectDesireExecutionEvidence(
   record: ExecutionRecord,
@@ -40,6 +64,80 @@ export function projectDesireExecutionEvidence(
     }
   }
   const byTime = (a: Record<string, unknown>, b: Record<string, unknown>) => Number(a.startedAt ?? 0) - Number(b.startedAt ?? 0)
+  // Retain all semantic execution evidence (actions, receipts, user inputs, work results,
+  // visual/text observations, and boundary observations/perception) without internal
+  // step-loop wakeups, duplicate command-delivery wrappers, transient display-token chrome,
+  // or intermediate 10 Hz sensor ticks.
+  const terminalPhysicalActionIds = new Set<string>()
+  const displayChromeActionIds = new Set<string>()
+  for (const ev of events) {
+    const payload = ev.payload as Record<string, any> | undefined
+    const actionId = ev.actionId ?? payload?.feedback?.actionId
+    if (ev.kind === 'physical_result' && typeof actionId === 'string' && actionId) {
+      if (isDisplayIndicatorChrome(payload)) {
+        displayChromeActionIds.add(actionId)
+      } else {
+        terminalPhysicalActionIds.add(actionId)
+      }
+    }
+  }
+  const firstObsIndex = events.findIndex(ev => ev.kind === 'observation_received')
+  let lastObsIndex = -1
+  let lastPerceptionIndex = -1
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (lastObsIndex === -1 && events[i]?.kind === 'observation_received') lastObsIndex = i
+    if (lastPerceptionIndex === -1 && events[i]?.kind === 'perception_received') lastPerceptionIndex = i
+    if (lastObsIndex !== -1 && lastPerceptionIndex !== -1) break
+  }
+  const relevantEvents = events.filter((ev, index) => {
+    const payload = ev.payload as Record<string, any> | undefined
+    const actionId = ev.actionId ?? payload?.feedback?.actionId ?? payload?.result?.result?.feedback?.actionId
+    if (typeof actionId === 'string' && displayChromeActionIds.has(actionId)) return false
+    if (isDisplayIndicatorChrome(payload)) return false
+    if (ev.kind === 'resume_result') return false
+    if (ev.kind === 'action_accepted' && typeof actionId === 'string' && terminalPhysicalActionIds.has(actionId)) {
+      return false
+    }
+    if (ev.kind === 'perception_received') return index === lastPerceptionIndex
+    if (ev.kind === 'work_result') {
+      const workPayload = payload?.result?.result
+      if (workPayload?.vision?.operation === 'depthDemand') return false
+      if (typeof workPayload?.deliveryStatus === 'string' && typeof actionId === 'string' && terminalPhysicalActionIds.has(actionId)) {
+        return false
+      }
+    }
+    if (ev.kind === 'observation_received') {
+      if (index === firstObsIndex || index === lastObsIndex) return true
+      const obs = payload?.environmentObservation
+      return Boolean(Array.isArray(obs?.text) && obs.text.length > 0)
+    }
+    return true
+  })
+  const sanitizedEvents = relevantEvents.map(ev => {
+    const payload = ev.payload as Record<string, any> | undefined
+    const obs = payload?.environmentObservation
+    if (!obs || typeof obs !== 'object') return ev
+    const nextCaps = obs.capabilities !== undefined ? compactDesireCapabilities(obs.capabilities) : obs.capabilities
+    const state = obs.state
+    const nextState = state && typeof state === 'object' && !Array.isArray(state)
+      ? (() => {
+          const { spatialCuriosity: _sc, freestyleMovement: _fm, ...restState } = state
+          return restState
+        })()
+      : state
+    const { visuals: _visuals, ...restObs } = obs
+    return {
+      ...ev,
+      payload: {
+        ...payload,
+        environmentObservation: {
+          ...restObs,
+          ...(nextCaps !== undefined ? { capabilities: nextCaps } : {}),
+          ...(nextState !== undefined ? { state: nextState } : {}),
+        },
+      },
+    }
+  })
   return {
     executionId: record.executionId, source: 'durable-execution', graph: record.definition.graphId,
     status: record.status, waitingReason: record.waitingReason,
@@ -47,7 +145,7 @@ export function projectDesireExecutionEvidence(
     admittedInput: { userMessage: admission.context?.userMessage, userMessageEntry: admission.context?.userMessageEntry,
       bodyEventDecision: admission.context?.bodyEventDecision, autonomyDecision: admission.context?.autonomyDecision },
     instructions: instructions.sort(byTime), selections: selections.sort(byTime),
-    task, events: executionEventContext(events),
+    task, events: executionEventContext(sanitizedEvents),
   }
 }
 
@@ -83,7 +181,7 @@ export async function readDesireOperationalContext(
   return { readAt: robotStatus.readAt, robotStatus,
     capabilities: session?.latestObservation ? {
       source: 'environment-bridge', sessionId: session.sessionId,
-      observedAt: session.latestObservation.timestamp, values: session.latestObservation.capabilities,
+      observedAt: session.latestObservation.timestamp, values: compactDesireCapabilities(session.latestObservation.capabilities),
     } : null,
     executions, unavailableExecutionIds, freshEventReferences: [] as string[] }
 }

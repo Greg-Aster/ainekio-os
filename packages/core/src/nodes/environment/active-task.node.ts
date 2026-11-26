@@ -140,6 +140,14 @@ export const environmentActiveTaskNode = defineNode({
         releaseDepth({ ...continuation.state }, { ...context, activeTaskSessionId: targetSessionId })
       }
     }
+    if (continuation?.state.visionResult) {
+      const sameSession = !continuation.state.observation?.sessionId || continuation.state.observation.sessionId === targetSessionId
+      if (sameSession) {
+        initial ??= { stepIndex: 0, evidence: [], updateRevision: 0 }
+        initial.visionResult ??= continuation.state.visionResult
+        initial.queryId ??= continuation.state.queryId
+      }
+    }
     if (initial?.identificationRequest) initial.identificationRequest = { ...initial.identificationRequest, stepIndex: initial.stepIndex }
     if (context.environmentInterpretation) {
       initial ??= { stepIndex: 0, evidence: [], updateRevision: 0 }
@@ -507,7 +515,8 @@ export const environmentActiveTaskStepNode = defineNode({
         state.identificationError = 'Selected locomotion target frame is not retained'; state.done = true; state.objectiveComplete = false; record(); return { state }
       }
       if ((goal.kind === 'approach' || goal.kind === 'follow') && goal.proximity.kind === 'imageRelative'
-        && !goal.target.trackId && !state.motionId) {
+        && !goal.target.trackId && !state.motionId
+        && !(state.visionResult?.operation === 'select' && state.visionResult?.referenceFrameId === goal.target.frameId)) {
         if (!state.visionEffectId) {
           state.visionEffectId = execution.dispatch({ kind: 'coordinator_work', payload: {
             type: 'generic', handler: 'environment.visual-read', resource: `environment-visual-read:${sessionId}`,

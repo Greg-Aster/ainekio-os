@@ -1,5 +1,5 @@
 import { readRobotStatusLive } from '../../robot-status-live.js'
-import { loadRobotStatus, projectRobotStatusContext } from '../../robot-status.js'
+import { compactLiveRobotStatusForModel, loadRobotStatus, projectRobotStatusContext } from '../../robot-status.js'
 import { defineNode } from '../types.js'
 
 export const robotStatusNode = defineNode({
@@ -34,13 +34,14 @@ export const robotStatusNode = defineNode({
     if (!username) return { status: null, context: null, task: null, historyContext: null, summary: '', updatedAt: '', found: false }
     const status = loadRobotStatus(username)
     const live = await readRobotStatusLive(username, context.environmentObservation?.sessionId ?? status?.body?.sessionId)
-    if (!status) return { status: null, context: { live }, task: null, historyContext: null, summary: '', updatedAt: live.readAt, found: false }
+    const compactLive = compactLiveRobotStatusForModel(live)
+    if (!status) return { status: null, context: { live: compactLive }, task: null, historyContext: null, summary: '', updatedAt: live.readAt, found: false }
     const configuredHistoryLimit = properties?.historyLimit
     const historyLimit = Number.isInteger(configuredHistoryLimit)
       ? Math.max(0, Math.min(8, Number(configuredHistoryLimit)))
       : 3
     const { history: _history, ...snapshot } = status
-    const boundedContext = { ...projectRobotStatusContext(snapshot, false), live }
+    const boundedContext = { ...projectRobotStatusContext(snapshot, false), live: compactLive }
     return {
       status,
       context: boundedContext,

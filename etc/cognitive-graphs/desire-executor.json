@@ -80,7 +80,8 @@
         "label": "TTS Output",
         "nodeType": "tts",
         "properties": {
-          "defaultMode": "inner"
+          "source": "desire-executor",
+          "defaultMode": "conversation"
         }
       },
       "width": 180,
@@ -156,14 +157,14 @@
       }
     },
     {
-      "id": "e-9-text-8-innerDialogue",
+      "id": "e-9-text-8-conversation",
       "source": "9",
       "target": "8",
       "sourceHandle": "text",
-      "targetHandle": "innerDialogue",
+      "targetHandle": "conversation",
       "data": {
         "type": "string",
-        "comment": "Long-term persisted Inner Dialogue to TTS"
+        "comment": "Long-term persisted Desire Execution summary to spoken TTS"
       }
     },
     {

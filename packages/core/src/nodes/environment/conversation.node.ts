@@ -4,16 +4,27 @@ import { graphContextSnapshot } from '../../durable-execution/graph-contract.js'
 import { loadGraphForMode } from '../../graph-streaming.js'
 import { workResultWaitNode } from '../utility/work-result-wait.node.js'
 
+function normalizeAutonomousSilence(text: unknown, context: NodeExecutionContext): string {
+  const raw = typeof text === 'string' ? text : ''
+  const trimmed = raw.trim()
+  const isAutonomous = context.autonomy === true || Boolean(context.robotOperatorContext?.plannerDecision)
+  if (isAutonomous && (!trimmed || /^\[?\s*silent\s*\]?$/i.test(trimmed))) {
+    return ''
+  }
+  return raw
+}
+
 /** Deliver already selected words through the editable conversation workflow. */
 async function deliverEnvironmentConversation(
   context: NodeExecutionContext,
   response: string,
   metadata?: Record<string, unknown>,
 ) {
+  const normalized = normalizeAutonomousSilence(response, context)
   const loaded = await loadGraphForMode('environment-conversation', context.username)
   const delivered = await context.graphExecution!.callGraph(loaded.graph, {
     ...context, graphExecution: undefined,
-    environmentConversationResponse: response,
+    environmentConversationResponse: normalized,
     environmentConversationMetadata: metadata,
   })
   const completed = [...delivered.nodes.values()].filter(node => node.status === 'completed')
@@ -77,8 +88,8 @@ export const environmentConversationResultNode = defineNode({
       const joined = await workResultWaitNode.execute(inputs, context, {})
       const result = joined.result.result
       if (result.state !== 'completed') throw new Error(result.error?.message ?? `Environment conversation ${result.state}`, { cause: result.error })
-      return { response: result.result.response, metadata: inputs.work.metadata }
+      return { response: normalizeAutonomousSilence(result.result.response, context), metadata: inputs.work.metadata }
     }
-    return { response: context.environmentConversationResponse, metadata: context.environmentConversationMetadata }
+    return { response: normalizeAutonomousSilence(context.environmentConversationResponse, context), metadata: context.environmentConversationMetadata }
   },
 })

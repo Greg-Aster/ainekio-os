@@ -1,13 +1,11 @@
 import { action, addCase, noTask, observation, task, TIME, type CaseSplit } from './development-cases.js'
+import { bodyObservation } from './posture-cases.js'
 
 const movement = ['needsAction', 'needsEnvironment']
 function add(suite: string, instructions: string[], expected: Record<string, any>,
   selected = movement, inputs: Record<string, unknown> = {}, split: CaseSplit = 'development') {
   if (expected.program?.steps?.some((step: any) => step.action?.type === 'requestMotion') && !inputs.observation) {
-    const current = observation()
-    current.capabilities = { actions: ['requestMotion', 'stop', 'captureImage'], movement: true, visual: true }
-    current.state = { ...current.state, body: { motionSystem: 'freestyle' } }
-    inputs = { ...inputs, observation: current }
+    inputs = { ...inputs, observation: bodyObservation() }
   }
   addCase('task', suite, instructions, selected, expected, inputs, split)
 }

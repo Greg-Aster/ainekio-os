@@ -11,6 +11,7 @@ export function encodeRobotSpeechMessage(params: {
   actionId: string;
   durationMs: number;
   artifact: RobotSpeechArtifact;
+  text?: string;
 }): Buffer {
   if (!params.sessionId.trim() || !params.actionId.trim()) {
     throw new Error('Robot speech transport requires session and action IDs');
@@ -21,6 +22,9 @@ export function encodeRobotSpeechMessage(params: {
   ) {
     throw new Error('Robot speech duration is outside the supported range');
   }
+  const cleanText = typeof params.text === 'string' && params.text.trim()
+    ? params.text.trim().slice(0, 2000)
+    : undefined;
   const metadata = Buffer.from(JSON.stringify({
     type: 'audio.speech',
     version: 1,
@@ -33,6 +37,7 @@ export function encodeRobotSpeechMessage(params: {
     frameBytes: robotSpeechAudioLimits.frameBytes,
     durationMs: Math.round(params.durationMs),
     pcmBytes: params.artifact.pcm.length,
+    ...(cleanText ? { text: cleanText } : {}),
   }));
   if (metadata.length > MAX_METADATA_BYTES) {
     throw new Error('Robot speech metadata exceeds its size limit');

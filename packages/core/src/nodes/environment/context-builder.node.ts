@@ -1,9 +1,10 @@
-import { projectRobotStatusContext } from '../../robot-status.js';
+import { compactLiveRobotStatusForModel, projectRobotStatusContext } from '../../robot-status.js';
 import { readRobotStatusLive } from '../../robot-status-live.js';
 import { serializeContext } from '../../context-serialization.js';
 import { selectedEnvironmentRoutes } from './context-routing.js';
 import { resolveMemoryWork } from '../memory/memory-router.node.js';
 import { compactLocomotionMeasurement } from '../utility/execution-context.node.js';
+import { getTriggerConfigService } from '../../queue/trigger-config-service.js';
 import { defineNode } from '../types.js';
 import { withVisualObservationSchema } from '../../visual-observation.js';
 import type { EnvironmentObservation, EnvironmentVisualFrame } from '../../environment-interface/index.js';
@@ -18,6 +19,62 @@ import {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+const AUTONOMOUS_SPEECH_COOLDOWN_MS = 90_000;
+
+function isQuietHoursNow(): boolean {
+  try {
+    const globalSettings = getTriggerConfigService().load(false).config.globalSettings;
+    const qh = globalSettings?.quietHours;
+    if (!qh?.enabled || typeof qh.start !== 'string' || typeof qh.end !== 'string') return false;
+    const tz = typeof globalSettings?.timezone === 'string' && globalSettings.timezone ? globalSettings.timezone : undefined;
+    const parts = new Intl.DateTimeFormat('en-US', {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      ...(tz ? { timeZone: tz } : {}),
+    }).formatToParts(new Date());
+    const hh = Number(parts.find(p => p.type === 'hour')?.value ?? NaN);
+    const mm = Number(parts.find(p => p.type === 'minute')?.value ?? NaN);
+    if (!Number.isFinite(hh) || !Number.isFinite(mm)) return false;
+    const nowMin = (hh % 24) * 60 + mm;
+    const [sh, sm] = qh.start.split(':').map(Number);
+    const [eh, em] = qh.end.split(':').map(Number);
+    if (![sh, sm, eh, em].every(Number.isFinite)) return false;
+    const startMin = sh * 60 + sm;
+    const endMin = eh * 60 + em;
+    return startMin <= endMin
+      ? (nowMin >= startMin && nowMin < endMin)
+      : (nowMin >= startMin || nowMin < endMin);
+  } catch {
+    return false;
+  }
+}
+
+function isAutonomousSpeechOnCooldown(rawHistory: unknown, nowMs = Date.now()): boolean {
+  const entries = Array.isArray(rawHistory)
+    ? rawHistory
+    : isRecord(rawHistory) && Array.isArray(rawHistory.messages)
+      ? rawHistory.messages
+      : [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!isRecord(entry)) continue;
+    if (entry.role === 'user') return false;
+    if (entry.role === 'assistant' && typeof entry.content === 'string' && entry.content.trim()) {
+      const ts = typeof entry.timestamp === 'number'
+        ? entry.timestamp
+        : typeof entry.timestamp === 'string'
+          ? Date.parse(entry.timestamp)
+          : NaN;
+      if (Number.isFinite(ts) && nowMs - ts >= 0 && nowMs - ts < AUTONOMOUS_SPEECH_COOLDOWN_MS) {
+        return true;
+      }
+      return false;
+    }
+  }
+  return false;
 }
 
 function conversationMessages(
@@ -61,6 +118,100 @@ function relevantMemoryItems(value: unknown): Array<string | Record<string, unkn
       : isRecord(memory) && typeof memory.content === 'string' && memory.content.trim()
         ? [memory]
         : []);
+}
+
+function compactRecognitionTelemetry(value: unknown, includeVisionOperations: boolean): Record<string, unknown> | unknown {
+  if (!isRecord(value)) return value;
+  const {
+    receivedFrames: _rf, processedFrames: _pf, freshResults: _fr,
+    freshResultsPerSecond: _frps, droppedFrames: _df, staleFrames: _sf,
+    queueDepth: _qd, queueWaitMs: _qw, inferenceMs: _im,
+    processedFps: _pfps, freshFps: _ffps, maxFrameAgeMs: _mfa,
+    rateBasis: _rb, rateScope: _rs, processingReportedAt: _pra,
+    processingAgeMs: _pa, model: _model, backend: _backend,
+    visionOperations,
+    ...rest
+  } = value;
+  const sourceFrame = isRecord(rest.sourceFrame)
+    ? (() => {
+        const { gatewayInstance: _gi, ...frame } = rest.sourceFrame;
+        return frame;
+      })()
+    : rest.sourceFrame;
+  return {
+    ...rest,
+    ...(sourceFrame !== undefined ? { sourceFrame } : {}),
+    ...(includeVisionOperations && visionOperations !== undefined ? { visionOperations } : {}),
+  };
+}
+
+function compactEnvironmentPayload(
+  env: unknown,
+  options: {
+    includeExpressions: boolean;
+    includeProgramSteps: boolean;
+    includeLocomotionMeasurement: boolean;
+    includeActiveMovementUpdates: boolean;
+    includeVisionOperations: boolean;
+  },
+): unknown {
+  if (!isRecord(env)) return env;
+  const capabilities = isRecord(env.capabilities) ? (() => {
+    const { expressionLibrary, ...rest } = env.capabilities;
+    const projectedExpressions = options.includeExpressions && Array.isArray(expressionLibrary)
+      ? expressionLibrary.map(entry => isRecord(entry) && typeof entry.name === 'string'
+        ? { name: entry.name, ...(typeof entry.label === 'string' ? { label: entry.label } : {}) }
+        : entry)
+      : undefined;
+    const locomotion = isRecord(rest.locomotion) ? (() => {
+      if (options.includeProgramSteps) return rest.locomotion;
+      const { programSteps: _programSteps, ...restLocomotion } = rest.locomotion;
+      return restLocomotion;
+    })() : rest.locomotion;
+    return {
+      ...rest,
+      ...(projectedExpressions !== undefined ? { expressionLibrary: projectedExpressions } : {}),
+      ...(locomotion !== undefined ? { locomotion } : {}),
+    };
+  })() : env.capabilities;
+  const state = isRecord(env.state) ? (() => {
+    const {
+      locomotionMeasurement,
+      freestyleMovement: _freestyleMovement,
+      spatialCuriosity: _spatialCuriosity,
+      lastAudioResult: _lastAudioResult,
+      lastAudioUtterance: _lastAudioUtterance,
+      activeMovementUpdates,
+      ...restState
+    } = env.state;
+    let nextState: Record<string, unknown> = {
+      ...restState,
+      ...(options.includeActiveMovementUpdates && activeMovementUpdates !== undefined ? { activeMovementUpdates } : {}),
+      ...(options.includeLocomotionMeasurement && locomotionMeasurement !== undefined
+        ? { locomotionMeasurement: compactLocomotionMeasurement(locomotionMeasurement) }
+        : {}),
+    };
+    if (isRecord(nextState.recognition)) {
+      nextState = {
+        ...nextState,
+        recognition: compactRecognitionTelemetry(nextState.recognition, options.includeVisionOperations),
+      };
+    }
+    if (isRecord(nextState.gateway) && isRecord(nextState.gateway.selectedRobot)) {
+      const { status: _rawStatus, ...selectedRobot } = nextState.gateway.selectedRobot;
+      nextState = { ...nextState, gateway: { ...nextState.gateway, selectedRobot } };
+    }
+    return nextState;
+  })() : env.state;
+  const recognition = isRecord(env.recognition)
+    ? compactRecognitionTelemetry(env.recognition, options.includeVisionOperations)
+    : env.recognition;
+  return {
+    ...env,
+    capabilities,
+    state,
+    ...(recognition !== undefined ? { recognition } : {}),
+  };
 }
 
 export const environmentContextBuilderNode = defineNode({
@@ -156,6 +307,8 @@ export const environmentContextBuilderNode = defineNode({
     // An interrupted program hands input to continuation before conversation recall.
     if (properties?.purpose === 'conversation'
       && (!needsConversation || inputs.continueHere === false || inputs.program && inputs.taskResult?.done !== true)) return {};
+    if (properties?.purpose === 'conversation' && inputs.autonomy === true && !inputs.userInstruction
+      && (isQuietHoursNow() || isAutonomousSpeechOnCooldown(inputs.conversationHistory))) return {};
     const consumer = properties?.purpose === 'conversation' ? 'conversation' : 'task';
     const useTaskSelectedContext = consumer === 'conversation'
       && (!Array.isArray(inputs.routingAnalysis?.conversationContext)
@@ -197,7 +350,7 @@ export const environmentContextBuilderNode = defineNode({
       || (consumer === 'conversation' && Array.isArray(inputs.resultImages) && inputs.resultImages.length > 0)) && typeof context.username === 'string'
       ? await readRobotStatusLive(context.username, suppliedObservation?.sessionId ?? inputs.robotStatus?.body?.sessionId) : undefined;
     const robotStatus = routingAnalysis.needsRobotStatus === true
-      ? { ...(isRecord(inputs.robotStatus) ? inputs.robotStatus : {}), ...(liveStatus ? { live: liveStatus } : {}) } : null;
+      ? { ...(isRecord(inputs.robotStatus) ? inputs.robotStatus : {}), ...(liveStatus ? { live: compactLiveRobotStatusForModel(liveStatus) } : {}) } : null;
     const userInstruction = typeof inputs.userInstruction === 'string'
       ? inputs.userInstruction.trim()
       : '';
@@ -267,7 +420,9 @@ export const environmentContextBuilderNode = defineNode({
       visualFrames: selectedFrames,
       observationHistory: environmentSelected && Array.isArray(inputs.observationHistory) ? inputs.observationHistory : [],
       recentConversation: history,
-      innerDialogue: includeRecentHistory ? suppliedHistory.innerDialogue : [],
+      innerDialogue: (directUserTurn || inputSource === 'autonomy')
+        ? suppliedHistory.innerDialogue.slice(-8)
+        : [],
       currentTime: typeof context.currentTime === 'string' ? context.currentTime : undefined,
       memories: memoryItems,
       personaText,
@@ -318,44 +473,13 @@ export const environmentContextBuilderNode = defineNode({
       // frame times remain explicit alongside the new action evidence.
       if (returned && !hasReturnedImages) returned.currentEnvironment.visualFrames = environment?.visualFrames ?? [];
       const includeLocomotionMeasurement = Boolean(taskResult || selectedTask.program);
-      const compactEnvironment = (env: unknown) => {
-        if (!isRecord(env)) return env;
-        const capabilities = isRecord(env.capabilities) ? (() => {
-          const { expressionLibrary: _expressions, ...rest } = env.capabilities;
-          if (isRecord(rest.locomotion)) {
-            const { programSteps: _programSteps, ...locomotion } = rest.locomotion;
-            return { ...rest, locomotion };
-          }
-          return rest;
-        })() : env.capabilities;
-        const state = isRecord(env.state) ? (() => {
-          const {
-            locomotionMeasurement: _locomotionMeasurement,
-            freestyleMovement: _freestyleMovement,
-            activeMovementUpdates: _activeMovementUpdates,
-            ...restState
-          } = env.state;
-          let nextState: Record<string, unknown> = includeLocomotionMeasurement && env.state.locomotionMeasurement !== undefined
-            ? { ...restState, locomotionMeasurement: compactLocomotionMeasurement(env.state.locomotionMeasurement) }
-            : restState;
-          if (isRecord(nextState.recognition)) {
-            const {
-              receivedFrames: _rf, processedFrames: _pf, freshResults: _fr,
-              droppedFrames: _df, staleFrames: _sf, queueDepth: _qd,
-              queueWaitMs: _qw, inferenceMs: _im, processedFps: _pfps,
-              freshFps: _ffps, maxFrameAgeMs: _mfa, visionOperations: _vo,
-              ...recognition
-            } = nextState.recognition;
-            nextState = { ...nextState, recognition };
-          }
-          if (isRecord(nextState.gateway) && isRecord(nextState.gateway.selectedRobot)) {
-            const { status: _rawStatus, ...selectedRobot } = nextState.gateway.selectedRobot;
-            return { ...nextState, gateway: { ...nextState.gateway, selectedRobot } };
-          }
-          return nextState;
-        })() : env.state;
-        return { ...env, capabilities, state };
-      };
+      const compactEnvironment = (env: unknown) => compactEnvironmentPayload(env, {
+        includeExpressions: false,
+        includeProgramSteps: false,
+        includeLocomotionMeasurement,
+        includeActiveMovementUpdates: false,
+        includeVisionOperations: false,
+      });
       const compactEvidence = (items: unknown) => {
         if (!Array.isArray(items)) return items;
         return items.map(item => {
@@ -385,7 +509,7 @@ export const environmentContextBuilderNode = defineNode({
         });
       };
       const hasCurrentEnvironment = Boolean(returned?.currentEnvironment || evidence.currentEnvironment);
-      const includeTelemetrySnapshots = inputs.routingAnalysis?.needsExecutionContext === true || !hasCurrentEnvironment;
+      const includeTelemetrySnapshots = !hasCurrentEnvironment;
       const compactExecution = (exec: unknown) => {
         if (!isRecord(exec) || !Array.isArray(exec.events)) return exec;
         const events = exec.events
@@ -485,7 +609,19 @@ export const environmentContextBuilderNode = defineNode({
       visionOperations: (suppliedObservation?.state?.recognition as { visionOperations?: string[] } | undefined)?.visionOperations ?? [],
     });
 
+    const delegation = properties?.purpose === 'task' && properties.planningDelegation === true;
     const readableContext = JSON.parse(message);
+    if (properties?.purpose === 'task' && readableContext.currentEnvironment) {
+      readableContext.currentEnvironment = compactEnvironmentPayload(readableContext.currentEnvironment, {
+        includeExpressions: true,
+        includeProgramSteps: false,
+        includeLocomotionMeasurement: true,
+        includeActiveMovementUpdates: true,
+        includeVisionOperations: true,
+      });
+      message = JSON.stringify(readableContext);
+    }
+    const specialistMessage = delegation ? serializeContext(readableContext) : undefined;
     if (readableContext.currentEnvironment?.capabilities?.locomotion) {
       const programSteps: Record<string, unknown>[] = [];
       for (const branch of (jsonSchema as any).anyOf ?? []) {
@@ -508,7 +644,6 @@ export const environmentContextBuilderNode = defineNode({
       { role: 'system', content: selectorContext },
       { role: 'user', content: renderedContent(modelMessage) },
     ];
-    const delegation = properties?.purpose === 'task' && properties.planningDelegation === true;
     const specialistPrompt = delegation && typeof properties.specialistPrompt === 'string' ? properties.specialistPrompt.trim() : '';
     const delegatedSchema = delegation ? { ...planningSchema, anyOf: [...planningSchema.anyOf, {
       type: 'object', description: PLANNING_DELEGATION_DESCRIPTION,
@@ -523,14 +658,14 @@ export const environmentContextBuilderNode = defineNode({
         ?? context.precomputedEnvironmentPlan?.response
         ?? (routingAnalysis.needsToolUse === true && routingAnalysis.needsAction !== true
           ? JSON.stringify({ taskDecision: null, program: null }) : undefined),
-      message,
+      message: specialistMessage ?? message,
       jsonSchema: delegatedSchema,
       frames: selectedFrames,
       messages: [
         { role: 'system', content: delegation ? [selectorContext, PLANNING_DELEGATION_DESCRIPTION, specialistPrompt].filter(Boolean).join("\n\n") : selectorContext },
         {
           role: 'user',
-          content: delegation ? modelMessage : renderedContent(modelMessage),
+          content: delegation ? specialistMessage! : renderedContent(modelMessage),
         },
       ],
       context: {

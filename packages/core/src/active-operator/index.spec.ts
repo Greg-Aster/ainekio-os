@@ -165,4 +165,10 @@ test('reactive transition cancels Robot Operator assessments and controller-disp
 
   assert.equal(manager.getTask(userTask.id)?.state, 'queued');
   assert.equal(manager.getTask(unrelatedScheduledAutonomy.id)?.state, 'queued');
+
+  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'full', semiAssessmentMinutes: 5 }));
+  const status = controller.getStatus();
+  assert.equal(status.mode, 'full', 'external config updates immediately reflect in ModeController status');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(appliedModes, ['reactive', 'full'], 'external config updates synchronize QueueSystem/TriggerManager mode');
 });

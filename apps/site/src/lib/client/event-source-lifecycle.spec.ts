@@ -234,6 +234,19 @@ test('Queue and Trigger Manager share one stream, reconnect in place and release
     const count = sources.length;
     useTriggerManager()();
     assert.equal(sources.length, count, 'non-owner trigger controls do not subscribe');
+
+    policyStore.set(null);
+    const pendingOwnerRelease = useTriggerManager();
+    releases.push(pendingOwnerRelease);
+    assert.equal(sources.length, count, 'unhydrated policy waits before opening coordinator stream');
+    policyStore.set({ role: 'owner' } as SecurityPolicy);
+    const lateQueue = sources.at(-1)!;
+    assert.equal(sources.length, count + 1, 'resolving owner policy attaches shared coordinator stream');
+    lateQueue.open();
+    lateQueue.send({ type: 'snapshot', snapshot: { tasks: [], triggerManager: { lifecycle: 'running', autonomyMode: 'full' } } });
+    assert.equal(get(triggerManagerSnapshot)?.autonomyMode, 'full');
+    pendingOwnerRelease();
+    assert.equal(lateQueue.readyState, 2);
   } finally {
     releases.forEach(release => release());
     policyStore.set(oldPolicy);

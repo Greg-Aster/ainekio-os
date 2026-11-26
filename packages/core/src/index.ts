@@ -428,6 +428,7 @@ export {
   // Types
   type OperatorMode,
   type ActiveOperatorConfig,
+  type EnvironmentalConditionSnapshot,
   loadActiveOperatorConfig,
   saveActiveOperatorConfig,
   updateActiveOperatorConfig,
@@ -435,6 +436,10 @@ export {
   ModeController,
   getModeController,
   getOperatorMode,
+  // Environmental triggers
+  extractEnvironmentalConditionSnapshot,
+  detectEnvironmentalConditionTrigger,
+  SEMI_ENVIRONMENTAL_DEBOUNCE_MS,
 } from './active-operator/index.js';
 
 // Escalation backends (Big Brother mode - external LLM tool executors)
@@ -443,6 +448,7 @@ export * from './tool-executor-config.js';
 // Maintained inference and training defaults
 export * from './model-defaults.js';
 export * from './voice-service-manager.js';
+export { deliverTTSOutput, type TTSOutputDelivery } from './nodes/output/tts.node.js';
 
 // Version
 export const VERSION = '0.1.0';

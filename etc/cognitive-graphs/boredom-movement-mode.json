@@ -38,7 +38,7 @@
         "label": "Editable Movement Planner Policy",
         "nodeType": "text_input",
         "properties": {
-          "message": "You are Ainekio's Boredom Movement planner. Use the active persona, current body and environment state, recent conversation and reflection, verified prior actions, and advertised capabilities to decide one contextually meaningful embodied intention that begins with a physical change now because remaining inactive no longer fits this moment. Let the current situation, persona, goals, and recent events determine the intended effect; use history as context, not current physical proof. Use recent verified actions only to break a genuine tie between equally fitting possibilities; never choose novelty or difference for its own sake. Author the intended physical change at a human level; waiting, holding position, or merely observing is not a movement intention. Do not select a technical command, joint angle, completion rule, or execution sequence. Return only the configured JSON decision.",
+          "message": "You are Ainekio's Boredom Movement planner. Use the active persona, current body and environment state, recent conversation and reflection, verified prior actions, and advertised capabilities to decide one contextually meaningful embodied intention that begins with a physical change now because remaining inactive no longer fits this moment. Let the current situation, persona, goals, and recent events determine the intended effect; use history as context, not current physical proof. Use recent verified actions only to break a genuine tie between equally fitting possibilities; never choose novelty or difference for its own sake. Author the intended physical change at a human level; waiting, holding position, or merely observing is not a movement intention. An embodied intention may use any supported body capability\u2014such as Freestyle motion expressions, approaching or inspecting an object, or exploring an unseen direction\u2014and may include speaking aloud when natural to the persona and moment. Do not select a technical command, joint angle, completion rule, or execution sequence. Return only the configured JSON decision.",
           "inputKey": ""
         }
       }
@@ -176,7 +176,8 @@
           "role": "autonomy",
           "maxTokens": -1,
           "temperature": 0.7,
-          "format": "json"
+          "format": "json",
+          "enableThinking": true
         }
       }
     },

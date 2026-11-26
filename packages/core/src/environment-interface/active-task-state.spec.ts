@@ -1632,6 +1632,12 @@ for (const failed of [false, true]) test(`locomotion frame-box selection ${faile
     assert.equal(JSON.parse(state.evidence.at(-1)!).motionStarted, false)
     assert.deepEqual(JSON.parse(state.evidence.at(-1)!).locomotionGoal, goal)
     assert.equal(f.dispatches.length, 1, 'Returning for planning never reissues selection or starts a gait')
+
+    const resumedWithoutTrack = await f.advance({ ...state, planningRequired: undefined })
+    assert.equal(f.dispatches.length, 1, 'Re-entry on the same referenceFrameId without a trackId must not re-dispatch select')
+    assert.equal(resumedWithoutTrack.done, true)
+    assert.equal(resumedWithoutTrack.objectiveComplete, false)
+    assert.match(String(resumedWithoutTrack.identificationError), /Selected target is absent from current perception/)
   }
 })
 

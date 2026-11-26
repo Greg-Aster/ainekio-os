@@ -947,6 +947,15 @@ export async function runCycle(options: DesirePlannerOptions = {}): Promise<Desi
           result.success = false;
           result.errors.push(...r.errors);
         }
+        if (r.approved > 0) {
+          await submitDesireAgent({
+            operation: 'execute',
+            username: user!.username,
+            source: 'autonomy',
+            priority: 'normal',
+            metadata: { producer: 'desire-planner-cycle' },
+          });
+        }
       });
       result.usersProcessed++;
     } catch (error) {

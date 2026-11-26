@@ -73,15 +73,22 @@ test('confirmation review reports only the existing objective and has no activit
     execution: { task: { objective: 'Find the cat.' } } }, {}, {}), /requires supplied completion evidence/)
 })
 
-test('Goal Review no longer offers or accepts a continue assessment', async () => {
-  for (const branch of ROBOT_GOAL_REVIEW_JSON_SCHEMA.anyOf) {
-    assert.equal(branch.properties.outcome.enum.includes('continue'), false)
-  }
+test('Goal Review continue requires a non-empty nextStepInstruction for bounded step chaining', async () => {
+  assert.equal(ROBOT_GOAL_REVIEW_JSON_SCHEMA.anyOf.some(branch => branch.properties.outcome.enum.includes('continue')), true)
+  const continueBranch = ROBOT_GOAL_REVIEW_JSON_SCHEMA.anyOf.find(branch => branch.properties.outcome.enum.includes('continue'))!
+  assert.equal(continueBranch.properties.nextStepInstruction.minLength, 1)
   await assert.rejects(robotGoalReviewParserNode.execute({
     response: JSON.stringify({ outcome: 'continue', reason: 'The objective remains unfinished.',
-      objective: 'Find the cat.', completionCriteria: 'Identify the cat in visual evidence.', requiredCompletionBasis: 'visual_observation', observationSummary: 'A dated observation.', completionEvidence: '' }),
+      objective: 'Find the cat.', completionCriteria: 'Identify the cat in visual evidence.', requiredCompletionBasis: 'visual_observation', observationSummary: 'A dated observation.', completionEvidence: '', nextStepInstruction: '' }),
     execution: { task: { objective: 'Original objective' } },
-  }, {}, {}), /outcome is not supported/)
+  }, {}, {}), /non-empty nextStepInstruction/)
+  const valid = await robotGoalReviewParserNode.execute({
+    response: JSON.stringify({ outcome: 'continue', reason: 'The objective remains unfinished.',
+      objective: 'Find the cat.', completionCriteria: 'Identify the cat in visual evidence.', requiredCompletionBasis: 'visual_observation', observationSummary: 'A dated observation.', completionEvidence: '', nextStepInstruction: 'Turn toward the sofa and inspect the cushion.' }),
+    execution: { task: { objective: 'Original objective' } },
+  }, { operatorMode: 'full' } as any, {})
+  assert.equal(valid.taskDecision.outcome, 'continue')
+  assert.equal(valid.continuation?.robotOperatorContext?.plannerDecision?.instruction, 'Turn toward the sofa and inspect the cushion.')
 })
 
 test('Active Operator schema exposes the approved activation update contract', () => {

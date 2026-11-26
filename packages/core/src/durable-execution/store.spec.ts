@@ -1185,6 +1185,21 @@ test('staging repeated evidence avoids duplicate encoding without caching later 
   } finally { store.close() }
 })
 
+test('content-addressed blobs hash the codec-encoded representation so property order changes do not collide', () => {
+  const store = new ExecutionStore(':memory:', { encode: JSON.stringify, decode: JSON.parse })
+  try {
+    const execution = store.create('test-user', definition)
+    const padding = 'schema description '.repeat(260)
+    const olderSchema = { properties: { continuous: { type: 'boolean' }, gait: { type: 'string' }, lateral: { type: 'number', description: padding } } }
+    const newerSchema = { properties: { gait: { type: 'string' }, continuous: { type: 'boolean' }, lateral: { type: 'number', description: padding } } }
+    const first = store.encodeDocument(execution.executionId, olderSchema)
+    const second = store.encodeDocument(execution.executionId, newerSchema)
+    assert.notEqual(first, second)
+    assert.deepEqual(Object.keys(store.decodeDocument(first).properties), ['continuous', 'gait', 'lateral'])
+    assert.deepEqual(Object.keys(store.decodeDocument(second).properties), ['gait', 'continuous', 'lateral'])
+  } finally { store.close() }
+})
+
 test('checkpoint field projection resolves references without expanding unrelated evidence', () => {
   const unrelated = 'unrelated retained camera bytes '.repeat(10_000)
   let unrelatedReads = 0

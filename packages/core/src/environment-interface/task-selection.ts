@@ -148,7 +148,7 @@ export function projectSelectorState(value: unknown): unknown {
   // or field-count cutoff. Other environment state remains intact.
   // Recognition has one read-time projection below the environment envelope.
   // A saved raw perception here would contradict that projection after telemetry.
-  const { perception: _perception, ...state } = value;
+  const { perception: _perception, spatialCuriosity: _spatialCuriosity, ...state } = value;
   const body = isRecord(value.body) ? value.body : null;
   const gateway = isRecord(value.gateway) ? value.gateway : null;
   const robots = isRecord(gateway?.robots) ? gateway.robots : null;
@@ -425,6 +425,44 @@ function normalizeAction(value: unknown, sessionId?: string): Partial<Environmen
   try { if (record.locomotionGoal !== undefined) locomotionGoal = normalizeLocomotionGoal(record.locomotionGoal); } catch { return null; }
   if (type === 'move' && !locomotionGoal || type !== 'move' && locomotionGoal) return null;
   if (locomotionGoal && (record.continuous === false || record.durationMs !== undefined && record.durationMs !== 0 || record.units !== undefined || record.amount !== undefined)) return null;
+  if (locomotionGoal?.kind === 'relativeTurn' && typeof record.direction === 'string') {
+    const turnDir = record.direction.trim().toLowerCase().replace(/[-_\s]/g, '');
+    if ((turnDir === 'right' || turnDir === 'turnright') && locomotionGoal.degrees > 0) return null;
+    if ((turnDir === 'left' || turnDir === 'turnleft') && locomotionGoal.degrees < 0) return null;
+  }
+  if (type === 'move') {
+    const gait = record.gait;
+    if (gait !== undefined && (typeof gait !== 'string' || !['walk', 'crawl', 'run', 'crab'].includes(gait))) {
+      return null;
+    }
+    const hasSpeed = record.speed !== undefined;
+    const hasStride = record.stride !== undefined;
+    const hasRate = record.rate !== undefined;
+    if (hasSpeed && (hasStride || hasRate)) return null;
+    if (hasStride !== hasRate) return null;
+    const maxSpeed = gait === 'crawl' || gait === 'crab' ? 100 : 200;
+    if (hasSpeed && (typeof record.speed !== 'number' || !Number.isFinite(record.speed) || record.speed < 0 || record.speed > maxSpeed)) {
+      return null;
+    }
+    if (hasStride && (typeof record.stride !== 'number' || !Number.isFinite(record.stride) || record.stride < 1 || record.stride > 100)) {
+      return null;
+    }
+    if (hasRate && (typeof record.rate !== 'number' || !Number.isFinite(record.rate) || record.rate < 0.25 || record.rate > 3)) {
+      return null;
+    }
+    for (const axis of ['forward', 'turn', 'lateral'] as const) {
+      const axisVal = record[axis];
+      if (axisVal !== undefined && (typeof axisVal !== 'number' || !Number.isFinite(axisVal) || axisVal < -100 || axisVal > 100)) {
+        return null;
+      }
+    }
+    if (typeof record.direction === 'string') {
+      const normDir = record.direction.trim().toLowerCase().replace(/[-_\s]/g, '');
+      if (!['forward', 'ahead', 'up', 'back', 'backward', 'down', 'left', 'turnleft', 'right', 'turnright'].includes(normDir)) {
+        return null;
+      }
+    }
+  }
   const vector = record.vector && typeof record.vector === 'object'
     ? record.vector as EnvironmentAction['vector']
     : undefined;
@@ -626,6 +664,8 @@ const LOCOMOTION_GOAL_SCHEMA = {
       properties: { kind: { const: 'visual' }, target: { type: 'string', minLength: 1 }, completionCriteria: { type: 'string', minLength: 1 } } },
   ],
 };
+// llama.cpp's JSON-schema-to-GBNF converter emits required fields first and then
+// enforces properties declaration order on optional fields; keep gait before speed/continuous/lateral/forward/turn.
 const SELECTOR_SCHEMA_ACTION_PROPERTIES = {
   type: { type: 'string', enum: [...DIRECT_ACTION_TYPES] },
   direction: SELECTOR_SCHEMA_STRING,
@@ -638,10 +678,13 @@ const SELECTOR_SCHEMA_ACTION_PROPERTIES = {
   inspectionTarget: { type: 'object' },
   visualTarget: { type: 'object' },
   metadata: { type: 'object' },
-  continuous: { type: 'boolean' }, speed: { type: 'number' }, stride: { type: 'number' }, rate: { type: 'number' },
   gait: { type: 'string', enum: ['walk', 'crawl', 'run', 'crab'] },
-  forward: { type: 'number', minimum: -100, maximum: 100 }, turn: { type: 'number', minimum: -100, maximum: 100 },
+  speed: { type: 'number' },
+  stride: { type: 'number' },
+  rate: { type: 'number' },
+  continuous: { type: 'boolean' },
   lateral: { type: 'number', minimum: -100, maximum: 100, description: 'Signed sideways gait command in percent; positive values move left.' },
+  forward: { type: 'number', minimum: -100, maximum: 100 }, turn: { type: 'number', minimum: -100, maximum: 100 },
   locomotionGoal: LOCOMOTION_GOAL_SCHEMA,
 } as const;
 
@@ -665,8 +708,8 @@ function selectorActionItemSchema(
 
   const variants: Record<string, unknown>[] = [];
   if (nonCommandTypes.length) variants.push(nonCommandSchema);
-  // Match normalizeAction's existing move contract in the generation schema.
-  // Either representation remains available, including outputs containing both.
+  // Match normalizeAction's move contract in the generation schema; normalizeAction
+  // enforces protocol/control_v1.py validate_walk_controls bounds and mutual exclusion.
   if (directActionTypes.includes('move')) {
     for (const field of ['direction', 'vector']) variants.push({
       ...nonCommandSchema,
