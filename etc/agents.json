@@ -186,69 +186,6 @@
       "maxRetries": 1,
       "comment": "Finite Robot Operator child. Reactive permits explicit manual runs only; Semi uses its configured idle timer; Full admits it after a correlated action result reports an incomplete or failed objective. Its own decision is not immediately reviewed again."
     },
-    "boredom-observer": {
-      "id": "boredom-observer",
-      "displayName": "Boredom Observer",
-      "description": "Triggers the editable Boredom Observer workflow, which requests one current camera image and routes the result to Robot Autonomy Executor.",
-      "enabled": true,
-      "type": "manual",
-      "lifecycle": "workflow",
-      "runtimeOwner": "robot-operator",
-      "handler": "workflow.boredom-observer",
-      "priority": "low",
-      "agentPath": "coordinator:workflow.boredom-observer",
-      "usesLLM": true,
-      "allowedModes": [
-        "reactive",
-        "semi",
-        "full"
-      ],
-      "startupPolicy": "skip",
-      "maxRetries": 1,
-      "comment": "Finite trigger owned and scheduled by Robot Operator. The named workflow contains the camera request and editable observation stimulus; Robot Autonomy Executor makes the semantic decision."
-    },
-    "boredom-movement": {
-      "id": "boredom-movement",
-      "displayName": "Boredom Movement",
-      "description": "Authors one expressive, playful, or exploratory physical action—including Freestyle body expressions (requestMotion such as stretching, wiggling, bowing, dancing, or acting out a gesture), walking, turning, or approaching an object—for Robot Autonomy Executor.",
-      "enabled": true,
-      "type": "manual",
-      "lifecycle": "workflow",
-      "runtimeOwner": "robot-operator",
-      "handler": "workflow.boredom-movement",
-      "priority": "low",
-      "agentPath": "coordinator:workflow.boredom-movement",
-      "usesLLM": true,
-      "allowedModes": [
-        "reactive",
-        "semi",
-        "full"
-      ],
-      "startupPolicy": "skip",
-      "maxRetries": 1,
-      "comment": "Finite trigger owned and scheduled by Robot Operator. Its named workflow contains the editable movement policy; Robot Autonomy Executor selects and evaluates the consequence through canonical execution nodes."
-    },
-    "boredom-reflection": {
-      "id": "boredom-reflection",
-      "displayName": "Boredom Reflection",
-      "description": "Triggers the editable Boredom Reflection workflow, which samples memory and prompts Robot Autonomy Executor for a meaningful consequence.",
-      "enabled": true,
-      "type": "manual",
-      "lifecycle": "workflow",
-      "runtimeOwner": "robot-operator",
-      "handler": "workflow.boredom-reflection",
-      "priority": "low",
-      "agentPath": "coordinator:workflow.boredom-reflection",
-      "usesLLM": true,
-      "allowedModes": [
-        "reactive",
-        "semi",
-        "full"
-      ],
-      "startupPolicy": "skip",
-      "maxRetries": 1,
-      "comment": "Finite trigger owned and scheduled by Robot Operator. Its named workflow contains memory sampling and the editable reflection stimulus; Robot Autonomy Executor owns the semantic consequence."
-    },
     "reflector": {
       "id": "reflector",
       "enabled": true,
@@ -357,7 +294,6 @@
       "lifecycle": "scheduled-work",
       "handler": "agent.desire-generator",
       "allowedModes": [
-        "reactive",
         "semi",
         "full"
       ],

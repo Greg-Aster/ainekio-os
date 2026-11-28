@@ -653,8 +653,8 @@ try {
         cycleId: 'observer-capture-cycle',
         step: 1,
         triggerSource: 'user',
-        graph: 'boredom-observer',
-        requestedBy: 'boredom-observer',
+        graph: 'robot-autonomy-controller',
+        requestedBy: 'robot-autonomy-controller',
       },
     },
   }, {
@@ -680,7 +680,7 @@ try {
   assert.equal(expiryActionContext?.correlationId, 'observer-capture-cycle');
   assert.equal(
     (expiryActionContext?.robotObserver as { requestedBy?: string })?.requestedBy,
-    'boredom-observer',
+    'robot-autonomy-controller',
   );
   assert.equal(environmentObservationNeedsCognition(contextualExpiry), true);
   const expiredCaptureResponse = await handleEnvironmentBridgeObservation(bridgeRequest({

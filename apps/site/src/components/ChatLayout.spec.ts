@@ -2266,3 +2266,85 @@ test('Center memory mutation acknowledgements retire older reads so deleted rows
   assert.equal(ui.run(`saving['${item.relPath}']`), undefined);
   assert.equal(ui.run(`deleting['${item.relPath}']`), undefined);
 });
+
+test('Server Status Local preset, dropdown isolation and speech output sync follow canonical owners', async () => {
+  const { render } = componentRequire('svelte/server');
+  const { speechOutputState, speechOutputSettings } = componentRequire('../lib/client/assistant-speech-preference.ts');
+  const local9b = { id: 'llama-cpp.qwen3.5:9b', provider: 'llama-cpp', model: 'qwen3.5:9b', adapters: [], options: { lora: [] } };
+  const local08b = { id: 'llama-cpp.environment-0.8b-base', provider: 'llama-cpp', model: 'environment-0.8b-base', adapters: [], options: { lora: [] } };
+  const intentLora = { id: 'llama-cpp-lora.intent', provider: 'llama-cpp', model: 'environment-0.8b-base', adapters: ['/intent.gguf'], options: { promptDistilled: true, lora: [{ path: '/intent.gguf', scale: 1 }] }, metadata: { specialist: 'intent', promptDistilled: true } };
+  const taskLora = { id: 'llama-cpp-lora.task', provider: 'llama-cpp', model: 'environment-0.8b-base', adapters: ['/task.gguf'], options: { promptDistilled: true, lora: [{ path: '/task.gguf', scale: 1 }] }, metadata: { specialist: 'task', promptDistilled: true } };
+  const bbGemini = { id: 'big-brother.gemini', provider: 'big-brother', model: 'gemini-4-hydrogen-low', baseModel: 'BB-Gemini' };
+  const remoteModel = { id: 'remote-server:cloud', provider: 'remote-server', model: 'Cloud 9B' };
+
+  const deps = {
+    '../stores/navigation': { statusStore: writable({ data: { systemHealth: { cloudModels: [remoteModel] } } }), activeView: writable('chat'), systemSection: writable('settings'), statusRefreshTrigger: writable(0), graphEditorHref: () => '?workspace=graph-editor' },
+    '../stores/security-policy': { currentMode: writable('environment'), isOwner: writable(true) },
+    '../lib/client/api-config': { apiFetch() { throw new Error('Rendering must not fetch'); } },
+    '../lib/client/model-role-presentation': componentRequire('../lib/client/model-role-presentation.ts'),
+    '../lib/client/assistant-speech-preference': { speechOutputState, speechOutputSettings },
+  };
+
+  // Mixed hidden BB-Gemini assignment on autonomy must NOT highlight Local preset
+  const mixedScreen = renderedComponent('./ServerStatus.svelte', deps, {}, {
+    loading: false, hasModelRegistry: true, modelConfigurationMode: 'environment',
+    llmBackend: { activeBackend: 'llama-cpp', llamaCpp: { configured: true, running: true, model: 'qwen3.5:9b', endpoint: 'http://127.0.0.1:8080' }, ollama: { installed: false, running: false, endpoint: 'http://127.0.0.1:11434' } },
+    backendAvailability: { llamaCpp: { available: true, running: true, active: true }, ollama: { available: false, running: false, active: false }, runpod: { available: false, configured: false, active: false }, bigBrother: { available: true, enabled: true, provider: 'gemini' }, remoteServer: { available: false, configured: false } },
+    modelRoles: { persona: { modelId: local9b.id }, orchestrator: { modelId: intentLora.id }, autonomy: { modelId: bbGemini.id } },
+    roleAssignments: { persona: local9b.id, orchestrator: intentLora.id, environmentActionSelector: taskLora.id, autonomy: bbGemini.id },
+    availableModels: [local9b, local08b, intentLora, taskLora, bbGemini, remoteModel],
+    modelCategories: { local: [local9b, local08b, intentLora, taskLora], remote: [remoteModel], bigBrother: [bbGemini] },
+  });
+  const mixedHtml = render(mixedScreen).body;
+  assert.doesNotMatch(mixedHtml, /bg-violet-600[^>]*>\s*Local\s*<\/button>/, 'Local preset must not highlight when autonomy uses BB-Gemini');
+
+  // Pure local assignments with llama-cpp activeBackend highlight Local and omit remote/BB choices
+  const pureLocalScreen = renderedComponent('./ServerStatus.svelte', deps, {}, {
+    loading: false, hasModelRegistry: true, modelConfigurationMode: 'environment',
+    llmBackend: { activeBackend: 'llama-cpp', llamaCpp: { configured: true, running: true, model: 'qwen3.5:9b', endpoint: 'http://127.0.0.1:8080' }, ollama: { installed: false, running: false, endpoint: 'http://127.0.0.1:11434' } },
+    backendAvailability: { llamaCpp: { available: true, running: true, active: true }, ollama: { available: false, running: false, active: false }, runpod: { available: false, configured: false, active: false }, bigBrother: { available: true, enabled: false, provider: 'gemini' }, remoteServer: { available: false, configured: false } },
+    modelRoles: { persona: { modelId: local9b.id }, orchestrator: { modelId: intentLora.id }, autonomy: { modelId: local9b.id }, lightweight: { modelId: local08b.id } },
+    roleAssignments: { persona: local9b.id, orchestrator: intentLora.id, environmentActionSelector: taskLora.id, autonomy: local9b.id, lightweight: local08b.id },
+    availableModels: [local9b, local08b, intentLora, taskLora, bbGemini, remoteModel],
+    modelCategories: { local: [local9b, local08b, intentLora, taskLora], remote: [remoteModel], bigBrother: [bbGemini] },
+  });
+  const pureLocalHtml = render(pureLocalScreen).body;
+  assert.match(pureLocalHtml, /bg-violet-600[^>]*>\s*Local\s*<\/button>/, 'Local preset highlights when all roles are local and Big Brother is disabled');
+  assert.doesNotMatch(pureLocalHtml, /Cloud 9B/, 'Remote models are excluded from dropdowns when Default Backend is local llama.cpp');
+  assert.doesNotMatch(pureLocalHtml, /BB-Gemini \(gemini-4-hydrogen-low\)/, 'Big Brother choices are excluded from dropdowns when local-only and Big Brother is disabled');
+
+  // Verify resolveLocalPresetModelId and saveVoiceQuickPref contracts
+  const calls: Array<{ url: string; method: string; body?: any }> = [];
+  const storage = new Map<string, string>();
+  const ui = editorFixture('ServerStatus', async (url, options) => {
+    const method = options?.method || 'GET';
+    const body = options?.body ? JSON.parse(String(options.body)) : undefined;
+    calls.push({ url, method, body });
+    if (url.startsWith('/api/voice-settings') && method === 'GET') {
+      return Response.json({ provider: 'kokoro', outputTarget: 'robot', speechDisabled: false });
+    }
+    return Response.json({ success: true });
+  }, {
+    MODEL_ROLE_OPTIONS: [],
+    buildModelRoleSections: () => [],
+    buildBaseModelChoices: () => [],
+    speechOutputState,
+    speechOutputSettings,
+    localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) },
+    window: new EventTarget(),
+  });
+  ui.run(`availableModels = ${JSON.stringify([local9b, local08b, intentLora, taskLora])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
+  assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'environment')"), intentLora.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('environmentActionSelector', 'environment')"), taskLora.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('lightweight', 'environment')"), local08b.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('autonomy', 'environment')"), local9b.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'dual')"), local9b.id);
+
+  await ui.run('loadVoicePreferences()');
+  assert.equal(ui.run('voiceOutputTarget'), 'body-control');
+  await ui.run("saveVoiceQuickPref({ outputTarget: 'off' })");
+  assert.equal(ui.run('voiceOutputTarget'), 'off');
+  assert.deepEqual(calls.find(c => c.url === '/api/voice-settings' && c.method === 'POST')?.body, { speechDisabled: true });
+  assert.ok(calls.some(c => c.url === '/api/tts-queue-interrupt' && c.body?.reason === 'speech-disabled'));
+  assert.deepEqual(JSON.parse(storage.get('chatPrefs')!), { speechDisabled: true });
+});

@@ -7,6 +7,7 @@
 
 import { EventEmitter } from 'node:events';
 import { audit } from '../audit.js';
+import { enqueueConnectedEnvironmentStops } from '../environment-interface/store.js';
 import { ensureQueueSystemStarted, getQueueManager } from '../queue/index.js';
 import type { AutonomyMode } from '../queue/types.js';
 import { isRobotAutonomyWorkItem, readRobotOperatorRuntimeState } from '../robot-operator.js';
@@ -87,14 +88,16 @@ export class ModeController extends EventEmitter {
       if (persist) {
         saveConfig({ ...config, autonomyMode: mode });
       }
-      audit({
-        category: 'system',
-        level: 'info',
-        event: 'active_operator_mode_changed',
-        actor: 'mode-controller',
-        details: { previousMode, newMode: mode },
-      });
-      this.emit('modeChanged', mode);
+      if (persist || previousMode !== mode) {
+        audit({
+          category: 'system',
+          level: 'info',
+          event: 'active_operator_mode_changed',
+          actor: 'mode-controller',
+          details: { previousMode, newMode: mode },
+        });
+        this.emit('modeChanged', mode);
+      }
     } finally {
       this.applying = false;
     }
@@ -113,7 +116,6 @@ export class ModeController extends EventEmitter {
     for (const task of manager.getAllTasks()) {
       if (task.source === 'autonomy') manager.cancel(task.id, 'Active Operator emergency stop');
     }
-    const { enqueueConnectedEnvironmentStops } = await import('../environment-interface/store.js');
     enqueueConnectedEnvironmentStops(
       username,
       options?.detach === true ? 'Active Operator servo PWM release' : 'Active Operator emergency stop',
@@ -146,7 +148,7 @@ export class ModeController extends EventEmitter {
       isExecuting: Boolean(currentTask),
       currentTask: currentTask || undefined,
       queueLength: manager.getAllTasks().length,
-      lastActivityAt: manager.getHistory()[0]?.completedAt || new Date().toISOString(),
+      lastActivityAt: manager.getHistory()[0]?.completedAt ?? null,
       health: runtimeHealthy ? 'healthy' as const : 'degraded' as const,
       healthMessage: !runtimeHealthy
         ? runtime?.mode === mode && runtime.lifecycle === 'failed'

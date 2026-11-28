@@ -1,83 +1,45 @@
 #!/usr/bin/env bash
-# Run this script with the user's active bash environment.
-
 set -euo pipefail
-# Stop on command errors, unset variables, and failed pipeline commands.
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Resolve the absolute directory containing this script.
-REPO_ROOT="$SCRIPT_DIR"
-# Treat the script directory as the MetaHuman repository root.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$REPO_ROOT"
 SERVER_ENTRY="$REPO_ROOT/apps/site/dist/server/entry.mjs"
 RUNTIME_CHECK="$REPO_ROOT/apps/site/dist/server/check-runtime.mjs"
-# Point to the prebuilt Astro/Node production server entrypoint.
 NODE_VERSION_FILE="$REPO_ROOT/.nvmrc"
-# Pin the supported Node.js line for interactive and desktop launches.
 NODE_VERSION_CHECK="$REPO_ROOT/scripts/check-node-runtime.mjs"
-# Keep the executable runtime check shared with pnpm installs and CI.
 LOG_DIR="$REPO_ROOT/logs"
-# Store general runtime logs under logs/.
 RUN_LOG_DIR="$LOG_DIR/run"
-# Store launcher and PID-style runtime logs under logs/run/.
 START_LOCK_FILE="$RUN_LOG_DIR/start.lock"
-# Prevent overlapping launcher instances with a kernel lock that survives PID namespaces.
-START_LOCK_FD=9
-# Keep the lock on a dedicated file descriptor for the lifetime of this launcher.
 SERVER_LOG="$LOG_DIR/server.log"
-# Mirror web server output into this file for the in-app service console.
+LAUNCHER_PID_FILE="$RUN_LOG_DIR/web-launcher.pid"
+
 STARTED=false
-# Track whether this script has started services and should clean them up.
 CLEANING_UP=false
-# Prevent the shutdown handler from running more than once.
 START_LOCK_HELD=false
-# Track whether this launcher owns the startup lock.
 APP_ONLY=false
 APP_RESTART=false
 WEB_PID=""
 SERVICES_PID=""
-LAUNCHER_PID_FILE="$RUN_LOG_DIR/web-launcher.pid"
+
 LAUNCH_MODE="${1:-}"
 case "$LAUNCH_MODE" in
   ""|--restart-app) ;;
-  --app-only) APP_ONLY=true ;;
-  *) echo "Usage: ./start.sh [--app-only|--restart-app]" >&2; exit 2 ;;
+  *) echo "Usage: ./start.sh [--restart-app]" >&2; exit 2 ;;
 esac
 
 RED='\033[0;31m'
-# Terminal color for errors.
 GREEN='\033[0;32m'
-# Terminal color for success/status messages.
 YELLOW='\033[1;33m'
-# Terminal color for warnings.
 BLUE='\033[0;34m'
-# Terminal color for the startup banner.
 NC='\033[0m'
-# Reset terminal color.
 
-print_status() {
-  # Print a successful status line.
-  echo -e "${GREEN}✓${NC} $1"
-}
-
-print_warning() {
-  # Print a warning status line.
-  echo -e "${YELLOW}!${NC} $1"
-}
-
-print_error() {
-  # Print an error status line.
-  echo -e "${RED}✗${NC} $1"
-}
-
-command_exists() {
-  # Return success when the named executable is available on PATH.
-  command -v "$1" >/dev/null 2>&1
-}
+print_status()  { echo -e "${GREEN}✓${NC} $1"; }
+print_warning() { echo -e "${YELLOW}!${NC} $1"; }
+print_error()   { echo -e "${RED}✗${NC} $1"; }
+command_exists() { command -v "$1" >/dev/null 2>&1; }
 
 append_csv_setting() {
-  local current="$1"
-  local value="$2"
-
+  local current="$1" value="$2"
   case ",$current," in
     *,"$value",*) printf '%s' "$current" ;;
     *,) printf '%s' "$value" ;;
@@ -131,8 +93,7 @@ activate_repo_node_runtime() {
   local nvm_dir="${NVM_DIR:-$HOME/.nvm}"
   local requested_version=""
 
-  if command_exists node && node "$NODE_VERSION_CHECK" --quiet >/dev/null 2>&1; then
-    node "$NODE_VERSION_CHECK"
+  if command_exists node && node "$NODE_VERSION_CHECK" 2>/dev/null; then
     return
   fi
 
@@ -166,89 +127,61 @@ activate_repo_node_runtime() {
   fi
 
   hash -r
-  if ! node "$NODE_VERSION_CHECK"; then
-    exit 1
-  fi
+  node "$NODE_VERSION_CHECK"
 }
 
 process_command() {
-  local pid="$1"
-
-  if [ -r "/proc/$pid/cmdline" ]; then
-    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true
+  if [ -r "/proc/$1/cmdline" ]; then
+    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
   fi
 }
 
-process_cwd() {
-  local pid="$1"
-
-  readlink "/proc/$pid/cwd" 2>/dev/null || true
-}
-
 is_repo_process() {
-  local pid="$1"
-  local cmd=""
-  local cwd=""
-
+  local pid="$1" cmd="" cwd=""
   [ "$pid" != "$$" ] || return 1
-
   cmd="$(process_command "$pid")"
-  cwd="$(process_cwd "$pid")"
-
-  case "$cmd" in
-    *"$REPO_ROOT"*) return 0 ;;
-  esac
-
-  case "$cwd" in
-    "$REPO_ROOT"|"$REPO_ROOT"/*) return 0 ;;
-  esac
-
+  cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+  case "$cmd" in *"$REPO_ROOT"*) return 0 ;; esac
+  case "$cwd" in "$REPO_ROOT"|"$REPO_ROOT"/*) return 0 ;; esac
   return 1
 }
 
 release_start_lock() {
   if [ "$START_LOCK_HELD" != true ]; then
-    return
+    return 0
   fi
-
-  flock -u "$START_LOCK_FD" 2>/dev/null || true
+  flock -u 9 2>/dev/null || true
   exec 9>&-
   START_LOCK_HELD=false
+  return 0
 }
 
 acquire_start_lock() {
-  local legacy_pid=""
-
   if ! command_exists flock; then
     print_error "The flock command is required for safe MetaHuman startup locking"
     exit 1
   fi
-
-  # Migrate the older PID-directory lock only after the HTTP preflight has
-  # established that no MetaHuman web server is responding.
-  if [ -d "$START_LOCK_FILE" ]; then
-    legacy_pid="$(cat "$START_LOCK_FILE/pid" 2>/dev/null || true)"
-    if [ -n "$legacy_pid" ]; then
-      print_warning "Removing legacy MetaHuman startup lock (recorded PID $legacy_pid)"
-    else
-      print_warning "Removing legacy MetaHuman startup lock"
-    fi
-    rm -f "$START_LOCK_FILE/pid"
-    if ! rmdir "$START_LOCK_FILE" 2>/dev/null; then
-      print_error "Legacy startup lock contains unexpected files: $START_LOCK_FILE"
-      exit 1
-    fi
-  fi
-
   exec 9>"$START_LOCK_FILE"
-  if ! flock -n "$START_LOCK_FD"; then
+  if ! flock -n 9; then
     exec 9>&-
     print_error "Another MetaHuman OS launcher is starting or running"
     print_warning "Use ./stop.sh before starting another MetaHuman OS launcher"
     exit 1
   fi
-
   START_LOCK_HELD=true
+}
+
+check_port_available() {
+  if command_exists lsof && lsof -n -i ":$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    print_error "Port $PORT is already in use"
+    lsof -n -i ":$PORT" -sTCP:LISTEN
+    print_warning "Use ./stop.sh if MetaHuman OS is already running"
+    exit 1
+  elif command_exists curl && curl --max-time 2 --silent --output /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null; then
+    print_error "MetaHuman OS is already responding on port $PORT"
+    print_warning "Use ./stop.sh before starting another server"
+    exit 1
+  fi
 }
 
 verify_site_runtime() {
@@ -261,32 +194,38 @@ verify_site_runtime() {
 }
 
 cleanup() {
-  if [ "$STARTED" != true ] || [ "$CLEANING_UP" = true ]; then
-    release_start_lock
-    return
-  fi
-  CLEANING_UP=true
-  trap '' INT TERM HUP USR2
-  if [ -n "${SERVICES_PID:-}" ]; then
-    local child
-    for child in $(jobs -pr); do
-      if [ "$child" = "$SERVICES_PID" ]; then kill -TERM "$child" 2>/dev/null || true; fi
-    done
-    wait "$SERVICES_PID" 2>/dev/null || true
-  fi
-  if [ -n "${WEB_PID:-}" ]; then
-    kill -TERM "$WEB_PID" 2>/dev/null || true
-    wait "$WEB_PID" 2>/dev/null || true
-  fi
-  if [ -n "${LAUNCHER_PID_FILE:-}" ]; then rm -f "$LAUNCHER_PID_FILE"; fi
-  if [ "${APP_ONLY:-false}" = true ]; then
-    print_status "MetaHuman application stopped; background services unchanged"
-  elif "$REPO_ROOT/stop.sh" --services-only >> "$RUN_LOG_DIR/startup-shutdown.log" 2>&1; then
-    print_status "MetaHuman services stopped"
-  else
-    print_warning "Some MetaHuman services failed to stop. See $RUN_LOG_DIR/startup-shutdown.log"
+  local exit_code=$?
+  set +e
+  if [ "$STARTED" = true ] && [ "$CLEANING_UP" != true ]; then
+    CLEANING_UP=true
+    trap '' INT TERM HUP USR2
+    if [ -n "${SERVICES_PID:-}" ]; then
+      local child
+      for child in $(jobs -pr); do
+        if [ "$child" = "$SERVICES_PID" ]; then kill -TERM "$child" 2>/dev/null || true; fi
+      done
+      wait "$SERVICES_PID" 2>/dev/null || true
+    fi
+    if [ -n "${WEB_PID:-}" ]; then
+      kill -TERM "$WEB_PID" 2>/dev/null || true
+      wait "$WEB_PID" 2>/dev/null || true
+    fi
+    if [ -n "${LAUNCHER_PID_FILE:-}" ]; then rm -f "$LAUNCHER_PID_FILE"; fi
+    if [ "${APP_ONLY:-false}" = true ]; then
+      print_status "MetaHuman application stopped; background services unchanged"
+    elif "$REPO_ROOT/stop.sh" --services-only >> "$RUN_LOG_DIR/startup-shutdown.log" 2>&1; then
+      print_status "MetaHuman services stopped"
+    else
+      print_warning "Some MetaHuman services failed to stop. See $RUN_LOG_DIR/startup-shutdown.log"
+    fi
   fi
   release_start_lock
+  if [ "$exit_code" -ne 0 ] && [ "$exit_code" -ne 130 ] && [ "$exit_code" -ne 143 ] \
+    && [ "${SIGNAL_EXIT:-false}" != true ] && [ "${SHLVL:-2}" -le 1 ] \
+    && [ -t 0 ] && [ -t 1 ] && [ "${LAUNCH_MODE:-}" != "--restart-app" ]; then
+    echo
+    read -r -p "MetaHuman OS exited with status $exit_code. Press Enter to close..." _ || true
+  fi
 }
 
 start_background_services() {
@@ -309,7 +248,6 @@ run_web_server() {
     status=0
     wait "$WEB_PID" || status=$?
     if [ "$APP_RESTART" != true ]; then return "$status"; fi
-    # A trapped signal interrupts wait before the terminated child is reaped.
     wait "$WEB_PID" 2>/dev/null || true
     WEB_PID=""
     print_status "Restarting application; background services unchanged"
@@ -317,16 +255,17 @@ run_web_server() {
 }
 
 trap cleanup EXIT
-# Run cleanup when the shell exits normally or because the web server exits.
-trap 'cleanup; exit 130' INT
-# Run cleanup on Ctrl+C and exit with the conventional interrupt code.
-trap 'cleanup; exit 143' TERM HUP
-# Run cleanup on termination/hangup and exit with a signal-style code.
+trap 'SIGNAL_EXIT=true; cleanup; exit 130' INT
+trap 'SIGNAL_EXIT=true; cleanup; exit 143' TERM HUP
 trap request_app_restart USR1
-# Full stop owns service shutdown; this signal only releases the application.
-trap 'APP_ONLY=true; cleanup; exit 0' USR2
+# stop.sh sends USR2 so the launcher stops the web child without duplicating service shutdown.
+trap 'APP_ONLY=true; SIGNAL_EXIT=true; cleanup; exit 0' USR2
 
 if [ "$LAUNCH_MODE" = --restart-app ]; then
+  if [ ! -r "$LAUNCHER_PID_FILE" ]; then
+    print_error "MetaHuman OS launcher is not running (missing $LAUNCHER_PID_FILE)"
+    exit 1
+  fi
   launcher_pid="$(cat "$LAUNCHER_PID_FILE")"
   if ! is_repo_process "$launcher_pid" || [[ "$(process_command "$launcher_pid")" != *start.sh* ]]; then
     print_error "No repository launcher owns the saved application PID"
@@ -338,97 +277,43 @@ if [ "$LAUNCH_MODE" = --restart-app ]; then
 fi
 
 echo -e "${BLUE}================================${NC}"
-# Print banner top border.
 echo -e "${BLUE}  MetaHuman OS                  ${NC}"
-# Print banner title.
 echo -e "${BLUE}================================${NC}"
-# Print banner bottom border.
 echo
-# Add a blank line after the banner.
 
-START_CONFIG_FILE="$REPO_ROOT/.start-config"
-# Optional local startup preferences live here.
-if [ -f "$START_CONFIG_FILE" ]; then
-  # Only load the local startup config when it exists.
-  # shellcheck disable=SC1090
-  source "$START_CONFIG_FILE"
-  # Import local shell variables from .start-config.
-fi
-
-ENV_FILE="$REPO_ROOT/.env"
-# Main environment variables live here.
-if [ -f "$ENV_FILE" ]; then
-  # Only load .env when it exists.
+if [ -f "$REPO_ROOT/.env" ]; then
   set -a
-  # Automatically export sourced variables to child processes.
   # shellcheck disable=SC1090
-  source "$ENV_FILE"
-  # Import environment variables for the server and services.
+  source "$REPO_ROOT/.env"
   set +a
-  # Stop auto-exporting newly assigned variables.
 fi
 
 export PORT="${PORT:-4321}"
-# Resolve the web port before lock and listener checks.
 
 activate_repo_node_runtime
-# Never let a desktop or non-interactive launch fall back to an unsupported system Node.
 
 if ! command_exists pnpm; then
-  # Full-system launchers call the workspace CLI, so pnpm is required even when
-  # the prebuilt web entrypoint itself can run with node alone.
   print_error "pnpm is required to start MetaHuman OS background services"
   print_warning "Enable the repository-pinned pnpm release with: corepack enable pnpm"
   exit 1
 fi
 
 mkdir -p "$LOG_DIR" "$RUN_LOG_DIR"
-# Ensure log folders exist before background launchers or cleanup write logs.
-
-if command_exists curl && curl --max-time 2 --silent --show-error --output /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null; then
-  # A direct HTTP response is more reliable than lsof in constrained runtimes.
-  print_error "MetaHuman OS is already responding on port $PORT"
-  print_warning "Use ./stop.sh before starting another server"
-  exit 1
-fi
-
 acquire_start_lock
-# Refuse overlapping launcher instances before starting background services.
-
+check_port_available
 verify_site_runtime
-# The compiled validator and source workers must agree before either starts.
-
-if command_exists lsof && lsof -n -i ":$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-  # Refuse to start if another process already owns the web port.
-  print_error "Port $PORT is already in use"
-  lsof -n -i ":$PORT" -sTCP:LISTEN
-  # Show the process currently listening on the web port.
-  exit 1
-fi
-
 configure_exposure_mode
-# Resolve the request boundary before background services and the web server
-# inherit their environment. Tunnel-derived sharing remains loopback-bound.
 
 STARTED=true
-if [ "$APP_ONLY" != true ]; then
-  print_status "Starting background services"
-  start_background_services
-fi
+print_status "Starting background services"
+start_background_services
 printf '%s\n' "$$" > "$LAUNCHER_PID_FILE"
-# Mark that cleanup should run when this launcher exits.
 
 print_status "Starting web server"
-# Announce the foreground web server.
 print_status "Exposure mode: $MH_EXPOSURE_MODE"
 print_status "Web interface: http://localhost:$PORT"
-# Show the URL without opening a browser automatically.
 print_warning "Use ./stop.sh to stop MetaHuman services"
-# Tell the operator how to stop everything if not using Ctrl+C.
 echo
-# Add a blank line before server output begins.
 
 cd "$REPO_ROOT/apps/site"
-# Run the server from the site package directory.
 run_web_server
-# Start the web server in the foreground and mirror output to logs/server.log.

@@ -412,7 +412,51 @@ Consider:
       options: {
         enableThinking: properties?.enableThinking === true,
         temperature,
-        responseFormat: 'json',
+        format: 'json',
+        jsonSchema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['steps', 'estimatedRisk', 'operatorGoal'],
+          properties: {
+            goalType: { type: 'string', enum: ['one_time', 'recurring', 'long_running'] },
+            completionCriteria: { type: 'string' },
+            milestones: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['title'],
+                properties: {
+                  order: { type: 'number' },
+                  title: { type: 'string' },
+                  description: { type: 'string' },
+                },
+              },
+            },
+            steps: {
+              type: 'array',
+              minItems: 1,
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['action', 'expectedOutcome', 'risk'],
+                properties: {
+                  order: { type: 'number' },
+                  action: { type: 'string' },
+                  executionTarget: { type: 'string', enum: ['operator', 'robot'] },
+                  skill: { type: 'string' },
+                  inputs: { type: 'object' },
+                  expectedOutcome: { type: 'string' },
+                  risk: { type: 'string', enum: ['none', 'low', 'medium', 'high', 'critical'] },
+                  requiresApproval: { type: 'boolean' },
+                },
+              },
+            },
+            estimatedRisk: { type: 'string', enum: ['none', 'low', 'medium', 'high', 'critical'] },
+            requiredSkills: { type: 'array', items: { type: 'string' } },
+            operatorGoal: { type: 'string' },
+          },
+        },
       },
     });
 

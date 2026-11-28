@@ -60,3 +60,20 @@ test('first release preserves an existing directory build', async () => {
       'previous layout');
   });
 });
+
+test('subsequent releases prune old directories while retaining the latest builds', async () => {
+  await fixture(async site => {
+    const built = [];
+    for (let i = 0; i < 5; i += 1) {
+      built.push(await buildRelease(site, outDir => compile(outDir, `release-${i}`), { maxRetained: 3 }));
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    const { readdir } = await import('node:fs/promises');
+    const remaining = await readdir(path.join(site, 'build/releases'));
+    assert.equal(remaining.length, 3);
+    assert.equal(await realpath(path.join(site, 'dist')), built[4]);
+    for (const kept of built.slice(-3)) {
+      assert.ok(remaining.includes(path.basename(kept)), `expected ${kept} to be retained`);
+    }
+  });
+});

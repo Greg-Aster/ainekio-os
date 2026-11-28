@@ -94,7 +94,20 @@ function variationsForInstruction(source: SpecialistCase, instructionIndex: numb
     : ['clean', 'reordered']
 }
 
-export async function buildDevelopmentRecords(selected: SpecialistCase[] = DEVELOPMENT_CASES): Promise<ActionSelectorTrainingRecord[]> {
+export const PROMPT_DISTILLED_SPECIALIST_HEADERS = {
+  'intent': 'Role: environment_intent_specialist',
+  'autonomy-context': 'Role: autonomy_context_specialist',
+  'task': 'Role: environment_task_specialist',
+} as const
+
+export interface BuildRecordsOptions {
+  promptDistill?: boolean
+}
+
+export async function buildDevelopmentRecords(
+  selected: SpecialistCase[] = DEVELOPMENT_CASES,
+  options: BuildRecordsOptions = {},
+): Promise<ActionSelectorTrainingRecord[]> {
   const properties = await loadGraphProperties()
   const autonomyProperties = await loadGraphProperties('autonomy')
   const autonomyGraph = JSON.parse(await readFile(resolve(REPOSITORY_ROOT, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'), 'utf8'))
@@ -145,7 +158,11 @@ export async function buildDevelopmentRecords(selected: SpecialistCase[] = DEVEL
       let system: string, user: string, jsonSchema: Record<string, unknown>
       if (source.specialist === 'intent') {
         const selector = source.outputContract === 'autonomy-context' ? contextSelector : graphProperties['intent-orchestrator']
-        system = selector.systemPrompt
+        system = options.promptDistill
+          ? (source.outputContract === 'autonomy-context'
+              ? PROMPT_DISTILLED_SPECIALIST_HEADERS['autonomy-context']
+              : PROMPT_DISTILLED_SPECIALIST_HEADERS.intent)
+          : selector.systemPrompt
         user = selector.userPromptTemplate.replace('{{userMessage}}', instruction).replace('{{suppliedContext}}', '{}')
         jsonSchema = source.outputContract === 'autonomy-context' ? AUTONOMY_CONTEXT_JSON_SCHEMA : ENVIRONMENT_REQUEST_INTENT_JSON_SCHEMA
       } else {
@@ -153,7 +170,9 @@ export async function buildDevelopmentRecords(selected: SpecialistCase[] = DEVEL
           ? { plannerDecision: { ...inputs.plannerDecision, instruction, decidedAt: TIME } }
           : { userInstruction: instruction }
         const result = await builder.execute({ ...inputs, ...instructionInput, routingAnalysis: selectedRoutes }, {
-          currentTime: TIME, environmentTaskEvidence: structuredClone(source.taskEvidence),
+          currentTime: TIME,
+          environmentTaskEvidence: structuredClone(source.taskEvidence),
+          ...(options.promptDistill ? { promptDistilledSpecialist: true } : {}),
         } as never, graphProperties['3'])
         system = result.messages[0].content
         user = result.messages[1].content
@@ -229,11 +248,12 @@ export async function buildDevelopmentManifest(records: ActionSelectorTrainingRe
     priorOneShotCompletedAt: receipt.completedAt, priorLockedCasesUsed: false, profileDataUsed: false,
   }
 }
-export async function main(): Promise<void> {
+export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
+  const promptDistill = argv.includes('--prompt-distill')
   const { lock } = await loadPriorEvaluationEvidence()
-  const records = await buildDevelopmentRecords()
-  const evaluation = await buildDevelopmentRecords(EVALUATION_CASES)
-  const regression = await buildDevelopmentRecords(REGRESSION_CASES)
+  const records = await buildDevelopmentRecords(DEVELOPMENT_CASES, { promptDistill })
+  const evaluation = await buildDevelopmentRecords(EVALUATION_CASES, { promptDistill })
+  const regression = await buildDevelopmentRecords(REGRESSION_CASES, { promptDistill })
   const errors = [...validateDevelopmentRecords(regression, REGRESSION_CASES, lock.caseIds), ...validateDevelopmentRecords(records, DEVELOPMENT_CASES, lock.caseIds), ...validateDevelopmentRecords(evaluation, EVALUATION_CASES, lock.caseIds)]
   if (errors.length) throw new Error(errors.join('\n'))
   await mkdir(ACTION_SELECTOR_DIRECTORY, { recursive: true })

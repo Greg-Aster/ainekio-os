@@ -1,4 +1,3 @@
-#!/usr/bin/env tsx
 /**
  * Maintenance Service
  *
@@ -38,8 +37,11 @@ export async function run() {
   let lock;
   try {
     lock = acquireLock('service-maintenance', { exitOnSignal: false });
-  } catch {
-    throw new Error('Another maintenance-service instance is already running');
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Lock already held:')) {
+      throw new Error('Another maintenance-service instance is already running');
+    }
+    throw error;
   }
 
   initGlobalLogger(SERVICE_ID);

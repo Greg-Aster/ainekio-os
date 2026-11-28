@@ -86,7 +86,7 @@ test('a failed Boredom Movement stimulus capture returns to its autonomy graph f
           cycleId: 'boredom-failed-capture',
           step: 1,
           triggerSource: 'autonomy',
-          requestedBy: 'boredom-movement',
+          requestedBy: 'robot-autonomy-controller',
           graph: 'environment',
           instruction: 'Choose a contextually relevant boredom response.',
         },

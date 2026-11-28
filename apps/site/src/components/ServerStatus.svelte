@@ -27,6 +27,11 @@
     type RemoteSyncConfig,
     type RemoteSyncProgress,
   } from '../lib/client/profile-sync';
+  import {
+    speechOutputState,
+    speechOutputSettings,
+    type SpeechOutputState,
+  } from '../lib/client/assistant-speech-preference';
 
   interface ServerInfo {
     name: string;
@@ -152,7 +157,7 @@
   let actionInProgress: string | null = null;
   let voiceActions: Record<string, boolean> = {};
   let voiceRemoteUrlInputs: Record<string, string> = {};
-  let voiceOutputTarget: 'browser' | 'robot' | 'off' = 'browser';
+  let voiceOutputTarget: SpeechOutputState = 'browser';
   let voiceTtsProvider: 'kokoro' | 'piper' = 'kokoro';
   let voicePrefsLoaded = false;
   let savingVoicePref = false;
@@ -684,18 +689,19 @@
       || (Array.isArray(model.roles) && model.roles.length > 0 && model.roles.every(r => r === 'embedder'));
   }
 
-  function resolveLocalPresetModelId(role: string): string | undefined {
+  function resolveLocalPresetModelId(role: string, targetMode: ModelConfigurationMode = modelConfigurationMode): string | undefined {
     if (role === 'embedder') {
       return availableModels.find(m => m.id === 'default.embedder')?.id;
     }
-    if (modelConfigurationMode === 'environment') {
+    if (targetMode === 'environment' || targetMode === 'agent') {
       if (role === 'orchestrator') {
         const intentLoras = availableModels.filter(
           m => m.provider === 'llama-cpp'
             && m.model === 'environment-0.8b-base'
             && (m.metadata?.specialist === 'intent' || m.metadata?.specialist === 'intent_router')
         );
-        const preferredIntent = intentLoras.find(m => m.id === 'llama-cpp-lora.86fc14e504119252') ?? intentLoras.at(-1);
+        const preferredIntent = intentLoras.filter(m => m.metadata?.promptDistilled === true || m.options?.promptDistilled === true).at(-1)
+          ?? intentLoras.at(-1);
         if (preferredIntent) return preferredIntent.id;
       }
       if (role === 'environmentActionSelector') {
@@ -704,9 +710,19 @@
             && m.model === 'environment-0.8b-base'
             && (m.metadata?.specialist === 'task' || m.metadata?.specialist === 'task_action')
         );
-        const preferredAction = actionLoras.find(m => m.id === 'llama-cpp-lora.701a50434e0383db') ?? actionLoras.at(-1);
+        const preferredAction = actionLoras.filter(m => m.metadata?.promptDistilled === true || m.options?.promptDistilled === true).at(-1)
+          ?? actionLoras.at(-1);
         if (preferredAction) return preferredAction.id;
       }
+    }
+    if (role === 'lightweight') {
+      const fastBase = modelCategories.local.find(
+        m => m.provider === 'llama-cpp'
+          && !isEmbedderOnlyModel(m)
+          && !(m.adapters?.length || m.options?.lora?.length)
+          && m.model === 'environment-0.8b-base'
+      );
+      if (fastBase) return fastBase.id;
     }
     const qwen9b = modelCategories.local.find(
       m => m.provider === 'llama-cpp'
@@ -744,7 +760,27 @@
     modelConfigurationNotice = '';
     try {
       const hybridRemoteTarget = preset === 'hybrid' ? resolveRemotePresetModelId() : undefined;
-      if (preset === 'bb-codex' || preset === 'bb-gemini' || hybridRemoteTarget === 'big-brother.gemini') {
+      if (preset === 'local') {
+        if (llmBackend && llmBackend.activeBackend === 'remote') {
+          await apiFetch('/api/llm-backend/config', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ activeBackend: 'llama-cpp', preferredLocalBackend: 'llama-cpp' }),
+          });
+        }
+        await apiFetch('/api/big-brother-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false }),
+        });
+        if (bigBrother?.sessionOpen) {
+          await apiFetch('/api/big-brother-status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'stop' }),
+          });
+        }
+      } else if (preset === 'bb-codex' || preset === 'bb-gemini' || hybridRemoteTarget === 'big-brother.gemini') {
         const bbPayload = preset === 'bb-codex'
           ? { enabled: true, provider: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'low' }
           : { enabled: true, provider: 'gemini', model: 'gemini-4-hydrogen-low', reasoningEffort: 'low' };
@@ -759,54 +795,80 @@
         }
       }
 
-      const allSectionRoles = modelRoleSections.flatMap(section => section.roles.map(r => r.role));
       const targetRoles = Array.from(new Set([
-        ...allSectionRoles,
-        'persona',
-        'orchestrator',
-        'autonomy',
-        'lightweight',
-        ...(mode === 'environment' ? ['environmentActionSelector', 'environmentVision'] : []),
+        ...CONFIGURABLE_MODEL_ROLES,
+        ...modelRoleSections.flatMap(section => section.roles.map(r => r.role)),
       ])).filter(role => role !== 'embedder');
 
-      const fastEdgeRoles = new Set(['orchestrator', 'environmentActionSelector']);
+      const fastEdgeRoles = new Set(['orchestrator', 'environmentActionSelector', 'lightweight']);
 
-      for (const role of targetRoles) {
-        let targetModelId: string | undefined;
-        if (preset === 'local') {
-          targetModelId = resolveLocalPresetModelId(role);
-        } else if (preset === 'hybrid') {
-          targetModelId = fastEdgeRoles.has(role)
-            ? resolveLocalPresetModelId(role)
-            : (hybridRemoteTarget || resolveLocalPresetModelId(role));
-        } else if (preset === 'bb-codex') {
-          targetModelId = 'big-brother.codex';
-        } else {
-          targetModelId = 'big-brother.gemini';
+      if (preset === 'local') {
+        for (const role of targetRoles) {
+          const defaultModelId = resolveLocalPresetModelId(role, 'dual');
+          if (!defaultModelId) continue;
+          const response = await apiFetch('/api/model-registry', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role, modelId: defaultModelId }),
+          });
+          const result = await response.json();
+          if (!response.ok || !result.success) {
+            throw new Error(result.error || `Failed to assign default ${role}`);
+          }
         }
-        if (!targetModelId || roleAssignments[role] === targetModelId) continue;
-        const response = await apiFetch('/api/model-registry', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ role, modelId: targetModelId, cognitiveMode: mode }),
-        });
-        const result = await response.json();
-        if (!response.ok || !result.success) {
-          throw new Error(result.error || `Failed to assign ${role}`);
+        for (const modeOption of MODEL_CONFIGURATION_MODES) {
+          for (const role of targetRoles) {
+            const targetModelId = resolveLocalPresetModelId(role, modeOption.id);
+            if (!targetModelId) continue;
+            const response = await apiFetch('/api/model-registry', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ role, modelId: targetModelId, cognitiveMode: modeOption.id }),
+            });
+            const result = await response.json();
+            if (!response.ok || !result.success) {
+              throw new Error(result.error || `Failed to assign ${role} for ${modeOption.id}`);
+            }
+          }
+        }
+      } else {
+        for (const role of targetRoles) {
+          let targetModelId: string | undefined;
+          if (preset === 'hybrid') {
+            targetModelId = fastEdgeRoles.has(role)
+              ? resolveLocalPresetModelId(role, mode)
+              : (hybridRemoteTarget || resolveLocalPresetModelId(role, mode));
+          } else if (preset === 'bb-codex') {
+            targetModelId = 'big-brother.codex';
+          } else {
+            targetModelId = 'big-brother.gemini';
+          }
+          if (!targetModelId || roleAssignments[role] === targetModelId) continue;
+          const response = await apiFetch('/api/model-registry', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role, modelId: targetModelId, cognitiveMode: mode }),
+          });
+          const result = await response.json();
+          if (!response.ok || !result.success) {
+            throw new Error(result.error || `Failed to assign ${role}`);
+          }
         }
       }
 
       loraEnabled = {};
       const presetLabel = preset === 'local'
-        ? 'Local'
+        ? 'Local (all cognitive modes)'
         : preset === 'hybrid'
           ? 'Hybrid (0.8B Edge + BB-Gemini ACP)'
           : preset === 'bb-codex'
             ? 'BB-Codex'
             : 'BB-Gemini';
-      modelConfigurationNotice = `${presetLabel} preset loaded for ${MODEL_CONFIGURATION_MODES.find(item => item.id === mode)?.label || mode}.`;
+      modelConfigurationNotice = preset === 'local'
+        ? 'Local preset applied across all cognitive modes; Big Brother escalation disabled.'
+        : `${presetLabel} preset loaded for ${MODEL_CONFIGURATION_MODES.find(item => item.id === mode)?.label || mode}.`;
       statusRefreshTrigger.update(n => n + 1);
-      await loadModelRegistry(mode);
+      await Promise.all([fetchServerStatus(), loadModelRegistry(mode)]);
     } catch (error) {
       console.error('Error applying model preset:', error);
       modelConfigurationError = (error as Error).message;
@@ -1046,26 +1108,52 @@
       if (!response.ok) return;
       const data = await response.json();
       if (current.signal.aborted) return;
-      if (data.tts?.outputTarget) voiceOutputTarget = data.tts.outputTarget;
-      if (data.tts?.provider) voiceTtsProvider = data.tts.provider;
+      voiceOutputTarget = speechOutputState(data);
+      if (data.provider === 'kokoro' || data.provider === 'piper') voiceTtsProvider = data.provider;
       voicePrefsLoaded = true;
     } catch {
       // Non-fatal in sidebar widget
     }
   }
 
-  async function saveVoiceQuickPref(patch: { outputTarget?: 'browser' | 'robot' | 'off'; provider?: 'kokoro' | 'piper' }) {
+  async function saveVoiceQuickPref(patch: { outputTarget?: SpeechOutputState; provider?: 'kokoro' | 'piper' }) {
     if (savingVoicePref) return;
     savingVoicePref = true;
     try {
+      const payload: Record<string, unknown> = {};
+      if (patch.outputTarget) {
+        Object.assign(payload, speechOutputSettings(patch.outputTarget));
+      }
+      if (patch.provider) {
+        payload.provider = patch.provider;
+      }
       const response = await apiFetch('/api/voice-settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
+        body: JSON.stringify(payload),
       });
       if (response.ok) {
-        if (patch.outputTarget) voiceOutputTarget = patch.outputTarget;
+        if (patch.outputTarget) {
+          voiceOutputTarget = patch.outputTarget;
+          try {
+            const raw = localStorage.getItem('chatPrefs');
+            const prefs = raw ? JSON.parse(raw) : {};
+            delete prefs.ttsEnabled;
+            prefs.speechDisabled = patch.outputTarget === 'off';
+            localStorage.setItem('chatPrefs', JSON.stringify(prefs));
+          } catch {}
+          if (patch.outputTarget === 'off') {
+            await apiFetch('/api/tts-queue-interrupt', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ reason: 'speech-disabled' }),
+            }).catch(() => {});
+          }
+        }
         if (patch.provider) voiceTtsProvider = patch.provider;
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('voice-settings-updated'));
+        }
       }
     } catch (error) {
       console.error('Failed to update voice preference:', error);
@@ -1228,6 +1316,7 @@
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('backend-changed', fetchServerStatus);
+      window.addEventListener('voice-settings-updated', loadVoicePreferences);
     }
     return () => {
       closed = true;
@@ -1242,31 +1331,31 @@
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (typeof window !== 'undefined') {
         window.removeEventListener('backend-changed', fetchServerStatus);
+        window.removeEventListener('voice-settings-updated', loadVoicePreferences);
       }
     };
   });
 
   $: discoveredModels = ($statusStore?.data?.systemHealth?.cloudModels || []) as AvailableModel[];
+  $: isLocalOnlyBackend = llmBackend?.activeBackend === 'llama-cpp' || llmBackend?.activeBackend === 'ollama';
   $: bigBrotherDropdownModels = modelCategories.bigBrother.filter(
     model => model.id !== 'big-brother.configured'
       || Object.values(roleAssignments).includes('big-brother.configured')
   );
   $: baseModelChoices = buildBaseModelChoices([
-    ...discoveredModels,
+    ...(isLocalOnlyBackend ? [] : discoveredModels),
     ...modelCategories.local,
-    ...modelCategories.remote,
-    ...bigBrotherDropdownModels,
+    ...(isLocalOnlyBackend ? [] : modelCategories.remote),
+    ...(isLocalOnlyBackend && !backendAvailability.bigBrother.enabled ? [] : bigBrotherDropdownModels),
     ...Object.values(roleAssignments).flatMap(id => {
       const model = findAssignedModel(id);
       return model ? [model] : [];
     }),
   ]);
   $: activePreset = (() => {
-    const checkRoles = [
-      'persona',
-      'orchestrator',
-      ...(modelConfigurationMode === 'environment' ? ['environmentActionSelector'] : []),
-    ].filter(role => Boolean(roleAssignments[role]));
+    const checkRoles = CONFIGURABLE_MODEL_ROLES.filter(
+      role => role !== 'embedder' && Boolean(roleAssignments[role])
+    );
     if (checkRoles.length === 0) return 'custom';
     const assigned = checkRoles.map(role => roleAssignments[role]);
     if (assigned.every(id => id === 'big-brother.codex' || (id === 'big-brother.configured' && backendAvailability.bigBrother.provider === 'codex'))) {
@@ -1284,10 +1373,10 @@
         ? (!isEmbedderOnlyModel(m) && (m.provider === 'llama-cpp' || m.provider === 'ollama' || m.provider === 'local'))
         : !id.startsWith('big-brother.') && !id.startsWith('remote-server:') && !id.startsWith('gemini.');
     };
-    if (assigned.every(isLocalModel)) {
+    if (assigned.every(isLocalModel) && !backendAvailability.bigBrother.enabled) {
       return 'local';
     }
-    if (roleAssignments.orchestrator && isLocalModel(roleAssignments.orchestrator) && roleAssignments.persona && !isLocalModel(roleAssignments.persona)) {
+    if (roleAssignments.orchestrator && isLocalModel(roleAssignments.orchestrator) && assigned.some(id => !isLocalModel(id))) {
       return 'hybrid';
     }
     return 'custom';
@@ -1772,14 +1861,14 @@
               <div class="flex gap-1 bg-black/5 dark:bg-white/5 p-0.5 rounded">
                 {#each [
                   { id: 'browser', label: 'Browser' },
-                  { id: 'robot', label: 'Body (Q6A)' },
+                  { id: 'body-control', label: 'Body Control' },
                   { id: 'off', label: 'Off' },
                 ] as dest (dest.id)}
                   <button
                     type="button"
                     class="px-2 py-0.5 rounded text-[0.65rem] font-semibold border-0 cursor-pointer {voiceOutputTarget === dest.id ? 'bg-violet-600 text-white' : 'bg-transparent text-gray-600 dark:text-gray-300'}"
                     disabled={savingVoicePref}
-                    on:click={() => saveVoiceQuickPref({ outputTarget: dest.id as 'browser' | 'robot' | 'off' })}
+                    on:click={() => saveVoiceQuickPref({ outputTarget: dest.id as SpeechOutputState })}
                   >
                     {dest.label}
                   </button>

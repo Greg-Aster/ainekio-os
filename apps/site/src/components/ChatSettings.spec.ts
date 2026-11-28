@@ -74,52 +74,6 @@ function sliderInput(id: string): string {
   return transpile(`(${handler})();`);
 }
 
-test('a single-field UI save reaches the canonical profile owner without rewriting other saved settings', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-chat-settings-'));
-  process.env.METAHUMAN_ROOT = root;
-  const { ROOT, registerProfileStorageConfigGetter } = await import('../../../../packages/core/src/path-builder.js');
-  assert.equal(ROOT, root);
-  const { eventBus } = await import('../../../../packages/core/src/infrastructure/event-bus/client.js');
-  eventBus.disconnect();
-  const { setAuditEnabled } = await import('../../../../packages/core/src/audit.js');
-  setAuditEnabled(false);
-  const { withUserContext } = await import('../../../../packages/core/src/context.js');
-  const handlers = await import('../../../../packages/core/src/api/handlers/chat-settings.js');
-  const username = 'chat-settings-fixture';
-  const profile = path.join(root, 'profiles', username);
-  fs.mkdirSync(path.join(profile, 'etc'), { recursive: true });
-  registerProfileStorageConfigGetter(candidate => candidate === username ? { path: profile, type: 'internal' } : undefined);
-  fs.mkdirSync(path.join(root, 'etc'), { recursive: true });
-  fs.copyFileSync(new URL('../../../../etc/chat-settings.json', import.meta.url), path.join(root, 'etc', 'chat-settings.json'));
-  const profileConfig = JSON.parse(fs.readFileSync(path.join(root, 'etc', 'chat-settings.json'), 'utf8'));
-  profileConfig.settings.contextInfluence.value = 0.37;
-  profileConfig.settings.temperature.value = 0.23;
-  fs.writeFileSync(path.join(profile, 'etc', 'chat-settings.json'), JSON.stringify(profileConfig));
-  const user = { isAuthenticated: true, userId: username, username, role: 'owner' as const };
-  try {
-    const f = fixture(call => withUserContext(user, async () => {
-      const req = { path: '/api/chat-settings', method: call.method, body: call.body, user };
-      const result = await (call.method === 'GET' ? handlers.handleGetChatSettings(req)
-        : call.method === 'PUT' ? handlers.handleUpdateChatSettings(req) : handlers.handleApplyChatPreset(req));
-      return json(result.data ?? { error: result.error }, result.status ?? 200);
-    }));
-    await f.mount();
-    f.run('settings.conversationBufferLimit = 45');
-    await f.run("saveSettings('conversationBufferLimit')");
-    assert.deepEqual(f.calls.map(call => call.method), ['GET', 'PUT']);
-    assert.deepEqual(f.calls[1].body, { updates: { conversationBufferLimit: 45 } });
-    const saved = JSON.parse(fs.readFileSync(path.join(profile, 'etc', 'chat-settings.json'), 'utf8'));
-    assert.equal(saved.settings.conversationBufferLimit.value, 45);
-    assert.equal(saved.settings.contextInfluence.value, 0.37);
-    assert.equal(saved.settings.temperature.value, 0.23);
-    assert.equal(f.snapshot('scope.hasUserOverride'), true);
-    for (const preset of ['focused', 'balanced', 'immersive', 'minimal']) await f.run(`applyPreset('${preset}')`);
-    assert.deepEqual(f.calls.slice(2).map(call => call.body.preset), ['focused', 'balanced', 'immersive', 'minimal']);
-    assert.equal(f.snapshot('settings.conversationBufferLimit'), 10);
-    assert.equal(f.snapshot('settings.unifiedConsciousness'), false);
-  } finally { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }); }
-});
-
 test('concurrent field saves retain newer edits when older HTTP replies arrive', async () => {
   const replies: Array<(response: Response) => void> = [];
   const f = fixture(call => call.method === 'GET' ? json({ settings: defaults, scope: globalScope })

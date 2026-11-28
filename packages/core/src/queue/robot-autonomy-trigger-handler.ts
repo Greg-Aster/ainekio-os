@@ -37,16 +37,7 @@ function stimulusAgent(task: QueuedTask): RobotOperatorStimulusAgent {
   if (task.handler === 'workflow.robot-status' || task.input.agentId === 'robot-status') {
     return 'robot-status'
   }
-  if (task.handler === 'workflow.robot-goal-review' || task.input.agentId === 'robot-goal-review') {
-    return 'robot-goal-review'
-  }
-  if (task.handler === 'workflow.boredom-reflection' || task.input.agentId === 'boredom-reflection') {
-    return 'boredom-reflection'
-  }
-  if (task.handler === 'workflow.boredom-movement' || task.input.agentId === 'boredom-movement') {
-    return 'boredom-movement'
-  }
-  return 'boredom-observer'
+  return 'robot-goal-review'
 }
 
 async function executeRobotStatusGraph(
@@ -208,15 +199,6 @@ export async function executeRobotAutonomyTriggerWork(
     .find(candidate => !requestedSession || candidate.sessionId === requestedSession)
   if (!session?.latestObservation) {
     return { skipped: true, reason: 'no_connected_robot_session', sessionId: requestedSession, agentId }
-  }
-  if (agentId === 'boredom-observer' && !session.latestObservation.capabilities.visual) {
-    return { skipped: true, reason: 'robot_camera_unavailable', sessionId: session.sessionId, agentId }
-  }
-  if (
-    agentId === 'boredom-movement'
-    && !session.latestObservation.capabilities.actions.includes('requestMotion')
-  ) {
-    return { skipped: true, reason: 'robot_movement_unavailable', sessionId: session.sessionId, agentId }
   }
   if (getEnvironmentActionSubscriberCount(session.sessionId) < 1) {
     return { skipped: true, reason: 'robot_action_stream_unavailable', sessionId: session.sessionId, agentId }

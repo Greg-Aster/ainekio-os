@@ -52,8 +52,10 @@ test('web startup stays concurrent while its dispatcher reports branch failures'
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-service-dispatch-'))
   try {
     fs.mkdirSync(path.join(fixture, 'bin'))
+    fs.mkdirSync(path.join(fixture, 'etc'))
+    fs.writeFileSync(path.join(fixture, 'etc/cloudflare.json'), JSON.stringify({ enabled: true, autoStart: true }))
     fs.copyFileSync(new URL('../bin/start-services', import.meta.url), path.join(fixture, 'bin/start-services'))
-    for (const name of ['start-event-bus', 'mh', 'pnpm', 'start-voice-server']) {
+    for (const name of ['start-event-bus', 'mh', 'start-cloudflare', 'start-voice-server']) {
       fs.writeFileSync(path.join(fixture, 'bin', name), `#!/bin/bash
 while [ ! -f "$FIXTURE_ROOT/dispatched" ]; do sleep 0.01; done
 exit 23
@@ -69,6 +71,32 @@ exit 23
       assert.match(result.stderr, new RegExp(`${name} startup failed \\(exit 23\\)`))
       assert.match(fs.readFileSync(path.join(fixture, 'logs/run', `${name}.launcher.log`), 'utf8'), /exited with code 23/)
     }
+  } finally { fs.rmSync(fixture, { recursive: true, force: true }) }
+})
+
+test('start-services skips disabled cloudflare and rejects unknown arguments', () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-service-adaptive-'))
+  try {
+    fs.mkdirSync(path.join(fixture, 'bin'))
+    fs.mkdirSync(path.join(fixture, 'etc'))
+    fs.writeFileSync(path.join(fixture, 'etc/cloudflare.json'), JSON.stringify({ enabled: false, autoStart: false }))
+    fs.copyFileSync(new URL('../bin/start-services', import.meta.url), path.join(fixture, 'bin/start-services'))
+    for (const name of ['start-event-bus', 'mh', 'start-cloudflare', 'start-voice-server']) {
+      fs.writeFileSync(path.join(fixture, 'bin', name), `#!/bin/sh\necho '${name}' >> "$FIXTURE_ROOT/calls"\n`, { mode: 0o755 })
+    }
+    const env = { ...process.env, FIXTURE_ROOT: fixture, PATH: `${fixture}/bin:${process.env.PATH}` }
+    const result = spawnSync('bash', [path.join(fixture, 'bin/start-services'), '--background'], { env, encoding: 'utf8', timeout: 5000 })
+    assert.equal(result.status, 0, result.stderr)
+    const calls = fs.readFileSync(path.join(fixture, 'calls'), 'utf8')
+    assert.match(calls, /^start-event-bus$/m)
+    assert.match(calls, /^mh$/m)
+    assert.match(calls, /^start-voice-server$/m)
+    assert.doesNotMatch(calls, /^start-cloudflare$/m)
+    assert.equal(fs.existsSync(path.join(fixture, 'logs/run/cloudflare.launcher.log')), false)
+
+    const invalid = spawnSync('bash', [path.join(fixture, 'bin/start-services'), '--invalid'], { env, encoding: 'utf8', timeout: 5000 })
+    assert.equal(invalid.status, 2)
+    assert.match(invalid.stderr, /Usage:/)
   } finally { fs.rmSync(fixture, { recursive: true, force: true }) }
 })
 
@@ -170,6 +198,13 @@ test('shutdown continues after owner failure and reports incomplete cleanup', ()
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-stop-owners-'))
   try {
     fs.mkdirSync(path.join(fixture, 'bin'))
+    fs.mkdirSync(path.join(fixture, 'logs/run/locks'), { recursive: true })
+    fs.mkdirSync(path.join(fixture, 'logs/agents'), { recursive: true })
+    fs.writeFileSync(path.join(fixture, 'logs/run/locks/agent-terminal.lock'), JSON.stringify({ pid: process.pid }))
+    fs.writeFileSync(path.join(fixture, 'logs/agents/running.json'), JSON.stringify({ 'robot-operator': { pid: process.pid } }))
+    fs.writeFileSync(path.join(fixture, 'logs/run/kokoro-server.pid'), `${process.pid}\n`)
+    fs.writeFileSync(path.join(fixture, 'logs/run/cloudflare-tunnel.pid'), `${process.pid}\n`)
+    fs.writeFileSync(path.join(fixture, 'logs/run/event-bus.pid'), `${process.pid}\n`)
     fs.copyFileSync(new URL('../stop.sh', import.meta.url), path.join(fixture, 'stop.sh'))
     for (const name of ['mh', 'llama-cpp-services', 'stop-event-bus', 'node']) {
       fs.writeFileSync(path.join(fixture, 'bin', name), `#!/bin/sh
@@ -187,20 +222,53 @@ case "$*" in 'agent stop --all') exit 23;; esac
     const calls = fs.readFileSync(path.join(fixture, 'calls'), 'utf8')
     assert.doesNotMatch(calls, /llama-cpp-services|vllm|sovits|kitten/i)
     assert.doesNotMatch(result.stdout, /vllm|sovits|kitten/i)
-    for (const command of ['terminal stop', 'agent stop --all', 'voice-server stop --all', 'stop-event-bus']) assert.ok(calls.includes(command), command)
+    for (const command of ['terminal stop', 'agent stop --all', 'voice-server stop --all', 'stopTunnel', 'stop-event-bus']) {
+      assert.ok(calls.includes(command), command)
+    }
   } finally { fs.rmSync(fixture, { recursive: true, force: true }) }
 })
 
-test('full shutdown stops the launcher without dispatching service shutdown twice', async () => {
-  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-full-stop-'))
-  fs.mkdirSync(path.join(fixture, 'bin'))
-  fs.mkdirSync(path.join(fixture, 'logs/run'), { recursive: true })
-  fs.copyFileSync(new URL('../stop.sh', import.meta.url), path.join(fixture, 'stop.sh'))
-  for (const name of ['mh', 'llama-cpp-services', 'stop-voice-server', 'stop-event-bus', 'node']) {
-    fs.writeFileSync(path.join(fixture, 'bin', name), `#!/bin/sh\necho '${name}' "$@" >> "$FIXTURE_ROOT/calls"\n`, { mode: 0o755 })
-  }
-  const traps = source.split('\n').filter(line => /^trap .* (EXIT|INT|TERM HUP|USR2)$/.test(line)).join('\n')
-  fs.writeFileSync(path.join(fixture, 'start.sh'), `#!/bin/bash
+test('adaptive shutdown skips inactive services and removes stale launcher pid cleanly', () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-stop-idle-'))
+  try {
+    fs.mkdirSync(path.join(fixture, 'bin'))
+    fs.mkdirSync(path.join(fixture, 'logs/run'), { recursive: true })
+    fs.mkdirSync(path.join(fixture, 'logs/agents'), { recursive: true })
+    fs.writeFileSync(path.join(fixture, 'logs/agents/running.json'), '{}')
+    // Capture a guaranteed-dead PID to verify stale web-launcher.pid handling.
+    const exited = spawnSync('true')
+    assert.ok(exited.pid)
+    fs.writeFileSync(path.join(fixture, 'logs/run/web-launcher.pid'), `${exited.pid}\n`)
+    fs.copyFileSync(new URL('../stop.sh', import.meta.url), path.join(fixture, 'stop.sh'))
+    for (const name of ['mh', 'stop-voice-server', 'stop-event-bus', 'node']) {
+      fs.writeFileSync(path.join(fixture, 'bin', name), `#!/bin/sh\necho '${name}' "$@" >> "$FIXTURE_ROOT/calls"\n`, { mode: 0o755 })
+    }
+    const result = spawnSync('bash', [path.join(fixture, 'stop.sh')], {
+      env: { ...process.env, FIXTURE_ROOT: fixture, PATH: `${fixture}/bin:${process.env.PATH}` }, encoding: 'utf8',
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stderr, '')
+    assert.match(result.stdout, /MetaHuman is not running/)
+    assert.equal(fs.existsSync(path.join(fixture, 'calls')), false)
+    assert.equal(fs.existsSync(path.join(fixture, 'logs/run/web-launcher.pid')), false)
+  } finally { fs.rmSync(fixture, { recursive: true, force: true }) }
+})
+
+for (const launchArg of ['absolute', 'relative'] as const) {
+  test(`full shutdown stops the ${launchArg} launcher without dispatching service shutdown twice`, async () => {
+    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-full-stop-'))
+    fs.mkdirSync(path.join(fixture, 'bin'))
+    fs.mkdirSync(path.join(fixture, 'logs/run/locks'), { recursive: true })
+    fs.mkdirSync(path.join(fixture, 'logs/agents'), { recursive: true })
+    fs.writeFileSync(path.join(fixture, 'logs/run/locks/agent-terminal.lock'), JSON.stringify({ pid: process.pid }))
+    fs.writeFileSync(path.join(fixture, 'logs/agents/running.json'), JSON.stringify({ 'robot-operator': { pid: process.pid } }))
+    fs.writeFileSync(path.join(fixture, 'logs/run/event-bus.pid'), `${process.pid}\n`)
+    fs.copyFileSync(new URL('../stop.sh', import.meta.url), path.join(fixture, 'stop.sh'))
+    for (const name of ['mh', 'llama-cpp-services', 'stop-voice-server', 'stop-event-bus', 'node']) {
+      fs.writeFileSync(path.join(fixture, 'bin', name), `#!/bin/sh\necho '${name}' "$@" >> "$FIXTURE_ROOT/calls"\n`, { mode: 0o755 })
+    }
+    const traps = source.split('\n').filter(line => /^trap .* (EXIT|INT|TERM HUP|USR2)$/.test(line)).join('\n')
+    fs.writeFileSync(path.join(fixture, 'start.sh'), `#!/bin/bash
 set -eu
 REPO_ROOT="$FIXTURE_ROOT"
 RUN_LOG_DIR="$REPO_ROOT/logs/run"
@@ -219,31 +287,38 @@ echo $$ > "$LAUNCHER_PID_FILE"
 echo ready
 wait "$WEB_PID"
 `)
-  const env = { ...process.env, FIXTURE_ROOT: fixture, PATH: `${fixture}/bin:${process.env.PATH}` }
-  const launcher = spawn('bash', [path.join(fixture, 'start.sh')], { env, stdio: ['ignore', 'pipe', 'pipe'] })
-  const exited = once(launcher, 'exit')
-  try {
-    await once(launcher.stdout!, 'data')
-    const result = spawnSync('bash', [path.join(fixture, 'stop.sh')], { env, encoding: 'utf8', timeout: 10000 })
-    assert.equal(result.status, 0, result.stderr)
-    await exited
-    const calls = fs.readFileSync(path.join(fixture, 'calls'), 'utf8')
-    assert.equal(calls.match(/^mh terminal stop$/gm)?.length, 1, calls)
-    assert.equal(calls.match(/^mh agent stop --all$/gm)?.length, 1, calls)
-    assert.equal(calls.match(/^stop-event-bus$/gm)?.length, 1, calls)
-    assert.equal(fs.existsSync(path.join(fixture, 'logs/run/web-launcher.pid')), false)
-  } finally {
-    launcher.kill('SIGKILL')
-    await exited
-    fs.rmSync(fixture, { recursive: true, force: true })
-  }
-})
+    const env = { ...process.env, FIXTURE_ROOT: fixture, PATH: `${fixture}/bin:${process.env.PATH}` }
+    const launcher = spawn('bash', [launchArg === 'relative' ? './start.sh' : path.join(fixture, 'start.sh')], {
+      cwd: fixture, env, stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const exited = once(launcher, 'exit')
+    try {
+      await once(launcher.stdout!, 'data')
+      const result = spawnSync('bash', [path.join(fixture, 'stop.sh')], { env, encoding: 'utf8', timeout: 10000 })
+      assert.equal(result.status, 0, result.stderr)
+      await exited
+      const calls = fs.readFileSync(path.join(fixture, 'calls'), 'utf8')
+      assert.equal(calls.match(/^mh terminal stop$/gm)?.length, 1, calls)
+      assert.equal(calls.match(/^mh agent stop --all$/gm)?.length, 1, calls)
+      assert.equal(calls.match(/^stop-event-bus$/gm)?.length, 1, calls)
+      assert.doesNotMatch(calls, /^stop-voice-server$/m, 'inactive voice services should be skipped')
+      assert.doesNotMatch(calls, /stopTunnel/, 'inactive cloudflare tunnel should be skipped')
+      assert.equal(fs.existsSync(path.join(fixture, 'logs/run/web-launcher.pid')), false)
+    } finally {
+      launcher.kill('SIGKILL')
+      await exited
+      fs.rmSync(fixture, { recursive: true, force: true })
+    }
+  })
+}
 
 test('cancelling startup terminates its unfinished launch commands before service shutdown', { timeout: 10000 }, async () => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-cancel-start-'))
   fs.mkdirSync(path.join(fixture, 'bin'))
+  fs.mkdirSync(path.join(fixture, 'etc'))
+  fs.writeFileSync(path.join(fixture, 'etc/cloudflare.json'), JSON.stringify({ enabled: true, autoStart: true }))
   fs.copyFileSync(new URL('../bin/start-services', import.meta.url), path.join(fixture, 'bin/start-services'))
-  for (const name of ['start-event-bus', 'mh', 'pnpm', 'start-voice-server']) {
+  for (const name of ['start-event-bus', 'mh', 'start-cloudflare', 'start-voice-server']) {
     fs.writeFileSync(path.join(fixture, 'bin', name), `#!/bin/bash
 echo $$ > "$FIXTURE_ROOT/${name}.pid"
 sleep 60
@@ -351,4 +426,59 @@ test('host installation runs native router directly and preserves its preset ind
       ['--user daemon-reload', '--user enable llama-cpp.service', '--user daemon-reload', '--user enable llama-cpp.service'])
     assert.deepEqual(fs.readdirSync(path.join(directory, 'systemd/user')), ['llama-cpp.service'])
   } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+})
+
+test('direct terminal error launch pauses for Enter while nested terminal errors exit immediately', () => {
+  const traps = source.split('\n').filter(line => line.startsWith('trap ')).join('\n')
+  const script = `
+set -euo pipefail
+STARTED=false
+CLEANING_UP=false
+START_LOCK_HELD=false
+LAUNCH_MODE=""
+${definition('release_start_lock')}
+${definition('cleanup')}
+${traps}
+exit 1
+`
+  const runInPty = (shlvl: number) => spawnSync('python3', ['-c', `
+import os, pty, select, subprocess, sys, time
+master, slave = pty.openpty()
+env = {'PATH': os.environ['PATH']}
+if ${shlvl} > 1:
+    env['SHLVL'] = str(${shlvl} - 1)
+proc = subprocess.Popen(['bash', '--noprofile', '--norc', '-c', sys.argv[1]],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+out = b''
+sent_enter = False
+deadline = time.time() + 3.0
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+            if not chunk:
+                break
+            out += chunk
+            if b'Press Enter to close' in out and not sent_enter:
+                os.write(master, b'\\n')
+                sent_enter = True
+        except OSError:
+            break
+    if proc.poll() is not None and not r:
+        break
+proc.wait(timeout=2)
+os.close(master)
+sys.stdout.write(out.decode('utf-8', 'replace'))
+sys.exit(proc.returncode)
+`, script], { encoding: 'utf8', timeout: 5000 })
+
+  const direct = runInPty(1)
+  assert.equal(direct.status, 1)
+  assert.match(direct.stdout, /MetaHuman OS exited with status 1\. Press Enter to close\.\.\./)
+
+  const nested = runInPty(2)
+  assert.equal(nested.status, 1)
+  assert.doesNotMatch(nested.stdout, /Press Enter to close/)
 })

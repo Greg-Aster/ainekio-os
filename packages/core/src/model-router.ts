@@ -191,6 +191,19 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
         }
       : undefined;
 
+    const normalizedMaxTokens = mergedOptions.maxTokens
+      || mergedOptions.num_predict
+      || (typeof (mergedOptions as Record<string, unknown>).max_tokens === 'number'
+        ? (mergedOptions as Record<string, unknown>).max_tokens as number
+        : undefined);
+    const rawRespFmt = (mergedOptions as Record<string, unknown>).responseFormat;
+    const normalizedFormat = mergedOptions.format
+      || ((mergedOptions as Record<string, unknown>).json === true
+        || rawRespFmt === 'json'
+        || (rawRespFmt && typeof rawRespFmt === 'object' && (rawRespFmt as Record<string, unknown>).type === 'json_object')
+        ? 'json'
+        : undefined);
+
     // Call unified provider bridge
     const providerResponse = await callProvider(
       resolved.provider as ProviderType,
@@ -202,12 +215,12 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
         executionTarget: callOptions.executionTarget,
         signal: callOptions.signal,
         temperature: mergedOptions.temperature,
-        maxTokens: mergedOptions.maxTokens || mergedOptions.num_predict,
+        maxTokens: normalizedMaxTokens,
         topP: mergedOptions.topP || mergedOptions.top_p,
         topK: mergedOptions.topK,
         seed: mergedOptions.seed,
         repeatPenalty: mergedOptions.repeatPenalty || mergedOptions.repeat_penalty,
-        format: mergedOptions.format,
+        format: normalizedFormat,
         jsonSchema: mergedOptions.jsonSchema,
         jsonSchemaMode: mergedOptions.jsonSchemaMode,
         keepAlive: (callOptions.keepAlive ?? mergedOptions.keepAlive) as string | undefined,

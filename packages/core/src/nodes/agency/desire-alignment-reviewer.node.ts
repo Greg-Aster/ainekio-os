@@ -99,7 +99,18 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       options: {
         enableThinking: properties?.enableThinking === true,
         temperature,
-        responseFormat: 'json',
+        format: 'json',
+        jsonSchema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['alignmentScore', 'concerns', 'approved', 'reasoning'],
+          properties: {
+            alignmentScore: { type: 'number' },
+            concerns: { type: 'array', items: { type: 'string' } },
+            approved: { type: 'boolean' },
+            reasoning: { type: 'string' },
+          },
+        },
       },
     });
 

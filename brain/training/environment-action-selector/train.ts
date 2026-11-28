@@ -17,6 +17,7 @@ import {
   DEVELOPMENT_FOLD_COUNT,
   DEVELOPMENT_MANIFEST_PATH,
   DEVELOPMENT_RECORDS_PATH,
+  REGRESSION_CASES,
   buildDevelopmentManifest,
   buildDevelopmentRecords,
   validateDevelopmentRecords,
@@ -39,6 +40,7 @@ interface TrainingOptions {
   finalFromPath?: string
   selectionReportPath?: string
   dryRun: boolean
+  promptDistill: boolean
   reviewedDataPath?: string
   reuseSettingsFromPath?: string
   remoteProfile?: string
@@ -88,6 +90,7 @@ function parseOptions(arguments_: string[]): TrainingOptions {
     specialist: 'intent',
     folds: [...Array(DEVELOPMENT_FOLD_COUNT).keys()],
     dryRun: false,
+    promptDistill: false,
   }
   let selectedFold = false
   for (let index = 0; index < arguments_.length; index += 1) {
@@ -102,6 +105,8 @@ function parseOptions(arguments_: string[]): TrainingOptions {
       index += 1
     } else if (argument === '--dry-run') {
       options.dryRun = true
+    } else if (argument === '--prompt-distill') {
+      options.promptDistill = true
     } else if (argument === '--output' && value) {
       options.outputPath = resolve(value)
       index += 1
@@ -376,7 +381,7 @@ async function trainFinalAdapter(
   const sourceIds = new Set(archivedRecords.map(record => record.metadata.sourceCaseId))
   const selectedCases = DEVELOPMENT_CASES.filter(sourceCase => sourceCase.specialist === options.specialist && sourceIds.has(sourceCase.id))
   if (selectedCases.length !== sourceIds.size) throw new Error('Archived development run references unknown source cases')
-  const records = await buildDevelopmentRecords(selectedCases)
+  const records = await buildDevelopmentRecords(selectedCases, { promptDistill: options.promptDistill })
   const archivedInCanonicalOrder = records.map(record => archivedById.get(record.metadata.recordId))
   if (archivedInCanonicalOrder.some(record => !record)
     || sha256(archivedInCanonicalOrder) !== sha256(records)
@@ -529,28 +534,46 @@ export async function main(arguments_: string[] = process.argv.slice(2)): Promis
     return
   }
 
-  const expectedRecords = await buildDevelopmentRecords()
-  const allRecords = (await readFile(DEVELOPMENT_RECORDS_PATH, 'utf8'))
-    .trim()
-    .split('\n')
-    .map(line => JSON.parse(line)) as ActionSelectorTrainingRecord[]
   const { lock: priorLock, receipt: priorReceipt } = await loadPriorEvaluationEvidence()
-  const errors = validateDevelopmentRecords(allRecords, undefined, priorLock.caseIds)
-  if (errors.length > 0) throw new Error(`Development records are invalid:\n- ${errors.join('\n- ')}`)
-  if (sha256(allRecords) !== sha256(expectedRecords)) {
-    throw new Error('Development records drifted from the reviewed source cases or Core prompt builder')
-  }
-  const manifest = await readJson<Record<string, unknown>>(DEVELOPMENT_MANIFEST_PATH)
-  const expectedManifest = await buildDevelopmentManifest(allRecords)
-  if (sha256(manifest) !== sha256(expectedManifest)) {
-    throw new Error('Development manifest drifted; regenerate before training')
-  }
-  if (
-    manifest.priorLockedDigest !== priorLock.digest
-    || manifest.priorLockedCasesUsed !== false
-    || manifest.priorOneShotCompletedAt !== priorReceipt.completedAt
-  ) {
-    throw new Error('Retired one-shot evaluation provenance is invalid')
+  let allRecords: ActionSelectorTrainingRecord[]
+  if (options.promptDistill) {
+    allRecords = await buildDevelopmentRecords(DEVELOPMENT_CASES, { promptDistill: true })
+    const errors = validateDevelopmentRecords(allRecords, undefined, priorLock.caseIds)
+    if (errors.length > 0) throw new Error(`Prompt-distilled development records are invalid:\n- ${errors.join('\n- ')}`)
+    if (!options.dryRun) {
+      await mkdir(options.outputPath, { recursive: true })
+      const [evalRecords, regRecords] = await Promise.all([
+        buildDevelopmentRecords(EVALUATION_CASES.filter(item => item.specialist === options.specialist), { promptDistill: true }),
+        buildDevelopmentRecords(REGRESSION_CASES.filter(item => item.specialist === options.specialist), { promptDistill: true }),
+      ])
+      await Promise.all([
+        writeFile(resolve(options.outputPath, 'distilled-evaluation.jsonl'), `${evalRecords.map(r => JSON.stringify(r)).join('\n')}\n`),
+        writeFile(resolve(options.outputPath, 'distilled-regression.jsonl'), `${regRecords.map(r => JSON.stringify(r)).join('\n')}\n`),
+      ])
+    }
+  } else {
+    const expectedRecords = await buildDevelopmentRecords()
+    allRecords = (await readFile(DEVELOPMENT_RECORDS_PATH, 'utf8'))
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line)) as ActionSelectorTrainingRecord[]
+    const errors = validateDevelopmentRecords(allRecords, undefined, priorLock.caseIds)
+    if (errors.length > 0) throw new Error(`Development records are invalid:\n- ${errors.join('\n- ')}`)
+    if (sha256(allRecords) !== sha256(expectedRecords)) {
+      throw new Error('Development records drifted from the reviewed source cases or Core prompt builder')
+    }
+    const manifest = await readJson<Record<string, unknown>>(DEVELOPMENT_MANIFEST_PATH)
+    const expectedManifest = await buildDevelopmentManifest(allRecords)
+    if (sha256(manifest) !== sha256(expectedManifest)) {
+      throw new Error('Development manifest drifted; regenerate before training')
+    }
+    if (
+      manifest.priorLockedDigest !== priorLock.digest
+      || manifest.priorLockedCasesUsed !== false
+      || manifest.priorOneShotCompletedAt !== priorReceipt.completedAt
+    ) {
+      throw new Error('Retired one-shot evaluation provenance is invalid')
+    }
   }
 
   const checkedInRecords = allRecords.filter(record => record.metadata.specialist === options.specialist)

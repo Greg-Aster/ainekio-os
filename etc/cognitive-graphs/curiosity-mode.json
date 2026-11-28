@@ -8,154 +8,27 @@
     "sideEffectOrder": "serial-topological",
     "maxLoopIterations": 5
   },
-  "name": "Curiosity Service Workflow",
-  "description": "Generates curiosity questions from weighted memory sampling with user privacy isolation",
+  "name": "Unified Curiosity Workflow",
+  "description": "Single curiosity workflow consolidating outward user questions, private self-directed inner curiosity Q&A, and local/external curiosity research",
   "cognitiveMode": "agent",
-  "last_modified": "2026-09-02",
+  "last_modified": "2026-11-27",
   "nodes": [
     {
-      "id": "2",
-      "type": "cognitiveNode",
-      "position": {
-        "x": 400,
-        "y": 100
-      },
+      "id": "state",
+      "type": "inputNode",
+      "position": { "x": 60, "y": 160 },
+      "width": 240,
+      "height": 120,
       "data": {
-        "label": "Sample Memories",
-        "nodeType": "curiosity_weighted_sampler",
-        "properties": {
-          "sampleSize": 5,
-          "decayFactor": 14
-        }
-      },
-      "width": 220,
-      "height": 100
-    },
-    {
-      "id": "3",
-      "type": "cognitiveNode",
-      "position": {
-        "x": 700,
-        "y": 100
-      },
-      "data": {
-        "label": "Generate Question",
-        "nodeType": "curiosity_question_generator",
-        "properties": {
-          "temperature": 0.6
-        },
-        "schema": {
-          "isOutputNode": true
-        }
-      },
-      "width": 220,
-      "height": 120
-    },
-    {
-      "id": "4",
-      "type": "cognitiveNode",
-      "position": {
-        "x": 1000,
-        "y": 100
-      },
-      "data": {
-        "label": "Save Question",
-        "nodeType": "curiosity_question_saver",
+        "label": "Curiosity Mode & Retry State",
+        "nodeType": "inner_curiosity_state",
         "properties": {}
-      },
-      "width": 220,
-      "height": 100
-    },
-    {
-      "id": "8",
-      "type": "outputNode",
-      "position": {
-        "x": 1300,
-        "y": 220
-      },
-      "data": {
-        "label": "Conversation Buffer",
-        "nodeType": "conversation_buffer",
-        "properties": {},
-        "title": "Conversation Buffer"
-      },
-      "width": 220,
-      "height": 80
-    },
-    {
-      "id": "6",
-      "type": "personaNode",
-      "position": {
-        "x": 600,
-        "y": 0
-      },
-      "data": {
-        "label": "Persona Loader",
-        "nodeType": "persona_loader",
-        "properties": {}
-      },
-      "width": 180,
-      "height": 60
-    },
-    {
-      "id": "7",
-      "type": "personaNode",
-      "position": {
-        "x": 750,
-        "y": 0
-      },
-      "data": {
-        "label": "Persona Formatter",
-        "nodeType": "persona_formatter",
-        "properties": {
-          "includePersonality": true,
-          "includeValues": true,
-          "includeGoals": true
-        }
-      },
-      "width": 200,
-      "height": 80
-    },
-    {
-      "id": "9",
-      "type": "outputNode",
-      "position": {
-        "x": 1300,
-        "y": 340
-      },
-      "data": {
-        "label": "TTS Output",
-        "nodeType": "tts",
-        "properties": {
-          "source": "curiosity",
-          "defaultMode": "conversation"
-        }
-      },
-      "width": 180,
-      "height": 80
-    },
-    {
-      "id": "10",
-      "type": "outputNode",
-      "position": {
-        "x": 1570,
-        "y": 220
-      },
-      "data": {
-        "label": "Conversation Memory Saver",
-        "nodeType": "memory_capture",
-        "properties": {}
-      },
-      "width": 220,
-      "height": 80
+      }
     },
     {
       "id": "task-brief",
       "type": "default",
-      "position": {
-        "x": -400,
-        "y": 0
-      },
+      "position": { "x": 60, "y": -40 },
       "data": {
         "nodeType": "text_input",
         "label": "Delegated Task Context",
@@ -164,19 +37,338 @@
           "message": ""
         }
       }
+    },
+    {
+      "id": "sample",
+      "type": "memoryNode",
+      "position": { "x": 380, "y": 80 },
+      "width": 240,
+      "height": 120,
+      "data": {
+        "label": "Sample Recent Memories",
+        "nodeType": "curiosity_weighted_sampler",
+        "properties": {
+          "sampleSize": 5,
+          "decayFactor": 14
+        },
+        "activation": {
+          "when": [{ "nodeId": "state", "output": "shouldSample", "equals": true }]
+        }
+      }
+    },
+    {
+      "id": "6",
+      "type": "personaNode",
+      "position": { "x": 380, "y": 260 },
+      "width": 220,
+      "height": 100,
+      "data": {
+        "label": "Load Active Persona",
+        "nodeType": "persona_loader",
+        "properties": {},
+        "activation": {
+          "when": [{ "nodeId": "sample", "output": "hasMemories", "equals": true }]
+        }
+      }
+    },
+    {
+      "id": "7",
+      "type": "personaNode",
+      "position": { "x": 700, "y": -180 },
+      "width": 200,
+      "height": 80,
+      "data": {
+        "label": "Persona Formatter",
+        "nodeType": "persona_formatter",
+        "properties": {
+          "includePersonality": true,
+          "includeValues": true,
+          "includeGoals": true
+        },
+        "activation": {
+          "when": [{ "nodeId": "state", "output": "shouldGenerateOutward", "equals": true }]
+        }
+      }
+    },
+    {
+      "id": "3",
+      "type": "cognitiveNode",
+      "position": { "x": 1000, "y": -180 },
+      "width": 220,
+      "height": 120,
+      "data": {
+        "label": "Generate Outward Question",
+        "nodeType": "curiosity_question_generator",
+        "properties": {
+          "temperature": 0.6
+        },
+        "activation": {
+          "when": [{ "nodeId": "state", "output": "shouldGenerateOutward", "equals": true }]
+        },
+        "schema": {
+          "isOutputNode": true
+        }
+      }
+    },
+    {
+      "id": "4",
+      "type": "cognitiveNode",
+      "position": { "x": 1300, "y": -180 },
+      "width": 220,
+      "height": 100,
+      "data": {
+        "label": "Save Outward Question",
+        "nodeType": "curiosity_question_saver",
+        "properties": {},
+        "activation": {
+          "when": [{ "nodeId": "state", "output": "shouldGenerateOutward", "equals": true }]
+        }
+      }
+    },
+    {
+      "id": "8",
+      "type": "outputNode",
+      "position": { "x": 1600, "y": -220 },
+      "width": 220,
+      "height": 80,
+      "data": {
+        "label": "Conversation Buffer",
+        "nodeType": "conversation_buffer",
+        "properties": {},
+        "title": "Conversation Buffer"
+      }
+    },
+    {
+      "id": "9",
+      "type": "outputNode",
+      "position": { "x": 1900, "y": -120 },
+      "width": 180,
+      "height": 80,
+      "data": {
+        "label": "Outward TTS Output",
+        "nodeType": "tts",
+        "properties": {
+          "source": "curiosity",
+          "defaultMode": "conversation"
+        }
+      }
+    },
+    {
+      "id": "10",
+      "type": "outputNode",
+      "position": { "x": 1900, "y": -240 },
+      "width": 220,
+      "height": 80,
+      "data": {
+        "label": "Conversation Memory Saver",
+        "nodeType": "memory_capture",
+        "properties": {}
+      }
+    },
+    {
+      "id": "no-memories",
+      "type": "outputNode",
+      "position": { "x": 700, "y": 20 },
+      "width": 270,
+      "height": 110,
+      "data": {
+        "label": "Skip Without Memories",
+        "nodeType": "inner_curiosity_no_memories",
+        "properties": {},
+        "activation": {
+          "when": [
+            { "nodeId": "state", "output": "shouldGenerate", "equals": true },
+            { "nodeId": "sample", "output": "hasMemories", "equals": false }
+          ]
+        }
+      }
+    },
+    {
+      "id": "question",
+      "type": "cognitiveNode",
+      "position": { "x": 700, "y": 180 },
+      "width": 280,
+      "height": 180,
+      "data": {
+        "label": "Generate Private Question",
+        "nodeType": "inner_curiosity_question_generator",
+        "properties": {
+          "temperature": 0.8,
+          "maxTokens": -1,
+          "timeout": 300000
+        },
+        "activation": {
+          "when": [{ "nodeId": "state", "output": "shouldGenerate", "equals": true }]
+        }
+      }
+    },
+    {
+      "id": "search",
+      "type": "memoryNode",
+      "position": { "x": 1060, "y": 180 },
+      "width": 260,
+      "height": 130,
+      "data": {
+        "label": "Find Related Memories",
+        "nodeType": "inner_curiosity_memory_search",
+        "properties": { "maxTerms": 3, "resultsPerTerm": 3, "maxResults": 9 }
+      }
+    },
+    {
+      "id": "answer",
+      "type": "cognitiveNode",
+      "position": { "x": 1400, "y": 180 },
+      "width": 290,
+      "height": 180,
+      "data": {
+        "label": "Answer Private Question",
+        "nodeType": "inner_curiosity_answer_generator",
+        "properties": {
+          "temperature": 0.7,
+          "maxTokens": -1,
+          "timeout": 300000
+        },
+        "schema": {
+          "isOutputNode": true
+        }
+      }
+    },
+    {
+      "id": "prepare",
+      "type": "cognitiveNode",
+      "position": { "x": 1770, "y": 180 },
+      "width": 260,
+      "height": 120,
+      "data": {
+        "label": "Checkpoint Exact Result",
+        "nodeType": "inner_curiosity_prepare",
+        "properties": {}
+      }
+    },
+    {
+      "id": "entry",
+      "type": "cognitiveNode",
+      "position": { "x": 2110, "y": 180 },
+      "width": 250,
+      "height": 110,
+      "data": {
+        "label": "Build Private Entry",
+        "nodeType": "inner_curiosity_entry",
+        "properties": {}
+      }
+    },
+    {
+      "id": "buffer",
+      "type": "outputNode",
+      "position": { "x": 2440, "y": 180 },
+      "width": 250,
+      "height": 120,
+      "data": {
+        "label": "Inner Dialogue Buffer",
+        "nodeType": "inner_dialogue_buffer",
+        "properties": {
+          "tags": ["inner-curiosity", "self-directed-question", "inner"],
+          "displayColor": "#8b5cf6",
+          "dialogueSource": "inner-curiosity",
+          "role": "reflection"
+        }
+      }
+    },
+    {
+      "id": "memory",
+      "type": "outputNode",
+      "position": { "x": 2770, "y": 180 },
+      "width": 260,
+      "height": 120,
+      "data": {
+        "label": "Save Private Memory",
+        "nodeType": "inner_dialogue_saver",
+        "properties": {
+          "tags": ["inner-curiosity", "self-directed-question", "inner"],
+          "roles": ["reflection"]
+        }
+      }
+    },
+    {
+      "id": "train-of-thought",
+      "type": "cognitiveNode",
+      "position": { "x": 3110, "y": 180 },
+      "width": 260,
+      "height": 120,
+      "data": {
+        "label": "Optional Thought Follow-on",
+        "nodeType": "agent_trigger",
+        "properties": {
+          "agentName": "train-of-thought",
+          "sourceAgent": "inner-curiosity",
+          "probability": 0.2
+        }
+      }
+    },
+    {
+      "id": "complete",
+      "type": "outputNode",
+      "position": { "x": 3450, "y": 180 },
+      "width": 270,
+      "height": 140,
+      "data": {
+        "label": "Complete Durable Cycle",
+        "nodeType": "inner_curiosity_complete",
+        "properties": {}
+      }
+    },
+    {
+      "id": "tts",
+      "type": "outputNode",
+      "position": { "x": 3110, "y": 40 },
+      "width": 190,
+      "height": 90,
+      "data": {
+        "label": "Inner TTS Output",
+        "nodeType": "tts",
+        "properties": {
+          "source": "inner-curiosity",
+          "defaultMode": "inner"
+        }
+      }
+    },
+    {
+      "id": "input",
+      "type": "inputNode",
+      "position": { "x": 380, "y": 460 },
+      "data": {
+        "label": "Pending Question",
+        "nodeType": "curiosity_research_input",
+        "properties": {},
+        "activation": {
+          "when": [{ "nodeId": "state", "output": "shouldResearch", "equals": true }]
+        }
+      }
+    },
+    {
+      "id": "research",
+      "type": "agentNode",
+      "position": { "x": 760, "y": 460 },
+      "width": 340,
+      "height": 160,
+      "data": {
+        "label": "Research Local Memory",
+        "nodeType": "curiosity_research",
+        "properties": {},
+        "schema": {
+          "isOutputNode": true
+        }
+      }
     }
   ],
   "edges": [
     {
-      "id": "e-2-memories-3-memories",
-      "source": "2",
+      "id": "e-sample-memories-3-memories",
+      "source": "sample",
       "target": "3",
       "sourceHandle": "memories",
       "targetHandle": "memories",
-      "data": {
-        "type": "object",
-        "comment": "Sampled memories → Generate Question"
-      }
+      "data": { "type": "object", "comment": "Sampled memories → Generate Outward Question" }
     },
     {
       "id": "e-3-question-4-question",
@@ -184,21 +376,15 @@
       "target": "4",
       "sourceHandle": "question",
       "targetHandle": "question",
-      "data": {
-        "type": "string",
-        "comment": "Generated question → Save Question"
-      }
+      "data": { "type": "string", "comment": "Generated question → Save Outward Question" }
     },
     {
-      "id": "e-2-memories-4-memories",
-      "source": "2",
+      "id": "e-sample-memories-4-memories",
+      "source": "sample",
       "target": "4",
       "sourceHandle": "memories",
       "targetHandle": "memories",
-      "data": {
-        "type": "array",
-        "comment": "Sampled memories → Save Question (for seed memory tracking)"
-      }
+      "data": { "type": "array", "comment": "Sampled memories → Save Outward Question (seed memory tracking)" }
     },
     {
       "id": "e-6-persona-7-persona",
@@ -206,21 +392,15 @@
       "target": "7",
       "sourceHandle": "persona",
       "targetHandle": "persona",
-      "data": {
-        "type": "object",
-        "comment": "Persona data → Persona Formatter"
-      }
+      "data": { "type": "object", "comment": "Persona data → Persona Formatter" }
     },
     {
-      "id": "e-7-formatted-3-slot_1",
+      "id": "e-7-formatted-3-persona",
       "source": "7",
       "target": "3",
       "sourceHandle": "formatted",
       "targetHandle": "personaPrompt",
-      "data": {
-        "type": "string",
-        "comment": "Formatted persona → Question Generator (for persona voice)"
-      }
+      "data": { "type": "string", "comment": "Formatted persona → Outward Question Generator" }
     },
     {
       "id": "e-4-entry-8-entry",
@@ -228,10 +408,7 @@
       "target": "8",
       "sourceHandle": "entry",
       "targetHandle": "entry",
-      "data": {
-        "type": "string",
-        "comment": "Saved question → Conversation Buffer"
-      }
+      "data": { "type": "string", "comment": "Saved question → Conversation Buffer" }
     },
     {
       "id": "e-8-entries-10-entries",
@@ -239,10 +416,7 @@
       "target": "10",
       "sourceHandle": "entries",
       "targetHandle": "entries",
-      "data": {
-        "type": "array",
-        "comment": "Buffer-admitted curiosity question → Persona Memory"
-      }
+      "data": { "type": "array", "comment": "Buffer-admitted curiosity question → Persona Memory" }
     },
     {
       "id": "e-8-response-9-conversation",
@@ -250,21 +424,331 @@
       "target": "9",
       "sourceHandle": "response",
       "targetHandle": "conversation",
-      "data": {
-        "type": "string",
-        "comment": "Speak the exact question retained by the Conversation Buffer"
-      }
+      "data": { "type": "string", "comment": "Speak the exact question retained by the Conversation Buffer" }
     },
     {
-      "id": "delegated-task-context",
+      "id": "delegated-task-outward-context",
       "source": "task-brief",
       "sourceHandle": "text",
       "target": "3",
       "targetHandle": "taskBrief",
       "type": "default",
-      "data": {
-        "type": "string"
-      }
+      "data": { "type": "string" }
+    },
+    {
+      "id": "e-state-no-memories-execution",
+      "source": "state",
+      "target": "no-memories",
+      "sourceHandle": "execution",
+      "targetHandle": "execution",
+      "data": { "type": "object", "comment": "Preserve authenticated execution identity on the empty sample branch" }
+    },
+    {
+      "id": "e-sample-no-memories-count",
+      "source": "sample",
+      "target": "no-memories",
+      "sourceHandle": "count",
+      "targetHandle": "memoryCount",
+      "data": { "type": "number", "comment": "The explicit skip branch accepts only an exact zero sample" }
+    },
+    {
+      "id": "e-sample-memories-question",
+      "source": "sample",
+      "target": "question",
+      "sourceHandle": "memories",
+      "targetHandle": "memories",
+      "data": { "type": "array", "comment": "Bounded profile memories seed the private question" }
+    },
+    {
+      "id": "e-persona-success-question",
+      "source": "6",
+      "target": "question",
+      "sourceHandle": "success",
+      "targetHandle": "personaLoaded",
+      "data": { "type": "boolean", "comment": "Require canonical persona loading before generation" }
+    },
+    {
+      "id": "e-persona-identity-question",
+      "source": "6",
+      "target": "question",
+      "sourceHandle": "identity",
+      "targetHandle": "identity",
+      "data": { "type": "object", "comment": "Canonical persona identity supplies the private voice" }
+    },
+    {
+      "id": "e-question-search",
+      "source": "question",
+      "target": "search",
+      "sourceHandle": "question",
+      "targetHandle": "question",
+      "data": { "type": "string", "comment": "Search only after a usable private question exists" }
+    },
+    {
+      "id": "e-question-answer-question",
+      "source": "question",
+      "target": "answer",
+      "sourceHandle": "question",
+      "targetHandle": "question",
+      "data": { "type": "string", "comment": "Answer the exact generated question" }
+    },
+    {
+      "id": "e-question-answer-persona",
+      "source": "question",
+      "target": "answer",
+      "sourceHandle": "personaName",
+      "targetHandle": "personaName",
+      "data": { "type": "string", "comment": "Preserve the canonical persona identity" }
+    },
+    {
+      "id": "e-sample-answer-memories",
+      "source": "sample",
+      "target": "answer",
+      "sourceHandle": "memories",
+      "targetHandle": "memories",
+      "data": { "type": "array", "comment": "Ground the answer in the original bounded sample" }
+    },
+    {
+      "id": "e-search-answer-results",
+      "source": "search",
+      "target": "answer",
+      "sourceHandle": "searchResults",
+      "targetHandle": "searchResults",
+      "data": { "type": "array", "comment": "Add reconciled semantically related memories" }
+    },
+    {
+      "id": "e-state-prepare-execution",
+      "source": "state",
+      "target": "prepare",
+      "sourceHandle": "execution",
+      "targetHandle": "execution",
+      "data": { "type": "object", "comment": "Stable coordinator identity owns the checkpoint" }
+    },
+    {
+      "id": "e-question-prepare-question",
+      "source": "question",
+      "target": "prepare",
+      "sourceHandle": "question",
+      "targetHandle": "question",
+      "data": { "type": "string", "comment": "Checkpoint the exact question" }
+    },
+    {
+      "id": "e-answer-prepare-answer",
+      "source": "answer",
+      "target": "prepare",
+      "sourceHandle": "answer",
+      "targetHandle": "answer",
+      "data": { "type": "string", "comment": "Checkpoint the exact answer" }
+    },
+    {
+      "id": "e-sample-prepare-memories",
+      "source": "sample",
+      "target": "prepare",
+      "sourceHandle": "memories",
+      "targetHandle": "memories",
+      "data": { "type": "array", "comment": "Record source-memory provenance" }
+    },
+    {
+      "id": "e-search-prepare-results",
+      "source": "search",
+      "target": "prepare",
+      "sourceHandle": "searchResults",
+      "targetHandle": "searchResults",
+      "data": { "type": "array", "comment": "Record related-memory provenance" }
+    },
+    {
+      "id": "e-sample-prepare-diagnostics",
+      "source": "sample",
+      "target": "prepare",
+      "sourceHandle": "diagnostics",
+      "targetHandle": "sampling",
+      "data": { "type": "object", "comment": "Retain bounded-sampling diagnostics" }
+    },
+    {
+      "id": "e-state-entry-prepared",
+      "source": "state",
+      "target": "entry",
+      "sourceHandle": "prepared",
+      "targetHandle": "prepared",
+      "data": { "type": "object", "comment": "Retry a previously checkpointed exact result without repeating model calls" }
+    },
+    {
+      "id": "e-prepare-entry-prepared",
+      "source": "prepare",
+      "target": "entry",
+      "sourceHandle": "prepared",
+      "targetHandle": "prepared",
+      "data": { "type": "object", "comment": "New exact result proceeds only after its checkpoint" }
+    },
+    {
+      "id": "e-entry-buffer",
+      "source": "entry",
+      "target": "buffer",
+      "sourceHandle": "entry",
+      "targetHandle": "entry",
+      "data": { "type": "message", "comment": "Admit the private result to the Inner Dialogue Buffer" }
+    },
+    {
+      "id": "e-buffer-memory",
+      "source": "buffer",
+      "target": "memory",
+      "sourceHandle": "entries",
+      "targetHandle": "entries",
+      "data": { "type": "array", "comment": "Long-term saving consumes only exact buffer-admitted entries" }
+    },
+    {
+      "id": "e-memory-trigger",
+      "source": "memory",
+      "target": "train-of-thought",
+      "sourceHandle": "text",
+      "targetHandle": "seed",
+      "data": { "type": "string", "comment": "Only a durably saved result may seed Train of Thought" }
+    },
+    {
+      "id": "e-memory-tts-inner-dialogue",
+      "source": "memory",
+      "target": "tts",
+      "sourceHandle": "text",
+      "targetHandle": "innerDialogue",
+      "data": { "type": "string", "comment": "Voice only the durably saved inner curiosity reflection" }
+    },
+    {
+      "id": "e-entry-complete-prepared",
+      "source": "entry",
+      "target": "complete",
+      "sourceHandle": "prepared",
+      "targetHandle": "prepared",
+      "data": { "type": "object", "comment": "Complete the same checkpointed result" }
+    },
+    {
+      "id": "e-state-complete-deduplicated",
+      "source": "state",
+      "target": "complete",
+      "sourceHandle": "deduplicated",
+      "targetHandle": "deduplicated",
+      "data": { "type": "boolean", "comment": "Prepared retries report deduplicated execution" }
+    },
+    {
+      "id": "e-buffer-complete-persisted",
+      "source": "buffer",
+      "target": "complete",
+      "sourceHandle": "persisted",
+      "targetHandle": "bufferPersisted",
+      "data": { "type": "boolean", "comment": "Require short-term buffer persistence" }
+    },
+    {
+      "id": "e-buffer-complete-count",
+      "source": "buffer",
+      "target": "complete",
+      "sourceHandle": "savedCount",
+      "targetHandle": "bufferSavedCount",
+      "data": { "type": "number", "comment": "Require exactly one buffer entry" }
+    },
+    {
+      "id": "e-memory-complete-saved",
+      "source": "memory",
+      "target": "complete",
+      "sourceHandle": "saved",
+      "targetHandle": "memorySaved",
+      "data": { "type": "boolean", "comment": "Require long-term memory persistence" }
+    },
+    {
+      "id": "e-memory-complete-count",
+      "source": "memory",
+      "target": "complete",
+      "sourceHandle": "savedCount",
+      "targetHandle": "memorySavedCount",
+      "data": { "type": "number", "comment": "Require exactly one long-term memory" }
+    },
+    {
+      "id": "e-trigger-complete-admitted",
+      "source": "train-of-thought",
+      "target": "complete",
+      "sourceHandle": "admitted",
+      "targetHandle": "followOnAdmitted",
+      "data": { "type": "boolean", "comment": "Record whether follow-on work was admitted" }
+    },
+    {
+      "id": "e-trigger-complete-skipped",
+      "source": "train-of-thought",
+      "target": "complete",
+      "sourceHandle": "skipped",
+      "targetHandle": "followOnSkipped",
+      "data": { "type": "boolean", "comment": "Record whether follow-on work was skipped" }
+    },
+    {
+      "id": "e-trigger-complete-reason",
+      "source": "train-of-thought",
+      "target": "complete",
+      "sourceHandle": "reason",
+      "targetHandle": "followOnReason",
+      "data": { "type": "string", "comment": "Retain the explicit skip reason" }
+    },
+    {
+      "id": "e-trigger-complete-task",
+      "source": "train-of-thought",
+      "target": "complete",
+      "sourceHandle": "taskId",
+      "targetHandle": "followOnTaskId",
+      "data": { "type": "string", "comment": "Retain the coordinator task identity when admitted" }
+    },
+    {
+      "id": "e-trigger-complete-probability",
+      "source": "train-of-thought",
+      "target": "complete",
+      "sourceHandle": "probability",
+      "targetHandle": "followOnProbability",
+      "data": { "type": "number", "comment": "Retain the configured decision probability" }
+    },
+    {
+      "id": "e-trigger-complete-roll",
+      "source": "train-of-thought",
+      "target": "complete",
+      "sourceHandle": "roll",
+      "targetHandle": "followOnRoll",
+      "data": { "type": "number", "comment": "Retain the deterministic decision roll" }
+    },
+    {
+      "id": "delegated-task-context",
+      "source": "task-brief",
+      "sourceHandle": "text",
+      "target": "question",
+      "targetHandle": "taskBrief",
+      "type": "default",
+      "data": { "type": "string" }
+    },
+    {
+      "id": "delegated-task-answer-context",
+      "source": "task-brief",
+      "sourceHandle": "text",
+      "target": "answer",
+      "targetHandle": "taskBrief",
+      "type": "default",
+      "data": { "type": "string" }
+    },
+    {
+      "id": "input-question-research-question",
+      "source": "input",
+      "target": "research",
+      "sourceHandle": "question",
+      "targetHandle": "question",
+      "data": {}
+    },
+    {
+      "id": "input-prior-research-prior",
+      "source": "input",
+      "target": "research",
+      "sourceHandle": "priorResearch",
+      "targetHandle": "priorResearch",
+      "data": {}
+    },
+    {
+      "id": "delegated-task-research-context",
+      "source": "task-brief",
+      "sourceHandle": "text",
+      "target": "research",
+      "targetHandle": "taskBrief",
+      "type": "default",
+      "data": { "type": "string" }
     }
   ]
 }

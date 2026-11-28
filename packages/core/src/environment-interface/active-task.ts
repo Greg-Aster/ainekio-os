@@ -41,6 +41,15 @@ export function normalizeLocomotionGoal(value: unknown): EnvironmentLocomotionGo
 }
 
 const MIN_FORWARD_CLEARANCE_METRES = 0.30
+export const IMAGE_RELATIVE_COAST_WINDOW_MS = 1_200
+export const IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS = 2_600
+export const IMAGE_RELATIVE_REACQUIRE_WINDOW_MS = 4_000
+
+export interface ImageRelativeTargetSighting {
+  observedAtMs: number
+  horizontalOffset: number
+  boxHeight: number
+}
 
 export interface DepthSpatialClearance {
   centerMetres: number
@@ -224,8 +233,28 @@ export function evaluateLocomotionGoal(goal: EnvironmentLocomotionGoal, measurem
     return unavailable('Selected ground-contact evidence is unavailable')
   const error = goal.proximity.kind === 'metric' ? actual - goal.proximity.metres : goal.proximity.boxHeight - actual
   const satisfied = Math.abs(error) <= goal.proximity.tolerance
+  const clearance = valid(measurement.position) ? summarizeDepthSpatialClearance(measurement.position) : null
+  const progress = { proximity: actual, satisfied, ...(clearance ? { clearance } : {}), measurement }
+  if (!satisfied && error > 0 && clearance && clearance.centerMetres < MIN_FORWARD_CLEARANCE_METRES) {
+    const openSideMetres = clearance.openTurnDirection === 'left' ? clearance.leftMetres : clearance.rightMetres
+    if (openSideMetres >= MIN_FORWARD_CLEARANCE_METRES) {
+      return {
+        reached: false,
+        forward: 25,
+        turn: clearance.openTurnDirection === 'left' ? 70 : -70,
+        progress: { ...progress, obstacleAvoidanceTurn: clearance.openTurnDirection },
+      }
+    }
+    return {
+      reached: false,
+      reason: `Forward path blocked at ${clearance.centerMetres.toFixed(2)}m (left=${clearance.leftMetres.toFixed(2)}m, right=${clearance.rightMetres.toFixed(2)}m; suggestedTurn=${clearance.openTurnDirection})`,
+      forward: 0,
+      turn: 0,
+      progress,
+    }
+  }
   return { reached: goal.kind === 'approach' && satisfied, forward: satisfied ? 0 : Math.sign(error) * 100,
-    turn: typeof t.horizontalOffset === 'number' ? t.horizontalOffset * 100 : 0, progress: { proximity: actual, satisfied, measurement } }
+    turn: typeof t.horizontalOffset === 'number' ? t.horizontalOffset * 100 : 0, progress }
 }
 
 export type EnvironmentVisionStep =
@@ -259,7 +288,8 @@ export interface ActiveTaskState {
   depthDemand?: { consumerId: string; effectId?: string; ready: boolean };
   locomotionTargetAcquired?: boolean;
   locomotion?: { initial: EnvironmentLocomotionMeasurement; latest: EnvironmentLocomotionMeasurement;
-    reached: boolean; incomplete?: string; progress?: Record<string, unknown>; stall?: LocomotionStallTracker };
+    reached: boolean; incomplete?: string; progress?: Record<string, unknown>; stall?: LocomotionStallTracker;
+    lastSeenTarget?: ImageRelativeTargetSighting };
 
   personLoss?: {
     startedAt: number

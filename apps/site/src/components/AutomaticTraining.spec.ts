@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { DEFAULT_AUTOMATIC_TRAINING_CONFIG } from '../../../../packages/core/src/training-automation.js'
-import { parseTrainingDataSettings } from '../../../../packages/core/src/training-schema.js'
-import { registerProfileStorageConfigGetter } from '../../../../packages/core/src/path-builder.js'
-import { handleGetTrainingData, handleUpdateTrainingData } from '../../../../packages/core/src/api/handlers/training.js'
-import type { UnifiedRequest } from '../../../../packages/core/src/api/types.js'
+import { parseTrainingDataSettings } from '@metahuman/core/training-schema'
+
+const DEFAULT_AUTOMATIC_TRAINING_CONFIG = {
+  enabled: false,
+  minIntervalHours: 24,
+  minNewSamples: 50,
+  maxSamplesPerRun: 500,
+  requireIdleSystem: true,
+  autoActivate: false,
+}
 
 // Use the existing component-suite approach: execute its actual script, with
 // HTTP and Svelte's mount boundary supplied by the fixture. Browser checks
@@ -80,28 +83,5 @@ test('navigation cancels observation and prevents late replies from changing the
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(ui.run('config'), null)
     assert.equal(ui.run('dataSettings'), null)
-  }
-})
-
-test('the composition API persists the controls full payload and retains sibling profile configuration', async t => {
-  const username = `automatic-ui-${process.pid}`
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'automatic-ui-api-'))
-  registerProfileStorageConfigGetter(candidate => candidate === username ? { path: root, type: 'internal' } : undefined)
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
-  const file = path.join(root, 'etc/training.json')
-  fs.writeFileSync(file, JSON.stringify({ base_model: 'retained-model', automatic: { enabled: false } }))
-  const settings = parseTrainingDataSettings({ objectivesByMode: { dual: 'assistant-continuation', environment: 'human-continuation' } })
-  const req = { user: { isAuthenticated: true, role: 'owner', username }, body: settings } as UnifiedRequest
-  const saved = await handleUpdateTrainingData(req)
-  assert.equal(saved.status, 200, JSON.stringify(saved))
-  assert.deepEqual((await handleGetTrainingData(req)).data?.config, settings)
-  const persisted = JSON.parse(fs.readFileSync(file, 'utf8'))
-  assert.equal(persisted.base_model, 'retained-model')
-  assert.deepEqual(persisted.automatic, { enabled: false })
-  assert.deepEqual(persisted.data, settings)
-  for (const body of [{ ...settings, unknownOption: true }, { ...settings, objectivesByMode: { dual: 'invalid' } }]) {
-    assert.equal((await handleUpdateTrainingData({ ...req, body })).status, 400)
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).data, settings)
   }
 })

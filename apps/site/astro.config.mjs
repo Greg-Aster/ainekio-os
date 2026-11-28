@@ -55,8 +55,7 @@ function externalizeMetahumanCoreForClient() {
       // Only externalize for non-SSR (client) builds
       if (!options?.ssr && (id.startsWith('@metahuman/core') || id.startsWith('@metahuman/'))) {
         // Allow the explicit browser-safe contracts to be bundled for client.
-        if (id.includes('/nodes/schemas')
-          || id.includes('/nodes/types')
+        if (id.includes('/nodes/types')
           || id.includes('/cognitive-graph-contract')
           || id.includes('/training-schema') || id.includes('/model-roles')) {
           return null; // Let Vite bundle this normally
@@ -76,12 +75,47 @@ function compiledRuntimeCheck() {
     apply: 'build',
     configResolved(config) { serverBuild = Boolean(config.build.ssr); },
     buildStart() {
-      if (serverBuild) this.emitFile({ type: 'chunk', id: path.join(repoRoot, 'scripts/check-site-runtime.ts'), fileName: 'check-runtime.mjs' });
+      if (serverBuild) {
+        this.emitFile({ type: 'chunk', id: path.join(repoRoot, 'scripts/check-site-runtime.ts'), fileName: 'check-runtime.mjs' });
+        this.emitFile({ type: 'chunk', id: path.join(__dirname, 'src/server-lifecycle.ts'), fileName: 'server-lifecycle.mjs' });
+      }
+    },
+    generateBundle(_options, bundle) {
+      const originalEntry = bundle['entry.mjs'];
+      if (!serverBuild || !originalEntry || originalEntry.type !== 'chunk') return;
+      delete bundle['entry.mjs'];
+      originalEntry.fileName = 'astro-entry.mjs';
+      bundle['astro-entry.mjs'] = originalEntry;
+      this.emitFile({
+        type: 'asset',
+        fileName: 'entry.mjs',
+        source: [
+          "const autoStart = process.env.ASTRO_NODE_AUTOSTART !== 'disabled';",
+          "process.env.ASTRO_NODE_AUTOSTART = 'disabled';",
+          "const astroEntry = await import('./astro-entry.mjs');",
+          "const { ensureServerLifecycleStarted, registerServerShutdown } = await import('./server-lifecycle.mjs');",
+          "export const handler = astroEntry.handler;",
+          "export const options = astroEntry.options;",
+          "export const pageMap = astroEntry.pageMap;",
+          "export const startServer = astroEntry.startServer;",
+          "if (autoStart) {",
+          "  void ensureServerLifecycleStarted();",
+          "  const instance = startServer();",
+          "  registerServerShutdown(instance.server);",
+          "}",
+          "",
+        ].join('\n'),
+      });
     },
   };
 }
 
 export default defineConfig({
+  // Request origin and host boundaries are enforced dynamically at runtime by
+  // src/middleware.ts and Core's router.ts (supporting MH_ALLOWED_ORIGINS/HOSTS).
+  security: {
+    checkOrigin: false,
+  },
   integrations: [
     ...(staticUi ? [staticUiRoutes()] : []),
     tailwind({ applyBaseStyles: true }),

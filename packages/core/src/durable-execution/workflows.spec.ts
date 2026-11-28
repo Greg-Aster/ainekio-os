@@ -402,46 +402,6 @@ test('saved Controller calls the real Executor and resumes its preset action und
   })
 })
 
-test('saved Controller selects Observer, waits for its image, then calls Executor without losing the parent', async () => {
-  await withUserContext(user, async () => {
-    const current = freshObservation('controller-observer')
-    recordEnvironmentObservation(current)
-    setEnvironmentBridgeEnabled(true)
-    const unsubscribe = connectAdapter(current.sessionId!)
-    try {
-      const beforeCalls = calls.length
-      replies.push(controllerChoice('boredom-observer'))
-      const started = await run({ graph: graph('robot-autonomy-controller'), context: controllerContext(current) })
-      assert.equal(started.status, 'waiting', started.error?.stack)
-      assert.equal(calls.length, beforeCalls + 1, 'Observer interpretation waits for the requested image')
-      const executionId = started.executionId!
-      const captured = completeAction(current, 'captureImage', 'controller-observer-captured')
-      assert.equal(captured.action.executionId, executionId)
-      replies.push({ observed: 'The new camera frame shows open floor.', instruction: objective,
-        reason: 'Inspect another area to locate the target.' }, routes, presetChoice())
-      const moving = await run({ graph: graph('robot-autonomy-controller'), context: controllerContext(captured.after), executionId })
-      assert.equal(moving.status, 'waiting', moving.error?.stack)
-      assert.equal(calls.length, beforeCalls + 4, 'Only Observer interpretation and its real Executor child should run')
-      const moved = completeAction(captured.after, 'requestMotion', 'controller-observer-after')
-      assert.equal(moved.action.description, 'walk')
-      assert.equal(moved.action.executionId, executionId)
-      assert.notEqual(moved.action.id, captured.action.id)
-      replies.push(goalCompletion('controller-observer-after'))
-      const finished = await run({ graph: graph('robot-autonomy-controller'), context: controllerContext(moved.after), executionId })
-      assert.equal(finished.status, 'completed', finished.error?.stack)
-      assert.equal(calls.length, beforeCalls + 5)
-      assertParticipatingGraphs(executionId, ['robot-autonomy-controller', 'boredom-observer', 'environment', 'robot-active-task'])
-      const store = openExecutionStore(username)
-      try {
-        assert.equal(store.frame(executionId, 'controller-observer-captured')?.id, 'controller-observer-captured')
-        assert.equal(store.frame(executionId, 'controller-observer-after')?.id, 'controller-observer-after')
-      } finally { store.close() }
-      assert.equal(takeAdapterActions(current.sessionId!, 10).length, 0)
-      assert.equal(replies.length, 0)
-    } finally { unsubscribe() }
-  })
-})
-
 for (const needsResponse of [false, true]) test(`saved Environment delegates a description to Body Control and resumes from its result with reply ${needsResponse}`, async () => {
   await withUserContext(user, async () => {
     const current = freshObservation('freestyle')
@@ -1012,39 +972,6 @@ test('execution handoff checks current compatibility without hiding the saved ob
       }
       assert.equal(replies.length, 0)
     } finally { fs.writeFileSync(source, sourceText); store.close() }
-  })
-})
-
-test('malformed Observer output fails its actual saved parent instead of silently completing the selected activity', async () => {
-  await withUserContext(user, async () => {
-    const current = freshObservation('observer-invalid')
-    recordEnvironmentObservation(current)
-    setEnvironmentBridgeEnabled(true)
-    const unsubscribe = connectAdapter(current.sessionId!)
-    try {
-      replies.push(controllerChoice('boredom-observer'))
-      const started = await run({ graph: graph('robot-autonomy-controller'), context: controllerContext(current) })
-      assert.equal(started.status, 'waiting', started.error?.stack)
-      const executionId = started.executionId!
-      const { action } = completeAction(current, 'captureImage', 'observer-invalid-after')
-      const beforeCalls = calls.length
-      replies.push('This is not a structured planner decision.')
-      const resumed = await run({ graph: graph('robot-autonomy-controller'), context: controllerContext(current), executionId })
-      assert.equal(resumed.status, 'failed', 'Malformed specialist output is a failure, not completed parent work')
-      assert.match(resumed.error?.message ?? '', /Robot Operator.*JSON|planner.*invalid/i)
-      assert.equal(calls.length, beforeCalls + 1)
-      const store = openExecutionStore(username)
-      try {
-        assert.equal(store.get(executionId).status, 'failed')
-        const effects = store.db.prepare('SELECT effect_id FROM execution_outbox WHERE execution_id=? AND action_id IS NOT NULL')
-          .all(executionId) as { effect_id: string }[]
-        assert.equal(effects.length, 1, 'No new physical action is staged after malformed observation planning')
-        assert.equal(store.dispatch(effects[0].effect_id).actionId, action.id)
-        assert.equal(store.events(executionId).filter(event => event.kind === 'physical_result' && event.actionId === action.id).length, 1)
-      } finally { store.close() }
-      assert.equal(takeAdapterActions(current.sessionId!, 10).length, 0, 'No motion follows invalid observation planning')
-      assert.equal(replies.length, 0)
-    } finally { unsubscribe() }
   })
 })
 

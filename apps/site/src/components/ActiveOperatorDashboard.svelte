@@ -10,9 +10,6 @@
     'robot-autonomy-controller': 'Autonomy Controller',
     'robot-status': 'Robot Status',
     'robot-goal-review': 'Robot Goal Review',
-    'boredom-observer': 'Boredom Observer',
-    'boredom-movement': 'Boredom Movement',
-    'boredom-reflection': 'Boredom Reflection',
   };
 
   function localTime(value?: string): string {

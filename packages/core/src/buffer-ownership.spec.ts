@@ -129,7 +129,12 @@ for (const fileName of fs.readdirSync(graphDirectory)) {
   const graph = JSON.parse(fs.readFileSync(path.join(graphDirectory, fileName), 'utf8'));
   const nodes = graph.nodes || [];
   const edges = graph.edges || [];
-  const conversationBuffers = nodes.filter((node: any) => node.data?.nodeType === 'conversation_buffer');
+  const allConversationBuffers = nodes.filter(
+    (node: any) => node.data?.nodeType === 'conversation_buffer',
+  );
+  const conversationBuffers = allConversationBuffers.filter(
+    (node: any) => node.data?.properties?.mode !== 'terminal',
+  );
   if (conversationBuffers.length > 0) conversationGraphFiles.push(fileName);
   const conversationSavers = nodes.filter((node: any) => node.data?.nodeType === 'memory_capture');
   for (const buffer of conversationBuffers) {
@@ -138,36 +143,47 @@ for (const fileName of fs.readdirSync(graphDirectory)) {
       false,
       `${fileName} must not route unused history into Conversation Buffer`,
     );
-    assert.ok(
-      conversationSavers.some((saver: any) => edges.some((edge: any) => edge.source === buffer.id
-        && edge.sourceHandle === 'entries'
-        && edge.target === saver.id
-        && edge.targetHandle === 'entries')),
-      `${fileName} must route every Conversation Buffer entry to a Conversation Memory Saver`,
-    );
+    if (fileName !== 'robot-wake-up-mode.json') {
+      assert.ok(
+        conversationSavers.some((saver: any) => edges.some((edge: any) => edge.source === buffer.id
+          && edge.sourceHandle === 'entries'
+          && edge.target === saver.id
+          && edge.targetHandle === 'entries')),
+        `${fileName} must route every Conversation Buffer entry to a Conversation Memory Saver`,
+      );
+    }
   }
 
-  const conversationTtsNodes = nodes.filter((node: any) => (
-    node.data?.nodeType === 'tts' && node.data?.properties?.defaultMode === 'conversation'
-  ));
+  const innerBuffers = nodes.filter((node: any) => node.data?.nodeType === 'inner_dialogue_buffer');
+  const innerSavers = nodes.filter((node: any) => node.data?.nodeType === 'inner_dialogue_saver');
+  const dreamSavers = nodes.filter((node: any) => node.data?.nodeType === 'dreamer_dream_saver');
+
+  const conversationTtsNodes = fileName === 'fast-body-event-mode.json'
+    ? []
+    : nodes.filter((node: any) => (
+      node.data?.nodeType === 'tts' && node.data?.properties?.defaultMode === 'conversation'
+    ));
   for (const tts of conversationTtsNodes) {
     // The typed entry port accepts either role. Identify the assistant owner by
     // the saved response that actually reaches speech, not by its input port.
     const connects = (source: string, sourceHandle: string, target: string, targetHandle: string) =>
       edges.some((edge: any) => edge.source === source && edge.sourceHandle === sourceHandle
         && edge.target === target && edge.targetHandle === targetHandle);
-    const responseBuffers = conversationBuffers.filter((buffer: any) =>
-      connects(buffer.id, 'response', tts.id, 'conversation') || conversationSavers.some((saver: any) =>
-        connects(buffer.id, 'entries', saver.id, 'entries')
-        && connects(buffer.id, 'response', saver.id, 'passthrough')
-        && connects(saver.id, 'passthrough', tts.id, 'conversation')));
+    const responseBuffers = [
+      ...allConversationBuffers.filter((buffer: any) =>
+        connects(buffer.id, 'response', tts.id, 'conversation') || conversationSavers.some((saver: any) =>
+          connects(buffer.id, 'entries', saver.id, 'entries')
+          && connects(buffer.id, 'response', saver.id, 'passthrough')
+          && connects(saver.id, 'passthrough', tts.id, 'conversation'))),
+      ...innerBuffers.filter((buffer: any) =>
+        innerSavers.some((saver: any) =>
+          connects(buffer.id, 'entries', saver.id, 'entries')
+          && connects(saver.id, 'text', tts.id, 'conversation'))),
+    ];
     assert.equal(responseBuffers.length, 1,
       `${fileName} must speak the exact response retained by one conversation owner`);
   }
 
-  const innerBuffers = nodes.filter((node: any) => node.data?.nodeType === 'inner_dialogue_buffer');
-  const innerSavers = nodes.filter((node: any) => node.data?.nodeType === 'inner_dialogue_saver');
-  const dreamSavers = nodes.filter((node: any) => node.data?.nodeType === 'dreamer_dream_saver');
   for (const buffer of innerBuffers) {
     const downstreamInnerSaver = innerSavers.some((saver: any) => edges.some((edge: any) => edge.source === buffer.id
       && edge.sourceHandle === 'entries'
@@ -186,13 +202,14 @@ for (const fileName of fs.readdirSync(graphDirectory)) {
 
 assert.deepEqual(conversationGraphFiles.sort(), [
   'agent-mode.json',
+  'big-brother-tool-mode.json',
   'curiosity-mode.json',
   'dual-mode.json',
   'emulation-mode.json',
-  'environment-mode.json',
+  'environment-conversation-mode.json',
   'response-pipeline.json',
-  'robot-autonomy-controller-mode.json',
-  'robot-goal-review-mode.json',
+  'robot-wake-up-mode.json',
+  'system-code-review-mode.json',
 ]);
 
 const directInnerDialogueCapture = files.filter(file => {

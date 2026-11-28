@@ -323,6 +323,7 @@ async function callLocalLLM(
 
   const result = await callLLM({
     role: (properties?.role ?? 'persona') as ModelRole,
+    signal,
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
@@ -331,7 +332,17 @@ async function callLocalLLM(
       enableThinking: properties?.enableThinking === true,
       temperature: properties?.temperature ?? 0.7,
       maxTokens: properties?.maxTokens ?? 1024,
-      json: true,
+      format: 'json',
+      jsonSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['response', 'suggestedAction', 'actionData'],
+        properties: {
+          response: { type: 'string' },
+          suggestedAction: { type: 'string' },
+          actionData: { type: 'object' },
+        },
+      },
     },
   });
 
@@ -436,7 +447,7 @@ export const ResponseLLMNode: NodeDefinition = defineNode({
     const cardContext = typeof inputs.cardContext === 'string' ? inputs.cardContext : '';
     const message = typeof inputs.message === 'string' ? inputs.message : '';
     const desire = inputs.desire as Desire | undefined;
-    const username = context.userId || context.username;
+    const username = context.username || context.userId;
     const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
 
     if (!username || username === 'anonymous') throw new Error('Response LLM requires an authenticated user');

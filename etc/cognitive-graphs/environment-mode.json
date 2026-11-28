@@ -64,7 +64,13 @@
           "includeInnerDialogue": true
         },
         "activation": {
-          "mode": "always"
+          "when": [
+            {
+              "nodeId": "intent-orchestrator",
+              "output": "needsConversationHistory",
+              "truthy": true
+            }
+          ]
         }
       }
     },
@@ -81,7 +87,7 @@
         "nodeType": "orchestrator_llm",
         "properties": {
           "role": "orchestrator",
-          "autonomyRole": "autonomy",
+          "autonomyRole": "orchestrator",
           "outputContract": "environment-request",
           "systemPrompt": "You are the Environment Intent Orchestrator. Read the incoming request and select workflow routes. Your input contains no retrieved persona, conversation, memories, robot observations, or execution history.\n\nSelect needsResponse for user-visible expression and needsAction for physical, sensing, or environment action selection. Select taskContext for execution and task decisions, and conversationContext for user-visible expression. Select each consumer\u2019s context independently.\n\nAvailable context entries are persona.identity for name, role, and purpose; persona.background for background; persona.personality for communication style and traits; persona.values for values; persona.goals for persona goals; conversationHistory for earlier dialogue; memory for stored experience or facts; robotStatus for reported body condition, task state, recent action outcomes, and source times; environment for environment observations; vision for visual evidence; executionContext for ongoing execution state and events. The capability interface is supplied downstream independently.\n\nSelect information according to its relevance to interpreting and fulfilling the request. Source availability does not imply relevance. Unselected sources will not be retrieved; their contents are unknown to this call.\n\nReturn JSON containing needsResponse, needsAction, needsToolUse, taskContext, and conversationContext, with memoryQuery and memoryTypes when relevant. Specific responses, commands, and execution targets are selected downstream after context is available.\n\nneedsToolUse selects delegated computer work requiring tools or reasoning beyond the local robot workflow. It is independent of needsAction and needsResponse. taskContext selects the supporting information for the delegated work as well as local task decisions. When delegating work, select needsResponse for a conversational acknowledgment.\n\ntaskPlanner selects the planner for the requested objective. Use vision for objectives involving camera capture, images, visual acquisition, identification, tracking, or decisions based on visual evidence, including mixed requests containing those operations. Use specialist for nonvisual task planning. The configured vision model handles visual planning; the trained Task specialist handles text-only nonvisual planning. This selection does not itself authorize an action or establish success. needsAction and the independently selected conversation context retain their existing meanings.\n\nmemoryOrder (optional: relevance | newest): Order matching records by semantic relevance or by recorded time, newest first.\nmemoryTimeRange (optional: { from?: string, before?: string }): Restrict records to an explicitly identified time interval. from is inclusive and before is exclusive; timestamps use ISO 8601 with a timezone offset.\nmemorySleepCycle (optional: latest): Select the profile's latest recorded sleep cycle. The memory owner resolves its identity and reports its state; the model does not supply a session ID.",
           "userPromptTemplate": "Current user message: {{userMessage}}",
@@ -1164,38 +1170,6 @@
       }
     },
     {
-      "id": "e-route-status",
-      "source": "intent-orchestrator",
-      "target": "robot-status",
-      "sourceHandle": "needsRobotStatus",
-      "targetHandle": "control",
-      "type": "default",
-      "data": {
-        "type": "boolean",
-        "kind": "control",
-        "when": {
-          "output": "needsRobotStatus",
-          "truthy": true
-        }
-      }
-    },
-    {
-      "id": "e-route-memory",
-      "source": "intent-orchestrator",
-      "target": "memory-router",
-      "sourceHandle": "needsMemory",
-      "targetHandle": "control",
-      "type": "default",
-      "data": {
-        "type": "boolean",
-        "kind": "control",
-        "when": {
-          "output": "needsMemory",
-          "truthy": true
-        }
-      }
-    },
-    {
       "id": "e-persona-context",
       "source": "persona-loader",
       "target": "3",
@@ -1630,18 +1604,6 @@
       }
     },
     {
-      "id": "active-active-task-input-events-completed",
-      "source": "active-task",
-      "target": "thinking-off",
-      "sourceHandle": "finished",
-      "targetHandle": "control",
-      "type": "default",
-      "data": {
-        "type": "boolean",
-        "kind": "control"
-      }
-    },
-    {
       "id": "active-robot-status-out-active-task-persisted",
       "source": "robot-status-out",
       "target": "active-task",
@@ -1651,22 +1613,6 @@
       "data": {
         "type": "boolean",
         "kind": "control"
-      }
-    },
-    {
-      "id": "continuity-remaining-objective-review-remaining-objective",
-      "source": "remaining-objective",
-      "target": "review-remaining-objective",
-      "sourceHandle": "needsGoalReview",
-      "targetHandle": "control",
-      "type": "default",
-      "data": {
-        "type": "boolean",
-        "kind": "control",
-        "when": {
-          "output": "needsGoalReview",
-          "truthy": true
-        }
       }
     },
     {
@@ -1720,22 +1666,6 @@
         "kind": "control",
         "when": {
           "output": "needsConversationHistory",
-          "truthy": true
-        }
-      }
-    },
-    {
-      "id": "intent-execution-control",
-      "source": "intent-orchestrator",
-      "target": "execution",
-      "sourceHandle": "needsExecutionContext",
-      "targetHandle": "control",
-      "type": "default",
-      "data": {
-        "type": "boolean",
-        "kind": "control",
-        "when": {
-          "output": "needsExecutionContext",
           "truthy": true
         }
       }
@@ -1903,18 +1833,6 @@
       "type": "default",
       "data": {
         "type": "object"
-      }
-    },
-    {
-      "id": "result-handoff-conversation-result-result-input-events-control",
-      "source": "conversation-result",
-      "target": "thinking-off",
-      "sourceHandle": "result",
-      "targetHandle": "control",
-      "type": "default",
-      "data": {
-        "type": "object",
-        "kind": "control"
       }
     },
     {

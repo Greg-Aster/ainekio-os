@@ -79,9 +79,10 @@
         {#each entries as entry}
           <button type="button" class="timeline-row state-{entry.state}" onclick={() => onSelectNode?.(entry.nodeId)}>
             <span class="state-dot"></span>
-            <strong>{nodeName(entry.nodeId)}</strong>
+            <strong>{nodeName(entry.nodeId)}{entry.iterations ? ` ×${entry.iterations}` : ''}</strong>
             <span>{entry.state}</span>
             <span>{entry.durationMs !== undefined ? `${entry.durationMs} ms` : ''}</span>
+            {#if entry.steps?.length}<small>{entry.steps.join(' → ')}</small>{/if}
             {#if entry.reason || entry.error}<small>{entry.reason || entry.error}</small>{/if}
             {#if entry.nodeId in nodeOutputs}<code>{safeOutputPreview(nodeOutputs[entry.nodeId], 260)}</code>{/if}
           </button>

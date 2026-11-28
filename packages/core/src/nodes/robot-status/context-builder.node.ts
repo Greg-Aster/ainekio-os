@@ -221,6 +221,8 @@ export const robotStatusContextBuilderNode = defineNode({
     { name: 'messages', type: 'array', description: 'Bounded model messages for one status update' },
     { name: 'jsonSchema', type: 'object', description: 'Strict Robot Status semantic result schema' },
     { name: 'sourceFacts', type: 'object', description: 'Deterministic facts persisted beside the semantic result' },
+    { name: 'needsSemanticModel', type: 'boolean', description: 'Whether attached visual frames require semantic model interpretation' },
+    { name: 'deterministicSituation', type: 'object', description: 'Zero-LLM deterministic situational summary when no fresh images require semantic synthesis' },
     { name: 'context', type: 'object', description: 'Inspectible bounded Robot Status generation context' },
   ],
   properties: {},
@@ -249,9 +251,38 @@ export const robotStatusContextBuilderNode = defineNode({
     const previousStatus = isRecord(inputs.previousStatus)
       ? recordProjection(inputs.previousStatus, 36)
       : null
+    const previousSituation = isRecord(previousStatus?.situation) ? previousStatus.situation : null
+    const envEv = environmentEvidence(inputs.environmentSummary, sessionId)
+    const needsSemanticModel = Boolean(inputs.images?.length)
+    const connText = body ? `${body.connectionStatus || 'unknown'} on ${body.sessionId}` : 'disconnected'
+    const actText = sourceFacts.lastAction
+      ? `last action ${sourceFacts.lastAction.description || sourceFacts.lastAction.type} (${sourceFacts.lastAction.status || 'recorded'})`
+      : 'no recent body action recorded'
+    const batText = body?.battery.voltage !== null && body?.battery.voltage !== undefined ? `, battery ${body.battery.voltage}V` : ''
+    const lastUserMsg = [...recentConversation].reverse().find(m => m.role === 'user')
+    const uncertainties: string[] = []
+    if (!body) uncertainties.push('No connected robot session reported.')
+    else {
+      if (body.battery.voltage === null) uncertainties.push('Battery voltage not reported.')
+      if (!visualFrames.length) uncertainties.push('No fresh camera image attached to this status projection.')
+    }
+    const deterministicSituation = {
+      situationalSummary: cleanText(`Robot ${connText}${batText}; ${actText}.`, 1_000),
+      environmentDescription: cleanText(
+        (Array.isArray(envEv?.text) && envEv.text.length ? envEv.text.join(' ') : '')
+        || cleanText(previousSituation?.environmentDescription, 1_000)
+        || (body ? `Connected to environment ${body.environmentId || body.sessionId} without fresh visual description.` : 'Environment unavailable while robot session is disconnected.'),
+        1_000,
+      ),
+      userContext: cleanText(
+        lastUserMsg ? `Latest user message (${lastUserMsg.timestamp || 'recent'}): ${lastUserMsg.content}` : cleanText(previousSituation?.userContext, 500),
+        500,
+      ),
+      uncertainties: uncertainties.slice(0, 6),
+    }
     const context = {
       sourceFacts,
-      environmentEvidence: environmentEvidence(inputs.environmentSummary, sessionId),
+      environmentEvidence: envEv,
       plannerDecision: inputs.plannerDecision ?? null,
       recentConversation,
       previousStatus,
@@ -271,6 +302,8 @@ export const robotStatusContextBuilderNode = defineNode({
       ],
       jsonSchema: ROBOT_STATUS_SEMANTIC_JSON_SCHEMA,
       sourceFacts,
+      needsSemanticModel,
+      deterministicSituation,
       context,
     }
   },

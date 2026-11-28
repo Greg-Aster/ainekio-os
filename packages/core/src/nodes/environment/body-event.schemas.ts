@@ -1,6 +1,8 @@
-import type { NodeSchema } from '../schemas.js'
+import type { NodeSchema } from '../types.js'
 
-export const bodyEventContextSchema: Omit<NodeSchema, "color" | "bgColor"> = {
+type PartialNodeSchema = Omit<NodeSchema, 'color' | 'bgColor' | 'execution'>
+
+export const bodyEventContextSchema: PartialNodeSchema = {
   id: 'body_event_context', name: 'Body Event Context', category: 'environment',
   description: 'Builds event evidence and Robot Status for the editable event prompt.',
   inputs: [],
@@ -9,7 +11,7 @@ export const bodyEventContextSchema: Omit<NodeSchema, "color" | "bgColor"> = {
   propertySchemas: { systemPrompt: { type: 'text_multiline', default: '', label: 'Event Trigger Prompt', description: 'Instructions for the event-analysis model.', rows: 18 } },
 }
 
-export const bodyEventDecisionSchema: Omit<NodeSchema, "color" | "bgColor"> = {
+export const bodyEventDecisionSchema: PartialNodeSchema = {
   id: 'body_event_decision', name: 'Event Decision to Environment', category: 'environment',
   description: 'Carries the model-authored event decision into the existing Environment Mode child workflow.',
   inputs: [{ name: 'response', type: 'string', description: 'JSON decision returned by the event model.' }],
@@ -18,7 +20,7 @@ export const bodyEventDecisionSchema: Omit<NodeSchema, "color" | "bgColor"> = {
   properties: {},
 }
 
-export const environmentEventRequestSchema: Omit<NodeSchema, "color" | "bgColor"> = {
+export const environmentEventRequestSchema: PartialNodeSchema = {
   id: 'environment_event_request', name: 'Environment Request', category: 'environment',
   description: 'Joins human input and attributed autonomous intentions for the shared execution workflow. A new human turn replaces the previous turn source.',
   inputs: [{ name: 'selectedContext', type: 'object', optional: true, description: 'Attributed context already selected and read for the originating assessment.' },{ name: 'message', type: 'string', optional: true, description: 'Current human request.' },

@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   normalizeVoiceServiceConfig,
   resolveRemoteVoiceServiceUrl,
+  stopVoiceService,
   withVoiceServiceDevice,
   withVoiceServiceTarget,
 } from './voice-service-manager.js'
@@ -111,4 +112,21 @@ test('normalizes and updates voice service target (local vs remote) and resolves
     langCode: 'a',
     target: 'local',
   })
+})
+
+test('stopVoiceService succeeds without error when configured for a remote target', async () => {
+  const previousTarget = process.env.MH_KOKORO_TARGET
+  const previousUrl = process.env.MH_KOKORO_REMOTE_URL
+  process.env.MH_KOKORO_TARGET = 'remote'
+  process.env.MH_KOKORO_REMOTE_URL = 'http://127.0.0.1:1'
+  try {
+    const result = await stopVoiceService('kokoro')
+    assert.equal(result.success, true)
+    assert.match(result.message, /remote/i)
+  } finally {
+    if (previousTarget === undefined) delete process.env.MH_KOKORO_TARGET
+    else process.env.MH_KOKORO_TARGET = previousTarget
+    if (previousUrl === undefined) delete process.env.MH_KOKORO_REMOTE_URL
+    else process.env.MH_KOKORO_REMOTE_URL = previousUrl
+  }
 })

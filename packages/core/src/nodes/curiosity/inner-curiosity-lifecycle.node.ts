@@ -319,6 +319,27 @@ const DEFAULT_COMPLETE_DEPENDENCIES: InnerCuriosityCompleteDependencies = {
   auditGenerated,
 };
 
+type CuriosityGraphMode = 'outward' | 'inner' | 'research';
+
+function resolveCuriosityMode(context: NodeExecutionContext): CuriosityGraphMode {
+  if (
+    context.curiosityMode === 'outward'
+    || context.curiosityMode === 'inner'
+    || context.curiosityMode === 'research'
+  ) {
+    return context.curiosityMode;
+  }
+  if (context.curiosityResearchInput !== undefined) return 'research';
+  if (
+    context.executionId !== undefined
+    || context.executionTimestamp !== undefined
+    || (typeof context.idempotencyKey === 'string' && context.idempotencyKey.startsWith('inner-curiosity:'))
+  ) {
+    return 'inner';
+  }
+  return 'outward';
+}
+
 export async function executeInnerCuriosityState(
   _inputs: Record<string, unknown>,
   context: NodeExecutionContext,
@@ -326,6 +347,32 @@ export async function executeInnerCuriosityState(
   dependencies: InnerCuriosityStateDependencies = DEFAULT_STATE_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
   throwIfAborted(context);
+  const mode = resolveCuriosityMode(context);
+  if (mode === 'outward') {
+    usernameFromContext(context);
+    return {
+      mode,
+      status: 'outward',
+      shouldSample: true,
+      shouldGenerate: false,
+      shouldGenerateOutward: true,
+      shouldResearch: false,
+      deduplicated: false,
+    };
+  }
+  if (mode === 'research') {
+    usernameFromContext(context);
+    return {
+      mode,
+      status: 'research',
+      shouldSample: false,
+      shouldGenerate: false,
+      shouldGenerateOutward: false,
+      shouldResearch: true,
+      deduplicated: false,
+    };
+  }
+
   const execution = executionIdentity(context);
   const existing = dependencies.loadReceipt(execution.username, execution.idempotencyKey);
   if (existing) {
@@ -351,13 +398,26 @@ export async function executeInnerCuriosityState(
         searchResults: existing.searchResultIds.length,
         ...(existing.followOn ? { followOn: existing.followOn } : {}),
       };
-      return { status: 'completed', execution, outcome, shouldGenerate: false };
+      return {
+        mode,
+        status: 'completed',
+        execution,
+        outcome,
+        shouldSample: false,
+        shouldGenerate: false,
+        shouldGenerateOutward: false,
+        shouldResearch: false,
+      };
     }
     return {
+      mode,
       status: 'prepared',
       execution,
       prepared: existing,
+      shouldSample: false,
       shouldGenerate: false,
+      shouldGenerateOutward: false,
+      shouldResearch: false,
       deduplicated: true,
     };
   }
@@ -370,12 +430,31 @@ export async function executeInnerCuriosityState(
       executionId: execution.executionId,
       reason: 'disabled',
     };
-    return { status: 'skipped', execution, outcome, reason: 'disabled', shouldGenerate: false };
+    return {
+      mode,
+      status: 'skipped',
+      execution,
+      outcome,
+      reason: 'disabled',
+      shouldSample: false,
+      shouldGenerate: false,
+      shouldGenerateOutward: false,
+      shouldResearch: false,
+    };
   }
   if (config.innerQuestionMode !== 'local') {
     throw new Error(`Unsupported Inner Curiosity mode: ${String(config.innerQuestionMode)}`);
   }
-  return { status: 'new', execution, shouldGenerate: true, deduplicated: false };
+  return {
+    mode,
+    status: 'new',
+    execution,
+    shouldSample: true,
+    shouldGenerate: true,
+    shouldGenerateOutward: false,
+    shouldResearch: false,
+    deduplicated: false,
+  };
 }
 
 function requiredExecution(value: unknown): InnerCuriosityExecutionIdentity {
@@ -545,20 +624,24 @@ export async function executeInnerCuriosityComplete(
 
 export const InnerCuriosityStateNode: NodeDefinition = defineNode({
   id: 'inner_curiosity_state',
-  name: 'Inner Curiosity State',
+  name: 'Curiosity Mode & Retry State',
   category: 'curiosity',
   inputs: [],
   outputs: [
+    { name: 'mode', type: 'string' },
     { name: 'status', type: 'string' },
-    { name: 'execution', type: 'object' },
+    { name: 'execution', type: 'object', optional: true },
     { name: 'outcome', type: 'object', optional: true },
     { name: 'prepared', type: 'object', optional: true },
+    { name: 'shouldSample', type: 'boolean' },
     { name: 'shouldGenerate', type: 'boolean' },
+    { name: 'shouldGenerateOutward', type: 'boolean' },
+    { name: 'shouldResearch', type: 'boolean' },
     { name: 'deduplicated', type: 'boolean', optional: true },
     { name: 'reason', type: 'string', optional: true },
   ],
   properties: {},
-  description: 'Resolves execution identity, configuration, and durable retry state before Inner Curiosity cognition.',
+  description: 'Resolves curiosity mode (outward, inner, or research), execution identity, configuration, and durable retry state.',
   execute: executeInnerCuriosityState,
 });
 

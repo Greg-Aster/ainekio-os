@@ -26,13 +26,13 @@ const config: TriggerManagerConfig = {
     quietHours: { enabled: false, start: '22:00', end: '08:00' },
   },
   agents: {
-    'boredom-observer': {
-      id: 'boredom-observer',
+    'robot-status': {
+      id: 'robot-status',
       enabled: true,
       type: 'manual',
       lifecycle: 'workflow',
       runtimeOwner: 'robot-operator',
-      handler: 'workflow.boredom-observer',
+      handler: 'workflow.robot-status',
       priority: 'low',
       allowedModes: ['reactive', 'semi', 'full'],
       startupPolicy: 'skip',
@@ -139,13 +139,13 @@ try {
   );
   assert.equal(manager.getSnapshot().config.runtimeRevision, 1);
   assert.equal(manager.getSnapshot().timezone, 'UTC');
-  assert.equal(manager.getSnapshot().triggers.some(trigger => trigger.id === 'boredom-observer'), false);
+  assert.equal(manager.getSnapshot().triggers.some(trigger => trigger.id === 'robot-status'), false);
   assert.throws(
-    () => service.update({ agents: { 'boredom-observer': { enabled: false } } }, 'owner'),
+    () => service.update({ agents: { 'robot-status': { enabled: false } } }, 'owner'),
     /owned by Robot Operator/i,
   );
   assert.throws(
-    () => service.unregisterAgent('boredom-observer', 'owner'),
+    () => service.unregisterAgent('robot-status', 'owner'),
     /owned by Robot Operator/i,
   );
 

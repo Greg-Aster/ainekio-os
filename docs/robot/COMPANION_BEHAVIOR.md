@@ -138,7 +138,6 @@ References: [buffer owner](../../packages/core/src/conversation-buffer.ts), [mem
 | Program / action | Selected work toward that outcome; a receipt describes execution, not necessarily fulfillment |
 | Robot Goal Review | Assessment of an unfinished non-Agency objective after selected work/results, before final conversation |
 | Agency outcome review | Review of Agency-owned plans and steps through their own lifecycle |
-| Weekly Goal Review | Separate project-progress/insight workflow; not the robot's per-objective continuation owner |
 
 **Persona goals vs. Agency desires:**
 - **Psychotherapist** (internally `psychoanalyzer`, using the `psychotherapist` role) is the sole autonomous editor of persona and persona goals through the persona-learning owner. Human statements remain attributed to the speaker and do not automatically become Ainekio's traits.
@@ -177,7 +176,7 @@ Full Auto requires sustained, meaningful self-directed activity with progress an
   - Disconnected finite camera reads resolve immediately with their actual failure across Bridge teardown and Coordinator recovery without leaving stranded subscribers.
 - **Inner Dialogue recording:** Autonomous intentions dispatched to Environment execution in both Semi and Full Auto modes (including Observer, Movement, Reflection and direct Controller handoffs via `active_operator_dispatch`) are published to Inner Dialogue Buffer and saved by Inner Dialogue Memory Saver with the selected instruction, stated reason, observed context and provenance metadata (`autonomy`, `autonomy-intention`). This records the declared intention without claiming physical completion or adding spoken output.
 
-References: [autonomy controller](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json), [shared human/autonomy executor](../../etc/cognitive-graphs/environment-mode.json), [Active Operator](../../brain/agents/active-operator/), [Robot Goal Review](../../etc/cognitive-graphs/robot-goal-review-mode.json), [Weekly Goal Review](../../etc/cognitive-graphs/goal-review.json), [Agency owners](../../packages/core/src/agency), [remaining-objective routing](../../packages/core/src/nodes/utility/execution-context.node.ts).
+References: [autonomy controller](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json), [shared human/autonomy executor](../../etc/cognitive-graphs/environment-mode.json), [Active Operator](../../brain/agents/active-operator/), [Robot Goal Review](../../etc/cognitive-graphs/robot-goal-review-mode.json), [Agency owners](../../packages/core/src/agency), [remaining-objective routing](../../packages/core/src/nodes/utility/execution-context.node.ts).
 
 ## Workflows and interaction examples
 

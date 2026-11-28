@@ -269,10 +269,19 @@ export function projectRobotStatus(inputs: Record<string, unknown>, context: Nod
   const reportedSummary = reportedEnvironment
     || response
     || cleanText(decision?.reason, 1_000)
-    || cleanText((inputs.terminalFeedback as Record<string, unknown> | undefined)?.message, 500)
     || userInstruction
   const semanticSummary = reportedSummary || previous?.situation.situationalSummary || ''
   const previousSituation = previous?.situation
+  const obsState = observation && isRecord(observation.state) ? observation.state : null
+  const obsBody = obsState && isRecord(obsState.body) ? obsState.body : null
+  const previousUncertaintyEnvAt = previous?.situationEvidence?.uncertainties?.sourceUpdatedAt.environment ?? ''
+  const clearSupersededUncertainties = Boolean(
+    visualObservation?.frames?.length
+    && observation?.timestamp
+    && obsBody?.authenticated === true
+    && obsBody?.motionAvailable === true
+    && (!previousUncertaintyEnvAt || observation.timestamp > previousUncertaintyEnvAt),
+  )
   const nextSituation = {
     situationalSummary: semanticSummary,
     environmentDescription: reportedEnvironment
@@ -285,7 +294,7 @@ export function projectRobotStatus(inputs: Record<string, unknown>, context: Nod
       || context.graphExecution!.task()?.decision.reason
       || '',
     userContext: userInstruction || previousSituation?.userContext || '',
-    uncertainties: previousSituation?.uncertainties ?? [],
+    uncertainties: clearSupersededUncertainties ? [] : (previousSituation?.uncertainties ?? []),
   }
   const situation = nextSituation
   const sourceUpdatedAt = previous?.sourceUpdatedAt ?? {
@@ -317,6 +326,7 @@ export function projectRobotStatus(inputs: Record<string, unknown>, context: Nod
     ...(suppliedSummary ? ['situationalSummary'] as const : []),
     ...(reportedEnvironment || (!previousSituation?.environmentDescription && suppliedSummary) ? ['environmentDescription'] as const : []),
     ...(userInstruction ? ['userContext'] as const : []),
+    ...(clearSupersededUncertainties ? ['uncertainties'] as const : []),
   ]) situationEvidence[field] = {
     recordedAt: now,
     sourceUpdatedAt: sources.sourceUpdatedAt,

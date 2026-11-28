@@ -141,6 +141,56 @@ function projectSelectorEvidence(
   );
 }
 
+export function projectSpatialAffordances(spatialCuriosity: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(spatialCuriosity)) return undefined;
+  const uninspectedObjects = Array.isArray(spatialCuriosity.trackedObjects)
+    ? spatialCuriosity.trackedObjects
+        .filter((obj): obj is Record<string, unknown> => isRecord(obj) && obj.inspected !== true)
+        .slice(0, 8)
+        .map(obj => ({
+          label: obj.label,
+          sector: obj.sector ?? null,
+          trackId: obj.trackId ?? null,
+          ...(typeof obj.bearingDeg === 'number' ? { bearingDeg: obj.bearingDeg } : {}),
+          ...(typeof obj.relativeBearingDeg === 'number' ? { relativeBearingDeg: obj.relativeBearingDeg } : {}),
+          ...(typeof obj.rangeMeters === 'number' ? { rangeMeters: obj.rangeMeters } : {}),
+          ...(typeof obj.lastSeenSecAgo === 'number' ? { lastSeenSecAgo: obj.lastSeenSecAgo } : {}),
+        }))
+    : [];
+  const sectors = Array.isArray(spatialCuriosity.sectors)
+    ? spatialCuriosity.sectors
+        .filter((sec): sec is Record<string, unknown> => isRecord(sec))
+        .map(sec => ({
+          sector: sec.sector ?? sec.name ?? null,
+          ...(typeof sec.centerDeg === 'number' ? { centerDeg: sec.centerDeg } : {}),
+          observed: sec.lastSeenSecAgo !== null && sec.lastSeenSecAgo !== undefined ? true : Boolean(sec.observed),
+          ...(typeof sec.freeFloorMeters === 'number' ? { freeFloorMeters: sec.freeFloorMeters } : {}),
+          ...(typeof sec.lastSeenSecAgo === 'number' ? { lastSeenSecAgo: sec.lastSeenSecAgo } : {}),
+          ...(Array.isArray(sec.objects) && sec.objects.length > 0 ? { objects: sec.objects.slice(0, 4) } : {}),
+        }))
+    : [];
+  const affordances = Array.isArray(spatialCuriosity.affordances)
+    ? spatialCuriosity.affordances.filter(isRecord).slice(0, 8)
+    : [];
+  const blockedSectors = Array.isArray(spatialCuriosity.blockedSectors)
+    ? spatialCuriosity.blockedSectors.filter(isRecord)
+    : sectors.filter(sec => typeof sec.freeFloorMeters === 'number' && sec.freeFloorMeters < 0.35);
+  const openSectors = Array.isArray(spatialCuriosity.openSectors)
+    ? spatialCuriosity.openSectors.filter(isRecord)
+    : sectors.filter(sec => sec.freeFloorMeters === undefined || sec.freeFloorMeters >= 0.45);
+  if (!uninspectedObjects.length && !sectors.length && !affordances.length) return undefined;
+  return {
+    ...(typeof spatialCuriosity.headingDeg === 'number' ? { headingDeg: spatialCuriosity.headingDeg } : {}),
+    ...(typeof spatialCuriosity.currentSector === 'number' ? { currentSector: spatialCuriosity.currentSector } : {}),
+    ...(typeof spatialCuriosity.secondsStationary === 'number' ? { secondsStationary: spatialCuriosity.secondsStationary } : {}),
+    ...(affordances.length ? { affordances } : {}),
+    uninspectedObjects,
+    ...(blockedSectors.length ? { blockedSectors } : {}),
+    ...(openSectors.length ? { openSectors } : {}),
+    sectors,
+  };
+}
+
 export function projectSelectorState(value: unknown): unknown {
   if (!isRecord(value)) return value;
   // Gateway transport diagnostics stay in the observation store. Model context

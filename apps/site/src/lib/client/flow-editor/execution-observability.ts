@@ -6,6 +6,8 @@ export interface ExecutionTimelineEntry {
   state: TimelineState
   timestamp: number
   durationMs?: number
+  iterations?: number
+  steps?: string[]
   reason?: string
   error?: string
 }
@@ -40,7 +42,22 @@ export function updateTimeline(
   eventType: string,
   data: Record<string, any>,
 ): ExecutionTimelineEntry[] {
-  if (!['node_start', 'node_complete', 'node_skip', 'node_error'].includes(eventType) || !data.nodeId) {
+  if (!data?.nodeId) return entries
+  if (['node_tool_call', 'node_tool_result', 'node_progress', 'node_reasoning'].includes(eventType)) {
+    const existingIdx = entries.findIndex(candidate => candidate.nodeId === data.nodeId)
+    if (existingIdx === -1) return entries
+    const label = eventType === 'node_tool_call'
+      ? `tool: ${data.tool || data.name || 'call'}`
+      : eventType === 'node_tool_result'
+        ? `result: ${data.tool || data.name || 'done'}`
+        : eventType === 'node_reasoning'
+          ? `thinking (${data.thinkingLength ?? 0} chars)`
+          : String(data.message || 'progress')
+    return entries.map((candidate, idx) => idx === existingIdx
+      ? { ...candidate, steps: [...(candidate.steps ?? []).slice(-5), label] }
+      : candidate)
+  }
+  if (!['node_start', 'node_complete', 'node_skip', 'node_error'].includes(eventType)) {
     return entries
   }
   const state: TimelineState = eventType === 'node_start'
@@ -50,15 +67,23 @@ export function updateTimeline(
       : eventType === 'node_skip'
         ? 'skipped'
         : 'failed'
+  const existing = entries.findIndex(candidate => candidate.nodeId === data.nodeId)
+  const prevIterations = existing !== -1 ? (entries[existing].iterations ?? 1) : 0
+  const iterations = typeof data.iteration === 'number'
+    ? Math.max(prevIterations, data.iteration)
+    : eventType === 'node_start'
+      ? prevIterations + 1
+      : Math.max(1, prevIterations)
   const entry: ExecutionTimelineEntry = {
     nodeId: data.nodeId,
     state,
     timestamp: data.timestamp || Date.now(),
     durationMs: typeof data.durationMs === 'number' ? data.durationMs : undefined,
+    iterations: iterations > 1 ? iterations : undefined,
+    steps: existing !== -1 ? entries[existing].steps : undefined,
     reason: typeof data.reason === 'string' ? data.reason : undefined,
     error: typeof data.error === 'string' ? data.error : undefined,
   }
-  const existing = entries.findIndex(candidate => candidate.nodeId === data.nodeId)
   return existing === -1
     ? [...entries, entry]
     : entries.map((candidate, index) => index === existing ? { ...candidate, ...entry } : candidate)

@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DesireQuestionTransitionNode } from '../nodes/agency/desire-question-transition.node.js'
 import { storageClient } from '../storage-client.js'
-import { applyDesireRelevance, saveDesireProgress } from './storage.js'
+import { applyDesireRelevance, pruneExpiredDesires, saveDesireProgress } from './storage.js'
+import { DEFAULT_AGENCY_CONFIG } from './config.js'
+import { systemPaths } from '../path-builder.js'
+import fs from 'node:fs'
+import path from 'node:path'
 import { archiveDesireWork } from './desire-outcome-service.js'
 import { OPEN_DESIRE_STATUSES } from './lifecycle-policy.js'
 import { initializeDesireMetrics, type Desire, type DesireEvidence } from './types.js'
@@ -99,4 +103,31 @@ test('archive uses the existing outcome handler with an explicit operation', () 
   assert.equal(task.input?.operation, 'archive')
   assert.equal(task.input?.reason, 'Zero relevance')
   assert.throws(() => buildDesireAgentTaskInput({ operation: 'archive', username: 'profile-a', source: 'system' }), /requires a desire ID/)
+})
+
+test('pruneExpiredDesires removes expired terminal folders while retaining open and unexpired terminal desires', async () => {
+  const username = `agency-prune-fixture-${process.pid}`
+  const tmpProfile = path.join(systemPaths.profiles, username)
+  try {
+    const desiresDir = path.join(tmpProfile, 'persona', 'desires')
+    const writeDesire = (id: string, status: Desire['status'], updatedAt: string) => {
+      const folder = path.join(desiresDir, 'folders', id)
+      fs.mkdirSync(path.join(folder, 'plans'), { recursive: true })
+      fs.writeFileSync(
+        path.join(folder, 'manifest.json'),
+        JSON.stringify({ ...desire(status), id, status, updatedAt, completedAt: updatedAt }),
+      )
+    }
+    writeDesire('expired-archived', 'archived', '2026-01-01T00:00:00.000Z')
+    writeDesire('recent-archived', 'archived', '2026-01-06T00:00:00.000Z')
+    writeDesire('open-nascent', 'nascent', '2025-11-01T00:00:00.000Z')
+
+    const pruned = await pruneExpiredDesires(username, DEFAULT_AGENCY_CONFIG, '2026-01-10T00:00:00.000Z')
+    assert.deepEqual(pruned, ['expired-archived'])
+    assert.equal(fs.existsSync(path.join(desiresDir, 'folders', 'expired-archived')), false)
+    assert.equal(fs.existsSync(path.join(desiresDir, 'folders', 'recent-archived', 'manifest.json')), true)
+    assert.equal(fs.existsSync(path.join(desiresDir, 'folders', 'open-nascent', 'manifest.json')), true)
+  } finally {
+    fs.rmSync(tmpProfile, { recursive: true, force: true })
+  }
 })

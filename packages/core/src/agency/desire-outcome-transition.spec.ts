@@ -96,13 +96,19 @@ test('retry returns the same desire to planning under the configured limit', asy
   assert.equal(result.desire.outcomeReviewHistory?.[0]?.id, 'review-1')
 })
 
-test('a completed recurring outcome stops until fresh evidence supports another cycle', async () => {
+test('a completed recurring outcome rests in nascent until fresh evidence reinforces another cycle', async () => {
   const saved: Desire[] = []
   const recurring = { ...desire(), goalType: 'recurring' as const }
   const result = await applyDesireOutcomeReview(recurring, review(), 'profile-a', dependencies(saved))
   assert.equal(result.action, 'completed')
-  assert.equal(result.desire.status, 'completed')
+  assert.equal(result.desire.status, 'nascent')
+  assert.equal(result.desire.currentStage, 'nascent')
+  assert.ok(result.desire.strength < recurring.threshold, 'strength steps below activation threshold while dormant')
+  assert.equal(result.desire.plan, undefined, 'completed cycle plan moves to planHistory')
+  assert.equal(result.desire.planHistory?.length, 1)
+  assert.equal(result.desire.outcomeReviewHistory?.length, 1)
   assert.equal(result.desire.metrics.completionCount, 1)
+  assert.equal(result.desire.metrics.cycleCount, 1)
 })
 
 test('long-running completion requires its explicit criteria', async () => {

@@ -292,7 +292,7 @@ asyncio.run(main())
   assert.deepEqual(JSON.parse(motion.stdout), [])
   assert.deepEqual(received.find(body => body.model === 'brain').lora, [{ id: 7, scale: 1 }])
   const body = received.find(body => body.model === 'motion')
-  assert.equal(Object.hasOwn(body, 'lora'), false)
+  assert.deepEqual(body.lora, [])
   assert.equal(Object.hasOwn(body, 'max_tokens'), false)
   assert.equal(JSON.parse(body.messages[1].content).history[0].note.length, 1100000)
   // A failed connection is reported; reconnect uses the same selected host/model.
@@ -554,7 +554,7 @@ test('graph Reasoning overrides model defaults per call and preserves prompts an
   const { ModelRouterNode } = await import('./nodes/llm/model-router.node.js')
   const { environmentConversationNode } = await import('./nodes/environment/conversation.node.js')
   const { environmentTaskPlannerNode } = await import('./nodes/environment/task-planner.node.js')
-  const { getNodeSchema } = await import('./nodes/schemas.js')
+  const { getNodeSchema } = await import('./nodes/index.js')
   for (const node of [ModelRouterNode, environmentConversationNode, environmentTaskPlannerNode]) {
     assert.equal(node.propertySchemas?.enableThinking?.type, 'boolean')
     assert.equal(node.properties?.enableThinking, false)

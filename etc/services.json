@@ -15,9 +15,6 @@
       "robotStatusGraph": "robot-status",
       "robotAutonomyControllerGraph": "robot-autonomy-controller",
       "robotGoalReviewGraph": "robot-goal-review",
-      "boredomObserverGraph": "boredom-observer",
-      "boredomMovementGraph": "boredom-movement",
-      "boredomReflectionGraph": "boredom-reflection",
       "environmentGraph": "environment",
       "comment": "Active Operator agent lifecycle and robot-autonomy configuration. Reactive keeps the agent dormant. Semi requests each operation updated to 100% activation. Full requests the highest returned activation. Selected work runs independently of subsequent assessments. The robot-operator identity is retained for existing settings and durable work."
     },

@@ -1,4 +1,4 @@
-import { getNodeSchema } from '../packages/core/src/nodes/schemas.js';
+import { getNodeSchema } from '../packages/core/src/nodes/index.js';
 import { groupCanvasProperties } from '../apps/site/src/lib/client/flow-editor/node-property-presentation.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

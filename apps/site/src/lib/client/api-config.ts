@@ -140,7 +140,6 @@ function shouldReportAction(path: string, method: string): boolean {
   return ![
     '/api/auth/',
     '/api/persona_chat',
-    '/api/semantic-turn',
     '/api/llm-proxy',
     '/api/profile-sync/import',
     '/api/addons/install-stream',

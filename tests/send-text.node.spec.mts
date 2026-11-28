@@ -5,19 +5,19 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-body-control-text-out-'))
 process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => {
   throw new Error('Unexpected network call in send-text fixture')
 }
 
-const { eventBus } = await import('../../infrastructure/event-bus/client.js')
+const { eventBus } = await import('../packages/core/src/infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../packages/core/src/audit.js')
 setAuditEnabled(false)
-const voice = await import('../../tts/robot-speech.js')
-mock.module(new URL('../../tts/robot-speech.ts', import.meta.url).href, {
+const voice = await import('../packages/core/src/tts/robot-speech.js')
+mock.module(new URL('../packages/core/src/tts/robot-speech.ts', import.meta.url).href, {
   namedExports: {
     ...voice,
     getSpeechOutputSettings: () => ({ provider: 'kokoro', outputTarget: 'robot', speechDisabled: false }),
@@ -25,24 +25,24 @@ mock.module(new URL('../../tts/robot-speech.ts', import.meta.url).href, {
   },
 })
 
-const { createUser } = await import('../../users.js')
-const { withUserContext } = await import('../../context.js')
-const { getQueueManager } = await import('../../queue/unified-queue-manager.js')
-const { runDurableGraph, withGraphWork } = await import('../../durable-execution/runtime.js')
-const { loadGraphForMode } = await import('../../graph-streaming.js')
+const { createUser } = await import('../packages/core/src/users.js')
+const { withUserContext } = await import('../packages/core/src/context.js')
+const { getQueueManager } = await import('../packages/core/src/queue/unified-queue-manager.js')
+const { runDurableGraph, withGraphWork } = await import('../packages/core/src/durable-execution/runtime.js')
+const { loadGraphForMode } = await import('../packages/core/src/graph-streaming.js')
 const {
   drainEnvironmentBridgeText,
   recordEnvironmentObservation,
   setEnvironmentBridgeEnabled,
-} = await import('../../environment-interface/store.js')
+} = await import('../packages/core/src/environment-interface/store.js')
 const {
   getNodeColors,
   getNodeExecutor,
   getNodeFunctionalCategory,
   getNodeSchema,
-} = await import('../index.js')
-const { getNodeSchema: getBrowserSchema } = await import('../schemas.js')
-const { consumeActionStream } = await import('../../../../../brain/agents/environment-bridge/core.js')
+} = await import('../packages/core/src/nodes/index.js')
+const { getNodeSchema: getBrowserSchema } = await import('../packages/core/src/nodes/index.js')
+const { consumeActionStream } = await import('../brain/agents/environment-bridge/core.js')
 
 const username = 'body-control-text-fixture'
 createUser(username, 'fixture-only-password', 'owner')

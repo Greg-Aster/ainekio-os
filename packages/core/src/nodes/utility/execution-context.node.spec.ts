@@ -460,3 +460,77 @@ test('executionEventContext strips image_url data URIs and autonomy_trigger sele
   assert.equal((projected[0].payload as any).robotOperatorContext.plannerDecision.instruction, 'Walk closer to the potted plant')
   assert.equal((projected[0].payload as any).robotOperatorContext.frames[0].id, frame.id)
 })
+
+
+test('finite action_result physical step settles objectiveComplete and completionEvidence without Goal Review, including Desire robot steps', async () => {
+  let recordedTask: any = {
+    objectiveId: 'obj-desire-move',
+    executionId: 'exec-desire-move',
+    desireId: 'desire-123',
+    desirePlanId: 'plan-1',
+    desirePlanVersion: 1,
+    desireStepOrder: 1,
+    objective: 'Walk forward 0.5m to the sunny patch.',
+    completionCriteria: 'Walk completes with correlated physical receipt.',
+    instruction: 'Walk forward 0.5m to the sunny patch.',
+    source: 'desire',
+    selectedAction: { type: 'move', direction: 'forward' },
+    actionId: 'act-move-1',
+    actionStatus: 'completed',
+    feedback: {
+      type: 'completed',
+      actionId: 'act-move-1',
+      message: 'Locomotion endpoint and gait termination recorded',
+      observedAt: '2026-11-26T22:00:00.000Z',
+    },
+    decision: {
+      outcome: 'act',
+      reason: 'Execute approved physical move.',
+      objectiveComplete: false,
+      continuationPolicy: 'none',
+      requiredCompletionBasis: 'action_result',
+    },
+    baselineFrame: null,
+    updatedAt: '2026-11-26T22:00:00.000Z',
+  }
+  const graphExecution = {
+    executionId: 'exec-desire-move',
+    task: () => recordedTask,
+    recordTask: (next: any) => { recordedTask = next },
+    events: () => [],
+    activeExecutions: () => [],
+  }
+  const settled = await executionContextNode.execute(
+    { taskResult: { done: true } },
+    { graphExecution, autonomy: true } as any,
+    {},
+  )
+  assert.equal(settled.needsGoalReview, false)
+  assert.equal(settled.hasActiveTask, false)
+  assert.equal(recordedTask.decision.objectiveComplete, true)
+  assert.equal(recordedTask.decision.outcome, 'complete')
+  assert.match(recordedTask.decision.completionEvidence, /Locomotion endpoint/)
+
+  // Verify failed physical move sets outcome='failed' and objectiveComplete=false without manufacturing Goal Review
+  let failedTask: any = {
+    ...recordedTask,
+    feedback: { ...recordedTask.feedback, type: 'rejected', message: 'Motion rejected' },
+    decision: { ...recordedTask.decision, outcome: 'act', objectiveComplete: false, completionEvidence: '' },
+  }
+  const failedExec = {
+    executionId: 'exec-desire-move',
+    task: () => failedTask,
+    recordTask: (next: any) => { failedTask = next },
+    events: () => [],
+    activeExecutions: () => [],
+  }
+  const settledFail = await executionContextNode.execute(
+    { taskResult: { done: true } },
+    { graphExecution: failedExec, autonomy: true } as any,
+    {},
+  )
+  assert.equal(settledFail.needsGoalReview, false)
+  assert.equal(settledFail.hasActiveTask, false)
+  assert.equal(failedTask.decision.objectiveComplete, false)
+  assert.equal(failedTask.decision.outcome, 'failed')
+})

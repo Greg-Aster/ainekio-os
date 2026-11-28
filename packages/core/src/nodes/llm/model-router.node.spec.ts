@@ -18,7 +18,7 @@ mock.module(new URL('../../model-router.ts', import.meta.url).href, { namedExpor
   },
 } });
 const { ModelRouterNode } = await import('./model-router.node.js');
-const { getNodeSchema } = await import('../schemas.js');
+const { getNodeSchema } = await import('../index.js');
 after(() => { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }); });
 
 test('Model Router exposes the same optional reasoning input in runtime and browser schemas', () => {

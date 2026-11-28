@@ -14,9 +14,9 @@ import {
 } from '../../robot-operator.js';
 import {
   projectSelectorState,
+  projectSpatialAffordances,
 } from '../../environment-interface/task-selection.js';
 import type { NodeSlot } from '../types.js';
-import { ROBOT_OPERATOR_DECISION_JSON_SCHEMA } from './decision-parser.node.js';
 import { buildRobotGoalReviewJsonSchema } from './goal-review-parser.node.js';
 import { buildRobotAutonomyControllerJsonSchema } from './autonomy-controller-parser.node.js';
 
@@ -307,7 +307,7 @@ function verifiedActionHistory(value: unknown): Array<Record<string, unknown>> {
   return [...actions.values()].filter(entry => entry.requested);
 }
 
-type RobotOperatorContextContract = 'delegation' | 'goal_review' | 'autonomy_controller';
+type RobotOperatorContextContract = 'goal_review' | 'autonomy_controller';
 
 const CONTEXT_OUTPUTS: NodeSlot[] = [
   { name: 'frames', type: 'array', description: 'Exact source frames attached to this model call' },
@@ -527,13 +527,16 @@ async function buildRobotOperatorContext(
       )
     ));
     const backgroundNarrative = recentContext.filter(entry => !taskNarrative.includes(entry));
-    const reflectionTrigger = trigger.requestedBy === 'boredom-reflection';
+    const reflectionTrigger = false;
     const feedback = currentActionId && observation
       ? compactFeedback(observation).filter(item => item.actionId === currentActionId)
       : [];
     const visualEvidenceVerified = images.length > 0 && inputs.currentVisualEvidence === true;
     const stimulusReady = visualEvidenceVerified || feedback.length > 0;
     const baseCapabilities = observation?.capabilities ?? null;
+    const spatialAffordances = isRecord(observation?.state)
+      ? projectSpatialAffordances((observation.state as Record<string, unknown>).spatialCuriosity)
+      : undefined;
     const stimulus = {
       trigger,
       ...(observation
@@ -541,6 +544,7 @@ async function buildRobotOperatorContext(
             observedAt: observation.timestamp,
             stateObservedAt: cleanText(inputs.sourceObservationAt) || observation.timestamp,
             state: projectSelectorState(observation.state) ?? null,
+            ...(spatialAffordances ? { spatialAffordances } : {}),
             location: observation.location ?? null,
             map: observation.map ?? null,
             capabilities: { ...baseCapabilities },
@@ -700,9 +704,8 @@ async function buildRobotOperatorContext(
       } },
       frames: selectedFrames,
       jsonSchema: outputContract === 'autonomy_controller'
-        ? buildRobotAutonomyControllerJsonSchema(inputs.availableTasks ?? [], inputs.activationState?.mode, inputs.activationState?.previous?.levels)
-        : withVisualObservationSchema(outputContract === 'delegation'
-          ? ROBOT_OPERATOR_DECISION_JSON_SCHEMA : buildRobotGoalReviewJsonSchema(), selectedFrames),
+        ? buildRobotAutonomyControllerJsonSchema(inputs.availableTasks ?? [], inputs.activationState?.mode, inputs.activationState?.previous?.levels, inputs.activeExecutions ?? [])
+        : withVisualObservationSchema(buildRobotGoalReviewJsonSchema(), selectedFrames),
       context: {
         instruction,
         stimulus,
@@ -778,19 +781,6 @@ function fixedContextNode(
     },
   });
 }
-
-export const robotAutonomyPlannerContextNode = fixedContextNode(
-  'robot_autonomy_planner_context',
-  'Robot Autonomy Planner Context',
-  'Builds correlated perception and narrative context for one planner that may delegate a high-level intention.',
-  contextInputs(
-    'instruction', 'observation', 'images', 'frames', 'conversationHistory', 'innerHistory',
-    'actionHistory', 'personaText', 'memoryContext', 'robotStatus', 'robotObserver',
-    'plannerDecision', 'delegatedMemories', 'actionContext', 'sourceObservationAt',
-    'currentVisualEvidence',
-  ),
-  'delegation',
-);
 
 export const robotGoalReviewContextNode = fixedContextNode(
   'robot_goal_review_context',

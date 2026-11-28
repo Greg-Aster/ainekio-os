@@ -82,9 +82,44 @@ export function agentFailureMessage(agentName: string, code: number | null, outp
   return `Agent ${agentName} exited with code ${code ?? 'unknown'}: ${detail}`
 }
 
+const MAX_AGENT_LOG_BYTES = 5 * 1024 * 1024;
+
+function rotateOversizedLog(filePath: string): void {
+  try {
+    if (fs.statSync(filePath).size >= MAX_AGENT_LOG_BYTES) {
+      fs.renameSync(filePath, `${filePath}.1`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
 function processLockName(agentName: string): string {
   if (agentName === 'maintenance-service') return 'service-maintenance';
   return `agent-${agentName}`;
+}
+
+/**
+ * tsx spawns a child node process that acquires the service lock, so the lock
+ * owner PID can be a direct descendant of the spawned wrapper PID.
+ */
+function isPidOrDescendant(candidatePid: number, ancestorPid: number): boolean {
+  if (candidatePid === ancestorPid) return true;
+  if (process.platform !== 'linux') return false;
+  let current = candidatePid;
+  for (let depth = 0; depth < 4; depth += 1) {
+    try {
+      const stat = fs.readFileSync(`/proc/${current}/stat`, 'utf8');
+      const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      const ppid = Number(rest[1]);
+      if (!Number.isInteger(ppid) || ppid <= 1) return false;
+      if (ppid === ancestorPid) return true;
+      current = ppid;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export async function startAgentProcess(agentName: string, options: StartAgentProcessOptions): Promise<AgentStartResult> {
@@ -139,8 +174,12 @@ export async function startAgentProcess(agentName: string, options: StartAgentPr
       if (detached) {
         const logDir = path.join(systemPaths.logs, 'run', 'agents');
         fs.mkdirSync(logDir, { recursive: true });
-        stdoutFd = fs.openSync(path.join(logDir, `${agentName}.log`), 'a');
-        stderrFd = fs.openSync(path.join(logDir, `${agentName}.error.log`), 'a');
+        const stdoutPath = path.join(logDir, `${agentName}.log`);
+        const stderrPath = path.join(logDir, `${agentName}.error.log`);
+        rotateOversizedLog(stdoutPath);
+        rotateOversizedLog(stderrPath);
+        stdoutFd = fs.openSync(stdoutPath, 'a');
+        stderrFd = fs.openSync(stderrPath, 'a');
       }
       child = spawn(resolveAgentRunner(commandArgs[0]), commandArgs, {
         // A detached service must never inherit pipes owned by a short-lived
@@ -195,7 +234,8 @@ export async function startAgentProcess(agentName: string, options: StartAgentPr
           child.once('close', () => finishImmediate?.({ type: 'closed' }));
           if (options.checkLock) {
             lockPoll = setInterval(() => {
-              if (getLockOwnerPid(processLockName(agentName)) === pid) {
+              const lockOwner = getLockOwnerPid(processLockName(agentName));
+              if (lockOwner && isPidOrDescendant(lockOwner, pid)) {
                 finishImmediate?.({ type: 'running' });
               }
             }, 50);

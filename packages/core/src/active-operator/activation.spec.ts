@@ -13,7 +13,7 @@ const { robotAutonomyControllerParserNode: parser, parseRobotAutonomyChoice, bui
 const update = (operationId: string, activation: number): ActivationUpdate => ({operationId, activation, reason: 'Recorded context', instruction: 'Full unchanged intention'})
 const adjustment = (operationId: string, delta: number) => ({ operationId, delta,
   reason: 'Current environmental evidence', instruction: 'Model-selected function intention' })
-const operations = [{id:'reflector'}, {id:'daydreamer'}, {id:'boredom-observer'}]
+const operations = [{id:'reflector'}, {id:'daydreamer'}, {id:'robot-status'}]
 function connection(online: boolean, sessionId = 'fixture-body') {
   const now = new Date().toISOString()
   fs.mkdirSync(path.join(root, 'logs/run'), { recursive: true })
@@ -25,7 +25,7 @@ function connection(online: boolean, sessionId = 'fixture-body') {
 }
 connection(true)
 
-const levels = [update('reflector', 99.9), update('daydreamer',100), update('boredom-observer',100)]
+const levels = [update('reflector', 99.9), update('daydreamer',100), update('robot-status',100)]
 test('Semi accumulates signed adjustments across assessments and dispatches only updated functions reaching 100', async () => {
   const { activeOperatorDispatchNode } = await import('../nodes/robot-operator/activation-dispatch.node.js')
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
@@ -39,7 +39,7 @@ test('Semi accumulates signed adjustments across assessments and dispatches only
     [adjustment('daydreamer', 35), adjustment('reflector', 60)],
     [adjustment('daydreamer', 35), adjustment('reflector', -25)],
     [adjustment('daydreamer', 40), adjustment('reflector', -1000)],
-    [adjustment('boredom-observer', 1000)],
+    [adjustment('robot-status', 1000)],
   ].entries()) {
     const context = { username: 'fixture', graphExecution: { executionId: `semi-progress-${index}`,
       dispatch: (effect: any) => { calls.push(effect); return { effectId: `effect-${calls.length}` } } } } as any
@@ -58,10 +58,10 @@ test('Semi accumulates signed adjustments across assessments and dispatches only
       assert.equal(assessment.levels.reflector.activation, 0)
     }
     assert.deepEqual(dispatched.requests.map((request: any) => request.input.agentId),
-      index < 2 ? [] : index === 2 ? ['daydreamer'] : ['boredom-observer'])
+      index < 2 ? [] : index === 2 ? ['daydreamer'] : ['robot-status'])
     previous = assessment
   }
-  assert.deepEqual(calls.map(effect => effect.payload.input.agentId), ['daydreamer', 'boredom-observer'])
+  assert.deepEqual(calls.map(effect => effect.payload.input.agentId), ['daydreamer', 'robot-status'])
   assert.ok(calls.every(effect => effect.payload.executionScope === 'independent'))
 })
 
@@ -119,14 +119,14 @@ test('mode rules cover Semi boundary, all qualifying operations, Full ties, empt
 test('two assessments preserve omitted levels but request only this assessment updates', async () => {
   const historical = { ...levels[2], assessedAt: '2026-10-14T12:00:00Z' }
   const first = await parser.execute({ response: JSON.stringify({updates:levels.slice(0, 2).map(entry => adjustment(entry.operationId, entry.activation))}), availableTasks:operations,
-    activationState:{mode:'semi',previous:{ levels: { 'boredom-observer': historical } },assessedAt:'2026-10-15T12:00:00Z'} },{graphExecution:{executionId:'first'} as any},{})
+    activationState:{mode:'semi',previous:{ levels: { 'robot-status': historical } },assessedAt:'2026-10-15T12:00:00Z'} },{graphExecution:{executionId:'first'} as any},{})
   const second = await parser.execute({ response:JSON.stringify({updates:[{...update('reflector',55),target:null}],assessmentReason:'The present assessment selects reflection.',memoryRequest:null}), availableTasks:operations,
     activationState:{mode:'full',previous:first.assessment,assessedAt:'2026-10-15T12:01:00Z'} },{graphExecution:{executionId:'second'} as any},{})
   assert.equal(second.assessment.levels.daydreamer.activation,100)
   assert.equal(second.assessment.levels.daydreamer.assessedAt,first.assessment.assessedAt)
   assert.equal(second.assessment.levels.daydreamer.mode, 'semi')
   assert.equal(second.assessment.levels.reflector.mode, 'full')
-  assert.deepEqual(second.assessment.levels['boredom-observer'], historical, 'Old unattributed levels stay unknown')
+  assert.deepEqual(second.assessment.levels['robot-status'], historical, 'Old unattributed levels stay unknown')
   assert.equal('assessmentReason' in first.assessment, false, 'Semi does not acquire a reason it did not return')
   assert.deepEqual(second.assessment.selected,[{...update('reflector',55),target:null}])
   assert.throws(()=>parseRobotAutonomyChoice(JSON.stringify({updates:[adjustment('unknown',100)]}),operations))
@@ -201,7 +201,7 @@ test('Semi admits multiple selected jobs independently; mode changes are applied
   const assessment={executionId:'assessment',assessedAt:'2026-10-15T12:00:00Z',mode:'full',updates:levels,levels:{},selected:[levels[1]]}
   fs.writeFileSync(path.join(root,'etc/active-operator.json'),JSON.stringify({autonomyMode:'semi'}))
   const result=await activeOperatorDispatchNode.execute({assessment,availableTasks:tasks},context,{})
-  assert.deepEqual(calls.map(effect=>effect.payload.input.agentId),['daydreamer','boredom-observer'])
+  assert.deepEqual(calls.map(effect=>effect.payload.input.agentId),['daydreamer','robot-status'])
   assert.ok(calls.every(effect=>effect.payload.executionScope==='independent'))
   assert.equal(result.innerEntries.length,2)
   assert.ok(result.innerEntries.every((entry:any)=>entry.meta.source==='autonomy'))
@@ -368,6 +368,43 @@ test('an autonomous continuation keeps its execution goal, authorship and real o
     assert.equal(next.context.task.decision.outcome, 'continue')
     assert.equal(next.context.events.at(-1).payload.feedback.message, 'Capture command completed')
     assert.equal(next.context.task.decision.requiredCompletionBasis, 'visual_observation')
+
+    const nonSteerableSchema = buildRobotAutonomyControllerJsonSchema(
+      [{ id: 'robot-autonomy-executor' }],
+      'full',
+      {},
+      [{ executionId: 'boredom-spin-1', canSteer: false }],
+    )
+    assert.equal(
+      nonSteerableSchema.properties.updates.items.anyOf.some((branch: any) => branch.properties?.target?.properties?.kind?.const === 'execution'),
+      false,
+      'One-shot stimulus executions without an input route are never offered as execution continuation targets',
+    )
+    const steerableSchema = buildRobotAutonomyControllerJsonSchema(
+      [{ id: 'robot-autonomy-executor' }],
+      'full',
+      {},
+      [{ executionId: 'boredom-spin-1', canSteer: false }, { executionId: receiver.executionId, canSteer: true }],
+    )
+    const execBranch = steerableSchema.properties.updates.items.anyOf.find((branch: any) => branch.properties?.target?.properties?.kind?.const === 'execution') as any
+    assert.deepEqual(execBranch?.properties?.target?.properties?.executionId, { type: 'string', enum: [receiver.executionId] })
+
+    const fallbackEffects: any[] = []
+    await activeOperatorDispatchNode.execute({
+      assessment: { executionId: 'sender-non-steerable', assessedAt: '2026-10-25T20:00:02Z', updates: [{ ...update('robot-autonomy-executor', 95),
+        instruction: 'Start a fresh room check.', target: { kind: 'execution', executionId: 'boredom-spin-1' } }] },
+      availableTasks: [{ id: 'robot-autonomy-executor', name: 'Robot Autonomy Executor', kind: 'environment-executor',
+        handler: 'environment.observation', taskType: 'environment_observation', priority: 'low' }],
+      observation: { sessionId: 'fixture-body', timestamp: '2026-10-25T20:00:00Z', adapter: 'fixture', environmentId: 'fixture', capabilities: { actions: ['captureImage'] } },
+    }, {
+      username: 'fixture',
+      graphExecution: {
+        activeExecutions: () => [{ executionId: 'boredom-spin-1', canSteer: false }],
+        dispatch: (eff: any) => fallbackEffects.push(eff),
+      },
+    } as any, {})
+    assert.equal(fallbackEffects.length, 1)
+    assert.equal(fallbackEffects[0].kind, 'coordinator_work', 'Targeting a non-steerable execution falls back to independent work instead of throwing ExecutionConflictError')
   } finally { store.close() }
 })
 

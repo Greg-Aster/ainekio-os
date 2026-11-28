@@ -211,6 +211,30 @@ export async function applyDesireOutcomeReview(
       updated.currentStage = 'user_attention'
       updated.dispositionReason = 'Completion was claimed without evidence satisfying the approved plan criteria.'
       summary = `Desire ${desire.id} is awaiting review of its missing completion evidence.`
+    } else if (desire.goalType === 'recurring') {
+      const config = await deps.loadConfig(username)
+      const dormantStrength = Math.min(
+        desire.strength,
+        Math.max(
+          config.thresholds.decay.initialStrength,
+          (desire.threshold || config.thresholds.activation) * 0.5,
+        ),
+      )
+      action = 'completed'
+      updated = archiveCurrentDesireCycle(updated)
+      updated.status = 'nascent'
+      updated.currentStage = 'nascent'
+      updated.strength = dormantStrength
+      updated.lastDecayAt = now
+      updated.metrics = {
+        ...updated.metrics,
+        completionCount: updated.metrics.completionCount + 1,
+        cycleCount: updated.metrics.cycleCount + 1,
+        currentCycle: updated.metrics.currentCycle + 1,
+        troughStrength: Math.min(updated.metrics.troughStrength, dormantStrength),
+        lastActivityAt: now,
+      }
+      summary = `Completed cycle of recurring desire "${desire.title}"; resting in nascent until fresh evidence reinforces another cycle.`
     } else {
       action = 'completed'
       updated.status = 'completed'

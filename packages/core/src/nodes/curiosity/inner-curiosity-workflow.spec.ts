@@ -235,13 +235,13 @@ test('question and answer retain dated attributed evidence and the original dele
 });
 
 test('the saved graph and editor forward the same original task brief to both cognition stages', async () => {
-  const graph = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/inner-curiosity.json', import.meta.url), 'utf8'));
-  const { nodeSchemas } = await import('../schemas.js');
+  const graph = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/curiosity-mode.json', import.meta.url), 'utf8'));
+  const { getNodeSchema } = await import('../index.js');
   for (const target of ['question', 'answer']) {
     assert.ok(graph.edges.some((edge: any) => edge.source === 'task-brief' && edge.sourceHandle === 'text'
       && edge.target === target && edge.targetHandle === 'taskBrief'));
     const type = `inner_curiosity_${target}_generator`;
-    const schema = nodeSchemas.find(node => node.id === type)!;
+    const schema = getNodeSchema(type)!;
     assert.ok(schema.inputs.some(input => input.name === 'taskBrief' && input.optional));
     assert.ok(schema.properties?.userPromptTemplate.includes('{{taskBrief}}'));
   }

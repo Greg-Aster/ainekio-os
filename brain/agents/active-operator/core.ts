@@ -15,8 +15,7 @@ import { submitCoordinatorWork } from '@metahuman/core/queue'
 
 const SERVICE_ID = 'robot-operator'
 const CONTROLLER = 'robot-autonomy-controller'
-const CHILDREN: RobotOperatorStimulusAgent[] = [CONTROLLER, 'robot-status', 'robot-goal-review',
-  'boredom-observer', 'boredom-movement', 'boredom-reflection']
+const CHILDREN: RobotOperatorStimulusAgent[] = [CONTROLLER, 'robot-status', 'robot-goal-review']
 
 export async function run(): Promise<void> {
   const lock = acquireLock('agent-robot-operator', { exitOnSignal: false })
@@ -32,6 +31,7 @@ export async function run(): Promise<void> {
   let assessmentTimer: ReturnType<typeof setTimeout> | undefined
   let lastPublishedKey: string | undefined
   let lastEnvironmentalSnapshot: EnvironmentalConditionSnapshot | null = null
+  let lastBodyConnected: boolean | undefined
   let pendingEnvironmentalTriggerReason: string | null = null
   const readBridgeStateFile = (): unknown => {
     const file = path.join(systemPaths.run, 'environment-bridge-state.json')
@@ -89,6 +89,7 @@ export async function run(): Promise<void> {
       const user = getCurrentlyActiveUser()
       if (!user || user.role !== 'owner') { semiAssessmentSince = Date.now(); publish('dormant', 'No active installation owner'); return }
       const connection = readRobotOperatorBodyConnection(config.sessionId)
+      lastBodyConnected = connection.connected
       lastEnvironmentalSnapshot = extractEnvironmentalConditionSnapshot(readBridgeStateFile(), config.sessionId)
       const queue = readActiveQueueItems()
       const inFlightAutonomyDelivery = mode === 'full' && queue.some(task => task.username === user.username
@@ -182,6 +183,9 @@ export async function run(): Promise<void> {
     const config = loadRobotOperatorConfig()
     const mode = getOperatorMode()
     if (!config.enabled || mode === 'reactive' || isSleepRuntimeActive() || !isRobotOperatorChildEnabled(CONTROLLER)) return
+    const nextConnection = readRobotOperatorBodyConnection(config.sessionId)
+    const connectionChanged = lastBodyConnected !== undefined && nextConnection.connected !== lastBodyConnected
+    lastBodyConnected = nextConnection.connected
     const nextSnapshot = extractEnvironmentalConditionSnapshot(readBridgeStateFile(), config.sessionId)
     const lastAssessedMs = lastAdmittedAt ? Date.parse(lastAdmittedAt) : 0
     const condition = detectEnvironmentalConditionTrigger(
@@ -192,8 +196,10 @@ export async function run(): Promise<void> {
       SEMI_ENVIRONMENTAL_DEBOUNCE_MS,
     )
     lastEnvironmentalSnapshot = nextSnapshot
-    if (!condition) return
-    if (mode === 'semi') pendingEnvironmentalTriggerReason = condition
+    if (!condition && !connectionChanged) return
+    if (mode === 'semi') {
+      pendingEnvironmentalTriggerReason = condition ?? (nextConnection.connected ? 'body_reconnected' : 'body_disconnected')
+    }
     void assess()
   })
   watchDirectory(bufferNotificationsDir, (_event, name) => {

@@ -1142,6 +1142,7 @@ export interface DesireCandidate {
   reason: string;
   source: DesireSource;
   sourceId?: string;
+  goalType?: DesireGoalType;
   risk: DesireRisk;
   suggestedAction: string;
   outcomeKey: string;

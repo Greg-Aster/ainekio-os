@@ -187,13 +187,13 @@ flowchart LR
   MEM["Memory agents<br/>Ingest files and transcripts;<br/>add tags and metadata"]:::software
   TRAIN["Training agents<br/>Curate examples;<br/>train and evaluate adapters"]:::software
   THOUGHT["Thought and dreaming agents<br/>Reflector, Train of Thought,<br/>Daydreamer and Dreamer"]:::software
-  CURIOSITY["Curiosity agents<br/>Generate and investigate questions"]:::software
+  CURIOSITY["Curiosity workflow<br/>Unified outward, inner and research graph"]:::software
   PERSONA["Persona agents<br/>Psychotherapist and Mood"]:::software
   DESIRE["Desire Agent<br/>Review desires and plans;<br/>call internal Desire Planner"]:::software
   UTILITY["Profile and body-event jobs<br/>Synchronize data or analyze an event"]:::software
   RESULT["Saved result or error"]:::data
   OP["Active Operator"]:::service
-  WORKFLOWS["Robot workflows<br/>Robot Status, Autonomy Controller,<br/>Goal Review and boredom workflows"]:::software
+  WORKFLOWS["Robot workflows<br/>Robot Status, Autonomy Controller<br/>and Goal Review"]:::software
   JOB --> MEM & TRAIN & THOUGHT & CURIOSITY & PERSONA & DESIRE & UTILITY
   MEM & TRAIN & THOUGHT & CURIOSITY & PERSONA & DESIRE & UTILITY --> RESULT
   OP <-->|"Context, activation and goal review"| WORKFLOWS
@@ -290,9 +290,7 @@ flowchart LR
   MOTION["Freestyle generator"]:::software
   LLAMA["llama.cpp HTTP API<br/>8080 · native model workers"]:::service
   Q9["Qwen3.5 9B<br/>Text and vision"]:::service
-  ENV08["Environment 0.8B<br/>Selected role adapter"]:::service
-  ENV2["Environment 2B<br/>Selected role adapter"]:::service
-  FQ["Freestyle Qwen<br/>Motion programs"]:::service
+  ENV08["Environment 0.8B<br/>Shared base + Intent, Task & Freestyle LoRAs"]:::service
   EQ["Qwen3 Embedding 0.6B<br/>CPU · 1024 dimensions"]:::service
   EN["Nomic Embed Text v1.5<br/>CPU · 768 dimensions"]:::service
   BB["Big Brother<br/>Codex · Claude Code · Gemini ACP"]:::service
@@ -301,7 +299,7 @@ flowchart LR
   ROUTER <-->|"Text, images or embedding input / output"| LLAMA
   MOTION <-->|"Motion prompt and program"| LLAMA
   MOTION <-->|"Optional SSH delegation"| BB
-  LLAMA <--> Q9 & ENV08 & ENV2 & FQ & EQ & EN
+  LLAMA <--> Q9 & ENV08 & EQ & EN
   ROUTER <-->|"Selected provider request / result"| BB
   ROUTER <-->|"Selected provider request / result"| OLLAMA
   ROUTER <-->|"Selected provider request / result"| REMOTE

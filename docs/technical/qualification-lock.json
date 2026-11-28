@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "note": "Owner-locked qualification test hashes enforced by scripts/check-architecture.ts. Agents must not edit locked qualification tests.",
+  "files": {
+    "tests/qualification/autonomy-and-architecture-gate.spec.ts": "1c862efd6c47c14e300139d561a814f55df407e5854a73923abba515158a2fc9"
+  }
+}

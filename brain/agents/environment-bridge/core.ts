@@ -176,6 +176,17 @@ function environmentObservation(value: unknown): EnvironmentObservation | undefi
   return observation as EnvironmentObservation;
 }
 
+async function summarizeHttpErrorBody(response: Response): Promise<string> {
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const body = (await response.text().catch(() => '')).trim();
+  if (!body) return response.statusText || 'empty error body';
+  if (contentType.includes('text/html') || /^<!doctype\s+html|^<html\b/i.test(body)) {
+    return response.statusText || 'HTML error response';
+  }
+  const singleLine = body.replace(/\s+/g, ' ');
+  return singleLine.length > 300 ? `${singleLine.slice(0, 297)}...` : singleLine;
+}
+
 async function postJson(
   config: BridgeConfig,
   route: string,
@@ -193,7 +204,7 @@ async function postJson(
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
   });
   if (!response.ok) {
-    throw new Error(`MetaHuman environment API failed (${response.status}): ${await response.text()}`);
+    throw new Error(`MetaHuman environment API failed (${response.status}): ${await summarizeHttpErrorBody(response)}`);
   }
   const result = await response.json().catch(() => undefined);
   return result && typeof result === 'object' && !Array.isArray(result)
@@ -204,6 +215,7 @@ async function postJson(
 async function postDiagnosticAudio(
   config: BridgeConfig,
   utterance: ParsedAudioUtterance,
+  signal?: AbortSignal,
 ): Promise<void> {
   const response = await fetch(`${config.coreUrl}/api/environment-bridge/diagnostics/audio`, {
     method: 'POST',
@@ -218,7 +230,7 @@ async function postDiagnosticAudio(
       'X-Environment-Truncated': String(utterance.metadata.truncated),
     },
     body: new Uint8Array(utterance.wav),
-    signal: AbortSignal.timeout(30_000),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
   });
   if (!response.ok) {
     throw new Error(`Environment diagnostic audio API failed (${response.status})`);
@@ -410,7 +422,7 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
         data: { producer: 'environment-bridge', delivery: {
           stage, outcome: stage === 'prepare' ? 'not_sent' : 'unknown',
         } },
-      });
+      }, AbortSignal.any([signal, AbortSignal.timeout(4_000)]));
     };
 
     const movementUpdates = new Map<string, { requestId: string; sessionId: unknown; timer?: ReturnType<typeof setTimeout>; unknown: boolean }>();
@@ -527,8 +539,9 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
       }
     };
 
+    let lastTelemetryError: string | undefined;
     const flushTelemetry = createCoalescedTaskRunner(async () => {
-      if (!diagnosticSessionId) return;
+      if (!diagnosticSessionId || signal.aborted) return;
       const now = Date.now();
       const intervalMs = Math.max(1, now - diagnostics.startedAt);
       const eventCount = diagnostics.events.length;
@@ -556,7 +569,8 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
         freestyleMovement: diagnostics.freestyleMovement,
         movementPlan: diagnostics.movementPlan,
         events: diagnostics.events.slice(0, eventCount),
-      });
+      }, AbortSignal.any([signal, AbortSignal.timeout(4_000)]));
+      lastTelemetryError = undefined;
       diagnostics.startedAt = now;
       diagnostics.inboundBytes -= counters.inboundBytes;
       diagnostics.outboundBytes -= counters.outboundBytes;
@@ -605,7 +619,11 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
       observedTelemetryFlush = flush;
       void flush
         .catch(error => {
-          console.error(`${LOG_PREFIX} diagnostic telemetry failed: ${(error as Error).message}`);
+          const message = (error as Error).message;
+          if (!signal.aborted && message !== lastTelemetryError) {
+            lastTelemetryError = message;
+            console.error(`${LOG_PREFIX} diagnostic telemetry failed: ${message}`);
+          }
         })
         .finally(() => {
           if (observedTelemetryFlush === flush) observedTelemetryFlush = undefined;
@@ -674,7 +692,7 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
         status: utterance.metadata.truncated ? 'truncated' : 'complete',
         message: utterance.metadata.utteranceId,
       });
-      const mediaUpload = postDiagnosticAudio(config, utterance).catch(error => {
+      const mediaUpload = postDiagnosticAudio(config, utterance, localAbort.signal).catch(error => {
         diagnosticEvent({
           timestamp: new Date().toISOString(),
           kind: 'audio.monitor.failed',
@@ -856,6 +874,7 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
                 config,
                 '/api/environment-bridge/observation',
                 connectedObservation as unknown as Record<string, unknown>,
+                localAbort.signal,
               );
             }
             if (!actionStream) {
@@ -1066,13 +1085,17 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
     if (diagnosticTimer) clearInterval(diagnosticTimer);
     await audioQueue;
     await Promise.allSettled(mediaUploads);
-    const finalTelemetryFlush = flushTelemetry();
-    const finalTelemetryAlreadyObserved = finalTelemetryFlush === observedTelemetryFlush;
-    await finalTelemetryFlush.catch(error => {
-      if (!finalTelemetryAlreadyObserved) {
-        console.error(`${LOG_PREFIX} final diagnostic telemetry failed: ${(error as Error).message}`);
-      }
-    });
+    if (!signal.aborted) {
+      const finalTelemetryFlush = flushTelemetry();
+      const finalTelemetryAlreadyObserved = finalTelemetryFlush === observedTelemetryFlush;
+      await finalTelemetryFlush.catch(error => {
+        const message = (error as Error).message;
+        if (!finalTelemetryAlreadyObserved && !signal.aborted && message !== lastTelemetryError) {
+          lastTelemetryError = message;
+          console.error(`${LOG_PREFIX} final diagnostic telemetry failed: ${message}`);
+        }
+      });
+    }
     await actionStream;
     if (connectionFailure) throw connectionFailure;
   } finally {
@@ -1091,12 +1114,18 @@ export async function runEnvironmentBridgeAgent(
   let lock;
   try {
     lock = acquireLock('agent-environment-bridge', { exitOnSignal: false });
-  } catch {
-    throw new Error('Another Environment Bridge is already running');
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Lock already held:')) {
+      throw new Error('Another Environment Bridge is already running');
+    }
+    throw error;
   }
 
   try {
     const remote = config.transport === 'ssh' || config.transport === 'cloudflare';
+    if (!config.followRobot && remote && !config.remoteAdapterUrl) {
+      throw new Error('Remote Environment Bridge transport requires remoteAdapterUrl');
+    }
     await runBodyConnection({
       endpoints: config.followRobot
         ? [{ url: config.adapterUrl }, ...(remote && config.remoteAdapterUrl
@@ -1104,7 +1133,12 @@ export async function runEnvironmentBridgeAgent(
         : [{ url: remote ? config.remoteAdapterUrl! : config.adapterUrl, remote }],
       token: config.adapterToken,
       connect: (adapterUrl, connectionSignal, ready) => connectOnce({ ...config, adapterUrl }, connectionSignal, ready),
-      changed: connections => postJson(config, '/api/environment-bridge/telemetry', { connections }).then(() => undefined),
+      changed: connections => postJson(
+        config,
+        '/api/environment-bridge/telemetry',
+        { connections },
+        AbortSignal.any([signal, AbortSignal.timeout(4_000)]),
+      ).then(() => undefined),
     }, signal);
   } finally { lock.release(); }
 }

@@ -209,3 +209,32 @@ test('automatic policy maps every launch control into the shared training reques
     enableS3Upload: true,
   })
 })
+
+test('the training-data composition API persists full payload and retains sibling profile configuration', async t => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { parseTrainingDataSettings } = await import('./training-schema.js')
+  const { registerProfileStorageConfigGetter } = await import('./path-builder.js')
+  const { handleGetTrainingData, handleUpdateTrainingData } = await import('./api/handlers/training.js')
+  const username = `automatic-ui-${process.pid}`
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'automatic-ui-api-'))
+  registerProfileStorageConfigGetter(candidate => candidate === username ? { path: root, type: 'internal' } : undefined)
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
+  const file = path.join(root, 'etc/training.json')
+  fs.writeFileSync(file, JSON.stringify({ base_model: 'retained-model', automatic: { enabled: false } }))
+  const settings = parseTrainingDataSettings({ objectivesByMode: { dual: 'assistant-continuation', environment: 'human-continuation' } })
+  const req = { user: { isAuthenticated: true, role: 'owner' as const, username }, body: settings } as any
+  const saved = await handleUpdateTrainingData(req)
+  assert.equal(saved.status, 200, JSON.stringify(saved))
+  assert.deepEqual((await handleGetTrainingData(req)).data?.config, settings)
+  const persisted = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(persisted.base_model, 'retained-model')
+  assert.deepEqual(persisted.automatic, { enabled: false })
+  assert.deepEqual(persisted.data, settings)
+  for (const body of [{ ...settings, unknownOption: true }, { ...settings, objectivesByMode: { dual: 'invalid' } }]) {
+    assert.equal((await handleUpdateTrainingData({ ...req, body })).status, 400)
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).data, settings)
+  }
+})

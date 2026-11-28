@@ -49,10 +49,10 @@ test('Train of Thought graph uses only registered executors and current handle c
   assert.deepEqual(backEdge?.data?.when, { output: 'branch', equals: 'false' })
 })
 
-test('Reflector and Inner Curiosity own explicit 20 percent seeded follow-on nodes', () => {
+test('Reflector and Unified Curiosity own explicit 20 percent seeded follow-on nodes', () => {
   for (const [name, sourceAgent] of [
     ['reflector-mode.json', 'reflector'],
-    ['inner-curiosity.json', 'inner-curiosity'],
+    ['curiosity-mode.json', 'inner-curiosity'],
   ] as const) {
     const graph = load(name)
     assertRegisteredHandles(graph)
@@ -67,8 +67,8 @@ test('Reflector and Inner Curiosity own explicit 20 percent seeded follow-on nod
   }
 })
 
-test('Inner Curiosity cognition is graph-owned and has no adapter workflow', () => {
-  const graph = load('inner-curiosity.json')
+test('Unified Curiosity graph owns outward, inner, and research cognition without separate adapter graphs', () => {
+  const graph = load('curiosity-mode.json')
   assert.deepEqual(findMissingExecutors(graph), [])
   assertRegisteredHandles(graph)
 
@@ -76,6 +76,9 @@ test('Inner Curiosity cognition is graph-owned and has no adapter workflow', () 
     'inner_curiosity_state',
     'curiosity_weighted_sampler',
     'persona_loader',
+    'persona_formatter',
+    'curiosity_question_generator',
+    'curiosity_question_saver',
     'inner_curiosity_question_generator',
     'inner_curiosity_memory_search',
     'inner_curiosity_answer_generator',
@@ -86,15 +89,19 @@ test('Inner Curiosity cognition is graph-owned and has no adapter workflow', () 
     'inner_dialogue_saver',
     'agent_trigger',
     'inner_curiosity_complete',
+    'curiosity_research_input',
+    'curiosity_research',
   ]) {
     assert.equal(
       graph.nodes.filter(node => node.data.nodeType === nodeType).length,
       1,
-      `inner-curiosity.json must contain exactly one ${nodeType}`,
+      `curiosity-mode.json must contain exactly one ${nodeType}`,
     )
   }
 
   assert.equal(fs.existsSync(path.join(root, 'etc', 'cognitive-graphs', 'inner-curiosity-follow-on.json')), false)
+  assert.equal(fs.existsSync(path.join(root, 'etc', 'cognitive-graphs', 'inner-curiosity.json')), false)
+  assert.equal(fs.existsSync(path.join(root, 'etc', 'cognitive-graphs', 'curiosity-researcher.json')), false)
   const agentSource = fs.readFileSync(path.join(root, 'brain', 'agents', 'inner-curiosity', 'core.ts'), 'utf8')
   assert.doesNotMatch(agentSource, /\bcallLLM(?:Text)?\b/)
 })

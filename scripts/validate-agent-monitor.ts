@@ -373,7 +373,7 @@ async function main() {
   checks.push(check(
     'obsolete outbound environment nodes are removed',
     !fs.existsSync(path.join(SOURCE_ROOT, 'packages', 'core', 'src', 'nodes', 'environment', 'connect.node.ts'))
-      && sourceDoesNotContain(path.join(SOURCE_ROOT, 'packages', 'core', 'src', 'nodes', 'schemas.ts'), /environment_connect/),
+      && sourceDoesNotContain(path.join(SOURCE_ROOT, 'packages', 'core', 'src', 'nodes', 'index.ts'), /environment_connect/),
   ));
 
   const agentMonitorComponent = path.join(SOURCE_ROOT, 'apps', 'site', 'src', 'components', 'AgentMonitor.svelte');

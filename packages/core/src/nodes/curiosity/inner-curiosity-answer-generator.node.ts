@@ -84,7 +84,9 @@ export async function executeInnerCuriosityAnswerGenerator(
     },
   ];
   const temperature = boundedNumber(properties.temperature, 0.7, 'Inner Curiosity answer temperature', 0, 2);
-  const maxTokens = boundedNumber(properties.maxTokens, 768, 'Inner Curiosity answer maxTokens', 64, 4_096, true);
+  const maxTokens = properties.maxTokens === -1
+    ? -1
+    : boundedNumber(properties.maxTokens, 768, 'Inner Curiosity answer maxTokens', 64, 4_096, true);
   const response = await dependencies.callModel({
     role: 'persona',
     messages,
@@ -130,7 +132,7 @@ export const InnerCuriosityAnswerGeneratorNode: NodeDefinition = defineNode({
   propertySchemas: {
     enableThinking: reasoningProperty,
     temperature: { type: 'slider', default: 0.7, min: 0, max: 2, step: 0.05, label: 'Temperature' },
-    maxTokens: { type: 'number', default: 768, min: 64, max: 4_096, label: 'Maximum Tokens' },
+    maxTokens: { type: 'number', default: -1, min: -1, max: 4_096, label: 'Maximum Tokens' },
     timeout: { type: 'number', default: 300_000, min: 1_000, label: 'Timeout (ms)', advanced: true },
     systemPrompt: {
       type: 'text_multiline',

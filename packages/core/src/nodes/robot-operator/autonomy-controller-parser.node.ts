@@ -14,7 +14,8 @@ const targetSchema = { anyOf: [
 const memoryFields = ['memoryQuery', 'memoryOrder', 'memoryTypes', 'memoryTimeRange', 'memorySleepCycle'] as const
 
 export function buildRobotAutonomyControllerJsonSchema(tasks: Array<{ id: string }>, mode: AutonomyMode = 'semi',
-  previous: ActivationAssessment['levels'] = {}) {
+  previous: ActivationAssessment['levels'] = {},
+  activeExecutions?: Array<{ executionId?: string; canSteer?: boolean }>) {
   const full = mode === 'full'
   const updateProperties = {
     operationId: { type: 'string', enum: tasks.map(task => task.id) },
@@ -31,7 +32,23 @@ export function buildRobotAutonomyControllerJsonSchema(tasks: Array<{ id: string
       ...(target ? { target } : {}) },
   })
   const fullUpdates = [update({ type: 'null' })]
-  if (tasks.some(task => task.id === 'robot-autonomy-executor')) fullUpdates.push(update(targetSchema.anyOf[1], 'robot-autonomy-executor'))
+  if (tasks.some(task => task.id === 'robot-autonomy-executor')) {
+    if (activeExecutions === undefined) {
+      fullUpdates.push(update(targetSchema.anyOf[1], 'robot-autonomy-executor'))
+    } else {
+      const steerableIds = activeExecutions
+        .filter(item => item && item.canSteer !== false && typeof item.executionId === 'string' && item.executionId.trim().length > 0)
+        .map(item => item.executionId!.trim())
+      if (steerableIds.length > 0) {
+        fullUpdates.push(update({
+          type: 'object',
+          additionalProperties: false,
+          required: ['kind', 'executionId'],
+          properties: { kind: { const: 'execution' }, executionId: { type: 'string', enum: steerableIds } },
+        }, 'robot-autonomy-executor'))
+      }
+    }
+  }
   if (tasks.some(task => task.id === 'desire-agent')) fullUpdates.push(update(targetSchema.anyOf[2], 'desire-agent'))
   return {
     type: 'object', additionalProperties: false,

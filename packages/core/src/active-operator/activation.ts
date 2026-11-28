@@ -95,8 +95,9 @@ export function extractEnvironmentalConditionSnapshot(bridgeState: unknown, pref
     }
   }
   const perception = isPlainRecord(state?.perception) ? state.perception : null
-  if (Array.isArray(perception?.detections)) {
-    for (const det of perception.detections) {
+  for (const list of [perception?.objects, perception?.detections]) {
+    if (!Array.isArray(list)) continue
+    for (const det of list) {
       if (isPlainRecord(det) && typeof det.label === 'string' && det.label.trim()) {
         objectSet.add(det.label.trim().toLowerCase())
       }

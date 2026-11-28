@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # MetaHuman OS CLI wrapper
 # Usage: mh <command> [args...]
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-cd "$REPO_ROOT/packages/cli" && pnpm -s mh "$@"
+set -euo pipefail
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+exec node --import tsx "$REPO_ROOT/packages/cli/src/entry.ts" "$@"

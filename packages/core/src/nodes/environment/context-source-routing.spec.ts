@@ -69,7 +69,7 @@ test('goal review exposes the originating request separately from the selected o
 
 const completeText = (label: string) => `${label}\n${'Recorded context. '.repeat(900)}\n${label} END: the later result changed the situation.`
 
-for (const owner of ['robotAutonomyControllerContextNode', 'robotAutonomyPlannerContextNode', 'robotGoalReviewContextNode'] as const) {
+for (const owner of ['robotAutonomyControllerContextNode', 'robotGoalReviewContextNode'] as const) {
   test(`${owner} delivers complete context entries and source metadata`, async () => {
     const node = (await import('../robot-operator/context-builder.node.js'))[owner]
     const thought = completeText('Private reflection')

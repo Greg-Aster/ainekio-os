@@ -1,6 +1,7 @@
 #!/usr/bin/env tsx
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
@@ -220,6 +221,7 @@ function stripComments(content: string): string {
 }
 
 function isSiteClientFile(file: string): boolean {
+  if (/\.(spec|test)\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/.test(file)) return false;
   return file.startsWith('apps/site/src/components/')
     || file.startsWith('apps/site/src/lib/client/')
     || file.startsWith('apps/site/src/stores/')
@@ -238,8 +240,7 @@ function isAllowedClientCoreImport(specifier: string, typeOnly: boolean): boolea
   // matching browser-safe allowlist.
   if (specifier === '@metahuman/core/nodes/types') return true;
   if (!typeOnly) return false;
-  return specifier === '@metahuman/core/nodes/schemas'
-    || specifier === '@metahuman/core/agency/types'
+  return specifier === '@metahuman/core/agency/types'
     || specifier === '@metahuman/core/onboarding/types'
     || specifier === '@metahuman/core/terminal/types';
 }
@@ -357,6 +358,117 @@ function collectViolations(files: string[], maintainedFiles: string[]): Violatio
         prefix.slice(0, -1),
         `agent directory must contain core.ts, cli.ts, and index.ts (core=${hasCore}, cli=${hasCli}, index=${hasIndex})`
       );
+    }
+  }
+
+  // Verify architecture.json sourcePaths exist on disk and cover every agent/service.
+  const archMapFile = 'apps/site/src/components/architecture-map/architecture.json';
+  const archMapRaw = readText(archMapFile);
+  if (archMapRaw !== null) {
+    try {
+      const archMap = JSON.parse(archMapRaw) as {
+        groups?: Array<{ id: string; sourcePaths?: string[] }>;
+        nodes?: Array<{ id: string; group?: string | null; sourcePaths?: string[] }>;
+      };
+      const ainekioRoot = path.resolve(ROOT, '../Ainekio');
+      const hasAinekio = existsSync(ainekioRoot);
+      for (const item of [...(archMap.groups ?? []), ...(archMap.nodes ?? [])]) {
+        for (const sp of item.sourcePaths ?? []) {
+          if (sp.startsWith('../Ainekio/')) {
+            if (hasAinekio && !existsSync(path.join(ainekioRoot, sp.slice('../Ainekio/'.length)))) {
+              add(violations, seen, 'architecture-map-stale-path', archMapFile, `${item.id} references missing Ainekio path "${sp}"`);
+            }
+          } else if (!existsSync(path.join(ROOT, sp))) {
+            add(violations, seen, 'architecture-map-stale-path', archMapFile, `${item.id} references missing path "${sp}"`);
+          }
+        }
+      }
+
+      const specificAgentPaths = (archMap.nodes ?? [])
+        .filter((node) => node.group === 'AGENTS' && node.id !== 'BRAIN')
+        .flatMap((node) => node.sourcePaths ?? []);
+      for (const dir of agentDirs) {
+        const rel = `brain/agents/${dir}/`;
+        if (!maintainedFiles.some((file) => file.startsWith(rel))) continue;
+        const mapped = specificAgentPaths.some(
+          (sp) => sp === rel || rel.startsWith(sp.endsWith('/') ? sp : `${sp}/`) || sp.startsWith(rel),
+        );
+        if (!mapped) {
+          add(violations, seen, 'architecture-map-unmapped-agent', rel.slice(0, -1), `agent directory "${rel}" is not mapped to any specific AGENTS component in ${archMapFile}`);
+        }
+      }
+      const serviceFiles = maintainedFiles.filter(
+        (file) => file.startsWith('brain/services/') && file.endsWith('.ts') && !file.endsWith('.spec.ts'),
+      );
+      for (const svcFile of serviceFiles) {
+        const mapped = specificAgentPaths.some(
+          (sp) => sp === svcFile || (sp !== 'brain/services/' && svcFile.startsWith(sp)),
+        );
+        if (!mapped) {
+          add(violations, seen, 'architecture-map-unmapped-agent', svcFile, `service "${svcFile}" is not mapped to any specific AGENTS component in ${archMapFile}`);
+        }
+      }
+    } catch (error) {
+      add(violations, seen, 'architecture-map-invalid', archMapFile, `cannot parse architecture.json: ${(error as Error).message}`);
+    }
+  }
+
+  // Enforce core autonomy schedule invariants in etc/agents.json.
+  const agentsCfgRaw = readText('etc/agents.json');
+  if (agentsCfgRaw !== null) {
+    try {
+      const parsed = JSON.parse(agentsCfgRaw) as {
+        agents?: Record<string, { type?: string; allowedModes?: string[] }>;
+      };
+      const desire = parsed.agents?.['desire-agent'];
+      if (desire) {
+        if (desire.type !== 'manual') {
+          add(violations, seen, 'autonomy-schedule-violation', 'etc/agents.json', `desire-agent must stay type="manual" (found "${String(desire.type)}")`);
+        }
+        if (Array.isArray(desire.allowedModes) && desire.allowedModes.includes('reactive')) {
+          add(violations, seen, 'autonomy-schedule-violation', 'etc/agents.json', 'desire-agent must not include "reactive" in allowedModes');
+        }
+      }
+    } catch (error) {
+      add(violations, seen, 'autonomy-schedule-violation', 'etc/agents.json', `cannot parse etc/agents.json: ${(error as Error).message}`);
+    }
+  }
+
+  // Enforce SHA-256 lock on tests/qualification/*.spec.ts.
+  const lockRel = 'docs/technical/qualification-lock.json';
+  const lockRaw = readText(lockRel);
+  if (lockRaw === null) {
+    add(violations, seen, 'locked-qualification-tampered', lockRel, 'qualification-lock.json is missing');
+  } else {
+    try {
+      const lock = JSON.parse(lockRaw) as { version?: number; files?: Record<string, string> };
+      if (lock.version !== 1 || !lock.files || typeof lock.files !== 'object') {
+        add(violations, seen, 'locked-qualification-tampered', lockRel, 'invalid qualification-lock.json schema');
+      } else {
+        for (const [relFile, expectedHash] of Object.entries(lock.files)) {
+          const full = path.join(ROOT, relFile);
+          if (!existsSync(full)) {
+            add(violations, seen, 'locked-qualification-tampered', relFile, 'locked qualification spec was deleted');
+            continue;
+          }
+          const actualHash = createHash('sha256').update(readFileSync(full)).digest('hex');
+          if (actualHash !== expectedHash) {
+            add(violations, seen, 'locked-qualification-tampered', relFile, 'locked qualification spec was modified without owner relock (pnpm qualification:relock)');
+          }
+        }
+        const qualDir = path.join(ROOT, 'tests/qualification');
+        if (existsSync(qualDir)) {
+          for (const name of readdirSync(qualDir)) {
+            if (!/\.(spec|test)\.(ts|mts)$/.test(name)) continue;
+            const relFile = `tests/qualification/${name}`;
+            if (!(relFile in lock.files)) {
+              add(violations, seen, 'locked-qualification-tampered', relFile, `unlocked qualification spec is missing from ${lockRel}`);
+            }
+          }
+        }
+      }
+    } catch (error) {
+      add(violations, seen, 'locked-qualification-tampered', lockRel, `cannot parse ${lockRel}: ${(error as Error).message}`);
     }
   }
 

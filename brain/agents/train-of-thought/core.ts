@@ -143,7 +143,11 @@ export function evaluateTrainOfThoughtGraph(
   graphResult: GraphExecutionState,
   summary: TrainOfThoughtSummary,
 ): TrainOfThoughtGeneratedOutcome {
-  if (graphResult.status !== 'completed') {
+  // A completed finite pass can retain detached robot speech delivery once all
+  // graph nodes have finished and recorded endTime.
+  const deliveryPending = graphResult.status === 'waiting'
+    && graphResult.endTime !== undefined && !graphResult.pending?.length
+  if (graphResult.status !== 'completed' && !deliveryPending) {
     const failure = getFirstFailedNode(graphResult)
     throw new Error(
       failure

@@ -1,7 +1,8 @@
 import { defineNode } from '../types.js'
 import { getOperatorMode } from '../../active-operator/mode-controller.js'
+import { evaluateExecutionLoopGuard } from '../../durable-execution/loop-detection.js'
 
-export const MAX_GOAL_CONTINUATION_STEPS = 4
+export const MAX_GOAL_CONTINUATION_STEPS = 6
 
 export const executionEventWaitNode = defineNode({
   id: 'execution_event_wait', name: 'Wait for Continuation', category: 'utility',
@@ -43,8 +44,13 @@ export const executionEventWaitNode = defineNode({
       const workResult = context._graphExecutorIteration === 1 ? inputs.workResult : null
       const rawGoalCont = context._graphExecutorIteration === 1 ? inputs.goalContinuation : null
       const prevGoalSteps = typeof context.goalReviewContinuationStep === 'number' ? context.goalReviewContinuationStep : 0
-      const goalContinuation = rawGoalCont && typeof rawGoalCont === 'object' && prevGoalSteps < MAX_GOAL_CONTINUATION_STEPS
-        && getOperatorMode() !== 'reactive'
+      const loopCheck = rawGoalCont && typeof rawGoalCont === 'object'
+        ? evaluateExecutionLoopGuard(context.graphExecution.events?.() ?? [], rawGoalCont as Record<string, unknown>)
+        : { blocked: false }
+      const goalContinuation = rawGoalCont && typeof rawGoalCont === 'object'
+        && prevGoalSteps < MAX_GOAL_CONTINUATION_STEPS
+        && !loopCheck.blocked
+        && (getOperatorMode() !== 'reactive' || hasUserInput)
         ? rawGoalCont as Record<string, unknown>
         : null
       let kind = supplied ? 'user_steering' : ''

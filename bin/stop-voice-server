@@ -2,6 +2,7 @@
 # Each provider retains its existing lifecycle owner.
 set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
 status=0
 "$REPO_ROOT/bin/mh" voice-server stop --all || status=1
 exit "$status"

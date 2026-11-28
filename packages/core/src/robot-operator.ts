@@ -16,9 +16,6 @@ export type RobotOperatorStimulusAgent =
   | 'robot-autonomy-controller'
   | 'robot-status'
   | 'robot-goal-review'
-  | 'boredom-observer'
-  | 'boredom-movement'
-  | 'boredom-reflection'
 export type RobotOperatorCycleRequester =
   | RobotOperatorStimulusAgent
   | 'environment-perception'
@@ -27,9 +24,6 @@ const ROBOT_AUTONOMY_HANDLERS = new Set([
   'workflow.robot-autonomy-controller',
   'workflow.robot-status',
   'workflow.robot-goal-review',
-  'workflow.boredom-observer',
-  'workflow.boredom-movement',
-  'workflow.boredom-reflection',
 ])
 
 export interface RobotObserverCycleMetadata {
@@ -54,9 +48,6 @@ export interface RobotOperatorConfig {
   robotStatusGraph: string
   robotAutonomyControllerGraph: string
   robotGoalReviewGraph: string
-  boredomObserverGraph: string
-  boredomMovementGraph: string
-  boredomReflectionGraph: string
   environmentGraph: string
   sessionId?: string
 }
@@ -86,9 +77,6 @@ const DEFAULT_CONFIG: RobotOperatorConfig = {
   robotStatusGraph: 'robot-status',
   robotAutonomyControllerGraph: 'robot-autonomy-controller',
   robotGoalReviewGraph: 'robot-goal-review',
-  boredomObserverGraph: 'boredom-observer',
-  boredomMovementGraph: 'boredom-movement',
-  boredomReflectionGraph: 'boredom-reflection',
   environmentGraph: 'environment',
 }
 
@@ -123,9 +111,6 @@ export function loadRobotOperatorConfig(): RobotOperatorConfig {
       DEFAULT_CONFIG.robotAutonomyControllerGraph,
     ),
     robotGoalReviewGraph: configuredGraph(configured.robotGoalReviewGraph, DEFAULT_CONFIG.robotGoalReviewGraph),
-    boredomObserverGraph: configuredGraph(configured.boredomObserverGraph, DEFAULT_CONFIG.boredomObserverGraph),
-    boredomMovementGraph: configuredGraph(configured.boredomMovementGraph, DEFAULT_CONFIG.boredomMovementGraph),
-    boredomReflectionGraph: configuredGraph(configured.boredomReflectionGraph, DEFAULT_CONFIG.boredomReflectionGraph),
     environmentGraph,
     sessionId,
   }
@@ -165,29 +150,14 @@ export function readRobotOperatorBodyConnection(sessionId?: string) {
     connected, reason: connected ? null : 'Selected robot body is disconnected or unavailable' }
 }
 
-export function isBoredomObserverEnabled(): boolean {
-  return isConfiguredAgentEnabled('boredom-observer')
-}
-
 export function isRobotStatusEnabled(): boolean {
   return isConfiguredAgentEnabled('robot-status')
-}
-
-export function isBoredomMovementEnabled(): boolean {
-  return isConfiguredAgentEnabled('boredom-movement')
-}
-
-export function isBoredomReflectionEnabled(): boolean {
-  return isConfiguredAgentEnabled('boredom-reflection')
 }
 
 export function isRobotOperatorChildEnabled(agent: RobotOperatorStimulusAgent): boolean {
   if (agent === 'robot-autonomy-controller') return isConfiguredAgentEnabled('robot-autonomy-controller')
   if (agent === 'robot-status') return isRobotStatusEnabled()
-  if (agent === 'robot-goal-review') return isConfiguredAgentEnabled('robot-goal-review')
-  if (agent === 'boredom-observer') return isBoredomObserverEnabled()
-  if (agent === 'boredom-movement') return isBoredomMovementEnabled()
-  return isBoredomReflectionEnabled()
+  return isConfiguredAgentEnabled('robot-goal-review')
 }
 
 export function robotOperatorChildGraph(
@@ -196,10 +166,7 @@ export function robotOperatorChildGraph(
 ): string {
   if (agent === 'robot-autonomy-controller') return config.robotAutonomyControllerGraph
   if (agent === 'robot-status') return config.robotStatusGraph
-  if (agent === 'robot-goal-review') return config.robotGoalReviewGraph
-  if (agent === 'boredom-observer') return config.boredomObserverGraph
-  if (agent === 'boredom-movement') return config.boredomMovementGraph
-  return config.boredomReflectionGraph
+  return config.robotGoalReviewGraph
 }
 
 /** Live graph executions, not a reconstruction from the Robot Status display. */
@@ -245,9 +212,6 @@ function parseRobotOperatorRuntimeRecord(parsed: Record<string, any>): RobotOper
     'robot-autonomy-controller',
     'robot-status',
     'robot-goal-review',
-    'boredom-observer',
-    'boredom-movement',
-    'boredom-reflection',
   ]
   const optionalText = (value: unknown, maxLength: number): string | undefined => (
     typeof value === 'string' && value.trim() ? value.trim().slice(0, maxLength) : undefined
@@ -347,11 +311,9 @@ export function parseRobotObserverCycle(value: unknown): RobotObserverCycleMetad
     || step < 1
     || (triggerSource !== 'user' && triggerSource !== 'autonomy')
     || (
-      requestedBy !== 'boredom-observer'
-      && requestedBy !== 'robot-autonomy-controller'
+      requestedBy !== 'robot-autonomy-controller'
+      && requestedBy !== 'robot-status'
       && requestedBy !== 'robot-goal-review'
-      && requestedBy !== 'boredom-movement'
-      && requestedBy !== 'boredom-reflection'
       && requestedBy !== 'environment-perception'
     )
   ) return null

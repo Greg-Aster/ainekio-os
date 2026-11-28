@@ -1316,7 +1316,14 @@ async function main() {
     try {
       switch (command) {
       case 'start': {
-        const restart = args.includes('--restart') || args.includes('-r') || args.length === 0;
+        const allowedFlags = new Set(['--restart', '-r', '--no-restart', '--force', '-f']);
+        const unknownFlags = args.filter(arg => !allowedFlags.has(arg));
+        if (unknownFlags.length > 0) {
+          console.error(`Unknown option(s) for mh start: ${unknownFlags.join(', ')}`);
+          console.error('Usage: mh start [--restart|-r|--no-restart] [--force|-f]');
+          process.exit(1);
+        }
+        const restart = !args.includes('--no-restart');
         const force = args.includes('--force') || args.includes('-f');
         await startServices({ restart, force });
         break;

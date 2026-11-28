@@ -281,8 +281,8 @@ export const DesireStepPrepareNode = defineNode({
     return {
       desire: prepared, needsRobotAction: true,
       invocation: { graph: 'environment', context: {
-        userMessage: '', cognitiveMode: 'agent',
-        robotOperatorContext: { plannerDecision: {
+        userMessage: '', autonomy: true,
+        robotOperatorContext: { desireStepReview: true, plannerDecision: {
           instruction: step.action, reason: `Satisfy approved plan step ${step.order}: ${step.expectedOutcome}`,
           observed: 'Agency admitted the reviewed plan; use current Bridge evidence before acting.',
         } },
@@ -335,7 +335,7 @@ export const DesireExecutorNode: NodeDefinition = defineNode({
       const feedback = task.feedback
       const success = task.decision.objectiveComplete === true
         && Boolean(task.decision.completionEvidence?.trim())
-        && Boolean(task.actionId && feedback?.actionId === task.actionId && feedback.type === 'completed')
+        && Boolean(!task.actionId || (feedback?.actionId === task.actionId && feedback.type === 'completed'))
       result = { success, result: { task, executionId: runtime.executionId },
         ...(!success ? { error: 'The finite robot step did not return evidence satisfying its approved outcome' } : {}) }
     } else {

@@ -24,7 +24,7 @@ test('Active Operator has one persistent agent identity, with existing child own
     const triggerPath = path.join(root, 'agents.json');
     const childIds = Object.values(AGENT_CATALOG_DEFINITIONS)
       .filter(item => item.parentIds?.includes('robot-operator')).map(item => item.id);
-    assert.deepEqual(childIds.sort(), ['boredom-movement', 'boredom-observer', 'boredom-reflection', 'robot-autonomy-controller', 'robot-goal-review', 'robot-status']);
+    assert.deepEqual(childIds.sort(), ['robot-autonomy-controller', 'robot-goal-review', 'robot-status']);
     fs.writeFileSync(triggerPath, fs.readFileSync(path.join(ROOT, 'etc/agents.json')));
     const catalog = new AgentCatalogService({ brainDir, agentsDir, servicesConfigPath,
       triggerConfigService: new TriggerConfigService(triggerPath) });

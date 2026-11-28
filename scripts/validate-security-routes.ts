@@ -51,6 +51,7 @@ const AUTH_BOOTSTRAP_PATTERNS = [
 ];
 
 const OWNER_ROUTE_PATTERNS = [
+  '/api/architecture/',
   '/api/terminal/',
   '/api/active-operator/config',
   '/api/active-operator/control',
@@ -66,8 +67,8 @@ const OWNER_ROUTE_PATTERNS = [
 ];
 
 const HIGH_RISK_READ_PATTERNS = [
+  '/api/architecture/',
   '/api/big-brother',
-  '/api/astro-servers',
   '/api/terminal/',
   '/api/active-operator/config',
   '/api/conversation-buffer',

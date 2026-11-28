@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { getDefaultPersonaCore } from '../../identity.js';
-import { getNodeSchema } from '../schemas.js';
+import { getNodeSchema } from '../index.js';
 import { PersonaLoaderNode } from '../persona/persona-loader.node.js';
 import { PersonaFormatterNode } from './persona-formatter.node.js';
 

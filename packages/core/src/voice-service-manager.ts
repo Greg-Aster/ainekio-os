@@ -57,6 +57,17 @@ interface HealthResult {
 const CONFIG_FILE = 'voice-servers.json'
 const READY_TIMEOUT_MS = 60_000
 const READY_POLL_MS = 250
+const MAX_VOICE_LOG_BYTES = 5 * 1024 * 1024
+
+function rotateOversizedLog(filePath: string): void {
+  try {
+    if (fs.statSync(filePath).size >= MAX_VOICE_LOG_BYTES) {
+      fs.renameSync(filePath, `${filePath}.1`)
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+}
 
 const serviceMutationTails: Record<VoiceServiceId, Promise<void>> = {
   kokoro: Promise.resolve(),
@@ -477,6 +488,7 @@ async function ensureVoiceServiceRunningUnlocked(id: VoiceServiceId): Promise<Vo
   if (!current.installed) throw new Error(current.error)
 
   fs.mkdirSync(path.dirname(spec.pidFile), { recursive: true })
+  rotateOversizedLog(spec.logFile)
   const logFd = fs.openSync(spec.logFile, 'a')
   let child
   try {
@@ -520,6 +532,9 @@ export async function stopVoiceService(id: VoiceServiceId): Promise<{ success: b
   const spec = getVoiceServiceSpec(id)
   const pid = readManagedPid(spec.pidFile)
   if (!pid) {
+    if (spec.config.target === 'remote') {
+      return { success: true, message: `${id} uses a remote server (no local process to stop)` }
+    }
     const status = await getVoiceServiceStatus(id)
     if (status.running) {
       return { success: false, message: `${id} is running outside the voice server manager` }

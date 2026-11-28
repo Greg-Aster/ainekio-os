@@ -28,8 +28,7 @@ unlocked, available profile, including restoration of a surviving browser
 session. Unauthenticated boot does not select a default profile or load models.
 
 Normal Ctrl+C delegates service shutdown to `stop.sh --services-only`, including
-on-demand agents and terminal sessions. Use `--app-only` below when another
-lifecycle owns the services. Full `./stop.sh` first asks the launcher to stop only
+on-demand agents and terminal sessions. Full `./stop.sh` first asks the launcher to stop only
 its application and unfinished startup commands, then dispatches service stops
 once. The internal `USR2` signal selects that existing application-only cleanup.
 Each service releases its own processes and state; the scripts do not
@@ -59,15 +58,6 @@ The existing launcher verifies the build and replaces its web child. Background
 services, including model training and inference services, remain unchanged.
 This requires a launcher started with the current script. It reports the restart
 request; the launcher log records verification and the new server startup.
-
-To start just the application while another lifecycle owns the services:
-
-```bash
-./start.sh --app-only
-```
-
-This mode neither starts background services nor stops them when it exits.
-Normal `./start.sh` and full `./stop.sh` retain their service lifecycle behavior.
 
 ## Development
 

@@ -226,9 +226,15 @@ test('equal-time observation updates keep incoming field precedence', () => {
 
 test('Robot Status strictly validates semantic model output', () => {
   assert.deepEqual(parseRobotStatusSituation(situation), situation)
+  const { currentGoal: _cg, currentIntent: _ci, ...fourFieldSituation } = situation
+  assert.deepEqual(parseRobotStatusSituation(fourFieldSituation), {
+    ...fourFieldSituation,
+    currentGoal: '',
+    currentIntent: '',
+  })
   assert.throws(
     () => parseRobotStatusSituation({ ...situation, action: 'walk' }),
-    /exactly the six situation fields/,
+    /only the valid situation fields/,
   )
   assert.throws(
     () => parseRobotStatusSituation({ ...situation, situationalSummary: '' }),
@@ -954,20 +960,6 @@ test('Robot Status has one editable refresh graph and is read and written by act
       assert.equal(consumer.nodes.some((node: any) => node.data?.nodeType === retired), false)
     }
   }
-
-  for (const planner of ['boredom-observer', 'boredom-movement', 'boredom-reflection']) {
-    const graph = JSON.parse(fs.readFileSync(
-      path.join(repositoryRoot, `etc/cognitive-graphs/${planner}-mode.json`),
-      'utf8',
-    ))
-    const statusNodes = graph.nodes.filter((node: any) => node.data?.nodeType === 'robot_status')
-    assert.equal(statusNodes.length, 1)
-    assert.equal(graph.edges.some((edge: any) => (
-      edge.source === statusNodes[0].id
-      && edge.sourceHandle === 'context'
-      && edge.targetHandle === 'robotStatus'
-    )), true)
-  }
 })
 
 test('Robot task programs use the sole active executor and retain task-level cognitive review', async () => {
@@ -1007,7 +999,7 @@ test('Robot task programs use the sole active executor and retain task-level cog
   )
   assert.equal(
     reviewGraph.nodes.find((node: any) => node.data?.nodeType === 'model_router')?.data?.properties?.role,
-    'persona',
+    'psychotherapist',
   )
   assert.equal(reviewTypes.includes('workflow_call'), false)
   assert.equal(reviewGraph.edges.some((edge: any) => (
@@ -1193,4 +1185,71 @@ test('changed prose with no attributed producer does not inherit previous eviden
   saveRobotStatus(username, situation, { ...sources, situationEvidence: { userContext: evidence } })
   const saved = saveRobotStatus(username, { ...situation, userContext: 'A different recorded request' }, sources)
   assert.equal(saved.situationEvidence?.userContext, undefined)
+})
+
+test('receipt status tokens never overwrite situationalSummary and fresh connected visual observations clear stale uncertainties', async () => {
+  const username = 'status-receipt-and-uncertainties'
+  const oldEnvAt = '2026-08-26T10:00:00.000Z'
+  const staleEvidence = {
+    recordedAt: '2026-08-26T10:00:05.000Z',
+    sourceUpdatedAt: { ...sources.sourceUpdatedAt, environment: oldEnvAt },
+    visualFrames: [],
+  }
+  saveRobotStatus(username, {
+    ...situation,
+    situationalSummary: 'Standing near the cyan floor lines and green light bar.',
+    uncertainties: ['Motion is unavailable (motion.available=false, body.authenticated=false).'],
+  }, {
+    ...sources,
+    generatedAt: '2026-08-26T10:00:05.000Z',
+    situationEvidence: { uncertainties: staleEvidence },
+  })
+
+  await statusGraph(username, [{
+    inputs: {
+      terminalFeedback: {
+        id: 'fb-done',
+        type: 'completed',
+        actionId: 'act-1',
+        message: 'done',
+        timestamp: '2026-08-27T18:01:00.000Z',
+      },
+    },
+  }])
+  const afterReceipt = loadRobotStatus(username)!
+  assert.equal(
+    afterReceipt.situation.situationalSummary,
+    'Standing near the cyan floor lines and green light bar.',
+    'bare adapter receipt status must not overwrite situationalSummary',
+  )
+  assert.equal(
+    afterReceipt.situation.uncertainties.length,
+    1,
+    'receipt-only updates preserve existing uncertainties until fresh connected visual observation arrives',
+  )
+
+  await statusGraph(username, [{
+    inputs: {
+      observation: {
+        id: 'obs-fresh',
+        sessionId: 'robot-1',
+        environmentId: 'ainekio',
+        adapter: 'ainekio',
+        timestamp: '2026-08-27T18:05:00.000Z',
+        capabilities: { actions: ['move', 'captureImage'], visual: true, movement: true },
+        state: { body: { authenticated: true, motionAvailable: true, robotId: 'ainekio-v2-sim' } },
+      },
+      visualObservation: {
+        summary: 'Clear view of the cyan floor lines and fiducial marker.',
+        interpretedAt: '2026-08-27T18:05:01.000Z',
+        environmentId: 'ainekio',
+        sessionId: 'robot-1',
+        robotId: 'ainekio-v2-sim',
+        frames: [{ id: 'frame-fresh', timestamp: '2026-08-27T18:05:00.000Z', source: 'camera', description: '' }],
+      },
+    },
+  }])
+  const afterFreshObs = loadRobotStatus(username)!
+  assert.equal(afterFreshObs.situation.situationalSummary, 'Clear view of the cyan floor lines and fiducial marker.')
+  assert.deepEqual(afterFreshObs.situation.uncertainties, [], 'stale disconnect uncertainties clear on fresh connected visual observation')
 })

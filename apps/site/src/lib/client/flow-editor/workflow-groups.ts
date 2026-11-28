@@ -38,20 +38,15 @@ const MEMORY_REFLECTION_WORKFLOWS = new Set([
   'audio-organizer',
   'curator-mode',
   'curiosity-mode',
-  'curiosity-researcher',
   'daydreamer-mode',
   'dreamer-mode',
-  'inner-curiosity',
   'organizer-agent',
   'reflector-mode',
   'train-of-thought',
 ])
 
 const SYSTEM_UTILITY_WORKFLOWS = new Set([
-  'goal-review',
   'response-pipeline',
-  'self-healing-analysis',
-  'semantic-turn',
   'system-event',
 ])
 
@@ -59,7 +54,7 @@ export function workflowGroupId(name: string): WorkflowGroupId {
   const normalizedName = name.trim().toLowerCase()
 
   if (normalizedName === 'body-event-trigger-mode'
-    || normalizedName.startsWith('boredom-') || normalizedName.startsWith('robot-')) {
+    || normalizedName.startsWith('robot-')) {
     return 'robot-autonomy'
   }
   if (normalizedName.startsWith('desire-')) return 'desires-agency'

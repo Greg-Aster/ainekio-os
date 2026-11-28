@@ -13,5 +13,4 @@ export { ChatViewNode } from './chat-view.node.js';
 export { TTSNode, RobotSpeechDeliveryNode } from './tts.node.js';
 export { ThinkingStripperNode, parseThinkingBlocks } from './thinking-stripper.node.js';
 export { DisplayBufferNode } from './display-buffer.node.js';
-export { ResultAggregatorNode } from './result-aggregator.node.js';
 export { RobotBufferNode, createRobotBufferMessage } from './robot-buffer.node.js';

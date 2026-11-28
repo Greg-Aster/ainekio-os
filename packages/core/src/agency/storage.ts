@@ -9,8 +9,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { getUserContext } from '../context.js';
+import { audit } from '../audit.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
-import { storageClient, validateProfileDeletion } from '../storage-client.js';
+import { deleteProfileData, storageClient, validateProfileDeletion } from '../storage-client.js';
 import { ENCRYPTED_EXTENSION } from '../encryption.js';
 import type {
   Desire,
@@ -198,6 +199,52 @@ export async function deleteDesire(desire: Desire, username?: string): Promise<v
   }
   // Plans, scratchpad and execution history remain for audit.
   notifyAgencyChange(username, desire.id);
+}
+
+/**
+ * Prune terminal desire folders older than config.limits.retentionDays.
+ * A retentionDays bucket set to 0 disables pruning for that bucket.
+ */
+export async function pruneExpiredDesires(
+  username: string,
+  config: AgencyConfig,
+  nowIso = new Date().toISOString(),
+): Promise<string[]> {
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(nowMs)) return [];
+  const resolved = storageClient.resolvePath({ username, category: CATEGORY, subcategory: SUBCATEGORY });
+  if (!resolved.success || !resolved.path || !resolved.profileRoot || resolved.error) return [];
+  const relativeRoot = path.relative(resolved.profileRoot, resolved.path);
+
+  const all = await listAllDesires(username);
+  const prunedIds: string[] = [];
+  for (const desire of all) {
+    if (!TERMINAL_DESIRE_STATUSES.includes(desire.status)) continue;
+    const days = desire.status === 'completed' || desire.status === 'failed'
+      ? config.limits.retentionDays.completed
+      : desire.status === 'rejected'
+        ? config.limits.retentionDays.rejected
+        : config.limits.retentionDays.abandoned;
+    if (!Number.isInteger(days) || days <= 0) continue;
+    const anchorMs = Date.parse(desire.completedAt || desire.updatedAt || desire.createdAt);
+    if (!Number.isFinite(anchorMs) || nowMs - anchorMs <= days * 86_400_000) continue;
+
+    const folderRel = path.join(relativeRoot, getDesireFolderPath(desire.id));
+    await deleteProfileData(username, [folderRel]);
+    await deleteDesire(desire, username);
+    prunedIds.push(desire.id);
+  }
+  if (prunedIds.length > 0) {
+    audit({
+      category: 'agent',
+      level: 'info',
+      event: 'desires_retention_pruned',
+      actor: 'desire-agent',
+      details: { username, count: prunedIds.length, desireIds: prunedIds },
+    });
+    notifyAgencyChange(username);
+  }
+  return prunedIds;
 }
 
 /**

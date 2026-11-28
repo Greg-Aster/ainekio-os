@@ -73,6 +73,7 @@ export {
   saveDesireMigrationBackup,
   loadDesire,
   deleteDesire,
+  pruneExpiredDesires,
   moveDesire,
   listActiveDesires,
   listOpenDesires,

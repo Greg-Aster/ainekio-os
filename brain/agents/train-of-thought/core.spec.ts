@@ -152,6 +152,24 @@ test('Train of Thought rejects graph and persistence failures', async () => {
     }),
     /disk full/,
   )
+
+  const ttsWaiting: GraphExecutionState = { ...completedState(), status: 'waiting', endTime: 2, pending: [] }
+  const accepted = evaluateTrainOfThoughtGraph(graph, ttsWaiting, {
+    username: 'test-user',
+    executionId: 'execution-tts',
+    seedSource: 'supplied',
+  })
+  assert.equal(accepted.status, 'generated')
+
+  const unfinishedWaiting: GraphExecutionState = { ...completedState(), status: 'waiting', endTime: undefined }
+  assert.throws(
+    () => evaluateTrainOfThoughtGraph(graph, unfinishedWaiting, {
+      username: 'test-user',
+      executionId: 'execution-unfinished',
+      seedSource: 'supplied',
+    }),
+    /Train of Thought graph did not complete/,
+  )
 })
 
 test('Train of Thought CLI parsing consumes coordinator identity and seeded payload', () => {

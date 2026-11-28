@@ -91,7 +91,7 @@ function dependencies(
   overrides: Partial<InnerCuriosityDependencies> = {},
 ): InnerCuriosityDependencies {
   return {
-    loadGraph: async () => ({ graph: GRAPH, source: '/test/inner-curiosity.json' }),
+    loadGraph: async () => ({ graph: GRAPH, source: '/test/curiosity-mode.json' }),
     executeGraph: async (_params: GraphRunParams) => state,
     resolveUserId: () => 'test-user-id',
     now: () => new Date(NOW),
@@ -164,6 +164,22 @@ test('completed receipts and empty samples become explicit graph-owned outcomes'
     )
     assert.equal(result.status, 'generated')
     if (result.status === 'generated') assert.equal(result.deduplicated, true)
+  })
+
+  await t.test('detached robot TTS speech delivery waiting after finite pass completion', async () => {
+    const state = { ...generatedState(false), status: 'waiting' as const, endTime: 2, pending: [] }
+    const result = await executeInnerCuriosityForUser(
+      'test-user',
+      { executionId: 'task-tts-waiting' },
+      dependencies(state),
+    )
+    assert.equal(result.status, 'generated')
+
+    const unfinished = { ...generatedState(false), status: 'waiting' as const, endTime: undefined }
+    await assert.rejects(
+      executeInnerCuriosityForUser('test-user', { executionId: 'task-unfinished' }, dependencies(unfinished)),
+      /Inner Curiosity graph ended with status waiting/,
+    )
   })
 
   await t.test('no memories', async () => {

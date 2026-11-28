@@ -104,15 +104,6 @@ export function summarizeEnvironmentGraphEffect(
     };
   }
 
-  const delegation = completedNodeOutput(graphState, 'robot_operator_environment_dispatch');
-  if (delegation) {
-    effect.executorDelegation = {
-      queued: delegation.queued === true,
-      taskId: typeof delegation.taskId === 'string' ? delegation.taskId : '',
-      status: typeof delegation.status === 'string' ? delegation.status : 'unknown',
-    };
-  }
-
   const actionResult = completedNodeOutput(graphState, 'robot_goal_review_parser');
   const taskDecision = compactTaskDecision(actionResult?.taskDecision);
   if (taskDecision) effect.objectiveEvaluation = taskDecision;
@@ -476,13 +467,6 @@ export class ExecutionEngine {
                   robotObserver,
                 }
               : null,
-            robotOperatorEnvironmentGraph: [
-              robotOperatorConfig.boredomObserverGraph,
-              robotOperatorConfig.boredomMovementGraph,
-              robotOperatorConfig.boredomReflectionGraph,
-            ].includes(graphName)
-              ? robotOperatorConfig.environmentGraph
-              : undefined,
             abortSignal: context.signal,
             ttsGeneration: typeof task.input.ttsGeneration === 'number'
               ? task.input.ttsGeneration
@@ -506,9 +490,6 @@ export class ExecutionEngine {
       'workflow.robot-autonomy-controller',
       'workflow.robot-status',
       'workflow.robot-goal-review',
-      'workflow.boredom-observer',
-      'workflow.boredom-movement',
-      'workflow.boredom-reflection',
     ]) {
       this.registerHandler(handler, async (task, context) => {
         const { executeRobotAutonomyTriggerWork } = await import('./robot-autonomy-trigger-handler.js');

@@ -74,7 +74,10 @@ test('equivalent outcomes deduplicate across active records and within one gener
   assert.deepEqual(selectUniqueDesireCandidates([candidate, paraphrase, separate], []), [candidate, separate])
   const existing = { ...candidate, id: 'existing', status: 'pending' as const, strength: 0.8 }
   assert.deepEqual(selectUniqueDesireCandidates([paraphrase, separate], [existing]), [separate])
-  assert.throws(() => parseDesireCandidates(JSON.stringify([{ ...candidate, completionCriteria: '' }])), /finite completion condition/)
+  assert.equal(candidate.goalType, 'one_time')
+  const recurringCandidate = parseDesireCandidates(JSON.stringify([{ ...candidate, goalType: 'recurring' }]))[0]
+  assert.equal(recurringCandidate.goalType, 'recurring')
+  assert.throws(() => parseDesireCandidates(JSON.stringify([{ ...candidate, completionCriteria: '' }])), /completion condition/)
   assert.throws(() => parseDesireCandidates(JSON.stringify(Array(6).fill(candidate))), /at most 5/)
 })
 

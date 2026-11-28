@@ -33,8 +33,20 @@ interface EventBusServerOptions {
 }
 
 const DEFAULT_PORT = 3100;
+const STARTUP_HEALTH_TIMEOUT_MS = 10_000;
+const MAX_EVENT_BUS_LOG_BYTES = 5 * 1024 * 1024;
 const PID_FILE = path.join(systemPaths.run, 'event-bus.pid');
 let startGeneration = 0;
+
+function rotateOversizedLog(filePath: string): void {
+  try {
+    if (fs.statSync(filePath).size >= MAX_EVENT_BUS_LOG_BYTES) {
+      fs.renameSync(filePath, `${filePath}.1`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
 
 function recordedPid(): number | null {
   try {
@@ -98,7 +110,9 @@ export async function startEventBusProcess(port = DEFAULT_PORT) {
     if (existing !== null) pid = existing;
     else {
       const entry = path.join(systemPaths.root, 'packages/core/src/infrastructure/event-bus/server.ts');
-      const log = fs.openSync(path.join(systemPaths.run, 'event-bus.log'), 'a');
+      const logPath = path.join(systemPaths.run, 'event-bus.log');
+      rotateOversizedLog(logPath);
+      const log = fs.openSync(logPath, 'a');
       try {
         const child = spawn(process.execPath, ['--import', 'tsx', entry, String(port)], {
           cwd: systemPaths.root, detached: true, stdio: ['ignore', log, log], env: process.env,
@@ -112,14 +126,17 @@ export async function startEventBusProcess(port = DEFAULT_PORT) {
       } finally { fs.closeSync(log); }
     }
   } finally { lock.release(); }
-  const deadline = Date.now() + 2000;
+  const deadline = Date.now() + STARTUP_HEALTH_TIMEOUT_MS;
   do {
     if (spawnError) throw spawnError;
     if (managedPid() !== pid) throw new Error('Event-bus process exited or startup was cancelled');
     const current = await getEventBusStatus(port);
     if (generation !== startGeneration || managedPid() !== pid) throw new Error('Event-bus startup cancelled');
-    if (current.healthy || Date.now() >= deadline) return current;
-    await delay(25);
+    if (current.healthy) return current;
+    if (Date.now() >= deadline) {
+      throw new Error(`Event-bus process ${pid} did not become healthy within ${STARTUP_HEALTH_TIMEOUT_MS}ms${current.error ? `: ${current.error}` : ''}`);
+    }
+    await delay(50);
   } while (true);
 }
 
@@ -284,7 +301,7 @@ export class EventBusServer {
     }
 
     // Determine logs directory
-    const logsDir = this.options.logsDir ?? path.join(process.cwd(), 'logs', 'events');
+    const logsDir = this.options.logsDir ?? path.join(systemPaths.logs, 'events');
 
     // Ensure directory exists
     fs.mkdirSync(logsDir, { recursive: true });

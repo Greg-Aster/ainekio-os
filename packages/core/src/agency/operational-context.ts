@@ -1,5 +1,6 @@
 import { readRobotStatusLive } from '../robot-status-live.js'
 import { readEnvironmentBridgeState } from '../environment-interface/store.js'
+import { projectSpatialAffordances } from '../environment-interface/task-selection.js'
 import { openExecutionStore } from '../durable-execution/storage.js'
 import { ExecutionCheckpointer } from '../durable-execution/checkpointer.js'
 import { executionEventContext } from '../nodes/utility/execution-context.node.js'
@@ -178,10 +179,14 @@ export async function readDesireOperationalContext(
       executions.push(projectDesireExecutionEvidence(record, store.entry(id), store.task(id), store.events(id), checkpoints))
     }
   } finally { store.close() }
+  const spatialAffordances = session?.latestObservation?.state && typeof session.latestObservation.state === 'object'
+    ? projectSpatialAffordances((session.latestObservation.state as Record<string, unknown>).spatialCuriosity)
+    : undefined
   return { readAt: robotStatus.readAt, robotStatus,
     capabilities: session?.latestObservation ? {
       source: 'environment-bridge', sessionId: session.sessionId,
       observedAt: session.latestObservation.timestamp, values: compactDesireCapabilities(session.latestObservation.capabilities),
+      ...(spatialAffordances ? { spatialAffordances } : {}),
     } : null,
     executions, unavailableExecutionIds, freshEventReferences: [] as string[] }
 }

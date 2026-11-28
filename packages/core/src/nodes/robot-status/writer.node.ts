@@ -67,7 +67,8 @@ export const robotStatusWriterNode = defineNode({
   name: 'Robot Status Writer',
   category: 'output',
   inputs: [
-    { name: 'response', type: 'any', description: 'Strict semantic Robot Status JSON from the model' },
+    { name: 'response', type: 'any', optional: true, description: 'Strict semantic Robot Status JSON from the model when visual frames are interpreted' },
+    { name: 'deterministicSituation', type: 'object', optional: true, description: 'Deterministic situation projection used when no semantic model pass is needed' },
     { name: 'sourceFacts', type: 'object', description: 'Deterministic source facts from the Robot Status Context Builder' },
   ],
   outputs: [
@@ -84,12 +85,17 @@ export const robotStatusWriterNode = defineNode({
     const username = typeof context.username === 'string' ? context.username.trim() : ''
     if (!username) throw new Error('Robot Status Writer requires an authenticated username')
     const raw = modelContent(inputs.response)
-    if (!raw) throw new Error('Robot Status model returned no JSON response')
     let parsed: unknown
-    try {
-      parsed = JSON.parse(raw)
-    } catch {
-      throw new Error('Robot Status model response was not valid JSON')
+    if (raw) {
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        throw new Error('Robot Status model response was not valid JSON')
+      }
+    } else if (inputs.deterministicSituation && typeof inputs.deterministicSituation === 'object') {
+      parsed = inputs.deterministicSituation
+    } else {
+      throw new Error('Robot Status model returned no JSON response')
     }
     const situation = parseRobotStatusSituation(parsed)
     const supplied = inputs.sourceFacts as RobotStatusSourceFacts | undefined

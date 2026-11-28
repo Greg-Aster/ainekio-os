@@ -94,6 +94,15 @@
           "maxTokens": -1,
           "temperature": 0.2,
           "format": "json"
+        },
+        "activation": {
+          "when": [
+            {
+              "nodeId": "context-builder",
+              "output": "needsSemanticModel",
+              "truthy": true
+            }
+          ]
         }
       }
     },
@@ -135,6 +144,7 @@
     { "id": "e-context-model", "source": "context-builder", "target": "status-model", "sourceHandle": "messages", "targetHandle": "messages", "type": "default", "data": { "type": "array" } },
     { "id": "e-schema-model", "source": "context-builder", "target": "status-model", "sourceHandle": "jsonSchema", "targetHandle": "jsonSchema", "type": "default", "data": { "type": "object" } },
     { "id": "e-model-writer", "source": "status-model", "target": "status-writer", "sourceHandle": "response", "targetHandle": "response", "type": "default", "data": { "type": "llm_response" } },
+    { "id": "e-deterministic-writer", "source": "context-builder", "target": "status-writer", "sourceHandle": "deterministicSituation", "targetHandle": "deterministicSituation", "type": "default", "data": { "type": "object" } },
     { "id": "e-facts-writer", "source": "context-builder", "target": "status-writer", "sourceHandle": "sourceFacts", "targetHandle": "sourceFacts", "type": "default", "data": { "type": "object" } },
     { "id": "e-writer-system", "source": "status-writer", "target": "system-buffer", "sourceHandle": "event", "targetHandle": "event", "type": "default", "data": { "type": "message" } }
   ]

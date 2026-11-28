@@ -13,7 +13,7 @@ setAuditEnabled(false);
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-agent-catalog-'));
 process.once('exit', () => { fs.rmSync(root, { recursive: true, force: true }); eventBus.disconnect(); setAuditEnabled(true); });
-const operatorChildren = ['boredom-observer', 'boredom-movement', 'boredom-reflection'];
+const operatorChildren = ['robot-autonomy-controller', 'robot-status', 'robot-goal-review'];
 const brainDir = path.join(root, 'brain');
 const agentsDir = path.join(brainDir, 'agents');
 const etcDir = path.join(root, 'etc');

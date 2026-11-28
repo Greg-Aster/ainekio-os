@@ -1,5 +1,6 @@
 import { readEnvironmentBridgeState, summarizeEnvironmentBridgeState } from './environment-interface/store.js'
 import { currentEnvironmentPerception, retainedEnvironmentPerception, type EnvironmentPerception } from './environment-interface/perception.js'
+import { summarizeDepthSpatialClearance } from './environment-interface/active-task.js'
 import { getEnvironmentBridgeDiagnosticsSnapshot } from './environment-interface/diagnostics.js'
 import { getQueueManager } from './queue/index.js'
 import { openExecutionStore } from './durable-execution/storage.js'
@@ -164,33 +165,69 @@ export async function readRobotStatusLive(username: string, requestedSessionId?:
         summary: objects ? perception!.summary : null, objectCount: objects?.length ?? null, objects,
         peopleCount: people?.length ?? null, people,
         uncertainties: raw?.uncertainties ?? [], identityVerification: 'estimates_only' },
-      movement: { source: 'gateway_command_state', observedAt: observation?.timestamp ?? null,
-        motorOutput: Object.keys(record(robot.status)).length ? {
-          output_ready: robot.status.output_ready ?? null,
-          servoPwmOutputEnabled: robot.status.output_armed ?? null,
-          output_fault: robot.status.output_fault ?? null,
-          timestamp: robot.status.status_received_at ?? null,
-        } : null,
-        commanded: { ...controls(robot.active_walk), ...controls(robot.body_command) }, activeWalkSequence: robot.active_walk_sequence ?? null,
-        bodyCommandSequence: robot.body_command_sequence ?? null, measuredPhysicalMotion: { available: false },
-        physicalRestConfirmed: false },
+      movement: (() => {
+        const loc = record(state.locomotionMeasurement)
+        const pos = record(loc.position)
+        const posAge = age(pos.observedAt, now)
+        const posFresh = connected && pos.available === true && posAge !== null && (!pos.expiresAt || now < Date.parse(pos.expiresAt))
+          && number(pos.xMetres) !== null && number(pos.yMetres) !== null
+        return {
+          source: 'gateway_command_state', observedAt: observation?.timestamp ?? null,
+          motorOutput: Object.keys(record(robot.status)).length ? {
+            output_ready: robot.status.output_ready ?? null,
+            servoPwmOutputEnabled: robot.status.output_armed ?? null,
+            output_fault: robot.status.output_fault ?? null,
+            timestamp: robot.status.status_received_at ?? null,
+          } : null,
+          commanded: { ...controls(robot.active_walk), ...controls(robot.body_command) }, activeWalkSequence: robot.active_walk_sequence ?? null,
+          bodyCommandSequence: robot.body_command_sequence ?? null,
+          measuredPhysicalMotion: posFresh
+            ? { available: true, xMetres: number(pos.xMetres), yMetres: number(pos.yMetres),
+                headingDegrees: number(pos.headingDegrees), observedAt: pos.observedAt ?? null, ageMs: posAge }
+            : { available: false },
+          physicalRestConfirmed: false,
+        }
+      })(),
       power: { voltage: number(record(robot.status).vbat),
         monitorReady: typeof record(robot.status).power_monitor_ready === 'boolean' ? robot.status.power_monitor_ready : null,
         observedAt: record(robot.status).status_received_at ?? null },
-      sensing: { orientation: { available: imuAvailable,
-          ...(Object.keys(imu).length ? { quaternionWXYZ: imu.orientation_wxyz ?? null, frame: imu.frame ?? null, headingReference: 'none',
-            sampleTimeUs: number(imu.timestamp_us), receivedAt: imu.received_at ?? null, ageMs: imuAgeMs,
-            freshAtSource: imu.fresh === true, calibrationApplied: imu.calibration_applied === true,
-            startup: imu.startup ?? null, gyroRecovery: imu.gyro_recovery ?? null,
-            accelerationRecovery: imu.acceleration_recovery ?? null }
-            : { reason: 'No timestamped orientation measurement exposed by the current adapter' }) },
-        imu: { available: imuAvailable, angularRateRadS: imu.angular_rate_rad_s ?? null,
-          accelerationMS2: imu.acceleration_m_s2 ?? null, accelerationIncludesGravity: true,
-          frame: imu.frame ?? null, bootId: imu.boot_id ?? null, sampleTimeUs: number(imu.timestamp_us),
-          receivedAt: imu.received_at ?? null, ageMs: imuAgeMs, freshAtSource: imu.fresh === true,
-          calibrationApplied: imu.calibration_applied === true },
-        balance: record(robot.status).balance ?? null,
-        distance: { available: false }, obstacleClearance: { available: false } },
+      sensing: (() => {
+        const loc = record(state.locomotionMeasurement)
+        const pos = record(loc.position)
+        const target = record(loc.target)
+        const posAge = age(pos.observedAt, now)
+        const clearance = connected && pos.reason !== 'measurement_session_changed' && (posAge === null || posAge <= 10_000)
+          ? summarizeDepthSpatialClearance(pos as any)
+          : null
+        const targetAge = age(target.observedAt, now)
+        const targetRange = number(target.rangeMetres ?? target.distanceMeters)
+        const targetFresh = connected && target.available === true && targetRange !== null && targetAge !== null
+          && (!target.expiresAt || now < Date.parse(target.expiresAt))
+        return {
+          orientation: { available: imuAvailable,
+            ...(Object.keys(imu).length ? { quaternionWXYZ: imu.orientation_wxyz ?? null, frame: imu.frame ?? null, headingReference: 'none',
+              sampleTimeUs: number(imu.timestamp_us), receivedAt: imu.received_at ?? null, ageMs: imuAgeMs,
+              freshAtSource: imu.fresh === true, calibrationApplied: imu.calibration_applied === true,
+              startup: imu.startup ?? null, gyroRecovery: imu.gyro_recovery ?? null,
+              accelerationRecovery: imu.acceleration_recovery ?? null }
+              : { reason: 'No timestamped orientation measurement exposed by the current adapter' }) },
+          imu: { available: imuAvailable, angularRateRadS: imu.angular_rate_rad_s ?? null,
+            accelerationMS2: imu.acceleration_m_s2 ?? null, accelerationIncludesGravity: true,
+            frame: imu.frame ?? null, bootId: imu.boot_id ?? null, sampleTimeUs: number(imu.timestamp_us),
+            receivedAt: imu.received_at ?? null, ageMs: imuAgeMs, freshAtSource: imu.fresh === true,
+            calibrationApplied: imu.calibration_applied === true },
+          balance: record(robot.status).balance ?? null,
+          distance: targetFresh
+            ? { available: true, targetRangeMetres: targetRange, source: target.source ?? null,
+                observedAt: target.observedAt ?? null, ageMs: targetAge }
+            : { available: false },
+          obstacleClearance: clearance
+            ? { available: true, centerMetres: clearance.centerMetres, leftMetres: clearance.leftMetres,
+                rightMetres: clearance.rightMetres, openTurnDirection: clearance.openTurnDirection,
+                observedAt: pos.observedAt ?? observation?.timestamp ?? null, ageMs: posAge }
+            : { available: false },
+        }
+      })(),
       control: { lastBodyCommandSource: robot.body_command_source ?? null,
         gatewayCommandSequence: robot.body_command_sequence ?? null,
         lastCoordinatorLease: work.find(item => item.bodyLease && manager.hasCurrentBodyLease(item.id))?.bodyLease ?? null,

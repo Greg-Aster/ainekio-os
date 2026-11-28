@@ -34,7 +34,7 @@ const LOG_PREFIX = '[curiosity-researcher]'
 const RESEARCH_SCHEMA_VERSION = 1 as const
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/
 const SAFE_USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,50}$/
-const GRAPH_FILE = 'curiosity-researcher.json'
+const GRAPH_FILE = 'curiosity-mode.json'
 const graphCache: Record<string, CachedGraphEntry | null> = {}
 
 export interface CuriosityResearcherOptions {
@@ -212,6 +212,7 @@ export async function researchQuestion(
     context: {
       username: target.username,
       userId: target.userId,
+      curiosityMode: 'research',
       cognitiveMode: 'agent',
       curiosityResearchInput: { question, priorResearch },
       abortSignal: signal,

@@ -38,6 +38,7 @@ test('Desire Generation gives the selected model its complete typed output contr
             reason: 'The active persona goal supports exploration',
             source: 'persona_goal',
             sourceId: 'goal-1',
+            goalType: 'recurring',
             risk: 'none',
             suggestedAction: 'Produce a report on a selected landmark',
             outcomeKey: 'document_landmark',
@@ -62,6 +63,7 @@ test('Desire Generation gives the selected model its complete typed output contr
     'reason',
     'source',
     'sourceId',
+    'goalType',
     'risk',
     'suggestedAction',
     'outcomeKey',
@@ -69,7 +71,9 @@ test('Desire Generation gives the selected model its complete typed output contr
   ])
   assert.deepEqual(variants[0].properties.source.enum, ['persona_goal'])
   assert.deepEqual(variants[0].properties.sourceId.enum, ['goal-1'])
+  assert.deepEqual(variants[0].properties.goalType.enum, ['one_time', 'recurring', 'long_running'])
   assert.equal((output.candidates as any[])[0].sourceId, 'goal-1')
+  assert.equal((output.candidates as any[])[0].goalType, 'recurring')
   assert.deepEqual(output.modelCall, {
     operation: 'generate',
     cognitiveMode: null,

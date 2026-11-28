@@ -28,7 +28,6 @@ export * from './memory-content-filter';  // Content mode filtering for agent re
 export * from './persona-learning';
 export * from './persona-insights';
 export * from './psychoanalyzer-config';
-export * from './goal-review';  // Phase 4: Weekly goal reviews
 // Note: memory-validation is an internal utility, not exported
 export * from './memory-metrics-cache';
 export * from './curiosity-questions';

@@ -201,3 +201,51 @@ test('selector output requires move direction and relativeTurn degrees sign to a
   assert.equal(validateEnvironmentSelectorOutput(makePayload('right', 90), undefined, [], false).valid, false)
   assert.equal(validateEnvironmentSelectorOutput(makePayload('left', -90), undefined, [], false).valid, false)
 })
+
+
+test('approach locomotion steers locally toward openTurnDirection when center obstacle is <0.30m and halts only when boxed in', () => {
+  const goal = normalizeLocomotionGoal({
+    kind: 'approach',
+    target: { frameId: 'f1', frameTimestamp: observedAt, box: { x: 0.4, y: 0.3, width: 0.2, height: 0.2 }, trackId: 'cone-1' },
+    proximity: { kind: 'imageRelative', boxHeight: 0.55, tolerance: 0.04 },
+  })
+  const makeGrid = (center: number, left: number, right: number) => {
+    const values = new Array(64).fill(0.9)
+    for (const r of [2, 3, 4]) {
+      for (const c of [0, 1, 2]) values[r * 8 + c] = left
+      for (const c of [2, 3, 4, 5]) values[r * 8 + c] = center
+      for (const c of [5, 6, 7]) values[r * 8 + c] = right
+    }
+    return { schema: 'ainekio-depth-grid-v1', available: true, rows: 8, columns: 8, values, valid: new Array(64).fill(true) }
+  }
+  const target = {
+    available: true,
+    source: 'visual-tracking' as const,
+    robotId: 'robot',
+    referenceId: 'ref',
+    frameId: 'f1',
+    trackId: 'cone-1',
+    observedAt,
+    boxHeight: 0.22,
+    horizontalOffset: 0.0,
+    uncertaintyMetres: null,
+  }
+  const steerable = evaluateLocomotionGoal(goal, {
+    target,
+    position: { ...start.position!, depthSpatial: makeGrid(0.21, 0.95, 0.25) } as any,
+  })
+  assert.equal(steerable.reached, false)
+  assert.equal(steerable.reason, undefined)
+  assert.equal(steerable.forward, 25)
+  assert.equal(steerable.turn, 70)
+  assert.equal((steerable.progress as any).obstacleAvoidanceTurn, 'left')
+
+  const boxedIn = evaluateLocomotionGoal(goal, {
+    target,
+    position: { ...start.position!, depthSpatial: makeGrid(0.18, 0.22, 0.19) } as any,
+  })
+  assert.equal(boxedIn.reached, false)
+  assert.equal(boxedIn.forward, 0)
+  assert.equal(boxedIn.turn, 0)
+  assert.match(boxedIn.reason!, /Forward path blocked at 0\.18m/)
+})

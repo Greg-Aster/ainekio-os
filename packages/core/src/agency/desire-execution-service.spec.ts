@@ -433,7 +433,7 @@ test('desire executor graph and coordinator configuration have one valid finaliz
     edge.source === '9'
     && edge.sourceHandle === 'text'
     && edge.target === '8'
-    && edge.targetHandle === 'innerDialogue'))
+    && edge.targetHandle === 'conversation'))
 
   const nodeById = new Map(graph.nodes.map((node: any) => [node.id, node]))
   for (const node of graph.nodes) {

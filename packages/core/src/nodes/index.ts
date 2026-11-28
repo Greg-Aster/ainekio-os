@@ -81,9 +81,6 @@ import * as curiosityNodes from './curiosity/index.js';
 // Curator nodes
 import * as curatorNodes from './curator/index.js';
 
-// Emulation nodes
-import * as emulationNodes from './emulation/index.js';
-
 // Agency nodes
 import * as agencyNodes from './agency/index.js';
 
@@ -140,7 +137,6 @@ export const allNodes: NodeDefinition[] = collectNodes(
   dreamerNodes,
   curiosityNodes,
   curatorNodes,
-  emulationNodes,
   agencyNodes,
   cognitiveNodes,
   memoryNodes,

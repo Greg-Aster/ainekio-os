@@ -31,7 +31,10 @@ import {
 } from './queue-persister.js';
 import { isWorkCoordinatorOwner } from './work-coordinator-ownership.js';
 import { recoverDurableExecutions } from '../durable-execution/recovery.js';
-import { reconcileEnvironmentDepthDemands } from '../environment-interface/store.js';
+import {
+  reconcileEnvironmentDepthDemands,
+  recordEnvironmentActionResult,
+} from '../environment-interface/store.js';
 import { relayExecutionOutbox } from '../durable-execution/coordinator-outbox.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import { resolvePath } from '../storage-client.js';
@@ -219,9 +222,9 @@ export class QueueSystem extends EventEmitter {
             this.queueManager.getAllTasks().length,
             state.items?.find(task => task.error?.code === 'restart_recovery')?.id,
           );
+          persistQueueState(this.queueManager.exportState());
         }
       }
-      if (shouldRestoreState()) persistQueueState(this.queueManager.exportState());
       reconcileSleepRuntime(this.queueManager.getAllTasks());
 
       this.immediateSave = createImmediateSaver(() => this.queueManager.exportState());
@@ -485,7 +488,6 @@ export class QueueSystem extends EventEmitter {
     if (!task || task.type !== 'environment_command' || !task.bodyLease || !task.cancellationRequestedAt) {
       throw new Error('Only a robot action awaiting cancellation can be confirmed stopped');
     }
-    const { recordEnvironmentActionResult } = await import('../environment-interface/store.js');
     // The adapter may have settled the action while the confirmation dialog was open.
     const current = this.queueManager.getTask(taskId)!;
     if (!['leased', 'waiting'].includes(current.state)) return current;

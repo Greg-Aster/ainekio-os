@@ -1,4 +1,5 @@
-import { admitBufferEntry } from '../../conversation-buffer.js'
+import { InnerDialogueSaverNode } from '../cognitive/inner-dialogue-saver.node.js'
+import { InnerDialogueBufferNode } from '../output/inner-dialogue-buffer.node.js'
 import { parseRobotObserverCycle } from '../../robot-operator.js'
 import { saveVisualObservationSchema } from './observation.schemas.js'
 import { defineNode } from '../types.js'
@@ -32,17 +33,22 @@ export const saveVisualObservationNode = defineNode({
       const content = visual.changes
         ? `[Observed] ${visual.summary} (${visual.changes})`
         : `[Observed] ${visual.summary}`
-      await admitBufferEntry(username, 'inner', {
-        role: 'thought',
-        content,
-        meta: {
-          source: 'save_visual_observation',
-          observationId: observation.observationId,
-          frameIds: visual.frameIds,
-          ...(robotObserver?.cycleId ? { correlationId: robotObserver.cycleId } : {}),
-          tags: ['autonomy', 'visual-observation', 'inner'],
+      const bufferOutput = await InnerDialogueBufferNode.execute({
+        entry: {
+          role: 'thought',
+          content,
+          meta: {
+            source: 'save_visual_observation',
+            observationId: observation.observationId,
+            frameIds: visual.frameIds,
+            ...(robotObserver?.cycleId ? { correlationId: robotObserver.cycleId } : {}),
+            tags: ['autonomy', 'visual-observation', 'inner'],
+          },
         },
-      }, context.graphExecution)
+      }, context, {})
+      if (bufferOutput.persisted === true && context.recordPersonaMemory) {
+        await InnerDialogueSaverNode.execute({ entries: bufferOutput.entries }, context, {})
+      }
     }
     return { observation, saved: true }
   },

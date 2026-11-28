@@ -110,8 +110,16 @@ test('LAN/Wi-Fi SSH uses the configured machine and loopback gateway; owns clean
     await runRemoteForwarder(readConfig().remoteAdapterUrl!, controller.signal, async () => {
       const current = await forwarder();
       pid = current.pid;
-      assert.deepEqual(current.args, ['-N', '-T', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes',
-        '-L', '127.0.0.1:18790:127.0.0.1:9876', '--', 'operator@another-computer.invalid']);
+      assert.deepEqual(current.args, [
+        '-N', '-T',
+        '-o', 'BatchMode=yes',
+        '-o', 'ExitOnForwardFailure=yes',
+        '-o', 'ConnectTimeout=10',
+        '-o', 'ServerAliveInterval=15',
+        '-o', 'ServerAliveCountMax=3',
+        '-L', '127.0.0.1:18790:127.0.0.1:9876',
+        '--', 'operator@another-computer.invalid',
+      ]);
       assert.equal(current.id, undefined);
       assert.equal(current.secret, undefined);
       controller.abort();

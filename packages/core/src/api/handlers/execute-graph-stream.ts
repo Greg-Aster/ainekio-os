@@ -67,6 +67,7 @@ async function executeGraphWithEvents(
           onEvent(formatSSE('node_start', {
             nodeId: event.nodeId,
             nodeType: event.data?.nodeType,
+            iteration: event.data?.iteration,
             timestamp: event.timestamp,
           }));
           break;
@@ -75,6 +76,18 @@ async function executeGraphWithEvents(
           onEvent(formatSSE('node_complete', {
             nodeId: event.nodeId,
             durationMs: event.data?.durationMs,
+            iteration: event.data?.iteration,
+            timestamp: event.timestamp,
+          }));
+          break;
+
+        case 'node_reasoning':
+        case 'node_tool_call':
+        case 'node_tool_result':
+        case 'node_progress':
+          onEvent(formatSSE(event.type, {
+            nodeId: event.nodeId,
+            ...event.data,
             timestamp: event.timestamp,
           }));
           break;

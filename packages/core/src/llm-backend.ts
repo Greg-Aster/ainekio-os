@@ -23,10 +23,8 @@ import {
   resolveLocalModelArtifact,
   type LocalModelArtifact,
 } from './model-artifacts.js';
-import { DEFAULT_OLLAMA_CHAT_MODEL, } from './model-defaults.js';
+import { DEFAULT_OLLAMA_CHAT_MODEL } from './model-defaults.js';
 import { getCurrentlyActiveUser, onAuthenticatedSessionChange } from './sessions.js';
-
-const LOG_PREFIX = '[llm-backend]';
 
 // ============================================================================
 // Types
@@ -552,12 +550,32 @@ export async function startAssignedModelServices(username: string, roles?: Model
 
 /** Attach model startup to the existing storage-ready authentication lifecycle. */
 export function startAuthenticatedModelServices(): () => void {
+  let inFlight: Promise<void> | null = null;
+  let pendingUsername: string | null = null;
+
+  const trigger = (username: string) => {
+    if (inFlight) {
+      pendingUsername = username;
+      return;
+    }
+    inFlight = startAssignedModelServices(username)
+      .catch(error => {
+        console.error('[llm-backend] Assigned model services failed to start:', error);
+      })
+      .finally(() => {
+        inFlight = null;
+        if (pendingUsername) {
+          const next = pendingUsername;
+          pendingUsername = null;
+          trigger(next);
+        }
+      });
+  };
+
   const startSelected = () => {
     const user = getCurrentlyActiveUser();
     if (!user || user.role === 'guest') return;
-    void startAssignedModelServices(user.username).catch(error => {
-      console.error('[llm-backend] Assigned model services failed to start:', error);
-    });
+    trigger(user.username);
   };
   const unsubscribe = onAuthenticatedSessionChange(startSelected);
   startSelected();

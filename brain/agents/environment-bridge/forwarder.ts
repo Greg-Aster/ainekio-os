@@ -34,8 +34,16 @@ export function startRemoteForwarder(
     const target = String(service.sshTarget ?? '').trim();
     if (!target) throw new Error('Configure the Environment Bridge SSH destination (user@host or SSH host alias)');
     command = 'ssh';
-    args = ['-N', '-T', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes',
-      '-L', `127.0.0.1:${endpoint.port}:127.0.0.1:${service.sshGatewayPort ?? 8790}`, '--', target];
+    args = [
+      '-N', '-T',
+      '-o', 'BatchMode=yes',
+      '-o', 'ExitOnForwardFailure=yes',
+      '-o', 'ConnectTimeout=10',
+      '-o', 'ServerAliveInterval=15',
+      '-o', 'ServerAliveCountMax=3',
+      '-L', `127.0.0.1:${endpoint.port}:127.0.0.1:${service.sshGatewayPort ?? 8790}`,
+      '--', target,
+    ];
   } else if (transport === 'cloudflare') {
     const hostname = String(service.cloudflareHostname ?? '').trim();
     if (!hostname) throw new Error('Configure the Environment Bridge Cloudflare hostname');
@@ -97,8 +105,18 @@ export function startRemoteForwarder(
       signal.removeEventListener('abort', abort);
       controller.abort();
       stop();
-      await exited;
-      controller.signal.removeEventListener('abort', stop);
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }, 3_000);
+      killTimer.unref?.();
+      try {
+        await exited;
+      } finally {
+        clearTimeout(killTimer);
+        controller.signal.removeEventListener('abort', stop);
+      }
     },
   };
 }

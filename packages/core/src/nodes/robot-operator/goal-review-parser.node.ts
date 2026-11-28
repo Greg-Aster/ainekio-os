@@ -148,9 +148,15 @@ export const robotGoalReviewParserNode = defineNode({
       return invalid('A continued goal review requires a non-empty nextStepInstruction.')
     }
     const effectiveMode = typeof context?.operatorMode === 'string' ? context.operatorMode : getOperatorMode()
-    const continuation = outcome === 'continue' && effectiveMode !== 'reactive'
+    const hasUserInput = Boolean(context?.userMessage)
+      || (isRecord(context?.userMessageEntry) && context.userMessageEntry.role === 'user')
+    const isDesireStep = Boolean(
+      (isRecord(inputs.execution) && isRecord(inputs.execution.task) && inputs.execution.task.desireId)
+      || context?.graphExecution?.task?.()?.desireId,
+    )
+    const continuation = outcome === 'continue' && !isDesireStep && (effectiveMode !== 'reactive' || hasUserInput)
       ? {
-          autonomy: true,
+          autonomy: !hasUserInput,
           robotOperatorContext: {
             ...(isRecord(context?.robotOperatorContext) ? context.robotOperatorContext : {}),
             plannerDecision: {

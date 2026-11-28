@@ -128,7 +128,6 @@ import {
 } from './handlers/unified-queue.js';
 import { handleGetRunpodConfig } from './handlers/runpod-config.js';
 import { handleValidateRunpodKey } from './handlers/runpod-validate.js';
-import { handleSemanticTurn } from './handlers/semantic-turn.js';
 import { handleGetTrainingModels } from './handlers/training-models.js';
 import { handleGetVoiceModels } from './handlers/voice-models.js';
 import { handleGetTrainingHistory, handleReviewTrainingCandidate } from './handlers/training-history.js';
@@ -191,7 +190,12 @@ import { handleGetEmbeddingsConfig, handleUpdateEmbeddingsConfig } from './handl
 import { handleGetPersonaInsights } from './handlers/persona-insights.js';
 import { handleExtractOnboardingPersona } from './handlers/onboarding-persona.js';
 import { handleGetEventBusStatus, handlePostEventBusStatus } from './handlers/event-bus-status.js';
-import { handleGetAstroServers, handlePostAstroServers } from './handlers/astro-servers.js';
+import {
+  getExposureMode,
+  isHostAllowed,
+  isMutatingMethod,
+  isOriginAllowed,
+} from './request-boundary.js';
 import {
   handleTtsQueueDelivery,
   handleTtsQueueInterrupt,
@@ -229,6 +233,7 @@ import {
 import { handleTerminalState, handleTerminalSession, handleTerminalEvents, handleTerminalMessage } from './handlers/terminal.js';
 import { handleGetActiveOperatorStatus, handleGetActiveOperatorConfig, handleUpdateActiveOperatorConfig, handleActiveOperatorControl } from './handlers/active-operator.js';
 import { handleGetServerInfo } from './handlers/server-info.js';
+import { handleGetArchitectureDiff, handleGetArchitectureLive } from './handlers/architecture-live.js';
 
 // ============================================================================
 // Route Registry
@@ -237,14 +242,14 @@ import { handleGetServerInfo } from './handlers/server-info.js';
 const routes: RouteDefinition[] = [
   // System
   { method: 'GET', pattern: '/api/status', handler: handleGetStatus },
+  { method: 'GET', pattern: '/api/architecture/live', handler: handleGetArchitectureLive, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: '/api/architecture/diff', handler: handleGetArchitectureDiff, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/app-info', handler: handleAppInfo },
   { method: 'GET', pattern: '/api/server-info', handler: handleGetServerInfo },
   { method: 'GET', pattern: '/api/event-bus-status', handler: handleGetEventBusStatus },
   { method: 'POST', pattern: '/api/event-bus-status', handler: handlePostEventBusStatus, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/big-brother-status', handler: handleBigBrotherStatus, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/big-brother-status', handler: handleBigBrotherControl, requiresAuth: true, guard: 'owner' },
-  { method: 'GET', pattern: '/api/astro-servers', handler: handleGetAstroServers, requiresAuth: true, guard: 'owner' },
-  { method: 'POST', pattern: '/api/astro-servers', handler: handlePostAstroServers, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/profile-path/encrypt', handler: handleEncryptProfilePath, requiresAuth: true },
   { method: 'POST', pattern: '/api/profile-path/decrypt', handler: handleDecryptProfilePath, requiresAuth: true },
   { method: 'GET', pattern: '/api/kokoro-server', handler: handleKokoroServer },
@@ -516,9 +521,6 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/runpod/config', handler: handleGetRunpodConfig, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/runpod/validate', handler: handleValidateRunpodKey, requiresAuth: true, guard: 'owner' },
 
-  // Semantic Turn Detection
-  { method: 'POST', pattern: '/api/semantic-turn', handler: handleSemanticTurn, requiresAuth: true },
-
   // Training Models
   { method: 'GET', pattern: '/api/training-models', handler: handleGetTrainingModels },
 
@@ -764,73 +766,39 @@ function checkGuard(guard: string | undefined, user: UnifiedRequest['user']): bo
   }
 }
 
-function isMutatingMethod(method: string): boolean {
-  return method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
-}
-
 function getHeader(req: UnifiedRequest, name: string): string | undefined {
   const headers = req.headers || {};
   return headers[name] || headers[name.toLowerCase()] || headers[name.toUpperCase()];
 }
 
-function stripPort(host: string): string {
-  const normalized = host.trim().toLowerCase();
-  if (normalized.startsWith('[')) {
-    return normalized.slice(1, normalized.indexOf(']'));
-  }
-  return normalized.split(':')[0];
-}
-
-function isLoopbackHost(host: string | undefined): boolean {
-  if (!host) return true;
-  const hostname = stripPort(host);
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
-}
-
-function originHost(origin: string | undefined): string | undefined {
-  if (!origin) return undefined;
-  try {
-    return new URL(origin).host;
-  } catch {
-    return undefined;
-  }
-}
-
-function configuredAllowedOrigins(): Set<string> {
-  return new Set((process.env.MH_ALLOWED_ORIGINS || '')
-    .split(',')
-    .map(origin => origin.trim().replace(/\/+$/, ''))
-    .filter(Boolean));
-}
-
 function requestExposureMode(): 'local' | 'shared' {
-  return process.env.MH_EXPOSURE_MODE === 'shared' ? 'shared' : 'local';
+  return getExposureMode();
 }
 
 function checkRequestBoundary(req: UnifiedRequest, route: RouteDefinition): UnifiedResponse | null {
-  if (!isMutatingMethod(req.method) || route.public) return null;
-
   const host = getHeader(req, 'host');
-  const origin = getHeader(req, 'origin')?.replace(/\/+$/, '');
   const mode = requestExposureMode();
 
-  if (mode === 'local') {
-    if (!isLoopbackHost(host)) {
-      return forbiddenResponse('Local mode only accepts loopback host requests');
-    }
-    if (origin && !isLoopbackHost(originHost(origin))) {
-      return forbiddenResponse('Local mode only accepts loopback origin requests');
-    }
-    return null;
+  if (!isHostAllowed(host, mode)) {
+    return forbiddenResponse(
+      mode === 'local'
+        ? 'Local mode only accepts loopback host requests'
+        : 'Host is not allowed for shared mode',
+    );
   }
 
-  if (!origin) return null;
+  if (!isMutatingMethod(req.method) || route.public) return null;
 
-  const hostOrigin = host ? `${origin.startsWith('https://') ? 'https' : 'http'}://${host}` : undefined;
-  if (hostOrigin && origin === hostOrigin.replace(/\/+$/, '')) return null;
-  if (configuredAllowedOrigins().has(origin)) return null;
+  const origin = getHeader(req, 'origin')?.replace(/\/+$/, '');
+  if (!isOriginAllowed(origin, host, req.method, mode)) {
+    return forbiddenResponse(
+      mode === 'local'
+        ? 'Local mode only accepts loopback origin requests'
+        : 'Origin is not allowed for shared mode',
+    );
+  }
 
-  return forbiddenResponse('Origin is not allowed for shared mode');
+  return null;
 }
 
 // ============================================================================

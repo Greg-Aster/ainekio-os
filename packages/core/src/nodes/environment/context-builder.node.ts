@@ -1,6 +1,7 @@
 import { compactLiveRobotStatusForModel, projectRobotStatusContext } from '../../robot-status.js';
 import { readRobotStatusLive } from '../../robot-status-live.js';
 import { serializeContext } from '../../context-serialization.js';
+import { resolveModel, resolveModelForCognitiveMode } from '../../model-resolver.js';
 import { selectedEnvironmentRoutes } from './context-routing.js';
 import { resolveMemoryWork } from '../memory/memory-router.node.js';
 import { compactLocomotionMeasurement, filterExecutionLoopChurn } from '../utility/execution-context.node.js';
@@ -14,8 +15,15 @@ import {
   buildEnvironmentSelectorJsonSchema,
   buildEnvironmentSelectorSystemPrompt,
   projectEnvironmentHistory,
+  projectSpatialAffordances,
   type EnvironmentExecutionTarget,
 } from '../../environment-interface/task-selection.js';
+
+export const PROMPT_DISTILLED_SPECIALIST_HEADERS = {
+  intent: 'Role: environment_intent_specialist',
+  'autonomy-context': 'Role: autonomy_context_specialist',
+  task: 'Role: environment_task_specialist',
+} as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -628,7 +636,35 @@ export const environmentContextBuilderNode = defineNode({
       });
       message = JSON.stringify(readableContext);
     }
-    const specialistMessage = delegation ? serializeContext(readableContext) : undefined;
+    const promptDistilledSelector = delegation && (
+      (context as Record<string, unknown>).promptDistilledSpecialist === true
+      || (() => {
+        try {
+          const owner = context.username || context.userId;
+          if (!owner && !context.cognitiveMode) return false;
+          const resolved = context.cognitiveMode
+            ? resolveModelForCognitiveMode(context.cognitiveMode, 'environmentActionSelector', owner)
+            : resolveModel('environmentActionSelector', undefined, owner);
+          return resolved.metadata?.promptDistilled === true || resolved.options?.promptDistilled === true;
+        } catch {
+          return false;
+        }
+      })()
+    );
+    const specialistReadableContext = promptDistilledSelector
+      ? (() => {
+          const { capabilityRules: _capabilityRules, ...rest } = readableContext;
+          return rest;
+        })()
+      : readableContext;
+    const specialistMessage = delegation ? serializeContext(specialistReadableContext) : undefined;
+    const plannerAffordances = isRecord(effectiveObservation?.state)
+      ? projectSpatialAffordances((effectiveObservation.state as Record<string, unknown>).spatialCuriosity)
+      : undefined;
+    if (plannerAffordances && isRecord(readableContext.currentEnvironment)) {
+      readableContext.currentEnvironment.spatialAffordances = plannerAffordances;
+      message = JSON.stringify(readableContext);
+    }
     if (readableContext.currentEnvironment?.capabilities?.locomotion) {
       const programSteps: Record<string, unknown>[] = [];
       for (const branch of (jsonSchema as any).anyOf ?? []) {
@@ -656,6 +692,9 @@ export const environmentContextBuilderNode = defineNode({
       type: 'object', description: PLANNING_DELEGATION_DESCRIPTION,
       properties: { delegatePlanning: { const: true } }, required: ['delegatePlanning'], additionalProperties: false,
     }] } : planningSchema;
+    const specialistSystemContent = promptDistilledSelector
+      ? PROMPT_DISTILLED_SPECIALIST_HEADERS.task
+      : [selectorContext, PLANNING_DELEGATION_DESCRIPTION, specialistPrompt].filter(Boolean).join('\n\n');
     return {
       planningMessages, planningSchema,
       activeExecutions, currentVisualEvidence: currentVision,
@@ -669,7 +708,7 @@ export const environmentContextBuilderNode = defineNode({
       jsonSchema: delegatedSchema,
       frames: selectedFrames,
       messages: [
-        { role: 'system', content: delegation ? [selectorContext, PLANNING_DELEGATION_DESCRIPTION, specialistPrompt].filter(Boolean).join("\n\n") : selectorContext },
+        { role: 'system', content: delegation ? specialistSystemContent : selectorContext },
         {
           role: 'user',
           content: delegation ? specialistMessage! : renderedContent(modelMessage),

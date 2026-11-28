@@ -21,8 +21,9 @@ function readToken(): string {
 export function claimWorkCoordinatorOwnership(): void {
   if (owner) return;
   fs.mkdirSync(path.dirname(TOKEN_FILE), { recursive: true });
-  ownerToken = readToken() || randomBytes(32).toString('hex');
-  if (!fs.existsSync(TOKEN_FILE)) fs.writeFileSync(TOKEN_FILE, `${ownerToken}\n`, { mode: 0o600 });
+  const existing = readToken();
+  ownerToken = existing || randomBytes(32).toString('hex');
+  if (!existing) fs.writeFileSync(TOKEN_FILE, `${ownerToken}\n`, { mode: 0o600 });
   try { fs.chmodSync(TOKEN_FILE, 0o600); } catch {}
   beginAuthenticatedRuntime();
   owner = true;

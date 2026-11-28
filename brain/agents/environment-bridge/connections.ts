@@ -112,18 +112,22 @@ export async function runBodyConnection(options: {
         next.active = true;
         const controller = new AbortController();
         let lastConnectionError: string | undefined;
+        let consecutiveConnectionFailures = 0;
         const done = (async () => {
           while (!controller.signal.aborted) {
             try {
               await options.connect(next.endpoint, controller.signal, () => {
                 if (controller.signal.aborted) return;
                 lastConnectionError = undefined;
+                consecutiveConnectionFailures = 0;
                 next.ready = true;
                 next.error = undefined;
                 publish();
               });
+              consecutiveConnectionFailures = 0;
             }
             catch (error) {
+              consecutiveConnectionFailures += 1;
               if (!controller.signal.aborted) {
                 next.error = (error as Error).message;
                 if (next.error !== lastConnectionError) {
@@ -134,7 +138,10 @@ export async function runBodyConnection(options: {
             }
             next.ready = false;
             publish();
-            if (!controller.signal.aborted) await reconnect(controller.signal, reconnectBaseMs);
+            if (!controller.signal.aborted) {
+              const delayMs = backoffDelayMs(Math.max(1, consecutiveConnectionFailures), reconnectBaseMs, reconnectMaxMs);
+              await reconnect(controller.signal, delayMs);
+            }
           }
         })();
         active = { identity: `${next.endpoint}\n${next.gatewayInstance}`, controller, done };

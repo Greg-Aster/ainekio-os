@@ -172,16 +172,12 @@ export const ROBOT_STATUS_SEMANTIC_JSON_SCHEMA = {
   required: [
     'situationalSummary',
     'environmentDescription',
-    'currentGoal',
-    'currentIntent',
     'userContext',
     'uncertainties',
   ],
   properties: {
     situationalSummary: { type: 'string', minLength: 1, maxLength: 1_000 },
     environmentDescription: { type: 'string', minLength: 1, maxLength: 1_000 },
-    currentGoal: { type: 'string', maxLength: 500 },
-    currentIntent: { type: 'string', maxLength: 500 },
     userContext: { type: 'string', maxLength: 500 },
     uncertainties: {
       type: 'array',
@@ -370,16 +366,22 @@ function normalizeTask(value: unknown): RobotStatusTask | null {
 
 export function parseRobotStatusSituation(value: unknown, allowEmpty = false): RobotStatusSituation {
   if (!isRecord(value)) throw new Error('Robot Status model output must be a JSON object')
-  const expected = new Set([
+  const requiredFields = [
     'situationalSummary',
     'environmentDescription',
-    'currentGoal',
-    'currentIntent',
     'userContext',
     'uncertainties',
+  ]
+  const allowedFields = new Set([
+    ...requiredFields,
+    'currentGoal',
+    'currentIntent',
   ])
-  if (Object.keys(value).some(key => !expected.has(key)) || Object.keys(value).length !== expected.size) {
-    throw new Error('Robot Status model output must contain exactly the six situation fields')
+  if (
+    Object.keys(value).some(key => !allowedFields.has(key))
+    || requiredFields.some(key => !(key in value))
+  ) {
+    throw new Error('Robot Status model output must contain only the valid situation fields')
   }
   const situationalSummary = cleanText(value.situationalSummary, 1_000)
   const environmentDescription = cleanText(value.environmentDescription, 1_000)

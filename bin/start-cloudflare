@@ -1,9 +1,8 @@
-#!/usr/bin/env tsx
-/**
- * Start Cloudflare Tunnel (if enabled)
- * Called automatically by the full-system background-service launcher
- */
-
-import { autoStartTunnel } from '../packages/core/src/cloudflare-tunnel.js';
-
+#!/usr/bin/env bash
+set -euo pipefail
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+exec node --import tsx --input-type=module -e '
+import { autoStartTunnel } from "./packages/core/src/cloudflare-tunnel.ts";
 if (!autoStartTunnel()) process.exitCode = 1;
+'

@@ -9,9 +9,6 @@ export const ROBOT_AUTONOMY_LIFECYCLE_TASK_IDS = new Set([
 export const DEFAULT_ROBOT_AUTONOMY_TASK_IDS = [
   ROBOT_AUTONOMY_EXECUTOR_TASK_ID,
   'robot-status',
-  'boredom-observer',
-  'boredom-movement',
-  'boredom-reflection',
   'reflector',
   'daydreamer',
   'curiosity',

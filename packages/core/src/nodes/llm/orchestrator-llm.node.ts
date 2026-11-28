@@ -23,7 +23,9 @@ import { ENVIRONMENT_CONTEXT_ENTRIES, selectedEnvironmentRoutes, type Environmen
 import { defineNode, type NodeDefinition } from '../types.js';
 import { projectEnvironmentHistory } from '../../environment-interface/task-selection.js';
 import { callLLM } from '../../model-router.js';
+import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../model-resolver.js';
 import { renderPromptTemplate } from '../prompt-template.js';
+import { PROMPT_DISTILLED_SPECIALIST_HEADERS } from '../environment/context-builder.node.js';
 import { modelRouterDefinition } from './model-router.schema.js'; // Update persona/preferences
 
 const DEFAULT_SYSTEM_PROMPT_TEMPLATE = `You are the Intent Orchestrator. Analyze the user's message and determine routing.
@@ -280,9 +282,23 @@ export const OrchestratorLLMNode: NodeDefinition = defineNode({
     maxTokens: 768,
   },
   propertySchemas: {
-    autonomyRole: { ...modelRouterDefinition.propertySchemas.role, default: '', label: 'Autonomy Model Role', description: 'Optional semantic role used when autonomy=true; defaults to role when empty.' },
+    systemPrompt: {
+      type: 'text_multiline',
+      default: DEFAULT_SYSTEM_PROMPT_TEMPLATE,
+      label: 'System Prompt',
+      description: 'Supports {{feedbackSection}} and {{recentConversationSection}}.',
+      rows: 16,
+    },
+    userPromptTemplate: {
+      type: 'text_multiline',
+      default: DEFAULT_USER_PROMPT_TEMPLATE,
+      label: 'User Prompt Template',
+      description: 'Supports {{userMessage}}, {{feedbackSection}}, and {{recentConversationSection}}.',
+      rows: 4,
+    },
     autonomySystemPrompt: { type: 'text_multiline', default: '', label: 'Autonomy System Prompt', rows: 16 },
     autonomyUserPromptTemplate: { type: 'text_multiline', default: '', label: 'Autonomy Input Template', rows: 4 },
+    autonomyRole: { ...modelRouterDefinition.propertySchemas.role, default: '', label: 'Autonomy Model Role', description: 'Optional semantic role used when autonomy=true; defaults to role when empty.' },
     enableThinking: reasoningProperty,
     role: { ...modelRouterDefinition.propertySchemas.role, default: 'orchestrator' },
     outputContract: {
@@ -297,20 +313,6 @@ export const OrchestratorLLMNode: NodeDefinition = defineNode({
         { value: 'environment-request', label: 'Environment Request Only' },
         { value: 'autonomy-context', label: 'Autonomy Context' },
       ],
-    },
-    systemPrompt: {
-      type: 'text_multiline',
-      default: DEFAULT_SYSTEM_PROMPT_TEMPLATE,
-      label: 'System Prompt',
-      description: 'Supports {{feedbackSection}} and {{recentConversationSection}}.',
-      rows: 16,
-    },
-    userPromptTemplate: {
-      type: 'text_multiline',
-      default: DEFAULT_USER_PROMPT_TEMPLATE,
-      label: 'User Prompt Template',
-      description: 'Supports {{userMessage}}, {{feedbackSection}}, and {{recentConversationSection}}.',
-      rows: 4,
     },
     temperature: {
       type: 'slider',
@@ -417,23 +419,41 @@ Adjust your routing based on this feedback. If memory search already failed, con
         recentMessages,
         recentConversationSection: recentMessages ? `Recent conversation:\n${recentMessages}` : '',
       };
-      const systemPrompt = renderPromptTemplate(
-        (inputs.autonomy === true ? properties?.autonomySystemPrompt : properties?.systemPrompt) || DEFAULT_SYSTEM_PROMPT_TEMPLATE,
-        promptValues,
+      const effectiveRole = (inputs.autonomy === true && typeof properties?.autonomyRole === 'string' && properties.autonomyRole.trim())
+        ? properties.autonomyRole.trim()
+        : (properties?.role || 'orchestrator');
+      const promptDistilled = requestOnly && (
+        (context as Record<string, unknown>).promptDistilledSpecialist === true
+        || (() => {
+          try {
+            const owner = context.username || context.userId;
+            if (!owner && !context.cognitiveMode) return false;
+            const resolved = context.cognitiveMode
+              ? resolveModelForCognitiveMode(context.cognitiveMode, effectiveRole as ModelRole, owner)
+              : resolveModel(effectiveRole as ModelRole, undefined, owner);
+            return resolved.metadata?.promptDistilled === true || resolved.options?.promptDistilled === true;
+          } catch {
+            return false;
+          }
+        })()
       );
+      const renderedSystemPrompt = promptDistilled
+        ? (autonomyContext
+            ? PROMPT_DISTILLED_SPECIALIST_HEADERS['autonomy-context']
+            : PROMPT_DISTILLED_SPECIALIST_HEADERS.intent)
+        : renderPromptTemplate(
+            (inputs.autonomy === true ? properties?.autonomySystemPrompt : properties?.systemPrompt) || DEFAULT_SYSTEM_PROMPT_TEMPLATE,
+            promptValues,
+          );
       const userPrompt = renderPromptTemplate(
         (inputs.autonomy === true ? properties?.autonomyUserPromptTemplate : properties?.userPromptTemplate) || DEFAULT_USER_PROMPT_TEMPLATE,
         promptValues,
       );
 
       const messages = [
-        { role: 'system' as const, content: systemPrompt },
+        { role: 'system' as const, content: renderedSystemPrompt },
         { role: 'user' as const, content: userPrompt },
       ];
-
-      const effectiveRole = (inputs.autonomy === true && typeof properties?.autonomyRole === 'string' && properties.autonomyRole.trim())
-        ? properties.autonomyRole.trim()
-        : (properties?.role || 'orchestrator');
       const response = await callLLM({
         signal: context.abortSignal,
         role: effectiveRole,

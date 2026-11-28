@@ -91,6 +91,7 @@ import {
   listAllDesires,
   OPEN_DESIRE_STATUSES,
   depreciateDesire,
+  pruneExpiredDesires,
   filterUnanalyzedGeneratorInputs,
   markGeneratorInputsAnalyzed,
 } from '@metahuman/core';
@@ -523,7 +524,7 @@ async function loadCuriosityQuestions(): Promise<CuriosityQuestion[]> {
  */
 async function loadReflections(count: number = 8): Promise<ReflectionSummary[]> {
   const documents = await loadEpisodicDocuments();
-  const allowedTags = new Set(['idle-thought', 'train-of-thought', 'inner-curiosity', 'daydream', 'visual-observation']);
+  const allowedTags = new Set(['idle-thought', 'train-of-thought', 'inner-curiosity', 'daydream']);
   const episodicItems: ReflectionSummary[] = documents.flatMap(document => {
     const tags = Array.isArray(document.tags)
       ? document.tags.filter(tag => typeof tag === 'string') as string[]
@@ -1256,7 +1257,7 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
   ])
   const hasFreshEvidence = fresh.tokens.length > 0
   const desiresToReinforce = nurturableDesires
-  const reinforcementDecision = desiresToReinforce.length > 0 && (hasFreshEvidence || Boolean(taskBrief?.trim()))
+  const reinforcementDecision = desiresToReinforce.length > 0 && hasFreshEvidence
     ? await identifyReinforcedDesires(desiresToReinforce, inputs, signal, taskBrief)
     : { reinforcements: new Map<string, DesireReinforcementDecision>(), modelCall: null }
   const reinforcements = reinforcementDecision.reinforcements
@@ -1282,6 +1283,7 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
     config,
     cycleNow,
   )
+  await pruneExpiredDesires(username, config, cycleNow)
 
   const activated = await checkActivations(username, config);
 
@@ -1414,10 +1416,11 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
       sources: [...new Set(candidatesToCreate.map(c => c.source))],
     });
 
-    if (created.length > 0 || activated.length > 0) {
+    const directlyActivatedCreated = created.filter(item => item.status === 'pending');
+    if (directlyActivatedCreated.length > 0 || activated.length > 0) {
       const seenDesireIds = new Set<string>();
       const desireThoughts: Array<{ desireId: string; text: string }> = [];
-      for (const item of created) {
+      for (const item of directlyActivatedCreated) {
         if (seenDesireIds.has(item.desireId)) continue;
         seenDesireIds.add(item.desireId);
         desireThoughts.push({
@@ -1447,10 +1450,10 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
           desireIds: selectedThoughts.map(item => item.desireId),
         });
         await deliverTTSOutput({
+          username,
           text: thoughtText,
           mode: 'inner',
           source: 'desire-generator',
-          userId: username,
         }).catch(() => {});
       }
     }

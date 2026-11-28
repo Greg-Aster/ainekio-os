@@ -47,6 +47,7 @@ export function createDesireFromCandidate(
     reason: candidate.reason.trim(),
     outcomeKey: candidate.outcomeKey,
     completionCriteria: candidate.completionCriteria,
+    ...(candidate.goalType ? { goalType: candidate.goalType } : {}),
     source: candidate.source,
     sourceId: candidate.sourceId,
     evidence: evidence ? [evidence] : [],

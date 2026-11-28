@@ -33,18 +33,19 @@ executor and the web editor.
   robot steps call `environment` within the same durable execution. Returned
   action evidence is bound to the Desire, plan version, and step. A failed step
   stops the plan; finalization admits one outcome review through Desire Agent.
-  The parent closes after that review returns. Recurring outcomes stop when the
-  current cycle is satisfied; another cycle requires fresh evidence and review.
+  The parent closes after that review returns. Recurring outcomes rest in
+  nascent when the current cycle is satisfied; another cycle requires fresh
+  evidence and review.
   Reduced inhibition remains part of Agency approval policy.
 - Model-backed product operations that are not cataloged Brain agents are also
   explicit graphs: Desire Check-in, persona extraction and interview questions,
-  weekly goal review, self-healing analysis, and semantic-turn classification.
+  self-healing analysis, and semantic-turn classification.
   Their API and domain services load these graphs; they do not reproduce prompts
   or model calls.
-- `inner-curiosity.json` is the complete private self-question workflow. Its
-  Brain adapter only resolves execution identity and runs this graph; the graph
-  owns cognition, both Inner Dialogue persistence effects, and optional Train
-  of Thought admission.
+- `curiosity-mode.json` is the unified curiosity workflow owning outward user
+  curiosity questions (`curiosityMode: "outward"`), private self-directed inner
+  curiosity Q&A with optional Train of Thought admission (`curiosityMode: "inner"`),
+  and pending-question memory/external research (`curiosityMode: "research"`).
 - Active Operator (`robot-autonomy-controller-mode.json`) is the shared Semi/Full
   activation-assessment workflow. Its catalog supplies operation meanings,
   retained levels and dated work/execution activity. Semi requests each returned
@@ -52,13 +53,10 @@ executor and the web editor.
   order resolving ties. Selected operations are independent Coordinator work.
   The assessment records its decisions and emits selected intentions through
   Inner Dialogue Buffer and Memory Saver; it neither waits for those operations
-  nor authors outward speech. Existing handlers and Environment Mode execute them.
-- Boredom Observer, Movement, and Reflection retain contextual planning. They and
-  the Controller send intentions to the Autonomy Input of `environment-mode.json`.
-  Human Input and Autonomy Input join before Intent in this single execution graph.
-  The join preserves origin and selects the existing editable instructions for that
-  source; a new human turn replaces inherited autonomy metadata. The separate
-  Robot Autonomy Executor graph has been removed.
+  nor authors outward speech. Physical and perceptual autonomy intentions
+  (`robot-autonomy-executor`) dispatch directly to the Autonomy Input of
+  `environment-mode.json`, where Human Input and Autonomy Input join before
+  Intent in a single execution graph without middleman boredom planner graphs.
 - `robot-active-task-mode.json` is the sole physical task executor called by
   the shared Environment Mode graph. Its ordered semantic actions,
   generated gestures and ongoing behaviors run inside the existing durable parent.

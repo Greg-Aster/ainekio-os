@@ -308,6 +308,8 @@
       ],
       "sourcePaths": [
         "packages/core/src/api/",
+        "packages/core/src/infrastructure/",
+        "packages/core/src/types/",
         "packages/core/src/index.ts"
       ],
       "sourceLabels": [
@@ -352,7 +354,16 @@
       ],
       "sourcePaths": [
         "packages/core/src/graph-runtime.ts",
-        "packages/core/src/graph-executor.ts"
+        "packages/core/src/graph-executor.ts",
+        "packages/core/src/graph-streaming.ts",
+        "packages/core/src/reasoning/",
+        "packages/core/src/nodes/input/",
+        "packages/core/src/nodes/response/",
+        "packages/core/src/nodes/routing/",
+        "packages/core/src/nodes/utility/",
+        "packages/core/src/nodes/cognitive/",
+        "packages/core/src/nodes/memory/",
+        "packages/core/src/nodes/agent/"
       ],
       "sourceLabels": [
         "graph-runtime.ts",
@@ -374,7 +385,8 @@
       ],
       "sourcePaths": [
         "packages/core/src/model-router.ts",
-        "packages/core/src/model-resolver.ts"
+        "packages/core/src/model-resolver.ts",
+        "packages/core/src/nodes/llm/"
       ],
       "sourceLabels": [
         "model-router.ts",
@@ -396,7 +408,8 @@
       "sourcePaths": [
         "packages/core/src/users.ts",
         "packages/core/src/sessions.ts",
-        "packages/core/src/profile.ts"
+        "packages/core/src/profile.ts",
+        "packages/core/src/persona/"
       ],
       "sourceLabels": [
         "users.ts",
@@ -460,7 +473,8 @@
         "Desire Agent and robot workflows read these records to choose or review work. Changes and results are saved against the desire."
       ],
       "sourcePaths": [
-        "packages/core/src/agency/"
+        "packages/core/src/agency/",
+        "packages/core/src/nodes/agency/"
       ],
       "sourceLabels": [
         "agency/"
@@ -522,7 +536,9 @@
         "The terminal code starts sessions, accepts input and returns output and exit information. The Terminal service manages those sessions."
       ],
       "sourcePaths": [
-        "packages/core/src/nodes/operator/claude-full-task.node.ts",
+        "packages/core/src/nodes/operator/",
+        "packages/core/src/operator/",
+        "packages/core/src/backends/",
         "packages/core/src/escalation-backend.ts",
         "packages/core/src/terminal/"
       ],
@@ -612,7 +628,8 @@
         "Shows running, completed and failed work so the user can inspect what happened."
       ],
       "sourcePaths": [
-        "packages/core/src/agent-monitor.ts"
+        "packages/core/src/agent-monitor.ts",
+        "packages/core/src/help-tickets/"
       ],
       "sourceLabels": [
         "agent-monitor.ts"
@@ -721,7 +738,8 @@
         "brain/agents/reflector/",
         "brain/agents/train-of-thought/",
         "brain/agents/daydreamer/",
-        "brain/agents/dreamer/"
+        "brain/agents/dreamer/",
+        "packages/core/src/nodes/thought/"
       ],
       "sourceLabels": [],
       "class": "engine",
@@ -741,7 +759,8 @@
       "sourcePaths": [
         "brain/agents/curiosity-service/",
         "brain/agents/curiosity-researcher/",
-        "brain/agents/inner-curiosity/"
+        "brain/agents/inner-curiosity/",
+        "packages/core/src/nodes/curiosity/"
       ],
       "sourceLabels": [],
       "class": "engine",
@@ -797,7 +816,8 @@
       ],
       "sourcePaths": [
         "brain/agents/profile-sync/",
-        "brain/agents/body-event-trigger/"
+        "brain/agents/body-event-trigger/",
+        "brain/agents/system-code-review/"
       ],
       "sourceLabels": [],
       "class": "engine",
@@ -831,12 +851,15 @@
       "description": "Builds robot context, proposes activity and reviews progress toward the current goal.",
       "details": [
         "Robot Status combines telemetry, action history, conversation and desires into a situational summary.",
-        "Autonomy Controller evaluates the available operations. Goal Review checks the current objective against returned results.",
-        "Boredom Observer uses a fresh image to propose something to observe. Boredom Movement proposes a physical intention. Boredom Reflection proposes an intention from past memories.",
+        "Autonomy Controller evaluates the available operations and dispatches selected intentions or stimulus work. Goal Review checks the current objective against returned results.",
         "Their outputs feed the robot execution workflows used by Active Operator."
       ],
       "sourcePaths": [
-        "packages/core/src/nodes/robot-operator/"
+        "packages/core/src/nodes/robot-operator/",
+        "packages/core/src/nodes/robot-status/",
+        "packages/core/src/robot-operator.ts",
+        "packages/core/src/robot-status.ts",
+        "packages/core/src/robot-status-live.ts"
       ],
       "sourceLabels": [
         "nodes/robot-operator/"
@@ -856,7 +879,8 @@
       ],
       "sourcePaths": [
         "brain/agents/active-operator/",
-        "packages/core/src/active-operator/"
+        "packages/core/src/active-operator/",
+        "packages/core/src/nodes/active-operator/"
       ],
       "sourceLabels": [
         "brain/agents/active-operator/"
@@ -915,9 +939,7 @@
         "Also carries robot audio and speech messages over the connection."
       ],
       "sourcePaths": [
-        "brain/agents/environment-bridge/index.ts",
-        "brain/agents/environment-bridge/core.ts",
-        "brain/agents/environment-bridge/connections.ts"
+        "brain/agents/environment-bridge/"
       ],
       "sourceLabels": [],
       "class": "brain",
@@ -1257,8 +1279,8 @@
         "Terminal service owns the provider session and its command-line process."
       ],
       "sourcePaths": [
-        "packages/core/src/providers/bridge.ts",
-        "packages/core/src/big-brother.ts",
+        "packages/core/src/providers/",
+        "packages/core/src/api/handlers/big-brother-config.ts",
         "packages/core/src/terminal/providers/codex-app-server.ts"
       ],
       "sourceLabels": [],
@@ -1378,7 +1400,8 @@
       "group": "INPUTS",
       "sourcePaths": [
         "apps/react-native/nodejs-assets/nodejs-project/main.js",
-        "packages/core/src/api/adapters/http.ts"
+        "packages/core/src/api/adapters/http.ts",
+        "packages/core/src/mobile-handlers/"
       ],
       "details": [
         "Runs in the app's embedded Node.js process. Serves built interface files to the WebView and passes API requests to the shared Core HTTP adapter.",

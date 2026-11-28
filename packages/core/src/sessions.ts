@@ -182,6 +182,15 @@ function isSessionActive(session: Session, nowMs = Date.now()): boolean {
 
 let sessionDatabase: Database.Database | undefined;
 
+export function closeSessionDatabase(): void {
+  if (!sessionDatabase) return;
+  try {
+    sessionDatabase.close();
+  } finally {
+    sessionDatabase = undefined;
+  }
+}
+
 function database(): Database.Database {
   if (sessionDatabase) return sessionDatabase;
   fs.mkdirSync(path.dirname(systemPaths.sessionsFile), { recursive: true });
@@ -190,6 +199,7 @@ function database(): Database.Database {
     fs.chmodSync(systemPaths.sessionsFile, 0o600);
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = FULL');
+    db.pragma('busy_timeout = 5000');
     db.exec('CREATE TABLE IF NOT EXISTS session_store (id INTEGER PRIMARY KEY CHECK(id = 1), document TEXT NOT NULL)');
     const legacy = path.join(systemPaths.run, 'sessions.json');
     db.transaction(() => {
@@ -325,6 +335,19 @@ export function validateSession(sessionId: string): Session | null {
   if (!sessionId || typeof sessionId !== 'string') {
     console.error(`${LOG_PREFIX} Invalid sessionId provided for validation: ${sessionId}`);
     return null;
+  }
+
+  // Fast read path: avoid acquiring a SQLite write lock when the session is
+  // active and within the 60s activity-persistence coalescing window.
+  const snapshot = loadSessions();
+  const existing = snapshot.sessions.find((s) => s.id === sessionId);
+  if (!existing) {
+    return null;
+  }
+
+  const nowMs = Date.now();
+  if (isSessionActive(existing, nowMs) && !shouldPersistSessionActivity(existing, nowMs)) {
+    return existing;
   }
 
   return mutateSessions(store => {

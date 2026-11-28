@@ -18,7 +18,7 @@ import {
 import type { AgentContext, AgentInput, AgentResult } from '@metahuman/agent-runtime'
 
 const LOG_PREFIX = '[inner-curiosity]'
-const GRAPH_FILE = 'inner-curiosity.json'
+const GRAPH_FILE = 'curiosity-mode.json'
 const MAX_EXECUTION_ID_CHARS = 400
 const GRAPH_CACHE: Record<string, CachedGraphEntry | null> = {}
 
@@ -205,7 +205,11 @@ function completedNodeOutput(
 }
 
 function evaluateGraphOutcome(graphState: GraphExecutionState): InnerCuriosityOutcome {
-  if (graphState.status !== 'completed') {
+  // A completed finite pass can retain detached robot speech delivery once all
+  // graph nodes have finished and recorded endTime.
+  const deliveryPending = graphState.status === 'waiting'
+    && graphState.endTime !== undefined && !graphState.pending?.length
+  if (graphState.status !== 'completed' && !deliveryPending) {
     const failure = getFirstFailedNode(graphState)
     throw new Error(
       failure
@@ -253,6 +257,7 @@ export async function executeInnerCuriosityForUser(
     context: {
       userId,
       username: resolvedUsername,
+      curiosityMode: 'inner',
       cognitiveMode: 'agent',
       recordPersonaMemory: true,
       allowMemoryWrites: true,

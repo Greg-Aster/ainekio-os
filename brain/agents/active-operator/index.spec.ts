@@ -96,7 +96,7 @@ test('Full continuously assesses after empty, failed and cancelled assessments w
     wakeQueue()
     await until(() => admitted === 2)
     assert.notEqual(items[0].idempotencyKey, first.idempotencyKey, 'A fresh assessment is new work, not a replay of its predecessor')
-    const independent = { ...items[0], id: 'independent-motion', handler: 'environment.command', input: { agentId: 'boredom-movement' } }
+    const independent = { ...items[0], id: 'independent-reflection', handler: 'agent.reflector', input: { agentId: 'reflector' }, metadata: { producer: 'trigger-manager' } }
     for (const state of ['completed', 'failed', 'cancelled'] as const) {
       const before = admitted
       items = [{ ...items.at(-1)!, state }, independent]
@@ -248,7 +248,7 @@ test('Admission failure reports failure cleanly, recovers on watched transition,
 
 test('writeRobotOperatorRuntimeState and robot-operator skip unchanged semantic state and bridge telemetry while publishing real changes immediately', async () => {
   const sampleChildren = Object.fromEntries(
-    (['robot-autonomy-controller', 'robot-status', 'robot-goal-review', 'boredom-observer', 'boredom-movement', 'boredom-reflection'] as const)
+    (['robot-autonomy-controller', 'robot-status', 'robot-goal-review'] as const)
       .map(id => [id, { id, enabled: true, handler: `workflow.${id}`, graph: id }]),
   ) as RobotOperatorRuntimeState['children']
 
@@ -310,7 +310,7 @@ test('writeRobotOperatorRuntimeState and robot-operator skip unchanged semantic 
     }
     assert.equal(runtimeWrites, armedWrites, 'unchanged 5Hz bridge telemetry in full mode must not republish runtime state')
 
-    const independent = { ...items[0], id: 'independent-work', handler: 'environment.command', input: { agentId: 'boredom-movement' } }
+    const independent = { ...items[0], id: 'independent-work', handler: 'agent.reflector', input: { agentId: 'reflector' }, metadata: { producer: 'trigger-manager' } }
     items = [independent]
     bodyConnected = false
     fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), JSON.stringify({ connected: false }))

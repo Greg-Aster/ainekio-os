@@ -29,7 +29,7 @@ const snapshot = manager.getSnapshot();
 assert.equal(snapshot.config.persistedRevision, snapshot.config.runtimeRevision);
 assert.deepEqual(snapshot.healthFindings, [], `trigger catalog health findings: ${snapshot.healthFindings.join(', ')}`);
 assert.equal(snapshot.triggers.some(trigger => trigger.lifecycle === 'service'), false);
-for (const child of ['boredom-observer', 'boredom-movement', 'boredom-reflection']) {
+for (const child of ['robot-autonomy-controller', 'robot-status', 'robot-goal-review']) {
   assert.equal(
     snapshot.triggers.some(trigger => trigger.id === child),
     false,

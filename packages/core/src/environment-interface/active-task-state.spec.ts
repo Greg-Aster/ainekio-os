@@ -1605,6 +1605,100 @@ test('locomotion image-relative target loss cannot reuse an earlier matching box
   recordEnvironmentObservation(observation)
 })
 
+test('active image-relative locomotion coasts through <1200ms tracker dropout, yaw-scans 1200-4000ms, resumes on reacquisition, and halts after >4000ms', async () => {
+  const now = Date.now()
+  const target = { frameId: 'selected', frameTimestamp: new Date(now - 500).toISOString(), box: { x: 0.55, y: 0.2, width: 0.2, height: 0.2 }, trackId: 'cone-1' }
+  const action = { ...motion, locomotionGoal: { kind: 'approach' as const, target, proximity: { kind: 'imageRelative' as const, boxHeight: 0.5, tolerance: 0.02 } } }
+  const f = fixture({ steps: [{ kind: 'action', action }] })
+
+  const withPerception = (perception: any) => ({
+    ...observation,
+    state: {
+      ...observation.state,
+      body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+      gateway: { robots: { p4: { epoch: 1, connection_state: 'online' } } },
+      perception,
+    },
+  })
+
+  // 1. Live sighting establishes verified lastSeenTarget (center x = 0.65 -> horizontalOffset = -0.15 -> right turn -15).
+  const seenPerception = {
+    version: 1, robotId: 'p4', epoch: 1, gatewayInstance: 'gateway', frameCounter: 10, timeBasis: 'gateway_receipt',
+    observedAt: new Date(now - 400).toISOString(), expiresAt: new Date(now + 1600).toISOString(),
+    backend: 'fixture', model: 'fixture', summary: 'Cone visible',
+    objects: [{ label: 'traffic cone', score: 0.9, trackId: 'cone-1', box: { x: 0.55, y: 0.2, width: 0.2, height: 0.2 } }],
+    uncertainties: [],
+  }
+  recordEnvironmentObservation(withPerception(seenPerception))
+  let state = await f.advance({ ...f.state, action })
+  state = await f.receive(state, state.pendingControls!.commandId, 'completed')
+  assert.ok(state.locomotion?.lastSeenTarget)
+  assert.equal(state.locomotion?.incomplete, undefined)
+
+  // 2. <1200ms dropout (~400ms since sighting): gentle coasting without aborting gait.
+  const dropoutPerception = {
+    ...seenPerception, frameCounter: 11, observedAt: new Date(now).toISOString(),
+    summary: 'Transient detector dropout', objects: [],
+  }
+  recordEnvironmentObservation(withPerception(dropoutPerception))
+  state = await f.advance(state)
+  assert.equal(state.locomotion?.incomplete, undefined)
+  assert.equal(state.locomotion?.progress?.targetCoasting, true)
+  const coastControls = JSON.parse(state.pendingControls!.controls)
+  assert.equal(coastControls.forward, 35)
+  assert.equal(coastControls.turn, -15)
+  state = await f.receive(state, state.pendingControls!.commandId, 'completed')
+
+  // 3. 1200-2600ms dropout (~1800ms since sighting): in-place local yaw scan toward last seen side (-45).
+  state = await f.advance({
+    ...state,
+    locomotion: { ...state.locomotion!, lastSeenTarget: { ...state.locomotion!.lastSeenTarget!, observedAtMs: Date.now() - 1_800 } },
+  })
+  assert.equal(state.locomotion?.incomplete, undefined)
+  assert.equal(state.locomotion?.progress?.targetReacquiringScan, true)
+  const firstScanControls = JSON.parse(state.pendingControls!.controls)
+  assert.equal(firstScanControls.forward, 0)
+  assert.equal(firstScanControls.turn, -45)
+  state = await f.receive(state, state.pendingControls!.commandId, 'completed')
+
+  // 4. 2600-4000ms dropout (~3200ms since sighting): sweeps opposite yaw direction (+45).
+  state = await f.advance({
+    ...state,
+    locomotion: { ...state.locomotion!, lastSeenTarget: { ...state.locomotion!.lastSeenTarget!, observedAtMs: Date.now() - 3_200 } },
+  })
+  assert.equal(state.locomotion?.incomplete, undefined)
+  const oppositeScanControls = JSON.parse(state.pendingControls!.controls)
+  assert.equal(oppositeScanControls.forward, 0)
+  assert.equal(oppositeScanControls.turn, 45)
+  state = await f.receive(state, state.pendingControls!.commandId, 'completed')
+
+  // 5. Reacquisition during scan resumes normal forward approach.
+  const reacquiredPerception = {
+    ...seenPerception, frameCounter: 15, observedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 2000).toISOString(),
+    objects: [{ label: 'traffic cone', score: 0.92, trackId: 'cone-1', box: { x: 0.4, y: 0.2, width: 0.2, height: 0.25 } }],
+  }
+  recordEnvironmentObservation(withPerception(reacquiredPerception))
+  state = await f.advance(state)
+  assert.equal(state.locomotion?.incomplete, undefined)
+  assert.equal(state.locomotion?.progress?.targetCoasting, undefined)
+  assert.equal(state.locomotion?.progress?.targetReacquiringScan, undefined)
+  const resumedControls = JSON.parse(state.pendingControls!.controls)
+  assert.equal(resumedControls.forward, 100)
+  state = await f.receive(state, state.pendingControls!.commandId, 'completed')
+
+  // 6. >4000ms absence halts gait (speed: 0) and marks objective incomplete.
+  recordEnvironmentObservation(withPerception({ ...dropoutPerception, frameCounter: 20, observedAt: new Date().toISOString() }))
+  state = await f.advance({
+    ...state,
+    locomotion: { ...state.locomotion!, lastSeenTarget: { ...state.locomotion!.lastSeenTarget!, observedAtMs: Date.now() - 4_500 } },
+  })
+  assert.equal(JSON.parse(state.pendingControls!.controls).speed, 0)
+  assert.match(String(state.locomotion?.incomplete), /absent/)
+  state = await f.receive(state, 'motion', 'completed')
+  assert.equal(state.objectiveComplete, false)
+  recordEnvironmentObservation(observation)
+})
+
 for (const failed of [false, true]) test(`locomotion frame-box selection ${failed ? 'failure stays incomplete' : 'returns actual receipt for track selection'} without starting a gait`, async () => {
   const target = { frameId: 'exact-source', frameTimestamp: new Date().toISOString(), box: { x: .2, y: .3, width: .1, height: .2 } }
   const goal = { kind: 'approach' as const, target, proximity: { kind: 'imageRelative' as const, boxHeight: .5, tolerance: .05 } }
@@ -1863,7 +1957,7 @@ test('stalled Active Task distance step sends speed=0 Finish, records recovery e
     let state = await f.advance({ ...f.state, action: shortStep, locomotion: undefined })
     if (state.pendingControls) state = await f.receive(state, state.pendingControls.commandId, 'completed')
 
-    for (const [fc, dt] of [[11, 900], [12, 1800], [13, 2700], [14, 3600]] as const) {
+    for (const [fc, dt] of [[11, 1500], [12, 3000], [13, 4500], [14, 6000]] as const) {
       t.mock.timers.setTime(baseMs + dt)
       recordEnvironmentObservation(mkObs(fc, dt, 0.01))
       state = await f.advance(state)

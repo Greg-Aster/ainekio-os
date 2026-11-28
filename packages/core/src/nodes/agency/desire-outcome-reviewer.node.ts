@@ -148,7 +148,7 @@ You are an intelligent reviewer, not a simple pass/fail checker. Analyze the exe
 
 **Goal Types**:
 - **one_time**: Single achievement, then done (e.g., "buy a car"). Mark completed when done.
-- **recurring**: One finite cycle. Mark completed when its criteria are satisfied and stop. Another cycle requires fresh evidence and a newly reviewed plan.
+- **recurring**: An open-ended/ongoing desire acted on one bounded cycle at a time. Mark "completed" with completionCriteriaMet: true when this cycle's supportive criteria are satisfied; the lifecycle owner will rest the desire in nascent until fresh evidence reinforces another cycle.
 - **long_running**: Takes weeks/months with milestones (e.g., "hike the PCT"). SPECIAL HANDLING REQUIRED.
 
 **For LONG_RUNNING Goals**:
@@ -328,7 +328,32 @@ export async function runDesireOutcomeReview(
     messages,
     userId,
     cognitiveMode: options.cognitiveMode,
-    options: { enableThinking: options?.enableThinking === true, temperature: options.temperature ?? 0.3, responseFormat: 'json' },
+    options: {
+      enableThinking: options?.enableThinking === true,
+      temperature: options.temperature ?? 0.3,
+      format: 'json',
+      jsonSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['verdict', 'reasoning', 'successScore', 'failureCategory', 'isFixableBug', 'lessonsLearned', 'notifyUser'],
+        properties: {
+          verdict: { type: 'string', enum: [...OUTCOME_VERDICTS] },
+          reasoning: { type: 'string' },
+          successScore: { type: 'number' },
+          failureCategory: { type: 'string', enum: [...FAILURE_CATEGORIES] },
+          errorType: { type: 'string' },
+          isFixableBug: { type: 'boolean' },
+          suggestedFix: { type: 'string' },
+          lessonsLearned: { type: 'array', items: { type: 'string' } },
+          nextAttemptSuggestions: { type: 'array', items: { type: 'string' } },
+          adjustedStrength: { type: 'number' },
+          notifyUser: { type: 'boolean' },
+          userMessage: { type: 'string' },
+          milestoneAdvance: { type: 'boolean' },
+          completionCriteriaMet: { type: 'boolean' },
+        },
+      },
+    },
   });
   if (!response.content) throw new Error('Outcome review model returned an empty response');
   return parseDesireOutcomeReviewResponse(response.content);

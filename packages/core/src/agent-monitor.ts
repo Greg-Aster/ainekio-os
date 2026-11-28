@@ -333,20 +333,21 @@ export function getAgentStatuses(): AgentStatus[] {
 
   // Helper: fallback to lock files for services started outside registry
   const readServiceLock = (name: string): { pid: number; startTime: string } | null => {
-    // Convert '<name>-service' -> 'service-<name>' lock naming
-    if (!name.endsWith('-service')) return null;
-    const base = name.replace(/-service$/, '');
-    const lockName = `service-${base}`;
-    const lockPath = path.join(systemPaths.run, 'locks', `${lockName}.lock`);
-    if (!existsSync(lockPath)) return null;
-    try {
-      const txt = readFileSync(lockPath, 'utf8');
-      const data = JSON.parse(txt || '{}');
-      if (data?.pid && isProcessRunning(data.pid)) {
-        return { pid: data.pid, startTime: data.startedAt || new Date().toISOString() };
+    const candidateLockNames = name.endsWith('-service')
+      ? [`service-${name.replace(/-service$/, '')}`, `agent-${name}`]
+      : [`agent-${name}`];
+    for (const lockName of candidateLockNames) {
+      const lockPath = path.join(systemPaths.run, 'locks', `${lockName}.lock`);
+      if (!existsSync(lockPath)) continue;
+      try {
+        const txt = readFileSync(lockPath, 'utf8');
+        const data = JSON.parse(txt || '{}');
+        if (data?.pid && isProcessRunning(data.pid)) {
+          return { pid: data.pid, startTime: data.startedAt || new Date().toISOString() };
+        }
+      } catch (error) {
+        console.warn(`${LOG_PREFIX} Failed to read service lock file:`, (error as Error).message);
       }
-    } catch (error) {
-      console.warn(`${LOG_PREFIX} Failed to read service lock file:`, (error as Error).message);
     }
     return null;
   };

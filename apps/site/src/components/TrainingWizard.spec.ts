@@ -5,7 +5,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { compile, parse } from 'svelte/compiler'
-import { parseTrainingDataSettings } from '../../../../packages/core/src/training-schema.js'
+import { parseTrainingDataSettings } from '@metahuman/core/training-schema'
 import { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL } from '../lib/client/model-defaults.js'
 
 const component = readFileSync(new URL('./TrainingWizard.svelte', import.meta.url), 'utf8')

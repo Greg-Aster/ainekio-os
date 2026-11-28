@@ -2,8 +2,8 @@ import { recognitionImageAssociation } from '../../environment-interface/percept
 import { randomUUID } from 'node:crypto'
 import { defineNode, type NodeExecutionContext } from '../types.js'
 import { getLatestEnvironmentObservation, getEnvironmentPerception, prepareEnvironmentCommand, getActiveEnvironmentDepthConsumer } from '../../environment-interface/store.js'
-import type { EnvironmentTaskProgram, ActiveTaskState, ActiveTaskContinuation, EnvironmentTaskSteering } from '../../environment-interface/active-task.js'
-import { observeSinglePerson, personFrameKey, evaluateLocomotionGoal, trackLocomotionProgress } from '../../environment-interface/active-task.js'
+import type { EnvironmentTaskProgram, ActiveTaskState, ActiveTaskContinuation, EnvironmentTaskSteering, ImageRelativeTargetSighting } from '../../environment-interface/active-task.js'
+import { observeSinglePerson, personFrameKey, evaluateLocomotionGoal, trackLocomotionProgress, summarizeDepthSpatialClearance, IMAGE_RELATIVE_COAST_WINDOW_MS, IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS, IMAGE_RELATIVE_REACQUIRE_WINDOW_MS } from '../../environment-interface/active-task.js'
 import { environmentActionHasEnded } from '../../environment-interface/types.js'
 import type { EnvironmentAction, EnvironmentObservation, EnvironmentVisualFrame, EnvironmentLocomotionMeasurement } from '../../environment-interface/types.js'
 import type { EnvironmentTaskDecision } from '../../environment-interface/task-selection.js'
@@ -31,6 +31,28 @@ function cancelOwnedWork(context: NodeExecutionContext, input: Record<string, un
 function clearDeadline(state: ActiveTaskState, context: NodeExecutionContext) {
   if (state.deadlineEffectId) cancelOwnedWork(context, { deadlineEffectId: state.deadlineEffectId })
   delete state.deadlineEffectId; delete state.deadlineAt
+}
+
+function markInspectedTracks(state: ActiveTaskState, context: NodeExecutionContext, targetHint?: string, explicitTrackId?: string) {
+  const spatial = state.observation?.state?.spatialCuriosity
+  if (!spatial || !Array.isArray(spatial.trackedObjects)) return
+  const candidates = new Set<string>()
+  if (explicitTrackId?.trim()) candidates.add(explicitTrackId.trim())
+  const normalizedTarget = targetHint?.trim().toLowerCase()
+  if (normalizedTarget && Array.isArray(state.perception?.objects)) {
+    for (const obj of state.perception.objects) {
+      if (obj.trackId && obj.label.toLowerCase() === normalizedTarget) candidates.add(obj.trackId)
+    }
+  }
+  const uninspected = spatial.trackedObjects
+    .filter(item => item && item.inspected !== true && typeof item.trackId === 'string' && candidates.has(item.trackId))
+    .map(item => item.trackId)
+  if (!uninspected.length) return
+  context.graphExecution!.dispatch({ kind: 'coordinator_work', payload: {
+    type: 'generic', handler: 'environment.visual-read', resource: `environment-mark-inspected:${context.activeTaskSessionId}`,
+    source: 'environment', username: context.username, maxAttempts: 1, executionScope: 'independent',
+    input: { sessionId: context.activeTaskSessionId, vision: { operation: 'markInspected', trackIds: uninspected } },
+  } })
 }
 
 function releaseDepth(state: ActiveTaskState, context: NodeExecutionContext) {
@@ -508,6 +530,26 @@ export const environmentActiveTaskStepNode = defineNode({
         record(); return { state }
       }
       state.locomotion = { initial: state.locomotion?.initial ?? measurement!, latest: measurement!, reached: false }
+      const visualPos = measurement?.position
+      const visualPosValid = visualPos?.available === true && Number.isFinite(Date.parse(visualPos.observedAt))
+        && Date.parse(visualPos.observedAt) <= Date.now() && (!visualPos.expiresAt || Date.now() < Date.parse(visualPos.expiresAt))
+      const visualClearance = visualPosValid && (!requestedMotion?.direction || requestedMotion.direction === 'forward')
+        ? summarizeDepthSpatialClearance(visualPos)
+        : null
+      if (visualClearance && visualClearance.centerMetres < 0.30) {
+        const openSideMetres = visualClearance.openTurnDirection === 'left' ? visualClearance.leftMetres : visualClearance.rightMetres
+        if (openSideMetres >= 0.30) {
+          locomotionControls = { forward: 25, turn: visualClearance.openTurnDirection === 'left' ? 70 : -70 }
+          state.locomotion.progress = { clearance: visualClearance, obstacleAvoidanceTurn: visualClearance.openTurnDirection }
+        } else {
+          state.locomotion.incomplete = `Forward path blocked at ${visualClearance.centerMetres.toFixed(2)}m (left=${visualClearance.leftMetres.toFixed(2)}m, right=${visualClearance.rightMetres.toFixed(2)}m; suggestedTurn=${visualClearance.openTurnDirection})`
+          if (!state.motionId) { state.identificationError = state.locomotion.incomplete; state.done = true; state.objectiveComplete = false; record(); return { state } }
+          state.finishRequestedAt ??= Date.now()
+          updateMovement({ ...requestedMotion!, stride: undefined, rate: undefined, speed: 0,
+            ...(observation?.capabilities.locomotion?.lateral === true ? { lateral: 0 } : {}) }, null)
+          record(); return { state }
+        }
+      }
       if (!state.finishRequestedAt && camera.expiresAt) scheduleDeadline(Date.parse(camera.expiresAt))
     }
     if (goal && goal.kind !== 'visual') {
@@ -544,18 +586,25 @@ export const environmentActiveTaskStepNode = defineNode({
         }
         record(); return { state }
       }
+      const nowMs = Date.now()
       const measurement: EnvironmentLocomotionMeasurement = { ...state.locomotion?.latest, ...(observation?.state?.locomotionMeasurement as EnvironmentLocomotionMeasurement | undefined) }
+      let lastSeenTarget: ImageRelativeTargetSighting | undefined = state.locomotion?.lastSeenTarget
       if ((goal.kind === 'approach' || goal.kind === 'follow') && goal.proximity.kind === 'imageRelative') {
         const perception = state.perception
         const object = goal.target.trackId ? perception?.objects.find(object => object.trackId === goal.target.trackId) : undefined
         const matches = perception && recognitionImageAssociation({ robotId: perception.robotId, gatewayInstance: perception.gatewayInstance,
           epoch: perception.epoch, counter: perception.frameCounter }, [observation?.visual, ...(observation?.visuals ?? [])].filter((v): v is EnvironmentVisualFrame => Boolean(v)))
         if (perception && object?.box && (!goal.target.queryId || perception.queryId === goal.target.queryId)) {
+          const horizontalOffset = 0.5 - object.box.x - object.box.width / 2
           measurement.target = { available: true, source: 'visual-tracking', robotId: perception.robotId,
             referenceId: personFrameKey(perception), observedAt: perception.observedAt, expiresAt: perception.expiresAt,
             frameId: matches?.matchingVisualFrameIds[0] ?? personFrameKey(perception), trackId: object.trackId,
-            queryId: perception.queryId, boxHeight: object.box.height, horizontalOffset: 0.5 - object.box.x - object.box.width / 2,
+            queryId: perception.queryId, boxHeight: object.box.height, horizontalOffset,
             uncertaintyMetres: null }
+          const observedAtMs = Date.parse(perception.observedAt)
+          if (Number.isFinite(observedAtMs) && observedAtMs <= nowMs && (!perception.expiresAt || nowMs < Date.parse(perception.expiresAt))) {
+            lastSeenTarget = { observedAtMs, horizontalOffset, boxHeight: object.box.height }
+          }
         } else {
           measurement.target = { available: false, reason: 'Selected target is absent from current perception', source: 'visual-tracking',
             robotId: perception?.robotId ?? '', referenceId: perception ? personFrameKey(perception) : '',
@@ -564,15 +613,57 @@ export const environmentActiveTaskStepNode = defineNode({
         }
       }
       const initial = state.locomotion?.initial ?? measurement
-      const result = evaluateLocomotionGoal(goal, measurement, initial, Date.now(), requestedMotion?.gait)
+      let result = evaluateLocomotionGoal(goal, measurement, initial, nowMs, requestedMotion?.gait)
+      let recoveringTargetDropout = false
+      if (
+        (goal.kind === 'approach' || goal.kind === 'follow')
+        && goal.proximity.kind === 'imageRelative'
+        && measurement.target?.available === false
+        && state.motionId
+        && state.accepted
+        && !state.finishRequestedAt
+        && !state.locomotion?.incomplete
+        && lastSeenTarget
+      ) {
+        const dropoutMs = nowMs - lastSeenTarget.observedAtMs
+        const clearance = summarizeDepthSpatialClearance(measurement.position)
+        const forwardSafe = !clearance || clearance.centerMetres >= 0.30
+        if (dropoutMs >= 0 && dropoutMs <= IMAGE_RELATIVE_COAST_WINDOW_MS) {
+          recoveringTargetDropout = true
+          const coastTurn = Math.max(-100, Math.min(100, Math.round(lastSeenTarget.horizontalOffset * 100)))
+          result = {
+            reached: false,
+            forward: forwardSafe ? 35 : 0,
+            turn: coastTurn,
+            progress: { ...result.progress, targetCoasting: true, dropoutMs },
+          }
+          scheduleDeadline(lastSeenTarget.observedAtMs + IMAGE_RELATIVE_COAST_WINDOW_MS + 1)
+        } else if (dropoutMs > IMAGE_RELATIVE_COAST_WINDOW_MS && dropoutMs <= IMAGE_RELATIVE_REACQUIRE_WINDOW_MS) {
+          recoveringTargetDropout = true
+          const scanSign = lastSeenTarget.horizontalOffset < 0 ? -1 : 1
+          const scanTurn = dropoutMs <= IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS ? scanSign * 45 : -scanSign * 45
+          result = {
+            reached: false,
+            forward: 0,
+            turn: scanTurn,
+            progress: { ...result.progress, targetReacquiringScan: true, dropoutMs, scanTurn },
+          }
+          scheduleDeadline(
+            lastSeenTarget.observedAtMs
+            + (dropoutMs <= IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS ? IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS : IMAGE_RELATIVE_REACQUIRE_WINDOW_MS)
+            + 1,
+          )
+        }
+      }
       const measuredSource = goal.kind === 'distance' ? measurement.position : goal.kind === 'relativeTurn' ? measurement.yaw : measurement.target
-      if (!result.reason && !state.finishRequestedAt && measuredSource?.expiresAt) scheduleDeadline(Date.parse(measuredSource.expiresAt))
-      const stalled = state.motionId && state.accepted && !state.finishRequestedAt && !result.reached && !result.reason && !state.locomotion?.incomplete
-        ? trackLocomotionProgress(goal, result.progress, measurement, state.locomotion?.stall, Date.now())
+      if (!result.reason && !recoveringTargetDropout && !state.finishRequestedAt && measuredSource?.expiresAt) scheduleDeadline(Date.parse(measuredSource.expiresAt))
+      const stalled = state.motionId && state.accepted && !state.finishRequestedAt && !result.reached && !result.reason && !recoveringTargetDropout && !state.locomotion?.incomplete
+        ? trackLocomotionProgress(goal, result.progress, measurement, state.locomotion?.stall, nowMs)
         : { tracker: state.locomotion?.stall }
       state.locomotion = { initial, latest: measurement, reached: state.locomotion?.reached || result.reached,
         incomplete: state.locomotion?.incomplete ?? result.reason ?? stalled.stalledReason,
-        progress: result.progress, ...(stalled.tracker ? { stall: stalled.tracker } : {}) }
+        progress: result.progress, ...(stalled.tracker ? { stall: stalled.tracker } : {}),
+        ...(lastSeenTarget ? { lastSeenTarget } : {}) }
       locomotionControls = { forward: result.forward, turn: result.turn, lateral: result.lateral }
       if (state.locomotion.incomplete && !state.motionId) {
         state.identificationError = state.locomotion.incomplete; state.done = true; state.objectiveComplete = false; record(); return { state }
@@ -695,6 +786,7 @@ export const environmentActiveTaskWaitNode = defineNode({
     const phase = program.steps[state.stepIndex]
     if (phase?.kind === 'behavior' && phase.motion === null && state.identification) {
       state.visualCompletionSatisfied = state.identification.matchesTarget && state.identification.completionSatisfied
+      if (state.visualCompletionSatisfied) markInspectedTracks(state, context, phase.target, phase.steering?.trackId)
       if (state.stepIndex + 1 === program.steps.length) state.planningRequired = true
       return advance(JSON.stringify({ type: 'visual_observation', result: state.identification,
         frameIds: state.capturedFrameIds }))
@@ -890,8 +982,12 @@ export const environmentActiveTaskWaitNode = defineNode({
         if (feedback.type === 'accepted' || feedback.type === 'status') { state.accepted = true; return { state, continue: true } }
         if (state.action?.locomotionGoal && environmentActionHasEnded(feedback)) {
           state.evidence.push(JSON.stringify({ locomotionGoal: state.action.locomotionGoal, ...state.locomotion, termination: feedback }))
-          if (feedback.type === 'completed' && state.finishRequestedAt && state.locomotion?.reached && !state.locomotion.incomplete)
+          if (feedback.type === 'completed' && state.finishRequestedAt && state.locomotion?.reached && !state.locomotion.incomplete) {
+            if (state.action.locomotionGoal.kind === 'approach' && state.action.locomotionGoal.target.trackId) {
+              markInspectedTracks(state, context, undefined, state.action.locomotionGoal.target.trackId)
+            }
             return advance(feedback.message || 'Locomotion endpoint and gait termination recorded')
+          }
           if (state.locomotion?.incomplete || state.action.locomotionGoal.kind !== 'visual' && state.action.locomotionGoal.kind !== 'follow') {
             state.identificationError = state.locomotion?.incomplete ?? 'Gait ended without locomotion endpoint evidence'
             state.done = true; state.objectiveComplete = false; return { state, continue: true }

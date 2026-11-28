@@ -9,7 +9,7 @@ import type { EnvironmentObservation, EnvironmentVisualFrame } from '../../envir
 import { environmentContextBuilderNode } from './context-builder.node.js'
 import { environmentImageInputNode } from './image-input.node.js'
 import { buildEnvironmentSelectorEnvelope, buildEnvironmentSelectorJsonSchema } from '../../environment-interface/task-selection.js'
-import { getNodeSchema } from '../schemas.js'
+import { getNodeSchema } from '../index.js'
 import { validateSvelteFlowGraph } from '../../cognitive-graph-schema.js'
 
 const TEST_JPEG = 'data:image/jpeg;base64,/9j/2gAA/9k='
@@ -1089,4 +1089,40 @@ test('conversation context compacts locomotion telemetry and unrequested sensor 
     { name: 'happy', label: 'Warm smile' },
     { name: 'surprised', label: 'Wide-eyed surprise' },
   ])
+})
+
+test('prompt-distilled specialist mode strips static prompt and capabilityRules from 0.8B messages while preserving full planningMessages', async () => {
+  const obs = {
+    adapter: 'ainekio-bridge',
+    environmentId: 'studio',
+    sessionId: 'sess-distill',
+    timestamp: '2026-11-26T20:00:00Z',
+    capabilities: {
+      actions: ['move', 'stop', 'requestMotion'],
+      locomotion: { gaits: ['walk'], directions: ['fwd', 'stop'] },
+      expressionLibrary: [{ name: 'happy', label: 'Warm smile' }],
+    },
+    state: {},
+  } as unknown as EnvironmentObservation
+
+  const result = await environmentContextBuilderNode.execute(
+    {
+      userInstruction: 'Do a happy wiggle.',
+      observation: obs,
+      routingAnalysis: { needsAction: true, needsResponse: true, taskContext: ['environment'], conversationContext: [] },
+    },
+    { currentTime: '2026-11-26T20:00:01Z', promptDistilledSpecialist: true } as any,
+    { purpose: 'task', planningDelegation: true, systemPrompt: 'LONG STATIC SYSTEM PROMPT', specialistPrompt: 'Delegate visual tasks.' },
+  )
+
+  assert.equal(result.messages[0].content, 'Role: environment_task_specialist')
+  const distilledPayload = parseContext(result.messages[1].content as string)
+  assert.equal(distilledPayload.capabilityRules, undefined)
+  assert.equal(distilledPayload.currentEnvironment.capabilities.locomotion.programSteps, undefined)
+  assert.equal(distilledPayload.currentInstruction, 'Do a happy wiggle.')
+
+  assert.match(result.planningMessages[0].content as string, /LONG STATIC SYSTEM PROMPT/)
+  const fullPlanningPayload = parseContext(result.planningMessages[1].content as string)
+  assert.ok(fullPlanningPayload.capabilityRules !== undefined)
+  assert.ok(Array.isArray(fullPlanningPayload.currentEnvironment.capabilities.locomotion.programSteps))
 })

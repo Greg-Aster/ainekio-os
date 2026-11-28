@@ -83,7 +83,7 @@ export interface GraphExecutionState {
 }
 
 export interface ExecutionEvent {
-  type: 'node_start' | 'node_complete' | 'node_skip' | 'node_error' | 'node_reasoning' | 'graph_complete' | 'graph_error';
+  type: 'node_start' | 'node_complete' | 'node_skip' | 'node_error' | 'node_reasoning' | 'node_tool_call' | 'node_tool_result' | 'node_progress' | 'graph_complete' | 'graph_error';
   nodeId?: string;
   data?: any;
   timestamp: number;
@@ -306,11 +306,13 @@ async function executeNode(
 
   executionState.set(nodeId, state);
 
+  const iteration = typeof contextData._graphExecutorIteration === 'number' ? contextData._graphExecutorIteration : 1;
+
   if (eventHandler) {
     eventHandler({
       type: 'node_start',
       nodeId,
-      data: { nodeType },
+      data: { nodeType, iteration },
       timestamp: Date.now(),
     });
   }
@@ -358,7 +360,7 @@ async function executeNode(
       eventHandler({
         type: 'node_complete',
         nodeId,
-        data: { outputs, durationMs: duration },
+        data: { outputs, durationMs: duration, iteration },
         timestamp: Date.now(),
       });
 

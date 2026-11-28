@@ -10,10 +10,11 @@ function source(relativePath: string): string {
 
 test('Desire Agent is the sole public trigger and lifecycle admission owner', () => {
   const configured = JSON.parse(source('etc/agents.json')) as {
-    agents: Record<string, { handler?: string; type?: string }>
+    agents: Record<string, { handler?: string; type?: string; allowedModes?: string[] }>
   }
   assert.equal(configured.agents['desire-agent']?.handler, 'agent.desire-generator')
   assert.equal(configured.agents['desire-agent']?.type, 'manual')
+  assert.deepEqual(configured.agents['desire-agent']?.allowedModes, ['semi', 'full'])
   for (const removedId of [
     'desire-signal',
     'desire-generator',

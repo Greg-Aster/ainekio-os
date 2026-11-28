@@ -333,7 +333,7 @@ test('autonomy response delivery retains origin without manufacturing a human me
 test('failed operator runtime remains visible and reports its cause', async () => {
   const { writeRobotOperatorRuntimeState, readRobotOperatorRuntimeState, loadRobotOperatorConfig, robotOperatorChildGraph } = await import('../../robot-operator.js')
   const config = loadRobotOperatorConfig()
-  const ids = ['robot-autonomy-controller', 'robot-status', 'robot-goal-review', 'boredom-observer', 'boredom-movement', 'boredom-reflection'] as const
+  const ids = ['robot-autonomy-controller', 'robot-status', 'robot-goal-review'] as const
   const children = Object.fromEntries(ids.map(id => [id, { id, enabled: true, handler: `workflow.${id}`, graph: robotOperatorChildGraph(config, id) }])) as any
   writeRobotOperatorRuntimeState({ mode: 'full', lifecycle: 'failed', reason: 'Configured graph failed validation', children })
   assert.equal(readRobotOperatorRuntimeState()?.lifecycle, 'failed')
@@ -469,29 +469,36 @@ test('Goal Review outcome continue emits next-step continuation in Semi/Full and
   )
 })
 
-test('Observer capture replaces old trigger evidence through the actual handoff into both consumer contexts', async () => {
-  const observer = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/boredom-observer-mode.json', import.meta.url), 'utf8'))
+test('Controller camera capture replaces old trigger evidence through the actual handoff into both consumer contexts', async () => {
   const { environmentBridgeInputNode } = await import('../environment/bridge-input.node.js')
   const { environmentImageInputNode } = await import('../environment/image-input.node.js')
+  const { activeOperatorDispatchNode } = await import('./activation-dispatch.node.js')
   const frame = { id: 'new-capture', timestamp: '2026-10-08T18:01:00.000Z', dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
     metadata: { actionId: 'capture-1', robotId: 'p4', epoch: 2, counter: 22 } }
   const freshObservation = { ...observation, timestamp: frame.timestamp, visual: frame,
     feedback: [{ id: 'receipt', type: 'completed', actionId: 'capture-1', timestamp: frame.timestamp }] }
-  const nodes = new Map(observer.nodes.map((node: any) => [node.id, node]))
-  const results: Record<string, any> = { 'capture-result': { observation: freshObservation },
-    'decision-parser': { decision: plannerDecision }, 'robot-operator-input': { robotObserver },
-    execution: { context: { task: null } }, 'observation-status': { status: {} } }
-  const calls: Record<string, any> = { 'captured-observation': environmentBridgeInputNode.execute,
-    'image-input': environmentImageInputNode.execute,
-    'environment-dispatch': nodeRegistry.get('robot_operator_environment_dispatch')!.execute }
-  const context = { username: 'fixture', currentTime: frame.timestamp, environmentObservation: observation,
-    environmentObservationCurrent: false, robotOperatorContext: { robotObserver } }
-  for (const id of ['captured-observation', 'image-input', 'environment-dispatch']) {
-    const inputs = Object.fromEntries(observer.edges.filter((edge: any) => edge.target === id)
-      .map((edge: any) => [edge.targetHandle, results[edge.source]?.[edge.sourceHandle]]))
-    results[id] = await calls[id](inputs, context, (nodes.get(id) as any).data.properties)
+  fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'full' }))
+  let dispatchedPayload: any
+  await activeOperatorDispatchNode.execute({
+    assessment: {
+      executionId: 'assessment-1',
+      assessedAt: frame.timestamp,
+      mode: 'full',
+      updates: [{ operationId: 'robot-autonomy-executor', activation: 90, reason: plannerDecision.reason, instruction: plannerDecision.instruction, target: null }],
+    },
+    availableTasks: [{ id: 'robot-autonomy-executor', name: 'Executor', kind: 'environment-executor', handler: 'environment.observation', taskType: 'generic', priority: 'normal', tags: [] }],
+    observation: freshObservation,
+    observationCurrent: true,
+    frames: [frame],
+    currentVisualEvidence: true,
+    robotObserver,
+  }, { username: 'fixture', graphExecution: { dispatch: (effect: any) => { dispatchedPayload = effect.payload; return { effectId: 'eff-1' } } } as any }, {})
+  const handoff = {
+    environmentObservation: dispatchedPayload.input.observation,
+    environmentObservationCurrent: dispatchedPayload.input.observationCurrent,
+    robotOperatorContext: dispatchedPayload.input.robotOperatorContext,
   }
-  const handoff = results['environment-dispatch'].invocation.context
   assert.equal(handoff.environmentObservationCurrent, true)
   assert.equal(handoff.robotOperatorContext.currentVisualEvidence, true)
   assert.deepEqual(handoff.environmentObservation.visual, frame)
@@ -517,7 +524,6 @@ test('Observer capture replaces old trigger evidence through the actual handoff 
 
 test('input join preserves each source and producers replace inherited source-specific fields', async () => {
   const { environmentEventRequestNode, bodyEventDecisionNode } = await import('../environment/body-event.node.js')
-  const { robotOperatorEnvironmentDispatchNode } = await import('./environment-dispatch.node.js')
   const event = { kind: 'fixture-body-event', timestamp }
   const oldEvent = { instruction: 'An earlier event intention', reason: 'Earlier evidence', event }
   const inputs = { plannerDecision, robotObserver, memories: ['Preserved planner memory'],
@@ -539,11 +545,6 @@ test('input join preserves each source and producers replace inherited source-sp
     { environmentObservation: { ...observation, state: { bodyEvent: event } }, robotOperatorContext: inputs }, {})
   assert.equal(Object.hasOwn(eventRequest.invocation.context, 'robotOperatorContext'), true)
   assert.equal(eventRequest.invocation.context.robotOperatorContext, undefined)
-  const dispatch = await robotOperatorEnvironmentDispatchNode.execute({ decision: plannerDecision, observation, robotObserver },
-    { username: 'fixture', bodyEventDecision: oldEvent }, { graph: 'environment' })
-  assert.equal(dispatch.invocation.graph, 'environment')
-  assert.equal(Object.hasOwn(dispatch.invocation.context, 'bodyEventDecision'), true)
-  assert.equal(dispatch.invocation.context.bodyEventDecision, undefined)
 })
 
 test('body event decisions preserve null instructions only for no-action results', async () => {
@@ -568,7 +569,7 @@ test('body event decisions preserve null instructions only for no-action results
 })
 
 test('autonomy memory and inactivity ports are visible in the browser schema', async () => {
-  const { getNodeSchema } = await import('../schemas.js')
+  const { getNodeSchema } = await import('../index.js')
   const context = getNodeSchema('robot_autonomy_controller_context')!
   assert.ok(context.inputs.some(input => input.name === 'memoryContext'))
   assert.ok(getNodeSchema('active_operator_dispatch')!.outputs.some(output => output.name === 'inactiveReason'))

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { defineNode } from '../types.js'
 import { selectActivatedOperations, type ActivationAssessment } from '../../active-operator/activation.js'
 import type { RobotAutonomyTaskDescriptor } from './autonomy-task-options.js'
@@ -5,7 +6,12 @@ import type { TaskInput } from '../../queue/types.js'
 import { getTriggerConfigService } from '../../queue/trigger-config-service.js'
 import { buildDesireAgentTaskInput } from '../../queue/work-submission.js'
 import { getOperatorMode } from '../../active-operator/mode-controller.js'
-import { robotOperatorEnvironmentDispatchNode } from './environment-dispatch.node.js'
+import {
+  sanitizeEnvironmentBridgeObservation,
+  type EnvironmentObservation,
+  type EnvironmentVisualFrame,
+} from '../../environment-interface/index.js'
+import { parseRobotObserverCycle, type RobotObserverCycleMetadata } from '../../robot-operator.js'
 
 export const activeOperatorDispatchNode = defineNode({
   id: 'active_operator_dispatch', name: 'Request Activated Operations', category: 'operator',
@@ -60,21 +66,60 @@ export const activeOperatorDispatchNode = defineNode({
       }
       let innerEntry: any
       if (task.kind === 'environment-executor') {
-        const prepared = await robotOperatorEnvironmentDispatchNode.execute({ ...inputs,
-          decision: plannerDecision,
-          robotObserver: { ...inputs.robotObserver, cycleId },
-        }, context, { graph: 'environment' })
-        if (!prepared.invocation) throw new Error(`Active Operator intention could not be prepared: ${prepared.status}`)
-        const delegated = prepared.invocation.context
-        // Preserve the complete approved model output through the existing handoff.
-        delegated.robotOperatorContext.plannerDecision = plannerDecision
-        if (inputs.selectedContext) delegated.robotOperatorContext.selectedContext = inputs.selectedContext
-        input = { ...input, graph: prepared.invocation.graph, observation: delegated.environmentObservation,
-          observationCurrent: delegated.environmentObservationCurrent,
-          robotOperatorContext: delegated.robotOperatorContext }
-        innerEntry = prepared.innerEntry
-        innerEntry.content = `Intention: ${update.instruction}\n\nReason: ${update.reason}`
-        innerEntry.meta.plannerDecision = plannerDecision
+        const rawObs = inputs.observation as EnvironmentObservation | undefined
+        if (!rawObs?.sessionId) throw new Error('Active Operator intention could not be prepared: missing_observation_session')
+        const username = typeof context.username === 'string' ? context.username.trim() : ''
+        if (!username || username === 'system') throw new Error('Active Operator intention could not be prepared: missing_user_owner')
+        const graph = typeof context.robotOperatorEnvironmentGraph === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(context.robotOperatorEnvironmentGraph.trim())
+          ? context.robotOperatorEnvironmentGraph.trim()
+          : 'environment'
+        const parsedObserver = parseRobotObserverCycle({ ...inputs.robotObserver, cycleId })
+        const cycle: RobotObserverCycleMetadata = parsedObserver
+          ? { ...parsedObserver, graph }
+          : { cycleId: cycleId || `robot-operator-${randomUUID()}`, step: 1, triggerSource: 'autonomy', graph, requestedBy: 'robot-autonomy-controller' }
+        const frames = inputs.frames as EnvironmentVisualFrame[] | undefined
+        const nextObservation: EnvironmentObservation = sanitizeEnvironmentBridgeObservation({
+          ...rawObs,
+          ...(frames ? { visual: frames.at(-1), visuals: frames } : {}),
+          feedback: rawObs.feedback ?? [],
+          metadata: { ...(rawObs.metadata ?? {}), correlationId: cycle.cycleId },
+        })
+        const robotOperatorContext: Record<string, unknown> = {
+          robotObserver: cycle,
+          sourceObservationAt: rawObs.timestamp,
+          currentVisualEvidence: inputs.currentVisualEvidence === true,
+          sessionId: rawObs.sessionId,
+          plannerDecision,
+          ...(inputs.selectedContext ? { selectedContext: inputs.selectedContext } : {}),
+        }
+        input = {
+          ...input,
+          graph,
+          observation: nextObservation,
+          observationCurrent: inputs.observationCurrent === true,
+          robotOperatorContext,
+        }
+        innerEntry = {
+          role: 'reflection',
+          content: `Intention: ${update.instruction}\n\nReason: ${update.reason}`,
+          timestamp: assessment.assessedAt,
+          meta: {
+            source: 'autonomy',
+            dialogueSource: cycle.requestedBy,
+            tags: ['autonomy', 'autonomy-intention', 'inner', cycle.requestedBy],
+            agentId: cycle.requestedBy,
+            triggerSource: cycle.triggerSource,
+            cognitiveMode: context.cognitiveMode ?? 'environment',
+            sessionId: rawObs.sessionId,
+            executionId: context.graphExecution?.executionId ?? assessment.executionId,
+            correlationId: cycle.cycleId,
+            cycleId: cycle.cycleId,
+            step: cycle.step,
+            targetGraph: graph,
+            sourceObservationAt: rawObs.timestamp,
+            plannerDecision,
+          },
+        }
       } else {
         if (task.id === 'robot-status') {
           input.robotOperatorContext = {
@@ -89,18 +134,23 @@ export const activeOperatorDispatchNode = defineNode({
             tags: ['autonomy', 'autonomy-intention', 'inner'], plannerDecision } }
       }
       if (update.target?.kind === 'execution') {
-        context.graphExecution!.dispatch({ kind: 'execution_event', payload: {
-          executionId: update.target.executionId, kind: 'autonomy_trigger',
-          context: { userMessage: null, conversationInput: null, userMessageEntry: null,
-            sessionId: context.sessionId ?? null, memoryTimestamp: assessment.assessedAt,
-            ttsGeneration: null, idempotencyKey: null, replyToQuestionId: null, replyToContent: null,
-            replyToDesireId: null, replyToDesireTitle: null, desireContext: null,
-            environmentObservation: input.observation ?? null,
-            environmentObservationCurrent: input.observationCurrent === true,
-            robotOperatorContext: input.robotOperatorContext },
-        } })
-        innerEntries.push(innerEntry)
-        continue
+        const targetExecutionId = update.target.executionId
+        const liveTargets = context.graphExecution?.activeExecutions?.() as Array<{ executionId: string; canSteer?: boolean }> | undefined
+        const matchedTarget = liveTargets?.find(item => item.executionId === targetExecutionId)
+        if (!liveTargets || (matchedTarget && matchedTarget.canSteer !== false)) {
+          context.graphExecution!.dispatch({ kind: 'execution_event', payload: {
+            executionId: targetExecutionId, kind: 'autonomy_trigger',
+            context: { userMessage: null, conversationInput: null, userMessageEntry: null,
+              sessionId: context.sessionId ?? null, memoryTimestamp: assessment.assessedAt,
+              ttsGeneration: null, idempotencyKey: null, replyToQuestionId: null, replyToContent: null,
+              replyToDesireId: null, replyToDesireTitle: null, desireContext: null,
+              environmentObservation: input.observation ?? null,
+              environmentObservationCurrent: input.observationCurrent === true,
+              robotOperatorContext: input.robotOperatorContext },
+          } })
+          innerEntries.push(innerEntry)
+          continue
+        }
       }
       requests.push({ type: task.taskType as TaskInput['type'], handler: task.handler,
         executionScope: 'independent', source: 'autonomy', priority: task.priority, username: context.username!, cognitiveMode: 'environment',

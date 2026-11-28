@@ -180,6 +180,7 @@ export async function generateUserQuestion(
   const graphContext = {
     userId: username,
     username,
+    curiosityMode: 'outward' as const,
     allowMemoryWrites: true,
     cognitiveMode: 'agent' as const,
     ...(stableQuestionId ? {
