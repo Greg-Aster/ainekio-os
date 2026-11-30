@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "Ainekio OS: Local-First Cognitive Operating System, Durable Node Workflows & KV-Cached Embodied Autonomy"
+message: "If you use or reference Ainekio OS cognitive graphs, LoRA distillation pipelines, or embodied bridge architecture in academic or technical work, please cite this repository."
+type: software
+authors:
+  - family-names: Aster
+    given-names: Greg
+    email: greg@ainek.io
+version: 0.1.0
+date-released: "2026-11-29"
+url: "https://ainek.io/posts/ainekio-os/"
+repository-code: "https://github.com/Greg-Aster/ainekio-os"
+keywords:
+  - companion-robot
+  - local-ai
+  - cognitive-architecture
+  - episodic-memory
+  - embodied-ai
+  - llama-cpp
+  - lora
+  - robotics
+license: PolyForm-Noncommercial-1.0.0
