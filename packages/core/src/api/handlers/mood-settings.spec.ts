@@ -80,7 +80,7 @@ test('Mood settings reject unauthorized or invalid trigger updates before writin
     fs.writeFileSync(statePath, '{invalid', 'utf8')
 
     const failedPreflight = await handleUpdateMoodSettings(request(owner, { settings }))
-    assert.equal(failedPreflight.status, 400)
+    assert.equal(failedPreflight.status, 500)
     assert.equal(fs.existsSync(moodPath), false)
 
     fs.rmSync(statePath)

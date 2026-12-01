@@ -60,10 +60,7 @@ export * from './persona-facets';
 export * from './mood-settings';
 export * from './agent-process-runner';
 export * from './vector-index';
-// Embeddings - exclude isEmbeddingServiceAvailable (conflicts with model-router)
 export {
-  EmbeddingServiceError,
-  embedText,
   cosineSimilarity,
 } from './embeddings';
 export * from './locks';
@@ -130,7 +127,6 @@ export {
   MemoryPolicy,
 } from './memory-policy.js';
 export * from './trust-coupling';
-export * from './path-resolver';
 export {
   loadBufferForUser,
   type CanonicalBufferMode,
@@ -194,6 +190,7 @@ export type {
   Session as PersonaSession,
   SessionMetadata as PersonaSessionMetadata,
   SessionIndex,
+  PersonaSessionSummary,
 } from './persona/session-manager.js';
 export {
   startSession as startPersonaSession,
@@ -203,27 +200,19 @@ export {
   discardSession as discardPersonaSession,
   addQuestion,
   recordAnswer,
-  getSessionStats as getPersonaSessionStats,
+  withPersonaSessionLock,
+  readSessionSummary,
+  writeSessionSummary,
+  purgeAllSessions,
+  archiveSession,
+  assertValidPersonaSessionId,
 } from './persona/session-manager.js';
 export * from './persona/question-generator';
 export * from './persona/extractor';
 export * from './persona/merger';
 export * from './persona/cleanup';
 
-// Multi-user system (Phase 2)
-// Auth - rename User to AuthUser to avoid conflict with users.ts
-export type {
-  Cookies,
-  AuthenticatedUser,
-  User as AuthUser,
-} from './auth.js';
-export {
-  getAuthenticatedUser,
-  getUserPaths,
-  AuthRequiredError,
-} from './auth.js';
-
-export * from './context';  // DEPRECATED - will be removed
+export * from './context';
 export * from './config';
 export * from './runpod-config';
 export * from './safe-file';  // Atomic file writes with backup for data safety
@@ -427,7 +416,6 @@ export {
   // Types
   type OperatorMode,
   type ActiveOperatorConfig,
-  type EnvironmentalConditionSnapshot,
   loadActiveOperatorConfig,
   saveActiveOperatorConfig,
   updateActiveOperatorConfig,
@@ -435,10 +423,8 @@ export {
   ModeController,
   getModeController,
   getOperatorMode,
-  // Environmental triggers
-  extractEnvironmentalConditionSnapshot,
-  detectEnvironmentalConditionTrigger,
-  SEMI_ENVIRONMENTAL_DEBOUNCE_MS,
+  // Activation policy
+  resolveActivationBaseline,
 } from './active-operator/index.js';
 
 // Escalation backends (Big Brother mode - external LLM tool executors)
@@ -447,7 +433,7 @@ export * from './tool-executor-config.js';
 // Maintained inference and training defaults
 export * from './model-defaults.js';
 export * from './voice-service-manager.js';
-export { deliverTTSOutput, type TTSOutputDelivery } from './nodes/output/tts.node.js';
+export type { TTSOutputDelivery } from './nodes/output/tts.node.js';
 
 // Version
 export const VERSION = '0.1.0';

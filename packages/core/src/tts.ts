@@ -4,19 +4,21 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { ROOT, systemPaths, getProfilePaths } from './path-builder.js';
 import { getUserContext } from './context.js';
+import { storageClient } from './storage-client.js';
 import { audit } from './audit.js';
 import { PiperService } from './tts/providers/piper-service.js';
 import { createLogger } from './logger.js';
 const log = createLogger('tts');
 import { KokoroService } from './tts/providers/kokoro-service.js';
-import type { ITextToSpeechService, TTSConfig, CacheConfig, TTSSynthesizeOptions, TTSStatus } from './tts/interface.js';
+import type { ITextToSpeechService, TTSConfig, TTSProvider, CacheConfig, TTSSynthesizeOptions, TTSStatus } from './tts/interface.js';
 
 // Re-export types and utilities for external use
-export type { TTSConfig, CacheConfig, TTSSynthesizeOptions, TTSStatus };
+export type { TTSConfig, TTSProvider, CacheConfig, TTSSynthesizeOptions, TTSStatus };
 
 interface VoiceConfig {
   tts: TTSConfig;
@@ -24,18 +26,145 @@ interface VoiceConfig {
   [key: string]: any;
 }
 
+interface ProfileTarget {
+  profileUsername?: string;
+  profilePaths: ReturnType<typeof getProfilePaths> | null;
+}
+
+function isAuthenticatedProfileUsername(username?: string): username is string {
+  return Boolean(username && username !== 'anonymous' && username !== 'guest');
+}
+
+function resolveProfileTarget(explicitUsername?: string): ProfileTarget {
+  const userContext = getUserContext();
+  if (explicitUsername && explicitUsername !== 'anonymous') {
+    if (userContext?.profilePaths && explicitUsername === userContext.username) {
+      const profileUsername = userContext.activeProfile && userContext.role !== 'owner'
+        ? userContext.activeProfile
+        : userContext.username;
+      return {
+        profileUsername: isAuthenticatedProfileUsername(profileUsername) ? profileUsername : undefined,
+        profilePaths: userContext.profilePaths,
+      };
+    }
+    if (isAuthenticatedProfileUsername(explicitUsername)) {
+      return {
+        profileUsername: explicitUsername,
+        profilePaths: getProfilePaths(explicitUsername),
+      };
+    }
+    return { profileUsername: undefined, profilePaths: null };
+  }
+
+  if (userContext?.profilePaths) {
+    const profileUsername = userContext.activeProfile && userContext.role !== 'owner'
+      ? userContext.activeProfile
+      : userContext.username;
+    return {
+      profileUsername: isAuthenticatedProfileUsername(profileUsername) ? profileUsername : undefined,
+      profilePaths: userContext.profilePaths,
+    };
+  }
+
+  return { profileUsername: undefined, profilePaths: null };
+}
+
+function parseVoiceConfigDocument(raw: string, sourceLabel: string): Partial<VoiceConfig> {
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Expected a configuration object');
+    }
+    return parsed as Partial<VoiceConfig>;
+  } catch (error) {
+    throw new Error(`Invalid voice configuration at ${sourceLabel}: ${(error as Error).message}`, { cause: error });
+  }
+}
+
 /** Read an explicitly configured document; absence does not create defaults. */
 function readVoiceConfig(configPath: string): Partial<VoiceConfig> | null {
   if (!fs.existsSync(configPath)) return null;
   try {
-    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('Expected a configuration object');
-    }
-    return parsed;
+    return parseVoiceConfigDocument(fs.readFileSync(configPath, 'utf-8'), configPath);
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Invalid voice configuration')) {
+      throw error;
+    }
     throw new Error(`Invalid voice configuration at ${configPath}: ${(error as Error).message}`, { cause: error });
   }
+}
+
+function readProfileVoiceConfig(profileUsername: string): Partial<VoiceConfig> | null {
+  const read = storageClient.readSync({
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'voice.json',
+    username: profileUsername,
+    encoding: 'utf8',
+  });
+  if (!read.success) {
+    if (read.error?.startsWith('File not found:')) {
+      return null;
+    }
+    throw new Error(`Voice configuration unavailable for ${profileUsername}: ${read.error || 'Unknown storage error'}`);
+  }
+  return parseVoiceConfigDocument(
+    String(read.data ?? ''),
+    read.path || `profiles/${profileUsername}/etc/voice.json`,
+  );
+}
+
+function validateCustomVoicepackPath(candidatePath: string, voicepacksDir: string): string {
+  const allowedRoot = path.resolve(voicepacksDir);
+  const normalizedCandidate = path.resolve(candidatePath);
+
+  if (
+    !normalizedCandidate.startsWith(allowedRoot + path.sep)
+    || path.extname(normalizedCandidate).toLowerCase() !== '.pt'
+  ) {
+    throw new Error('SECURITY: Custom Kokoro voicepack path must be a .pt file inside the profile voicepacks directory.');
+  }
+
+  if (fs.existsSync(allowedRoot)) {
+    const realRoot = fs.realpathSync(allowedRoot);
+    let candidateExists = false;
+    try {
+      fs.lstatSync(normalizedCandidate);
+      candidateExists = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+
+    if (candidateExists) {
+      let realCandidate: string;
+      try {
+        realCandidate = fs.realpathSync(normalizedCandidate);
+      } catch {
+        throw new Error('SECURITY: Custom Kokoro voicepack path must be a .pt file inside the profile voicepacks directory.');
+      }
+      if (
+        !realCandidate.startsWith(realRoot + path.sep)
+        || path.extname(realCandidate).toLowerCase() !== '.pt'
+      ) {
+        throw new Error('SECURITY: Custom Kokoro voicepack path must be a .pt file inside the profile voicepacks directory.');
+      }
+      return realCandidate;
+    }
+
+    // Even before the file exists, ensure no existing parent symlink escapes voicepacksDir.
+    let parent = path.dirname(normalizedCandidate);
+    while (parent.startsWith(allowedRoot + path.sep) && !fs.existsSync(parent)) {
+      parent = path.dirname(parent);
+    }
+    if (fs.existsSync(parent)) {
+      const realParent = fs.realpathSync(parent);
+      if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
+        throw new Error('SECURITY: Custom Kokoro voicepack path must be a .pt file inside the profile voicepacks directory.');
+      }
+    }
+  }
+
+  return normalizedCandidate;
 }
 
 /**
@@ -44,11 +173,11 @@ function readVoiceConfig(configPath: string): Partial<VoiceConfig> | null {
  * Read fresh for each service so settings changes and profiles stay isolated.
  */
 function loadUserConfig(username?: string): VoiceConfig {
-  const userContext = getUserContext();
-  const userConfigPath = userContext?.profilePaths?.voiceConfig ||
-    (username && username !== 'anonymous' ? getProfilePaths(username).voiceConfig : null);
+  const target = resolveProfileTarget(username);
+  const userConfig = target.profileUsername
+    ? readProfileVoiceConfig(target.profileUsername)
+    : (target.profilePaths?.voiceConfig ? readVoiceConfig(target.profilePaths.voiceConfig) : null);
   const globalConfig = readVoiceConfig(path.join(systemPaths.etc, 'voice.json'));
-  const userConfig = userConfigPath ? readVoiceConfig(userConfigPath) : null;
   if (!globalConfig && !userConfig) {
     throw new Error('Voice configuration not found. Configure speech in Voice Settings for this profile.');
   }
@@ -64,6 +193,11 @@ function loadUserConfig(username?: string): VoiceConfig {
     const override = userConfig?.tts?.[provider];
     if (base || override) Object.assign(merged.tts, { [provider]: { ...base, ...override } });
   }
+  // Never allow an authenticated profile without an explicit cache directory to inherit
+  // the shared installation root voice-cache.
+  if (target.profilePaths && !userConfig?.cache?.directory && merged.cache && typeof merged.cache.enabled === 'boolean') {
+    merged.cache.directory = path.join(target.profilePaths.root, 'out', 'voice-cache');
+  }
   if (!merged.tts.provider || typeof merged.cache.enabled !== 'boolean'
     || typeof merged.cache.directory !== 'string' || !merged.cache.directory) {
     throw new Error('Voice configuration is incomplete. Configure speech and its cache in Voice Settings.');
@@ -73,19 +207,17 @@ function loadUserConfig(username?: string): VoiceConfig {
 
 /**
  * Resolve template variables in configuration paths
- * Handles {METAHUMAN_ROOT} and {PROFILE_DIR} based on user context
+ * Handles {METAHUMAN_ROOT} and {PROFILE_DIR} based on explicit username or user context
  */
 function resolveConfigPaths(rawConfig: VoiceConfig, username?: string): VoiceConfig {
   // Clone configuration before resolving profile-specific paths
   const resolved = JSON.parse(JSON.stringify(rawConfig));
+  const target = resolveProfileTarget(username);
 
-  // Get user context for profile-aware path resolution
-  const userContext = getUserContext();
-
-  log.debug(' resolveConfigPaths:', { username, userContext });
+  log.debug(' resolveConfigPaths:', { username, profileUsername: target.profileUsername });
 
   // Resolve template variables in paths
-  // IMPORTANT: Always use getProfilePaths which respects storage router configuration
+  // IMPORTANT: Always use profilePaths from target resolution (explicit username wins over ambient context)
   const resolvePath = (maybePath: string | undefined): string | undefined => {
     if (!maybePath) return maybePath;
 
@@ -94,13 +226,11 @@ function resolveConfigPaths(rawConfig: VoiceConfig, username?: string): VoiceCon
     // FIRST: Detect and fix hardcoded profile paths (legacy configs)
     // Pattern: /path/to/metahuman/profiles/{username}/... should use storage router
     const profilePathMatch = resolvedPath.match(/\/profiles\/([^/]+)\//);
-    if (profilePathMatch && username && username !== 'anonymous') {
-      // Extract the relative path after profiles/{username}/
+    if (profilePathMatch && target.profilePaths) {
       const relativePathMatch = resolvedPath.match(/\/profiles\/[^/]+\/(.+)/);
       if (relativePathMatch) {
         const relativePath = relativePathMatch[1];
-        const profilePaths = getProfilePaths(username);
-        resolvedPath = path.join(profilePaths.root, relativePath);
+        resolvedPath = path.join(target.profilePaths.root, relativePath);
         log.debug('Redirected hardcoded profile path to storage router:', {
           original: maybePath,
           resolved: resolvedPath
@@ -113,17 +243,9 @@ function resolveConfigPaths(rawConfig: VoiceConfig, username?: string): VoiceCon
     resolvedPath = resolvedPath.replace(/\{METAHUMAN_ROOT\}/g, ROOT);
 
     // Replace {PROFILE_DIR} with user-specific profile directory
-    // Uses storage router to resolve correct path (internal, external, or encrypted)
     if (resolvedPath.includes('{PROFILE_DIR}')) {
-      if (userContext?.profilePaths) {
-        // Prioritize context's profilePaths - this handles guests viewing other profiles correctly
-        // The context's profilePaths is already resolved to the correct profile (e.g., bitter-greg)
-        resolvedPath = resolvedPath.replace(/\{PROFILE_DIR\}/g, userContext.profilePaths.root);
-      } else if (username && username !== 'anonymous' && username !== 'guest') {
-        // Use getProfilePaths which respects storage router configuration
-        // Excludes 'guest' since guests should always have context-provided paths
-        const profilePaths = getProfilePaths(username);
-        resolvedPath = resolvedPath.replace(/\{PROFILE_DIR\}/g, profilePaths.root);
+      if (target.profilePaths) {
+        resolvedPath = resolvedPath.replace(/\{PROFILE_DIR\}/g, target.profilePaths.root);
       } else {
         // SECURITY: No silent fallback - throw error if no user context for profile paths
         // This prevents accidentally writing sensitive data to unencrypted locations
@@ -149,14 +271,46 @@ function resolveConfigPaths(rawConfig: VoiceConfig, username?: string): VoiceCon
     resolved.tts.piper.config = resolved.tts.piper.config ? resolvePath(resolved.tts.piper.config)! : '';
   }
 
-  // Resolve Kokoro paths
+  // Resolve Kokoro paths ONLY when custom voicepack is enabled
   if (resolved.tts?.kokoro) {
-    resolved.tts.kokoro.customVoicepackPath = resolvePath(resolved.tts.kokoro.customVoicepackPath)!;
+    if (resolved.tts.kokoro.useCustomVoicepack === true) {
+      if (!target.profilePaths) {
+        throw new Error(
+          'SECURITY: Cannot resolve custom Kokoro voicepack - no authenticated user context. ' +
+          'Voice files require user authentication to ensure proper storage routing.'
+        );
+      }
+      const resolvedVoicepack = resolvePath(resolved.tts.kokoro.customVoicepackPath);
+      if (!resolvedVoicepack) {
+        throw new Error('Custom Kokoro voicepack path is required when useCustomVoicepack is enabled.');
+      }
+      resolved.tts.kokoro.customVoicepackPath = validateCustomVoicepackPath(
+        resolvedVoicepack,
+        target.profilePaths.kokoroVoicepacks,
+      );
+    } else {
+      resolved.tts.kokoro.customVoicepackPath = '';
+    }
   }
 
-  // Resolve cache path (resolvePath handles hardcoded profile paths automatically)
+  // Resolve cache path and prevent authenticated profiles from sharing root out/voice-cache
   if (resolved.cache) {
-    resolved.cache.directory = resolvePath(resolved.cache.directory)!;
+    if (!target.profilePaths && resolved.cache.directory?.includes('{PROFILE_DIR}')) {
+      // Unauthenticated CLI synthesis (e.g. `mh kokoro test`) cannot target a
+      // user profile cache directory and must not fall back to a shared cache.
+      resolved.cache.enabled = false;
+      resolved.cache.directory = '';
+    } else {
+      let resolvedCacheDir = resolvePath(resolved.cache.directory)!;
+      const sharedRootCache = path.resolve(ROOT, 'out', 'voice-cache');
+      if (target.profilePaths && path.resolve(resolvedCacheDir) === sharedRootCache) {
+        resolvedCacheDir = path.join(target.profilePaths.root, 'out', 'voice-cache');
+      }
+      resolved.cache.directory = resolvedCacheDir;
+      if (target.profileUsername) {
+        resolved.cache.username = target.profileUsername;
+      }
+    }
   }
 
   return resolved;
@@ -177,26 +331,18 @@ function buildKokoroService(config: VoiceConfig): KokoroService {
  * robot delivery adapters.
  */
 export function createKokoroTTSService(username?: string): KokoroService {
-  const userContext = getUserContext();
-  const activeUsername = username || userContext?.username || 'anonymous';
-  return buildKokoroService(resolveConfigPaths(loadUserConfig(activeUsername), activeUsername));
+  return buildKokoroService(resolveConfigPaths(loadUserConfig(username), username));
 }
 
 /**
  * Create TTS service for specified provider
- * Uses current user context for profile-aware path resolution
+ * Uses explicit username when provided, otherwise falls back to current user context
  */
-export function createTTSService(provider?: TTSConfig['provider'], username?: string): ITextToSpeechService {
-  // Get user context if not explicitly provided
-  const userContext = getUserContext();
-  const activeUsername = username || userContext?.username || 'anonymous';
-
-
-  // Load user-specific config (with fallback to global) and resolve paths
-  const rawConfig = loadUserConfig(activeUsername);
-  const cfg = resolveConfigPaths(rawConfig, activeUsername);
+export function createTTSService(provider?: TTSProvider, username?: string): ITextToSpeechService {
+  // Load user-specific config (with installation defaults for omitted fields) and resolve paths
+  const rawConfig = loadUserConfig(username);
+  const cfg = resolveConfigPaths(rawConfig, username);
   const selectedProvider = provider || cfg.tts.provider;
-
 
   // Always create fresh service (no caching) to ensure per-user paths are respected
   let service: ITextToSpeechService;
@@ -223,7 +369,7 @@ export function createTTSService(provider?: TTSConfig['provider'], username?: st
  */
 export async function generateSpeech(
   text: string,
-  options?: TTSSynthesizeOptions & { provider?: TTSConfig['provider']; username?: string }
+  options?: TTSSynthesizeOptions & { provider?: TTSProvider; username?: string }
 ): Promise<Buffer> {
   const { provider, username, ...synthesizeOptions } = options || {};
 
@@ -235,19 +381,25 @@ export async function generateSpeech(
 /**
  * Get TTS status and configuration
  */
-export async function getTTSStatus(provider?: 'piper'): Promise<TTSStatus> {
-  const service = createTTSService(provider);
+export async function getTTSStatus(provider?: TTSProvider, username?: string): Promise<TTSStatus> {
+  const service = createTTSService(provider, username);
   return await service.getStatus();
 }
 
 /**
  * Clear TTS cache
  */
-export function clearTTSCache(provider?: 'piper'): void {
-  const service = createTTSService(provider);
+export function clearTTSCache(provider?: TTSProvider, username?: string): void {
+  const service = createTTSService(provider, username);
   if (service.clearCache) {
     service.clearCache();
   }
+}
+
+function createAbortError(message = 'TTS generation aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
 }
 
 /**
@@ -255,16 +407,19 @@ export function clearTTSCache(provider?: 'piper'): void {
  * Uses pitch-shifting and mixing for creepy dual-voice effect
  *
  * @param text - The text to convert to speech
- * @param voiceModels - Array of voice model paths (for Piper only)
+ * @param voiceModels - Array of voice model identifiers (for Piper only)
  * @param options - Optional parameters
  */
 export async function generateMultiVoiceSpeech(
   text: string,
   voiceModels: string[],
-  options?: TTSSynthesizeOptions & { provider?: 'piper' }
+  options?: TTSSynthesizeOptions & { provider?: 'piper'; username?: string }
 ): Promise<Buffer> {
   if (voiceModels.length === 0) {
     throw new Error('At least one voice model is required');
+  }
+  if (options?.signal?.aborted) {
+    throw createAbortError();
   }
 
   const startTime = Date.now();
@@ -282,15 +437,21 @@ export async function generateMultiVoiceSpeech(
   });
 
   try {
-    // Generate speech with the same voice
+    // Generate speech with the primary voice, forwarding username & signal
     const originalVoice = await generateSpeech(text, {
       ...options,
       voice: voiceModels[0],
-      provider: options?.provider || 'piper' // Multi-voice only works with Piper for now
+      provider: options?.provider || 'piper', // Multi-voice only works with Piper for now
     });
+    if (options?.signal?.aborted) {
+      throw createAbortError();
+    }
 
     // Create a pitch-shifted copy (-5 semitones = slightly deeper/demonic)
-    const pitchShiftedVoice = await pitchShiftAudio(originalVoice, -5);
+    const pitchShiftedVoice = await pitchShiftAudio(originalVoice, -5, options?.signal);
+    if (options?.signal?.aborted) {
+      throw createAbortError();
+    }
 
     // Mix the original and pitch-shifted voices together
     const mixedAudio = mixWAVBuffers([originalVoice, pitchShiftedVoice]);
@@ -314,6 +475,9 @@ export async function generateMultiVoiceSpeech(
 
     return mixedAudio;
   } catch (error) {
+    if ((error as Error)?.name === 'AbortError' || options?.signal?.aborted) {
+      throw (error as Error)?.name === 'AbortError' ? error : createAbortError();
+    }
     audit({
       level: 'error',
       category: 'action',
@@ -325,30 +489,95 @@ export async function generateMultiVoiceSpeech(
   }
 }
 
+async function runProcessWithAbort(
+  command: string,
+  args: string[],
+  signal?: AbortSignal,
+): Promise<{ stdout: string; stderr: string }> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let aborted = false;
+
+    const onAbort = () => {
+      aborted = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+    };
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    child.once('error', (error) => {
+      cleanup();
+      reject(error);
+    });
+
+    child.once('close', (code) => {
+      cleanup();
+      if (aborted || signal?.aborted) {
+        reject(createAbortError());
+        return;
+      }
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        reject(new Error(`${command} failed (code ${code})${stderr.trim() ? `: ${stderr.trim()}` : ''}`));
+      }
+    });
+  });
+}
+
 /**
  * Pitch-shift audio using ffmpeg
  * @param audioBuffer - Input WAV audio buffer
  * @param semitones - Number of semitones to shift (negative = lower, positive = higher)
+ * @param signal - Optional AbortSignal to cancel ffprobe/ffmpeg
  * @returns Pitch-shifted WAV audio buffer
  */
-async function pitchShiftAudio(audioBuffer: Buffer, semitones: number): Promise<Buffer> {
-  const { promisify } = await import('node:util');
-  const { unlink, writeFile } = await import('node:fs/promises');
-  const { tmpdir } = await import('node:os');
-  const tmpPath = await import('node:path');
+async function pitchShiftAudio(
+  audioBuffer: Buffer,
+  semitones: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
 
-  // Create temp files
-  const tempDir = tmpdir();
-  const inputFile = tmpPath.join(tempDir, `tts-input-${Date.now()}.wav`);
-  const outputFile = tmpPath.join(tempDir, `tts-output-${Date.now()}.wav`);
+  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mh-tts-shift-'));
+  await fs.promises.chmod(tempDir, 0o700);
+  const inputFile = path.join(tempDir, 'input.wav');
+  const outputFile = path.join(tempDir, 'output.wav');
 
   try {
-    // Write input buffer to temp file
-    await writeFile(inputFile, audioBuffer);
+    await fs.promises.writeFile(inputFile, audioBuffer, { mode: 0o600 });
 
     // Detect the actual sample rate from the input file
-    const sampleRate = await new Promise<number>((resolve, reject) => {
-      const ffprobe = spawn('ffprobe', [
+    const probe = await runProcessWithAbort(
+      'ffprobe',
+      [
         '-v',
         'error',
         '-select_streams',
@@ -358,18 +587,13 @@ async function pitchShiftAudio(audioBuffer: Buffer, semitones: number): Promise<
         '-of',
         'default=noprint_wrappers=1:nokey=1',
         inputFile,
-      ]);
-
-      let output = '';
-      ffprobe.stdout.on('data', (data) => {
-        output += data.toString();
-      });
-      ffprobe.on('close', (code) => {
-        if (code === 0) resolve(parseInt(output.trim(), 10));
-        else reject(new Error(`ffprobe failed with code ${code}`));
-      });
-      ffprobe.on('error', reject);
-    });
+      ],
+      signal,
+    );
+    const sampleRate = parseInt(probe.stdout.trim(), 10);
+    if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+      throw new Error(`ffprobe returned an invalid sample rate: ${probe.stdout.trim()}`);
+    }
 
     // Use ffmpeg to pitch-shift
     const pitchRatio = Math.pow(2, semitones / 12);
@@ -392,8 +616,9 @@ async function pitchShiftAudio(audioBuffer: Buffer, semitones: number): Promise<
     const newSampleRate = Math.round(sampleRate * pitchRatio);
     const audioFilter = `asetrate=${newSampleRate},${atempoFilters.join(',')}`;
 
-    await new Promise<void>((resolve, reject) => {
-      const ffmpeg = spawn('ffmpeg', [
+    await runProcessWithAbort(
+      'ffmpeg',
+      [
         '-i',
         inputFile,
         '-af',
@@ -402,78 +627,119 @@ async function pitchShiftAudio(audioBuffer: Buffer, semitones: number): Promise<
         sampleRate.toString(),
         '-y',
         outputFile,
-      ]);
+      ],
+      signal,
+    );
 
-      let stderr = '';
-      ffmpeg.stderr?.on('data', (data) => {
-        stderr += data.toString();
-      });
-
-      ffmpeg.on('close', (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`ffmpeg pitch-shift failed (code ${code}): ${stderr}`));
-      });
-
-      ffmpeg.on('error', reject);
-    });
-
-    // Read the pitch-shifted output
-    const { readFile } = await import('node:fs/promises');
-    const outputBuffer = await readFile(outputFile);
-
-    // Clean up temp files
-    await unlink(inputFile).catch(() => {});
-    await unlink(outputFile).catch(() => {});
-
-    return outputBuffer;
-  } catch (error) {
-    // Clean up on error
-    await unlink(inputFile).catch(() => {});
-    await unlink(outputFile).catch(() => {});
-    throw error;
+    return await fs.promises.readFile(outputFile);
+  } finally {
+    await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
+interface ParsedWavPcm {
+  channels: number;
+  sampleRate: number;
+  bitsPerSample: number;
+  data: Buffer;
+}
+
+function parseWavPcm(wav: Buffer): ParsedWavPcm {
+  if (
+    wav.length < 12
+    || wav.toString('ascii', 0, 4) !== 'RIFF'
+    || wav.toString('ascii', 8, 12) !== 'WAVE'
+  ) {
+    throw new Error('Invalid WAV buffer: missing RIFF/WAVE header');
+  }
+
+  let audioFormat: number | undefined;
+  let channels: number | undefined;
+  let sampleRate: number | undefined;
+  let bitsPerSample: number | undefined;
+  let data: Buffer | undefined;
+
+  for (let offset = 12; offset + 8 <= wav.length;) {
+    const chunkId = wav.toString('ascii', offset, offset + 4);
+    const chunkSize = wav.readUInt32LE(offset + 4);
+    const chunkStart = offset + 8;
+    const chunkEnd = chunkStart + chunkSize;
+    if (chunkEnd > wav.length) {
+      throw new Error(`Invalid WAV buffer: truncated "${chunkId}" chunk`);
+    }
+
+    if (chunkId === 'fmt ' && chunkSize >= 16) {
+      audioFormat = wav.readUInt16LE(chunkStart);
+      channels = wav.readUInt16LE(chunkStart + 2);
+      sampleRate = wav.readUInt32LE(chunkStart + 4);
+      bitsPerSample = wav.readUInt16LE(chunkStart + 14);
+    } else if (chunkId === 'data') {
+      data = wav.subarray(chunkStart, chunkEnd);
+    }
+
+    offset = chunkEnd + (chunkSize & 1);
+  }
+
+  if (
+    audioFormat !== 1
+    || !channels
+    || !sampleRate
+    || bitsPerSample !== 16
+    || !data
+  ) {
+    throw new Error('Unsupported WAV buffer: requires 16-bit PCM fmt and data chunks');
+  }
+
+  return { channels, sampleRate, bitsPerSample, data };
+}
+
 /**
- * Mix multiple WAV audio buffers together
- * Averages the samples from multiple WAV files
+ * Mix multiple WAV audio buffers together by parsing real RIFF fmt/data chunks
+ * and averaging 16-bit PCM samples.
  */
-function mixWAVBuffers(buffers: Buffer[]): Buffer {
+export function mixWAVBuffers(buffers: Buffer[]): Buffer {
   if (buffers.length === 0) throw new Error('No buffers to mix');
   if (buffers.length === 1) return buffers[0];
 
-  // WAV file structure: 44-byte header + audio data
-  const headerSize = 44;
+  const parsed = buffers.map(parseWavPcm);
+  const { channels, sampleRate, bitsPerSample } = parsed[0]!;
+  for (let index = 1; index < parsed.length; index += 1) {
+    const current = parsed[index]!;
+    if (current.channels !== channels || current.sampleRate !== sampleRate) {
+      throw new Error('Cannot mix WAV buffers with mismatched channels or sample rates');
+    }
+  }
 
-  // Use the first buffer's header as template
-  const header = buffers[0].subarray(0, headerSize);
-
-  // Find the shortest audio data length
-  const dataLengths = buffers.map((b) => b.length - headerSize);
-  const minDataLength = Math.min(...dataLengths);
-
-  // Mix the audio data (16-bit PCM samples)
+  const rawMinLength = Math.min(...parsed.map((item) => item.data.length));
+  const minDataLength = rawMinLength - (rawMinLength % 2);
   const mixedData = Buffer.alloc(minDataLength);
 
   for (let i = 0; i < minDataLength; i += 2) {
-    // Read 16-bit samples from each buffer
-    const samples = buffers.map((buf) => buf.readInt16LE(headerSize + i));
-
-    // Average the samples and clamp to prevent clipping
-    const mixed = samples.reduce((sum, s) => sum + s, 0) / samples.length;
+    let sum = 0;
+    for (const item of parsed) {
+      sum += item.data.readInt16LE(i);
+    }
+    const mixed = sum / parsed.length;
     const clamped = Math.max(-32768, Math.min(32767, Math.round(mixed)));
-
-    // Write mixed sample
     mixedData.writeInt16LE(clamped, i);
   }
 
-  // Create final buffer with header + mixed data
-  const result = Buffer.concat([header, mixedData]);
+  const blockAlign = channels * (bitsPerSample / 8);
+  const byteRate = sampleRate * blockAlign;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + mixedData.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(mixedData.length, 40);
 
-  // Update the data size in the header
-  const dataSize = mixedData.length;
-  result.writeUInt32LE(dataSize + 36, 4); // File size - 8
-  result.writeUInt32LE(dataSize, 40); // Data chunk size
-
-  return result;
+  return Buffer.concat([header, mixedData]);
 }

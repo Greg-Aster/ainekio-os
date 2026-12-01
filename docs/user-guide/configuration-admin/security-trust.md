@@ -36,9 +36,11 @@ state restricts the system to Emulation; wetware-deceased state disables Dual.
 ## Trust levels
 
 Trust controls which skills and autonomous actions may proceed, require
-approval, or remain blocked. Profile `trust-coupling.json` may map a cognitive
-mode to a trust level. The security-policy and skill-execution owners make the
-final decision; changing a UI label does not grant authority.
+approval, or remain blocked. Profile `trust-coupling.json` and
+`persona/decision-rules.json` resolve strictly through the encryption-aware
+storage client (failing closed when a profile is locked, with no fallback to
+shared `etc/`). The security-policy, graph `auth_check`, and skill-execution
+owners make the final decision; changing a UI label does not grant authority.
 
 Use conservative trust first. Increase autonomy only after reviewing successful
 audit evidence for the exact capability.
@@ -72,7 +74,7 @@ changing them.
 
 ## Operational checks
 
-- Run `pnpm validate:security-routes` after changing routes or policy.
+- Run `pnpm validate:security-routes` after changing routes or policy (AST-validates both literal and pattern routes in `router.ts`).
 - Run focused security-policy and session tests after changing authorization.
 - Review audit records for denied as well as successful sensitive actions.
 - Verify the actual profile path and user context when diagnosing access.

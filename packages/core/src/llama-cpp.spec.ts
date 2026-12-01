@@ -26,8 +26,8 @@ const { setAuditEnabled } = await import('./audit.js')
 const { OllamaClient } = await import('./ollama.js')
 setAuditEnabled(false)
 const { eventBus } = await import('./infrastructure/event-bus/client.js')
-const { callLlamaCpp, embedWithLlamaCpp, getLlamaCppStatus, DEFAULT_LLAMA_CPP_CONFIG } = await import('./providers/llama-cpp.js')
-const { saveBackendConfig, loadBackendConfig, getBackendStatus, ensureBackendRunning, startAssignedModelServices } = await import('./llm-backend.js')
+const { callLlamaCpp, clearLlamaCppCaches, embedWithLlamaCpp, getLlamaCppStatus, DEFAULT_LLAMA_CPP_CONFIG } = await import('./providers/llama-cpp.js')
+const { saveBackendConfig, loadBackendConfig, getBackendStatus, ensureBackendRunning, startAssignedModelServices, getLoadedModelContextSize } = await import('./llm-backend.js')
 const { resolveModel, resolveModelById, resolveModelForCognitiveMode, invalidateModelCache, MODEL_ROLES } = await import('./model-resolver.js')
 const { getProfilePaths } = await import('./path-builder.js')
 const { callProvider } = await import('./providers/bridge.js')
@@ -66,7 +66,7 @@ beforeEach(() => {
   })
 })
 afterEach(() => {
-  globalThis.fetch = fetchOriginal; rawHandler = undefined; mock.restoreAll()
+  globalThis.fetch = fetchOriginal; rawHandler = undefined; mock.restoreAll(); clearLlamaCppCaches()
   assert.equal(ollamaStartAttempts, 0, 'Serving readiness must be supplied by this test fixture')
 })
 after(async () => {
@@ -188,6 +188,7 @@ test('inference has no provider deadline and retains caller cancellation', async
 
 test('native response aliases must match the advertised selected deployment', async () => {
   for (const advertised of [true, false]) {
+    clearLlamaCppCaches()
     respond = async url => new URL(String(url)).pathname === '/v1/models'
       ? Response.json({ data: [{ id: 'canonical-name', aliases: advertised ? [config.model] : ['another-model'] }] })
       : Response.json({ ...success, model: 'canonical-name' })
@@ -553,9 +554,8 @@ test('graph Reasoning overrides model defaults per call and preserves prompts an
   }))
   const { ModelRouterNode } = await import('./nodes/llm/model-router.node.js')
   const { environmentConversationNode } = await import('./nodes/environment/conversation.node.js')
-  const { environmentTaskPlannerNode } = await import('./nodes/environment/task-planner.node.js')
   const { getNodeSchema } = await import('./nodes/index.js')
-  for (const node of [ModelRouterNode, environmentConversationNode, environmentTaskPlannerNode]) {
+  for (const node of [ModelRouterNode, environmentConversationNode]) {
     assert.equal(node.propertySchemas?.enableThinking?.type, 'boolean')
     assert.equal(node.properties?.enableThinking, false)
     assert.deepEqual(getNodeSchema(node.id)?.propertySchemas?.enableThinking, node.propertySchemas?.enableThinking)
@@ -567,7 +567,8 @@ test('graph Reasoning overrides model defaults per call and preserves prompts an
     assert.equal(request.chat_template_kwargs.enable_thinking, flag === true)
     assert.deepEqual(request.messages, messages)
     assert.equal(result.response, 'OK', 'Reasoning stays separate from the final answer')
-    assert.equal(JSON.stringify(result).includes('Reason'), false)
+    assert.equal(result.response.includes('Reason'), false)
+    assert.equal(result.thinking, 'Reason')
   }
 })
 
@@ -860,4 +861,209 @@ with open(${JSON.stringify(launches)}, 'a') as output: output.write(json.dumps(s
     assert.deepEqual(read().map(args => JSON.parse(args[1])[0].model),
       [users[0].username, users[1].username, users[0].username])
   } finally { dispose(); selectAuthenticatedSession(null); fs.writeFileSync(launcher, saved) }
+})
+
+test('native OpenAI tool-calling accepts empty content with tool_calls, reasoning_content, timings.cache_n, and role tool multimodal deltas', async () => {
+  const { callLLM, normalizeProviderReasoningResponse } = await import('./model-router.js')
+  const { inspectProviderMessages, DEFAULT_PROVIDER_IMAGE_POLICY } = await import('./providers/types.js')
+  const tools = [{
+    type: 'function' as const,
+    function: {
+      name: 'sense_environment',
+      description: 'Capture a photo or query visual detections.',
+      parameters: { type: 'object', properties: { capture_photo: { type: 'boolean' } } },
+    },
+  }]
+  const toolCalls = [{
+    id: 'call_sense_1',
+    type: 'function' as const,
+    function: { name: 'sense_environment', arguments: '{"capture_photo":true}' },
+  }]
+  const loopMessages = [
+    { role: 'system' as const, content: 'Companion system prompt.' },
+    { role: 'user' as const, content: 'Find my keys' },
+    { role: 'assistant' as const, content: null, reasoning_content: 'Scan sector 0 first.', tool_calls: toolCalls },
+    {
+      role: 'tool' as const,
+      tool_call_id: 'call_sense_1',
+      content: [
+        { type: 'text' as const, text: '{"frame_id":"f_1","detections":[]}' },
+        { type: 'image_url' as const, image_url: { url: 'data:image/jpeg;base64,/9j/2Q==' } },
+      ],
+    },
+  ]
+  const inspected = inspectProviderMessages(loopMessages, DEFAULT_PROVIDER_IMAGE_POLICY)
+  assert.equal(inspected.imageCount, 1)
+  assert.throws(
+    () => inspectProviderMessages([{ role: 'tool', content: 'missing id' }], DEFAULT_PROVIDER_IMAGE_POLICY),
+    /tool_call_id/,
+  )
+  assert.throws(
+    () => inspectProviderMessages([{ role: 'assistant', content: null }], DEFAULT_PROVIDER_IMAGE_POLICY),
+    /Message content must be text/,
+  )
+
+  const seenBodies: any[] = []
+  respond = async (url, init) => {
+    const pathname = new URL(String(url)).pathname
+    assert.equal(pathname, '/v1/chat/completions')
+    const body = JSON.parse(String(init?.body))
+    seenBodies.push(body)
+    return Response.json({
+      model: config.model,
+      choices: [{
+        finish_reason: 'tool_calls',
+        message: {
+          role: 'assistant',
+          content: '',
+          reasoning_content: 'Need to turn left 90 degrees to inspect sector 2.',
+          tool_calls: [{ id: 'call_move_2', type: 'function', function: { name: 'move_body', arguments: '{"mode":"relative_turn","degrees":90}' } }],
+        },
+      }],
+      usage: { prompt_tokens: 1200, completion_tokens: 45, total_tokens: 1245 },
+      timings: { cache_n: 1140, prompt_n: 60, prompt_ms: 98.5, predicted_n: 45, predicted_ms: 610.2 },
+    })
+  }
+
+  const direct = await callLlamaCpp(config, loopMessages, {
+    tools,
+    toolChoice: 'auto',
+    parallelToolCalls: true,
+    cachePrompt: true,
+    idSlot: 0,
+    format: 'json',
+    jsonSchema: { type: 'object' },
+  })
+  assert.equal(direct.content, '')
+  assert.equal(direct.thinking, 'Need to turn left 90 degrees to inspect sector 2.')
+  assert.equal(direct.finishReason, 'tool_calls')
+  assert.deepEqual(direct.toolCalls, [{
+    id: 'call_move_2',
+    type: 'function',
+    function: { name: 'move_body', arguments: '{"mode":"relative_turn","degrees":90}' },
+  }])
+  assert.deepEqual(direct.timings, {
+    cacheN: 1140,
+    promptN: 60,
+    promptMs: 98.5,
+    predictedN: 45,
+    predictedMs: 610.2,
+  })
+  assert.deepEqual(seenBodies[0].tools, tools)
+  assert.equal(seenBodies[0].tool_choice, 'auto')
+  assert.equal(seenBodies[0].parallel_tool_calls, true)
+  assert.equal(seenBodies[0].cache_prompt, true)
+  assert.equal(seenBodies[0].id_slot, 0)
+  assert.equal(Object.hasOwn(seenBodies[0], 'response_format'), false, 'response_format must not conflict with tools')
+
+  // Verify model-router does NOT fabricate [Response incomplete...] when toolCalls are present,
+  // and populates cached=true from timings.cacheN > 0.
+  assert.deepEqual(
+    normalizeProviderReasoningResponse({ content: '', thinking: 'Thinking only', toolCalls }),
+    { thinking: 'Thinking only', stripped: '' },
+  )
+  assert.deepEqual(
+    normalizeProviderReasoningResponse({ content: '', thinking: 'Thinking only' }),
+    { thinking: 'Thinking only', stripped: '[Response incomplete - thinking exceeded token limit]' },
+  )
+
+  const profile = getProfilePaths('tool-loop-fixture')
+  fs.mkdirSync(profile.etc, { recursive: true })
+  fs.writeFileSync(path.join(profile.etc, 'models.json'), JSON.stringify({
+    version: '1.0.0',
+    description: 'Tool loop fixture',
+    defaults: { planner: 'vision-loop' },
+    models: {
+      'vision-loop': {
+        provider: 'llama-cpp',
+        model: config.model,
+        roles: ['planner'],
+        capabilities: ['text', 'image'],
+        options: { endpoint: config.endpoint, enableThinking: true },
+      },
+    },
+  }))
+  invalidateModelCache()
+  const routed = await callLLM({
+    role: 'planner',
+    userId: 'tool-loop-fixture',
+    messages: loopMessages,
+    options: { tools, toolChoice: 'auto', parallelToolCalls: false, cachePrompt: true, idSlot: 0 },
+  })
+  assert.equal(routed.content, '')
+  assert.equal(routed.thinking, 'Need to turn left 90 degrees to inspect sector 2.')
+  assert.equal(routed.cached, true)
+  assert.equal(routed.finishReason, 'tool_calls')
+  assert.equal(routed.toolCalls?.length, 1)
+  assert.equal(routed.timings?.cacheN, 1140)
+})
+
+test('caches /lora-adapters per (endpoint, model) with error/miss invalidation and caches case-insensitive /v1/models aliases', async () => {
+  let adapterLookups = 0
+  let modelLookups = 0
+  let failCompletions = false
+  respond = async (url, init) => {
+    const pathname = new URL(String(url)).pathname
+    if (pathname === '/lora-adapters') {
+      adapterLookups++
+      return Response.json([{ id: 3, path: '/models/triage.gguf', scale: 0 }])
+    }
+    if (pathname === '/v1/models') {
+      modelLookups++
+      return Response.json({
+        data: [
+          { id: 'qwen3.5:9B', aliases: ['qwen3.5:9b'], status: { value: 'loaded' } },
+          { id: 'unloaded-model', status: { value: 'unloaded' } },
+        ],
+      })
+    }
+    if (pathname === '/props') {
+      const requested = new URL(String(url)).searchParams.get('model')
+      if (requested === 'unloaded-model') throw new Error('Must not query /props for an unloaded model')
+      return Response.json({ default_generation_settings: { n_ctx: 16384 } })
+    }
+    if (pathname === '/v1/chat/completions') {
+      if (failCompletions) return new Response('transient backend failure', { status: 500 })
+      const body = JSON.parse(String(init?.body))
+      return Response.json({
+        ...success,
+        model: body.model === 'qwen3.5:9b' ? 'qwen3.5:9B' : body.model,
+      })
+    }
+    throw new Error(`Unexpected route: ${pathname}`)
+  }
+
+  // Case-insensitive alias verification (qwen3.5:9b vs qwen3.5:9B) caches after 1 /v1/models lookup.
+  const aliasConfig = { ...config, model: 'qwen3.5:9b' }
+  for (let i = 0; i < 3; i++) {
+    const res = await callLlamaCpp(aliasConfig, messages)
+    assert.equal(res.model, 'qwen3.5:9b')
+  }
+  assert.equal(modelLookups, 1, 'Repeated qwen3.5:9b vs qwen3.5:9B calls must not re-query /v1/models')
+
+  // LoRA adapter discovery caches across calls and refreshes on completion error or missing adapter.
+  for (let i = 0; i < 3; i++) {
+    await callLlamaCpp(config, messages, { lora: [{ path: '/models/triage.gguf', scale: 1 }] })
+  }
+  assert.equal(adapterLookups, 1, 'Repeated LoRA calls for the same (endpoint, model) must reuse cached adapter IDs')
+
+  failCompletions = true
+  await assert.rejects(
+    callLlamaCpp(config, messages, { lora: [{ path: '/models/triage.gguf', scale: 1 }] }),
+    /HTTP 500/,
+  )
+  failCompletions = false
+  await callLlamaCpp(config, messages, { lora: [{ path: '/models/triage.gguf', scale: 1 }] })
+  assert.equal(adapterLookups, 2, 'Transport error must invalidate cached LoRA adapter IDs')
+
+  await assert.rejects(
+    callLlamaCpp(config, messages, { lora: [{ path: '/models/not-present.gguf', scale: 1 }] }),
+    /not loaded/,
+  )
+  assert.equal(adapterLookups, 3, 'Missing adapter path must trigger a fresh /lora-adapters check')
+
+  // getLoadedModelContextSize queries /props only for loaded models and never wakes unloaded presets.
+  assert.equal(await getLoadedModelContextSize(config.endpoint, 'qwen3.5:9b'), 16384)
+  assert.equal(await getLoadedModelContextSize(config.endpoint, 'unloaded-model'), null)
+  assert.equal(await getLoadedModelContextSize(config.endpoint, 'unknown-model'), null)
 })

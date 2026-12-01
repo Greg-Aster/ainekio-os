@@ -7,8 +7,6 @@ export type EnvironmentActionType =
   | 'captureImage'
   | 'requestMotion'
   | 'faceExpression'
-  | 'inspect'
-  | 'visualApproach'
   | 'speak'
   | 'sendText';
 
@@ -64,67 +62,6 @@ export interface EnvironmentNormalizedBox {
   height: number;
 }
 
-/** Generic, frame-bound target selected from current visual evidence. */
-export interface EnvironmentVisualTargetSpecification {
-  version: 1;
-  targetId: string;
-  frameId: string;
-  frameTimestamp: string;
-  box: EnvironmentNormalizedBox;
-  confidence: number;
-  description?: string;
-  /** Monocular stop heuristic, not a metric distance estimate. */
-  stopBoxHeight?: number;
-}
-
-/**
- * Frame-bound request for adapter-owned target acquisition. Cognition names
- * what to inspect; perception owns localization and physical target identity.
- */
-export interface EnvironmentVisualInspectionTarget {
-  version: 1;
-  /** Request identity carried through active-view progress and completion. */
-  targetId: string;
-  frameId: string;
-  frameTimestamp: string;
-  query: string;
-  /** Optional detector evidence; never required or invented by the LLM. */
-  seedBox?: EnvironmentNormalizedBox;
-  seedConfidence?: number;
-}
-
-export type EnvironmentActiveViewSkill = 'inspect' | 'visualApproach';
-
-export type EnvironmentActiveViewStatus =
-  | 'acquiring'
-  | 'tracking'
-  | 'improving_view'
-  | 'reacquiring'
-  | 'verifying'
-  | 'progress'
-  | 'reached'
-  | 'lost'
-  | 'blocked'
-  | 'stuck'
-  | 'stopped'
-  | 'failed';
-
-export interface EnvironmentActiveViewProgress {
-  version: 1;
-  skill: EnvironmentActiveViewSkill;
-  targetId: string;
-  frameId: string;
-  timestamp: string;
-  status: EnvironmentActiveViewStatus;
-  step: number;
-  confidence: number;
-  progress: number;
-  box?: EnvironmentNormalizedBox;
-  pathConfidence?: number;
-  obstruction?: number;
-  reason: string;
-}
-
 export interface EnvironmentCapabilities {
   locomotion?: { commands: string[]; goalKinds: EnvironmentLocomotionGoal['kind'][]; lateral?: boolean };
   actions: EnvironmentActionType[];
@@ -139,21 +76,6 @@ export interface EnvironmentCapabilities {
   map?: boolean;
   /** True only when the adapter provides target-aware path planning and obstacle handling. */
   navigation?: boolean;
-  /** Local target tracking and view-improvement loop, when inspect is advertised. */
-  activeView?: {
-    maxSteps: number;
-    maxFrameAgeMs: number;
-    minimumConfidence: number;
-    reacquisitionLimit: number;
-  };
-  /** Bounded camera-feedback controller truth, when visualApproach is advertised. */
-  visualApproach?: {
-    maxSteps: number;
-    maxFrameAgeMs: number;
-    minimumConfidence: number;
-    minimumPathConfidence: number;
-    noProgressLimit: number;
-  };
 }
 
 export interface EnvironmentTextEvent {
@@ -384,8 +306,6 @@ export interface EnvironmentAction {
   amount?: number;
   durationMs?: number;
   target?: string;
-  inspectionTarget?: EnvironmentVisualInspectionTarget;
-  visualTarget?: EnvironmentVisualTargetSpecification;
   speechArtifactId?: string;
   speechDurationMs?: number;
   timing?: EnvironmentActionTiming;

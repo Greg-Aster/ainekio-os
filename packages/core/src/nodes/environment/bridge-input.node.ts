@@ -5,6 +5,7 @@ import {
   getLatestEnvironmentObservation,
   getEnvironmentPerception,
   projectCurrentEnvironmentPerception,
+  resolveEnvironmentSessionId,
   sanitizeEnvironmentBridgeObservation,
   summarizeEnvironmentBridgeState,
 } from '../../environment-interface/index.js';
@@ -197,10 +198,17 @@ export const environmentBridgeInputNode = defineNode({
   async execute(inputs, context, properties) {
     const inputSessionId = typeof inputs.sessionId === 'string' ? inputs.sessionId.trim() : '';
     const propertySessionId = typeof properties?.sessionId === 'string' ? properties.sessionId.trim() : '';
-    const requestedSessionId = inputSessionId || propertySessionId || undefined;
+    const bridgeSummary = summarizeEnvironmentBridgeState();
+    const diagnosticsSnapshot = getEnvironmentBridgeDiagnosticsSnapshot();
     const supplied = isRecord(inputs.observation ?? context.environmentObservation)
       ? (inputs.observation ?? context.environmentObservation) as unknown as EnvironmentObservation
       : null;
+    const resolvedInputSessionId = inputSessionId
+      ? (supplied?.sessionId === inputSessionId
+          ? inputSessionId
+          : resolveEnvironmentSessionId(inputSessionId, { fallbackToConnected: !propertySessionId }))
+      : '';
+    const requestedSessionId = resolvedInputSessionId || propertySessionId || undefined;
     const suppliedForSession = supplied && (!requestedSessionId || supplied.sessionId === requestedSessionId)
       ? supplied
       : null;
@@ -210,8 +218,6 @@ export const environmentBridgeInputNode = defineNode({
     const sourceObservation: EnvironmentObservation | null = suppliedForSession
       ?? getLatestEnvironmentObservation(requestedSessionId)
       ?? null;
-    const bridgeSummary = summarizeEnvironmentBridgeState();
-    const diagnosticsSnapshot = getEnvironmentBridgeDiagnosticsSnapshot();
     const effectiveSessionId = sourceObservation?.sessionId
       ?? requestedSessionId
       ?? diagnosticsSnapshot.sessions[0]?.sessionId

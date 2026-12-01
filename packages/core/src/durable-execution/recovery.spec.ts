@@ -175,9 +175,6 @@ test('physical queue copies are released only after the body result is recorded,
 
 test('recovery resolves restored disconnected camera reads through their original workflow receipt once', async () => {
   const { subscribeEnvironmentActions, writeEnvironmentBridgeState } = await import('../environment-interface/store.js')
-  const graphPath = path.join(root, 'etc/cognitive-graphs/system-event.json')
-  fs.mkdirSync(path.dirname(graphPath), { recursive: true })
-  fs.copyFileSync(new URL('../../../../etc/cognitive-graphs/system-event.json', import.meta.url), graphPath)
   writeEnvironmentBridgeState({ enabled: true, updatedAt: new Date().toISOString(), sessions: {}, feedback: [] })
   for (const claimed of [false, true]) {
     const username = `restored-camera-${claimed}`
@@ -365,7 +362,6 @@ test('recovery retires satisfied queued resumes without claiming model capacity 
   } })
   try {
     const record = store.create(username, definition)
-    const lease = store.claim(record.executionId, definition)
     const first = store.deliverEvent(record.executionId, { eventId: 'result', kind: 'physical_result', payload: {} })
     const second = store.deliverEvent(record.executionId, { eventId: 'observation', kind: 'observation_received', payload: {} })
     const wakes = store.pendingDispatches().map(effect => {
@@ -373,6 +369,7 @@ test('recovery retires satisfied queued resumes without claiming model capacity 
       store.acknowledgeAdmission(effect.effectId, task.id)
       return task
     })
+    const lease = store.claim(record.executionId, definition)
     const saver = new ExecutionCheckpointer(store, lease)
     const config = await saver.put({ configurable: { thread_id: record.executionId } }, {
       v: 4, id: randomUUID(), ts: new Date().toISOString(), channel_versions: {}, versions_seen: {},
@@ -672,13 +669,13 @@ test('obsolete unstarted wakeups retire while accepted invocations remain resuma
       const store = openExecutionStore('obsolete-wake')
       try {
         const record = store.create('obsolete-wake', definition)
-        let lease = store.claim(record.executionId, definition)
         const event = store.deliverEvent(record.executionId, {
           eventId: randomUUID(), kind: 'observation_received', payload: { observed: true },
         })
         const effectId = `${record.executionId}:resume:${event.eventId}`
         const task = manager.enqueue(executionWorkInput(store, store.dispatch(effectId)))
         store.acknowledgeAdmission(effectId, task.id)
+        let lease = store.claim(record.executionId, definition)
         if (phase === 'accepted') {
           assert.throws(() => store.acceptAction(effectId), /live writer/)
           store.release(lease)

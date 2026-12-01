@@ -28,10 +28,12 @@
     type RemoteSyncProgress,
   } from '../lib/client/profile-sync';
   import {
+    applyAssistantSpeechPreference,
     speechOutputState,
     speechOutputSettings,
     type SpeechOutputState,
   } from '../lib/client/assistant-speech-preference';
+  import { useTTS } from '../lib/client/composables/useTTS';
 
   interface ServerInfo {
     name: string;
@@ -161,6 +163,8 @@
   let voiceTtsProvider: 'kokoro' | 'piper' = 'kokoro';
   let voicePrefsLoaded = false;
   let savingVoicePref = false;
+  let ignoringSelfVoiceUpdate = false;
+  const ttsApi = typeof useTTS === 'function' ? useTTS() : null;
   let mounted = false;
   let closed = false;
   let isPageVisible = true;
@@ -256,8 +260,10 @@
   async function fetchVoiceServiceStatus({ name, displayName, endpoint }: Pick<ServerInfo, 'name' | 'displayName' | 'endpoint'>): Promise<ServerInfo> {
     try {
       const response = await fetchStatusEndpoint(endpoint);
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || `Status request failed (${response.status})`);
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data || typeof data !== 'object') {
+        throw new Error(data?.error || `Status request failed (${response.status})`);
+      }
       if (typeof data.remoteUrl === 'string' && voiceRemoteUrlInputs[name] === undefined) {
         voiceRemoteUrlInputs = { ...voiceRemoteUrlInputs, [name]: data.remoteUrl };
       }
@@ -285,8 +291,8 @@
         (async () => {
           try {
             const llmResponse = await fetchStatusEndpoint('/api/llm-backend/status');
-            if (llmResponse.ok) {
-              const data = await llmResponse.json();
+            const data = await llmResponse.json().catch(() => null);
+            if (llmResponse.ok && data && typeof data === 'object') {
               llmBackend = {
                 activeBackend: data.config.activeBackend,
                 resolvedBackend: data.active?.resolvedBackend,
@@ -299,7 +305,7 @@
                   endpoint: data.config.ollama.endpoint,
                 },
               };
-            } else throw new Error((await llmResponse.json()).error || `Status request failed (${llmResponse.status})`);
+            } else throw new Error(data?.error || `Status request failed (${llmResponse.status})`);
           } catch (error) {
             errors['LLM backend'] = reportStatusFetchFailure('LLM backend', error);
           }
@@ -307,8 +313,8 @@
         (async () => {
           try {
             const bigBrotherResponse = await fetchStatusEndpoint('/api/big-brother-status');
-            if (bigBrotherResponse.ok) {
-              const data = await bigBrotherResponse.json();
+            const data = await bigBrotherResponse.json().catch(() => null);
+            if (bigBrotherResponse.ok && data && typeof data === 'object') {
               bigBrother = {
                 running: data.running,
                 sessionOpen: data.sessionOpen,
@@ -316,7 +322,7 @@
                 provider: data.provider,
                 phase: data.phase,
               };
-            } else throw new Error((await bigBrotherResponse.json()).error || `Status request failed (${bigBrotherResponse.status})`);
+            } else throw new Error(data?.error || `Status request failed (${bigBrotherResponse.status})`);
           } catch (error) {
             errors['Big Brother'] = reportStatusFetchFailure('Big Brother', error);
             bigBrother = null;
@@ -325,8 +331,8 @@
         (async () => {
           try {
             const eventBusResponse = await fetchStatusEndpoint('/api/event-bus-status');
-            if (eventBusResponse.ok) {
-              const data = await eventBusResponse.json();
+            const data = await eventBusResponse.json().catch(() => null);
+            if (eventBusResponse.ok && data && typeof data === 'object') {
               eventBus = {
                 running: data.running,
                 healthy: data.healthy,
@@ -334,7 +340,7 @@
                 eventCount: data.eventCount,
                 subscribers: data.subscribers,
               };
-            } else throw new Error((await eventBusResponse.json()).error || `Status request failed (${eventBusResponse.status})`);
+            } else throw new Error(data?.error || `Status request failed (${eventBusResponse.status})`);
           } catch (error) {
             errors['Event Bus'] = reportStatusFetchFailure('Event Bus', error);
             eventBus = null;
@@ -399,9 +405,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.authError || data.error || 'Remote node test failed');
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.authError || data?.error || `Remote node test failed (${res.status})`);
       }
       remoteNodeLatencyMs = typeof data.latencyMs === 'number' ? data.latencyMs : null;
       const modelCount = Array.isArray(data.models) ? data.models.length : 0;
@@ -433,9 +439,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to connect to remote node');
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `Failed to connect to remote node (${res.status})`);
       }
       backendAvailability.remoteServer = {
         available: true,
@@ -463,9 +469,9 @@
     remoteNodeNotice = '';
     try {
       const res = await apiFetch('/api/remote-server/disconnect', { method: 'DELETE' });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to disconnect remote node');
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `Failed to disconnect remote node (${res.status})`);
       }
       backendAvailability.remoteServer = {
         available: false,
@@ -508,10 +514,10 @@
     remoteHealthError = '';
     try {
       const res = await apiFetch(`/api/remote-server/health?serverUrl=${encodeURIComponent(serverUrl)}`, { signal: current.signal });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (current.signal.aborted || backendAvailability.remoteServer.serverUrl !== serverUrl) return;
-      backendAvailability.remoteServer.connected = res.ok && data.healthy;
-      if (!backendAvailability.remoteServer.connected) remoteHealthError = data.error || 'Remote server health check failed';
+      backendAvailability.remoteServer.connected = res.ok && Boolean(data?.healthy);
+      if (!backendAvailability.remoteServer.connected) remoteHealthError = data?.error || `Remote server health check failed (${res.status})`;
     } catch (error) {
       if (current.signal.aborted) return;
       backendAvailability.remoteServer.connected = false;
@@ -643,11 +649,11 @@
     try {
       const queryParams = `?cognitiveMode=${encodeURIComponent(mode)}&_t=${Date.now()}`;
       const response = await apiFetch(`/api/model-registry${queryParams}`, { cache: 'no-store', signal: current.signal });
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
       if (current.signal.aborted || mode !== modelConfigurationMode) return;
 
-      if (response.ok && data.success) {
+      if (response.ok && data?.success) {
         availableModels = data.availableModels || [];
         resolvedRoleModels = data.resolvedRoles || {};
         workflowModels = data.workflowModels || [];
@@ -663,7 +669,7 @@
 
         syncModelRoleDisplay(roleAssignments);
       } else {
-        throw new Error(data.error || `Failed to load ${mode}-mode model assignments`);
+        throw new Error(data?.error || `Failed to load ${mode}-mode model assignments`);
       }
     } catch (error) {
       if (current.signal.aborted) return;
@@ -695,6 +701,15 @@
     }
     if (targetMode === 'environment' || targetMode === 'agent') {
       if (role === 'orchestrator') {
+        const triageLoras = availableModels.filter(
+          m => m.provider === 'llama-cpp'
+            && m.model === 'environment-0.8b-base'
+            && m.metadata?.specialist === 'triage'
+        );
+        const preferredTriage = triageLoras.filter(m => m.metadata?.promptDistilled === true || m.options?.promptDistilled === true).at(-1)
+          ?? triageLoras.at(-1);
+        if (preferredTriage) return preferredTriage.id;
+
         const intentLoras = availableModels.filter(
           m => m.provider === 'llama-cpp'
             && m.model === 'environment-0.8b-base'
@@ -714,6 +729,16 @@
           ?? actionLoras.at(-1);
         if (preferredAction) return preferredAction.id;
       }
+    }
+    if (targetMode === 'environment' && ['persona', 'planner', 'autonomy', 'environmentVision'].includes(role)) {
+      const toolLoop9bLoras = availableModels.filter(
+        m => m.provider === 'llama-cpp'
+          && m.model === 'qwen3.5:9b'
+          && m.metadata?.specialist === 'tool-loop'
+      );
+      const preferredToolLoop9b = toolLoop9bLoras.filter(m => m.metadata?.promptDistilled === true || m.options?.promptDistilled === true).at(-1)
+        ?? toolLoop9bLoras.at(-1);
+      if (preferredToolLoop9b) return preferredToolLoop9b.id;
     }
     if (role === 'lightweight') {
       const fastBase = modelCategories.local.find(
@@ -989,9 +1014,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        alert(`Failed to ${action} Big Brother: ${data.error || 'Unknown error'}`);
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success) {
+        alert(`Failed to ${action} Big Brother: ${data?.error || `HTTP ${response.status}`}`);
       } else {
         await fetchServerStatus();
       }
@@ -1013,9 +1038,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: true, provider }),
       });
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Failed to update Big Brother provider');
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success) {
+        throw new Error(data?.error || `Failed to update Big Brother provider (${response.status})`);
       }
       actionNotice = `Big Brother provider set to ${provider}.`;
       statusRefreshTrigger.update(n => n + 1);
@@ -1035,9 +1060,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        alert(`Failed to ${action} Event Bus: ${data.error || 'Unknown error'}`);
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success) {
+        alert(`Failed to ${action} Event Bus: ${data?.error || `HTTP ${response.status}`}`);
       } else {
         await fetchServerStatus();
       }
@@ -1057,9 +1082,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        alert(`Failed to ${action} ${server.displayName}: ${data.error || data.message || 'Unknown error'}`);
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success) {
+        alert(`Failed to ${action} ${server.displayName}: ${data?.error || data?.message || `HTTP ${response.status}`}`);
       } else {
         const updated = await fetchVoiceServiceStatus(server);
         servers = servers.map(current => current.name === server.name ? updated : current);
@@ -1083,9 +1108,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'set-target', target, remoteUrl }),
       });
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        alert(`Failed to switch ${server.displayName} target: ${data.error || data.message || 'Unknown error'}`);
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success) {
+        alert(`Failed to switch ${server.displayName} target: ${data?.error || data?.message || `HTTP ${response.status}`}`);
       } else {
         const updated = await fetchVoiceServiceStatus(server);
         servers = servers.map(current => current.name === server.name ? updated : current);
@@ -1106,19 +1131,29 @@
     try {
       const response = await apiFetch('/api/voice-settings', { signal: current.signal });
       if (!response.ok) return;
-      const data = await response.json();
-      if (current.signal.aborted) return;
+      const data = await response.json().catch(() => null);
+      if (current.signal.aborted || !data || typeof data !== 'object') return;
       voiceOutputTarget = speechOutputState(data);
-      if (data.provider === 'kokoro' || data.provider === 'piper') voiceTtsProvider = data.provider;
+      const provider = data.provider ?? data.tts?.provider;
+      if (provider === 'kokoro' || provider === 'piper') voiceTtsProvider = provider;
       voicePrefsLoaded = true;
+      if (typeof applyAssistantSpeechPreference === 'function') {
+        applyAssistantSpeechPreference(data);
+      }
     } catch {
       // Non-fatal in sidebar widget
     }
   }
 
+  function handleVoiceSettingsUpdated() {
+    if (ignoringSelfVoiceUpdate) return;
+    void loadVoicePreferences();
+  }
+
   async function saveVoiceQuickPref(patch: { outputTarget?: SpeechOutputState; provider?: 'kokoro' | 'piper' }) {
     if (savingVoicePref) return;
     savingVoicePref = true;
+    const previousTarget = voiceOutputTarget;
     try {
       const payload: Record<string, unknown> = {};
       if (patch.outputTarget) {
@@ -1142,17 +1177,39 @@
             prefs.speechDisabled = patch.outputTarget === 'off';
             localStorage.setItem('chatPrefs', JSON.stringify(prefs));
           } catch {}
-          if (patch.outputTarget === 'off') {
+          if (patch.outputTarget === 'off' || (previousTarget === 'browser' && patch.outputTarget === 'body-control')) {
+            ttsApi?.interruptPlayback?.('disabled');
             await apiFetch('/api/tts-queue-interrupt', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ reason: 'speech-disabled' }),
             }).catch(() => {});
+          } else if (previousTarget === 'body-control' && patch.outputTarget === 'browser') {
+            await apiFetch('/api/tts-queue-interrupt', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ reason: 'manual-stop' }),
+            }).catch(() => {});
           }
         }
-        if (patch.provider) voiceTtsProvider = patch.provider;
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('voice-settings-updated'));
+        if (patch.provider) {
+          voiceTtsProvider = patch.provider;
+          ttsApi?.refreshVoiceSettings?.({ provider: patch.provider });
+        }
+        if (typeof applyAssistantSpeechPreference === 'function') {
+          applyAssistantSpeechPreference(payload);
+        }
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+          ignoringSelfVoiceUpdate = true;
+          try {
+            if (typeof CustomEvent === 'function') {
+              window.dispatchEvent(new CustomEvent('voice-settings-updated', { detail: payload }));
+            } else if (typeof Event === 'function') {
+              window.dispatchEvent(new Event('voice-settings-updated'));
+            }
+          } finally {
+            ignoringSelfVoiceUpdate = false;
+          }
         }
       }
     } catch (error) {
@@ -1316,7 +1373,7 @@
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('backend-changed', fetchServerStatus);
-      window.addEventListener('voice-settings-updated', loadVoicePreferences);
+      window.addEventListener('voice-settings-updated', handleVoiceSettingsUpdated);
     }
     return () => {
       closed = true;
@@ -1331,7 +1388,7 @@
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (typeof window !== 'undefined') {
         window.removeEventListener('backend-changed', fetchServerStatus);
-        window.removeEventListener('voice-settings-updated', loadVoicePreferences);
+        window.removeEventListener('voice-settings-updated', handleVoiceSettingsUpdated);
       }
     };
   });
@@ -1963,11 +2020,11 @@
           {:else if server.installed}
             <div class="flex gap-2">
               {#if server.status === 'running'}
-                <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-red-500 text-white hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlServer(server, 'stop')} disabled={voiceActions[`${server.name}-stop`]}>
+                <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-red-500 text-white hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlServer(server, 'stop')} disabled={voiceActions[`${server.name}-stop`] || !$isOwner}>
                   {voiceActions[`${server.name}-stop`] ? '...' : 'Stop'}
                 </button>
               {:else}
-                <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-emerald-500 text-white hover:bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlServer(server, 'start')} disabled={voiceActions[`${server.name}-start`]}>
+                <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-emerald-500 text-white hover:bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlServer(server, 'start')} disabled={voiceActions[`${server.name}-start`] || !$isOwner}>
                   {voiceActions[`${server.name}-start`] ? '...' : 'Start'}
                 </button>
               {/if}

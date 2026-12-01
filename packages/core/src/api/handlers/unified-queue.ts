@@ -268,6 +268,9 @@ export async function handleClearQueueTasks(req: UnifiedRequest): Promise<Unifie
 export async function handleTriggerAgent(req: UnifiedRequest): Promise<UnifiedResponse> {
   const authError = requireUser(req.user);
   if (authError) return authError;
+  if (req.user.role === 'guest') {
+    return failure('Guest accounts cannot trigger agents', 403);
+  }
   const agentId = req.params?.agentId || req.params?.id || req.body?.agentId;
   if (!agentId) return failure('Missing agentId', 400);
   if (req.user.role !== 'owner' && agentId !== 'profile-sync' && agentId !== 'environment-training-trainer') {

@@ -225,3 +225,62 @@ test('Curator can mark only the source revision it reviewed and preserves its co
   assert.throws(() => updateEpisodicMemoryMetadata(update), /source changed after Curator review/)
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).metadata.curated, undefined)
 })
+
+test('newest-first episodic scan prioritizes 2026/ dated dirs over category subtrees like tool-invocations', t => {
+  const { username, episodic } = profile(t)
+  const write = (rel: string, id: string, type = 'conversation') => {
+    const full = path.join(episodic, rel)
+    fs.mkdirSync(path.dirname(full), { recursive: true })
+    fs.writeFileSync(full, JSON.stringify({ ...event(id), type }))
+  }
+
+  // Many tool invocations (same day + older day) and reflections that sort alphabetically > "2026"
+  for (let i = 1; i <= 10; i++) {
+    write(`tool-invocations/2026/08/29/evt-tool-${String(i).padStart(2, '0')}.json`, `evt-tool-today-${i}`, 'tool_invocation')
+    write(`tool-invocations/2025/01/01/evt-old-tool-${String(i).padStart(2, '0')}.json`, `evt-tool-old-${i}`, 'tool_invocation')
+  }
+  write('reflections/2026/08/29/evt-ref-1.json', 'evt-ref-today', 'reflection')
+  write('dreams/2026/08/28/evt-dream-1.json', 'evt-dream-yesterday', 'dream')
+  write('2026/08/29/evt-conv-1.json', 'evt-conv-today-1', 'conversation')
+  write('2026/08/29/evt-conv-2.json', 'evt-conv-today-2', 'conversation')
+  write('2026/08/28/evt-conv-0.json', 'evt-conv-yesterday', 'conversation')
+
+  const outcomes = [...scanEpisodicMemoryRecords(username, { newestFirst: true, maxFiles: 3 })]
+  assert.equal(outcomes.length, 3)
+  assert.deepEqual(
+    outcomes.map(o => (o.status === 'record' ? o.record.event.id : '')),
+    ['evt-conv-today-2', 'evt-conv-today-1', 'evt-ref-today'],
+  )
+})
+
+test('scanEpisodicMemoryRecords fails fast when an AES-256 encrypted profile is locked', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-memory-locked-scan-'))
+  const username = `memory-locked-scan-${process.pid}-${Date.now()}`
+  const episodic = path.join(root, 'memory', 'episodic')
+  fs.mkdirSync(episodic, { recursive: true })
+  registerProfileStorageConfigGetter(candidate => candidate === username
+    ? { path: root, type: 'encrypted', encryption: { type: 'aes256' } }
+    : undefined)
+  const { key } = initializeEncryption(root, 'test-password')
+  t.after(() => {
+    lockProfile(root)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  // Write both encrypted and stray plaintext records
+  fs.writeFileSync(
+    path.join(episodic, 'secret.json.enc'),
+    JSON.stringify(encrypt(JSON.stringify(event('evt-secret')), key)),
+  )
+  fs.writeFileSync(
+    path.join(episodic, 'stray-plain.json'),
+    JSON.stringify(event('evt-plain')),
+  )
+
+  lockProfile(root)
+  assert.throws(
+    () => [...scanEpisodicMemoryRecords(username)],
+    /locked/i,
+    'Locked encrypted profile must fail fast rather than reading plaintext or per-file errors',
+  )
+})

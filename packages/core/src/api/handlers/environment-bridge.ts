@@ -18,7 +18,6 @@ import {
   pendingEnvironmentCancellations,
   attachEnvironmentObservationTiming,
   getEnvironmentBridgeDiagnosticMedia,
-  getEnvironmentBridgeDiagnosticsSnapshot,
   getLatestEnvironmentObservation,
   publishEnvironmentObservation,
   readEnvironmentBridgeState,
@@ -576,10 +575,6 @@ export async function handleEnvironmentBridgeDiagnosticAudio(req: UnifiedRequest
   }
 }
 
-export async function handleEnvironmentBridgeDiagnostics(_req: UnifiedRequest): Promise<UnifiedResponse> {
-  return successResponse(getEnvironmentBridgeDiagnosticsSnapshot());
-}
-
 export async function handleEnvironmentBridgeDiagnosticMedia(req: UnifiedRequest): Promise<UnifiedResponse> {
   const sessionId = req.query?.sessionId?.trim() ?? '';
   const kind = req.query?.kind;
@@ -685,16 +680,6 @@ export async function handleEnvironmentBridgeActionResult(
     console.error('[environment-bridge] Failed to admit robot action result:', error);
     return errorResponse('Robot action result was received but could not be admitted to Robot Buffer', 500);
   }
-}
-
-export async function handleEnvironmentBridgeControl(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const body = bodyRecord(req);
-  if (typeof body.enabled !== 'boolean') {
-    return badRequestResponse('Missing enabled boolean');
-  }
-
-  const state = setEnvironmentBridgeEnabled(body.enabled);
-  return successResponse({ success: true, bridge: summarizeEnvironmentBridgeState(state) });
 }
 
 function sse(event: string, data: Record<string, unknown>): string {

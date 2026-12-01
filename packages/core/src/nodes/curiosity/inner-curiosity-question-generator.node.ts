@@ -15,6 +15,19 @@ Autonomy task context, when supplied: {{taskBrief}}
 
 What question should I ask myself to deepen my understanding?`;
 
+const DEFAULT_OUTWARD_SYSTEM_PROMPT = `{{personaPrompt}}
+
+Looking back at these recent memories, you're genuinely curious about something. Ask the user ONE natural, conversational question that reflects your authentic curiosity.
+
+Be yourself - ask in your own voice, not like an AI. Keep it under 20 words and make it feel like a real question you'd ask a friend.`;
+
+const DEFAULT_OUTWARD_USER_PROMPT = `Recent experiences you're reflecting on:
+{{memoriesText}}
+
+Autonomy task context, when supplied: {{taskBrief}}
+
+What are you genuinely curious about? Ask one natural question.`;
+
 const MAX_QUESTION_CHARS = 1_500;
 
 export interface InnerCuriosityQuestionDependencies {
@@ -64,10 +77,70 @@ export async function executeInnerCuriosityQuestionGenerator(
   dependencies: InnerCuriosityQuestionDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
   throwIfAborted(context);
+  const memories = Array.isArray(inputs.memories) ? inputs.memories : [];
+  if (context.curiosityMode === 'outward') {
+    const username = context.username || context.userId;
+    if (!username) {
+      throw new Error('Curiosity Question Generator requires a username in graph context');
+    }
+    if (memories.length === 0) {
+      return { status: 'skipped', reason: 'no-memories', question: '', memoriesConsidered: 0 };
+    }
+    const memoriesText = memories.map((m: any, i: number) => `${i + 1}. ${m.content}`).join('\n');
+    const personaInput = inputs.personaPrompt as any;
+    const personaPrompt = personaInput?.formatted || personaInput || '';
+    const values = { personaPrompt, memoriesText, taskBrief: inputs.taskBrief || '' };
+    const messages: RouterMessage[] = [
+      {
+        role: 'system',
+        content: renderPromptTemplate(
+          typeof properties.outwardSystemPrompt === 'string'
+            ? properties.outwardSystemPrompt
+            : DEFAULT_OUTWARD_SYSTEM_PROMPT,
+          values,
+        ).trim(),
+      },
+      {
+        role: 'user',
+        content: renderPromptTemplate(
+          typeof properties.outwardUserPromptTemplate === 'string'
+            ? properties.outwardUserPromptTemplate
+            : DEFAULT_OUTWARD_USER_PROMPT,
+          values,
+        ).trim(),
+      },
+    ];
+    const outwardTemperature = boundedNumber(
+      properties.outwardTemperature,
+      0.6,
+      'Outward Curiosity question temperature',
+      0,
+      2,
+    );
+    const response = await dependencies.callModel({
+      role: 'persona',
+      messages,
+      userId: username,
+      cognitiveMode: context.cognitiveMode,
+      options: { enableThinking: properties?.enableThinking === true, temperature: outwardTemperature },
+      onProgress: context.emitProgress,
+    });
+    throwIfAborted(context);
+    const question = response.content?.trim() || '';
+    if (!question) {
+      return { question: '', error: 'LLM returned empty question' };
+    }
+    return {
+      status: 'generated',
+      question,
+      rawQuestion: question,
+      username,
+      memoriesConsidered: memories.length,
+    };
+  }
   if (inputs.personaLoaded !== true) {
     throw new Error('Inner Curiosity question generation requires confirmed persona loading');
   }
-  const memories = Array.isArray(inputs.memories) ? inputs.memories : [];
   if (memories.length === 0) {
     return { status: 'skipped', reason: 'no-memories', memoriesConsidered: 0 };
   }
@@ -118,17 +191,19 @@ export async function executeInnerCuriosityQuestionGenerator(
 
 export const InnerCuriosityQuestionGeneratorNode: NodeDefinition = defineNode({
   id: 'inner_curiosity_question_generator',
-  name: 'Generate Inner Curiosity Question',
+  name: 'Generate Curiosity Question',
   category: 'curiosity',
   inputs: [
     { name: 'taskBrief', type: 'string', optional: true, description: 'Purpose and observations supplied by the delegating autonomy decision' },
     { name: 'memories', type: 'array' },
     { name: 'personaLoaded', type: 'boolean' },
     { name: 'identity', type: 'object', optional: true },
+    { name: 'personaPrompt', type: 'string', optional: true, description: 'Formatted persona prompt for outward curiosity questions' },
   ],
   outputs: [
     { name: 'status', type: 'string' },
     { name: 'question', type: 'string', optional: true },
+    { name: 'rawQuestion', type: 'string', optional: true },
     { name: 'personaName', type: 'string', optional: true },
     { name: 'memoriesConsidered', type: 'number' },
     { name: 'reason', type: 'string', optional: true },
@@ -136,14 +211,18 @@ export const InnerCuriosityQuestionGeneratorNode: NodeDefinition = defineNode({
   properties: {
     enableThinking: false,
     temperature: 0.8,
+    outwardTemperature: 0.6,
     maxTokens: 192,
     timeout: 300_000,
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     userPromptTemplate: DEFAULT_USER_PROMPT,
+    outwardSystemPrompt: DEFAULT_OUTWARD_SYSTEM_PROMPT,
+    outwardUserPromptTemplate: DEFAULT_OUTWARD_USER_PROMPT,
   },
   propertySchemas: {
     enableThinking: reasoningProperty,
-    temperature: { type: 'slider', default: 0.8, min: 0, max: 2, step: 0.05, label: 'Temperature' },
+    temperature: { type: 'slider', default: 0.8, min: 0, max: 2, step: 0.05, label: 'Inner Temperature' },
+    outwardTemperature: { type: 'slider', default: 0.6, min: 0, max: 2, step: 0.05, label: 'Outward Temperature' },
     maxTokens: { type: 'number', default: -1, min: -1, max: 2_048, label: 'Maximum Tokens' },
     timeout: { type: 'number', default: 300_000, min: 1_000, label: 'Timeout (ms)', advanced: true },
     systemPrompt: {
@@ -160,7 +239,21 @@ export const InnerCuriosityQuestionGeneratorNode: NodeDefinition = defineNode({
       description: 'Supports {{personaName}}, {{memoriesText}}, {{taskBrief}}.',
       rows: 6,
     },
+    outwardSystemPrompt: {
+      type: 'text_multiline',
+      default: DEFAULT_OUTWARD_SYSTEM_PROMPT,
+      label: 'Outward System Prompt',
+      description: 'Supports {{personaPrompt}}, {{memoriesText}}, {{taskBrief}}.',
+      rows: 7,
+    },
+    outwardUserPromptTemplate: {
+      type: 'text_multiline',
+      default: DEFAULT_OUTWARD_USER_PROMPT,
+      label: 'Outward User Prompt',
+      description: 'Supports {{personaPrompt}}, {{memoriesText}}, {{taskBrief}}.',
+      rows: 6,
+    },
   },
-  description: 'Generates one private self-directed question from bounded memories and canonical persona identity.',
+  description: 'Generates one outward or private self-directed curiosity question from bounded memories and canonical persona identity.',
   execute: executeInnerCuriosityQuestionGenerator,
 });

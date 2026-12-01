@@ -14,8 +14,16 @@ import { DEFAULT_CONFIG } from './types.js';
 
 export const ACTIVE_OPERATOR_CONFIG_FILE = path.join(systemPaths.etc, 'active-operator.json');
 
+function normalizeIsoTimestamp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return Number.isFinite(Date.parse(trimmed)) ? trimmed : undefined;
+}
+
 function normalizeConfig(loaded: Partial<ActiveOperatorConfig> & { semiInactivityMinutes?: number }): ActiveOperatorConfig {
   const interval = loaded.semiAssessmentMinutes ?? loaded.semiInactivityMinutes;
+  const modeUpdatedAt = normalizeIsoTimestamp(loaded.modeUpdatedAt);
   return {
     autonomyMode: ['reactive', 'semi', 'full'].includes(loaded.autonomyMode || '')
       ? loaded.autonomyMode!
@@ -23,6 +31,7 @@ function normalizeConfig(loaded: Partial<ActiveOperatorConfig> & { semiInactivit
     semiAssessmentMinutes: typeof interval === 'number'
       && Number.isFinite(interval) && interval > 0
       ? interval : DEFAULT_CONFIG.semiAssessmentMinutes,
+    ...(modeUpdatedAt ? { modeUpdatedAt } : {}),
   };
 }
 
@@ -54,9 +63,13 @@ export function saveConfig(config: ActiveOperatorConfig): void {
 
 export function updateConfig(updates: Partial<ActiveOperatorConfig>): ActiveOperatorConfig {
   const current = loadConfig();
+  const enteringSemi = updates.autonomyMode === 'semi' && current.autonomyMode !== 'semi';
   const updated = normalizeConfig({
     ...current,
     ...updates,
+    ...(enteringSemi && updates.modeUpdatedAt === undefined
+      ? { modeUpdatedAt: new Date().toISOString() }
+      : {}),
   });
   saveConfig(updated);
   return updated;

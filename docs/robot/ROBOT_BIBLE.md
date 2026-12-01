@@ -6,10 +6,10 @@ It defines product intent and links to the capability contracts and the
 owners and state lifetimes are maintained in that architecture document.
 This reference is not a runtime prompt or an instruction to operate the robot.
 
-Navigate: [Purpose](#purpose) · [Functions](#robot-functions) ·
-[Design priorities](#design-priorities) · [System map](#system-map) ·
-[Maintenance](#working-on-the-robot) · [Diagnostics](#diagnostic-data) ·
-[Evidence](#qualification-and-history).
+Navigate: [Purpose](#purpose) · [Mandatory agent brief](#mandatory-agent-brief) ·
+[Functions](#robot-functions) · [Design priorities](#design-priorities) ·
+[System map](#system-map) · [Maintenance](#working-on-the-robot) ·
+[Diagnostics](#diagnostic-data) · [Evidence](#qualification-and-history).
 
 ## Purpose
 
@@ -38,6 +38,73 @@ output**. V1 work is paused; its separate eight-servo ESP32-S3 implementation
 is retained. The selected body's identity, advertised capabilities and installed
 calibration determine what can actually be requested. A session name or an old hardware inventory is
 insufficient evidence. See [Ainekio's model boundaries](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/docs/ROBOT_MODELS.md).
+
+## Mandatory agent brief
+
+Read this section before editing cognitive graphs, autonomy, model roles/LoRAs,
+TTS/inner dialogue, or body capabilities. These five architectural contracts are
+owner-confirmed and non-negotiable:
+
+1. **Companion first — unrestricted intentional self-direction:** Ainekio is a
+   companion, friend, familiar, and assistant, not a walking appliance. We do not
+   add artificial limits on what the companion chooses to do. Talking, muttering
+   aloud, wandering when bored or curious, stretching or gesturing via Freestyle,
+   inspecting objects (`RT-DETRv2 + OWLv2` + `MoGe-2` metric depth + `Qwen3.5-9B`
+   multimodal vision), reflecting, daydreaming, or running Sleep are all valid
+   companion activities — always initiated **with intent** and evaluated
+   step-by-step in the continuous reasoning loop
+   ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)).
+2. **Persona as a dynamic `Qwen3.5-9B` LoRA (not prompt stuffing):** Persona
+   identity and voice are served by a GGUF LoRA adapter loaded dynamically
+   per-request on `Qwen3.5-9B` (`lora-scaled = <models-dir>/...:0` in the host
+   `llama.cpp` `models.ini`, mapped to the `persona` and `autonomy` roles in
+   profile `etc/models.json`, with `includePersonaSummary: false`). Dynamic
+   request-local LoRA scaling avoids prompt token bloat while keeping base
+   `Qwen3.5-9B` shared across roles.
+3. **Inner Dialogue (`inner`) window into the mind:** `Inner Dialogue Buffer`
+   (`inner_dialogue_buffer`) and `Inner Dialogue Memory Saver`
+   (`inner_dialogue_saver`) record and persist internal reasoning (`thinking`),
+   autonomous intentions, reflections, dreams, daydreams, and thoughts so the
+   owner can inspect the companion's mind and recent inner thoughts flow back
+   into `etc/cognitive-graphs/environment-mode.json`
+   (`includeInnerDialogue: true`) for continuity of thought.
+4. **Visible node-graph `TTS Output` and two-stage switch routing:**
+   - All workflow speech is admitted **solely** through visible `TTS Output`
+     (`nodeType: "tts"`) nodes on cognitive graph canvases — never hidden
+     TypeScript TTS calls outside [`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts).
+   - [`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)
+     separates **outward companion speech** (`tts-out`, `defaultMode: "conversation"`
+     — natural talking, greeting, and muttering aloud, kept connected in production)
+     from **spoken internal thoughts** (`tts-thinking-out`, `defaultMode: "inner"`,
+     wired from `Inner Dialogue Buffer` — kept connected during development so the
+     owner hears what the robot is thinking, and turned off in production solely
+     by disconnecting or removing that node in the workflow editor).
+   - **Switch Stage 1 — MetaHuman Chat Interface speaker control (profile `etc/voice.json`):**
+     Selects **`Off`** (`speechDisabled: true`), **`Browser`** (`outputTarget: "local"`),
+     or **`Body Control`** (`outputTarget: "robot"`).
+   - **Switch Stage 2 — Body Control Speech Output switch (Ainekio `speech-output.json`):**
+     When routed to `Body Control`, directs playback to either **`robot`**
+     (physical robot I2S speaker via `gateway.tts_speak`) or **`computer`**
+     (host computer audio device via `_process_computer_speech`, while driving
+     simulated robot speech state via `set_external_speech`).
+5. **Three distinct autonomy modes (`Reactive`, `Semi-Auto`, `Full Auto`):**
+   - **`Reactive`:** Human input and immediate physical events (`wake`, `tipped`,
+     `rapid_movement`, `servo_stall`) only. Never initiates autonomous loops.
+     Switching into `Reactive` cancels active autonomous executions and stops
+     their in-flight autonomous movement.
+   - **`Semi-Auto`:** Reactive interaction plus periodic LLM activation
+     assessments (`semiAssessmentMinutes`, default `5` minutes) in
+     [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json).
+     Operations start at `0%` on boot — connecting the body never bypasses the
+     assessment interval or triggers immediate movement — adjust via model-chosen
+     signed `delta`s in `[0, 100]`, and run **only** when reaching `100%`
+     (`selectActivatedOperations`).
+   - **`Full Auto`:** Continuous LLM assessment in
+     [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
+     selecting the highest positive operation (`selectActivatedOperations`) across
+     background agents (`reflector`, `curiosity`, `dreamer`, `train-of-thought`,
+     `desire-agent`, `mood`, `sleep`) and embodied companion intentions
+     ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)).
 
 ## Robot functions
 
@@ -129,9 +196,15 @@ alongside Body Control episodes:
 
 - **Live bridge and robot status state:** `logs/run/environment-bridge-state.json`,
   `logs/run/robot-operator-state.json`, and profile `state/robot-status.json`
-  (authenticated body link, observation summary, and active robot executions).
+  (written exclusively by the single `robot-status-out` writer in the unified
+  16-node [`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json),
+  projecting authenticated body link, observation summary, and active robot executions).
+- **Autonomy & Environment execution entrypoints:** Human turns, non-fast body
+  events (`origin: "body_event"`), and embodied autonomous intentions selected by
+  the LLM-assessed 14-node [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
+  (`origin: "autonomy"`) all enter `environment-mode.json` through `Turn Input`.
 - **Environment Training rollouts:** profile `memory/training/environment/`
-  (Intent and Task decision rollouts recorded by `environment_training_output`).
+  (slim triage, 1-shot task, and tool-loop rollouts recorded by `environment_training_output`).
 - **Agency desires and rolling buffers:** profile `state/agency/` (desires, plans,
   reviews, metrics and analyzed generator input tokens) and
   `state/conversation-buffer-{conversation,inner,robot}.json` (dialogue, inner

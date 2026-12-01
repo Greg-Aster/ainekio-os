@@ -114,20 +114,29 @@ test('profile migration POST is registered in Core and keeps its authentication 
   assert.equal(response.status, 401);
 });
 
-test('Core supplies voice sample parameters and Astro preserves binary data and response cookies', async () => {
-  const sampleId = 'voice-sample-fixture';
-  const result = storageClient.resolvePath({ username: user.username, category: 'voice', subcategory: 'training' });
-  assert.equal(result.success, true);
-  fs.mkdirSync(result.path!, { recursive: true });
-  const wav = Buffer.from('RIFF fixture WAVE');
-  fs.writeFileSync(path.join(result.path!, `${sampleId}.wav`), wav);
-  const response = await request(`/api/voice-samples/${sampleId}`);
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get('Content-Type')!, /audio\/wav/);
-  assert.deepEqual(Buffer.from(await response.arrayBuffer()), wav);
-  const encoded = await request('/api/voice-samples/voice%2Dsample%2Dfixture');
-  assert.equal(encoded.status, 200);
-  assert.deepEqual(Buffer.from(await encoded.arrayBuffer()), wav);
+test('Core supplies route parameters and Astro preserves binary data and response cookies', async () => {
+  const { savePersonaCore, getDefaultPersonaCore } = await import('../identity.js');
+  const personaDir = getProfilePaths(user.username).persona;
+  fs.mkdirSync(personaDir, { recursive: true });
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  fs.writeFileSync(path.join(personaDir, 'registry-icon.png'), png);
+  const core = getDefaultPersonaCore();
+  core.identity.icon = 'registry-icon.png';
+  savePersonaCore(core, new Date(), user.username);
+
+  const iconResponse = await request('/api/persona-icon');
+  assert.equal(iconResponse.status, 200);
+  assert.match(iconResponse.headers.get('Content-Type')!, /image\/png/);
+  assert.deepEqual(Buffer.from(await iconResponse.arrayBuffer()), png);
+
+  const created = await request('/api/projects', 'POST', { title: 'Encoded Param Project' });
+  assert.equal(created.status, 200);
+  const projectId = (await created.json()).project.id as string;
+  const encodedId = projectId.replace(/-/g, '%2D');
+  const encodedProject = await request(`/api/projects/${encodedId}`);
+  assert.equal(encodedProject.status, 200);
+  assert.equal((await encodedProject.json()).project.id, projectId);
+
   const logout = await request('/api/auth/logout', 'POST');
   assert.equal(logout.status, 200);
   assert.match(logout.headers.get('Set-Cookie')!, /mh_session=; Max-Age=0/);
@@ -153,7 +162,7 @@ test('retired HTTP surfaces cannot dispatch executable handlers through the catc
     ['/api/pause-state', ['GET', 'POST']],
     ...['persona-decision-rules', 'persona-relationships', 'persona-routines', 'persona', 'persona/summary',
       'profile-sync/user', 'remote-server/models', 'template-watch', 'template/fixture'].map(endpoint => [`/api/${endpoint}`, ['GET']] as [string, string[]]),
-    ...['system-operator/backups', 'goal-reviews', 'voice/status', 'calendar/events', 'images/clip-status'].map(endpoint => [`/api/${endpoint}`, ['GET']] as [string, string[]]),
+    ...['system-operator/backups', 'goal-reviews', 'voice/status', 'voice-samples/sample-1', 'tts', 'calendar/events', 'images/clip-status'].map(endpoint => [`/api/${endpoint}`, ['GET']] as [string, string[]]),
     ...['photos/ingest', 'documents/ingest', 'chats/ingest'].map(endpoint => [`/api/${endpoint}`, ['POST']] as [string, string[]]),
   ];
   for (const [endpoint, methods] of paths) for (const method of methods) {
@@ -175,9 +184,12 @@ test('onboarding multipart uploads preserve bytes in the existing profile inbox 
     assert.equal(response.status, 200);
     const result = await response.json();
     assert.equal(result.state, 'stored-in-inbox');
-    assert.ok(result.path.startsWith(getProfilePaths(user.username).inbox + path.sep));
-    assert.deepEqual(fs.readFileSync(result.path), bytes);
-    paths.push(result.path);
+    assert.equal(result.path, undefined);
+    assert.equal(typeof result.savedAs, 'string');
+    const storedPath = path.join(getProfilePaths(user.username).inbox, result.savedAs);
+    assert.ok(storedPath.startsWith(getProfilePaths(user.username).inbox + path.sep));
+    assert.deepEqual(fs.readFileSync(storedPath), bytes);
+    paths.push(storedPath);
   }
   assert.notEqual(paths[0], paths[1], 'repeating a filename must preserve both uploaded originals');
   assert.equal(fs.existsSync(getProfilePaths('other-profile').inbox), false);
@@ -246,7 +258,38 @@ test('Security account forms reach the canonical metadata and password-confirmed
   assert.equal(cleared.status, 200);
   assert.equal(getUser(account.id)?.metadata?.email, '');
   assert.equal((await send('/api/auth/change-username', 'POST', { newUsername: 'security-renamed-fixture' })).status, 400);
-  assert.equal((await send('/api/auth/change-username', 'POST', { newUsername: 'security-renamed-fixture', password: 'incorrect' })).status, 401);
+  const wrongUsernamePw = await send('/api/auth/change-username', 'POST', { newUsername: 'security-renamed-fixture', password: 'incorrect' });
+  assert.equal(wrongUsernamePw.status, 401);
+  assert.equal(wrongUsernamePw.headers.get('X-Auth-Failure-Reason'), 'invalid-password');
+  const wrongUsernamePwBody = await wrongUsernamePw.json();
+  assert.equal(wrongUsernamePwBody.error, 'Password is incorrect');
+  assert.equal(wrongUsernamePwBody.code, 'INVALID_PASSWORD');
+  assert.equal(wrongUsernamePwBody.sessionExpired, false);
+
+  const wrongCurrentPw = await send('/api/auth/change-password', 'POST', { currentPassword: 'incorrect', newPassword: 'new-fixture-password' });
+  assert.equal(wrongCurrentPw.status, 401);
+  assert.equal(wrongCurrentPw.headers.get('X-Auth-Failure-Reason'), 'invalid-password');
+  const wrongCurrentPwBody = await wrongCurrentPw.json();
+  assert.equal(wrongCurrentPwBody.error, 'Current password is incorrect');
+  assert.equal(wrongCurrentPwBody.code, 'INVALID_PASSWORD');
+  assert.equal(wrongCurrentPwBody.sessionExpired, false);
+
+  const unauthChangePwUrl = new URL('/api/auth/change-password', 'http://localhost');
+  const unauthChangePw = await astroHandler({
+    url: unauthChangePwUrl,
+    request: new Request(unauthChangePwUrl, {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword: 'x', newPassword: 'new-fixture-password' }),
+      headers: { 'Content-Type': 'application/json' },
+    }),
+    cookies: {},
+    params: {},
+    locals: { authResolved: true, userContext: undefined },
+  });
+  assert.equal(unauthChangePw.status, 401);
+  assert.equal(unauthChangePw.headers.get('X-Auth-Failure-Reason'), null);
+  assert.equal((await unauthChangePw.json()).sessionExpired, undefined);
+
   const renamed = await send('/api/auth/change-username', 'POST', { newUsername: 'security-renamed-fixture', password: 'fixture-password' });
   assert.equal(renamed.status, 200);
   assert.equal((await renamed.json()).username, 'security-renamed-fixture');
@@ -308,4 +351,501 @@ test('retired voice training routes and RVC installation preserve existing voice
   const addons = await (await request('/api/addons')).json();
   assert.deepEqual(Object.keys(addons.addons), ['kokoro']);
   for (const file of [recording, model]) assert.equal(fs.readFileSync(file, 'utf8'), 'preserved voice artifact');
+});
+
+test('post-login GET endpoints require authentication while public routes stay reachable and status hides private details', async () => {
+  const unauthUser = { userId: 'unauthenticated', username: 'unauthenticated', role: 'guest' as const, isAuthenticated: false };
+  const gatedRoutes = [
+    '/api/persona-icon',
+    '/api/remote-server/health',
+    '/api/server-info',
+    '/api/llm-backend/status',
+    '/api/gpu-status',
+    '/api/veracrypt/status',
+    '/api/event-bus-status',
+    '/api/kokoro-server',
+    '/api/whisper-server',
+    '/api/logging-config',
+    '/api/chat-settings',
+    '/api/voice-settings',
+    '/api/voice-models',
+    '/api/voice-status',
+    '/api/tts-queue-stream',
+    '/api/sleep-status',
+    '/api/addons',
+    '/api/embeddings',
+    '/api/system-status',
+    '/api/node-schemas',
+    '/api/agency/desires/desire-1/outcome-review-stream',
+    '/api/buffer-stream?mode=conversation',
+    '/api/persona-facet',
+    '/api/persona-core-manage',
+    '/api/persona-facets-manage',
+    '/api/psychoanalyzer-config',
+  ];
+  for (const endpoint of gatedRoutes) {
+    const res = await routeRequest({ method: 'GET', path: endpoint, user: unauthUser });
+    assert.equal(res.status, 401, `GET ${endpoint} must require auth`);
+  }
+
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'metahuman-fixture', version: '1.0.0' }));
+  for (const [endpoint, expectedStatus] of [
+    ['/api/app-info', 200],
+    ['/api/auth/users', 200],
+    ['/api/security/policy', 200],
+    ['/api/reset-factory', 405],
+  ] as const) {
+    const res = await routeRequest({ method: 'GET', path: endpoint, user: unauthUser });
+    assert.equal(res.status, expectedStatus, `GET ${endpoint} must remain public`);
+  }
+
+  // Unauthenticated /api/status must not probe remote servers or leak sensitive config fields
+  const llmBackendPath = path.join(root, 'etc', 'llm-backend.json');
+  fs.mkdirSync(path.dirname(llmBackendPath), { recursive: true });
+  fs.writeFileSync(llmBackendPath, JSON.stringify({
+    activeBackend: 'remote',
+    remote: {
+      provider: 'server',
+      serverUrl: 'http://127.0.0.1:1',
+      credentials: { sessionId: 'secret-remote-session' },
+    },
+  }));
+  const prevFetch = globalThis.fetch;
+  let remoteFetchCalled = false;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const target = String(input);
+    if (target.startsWith('http://127.0.0.1:1')) {
+      remoteFetchCalled = true;
+      throw new Error('Unauthenticated status must not probe remote server');
+    }
+    return prevFetch(input, init);
+  }) as typeof fetch;
+  try {
+    const statusRes = await routeRequest({ method: 'GET', path: '/api/status', user: unauthUser });
+    assert.equal(statusRes.status, 200);
+    assert.equal(remoteFetchCalled, false);
+    assert.equal(statusRes.data.isAuthenticated, false);
+    assert.equal('backendEndpoint' in statusRes.data.systemHealth, false);
+    assert.equal('auditLogSize' in statusRes.data.systemHealth, false);
+    assert.equal('serverUrl' in statusRes.data.systemHealth.backendAvailability.remoteServer, false);
+    assert.equal('configured' in statusRes.data.systemHealth.backendAvailability.runpod, false);
+    assert.equal('lastChangedBy' in statusRes.data.runtime, false);
+  } finally {
+    globalThis.fetch = prevFetch;
+    fs.rmSync(llmBackendPath, { force: true });
+  }
+});
+
+test('persona-icon blocks traversal, symlinks, non-images, and serves encrypted icons privately', async () => {
+  const { createUser, updateUserMetadata } = await import('../users.js');
+  const { initializeEncryption, lockProfile } = await import('../encryption.js');
+  const { savePersonaCore, getDefaultPersonaCore } = await import('../identity.js');
+
+  const iconOwner = createUser('icon-sec-user', 'fixture-password', 'standard');
+  const iconAuth = { userId: iconOwner.id, username: iconOwner.username, role: 'standard' as const, isAuthenticated: true };
+  const personaDir = getProfilePaths(iconOwner.username).persona;
+  fs.mkdirSync(personaDir, { recursive: true });
+
+  const outsideSecret = path.join(root, 'outside-secret.png');
+  fs.writeFileSync(outsideSecret, Buffer.from('SECRET_PNG_BYTES'));
+  const escapedLink = path.join(personaDir, 'escape.png');
+  fs.symlinkSync(outsideSecret, escapedLink);
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  fs.writeFileSync(path.join(personaDir, 'avatar.png'), validPng);
+
+  const setIcon = (icon: string) => {
+    const core = getDefaultPersonaCore();
+    core.identity.icon = icon;
+    savePersonaCore(core, new Date(), iconOwner.username);
+  };
+
+  for (const badIcon of [outsideSecret, '../outside-secret.png', '../../etc/passwd', 'escape.png', 'core.json', 'sessions.sqlite']) {
+    setIcon(badIcon);
+    const res = await routeRequest({ method: 'GET', path: '/api/persona-icon', user: iconAuth });
+    assert.equal(res.status, 403, `Expected 403 for icon=${badIcon}, got ${res.status}`);
+  }
+
+  setIcon('avatar.png');
+  const okRes = await routeRequest({ method: 'GET', path: '/api/persona-icon', user: iconAuth });
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.contentType, 'image/png');
+  assert.equal(okRes.headers?.['Cache-Control'], 'private, max-age=300');
+  assert.deepEqual(okRes.binary, validPng);
+
+  // AES-256 encrypted profile icon
+  const encUser = createUser('icon-aes-user', 'fixture-password', 'standard');
+  const encRoot = path.join(root, 'profiles', encUser.username);
+  fs.mkdirSync(path.join(encRoot, 'persona'), { recursive: true });
+  updateUserMetadata(encUser.id, {
+    profileStorage: { path: encRoot, type: 'encrypted', encryption: { type: 'aes256', useLoginPassword: true } },
+  });
+  initializeEncryption(encRoot, 'fixture-password');
+  try {
+    const encCore = getDefaultPersonaCore();
+    encCore.identity.icon = 'secret-avatar.png';
+    savePersonaCore(encCore, new Date(), encUser.username);
+    const writeRes = storageClient.writeSync({
+      username: encUser.username,
+      category: 'config',
+      subcategory: 'persona',
+      relativePath: 'secret-avatar.png',
+      data: validPng,
+    });
+    assert.equal(writeRes.success, true);
+    assert.equal(fs.existsSync(path.join(encRoot, 'persona', 'secret-avatar.png.enc')), true);
+
+    const encRes = await routeRequest({
+      method: 'GET',
+      path: '/api/persona-icon',
+      user: { userId: encUser.id, username: encUser.username, role: 'standard', isAuthenticated: true },
+    });
+    assert.equal(encRes.status, 200);
+    assert.equal(encRes.contentType, 'image/png');
+    assert.equal(encRes.headers?.['Cache-Control'], 'private, max-age=300');
+    assert.deepEqual(encRes.binary, validPng);
+  } finally {
+    lockProfile(encRoot);
+  }
+
+  // Guest blocked from persona-core-manage & persona-facets-manage; invalid icon rejected on save
+  const guestAuth = { userId: 'guest-id', username: 'guest', role: 'guest' as const, isAuthenticated: true };
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/persona-core-manage', body: { persona: { identity: { name: 'Hacked' } } }, user: guestAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/persona-facets-manage', body: { facets: {} }, user: guestAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/persona-core-manage', body: { persona: { identity: { name: 'X', icon: '/etc/passwd' } } }, user: iconAuth })).status, 400);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/persona-core-manage', body: { persona: { identity: { name: 'X', icon: '../users.json' } } }, user: iconAuth })).status, 400);
+});
+
+test('reserved usernames, password reset validation, SSRF, and outcome-review CSRF guards hold', async () => {
+  const { createUser } = await import('../users.js');
+  for (const reserved of ['unauthenticated', 'anonymous', '_template']) {
+    assert.throws(() => createUser(reserved, 'fixture-password', 'standard'), /reserved/i);
+  }
+
+  const resetUser = createUser('reset-oracle-user', 'fixture-password', 'standard');
+  const guestUser = createUser('guest', '', 'guest');
+  assert.ok(resetUser.id && guestUser.id);
+
+  // Type confusion before lookup: must return 400 (never 500) for existing and nonexistent users alike
+  for (const body of [
+    { username: 'reset-oracle-user', recoveryCode: 12345, newPassword: 'new-password' },
+    { username: 'reset-oracle-user', recoveryCode: 'AAAA-BBBB-CCCC-DDDD', newPassword: ['a', 'b', 'c', 'd', 'e', 'f'] },
+    { username: ['reset-oracle-user'], recoveryCode: 'AAAA-BBBB-CCCC-DDDD', newPassword: 'new-password' },
+    { username: 'guest', recoveryCode: 'AAAA-BBBB-CCCC-DDDD', newPassword: 'new-password' },
+  ]) {
+    const res = await routeRequest({
+      method: 'POST',
+      path: '/api/auth/reset-password',
+      body,
+      user: { userId: 'unauthenticated', username: 'unauthenticated', role: 'guest', isAuthenticated: false },
+    });
+    assert.equal(res.status, 400, `Unexpected status for reset body=${JSON.stringify(body)}`);
+  }
+
+  // SSRF validation & role gate on remote-server/health
+  const guestAuth = { userId: guestUser.id, username: 'guest', role: 'guest' as const, isAuthenticated: true };
+  const ownerAuth = { ...user, isAuthenticated: true };
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/remote-server/health', query: { serverUrl: 'http://127.0.0.1:4321' }, user: guestAuth })).status, 403);
+  for (const badUrl of [
+    'file:///etc/passwd',
+    'http://user:pass@127.0.0.1:4321',
+    'http://127.0.0.1:4321?x=1',
+    'http://127.0.0.1:4321#frag',
+    'http://127.0.0.1:4321/custom/path',
+    'http://169.254.169.254',
+    'http://[fe80::1]',
+    'http://0.0.0.0:4321',
+  ]) {
+    const res = await routeRequest({ method: 'GET', path: '/api/remote-server/health', query: { serverUrl: badUrl }, user: ownerAuth });
+    assert.equal(res.status, 400, `Expected 400 for SSRF url=${badUrl}, got ${res.status}`);
+  }
+
+  // Outcome-review stream: real HTTP 401/403, POST supported, GET CSRF blocked
+  const stdAuth = { userId: resetUser.id, username: resetUser.username, role: 'standard' as const, isAuthenticated: true };
+  for (const method of ['GET', 'POST'] as const) {
+    assert.equal((await routeRequest({ method, path: '/api/agency/desires/d1/outcome-review-stream', user: { userId: '', username: '', role: 'guest', isAuthenticated: false } })).status, 401);
+    assert.equal((await routeRequest({ method, path: '/api/agency/desires/d1/outcome-review-stream', user: stdAuth })).status, 403);
+  }
+  assert.equal((await routeRequest({
+    method: 'GET',
+    path: '/api/agency/desires/d1/outcome-review-stream',
+    headers: { host: 'localhost:4321', 'sec-fetch-site': 'cross-site' },
+    user: ownerAuth,
+  })).status, 403);
+  assert.equal((await routeRequest({
+    method: 'GET',
+    path: '/api/agency/desires/d1/outcome-review-stream',
+    headers: { host: 'localhost:4321', origin: 'https://evil.example' },
+    user: ownerAuth,
+  })).status, 403);
+  assert.equal((await routeRequest({
+    method: 'GET',
+    path: '/api/agency/desires/d1/outcome-review-stream',
+    headers: { host: 'localhost:4321', referer: 'https://evil.example/attack' },
+    user: ownerAuth,
+  })).status, 403);
+  const sameOriginStream = await routeRequest({
+    method: 'GET',
+    path: '/api/agency/desires/d1/outcome-review-stream',
+    headers: { host: 'localhost:4321', 'sec-fetch-site': 'same-origin', referer: 'http://localhost:4321/' },
+    user: ownerAuth,
+  });
+  assert.equal(sameOriginStream.status, 200);
+  assert.ok(sameOriginStream.stream);
+});
+
+test('profiles, sleep-status, voice-models, gpu-status, and storage handlers enforce role, cookie, and encryption contracts', async () => {
+  const { createUser, updateUserMetadata, getUserByUsername } = await import('../users.js');
+  const { initializeEncryption, lockProfile } = await import('../encryption.js');
+  const { verifyRecoveryCode } = await import('../recovery-codes.js');
+
+  const ownerAccount = createUser('owner-policy-fixture', 'fixture-password', 'owner');
+  const ownerAuth = { userId: ownerAccount.id, username: ownerAccount.username, role: 'owner' as const, isAuthenticated: true };
+  const guestAccount = getUserByUsername('guest') || createUser('guest', '', 'guest');
+  const guestAuth = { userId: guestAccount.id, username: 'guest', role: 'guest' as const, isAuthenticated: true };
+
+  // Guest blocked from profile visibility, gpu-status, storage-devices, storage-status
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/profiles/visibility', body: { visibility: 'public' }, user: guestAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/gpu-status', user: guestAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/profile-path/devices', user: guestAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/storage-status', user: guestAuth })).status, 403);
+
+  // Guest /api/profiles/list never appends private guest account
+  const guestProfiles = await routeRequest({ method: 'GET', path: '/api/profiles/list', user: guestAuth });
+  assert.equal(guestProfiles.status, 200);
+  assert.equal(guestProfiles.data.profiles.some((p: { username: string }) => p.username === 'guest'), false);
+
+  // POST /api/profiles/create: rejects second owner & reserved usernames; saves & returns recoveryCodes
+  assert.equal((await routeRequest({
+    method: 'POST',
+    path: '/api/profiles/create',
+    body: { username: 'second-owner', password: 'fixture-password', role: 'owner' },
+    user: ownerAuth,
+  })).status, 400);
+  for (const reserved of ['_template', 'guest', 'unauthenticated', 'anonymous']) {
+    assert.equal((await routeRequest({
+      method: 'POST',
+      path: '/api/profiles/create',
+      body: { username: reserved, password: 'fixture-password', role: 'standard' },
+      user: ownerAuth,
+    })).status, 400, `Expected 400 for reserved username=${reserved}`);
+  }
+  fs.mkdirSync(path.join(root, 'etc'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'etc', 'models.json'), JSON.stringify({ version: '1.0.0', defaults: {}, models: {} }));
+  fs.copyFileSync(new URL('../../../../etc/training.json', import.meta.url), path.join(root, 'etc', 'training.json'));
+
+  const created = await routeRequest({
+    method: 'POST',
+    path: '/api/profiles/create',
+    body: { username: 'created-with-codes', password: 'fixture-password', role: 'standard' },
+    user: ownerAuth,
+  });
+  assert.equal(created.status, 201);
+  assert.equal(Array.isArray(created.data.recoveryCodes), true);
+  assert.equal(created.data.recoveryCodes.length, 10);
+  assert.equal(verifyRecoveryCode('created-with-codes', created.data.recoveryCodes[0]), true);
+  assert.equal(verifyRecoveryCode('created-with-codes', created.data.recoveryCodes[0]), false);
+
+  // Self-delete clears mh_session cookie
+  const selfDelete = await routeRequest({
+    method: 'POST',
+    path: '/api/profiles/delete',
+    body: { username: 'created-with-codes', confirmUsername: 'created-with-codes' },
+    user: { userId: created.data.user.id, username: 'created-with-codes', role: 'standard', isAuthenticated: true },
+  });
+  assert.equal(selfDelete.status, 200);
+  assert.deepEqual(selfDelete.cookies, [{ action: 'delete', name: 'mh_session', options: { path: '/' } }]);
+
+  // GET /api/sleep-status must NOT write etc/sleep.json to disk
+  const systemSleepPath = path.join(root, 'etc', 'sleep.json');
+  fs.rmSync(systemSleepPath, { force: true });
+  const sleepRes = await routeRequest({ method: 'GET', path: '/api/sleep-status', user: ownerAuth });
+  assert.equal(sleepRes.status, 200);
+  assert.equal(fs.existsSync(systemSleepPath), false, 'GET /api/sleep-status must not write etc/sleep.json');
+
+  // GET /api/storage-status marks paths unavailable when profile AES-256 storage is locked
+  const lockedUser = createUser('storage-locked-user', 'fixture-password', 'standard');
+  const lockedRoot = path.join(root, 'profiles', lockedUser.username);
+  fs.mkdirSync(lockedRoot, { recursive: true });
+  updateUserMetadata(lockedUser.id, {
+    profileStorage: { path: lockedRoot, type: 'encrypted', encryption: { type: 'aes256', useLoginPassword: true } },
+  });
+  initializeEncryption(lockedRoot, 'fixture-password');
+  lockProfile(lockedRoot);
+  const storageRes = await routeRequest({
+    method: 'GET',
+    path: '/api/storage-status',
+    user: { userId: lockedUser.id, username: lockedUser.username, role: 'standard', isAuthenticated: true },
+  });
+  assert.equal(storageRes.status, 200);
+  assert.equal(storageRes.data.status.available, false);
+  for (const [name, entry] of Object.entries(storageRes.data.paths) as Array<[string, { available: boolean }]>) {
+    assert.equal(entry.available, false, `Expected paths.${name}.available === false while locked`);
+  }
+
+  // GET /api/voice-models rejects expired/invalid session cookies even if sent in Cookie header
+  const { handleHttpRequest } = await import('./adapters/http.js');
+  const voiceModelsExpired = await handleHttpRequest({
+    path: '/api/voice-models',
+    method: 'GET',
+    headers: { cookie: 'mh_session=expired-or-unknown-session-id' },
+    cookieHeader: 'mh_session=expired-or-unknown-session-id',
+  });
+  assert.equal(voiceModelsExpired.status, 401);
+
+  // Retired voice-samples, whisper-server.ts duplicate, and GET /api/tts are removed
+  assert.equal(fs.existsSync(new URL('./handlers/voice-samples.ts', import.meta.url)), false);
+  assert.equal(fs.existsSync(new URL('./handlers/whisper-server.ts', import.meta.url)), false);
+  assert.equal((await routeRequest({
+    method: 'GET',
+    path: '/api/voice-samples/sample-enc',
+    user: ownerAuth,
+  })).status, 404);
+  assert.equal((await routeRequest({
+    method: 'GET',
+    path: '/api/tts',
+    user: ownerAuth,
+  })).status, 404);
+
+  // Voice models returns logical voice IDs without raw host paths
+  const voiceModelsOk = await routeRequest({
+    method: 'GET',
+    path: '/api/voice-models',
+    user: ownerAuth,
+  });
+  assert.equal(voiceModelsOk.status, 200);
+  assert.equal(voiceModelsOk.data.multiVoice, false);
+  assert.ok(Array.isArray(voiceModelsOk.data.models) && voiceModelsOk.data.models.length === 1);
+  assert.equal(voiceModelsOk.data.models[0].includes('/'), false);
+  assert.equal(voiceModelsOk.data.models[0].includes('\\'), false);
+});
+
+test('server auth gates protect execute-graph-stream, conversation-buffer, queue/training reads, guest triggers, and password-reverification 401 contract', async () => {
+  const { createUser, getUserByUsername } = await import('../users.js');
+  const { initializeEncryption, lockProfile } = await import('../encryption.js');
+
+  const unauthUser = { userId: 'unauthenticated', username: 'unauthenticated', role: 'guest' as const, isAuthenticated: false };
+  const guestAccount = getUserByUsername('guest') || createUser('guest', '', 'guest');
+  const guestAuth = { userId: guestAccount.id, username: 'guest', role: 'guest' as const, isAuthenticated: true };
+  const stdAccount = createUser('gate-std-user', 'fixture-password', 'standard');
+  const stdAuth = { userId: stdAccount.id, username: stdAccount.username, role: 'standard' as const, isAuthenticated: true };
+
+  // POST /api/execute-graph-stream requires authenticated owner
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/execute-graph-stream', body: {}, user: unauthUser })).status, 401);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/execute-graph-stream', body: {}, user: guestAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/execute-graph-stream', body: {}, user: stdAuth })).status, 403);
+
+  // GET /api/conversation-buffer, GET /api/unified-queue/tasks/:id/stream, GET /api/training/:id require auth (and owner for training/:id)
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/conversation-buffer', user: unauthUser })).status, 401);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/unified-queue/tasks/task-1/stream', user: unauthUser })).status, 401);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/op-1', user: unauthUser })).status, 401);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/op-1', user: stdAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/op-1', user: guestAuth })).status, 403);
+
+  // Guests cannot trigger profile-sync or environment-training-trainer
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/unified-queue/trigger/profile-sync', body: {}, user: guestAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/unified-queue/trigger/environment-training-trainer', body: {}, user: guestAuth })).status, 403);
+
+  // Profile encrypt/decrypt wrong-password 401s include non-session-expiry metadata via HTTP adapter
+  const sendAsStd = (endpoint: string, body: unknown) => withUserContext(stdAuth, () => {
+    const url = new URL(endpoint, 'http://localhost');
+    return astroHandler({
+      url,
+      request: new Request(url, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } }),
+      cookies: {},
+      params: {},
+      locals: { authResolved: true, userContext: { userId: stdAuth.userId, username: stdAuth.username, role: stdAuth.role } },
+    });
+  });
+
+  const encWrongPw = await sendAsStd('/api/profile-path/encrypt', {
+    password: 'wrong-password',
+    type: 'aes256',
+    useLoginPassword: true,
+  });
+  assert.equal(encWrongPw.status, 401);
+  assert.equal(encWrongPw.headers.get('X-Auth-Failure-Reason'), 'invalid-password');
+  const encWrongPwBody = await encWrongPw.json();
+  assert.equal(encWrongPwBody.error, 'Incorrect login password');
+  assert.equal(encWrongPwBody.code, 'INVALID_PASSWORD');
+  assert.equal(encWrongPwBody.sessionExpired, false);
+
+  const stdRoot = getProfilePaths(stdAccount.username).root;
+  fs.mkdirSync(stdRoot, { recursive: true });
+  initializeEncryption(stdRoot, 'real-enc-password');
+  try {
+    const decWrongPw = await sendAsStd('/api/profile-path/decrypt', { password: 'wrong-password' });
+    assert.equal(decWrongPw.status, 401);
+    assert.equal(decWrongPw.headers.get('X-Auth-Failure-Reason'), 'invalid-password');
+    const decWrongPwBody = await decWrongPw.json();
+    assert.equal(decWrongPwBody.error, 'Incorrect password');
+    assert.equal(decWrongPwBody.code, 'INVALID_PASSWORD');
+    assert.equal(decWrongPwBody.sessionExpired, false);
+  } finally {
+    lockProfile(stdRoot);
+  }
+
+  // Unauthenticated 401 on encrypt/decrypt must NOT set invalid-password metadata
+  for (const endpoint of ['/api/profile-path/encrypt', '/api/profile-path/decrypt']) {
+    const url = new URL(endpoint, 'http://localhost');
+    const unauthRes = await astroHandler({
+      url,
+      request: new Request(url, { method: 'POST', body: JSON.stringify({ password: 'password123' }), headers: { 'Content-Type': 'application/json' } }),
+      cookies: {},
+      params: {},
+      locals: { authResolved: true, userContext: undefined },
+    });
+    assert.equal(unauthRes.status, 401);
+    assert.equal(unauthRes.headers.get('X-Auth-Failure-Reason'), null);
+    assert.equal((await unauthRes.json()).sessionExpired, undefined);
+  }
+
+  // Retired persona-toggle handler and routes are completely removed
+  assert.equal(fs.existsSync(new URL('./handlers/persona-toggle.ts', import.meta.url)), false);
+  assert.equal(listRoutes().some(route => route.pattern === '/api/persona-toggle'), false);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/persona-toggle', user: { ...user, isAuthenticated: true } })).status, 404);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/persona-toggle', body: { enabled: false }, user: { ...user, isAuthenticated: true } })).status, 404);
+
+  // Owner-only guards on psychoanalyzer-config GET, destructive persona-generator actions,
+  // server-info, addons, and all remote-server endpoints
+  for (const [method, endpoint] of [
+    ['GET', '/api/psychoanalyzer-config'],
+    ['POST', '/api/persona/generator/reset-persona'],
+    ['POST', '/api/persona/generator/purge-sessions'],
+    ['GET', '/api/server-info'],
+    ['GET', '/api/addons'],
+    ['GET', '/api/remote-server/health'],
+    ['POST', '/api/remote-server/test'],
+    ['POST', '/api/remote-server/connect'],
+    ['DELETE', '/api/remote-server/disconnect'],
+    ['POST', '/api/kokoro-server'],
+    ['POST', '/api/whisper-server'],
+  ] as const) {
+    assert.equal((await routeRequest({ method, path: endpoint, body: {}, user: unauthUser })).status, 401, `${method} ${endpoint} unauth`);
+    assert.equal((await routeRequest({ method, path: endpoint, body: {}, user: guestAuth })).status, 403, `${method} ${endpoint} guest`);
+    assert.equal((await routeRequest({ method, path: endpoint, body: {}, user: stdAuth })).status, 403, `${method} ${endpoint} standard`);
+  }
+
+  // Case-insensitive request boundary header lookup (Title-Case Host / Origin)
+  const prevExposure = process.env.MH_EXPOSURE_MODE;
+  delete process.env.MH_EXPOSURE_MODE;
+  try {
+    const titleHostRes = await routeRequest({
+      method: 'GET',
+      path: '/api/app-info',
+      headers: { Host: 'evil.example:4321' },
+      user: unauthUser,
+    });
+    assert.equal(titleHostRes.status, 403, 'Title-Case Host header must be enforced in local mode');
+
+    const titleOriginRes = await routeRequest({
+      method: 'POST',
+      path: '/api/tasks',
+      headers: { Host: 'localhost:4321', Origin: 'https://evil.example' },
+      body: { title: 'blocked' },
+      user: { ...user, isAuthenticated: true },
+    });
+    assert.equal(titleOriginRes.status, 403, 'Title-Case Origin header must be enforced on mutating routes');
+  } finally {
+    if (prevExposure !== undefined) process.env.MH_EXPOSURE_MODE = prevExposure;
+  }
 });

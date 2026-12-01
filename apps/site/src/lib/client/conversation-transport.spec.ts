@@ -3,11 +3,14 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { get } from 'svelte/store';
 import {
+  buildConversationParams,
   buildResponsePipelineRequestBody,
   parseConversationStreamEvent,
   responsePipelineCardTypeForReply,
 } from './conversation-transport.js';
+import { useMessages } from './composables/useMessages.js';
 
 test('response pipeline routing is limited to stateful card interactions', () => {
   assert.equal(responsePipelineCardTypeForReply({
@@ -133,4 +136,61 @@ test('response pipeline requests carry the conversation session id', () => {
       responseBufferId: 'buffer-one',
     },
   );
+});
+
+test('buildConversationParams preserves full replyTo.content without 500-char truncation and omits dead reason/graph params', () => {
+  const longReply = 'A'.repeat(1200) + '-tail';
+  const params = buildConversationParams({
+    message: 'Follow up',
+    mode: 'conversation',
+    reasoningDepth: 2,
+    sessionId: 'session-1',
+    yoloMode: false,
+    llmOptions: { temperature: 0.5 },
+    replyTo: { content: longReply, questionId: 'q-1' },
+  });
+  assert.equal(params.get('replyToContent'), longReply);
+  assert.equal(params.has('reason'), false);
+  assert.equal(params.has('graph'), false);
+  assert.equal(params.get('reasoningDepth'), '2');
+  assert.deepEqual(JSON.parse(params.get('llm')!), { temperature: 0.5 });
+});
+
+test('useMessages clearServerBuffer requires cleared: true and deleteMessage clears stale reply-to selection', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const api = useMessages({ getMode: () => 'conversation' });
+
+    // 200 with cleared: false (lock contention) must return false
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: true, cleared: false }), { status: 200 });
+    assert.equal(await api.clearServerBuffer(), false);
+
+    // 409 lock contention must return false
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: false, cleared: false, error: 'Buffer locked' }), { status: 409 });
+    assert.equal(await api.clearServerBuffer(), false);
+
+    // Non-JSON 200 must return false safely
+    globalThis.fetch = async () => new Response('<html>Bad Gateway</html>', { status: 200 });
+    assert.equal(await api.clearServerBuffer(), false);
+
+    // 200 with cleared: true returns true
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: true, cleared: true }), { status: 200 });
+    assert.equal(await api.clearServerBuffer(), true);
+
+    // Deleting the selected message clears selection; deleting another message keeps selection
+    const first = { role: 'assistant' as const, content: 'First', timestamp: 1, relPath: 'profile:memory/1.json' };
+    const second = { role: 'assistant' as const, content: 'Second', timestamp: 2, relPath: 'profile:memory/2.json' };
+    api.messages.set([first, second]);
+    api.selectMessage(first, 0);
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ success: true }), { status: 200 });
+    assert.equal(await api.deleteMessage(second.relPath), true);
+    assert.equal(get(api.selectedMessage)?.relPath, first.relPath, 'deleting another message preserves selection');
+
+    assert.equal(await api.deleteMessage(first.relPath), true);
+    assert.equal(get(api.selectedMessage), null, 'deleting selected message clears reply-to selection');
+    assert.equal(get(api.selectedMessageIndex), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

@@ -14,7 +14,7 @@ Role checks are enforced by server handlers. Hiding a button is not the security
 
 ## Account Controls
 
-**System → Security** provides username, password, display-name and email updates. Changing a username requires the account's current password. Display name and email can be cleared explicitly.
+**System → Security** provides username, password, display-name and email updates. Changing a username or password requires the account's current password; mistyping a confirmation password returns an error without terminating the active session. Display name and email can be cleared explicitly.
 
 The profile deletion list uses **Refresh profiles** to load changes after creating or renaming accounts. Owners can delete other non-owner profiles except the special guest profile; standard accounts can delete themselves. Enter the target's exact username to confirm. An acknowledged self-deletion returns to the login page immediately. Deletion removes the profile's configured storage directory, which may be outside the repository. A list-refresh error remains visible alongside an acknowledged deletion.
 
@@ -55,13 +55,21 @@ Do not treat a fallback location as a successful encrypted or external mount. Th
 
 ## Encryption
 
-Encrypted profile storage can use the configured operating-system or application storage owner. Login attempts to unlock supported encrypted storage before establishing the session.
+Encrypted profile storage supports application-level AES-256 encryption, LUKS containers (via Polkit on Linux), and VeraCrypt containers. Login attempts to unlock supported encrypted storage before establishing the session; locked profiles fail closed rather than falling back to plaintext files.
+
+For LUKS volume encryption on Linux, install or upgrade the Polkit helper and policy with:
+
+```bash
+sudo ./scripts/setup-encryption.sh --user USERNAME
+```
+
+You can also inspect or upgrade the installed helper via `./bin/mh setup encryption --force`. The Polkit helper binds non-root container operations to the calling user's `$PKEXEC_UID` and blocks mounting over an already-mounted path.
 
 There is no safe hidden fallback for a lost encryption secret. Keep recovery material outside the repository and test recovery while a backup exists. A successful account password reset does not necessarily recover independently encrypted data.
 
 ## Recovery Codes
 
-Account creation produces 10 single-use recovery codes. Using one to reset a password invalidates the old set and produces a new set. Never store recovery codes in source control, shared logs, screenshots, or the user guide.
+Account creation produces 10 single-use recovery codes stored as PBKDF2-HMAC-SHA256 hashes in lock-safe storage so password recovery remains available even when a profile's encrypted storage is locked. Plaintext codes are shown only at account creation or explicit regeneration; viewing Security Settings afterward shows only how many codes remain. Using a code to reset a password invalidates the old set and produces a new set. Never store recovery codes in source control, shared logs, screenshots, or the user guide.
 
 ## Reset Profile Memory
 

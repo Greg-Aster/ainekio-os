@@ -1,15 +1,16 @@
 /**
  * Kokoro TTS Provider
- * Implements text-to-speech using Kokoro StyleTTS2-based synthesis
+ * Implements text-to-speech using Kokoro ONNX synthesis
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT } from '../../path-builder.js';
+import { ROOT, getProfilePaths } from '../../path-builder.js';
 import { audit } from '../../audit.js';
 import {
   ensureVoiceServiceRunning,
   getVoiceServiceUrl,
+  isKokoroRuntimeInstalled,
   stopVoiceService,
 } from '../../voice-service-manager.js';
 import { eventBus, EventTypes, generateRequestId } from '../../infrastructure/event-bus/index.js';
@@ -171,12 +172,61 @@ export class KokoroService implements ITextToSpeechService {
     const voice = options?.voice || this.config.voice;
     const speed = options?.speakingRate || this.config.speed;
 
-    // Override useCustom if a built-in voice is explicitly requested via options
+    // Override useCustom if a built-in or explicit custom_<id> voice is requested via options.
     // Built-in voices follow pattern: af_*, am_*, bf_*, bm_*, etc.
-    const isBuiltInVoice = options?.voice && /^[a-z]{2}_[a-z]+$/.test(options.voice);
-    const useCustom = isBuiltInVoice ? false : this.config.useCustomVoicepack;
-    const customPath = this.config.customVoicepackPath;
-    const voiceKey = useCustom ? `custom:${path.basename(customPath)}` : voice;
+    const isBuiltInVoice = Boolean(options?.voice && /^[a-z]{2}_[a-z]+$/.test(options.voice));
+    const isExplicitCustomVoice = Boolean(options?.voice && options.voice.startsWith('custom_'));
+    const useCustom = isBuiltInVoice
+      ? false
+      : isExplicitCustomVoice
+        ? true
+        : this.config.useCustomVoicepack;
+    let customPath = '';
+    if (useCustom) {
+      if (isExplicitCustomVoice && options?.voice) {
+        const voicepackName = options.voice.slice('custom_'.length);
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(voicepackName)) {
+          throw new Error('Invalid custom voicepack name');
+        }
+        const username = this.cacheConfig.username;
+        const voicepacksDir = username && username !== 'anonymous' && username !== 'guest'
+          ? path.resolve(getProfilePaths(username).kokoroVoicepacks)
+          : (this.config.customVoicepackPath && !this.config.customVoicepackPath.includes('{PROFILE_DIR}')
+            ? path.resolve(path.dirname(this.config.customVoicepackPath))
+            : '');
+        if (!voicepacksDir) {
+          throw new Error('Cannot resolve custom voicepack without an authenticated user profile');
+        }
+        const candidate = path.resolve(voicepacksDir, `${voicepackName}.pt`);
+        const rel = path.relative(voicepacksDir, candidate);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) {
+          throw new Error('Custom voicepack path escapes profile voicepacks directory');
+        }
+        if (fs.existsSync(candidate) && fs.existsSync(voicepacksDir)) {
+          const realRoot = fs.realpathSync(voicepacksDir);
+          const realCandidate = fs.realpathSync(candidate);
+          const realRel = path.relative(realRoot, realCandidate);
+          if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+            throw new Error('Custom voicepack symlink escapes profile voicepacks directory');
+          }
+          customPath = realCandidate;
+        } else {
+          customPath = candidate;
+        }
+      } else {
+        customPath = path.resolve(this.config.customVoicepackPath);
+      }
+    }
+    const normalize = useCustom ? (this.config.normalizeCustomVoicepacks ?? true) : false;
+    let voiceKey = voice;
+    if (useCustom) {
+      let statToken = 'missing';
+      try {
+        const stat = fs.statSync(customPath);
+        statToken = `${Math.trunc(stat.mtimeMs)}:${stat.size}`;
+      } catch {}
+      voiceKey = `custom:${customPath}:${statToken}:norm=${normalize ? '1' : '0'}`;
+    }
     const cacheKey = `kokoro:onnx-v1.0:${langCode}:${voiceKey}`;
 
     return { langCode, voice, speed, useCustom, customPath, voiceKey, cacheKey };
@@ -257,6 +307,15 @@ export class KokoroService implements ITextToSpeechService {
 
       return { audio: audioBuffer, cacheHit: false };
     } catch (error) {
+      const aborted = Boolean(options?.signal?.aborted) || (error as Error | undefined)?.name === 'AbortError';
+      if (aborted) {
+        eventBus.emit('kokoro', EventTypes.KOKORO_SYNTHESIZE_FAILED, {
+          error: (error as Error).message,
+          aborted: true,
+        }, { requestId, level: 'info', durationMs: Date.now() - startTime });
+        throw error;
+      }
+
       // Fallback to Piper if configured
       if (this.config.autoFallbackToPiper && this.piperFallback) {
         audit({
@@ -310,7 +369,7 @@ export class KokoroService implements ITextToSpeechService {
 
     const ensureReady = async (): Promise<void> => {
       const readinessStartedAt = performance.now();
-      const serverReady = await this._ensureServerReady();
+      const serverReady = await this._ensureServerReady(signal);
       readinessMs += performance.now() - readinessStartedAt;
       if (!serverReady) {
         throw new Error(`Kokoro server could not be started at ${serverUrl}`);
@@ -339,6 +398,7 @@ export class KokoroService implements ITextToSpeechService {
       headers: { 'Content-Type': 'application/json' },
       body,
       signal,
+      redirect: 'error',
     });
 
     let requestStartedAt = performance.now();
@@ -346,7 +406,10 @@ export class KokoroService implements ITextToSpeechService {
     try {
       response = await sendSynthesize();
     } catch (error) {
-      if (signal?.aborted || (error as Error)?.name === 'AbortError' || ensuredBeforeRequest) {
+      if (signal?.aborted || (error as Error)?.name === 'AbortError') {
+        throw error;
+      }
+      if (ensuredBeforeRequest) {
         verifiedReadyServerUrls.delete(serverUrl);
         throw error;
       }
@@ -357,6 +420,7 @@ export class KokoroService implements ITextToSpeechService {
     }
 
     if (response.status === 503 && !ensuredBeforeRequest && !signal?.aborted) {
+      await response.body?.cancel().catch(() => {});
       verifiedReadyServerUrls.delete(serverUrl);
       await ensureReady();
       requestStartedAt = performance.now();
@@ -380,27 +444,31 @@ export class KokoroService implements ITextToSpeechService {
   /**
    * Check if Kokoro server is healthy
    */
-  private async checkServerHealth(serverUrl: string): Promise<boolean> {
+  private async checkServerHealth(serverUrl: string, signal?: AbortSignal): Promise<boolean> {
+    const controller = new AbortController();
+    // Use longer timeout (5s) to handle slow responses and reduce false negatives
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    let response: Response | undefined;
     try {
-      const controller = new AbortController();
-      // Use longer timeout (5s) to handle slow responses and reduce false negatives
-      const timeout = setTimeout(() => controller.abort(), 5000);
-
-      const response = await fetch(`${serverUrl}/health`, {
-        signal: controller.signal,
+      response = await fetch(`${serverUrl}/health`, {
+        signal: requestSignal,
+        redirect: 'error',
       });
-
-      clearTimeout(timeout);
       return response.ok;
     } catch {
       return false;
+    } finally {
+      clearTimeout(timeout);
+      if (response?.body) {
+        await response.body.cancel().catch(() => {});
+      }
     }
   }
 
   async getStatus(): Promise<TTSStatus> {
     const kokoroDir = path.join(ROOT, 'external', 'kokoro');
-    const pythonBin = path.join(kokoroDir, 'venv', 'bin', 'python3');
-    const installed = fs.existsSync(pythonBin);
+    const installed = isKokoroRuntimeInstalled();
 
     const serverAvailable = await this.checkServerHealth(getVoiceServiceUrl('kokoro'));
 
@@ -425,14 +493,23 @@ export class KokoroService implements ITextToSpeechService {
   /**
    * Ensure Kokoro server is ready, auto-starting if necessary
    */
-  private async _ensureServerReady(): Promise<boolean> {
+  private async _ensureServerReady(signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) {
+      throw new DOMException('TTS generation aborted', 'AbortError');
+    }
     const serverUrl = getVoiceServiceUrl('kokoro');
-    const available = await this.checkServerHealth(serverUrl);
+    const available = await this.checkServerHealth(serverUrl, signal);
     if (available) return true;
+    if (signal?.aborted) {
+      throw new DOMException('TTS generation aborted', 'AbortError');
+    }
 
     try {
-      return (await ensureVoiceServiceRunning('kokoro')).healthy;
+      return (await ensureVoiceServiceRunning('kokoro', { signal })).healthy;
     } catch (error) {
+      if (signal?.aborted || (error as Error)?.name === 'AbortError') {
+        throw error;
+      }
       console.error('[KokoroService] Auto-start server failed:', error);
       return false;
     }

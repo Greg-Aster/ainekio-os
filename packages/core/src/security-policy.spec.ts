@@ -45,4 +45,19 @@ assert.equal(guest.canEditOwnProfile, false)
 assert.equal(guest.canReadProfile('guest-user'), false)
 assert.equal(guest.canWriteProfile('guest-user'), false)
 
+// Path traversal must be rejected before normalization (never stripped) and dotfiles preserved
+assert.throws(
+  () => standard.requireFileAccess('profiles/standard-user/../owner-user/persona/core.json'),
+  (error: unknown) =>
+    error instanceof SecurityError
+    && error.details.reason === 'path_traversal'
+)
+assert.throws(
+  () => standard.requireFileAccess('profiles/standard-user/../../brain/agents/active-operator/core.ts'),
+  (error: unknown) =>
+    error instanceof SecurityError
+    && error.details.reason === 'path_traversal'
+)
+standard.requireFileAccess('profiles/standard-user/.env')
+
 console.log('owner-role security policy contract passed')

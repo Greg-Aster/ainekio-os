@@ -2,6 +2,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 import { getUserContext } from '../context.js'
 import {
@@ -160,6 +161,35 @@ function configRequest(username: string) {
   }
 }
 
+function isGuestUsername(username: string): boolean {
+  return username.trim().toLowerCase() === 'guest'
+}
+
+function assertPersonaConfigAccess(username: string): void {
+  if (!username || !username.trim()) {
+    throw new Error('Persona generator configuration requires a username')
+  }
+  if (isGuestUsername(username)) {
+    throw new Error('Guest users cannot access persona generator configuration')
+  }
+  const activeUser = getUserContext()
+  if (activeUser) {
+    if (activeUser.role === 'guest' || isGuestUsername(activeUser.username)) {
+      throw new Error('Guest users cannot access persona generator configuration')
+    }
+    if (activeUser.username !== username) {
+      throw new Error('Persona generator configuration requires the owning authenticated user context')
+    }
+  }
+}
+
+function canPersistConfig(username: string): boolean {
+  const status = storageClient.status(username)
+  if (!status.available) return false
+  const resolved = storageClient.resolvePath(configRequest(username))
+  return resolved.success && !resolved.usingFallback
+}
+
 async function persistConfig(username: string, config: PersonaInterviewConfig): Promise<void> {
   const result = await storageClient.write({
     ...configRequest(username),
@@ -172,6 +202,7 @@ async function persistConfig(username: string, config: PersonaInterviewConfig): 
 }
 
 export async function loadPersonaInterviewConfig(username: string): Promise<PersonaInterviewConfig> {
+  assertPersonaConfigAccess(username)
   const result = await storageClient.read({ ...configRequest(username), encoding: 'utf8' })
   let raw: unknown
   if (!result.success) {
@@ -179,7 +210,9 @@ export async function loadPersonaInterviewConfig(username: string): Promise<Pers
       throw new Error(`Cannot load persona generator configuration: ${result.error || 'unknown error'}`)
     }
     const seeded = loadSystemPersonaInterviewConfig()
-    await persistConfig(username, seeded)
+    if (canPersistConfig(username)) {
+      await persistConfig(username, seeded)
+    }
     return seeded
   }
   try {
@@ -190,7 +223,9 @@ export async function loadPersonaInterviewConfig(username: string): Promise<Pers
   const config = isRecord(raw) && raw.version === '1.0.0' && !isRecord(raw.interviewer)
     ? normalizePersonaInterviewConfig(raw, loadSystemPersonaInterviewConfig())
     : parsePersonaInterviewConfig(raw)
-  if (JSON.stringify(raw) !== JSON.stringify(config)) await persistConfig(username, config)
+  if (!isDeepStrictEqual(raw, config) && canPersistConfig(username)) {
+    await persistConfig(username, config)
+  }
   return config
 }
 
@@ -209,16 +244,22 @@ export async function generateNextQuestion(
   signal?: AbortSignal,
 ): Promise<{ question: Question; reasoning: string } | null> {
   const activeUser = getUserContext()
-  if (!activeUser || activeUser.userId !== session.userId
-    || (activeUser.username !== session.username && activeUser.activeProfile !== session.username)) {
+  if (!activeUser
+    || activeUser.role === 'guest'
+    || isGuestUsername(activeUser.username)
+    || isGuestUsername(session.username)
+    || activeUser.userId !== session.userId
+    || activeUser.username !== session.username) {
     throw new Error('Persona question generation requires the owning authenticated user context')
   }
+  signal?.throwIfAborted()
   const config = await loadPersonaInterviewConfig(session.username)
   if (findPendingPersonaQuestion(session)) {
     throw new Error('The current persona interview question must be answered before generating another')
   }
   if (completionReason(session, config)) return null
   const targetCategory = selectPersonaInterviewCategory(session, config)
+  signal?.throwIfAborted()
   const loaded = await loadGraphFile(cognitiveGraphPath('persona-interview-question.json'), {
     cacheKey: 'persona-interview-question',
     logPrefix: '[persona-question-generator]',
@@ -275,13 +316,4 @@ export function evaluatePersonaInterviewCompletion(
     questionsRemaining: Math.max(0, config.maxQuestionsPerSession - session.questions.length),
     message,
   }
-}
-
-export async function getCompletionStatus(session: Session): Promise<{
-  isComplete: boolean
-  progress: CategoryCoverage
-  questionsRemaining: number
-  message: string
-}> {
-  return evaluatePersonaInterviewCompletion(session, await loadPersonaInterviewConfig(session.username))
 }

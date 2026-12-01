@@ -61,8 +61,30 @@ test('migration preserves request validation and login-password verification bef
   ] as const) {
     const response = await migrate(body);
     assert.equal(response.status, status);
-    assert.equal((await response.json()).error, error);
+    const payload = await response.json();
+    assert.equal(payload.error, error);
+    if (status === 401) {
+      assert.equal(response.headers.get('X-Auth-Failure-Reason'), 'invalid-password');
+      assert.equal(payload.code, 'INVALID_PASSWORD');
+      assert.equal(payload.sessionExpired, false);
+    }
   }
+  const unauthUrl = new URL('http://localhost/api/profile-path');
+  const unauthResponse = await astroHandler({
+    url: unauthUrl,
+    request: new Request(unauthUrl, {
+      method: 'POST',
+      body: JSON.stringify({ path: path.join(root, 'unauth-target') }),
+      headers: { 'Content-Type': 'application/json' },
+    }),
+    cookies: {},
+    params: {},
+    locals: { authResolved: true, userContext: undefined },
+  });
+  assert.equal(unauthResponse.status, 401);
+  assert.equal(unauthResponse.headers.get('X-Auth-Failure-Reason'), null);
+  const unauthPayload = await unauthResponse.json();
+  assert.equal(unauthPayload.sessionExpired, undefined);
   const destination = path.join(root, 'occupied');
   fs.mkdirSync(destination);
   fs.writeFileSync(path.join(destination, 'existing.txt'), 'Preserve existing destination');

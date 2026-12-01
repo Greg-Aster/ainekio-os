@@ -9,7 +9,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-controller-yield-'
 process.env.METAHUMAN_ROOT = root;
 fs.mkdirSync(path.join(root, 'etc'));
 fs.writeFileSync(path.join(root, 'etc', 'agents.json'), JSON.stringify({
-  agents: { 'robot-autonomy-controller': { enabled: true }, 'robot-status': { enabled: true } },
+  agents: { 'robot-autonomy-controller': { enabled: true } },
 }));
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
@@ -42,28 +42,30 @@ test('Controller preserves a yielded execution before its decision node runs', a
 });
 
 
-test('Controller still reports actual failures and missing completed decisions', async () => {
+test('Controller reports failures cleanly and completes without legacy parser requirements', async () => {
   const invoke = () => executeRobotAutonomyTriggerWork({
     id: 'fixture-controller-terminal', username, handler: 'workflow.robot-autonomy-controller', source: 'user',
     input: { agentId: 'robot-autonomy-controller' },
   } as never, { signal: new AbortController().signal } as never);
   returnedState = { ...returnedState, status: 'failed', error: new Error('Camera read failed') };
   await assert.rejects(invoke, /Camera read failed/);
-  returnedState = { ...returnedState, status: 'completed', error: undefined };
-  await assert.rejects(invoke, /requires exactly one robot_autonomy_controller_parser/);
+  returnedState = { ...returnedState, status: 'completed', error: undefined, executionId: 'controller-done', nodes: new Map() };
+  const completed = await invoke();
+  assert.equal(completed.graphExecuted, true);
+  assert.equal(completed.executionStatus, 'completed');
+  assert.equal(completed.agentId, 'robot-autonomy-controller');
 });
 
-test('Robot Status receives delegated camera evidence and originating intention', async () => {
-  const frame = { id: 'frame-43', metadata: { recognition: { objects: [{ label: 'person' }] } } }
-  const plannerDecision = { observed: 'frame-43', instruction: 'Update status', reason: 'New evidence' }
-  returnedState = { status: 'completed', nodes: new Map([['writer', { status: 'completed', outputs: { persisted: true } } as any]]), startTime: Date.now() }
-  await executeRobotAutonomyTriggerWork({ id: 'status-fixture', username, source: 'user', handler: 'workflow.robot-status',
-    input: { agentId: 'robot-status', sessionId: 'body-fixture', plannerDecision,
-      robotOperatorContext: { frames: [frame], currentVisualEvidence: true } },
-  } as never, { signal: new AbortController().signal } as never)
-  assert.deepEqual(capturedContext.robotOperatorContext.frames, [frame])
-  assert.deepEqual(capturedContext.robotOperatorContext.plannerDecision, plannerDecision)
-  assert.equal(capturedContext.robotOperatorContext.sessionId, 'body-fixture')
-})
+test('Retired robot-status and robot-goal-review workflows are rejected', async () => {
+  for (const retired of ['robot-status', 'robot-goal-review'] as const) {
+    await assert.rejects(
+      () => executeRobotAutonomyTriggerWork({
+        id: `${retired}-fixture`, username, source: 'user', handler: `workflow.${retired}`,
+        input: { agentId: retired, sessionId: 'body-fixture' },
+      } as never, { signal: new AbortController().signal } as never),
+      /Unsupported robot autonomy workflow/,
+    );
+  }
+});
 
 test.after(() => { mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); });

@@ -891,12 +891,6 @@ export async function handleUpdateModelSettings(req: UnifiedRequest): Promise<Un
           }
           nextOptions.enableThinking = options.enableThinking;
         }
-        if (options.maxImages !== undefined) {
-          if (!Number.isInteger(options.maxImages) || options.maxImages < 1 || options.maxImages > 16) {
-            return { status: 400, error: 'options.maxImages must be an integer between 1 and 16' };
-          }
-          nextOptions.maxImages = options.maxImages;
-        }
         if (options.maxImageBytes !== undefined) {
           if (!Number.isInteger(options.maxImageBytes) || options.maxImageBytes < 1 || options.maxImageBytes > 20 * 1024 * 1024) {
             return { status: 400, error: 'options.maxImageBytes must be an integer between 1 and 20971520' };
@@ -912,7 +906,9 @@ export async function handleUpdateModelSettings(req: UnifiedRequest): Promise<Un
           nextOptions.allowedImageMimeTypes = Array.from(new Set(options.allowedImageMimeTypes));
         }
 
-        model.options = { ...(model.options || {}), ...nextOptions };
+        const mergedModelOptions = { ...(model.options || {}), ...nextOptions };
+        delete mergedModelOptions.maxImages;
+        model.options = mergedModelOptions;
       }
 
       writeModelRegistry(user.username, registry);

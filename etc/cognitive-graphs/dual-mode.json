@@ -1,88 +1,137 @@
 {
-  "version": "3.1",
+  "version": "4.0",
   "format": "svelte-flow",
   "scheduler": {
     "version": 1,
     "activation": "demand",
     "skippedState": "explicit",
     "sideEffectOrder": "serial-topological",
-    "maxLoopIterations": 5
+    "maxLoopIterations": 0
   },
-  "name": "Dual Consciousness Mode (Grounded Refinement)",
-  "description": "Memory-grounded, persona-aware dialogue with bounded quality and safety refinement. Command execution remains owned by Agent mode.",
+  "name": "Dual Mode (Unified Interactive Chat & Card Replies)",
+  "description": "Unified single-pass interactive chat graph serving dual, agent, and emulation modes plus structured card responses. Uses LLM-decided semantic triage, conditional memory recall and Big Brother tool admission, and shared buffer, memory, stream, and TTS delivery.",
   "cognitiveMode": "dual",
-  "last_modified": "2026-07-17T15:32:48-07:00",
+  "last_modified": "2026-11-27",
   "nodes": [
     {
-      "id": "1",
+      "id": "user-input",
       "type": "inputNode",
       "position": {
-        "x": 0,
-        "y": 180
+        "x": 40,
+        "y": 240
       },
+      "width": 220,
+      "height": 90,
       "data": {
         "label": "User Input",
         "nodeType": "user_input",
         "properties": {
           "message": "",
-          "prioritizeChatInterface": true
-        }
+          "prioritizeChatInterface": true,
+          "saveToBuffer": true,
+          "saveToLongTermMemory": true
+        },
+        "comment": "Admits chat inputs to Conversation Buffer and Persona Memory before cognition; routes card responses cleanly to the card branch."
       }
     },
     {
-      "id": "7",
+      "id": "conversation-history",
       "type": "contextNode",
       "position": {
-        "x": 0,
-        "y": 360
+        "x": 340,
+        "y": 40
       },
+      "width": 220,
+      "height": 80,
       "data": {
         "label": "Conversation History",
         "nodeType": "conversation_history",
         "properties": {
+          "mode": "conversation",
           "limit": 20
+        },
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isChatTurn",
+              "equals": true
+            }
+          ]
         }
       }
     },
     {
-      "id": "24",
+      "id": "persona-loader",
+      "type": "personaNode",
+      "position": {
+        "x": 340,
+        "y": 160
+      },
+      "width": 220,
+      "height": 90,
+      "data": {
+        "label": "Persona Loader",
+        "nodeType": "persona_loader",
+        "properties": {
+          "formatContext": true,
+          "includeIdentity": true,
+          "includeBackground": true,
+          "includeValues": true,
+          "includeGoals": true,
+          "includePersonality": true
+        },
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isChatTurn",
+              "equals": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "semantic-triage",
       "type": "llmNode",
       "position": {
-        "x": 300,
-        "y": 180
+        "x": 340,
+        "y": 290
       },
+      "width": 240,
+      "height": 100,
       "data": {
-        "label": "Intent Orchestrator",
+        "label": "Semantic Triage",
         "nodeType": "orchestrator_llm",
         "properties": {
+          "role": "orchestrator",
+          "outputContract": "slim_triage",
           "temperature": 0.1,
-          "maxTokens": 768
-        }
+          "maxTokens": 128,
+          "enableThinking": false
+        },
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isChatTurn",
+              "equals": true
+            }
+          ]
+        },
+        "comment": "LLM-decided routing for memory recall and delegated Big Brother tool admission."
       }
     },
     {
-      "id": "25",
-      "type": "routerNode",
-      "position": {
-        "x": 580,
-        "y": 40
-      },
-      "data": {
-        "label": "Memory Decision",
-        "nodeType": "smart_router",
-        "properties": {
-          "routeOnComplexity": true,
-          "simpleThreshold": 0.3
-        }
-      }
-    },
-    {
-      "id": "6",
+      "id": "memory-router",
       "type": "memoryNode",
       "position": {
-        "x": 840,
-        "y": 40
+        "x": 650,
+        "y": 120
       },
+      "width": 220,
+      "height": 90,
       "data": {
         "label": "Memory Router",
         "nodeType": "memory_router",
@@ -92,8 +141,13 @@
         "activation": {
           "when": [
             {
-              "nodeId": "25",
-              "output": "memoryHints.needsMemory",
+              "nodeId": "user-input",
+              "output": "isChatTurn",
+              "equals": true
+            },
+            {
+              "nodeId": "semantic-triage",
+              "output": "needsMemory",
               "equals": true
             }
           ]
@@ -101,150 +155,239 @@
       }
     },
     {
-      "id": "32",
-      "type": "memoryNode",
+      "id": "big-brother-tool",
+      "type": "utilityNode",
       "position": {
-        "x": 1100,
-        "y": 40
+        "x": 650,
+        "y": 280
       },
+      "width": 240,
+      "height": 100,
       "data": {
-        "label": "Search Interpreter",
-        "nodeType": "search_interpreter",
-        "properties": {
-          "relevanceThreshold": 0.6,
-          "maxResults": 5
-        }
+        "label": "Big Brother Tool Request",
+        "nodeType": "big_brother_tool_request",
+        "properties": {},
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "allowTools",
+              "equals": true
+            },
+            {
+              "nodeId": "semantic-triage",
+              "output": "needsToolUse",
+              "equals": true
+            }
+          ]
+        },
+        "comment": "Admits delegated operator work when selected by semantic triage and permitted by cognitive mode (skipped in emulation mode)."
       }
     },
     {
-      "id": "29",
-      "type": "personaNode",
-      "position": {
-        "x": 840,
-        "y": 420
-      },
-      "data": {
-        "label": "Persona Loader",
-        "nodeType": "persona_loader",
-        "properties": {}
-      }
-    },
-    {
-      "id": "30",
-      "type": "personaNode",
-      "position": {
-        "x": 1100,
-        "y": 420
-      },
-      "data": {
-        "label": "Persona Formatter",
-        "nodeType": "persona_formatter",
-        "properties": {
-          "includeValues": true,
-          "includeGoals": true,
-          "includePersonality": true
-        }
-      }
-    },
-    {
-      "id": "8",
+      "id": "context-builder",
       "type": "contextNode",
       "position": {
-        "x": 1370,
+        "x": 960,
         "y": 180
       },
+      "width": 220,
+      "height": 100,
       "data": {
-        "label": "Grounded Context",
+        "label": "Context Builder",
         "nodeType": "context_builder",
-        "properties": {
-          "scratchpadMode": false,
-          "maxRejectedMemories": 5
+        "properties": {},
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isChatTurn",
+              "equals": true
+            }
+          ]
         }
       }
     },
     {
-      "id": "17",
-      "type": "operatorNode",
+      "id": "chat-model",
+      "type": "llmNode",
       "position": {
-        "x": 1650,
+        "x": 1250,
         "y": 180
       },
+      "width": 220,
+      "height": 100,
       "data": {
-        "label": "Response Synthesizer",
-        "nodeType": "response_synthesizer",
+        "label": "Persona Model",
+        "nodeType": "model_router",
         "properties": {
-          "model": "persona",
-          "style": "default"
+          "role": "persona",
+          "temperature": 0.7,
+          "maxTokens": 2048,
+          "repeatPenalty": 1.15,
+          "format": "text",
+          "cachePrompt": true,
+          "enableThinking": false
+        },
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isChatTurn",
+              "equals": true
+            }
+          ]
         }
       }
     },
     {
-      "id": "33",
+      "id": "card-input",
+      "type": "inputNode",
+      "position": {
+        "x": 340,
+        "y": 500
+      },
+      "width": 180,
+      "height": 80,
+      "data": {
+        "label": "Card Input",
+        "nodeType": "card_input",
+        "properties": {},
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isCardResponse",
+              "equals": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "card-context",
+      "type": "contextNode",
+      "position": {
+        "x": 580,
+        "y": 500
+      },
+      "width": 200,
+      "height": 80,
+      "data": {
+        "label": "Card Context Loader",
+        "nodeType": "card_context_loader",
+        "properties": {},
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isCardResponse",
+              "equals": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "card-llm",
       "type": "cognitiveNode",
       "position": {
-        "x": 1930,
-        "y": 40
+        "x": 840,
+        "y": 500
       },
+      "width": 180,
+      "height": 80,
       "data": {
-        "label": "Grounding and Persona Check",
-        "nodeType": "quality_scorer",
+        "label": "Response LLM",
+        "nodeType": "response_llm",
         "properties": {
-          "qualityThreshold": 0.7,
-          "strictHallucinationCheck": true
+          "temperature": 0.7,
+          "maxTokens": 1024
+        },
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isCardResponse",
+              "equals": true
+            }
+          ]
         }
       }
     },
     {
-      "id": "34",
-      "type": "routerNode",
+      "id": "card-action-router",
+      "type": "agencyNode",
       "position": {
-        "x": 2710,
-        "y": 180
+        "x": 1080,
+        "y": 500
       },
+      "width": 200,
+      "height": 80,
       "data": {
-        "label": "Bounded Feedback Router",
-        "nodeType": "feedback_router",
-        "properties": {
-          "maxIterations": 3,
-          "allowPartialSuccess": true
+        "label": "Response Action Router",
+        "nodeType": "response_action_router",
+        "properties": {},
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isCardResponse",
+              "equals": true
+            }
+          ]
         }
       }
     },
     {
-      "id": "35",
-      "type": "routerNode",
-      "position": {
-        "x": 2970,
-        "y": 180
-      },
-      "data": {
-        "label": "Accepted Response Gate",
-        "nodeType": "gateway",
-        "properties": {
-          "invertCondition": true
-        }
-      }
-    },
-    {
-      "id": "31",
+      "id": "card-context-writer",
       "type": "outputNode",
       "position": {
-        "x": 3230,
-        "y": 180
+        "x": 1340,
+        "y": 500
       },
+      "width": 200,
+      "height": 80,
+      "data": {
+        "label": "Response Context Writer",
+        "nodeType": "response_context_writer",
+        "properties": {},
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isCardResponse",
+              "equals": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "thinking-stripper",
+      "type": "outputNode",
+      "position": {
+        "x": 1620,
+        "y": 320
+      },
+      "width": 200,
+      "height": 80,
       "data": {
         "label": "Thinking Stripper",
         "nodeType": "thinking_stripper",
-        "properties": {}
+        "properties": {},
+        "comment": "Strips <think> blocks for buffer, memory, and TTS while preserving raw output for Stream Writer."
       }
     },
     {
-      "id": "23",
+      "id": "stream-writer",
       "type": "outputNode",
       "position": {
-        "x": 3490,
-        "y": 20
+        "x": 1620,
+        "y": 140
       },
+      "width": 200,
+      "height": 80,
       "data": {
         "label": "Stream Writer",
         "nodeType": "stream_writer",
@@ -252,12 +395,31 @@
       }
     },
     {
-      "id": "21",
+      "id": "conversation-buffer",
       "type": "outputNode",
       "position": {
-        "x": 3490,
-        "y": 150
+        "x": 1900,
+        "y": 320
       },
+      "width": 220,
+      "height": 90,
+      "data": {
+        "label": "Conversation Buffer",
+        "nodeType": "conversation_buffer",
+        "properties": {
+          "mode": "conversation"
+        }
+      }
+    },
+    {
+      "id": "memory-capture",
+      "type": "outputNode",
+      "position": {
+        "x": 2190,
+        "y": 320
+      },
+      "width": 230,
+      "height": 90,
       "data": {
         "label": "Conversation Memory Saver",
         "nodeType": "memory_capture",
@@ -265,31 +427,29 @@
       }
     },
     {
-      "id": "26",
+      "id": "tts-out",
       "type": "outputNode",
       "position": {
-        "x": 3490,
-        "y": 280
+        "x": 2500,
+        "y": 220
       },
-      "data": {
-        "label": "Conversation Buffer",
-        "nodeType": "conversation_buffer",
-        "properties": {}
-      }
-    },
-    {
-      "id": "36",
-      "type": "outputNode",
-      "position": {
-        "x": 3490,
-        "y": 410
-      },
+      "width": 200,
+      "height": 90,
       "data": {
         "label": "TTS Output",
         "nodeType": "tts",
         "properties": {
           "source": "dual-mode",
           "defaultMode": "conversation"
+        },
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isChatTurn",
+              "equals": true
+            }
+          ]
         }
       }
     },
@@ -297,402 +457,373 @@
       "id": "body-control-text-out",
       "type": "outputNode",
       "position": {
-        "x": 3490,
-        "y": 620
+        "x": 2500,
+        "y": 380
       },
+      "width": 220,
+      "height": 90,
       "data": {
         "label": "Body Control Text Out",
         "nodeType": "environment_send_text",
         "properties": {
           "role": "assistant",
           "source": "dual-mode"
+        },
+        "activation": {
+          "when": [
+            {
+              "nodeId": "user-input",
+              "output": "isChatTurn",
+              "equals": true
+            }
+          ]
         }
-      }
-    },
-    {
-      "id": "22",
-      "type": "outputNode",
-      "position": {
-        "x": 3760,
-        "y": 215
-      },
-      "data": {
-        "label": "Commit Audit",
-        "nodeType": "audit_logger",
-        "properties": {
-          "category": "system",
-          "event": "dual_response_committed",
-          "level": "info"
-        }
-      }
-    },
-    {
-      "id": "input-conversation-buffer",
-      "type": "outputNode",
-      "position": {
-        "x": 260,
-        "y": -40
-      },
-      "data": {
-        "label": "Admit User Input",
-        "nodeType": "conversation_buffer",
-        "properties": {},
-        "comment": "Admits the exact user message before any model call."
-      }
-    },
-    {
-      "id": "input-memory-capture",
-      "type": "outputNode",
-      "position": {
-        "x": 520,
-        "y": -40
-      },
-      "data": {
-        "label": "Save User Input",
-        "nodeType": "memory_capture",
-        "properties": {},
-        "comment": "Durably saves the input before forwarding it to cognition. A generation failure must not lose the input."
       }
     }
   ],
   "edges": [
     {
-      "id": "e1",
-      "source": "input-memory-capture",
-      "target": "24",
-      "sourceHandle": "passthrough",
+      "id": "e-input-triage-message",
+      "source": "user-input",
+      "sourceHandle": "message",
+      "target": "semantic-triage",
       "targetHandle": "message"
     },
     {
-      "id": "e2",
-      "source": "7",
-      "target": "24",
-      "sourceHandle": "history",
-      "targetHandle": "conversationHistory"
-    },
-    {
-      "id": "e3",
-      "source": "24",
-      "target": "25",
+      "id": "e-triage-memory-hints",
+      "source": "semantic-triage",
       "sourceHandle": "analysis",
-      "targetHandle": "orchestratorAnalysis"
-    },
-    {
-      "id": "e4",
-      "source": "25",
-      "target": "6",
-      "sourceHandle": "memoryHints",
+      "target": "memory-router",
       "targetHandle": "orchestratorHints"
     },
     {
-      "id": "e5",
-      "source": "input-memory-capture",
-      "target": "6",
-      "sourceHandle": "passthrough",
+      "id": "e-input-memory-message",
+      "source": "user-input",
+      "sourceHandle": "message",
+      "target": "memory-router",
       "targetHandle": "userMessage"
     },
     {
-      "id": "e6",
-      "source": "6",
-      "target": "32",
-      "sourceHandle": "memories",
-      "targetHandle": "searchResults"
+      "id": "e-input-memory-current-id",
+      "source": "user-input",
+      "sourceHandle": "currentMemoryId",
+      "target": "memory-router",
+      "targetHandle": "currentMemoryId"
     },
     {
-      "id": "e6a",
-      "source": "25",
-      "target": "32",
-      "sourceHandle": "memoryHints",
-      "targetHandle": "orchestratorIntent"
+      "id": "e-input-tool-request",
+      "source": "user-input",
+      "sourceHandle": "message",
+      "target": "big-brother-tool",
+      "targetHandle": "request"
     },
     {
-      "id": "e7",
-      "source": "input-memory-capture",
-      "target": "32",
-      "sourceHandle": "passthrough",
-      "targetHandle": "userQuery"
-    },
-    {
-      "id": "e8",
-      "source": "32",
-      "target": "8",
-      "sourceHandle": "relevantMemories",
-      "targetHandle": "memories"
-    },
-    {
-      "id": "e9",
-      "source": "32",
-      "target": "8",
-      "sourceHandle": "fullResult",
-      "targetHandle": "searchInterpretation"
-    },
-    {
-      "id": "e10",
-      "source": "7",
-      "target": "8",
-      "sourceHandle": "history",
-      "targetHandle": "conversationHistory"
-    },
-    {
-      "id": "e11",
-      "source": "29",
-      "target": "8",
-      "sourceHandle": "persona",
-      "targetHandle": "persona"
-    },
-    {
-      "id": "e12",
-      "source": "24",
-      "target": "8",
+      "id": "e-triage-tool-context",
+      "source": "semantic-triage",
       "sourceHandle": "analysis",
-      "targetHandle": "analysis"
+      "target": "big-brother-tool",
+      "targetHandle": "selectedContext"
     },
     {
-      "id": "e13",
-      "source": "input-memory-capture",
-      "target": "8",
-      "sourceHandle": "passthrough",
+      "id": "e-input-context-query",
+      "source": "user-input",
+      "sourceHandle": "message",
+      "target": "context-builder",
       "targetHandle": "query"
     },
     {
-      "id": "e14",
-      "source": "8",
-      "target": "17",
-      "sourceHandle": "context",
-      "targetHandle": "context"
+      "id": "e-input-context-mode",
+      "source": "user-input",
+      "sourceHandle": "cognitiveMode",
+      "target": "context-builder",
+      "targetHandle": "mode"
     },
     {
-      "id": "e15",
-      "source": "8",
-      "target": "17",
+      "id": "e-history-context",
+      "source": "conversation-history",
+      "sourceHandle": "history",
+      "target": "context-builder",
+      "targetHandle": "conversationHistory"
+    },
+    {
+      "id": "e-persona-context-object",
+      "source": "persona-loader",
       "sourceHandle": "persona",
+      "target": "context-builder",
       "targetHandle": "persona"
     },
     {
-      "id": "e16",
-      "source": "30",
-      "target": "17",
+      "id": "e-persona-context-text",
+      "source": "persona-loader",
       "sourceHandle": "formatted",
+      "target": "context-builder",
       "targetHandle": "personaText"
     },
     {
-      "id": "e17",
-      "source": "29",
-      "target": "30",
-      "sourceHandle": "persona",
-      "targetHandle": "persona"
-    },
-    {
-      "id": "e18",
-      "source": "17",
-      "target": "33",
-      "sourceHandle": "response",
-      "targetHandle": "response"
-    },
-    {
-      "id": "e19",
-      "source": "input-memory-capture",
-      "target": "33",
-      "sourceHandle": "passthrough",
-      "targetHandle": "originalQuery"
-    },
-    {
-      "id": "e20",
-      "source": "8",
-      "target": "33",
+      "id": "e-memory-context",
+      "source": "memory-router",
       "sourceHandle": "memories",
+      "target": "context-builder",
       "targetHandle": "memories"
     },
     {
-      "id": "e21",
-      "source": "8",
-      "target": "33",
-      "sourceHandle": "unknownSignal",
-      "targetHandle": "unknownSignal"
+      "id": "e-triage-context-analysis",
+      "source": "semantic-triage",
+      "sourceHandle": "analysis",
+      "target": "context-builder",
+      "targetHandle": "analysis"
     },
     {
-      "id": "e22",
-      "source": "29",
-      "target": "33",
-      "sourceHandle": "persona",
-      "targetHandle": "persona"
+      "id": "e-tool-context-work",
+      "source": "big-brother-tool",
+      "sourceHandle": "toolWork",
+      "target": "context-builder",
+      "targetHandle": "toolWork"
     },
     {
-      "id": "e26",
-      "source": "33",
-      "target": "34",
+      "id": "e-context-model-messages",
+      "source": "context-builder",
+      "sourceHandle": "messages",
+      "target": "chat-model",
+      "targetHandle": "messages"
+    },
+    {
+      "id": "e-model-stripper",
+      "source": "chat-model",
       "sourceHandle": "response",
+      "target": "thinking-stripper",
       "targetHandle": "response"
     },
     {
-      "id": "e27",
-      "source": "33",
-      "target": "34",
-      "sourceHandle": "qualityResult",
-      "targetHandle": "qualityResult"
-    },
-    {
-      "id": "e29",
-      "source": "8",
-      "target": "34",
-      "sourceHandle": "iteration",
-      "targetHandle": "currentIteration"
-    },
-    {
-      "id": "e30",
-      "source": "34",
-      "target": "8",
-      "sourceHandle": "feedbackContext",
-      "targetHandle": "feedbackContext",
-      "data": {
-        "comment": "Retry only the response refinement body",
-        "loop": true,
-        "when": {
-          "output": "routedTo",
-          "equals": "orchestrator"
-        }
-      }
-    },
-    {
-      "id": "e31",
-      "source": "34",
-      "target": "35",
+      "id": "e-model-stream",
+      "source": "chat-model",
       "sourceHandle": "response",
-      "targetHandle": "data",
-      "data": {
-        "when": {
-          "output": "routedTo",
-          "equals": "output"
-        }
-      }
-    },
-    {
-      "id": "e32",
-      "source": "34",
-      "target": "35",
-      "sourceHandle": "shouldContinueLoop",
-      "targetHandle": "open",
-      "data": {
-        "when": {
-          "output": "routedTo",
-          "equals": "output"
-        }
-      }
-    },
-    {
-      "id": "e33",
-      "source": "35",
-      "target": "31",
-      "sourceHandle": "output",
+      "target": "stream-writer",
       "targetHandle": "response"
     },
     {
-      "id": "e34",
-      "source": "31",
-      "target": "23",
+      "id": "e-card-input-context-cardType",
+      "source": "card-input",
+      "sourceHandle": "cardType",
+      "target": "card-context",
+      "targetHandle": "cardType"
+    },
+    {
+      "id": "e-card-input-context-cardData",
+      "source": "card-input",
+      "sourceHandle": "cardData",
+      "target": "card-context",
+      "targetHandle": "cardData"
+    },
+    {
+      "id": "e-card-input-context-bufferId",
+      "source": "card-input",
+      "sourceHandle": "responseBufferId",
+      "target": "card-context",
+      "targetHandle": "responseBufferId"
+    },
+    {
+      "id": "e-card-input-context-userId",
+      "source": "card-input",
+      "sourceHandle": "userId",
+      "target": "card-context",
+      "targetHandle": "userId"
+    },
+    {
+      "id": "e-card-input-context-message",
+      "source": "card-input",
+      "sourceHandle": "message",
+      "target": "card-context",
+      "targetHandle": "message"
+    },
+    {
+      "id": "e-card-input-llm-cardType",
+      "source": "card-input",
+      "sourceHandle": "cardType",
+      "target": "card-llm",
+      "targetHandle": "cardType"
+    },
+    {
+      "id": "e-card-input-llm-message",
+      "source": "card-input",
+      "sourceHandle": "message",
+      "target": "card-llm",
+      "targetHandle": "message"
+    },
+    {
+      "id": "e-card-context-llm-cardContext",
+      "source": "card-context",
+      "sourceHandle": "cardContext",
+      "target": "card-llm",
+      "targetHandle": "cardContext"
+    },
+    {
+      "id": "e-card-context-llm-desire",
+      "source": "card-context",
+      "sourceHandle": "desire",
+      "target": "card-llm",
+      "targetHandle": "desire"
+    },
+    {
+      "id": "e-card-input-router-cardType",
+      "source": "card-input",
+      "sourceHandle": "cardType",
+      "target": "card-action-router",
+      "targetHandle": "cardType"
+    },
+    {
+      "id": "e-card-llm-router-suggestedAction",
+      "source": "card-llm",
+      "sourceHandle": "suggestedAction",
+      "target": "card-action-router",
+      "targetHandle": "suggestedAction"
+    },
+    {
+      "id": "e-card-llm-router-actionData",
+      "source": "card-llm",
+      "sourceHandle": "actionData",
+      "target": "card-action-router",
+      "targetHandle": "actionData"
+    },
+    {
+      "id": "e-card-context-router-desire",
+      "source": "card-context",
+      "sourceHandle": "desire",
+      "target": "card-action-router",
+      "targetHandle": "desire"
+    },
+    {
+      "id": "e-card-input-router-userId",
+      "source": "card-input",
+      "sourceHandle": "userId",
+      "target": "card-action-router",
+      "targetHandle": "userId"
+    },
+    {
+      "id": "e-card-input-router-cardData",
+      "source": "card-input",
+      "sourceHandle": "cardData",
+      "target": "card-action-router",
+      "targetHandle": "cardData"
+    },
+    {
+      "id": "e-card-input-router-message",
+      "source": "card-input",
+      "sourceHandle": "message",
+      "target": "card-action-router",
+      "targetHandle": "message"
+    },
+    {
+      "id": "e-card-context-router-responseBuffer",
+      "source": "card-context",
+      "sourceHandle": "responseBuffer",
+      "target": "card-action-router",
+      "targetHandle": "responseBuffer"
+    },
+    {
+      "id": "e-card-llm-router-response",
+      "source": "card-llm",
+      "sourceHandle": "response",
+      "target": "card-action-router",
+      "targetHandle": "response"
+    },
+    {
+      "id": "e-card-llm-writer-response",
+      "source": "card-llm",
+      "sourceHandle": "response",
+      "target": "card-context-writer",
+      "targetHandle": "response"
+    },
+    {
+      "id": "e-card-context-writer-responseBuffer",
+      "source": "card-context",
+      "sourceHandle": "responseBuffer",
+      "target": "card-context-writer",
+      "targetHandle": "responseBuffer"
+    },
+    {
+      "id": "e-card-input-writer-userId",
+      "source": "card-input",
+      "sourceHandle": "userId",
+      "target": "card-context-writer",
+      "targetHandle": "userId"
+    },
+    {
+      "id": "e-card-router-writer-actionTaken",
+      "source": "card-action-router",
+      "sourceHandle": "actionTaken",
+      "target": "card-context-writer",
+      "targetHandle": "actionTaken"
+    },
+    {
+      "id": "e-card-input-writer-message",
+      "source": "card-input",
+      "sourceHandle": "message",
+      "target": "card-context-writer",
+      "targetHandle": "message"
+    },
+    {
+      "id": "e-card-writer-stripper",
+      "source": "card-context-writer",
+      "sourceHandle": "response",
+      "target": "thinking-stripper",
+      "targetHandle": "response"
+    },
+    {
+      "id": "e-card-writer-stream",
+      "source": "card-context-writer",
+      "sourceHandle": "response",
+      "target": "stream-writer",
+      "targetHandle": "response"
+    },
+    {
+      "id": "e-card-input-buffer-userMessage",
+      "source": "card-input",
+      "sourceHandle": "message",
+      "target": "conversation-buffer",
+      "targetHandle": "userMessage"
+    },
+    {
+      "id": "e-card-writer-buffer-responseBufferId",
+      "source": "card-context-writer",
+      "sourceHandle": "responseBufferId",
+      "target": "conversation-buffer",
+      "targetHandle": "responseBufferId"
+    },
+    {
+      "id": "e-stripper-buffer-response",
+      "source": "thinking-stripper",
       "sourceHandle": "stripped",
+      "target": "conversation-buffer",
       "targetHandle": "response"
     },
     {
-      "id": "e35",
-      "source": "26",
-      "target": "21",
+      "id": "e-buffer-memory-entries",
+      "source": "conversation-buffer",
       "sourceHandle": "entries",
+      "target": "memory-capture",
       "targetHandle": "entries"
     },
     {
-      "id": "e37",
-      "source": "31",
-      "target": "26",
-      "sourceHandle": "stripped",
-      "targetHandle": "response"
+      "id": "e-buffer-memory-passthrough",
+      "source": "conversation-buffer",
+      "sourceHandle": "response",
+      "target": "memory-capture",
+      "targetHandle": "passthrough"
     },
     {
-      "id": "e39",
-      "source": "21",
-      "target": "36",
+      "id": "e-memory-tts-conversation",
+      "source": "memory-capture",
       "sourceHandle": "passthrough",
+      "target": "tts-out",
       "targetHandle": "conversation"
     },
     {
-      "id": "e40",
-      "source": "21",
-      "target": "22",
-      "sourceHandle": "saved",
-      "targetHandle": "data"
-    },
-    {
-      "id": "e41",
-      "source": "26",
-      "target": "22",
-      "sourceHandle": "persisted",
-      "targetHandle": "status"
-    },
-    {
-      "id": "capture-user-buffer",
-      "source": "1",
-      "sourceHandle": "message",
-      "target": "input-conversation-buffer",
-      "targetHandle": "userMessage",
-      "type": "default",
-      "data": {
-        "type": "string"
-      }
-    },
-    {
-      "id": "capture-user-entry",
-      "source": "1",
-      "sourceHandle": "entry",
-      "target": "input-conversation-buffer",
-      "targetHandle": "entry",
-      "type": "default",
-      "data": {
-        "type": "message"
-      }
-    },
-    {
-      "id": "capture-user-entries",
-      "source": "input-conversation-buffer",
-      "sourceHandle": "entries",
-      "target": "input-memory-capture",
-      "targetHandle": "entries",
-      "type": "default",
-      "data": {
-        "type": "array"
-      }
-    },
-    {
-      "id": "capture-user-forward",
-      "source": "1",
-      "sourceHandle": "message",
-      "target": "input-memory-capture",
-      "targetHandle": "passthrough",
-      "type": "default",
-      "data": {
-        "type": "string"
-      }
-    },
-    {
-      "id": "capture-response-forward",
-      "source": "26",
-      "sourceHandle": "response",
-      "target": "21",
-      "targetHandle": "passthrough",
-      "type": "default",
-      "data": {
-        "type": "string"
-      }
-    },
-    {
-      "id": "e-21-passthrough-body-control-text",
-      "source": "21",
+      "id": "e-memory-body-control-text",
+      "source": "memory-capture",
       "sourceHandle": "passthrough",
       "target": "body-control-text-out",
-      "targetHandle": "text",
-      "type": "default",
-      "data": {
-        "type": "string"
-      }
+      "targetHandle": "text"
     }
   ]
 }

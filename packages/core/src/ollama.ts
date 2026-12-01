@@ -106,7 +106,7 @@ export interface OllamaGenerateResponse {
 }
 
 export interface OllamaChatMessage {
-  role: 'system' | 'user' | 'assistant';
+  role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
   /** Native Ollama vision payload: raw base64 without a data URL prefix. */
   images?: string[];
@@ -117,6 +117,9 @@ export function buildOllamaChatMessages(
   policy: ProviderImagePolicy
 ): OllamaChatMessage[] {
   return messages.map(message => {
+    if (message.content == null) {
+      return { role: message.role, content: '' }
+    }
     if (typeof message.content === 'string') {
       return { role: message.role, content: message.content }
     }

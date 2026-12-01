@@ -20,7 +20,7 @@
     }
   },
   "execution": {
-    "terminalExecutionRetentionDays": 30,
+    "terminalExecutionRetentionDays": 1,
     "staleTaskTimeoutMs": 600000,
     "maxAttempts": 3
   }

@@ -113,7 +113,7 @@ test('Desire Agent validates the complete model decision before committing stora
   const start = source.indexOf('export async function generateDesiresForUser')
   const end = source.indexOf('// CLI Entry Point', start)
   const cycle = source.slice(start, end)
-  const generationDecision = cycle.indexOf('await identifyDesires({ ...inputs,')
+  const generationDecision = cycle.indexOf('await runDesireGenerationCycle(')
   const commit = cycle.indexOf('await applyNurtureDecisions(')
   assert.ok(generationDecision >= 0)
   assert.ok(commit > generationDecision)

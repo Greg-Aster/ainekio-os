@@ -2,6 +2,7 @@ import { MODEL_ROLE_OPTIONS, type ModelRole } from '../../model-roles.js'
 import { reasoningProperty } from '../llm/model-router.schema.js';
 import { callLLM, type RouterMessage } from '../../model-router.js'
 import {
+  calculateElapsedDecay,
   DESIRE_SOURCE_WEIGHTS,
   type Desire,
   type DesireCandidate,
@@ -342,8 +343,8 @@ function formatGenerationInputs(inputs: DesireGeneratorInputs): string {
 const inputExecute = async (_inputs: Record<string, unknown>, context: NodeExecutionContext) => {
   const value = context.desireGeneratorInput
   if (!isRecord(value)) throw new Error('Desire Generator graph requires canonical agent input')
-  if (value.operation !== 'generate' && value.operation !== 'reinforce') {
-    throw new Error('Desire Generator operation must be generate or reinforce')
+  if (value.operation !== 'generate' && value.operation !== 'reinforce' && value.operation !== 'cycle') {
+    throw new Error('Desire Generator operation must be generate, reinforce, or cycle')
   }
   if (!Array.isArray(value.existingDesires)) {
     throw new Error('Desire Generator existingDesires must be an array')
@@ -355,102 +356,135 @@ const inputExecute = async (_inputs: Record<string, unknown>, context: NodeExecu
   }
 }
 
-export async function executeDesireGeneration(
-  inputs: Record<string, unknown>,
-  context: NodeExecutionContext,
-  properties: Record<string, unknown> = {},
-  dependencies: DesireGenerationNodeDependencies = DEFAULT_DEPENDENCIES,
-): Promise<Record<string, unknown>> {
-  throwIfAborted(context)
-  const operation = inputs.operation
-  if (operation !== 'generate' && operation !== 'reinforce') {
-    throw new Error('Desire Generator received an invalid operation')
-  }
-  const gathered = requireInputs(inputs.inputs)
-  const existingDesires = Array.isArray(inputs.existingDesires)
-    ? inputs.existingDesires as Desire[]
-    : []
-  const userId = typeof context.userId === 'string' ? context.userId : context.username
-  const standingGoals = formatStandingGoals(gathered)
-  const standingContext = standingGoals ? `\n\n${standingGoals}` : ''
-  const operationalContext = gathered.operationalContext ? `\n\n### Current robot state and recorded execution evidence\n${JSON.stringify(gathered.operationalContext)}` : ''
-  const taskBrief = typeof inputs.taskBrief === 'string' && inputs.taskBrief
-    ? `\n\nAutonomy task context (not additional desire evidence): ${inputs.taskBrief}` : ''
+interface CycleCapacityConfig {
+  currentActiveDesires: Desire[]
+  currentNascentDesires: Desire[]
+  maxOpenDesires: number
+  decayEnabled: boolean
+  decayRatePerDay: number
+  now: string
+}
 
-  if (operation === 'reinforce') {
-    const evidence = buildReinforcementEvidence(gathered)
-    if (existingDesires.length === 0 || evidence.length === 0) {
-      return { operation, reinforcements: [] }
-    }
-    const desires = Object.fromEntries(existingDesires.map(desire => [desire.id, {
-      title: desire.title,
-      description: desire.description,
-      reason: desire.reason,
-      strength: desire.strength,
-      status: desire.status,
-      currentStage: desire.currentStage,
-      goalType: desire.goalType ?? 'one_time',
-      completionCriteria: desire.completionCriteria,
-      outcomeKey: desire.outcomeKey,
-      source: desire.source,
-    }]))
-    const messages: RouterMessage[] = [
-      {
-        role: 'system',
-        content: typeof properties.reinforcementSystemPrompt === 'string'
-          ? properties.reinforcementSystemPrompt
-          : REINFORCEMENT_SYSTEM_PROMPT,
-      },
-      {
-        role: 'user',
-        content: `Existing desires keyed by the only permitted response keys:\n${JSON.stringify(desires, null, 2)}\n\nCurrent evidence catalog:\n${JSON.stringify(evidence, null, 2)}${standingContext}${operationalContext}${taskBrief}\n\nReturn one JSON object keyed by every supplied desire ID. Each value must contain targetStrength, reason, and evidenceIds. targetStrength must be between 0 and 1 inclusive. Copy evidenceIds from the current evidence catalog.`,
-      },
-    ]
-    const response = await dependencies.callModel({
-      role: (properties.role ?? 'psychotherapist') as ModelRole,
-      messages,
-      userId,
-      cognitiveMode: context.cognitiveMode,
-      options: {
-        enableThinking: properties?.enableThinking === true,
-        temperature: 0.3,
-        format: 'json',
-        jsonSchema: buildReinforcementJsonSchema(
-          existingDesires.map(desire => desire.id),
-          evidence.map(item => item.reference),
-        ),
-      },
-      onProgress: context.emitProgress,
-    })
-    throwIfAborted(context)
-    if (!response.content) throw new Error('Desire reinforcement model returned no content')
-    const evidenceByReference = new Map(evidence.map(item => [item.reference, item]))
-    const parsed = parseReinforcementResponse(
-      response.content,
-      new Set(existingDesires.map(desire => desire.id)),
-      new Set(evidenceByReference.keys()),
+function projectedArchiveCountForCycle(
+  desires: Desire[],
+  reinforcements: DesireReinforcementDecision[],
+  capacity: CycleCapacityConfig,
+): number {
+  const byId = new Map(reinforcements.map(item => [item.id, item]))
+  return desires.filter(desire => {
+    if (desire.strength === 0) return true
+    const decision = byId.get(desire.id)
+    if (decision) return decision.targetStrength === 0
+    if (!capacity.decayEnabled) return false
+    const reduction = calculateElapsedDecay(
+      desire.lastDecayAt || desire.lastReviewedAt || desire.updatedAt,
+      capacity.now,
+      desire.decayRate ?? capacity.decayRatePerDay,
     )
-    for (const decision of parsed) {
-      const desire = existingDesires.find(item => item.id === decision.id)!
-      if (decision.targetStrength !== desire.strength && decision.evidenceIds.length === 0) throw new Error('A changed desire strength requires supporting evidence')
-    }
-    const reinforcements: DesireReinforcementDecision[] = parsed.map(decision => ({
-      ...decision,
-      evidence: decision.evidenceIds.map(reference => {
-        const item = evidenceByReference.get(reference)
-        if (!item) throw new Error(`Desire reinforcement evidence '${reference}' was not supplied`)
-        return { source: item.source, sourceId: item.sourceId, summary: item.summary }
-      }),
-    }))
-    return {
-      operation,
-      reinforcements,
-      modelCall: modelCallReport(operation, context.cognitiveMode, response),
-    }
-  }
+    return reduction > 0 && Math.max(0, desire.strength - reduction) === 0
+  }).length
+}
 
+async function runReinforceStage(
+  gathered: DesireGeneratorInputs,
+  existingDesires: Desire[],
+  context: NodeExecutionContext,
+  properties: Record<string, unknown>,
+  dependencies: DesireGenerationNodeDependencies,
+  standingContext: string,
+  operationalContext: string,
+  taskBrief: string,
+  userId: string | undefined,
+): Promise<{
+  operation: 'reinforce'
+  reinforcements: DesireReinforcementDecision[]
+  modelCall?: Record<string, unknown>
+}> {
+  const evidence = buildReinforcementEvidence(gathered)
+  if (existingDesires.length === 0 || evidence.length === 0) {
+    return { operation: 'reinforce', reinforcements: [] }
+  }
+  const desires = Object.fromEntries(existingDesires.map(desire => [desire.id, {
+    title: desire.title,
+    description: desire.description,
+    reason: desire.reason,
+    strength: desire.strength,
+    status: desire.status,
+    currentStage: desire.currentStage,
+    goalType: desire.goalType ?? 'one_time',
+    completionCriteria: desire.completionCriteria,
+    outcomeKey: desire.outcomeKey,
+    source: desire.source,
+  }]))
+  const messages: RouterMessage[] = [
+    {
+      role: 'system',
+      content: typeof properties.reinforcementSystemPrompt === 'string'
+        ? properties.reinforcementSystemPrompt
+        : REINFORCEMENT_SYSTEM_PROMPT,
+    },
+    {
+      role: 'user',
+      content: `Existing desires keyed by the only permitted response keys:\n${JSON.stringify(desires, null, 2)}\n\nCurrent evidence catalog:\n${JSON.stringify(evidence, null, 2)}${standingContext}${operationalContext}${taskBrief}\n\nReturn one JSON object keyed by every supplied desire ID. Each value must contain targetStrength, reason, and evidenceIds. targetStrength must be between 0 and 1 inclusive. Copy evidenceIds from the current evidence catalog.`,
+    },
+  ]
+  const response = await dependencies.callModel({
+    role: (properties.role ?? 'psychotherapist') as ModelRole,
+    messages,
+    userId,
+    cognitiveMode: context.cognitiveMode,
+    options: {
+      enableThinking: properties?.enableThinking === true,
+      temperature: 0.3,
+      format: 'json',
+      jsonSchema: buildReinforcementJsonSchema(
+        existingDesires.map(desire => desire.id),
+        evidence.map(item => item.reference),
+      ),
+    },
+    onProgress: context.emitProgress,
+  })
+  throwIfAborted(context)
+  if (!response.content) throw new Error('Desire reinforcement model returned no content')
+  const evidenceByReference = new Map(evidence.map(item => [item.reference, item]))
+  const parsed = parseReinforcementResponse(
+    response.content,
+    new Set(existingDesires.map(desire => desire.id)),
+    new Set(evidenceByReference.keys()),
+  )
+  for (const decision of parsed) {
+    const desire = existingDesires.find(item => item.id === decision.id)!
+    if (decision.targetStrength !== desire.strength && decision.evidenceIds.length === 0) throw new Error('A changed desire strength requires supporting evidence')
+  }
+  const reinforcements: DesireReinforcementDecision[] = parsed.map(decision => ({
+    ...decision,
+    evidence: decision.evidenceIds.map(reference => {
+      const item = evidenceByReference.get(reference)
+      if (!item) throw new Error(`Desire reinforcement evidence '${reference}' was not supplied`)
+      return { source: item.source, sourceId: item.sourceId, summary: item.summary }
+    }),
+  }))
+  return {
+    operation: 'reinforce',
+    reinforcements,
+    modelCall: modelCallReport('reinforce', context.cognitiveMode, response),
+  }
+}
+
+async function runGenerateStage(
+  gathered: DesireGeneratorInputs,
+  context: NodeExecutionContext,
+  properties: Record<string, unknown>,
+  dependencies: DesireGenerationNodeDependencies,
+  taskBrief: string,
+  userId: string | undefined,
+): Promise<{
+  operation: 'generate'
+  candidates: DesireCandidate[]
+  modelCall?: Record<string, unknown>
+}> {
   const formatted = formatGenerationInputs(gathered)
-  if (!formatted.trim()) return { operation, candidates: [] }
+  if (!formatted.trim()) return { operation: 'generate', candidates: [] }
   const messages: RouterMessage[] = [
     {
       role: 'system',
@@ -479,9 +513,101 @@ export async function executeDesireGeneration(
   throwIfAborted(context)
   if (!response.content) throw new Error('Desire generation model returned no content')
   return {
-    operation,
+    operation: 'generate',
     candidates: validateCandidateSources(parseDesireCandidates(response.content), gathered),
-    modelCall: modelCallReport(operation, context.cognitiveMode, response),
+    modelCall: modelCallReport('generate', context.cognitiveMode, response),
+  }
+}
+
+export async function executeDesireGeneration(
+  inputs: Record<string, unknown>,
+  context: NodeExecutionContext,
+  properties: Record<string, unknown> = {},
+  dependencies: DesireGenerationNodeDependencies = DEFAULT_DEPENDENCIES,
+): Promise<Record<string, unknown>> {
+  throwIfAborted(context)
+  const operation = inputs.operation
+  if (operation !== 'generate' && operation !== 'reinforce' && operation !== 'cycle') {
+    throw new Error('Desire Generator received an invalid operation')
+  }
+  const gathered = requireInputs(inputs.inputs)
+  const existingDesires = Array.isArray(inputs.existingDesires)
+    ? inputs.existingDesires as Desire[]
+    : []
+  const userId = typeof context.userId === 'string' ? context.userId : context.username
+  const standingGoals = formatStandingGoals(gathered)
+  const standingContext = standingGoals ? `\n\n${standingGoals}` : ''
+  const operationalContext = gathered.operationalContext ? `\n\n### Current robot state and recorded execution evidence\n${JSON.stringify(gathered.operationalContext)}` : ''
+  const taskBrief = typeof inputs.taskBrief === 'string' && inputs.taskBrief
+    ? `\n\nAutonomy task context (not additional desire evidence): ${inputs.taskBrief}` : ''
+
+  if (operation === 'reinforce') {
+    return runReinforceStage(
+      gathered, existingDesires, context, properties, dependencies,
+      standingContext, operationalContext, taskBrief, userId,
+    )
+  }
+
+  if (operation === 'generate') {
+    return runGenerateStage(
+      gathered, context, properties, dependencies, taskBrief, userId,
+    )
+  }
+
+  const cycleInput = isRecord(context.desireGeneratorInput) ? context.desireGeneratorInput : {}
+  const shouldReinforce = (inputs.shouldReinforce ?? cycleInput.shouldReinforce) !== false
+  const hasGenerationInputs = (inputs.hasGenerationInputs ?? cycleInput.hasGenerationInputs) !== false
+  const cycleCapacity = (inputs.cycleCapacity ?? cycleInput.cycleCapacity) as CycleCapacityConfig | undefined
+
+  const reinforceResult = existingDesires.length > 0 && shouldReinforce
+    ? await runReinforceStage(
+      gathered, existingDesires, context, properties, dependencies,
+      standingContext, operationalContext, taskBrief, userId,
+    )
+    : { operation: 'reinforce' as const, reinforcements: [] as DesireReinforcementDecision[], modelCall: undefined }
+
+  let projectedOpenCount: number | undefined
+  let canGenerate = (inputs.canGenerate ?? cycleInput.canGenerate) !== false
+  if (cycleCapacity) {
+    const projectedArchived = projectedArchiveCountForCycle(
+      [...cycleCapacity.currentActiveDesires, ...cycleCapacity.currentNascentDesires],
+      reinforceResult.reinforcements,
+      cycleCapacity,
+    )
+    projectedOpenCount = cycleCapacity.currentActiveDesires.length
+      + cycleCapacity.currentNascentDesires.length
+      - projectedArchived
+    canGenerate = projectedOpenCount < cycleCapacity.maxOpenDesires
+  }
+
+  const generateInputs: DesireGeneratorInputs = {
+    ...gathered,
+    activeDesires: existingDesires.map(d => ({
+      id: d.id,
+      title: d.title,
+      source: d.source,
+      status: d.status,
+      strength: d.strength,
+      outcomeKey: d.outcomeKey,
+      completionCriteria: d.completionCriteria,
+    })),
+    relevanceAssessments: reinforceResult.reinforcements,
+  }
+  const generateResult = hasGenerationInputs && canGenerate
+    ? await runGenerateStage(
+      generateInputs, context, properties, dependencies, taskBrief, userId,
+    )
+    : { operation: 'generate' as const, candidates: [] as DesireCandidate[], modelCall: undefined }
+
+  return {
+    operation: 'cycle',
+    reinforcements: reinforceResult.reinforcements,
+    candidates: generateResult.candidates,
+    reinforcementModelCall: reinforceResult.modelCall ?? null,
+    generationModelCall: generateResult.modelCall ?? null,
+    modelCall: generateResult.modelCall ?? reinforceResult.modelCall ?? null,
+    canGenerate,
+    ...(projectedOpenCount !== undefined ? { projectedOpenCount } : {}),
   }
 }
 

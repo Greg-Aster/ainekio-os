@@ -18,10 +18,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { generateId, timestamp } from './paths.js';
-import { systemPaths } from './path-builder.js';
 import { storageClient } from './storage-client.js';
 import { submitCoordinatorWork } from './queue/work-submission.js';
-import { audit, auditDataChange } from './audit.js';
+import { auditDataChange } from './audit.js';
 import { getUserContext } from './context.js';
 import type { CognitiveModeId } from './cognitive-mode.js';
 import { canWriteMemory, type EventType } from './memory-policy.js';
@@ -30,6 +29,7 @@ import {
   decrypt,
   encrypt,
   getCachedKey,
+  isProfileEncrypted,
   isProfileUnlocked,
   ENCRYPTED_EXTENSION,
   type EncryptedData,
@@ -70,31 +70,49 @@ function contentHash(content: string): string {
   return crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 16);
 }
 
-/**
- * Check if content is a duplicate of a recent memory.
- * Returns true if duplicate detected.
- */
-function isDuplicateContent(content: string): boolean {
-  // Clean up old entries periodically
-  if (recentContentHashes.size > DEDUP_CACHE_MAX_SIZE) {
-    const now = Date.now();
-    for (const [hash, ts] of recentContentHashes) {
-      if (now - ts > DEDUP_CACHE_TTL_MS) {
-        recentContentHashes.delete(hash);
-      }
+function pruneDuplicateCache(now: number): void {
+  for (const [hash, seenAt] of recentContentHashes) {
+    if (now - seenAt >= DEDUP_CACHE_TTL_MS) {
+      recentContentHashes.delete(hash);
     }
   }
+  while (recentContentHashes.size > DEDUP_CACHE_MAX_SIZE) {
+    const oldestKey = recentContentHashes.keys().next().value;
+    if (oldestKey === undefined) break;
+    recentContentHashes.delete(oldestKey);
+  }
+}
 
-  const hash = JSON.stringify([getUserContext()?.username, contentHash(content)]);
-  if (recentContentHashes.has(hash)) {
-    console.log(`${LOG_PREFIX} Duplicate content detected, skipping save (hash: ${hash.slice(0, 8)}...)`);
-    return true;
+/**
+ * Check if content is a duplicate of a recent memory.
+ * Returns true if duplicate detected within the TTL window.
+ */
+function isDuplicateContent(content: string, username?: string): boolean {
+  const now = Date.now();
+  const hash = JSON.stringify([username, contentHash(content)]);
+  const existingTimestamp = recentContentHashes.get(hash);
+  if (existingTimestamp !== undefined) {
+    if (now - existingTimestamp < DEDUP_CACHE_TTL_MS) {
+      console.log(`${LOG_PREFIX} Duplicate content detected, skipping save (hash: ${hash.slice(0, 8)}...)`);
+      return true;
+    }
+    recentContentHashes.delete(hash);
+  }
+
+  if (recentContentHashes.size > DEDUP_CACHE_MAX_SIZE) {
+    pruneDuplicateCache(now);
   }
   return false;
 }
 
-function rememberCapturedContent(content: string): void {
-  recentContentHashes.set(JSON.stringify([getUserContext()?.username, contentHash(content)]), Date.now());
+function rememberCapturedContent(content: string, username?: string): void {
+  const now = Date.now();
+  const hash = JSON.stringify([username, contentHash(content)]);
+  recentContentHashes.delete(hash);
+  recentContentHashes.set(hash, now);
+  if (recentContentHashes.size > DEDUP_CACHE_MAX_SIZE) {
+    pruneDuplicateCache(now);
+  }
 }
 
 export function clearMemoryCaptureCache(username: string): void {
@@ -197,6 +215,20 @@ export interface EpisodicEventMetadata {
   [key: string]: ToolParameter | undefined;
 }
 
+export interface EpisodicValidationRecord {
+  status: 'correct' | 'incorrect';
+  by: string;
+  timestamp: string;
+  notes?: string;
+}
+
+export interface EpisodicValidationPatch {
+  status: 'correct' | 'incorrect';
+  by?: string;
+  timestamp?: string;
+  notes?: string;
+}
+
 export interface EpisodicEvent {
   id: string;
   timestamp: string;
@@ -209,6 +241,7 @@ export interface EpisodicEvent {
   links?: Array<{ type: string; target: string }>;
   userId?: string; // NEW: Track which user owns this memory
   metadata?: EpisodicEventMetadata; // Enhanced typed metadata
+  validation?: EpisodicValidationRecord;
 }
 
 export interface Task {
@@ -291,6 +324,12 @@ export type CaptureEventOptions = Partial<EpisodicEvent> & {
    * path. The key is hashed and is not used as a filename directly.
    */
   idempotencyKey?: string;
+  /**
+   * Optional explicit target profile username. When provided, storage path
+   * resolution, encryption, reset locks, deduplication scope, and index work
+   * target this profile instead of ambient AsyncLocalStorage context.
+   */
+  username?: string;
 };
 
 const DEFAULT_EVENT_CATEGORY = 'episodic';
@@ -322,19 +361,30 @@ function resolveEventCategory(event: EpisodicEvent): string {
   return DEFAULT_EVENT_CATEGORY;
 }
 
-function buildEventDirectory(category: string, timestamp: string): string {
-  const date = new Date(timestamp);
-  const year = date.getFullYear().toString();
-  const month = (date.getMonth() + 1).toString().padStart(2, '0'); // 01-12
-  const day = date.getDate().toString().padStart(2, '0'); // 01-31
+function buildEventDirectory(
+  category: string,
+  eventTimestamp: string,
+  username?: string,
+  useLocalDate = false,
+): string {
+  const date = new Date(eventTimestamp);
+  const year = (useLocalDate ? date.getFullYear() : date.getUTCFullYear()).toString();
+  const month = ((useLocalDate ? date.getMonth() : date.getUTCMonth()) + 1).toString().padStart(2, '0'); // 01-12
+  const day = (useLocalDate ? date.getDate() : date.getUTCDate()).toString().padStart(2, '0'); // 01-31
 
   // Resolve episodic path via storage router
   const episodicResult = storageClient.resolvePath({
+    username,
     category: 'memory',
     subcategory: 'episodic',
   });
   if (!episodicResult.success || !episodicResult.path) {
-    throw new Error('Cannot resolve episodic memory path');
+    throw new Error(episodicResult.error || 'Cannot resolve episodic memory path');
+  }
+  if (episodicResult.usingFallback) {
+    throw new Error(
+      `Write blocked: profile is in read-only fallback mode (${episodicResult.error || 'primary storage unavailable'})`
+    );
   }
   const episodicPath = episodicResult.path;
 
@@ -365,6 +415,17 @@ function getEncryptionContext(username?: string): EncryptionContext {
 
   const config = getProfileStorageConfig(username);
   if (!config?.encryption || config.encryption.type === 'none') {
+    const resolved = storageClient.resolveProfileRoot(username);
+    if (resolved.success && resolved.profileRoot && isProfileEncrypted(resolved.profileRoot)) {
+      if (!isProfileUnlocked(resolved.profileRoot)) {
+        throw new Error('Profile is locked. Unlock it before capturing memories.');
+      }
+      const key = getCachedKey(resolved.profileRoot);
+      if (!key) {
+        throw new Error('Profile encryption key is unavailable; memory capture was not written.');
+      }
+      return { enabled: true, key, type: 'aes256' };
+    }
     return { enabled: false, key: null };
   }
 
@@ -393,14 +454,91 @@ function getEncryptionContext(username?: string): EncryptionContext {
 }
 
 /**
+ * Atomically create a new JSON file without ever overwriting an existing file.
+ * Uses a unique temp file + POSIX hardlink so readers never observe partial
+ * contents and concurrent writers receive false (EEXIST) cleanly.
+ */
+function writeExclusiveAtomicJSON(filePath: string, serializedJson: string): boolean {
+  JSON.parse(serializedJson);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}`;
+  let tempCreated = false;
+  try {
+    fs.writeFileSync(tempPath, serializedJson, 'utf8');
+    tempCreated = true;
+    try {
+      fs.linkSync(tempPath, filePath);
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') {
+        return false;
+      }
+      if (code === 'EPERM' || code === 'EXDEV' || code === 'ENOTSUP' || code === 'ENOSYS') {
+        try {
+          fs.writeFileSync(filePath, serializedJson, { encoding: 'utf8', flag: 'wx' });
+          return true;
+        } catch (wxError) {
+          if ((wxError as NodeJS.ErrnoException).code === 'EEXIST') {
+            return false;
+          }
+          throw wxError;
+        }
+      }
+      throw error;
+    }
+  } finally {
+    if (tempCreated) {
+      try { fs.unlinkSync(tempPath); } catch {}
+    }
+  }
+}
+
+function reconcileExistingIdempotentCapture(
+  username: string | undefined,
+  existingPath: string,
+  event: EpisodicEvent,
+): CaptureResult {
+  if (!username) throw new Error('Idempotent capture requires a profile identity');
+  const existing = readCapturedEpisodicEvent(username, existingPath);
+  if (
+    existing.content !== event.content ||
+    existing.response !== event.response ||
+    existing.timestamp !== event.timestamp ||
+    existing.type !== event.type ||
+    existing.metadata?.idempotencyKeyHash !== event.metadata?.idempotencyKeyHash
+  ) {
+    throw new Error('Memory capture idempotency key conflicts with a different persisted message');
+  }
+  const encrypted = existingPath.endsWith(ENCRYPTED_EXTENSION);
+  return {
+    eventId: event.id,
+    filePath: existingPath,
+    encrypted,
+    encryptionType: encrypted ? 'aes256' : undefined,
+    timestamp: event.timestamp,
+    eventType: event.type || 'observation',
+    bytesWritten: 0,
+    deduplicated: true,
+  };
+}
+
+/**
  * Capture event with full metadata (encryption-aware)
  * Returns detailed result including file path and encryption status
  */
 export function captureEventWithDetails(content: string, opts: CaptureEventOptions = {}): CaptureResult {
-  // Get current user context (if any)
+  // Resolve target profile: explicit opts.username overrides ambient user context
   const ctx = getUserContext();
-  if (ctx?.username) assertProfileMemoryAvailable(ctx.username);
-  const encryptionCtx = getEncryptionContext(ctx?.username);
+  const explicitUsername = opts.username !== undefined ? opts.username.trim() : undefined;
+  if (opts.username !== undefined && (!explicitUsername || explicitUsername === 'anonymous')) {
+    throw new Error('Memory capture username must be a non-empty authenticated username');
+  }
+  const targetUsername = explicitUsername
+    ?? (ctx?.username && ctx.username !== 'anonymous' ? ctx.username : undefined);
+
+  if (targetUsername) assertProfileMemoryAvailable(targetUsername);
+  const encryptionCtx = getEncryptionContext(targetUsername);
 
   const idempotencyKey = opts.idempotencyKey?.trim();
   if (opts.idempotencyKey !== undefined && !idempotencyKey) {
@@ -413,7 +551,10 @@ export function captureEventWithDetails(content: string, opts: CaptureEventOptio
   if (idempotencyKey && (!opts.timestamp || Number.isNaN(Date.parse(opts.timestamp)))) {
     throw new Error('Idempotent memory capture requires a valid stable timestamp');
   }
-  const eventTimestamp = idempotencyKey ? opts.timestamp! : timestamp();
+  if (opts.timestamp !== undefined && (!opts.timestamp.trim() || Number.isNaN(Date.parse(opts.timestamp)))) {
+    throw new Error('Memory capture timestamp must be a valid date string');
+  }
+  const eventTimestamp = opts.timestamp || timestamp();
 
   const idempotencyDigest = idempotencyKey
     ? crypto.createHash('sha256').update(idempotencyKey).digest('hex')
@@ -421,6 +562,12 @@ export function captureEventWithDetails(content: string, opts: CaptureEventOptio
   const eventId = idempotencyDigest
     ? `evt-idempotent-${idempotencyDigest.slice(0, 24)}`
     : generateId('evt');
+
+  const resolvedUserId = opts.userId !== undefined
+    ? opts.userId
+    : explicitUsername && explicitUsername !== ctx?.username
+      ? undefined
+      : ctx?.userId;
 
   const rawEvent: EpisodicEvent = {
     id: eventId,
@@ -432,7 +579,7 @@ export function captureEventWithDetails(content: string, opts: CaptureEventOptio
     tags: opts.tags || [],
     importance: opts.importance || 0.5,
     links: opts.links || [],
-    userId: ctx?.userId,
+    userId: resolvedUserId,
     metadata: idempotencyKey
       ? { ...opts.metadata, idempotencyKeyHash: idempotencyDigest }
       : opts.metadata || {},
@@ -445,14 +592,13 @@ export function captureEventWithDetails(content: string, opts: CaptureEventOptio
     console.warn(`${LOG_PREFIX} Event validation warnings:`, validation.warnings);
   }
 
-  if (!validation.valid) {
-    console.error(`${LOG_PREFIX} Event validation failed:`, validation.errors);
-    console.warn(`${LOG_PREFIX} Attempting to save sanitized version`);
+  if (!validation.valid || !validation.sanitized) {
+    throw new Error(`Invalid episodic event: ${validation.errors.join('; ') || 'validation failed'}`);
   }
 
-  const event = validation.sanitized!;
+  const event = validation.sanitized;
   const category = resolveEventCategory(event);
-  const dir = buildEventDirectory(category, event.timestamp);
+  const dir = buildEventDirectory(category, event.timestamp, targetUsername);
   const slug = idempotencyKey
     ? ''
     : `-${content.toLowerCase()
@@ -461,28 +607,25 @@ export function captureEventWithDetails(content: string, opts: CaptureEventOptio
       .slice(0, 50) || 'event'}`;
   const baseFilename = `${event.id}${slug}.json`;
 
+  const idempotentCandidates = (): string[] => {
+    const candidates = [
+      path.join(dir, baseFilename + ENCRYPTED_EXTENSION),
+      path.join(dir, baseFilename),
+    ];
+    const localDir = buildEventDirectory(category, event.timestamp, targetUsername, true);
+    if (localDir !== dir) {
+      candidates.push(
+        path.join(localDir, baseFilename + ENCRYPTED_EXTENSION),
+        path.join(localDir, baseFilename),
+      );
+    }
+    return candidates;
+  };
+
   if (idempotencyKey) {
-    const encryptedPath = path.join(dir, baseFilename + ENCRYPTED_EXTENSION);
-    const plainPath = path.join(dir, baseFilename);
-    const existingPath = [encryptedPath, plainPath].find(candidate => fs.existsSync(candidate));
+    const existingPath = idempotentCandidates().find(candidate => fs.existsSync(candidate));
     if (existingPath) {
-      if (!ctx?.username) throw new Error('Idempotent capture requires a profile identity');
-      const existing = readCapturedEpisodicEvent(ctx.username, existingPath);
-      if (existing.content !== event.content || existing.response !== event.response || existing.timestamp !== event.timestamp
-          || existing.type !== event.type || existing.metadata?.idempotencyKeyHash !== event.metadata?.idempotencyKeyHash) {
-        throw new Error('Memory capture idempotency key conflicts with a different persisted message');
-      }
-      const encrypted = existingPath === encryptedPath;
-      return {
-        eventId: event.id,
-        filePath: existingPath,
-        encrypted,
-        encryptionType: encrypted ? 'aes256' : undefined,
-        timestamp: event.timestamp,
-        eventType: event.type || 'observation',
-        bytesWritten: 0,
-        deduplicated: true,
-      };
+      return reconcileExistingIdempotentCapture(targetUsername, existingPath, event);
     }
   }
 
@@ -490,7 +633,7 @@ export function captureEventWithDetails(content: string, opts: CaptureEventOptio
   // identities may legitimately have the same text, including imported records.
   // Keep recent-content suppression for captures without a producer identity.
   const skipDedup = opts.metadata?.skipDedup === true;
-  if (!idempotencyKey && !skipDedup && isDuplicateContent(content)) {
+  if (!idempotencyKey && !skipDedup && isDuplicateContent(content, targetUsername)) {
     return {
       eventId: 'duplicate',
       filePath: '',
@@ -513,10 +656,23 @@ export function captureEventWithDetails(content: string, opts: CaptureEventOptio
     // Encrypt the event before writing
     const plaintext = JSON.stringify(event, null, 2);
     const encryptedData = encrypt(Buffer.from(plaintext, 'utf8'), encryptionCtx.key);
+    const serializedEncrypted = JSON.stringify(encryptedData, null, 2);
 
     filepath = path.join(dir, baseFilename + ENCRYPTED_EXTENSION);
-    safeWriteJSON(filepath, encryptedData);
-    bytesWritten = fs.statSync(filepath).size;
+    if (idempotencyKey) {
+      const created = writeExclusiveAtomicJSON(filepath, serializedEncrypted);
+      if (!created) {
+        const existingPath = idempotentCandidates().find(candidate => fs.existsSync(candidate));
+        if (!existingPath) {
+          throw new Error(`Concurrent idempotent capture disappeared before reconciliation: ${filepath}`);
+        }
+        return reconcileExistingIdempotentCapture(targetUsername, existingPath, event);
+      }
+      bytesWritten = Buffer.byteLength(serializedEncrypted, 'utf8');
+    } else {
+      safeWriteJSON(filepath, encryptedData);
+      bytesWritten = fs.statSync(filepath).size;
+    }
     encrypted = true;
 
     // Mark in metadata that this event is encrypted
@@ -525,14 +681,22 @@ export function captureEventWithDetails(content: string, opts: CaptureEventOptio
     // Write plain JSON
     const plaintext = JSON.stringify(event, null, 2);
     filepath = path.join(dir, baseFilename);
-    safeWriteJSON(filepath, event);
-    bytesWritten = Buffer.byteLength(plaintext);
+    if (idempotencyKey) {
+      const created = writeExclusiveAtomicJSON(filepath, plaintext);
+      if (!created) {
+        const existingPath = idempotentCandidates().find(candidate => fs.existsSync(candidate));
+        if (!existingPath) {
+          throw new Error(`Concurrent idempotent capture disappeared before reconciliation: ${filepath}`);
+        }
+        return reconcileExistingIdempotentCapture(targetUsername, existingPath, event);
+      }
+    } else {
+      safeWriteJSON(filepath, event);
+    }
+    bytesWritten = Buffer.byteLength(plaintext, 'utf8');
   }
 
-  rememberCapturedContent(content);
-
-  // Log to sync
-  logSync('capture', { event, encrypted });
+  rememberCapturedContent(content, targetUsername);
 
   const cognitiveMode = (event.metadata?.cognitiveMode as CognitiveModeId) || 'dual';
 
@@ -543,7 +707,7 @@ export function captureEventWithDetails(content: string, opts: CaptureEventOptio
         handler: 'vector.append-event',
         resource: 'vector-index',
         source: 'system',
-        username: ctx?.username || ctx?.userId || 'system',
+        username: targetUsername || ctx?.userId || 'system',
         priority: 'normal',
         idempotencyKey: `memory-index:${event.id}`,
         maxAttempts: 3,
@@ -660,19 +824,88 @@ export function episodicSourceHash(event: {
   ])).digest('hex');
 }
 
-function episodicRootFor(username: string): string {
-  const resolved = storageClient.resolvePath({ username, category: 'memory', subcategory: 'episodic' });
-  if (!resolved.success || !resolved.path) {
-    throw new Error(resolved.error || `Cannot resolve episodic memory path for ${username}`);
+const SAFE_RECORD_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function assertSafeRecordId(id: string, label: string): string {
+  if (typeof id !== 'string' || !SAFE_RECORD_ID_PATTERN.test(id)) {
+    throw new Error(`Invalid ${label}: must match /^[a-zA-Z0-9_-]{1,128}$/`);
+  }
+  return id;
+}
+
+function isPathWithin(target: string, root: string): boolean {
+  const normalizedTarget = path.resolve(target);
+  const normalizedRoot = path.resolve(root);
+  return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(`${normalizedRoot}${path.sep}`);
+}
+
+function assertNoEscapingSymlink(root: string, targetPath: string, label: string): void {
+  const normalizedRoot = path.resolve(root);
+  const normalizedTarget = path.resolve(targetPath);
+  if (!isPathWithin(normalizedTarget, normalizedRoot)) {
+    throw new Error(`${label} escapes its profile root`);
+  }
+  if (!fs.existsSync(normalizedRoot)) {
+    return;
+  }
+  const realRoot = fs.realpathSync(normalizedRoot);
+  const rel = path.relative(normalizedRoot, normalizedTarget);
+  if (!rel || rel === '.') return;
+
+  let current = normalizedRoot;
+  for (const part of rel.split(path.sep)) {
+    current = path.join(current, part);
+    try {
+      const lstat = fs.lstatSync(current);
+      if (lstat.isSymbolicLink()) {
+        throw new Error(`${label} cannot traverse a symbolic link`);
+      }
+      const realCurrent = fs.realpathSync(current);
+      if (!isPathWithin(realCurrent, realRoot)) {
+        throw new Error(`${label} escapes its profile root`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        break;
+      }
+      throw error;
+    }
+  }
+}
+
+function isEpisodicRecordFilename(name: string): boolean {
+  return name.endsWith('.json') || name.endsWith(`.json${ENCRYPTED_EXTENSION}`);
+}
+
+function episodicRootFor(username: string, options: { forWrite?: boolean } = {}): string {
+  const normalized = username.trim();
+  if (!normalized || normalized === 'anonymous') {
+    throw new Error('Episodic memory access requires an authenticated username');
+  }
+  const resolved = storageClient.resolvePath({ username: normalized, category: 'memory', subcategory: 'episodic' });
+  if (!resolved.success || !resolved.path || !resolved.profileRoot) {
+    throw new Error(resolved.error || `Cannot resolve episodic memory path for ${normalized}`);
+  }
+  if (options.forWrite && resolved.usingFallback) {
+    throw new Error(
+      `Write blocked: profile is in read-only fallback mode (${resolved.error || 'primary storage unavailable'})`
+    );
+  }
+  const status = storageClient.status(normalized);
+  if (!status.available && !resolved.usingFallback) {
+    throw new Error(status.error || 'Profile is locked. Please unlock with your encryption password.');
+  }
+  if (isProfileEncrypted(resolved.profileRoot) && !isProfileUnlocked(resolved.profileRoot)) {
+    throw new Error('Profile is locked. Please unlock with your encryption password.');
   }
   return path.resolve(resolved.path);
 }
 
 function resolveEpisodicRecordPath(root: string, relativePath: string): string {
-  if (!relativePath || path.isAbsolute(relativePath)) {
+  if (!relativePath || relativePath.includes('\0') || path.isAbsolute(relativePath)) {
     throw new Error('Episodic memory path must be a non-empty relative path');
   }
-  if (!relativePath.endsWith('.json') && !relativePath.endsWith(`.json${ENCRYPTED_EXTENSION}`)) {
+  if (!isEpisodicRecordFilename(relativePath)) {
     throw new Error(`Unsupported episodic memory file: ${relativePath}`);
   }
 
@@ -772,6 +1005,23 @@ export function readCapturedEpisodicEvent(username: string, filePath: string): E
   return parseEpisodicRecord(normalizedUsername, realPath, relativePath);
 }
 
+type NewestFirstScanUnit =
+  | { kind: 'dir'; dir: string; dateKey: string; priority: number; name: string }
+  | { kind: 'file'; fullPath: string; dateKey: string; priority: number; name: string };
+
+function newestFirstCategoryPriority(name: string): number {
+  if (name === 'tool-invocations' || name === 'actions') return 2;
+  return 1;
+}
+
+function extractFilenameDateKey(name: string): string {
+  const dashed = /^(\d{4})-(\d{2})-(\d{2})\b/.exec(name);
+  if (dashed) return `${dashed[1]}/${dashed[2]}/${dashed[3]}`;
+  const compact = /^(\d{4})(\d{2})(\d{2})\b/.exec(name);
+  if (compact) return `${compact[1]}/${compact[2]}/${compact[3]}`;
+  return '';
+}
+
 /**
  * Enumerate existing episodic records through the canonical profile and
  * encryption owners. Per-file failures are explicit so finite maintenance work
@@ -793,6 +1043,32 @@ export function* scanEpisodicMemoryRecords(
   const root = episodicRootFor(username);
   if (!fs.existsSync(root)) return;
   let filesConsidered = 0;
+
+  function readSingleFile(fullPath: string): EpisodicMemoryScanOutcome {
+    filesConsidered += 1;
+    const relativePath = path.relative(root, fullPath);
+    try {
+      const stats = fs.statSync(fullPath);
+      if (stats.size > maxFileSizeBytes) {
+        throw new Error(`Memory file exceeds ${maxFileSizeBytes} bytes`);
+      }
+      return {
+        status: 'record',
+        record: {
+          relativePath,
+          encrypted: relativePath.endsWith(ENCRYPTED_EXTENSION),
+          sizeBytes: stats.size,
+          event: parseEpisodicRecord(username, fullPath, relativePath),
+        },
+      };
+    } catch (error) {
+      return {
+        status: 'failed',
+        relativePath,
+        error: (error as Error).message,
+      };
+    }
+  }
 
   function* walk(directory: string): Generator<EpisodicMemoryScanOutcome> {
     if (filesConsidered >= maxFiles) return;
@@ -818,37 +1094,166 @@ export function* scanEpisodicMemoryRecords(
         yield* walk(fullPath);
         continue;
       }
-      if (!entry.isFile() || (!entry.name.endsWith('.json') && !entry.name.endsWith(`.json${ENCRYPTED_EXTENSION}`))) {
+      if (!entry.isFile() || !isEpisodicRecordFilename(entry.name)) {
         continue;
       }
-
-      filesConsidered += 1;
-      const relativePath = path.relative(root, fullPath);
-      try {
-        const stats = fs.statSync(fullPath);
-        if (stats.size > maxFileSizeBytes) {
-          throw new Error(`Memory file exceeds ${maxFileSizeBytes} bytes`);
-        }
-        yield {
-          status: 'record',
-          record: {
-            relativePath,
-            encrypted: relativePath.endsWith(ENCRYPTED_EXTENSION),
-            sizeBytes: stats.size,
-            event: parseEpisodicRecord(username, fullPath, relativePath),
-          },
-        };
-      } catch (error) {
-        yield {
-          status: 'failed',
-          relativePath,
-          error: (error as Error).message,
-        };
-      }
+      yield readSingleFile(fullPath);
     }
   }
 
-  yield* walk(root);
+  if (!options.newestFirst) {
+    yield* walk(root);
+    return;
+  }
+
+  // Date-ordered traversal across root YYYY/MM/DD trees and category subtrees so
+  // numeric year dirs (e.g. 2026/) are never starved behind alphabetically greater
+  // category dirs (e.g. tool-invocations/, reflections/, dreams/).
+  const units: NewestFirstScanUnit[] = [];
+  const dirErrors: Array<{ relativePath: string; error: string }> = [];
+
+  const readDirSafe = (directory: string): fs.Dirent[] | null => {
+    try {
+      return fs.readdirSync(directory, { withFileTypes: true });
+    } catch (error) {
+      dirErrors.push({
+        relativePath: path.relative(root, directory) || '.',
+        error: `Cannot read episodic memory directory: ${(error as Error).message}`,
+      });
+      return null;
+    }
+  };
+
+  const collectYearDir = (yearDir: string, year: string, priority: number, labelPrefix: string): void => {
+    const yearEntries = readDirSafe(yearDir);
+    if (!yearEntries) return;
+    for (const entry of yearEntries) {
+      if (entry.name.startsWith('.')) continue;
+      const fullPath = path.join(yearDir, entry.name);
+      if (entry.isDirectory() && /^\d{2}$/.test(entry.name)) {
+        const monthEntries = readDirSafe(fullPath);
+        if (!monthEntries) continue;
+        for (const monthEntry of monthEntries) {
+          if (monthEntry.name.startsWith('.')) continue;
+          const monthChildPath = path.join(fullPath, monthEntry.name);
+          if (monthEntry.isDirectory() && /^\d{2}$/.test(monthEntry.name)) {
+            units.push({
+              kind: 'dir',
+              dir: monthChildPath,
+              dateKey: `${year}/${entry.name}/${monthEntry.name}`,
+              priority,
+              name: `${labelPrefix}${year}/${entry.name}/${monthEntry.name}`,
+            });
+          } else if (monthEntry.isDirectory()) {
+            units.push({
+              kind: 'dir',
+              dir: monthChildPath,
+              dateKey: `${year}/${entry.name}`,
+              priority,
+              name: `${labelPrefix}${year}/${entry.name}/${monthEntry.name}`,
+            });
+          } else if (monthEntry.isFile() && isEpisodicRecordFilename(monthEntry.name)) {
+            units.push({
+              kind: 'file',
+              fullPath: monthChildPath,
+              dateKey: `${year}/${entry.name}`,
+              priority,
+              name: `${labelPrefix}${year}/${entry.name}/${monthEntry.name}`,
+            });
+          }
+        }
+      } else if (entry.isDirectory()) {
+        units.push({
+          kind: 'dir',
+          dir: fullPath,
+          dateKey: year,
+          priority,
+          name: `${labelPrefix}${year}/${entry.name}`,
+        });
+      } else if (entry.isFile() && isEpisodicRecordFilename(entry.name)) {
+        units.push({
+          kind: 'file',
+          fullPath,
+          dateKey: year,
+          priority,
+          name: `${labelPrefix}${year}/${entry.name}`,
+        });
+      }
+    }
+  };
+
+  const rootEntries = readDirSafe(root);
+  if (!rootEntries) {
+    for (const err of dirErrors) {
+      yield { status: 'failed', relativePath: err.relativePath, error: err.error };
+    }
+    return;
+  }
+
+  for (const entry of rootEntries) {
+    if (entry.name.startsWith('.')) continue;
+    const fullPath = path.join(root, entry.name);
+    if (entry.isDirectory() && /^\d{4}$/.test(entry.name)) {
+      collectYearDir(fullPath, entry.name, 0, '');
+    } else if (entry.isDirectory()) {
+      const priority = newestFirstCategoryPriority(entry.name);
+      const catEntries = readDirSafe(fullPath);
+      if (!catEntries) continue;
+      for (const catEntry of catEntries) {
+        if (catEntry.name.startsWith('.')) continue;
+        const catChildPath = path.join(fullPath, catEntry.name);
+        if (catEntry.isDirectory() && /^\d{4}$/.test(catEntry.name)) {
+          collectYearDir(catChildPath, catEntry.name, priority, `${entry.name}/`);
+        } else if (catEntry.isDirectory()) {
+          units.push({
+            kind: 'dir',
+            dir: catChildPath,
+            dateKey: '',
+            priority,
+            name: `${entry.name}/${catEntry.name}`,
+          });
+        } else if (catEntry.isFile() && isEpisodicRecordFilename(catEntry.name)) {
+          units.push({
+            kind: 'file',
+            fullPath: catChildPath,
+            dateKey: extractFilenameDateKey(catEntry.name),
+            priority,
+            name: `${entry.name}/${catEntry.name}`,
+          });
+        }
+      }
+    } else if (entry.isFile() && isEpisodicRecordFilename(entry.name)) {
+      units.push({
+        kind: 'file',
+        fullPath,
+        dateKey: extractFilenameDateKey(entry.name),
+        priority: 0,
+        name: entry.name,
+      });
+    }
+  }
+
+  units.sort((left, right) => {
+    const dateDiff = right.dateKey.localeCompare(left.dateKey);
+    if (dateDiff !== 0) return dateDiff;
+    const prioDiff = left.priority - right.priority;
+    if (prioDiff !== 0) return prioDiff;
+    return right.name.localeCompare(left.name);
+  });
+
+  for (const err of dirErrors) {
+    if (filesConsidered >= maxFiles) return;
+    yield { status: 'failed', relativePath: err.relativePath, error: err.error };
+  }
+
+  for (const unit of units) {
+    if (filesConsidered >= maxFiles) return;
+    if (unit.kind === 'file') {
+      yield readSingleFile(unit.fullPath);
+    } else {
+      yield* walk(unit.dir);
+    }
+  }
 }
 
 /**
@@ -905,8 +1310,9 @@ export function updateEpisodicMemoryMetadata(
     }
   }
 
-  const root = episodicRootFor(input.username);
+  const root = episodicRootFor(input.username, { forWrite: true });
   const fullPath = resolveEpisodicRecordPath(root, input.relativePath);
+  assertNoEscapingSymlink(root, fullPath, 'Episodic memory path');
   const realRoot = fs.realpathSync(root);
   const realPath = fs.realpathSync(fullPath);
   if (!realPath.startsWith(`${realRoot}${path.sep}`)) {
@@ -991,29 +1397,477 @@ export function updateEpisodicMemoryMetadata(
   return { relativePath: input.relativePath, encrypted, event: durable };
 }
 
-function readTasksFromDirectory(dir: string): Task[] {
+export interface EpisodicDeleteResult {
+  deleted: true;
+  relativePath: string;
+  encrypted: boolean;
+}
+
+export interface EpisodicValidationUpdateResult {
+  relativePath: string;
+  encrypted: boolean;
+  validation: EpisodicValidationRecord;
+  event: EpisodicEvent;
+}
+
+function createNotFoundError(message: string): NodeJS.ErrnoException {
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = 'ENOENT';
+  return error;
+}
+
+function resolveEpisodicMutationTarget(username: string, relPath: string): {
+  username: string;
+  root: string;
+  profileRoot: string;
+  logicalRelativePath: string;
+  targetRelativePath: string;
+  targetFullPath: string;
+  plainFullPath: string;
+  encryptedFullPath: string;
+} {
+  const normalizedUsername = typeof username === 'string' ? username.trim() : '';
+  if (!normalizedUsername || normalizedUsername === 'anonymous') {
+    throw new Error('Episodic memory operation requires an authenticated username');
+  }
+  assertProfileMemoryAvailable(normalizedUsername);
+
+  const resolved = storageClient.resolvePath({
+    username: normalizedUsername,
+    category: 'memory',
+    subcategory: 'episodic',
+  });
+  if (!resolved.success || !resolved.path || !resolved.profileRoot) {
+    throw new Error(resolved.error || `Cannot resolve episodic memory path for ${normalizedUsername}`);
+  }
+  if (resolved.usingFallback) {
+    throw new Error(
+      `Write blocked: profile is in read-only fallback mode (${resolved.error || 'primary storage unavailable'})`
+    );
+  }
+  const status = storageClient.status(normalizedUsername);
+  if (!status.available) {
+    throw new Error(status.error || 'Profile is locked. Please unlock with your encryption password.');
+  }
+  if (isProfileEncrypted(resolved.profileRoot) && !isProfileUnlocked(resolved.profileRoot)) {
+    throw new Error('Profile is locked. Please unlock with your encryption password.');
+  }
+
+  const root = path.resolve(resolved.path);
+  const profileRoot = path.resolve(resolved.profileRoot);
+  assertNoEscapingSymlink(profileRoot, root, 'Episodic memory root');
+
+  if (typeof relPath !== 'string' || !relPath.trim()) {
+    throw new Error('Episodic memory path must be a non-empty relative path');
+  }
+  const normalizedRelPath = relPath.replace(/\\/g, '/');
+  resolveEpisodicRecordPath(root, normalizedRelPath);
+
+  const explicitEncrypted = normalizedRelPath.endsWith(ENCRYPTED_EXTENSION);
+  const logicalRelativePath = explicitEncrypted
+    ? normalizedRelPath.slice(0, -ENCRYPTED_EXTENSION.length)
+    : normalizedRelPath;
+  const encryptedRelativePath = `${logicalRelativePath}${ENCRYPTED_EXTENSION}`;
+
+  const plainFullPath = resolveEpisodicRecordPath(root, logicalRelativePath);
+  const encryptedFullPath = resolveEpisodicRecordPath(root, encryptedRelativePath);
+  assertNoEscapingSymlink(root, plainFullPath, 'Episodic memory path');
+  assertNoEscapingSymlink(root, encryptedFullPath, 'Episodic memory path');
+
+  const encryptedExists = fs.existsSync(encryptedFullPath);
+  const plainExists = fs.existsSync(plainFullPath);
+
+  let targetRelativePath: string;
+  let targetFullPath: string;
+  if (explicitEncrypted) {
+    if (!encryptedExists) {
+      throw createNotFoundError(`Episodic memory file not found: ${normalizedRelPath}`);
+    }
+    targetRelativePath = encryptedRelativePath;
+    targetFullPath = encryptedFullPath;
+  } else if (encryptedExists) {
+    targetRelativePath = encryptedRelativePath;
+    targetFullPath = encryptedFullPath;
+  } else if (plainExists) {
+    targetRelativePath = logicalRelativePath;
+    targetFullPath = plainFullPath;
+  } else {
+    throw createNotFoundError(`Episodic memory file not found: ${normalizedRelPath}`);
+  }
+
+  const realRoot = fs.realpathSync(root);
+  const realTarget = fs.realpathSync(targetFullPath);
+  if (!isPathWithin(realTarget, realRoot) || realTarget === realRoot) {
+    throw new Error(`Episodic memory path escapes its profile root: ${normalizedRelPath}`);
+  }
+  const stats = fs.statSync(realTarget);
+  if (!stats.isFile()) {
+    throw new Error(`Episodic memory target is not a file: ${normalizedRelPath}`);
+  }
+
+  return {
+    username: normalizedUsername,
+    root,
+    profileRoot,
+    logicalRelativePath,
+    targetRelativePath,
+    targetFullPath: realTarget,
+    plainFullPath,
+    encryptedFullPath,
+  };
+}
+
+/**
+ * Delete one episodic memory file through the canonical profile, confinement,
+ * lock, fallback, and encryption owners. Supports both `.json` and `.json.enc`.
+ */
+export function deleteEpisodicMemoryFile(username: string, relPath: string): EpisodicDeleteResult {
+  const target = resolveEpisodicMutationTarget(username, relPath);
+  fs.unlinkSync(target.targetFullPath);
+
+  // If caller targeted the logical .json path and both encrypted + plaintext copies
+  // somehow coexisted, also remove the plaintext copy so no unencrypted duplicate remains.
+  if (
+    !relPath.endsWith(ENCRYPTED_EXTENSION) &&
+    target.targetFullPath === target.encryptedFullPath &&
+    fs.existsSync(target.plainFullPath)
+  ) {
+    assertNoEscapingSymlink(target.root, target.plainFullPath, 'Episodic memory path');
+    fs.unlinkSync(target.plainFullPath);
+  }
+
+  const encrypted = target.targetRelativePath.endsWith(ENCRYPTED_EXTENSION);
+  auditDataChange({
+    type: 'delete',
+    resource: 'episodic-memory',
+    path: target.targetRelativePath,
+    actor: target.username,
+    details: { encrypted },
+  });
+
+  return {
+    deleted: true,
+    relativePath: target.targetRelativePath,
+    encrypted,
+  };
+}
+
+/**
+ * Update the validation block on an episodic memory file through the canonical
+ * profile, confinement, lock, fallback, and encryption owners.
+ */
+export function updateEpisodicValidation(
+  username: string,
+  relPath: string,
+  validationPatch: EpisodicValidationPatch,
+): EpisodicValidationUpdateResult {
+  if (
+    !validationPatch ||
+    typeof validationPatch !== 'object' ||
+    (validationPatch.status !== 'correct' && validationPatch.status !== 'incorrect')
+  ) {
+    throw new Error('Episodic validation status must be "correct" or "incorrect"');
+  }
+  if (
+    validationPatch.timestamp !== undefined &&
+    (!validationPatch.timestamp.trim() || Number.isNaN(Date.parse(validationPatch.timestamp)))
+  ) {
+    throw new Error('Episodic validation timestamp must be a valid date string');
+  }
+
+  const target = resolveEpisodicMutationTarget(username, relPath);
+  const current = parseEpisodicRecord(target.username, target.targetFullPath, target.targetRelativePath);
+
+  const validationRecord: EpisodicValidationRecord = {
+    status: validationPatch.status,
+    by: typeof validationPatch.by === 'string' && validationPatch.by.trim()
+      ? validationPatch.by.trim()
+      : 'user',
+    timestamp: validationPatch.timestamp || timestamp(),
+    ...(typeof validationPatch.notes === 'string' ? { notes: validationPatch.notes } : {}),
+  };
+
+  const updated: EpisodicEvent = {
+    ...current,
+    validation: validationRecord,
+  };
+
+  const serialized = JSON.stringify(updated, null, 2);
+  const configuredAes = getProfileStorageConfig(target.username)?.encryption?.type === 'aes256';
+  const profileHasEncMeta = isProfileEncrypted(target.profileRoot);
+
+  let writtenRelativePath: string;
+  if (!configuredAes && (profileHasEncMeta || target.targetRelativePath.endsWith(ENCRYPTED_EXTENSION))) {
+    // Preserve encryption when encryption metadata exists outside users.json
+    const key = encryptionKeyForRecord(target.username, target.targetRelativePath);
+    safeWriteJSON(target.encryptedFullPath, encrypt(Buffer.from(serialized, 'utf8'), key));
+    if (fs.existsSync(target.plainFullPath)) {
+      fs.unlinkSync(target.plainFullPath);
+    }
+    writtenRelativePath = `${target.logicalRelativePath}${ENCRYPTED_EXTENSION}`;
+  } else {
+    const writeResult = storageClient.writeSync({
+      username: target.username,
+      category: 'memory',
+      subcategory: 'episodic',
+      relativePath: target.logicalRelativePath,
+      data: serialized,
+      encoding: 'utf8',
+    });
+    if (!writeResult.success || !writeResult.path) {
+      throw new Error(writeResult.error || 'Failed to persist episodic memory validation');
+    }
+    writtenRelativePath = path.relative(target.root, writeResult.path);
+  }
+
+  const encrypted = writtenRelativePath.endsWith(ENCRYPTED_EXTENSION);
+  auditDataChange({
+    type: 'update',
+    resource: 'episodic-memory-validation',
+    path: writtenRelativePath,
+    actor: target.username,
+    details: {
+      eventId: current.id,
+      status: validationRecord.status,
+      encrypted,
+    },
+  });
+
+  return {
+    relativePath: writtenRelativePath,
+    encrypted,
+    validation: validationRecord,
+    event: updated,
+  };
+}
+
+// ============================================================================
+// Task & Project Storage Helpers (Confinement + Encryption + Lock Enforcement)
+// ============================================================================
+
+function resolveTasksStorage(options: { write: boolean }): {
+  username?: string;
+  tasksRoot: string;
+  profileRoot: string;
+} {
+  const ctx = getUserContext();
+  const username = ctx?.username && ctx.username !== 'anonymous' ? ctx.username : undefined;
+
+  if (options.write && username) {
+    assertProfileMemoryAvailable(username);
+  }
+
+  const resolved = storageClient.resolvePath({
+    username,
+    category: 'memory',
+    subcategory: 'tasks',
+  });
+  if (!resolved.success || !resolved.path || !resolved.profileRoot) {
+    throw new Error(resolved.error || 'Cannot resolve tasks path');
+  }
+  if (options.write && resolved.usingFallback) {
+    throw new Error(
+      `Write blocked: profile is in read-only fallback mode (${resolved.error || 'primary storage unavailable'})`
+    );
+  }
+  if (username) {
+    const status = storageClient.status(username);
+    if (!status.available && !resolved.usingFallback) {
+      throw new Error(status.error || 'Profile is locked. Please unlock with your encryption password.');
+    }
+  }
+  if (isProfileEncrypted(resolved.profileRoot) && !isProfileUnlocked(resolved.profileRoot)) {
+    throw new Error('Profile is locked. Please unlock with your encryption password.');
+  }
+
+  const tasksRoot = path.resolve(resolved.path);
+  const profileRoot = path.resolve(resolved.profileRoot);
+  assertNoEscapingSymlink(profileRoot, tasksRoot, 'Tasks storage path');
+
+  return { username, tasksRoot, profileRoot };
+}
+
+function resolveTaskSubdirPath(
+  tasksRoot: string,
+  subdir: 'active' | 'completed' | 'deleted' | 'projects',
+  filename: string,
+  label: string,
+): { relativePath: string; fullPath: string; encryptedPath: string } {
+  if (!filename || filename.includes('\0') || filename.includes('/') || filename.includes('\\')) {
+    throw new Error(`Invalid ${label} filename`);
+  }
+  const dir = path.resolve(tasksRoot, subdir);
+  if (!isPathWithin(dir, tasksRoot)) {
+    throw new Error(`Invalid ${label} directory`);
+  }
+  const fullPath = path.resolve(dir, filename);
+  if (!isPathWithin(fullPath, dir) || fullPath === dir) {
+    throw new Error(`${label} escapes tasks directory`);
+  }
+  const encryptedPath = `${fullPath}${ENCRYPTED_EXTENSION}`;
+  assertNoEscapingSymlink(tasksRoot, fullPath, label);
+  assertNoEscapingSymlink(tasksRoot, encryptedPath, label);
+  return {
+    relativePath: path.posix.join(subdir, filename),
+    fullPath,
+    encryptedPath,
+  };
+}
+
+function resolveTaskRecordPath(
+  tasksRoot: string,
+  subdir: 'active' | 'completed' | 'projects',
+  recordId: string,
+  label: string,
+): { relativePath: string; fullPath: string; encryptedPath: string } {
+  assertSafeRecordId(recordId, label);
+  return resolveTaskSubdirPath(tasksRoot, subdir, `${recordId}.json`, label);
+}
+
+function readTaskJsonRecord<T>(
+  username: string | undefined,
+  tasksRoot: string,
+  target: { relativePath: string; fullPath: string; encryptedPath: string },
+  label: string,
+): { found: false } | { found: true; data: T; path: string } {
+  assertNoEscapingSymlink(tasksRoot, target.fullPath, label);
+  assertNoEscapingSymlink(tasksRoot, target.encryptedPath, label);
+
+  const hasEncrypted = fs.existsSync(target.encryptedPath);
+  const hasPlain = fs.existsSync(target.fullPath);
+  if (!hasEncrypted && !hasPlain) {
+    return { found: false };
+  }
+
+  const read = storageClient.readSync({
+    username,
+    category: 'memory',
+    subcategory: 'tasks',
+    relativePath: target.relativePath,
+    encoding: 'utf8',
+  });
+  if (!read.success || read.data === undefined) {
+    throw new Error(read.error || `Failed to read ${label}`);
+  }
+  return {
+    found: true,
+    data: JSON.parse(String(read.data)) as T,
+    path: read.path || target.fullPath,
+  };
+}
+
+function writeTaskJsonRecord(
+  username: string | undefined,
+  tasksRoot: string,
+  target: { relativePath: string; fullPath: string; encryptedPath: string },
+  payload: unknown,
+  label: string,
+): string {
+  assertNoEscapingSymlink(tasksRoot, target.fullPath, label);
+  assertNoEscapingSymlink(tasksRoot, target.encryptedPath, label);
+
+  const write = storageClient.writeSync({
+    username,
+    category: 'memory',
+    subcategory: 'tasks',
+    relativePath: target.relativePath,
+    data: JSON.stringify(payload, null, 2),
+    encoding: 'utf8',
+  });
+  if (!write.success || !write.path) {
+    throw new Error(write.error || `Failed to write ${label}`);
+  }
+  return write.path;
+}
+
+function removeTaskJsonRecord(
+  tasksRoot: string,
+  target: { fullPath: string; encryptedPath: string },
+  label: string,
+): void {
+  assertNoEscapingSymlink(tasksRoot, target.fullPath, label);
+  assertNoEscapingSymlink(tasksRoot, target.encryptedPath, label);
+  for (const candidate of [target.encryptedPath, target.fullPath]) {
+    try {
+      fs.unlinkSync(candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+    }
+  }
+}
+
+function listLogicalJsonRecordsInTaskSubdir<T>(
+  subdir: 'active' | 'completed' | 'projects',
+  label: string,
+): T[] {
+  const { username, tasksRoot } = resolveTasksStorage({ write: false });
+  const dir = path.resolve(tasksRoot, subdir);
+  assertNoEscapingSymlink(tasksRoot, dir, label);
   if (!fs.existsSync(dir)) {
     return [];
   }
 
-  const tasks: Task[] = [];
-  for (const file of fs.readdirSync(dir)) {
-    if (!file.endsWith('.json')) continue;
-    const fullPath = path.join(dir, file);
-    try {
-      const content = fs.readFileSync(fullPath, 'utf8');
-      tasks.push(JSON.parse(content));
-    } catch (error) {
-      console.warn(`${LOG_PREFIX} Failed to read task file:`, fullPath, error);
+  const logicalNames = new Set<string>();
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || entry.isSymbolicLink() || !entry.isFile()) {
+      continue;
+    }
+    if (entry.name.endsWith('.json')) {
+      logicalNames.add(entry.name);
+    } else if (entry.name.endsWith(`.json${ENCRYPTED_EXTENSION}`)) {
+      logicalNames.add(entry.name.slice(0, -ENCRYPTED_EXTENSION.length));
     }
   }
-  return tasks;
+
+  const records: T[] = [];
+  for (const logicalName of [...logicalNames].sort()) {
+    const target = resolveTaskSubdirPath(tasksRoot, subdir, logicalName, label);
+    try {
+      const read = storageClient.readSync({
+        username,
+        category: 'memory',
+        subcategory: 'tasks',
+        relativePath: target.relativePath,
+        encoding: 'utf8',
+      });
+      if (!read.success || read.data === undefined) {
+        if (/locked/i.test(read.error || '')) {
+          throw new Error(read.error);
+        }
+        console.warn(`${LOG_PREFIX} Failed to read ${label} file:`, target.relativePath, read.error);
+        continue;
+      }
+      records.push(JSON.parse(String(read.data)) as T);
+    } catch (error) {
+      if (/locked/i.test((error as Error).message)) {
+        throw error;
+      }
+      console.warn(`${LOG_PREFIX} Failed to read ${label} file:`, target.relativePath, error);
+    }
+  }
+  return records;
+}
+
+function readTasksFromDirectory(subdir: 'active' | 'completed'): Task[] {
+  return listLogicalJsonRecordsInTaskSubdir<Task>(subdir, 'task');
 }
 
 export function createTask(title: string, opts: Partial<Task> = {}): string {
   // Get current user context (if any)
   const ctx = getUserContext();
+  if (opts.projectId !== undefined) {
+    assertSafeRecordId(opts.projectId, 'projectId');
+  }
+  const dependencies = opts.dependencies || [];
+  for (const depId of dependencies) {
+    assertSafeRecordId(depId, 'dependencyId');
+  }
 
+  const { username, tasksRoot } = resolveTasksStorage({ write: true });
+
+  const now = timestamp();
   const task: Task = {
     id: generateId('task'),
     title,
@@ -1022,79 +1876,54 @@ export function createTask(title: string, opts: Partial<Task> = {}): string {
     priority: opts.priority || 'P2',
     due: opts.due,
     tags: opts.tags || [],
-    dependencies: opts.dependencies || [],
+    dependencies,
+    ...(opts.projectId !== undefined ? { projectId: opts.projectId } : {}),
     userId: ctx?.userId, // NEW: Track owner (undefined for legacy/anonymous)
-    created: timestamp(),
-    updated: timestamp(),
+    created: now,
+    updated: now,
+    ...(opts.source !== undefined ? { source: opts.source } : {}),
+    ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
+    ...(opts.estimatedMinutes !== undefined ? { estimatedMinutes: opts.estimatedMinutes } : {}),
+    ...(opts.actualMinutes !== undefined ? { actualMinutes: opts.actualMinutes } : {}),
   };
 
-  // Resolve tasks path via storage router
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) {
-    throw new Error('Cannot resolve tasks path');
-  }
-
-  const filepath = path.join(tasksResult.path, 'active', `${task.id}.json`);
-  fs.mkdirSync(path.dirname(filepath), { recursive: true });
-  fs.writeFileSync(filepath, JSON.stringify(task, null, 2));
-
-  return filepath;
+  const target = resolveTaskRecordPath(tasksRoot, 'active', task.id, 'taskId');
+  return writeTaskJsonRecord(username, tasksRoot, target, task, 'task');
 }
 
 export function updateTaskStatus(taskId: string, status: Task['status']): void {
-  // Resolve tasks path via storage router
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) {
-    throw new Error('Cannot resolve tasks path');
-  }
-  const tasksPath = tasksResult.path;
+  assertSafeRecordId(taskId, 'taskId');
+  const { username, tasksRoot } = resolveTasksStorage({ write: true });
 
-  const activeDir = path.join(tasksPath, 'active');
-  const completedDir = path.join(tasksPath, 'completed');
+  const activeTarget = resolveTaskRecordPath(tasksRoot, 'active', taskId, 'taskId');
+  const completedTarget = resolveTaskRecordPath(tasksRoot, 'completed', taskId, 'taskId');
 
-  const activePath = path.join(activeDir, `${taskId}.json`);
-  const completedPath = path.join(completedDir, `${taskId}.json`);
-
-  let sourcePath = activePath;
+  let loaded = readTaskJsonRecord<Task>(username, tasksRoot, activeTarget, 'task');
   let inCompleted = false;
-
-  if (!fs.existsSync(sourcePath)) {
-    sourcePath = completedPath;
+  if (!loaded.found) {
+    loaded = readTaskJsonRecord<Task>(username, tasksRoot, completedTarget, 'task');
     inCompleted = true;
   }
 
-  if (!fs.existsSync(sourcePath)) {
+  if (!loaded.found) {
     throw new Error(`Task not found: ${taskId}`);
   }
 
-  const task: Task = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
+  const task = loaded.data;
   task.status = status;
   task.updated = timestamp();
 
   if (status === 'done' || status === 'cancelled') {
     task.completed = timestamp();
-    // Move to completed
-    fs.mkdirSync(completedDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(completedDir, `${taskId}.json`),
-      JSON.stringify(task, null, 2)
-    );
-    if (fs.existsSync(activePath)) {
-      fs.unlinkSync(activePath);
+    writeTaskJsonRecord(username, tasksRoot, completedTarget, task, 'task');
+    if (!inCompleted || fs.existsSync(activeTarget.fullPath) || fs.existsSync(activeTarget.encryptedPath)) {
+      removeTaskJsonRecord(tasksRoot, activeTarget, 'task');
     }
-
   } else {
     delete task.completed;
-    fs.mkdirSync(activeDir, { recursive: true });
-    fs.writeFileSync(activePath, JSON.stringify(task, null, 2));
-    if (inCompleted && fs.existsSync(completedPath)) {
-      fs.unlinkSync(completedPath);
+    writeTaskJsonRecord(username, tasksRoot, activeTarget, task, 'task');
+    if (inCompleted) {
+      removeTaskJsonRecord(tasksRoot, completedTarget, 'task');
     }
   }
 }
@@ -1104,96 +1933,83 @@ export function updateTaskStatus(taskId: string, status: Task['status']): void {
  * For status changes, use updateTaskStatus instead.
  */
 export function updateTask(taskId: string, updates: Partial<Omit<Task, 'id' | 'created'>>): void {
-  // Resolve tasks path via storage router
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) {
-    throw new Error('Cannot resolve tasks path');
+  assertSafeRecordId(taskId, 'taskId');
+  if (updates.projectId !== undefined) {
+    assertSafeRecordId(updates.projectId, 'projectId');
   }
-  const tasksPath = tasksResult.path;
-
-  const activeDir = path.join(tasksPath, 'active');
-  const completedDir = path.join(tasksPath, 'completed');
-
-  const activePath = path.join(activeDir, `${taskId}.json`);
-  const completedPath = path.join(completedDir, `${taskId}.json`);
-
-  let sourcePath = activePath;
-  if (!fs.existsSync(sourcePath)) {
-    sourcePath = completedPath;
+  if (updates.dependencies !== undefined) {
+    for (const depId of updates.dependencies) {
+      assertSafeRecordId(depId, 'dependencyId');
+    }
   }
 
-  if (!fs.existsSync(sourcePath)) {
+  const { username, tasksRoot } = resolveTasksStorage({ write: true });
+
+  const activeTarget = resolveTaskRecordPath(tasksRoot, 'active', taskId, 'taskId');
+  const completedTarget = resolveTaskRecordPath(tasksRoot, 'completed', taskId, 'taskId');
+
+  let sourceTarget = activeTarget;
+  let loaded = readTaskJsonRecord<Task>(username, tasksRoot, activeTarget, 'task');
+  if (!loaded.found) {
+    sourceTarget = completedTarget;
+    loaded = readTaskJsonRecord<Task>(username, tasksRoot, completedTarget, 'task');
+  }
+
+  if (!loaded.found) {
     throw new Error(`Task not found: ${taskId}`);
   }
 
-  const task: Task = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
+  const task = loaded.data;
 
   // Apply updates (excluding protected fields)
-  const { status, ...safeUpdates } = updates;
+  const { status, id: _ignoredId, created: _ignoredCreated, ...safeUpdates } = updates as Partial<Task>;
   Object.assign(task, safeUpdates);
   task.updated = timestamp();
 
+  writeTaskJsonRecord(username, tasksRoot, sourceTarget, task, 'task');
+
   // If status is being changed, delegate to updateTaskStatus
   if (status && status !== task.status) {
-    fs.writeFileSync(sourcePath, JSON.stringify(task, null, 2));
     updateTaskStatus(taskId, status);
-  } else {
-    fs.writeFileSync(sourcePath, JSON.stringify(task, null, 2));
   }
 }
 
 export function deleteTask(taskId: string): string {
-  // Resolve tasks path via storage router
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) {
-    throw new Error('Cannot resolve tasks path');
-  }
-  const tasksPath = tasksResult.path;
+  assertSafeRecordId(taskId, 'taskId');
+  const { username, tasksRoot } = resolveTasksStorage({ write: true });
 
-  const activeDir = path.join(tasksPath, 'active');
-  const completedDir = path.join(tasksPath, 'completed');
-  const deletedDir = path.join(tasksPath, 'deleted');
+  const activeTarget = resolveTaskRecordPath(tasksRoot, 'active', taskId, 'taskId');
+  const completedTarget = resolveTaskRecordPath(tasksRoot, 'completed', taskId, 'taskId');
 
-  const activePath = path.join(activeDir, `${taskId}.json`);
-  const completedPath = path.join(completedDir, `${taskId}.json`);
-
-  let sourcePath: string | null = null;
-  if (fs.existsSync(activePath)) {
-    sourcePath = activePath;
-  } else if (fs.existsSync(completedPath)) {
-    sourcePath = completedPath;
+  let sourceTarget = activeTarget;
+  let loaded = readTaskJsonRecord<Task>(username, tasksRoot, activeTarget, 'task');
+  if (!loaded.found) {
+    sourceTarget = completedTarget;
+    loaded = readTaskJsonRecord<Task>(username, tasksRoot, completedTarget, 'task');
   }
 
-  if (!sourcePath) {
+  if (!loaded.found) {
     throw new Error(`Task not found: ${taskId}`);
   }
 
-  const task: Task = JSON.parse(fs.readFileSync(sourcePath, 'utf8'));
+  const task = loaded.data;
   const deletedAt = timestamp();
   const safeStamp = deletedAt.replace(/[:.]/g, '-');
-
-  fs.mkdirSync(deletedDir, { recursive: true });
-  const archivePath = path.join(deletedDir, `${taskId}-${safeStamp}.json`);
+  const archiveTarget = resolveTaskSubdirPath(tasksRoot, 'deleted', `${taskId}-${safeStamp}.json`, 'taskId');
   const archivedPayload = {
     ...task,
     deleted: true,
     deletedAt,
   };
 
-  fs.writeFileSync(archivePath, JSON.stringify(archivedPayload, null, 2));
-  fs.unlinkSync(sourcePath);
+  const archivePath = writeTaskJsonRecord(username, tasksRoot, archiveTarget, archivedPayload, 'task');
+  removeTaskJsonRecord(tasksRoot, sourceTarget, 'task');
 
   auditDataChange({
     type: 'delete',
     resource: 'task',
     path: archivePath,
-    actor: 'operator',
+    actor: username || 'operator',
     details: { id: taskId, deletedAt },
   });
 
@@ -1201,18 +2017,7 @@ export function deleteTask(taskId: string): string {
 }
 
 export function listActiveTasks(): Task[] {
-  // Resolve tasks path via storage router
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) {
-    return []; // Return empty if path unavailable
-  }
-
-  const activeDir = path.join(tasksResult.path, 'active');
-
-  const tasks = readTasksFromDirectory(activeDir);
+  const tasks = readTasksFromDirectory('active');
   tasks.sort((a, b) => {
     const priorityOrder = { P0: 0, P1: 1, P2: 2, P3: 3 };
     const aPri = priorityOrder[a.priority as keyof typeof priorityOrder] ?? 999;
@@ -1223,17 +2028,7 @@ export function listActiveTasks(): Task[] {
 }
 
 export function listCompletedTasks(): Task[] {
-  // Resolve tasks path via storage router
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) {
-    return []; // Return empty if path unavailable
-  }
-
-  const completedDir = path.join(tasksResult.path, 'completed');
-  const tasks = readTasksFromDirectory(completedDir);
+  const tasks = readTasksFromDirectory('completed');
   tasks.sort((a, b) => {
     const aUpdated = new Date(a.updated || a.completed || 0).getTime();
     const bUpdated = new Date(b.updated || b.completed || 0).getTime();
@@ -1246,21 +2041,8 @@ export function listCompletedTasks(): Task[] {
 // Project Management (Phase 4: Task Graph)
 // ============================================================================
 
-function readProjectsFromDirectory(dir: string): Project[] {
-  if (!fs.existsSync(dir)) return [];
-
-  const projects: Project[] = [];
-  for (const file of fs.readdirSync(dir)) {
-    if (!file.endsWith('.json')) continue;
-    const fullPath = path.join(dir, file);
-    try {
-      const content = fs.readFileSync(fullPath, 'utf8');
-      projects.push(JSON.parse(content));
-    } catch (error) {
-      console.warn(`${LOG_PREFIX} Failed to read project file:`, fullPath, error);
-    }
-  }
-  return projects;
+function readProjectsFromDirectory(): Project[] {
+  return listLogicalJsonRecordsInTaskSubdir<Project>('projects', 'project');
 }
 
 /**
@@ -1268,7 +2050,9 @@ function readProjectsFromDirectory(dir: string): Project[] {
  */
 export function createProject(title: string, opts: Partial<Project> = {}): string {
   const ctx = getUserContext();
+  const { username, tasksRoot } = resolveTasksStorage({ write: true });
 
+  const now = timestamp();
   const project: Project = {
     id: generateId('proj'),
     title,
@@ -1281,21 +2065,12 @@ export function createProject(title: string, opts: Partial<Project> = {}): strin
     progress: 0,
     source: opts.source,
     sourceId: opts.sourceId,
-    created: timestamp(),
-    updated: timestamp(),
+    created: now,
+    updated: now,
   };
 
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) {
-    throw new Error('Cannot resolve tasks path');
-  }
-
-  const filepath = path.join(tasksResult.path, 'projects', `${project.id}.json`);
-  fs.mkdirSync(path.dirname(filepath), { recursive: true });
-  fs.writeFileSync(filepath, JSON.stringify(project, null, 2));
+  const target = resolveTaskRecordPath(tasksRoot, 'projects', project.id, 'projectId');
+  writeTaskJsonRecord(username, tasksRoot, target, project, 'project');
 
   return project.id;
 }
@@ -1304,71 +2079,48 @@ export function createProject(title: string, opts: Partial<Project> = {}): strin
  * Get a project by ID.
  */
 export function getProject(projectId: string): Project | null {
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) return null;
-
-  const filepath = path.join(tasksResult.path, 'projects', `${projectId}.json`);
-  if (!fs.existsSync(filepath)) return null;
-
-  try {
-    return JSON.parse(fs.readFileSync(filepath, 'utf8'));
-  } catch {
-    return null;
-  }
+  assertSafeRecordId(projectId, 'projectId');
+  const { username, tasksRoot } = resolveTasksStorage({ write: false });
+  const target = resolveTaskRecordPath(tasksRoot, 'projects', projectId, 'projectId');
+  const loaded = readTaskJsonRecord<Project>(username, tasksRoot, target, 'project');
+  return loaded.found ? loaded.data : null;
 }
 
 /**
  * Update a project.
  */
 export function updateProject(projectId: string, updates: Partial<Project>): Project | null {
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) return null;
+  assertSafeRecordId(projectId, 'projectId');
+  const { username, tasksRoot } = resolveTasksStorage({ write: true });
+  const target = resolveTaskRecordPath(tasksRoot, 'projects', projectId, 'projectId');
+  const loaded = readTaskJsonRecord<Project>(username, tasksRoot, target, 'project');
+  if (!loaded.found) return null;
 
-  const filepath = path.join(tasksResult.path, 'projects', `${projectId}.json`);
-  if (!fs.existsSync(filepath)) return null;
+  const project = loaded.data;
 
-  try {
-    const project: Project = JSON.parse(fs.readFileSync(filepath, 'utf8'));
+  // Update allowed fields
+  if (updates.title !== undefined) project.title = updates.title;
+  if (updates.description !== undefined) project.description = updates.description;
+  if (updates.status !== undefined) project.status = updates.status;
+  if (updates.priority !== undefined) project.priority = updates.priority;
+  if (updates.targetDate !== undefined) project.targetDate = updates.targetDate;
+  if (updates.tags !== undefined) project.tags = updates.tags;
 
-    // Update allowed fields
-    if (updates.title !== undefined) project.title = updates.title;
-    if (updates.description !== undefined) project.description = updates.description;
-    if (updates.status !== undefined) project.status = updates.status;
-    if (updates.priority !== undefined) project.priority = updates.priority;
-    if (updates.targetDate !== undefined) project.targetDate = updates.targetDate;
-    if (updates.tags !== undefined) project.tags = updates.tags;
+  project.updated = timestamp();
 
-    project.updated = timestamp();
-
-    if (updates.status === 'completed' || updates.status === 'archived') {
-      project.completed = timestamp();
-    }
-
-    fs.writeFileSync(filepath, JSON.stringify(project, null, 2));
-    return project;
-  } catch {
-    return null;
+  if (updates.status === 'completed' || updates.status === 'archived') {
+    project.completed = timestamp();
   }
+
+  writeTaskJsonRecord(username, tasksRoot, target, project, 'project');
+  return project;
 }
 
 /**
  * List all active projects.
  */
 export function listProjects(includeArchived = false): Project[] {
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) return [];
-
-  const projectsDir = path.join(tasksResult.path, 'projects');
-  const projects = readProjectsFromDirectory(projectsDir);
+  const projects = readProjectsFromDirectory();
 
   // Calculate progress for each project
   const allTasks = [...listActiveTasks(), ...listCompletedTasks()];
@@ -1380,11 +2132,9 @@ export function listProjects(includeArchived = false): Project[] {
     }
   }
 
-  if (!includeArchived) {
-    return projects.filter(p => p.status !== 'archived');
-  }
+  const filtered = includeArchived ? projects : projects.filter(p => p.status !== 'archived');
 
-  return projects.sort((a, b) => {
+  return filtered.sort((a, b) => {
     const priorityOrder = { P0: 0, P1: 1, P2: 2, P3: 3 };
     const aPri = priorityOrder[a.priority as keyof typeof priorityOrder] ?? 999;
     const bPri = priorityOrder[b.priority as keyof typeof priorityOrder] ?? 999;
@@ -1396,6 +2146,7 @@ export function listProjects(includeArchived = false): Project[] {
  * Get tasks for a specific project.
  */
 export function getProjectTasks(projectId: string): Task[] {
+  assertSafeRecordId(projectId, 'projectId');
   const allTasks = [...listActiveTasks(), ...listCompletedTasks()];
   return allTasks.filter(t => t.projectId === projectId);
 }
@@ -1404,6 +2155,7 @@ export function getProjectTasks(projectId: string): Task[] {
  * Delete a project (archive it).
  */
 export function deleteProject(projectId: string): boolean {
+  assertSafeRecordId(projectId, 'projectId');
   return updateProject(projectId, { status: 'archived' }) !== null;
 }
 
@@ -1441,6 +2193,7 @@ export function getBlockingDependencies(task: Task): Task[] {
  * Get tasks that depend on a given task.
  */
 export function getDependentTasks(taskId: string): Task[] {
+  assertSafeRecordId(taskId, 'taskId');
   const allTasks = listActiveTasks();
   return allTasks.filter(t => t.dependencies?.includes(taskId));
 }
@@ -1449,68 +2202,53 @@ export function getDependentTasks(taskId: string): Task[] {
  * Add a dependency to a task.
  */
 export function addTaskDependency(taskId: string, dependsOnId: string): boolean {
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) return false;
+  assertSafeRecordId(taskId, 'taskId');
+  assertSafeRecordId(dependsOnId, 'dependsOnId');
 
-  // Find the task
-  const activeDir = path.join(tasksResult.path, 'active');
-  const filepath = path.join(activeDir, `${taskId}.json`);
+  const { username, tasksRoot } = resolveTasksStorage({ write: true });
+  const target = resolveTaskRecordPath(tasksRoot, 'active', taskId, 'taskId');
+  const loaded = readTaskJsonRecord<Task>(username, tasksRoot, target, 'task');
+  if (!loaded.found) return false;
 
-  if (!fs.existsSync(filepath)) return false;
+  const task = loaded.data;
 
-  try {
-    const task: Task = JSON.parse(fs.readFileSync(filepath, 'utf8'));
-
-    // Prevent circular dependencies
-    if (wouldCreateCycle(taskId, dependsOnId)) {
-      console.warn(`${LOG_PREFIX} Cannot add dependency: would create circular reference`);
-      return false;
-    }
-
-    task.dependencies = task.dependencies || [];
-    if (!task.dependencies.includes(dependsOnId)) {
-      task.dependencies.push(dependsOnId);
-      task.updated = timestamp();
-      fs.writeFileSync(filepath, JSON.stringify(task, null, 2));
-    }
-
-    return true;
-  } catch {
+  // Prevent circular dependencies
+  if (wouldCreateCycle(taskId, dependsOnId)) {
+    console.warn(`${LOG_PREFIX} Cannot add dependency: would create circular reference`);
     return false;
   }
+
+  task.dependencies = task.dependencies || [];
+  if (!task.dependencies.includes(dependsOnId)) {
+    task.dependencies.push(dependsOnId);
+    task.updated = timestamp();
+    writeTaskJsonRecord(username, tasksRoot, target, task, 'task');
+  }
+
+  return true;
 }
 
 /**
  * Remove a dependency from a task.
  */
 export function removeTaskDependency(taskId: string, dependsOnId: string): boolean {
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) return false;
+  assertSafeRecordId(taskId, 'taskId');
+  assertSafeRecordId(dependsOnId, 'dependsOnId');
 
-  const activeDir = path.join(tasksResult.path, 'active');
-  const filepath = path.join(activeDir, `${taskId}.json`);
+  const { username, tasksRoot } = resolveTasksStorage({ write: true });
+  const target = resolveTaskRecordPath(tasksRoot, 'active', taskId, 'taskId');
+  const loaded = readTaskJsonRecord<Task>(username, tasksRoot, target, 'task');
+  if (!loaded.found) return false;
 
-  if (!fs.existsSync(filepath)) return false;
+  const task = loaded.data;
 
-  try {
-    const task: Task = JSON.parse(fs.readFileSync(filepath, 'utf8'));
-
-    if (task.dependencies) {
-      task.dependencies = task.dependencies.filter(id => id !== dependsOnId);
-      task.updated = timestamp();
-      fs.writeFileSync(filepath, JSON.stringify(task, null, 2));
-    }
-
-    return true;
-  } catch {
-    return false;
+  if (task.dependencies) {
+    task.dependencies = task.dependencies.filter(id => id !== dependsOnId);
+    task.updated = timestamp();
+    writeTaskJsonRecord(username, tasksRoot, target, task, 'task');
   }
+
+  return true;
 }
 
 /**
@@ -1544,32 +2282,30 @@ function wouldCreateCycle(taskId: string, dependsOnId: string): boolean {
  * Assign a task to a project.
  */
 export function assignTaskToProject(taskId: string, projectId: string | null): boolean {
-  const tasksResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'tasks',
-  });
-  if (!tasksResult.success || !tasksResult.path) return false;
-
-  // Find task in active or completed
-  const activeDir = path.join(tasksResult.path, 'active');
-  const completedDir = path.join(tasksResult.path, 'completed');
-
-  let filepath = path.join(activeDir, `${taskId}.json`);
-  if (!fs.existsSync(filepath)) {
-    filepath = path.join(completedDir, `${taskId}.json`);
+  assertSafeRecordId(taskId, 'taskId');
+  if (projectId !== null) {
+    assertSafeRecordId(projectId, 'projectId');
   }
 
-  if (!fs.existsSync(filepath)) return false;
+  const { username, tasksRoot } = resolveTasksStorage({ write: true });
 
-  try {
-    const task: Task = JSON.parse(fs.readFileSync(filepath, 'utf8'));
-    task.projectId = projectId || undefined;
-    task.updated = timestamp();
-    fs.writeFileSync(filepath, JSON.stringify(task, null, 2));
-    return true;
-  } catch {
-    return false;
+  const activeTarget = resolveTaskRecordPath(tasksRoot, 'active', taskId, 'taskId');
+  const completedTarget = resolveTaskRecordPath(tasksRoot, 'completed', taskId, 'taskId');
+
+  let target = activeTarget;
+  let loaded = readTaskJsonRecord<Task>(username, tasksRoot, activeTarget, 'task');
+  if (!loaded.found) {
+    target = completedTarget;
+    loaded = readTaskJsonRecord<Task>(username, tasksRoot, completedTarget, 'task');
   }
+
+  if (!loaded.found) return false;
+
+  const task = loaded.data;
+  task.projectId = projectId ?? undefined;
+  task.updated = timestamp();
+  writeTaskJsonRecord(username, tasksRoot, target, task, 'task');
+  return true;
 }
 
 /**
@@ -1594,114 +2330,123 @@ export function getBlockedTasks(): Task[] {
   );
 }
 
-export function searchMemory(query: string): string[] {
+export function searchMemory(query: string, username?: string): string[] {
+  const ctx = getUserContext();
+  const resolvedUsername = username?.trim()
+    || (ctx?.username && ctx.username !== 'anonymous' ? ctx.username : undefined);
+  if (!resolvedUsername) {
+    throw new Error('Memory search requires a profile username or user context');
+  }
+
+  const profileRootResult = storageClient.resolveProfileRoot(resolvedUsername);
+  if (!profileRootResult.success || !profileRootResult.profileRoot) {
+    throw new Error(profileRootResult.error || `Cannot resolve profile root for ${resolvedUsername}`);
+  }
+  const status = storageClient.status(resolvedUsername);
+  if (!status.available && !profileRootResult.usingFallback) {
+    throw new Error(status.error || 'Profile is locked. Please unlock with your encryption password.');
+  }
+  if (isProfileEncrypted(profileRootResult.profileRoot) && !isProfileUnlocked(profileRootResult.profileRoot)) {
+    throw new Error('Profile is locked. Please unlock with your encryption password.');
+  }
+
+  const profileRoot = path.resolve(profileRootResult.profileRoot);
+  const needle = query.toLowerCase();
   const results: string[] = [];
 
-  // Resolve memory paths via storage router
-  const episodicResult = storageClient.resolvePath({ category: 'memory', subcategory: 'episodic' });
-  const semanticResult = storageClient.resolvePath({ category: 'memory', subcategory: 'semantic' });
-  const tasksResult = storageClient.resolvePath({ category: 'memory', subcategory: 'tasks' });
-  const profileRootResult = storageClient.getProfileRoot();
+  // 1. Search episodic memories via the canonical encryption-aware scanner
+  const episodicRoot = episodicRootFor(resolvedUsername);
+  for (const outcome of scanEpisodicMemoryRecords(resolvedUsername)) {
+    if (outcome.status === 'failed') {
+      if (/locked/i.test(outcome.error)) {
+        throw new Error(outcome.error);
+      }
+      continue;
+    }
+    if (JSON.stringify(outcome.record.event).toLowerCase().includes(needle)) {
+      results.push(path.relative(profileRoot, path.join(episodicRoot, outcome.record.relativePath)));
+    }
+  }
 
-  const searchIn: string[] = [];
-  if (episodicResult.success && episodicResult.path) searchIn.push(episodicResult.path);
-  if (semanticResult.success && semanticResult.path) searchIn.push(semanticResult.path);
-  if (tasksResult.success && tasksResult.path) searchIn.push(tasksResult.path);
+  // 2. Search semantic and tasks storage via storageClient (supports .enc)
+  const searchSubcategory = (subcategory: 'semantic' | 'tasks') => {
+    const subResult = storageClient.resolvePath({
+      username: resolvedUsername,
+      category: 'memory',
+      subcategory,
+    });
+    if (!subResult.success || !subResult.path) return;
+    const baseDir = path.resolve(subResult.path);
+    if (!fs.existsSync(baseDir)) return;
+    assertNoEscapingSymlink(profileRoot, baseDir, `Memory ${subcategory} directory`);
 
-  const profileRoot = profileRootResult.success && profileRootResult.path ? profileRootResult.path : '';
+    const walkLogical = (dir: string) => {
+      const seenLogical = new Set<string>();
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walkLogical(fullPath);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const logicalName = entry.name.endsWith(ENCRYPTED_EXTENSION)
+          ? entry.name.slice(0, -ENCRYPTED_EXTENSION.length)
+          : entry.name;
+        const logicalFull = path.join(dir, logicalName);
+        if (seenLogical.has(logicalFull)) continue;
+        seenLogical.add(logicalFull);
 
-  const walk = (dir: string) => {
-    if (!fs.existsSync(dir)) return;
-
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const fullPath = path.join(dir, entry.name);
-
-      if (entry.isDirectory()) {
-        walk(fullPath);
-      } else if (entry.isFile()) {
-        try {
-          const content = fs.readFileSync(fullPath, 'utf8');
-          if (content.toLowerCase().includes(query.toLowerCase())) {
-            results.push(profileRoot ? path.relative(profileRoot, fullPath) : fullPath);
+        const relFromSub = path.relative(baseDir, logicalFull).replace(/\\/g, '/');
+        const read = storageClient.readSync({
+          username: resolvedUsername,
+          category: 'memory',
+          subcategory,
+          relativePath: relFromSub,
+          encoding: 'utf8',
+        });
+        if (!read.success || read.data === undefined) {
+          if (/locked/i.test(read.error || '')) {
+            throw new Error(read.error);
           }
-        } catch (error) {
-          console.warn(`${LOG_PREFIX} Failed to read file for search: ${fullPath}:`, error);
+          continue;
+        }
+        if (String(read.data).toLowerCase().includes(needle)) {
+          results.push(path.relative(profileRoot, read.path || fullPath));
         }
       }
-    }
+    };
+
+    walkLogical(baseDir);
   };
 
-  searchIn.forEach(walk);
+  searchSubcategory('semantic');
+  searchSubcategory('tasks');
   return results;
 }
 
 /**
- * Recursively collect all episodic memory files (JSON) under the current user's profile.
+ * Recursively collect all episodic memory files (JSON and encrypted JSON)
+ * under the current user's profile through the canonical scanner.
  * Returns absolute paths sorted lexicographically for deterministic processing.
  */
-export function listEpisodicFiles(): string[] {
+export function listEpisodicFiles(username?: string): string[] {
+  const ctx = getUserContext();
+  const resolvedUsername = username?.trim()
+    || (ctx?.username && ctx.username !== 'anonymous' ? ctx.username : undefined);
+  if (!resolvedUsername) {
+    throw new Error('Cannot list episodic files without a profile username or user context');
+  }
+
+  const root = episodicRootFor(resolvedUsername);
   const files: string[] = [];
-
-  // Resolve episodic path via storage router
-  const episodicResult = storageClient.resolvePath({
-    category: 'memory',
-    subcategory: 'episodic',
-  });
-  if (!episodicResult.success || !episodicResult.path) {
-    return files; // Return empty if path unavailable
-  }
-  const root = episodicResult.path;
-
-  if (!fs.existsSync(root)) {
-    return files;
-  }
-
-  const stack: string[] = [root];
-
-  while (stack.length > 0) {
-    const dir = stack.pop()!;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith('.json')) {
-        files.push(fullPath);
-      }
+  for (const outcome of scanEpisodicMemoryRecords(resolvedUsername)) {
+    if (outcome.status === 'record') {
+      files.push(path.join(root, outcome.record.relativePath));
+    } else if (/locked/i.test(outcome.error)) {
+      throw new Error(outcome.error);
     }
   }
-
   files.sort();
   return files;
-}
-
-export function logSync(action: string, data: any): void {
-  const logEntry = {
-    timestamp: timestamp(),
-    action,
-    data,
-  };
-
-  // Use system paths for logs (not user-specific)
-  const syncDir = path.join(systemPaths.logs, 'sync');
-  const logFile = path.join(syncDir, `${new Date().toISOString().slice(0, 10)}.ndjson`);
-  fs.mkdirSync(path.dirname(logFile), { recursive: true });
-  fs.appendFileSync(logFile, JSON.stringify(logEntry) + '\n');
-}
-
-export function logDecision(decision: any): void {
-  // Use system paths for logs (not user-specific)
-  const decisionsDir = path.join(systemPaths.logs, 'decisions');
-  const logFile = path.join(decisionsDir, `${new Date().toISOString().slice(0, 10)}.ndjson`);
-  fs.mkdirSync(path.dirname(logFile), { recursive: true });
-  fs.appendFileSync(logFile, JSON.stringify({
-    timestamp: timestamp(),
-    ...decision,
-  }) + '\n');
 }

@@ -5,6 +5,7 @@
  * Works for both web (Astro) and mobile (nodejs-mobile).
  */
 
+import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 import { audit } from '../../audit.js';
@@ -75,6 +76,17 @@ const DEFAULT_PERSONA = {
   background: ""
 };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isProfileLockedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /profile is locked|please unlock/i.test(message);
+}
+
 /**
  * GET /api/persona-core-manage - Get complete persona core.json
  */
@@ -97,6 +109,9 @@ export async function handleGetPersonaCoreManage(req: UnifiedRequest): Promise<U
       persona: personaData
     });
   } catch (error) {
+    if (isProfileLockedError(error)) {
+      return { status: 423, error: (error as Error).message };
+    }
     console.error('[persona-core-manage] GET error:', error);
     return { status: 500, error: 'Failed to load persona configuration' };
   }
@@ -113,21 +128,61 @@ export async function handleUpdatePersonaCoreManage(req: UnifiedRequest): Promis
       return { status: 401, error: 'Authentication required' };
     }
 
-    const { persona } = body || {};
+    if (user.role === 'guest') {
+      return { status: 403, error: 'Guest accounts cannot modify persona configuration' };
+    }
 
-    if (!persona || typeof persona !== 'object') {
+    if (!isPlainObject(body)) {
       return { status: 400, error: 'Invalid persona data' };
+    }
+
+    const { persona } = body;
+
+    if (!isPlainObject(persona)) {
+      return { status: 400, error: 'Invalid persona data: persona must be an object' };
+    }
+
+    if (!isPlainObject(persona.identity)) {
+      return { status: 400, error: 'Invalid persona data: identity must be an object' };
+    }
+
+    if (typeof persona.identity.name !== 'string' || !persona.identity.name.trim()) {
+      return { status: 400, error: 'Invalid persona data: identity.name must be a non-empty string' };
+    }
+
+    const icon = persona.identity.icon;
+    if (icon !== undefined && icon !== null && icon !== '') {
+      if (typeof icon !== 'string') {
+        return { status: 400, error: 'Invalid persona icon path' };
+      }
+      const trimmedIcon = icon.trim();
+      if (
+        trimmedIcon.includes('\0')
+        || path.isAbsolute(trimmedIcon)
+        || trimmedIcon.startsWith('/')
+        || trimmedIcon.startsWith('\\')
+        || trimmedIcon.split(/[\\/]/).some((segment) => segment === '..')
+      ) {
+        return { status: 400, error: 'Invalid persona icon path: must be relative within persona/' };
+      }
     }
 
     const existingData = loadPersonaCore(user.username);
     const updatedAt = new Date();
+    const schema = (typeof persona.$schema === 'string' && persona.$schema)
+      || (typeof existingData.$schema === 'string' && existingData.$schema)
+      || 'https://json-schema.org/draft/2020-12/schema';
 
     const updatedPersona = reconcilePersonaLearningProvenance(existingData, {
       ...persona,
-      $schema: persona.$schema || existingData.$schema || "https://json-schema.org/draft/2020-12/schema",
-      version: persona.version || existingData.version || "0.2.0",
+      identity: {
+        ...persona.identity,
+        name: persona.identity.name.trim(),
+      },
+      $schema: schema,
+      version: (typeof persona.version === 'string' && persona.version) || existingData.version || '0.2.0',
       lastUpdated: updatedAt.toISOString(),
-    } as PersonaCore);
+    } as unknown as PersonaCore);
 
     savePersonaCore(updatedPersona, updatedAt, user.username);
 
@@ -150,6 +205,9 @@ export async function handleUpdatePersonaCoreManage(req: UnifiedRequest): Promis
       message: 'Persona configuration saved successfully'
     });
   } catch (error) {
+    if (isProfileLockedError(error)) {
+      return { status: 423, error: (error as Error).message };
+    }
     console.error('[persona-core-manage] POST error:', error);
     return { status: 500, error: 'Failed to save persona configuration' };
   }

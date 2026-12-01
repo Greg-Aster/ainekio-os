@@ -29,6 +29,7 @@
   let configError = '';
   let settingsError = '';
   let observation: AbortController | undefined;
+  let configRead: AbortController | undefined;
   let syncWait: AbortController | undefined;
 
   let remoteSyncMessage = '';
@@ -75,7 +76,7 @@
     observation = current;
     void loadServerConfig();
     void loadSyncSettings();
-    return () => { current.abort(); syncWait?.abort(); };
+    return () => { current.abort(); configRead?.abort(); syncWait?.abort(); };
   });
 
   async function loadSyncSettings() {
@@ -103,17 +104,22 @@
   }
 
   async function loadServerConfig() {
+    configRead?.abort();
+    const current = new AbortController();
+    configRead = current;
     configError = '';
     try {
-      const config = await getRemoteSyncConfig({ signal: observation?.signal });
-      if (observation?.signal.aborted) return;
+      const config = await getRemoteSyncConfig({ signal: current.signal });
+      if (current.signal.aborted || observation?.signal.aborted) return;
       isServerConfigured = config.configured;
       serverUrl = config.serverUrl || '';
       serverUsername = config.username || '';
       lastSyncAt = config.lastSyncAt || null;
       serverPassword = '';
     } catch (err) {
-      if (!observation?.signal.aborted) configError = (err as Error).message;
+      if (!current.signal.aborted && !observation?.signal.aborted) configError = (err as Error).message;
+    } finally {
+      if (configRead === current) configRead = undefined;
     }
   }
 
@@ -122,10 +128,12 @@
       connectionTestResult = { success: false, message: 'Please fill in all fields' };
       return;
     }
+    configRead?.abort();
     isSavingConfig = true;
     connectionTestResult = null;
     try {
       const result = await configureRemoteSyncServer(serverUrl, serverUsername, serverPassword);
+      if (observation?.signal.aborted) return;
       if (result.success) {
         isServerConfigured = true;
         showServerConfig = false;
@@ -135,17 +143,21 @@
         connectionTestResult = { success: false, message: result.error || 'Failed to save configuration' };
       }
     } catch (err) {
-      connectionTestResult = { success: false, message: `Error: ${err instanceof Error ? err.message : 'Unknown error'}` };
+      if (!observation?.signal.aborted) {
+        connectionTestResult = { success: false, message: `Error: ${err instanceof Error ? err.message : 'Unknown error'}` };
+      }
     } finally {
       isSavingConfig = false;
     }
   }
 
   async function handleClearConfig() {
+    configRead?.abort();
     isSavingConfig = true;
     configError = '';
     try {
       await clearRemoteSyncConfig();
+      if (observation?.signal.aborted) return;
       serverUrl = '';
       serverUsername = '';
       serverPassword = '';
@@ -153,7 +165,7 @@
       lastSyncAt = null;
       connectionTestResult = null;
     } catch (err) {
-      configError = (err as Error).message;
+      if (!observation?.signal.aborted) configError = (err as Error).message;
     } finally {
       isSavingConfig = false;
     }
@@ -183,7 +195,9 @@
       }
       if (!wantPersona) agentArgs.push('--skip-persona');
       if (!wantConfig) agentArgs.push('--skip-config');
-      if (memoryDays > 0) agentArgs.push(`--days=${memoryDays}`);
+      if (wantMemories) {
+        agentArgs.push(memoryDays > 0 ? `--days=${memoryDays}` : '--full');
+      }
 
       remoteSyncMessage = 'Triggering profile-sync agent...';
 
@@ -199,7 +213,9 @@
         syncResult = agentResult;
       }
 
-      await loadServerConfig();
+      if (!observation?.signal.aborted && !current.signal.aborted) {
+        await loadServerConfig();
+      }
     } catch (err) {
       remoteSyncMessage = `Error: ${err instanceof Error ? err.message : 'Unknown error'}`;
       syncResult = { success: false, error: err instanceof Error ? err.message : 'Unknown error' };
@@ -208,6 +224,10 @@
       isSyncing = false;
       if (syncWait === current) syncWait = undefined;
     }
+  }
+
+  function handleStopWaiting() {
+    syncWait?.abort();
   }
 
   function handleCloseSyncComplete() {
@@ -280,6 +300,14 @@
           </div>
 
           <p class="text-xs text-white/50 text-center">Profile Sync runs in the Work Coordinator.</p>
+
+          <button
+            type="button"
+            class="px-4 py-2 rounded-lg text-sm font-medium cursor-pointer transition-all bg-transparent border border-white/20 text-white/70 hover:bg-white/5 hover:border-white/30"
+            on:click={handleStopWaiting}
+          >
+            Stop waiting
+          </button>
         </div>
       {:else}
         <!-- Options State -->

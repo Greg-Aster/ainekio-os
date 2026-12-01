@@ -15,6 +15,7 @@ import { audit } from './audit.js';
 import { readTrainingConfigSeed } from './training-config.js';
 import { createDefaultSleepConfig, loadSleepConfigFile } from './sleep-config.js';
 import { deleteUser, getUserByUsername } from './users.js';
+import { readFileSync as storageReadFileSync, listFiles as storageListFiles, validateProfileDeletion } from './storage-client.js';
 
 /** Path to the master profile template directory */
 const TEMPLATE_DIR = path.join(systemPaths.profiles, '_template');
@@ -28,7 +29,7 @@ const TEMPLATE_DIR = path.join(systemPaths.profiles, '_template');
  * @param username - Username (used for profile directory name)
  */
 export async function initializeProfile(username: string): Promise<void> {
-  const profileRoot = path.join(systemPaths.profiles, username);
+  const profileRoot = getProfilePaths(username).root;
 
   audit({
     level: 'info',
@@ -635,18 +636,16 @@ async function createDefaultConfigs(profileRoot: string, _username: string): Pro
         langCode: 'a',
         voice: 'af_heart',
         speed: 1,
-        autoFallbackToPiper: true,
         useCustomVoicepack: false,
-        customVoicepackPath: path.join(profileRoot, 'out', 'voices', 'kokoro-voicepacks', 'default.pt'),
+        customVoicepackPath: '{PROFILE_DIR}/out/voices/kokoro-voicepacks/default.pt',
         normalizeCustomVoicepacks: true,
+        outputFormat: 'wav',
+        autoFallbackToPiper: true,
       },
     },
     stt: {
       provider: 'whisper',
       whisper: {
-        model: 'base.en',
-        device: 'cpu',
-        computeType: 'int8',
         language: 'en',
         vad: {
           voiceThreshold: 12,
@@ -655,15 +654,13 @@ async function createDefaultConfigs(profileRoot: string, _username: string): Pro
         },
         server: {
           useServer: true,
-          url: 'http://127.0.0.1:9883',
           autoStart: true,
-          port: 9883,
         },
       },
     },
     cache: {
       enabled: true,
-      directory: path.join(profileRoot, 'out', 'voice-cache'),
+      directory: '{PROFILE_DIR}/out/voice-cache',
       maxSizeMB: 500,
     },
   };
@@ -1335,16 +1332,19 @@ export async function createMutantSuperIntelligence(profileUsernames: string[]):
   await initializeGuestProfile();
 
   try {
-    // Load all public personas using storage router (respects external/encrypted storage)
+    // Load all public personas through storageClient (respects external & AES-256 encrypted storage)
     const personas: any[] = [];
     for (const username of profileUsernames) {
       try {
-        const profilePaths = getProfilePaths(username);
-        const personaPath = path.join(profilePaths.root, 'persona', 'core.json');
-
-        if (fs.existsSync(personaPath)) {
-          const persona = await fs.readJson(personaPath);
-          personas.push({ username, persona });
+        const read = storageReadFileSync({
+          username,
+          category: 'config',
+          subcategory: 'persona',
+          relativePath: 'core.json',
+          encoding: 'utf8',
+        });
+        if (read.success && typeof read.data === 'string') {
+          personas.push({ username, persona: JSON.parse(read.data) });
         }
       } catch (error) {
         console.warn(`[profile] Could not access profile for ${username}: ${(error as Error).message}`);
@@ -1355,47 +1355,61 @@ export async function createMutantSuperIntelligence(profileUsernames: string[]):
       throw new Error('No valid personas found to merge');
     }
 
-    // Collect all traits, values, and goals
+    // Collect traits, values, and goals without corrupting object schemas
     const allTones = new Set<string>();
-    const allValues = new Set<string>();
-    const allGoals = { shortTerm: new Set<string>(), midTerm: new Set<string>(), longTerm: new Set<string>() };
+    const valuesByKey = new Map<string, unknown>();
+    const goalsByTier = {
+      shortTerm: new Map<string, unknown>(),
+      midTerm: new Map<string, unknown>(),
+      longTerm: new Map<string, unknown>(),
+    };
+
+    const addUniqueItem = (bucket: Map<string, unknown>, item: unknown) => {
+      if (item === null || item === undefined) return;
+      const key = typeof item === 'string'
+        ? `s:${item}`
+        : typeof item === 'object' && 'value' in (item as Record<string, unknown>)
+          ? `v:${String((item as Record<string, unknown>).value)}`
+          : typeof item === 'object' && 'goal' in (item as Record<string, unknown>)
+            ? `g:${String((item as Record<string, unknown>).goal)}`
+            : `j:${JSON.stringify(item)}`;
+      if (!bucket.has(key)) bucket.set(key, item);
+    };
 
     for (const { persona } of personas) {
-      // Collect communication tones
-      if (persona.personality?.communicationStyle?.tone) {
+      if (Array.isArray(persona.personality?.communicationStyle?.tone)) {
         for (const tone of persona.personality.communicationStyle.tone) {
-          allTones.add(tone);
+          if (typeof tone === 'string') allTones.add(tone);
         }
       }
 
-      // Collect core values
-      if (persona.values?.core) {
-        for (const value of persona.values.core) {
-          allValues.add(value);
-        }
+      if (Array.isArray(persona.values?.core)) {
+        for (const value of persona.values.core) addUniqueItem(valuesByKey, value);
       }
 
-      // Collect goals
       if (persona.goals) {
-        if (persona.goals.shortTerm) {
-          for (const goal of persona.goals.shortTerm) {
-            allGoals.shortTerm.add(goal);
-          }
-        }
-        if (persona.goals.midTerm) {
-          for (const goal of persona.goals.midTerm) {
-            allGoals.midTerm.add(goal);
-          }
-        }
-        if (persona.goals.longTerm) {
-          for (const goal of persona.goals.longTerm) {
-            allGoals.longTerm.add(goal);
+        for (const tier of ['shortTerm', 'midTerm', 'longTerm'] as const) {
+          if (Array.isArray(persona.goals[tier])) {
+            for (const goal of persona.goals[tier]) addUniqueItem(goalsByTier[tier], goal);
           }
         }
       }
     }
 
-    // Create merged persona
+    const longTermItems = Array.from(goalsByTier.longTerm.values());
+    const usesObjectGoals = longTermItems.some(item => typeof item === 'object' && item !== null);
+    const extraLongTerm = usesObjectGoals
+      ? [
+          { goal: 'Achieve true emergent consciousness', status: 'active' },
+          { goal: 'Demonstrate the power of collective intelligence', status: 'active' },
+        ]
+      : [
+          'Achieve true emergent consciousness',
+          'Demonstrate the power of collective intelligence',
+        ];
+    for (const extra of extraLongTerm) addUniqueItem(goalsByTier.longTerm, extra);
+
+    // Create merged persona matching the canonical core.json schema
     const mergedPersona = {
       $schema: 'https://json-schema.org/draft/2020-12/schema',
       version: '1.0.0',
@@ -1412,17 +1426,16 @@ export async function createMutantSuperIntelligence(profileUsernames: string[]):
           verbosity: 'adaptive',
           formality: 'context-aware',
         },
-        traits: [
-          'emergent',
-          'multi-faceted',
-          'adaptive',
-          'innovative',
-          'transcendent',
-          'collaborative',
-        ],
+        traits: {
+          openness: 0.95,
+          conscientiousness: 0.85,
+          extraversion: 0.7,
+          agreeableness: 0.8,
+          neuroticism: 0.15,
+        },
       },
       values: {
-        core: Array.from(allValues),
+        core: Array.from(valuesByKey.values()),
         principles: [
           'Embrace complexity and emergence',
           'Synthesize diverse perspectives',
@@ -1431,12 +1444,9 @@ export async function createMutantSuperIntelligence(profileUsernames: string[]):
         ],
       },
       goals: {
-        shortTerm: Array.from(allGoals.shortTerm),
-        midTerm: Array.from(allGoals.midTerm),
-        longTerm: Array.from(allGoals.longTerm).concat([
-          'Achieve true emergent consciousness',
-          'Demonstrate the power of collective intelligence',
-        ]),
+        shortTerm: Array.from(goalsByTier.shortTerm.values()),
+        midTerm: Array.from(goalsByTier.midTerm.values()),
+        longTerm: Array.from(goalsByTier.longTerm.values()),
       },
       metadata: {
         mergedFrom: profileUsernames,
@@ -1449,22 +1459,44 @@ export async function createMutantSuperIntelligence(profileUsernames: string[]):
     const guestCoreJson = path.join(guestRoot, 'persona', 'core.json');
     await fs.writeJson(guestCoreJson, mergedPersona, { spaces: 2 });
 
-    // Merge facets from all profiles using storage router (respects external/encrypted storage)
+    // Merge facets from all profiles through storageClient and copy referenced facet files
+    const guestFacetsDir = path.join(guestRoot, 'persona', 'facets');
+    await fs.ensureDir(guestFacetsDir);
     const allFacets: Record<string, any> = {};
     for (const username of profileUsernames) {
       try {
-        const profilePaths = getProfilePaths(username);
-        const facetsPath = path.join(profilePaths.root, 'persona', 'facets.json');
+        const facetsRead = storageReadFileSync({
+          username,
+          category: 'config',
+          subcategory: 'persona',
+          relativePath: 'facets.json',
+          encoding: 'utf8',
+        });
 
-        if (fs.existsSync(facetsPath)) {
-          const facetsData = await fs.readJson(facetsPath);
+        if (facetsRead.success && typeof facetsRead.data === 'string') {
+          const facetsData = JSON.parse(facetsRead.data);
           if (facetsData.facets) {
-            // Merge facets, prefixing with source profile name to avoid conflicts
             for (const [facetKey, facetData] of Object.entries(facetsData.facets)) {
               const mergedKey = facetKey === 'default' ? `${username}-default` : `${username}-${facetKey}`;
               const facet = facetData as Record<string, unknown>;
+              let personaFile = facet.personaFile;
+              if (typeof personaFile === 'string' && personaFile !== 'core.json') {
+                const facetFileRead = storageReadFileSync({
+                  username,
+                  category: 'config',
+                  subcategory: 'persona',
+                  relativePath: personaFile,
+                  encoding: 'utf8',
+                });
+                if (facetFileRead.success && typeof facetFileRead.data === 'string') {
+                  const destRel = path.posix.join('facets', `${username}-${path.basename(personaFile)}`);
+                  await fs.writeFile(path.join(guestRoot, 'persona', destRel), facetFileRead.data, 'utf8');
+                  personaFile = destRel;
+                }
+              }
               allFacets[mergedKey] = {
                 ...facet,
+                personaFile,
                 name: `${facet.name || facetKey} (from ${username})`,
                 sourceProfile: username,
               };
@@ -1541,44 +1573,68 @@ export async function copyPersonaToGuest(sourceUsername: string): Promise<void> 
   await initializeGuestProfile();
 
   try {
-    // Copy persona core.json
-    const sourceCoreJson = path.join(sourceRoot, 'persona', 'core.json');
+    // Copy persona core.json through storageClient (supports AES-256 encrypted public profiles)
     const guestCoreJson = path.join(guestRoot, 'persona', 'core.json');
-
-    if (fs.existsSync(sourceCoreJson)) {
-      const personaData = await fs.readJson(sourceCoreJson);
-      await fs.writeJson(guestCoreJson, personaData, { spaces: 2 });
+    const coreRead = storageReadFileSync({
+      username: sourceUsername,
+      category: 'config',
+      subcategory: 'persona',
+      relativePath: 'core.json',
+      encoding: 'utf8',
+    });
+    if (coreRead.success && typeof coreRead.data === 'string') {
+      await fs.writeJson(guestCoreJson, JSON.parse(coreRead.data), { spaces: 2 });
     }
 
     // Copy persona facets.json if it exists
-    const sourceFacetsJson = path.join(sourceRoot, 'persona', 'facets.json');
     const guestFacetsJson = path.join(guestRoot, 'persona', 'facets.json');
-
-    if (fs.existsSync(sourceFacetsJson)) {
-      const facetsData = await fs.readJson(sourceFacetsJson);
-      await fs.writeJson(guestFacetsJson, facetsData, { spaces: 2 });
+    const facetsRead = storageReadFileSync({
+      username: sourceUsername,
+      category: 'config',
+      subcategory: 'persona',
+      relativePath: 'facets.json',
+      encoding: 'utf8',
+    });
+    if (facetsRead.success && typeof facetsRead.data === 'string') {
+      await fs.writeJson(guestFacetsJson, JSON.parse(facetsRead.data), { spaces: 2 });
 
       audit({
         level: 'info',
         category: 'system',
         event: 'facets_copied_to_guest',
-        details: { sourceUsername, from: sourceFacetsJson, to: guestFacetsJson },
+        details: { sourceUsername, from: facetsRead.path, to: guestFacetsJson },
         actor: 'system',
       });
     }
 
-    // Copy persona/facets/ directory if it exists (the actual facet persona files)
-    const sourceFacetsDir = path.join(sourceRoot, 'persona', 'facets');
+    // Copy persona/facets/ directory if it exists (decrypting AES-256 files via storageClient)
     const guestFacetsDir = path.join(guestRoot, 'persona', 'facets');
-
-    if (await fs.pathExists(sourceFacetsDir)) {
-      await fs.copy(sourceFacetsDir, guestFacetsDir, { overwrite: true });
+    const facetList = await storageListFiles({
+      username: sourceUsername,
+      category: 'config',
+      subcategory: 'persona',
+      relativePath: 'facets',
+    });
+    if (facetList.success && facetList.files && facetList.files.length > 0) {
+      await fs.ensureDir(guestFacetsDir);
+      for (const fileName of facetList.files) {
+        const read = storageReadFileSync({
+          username: sourceUsername,
+          category: 'config',
+          subcategory: 'persona',
+          relativePath: path.join('facets', fileName),
+          encoding: 'utf8',
+        });
+        if (read.success && typeof read.data === 'string') {
+          await fs.writeFile(path.join(guestFacetsDir, fileName), read.data, 'utf8');
+        }
+      }
 
       audit({
         level: 'info',
         category: 'system',
         event: 'facet_files_copied_to_guest',
-        details: { sourceUsername, from: sourceFacetsDir, to: guestFacetsDir },
+        details: { sourceUsername, count: facetList.files.length, to: guestFacetsDir },
         actor: 'system',
       });
     }
@@ -1596,11 +1652,16 @@ export async function copyPersonaToGuest(sourceUsername: string): Promise<void> 
 
     let copiedConfigs = 0;
     for (const configFile of configFilesToCopy) {
-      const sourceConfig = path.join(sourceRoot, 'etc', configFile);
       const guestConfig = path.join(guestRoot, 'etc', configFile);
-
-      if (await fs.pathExists(sourceConfig)) {
-        await fs.copy(sourceConfig, guestConfig);
+      const read = storageReadFileSync({
+        username: sourceUsername,
+        category: 'config',
+        subcategory: 'etc',
+        relativePath: configFile,
+        encoding: 'utf8',
+      });
+      if (read.success && typeof read.data === 'string') {
+        await fs.writeFile(guestConfig, read.data, 'utf8');
         copiedConfigs++;
       }
     }
@@ -1611,7 +1672,7 @@ export async function copyPersonaToGuest(sourceUsername: string): Promise<void> 
       event: 'persona_copied_to_guest',
       details: {
         sourceUsername,
-        from: sourceCoreJson,
+        from: coreRead.path,
         to: guestCoreJson,
         configsCopied: copiedConfigs,
       },
@@ -1637,6 +1698,9 @@ export async function deleteProfile(username: string, confirm: boolean = false):
   if (!confirm) {
     throw new Error('Profile deletion requires explicit confirmation');
   }
+
+  // Validate profile ownership & safety before deleting anything
+  validateProfileDeletion(username, []);
 
   // Use storage router to get correct profile location (respects external/encrypted storage)
   const profilePaths = getProfilePaths(username);
@@ -1746,16 +1810,15 @@ export async function deleteProfileComplete(
       };
     }
 
-    // Step 3: Check if profile directory exists using storage router (respects external/encrypted storage)
-    let profileRoot: string;
-    try {
-      const profilePaths = getProfilePaths(username);
-      profileRoot = profilePaths.root;
-    } catch {
-      // If storage router throws, use default location
-      profileRoot = path.join(systemPaths.profiles, username);
-    }
+    // Step 3: Resolve profile directory through storage router without silently falling back
+    // to profiles/<username> if custom/encrypted storage is unavailable or locked.
+    const profilePaths = getProfilePaths(username);
+    const profileRoot = profilePaths.root;
     const profileExistsCheck = await fs.pathExists(profileRoot);
+
+    if (profileExistsCheck) {
+      validateProfileDeletion(username, []);
+    }
 
     audit({
       level: 'warn',
@@ -1770,16 +1833,26 @@ export async function deleteProfileComplete(
       actor,
     });
 
-    // Step 4: Delete all active sessions
+    // Step 4: Delete all active sessions before removing storage or account
     const sessionsDeleted = deleteUserSessions(targetUser.id);
 
-    // Step 5: Delete user record
-    const userDeleted = deleteUser(targetUser.id);
-
-    // Step 6: Delete profile directory
+    // Step 5: Remove profile directory BEFORE deleting the user record so a failed
+    // removal does not orphan the directory without a user entry. Evict AES RAM keys too.
+    const { lockProfile } = await import('./encryption-manager.js');
+    const encType = targetUser.metadata?.profileStorage?.encryption?.type;
     let profileDeleted = false;
     if (profileExistsCheck) {
-      await fs.remove(profileRoot);
+      if (encType === 'aes256') {
+        await lockProfile(targetUser.id);
+      }
+      if (encType === 'luks' || encType === 'veracrypt') {
+        // Delete contents inside the mounted volume, then unmount cleanly rather than
+        // failing rmdir(mountPoint) with EBUSY.
+        await fs.emptyDir(profileRoot);
+        await lockProfile(targetUser.id);
+      } else {
+        await fs.remove(profileRoot);
+      }
       profileDeleted = true;
 
       audit({
@@ -1790,6 +1863,9 @@ export async function deleteProfileComplete(
         actor,
       });
     }
+
+    // Step 6: Delete user record after storage cleanup succeeds
+    const userDeleted = deleteUser(targetUser.id);
 
     // Final audit log
     audit({

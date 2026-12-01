@@ -291,11 +291,14 @@
     document.addEventListener('click', handleGlobalClick, true);
 
 
+    let lastVisibilityRefreshAt = 0;
     const handleVisibility = () => {
-      if (!document.hidden) {
-        void loadStatus();
-        void fetchSecurityPolicy();
-      }
+      if (document.hidden) return;
+      const now = Date.now();
+      if (now - lastVisibilityRefreshAt < 250) return;
+      lastVisibilityRefreshAt = now;
+      void loadStatus();
+      void fetchSecurityPolicy();
     };
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', handleVisibility);

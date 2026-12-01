@@ -43,3 +43,78 @@ test('repeated instruction text is represented once without merging its differen
   assert.equal(result.history[0].role, 'assistant');
   assert.ok(serialized.length < JSON.stringify(input).length / 2);
 });
+
+test('pre-existing literal $ref and $escapedRef objects roundtrip safely without dereferencing context', () => {
+  const input = {
+    secret: { token: 'do-not-leak', owner: 'alice' },
+    userData: { $ref: '#/secret' },
+    duplicateUserData: { $ref: '#/secret' },
+    selfPointingLiteral: { $ref: '#/selfPointingLiteral' },
+    externalRef: { $ref: 'https://example.invalid/schema' },
+    multiKeyRef: { $ref: '#/secret', extra: true },
+    literalWrapperString: { $escapedRef: '#/secret' },
+    literalWrapperArray: { $escapedRef: ['#/secret'] },
+    literalWrapperObject: { $escapedRef: { token: 'do-not-leak', owner: 'alice' } },
+  };
+  const serialized = serializeContext(input);
+  const parsed = parseContext(serialized);
+  assert.deepEqual(parsed, input);
+  assert.deepEqual(parsed.userData, { $ref: '#/secret' });
+  assert.deepEqual(parsed.selfPointingLiteral, { $ref: '#/selfPointingLiteral' });
+});
+
+test('parseContext prevents cyclic pointer stack overflow while still expanding diamond and chained references', () => {
+  const selfCycle = parseContext(JSON.stringify({ a: { $ref: '#/a' } }));
+  assert.deepEqual(selfCycle, { a: { $ref: '#/a' } });
+
+  const mutualCycle = parseContext(JSON.stringify({ a: { $ref: '#/b' }, b: { $ref: '#/a' } }));
+  assert.equal(typeof mutualCycle.a.$ref, 'string');
+  assert.equal(typeof mutualCycle.b.$ref, 'string');
+
+  const indirectCycle = parseContext(JSON.stringify({ a: { child: { $ref: '#/a' } } }));
+  assert.deepEqual(indirectCycle, { a: { child: { $ref: '#/a' } } });
+
+  const diamondAndChain = parseContext(JSON.stringify({
+    shared: { id: 1, text: 'ok' },
+    firstHop: { $ref: '#/shared' },
+    secondHop: { $ref: '#/firstHop' },
+    pair: [{ $ref: '#/shared' }, { $ref: '#/shared' }],
+  }));
+  assert.deepEqual(diamondAndChain.firstHop, { id: 1, text: 'ok' });
+  assert.deepEqual(diamondAndChain.secondHop, { id: 1, text: 'ok' });
+  assert.deepEqual(diamondAndChain.pair, [{ id: 1, text: 'ok' }, { id: 1, text: 'ok' }]);
+});
+
+test('parseContext blocks prototype traversal and handles null/primitive/missing intermediates without throwing', () => {
+  const payload = {
+    arr: ['first'],
+    nullVal: null,
+    numVal: 42,
+    strVal: 'hello',
+    protoRef: { $ref: '#/__proto__' },
+    protoToString: { $ref: '#/__proto__/toString' },
+    ctorRef: { $ref: '#/constructor' },
+    ctorProtoRef: { $ref: '#/constructor/prototype' },
+    inheritedRef: { $ref: '#/toString' },
+    arrLengthRef: { $ref: '#/arr/length' },
+    arrPushRef: { $ref: '#/arr/push' },
+    nullChildRef: { $ref: '#/nullVal/nested' },
+    numChildRef: { $ref: '#/numVal/nested/deep' },
+    strChildRef: { $ref: '#/strVal/0' },
+    missingRef: { $ref: '#/doesNotExist/deep' },
+    validArrRef: { $ref: '#/arr/0' },
+  };
+  const parsed = parseContext(JSON.stringify(payload));
+  assert.deepEqual(parsed.protoRef, { $ref: '#/__proto__' });
+  assert.deepEqual(parsed.protoToString, { $ref: '#/__proto__/toString' });
+  assert.deepEqual(parsed.ctorRef, { $ref: '#/constructor' });
+  assert.deepEqual(parsed.ctorProtoRef, { $ref: '#/constructor/prototype' });
+  assert.deepEqual(parsed.inheritedRef, { $ref: '#/toString' });
+  assert.deepEqual(parsed.arrLengthRef, { $ref: '#/arr/length' });
+  assert.deepEqual(parsed.arrPushRef, { $ref: '#/arr/push' });
+  assert.deepEqual(parsed.nullChildRef, { $ref: '#/nullVal/nested' });
+  assert.deepEqual(parsed.numChildRef, { $ref: '#/numVal/nested/deep' });
+  assert.deepEqual(parsed.strChildRef, { $ref: '#/strVal/0' });
+  assert.deepEqual(parsed.missingRef, { $ref: '#/doesNotExist/deep' });
+  assert.equal(parsed.validArrRef, 'first');
+});

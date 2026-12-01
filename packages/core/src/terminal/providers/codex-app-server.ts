@@ -33,6 +33,7 @@ interface RpcMessage {
 }
 
 function parts(message: ProviderMessage) {
+  if (message.content == null) return []
   return typeof message.content === 'string' ? [{ type: 'text' as const, text: message.content }] : message.content
 }
 

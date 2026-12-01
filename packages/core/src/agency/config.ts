@@ -17,6 +17,7 @@ import type {
 } from './types.js';
 import { DESIRE_SOURCE_WEIGHTS } from './types.js';
 import { loadAgencyConfig as loadUserConfig } from './storage.js';
+import { meetsMinTrustLevel } from '../policy.js';
 
 // ============================================================================
 // Path Resolution
@@ -467,15 +468,6 @@ export function resolveAutoApprovalTrustRequirement(
     reduction,
     reason: reasons.join('; ') || 'No trust reduction',
   };
-}
-
-/**
- * Check if current trust level meets minimum required.
- */
-function meetsMinTrustLevel(current: string, required: string): boolean {
-  const currentLevel = TRUST_LEVEL_ORDER[current] ?? 0;
-  const requiredLevel = TRUST_LEVEL_ORDER[required] ?? 0;
-  return currentLevel >= requiredLevel;
 }
 
 // ============================================================================

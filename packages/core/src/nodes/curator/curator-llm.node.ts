@@ -190,14 +190,15 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   if (typeof personaSummary !== 'string' || !personaSummary.trim()) {
     throw new Error('Curator requires non-empty persona context');
   }
-  const temperature = Number(properties?.temperature ?? 0.3);
+  const rawTemperature = context.curatorTemperature ?? properties?.temperature ?? 0.3;
+  const temperature = Number(rawTemperature);
   if (!Number.isFinite(temperature) || temperature < 0 || temperature > 1) {
-    throw new Error(`Curator temperature must be between 0 and 1, received: ${properties?.temperature}`);
+    throw new Error(`Curator temperature must be between 0 and 1, received: ${rawTemperature}`);
   }
   const role = properties?.role ?? 'curator';
   const systemPromptTemplate = properties?.systemPromptTemplate ?? DEFAULT_SYSTEM_PROMPT_TEMPLATE;
   const userPromptTemplate = properties?.userPromptTemplate ?? DEFAULT_USER_PROMPT_TEMPLATE;
-  const username = context.userId || context.username;
+  const username = context.username || context.userId;
 
   if (!memories || memories.length === 0) {
     return {

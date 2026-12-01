@@ -15,7 +15,7 @@
  * 4. Container unmounted when done
  */
 
-import { spawn, execSync } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -120,7 +120,7 @@ function findVeraCrypt(): string | null {
   // Try to find in PATH
   try {
     const which = platform === 'win32' ? 'where' : 'which';
-    const result = execSync(`${which} veracrypt`, { encoding: 'utf8' }).trim();
+    const result = execFileSync(which, ['veracrypt'], { encoding: 'utf8' }).trim();
     if (result && fs.existsSync(result.split('\n')[0])) {
       return result.split('\n')[0];
     }
@@ -136,7 +136,7 @@ function findVeraCrypt(): string | null {
  */
 function getVeraCryptVersion(executable: string): string | undefined {
   try {
-    const result = execSync(`"${executable}" --version`, {
+    const result = execFileSync(executable, ['--version'], {
       encoding: 'utf8',
       timeout: 5000,
     }).trim();
@@ -216,6 +216,66 @@ Note: You may need to allow the kernel extension in System Preferences > Securit
 }
 
 /**
+ * Parse `veracrypt --text --list` stdout into structured volume entries.
+ *
+ * Real VeraCrypt format on Linux/macOS:
+ *   `<slot>: <containerPath> <virtualDevice> <mountPoint>`
+ * where `<containerPath>` and `<mountPoint>` may contain spaces and there is no trailing size.
+ */
+export function parseVeraCryptListOutput(stdout: string): Array<{
+  slot: number;
+  containerPath: string;
+  mountPoint: string;
+  size: number;
+}> {
+  const volumes: Array<{
+    slot: number;
+    containerPath: string;
+    mountPoint: string;
+    size: number;
+  }> = [];
+
+  const lines = stdout.split('\n').map(line => line.trim()).filter(Boolean);
+  for (const line of lines) {
+    const slotMatch = line.match(/^(\d+):\s+(.+)$/);
+    if (!slotMatch) continue;
+
+    const slot = parseInt(slotMatch[1], 10);
+    const rest = slotMatch[2].trim();
+
+    // Unix format: <containerPath> <virtualDevice> <mountPoint>
+    const unixMatch = rest.match(
+      /^(.+?)\s+(\/dev\/(?:mapper\/veracrypt\S*|disk\S*|loop\S*))(?:\s+(.*))?$/
+    );
+    if (unixMatch) {
+      const containerPath = unixMatch[1].trim();
+      const rawMount = (unixMatch[3] || '').trim();
+      const mountPoint = rawMount === '-' ? '' : rawMount;
+      volumes.push({
+        slot,
+        containerPath,
+        mountPoint,
+        size: 0,
+      });
+      continue;
+    }
+
+    // Windows format: <containerPath> - <driveLetter>
+    const winMatch = rest.match(/^(.+?)\s+-\s+([A-Za-z]:\\?.*)$/);
+    if (winMatch) {
+      volumes.push({
+        slot,
+        containerPath: winMatch[1].trim(),
+        mountPoint: winMatch[2].trim(),
+        size: 0,
+      });
+    }
+  }
+
+  return volumes;
+}
+
+/**
  * Create a new VeraCrypt container
  */
 export async function createContainer(options: CreateContainerOptions): Promise<void> {
@@ -233,25 +293,32 @@ export async function createContainer(options: CreateContainerOptions): Promise<
     filesystem = 'exFAT',
   } = options;
 
+  if (!containerPath || containerPath.startsWith('-') || containerPath.includes('\0')) {
+    throw new Error('Invalid VeraCrypt container path');
+  }
+  if (!Number.isInteger(size) || size <= 0) {
+    throw new Error('Container size must be a positive integer (in bytes)');
+  }
+
   // Ensure parent directory exists
   const parentDir = path.dirname(containerPath);
   if (!fs.existsSync(parentDir)) {
     fs.mkdirSync(parentDir, { recursive: true });
   }
 
-  // Build VeraCrypt command
+  // Build VeraCrypt command (pass password via --stdin, never in argv)
   const args = [
     '--text',
     '--create', containerPath,
     '--size', size.toString(),
-    '--password', password,
+    '--stdin',
     '--encryption', encryption,
     '--hash', hash,
     '--filesystem', filesystem,
     '--volume-type', 'normal',
     '--pim', '0',
     '--keyfiles', '',
-    '--random-source', '/dev/urandom',
+    ...(process.platform !== 'win32' ? ['--random-source', '/dev/urandom'] : []),
     '--non-interactive',
   ];
 
@@ -271,6 +338,8 @@ export async function createContainer(options: CreateContainerOptions): Promise<
       stderr += data.toString();
     });
 
+    proc.stdin?.on('error', () => {});
+
     proc.on('close', (code) => {
       if (code === 0) {
         resolve();
@@ -282,6 +351,9 @@ export async function createContainer(options: CreateContainerOptions): Promise<
     proc.on('error', (err) => {
       reject(new Error(`Failed to run VeraCrypt: ${err.message}`));
     });
+
+    proc.stdin?.write(password + '\n');
+    proc.stdin?.end();
   });
 }
 
@@ -297,6 +369,16 @@ export async function mountContainer(options: MountOptions): Promise<string> {
   const { containerPath, password, readOnly = false } = options;
   let { mountPoint } = options;
 
+  if (!containerPath || containerPath.startsWith('-') || containerPath.includes('\0')) {
+    throw new Error('Invalid VeraCrypt container path');
+  }
+
+  if (mountPoint !== undefined && (mountPoint.startsWith('-') || mountPoint.includes('\0'))) {
+    throw new Error('Invalid mount point');
+  }
+
+  let createdMountDir = false;
+
   // Generate mount point if not provided
   if (!mountPoint) {
     const platform = os.platform();
@@ -305,7 +387,7 @@ export async function mountContainer(options: MountOptions): Promise<string> {
     if (platform === 'win32') {
       // Windows: find available drive letter
       const usedLetters = new Set(
-        execSync('wmic logicaldisk get caption', { encoding: 'utf8' })
+        execFileSync('wmic', ['logicaldisk', 'get', 'caption'], { encoding: 'utf8' })
           .split('\n')
           .map(line => line.trim().charAt(0).toUpperCase())
           .filter(letter => /^[A-Z]$/.test(letter))
@@ -329,53 +411,83 @@ export async function mountContainer(options: MountOptions): Promise<string> {
 
       if (!fs.existsSync(mountPoint)) {
         fs.mkdirSync(mountPoint, { recursive: true });
+        createdMountDir = true;
       }
     }
   }
 
-  // Build mount command
+  if (mountPoint.startsWith('-') || mountPoint.includes('\0')) {
+    if (createdMountDir) {
+      try { fs.rmdirSync(mountPoint); } catch {}
+    }
+    throw new Error('Invalid mount point');
+  }
+
+  // Build mount command (pass password via --stdin, never in argv)
   const args = [
     '--text',
     '--mount', containerPath,
-    '--password', password,
+    '--stdin',
     '--pim', '0',
     '--keyfiles', '',
     '--protect-hidden', 'no',
     '--non-interactive',
   ];
 
-  if (os.platform() === 'win32') {
-    args.push('--drive', mountPoint);
-  } else {
-    args.push(mountPoint);
-  }
-
   if (readOnly) {
     args.push('--read-only');
   }
+
+  if (os.platform() === 'win32') {
+    args.push('--drive', mountPoint);
+  } else {
+    args.push('--', mountPoint);
+  }
+
+  const cleanupCreatedMountDir = () => {
+    if (createdMountDir && mountPoint) {
+      try {
+        fs.rmdirSync(mountPoint);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  };
 
   return new Promise((resolve, reject) => {
     const proc = spawn(status.executable!, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    let stdout = '';
     let stderr = '';
+
+    proc.stdout?.on('data', (data) => {
+      stdout += data.toString();
+    });
 
     proc.stderr?.on('data', (data) => {
       stderr += data.toString();
     });
 
+    proc.stdin?.on('error', () => {});
+
     proc.on('close', (code) => {
       if (code === 0) {
         resolve(mountPoint!);
       } else {
-        reject(new Error(`Failed to mount container: ${stderr}`));
+        cleanupCreatedMountDir();
+        reject(new Error(`Failed to mount container: ${stderr || stdout}`));
       }
     });
 
     proc.on('error', (err) => {
+      cleanupCreatedMountDir();
       reject(new Error(`Failed to run VeraCrypt: ${err.message}`));
     });
+
+    proc.stdin?.write(password + '\n');
+    proc.stdin?.end();
   });
 }
 
@@ -386,6 +498,10 @@ export async function unmountContainer(mountPointOrPath: string): Promise<void> 
   const status = checkVeraCrypt();
   if (!status.installed || !status.executable) {
     throw new Error('VeraCrypt is not installed');
+  }
+
+  if (!mountPointOrPath || mountPointOrPath.startsWith('-') || mountPointOrPath.includes('\0')) {
+    throw new Error('Invalid VeraCrypt mount point or container path');
   }
 
   const args = [
@@ -399,23 +515,32 @@ export async function unmountContainer(mountPointOrPath: string): Promise<void> 
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    let stdout = '';
     let stderr = '';
+
+    proc.stdout?.on('data', (data) => {
+      stdout += data.toString();
+    });
 
     proc.stderr?.on('data', (data) => {
       stderr += data.toString();
     });
 
+    proc.stdin?.on('error', () => {});
+
     proc.on('close', (code) => {
       if (code === 0) {
         resolve();
       } else {
-        reject(new Error(`Failed to unmount container: ${stderr}`));
+        reject(new Error(`Failed to unmount container: ${stderr || stdout}`));
       }
     });
 
     proc.on('error', (err) => {
       reject(new Error(`Failed to run VeraCrypt: ${err.message}`));
     });
+
+    proc.stdin?.end();
   });
 }
 
@@ -446,35 +571,32 @@ export async function listMountedVolumes(): Promise<Array<{
       stdout += data.toString();
     });
 
+    proc.stderr?.on('data', () => {
+      // Drain stderr to prevent buffer stall
+    });
+
+    proc.stdin?.on('error', () => {});
+
     proc.on('close', () => {
-      const volumes: Array<{
-        slot: number;
-        containerPath: string;
-        mountPoint: string;
-        size: number;
-      }> = [];
-
-      // Parse output - format varies by platform
-      const lines = stdout.split('\n').filter(line => line.trim());
-      for (const line of lines) {
-        // Try to parse slot info
-        const match = line.match(/(\d+):\s+(.+?)\s+(.+?)\s+(\d+)/);
-        if (match) {
-          volumes.push({
-            slot: parseInt(match[1], 10),
-            containerPath: match[2],
-            mountPoint: match[3],
-            size: parseInt(match[4], 10),
-          });
+      const volumes = parseVeraCryptListOutput(stdout).map((vol) => {
+        let size = vol.size;
+        if (size === 0 && vol.containerPath) {
+          try {
+            size = fs.statSync(vol.containerPath).size;
+          } catch {
+            size = 0;
+          }
         }
-      }
-
+        return { ...vol, size };
+      });
       resolve(volumes);
     });
 
     proc.on('error', () => {
       resolve([]);
     });
+
+    proc.stdin?.end();
   });
 }
 
@@ -582,6 +704,19 @@ export async function createMetaHumanContainer(
   sizeBytes: number,
   onProgress?: (message: string) => void
 ): Promise<{ containerPath: string; mountPoint: string }> {
+  if (
+    !username ||
+    typeof username !== 'string' ||
+    username.includes('/') ||
+    username.includes('\\') ||
+    username.includes('..') ||
+    username.includes('\0') ||
+    username === '.' ||
+    username.startsWith('-')
+  ) {
+    throw new Error(`Invalid username for VeraCrypt container: ${String(username)}`);
+  }
+
   onProgress?.('Checking VeraCrypt installation...');
   const status = checkVeraCrypt();
   if (!status.installed) {
@@ -590,65 +725,90 @@ export async function createMetaHumanContainer(
 
   // Create container path
   const containerPath = path.join(drivePath, `metahuman-${username}${CONTAINER_EXTENSION}`);
-
-  onProgress?.('Creating encrypted container...');
-  await createContainer({
-    path: containerPath,
-    size: sizeBytes,
-    password,
-    encryption: 'AES',
-    hash: 'SHA-512',
-    filesystem: os.platform() === 'win32' ? 'NTFS' : 'exFAT',
-  });
-
-  onProgress?.('Mounting container...');
-  const mountPoint = await mountContainer({
-    containerPath,
-    password,
-  });
-
-  onProgress?.('Creating profile directory structure...');
-  // Create standard MetaHuman profile directories
-  const dirs = [
-    'persona',
-    'memory/episodic',
-    'memory/semantic',
-    'memory/tasks/active',
-    'memory/tasks/completed',
-    'memory/inbox',
-    'memory/index',
-    'logs/audit',
-    'etc',
-    'out',
-  ];
-
-  for (const dir of dirs) {
-    const fullPath = path.join(mountPoint, dir);
-    if (!fs.existsSync(fullPath)) {
-      fs.mkdirSync(fullPath, { recursive: true });
-    }
+  if (fs.existsSync(containerPath)) {
+    throw new Error(`VeraCrypt container already exists: ${containerPath}`);
   }
 
-  // Create marker file to identify as MetaHuman container
-  const markerPath = path.join(mountPoint, '.metahuman-profile');
-  fs.writeFileSync(markerPath, JSON.stringify({
-    version: 1,
-    username,
-    createdAt: new Date().toISOString(),
-    encryption: 'veracrypt',
-  }, null, 2));
+  let created = false;
+  let mountPoint: string | null = null;
 
-  onProgress?.('Container ready!');
+  try {
+    onProgress?.('Creating encrypted container...');
+    created = true;
+    await createContainer({
+      path: containerPath,
+      size: sizeBytes,
+      password,
+      encryption: 'AES',
+      hash: 'SHA-512',
+      filesystem: os.platform() === 'win32' ? 'NTFS' : 'exFAT',
+    });
 
-  return { containerPath, mountPoint };
+    onProgress?.('Mounting container...');
+    mountPoint = await mountContainer({
+      containerPath,
+      password,
+    });
+
+    onProgress?.('Creating profile directory structure...');
+    // Create standard MetaHuman profile directories
+    const dirs = [
+      'persona',
+      'memory/episodic',
+      'memory/semantic',
+      'memory/tasks/active',
+      'memory/tasks/completed',
+      'memory/inbox',
+      'memory/index',
+      'logs/audit',
+      'etc',
+      'out',
+    ];
+
+    for (const dir of dirs) {
+      const fullPath = path.join(mountPoint, dir);
+      if (!fs.existsSync(fullPath)) {
+        fs.mkdirSync(fullPath, { recursive: true });
+      }
+    }
+
+    // Create marker file to identify as MetaHuman container
+    const markerPath = path.join(mountPoint, '.metahuman-profile');
+    fs.writeFileSync(markerPath, JSON.stringify({
+      version: 1,
+      username,
+      createdAt: new Date().toISOString(),
+      encryption: 'veracrypt',
+    }, null, 2));
+
+    onProgress?.('Container ready!');
+
+    return { containerPath, mountPoint };
+  } catch (err) {
+    if (mountPoint) {
+      try {
+        await unmountContainer(mountPoint);
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    if (created && fs.existsSync(containerPath)) {
+      try {
+        fs.unlinkSync(containerPath);
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    throw err;
+  }
 }
 
 /**
- * Check if a mount point contains a MetaHuman profile
+ * Check if a mount point contains a MetaHuman VeraCrypt profile
  */
 export function isMetaHumanContainer(mountPoint: string): boolean {
-  const markerPath = path.join(mountPoint, '.metahuman-profile');
-  return fs.existsSync(markerPath);
+  const info = getContainerProfileInfo(mountPoint);
+  return info?.encryption === 'veracrypt';
 }
 
 /**

@@ -58,8 +58,8 @@ test('insufficient memory is an explicit successful skip, not a fabricated gener
 
 test('failed graph execution is surfaced to the coordinator', () => {
   const failed = graphState({}, 'failed');
-  failed.nodes.set(nodeIds.daydreamer_generator, {
-    nodeId: nodeIds.daydreamer_generator,
+  failed.nodes.set(nodeIds.dreamer_dream_generator, {
+    nodeId: nodeIds.dreamer_dream_generator,
     status: 'failed',
     startTime: 0,
     endTime: 1,

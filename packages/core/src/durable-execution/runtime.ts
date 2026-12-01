@@ -42,6 +42,56 @@ export function withGraphWork<T>(task: QueuedTask, attach: (executionId: string)
   return workScope.run({ task, graphIndex: 0, attach, enqueue }, run)
 }
 
+/** Commit and relay a durable Coordinator child dispatch under the current work's parent execution without claiming the root lease. */
+export async function admitDurableChildDispatch(
+  username: string,
+  effectSuffix: string,
+  buildDispatch: () => { actionId?: string; payload: TaskInput },
+  options?: { onCommitted?: (actionId?: string) => void },
+): Promise<{ admitted: true; actionId?: string; reused: boolean } | { admitted: false }> {
+  const scope = workScope.getStore() ?? subprocessWorkScope()
+  const originatingWork = scope?.task.durable
+  if (!originatingWork?.executionId || originatingWork.scope === 'independent') {
+    return { admitted: false }
+  }
+  const store = openExecutionStore(username)
+  try {
+    const state = store.get(originatingWork.executionId)
+    if (state.cancelledAt !== null || state.status === 'cancelled') {
+      throw new DOMException('Execution cancelled', 'AbortError')
+    }
+    const effectId = `${originatingWork.effectId}:${effectSuffix}`
+    const existing = store.dispatches(originatingWork.executionId).find(item => item.effectId === effectId)
+    if (existing) {
+      if (existing.status === 'pending') {
+        await relayExecutionOutbox(store, originatingWork.executionId, scope?.enqueue)
+      }
+      return { admitted: true, actionId: existing.actionId, reused: true }
+    }
+    if (state.status === 'failed') {
+      throw new Error('Execution has a terminal failure')
+    }
+    const built = buildDispatch()
+    const checkpointId = `work:${originatingWork.effectId}:${effectSuffix}`
+    store.db.transaction(() => {
+      store.commitTransition(originatingWork.executionId, checkpointId, {
+        transitionId: checkpointId,
+        dispatches: [{
+          effectId,
+          kind: 'coordinator_work',
+          ...(built.actionId ? { actionId: built.actionId } : {}),
+          payload: built.payload,
+        }],
+      })
+    }).immediate()
+    options?.onCommitted?.(built.actionId)
+    await relayExecutionOutbox(store, originatingWork.executionId, scope?.enqueue)
+    return { admitted: true, actionId: built.actionId, reused: false }
+  } finally {
+    store.close()
+  }
+}
+
 export async function runDurableGraph(params: GraphRunParams): Promise<GraphExecutionState> {
   const parent = params.context.graphExecution
   if (parent?.callGraph) return parent.callGraph(params.graph, params.context)

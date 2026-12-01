@@ -5,5 +5,4 @@
  */
 
 export { AuthCheckNode } from './auth-check.node.js';
-export { OperatorEligibilityNode } from './operator-eligibility.node.js';
 export { SmartRouterNode } from './smart-router.node.js';

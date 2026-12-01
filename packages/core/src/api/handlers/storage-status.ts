@@ -15,85 +15,48 @@ import { storageClient } from '../../storage-client.js';
 export async function handleGetStorageStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
   const { user } = req;
 
-  try {
-    if (!user.isAuthenticated) {
-      return successResponse({
-        authenticated: false,
-        status: null,
-        paths: null,
-      });
-    }
+  if (!user.isAuthenticated) {
+    return {
+      status: 401,
+      error: 'Authentication required',
+    };
+  }
 
+  if (user.role === 'guest') {
+    return {
+      status: 403,
+      error: 'Guest accounts cannot inspect storage status',
+    };
+  }
+
+  try {
     // Get storage status
     const status = storageClient.getStatus(user.username);
 
-    // Resolve key paths for display
-    const paths: Record<string, { path?: string; available: boolean }> = {};
-
-    // Memory paths
-    const episodicResult = storageClient.resolvePath({
-      category: 'memory',
-      subcategory: 'episodic',
-    });
-    paths.episodic = {
-      path: episodicResult.path,
-      available: episodicResult.success,
+    const resolveEntry = (
+      category: 'memory' | 'config' | 'voice' | 'training' | 'output',
+      subcategory?: string
+    ) => {
+      const result = storageClient.resolvePath({
+        username: user.username,
+        category,
+        ...(subcategory ? { subcategory } : {}),
+      });
+      return {
+        path: result.path,
+        available: Boolean(status.available && result.success && !result.usingFallback),
+      };
     };
 
-    const proceduralResult = storageClient.resolvePath({
-      category: 'memory',
-      subcategory: 'procedural',
-    });
-    paths.procedural = {
-      path: proceduralResult.path,
-      available: proceduralResult.success,
-    };
-
-    // Config paths
-    const personaResult = storageClient.resolvePath({
-      category: 'config',
-      subcategory: 'persona',
-    });
-    paths.persona = {
-      path: personaResult.path,
-      available: personaResult.success,
-    };
-
-    const etcResult = storageClient.resolvePath({
-      category: 'config',
-      subcategory: 'etc',
-    });
-    paths.etc = {
-      path: etcResult.path,
-      available: etcResult.success,
-    };
-
-    // Voice paths
-    const voiceResult = storageClient.resolvePath({
-      category: 'voice',
-      subcategory: 'training-data',
-    });
-    paths.voice = {
-      path: voiceResult.path,
-      available: voiceResult.success,
-    };
-
-    // Training paths
-    const trainingResult = storageClient.resolvePath({
-      category: 'training',
-    });
-    paths.training = {
-      path: trainingResult.path,
-      available: trainingResult.success,
-    };
-
-    // Output paths
-    const outputResult = storageClient.resolvePath({
-      category: 'output',
-    });
-    paths.output = {
-      path: outputResult.path,
-      available: outputResult.success,
+    // Resolve key paths for display using explicit username and real availability
+    const paths: Record<string, { path?: string; available: boolean }> = {
+      episodic: resolveEntry('memory', 'episodic'),
+      procedural: resolveEntry('memory', 'procedural'),
+      persona: resolveEntry('config', 'persona'),
+      etc: resolveEntry('config', 'etc'),
+      voice: resolveEntry('voice', 'training-data'),
+      training: resolveEntry('training'),
+      output: resolveEntry('output'),
     };
 
     return successResponse({

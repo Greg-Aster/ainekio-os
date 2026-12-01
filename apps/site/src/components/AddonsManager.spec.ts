@@ -214,3 +214,74 @@ test('catalog failures retain the backend error and navigation cancels a pending
   assert.equal(pending.read('error'), null);
   assert.equal(pending.read('loading'), false);
 });
+
+test('non-JSON proxy errors and empty error JSON fall back to HTTP status messages without SyntaxError', async () => {
+  const html502 = () => new Response('<html><body>502 Bad Gateway</body></html>', {
+    status: 502,
+    headers: { 'Content-Type': 'text/html' },
+  });
+  const html504 = () => new Response('<html><body>504 Gateway Timeout</body></html>', {
+    status: 504,
+    headers: { 'Content-Type': 'text/html' },
+  });
+
+  // Catalog load 502 HTML
+  const catalogHtml = fixture(() => { throw Error('Unexpected action'); });
+  catalogHtml.state.apiFetch = async () => html502();
+  await catalogHtml.state.loadAddons();
+  assert.equal(catalogHtml.read('loading'), false);
+  assert.match(catalogHtml.read('error'), /Request failed \(502\)/);
+  assert.doesNotMatch(catalogHtml.read('error'), /SyntaxError/);
+
+  // Catalog load JSON missing error field
+  const catalogEmpty = fixture(() => { throw Error('Unexpected action'); });
+  catalogEmpty.state.apiFetch = async () => json({}, 503);
+  await catalogEmpty.state.loadAddons();
+  assert.match(catalogEmpty.read('error'), /Request failed \(503\)/);
+  assert.notEqual(catalogEmpty.read('error'), 'Error');
+
+  // Install 502 HTML
+  const installResponse = html502();
+  const installing = fixture(() => installResponse);
+  await installing.state.loadAddons();
+  await installing.state.installAddon('example');
+  assert.equal(installing.read('addons.example.installed'), false);
+  assert.equal(installing.read('operations.example.controller'), null);
+  assert.equal(installResponse.bodyUsed, true);
+  assert.match(installing.read('error'), /Request failed \(502\)/);
+  assert.doesNotMatch(installing.read('error'), /SyntaxError/);
+
+  // Uninstall 504 HTML preserves installed state
+  const uninstalling = fixture(path => path.endsWith('/uninstall')
+    ? html504()
+    : stream(frame('complete', { success: true, message: 'Installed' })).response);
+  await uninstalling.state.loadAddons();
+  await uninstalling.state.installAddon('example');
+  uninstalling.state.closeInstallModal();
+  await uninstalling.state.uninstallAddon('example');
+  assert.equal(uninstalling.read('addons.example.installed'), true);
+  assert.equal(uninstalling.read('Object.keys(operations).length'), 0);
+  assert.match(uninstalling.read('error'), /Request failed \(504\)/);
+  assert.doesNotMatch(uninstalling.read('error'), /SyntaxError/);
+});
+
+test('malformed catalog payloads fail cleanly without corrupting addons object', async () => {
+  const malformedPayloads: Response[] = [
+    new Response('<html>Unexpected proxy page</html>', { status: 200 }),
+    json(null, 200),
+    json([], 200),
+    json({}, 200),
+    json({ addons: null }, 200),
+    json({ addons: [] }, 200),
+    json({ addons: 'not-an-object' }, 200),
+  ];
+
+  for (const response of malformedPayloads) {
+    const f = fixture(() => { throw Error('Unexpected action'); });
+    f.state.apiFetch = async () => response;
+    await f.state.loadAddons();
+    assert.equal(f.read('loading'), false);
+    assert.match(f.read('error'), /malformed/i);
+    assert.equal(f.read('Object.entries(addons).length'), 0, 'addons must remain a safe empty map');
+  }
+});

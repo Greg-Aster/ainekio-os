@@ -14,7 +14,8 @@ const { ROOT } = await import('./path-builder.js')
 assert.equal(ROOT, isolatedRoot)
 const { eventBus } = await import('./infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { executeGraph } = await import('./graph-executor.js')
+const { executeGraph, getCompiledTopologyCacheStats } = await import('./graph-executor.js')
+const { sourceExecutableHash } = await import('./durable-execution/executable-version.js')
 const { nodeExecutors, nodeRegistry } = await import('./nodes/index.js')
 const { defineNode, NodeInputValidationError } = await import('./nodes/types.js')
 const { ExecutionCheckpointer } = await import('./durable-execution/checkpointer.js')
@@ -147,6 +148,28 @@ test('string cancellation reasons remain typed errors through the scheduler and 
   })
 })
 
+function testResultWaitNode() {
+  return testNode('test_result_wait', [{ name: 'commands', type: 'array' }], [{ name: 'events', type: 'array' }, { name: 'context', type: 'object' }], async (inputs, context) => {
+    const ids = new Set((inputs.commands as Array<{ id: string }>).map(c => c.id))
+    const collected: any[] = []
+    let completed = false
+    let failed = false
+    let sawImage = false
+    while (!failed && !(completed && sawImage)) {
+      const event = context.graphExecution.waitForEvent('robot_result')
+      collected.push(event)
+      if (event.kind === 'physical_result' && ids.has(event.actionId)) {
+        const type = event.payload?.feedback?.type
+        if (type === 'completed') completed = true
+        else if (['failed', 'rejected', 'expired', 'cancelled'].includes(type)) failed = true
+      } else if (event.kind === 'observation_received' && ids.has(event.actionId) && event.payload?.environmentObservation?.visual) {
+        sawImage = true
+      }
+    }
+    return { events: collected, context: { environmentObservationCurrent: sawImage } }
+  })
+}
+
 test('saved waits reject invalid wake metadata and interrupted workers cannot admit pending actions', async () => {
   const username = 'wait-admission-fixture'
   fs.mkdirSync(path.join(isolatedRoot, 'profiles', username), { recursive: true })
@@ -158,8 +181,9 @@ test('saved waits reject invalid wake metadata and interrupted workers cannot ad
     } })
     return { commands: [{ id: 'waiting-action' }] }
   })
-  await withTestNodes([plan], async () => {
-    const workflow = graph([{ id: 'plan', nodeType: plan.id }, { id: 'wait', nodeType: 'environment_result_wait' }], [
+  const waitNode = testResultWaitNode()
+  await withTestNodes([plan, waitNode], async () => {
+    const workflow = graph([{ id: 'plan', nodeType: plan.id }, { id: 'wait', nodeType: waitNode.id }], [
       { id: 'commands', source: 'plan', sourceHandle: 'commands', target: 'wait', targetHandle: 'commands' },
     ])
     const store = openExecutionStore(username)
@@ -600,8 +624,9 @@ test('robot result waits preserve event order when reports and images arrive in 
     plans++
     return { commands: [{ id: 'separate-action' }] }
   })
-  await withTestNodes([plan], async () => {
-    const workflow = graph([{ id: 'plan', nodeType: plan.id }, { id: 'wait', nodeType: 'environment_result_wait' }], [
+  const waitNode = testResultWaitNode()
+  await withTestNodes([plan, waitNode], async () => {
+    const workflow = graph([{ id: 'plan', nodeType: plan.id }, { id: 'wait', nodeType: waitNode.id }], [
       { id: 'commands', source: 'plan', sourceHandle: 'commands', target: 'wait', targetHandle: 'commands' },
     ])
     for (const earlyEvent of [false, true]) {
@@ -643,8 +668,9 @@ test('robot result waits preserve event order when reports and images arrive in 
 
 test('definitive action failure reaches review without an unavailable after-image', async () => {
   const plan = testNode('test_failed_result_plan', [], [{ name: 'commands', type: 'array' }], async () => ({ commands: [{ id: 'failed-action' }] }))
-  await withTestNodes([plan], async () => {
-    const workflow = graph([{ id: 'plan', nodeType: plan.id }, { id: 'wait', nodeType: 'environment_result_wait' }], [
+  const waitNode = testResultWaitNode()
+  await withTestNodes([plan, waitNode], async () => {
+    const workflow = graph([{ id: 'plan', nodeType: plan.id }, { id: 'wait', nodeType: waitNode.id }], [
       { id: 'commands', source: 'plan', sourceHandle: 'commands', target: 'wait', targetHandle: 'commands' },
     ])
     for (const type of ['failed', 'rejected', 'expired', 'cancelled', 'outcome_unknown']) {
@@ -1027,67 +1053,91 @@ test('elapsed wall-clock time cannot cancel a running graph node', async () => {
 })
 
 
-test('Agent Mode delegates commands through its native owner and preserves result, failure and cancellation', async () => {
-  const original = JSON.parse(fs.readFileSync(new URL('../../../etc/cognitive-graphs/agent-mode.json', import.meta.url), 'utf8')) as SvelteFlowGraph
-  const delegated = original.nodes.find(node => node.data.nodeType === 'claude_full_task')
-  assert.ok(delegated, 'Agent Mode must use the existing native tool owner')
-  assert.ok(!original.nodes.some(node => ['react_planner', 'skill_executor'].includes(node.data.nodeType)))
-  const response = original.nodes.find(node => node.id === '9')!
-  const eligibility = original.nodes.find(node => node.data.nodeType === 'operator_eligibility')!
-  const handoff = original.edges.find(edge => edge.source === delegated.id && edge.target === response.id)!
-  assert.equal(handoff.sourceHandle, 'result')
-  assert.equal(handoff.targetHandle, 'goal')
-  const { ensureBackendsInitialized, registerBackend } = await import('./escalation-backend.js')
-  await ensureBackendsInitialized()
-  const backendId = 'agent-mode-fixture'
-  fs.mkdirSync(path.join(isolatedRoot, 'etc'), { recursive: true })
-  fs.writeFileSync(path.join(isolatedRoot, 'etc/tool-executor.json'), JSON.stringify({ activeBackend: backendId, escalation: { defaultBackend: backendId } }))
-  let calls = 0
-  let fail = false
-  let cancel: AbortController | undefined
-  const prompts: string[] = []
-  registerBackend({ id: backendId, name: 'Fixture', description: 'External native provider fixture', supportsStreaming: true,
-    isAvailable: async () => true, isReady: () => true, start: async () => true, stop() {},
-    async execute(prompt, options) {
-      calls++
-      prompts.push(prompt)
-      if (cancel) {
-        assert.ok(options?.signal, 'Graph cancellation must reach the native provider')
-        const pending = new Promise<never>((_resolve, reject) => options.signal!.addEventListener('abort', () => reject(options.signal!.reason), { once: true }))
-        cancel.abort(new Error('Owner cancelled native work'))
-        return pending
+test('Unified dual-mode delegates commands through big_brother_tool_request without keyword eligibility routing', async () => {
+  const original = JSON.parse(fs.readFileSync(new URL('../../../etc/cognitive-graphs/dual-mode.json', import.meta.url), 'utf8')) as SvelteFlowGraph
+  const toolNode = original.nodes.find(node => node.data.nodeType === 'big_brother_tool_request')
+  const triageNode = original.nodes.find(node => node.data.nodeType === 'orchestrator_llm')
+  assert.ok(toolNode, 'Unified dual-mode must use big_brother_tool_request for delegated operator tools')
+  assert.ok(triageNode, 'Unified dual-mode must use LLM semantic triage')
+  assert.ok(!original.nodes.some(node => ['operator_eligibility', 'claude_full_task', 'react_planner', 'skill_executor'].includes(node.data.nodeType)))
+  assert.ok(original.edges.some(edge => edge.source === toolNode.id && edge.sourceHandle === 'toolWork' && edge.targetHandle === 'toolWork'))
+
+  const fakeTriage = testNode('test_dual_triage', [{ name: 'message', type: 'string' }],
+    [{ name: 'needsToolUse', type: 'boolean' }, { name: 'analysis', type: 'object' }],
+    async inputs => ({
+      needsToolUse: inputs.message === 'List my files',
+      analysis: { route: inputs.message === 'List my files' ? 'multi_step_loop' : 'simple_chat', needsMemory: false, needsToolUse: inputs.message === 'List my files' },
+    }))
+  const userInput = original.nodes.find(node => node.id === 'user-input')!
+  const branch: SvelteFlowGraph = {
+    ...original,
+    nodes: [
+      { ...userInput, data: { ...userInput.data, properties: { ...userInput.data.properties, saveToBuffer: false, saveToLongTermMemory: false } } },
+      { ...triageNode, data: { ...triageNode.data, nodeType: fakeTriage.id, properties: {} } },
+      toolNode,
+    ],
+    edges: [
+      { id: 'e-in-triage', source: 'user-input', sourceHandle: 'message', target: triageNode.id, targetHandle: 'message' },
+      { id: 'e-in-tool', source: 'user-input', sourceHandle: 'message', target: toolNode.id, targetHandle: 'request' },
+      { id: 'e-triage-tool', source: triageNode.id, sourceHandle: 'analysis', target: toolNode.id, targetHandle: 'selectedContext' },
+    ],
+  }
+  const bigBrotherGraphDir = path.join(isolatedRoot, 'etc', 'cognitive-graphs')
+  fs.mkdirSync(bigBrotherGraphDir, { recursive: true })
+  fs.copyFileSync(
+    new URL('../../../etc/cognitive-graphs/big-brother-tool-mode.json', import.meta.url),
+    path.join(bigBrotherGraphDir, 'big-brother-tool-mode.json'),
+  )
+  const ownerProfile = path.join(isolatedRoot, 'profiles', 'owner')
+  fs.mkdirSync(ownerProfile, { recursive: true })
+  const { registerProfileStorageConfigGetter } = await import('./path-builder.js')
+  registerProfileStorageConfigGetter(candidate => candidate === 'owner' ? { path: ownerProfile, type: 'internal' } : undefined)
+
+  await withTestNodes([fakeTriage], async () => {
+    const { withUserContext } = await import('./context.js')
+    const manager = getQueueManager()
+    const runWithManager = async (context: Record<string, unknown>) => {
+      const work = manager.enqueue({ type: 'generic', handler: 'generic', username: 'owner', source: 'user', input: {}, maxAttempts: 1 })
+      assert.ok(manager.claim(work.id))
+      try {
+        return await withGraphWork(
+          work,
+          id => manager.attachExecution(work.id, id),
+          () => runGraph({ graph: branch, context }),
+          async input => manager.enqueue(input),
+        )
+      } finally {
+        manager.complete(work.id, true, {})
       }
-      return fail ? { success: false, output: '', error: 'Native fixture failed' }
-        : { success: true, output: 'Native result with exact details', executionTime: 1 }
-    },
-  })
-  const input = testNode('test_agent_mode_input', [], [{ name: 'message', type: 'string' }, { name: 'context', type: 'context' }], async () => ({
-    message: 'List my files', context: { memories: [{ content: 'Selected context' }], conversationHistory: [{ role: 'user', content: 'Earlier request' }] },
-  }))
-  const wire = (target: string, targetHandle: string, sourceHandle = 'message') => ({ id: `fixture-${target}-${targetHandle}`, source: 'fixture', target, sourceHandle, targetHandle })
-  const branch: SvelteFlowGraph = { ...original, nodes: [
-    ...graph([{ id: 'fixture', nodeType: input.id }], []).nodes, eligibility, delegated, response,
-  ], edges: [wire(eligibility.id, 'message'), wire(delegated.id, 'userMessage'), wire(delegated.id, 'contextPackage', 'context'), handoff] }
-  await withTestNodes([input], async () => {
-    for (let cycle = 0; cycle < 2; cycle++) {
-      const result = await executeGraph(branch, { userMessage: 'List my files', useOperator: true })
-      assert.equal(result.status, 'completed', result.error?.message)
-      assert.equal(result.nodes.get(response.id)?.outputs?.response, 'Native result with exact details')
-      assert.equal(calls, cycle + 1, 'Each command has exactly one native admission')
-      assert.ok(prompts[cycle].includes('List my files') && prompts[cycle].includes('Earlier request') && prompts[cycle].includes('Selected context'))
     }
-    const bypass = await executeGraph(branch, { userMessage: 'Hello', useOperator: false })
-    assert.equal(bypass.nodes.get(delegated.id)?.status, 'skipped')
-    assert.equal(calls, 2)
-    fail = true
-    const failed = await executeGraph(branch, { userMessage: 'List my files', useOperator: true })
-    assert.equal(failed.status, 'failed')
-    assert.match(failed.error?.message || '', /Native fixture failed/)
-    fail = false
-    cancel = new AbortController()
-    const cancelled = await executeGraph(branch, { userMessage: 'List my files', useOperator: true }, undefined, cancel.signal)
-    assert.equal(cancelled.status, 'failed')
-    assert.match(cancelled.error?.message || '', /Owner cancelled native work/)
+    await withUserContext({ userId: 'owner', username: 'owner', role: 'owner' }, async () => {
+      const admitted = await runWithManager({
+        username: 'owner', userId: 'owner', cognitiveMode: 'agent', useOperator: true,
+        userMessage: 'List my files',
+      })
+      assert.equal(admitted.status, 'completed', admitted.error?.message)
+      assert.equal(admitted.nodes.get(toolNode.id)?.status, 'completed')
+      const admittedStore = openExecutionStore('owner')
+      try {
+        const dispatches = admittedStore.dispatches(admitted.executionId!)
+        assert.equal(dispatches.length, 1)
+        assert.equal((dispatches[0].payload as any).handler, 'environment.tools')
+      } finally { admittedStore.close() }
+
+      const emulation = await runWithManager({
+        username: 'owner', userId: 'owner', cognitiveMode: 'emulation', useOperator: true,
+        userMessage: 'List my files',
+      })
+      assert.equal(emulation.status, 'completed', emulation.error?.message)
+      assert.equal(emulation.nodes.get(toolNode.id)?.status, 'skipped')
+
+      const conversational = await runWithManager({
+        username: 'owner', userId: 'owner', cognitiveMode: 'dual', useOperator: true,
+        userMessage: 'I was running while listening to creative music',
+      })
+      assert.equal(conversational.status, 'completed', conversational.error?.message)
+      assert.equal(conversational.nodes.get(toolNode.id)?.status, 'skipped')
+    })
   })
 })
 
@@ -1095,19 +1145,225 @@ test('Agent Mode delegates commands through its native owner and preserves resul
 test('Agency catalog and plan validation consume the surviving native task capability', async () => {
   const catalog = await nodeRegistry.get('tool_catalog_builder')!.execute({}, {}, {})
   assert.equal(catalog.toolCount, 1)
-  assert.equal(catalog.entries[0].skill, 'claude_full_task')
-  assert.equal(catalog.entries[0].description, nodeRegistry.get('claude_full_task')!.description)
-  assert.match(catalog.catalog, /Skill: claude_full_task/)
-  assert.doesNotMatch(catalog.catalog, /fs_read|task_create/)
+  assert.equal(catalog.entries[0].skill, 'big_brother_tool_execution')
+  assert.equal(catalog.entries[0].description, nodeRegistry.get('big_brother_tool_execution')!.description)
+  assert.match(catalog.catalog, /Skill: big_brother_tool_execution/)
+  assert.doesNotMatch(catalog.catalog, /fs_read|task_create|claude_full_task/)
   const candidate = { id: 'catalog-plan', version: 1, operatorGoal: 'Verify the native task capability',
-    completionCriteria: 'Native task result received', requiredSkills: ['claude_full_task'],
+    completionCriteria: 'Native task result received', requiredSkills: ['big_brother_tool_execution'],
     requiredTrustLevel: 'suggest', estimatedRisk: 'low', createdAt: '2026-11-04T00:00:00Z',
     steps: [{ order: 1, action: 'Verify the native task', expectedOutcome: 'Native task verified',
-      executionTarget: 'operator', skill: 'claude_full_task', risk: 'low', requiresApproval: false }] }
+      executionTarget: 'operator', skill: 'big_brother_tool_execution', risk: 'low', requiresApproval: false }] }
   const validator = nodeRegistry.get('plan_validator')!
   const valid = await validator.execute({ plan: candidate }, {}, { checkTrustLevel: false })
   assert.equal(valid.valid, true, JSON.stringify(valid.errors))
   const invalid = await validator.execute({ plan: { ...candidate, requiredSkills: ['fs_read'] } }, {}, { checkTrustLevel: false })
   assert.equal(invalid.valid, false)
   assert.ok(invalid.errors.includes("Plan requires unavailable skill 'fs_read'"))
+})
+
+test('45-node durable graph achieves O(N) checkpoint blob growth and caches compiled StateGraph topologies', async () => {
+  const stepNode = testNode('test_linear_step', [{ name: 'prev', type: 'number', optional: true }], [{ name: 'next', type: 'number' }, { name: 'payload', type: 'string' }], async inputs => {
+    const idx = typeof inputs.prev === 'number' ? inputs.prev + 1 : 0
+    return { next: idx, payload: `step-${idx}:${'a'.repeat(1400)}` }
+  })
+  await withTestNodes([stepNode], async () => {
+    const nodeCount = 45
+    const workflow = graph(
+      Array.from({ length: nodeCount }, (_, i) => ({ id: `n-${i}`, nodeType: stepNode.id })),
+      Array.from({ length: nodeCount - 1 }, (_, i) => ({
+        id: `e-${i}`,
+        source: `n-${i}`,
+        sourceHandle: 'next',
+        target: `n-${i + 1}`,
+        targetHandle: 'prev',
+      })),
+    )
+    workflow.name = 'linear-45-node-o-n-check'
+
+    const beforeStats = getCompiledTopologyCacheStats()
+    const dbPath = path.join(isolatedRoot, 'linear-45.sqlite')
+    const store = new ExecutionStore(dbPath)
+    try {
+      const def = executionDefinition(workflow)
+      const first = store.create('fixture', def)
+      const lease1 = store.claim(first.executionId, def)
+      const result1 = await executeGraph(workflow, { userId: 'fixture' }, undefined, undefined, { store, lease: lease1 })
+      assert.equal(result1.status, 'completed', result1.error?.stack)
+      assert.equal(result1.nodes.size, nodeCount)
+      assert.equal(result1.nodes.get(`n-${nodeCount - 1}`)?.outputs?.next, nodeCount - 1)
+      store.settle(lease1, 'completed')
+      store.release(lease1)
+
+      const blobStats = store.db.prepare('SELECT COUNT(*) AS count, COALESCE(SUM(length(value)), 0) AS bytes FROM execution_blobs')
+        .get() as { count: number; bytes: number }
+      const writeStats = store.db.prepare("SELECT MAX(length(value)) AS maxBytes FROM writes WHERE channel = 'nodeEntries'")
+        .get() as { maxBytes: number }
+      // 45 nodes * ~1.5 KB raw payload ~= 68 KB; O(N^2) previously generated ~1.6-3.76 MB.
+      assert.ok(blobStats.bytes < 140_000, `Expected O(N) execution_blobs (< 140 KB), got ${blobStats.bytes} B across ${blobStats.count} blobs`)
+      assert.ok(writeStats.maxBytes < 5_000, `Expected incremental O(1) nodeEntries write delta (< 5 KB), got ${writeStats.maxBytes} B`)
+
+      // Re-run identical topology and verify compiled StateGraph cache hit.
+      const second = store.create('fixture', def)
+      const lease2 = store.claim(second.executionId, def)
+      const result2 = await executeGraph(workflow, { userId: 'fixture' }, undefined, undefined, { store, lease: lease2 })
+      assert.equal(result2.status, 'completed', result2.error?.stack)
+      store.settle(lease2, 'completed')
+      store.release(lease2)
+
+      const afterStats = getCompiledTopologyCacheStats()
+      assert.equal(afterStats.compilations, beforeStats.compilations + 1, 'Repeated graph topology must not recompile StateGraph')
+      assert.ok(afterStats.hits >= beforeStats.hits + 1, 'Repeated graph topology must hit compiled topology cache')
+    } finally {
+      store.close()
+    }
+  })
+})
+
+test('Guardrail D1: multi-iteration loop fires mid-loop side-effect (tts-out) on every speaking iteration for both 2-step loop body and perIteration leaf edge', async () => {
+  // Topology A: 2-step tool-dispatch -> [tts-out] -> tool-wait loop body (tts-out inside getLoopNodes)
+  {
+    const spoken: string[] = []
+    const trace: string[] = []
+    let iter = 0
+    const model = testNode('test_d1a_model', [{ name: 'state', type: 'number', optional: true }], [{ name: 'step', type: 'number' }], async () => {
+      iter += 1
+      trace.push(`model:${iter}`)
+      return { step: iter }
+    })
+    const dispatch = testNode('test_d1a_dispatch', [{ name: 'step', type: 'number' }], [
+      { name: 'speechText', type: 'string', optional: true },
+      { name: 'pending', type: 'number' },
+    ], async inputs => {
+      trace.push(`dispatch:${inputs.step}`)
+      const speechText = inputs.step === 1 ? 'Checking desk' : inputs.step === 3 ? 'Found keys!' : null
+      return { speechText, pending: inputs.step }
+    })
+    const ttsOut = testNode('test_d1a_tts', [{ name: 'text', type: 'string' }], [{ name: 'queued', type: 'boolean' }], async inputs => {
+      trace.push(`tts:${inputs.text}`)
+      spoken.push(inputs.text)
+      return { queued: true }
+    })
+    const wait = testNode('test_d1a_wait', [{ name: 'pending', type: 'number' }], [
+      { name: 'state', type: 'number' },
+      { name: 'hasMoreSteps', type: 'boolean' },
+      { name: 'done', type: 'boolean' },
+    ], async inputs => {
+      trace.push(`wait:${inputs.pending}`)
+      const more = inputs.pending < 3
+      return { state: inputs.pending, hasMoreSteps: more, done: !more }
+    })
+    const deliver = testNode('test_d1a_deliver', [{ name: 'state', type: 'number' }], [{ name: 'delivered', type: 'boolean' }], async () => {
+      trace.push('deliver')
+      return { delivered: true }
+    })
+    await withTestNodes([model, dispatch, ttsOut, wait, deliver], async () => {
+      const workflow = graph([
+        { id: 'rm', nodeType: model.id, activation: { mode: 'always' } },
+        { id: 'td', nodeType: dispatch.id },
+        { id: 'tts', nodeType: ttsOut.id },
+        { id: 'tw', nodeType: wait.id },
+        { id: 'dr', nodeType: deliver.id },
+      ], [
+        { id: 'rm-td', source: 'rm', sourceHandle: 'step', target: 'td', targetHandle: 'step' },
+        { id: 'td-tts', source: 'td', sourceHandle: 'speechText', target: 'tts', targetHandle: 'text', data: { when: { output: 'speechText', truthy: true } } },
+        { id: 'td-tw', source: 'td', sourceHandle: 'pending', target: 'tw', targetHandle: 'pending' },
+        { id: 'tts-tw', source: 'tts', sourceHandle: 'queued', target: 'tw', targetHandle: 'control', data: { kind: 'control' } },
+        { id: 'tw-rm', source: 'tw', sourceHandle: 'state', target: 'rm', targetHandle: 'state', data: { loop: true, when: { output: 'hasMoreSteps', equals: true } } },
+        { id: 'tw-dr', source: 'tw', sourceHandle: 'state', target: 'dr', targetHandle: 'state', data: { when: { output: 'done', equals: true } } },
+      ])
+      const result = await executeGraph(workflow, {})
+      assert.equal(result.status, 'completed', result.error?.stack)
+      assert.deepEqual(spoken, ['Checking desk', 'Found keys!'])
+      assert.deepEqual(trace, [
+        'model:1', 'dispatch:1', 'tts:Checking desk', 'wait:1',
+        'model:2', 'dispatch:2', 'wait:2',
+        'model:3', 'dispatch:3', 'tts:Found keys!', 'wait:3',
+        'deliver',
+      ])
+    })
+  }
+
+  // Topology B: edge.data.perIteration === true leaf side-effect directly off loop source
+  {
+    const spoken: string[] = []
+    const trace: string[] = []
+    let iter = 0
+    const model = testNode('test_d1b_model', [{ name: 'state', type: 'number', optional: true }], [{ name: 'step', type: 'number' }], async () => {
+      iter += 1
+      trace.push(`model:${iter}`)
+      return { step: iter }
+    })
+    const dispatch = testNode('test_d1b_dispatch', [{ name: 'step', type: 'number' }], [
+      { name: 'speechText', type: 'string', optional: true },
+      { name: 'state', type: 'number' },
+      { name: 'hasMoreSteps', type: 'boolean' },
+      { name: 'done', type: 'boolean' },
+    ], async inputs => {
+      trace.push(`dispatch:${inputs.step}`)
+      const more = inputs.step < 3
+      const speechText = inputs.step === 1 ? 'Turning left' : inputs.step === 3 ? 'Found keys!' : null
+      return { speechText, state: inputs.step, hasMoreSteps: more, done: !more }
+    })
+    const ttsOut = testNode('test_d1b_tts', [{ name: 'text', type: 'string' }], [{ name: 'queued', type: 'boolean' }], async inputs => {
+      trace.push(`tts:${inputs.text}`)
+      spoken.push(inputs.text)
+      return { queued: true }
+    })
+    const deliver = testNode('test_d1b_deliver', [{ name: 'state', type: 'number' }], [{ name: 'delivered', type: 'boolean' }], async () => {
+      trace.push('deliver')
+      return { delivered: true }
+    })
+    await withTestNodes([model, dispatch, ttsOut, deliver], async () => {
+      const workflow = graph([
+        { id: 'rm', nodeType: model.id, activation: { mode: 'always' } },
+        { id: 'td', nodeType: dispatch.id },
+        { id: 'tts', nodeType: ttsOut.id },
+        { id: 'dr', nodeType: deliver.id },
+      ], [
+        { id: 'rm-td', source: 'rm', sourceHandle: 'step', target: 'td', targetHandle: 'step' },
+        {
+          id: 'td-tts',
+          source: 'td',
+          sourceHandle: 'speechText',
+          target: 'tts',
+          targetHandle: 'text',
+          data: { when: { output: 'speechText', truthy: true }, perIteration: true } as any,
+        },
+        { id: 'td-rm', source: 'td', sourceHandle: 'state', target: 'rm', targetHandle: 'state', data: { loop: true, when: { output: 'hasMoreSteps', equals: true } } },
+        { id: 'td-dr', source: 'td', sourceHandle: 'state', target: 'dr', targetHandle: 'state', data: { when: { output: 'done', equals: true } } },
+      ])
+      const result = await executeGraph(workflow, {})
+      assert.equal(result.status, 'completed', result.error?.stack)
+      assert.deepEqual(spoken, ['Turning left', 'Found keys!'])
+      assert.deepEqual(trace, [
+        'model:1', 'dispatch:1', 'tts:Turning left',
+        'model:2', 'dispatch:2',
+        'model:3', 'dispatch:3', 'tts:Found keys!',
+        'deliver',
+      ])
+    })
+  }
+})
+
+test('runGraph supports durable: false for stateless 1-pass enrichers and sourceExecutableHash memoizes cleanly', async () => {
+  const enrich = testNode('test_stateless_enrich', [], [{ name: 'enriched', type: 'string' }], async (_inputs, context) => ({
+    enriched: `tag:${context.item}`,
+  }))
+  await withTestNodes([enrich], async () => {
+    const workflow = graph([{ id: 'enrich', nodeType: enrich.id }], [])
+    const result = await runGraph({ graph: workflow, context: { item: 'note-1' }, durable: false })
+    assert.equal(result.status, 'completed')
+    assert.equal(result.executionId, undefined)
+    assert.equal(result.nodes.get('enrich')?.outputs?.enriched, 'tag:note-1')
+    await assert.rejects(
+      runGraph({ graph: workflow, context: { item: 'note-1' }, durable: false, executionId: 'exec-1' }),
+      /Non-durable graph execution cannot specify executionId/,
+    )
+  })
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../..')
+  const firstHash = sourceExecutableHash(repoRoot)
+  const secondHash = sourceExecutableHash(repoRoot)
+  assert.equal(firstHash, secondHash)
+  assert.equal(firstHash.length, 64)
 })

@@ -96,3 +96,49 @@ test('Reflection sampler rejects invalid limits and does not hide a partial unus
   assert.equal(invalid.ready, false)
   assert.match(invalid.error, /memoryCount must be an integer between 2 and 8/)
 })
+
+test('Reflection sampler fails immediately on locked encrypted records even with >=2 plaintext memories and rethrows AbortError', async t => {
+  const { username, episodic } = profile(t)
+  fs.writeFileSync(path.join(episodic, '2026-08-29-b.json'), JSON.stringify(memory(
+    'evt-newest',
+    'The user decided to plant tomatoes.',
+    '2026-08-29T12:00:00.000Z',
+  )))
+  fs.writeFileSync(path.join(episodic, '2026-08-29-a.json'), JSON.stringify(memory(
+    'evt-older',
+    'Rain changed the garden schedule.',
+    '2026-08-29T11:00:00.000Z',
+  )))
+  fs.writeFileSync(path.join(episodic, 'locked.json.enc'), '{}')
+
+  const lockedResult = await ReflectionMemorySamplerNode.execute({}, { username }, {
+    contentMode: 'user',
+    memoryCount: 2,
+    maxCandidateFiles: 10,
+    maxFileSizeBytes: 10_000,
+    recencyHalfLifeDays: 14,
+    associationBoost: 1.5,
+    maxMemoryChars: 1_200,
+  })
+  assert.equal(lockedResult.ready, false)
+  assert.equal(lockedResult.count, 0)
+  assert.match(lockedResult.error, /profile is locked/i)
+
+  const controller = new AbortController()
+  controller.abort(new DOMException('Cancelled by caller', 'AbortError'))
+  await assert.rejects(
+    () => ReflectionMemorySamplerNode.execute({}, { username, abortSignal: controller.signal }, {
+      contentMode: 'user',
+      memoryCount: 2,
+    }),
+    (error: unknown) => error instanceof DOMException && error.name === 'AbortError',
+  )
+
+  const uuidOnly = await ReflectionMemorySamplerNode.execute(
+    {},
+    { userId: '00000000-0000-4000-8000-000000000099' },
+    { contentMode: 'user', memoryCount: 2 },
+  )
+  assert.equal(uuidOnly.ready, false)
+  assert.match(uuidOnly.error, /No authenticated username/)
+})

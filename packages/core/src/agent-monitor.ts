@@ -476,7 +476,22 @@ function coerceAgentVariable(value: unknown, descriptor: AgentVariableDescriptor
   if (descriptor.type === 'toggle') {
     return Boolean(value);
   }
-  if (descriptor.type === 'number' || descriptor.type === 'port') {
+  if (descriptor.type === 'port') {
+    if (
+      typeof value === 'boolean'
+      || value === null
+      || value === undefined
+      || (typeof value === 'string' && value.trim() === '')
+    ) {
+      throw new Error(`${descriptor.label} must be an integer port between 1 and 65535`);
+    }
+    const parsed = typeof value === 'number' ? value : Number(value);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      throw new Error(`${descriptor.label} must be an integer port between 1 and 65535`);
+    }
+    return parsed;
+  }
+  if (descriptor.type === 'number') {
     const parsed = typeof value === 'number' ? value : Number(value);
     if (!Number.isFinite(parsed)) {
       throw new Error(`${descriptor.label} must be a number`);

@@ -164,7 +164,7 @@ export function evaluateReflectorGraph(
     throw new Error(`Reflection prompt failed: ${reason}`)
   }
 
-  const model = graphNodeOutputs(graph, graphResult, 'reflector_llm')
+  const model = graphNodeOutputs(graph, graphResult, 'model_router')
   if (model.error) throw new Error(`Reflection generation failed: ${model.error}`)
 
   const persistence = graphNodeOutputs(
@@ -271,6 +271,19 @@ export async function runReflector(
         event: 'reflector_skipped',
         actor: 'reflector',
         details: { ...outcome },
+      })
+    } else {
+      audit({
+        category: 'agent',
+        level: 'info',
+        event: 'reflection_persisted',
+        actor: 'reflector',
+        details: {
+          username: targetUser.username,
+          executionId,
+          eventId: outcome.eventId,
+          eventPath: outcome.eventPath,
+        },
       })
     }
     return outcome

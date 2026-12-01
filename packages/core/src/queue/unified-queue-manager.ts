@@ -9,6 +9,7 @@ import { agentHandlerId } from './agent-work-catalog.js';
 import { assertProfileMemoryAvailable } from '../locks.js';
 import { canonicalJSON } from '../durable-execution/store.js';
 import { getTTSQueueState } from '../tts/delivery-queue.js';
+import { discardRobotSpeech } from '../tts/robot-audio.js';
 import {
   DEFAULT_HANDLERS,
   DEFAULT_PRIORITIES,
@@ -264,6 +265,7 @@ export class UnifiedQueueManager {
         if (cancellationReason !== undefined && existing.state === 'queued' && !existing.startedAt && !existing.bodyLease) {
           const event = this.applyCancellation(existing, cancellationReason);
           this.notifyChange();
+          if (event?.type === 'task_cancelled') this.discardUnstartedSpeechArtifact(existing);
           if (event) this.emit(event);
           return existing;
         }
@@ -354,7 +356,13 @@ export class UnifiedQueueManager {
     // Stop admission and supersession are one ledger transition. Publishing a
     // partial cancellation set could let old queued motion run after the stop.
     this.notifyChange();
-    for (const event of cancellationEvents) this.emit(event);
+    if (cancellationReason !== undefined) this.discardUnstartedSpeechArtifact(task);
+    for (const event of cancellationEvents) {
+      if (event.type === 'task_cancelled' && event.taskId) {
+        this.discardUnstartedSpeechArtifact(this.tasks.get(event.taskId));
+      }
+      this.emit(event);
+    }
     this.emit({
       type: cancellationReason !== undefined ? 'task_cancelled' : 'task_enqueued',
       taskId: task.id,
@@ -685,6 +693,11 @@ export class UnifiedQueueManager {
     this.emit({ type: 'task_waiting', taskId, lane: this.laneFor(task.resource, task.type), details: { reason, wakeAt } });
     for (const event of interruption) this.emit(event);
     this.notifyChange();
+    for (const event of interruption) {
+      if (event.type === 'task_cancelled' && event.taskId) {
+        this.discardUnstartedSpeechArtifact(this.tasks.get(event.taskId));
+      }
+    }
     return task;
   }
 
@@ -709,6 +722,7 @@ export class UnifiedQueueManager {
     const event = this.applyCancellation(task, reason);
     if (event) {
       this.notifyChange();
+      if (event.type === 'task_cancelled') this.discardUnstartedSpeechArtifact(task);
       this.emit(event);
     }
     return task;
@@ -718,17 +732,60 @@ export class UnifiedQueueManager {
     const events = this.applySpeechInterruption(username, reason);
     if (!events.length) return;
     this.notifyChange();
-    for (const event of events) this.emit(event);
+    for (const event of events) {
+      if (event.type === 'task_cancelled' && event.taskId) {
+        this.discardUnstartedSpeechArtifact(this.tasks.get(event.taskId));
+      }
+      this.emit(event);
+    }
+  }
+
+  private discardUnstartedSpeechArtifact(task: QueuedTask | undefined): void {
+    if (
+      !task
+      || task.type !== 'environment_command'
+      || task.input?.type !== 'speak'
+      || task.startedAt
+      || task.bodyLease
+      || typeof task.input.speechArtifactId !== 'string'
+      || !/^speech-[a-zA-Z0-9-]{1,96}$/.test(task.input.speechArtifactId)
+    ) {
+      return;
+    }
+    try {
+      discardRobotSpeech(task.input.speechArtifactId);
+    } catch {
+      // Best-effort spool cleanup after ledger commit.
+    }
   }
 
   private applySpeechInterruption(username: string, reason: string, replacement?: QueuedTask): Omit<QueueEvent, 'timestamp'>[] {
     const events: Omit<QueueEvent, 'timestamp'>[] = [];
+    if (
+      replacement
+      && ((replacement.handler === 'tts.robot-speech' && replacement.input?.mode === 'inner')
+        || (replacement.type === 'environment_command'
+          && replacement.input?.type === 'speak'
+          && replacement.input?.metadata?.speechMode === 'inner'))
+    ) {
+      // Dev inner thoughts queue FIFO on robot-speech-render and environment-speech
+      // without aborting in-flight synthesis/playback or dropping queued speech.
+      return events;
+    }
     for (const prior of this.tasks.values()) {
       if (prior === replacement || prior.username !== username || TERMINAL_STATES.has(prior.state)) continue;
       if (prior.handler !== 'tts.robot-speech' && !(prior.type === 'environment_command' && prior.input.type === 'speak')) continue;
       if (replacement && (prior.input.sessionId !== replacement.input.sessionId
         || (prior.input.requestId ?? prior.input.metadata?.speechRequestId)
           === (replacement.input.requestId ?? replacement.input.metadata?.speechRequestId))) continue;
+      if (
+        replacement?.durable?.executionId
+        && prior.durable?.executionId === replacement.durable.executionId
+      ) {
+        // Sequential utterances emitted across steps of the same execution queue
+        // in FIFO order on the serial render/speaker lanes instead of self-aborting.
+        continue;
+      }
       const event = this.applyCancellation(prior, reason);
       if (event) events.push(event);
     }
@@ -795,6 +852,7 @@ export class UnifiedQueueManager {
     this.addTerminal(task);
     this.emit({ type: 'task_expired', taskId, lane: this.laneFor(task.resource, task.type), details: { deadline: task.deadline } });
     this.notifyChange();
+    this.discardUnstartedSpeechArtifact(task);
     return task;
   }
 
@@ -885,12 +943,16 @@ export class UnifiedQueueManager {
   } {
     const resource = this.resources.get(laneId)!;
     const matching = [...this.tasks.values()].filter(task => this.laneFor(task.resource, task.type) === laneId);
+    const cooldownMs = resource.config.cooldownMs ?? 0;
+    const cooldownElapsed = cooldownMs <= 0
+      || !resource.lastExecutionAt
+      || Date.now() - new Date(resource.lastExecutionAt).getTime() >= cooldownMs;
     return {
       queued: matching.filter(task => task.state === 'queued' || task.state === 'waiting').length,
       running: matching.filter(task => task.state === 'leased').length,
       maxConcurrent: resource.config.maxConcurrent,
-      canExecute: resource.currentRunning < resource.config.maxConcurrent,
-      paused: false,
+      canExecute: !this.paused && cooldownElapsed && resource.currentRunning < resource.config.maxConcurrent,
+      paused: this.paused,
     };
   }
 
@@ -921,11 +983,12 @@ export class UnifiedQueueManager {
 
   exportState(): QueueState {
     const items = this.getAllTasks();
+    const terminalSet = new Set(this.terminalOrder);
     return {
       items,
       history: this.getHistory(),
       durableReceipts: [...this.tasks.values()].filter(task => task.durable
-        && TERMINAL_STATES.has(task.state) && !this.terminalOrder.includes(task.id)),
+        && TERMINAL_STATES.has(task.state) && !terminalSet.has(task.id)),
       bodyOwners: Object.fromEntries(this.bodyOwners),
       lastUpdated: new Date().toISOString(),
     };
@@ -1016,6 +1079,7 @@ export class UnifiedQueueManager {
           task.state = 'failed';
           task.completedAt = new Date().toISOString();
           task.error = { code: 'restart_attempts_exhausted', message: 'Interrupted work exhausted its attempt budget', retryable: false };
+          task.failureNoticePending = true;
         } else {
           task.state = 'queued';
           task.error = { code: 'restart_recovery', message: 'Interrupted work was requeued after restart', retryable: true };
@@ -1039,11 +1103,23 @@ export class UnifiedQueueManager {
       const scope = this.idempotencyScope(task);
       if (scope && (task.durable || !TERMINAL_STATES.has(task.state))) this.idempotency.set(scope, task.id);
     }
-    for (const task of this.tasks.values()) this.reconcileInterruptedSpeech(task);
+    const discardedDuringImport: QueuedTask[] = [];
+    for (const task of this.tasks.values()) {
+      const events = this.reconcileInterruptedSpeech(task);
+      for (const event of events) {
+        if (event.type === 'task_cancelled' && event.taskId) {
+          const cancelled = this.tasks.get(event.taskId);
+          if (cancelled) discardedDuringImport.push(cancelled);
+        }
+      }
+    }
     // Recovery uses the same replacement semantics as live admission; old
     // queued thinking faces must not play back after a reconnect.
     for (const task of this.tasks.values()) this.supersedePendingDisplay(task);
     this.notifyChange();
+    for (const cancelled of discardedDuringImport) {
+      this.discardUnstartedSpeechArtifact(cancelled);
+    }
   }
 
   clear(notify = true): void {
@@ -1051,7 +1127,13 @@ export class UnifiedQueueManager {
     this.changedTaskIds.clear();
     this.terminalOrder.length = 0;
     this.idempotency.clear();
-    for (const resource of this.resources.values()) resource.currentRunning = 0;
+    this.bodyOwners.clear();
+    this.paused = false;
+    this.unconfirmedCommit = false;
+    for (const resource of this.resources.values()) {
+      resource.currentRunning = 0;
+      resource.lastExecutionAt = undefined;
+    }
     if (notify) this.notifyChange();
   }
 

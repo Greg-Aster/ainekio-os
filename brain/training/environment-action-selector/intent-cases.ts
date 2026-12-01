@@ -145,6 +145,8 @@ for (const item of cases.filter(item => item.specialist === 'intent')) {
   if (item.suite === 'visual-motion' || item.suite === 'task-persona-goals') item.expected.needsGoalReview = true
   if (item.suite === 'execution-steer') item.targets = { ...item.targets,
     1: { ...item.expected, needsGoalReview: true } }
+  if (item.suite === 'steer') item.targets = { ...item.targets,
+    0: { ...item.expected, needsGoalReview: true } }
   if (item.suite === 'self-choice' && item.targets?.[1]) item.targets[1].needsGoalReview = true
   if (item.suite === 'autonomous-choice' && item.targets?.[1]) item.targets[1].needsGoalReview = true
 }

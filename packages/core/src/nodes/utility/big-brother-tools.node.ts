@@ -29,6 +29,22 @@ export const bigBrotherToolExecutionNode = defineNode({
       responseContext: inputs.selectedContext, options: properties,
       taskId: context.graphExecution!.executionId, requestedAt: new Date().toISOString(),
     }
+    if (context.codeReview && (typeof work.request !== 'string' || !work.request.trim())) {
+      return {
+        request: '',
+        selectedContext: work.responseContext,
+        toolWork: {
+          taskId: work.taskId,
+          effectId: work.effectId,
+          request: '',
+          requestedAt: work.requestedAt,
+          completedAt: new Date().toISOString(),
+          state: 'failed',
+          result: '',
+          error: 'Code review planner returned no investigation request',
+        },
+      }
+    }
     let result
     try {
       result = await executeBigBrotherTool({ prompt: work.options.prompt, model: work.options.model || undefined,

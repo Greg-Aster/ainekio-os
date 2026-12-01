@@ -34,26 +34,17 @@ export async function loadMemoryContentMode(): Promise<ContentMode> {
   return readConfiguredContentMode();
 }
 
-/** Clear the revision-aware content-mode cache after configuration changes. */
-export function clearMemoryContentModeCache(): void {
-  cachedMode = null;
-}
-
-/** Synchronous access for existing Core consumers. */
-export function getMemoryContentModeSync(): ContentMode {
-  return readConfiguredContentMode();
-}
-
 /**
  * Extract content from a memory based on the content mode setting.
  *
  * Content modes:
- * - 'user': User inputs only (excludes AI responses, includes dreams)
- * - 'agent': Agent outputs only (AI responses, dreams, system outputs)
- * - 'all': Everything (both user and AI content)
+ * - 'user': User inputs only (excludes AI responses and LLM summaries/reflections, includes dreams)
+ * - 'agent': Agent outputs only (AI responses, dreams, reflections, summaries, system/tool outputs)
+ * - 'all': Everything (both user content and AI response)
  */
 export function extractMemoryContent(memory: any, mode: ContentMode): string | null {
-  const type = memory.type || memory.metadata?.type;
+  const rawType = memory.type || memory.metadata?.type;
+  const type = typeof rawType === 'string' ? rawType.toLowerCase() : rawType;
   const content = memory.content || '';
   const response = memory.response || '';
   const conversationRole = type === 'conversation'
@@ -63,14 +54,26 @@ export function extractMemoryContent(memory: any, mode: ContentMode): string | n
 
   // Handle based on content mode
   switch (mode) {
-    case 'all':
+    case 'all': {
       // Return everything - skip only pure system/operator actions
       if (type === 'operator') return null;
-      return content;
+      const trimmedResponse = typeof response === 'string' ? response.trim() : '';
+      if (content && trimmedResponse) {
+        return content.includes(trimmedResponse) ? content : `${content}\n\nAssistant: ${response}`;
+      }
+      return content || response;
+    }
 
     case 'agent':
-      // Agent-only: return AI responses, dreams, system outputs
-      if (type === 'dream' || type === 'daydream' || type === 'inner_dialogue') {
+      // Agent-only: return AI responses, dreams, reflections, summaries, system/tool outputs
+      if (
+        type === 'dream' ||
+        type === 'daydream' ||
+        type === 'inner_dialogue' ||
+        type === 'reflection' ||
+        type === 'reflection_summary' ||
+        type === 'summary'
+      ) {
         return content;
       }
       if (type === 'conversation') {
@@ -84,7 +87,7 @@ export function extractMemoryContent(memory: any, mode: ContentMode): string | n
         }
         return null; // No AI response found
       }
-      if (type === 'action' || type === 'system') {
+      if (type === 'action' || type === 'system' || type === 'tool_invocation') {
         return content;
       }
       return null; // Skip user-only content
@@ -92,8 +95,15 @@ export function extractMemoryContent(memory: any, mode: ContentMode): string | n
     case 'user':
     default:
       // User-only: skip system/action types AND LLM-generated content
-      if (type === 'action' || type === 'system' || type === 'operator' ||
-          type === 'inner_dialogue' || type === 'reflection') {
+      if (
+        type === 'action' ||
+        type === 'system' ||
+        type === 'operator' ||
+        type === 'inner_dialogue' ||
+        type === 'reflection' ||
+        type === 'reflection_summary' ||
+        type === 'summary'
+      ) {
         return null;
       }
 
@@ -149,21 +159,4 @@ export function extractMemoryContent(memory: any, mode: ContentMode): string | n
       // Default: return content for unknown types
       return content;
   }
-}
-
-/**
- * Check if a memory should be included based on content mode
- */
-export function shouldIncludeMemory(memory: any, mode: ContentMode): boolean {
-  const type = memory.type || memory.metadata?.type;
-
-  // Always skip reflections and inner_dialogue in non-agent modes
-  if (mode !== 'agent') {
-    if (type === 'reflection' || type === 'inner_dialogue') {
-      return false;
-    }
-  }
-
-  // Check if we can extract content
-  return extractMemoryContent(memory, mode) !== null;
 }

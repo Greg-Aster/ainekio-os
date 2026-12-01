@@ -17,7 +17,6 @@
   let models: RegistryModel[] = []
   let selectedModelId = ''
   let imageCapable = false
-  let maxImages = 4
   let maxImageMb = 5
   let contextWindow = 8192
   let enableThinking = false
@@ -41,7 +40,6 @@
     const model = models.find(candidate => candidate.id === selectedModelId)
     if (!model) return
     imageCapable = model.capabilities?.includes('image') ?? false
-    maxImages = Number(model.options?.maxImages ?? 4)
     maxImageMb = Number(model.options?.maxImageBytes ?? 5 * 1024 * 1024) / 1024 / 1024
     contextWindow = Number(model.options?.contextWindow ?? 8192)
     enableThinking = Boolean(model.options?.enableThinking ?? false)
@@ -54,7 +52,7 @@
     return {
       modelId: selectedModelId, capabilities: imageCapable ? ['text', 'image'] : ['text'],
       options: {
-        maxImages: Number(maxImages), maxImageBytes: Number(maxImageMb) * 1024 * 1024,
+        maxImageBytes: Number(maxImageMb) * 1024 * 1024,
         allowedImageMimeTypes: [...allowedImageMimeTypes], contextWindow: Number(contextWindow), enableThinking,
       },
     }
@@ -158,10 +156,6 @@
           <label class="flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300 md:col-span-2">
             <input type="checkbox" bind:checked={imageCapable} class="w-4 h-4 accent-violet-600" />
             <span>Selected model accepts image input</span>
-          </label>
-          <label class="block text-sm">
-            <span class="block font-medium text-gray-700 dark:text-gray-300 mb-1">Maximum images per request</span>
-            <input class="input-field" type="number" min="1" max="16" bind:value={maxImages} />
           </label>
           <label class="block text-sm">
             <span class="block font-medium text-gray-700 dark:text-gray-300 mb-1">Maximum size per image (MB)</span>

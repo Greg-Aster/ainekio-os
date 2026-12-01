@@ -24,6 +24,7 @@ import { audit } from '../audit.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
 import {
   auditRecovery,
+  closeQueueDatabase,
   createImmediateSaver,
   loadQueueState,
   persistQueueState,
@@ -129,6 +130,7 @@ export class QueueSystem extends EventEmitter {
   private startPromise: Promise<boolean> | null = null;
   private readonly unsubscribeTriggerConfig: () => void;
   private readonly unsubscribeEventBus: () => void;
+  private readonly queueListener: (event: QueueEvent) => void;
 
   constructor(config: Partial<QueueSystemConfig> = {}) {
     super();
@@ -142,7 +144,7 @@ export class QueueSystem extends EventEmitter {
     });
     this.executionEngine = new ExecutionEngine({ wakeFallbackMs: 1_000,
       maintain: dispatchReady => recoverDurableExecutions(this.queueManager,
-        this.queueConfig?.execution?.terminalExecutionRetentionDays ?? 1, dispatchReady),
+        this.queueConfig?.execution?.terminalExecutionRetentionDays ?? 30, dispatchReady),
     }, this.queueManager);
     this.triggerManager = new TriggerManager(this.queueManager);
     this.triggerManager.setHandlerInspector(config => ({
@@ -153,7 +155,8 @@ export class QueueSystem extends EventEmitter {
     }));
     this.unsubscribeTriggerConfig = this.triggerConfig.subscribe(read => this.applyTriggerConfig(read));
     this.unsubscribeEventBus = eventBus.subscribe(event => this.triggerManager.triggerEvent(event.event, event.data));
-    this.queueManager.addEventListener(event => this.emit('queue', event));
+    this.queueListener = event => this.emit('queue', event);
+    this.queueManager.addEventListener(this.queueListener);
     this.triggerManager.on('stateChange', event => this.emit('triggerState', event));
   }
 
@@ -218,9 +221,10 @@ export class QueueSystem extends EventEmitter {
         const state = loadQueueState();
         if (state) {
           this.queueManager.importState(state);
+          const restoredTasks = this.queueManager.getAllTasks();
           auditRecovery(
-            this.queueManager.getAllTasks().length,
-            state.items?.find(task => task.error?.code === 'restart_recovery')?.id,
+            restoredTasks.length,
+            restoredTasks.find(task => task.error?.code === 'restart_recovery')?.id,
           );
           persistQueueState(this.queueManager.exportState());
         }
@@ -302,8 +306,10 @@ export class QueueSystem extends EventEmitter {
   async dispose(): Promise<boolean> {
     const stopped = await this.stop();
     this.triggerManager.dispose();
+    this.queueManager.removeEventListener(this.queueListener);
     this.unsubscribeTriggerConfig();
     this.unsubscribeEventBus();
+    closeQueueDatabase();
     return stopped;
   }
 

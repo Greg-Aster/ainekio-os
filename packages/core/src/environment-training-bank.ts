@@ -8,7 +8,12 @@ import { openExecutionStore } from './durable-execution/storage.js'
 import type { NodeExecutionState } from './graph-executor.js'
 import { getProfilePaths } from './path-builder.js'
 import { renderPromptTemplate } from './nodes/prompt-template.js'
-import { parseEnvironmentIntentRouting } from './nodes/llm/orchestrator-llm.node.js'
+import {
+  parseEnvironmentIntentRouting,
+  parseSlimTriageOutput,
+  SLIM_TRIAGE_SYSTEM_HEADER,
+  SLIM_TRIAGE_USER_PROMPT_TEMPLATE,
+} from './nodes/llm/orchestrator-llm.node.js'
 import { isPlanningDelegation, validateEnvironmentSelectorOutput } from './environment-interface/task-selection.js'
 import { EXECUTION_OBSERVATION_ENCODING, executionEventContext, executionPayloadContext } from './nodes/utility/execution-context.node.js'
 import { readFileSync as readProfileFile, resolvePath, writeFileSync as writeProfileFile } from './storage-client.js'
@@ -220,17 +225,24 @@ function candidateFromNode(
   let specialist: EnvironmentTrainingSpecialist
   let messages: { system: string; user: string } | null
   let observedOutput: string
-  if (node.data.nodeType === 'orchestrator_llm' && node.data.properties?.outputContract === 'environment-request') {
+  if (node.data.nodeType === 'orchestrator_llm'
+    && (node.data.properties?.outputContract === 'environment-request' || node.data.properties?.outputContract === 'slim_triage')) {
     specialist = 'intent'
     const message = state.inputs.message
     observedOutput = state.outputs.raw
     if (typeof message !== 'string' || typeof observedOutput !== 'string') return null
     const properties = node.data.properties
-    if (typeof properties.systemPrompt !== 'string' || typeof properties.userPromptTemplate !== 'string') return null
+    const systemPrompt = typeof properties.systemPrompt === 'string' && properties.systemPrompt.trim()
+      ? properties.systemPrompt
+      : (properties.outputContract === 'slim_triage' ? SLIM_TRIAGE_SYSTEM_HEADER : '')
+    const userPromptTemplate = typeof properties.userPromptTemplate === 'string' && properties.userPromptTemplate.trim()
+      ? properties.userPromptTemplate
+      : (properties.outputContract === 'slim_triage' ? SLIM_TRIAGE_USER_PROMPT_TEMPLATE : '')
+    if (!systemPrompt || !userPromptTemplate) return null
     const values = { userMessage: message, executionSection: '', feedbackSection: '', recentMessages: '', recentConversationSection: '' }
     messages = {
-      system: renderPromptTemplate(properties.systemPrompt, values),
-      user: renderPromptTemplate(properties.userPromptTemplate, values),
+      system: renderPromptTemplate(systemPrompt, values),
+      user: renderPromptTemplate(userPromptTemplate, values),
     }
   } else if (node.data.nodeType === 'model_router' && node.data.properties?.role === 'environmentActionSelector') {
     specialist = 'task'
@@ -255,7 +267,7 @@ export async function collectEnvironmentTrainingCandidates(
   const current = executionDefinition(graph)
   const nodes = new Map(graph.nodes.map(node => [node.id, node]))
   const decisionNodeIds = graph.nodes.filter(node => node.data.nodeType === 'orchestrator_llm'
-    && node.data.properties?.outputContract === 'environment-request'
+    && (node.data.properties?.outputContract === 'environment-request' || node.data.properties?.outputContract === 'slim_triage')
     || node.data.nodeType === 'model_router' && node.data.properties?.role === 'environmentActionSelector')
     .map(node => node.id)
   const candidates = new Map<string, EnvironmentTrainingCandidate>()
@@ -346,7 +358,11 @@ export function exportReviewedEnvironmentTraining(username: string): { directory
     if (!review || review.decision === 'reject' || review.decision === 'defer') continue
     if (review.sourceDigest !== candidate.sourceDigest) throw new Error(`Stale training review: ${candidate.id}`)
     const output = review.decision === 'correct' ? review.correctedOutput! : candidate.observedOutput
-    if (candidate.specialist === 'intent') parseEnvironmentIntentRouting(output)
+    if (candidate.specialist === 'intent') {
+      const parsed = JSON.parse(output)
+      if (parsed && typeof parsed === 'object' && 'route' in parsed) parseSlimTriageOutput(output)
+      else parseEnvironmentIntentRouting(output)
+    }
     else {
       const parsed = JSON.parse(output)
       if (!isPlanningDelegation(parsed)) {

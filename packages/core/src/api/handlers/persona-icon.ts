@@ -7,80 +7,168 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { loadPersonaCore } from '../../identity.js';
+import { ENCRYPTED_EXTENSION } from '../../encryption.js';
 import { storageClient } from '../../storage-client.js';
+
+const ALLOWED_ICON_CONTENT_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.webp': 'image/webp',
+};
+
+function isPathWithin(target: string, root: string): boolean {
+  const normalizedTarget = path.resolve(target);
+  const normalizedRoot = path.resolve(root);
+  return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(normalizedRoot + path.sep);
+}
 
 /**
  * GET /api/persona-icon - Get persona avatar icon image
  */
 export async function handleGetPersonaIcon(req: UnifiedRequest): Promise<UnifiedResponse> {
-  try {
-    // All users are authenticated (no anonymous access - handled by HTTP adapter)
-    const persona = loadPersonaCore();
-    const iconConfig = persona.identity?.icon;
+  if (!req.user.isAuthenticated) {
+    return {
+      status: 401,
+      error: 'Authentication required',
+    };
+  }
 
-    if (!iconConfig) {
+  try {
+    const persona = loadPersonaCore(req.user.username);
+    const rawIconConfig = persona.identity?.icon;
+
+    if (typeof rawIconConfig !== 'string' || !rawIconConfig.trim()) {
       return {
         status: 404,
         error: 'No icon configured',
       };
     }
 
-    // Determine if path is absolute or relative
-    let iconPath: string;
-    if (path.isAbsolute(iconConfig)) {
-      // Use absolute path as-is
-      iconPath = iconConfig;
-    } else {
-      // Relative path - resolve relative to persona/ directory
-      const personaPathResult = storageClient.resolvePath({
-        category: 'config',
-        subcategory: 'persona',
-      });
-      if (!personaPathResult.success || !personaPathResult.path) {
-        return {
-          status: 404,
-          error: 'Persona directory not available',
-        };
-      }
-      iconPath = path.join(personaPathResult.path, iconConfig);
+    const iconConfig = rawIconConfig.trim();
+
+    // Never allow absolute paths, null bytes, or parent directory traversal
+    if (
+      iconConfig.includes('\0')
+      || path.isAbsolute(iconConfig)
+      || iconConfig.startsWith('/')
+      || iconConfig.startsWith('\\')
+      || iconConfig.split(/[\\/]/).some((segment) => segment === '..')
+    ) {
+      return {
+        status: 403,
+        error: 'Invalid icon path',
+      };
     }
 
-    if (!existsSync(iconPath)) {
+    // Allowlist image extensions only
+    const ext = path.extname(iconConfig).toLowerCase();
+    const contentType = ALLOWED_ICON_CONTENT_TYPES[ext];
+    if (!contentType) {
+      return {
+        status: 403,
+        error: 'Unsupported icon file type',
+      };
+    }
+
+    // Resolve strictly relative to the authenticated user's persona/ directory
+    const personaPathResult = storageClient.resolvePath({
+      username: req.user.username,
+      category: 'config',
+      subcategory: 'persona',
+    });
+    if (!personaPathResult.success || !personaPathResult.path) {
+      return {
+        status: 404,
+        error: 'Persona directory not available',
+      };
+    }
+
+    const personaRoot = path.resolve(personaPathResult.path);
+    const resolvedIconPath = path.resolve(personaRoot, iconConfig);
+    if (!isPathWithin(resolvedIconPath, personaRoot) || resolvedIconPath === personaRoot) {
+      return {
+        status: 403,
+        error: 'Icon path escapes persona directory',
+      };
+    }
+
+    if (!existsSync(personaRoot)) {
+      return {
+        status: 404,
+        error: 'Persona directory not available',
+      };
+    }
+
+    // Verify symlinks (for both plaintext and AES-256 .enc files) stay within realpath(persona/)
+    const realPersonaRoot = realpathSync(personaRoot);
+    const encryptedIconPath = `${resolvedIconPath}${ENCRYPTED_EXTENSION}`;
+    const existingCandidates = [resolvedIconPath, encryptedIconPath].filter((candidate) => existsSync(candidate));
+
+    if (existingCandidates.length === 0) {
       return {
         status: 404,
         error: 'Icon file not found',
       };
     }
 
-    // Read the file
-    const fileBuffer = readFileSync(iconPath);
-
-    // Determine content type based on file extension
-    const ext = path.extname(iconPath).toLowerCase();
-    let contentType = 'image/png'; // default
-
-    if (ext === '.jpg' || ext === '.jpeg') {
-      contentType = 'image/jpeg';
-    } else if (ext === '.png') {
-      contentType = 'image/png';
-    } else if (ext === '.gif') {
-      contentType = 'image/gif';
-    } else if (ext === '.svg') {
-      contentType = 'image/svg+xml';
-    } else if (ext === '.webp') {
-      contentType = 'image/webp';
+    for (const candidate of existingCandidates) {
+      const realCandidate = realpathSync(candidate);
+      if (
+        !isPathWithin(realCandidate, realPersonaRoot)
+        || realCandidate === realPersonaRoot
+        || !statSync(realCandidate).isFile()
+      ) {
+        return {
+          status: 403,
+          error: 'Icon path escapes persona directory',
+        };
+      }
     }
 
-    // Return binary data with special flag
+    const relativeIconPath = path.relative(personaRoot, resolvedIconPath);
+    const readResult = storageClient.readSync({
+      username: req.user.username,
+      category: 'config',
+      subcategory: 'persona',
+      relativePath: relativeIconPath,
+    });
+
+    if (!readResult.success || !readResult.data) {
+      const message = readResult.error || 'Icon file not found';
+      if (message.includes('File not found')) {
+        return {
+          status: 404,
+          error: 'Icon file not found',
+        };
+      }
+      if (message.includes('locked')) {
+        return {
+          status: 423,
+          error: message,
+        };
+      }
+      return {
+        status: 500,
+        error: 'Error loading icon',
+      };
+    }
+
+    const fileBuffer = Buffer.isBuffer(readResult.data)
+      ? readResult.data
+      : Buffer.from(readResult.data);
+
     return {
       status: 200,
       binary: fileBuffer,
       contentType,
       headers: {
-        'Cache-Control': 'public, max-age=300', // Cache for 5 minutes
+        'Cache-Control': 'private, max-age=300',
       },
     };
   } catch (error) {

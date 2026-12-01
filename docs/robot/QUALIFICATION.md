@@ -38,13 +38,13 @@ passing results or imply complete coverage of a row.
 
 | Observable scenario | Handoff and behavior to establish | Existing evidence entry points | Remaining live boundary |
 | --- | --- | --- | --- |
-| Request a movement on V2 | Semantic description → selected Freestyle generator/compiler → gateway → twelve-joint P4 execution and measured feedback; retain failure, cancellation and job identity | [Semantic motion](../../../Ainekio/Emulator/tests/test_environment_motion_request.py), [Freestyle wire/model contract](../../../Ainekio/experiments/freestyle/test_freestyle.py), [P4 body](../../../Ainekio/Slave/firmware/esp32p4-wifi6/tests/test_body.c), [feedback arrival](../../../Ainekio/Slave/firmware/esp32p4-wifi6/tests/test_servo_feedback_position.c); [commands below](#movement-and-v2-body-execution) | Live model decisions, installed calibration, loaded movement and physical achievement |
-| Consume results without accumulating disposable state | Producer → durable consumer commit → acknowledgement → release; retained domain memory and unresolved outcomes survive | [Queue persistence](../../packages/core/src/queue/queue-persister.spec.ts), [execution retention](../../packages/core/src/durable-execution/store.spec.ts), [recovery](../../packages/core/src/durable-execution/recovery.spec.ts), [gateway receipts](../../../Ainekio/Emulator/tests/test_action_receipts.py); [commands below](#retained-state-and-memory) | Long-running installed workload and its configured retention; test fixtures do not measure production growth |
-| Speak to the robot and receive an appropriate reply | Body audio → Bridge/STT → Environment context/routing → Persona → conversation and selected TTS output; retain speaker and request identity | [Environment routing](../../packages/core/src/nodes/environment/request-routing.spec.ts), [conversation delivery](../../packages/core/src/nodes/environment/conversation-delivery.spec.ts), [gateway speech](../../../Ainekio/Emulator/tests/test_environment_speech.py) | Actual microphone/transcription, model interpretation and audible response |
-| Speak and move during the same interaction | Independent speech and movement progress; narration receives the relevant action evidence; replacement speech uses its existing delivery owner | [Speech progress](../../packages/core/src/nodes/environment/speech-progress.spec.ts), [speech interruption](../../packages/core/src/queue/speech-interruption.spec.ts), [Bridge concurrency](../../brain/agents/environment-bridge/async-control.spec.ts) | Supported physical concurrency, speech timing and loaded motion |
-| Change or stop an active request, including manual takeover or reconnect | Preserve the original instruction, admitted work identity and actual outcomes through Core → gateway → simulated body; distinguish a stop request from original-motion termination | [Paired task/gateway suite](../../packages/core/src/environment-interface/active-task-gateway.spec.ts), [Ainekio harness](../../../Ainekio/Emulator/tests/program_ownership_harness.py), [Bridge receipt/reconnect suite](../../brain/agents/environment-bridge/core-lifecycle.spec.ts) | Live model routing, network authentication and actual stopping; recovery must not replay a physical action |
-| See something, discuss it, remember it and recall it later | Fresh image/evidence → selected context → attributed conversation record → retrieval → appropriate later use | [Perception](../../packages/core/src/environment-interface/perception.spec.ts), [visual reads](../../packages/core/src/environment-interface/visual-read.spec.ts), [conversation memory](../../packages/core/src/environment-conversation-memory.spec.ts), [memory attribution](../../packages/core/src/memory-index-attribution.spec.ts) | Camera quality/freshness and useful semantic recall; a saved record alone does not qualify the complete loop |
-| Pursue an autonomous intention and use its outcome | Active Operator selects work or an existing execution; Agency owns desires; actual results and attributed memories inform a later assessment | [Autonomy continuity](../../packages/core/src/nodes/robot-operator/autonomy-decision-continuity.spec.ts), [autonomy workflow](../../packages/core/src/nodes/robot-operator/autonomy-workflow.spec.ts), recorded October 25 qualification (local evidence) | Continuous meaningful self-directed activity, including non-physical work and Sleep; no empty/no-op decisions or event-only suspension; embodied performance |
+| Request a movement on V2 | Semantic description → selected Freestyle generator/compiler → gateway → twelve-joint P4 execution and measured feedback; retain failure, cancellation and job identity | [Semantic motion](../../../Ainekio/tests/test_environment_motion_request.py), [Freestyle program contract](../../../Ainekio/experiments/freestyle/test_program.py), [Freestyle compact wire](../../../Ainekio/experiments/freestyle/test_compact_wire.py), [P4 body](../../../Ainekio/Slave/firmware/esp32p4-wifi6/tests/test_body.c), [feedback arrival](../../../Ainekio/Slave/firmware/esp32p4-wifi6/tests/test_servo_feedback_position.c); [commands below](#movement-and-v2-body-execution) | Live model decisions, installed calibration, loaded movement and physical achievement |
+| Consume results without accumulating disposable state | Producer → durable consumer commit → acknowledgement → release; retained domain memory and unresolved outcomes survive | [Queue persistence](../../packages/core/src/queue/queue-persister.spec.ts), [execution retention](../../packages/core/src/durable-execution/store.spec.ts), [recovery](../../packages/core/src/durable-execution/recovery.spec.ts), [gateway receipts](../../../Ainekio/tests/test_action_receipts.py); [commands below](#retained-state-and-memory) | Long-running installed workload and its configured retention; test fixtures do not measure production growth |
+| Speak to the robot and receive an appropriate reply | Body audio → Bridge/STT → `Turn Input` → `Fast Triage` → `Loop Context Init` → `Embodied Reasoning Loop` (`persona` 9B LoRA) → `Embodied Tool Dispatch` → visible `TTS Output` / `Deliver Final Reply`; retain speaker and request identity | [Environment routing](../../packages/core/src/nodes/environment/request-routing.spec.ts), [conversation delivery](../../packages/core/src/nodes/environment/conversation-delivery.spec.ts), [TTS node ownership](../../packages/core/src/tts-node-ownership.spec.ts), [gateway speech](../../../Ainekio/tests/test_environment_speech.py) | Actual microphone/transcription, model interpretation and audible response |
+| Speak and move during the same interaction | Independent speech and movement progress; narration receives the relevant action evidence via `Embodied Tool Wait`; replacement speech uses its existing delivery owner | [Speech progress](../../packages/core/src/nodes/environment/speech-progress.spec.ts), [speech interruption](../../packages/core/src/queue/speech-interruption.spec.ts), [Bridge concurrency](../../brain/agents/environment-bridge/async-control.spec.ts) | Supported physical concurrency, speech timing and loaded motion |
+| Change or stop an active request, including manual takeover, `-> Reactive`, shutdown, or reconnect | Preserve the original instruction, admitted work identity and actual outcomes through Core → gateway → simulated body; distinguish a stop request from original-motion termination; cancel autonomous walks on `-> Reactive`, graceful shutdown, or `> 8.0 s` orphan disconnect while preserving `< 8 s` transient drops | [Paired task/gateway suite](../../packages/core/src/environment-interface/active-task-gateway.spec.ts), [Ainekio harness](../../../Ainekio/tests/program_ownership_harness.py), [Bridge receipt/reconnect suite](../../brain/agents/environment-bridge/core-lifecycle.spec.ts) | Live model routing, network authentication and actual stopping; recovery must not replay a physical action |
+| See something, discuss it, remember it and recall it later | Fresh image/evidence (`RT-DETRv2 + OWLv2` + `MoGe-2` depth) → `Loop Context Init` / `Embodied Tool Wait` → attributed conversation record → retrieval → appropriate later use | [Perception](../../packages/core/src/environment-interface/perception.spec.ts), [visual reads](../../packages/core/src/environment-interface/visual-read.spec.ts), [conversation memory](../../packages/core/src/environment-conversation-memory.spec.ts), [memory attribution](../../packages/core/src/memory-index-attribution.spec.ts) | Camera quality/freshness and useful semantic recall; a saved record alone does not qualify the complete loop |
+| Pursue an autonomous intention and use its outcome | Active Operator runs LLM-assessed `[0, 100]` `Semi` / `Full` `robot-autonomy-controller-mode.json`, logs to `Inner Dialogue Buffer`, and dispatches background agents or `environment-mode.json`; Agency owns desires; actual results and attributed memories inform later assessments | [Locked Golden Qualification](../../tests/qualification/autonomy-and-architecture-gate.spec.ts), [Autonomy continuity](../../packages/core/src/nodes/robot-operator/autonomy-decision-continuity.spec.ts), [autonomy workflow](../../packages/core/src/nodes/robot-operator/autonomy-workflow.spec.ts) | Continuous meaningful self-directed activity, including non-physical work and Sleep; no empty/no-op decisions, boot-connect Semi bypasses, or event-only suspension; embodied performance |
 | Sleep, produce inner activity and return to interaction | Existing Sleep owner admits enabled stages, records individual outcomes and handles user activity; dreams retain their attribution for later recall | [Sleep workflow](../../packages/core/src/queue/sleep-workflow.spec.ts), [Dreamer persistence](../../packages/core/src/nodes/dreamer/dreamer-persistence.spec.ts), [Daydreamer contract](../../packages/core/src/nodes/dreamer/daydreamer-contract.spec.ts) | Complete live cycle, recall/use of inner activity and return to awake interaction; body low-power state is separate |
 | Learn from a reviewed experience | Original model input/output and outcome evidence → curation → mode-correct dataset → fitting/evaluation → authorized activation; persona facts retain their subject | [Training review](../../packages/core/src/nodes/environment/training-review.graph.spec.ts), [dataset](../../packages/core/src/training-dataset.spec.ts), [persona learning](../../packages/core/src/persona-learning.spec.ts), [specialist evaluation](../../brain/training/environment-action-selector/README.md) | Better behavior after activation, held-out quality and absence of relevant regressions; a completed fit is insufficient |
 | Receive a body event or use an external tool | Event/tool identity survives admission and result delivery; reaction, memory and speech follow the selected workflow's contract | [Body event routing](../../packages/core/src/environment-interface/body-events.spec.ts), [body-event admission](../../packages/core/src/api/handlers/body-event-admission.spec.ts), [tool use](../../packages/core/src/nodes/environment/tool-use.spec.ts) | Physical event/display behavior and actual tool-result delivery, separately from submission |
@@ -138,7 +138,7 @@ repair must preserve the [physical joint/unit contract](../../../Ainekio/docs/v2
 Run the owner tests for the layer changed, plus the adjacent handoff:
 
 ```sh
-PYTHONPATH=Master:Slave/software:Emulator:Emulator/tests:experiments/freestyle python3 -B -m unittest Emulator.tests.test_environment_motion_request experiments.freestyle.test_freestyle
+PYTHONPATH=.:Master:Slave/software:tests:experiments/freestyle python3 -B -m unittest tests.test_environment_motion_request experiments.freestyle.test_program experiments.freestyle.test_compact_wire
 robot_test_build=$(mktemp -d /tmp/ainekio-body-tests.XXXXXX)
 cmake -S Slave/firmware/esp32p4-wifi6/tests -B "$robot_test_build"
 cmake --build "$robot_test_build" --target test_body test_servo_feedback_position -j2
@@ -174,24 +174,30 @@ AINEKIO_SOFTWARE_TEST_GATEWAY=../Ainekio node --experimental-test-module-mocks -
 ```
 
 Set the variable to the actual paired checkout when the repositories are not
-siblings. The [harness](../../../Ainekio/Emulator/tests/program_ownership_harness.py)
+siblings. The [harness](../../../Ainekio/tests/program_ownership_harness.py)
 uses a simulated body and explicit model replies. It does not exercise live model
 interpretation or network authentication.
 
-**Qualification gap observed 2026-10-26:** this paired suite failed 37 of 40 cases
-in the working checkouts. Its saved model replies omit the current required
-`needsGoalReview` field; other failures concern program-schema and speech-ownership
-expectations. The suite is an existing repair/qualification entry point, not
-passing evidence for the present implementation. Reconcile its fixtures and
-assertions with the approved contracts, then retest both sides before claiming
-the combined path is qualified. No production contract was changed to hide this
-failure during documentation maintenance.
+**Current native tool-loop contract (`environment-mode.json`, 16 nodes):**
+Environment Mode executes through `Loop Context Init`, `Embodied Reasoning Loop`
+(`persona` / `autonomy` dynamic 9B LoRA), `Embodied Tool Dispatch`, `Conversation
+TTS Output` (`tts-out`), `Inner Dialogue Buffer`, `Inner Dialogue Memory Saver`
+(`inner-dialogue-saver`), `Speak Thoughts Aloud (Dev) TTS Output`
+(`tts-thinking-out`), and `Embodied Tool Wait` (with `complete_or_park_objective`
+as the sole terminal objective commit, replacing the retired standalone Goal Review
+graph and retired `Task Context Builder` / `Task Decision` stages). When reconciling
+paired harness fixtures (`active-task-gateway.spec.ts`), align expectations to the
+current native tool-loop and `robot-active-task-mode.json` locomotion contracts
+(`walk` / `relative_turn` with `MoGe-2` clearance, visible-detection `approach`
+returning `target_not_visible` when absent, explicit cancellation on `-> Reactive`
+or graceful shutdown, and `8.0 s` orphan walk lease) before claiming the combined
+path is qualified.
 
 Run from Ainekio for adapter receipt
 delivery/recovery and pruning behavior:
 
 ```sh
-PYTHONPATH=Master:Slave/software:Emulator:Emulator/tests python3 -B -m unittest Emulator.tests.test_action_receipts
+PYTHONPATH=Master:Slave/software:tests python3 -B -m unittest tests.test_action_receipts
 ```
 
 ### Retained state and memory
@@ -211,21 +217,33 @@ For a performance or accumulation repair, also measure the actual affected
 query/transition at representative volume. Passing these fixtures does not by
 itself establish bounded disk use during a long-running installed workload.
 
-### Full Auto engagement
+### Full Auto and Semi-Auto engagement
 
-Use the [Full Auto contract](COMPANION_BEHAVIOR.md#full-auto-continuity--owner-contract).
-Establish consecutive meaningful model-selected activities without advancing a
-configured interval or supplying an external event. Include musing/reasoning,
-finite agents, tasks and an actual Sleep handoff; movement alone is not the whole
-capability. Existing work must retain its identity and progress independently.
-An empty decision, all-zero activation or repeated assessment without selected
-activity is a failure, not successful idle behavior. Preserve Semi's interval.
+Use the [Active Operator](COMPANION_BEHAVIOR.md#active-operator-execution-contract)
+and [Full Auto](COMPANION_BEHAVIOR.md#full-auto-continuity--owner-contract) contracts.
+Verify all three autonomy modes through the locked qualification gate
+(`pnpm test:qualification`) and unit suites:
+- **`Reactive`:** `selectActivatedOperations(updates, 'reactive')` selects zero
+  operations; switching into `Reactive` terminates active autonomous executions
+  and stops in-flight autonomous movement.
+- **`Semi-Auto`:** Operations start at `0%` on boot (connecting the body never
+  bypasses `semiAssessmentMinutes`), adjust via signed `delta`s in `[0, 100]`
+  inside `robot-autonomy-controller-mode.json`, and trigger **only** at `100%`.
+- **`Full Auto`:** Establish consecutive meaningful model-selected activities
+  without advancing a configured interval or supplying an external event. Include
+  musing/reasoning, finite agents, embodied companion intentions (`environment-mode.json`
+  via `Loop Context Init`, `Embodied Tool Dispatch`, `Embodied Tool Wait`,
+  `Inner Dialogue Buffer`, and visible `TTS Output`), and an actual Sleep handoff;
+  movement alone is not the whole capability. Existing work must retain its
+  identity and progress independently. An empty decision, all-zero activation or
+  repeated assessment without selected activity is a failure, not successful idle
+  behavior.
 
-Inspect the existing [service](../../brain/agents/active-operator/index.spec.ts),
+Inspect the existing [locked qualification gate](../../tests/qualification/autonomy-and-architecture-gate.spec.ts),
+[service](../../brain/agents/active-operator/index.spec.ts),
 [activation/parser](../../packages/core/src/active-operator/activation.spec.ts) and
 [continuity](../../packages/core/src/nodes/robot-operator/autonomy-decision-continuity.spec.ts)
-suites against the maintained contract. Do not assume an older report of obsolete
-expectations describes the current tests. Passing fixture-selected operations
+suites against the maintained contract. Passing fixture-selected operations
 and scheduling checks still does not qualify live meaningful engagement.
 
 During live qualification, record what each assessment selected, which existing

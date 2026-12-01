@@ -1,6 +1,6 @@
 /** Capability metadata for the existing native task owner, consumed by Agency. */
 
-import { ClaudeFullTaskNode } from './nodes/operator/claude-full-task.node.js';
+import { bigBrotherToolExecutionNode } from './nodes/utility/big-brother-tools.node.js';
 
 export interface ToolCatalogEntry {
   skill: string;
@@ -12,7 +12,7 @@ export interface ToolCatalogEntry {
 }
 
 export function getCatalogEntries(): ToolCatalogEntry[] {
-  const node = ClaudeFullTaskNode;
+  const node = bigBrotherToolExecutionNode;
   return [{
     skill: node.id,
     description: node.description,

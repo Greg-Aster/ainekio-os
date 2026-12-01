@@ -4,6 +4,7 @@ import type { AutonomyMode } from '../queue/types.js';
 export interface ActiveOperatorConfig {
   autonomyMode: AutonomyMode;
   semiAssessmentMinutes: number;
+  modeUpdatedAt?: string;
 }
 
 export const DEFAULT_CONFIG: ActiveOperatorConfig = {

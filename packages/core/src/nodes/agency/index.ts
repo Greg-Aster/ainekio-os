@@ -9,7 +9,6 @@ export { DesireLoaderNode } from './desire-loader.node.js';
 export { activeDesiresNode } from './active-desires.node.js';
 export { DesirePlanGeneratorNode } from './desire-plan-generator.node.js';
 export { DesireAlignmentReviewerNode } from './desire-alignment-reviewer.node.js';
-export { DesireSafetyReviewerNode } from './desire-safety-reviewer.node.js';
 export { DesireVerdictNode } from './desire-verdict.node.js';
 export { DesireUpdaterNode } from './desire-updater.node.js';
 export { DesirePlanReviewRecorderNode } from './desire-plan-review-recorder.node.js';
@@ -37,7 +36,6 @@ export type { DesireReinforcementDecision } from './desire-generation.node.js';
 import { DesireLoaderNode } from './desire-loader.node.js';
 import { DesirePlanGeneratorNode } from './desire-plan-generator.node.js';
 import { DesireAlignmentReviewerNode } from './desire-alignment-reviewer.node.js';
-import { DesireSafetyReviewerNode } from './desire-safety-reviewer.node.js';
 import { DesireVerdictNode } from './desire-verdict.node.js';
 import { DesireUpdaterNode } from './desire-updater.node.js';
 import { DesirePlanReviewRecorderNode } from './desire-plan-review-recorder.node.js';
@@ -54,7 +52,6 @@ export const agencyNodes = [
   DesireLoaderNode,
   DesirePlanGeneratorNode,
   DesireAlignmentReviewerNode,
-  DesireSafetyReviewerNode,
   DesireVerdictNode,
   DesireUpdaterNode,
   DesirePlanReviewRecorderNode,

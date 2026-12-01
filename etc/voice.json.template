@@ -1,6 +1,6 @@
 {
   "tts": {
-    "provider": "piper",
+    "provider": "kokoro",
     "piper": {
       "binary": "./bin/piper/piper",
       "model": "./out/voices/en_US-ryan-high.onnx",
@@ -22,15 +22,16 @@
   "stt": {
     "provider": "whisper",
     "whisper": {
-      "model": "base.en",
-      "device": "cpu",
-      "computeType": "int8",
-      "language": "en"
+      "language": "en",
+      "server": {
+        "useServer": true,
+        "autoStart": true
+      }
     }
   },
   "cache": {
     "enabled": true,
-    "directory": "./out/voice-cache",
+    "directory": "{PROFILE_DIR}/out/voice-cache",
     "maxSizeMB": 500
   }
 }

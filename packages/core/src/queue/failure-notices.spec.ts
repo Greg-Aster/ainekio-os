@@ -14,7 +14,7 @@ const { setAuditEnabled } = await import('../audit.js')
 setAuditEnabled(false)
 const { UnifiedQueueManager } = await import('./unified-queue-manager.js')
 const { deliverWorkFailureNotice } = await import('./failure-notices.js')
-const { loadBufferForUser } = await import('../conversation-buffer.js')
+const { loadBufferForUser, getBufferPathForUser } = await import('../conversation-buffer.js')
 const { getPendingTechnicalTickets } = await import('../help-tickets/index.js')
 const { createUser } = await import('../users.js')
 const { beginAuthenticatedRuntime, createSession, selectAuthenticatedSession } = await import('../sessions.js')
@@ -27,9 +27,6 @@ const user = createUser(username, 'fixture-only-password', 'owner')
 const other = createUser('other-notice-fixture', 'fixture-only-password', 'standard')
 beginAuthenticatedRuntime()
 selectAuthenticatedSession(createSession(user.id, 'owner').id)
-const graphPath = path.join(root, 'etc/cognitive-graphs/system-event.json')
-fs.mkdirSync(path.dirname(graphPath), { recursive: true })
-fs.copyFileSync(new URL('../../../../etc/cognitive-graphs/system-event.json', import.meta.url), graphPath)
 after(() => { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }) })
 
 function fail(manager: InstanceType<typeof UnifiedQueueManager>, profile = username) {
@@ -83,15 +80,28 @@ test('Coordinator recovery delivers only the authenticated profile and retains n
   assert.equal(restored.getHistory().length, 1, 'Delivered notices no longer retain old dashboard entries')
 })
 
+async function withUnwritableSystemBuffer(profile: string, fn: () => Promise<void>): Promise<void> {
+  const bufferPath = getBufferPathForUser(profile, 'system')
+  const backupPath = `${bufferPath}.saved`
+  const hadFile = fs.existsSync(bufferPath)
+  if (hadFile) fs.renameSync(bufferPath, backupPath)
+  fs.mkdirSync(bufferPath, { recursive: true })
+  try {
+    await fn()
+  } finally {
+    fs.rmSync(bufferPath, { recursive: true, force: true })
+    if (hadFile) fs.renameSync(backupPath, bufferPath)
+  }
+}
+
 test('notice delivery failure remains pending and preserves the original work error until recovery succeeds', async () => {
   const manager = new UnifiedQueueManager()
   const task = fail(manager)
-  fs.renameSync(graphPath, `${graphPath}.saved`)
-  try {
-    await assert.rejects(deliverWorkFailureNotice(task, manager), /system buffer admission workflow/)
+  await withUnwritableSystemBuffer(username, async () => {
+    await assert.rejects(deliverWorkFailureNotice(task, manager), /EISDIR|Buffer rejected|system buffer/i)
     assert.equal(task.failureNoticePending, true)
     assert.equal(task.error?.message, 'Simulated llama.cpp connection closed')
-  } finally { fs.renameSync(`${graphPath}.saved`, graphPath) }
+  })
   await recoverDurableExecutions(manager, 30)
   assert.equal(task.failureNoticePending, false)
 })
@@ -142,13 +152,12 @@ test('execution retention preserves undelivered notices before and after checkpo
       if (alreadyRetired) await saver.deleteThread(record.executionId)
       else store.db.prepare('UPDATE executions SET updated_at=0 WHERE execution_id=?').run(record.executionId)
 
-      fs.renameSync(graphPath, `${graphPath}.saved`)
-      try {
+      await withUnwritableSystemBuffer(username, async () => {
         await assert.rejects(recoverDurableExecutions(manager, 30), /Failure notice delivery failed/)
         assert.equal(manager.getTask(task.id)?.failureNoticePending, true)
         if (alreadyRetired) assert.ok(store.retirements().includes(record.executionId))
         else assert.ok(store.list().some(item => item.executionId === record.executionId))
-      } finally { fs.renameSync(`${graphPath}.saved`, graphPath) }
+      })
 
       await recoverDurableExecutions(manager, 30)
       assert.equal(loadBufferForUser(username, 'system').messages.filter(entry => entry.meta?.taskId === task.id).length, 1)

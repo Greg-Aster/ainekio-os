@@ -2,7 +2,7 @@
  * User Input Node
  *
  * Unified input node - prioritizes chat interface by default,
- * can accept text/speech from connected nodes
+ * can accept text from connected nodes
  */
 
 import { defineNode, type NodeDefinition } from '../types.js';
@@ -14,7 +14,6 @@ export const UserInputNode: NodeDefinition = defineNode({
   name: 'User Input',
   category: 'input',
   inputs: [
-    { name: 'speech', type: 'object', optional: true, description: 'Speech input from speech_to_text node' },
     { name: 'text', type: 'string', optional: true, description: 'Text input from text_input node' },
   ],
   outputs: [
@@ -24,8 +23,12 @@ export const UserInputNode: NodeDefinition = defineNode({
     { name: 'bufferSaved', type: 'boolean', description: 'Whether conversation buffer admission completed' },
     { name: 'memorySaved', type: 'boolean', description: 'Whether long-term memory saving completed' },
     { name: 'currentMemoryId', type: 'string', optional: true, description: 'Saved memory record ID of the current input.' },
-    { name: 'inputSource', type: 'string', description: 'Source of input: text, speech, or chat' },
+    { name: 'inputSource', type: 'string', description: 'Source of input: text or chat' },
     { name: 'instructionSource', type: 'string', description: 'Instruction provenance: user' },
+    { name: 'cognitiveMode', type: 'cognitiveMode', description: 'Active cognitive mode for this turn' },
+    { name: 'allowTools', type: 'boolean', description: 'Whether delegated operator tool use is permitted for this turn' },
+    { name: 'isCardResponse', type: 'boolean', description: 'Whether this turn is a structured card response' },
+    { name: 'isChatTurn', type: 'boolean', description: 'Whether this turn is an interactive chat turn' },
     { name: 'sessionId', type: 'string', description: 'Current session ID' },
     { name: 'userId', type: 'string', description: 'Current user ID' },
     { name: 'timestamp', type: 'string', description: 'Input timestamp' },
@@ -59,7 +62,7 @@ export const UserInputNode: NodeDefinition = defineNode({
       description: 'When enabled, always uses chat interface input over connected nodes',
     },
   },
-  description: 'Unified input node - prioritizes chat interface by default, can accept text/speech from connected nodes',
+  description: 'Unified input node - prioritizes chat interface by default, can accept text from connected nodes',
 
   execute: async (inputs, context, properties) => {
     let message = '';
@@ -72,8 +75,7 @@ export const UserInputNode: NodeDefinition = defineNode({
       // Priority when prioritizing chat interface:
       // 1. Chat interface (context.userMessage) - main chat sends messages here
       // 2. Connected text input (inputs.text) - flow editor text_input node
-      // 3. Speech input (inputs.speech) - from speech_to_text node
-      // 4. Node property fallback (properties.message)
+      // 3. Node property fallback (properties.message)
 
       if (context.userMessage) {
         message = context.userMessage;
@@ -82,25 +84,17 @@ export const UserInputNode: NodeDefinition = defineNode({
         // From connected text_input node in flow editor
         message = inputs.text;
         inputSource = 'text';
-      } else if (inputs.speech?.text && inputs.speech?.transcribed) {
-        message = inputs.speech.text;
-        inputSource = 'speech';
       } else {
         message = properties?.message || '';
         inputSource = 'chat';
       }
     } else {
       // Priority order when NOT prioritizing chat interface:
-      // 1. Speech input from speech_to_text node (inputs.speech)
-      // 2. Text input from text_input node (inputs.text)
-      // 3. Fallback to context.userMessage
-      // 4. Final fallback to properties.message
+      // 1. Text input from text_input node (inputs.text)
+      // 2. Fallback to context.userMessage
+      // 3. Final fallback to properties.message
 
-      if (inputs.speech?.text && inputs.speech?.transcribed) {
-        // From speech_to_text node
-        message = inputs.speech.text;
-        inputSource = 'speech';
-      } else if (inputs.text) {
+      if (inputs.text) {
         // From text_input node
         message = inputs.text;
         inputSource = 'text';
@@ -115,18 +109,25 @@ export const UserInputNode: NodeDefinition = defineNode({
       }
     }
 
-    // An internal handoff retains the original admission. Connected text/speech
+    // An internal handoff retains the original admission. Connected text
     // or a newly supplied message must not inherit a previous message's identity.
     const entry = inputSource === 'chat' && message === context.userMessage
       && context.userMessageEntry?.content === message ? context.userMessageEntry : undefined;
 
+    const isCardResponse = typeof context.cardType === 'string' && context.cardType.trim().length > 0;
+    const isChatTurn = !isCardResponse;
+    const cognitiveMode = typeof context.cognitiveMode === 'string' && context.cognitiveMode.trim()
+      ? context.cognitiveMode.trim()
+      : 'dual';
+    const allowTools = isChatTurn && cognitiveMode !== 'emulation' && context.useOperator === true;
+
     const storageInputs = { userMessage: message, entry };
-    const admission = properties?.saveToBuffer === true
+    const admission = isChatTurn && properties?.saveToBuffer === true
       ? await ConversationBufferNode.execute(storageInputs, context, {})
       : null;
-    const entries = admission?.entries ?? (properties?.saveToLongTermMemory === true
+    const entries = admission?.entries ?? (isChatTurn && properties?.saveToLongTermMemory === true
       ? prepareConversationEntries(storageInputs, context) : []);
-    const memory = properties?.saveToLongTermMemory === true
+    const memory = isChatTurn && properties?.saveToLongTermMemory === true
       ? await MemoryCaptureNode.execute({ entries }, context, {})
       : null;
 
@@ -139,6 +140,10 @@ export const UserInputNode: NodeDefinition = defineNode({
       currentMemoryId: memory?.saved === true ? memory.eventIds?.at(-1) : undefined,
       inputSource,
       instructionSource: 'user',
+      cognitiveMode,
+      allowTools,
+      isCardResponse,
+      isChatTurn,
       sessionId: context.sessionId || `session-${Date.now()}`,
       userId: context.userId || 'anonymous',
       timestamp: new Date().toISOString(),

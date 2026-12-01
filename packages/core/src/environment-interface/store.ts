@@ -35,11 +35,12 @@ import {
   immutableEnvironmentVisualFrame,
   withoutEnvironmentDeliveryTiming,
 } from './timing.js';
-import {
-  normalizeEnvironmentVisualInspectionTarget,
-  normalizeEnvironmentVisualTarget,
-} from './visual-approach.js';
 import { currentEnvironmentPerception, normalizeEnvironmentPerception, projectCurrentEnvironmentPerception, retainedEnvironmentPerception } from './perception.js';
+import {
+  clearEnvironmentBridgeDiagnosticMedia,
+  evictEnvironmentBridgeDiagnosticSession,
+  getEnvironmentBridgeDiagnosticsSnapshot,
+} from './diagnostics.js';
 const STATE_FILE = path.join(systemPaths.run, 'environment-bridge-state.json');
 const STALE_AFTER_MS = 45_000;
 const FUTURE_CLOCK_SKEW_MS = 5_000;
@@ -49,7 +50,7 @@ const MAX_QUEUED_TEXT_STREAM_ITEMS = 64;
 const MAX_DELIVERED_TEXT_STREAM_IDS = 128;
 const DEFAULT_MAX_ACTION_DURATION_MS = 1_500;
 const ACTION_TYPES = new Set<EnvironmentActionType>([
-  'move', 'look', 'jump', 'interact', 'stop', 'captureImage', 'requestMotion', 'faceExpression', 'inspect', 'visualApproach', 'speak', 'sendText',
+  'move', 'look', 'jump', 'interact', 'stop', 'captureImage', 'requestMotion', 'faceExpression', 'speak', 'sendText',
 ]);
 const REMOTE_LLM_PROVIDERS = new Set<ModelProvider>([
   'big-brother',
@@ -245,10 +246,105 @@ interface CachedEnvironmentBridgeState {
   state: EnvironmentBridgeState;
 }
 
+interface LocomotionWakeSnapshot {
+  wakeAt: number;
+  positionAvailable?: boolean;
+  positionReason?: string;
+  yawAvailable?: boolean;
+  yawReason?: string;
+  cameraAvailable?: boolean;
+  cameraReason?: string;
+  targetAvailable?: boolean;
+  targetReason?: string;
+  yawDegrees?: number;
+  posX?: number;
+  posY?: number;
+  centerMetres?: number;
+}
+
 const MAX_EMPTY_SENSOR_WAIT_CACHE = 64;
+const LOCOMOTION_WAKE_YAW_DEG = 2.5;
+const LOCOMOTION_WAKE_POS_METRES = 0.03;
+const LOCOMOTION_WAKE_OBSTACLE_METRES = 0.35;
+const LOCOMOTION_WAKE_INTERVAL_MS = 400;
 const emptySensorWaitSignatures = new Map<string, string>();
+const lastLocomotionWakeBySession = new Map<string, LocomotionWakeSnapshot>();
 const resolvedExecutionStorePaths = new Map<string, { usersSignature: string; path: string }>();
 let cachedBridgeState: CachedEnvironmentBridgeState | null = null;
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function extractLocomotionWakeSnapshot(value: Record<string, unknown>, nowMs: number): LocomotionWakeSnapshot {
+  const position = isRecord(value.position) ? value.position : null;
+  const yaw = isRecord(value.yaw) ? value.yaw : null;
+  const camera = isRecord(value.camera) ? value.camera : null;
+  const target = isRecord(value.target) ? value.target : null;
+  const depthSpatial = position && isRecord(position.depthSpatial) ? position.depthSpatial : null;
+  const depth = position && isRecord(position.depth) ? position.depth : null;
+  const depthCenters = [finiteNumber(depthSpatial?.centerMetres), finiteNumber(depth?.centerMetres)]
+    .filter((v): v is number => v !== undefined);
+  return {
+    wakeAt: nowMs,
+    positionAvailable: typeof position?.available === 'boolean' ? position.available : undefined,
+    positionReason: position?.available === false && typeof position.reason === 'string' ? position.reason : undefined,
+    yawAvailable: typeof yaw?.available === 'boolean' ? yaw.available : undefined,
+    yawReason: yaw?.available === false && typeof yaw.reason === 'string' ? yaw.reason : undefined,
+    cameraAvailable: typeof camera?.available === 'boolean' ? camera.available : undefined,
+    cameraReason: camera?.available === false && typeof camera.reason === 'string' ? camera.reason : undefined,
+    targetAvailable: typeof target?.available === 'boolean' ? target.available : undefined,
+    targetReason: target?.available === false && typeof target.reason === 'string' ? target.reason : undefined,
+    yawDegrees: finiteNumber(yaw?.degrees),
+    posX: finiteNumber(position?.xMetres),
+    posY: finiteNumber(position?.yMetres),
+    centerMetres: depthCenters.length ? Math.min(...depthCenters) : undefined,
+  };
+}
+
+function circularDegreesDelta(a: number, b: number): number {
+  const diff = ((b - a) % 360 + 540) % 360 - 180;
+  return Math.abs(diff);
+}
+
+function shouldWakeLocomotionWaiters(
+  prev: LocomotionWakeSnapshot | undefined,
+  next: LocomotionWakeSnapshot,
+): boolean {
+  if (!prev) return true;
+  if (
+    prev.positionAvailable !== next.positionAvailable
+    || prev.positionReason !== next.positionReason
+    || prev.yawAvailable !== next.yawAvailable
+    || prev.yawReason !== next.yawReason
+    || prev.cameraAvailable !== next.cameraAvailable
+    || prev.cameraReason !== next.cameraReason
+    || prev.targetAvailable !== next.targetAvailable
+    || prev.targetReason !== next.targetReason
+  ) {
+    return true;
+  }
+  if (next.centerMetres !== undefined && next.centerMetres < LOCOMOTION_WAKE_OBSTACLE_METRES) {
+    return true;
+  }
+  if (prev.yawDegrees !== undefined && next.yawDegrees !== undefined) {
+    if (circularDegreesDelta(prev.yawDegrees, next.yawDegrees) >= LOCOMOTION_WAKE_YAW_DEG) return true;
+  } else if ((prev.yawDegrees === undefined) !== (next.yawDegrees === undefined)) {
+    return true;
+  }
+  if (
+    prev.posX !== undefined && prev.posY !== undefined
+    && next.posX !== undefined && next.posY !== undefined
+  ) {
+    if (Math.hypot(next.posX - prev.posX, next.posY - prev.posY) >= LOCOMOTION_WAKE_POS_METRES) return true;
+  } else if (
+    (prev.posX === undefined) !== (next.posX === undefined)
+    || (prev.posY === undefined) !== (next.posY === undefined)
+  ) {
+    return true;
+  }
+  return next.wakeAt - prev.wakeAt >= LOCOMOTION_WAKE_INTERVAL_MS;
+}
 
 function cloneBridgeJson<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value;
@@ -316,6 +412,7 @@ export function readEnvironmentBridgeState(): EnvironmentBridgeState {
 
 export function writeEnvironmentBridgeState(state: EnvironmentBridgeState): EnvironmentBridgeState {
   fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+  const previousSessionIds = cachedBridgeState ? Object.keys(cachedBridgeState.state.sessions) : [];
   const next = normalizeState({ ...state, updatedAt: nowIso() });
   const temporary = `${STATE_FILE}.${process.pid}.${randomUUID()}.tmp`;
   try {
@@ -327,6 +424,22 @@ export function writeEnvironmentBridgeState(state: EnvironmentBridgeState): Envi
   }
   const stored = cloneBridgeJson(next);
   cachedBridgeState = { diskSignature: bridgeDiskSignature(), state: stored };
+  for (const sessionId of previousSessionIds) {
+    if (!stored.sessions[sessionId]) {
+      evictEnvironmentBridgeDiagnosticSession(sessionId);
+    }
+  }
+  for (const [sessionId, sess] of Object.entries(stored.sessions)) {
+    if (sessionStatus(sess) !== 'connected') {
+      clearEnvironmentBridgeDiagnosticMedia(sessionId);
+    }
+  }
+  for (const sessionId of Array.from(lastLocomotionWakeBySession.keys())) {
+    const sess = stored.sessions[sessionId];
+    if (!sess || sessionStatus(sess) !== 'connected') {
+      lastLocomotionWakeBySession.delete(sessionId);
+    }
+  }
   notifyEnvironmentBridgeStateSubscribers();
   return cloneBridgeJson(stored);
 }
@@ -498,12 +611,21 @@ function persistEnvironmentObservation(
     depthDemands: existing?.depthDemands,
   };
   session.connectionRevision = connectionRevision(existing, session);
+  const replacedSessions = Object.values(state.sessions)
+    .filter(other => other.sessionId !== session.sessionId
+      && other.environmentId === session.environmentId
+      && other.adapter === session.adapter)
+    .map(other => other.sessionId);
   state.sessions[poseAwareObservation.sessionId] = session;
   if (poseAwareObservation.feedback?.length) {
     state.feedback = boundedFeedback([...state.feedback, ...poseAwareObservation.feedback]);
   }
+  const written = writeEnvironmentBridgeState(state);
+  for (const staleSessionId of replacedSessions) {
+    clearEnvironmentBridgeDiagnosticMedia(staleSessionId);
+  }
   return {
-    summary: summarizeEnvironmentBridgeState(writeEnvironmentBridgeState(state)),
+    summary: summarizeEnvironmentBridgeState(written),
     observation: poseAwareObservation,
   };
 }
@@ -541,8 +663,7 @@ export function applyRobotStatusToEnvironmentObservation(
   const cameraReady = typeof robotStatus.camera_ready === 'boolean' ? robotStatus.camera_ready : bodyRecord?.cameraReady;
   const hasCamera = typeof cameraReady === 'boolean';
   const actions: EnvironmentActionType[] = observation.capabilities.actions.filter(
-    action => action !== 'captureImage'
-      && (cameraReady || (action !== 'inspect' && action !== 'visualApproach')),
+    action => action !== 'captureImage',
   );
   if (cameraReady) actions.push('captureImage');
   return {
@@ -619,15 +740,16 @@ function sensorWaitStateSignature(username: string): { exists: boolean; signatur
 }
 
 async function wakeEnvironmentSensorWaiters(sessionId: string, event: NewExecutionEvent,
-  enqueue?: (input: TaskInput) => Promise<QueuedTask>, username?: string | null): Promise<void> {
-  if (!username) return;
+  enqueue?: (input: TaskInput) => Promise<QueuedTask>, username?: string | null): Promise<boolean> {
+  if (!username) return false;
   const locomotionOnly = isRecord(event.payload) && event.payload.locomotionMeasurement !== undefined;
   const reasons = [`active_task:${sessionId}:perception:locomotion`,
     ...(!locomotionOnly ? [`active_task:${sessionId}:perception`] : [])];
   const cacheKey = `${username}\0${reasons.join('\0')}`;
   const stateSignature = sensorWaitStateSignature(username);
   if (stateSignature && (!stateSignature.exists || emptySensorWaitSignatures.get(cacheKey) === stateSignature.signature)) {
-    return;
+    if (locomotionOnly) lastLocomotionWakeBySession.delete(sessionId);
+    return false;
   }
   let emptyResult = false;
   const executions = openExecutionStore(username);
@@ -635,7 +757,7 @@ async function wakeEnvironmentSensorWaiters(sessionId: string, event: NewExecuti
     const waiting = executions.waitingFor(username, reasons);
     if (waiting.length === 0) {
       emptyResult = true;
-      return;
+      return false;
     }
     emptySensorWaitSignatures.delete(cacheKey);
     for (const execution of waiting) {
@@ -646,9 +768,11 @@ async function wakeEnvironmentSensorWaiters(sessionId: string, event: NewExecuti
       }
       await relayExecutionOutbox(executions, execution.executionId, enqueue);
     }
+    return true;
   } finally {
     executions.close();
     if (emptyResult) {
+      if (locomotionOnly) lastLocomotionWakeBySession.delete(sessionId);
       const afterSignature = sensorWaitStateSignature(username);
       if (afterSignature?.exists) {
         if (emptySensorWaitSignatures.size >= MAX_EMPTY_SENSOR_WAIT_CACHE) emptySensorWaitSignatures.clear();
@@ -679,10 +803,19 @@ export async function recordEnvironmentLocomotionMeasurement(sessionId: string, 
     ...observation,
     state: { ...observation.state, locomotionMeasurement: cloneBridgeJson(value) },
   });
-  await wakeEnvironmentSensorWaiters(sessionId, {
-    eventId: `locomotion:${sessionId}:${contentHash(value)}`,
-    kind: 'perception_received', payload: { sessionId, locomotionMeasurement: value },
-  }, enqueue, username);
+  const snapshot = extractLocomotionWakeSnapshot(value, Date.now());
+  const previousWake = lastLocomotionWakeBySession.get(sessionId);
+  if (shouldWakeLocomotionWaiters(previousWake, snapshot)) {
+    const woke = await wakeEnvironmentSensorWaiters(sessionId, {
+      eventId: `locomotion:${sessionId}:${contentHash(value)}`,
+      kind: 'perception_received', payload: { sessionId, locomotionMeasurement: value },
+    }, enqueue, username);
+    if (woke) {
+      lastLocomotionWakeBySession.set(sessionId, snapshot);
+    } else {
+      lastLocomotionWakeBySession.delete(sessionId);
+    }
+  }
   return true;
 }
 
@@ -825,6 +958,44 @@ export function claimEnvironmentTextEvents(observation: EnvironmentObservation):
   session.processedTextEventIds = [...processed].slice(-MAX_PROCESSED_TEXT_EVENTS);
   writeEnvironmentBridgeState(state);
   return claimed;
+}
+
+/**
+ * Resolve an Environment Bridge session ID from actual registered Bridge state.
+ * Non-bridge identifiers never masquerade as a connected robot session.
+ */
+export function resolveEnvironmentSessionId(
+  candidate?: unknown,
+  options?: { fallbackToConnected?: boolean; requireConnected?: boolean },
+): string {
+  const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+  const fallbackToConnected = options?.fallbackToConnected !== false;
+  const requireConnected = options?.requireConnected === true;
+  const bridge = summarizeEnvironmentBridgeState();
+
+  if (trimmed) {
+    if (requireConnected) {
+      if (bridge.sessions.some(session => session.sessionId === trimmed && session.status === 'connected')) {
+        return trimmed;
+      }
+    } else {
+      const diagnostics = getEnvironmentBridgeDiagnosticsSnapshot();
+      const knownInBridge = bridge.sessions.some(session => session.sessionId === trimmed);
+      const knownInDiagnostics = diagnostics.sessions.some(session => session.sessionId === trimmed);
+      const knownObservation = getLatestEnvironmentObservation(trimmed);
+      if (knownInBridge || knownInDiagnostics || knownObservation?.sessionId === trimmed) {
+        return trimmed;
+      }
+    }
+  }
+
+  if (!fallbackToConnected) return '';
+
+  return bridge.sessions
+    .filter(session => session.status === 'connected')
+    .sort((a, b) => sessionLastSeenMs(b) - sessionLastSeenMs(a))[0]?.sessionId
+    ?? getLatestEnvironmentObservation()?.sessionId
+    ?? '';
 }
 
 export function getLatestEnvironmentObservation(sessionId?: string): EnvironmentObservation | undefined {
@@ -990,13 +1161,6 @@ function normalizeAction(
       throw new Error('Environment speech must be a tts-out renderer action');
     }
   }
-  const inspectionTarget = action.type === 'inspect'
-    ? normalizeEnvironmentVisualInspectionTarget(action.inspectionTarget)
-    : undefined;
-  const visualTarget = action.type === 'visualApproach'
-    ? normalizeEnvironmentVisualTarget(action.visualTarget)
-    : undefined;
-
   const sessionId = action.sessionId || options.sessionId || getLatestEnvironmentObservation()?.sessionId;
   if (!sessionId) throw new Error('Environment action requires a connected target session');
   const type = action.type;
@@ -1020,8 +1184,6 @@ function normalizeAction(
     continuous: action.continuous, speed: action.speed, stride: action.stride, rate: action.rate,
     gait: action.gait, forward: action.forward, turn: action.turn, lateral: action.lateral,
     target: action.target,
-    inspectionTarget,
-    visualTarget,
     speechArtifactId: action.speechArtifactId,
     speechDurationMs: action.speechDurationMs,
     metadata: action.metadata,
@@ -1228,6 +1390,7 @@ export function dispatchEnvironmentVisualReads(sessionId: string, owner = `envir
       writeEnvironmentBridgeState(state);
     }
     requests.push({ ...(isRecord(task.input.vision) ? task.input.vision : {}),
+      ...(typeof task.input.frameId === 'string' && task.input.frameId.trim() ? { frameId: task.input.frameId.trim() } : {}),
       type: 'environment.visual.read', version: 1, requestId: task.id, sessionId });
   }
   return requests;
@@ -1253,10 +1416,36 @@ export function recordEnvironmentVisualReadResult(result: Record<string, unknown
       writeEnvironmentBridgeState(state);
     }
   }
+  if (result.error === undefined && isRecord(result.vision) && isRecord(result.vision.perception)) {
+    try {
+      const normalized = normalizeEnvironmentPerception(result.vision.perception);
+      const state = peekEnvironmentBridgeState();
+      const sessionId = String(result.sessionId);
+      const session = state.sessions[sessionId];
+      if (session?.latestObservation && currentEnvironmentPerception(session.latestObservation, normalized)) {
+        updateEnvironmentSensorObservation(sessionId, {
+          ...session.latestObservation,
+          state: { ...(session.latestObservation.state ?? {}), perception: normalized },
+        });
+      }
+    } catch {
+      // Ignore invalid inline perception; telemetry channel remains authoritative.
+    }
+  }
   if (result.error !== undefined) {
     manager.complete(task.id, false, { code: 'camera_read_failed', message: String(result.error), retryable: false });
   } else if (task.input.vision) {
-    manager.complete(task.id, true, { vision: result.vision });
+    const matchedVisual = result.visual;
+    const validMatchedVisual = isRecord(matchedVisual)
+      && typeof matchedVisual.id === 'string'
+      && typeof matchedVisual.timestamp === 'string'
+      && validEnvironmentJpegDataUrl(matchedVisual.dataUrl)
+      ? matchedVisual
+      : undefined;
+    manager.complete(task.id, true, {
+      vision: result.vision,
+      ...(validMatchedVisual ? { visual: validMatchedVisual } : {}),
+    });
   } else {
     const visual = result.visual;
     if (visual !== null && (!isRecord(visual) || typeof visual.id !== 'string'
@@ -1298,6 +1487,9 @@ export function releaseEnvironmentStreamWork(sessionId: string, owner?: string):
       if (task.state === 'queued') manager.cancel(task.id, 'Camera read interrupted by bridge disconnection');
       else manager.complete(task.id, false, { code: 'bridge_disconnected', message: 'Camera read interrupted by bridge disconnection', retryable: false });
     }
+  }
+  if (getEnvironmentActionSubscriberCount(sessionId) === 0) {
+    clearEnvironmentBridgeDiagnosticMedia(sessionId);
   }
 }
 

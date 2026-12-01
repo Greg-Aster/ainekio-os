@@ -191,8 +191,9 @@ In **Agent Monitor → Body connection**, select **Remote via Cloudflare** and c
 
 - **Adapter URL**: `ws://127.0.0.1:18790/environment`.
 - **Cloudflare Hostname**: the Q6A Access hostname, such as `bridge.ainek.io`.
-- **Service Token File**: optional private environment file containing
-  `TUNNEL_SERVICE_TOKEN_ID` and `TUNNEL_SERVICE_TOKEN_SECRET`. With the existing
+- **Service Token File**: optional private regular file (`<= 64 KiB`) containing
+  `TUNNEL_SERVICE_TOKEN_ID` and `TUNNEL_SERVICE_TOKEN_SECRET` (only those two
+  variables are forwarded to the tunnel launcher). With the existing
   Access Service Auth policy, the connection needs no extra human login.
 
 Keep the existing tokens in the desktop's ignored `.env`:
@@ -262,8 +263,13 @@ Cloudflare login or physical demo readiness. Cloudflare recommends
 
 Ainekio OS's built-in tunnel manager currently owns a **locally managed named
 tunnel**. It runs `cloudflared tunnel run NAME`, records its owned process, and
-coordinates shared request admission with the Site. Cloudflare's remotely managed
-token/service workflow is not controlled by Ainekio OS's Network settings.
+coordinates shared request admission with the Site (`etc/cloudflare.json` is
+machine-local tunnel configuration shared across the host, not a per-user
+profile file; keep personal hostnames out of published repository defaults).
+Manual start works even when `autoStart` is disabled, while toggling `autoStart`
+does not expose the Site until a tunnel is actually running. Cloudflare's
+remotely managed token/service workflow is not controlled by Ainekio OS's
+Network settings.
 
 Do not enable a separate systemd `cloudflared` service alongside the built-in
 manager. Two process owners can start competing tunnel instances and make the UI's

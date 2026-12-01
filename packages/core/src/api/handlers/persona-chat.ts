@@ -18,6 +18,7 @@ import {
   loadGraphForMode,
   checkCancellation,
   clearCancellation,
+  onCancellation,
 } from '../../index.js';
 import {
   AsyncEventQueue,
@@ -64,6 +65,7 @@ interface GraphPipelineParams {
   memoryIdempotencyKey?: string;
   memoryTimestamp?: string;
   ttsGeneration?: number;
+  signal?: AbortSignal;
 }
 
 // ============================================================================
@@ -216,7 +218,7 @@ async function initializeChat(
 // ============================================================================
 
 async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerator<string> {
-  const { mode, message, sessionId, cognitiveMode, userContext, conversationHistory, contextPackage, contextInfo, allowMemoryWrites, useOperator, yoloMode, replyToQuestionId, replyToContent, replyToDesireId, replyToDesireTitle, desireContext, memoryIdempotencyKey, memoryTimestamp, ttsGeneration } = params;
+  const { mode, message, sessionId, cognitiveMode, userContext, conversationHistory, contextPackage, contextInfo, allowMemoryWrites, useOperator, yoloMode, replyToQuestionId, replyToContent, replyToDesireId, replyToDesireTitle, desireContext, memoryIdempotencyKey, memoryTimestamp, ttsGeneration, signal } = params;
 
   const push = (type: string, data: any) => {
     return sseData(type, data);
@@ -224,8 +226,49 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
 
   // Create real-time event queue for streaming
   const eventQueue = new AsyncEventQueue();
+  const graphAbortController = new AbortController();
+  const abortGraph = (reason?: unknown) => {
+    if (!graphAbortController.signal.aborted) {
+      graphAbortController.abort(
+        reason instanceof Error
+          ? reason
+          : new DOMException(typeof reason === 'string' && reason ? reason : 'Request cancelled', 'AbortError'),
+      );
+    }
+  };
+  const isCancellationError = (error: unknown): boolean => {
+    const err = error as { name?: string; message?: string } | null | undefined;
+    return (
+      graphAbortController.signal.aborted
+      || err?.name === 'AbortError'
+      || err?.message === 'CANCELLATION_REQUESTED'
+    );
+  };
+  const onExternalAbort = () => {
+    abortGraph(signal?.reason ?? 'Request cancelled');
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onExternalAbort();
+    } else {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const unsubscribeCancellation = onCancellation(sessionId, (reason) => {
+    abortGraph(reason || 'CANCELLATION_REQUESTED');
+  });
+
+  let cancellationPoll: ReturnType<typeof setInterval> | undefined;
+  let graphSettled = true;
 
   try {
+    const initialCancellation = checkCancellation(sessionId);
+    if (graphAbortController.signal.aborted || initialCancellation.cancelled) {
+      abortGraph(initialCancellation.reason || signal?.reason || 'Request cancelled');
+      yield push('cancelled', { message: '⏸️ Request cancelled' });
+      return;
+    }
+
     // Load graph - pass username so Big Brother config can be checked properly
     const loadStartTime = Date.now();
     yield push('progress', { step: 'loading_graph', message: `Loading cognitive workflow for mode: ${cognitiveMode || mode}` });
@@ -234,6 +277,13 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
     yield push('progress', { step: 'loading_graph', message: `Resolving graph for key: ${graphKey}` });
 
     const loaded = await loadGraphForMode(graphKey, userContext?.username);
+
+    const preStartCancellation = checkCancellation(sessionId);
+    if (graphAbortController.signal.aborted || preStartCancellation.cancelled) {
+      abortGraph(preStartCancellation.reason || signal?.reason || 'Request cancelled');
+      yield push('cancelled', { message: '⏸️ Request cancelled' });
+      return;
+    }
 
     const loadDuration = Date.now() - loadStartTime;
     yield push('progress', { step: 'loading_graph', message: `Graph loaded in ${loadDuration}ms: ${loaded.source}` });
@@ -295,6 +345,10 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       // Check cancellation
       const cancellationStatus = checkCancellation(sessionId);
       if (cancellationStatus.cancelled) {
+        abortGraph(cancellationStatus.reason || 'CANCELLATION_REQUESTED');
+        throw new Error('CANCELLATION_REQUESTED');
+      }
+      if (graphAbortController.signal.aborted) {
         throw new Error('CANCELLATION_REQUESTED');
       }
 
@@ -343,7 +397,7 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
             friendlyMessage = '🔍 Searching memories...';
           } else if (nodeType.includes('response_synthesizer')) {
             friendlyMessage = '✍️ Synthesizing response...';
-          } else if (nodeType.includes('persona_llm')) {
+          } else if (nodeType.includes('model_router')) {
             friendlyMessage = '💭 Generating response...';
           }
 
@@ -371,6 +425,15 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
     let graphExecutionError: Error | null = null;
     const graphStartTime = Date.now();
 
+    graphSettled = false;
+    cancellationPoll = setInterval(() => {
+      const status = checkCancellation(sessionId);
+      if (status.cancelled) {
+        abortGraph(status.reason || 'CANCELLATION_REQUESTED');
+      }
+    }, 250);
+    cancellationPoll.unref?.();
+
     const graphPromise = withUserContext(
       {
         userId: userContext?.userId || 'anonymous',
@@ -378,7 +441,12 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
         role: (userContext?.role || 'anonymous') as any,
       },
       async () => {
-        return runGraph({ graph: loaded.graph, context: contextData, eventHandler });
+        return runGraph({
+          graph: loaded.graph,
+          context: contextData,
+          eventHandler,
+          signal: graphAbortController.signal,
+        });
       }
     ).then(state => {
       graphState = state;
@@ -386,6 +454,12 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
     }).catch(err => {
       graphExecutionError = err;
       eventQueue.finish();
+    }).finally(() => {
+      graphSettled = true;
+      if (cancellationPoll) {
+        clearInterval(cancellationPoll);
+        cancellationPoll = undefined;
+      }
     });
 
     // Stream events in real-time as they arrive from the event queue
@@ -398,7 +472,7 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
 
     // Handle execution error
     if (graphExecutionError) {
-      if ((graphExecutionError as Error).message === 'CANCELLATION_REQUESTED') {
+      if (isCancellationError(graphExecutionError)) {
         yield push('cancelled', { message: '⏸️ Request cancelled' });
         return;
       }
@@ -406,10 +480,18 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
     }
 
     if (!graphState) {
+      if (graphAbortController.signal.aborted) {
+        yield push('cancelled', { message: '⏸️ Request cancelled' });
+        return;
+      }
       yield push('error', { message: 'Graph execution returned no state' });
       return;
     }
     if (graphState.status === 'failed' || graphState.error) {
+      if (isCancellationError(graphState.error)) {
+        yield push('cancelled', { message: '⏸️ Request cancelled' });
+        return;
+      }
       throw graphState.error ?? new Error('Graph execution failed');
     }
 
@@ -430,15 +512,21 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       : undefined;
     const outputError = output?.error;
     const ttsOutput = extractQueuedTTSOutput(graphState);
-    const bridgeOutput = cognitiveMode === 'environment'
+    const toolWaitOutput = cognitiveMode === 'environment'
       ? [...graphState.nodes.values()].find(node => (
-          node.definition?.type === 'environment_send_action'
+          node.definition?.type === 'embodied_tool_wait'
           && node.status === 'completed'
         ))?.outputs
       : null;
+    const bridgeOutput = cognitiveMode === 'environment'
+      ? (toolWaitOutput?.bridgeRecord
+          ?? [...graphState.nodes.values()].find(node => (
+            node.definition?.type === 'environment_send_action'
+            && node.status === 'completed'
+          ))?.outputs)
+      : null;
     const actionOnlyTurn = !responseText
-      && bridgeOutput
-      && bridgeOutput.status !== 'no_actions';
+      && (Boolean(toolWaitOutput?.done) || (bridgeOutput && bridgeOutput.status !== 'no_actions'));
     const inputHandoffs = [...graphState.nodes.values()].filter(node => (
       node.definition?.type === 'execution_event_out'
       && node.status === 'completed' && node.outputs?.sent === true
@@ -523,13 +611,24 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
     });
 
   } catch (error) {
-    if ((error as Error).message === 'CANCELLATION_REQUESTED') {
+    if (isCancellationError(error)) {
       yield push('cancelled', { message: '⏸️ Request cancelled' });
     } else {
       console.error('[persona-chat] Error:', error);
       yield push('error', { message: (error as Error).message });
     }
   } finally {
+    if (cancellationPoll) {
+      clearInterval(cancellationPoll);
+      cancellationPoll = undefined;
+    }
+    unsubscribeCancellation();
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+    if (!graphSettled) {
+      abortGraph('Stream closed');
+    }
     clearCancellation(sessionId);
   }
 }
@@ -751,6 +850,7 @@ export async function handlePersonaChat(req: UnifiedRequest): Promise<UnifiedRes
     memoryIdempotencyKey,
     memoryTimestamp,
     ttsGeneration,
+    signal: req.signal,
   });
 
   // Non-streaming mode: collect all events and return as JSON

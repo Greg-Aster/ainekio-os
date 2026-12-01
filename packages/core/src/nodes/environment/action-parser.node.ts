@@ -4,11 +4,6 @@ import type {
   EnvironmentAction,
   EnvironmentObservation,
 } from '../../environment-interface/index.js';
-import { validEnvironmentJpegDataUrl } from '../../environment-interface/index.js';
-import {
-  parseRobotObserverCycle,
-  type RobotObserverCycleMetadata,
-} from '../../robot-operator.js';
 import {
   normalizedEnvironmentMotionClass,
   validateEnvironmentSelectorOutput,
@@ -19,13 +14,7 @@ const PHYSICAL_MOTION_ACTIONS = new Set([
   'look',
   'jump',
   'requestMotion',
-  'inspect',
-  'visualApproach',
 ]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
 
 function actionIsAdvertised(
   action: { type?: string },
@@ -44,67 +33,7 @@ function isPhysicalMotionAction(action: Partial<EnvironmentAction>): boolean {
   return PHYSICAL_MOTION_ACTIONS.has(action.type ?? '');
 }
 
-function visualFeedbackCapabilityAvailable(
-  action: Partial<EnvironmentAction>,
-  observation: EnvironmentObservation | undefined,
-): boolean {
-  if (!observation) return false;
-  if (action.type === 'inspect') {
-    return observation.capabilities.actions.includes('inspect')
-      && Boolean(observation.capabilities.activeView);
-  }
-  return action.type === 'visualApproach'
-    && observation.capabilities.actions.includes('visualApproach')
-    && Boolean(observation.capabilities.visualApproach);
-}
-
-function activeViewTargetIsCurrent(
-  action: Partial<EnvironmentAction>,
-  observation: EnvironmentObservation | undefined,
-  robotObserver: RobotObserverCycleMetadata | null,
-  currentVisualEvidence: boolean | null,
-): boolean {
-  if (action.type !== 'inspect' && action.type !== 'visualApproach') return true;
-  const target = action.type === 'inspect' ? action.inspectionTarget : action.visualTarget;
-  if (!target) return false;
-  if (!observation) return false;
-  const targetTimestamp = Date.parse(target.frameTimestamp);
-  const observationTimestamp = Date.parse(observation.timestamp);
-  const maxFrameAgeMs = action.type === 'inspect'
-    ? observation.capabilities.activeView?.maxFrameAgeMs
-    : observation.capabilities.visualApproach?.maxFrameAgeMs;
-  return [observation.visual, ...(observation.visuals ?? [])].some(frame => {
-    if (!frame || frame.id !== target.frameId) return false;
-    const frameTimestamp = Date.parse(frame.timestamp);
-    if (
-      !Number.isFinite(frameTimestamp)
-      || frameTimestamp !== targetTimestamp
-      || !validEnvironmentJpegDataUrl(frame.dataUrl)
-    ) return false;
-    if (Number.isFinite(observationTimestamp) && typeof maxFrameAgeMs === 'number') {
-      const frameAgeMs = observationTimestamp - frameTimestamp;
-      if (frameAgeMs < -5_000 || frameAgeMs > maxFrameAgeMs) return false;
-    }
-    if (currentVisualEvidence === false) return false;
-    const correlationId = robotObserver?.cycleId
-      || (typeof observation.metadata?.correlationId === 'string'
-        ? observation.metadata.correlationId.trim()
-        : '');
-    if (correlationId) {
-      return observation.metadata?.correlationId === correlationId
-        && frame.metadata?.correlationId === correlationId;
-    }
-    return currentVisualEvidence === true;
-  });
-}
-
 function motionAdmissionMessage(reason: string): string {
-  if (reason === 'target_relative_feedback_action_unavailable') {
-    return 'The selected visual feedback action is not configured on the connected robot.';
-  }
-  if (reason === 'target_relative_frame_unavailable') {
-    return 'The selected visual feedback action requires a target from the current camera frame.';
-  }
   if (reason === 'action_capability_unavailable') {
     return 'The Environment LLM selected an action that the connected robot does not advertise.';
   }
@@ -151,10 +80,6 @@ export const environmentActionParserNode = defineNode({
     const observation = inputs.observation && typeof inputs.observation === 'object'
       ? inputs.observation as EnvironmentObservation
       : undefined;
-    const robotObserver = parseRobotObserverCycle(inputs.robotObserver);
-    const currentVisualEvidence = typeof inputs.currentVisualEvidence === 'boolean'
-      ? inputs.currentVisualEvidence
-      : null;
     const validation = validateEnvironmentSelectorOutput(
       inputs.response,
       sessionId,
@@ -191,33 +116,12 @@ export const environmentActionParserNode = defineNode({
       actionIsAdvertised(action, observation)
       && expressionIsAdvertised(action, observation)
     ));
-    const hasNonMotionAlternative = supportedParsedActions.some(action => !isPhysicalMotionAction(action));
-    const targetFeedbackActionSelected = supportedParsedActions.some(action => (
-      action.type === 'inspect' || action.type === 'visualApproach'
-    ));
-    const targetFeedbackActionAvailable = supportedParsedActions.some(action => (
-      (action.type === 'inspect' || action.type === 'visualApproach')
-        && visualFeedbackCapabilityAvailable(action, observation)
-    ));
-    const targetFrameAvailable = supportedParsedActions.some(action => (
-      (action.type === 'inspect' || action.type === 'visualApproach')
-        && activeViewTargetIsCurrent(action, observation, robotObserver, currentVisualEvidence)
-    ));
     let admissionBlockedReason = '';
-    if (targetFeedbackActionSelected && !hasNonMotionAlternative) {
-      if (!targetFeedbackActionAvailable) {
-        admissionBlockedReason = 'target_relative_feedback_action_unavailable';
-      } else if (
-        !targetFrameAvailable
-      ) {
-        admissionBlockedReason = 'target_relative_frame_unavailable';
-      }
-    }
-    if (!admissionBlockedReason && unavailableAction?.type === 'captureImage') {
+    if (unavailableAction?.type === 'captureImage') {
       admissionBlockedReason = 'camera_unavailable';
-    } else if (!admissionBlockedReason && unavailableAction) {
+    } else if (unavailableAction) {
       admissionBlockedReason = 'action_capability_unavailable';
-    } else if (!admissionBlockedReason && unavailableExpression) {
+    } else if (unavailableExpression) {
       admissionBlockedReason = 'expression_unavailable';
     }
     const admissionBlocked = Boolean(admissionBlockedReason);

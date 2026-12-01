@@ -12,6 +12,7 @@ import { loadBufferForUser } from '../../conversation-buffer.js';
 
 export function isMeaningfulInnerThought(msg: any): boolean {
   if (!msg || typeof msg.content !== 'string') return false;
+  if (msg.role === 'reasoning') return false;
   const text = msg.content.trim();
   if (!text || text.startsWith('[Observed]')) return false;
   const meta = msg.meta && typeof msg.meta === 'object' ? msg.meta : {};
@@ -77,7 +78,9 @@ export const ConversationHistoryNode: NodeDefinition = defineNode({
     const mode = requestedMode === 'inner' || requestedMode === 'robot'
       ? requestedMode
       : 'conversation';
-    const username = context.username;
+    const username = typeof context.username === 'string' && context.username.trim() && context.username.trim() !== 'anonymous'
+      ? context.username.trim()
+      : '';
     const source = mode === 'inner' ? 'innerDialogue' : mode === 'robot' ? 'robotActions' : 'conversationHistory';
     const scope = { mode, limit, includeInnerDialogue: (inputs.includeInnerDialogue ?? properties?.includeInnerDialogue) !== false };
     const reused = suppliedContextSource(inputs.selectedContext, source, scope);
@@ -88,46 +91,39 @@ export const ConversationHistoryNode: NodeDefinition = defineNode({
     let innerDialogueCount = 0;
 
     if (username) {
-      try {
-        const parsed = loadBufferForUser(username, mode);
-        messages = parsed.messages;
-        loadedFromBuffer = true;
+      const parsed = loadBufferForUser(username, mode);
+      messages = parsed.messages;
+      loadedFromBuffer = true;
 
-        // Unified Consciousness: Load inner dialogue buffer and merge if enabled
-        if (mode === 'conversation' && (inputs.includeInnerDialogue ?? properties?.includeInnerDialogue) !== false) {
-          try {
-            const unifiedConsciousness = loadChatSettingsForUser(username).unifiedConsciousness;
+      // Unified Consciousness: Load inner dialogue buffer and merge if enabled
+      if (mode === 'conversation' && (inputs.includeInnerDialogue ?? properties?.includeInnerDialogue) !== false) {
+        const unifiedConsciousness = loadChatSettingsForUser(username).unifiedConsciousness;
 
-            if (unifiedConsciousness) {
-              const innerParsed = loadBufferForUser(username, 'inner');
-              const innerLimit = 10;
-              const innerMessages = innerParsed.messages
-                .filter(isMeaningfulInnerThought)
-                .slice(-innerLimit)
-                .map((msg: any) => ({
-                  ...msg,
-                  role: 'system',
-                  content: `[Inner thought - ${msg.role}]: ${msg.content}`,
-                  meta: { ...msg.meta, isInnerDialogue: true, originalRole: msg.role },
-                }));
+        if (unifiedConsciousness) {
+          const innerParsed = loadBufferForUser(username, 'inner');
+          const innerLimit = 10;
+          const innerMessages = innerParsed.messages
+            .filter(isMeaningfulInnerThought)
+            .slice(-innerLimit)
+            .map((msg: any) => ({
+              ...msg,
+              role: 'system',
+              content: `[Inner thought - ${msg.role}]: ${msg.content}`,
+              meta: { ...msg.meta, isInnerDialogue: true, originalRole: msg.role },
+            }));
 
-              messages = [...innerMessages, ...messages];
-              innerDialogueCount = innerMessages.length;
-            }
-          } catch (error) {
-            console.warn('[ConversationHistory] Could not load inner dialogue:', error);
-          }
+          messages = [...innerMessages, ...messages];
+          innerDialogueCount = innerMessages.length;
         }
-      } catch (error) {
-        console.warn('[ConversationHistory] Could not load persisted buffer:', error);
       }
     } else {
       console.warn('[ConversationHistory] No username in context');
     }
 
-    // Operational Agency reviews remain available in their buffer and audit record.
-    // They are not inner thoughts to replay as instructions in later model turns.
+    // Operational Agency reviews and raw per-step <think> scratchpads ('reasoning') remain available
+    // in the inner buffer for UI inspection and dev TTS, without replaying as prompt instructions.
     messages = messages.filter((message: any) => {
+      if (message.role === 'reasoning') return false
       if (message.role === 'user' || message.meta?.source === 'user') return true
       const meta = message.meta
       if (meta?.dialogueSource === 'desire-thought') return true
@@ -147,15 +143,17 @@ export const ConversationHistoryNode: NodeDefinition = defineNode({
         (msg: any) => msg.role !== 'system' && !msg.meta?.summaryMarker
       );
 
-      const recentConversation = conversationMessages.slice(-maxMessages);
-      if (mode === 'conversation') {
-        const latestUser = [...conversationMessages].reverse().find((msg: any) => msg.role === 'user');
-        if (latestUser && !recentConversation.includes(latestUser)) {
-          recentConversation[0] = latestUser;
+      if (conversationMessages.length > maxMessages) {
+        const recentConversation = conversationMessages.slice(-maxMessages);
+        if (mode === 'conversation') {
+          const latestUser = [...conversationMessages].reverse().find((msg: any) => msg.role === 'user');
+          if (latestUser && !recentConversation.includes(latestUser)) {
+            recentConversation[0] = latestUser;
+          }
         }
+        messages = [...systemAndMarkers, ...recentConversation];
+        pruned = true;
       }
-      messages = [...systemAndMarkers, ...recentConversation];
-      pruned = true;
     }
 
     const totalChars = messages.reduce((sum: number, msg: any) => sum + (msg.content?.length || 0), 0);

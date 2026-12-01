@@ -50,18 +50,33 @@ export interface ActionSelectorTrainingRecord {
     outputContract?: 'autonomy-context'
   }
 }
+export const SPECIALIST_GRAPH_PROMPTS_PATH = resolve(ACTION_SELECTOR_DIRECTORY, 'specialist-graph-prompts.json')
+
+async function loadLegacySpecialistPrompts(): Promise<{
+  environmentMode: Record<string, Record<string, any>>
+  autonomyController: Record<string, Record<string, any>>
+}> {
+  return JSON.parse(await readFile(SPECIALIST_GRAPH_PROMPTS_PATH, 'utf8'))
+}
+
 export async function loadGraphProperties(inputSource: 'user' | 'autonomy' = 'user') {
   const graph = JSON.parse(await readFile(resolve(REPOSITORY_ROOT, 'etc/cognitive-graphs',
     'environment-mode.json'), 'utf8'))
-  return Object.fromEntries(['3', 'intent-orchestrator'].map(id => {
-    const saved = graph.nodes.find((node: any) => node.id === id)?.data.properties
+  let legacy: Awaited<ReturnType<typeof loadLegacySpecialistPrompts>> | undefined
+  const entries = await Promise.all(['3', 'intent-orchestrator'].map(async id => {
+    let saved = graph.nodes.find((node: any) => node.id === id)?.data.properties
+    if (!saved) {
+      legacy ??= await loadLegacySpecialistPrompts()
+      saved = legacy.environmentMode[id]
+    }
     const properties = inputSource === 'autonomy' ? { ...saved,
       systemPrompt: saved?.autonomySystemPrompt,
       ...(id === 'intent-orchestrator' ? { userPromptTemplate: saved?.autonomyUserPromptTemplate } : {}),
     } : saved
     if (!properties?.systemPrompt) throw new Error(`Missing active graph prompt: ${id}`)
-    return [id, properties]
+    return [id, properties] as const
   }))
+  return Object.fromEntries(entries)
 }
 export async function loadActiveSelectorPrompt(): Promise<string> {
   return (await loadGraphProperties())['3'].systemPrompt.trim()
@@ -74,7 +89,7 @@ function visualTaskReference(source: SpecialistCase, expected: Record<string, an
     || (Array.isArray(source.routes.taskContext) && source.routes.taskContext.includes('vision'))
     || source.visualTask === true
     || (expected.program?.steps ?? []).some((step: any) => step.kind === 'vision'
-      || step.action?.type === 'captureImage' || step.action?.type === 'visualApproach')
+      || step.action?.type === 'captureImage')
 }
 function variationsForInstruction(source: SpecialistCase, instructionIndex: number): string[] {
   if (source.specialist === 'intent') {
@@ -111,7 +126,8 @@ export async function buildDevelopmentRecords(
   const properties = await loadGraphProperties()
   const autonomyProperties = await loadGraphProperties('autonomy')
   const autonomyGraph = JSON.parse(await readFile(resolve(REPOSITORY_ROOT, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'), 'utf8'))
-  const contextSelector = autonomyGraph.nodes.find((node: any) => node.id === 'intent-orchestrator').data.properties
+  const contextSelector = autonomyGraph.nodes.find((node: any) => node.id === 'intent-orchestrator')?.data.properties
+    ?? (await loadLegacySpecialistPrompts()).autonomyController['intent-orchestrator']
   const records: ActionSelectorTrainingRecord[] = []
   const builder = getNode('environment_context_builder')!
   for (const source of selected) {

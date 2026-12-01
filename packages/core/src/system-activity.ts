@@ -28,37 +28,33 @@ export function recordSystemActivity(timestamp: number = Date.now(), username?: 
   return timestamp;
 }
 
-export function readSystemActivityTimestamp(): number | null {
+export function readSystemActivityState(): SystemActivityState | null {
   try {
     if (!fs.existsSync(activityFile)) {
       return null;
     }
     const raw = fs.readFileSync(activityFile, 'utf-8');
     const parsed = JSON.parse(raw);
-    const ts = parsed?.timestamp;
-    if (typeof ts === 'number' && Number.isFinite(ts)) {
-      return ts;
-    }
-    return null;
+    const timestamp = typeof parsed?.timestamp === 'number' && Number.isFinite(parsed.timestamp)
+      ? parsed.timestamp
+      : NaN;
+    const username = typeof parsed?.username === 'string' && parsed.username ? parsed.username : undefined;
+    if (!Number.isFinite(timestamp) && !username) return null;
+    return { timestamp, ...(username ? { username } : {}) };
   } catch (error) {
     console.warn('[system-activity] Failed to read activity state:', error);
     return null;
   }
 }
 
+export function readSystemActivityTimestamp(): number | null {
+  const state = readSystemActivityState();
+  return state && Number.isFinite(state.timestamp) ? state.timestamp : null;
+}
+
 /**
  * Read the last active username from system activity state
  */
 export function readLastActiveUsername(): string | null {
-  try {
-    if (!fs.existsSync(activityFile)) {
-      return null;
-    }
-    const raw = fs.readFileSync(activityFile, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return parsed?.username || null;
-  } catch (error) {
-    console.warn('[system-activity] Failed to read last active username:', error);
-    return null;
-  }
+  return readSystemActivityState()?.username || null;
 }

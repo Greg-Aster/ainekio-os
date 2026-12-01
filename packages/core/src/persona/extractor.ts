@@ -27,7 +27,11 @@ export async function extractPersonaFromTranscript(
 ): Promise<PersonaDraft> {
   const activeUser = getUserContext()
   if (!activeUser) throw new Error('Persona extraction requires an authenticated user context')
-  const username = activeUser.activeProfile || activeUser.username
+  if (activeUser.role === 'guest' || activeUser.username.trim().toLowerCase() === 'guest') {
+    throw new Error('Guest users cannot run persona extraction')
+  }
+  signal?.throwIfAborted()
+  const username = activeUser.username
   const loaded = await loadGraphFile(cognitiveGraphPath('persona-extraction.json'), {
     cacheKey: 'persona-extraction',
     logPrefix: '[persona-extractor]',
@@ -62,6 +66,7 @@ export async function extractPersonaFromSession(session: {
   questions: Array<{ id: string; prompt: string }>
   answers: Array<{ questionId: string; content: string }>
 }, signal?: AbortSignal): Promise<PersonaDraft> {
+  signal?.throwIfAborted()
   const messages: ChatMessage[] = []
   for (const question of session.questions) {
     const answer = session.answers.find(item => item.questionId === question.id)

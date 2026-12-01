@@ -1,11 +1,25 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 
+import { setAuditEnabled } from './audit.js'
+import { initializeEncryption, lockProfile } from './encryption.js'
 import {
+  getProfilePaths,
+  registerProfileStorageConfigGetter,
+  systemPaths,
+} from './path-builder.js'
+import {
+  loadPsychoanalyzerConfig,
   loadSystemPsychoanalyzerConfig,
   mergePsychoanalyzerConfig,
   validatePsychoanalyzerConfig,
 } from './psychoanalyzer-config.js'
+import { getProfileStorageConfig } from './users.js'
+
+setAuditEnabled(false)
 
 test('tracked psychoanalyzer config satisfies the canonical contract', () => {
   const config = loadSystemPsychoanalyzerConfig()
@@ -101,4 +115,87 @@ test('configuration updates are whitelisted and validated', () => {
     () => mergePsychoanalyzerConfig(tracked, { analysis: { maxEvidenceCharacters: 999 } }),
     /maxEvidenceCharacters/,
   )
+})
+
+test('loadPsychoanalyzerConfig is read-only for missing and legacy configs across guests, fallback profiles, and locked profiles', async t => {
+  const tempBase = fs.mkdtempSync(path.join(os.tmpdir(), 'psychoanalyzer-cfg-m2-'))
+  const origUsersDb = systemPaths.usersDb
+  const guestUser = `psych-guest-${process.pid}`
+  const fallbackUser = `psych-fallback-${process.pid}`
+  const lockedUser = `psych-locked-${process.pid}`
+  const guestPaths = getProfilePaths(guestUser)
+  const fallbackPaths = getProfilePaths(fallbackUser)
+  const lockedRoot = path.join(tempBase, 'locked-profile')
+  fs.mkdirSync(lockedRoot, { recursive: true })
+
+  systemPaths.usersDb = path.join(tempBase, 'users.json')
+  fs.writeFileSync(systemPaths.usersDb, JSON.stringify({
+    version: 1,
+    users: [
+      { id: 'guest-id', username: guestUser, role: 'guest' },
+      {
+        id: 'fb-id',
+        username: fallbackUser,
+        role: 'owner',
+        metadata: {
+          profileStorage: {
+            path: path.join(tempBase, 'missing-drive'),
+            type: 'external',
+            fallbackBehavior: 'readonly',
+          },
+        },
+      },
+      {
+        id: 'locked-id',
+        username: lockedUser,
+        role: 'owner',
+        metadata: {
+          profileStorage: {
+            path: lockedRoot,
+            type: 'encrypted',
+            encryption: { type: 'aes256' },
+          },
+        },
+      },
+    ],
+  }))
+  registerProfileStorageConfigGetter(getProfileStorageConfig)
+  initializeEncryption(lockedRoot, 'psych-test-password')
+  lockProfile(lockedRoot)
+
+  t.after(() => {
+    lockProfile(lockedRoot)
+    systemPaths.usersDb = origUsersDb
+    fs.rmSync(guestPaths.root, { recursive: true, force: true })
+    fs.rmSync(fallbackPaths.root, { recursive: true, force: true })
+    fs.rmSync(tempBase, { recursive: true, force: true })
+  })
+
+  // Missing user config for guest: returns system config in memory without creating etc/psychoanalyzer.json
+  const guestConfig = await loadPsychoanalyzerConfig(guestUser)
+  assert.equal(guestConfig.version, '2.0.0')
+  assert.equal(fs.existsSync(path.join(guestPaths.etc, 'psychoanalyzer.json')), false)
+
+  // Missing user config in read-only fallback mode: returns system config in memory without throwing or writing
+  const fallbackConfig = await loadPsychoanalyzerConfig(fallbackUser)
+  assert.equal(fallbackConfig.version, '2.0.0')
+  assert.equal(fs.existsSync(path.join(fallbackPaths.etc, 'psychoanalyzer.json')), false)
+
+  // Legacy v1.0.0 config in read-only fallback mode: migrates in memory without mutating disk
+  const tracked = loadSystemPsychoanalyzerConfig()
+  const legacyPayload = JSON.stringify({
+    ...tracked,
+    version: '1.0.0',
+    memorySelection: { ...tracked.memorySelection, strategy: 'recent' },
+  })
+  fs.mkdirSync(fallbackPaths.etc, { recursive: true })
+  const fallbackFile = path.join(fallbackPaths.etc, 'psychoanalyzer.json')
+  fs.writeFileSync(fallbackFile, legacyPayload, 'utf8')
+  const migratedInMemory = await loadPsychoanalyzerConfig(fallbackUser)
+  assert.equal(migratedInMemory.version, '2.0.0')
+  assert.equal(migratedInMemory.memorySelection.strategy, 'priority_recent')
+  assert.equal(fs.readFileSync(fallbackFile, 'utf8'), legacyPayload, 'must not write back on read')
+
+  // Locked AES-256 profile: must still surface lock error rather than returning system defaults
+  await assert.rejects(loadPsychoanalyzerConfig(lockedUser), /locked/i)
 })

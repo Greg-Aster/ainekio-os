@@ -29,7 +29,6 @@ commercial license from Gregory Aster.
    Vendored runtimes and external open-source dependencies retain their
    respective upstream licenses (see `THIRD_PARTY_INVENTORY.json`), including:
    - `vendor/llama.cpp/` (`MIT` License, Georgi Gerganov and contributors)
-   - `vendor/whisper.cpp/` (`MIT` License, Georgi Gerganov and contributors)
    - Runtime npm and Python packages (`MIT`, `Apache-2.0`, `BSD-2-Clause`,
      `BSD-3-Clause`, `ISC`)
 

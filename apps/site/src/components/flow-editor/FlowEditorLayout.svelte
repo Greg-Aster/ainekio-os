@@ -130,7 +130,7 @@
       if (componentLifetime.signal.aborted) return;
       if (!res.ok) throw new Error(data.error || 'Failed to load saved workflows');
       // Show all graphs (builtin + custom), exclude the main modes already hardcoded
-      const excludeHardcoded = ['dual-mode', 'agent-mode', 'emulation-mode', 'environment-mode'];
+      const excludeHardcoded = ['dual-mode', 'environment-mode'];
       const availableGraphs: GraphSummary[] = data.graphs || [];
       knownGraphFileNames = availableGraphs.map(graph => graph.name);
       savedGraphs = availableGraphs.filter(graph => !excludeHardcoded.includes(graph.name));
@@ -638,13 +638,7 @@
           <div id="workflow-load-menu" class="absolute top-full right-0 mt-2 w-[340px] max-w-[calc(100vw-2rem)] max-h-[70vh] overflow-y-auto overscroll-contain bg-[#1a1a1a] border border-neutral-600 rounded-md shadow-2xl z-[1000]" aria-label="Load workflow">
             <div class="sticky top-0 z-10 px-4 py-3 text-xs font-semibold text-neutral-400 uppercase bg-[#151515] border-b border-neutral-700">Core Cognitive Modes</div>
             <button class="block w-full px-4 py-2.5 bg-transparent border-none border-b border-neutral-800 text-neutral-300 text-left cursor-pointer text-sm hover:bg-neutral-800" onclick={() => loadTemplate('dual-mode')}>
-              Dual Consciousness Mode
-            </button>
-            <button class="block w-full px-4 py-2.5 bg-transparent border-none border-b border-neutral-800 text-neutral-300 text-left cursor-pointer text-sm hover:bg-neutral-800" onclick={() => loadTemplate('agent-mode')}>
-              Agent Mode
-            </button>
-            <button class="block w-full px-4 py-2.5 bg-transparent border-none border-b border-neutral-800 text-neutral-300 text-left cursor-pointer text-sm hover:bg-neutral-800" onclick={() => loadTemplate('emulation-mode')}>
-              Emulation Mode
+              Dual Mode (Unified Chat &amp; Card Replies)
             </button>
             <button class="block w-full px-4 py-2.5 bg-transparent border-none border-b border-neutral-800 text-neutral-300 text-left cursor-pointer text-sm hover:bg-neutral-800" onclick={() => loadTemplate('environment-mode')}>
               Environment Mode

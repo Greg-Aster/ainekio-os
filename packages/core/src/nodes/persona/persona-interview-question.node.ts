@@ -215,16 +215,18 @@ Enabled techniques: ${enabledTechniques.join(', ')}
 Privacy rules: ${JSON.stringify(config.privacyGuidelines)}
 
 Return JSON only: {"question":"one open-ended question","category":"${typedTarget}","reasoning":"one sentence"}`
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
   const response = await dependencies.callModel({
     role: 'psychotherapist',
     userId: context.userId as string,
     cognitiveMode: typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+    signal,
     messages: [
       { role: 'system', content: systemPrompt },
       ...history,
       { role: 'system', content: `Generate question ${session.questions.length + 1} now.` },
     ],
-    options: { enableThinking: properties?.enableThinking === true, temperature: 0.7, format: 'json', max_tokens: 512 },
+    options: { enableThinking: properties?.enableThinking === true, temperature: 0.7, format: 'json', maxTokens: 512 },
   })
   throwIfAborted(context)
   return parsePersonaInterviewQuestion(

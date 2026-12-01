@@ -94,6 +94,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     if (typeof query !== 'string') {
       query = String(query);
     }
+    query = query.trim();
 
     if (!query || query === 'undefined' || query === 'null') {
       return {
@@ -135,7 +136,10 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       return { ...reused, memories: candidates, resultCount: candidates.length, memoryTier, searchPerformed: false, selectedContext: inputs.selectedContext };
     }
     if (properties?.dispatch === true) {
-      const work = context.graphExecution!.dispatch({ kind: 'coordinator_work', payload: {
+      if (!context.graphExecution) {
+        throw new Error('Memory Router parallel dispatch requires an active graphExecution context');
+      }
+      const work = context.graphExecution.dispatch({ kind: 'coordinator_work', payload: {
         type: 'semantic_search', username, source: 'environment', maxAttempts: 1,
         input: { query, limit: searchTopK, currentMemoryId, memoryTypes, memoryOrder, memoryTimeRange, memorySleepCycle, sleepSessionId },
         metadata: { producer: 'memory-router' },
@@ -192,7 +196,7 @@ export const MemoryRouterNode: NodeDefinition = defineNode({
   ],
   properties: {
     dispatch: false,
-    topK: 12,
+    topK: 8,
   },
   propertySchemas: {
     dispatch: { type: 'toggle', default: false, label: 'Lookup in Parallel', description: 'Dispatch through the Work Coordinator; selected context builders join the result' },

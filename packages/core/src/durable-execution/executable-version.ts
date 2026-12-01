@@ -5,21 +5,44 @@ import { fileURLToPath } from 'node:url'
 
 declare const __METAHUMAN_EXECUTABLE_HASH__: string | undefined
 
-/** Shared by source workers and the bundled Site build, including imported node helpers. */
-export function sourceExecutableHash(repoRoot: string): string {
+const sourceHashCache = new Map<string, string>()
+const fileDigestCache = new Map<string, { size: number; mtimeMs: number; digest: Buffer }>()
+
+function computeSourceExecutableHash(repoRoot: string): string {
   const hash = createHash('sha256')
   const add = (relative: string) => {
     const filename = path.join(repoRoot, relative)
-    if (fs.statSync(filename).isDirectory()) {
+    const stat = fs.statSync(filename)
+    if (stat.isDirectory()) {
       for (const name of fs.readdirSync(filename).sort()) {
         if (!name.startsWith('.') && name !== 'node_modules' && name !== 'dist') add(path.join(relative, name))
       }
     } else if ((/\.(ts|js|mts|mjs|json)$/.test(relative) && !/\.(spec|test)\./.test(relative)) || relative === 'pnpm-lock.yaml') {
-      hash.update(relative).update('\0').update(fs.readFileSync(filename)).update('\0')
+      const cached = fileDigestCache.get(filename)
+      let digest: Buffer
+      if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+        digest = cached.digest
+      } else {
+        digest = createHash('sha256').update(fs.readFileSync(filename)).digest()
+        fileDigestCache.set(filename, { size: stat.size, mtimeMs: stat.mtimeMs, digest })
+      }
+      hash.update(relative).update('\0').update(digest).update('\0')
     }
   }
   for (const relative of ['packages/core/src', 'packages/agent-runtime/src', 'packages/core/package.json', 'packages/agent-runtime/package.json', 'pnpm-lock.yaml']) add(relative)
   return hash.digest('hex')
+}
+
+/** Shared by source workers and the bundled Site build, including imported node helpers. */
+export function sourceExecutableHash(repoRoot: string, options?: { fresh?: boolean }): string {
+  const resolved = path.resolve(repoRoot)
+  if (!options?.fresh) {
+    const cached = sourceHashCache.get(resolved)
+    if (cached) return cached
+  }
+  const computed = computeSourceExecutableHash(resolved)
+  sourceHashCache.set(resolved, computed)
+  return computed
 }
 
 let currentHash: string | undefined
@@ -34,7 +57,7 @@ export function executableHash(): string {
 /** Launch source workers only alongside the runtime built from the same core. */
 export function assertExecutableCurrent(repoRoot: string): void {
   const built = executableHash()
-  const current = sourceExecutableHash(repoRoot)
+  const current = sourceExecutableHash(repoRoot, { fresh: true })
   if (built !== current) {
     throw new Error(`Site runtime ${built.slice(0, 12)} does not match current source ${current.slice(0, 12)}. Rebuild with pnpm --dir apps/site build before starting services.`)
   }

@@ -76,6 +76,7 @@ async function evaluateDesireViaGraph(
     context: {
       userId: activeUser.userId,
       username,
+      desireStage: 'checkin' as const,
       desire,
       desireId: desire.id,
       allowMemoryWrites: false,
@@ -104,8 +105,8 @@ export async function runDesireCheckin(
     errors: [],
   };
   if (desires.length === 0) return result;
-  const loaded = await loadGraphFile(cognitiveGraphPath('desire-checkin.json'), {
-    cacheKey: 'agency:desire-checkin',
+  const loaded = await loadGraphFile(cognitiveGraphPath('desire-executor.json'), {
+    cacheKey: 'agency:desire-executor',
     logPrefix: '[AGENCY:checkin]',
   });
   if (!loaded) throw new Error('Desire check-in graph is unavailable');

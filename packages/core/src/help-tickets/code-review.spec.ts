@@ -45,7 +45,6 @@ fs.mkdirSync(path.dirname(profile.voiceConfig), { recursive: true });
 fs.writeFileSync(profile.voiceConfig, JSON.stringify({ tts: { speechDisabled: true } }));
 fs.mkdirSync(path.join(root, 'etc/cognitive-graphs'), { recursive: true });
 fs.copyFileSync(new URL('../../../../etc/cognitive-graphs/system-code-review-mode.json', import.meta.url), path.join(root, 'etc/cognitive-graphs/system-code-review-mode.json'));
-fs.copyFileSync(new URL('../../../../etc/cognitive-graphs/system-event.json', import.meta.url), path.join(root, 'etc/cognitive-graphs/system-event.json'));
 after(() => { terminalMock.restore(); modelMock.restore(); eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }); });
 const issue = (eventId: string) => recordSystemError(username, { source: 'chat', eventId, message: 'Fixture failure', occurredAt: new Date().toISOString() });
 const outcome = (id: string) => ({ id, outcome: 'unresolved', diagnosis: 'The source fixture is faulty.', solution: 'Correct its producer.',

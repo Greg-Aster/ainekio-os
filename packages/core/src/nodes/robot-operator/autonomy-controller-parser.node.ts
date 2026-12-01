@@ -154,17 +154,24 @@ export const robotAutonomyControllerParserNode = defineNode({
     { name: 'assessment', type: 'object' },
   ],
   properties: {}, propertySchemas: {},
-  description: 'Records model-selected activation levels and applies the configured Semi or Full selection rule.',
+  description: 'Records model-selected activation levels, resets Semi operations that reached 100 back to 0 for the next cycle, and applies the configured Semi or Full selection rule.',
   async execute(inputs, context) {
     const state = inputs.activationState as { mode: AutonomyMode; previous: ActivationAssessment | null; assessedAt: string }
     const parsed = parseAssessment(inputs.response, inputs.availableTasks, state.mode, state.previous?.levels)
     const { updates } = parsed
     const assessedAt = new Date().toISOString()
+    const selected = selectActivatedOperations(updates, state.mode)
+    const triggeredIds = new Set(selected.map(item => item.operationId))
     const levels = { ...state.previous?.levels }
-    for (const update of updates) levels[update.operationId] = { ...update, assessedAt, mode: state.mode }
+    for (const update of updates) {
+      const nextActivation = state.mode === 'semi' && triggeredIds.has(update.operationId)
+        ? 0
+        : update.activation
+      levels[update.operationId] = { ...update, activation: nextActivation, assessedAt, mode: state.mode }
+    }
     const assessment: ActivationAssessment = {
-      executionId: context.graphExecution!.executionId, assessedAt,
-      mode: state.mode, ...parsed, levels, selected: selectActivatedOperations(updates, state.mode),
+      executionId: context.graphExecution?.executionId ?? '', assessedAt,
+      mode: state.mode, ...parsed, levels, selected,
     }
     return { assessment }
   },

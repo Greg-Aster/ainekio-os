@@ -56,6 +56,7 @@ interface ActiveAcpDaemon {
 }
 
 function messageParts(message: ProviderMessage) {
+  if (message.content == null) return []
   return typeof message.content === 'string'
     ? [{ type: 'text' as const, text: message.content }]
     : message.content
@@ -687,10 +688,6 @@ export class GeminiAcpServer {
           if (text) promptBlocks.push({ type: 'text', text })
         } else if (part.type === 'image_url') {
           imageCount += 1
-          if (imageCount > DEFAULT_PROVIDER_IMAGE_POLICY.maxImages) {
-            if (turnDir) removePathBestEffort(turnDir, true)
-            throw new Error(`Gemini ACP accepts at most ${DEFAULT_PROVIDER_IMAGE_POLICY.maxImages} images per request`)
-          }
           const parsed = parseProviderImageDataUrl(part.image_url.url, DEFAULT_PROVIDER_IMAGE_POLICY)
           if (!prefixApplied && rolePrefix) {
             promptBlocks.push({ type: 'text', text: rolePrefix.trim() })

@@ -1,13 +1,28 @@
 <script lang="ts">
-  import { activeView, dashboardSection, systemSection, agencySection } from '../stores/navigation';
+  import { activeView, dashboardSection, systemSection, agencySection, currentUserStore } from '../stores/navigation';
   import { onDestroy, onMount } from 'svelte';
+  import { readable, type Readable } from 'svelte/store';
   import type { SvelteComponent } from 'svelte';
   import { apiFetch } from '../lib/client/api-config';
-  import { isOwner } from '../stores/security-policy';
+  import { isOwner, policyStore } from '../stores/security-policy';
   
   // Chat and speech delivery are mounted with the application.
   import ChatInterface from './ChatInterface.svelte';
   import TTSQueueConsumer from './TTSQueueConsumer.svelte';
+
+  function optionalStore<T>(store: Readable<T> | undefined): Readable<T | null> {
+    return store ?? (typeof readable === 'function' ? readable(null) : { subscribe: () => () => {} });
+  }
+
+  const safePolicyStore = optionalStore(typeof policyStore !== 'undefined' ? policyStore : undefined);
+  const safeCurrentUserStore = optionalStore(typeof currentUserStore !== 'undefined' ? currentUserStore : undefined);
+
+  let isGuestSession = false;
+  $: {
+    const role = (typeof $safePolicyStore !== 'undefined' ? $safePolicyStore?.role : undefined)
+      ?? (typeof $safeCurrentUserStore !== 'undefined' ? $safeCurrentUserStore?.role : undefined);
+    isGuestSession = role === 'guest' || role === 'anonymous';
+  }
 
   const ownerSystemSections = new Set([
     'settings',
@@ -251,6 +266,10 @@ $: if ($activeView === 'persona' && personaTab === 'memory') {
 
 // Reset sub-tabs when navigating away from parent views
 $: if ($activeView !== 'persona') {
+  personaTab = 'editor';
+}
+
+$: if (isGuestSession && personaTab === 'generator') {
   personaTab = 'editor';
 }
 
@@ -616,7 +635,9 @@ async function loadMemoryContent(relPath: string) {
         <div class="tab-group">
           <button class="tab-button {personaTab==='editor' ? 'active' : ''}" on:click={() => personaTab='editor'}>Editor</button>
           <button class="tab-button {personaTab==='memory' ? 'active' : ''}" on:click={() => personaTab='memory'}>Memory</button>
-          <button class="tab-button {personaTab==='generator' ? 'active' : ''}" on:click={() => personaTab='generator'}>Generator</button>
+          {#if !isGuestSession}
+            <button class="tab-button {personaTab==='generator' ? 'active' : ''}" on:click={() => personaTab='generator'}>Generator</button>
+          {/if}
         </div>
         {#if personaTab === 'editor'}
           <div class="h-[calc(100vh-200px)] min-h-[500px] overflow-hidden">
@@ -1211,13 +1232,19 @@ async function loadMemoryContent(relPath: string) {
         </div>
         {/if}
         {:else if personaTab === 'generator'}
-          {#await loadComponent('PersonaGenerator')}
-            <div class="loading-placeholder">Loading persona generator...</div>
-          {:then Component}
-            <svelte:component this={Component} />
-          {:catch error}
-            <p class="view-error" role="alert">Could not load this view: {error.message}</p>
-          {/await}
+          {#if isGuestSession}
+            <div class="p-6 text-sm text-gray-500 dark:text-gray-400" role="status">
+              Persona Generator is unavailable in read-only guest sessions.
+            </div>
+          {:else}
+            {#await loadComponent('PersonaGenerator')}
+              <div class="loading-placeholder">Loading persona generator...</div>
+            {:then Component}
+              <svelte:component this={Component} />
+            {:catch error}
+              <p class="view-error" role="alert">Could not load this view: {error.message}</p>
+            {/await}
+          {/if}
         {/if}
       </div>
     </div>

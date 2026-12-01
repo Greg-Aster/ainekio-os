@@ -12,7 +12,7 @@ const EXPORTER_PATH = resolve(REPOSITORY_ROOT, 'brain/training/environment-actio
 
 interface FinalProvenance {
   owner?: string
-  specialist?: 'intent' | 'task'
+  specialist?: 'intent' | 'task' | 'triage'
   mode?: string
   baseModel?: string
   priorHeldOutUsed?: boolean

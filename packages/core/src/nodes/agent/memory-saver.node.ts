@@ -1,4 +1,4 @@
-/** Persists Organizer enrichment through Core's memory owner. */
+/** Persists Organizer episodic memory enrichment through Core's memory owner. */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { updateEpisodicMemoryMetadata } from '../../memory.js';
@@ -9,7 +9,10 @@ const execute: NodeExecutor = async (inputs, context) => {
     throw new Error('Enriched Organizer memory is required');
   }
   const username = typeof context.username === 'string' ? context.username.trim() : '';
-  if (!username) throw new Error('Organizer memory save requires a resolved username');
+  if (!username || username === 'anonymous') {
+    throw new Error('Organizer memory save requires a resolved username');
+  }
+
   if (typeof memory.id !== 'string' || typeof memory.relativePath !== 'string') {
     throw new Error('Organizer memory save requires id and relativePath');
   }
@@ -61,6 +64,6 @@ export const MemorySaverNode: NodeDefinition = defineNode({
     { name: 'outcome', type: 'string' },
   ],
   properties: {},
-  description: 'Atomically updates enrichment metadata through Core memory persistence',
+  description: 'Atomically updates episodic enrichment metadata through Core memory persistence',
   execute,
 });

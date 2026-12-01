@@ -17,8 +17,53 @@ import {
   projectSpatialAffordances,
 } from '../../environment-interface/task-selection.js';
 import type { NodeSlot } from '../types.js';
-import { buildRobotGoalReviewJsonSchema } from './goal-review-parser.node.js';
 import { buildRobotAutonomyControllerJsonSchema } from './autonomy-controller-parser.node.js';
+
+const GOAL_REVIEW_OUTCOMES = ['complete', 'continue', 'wait', 'request_user', 'abandon'] as const;
+const GOAL_REVIEW_COMPLETION_BASES = ['action_result', 'visual_observation', 'environment_state', 'user_input'] as const;
+const GOAL_REVIEW_FIELDS = ['outcome', 'reason', 'objective', 'completionCriteria', 'requiredCompletionBasis', 'observationSummary', 'completionEvidence'] as const;
+
+function buildRobotGoalReviewJsonSchema() {
+  const baseProps = {
+    reason: { type: 'string', minLength: 1, maxLength: 500 },
+    objective: { type: 'string', minLength: 1, maxLength: 1_000 },
+    completionCriteria: { type: 'string', minLength: 1, maxLength: 2_000 },
+    requiredCompletionBasis: { type: 'string', enum: [...GOAL_REVIEW_COMPLETION_BASES] },
+    observationSummary: { type: 'string', minLength: 1, maxLength: 500 },
+  };
+  const nextStepDesc = 'High-level intention for the next step of this objective; required to be non-empty only when outcome is continue, otherwise empty string.';
+  return {
+    anyOf: [
+      {
+        type: 'object', additionalProperties: false, required: [...GOAL_REVIEW_FIELDS, 'nextStepInstruction'],
+        properties: {
+          ...baseProps,
+          outcome: { type: 'string', enum: ['complete'] as string[], description: 'Internal objective-lifecycle decision.' },
+          completionEvidence: { type: 'string', minLength: 1, maxLength: 1_000, description: 'Concrete supplied evidence establishing completion; required to be non-empty only for outcome complete.' },
+          nextStepInstruction: { type: 'string', maxLength: 1_000, description: nextStepDesc },
+        },
+      },
+      {
+        type: 'object', additionalProperties: false, required: [...GOAL_REVIEW_FIELDS, 'nextStepInstruction'],
+        properties: {
+          ...baseProps,
+          outcome: { type: 'string', enum: ['continue'] as string[], description: 'Internal objective-lifecycle decision.' },
+          completionEvidence: { type: 'string', maxLength: 1_000 },
+          nextStepInstruction: { type: 'string', minLength: 1, maxLength: 1_000, description: nextStepDesc },
+        },
+      },
+      {
+        type: 'object', additionalProperties: false, required: [...GOAL_REVIEW_FIELDS, 'nextStepInstruction'],
+        properties: {
+          ...baseProps,
+          outcome: { type: 'string', enum: GOAL_REVIEW_OUTCOMES.filter(o => o !== 'complete' && o !== 'continue') as string[], description: 'Internal objective-lifecycle decision.' },
+          completionEvidence: { type: 'string', maxLength: 1_000 },
+          nextStepInstruction: { type: 'string', maxLength: 1_000, description: nextStepDesc },
+        },
+      },
+    ],
+  };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -102,6 +147,8 @@ function consolidatedInnerHistory(value: unknown): Array<Record<string, unknown>
       ? value.messages
       : [];
   return messages.filter(isRecord).flatMap(message => {
+    const rawRole = cleanText(message.role).toLowerCase();
+    if (rawRole === 'reasoning') return [];
     const content = cleanText(message.content);
     if (!content) return [];
     const meta = isRecord(message.meta) ? message.meta : {};
@@ -114,7 +161,7 @@ function consolidatedInnerHistory(value: unknown): Array<Record<string, unknown>
       context: {
         isInnerDialogue: true,
         ...narrativeIdentity(meta),
-        originalRole: cleanText(message.role).toLowerCase() || 'reflection',
+        originalRole: rawRole || 'reflection',
         dialogueSource: cleanText(meta.dialogueSource) || null,
         correlationId: cleanText(meta.correlationId) || null,
         tags: normalizedTags(meta.tags),
@@ -196,6 +243,144 @@ function compactAction(value: unknown): Record<string, unknown> | null {
     ...(typeof value.units === 'number' ? { units: value.units } : {}),
     ...(cleanText(value.target) ? { target: cleanText(value.target) } : {}),
   };
+}
+
+function compactControllerCapabilities(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) return {};
+  const { expressionLibrary, locomotion, ...rest } = value;
+  const compactLocomotion = isRecord(locomotion)
+    ? (() => {
+        const { programSteps: _programSteps, ...locoRest } = locomotion;
+        return locoRest;
+      })()
+    : locomotion;
+  return {
+    ...rest,
+    ...(Array.isArray(expressionLibrary) ? { expressionCount: expressionLibrary.length } : {}),
+    ...(compactLocomotion !== undefined ? { locomotion: compactLocomotion } : {}),
+  };
+}
+
+function compactControllerState(value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const { freestyleMovement: _freestyleMovement, locomotionMeasurement, gateway, ...rest } = value;
+  let nextGateway = gateway;
+  if (isRecord(gateway) && isRecord(gateway.selectedRobot)) {
+    const sr = gateway.selectedRobot;
+    const rawStatus = isRecord(sr.status) ? sr.status : null;
+    const compactStatus = rawStatus
+      ? Object.fromEntries(
+          [
+            'state', 'mode', 'face', 'vbat', 'uptime',
+            'camera_ready', 'microphone_ready', 'speaker_ready', 'display_ready',
+            'power_monitor_ready', 'output_ready', 'output_armed', 'output_fault',
+            'speed_limited', 'timestamp',
+          ]
+            .filter(key => rawStatus[key] !== undefined)
+            .map(key => [key, rawStatus[key]]),
+        )
+      : undefined;
+    const rawTerminal = isRecord(sr.lastTerminal) ? sr.lastTerminal : null;
+    const isCalibrationPacket = rawTerminal !== null
+      && (rawTerminal.t === 'calibration' || ('joints' in rawTerminal && 'pulse_max_us' in rawTerminal));
+    const { status: _s, lastTerminal: _lt, ...srRest } = sr;
+    nextGateway = {
+      ...gateway,
+      selectedRobot: {
+        ...srRest,
+        ...(compactStatus && Object.keys(compactStatus).length > 0 ? { status: compactStatus } : {}),
+        ...(!isCalibrationPacket && sr.lastTerminal !== undefined ? { lastTerminal: sr.lastTerminal } : {}),
+      },
+    };
+  }
+  let nextMeasurement = locomotionMeasurement;
+  if (isRecord(locomotionMeasurement)) {
+    const pos = isRecord(locomotionMeasurement.position) ? locomotionMeasurement.position : null;
+    nextMeasurement = {
+      ...(locomotionMeasurement.available !== undefined ? { available: locomotionMeasurement.available } : {}),
+      ...(locomotionMeasurement.headingDeg !== undefined ? { headingDeg: locomotionMeasurement.headingDeg } : {}),
+      ...(locomotionMeasurement.moving !== undefined ? { moving: locomotionMeasurement.moving } : {}),
+      ...(pos
+        ? {
+            position: Object.fromEntries(
+              ['xMeters', 'yMeters', 'headingDeg', 'confidence', 'updatedAt']
+                .filter(k => pos[k] !== undefined)
+                .map(k => [k, pos[k]]),
+            ),
+          }
+        : {}),
+    };
+  }
+  return {
+    ...rest,
+    ...(nextMeasurement !== undefined ? { locomotionMeasurement: nextMeasurement } : {}),
+    ...(nextGateway !== undefined ? { gateway: nextGateway } : {}),
+  };
+}
+
+function compactControllerRecordedActivity(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map(item => {
+    if (!isRecord(item) || !isRecord(item.result)) return item;
+    const res = item.result;
+    const rawExecutions = Array.isArray(res.executions) ? res.executions : null;
+    if (!rawExecutions || rawExecutions.length === 0) {
+      if (isRecord(res.workReceipt)) {
+        const wr = res.workReceipt;
+        return {
+          ...item,
+          result: {
+            ...Object.fromEntries(Object.entries(res).filter(([k]) => k !== 'workReceipt')),
+            workReceipt: {
+              ...(wr.state !== undefined ? { state: wr.state } : {}),
+              ...(wr.error !== undefined ? { error: wr.error } : {}),
+            },
+          },
+        };
+      }
+      return item;
+    }
+    const executions = rawExecutions.map(ex => {
+      if (!isRecord(ex)) return ex;
+      const results = Array.isArray(ex.results)
+        ? ex.results.map(r => {
+            if (!isRecord(r)) return r;
+            const fb = isRecord(r.feedback) ? r.feedback : null;
+            return {
+              ...(r.kind !== undefined ? { kind: r.kind } : {}),
+              ...(r.actionId ? { actionId: r.actionId } : {}),
+              ...(r.timestamp ? { timestamp: r.timestamp } : {}),
+              ...(r.requested ? { requested: compactAction(r.requested) ?? r.requested } : {}),
+              ...(fb
+                ? {
+                    feedback: {
+                      type: fb.type,
+                      ...(cleanText(fb.message) ? { message: cleanText(fb.message) } : {}),
+                    },
+                  }
+                : r.result !== undefined
+                  ? { result: r.result }
+                  : {}),
+            };
+          })
+        : ex.results;
+      return {
+        executionId: ex.executionId,
+        status: ex.status,
+        ...(ex.waitingReason !== undefined ? { waitingReason: ex.waitingReason } : {}),
+        ...(ex.objective !== undefined ? { objective: ex.objective } : {}),
+        ...(results !== undefined ? { results } : {}),
+      };
+    });
+    const { workReceipt: _redundantReceipt, executions: _rawEx, ...restResult } = res;
+    return {
+      ...item,
+      result: {
+        ...restResult,
+        executions,
+      },
+    };
+  });
 }
 
 function compactBridgeSummary(value: unknown, sessionId: string): Record<string, unknown> | null {
@@ -389,7 +574,7 @@ async function buildRobotOperatorContext(
       : null;
     const baseInstruction = cleanText(inputs.instruction);
     const instruction = outputContract === 'autonomy_controller' && inputs.activationState?.mode === 'full'
-      ? cleanText(inputs.fullInstruction)
+      ? (cleanText(inputs.fullInstruction) || baseInstruction)
       : baseInstruction;
     const robotObserver = parseRobotObserverCycle(inputs.robotObserver);
     const invalid = (error: string) => ({
@@ -537,17 +722,22 @@ async function buildRobotOperatorContext(
     const spatialAffordances = isRecord(observation?.state)
       ? projectSpatialAffordances((observation.state as Record<string, unknown>).spatialCuriosity)
       : undefined;
+    const projectedState = projectSelectorState(observation?.state);
     const stimulus = {
       trigger,
       ...(observation
         ? {
             observedAt: observation.timestamp,
             stateObservedAt: cleanText(inputs.sourceObservationAt) || observation.timestamp,
-            state: projectSelectorState(observation.state) ?? null,
+            state: (outputContract === 'autonomy_controller'
+              ? compactControllerState(projectedState)
+              : projectedState) ?? null,
             ...(spatialAffordances ? { spatialAffordances } : {}),
             location: observation.location ?? null,
             map: observation.map ?? null,
-            capabilities: { ...baseCapabilities },
+            capabilities: outputContract === 'autonomy_controller'
+              ? compactControllerCapabilities(baseCapabilities)
+              : { ...baseCapabilities },
             text: (observation.text ?? []).slice(-8).map(event => ({
               source: event.source,
               sender: event.senderName ?? event.senderId ?? null,
@@ -580,7 +770,7 @@ async function buildRobotOperatorContext(
           : inputs.activationState.systemIssues,
         operations: inputs.activationState.operations?.map(({ lastAssessment, recordedActivity, ...operation }: Record<string, unknown>) => operation),
         ...(!selected || selected.has('activityHistory') ? { history: inputs.activationState.operations?.map(({ id, lastAssessment, recordedActivity }: Record<string, unknown>) => ({
-          operationId: id, lastAssessment, ...(!selected ? { recordedActivity } : {}),
+          operationId: id, lastAssessment, ...(!selected ? { recordedActivity: compactControllerRecordedActivity(recordedActivity) } : {}),
         })) } : {}),
         ...(inputs.activationState.mode === 'full' && inputs.activationState.previous ? {
           previousDecision: {

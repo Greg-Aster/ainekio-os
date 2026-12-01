@@ -6,7 +6,12 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
+import {
+  errorResponse,
+  forbiddenResponse,
+  successResponse,
+  unauthorizedResponse,
+} from '../types.js';
 
 // Dynamic imports for optional veracrypt module
 let checkVeraCrypt: (() => any) | null = null;
@@ -28,6 +33,13 @@ async function ensureVeracryptModule(): Promise<boolean> {
  * GET /api/veracrypt/status - Get VeraCrypt installation status
  */
 export async function handleGetVeracryptStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (!req.user?.isAuthenticated) {
+    return unauthorizedResponse('Not authenticated');
+  }
+  if (req.user.role === 'guest') {
+    return forbiddenResponse('Guest accounts cannot inspect VeraCrypt status');
+  }
+
   try {
     const available = await ensureVeracryptModule();
     if (!available || !checkVeraCrypt) {
@@ -46,10 +58,6 @@ export async function handleGetVeracryptStatus(req: UnifiedRequest): Promise<Uni
     });
   } catch (error) {
     console.error('[veracrypt-status] GET failed:', error);
-    return successResponse({
-      installed: false,
-      platform: 'unknown',
-      error: (error as Error).message,
-    });
+    return errorResponse((error as Error).message || 'Failed to check VeraCrypt status', 500);
   }
 }

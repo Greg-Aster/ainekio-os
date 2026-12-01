@@ -172,3 +172,167 @@ test('reactive transition cancels Robot Operator assessments and controller-disp
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(appliedModes, ['reactive', 'full'], 'external config updates synchronize QueueSystem/TriggerManager mode');
 });
+
+test('reactive downshift cancels active autonomous durable executions and requests cancellation on leased environment commands while preserving user commands', async () => {
+  const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+  const { openExecutionStore } = await import('../durable-execution/storage.js');
+  const { pendingEnvironmentCancellations } = await import('../environment-interface/store.js');
+  registerProfileStorageConfigGetter(username => ({ path: path.join(root, 'profiles', username), type: 'internal' }));
+
+  const owner = 'ainekio-owner';
+  const sessionId = 'ainekio-01';
+  fs.mkdirSync(path.join(root, 'profiles', owner), { recursive: true });
+  const manager = realQueue.getQueueManager();
+  const controller = new ModeController();
+  await controller.setMode('semi', owner);
+
+  const store = openExecutionStore(owner);
+  let autonomousExecId = '';
+  let humanExecId = '';
+  try {
+    const autoDef = {
+      graphId: 'Environment Mode',
+      graphHash: 'auto-fixture',
+      runtimeVersion: 'fixture',
+      checkpointSchemaVersion: 1,
+      nodeVersions: { embodied_tool_dispatch: '1' },
+    };
+    const autoRecord = store.enter(owner, autoDef, 'auto-walk-exec', {
+      graph: { name: 'Environment Mode', cognitiveMode: 'environment' },
+      context: {
+        username: owner,
+        cognitiveMode: 'environment',
+        origin: 'autonomy',
+        robotOperatorContext: {
+          stimulusAgent: 'robot-autonomy-controller',
+          robotObserver: {
+            cycleId: 'cycle-1',
+            step: 1,
+            triggerSource: 'autonomy',
+            requestedBy: 'robot-autonomy-controller',
+            graph: 'environment',
+          },
+        },
+      },
+    });
+    autonomousExecId = autoRecord.executionId;
+    const autoLease = store.claim(autonomousExecId, autoDef);
+    store.settle(autoLease, 'waiting', 'physical_result');
+    store.release(autoLease);
+
+    const humanRecord = store.enter(owner, autoDef, 'human-wave-exec', {
+      graph: { name: 'Environment Mode', cognitiveMode: 'environment' },
+      context: {
+        username: owner,
+        cognitiveMode: 'environment',
+        origin: 'human',
+        userMessage: 'Wave hello',
+      },
+    });
+    humanExecId = humanRecord.executionId;
+    const humanLease = store.claim(humanExecId, autoDef);
+    store.settle(humanLease, 'waiting', 'physical_result');
+    store.release(humanLease);
+  } finally {
+    store.close();
+  }
+
+  // Simulate an active leased continuous walk owned by the autonomous execution with source='environment'.
+  const autoWalkCommand = manager.enqueue({
+    type: 'environment_command',
+    handler: 'environment.command',
+    resource: `environment:${sessionId}`,
+    source: 'environment',
+    priority: 'normal',
+    username: owner,
+    cognitiveMode: 'environment',
+    input: {
+      id: 'walk-action-1',
+      type: 'move',
+      direction: 'forward',
+      continuous: true,
+      durationMs: 0,
+      sessionId,
+      locomotionGoal: { kind: 'distance', direction: 'forward', metres: 2 },
+    },
+    durable: {
+      executionId: autonomousExecId,
+      effectId: 'eff-walk-1',
+      recovery: 'reconcile',
+    },
+    metadata: { producer: 'environment-interface', sessionId },
+  });
+  assert.ok(manager.claim(autoWalkCommand.id, `environment-adapter:${sessionId}`));
+
+  // Simulate human-initiated Reactive commands (both queued on the same body and
+  // leased on another body session) that must survive downshift to Reactive.
+  const humanQueuedCommand = manager.enqueue({
+    type: 'environment_command',
+    handler: 'environment.command',
+    resource: `environment:${sessionId}`,
+    source: 'user',
+    priority: 'high',
+    username: owner,
+    cognitiveMode: 'environment',
+    input: {
+      id: 'wave-action-queued',
+      type: 'requestMotion',
+      description: 'Wave hello',
+      sessionId,
+    },
+    durable: {
+      executionId: humanExecId,
+      effectId: 'eff-wave-queued',
+      recovery: 'reconcile',
+    },
+    metadata: { producer: 'environment-interface', sessionId },
+  });
+
+  const otherSessionId = 'ainekio-02';
+  const humanLeasedCommand = manager.enqueue({
+    type: 'environment_command',
+    handler: 'environment.command',
+    resource: `environment:${otherSessionId}`,
+    source: 'user',
+    priority: 'high',
+    username: owner,
+    cognitiveMode: 'environment',
+    input: {
+      id: 'wave-action-1',
+      type: 'requestMotion',
+      description: 'Wave hello',
+      sessionId: otherSessionId,
+    },
+    durable: {
+      executionId: humanExecId,
+      effectId: 'eff-wave-1',
+      recovery: 'reconcile',
+    },
+    metadata: { producer: 'environment-interface', sessionId: otherSessionId },
+  });
+  assert.ok(manager.claim(humanLeasedCommand.id, `environment-adapter:${otherSessionId}`));
+
+  await controller.setMode('reactive', owner);
+
+  const reopened = openExecutionStore(owner);
+  try {
+    assert.equal(reopened.get(autonomousExecId).status, 'cancelled', 'Autonomous durable execution must be cancelled on Reactive downshift');
+    assert.equal(reopened.get(humanExecId).status, 'waiting', 'Human durable execution must remain active on Reactive downshift');
+  } finally {
+    reopened.close();
+  }
+
+  const walkTask = manager.getTask(autoWalkCommand.id);
+  assert.ok(walkTask?.cancellationRequestedAt, 'Leased autonomous environment_command must receive cancellation request');
+  assert.equal(walkTask?.cancellationReason, 'Active Operator switched to Reactive mode');
+  const pendingCancels = pendingEnvironmentCancellations(sessionId);
+  assert.equal(pendingCancels.some(item => item.actionId === 'walk-action-1'), true, 'Bridge stream must receive environment.cancel for the autonomous walk');
+
+  const humanQueuedTask = manager.getTask(humanQueuedCommand.id);
+  assert.equal(humanQueuedTask?.cancellationRequestedAt, undefined, 'Queued human-initiated Reactive command must not be cancelled');
+  assert.equal(humanQueuedTask?.state, 'queued');
+
+  const humanLeasedTask = manager.getTask(humanLeasedCommand.id);
+  assert.equal(humanLeasedTask?.cancellationRequestedAt, undefined, 'Leased human-initiated Reactive command must not be cancelled');
+  assert.equal(humanLeasedTask?.state, 'leased');
+});

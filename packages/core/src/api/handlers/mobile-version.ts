@@ -42,7 +42,7 @@ export async function handleGetMobileVersion(req: UnifiedRequest): Promise<Unifi
         minAndroidVersion: release.minAndroidVersion,
         fileSize: release.fileSize,
         checksum: release.checksum,
-        downloadUrl: `/api/mobile/download?version=${release.version}`,
+        downloadUrl: `/api/mobile/download?version=${encodeURIComponent(release.version)}`,
       },
       updateAvailable,
       currentVersion: currentVersion || undefined,
@@ -56,7 +56,7 @@ export async function handleGetMobileVersion(req: UnifiedRequest): Promise<Unifi
     }
     return {
       status: 500,
-      error: (error as Error).message || 'Internal server error',
+      error: 'Internal server error',
       headers: PUBLIC_RELEASE_HEADERS,
     };
   }

@@ -51,7 +51,16 @@ test('Voice Settings persists each main UI speech state without changing voice p
     const saved = JSON.parse(fs.readFileSync(filename, 'utf8'));
     assert.equal(saved.tts.kokoro.voice, 'af_heart');
     assert.equal(saved.tts.robotVolumePercent, 23);
+    assert.equal('wakeWord' in (saved.stt ?? {}), false);
+    assert.equal('autoStart' in (saved.stt ?? {}), false);
+    assert.equal('model' in (saved.stt?.whisper ?? {}), false);
+    assert.equal('device' in (saved.stt?.whisper ?? {}), false);
+    assert.equal('computeType' in (saved.stt?.whisper ?? {}), false);
+    assert.deepEqual(saved.stt?.whisper?.server, { useServer: true, autoStart: true });
   }
+  const bridgeModule = await import('./environment-bridge.js');
+  assert.equal('handleEnvironmentBridgeDiagnostics' in bridgeModule, false);
+  assert.equal('handleEnvironmentBridgeControl' in bridgeModule, false);
 });
 
 test('robot control persists, cancels its existing execution, and preserves unknown commands and unrelated work', async () => {

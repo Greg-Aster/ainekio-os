@@ -7,7 +7,9 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { MobileReleaseError, readMobileReleaseApk } from '../../mobile-release.js';
+import { MobileReleaseError, openMobileReleaseApkStream } from '../../mobile-release.js';
+
+const MAX_AUDIT_USER_AGENT_LENGTH = 256;
 
 // Dynamic import for audit
 let audit: typeof import('../../audit.js').audit | null = null;
@@ -25,7 +27,11 @@ async function ensureAudit(): Promise<void> {
 export async function handleGetMobileDownload(req: UnifiedRequest): Promise<UnifiedResponse> {
   try {
     await ensureAudit();
-    const { release, binary } = readMobileReleaseApk(req.query?.version);
+    const { release, size, stream } = await openMobileReleaseApkStream(req.query?.version);
+    const rawUserAgent = req.headers?.['user-agent'];
+    const userAgent = typeof rawUserAgent === 'string'
+      ? rawUserAgent.slice(0, MAX_AUDIT_USER_AGENT_LENGTH)
+      : undefined;
 
     // Audit the download
     if (audit) {
@@ -36,19 +42,19 @@ export async function handleGetMobileDownload(req: UnifiedRequest): Promise<Unif
         actor: 'mobile_client',
         details: {
           version: release.version,
-          fileSize: release.fileSize,
-          userAgent: req.headers?.['user-agent'],
+          fileSize: size,
+          userAgent,
         },
       });
     }
 
     return {
       status: 200,
-      binary,
+      binaryStream: stream,
       contentType: 'application/vnd.android.package-archive',
       headers: {
         'Content-Disposition': `attachment; filename="metahuman-${release.version}.apk"`,
-        'Content-Length': release.fileSize.toString(),
+        'Content-Length': size.toString(),
         'Cache-Control': 'public, max-age=3600',
       },
     };
@@ -59,7 +65,7 @@ export async function handleGetMobileDownload(req: UnifiedRequest): Promise<Unif
     }
     return {
       status: 500,
-      error: (error as Error).message || 'Internal server error',
+      error: 'Internal server error',
     };
   }
 }

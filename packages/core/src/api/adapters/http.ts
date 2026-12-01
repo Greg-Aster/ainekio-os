@@ -33,6 +33,14 @@ export interface HttpRequestParams {
   userContextEstablished?: boolean;
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 /**
  * Parse cookies from Cookie header string
  */
@@ -42,7 +50,7 @@ export function parseCookies(cookieHeader: string | null | undefined): Record<st
     cookieHeader.split(';').forEach(cookie => {
       const [name, ...rest] = cookie.trim().split('=');
       if (name && rest.length > 0) {
-        cookies[name] = decodeURIComponent(rest.join('='));
+        cookies[name] = safeDecodeURIComponent(rest.join('='));
       }
     });
   }
@@ -159,14 +167,20 @@ export function formatSetCookie(cookie: {
   };
 }): string {
   if (cookie.action === 'delete') {
-    return `${cookie.name}=; Max-Age=0; Path=/`;
+    const cookiePath = cookie.options?.path || '/';
+    let cookieStr = `${cookie.name}=; Max-Age=0; Path=${cookiePath}`;
+    if (cookie.options?.httpOnly ?? true) cookieStr += '; HttpOnly';
+    if (cookie.options?.sameSite) cookieStr += `; SameSite=${cookie.options.sameSite}`;
+    else cookieStr += '; SameSite=lax';
+    if (cookie.options?.secure) cookieStr += '; Secure';
+    return cookieStr;
   }
 
   let cookieStr = `${cookie.name}=${encodeURIComponent(cookie.value || '')}`;
   if (cookie.options) {
     if (cookie.options.httpOnly) cookieStr += '; HttpOnly';
     if (cookie.options.path) cookieStr += `; Path=${cookie.options.path}`;
-    if (cookie.options.maxAge) cookieStr += `; Max-Age=${cookie.options.maxAge}`;
+    if (typeof cookie.options.maxAge === 'number') cookieStr += `; Max-Age=${cookie.options.maxAge}`;
     if (cookie.options.sameSite) cookieStr += `; SameSite=${cookie.options.sameSite}`;
     if (cookie.options.secure) cookieStr += '; Secure';
   }
@@ -184,6 +198,7 @@ export interface HttpResponse {
   isBinary?: boolean;
   isStreaming?: boolean;
   stream?: AsyncIterable<string>;
+  binaryStream?: NodeJS.ReadableStream | ReadableStream<Uint8Array>;
 }
 
 /**
@@ -272,6 +287,22 @@ export async function handleHttpRequest(params: HttpRequestParams): Promise<Http
     };
   }
 
+  // Handle binary streaming responses (e.g., large APK downloads)
+  if (response.binaryStream) {
+    return {
+      status: response.status,
+      body: '', // Body is streamed, not buffered
+      headers: {
+        'Content-Type': response.contentType || 'application/octet-stream',
+        ...response.headers,
+      },
+      cookies,
+      isBinary: true,
+      isStreaming: true,
+      binaryStream: response.binaryStream,
+    };
+  }
+
   // Handle binary responses (e.g., images)
   if (response.binary) {
     return {
@@ -286,8 +317,23 @@ export async function handleHttpRequest(params: HttpRequestParams): Promise<Http
     };
   }
 
-  // Build JSON response body
-  const body = JSON.stringify(response.data || { error: response.error });
+  // Build JSON response body, preserving response.error alongside response.data objects
+  let payload: unknown;
+  if (response.data !== undefined && response.data !== null) {
+    if (
+      response.error !== undefined
+      && typeof response.data === 'object'
+      && !Array.isArray(response.data)
+      && !('error' in response.data)
+    ) {
+      payload = { error: response.error, ...response.data };
+    } else {
+      payload = response.data;
+    }
+  } else {
+    payload = { error: response.error };
+  }
+  const body = JSON.stringify(payload);
 
   return {
     status: response.status,

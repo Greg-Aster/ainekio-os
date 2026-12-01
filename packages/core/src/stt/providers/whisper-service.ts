@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { ROOT } from '../../path-builder.js';
 import { audit } from '../../audit.js';
@@ -16,19 +17,21 @@ import {
   stopVoiceService,
 } from '../../voice-service-manager.js';
 
-interface WhisperServerConfig {
+export type AudioFormat = 'wav' | 'webm' | 'mp3';
+
+const ALLOWED_AUDIO_FORMATS = new Set<AudioFormat>(['wav', 'webm', 'mp3']);
+
+export interface WhisperServerConfig {
   useServer: boolean;
-  url: string;
   autoStart: boolean;
-  port: number;
 }
 
 export interface WhisperConfig {
   model: string;
-  device: 'cpu' | 'cuda';
+  device: 'cpu' | 'cuda' | 'auto';
   computeType: 'int8' | 'float16' | 'float32';
   language: string;
-  server: WhisperServerConfig;
+  server?: Partial<WhisperServerConfig>;
 }
 
 export interface TranscriptionResult {
@@ -38,15 +41,49 @@ export interface TranscriptionResult {
   duration?: number;
 }
 
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error && reason.name === 'AbortError') {
+    return reason;
+  }
+  const error = new Error(typeof reason === 'string' && reason ? reason : 'Transcription aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function assertValidAudioFormat(audioFormat: unknown): asserts audioFormat is AudioFormat {
+  if (typeof audioFormat !== 'string' || !ALLOWED_AUDIO_FORMATS.has(audioFormat as AudioFormat)) {
+    throw new Error(`Unsupported audio format: ${String(audioFormat)}`);
+  }
+}
+
 export class WhisperService {
   constructor(private config: WhisperConfig) {}
+
+  private get serverConfig(): WhisperServerConfig {
+    return {
+      useServer: this.config.server?.useServer ?? true,
+      autoStart: this.config.server?.autoStart ?? true,
+    };
+  }
 
   /**
    * Transcribe audio buffer to text
    */
-  async transcribe(audioBuffer: Buffer, audioFormat: 'wav' | 'webm' | 'mp3' = 'wav', hotwords?: string): Promise<string> {
+  async transcribe(
+    audioBuffer: Buffer,
+    audioFormat: AudioFormat = 'wav',
+    hotwords?: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<string> {
+    assertValidAudioFormat(audioFormat);
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
+
     const requestId = generateRequestId();
     const startTime = Date.now();
+    const useServer = this.serverConfig.useServer;
 
     // Publish transcribe started event
     eventBus.emit('whisper', EventTypes.WHISPER_TRANSCRIBE_STARTED, {
@@ -54,17 +91,17 @@ export class WhisperService {
       audioFormat,
       model: this.config.model,
       device: this.config.device,
-      mode: this.config.server.useServer ? 'server' : 'cli',
+      mode: useServer ? 'server' : 'cli',
     }, { requestId });
 
     try {
       let result: TranscriptionResult;
 
       // Use server mode if configured and enabled
-      if (this.config.server.useServer) {
-        result = await this.transcribeViaServer(audioBuffer, audioFormat, hotwords);
+      if (useServer) {
+        result = await this.transcribeViaServer(audioBuffer, audioFormat, hotwords, signal);
       } else {
-        result = await this.transcribeViaCLI(audioBuffer, audioFormat, hotwords);
+        result = await this.transcribeViaCLI(audioBuffer, audioFormat, hotwords, signal);
       }
 
       const duration = Date.now() - startTime;
@@ -81,7 +118,7 @@ export class WhisperService {
           language: result.language,
           languageProbability: result.language_probability,
           durationMs: duration,
-          mode: this.config.server.useServer ? 'server' : 'cli',
+          mode: useServer ? 'server' : 'cli',
           device: this.config.device,
           model: this.config.model,
         },
@@ -105,7 +142,7 @@ export class WhisperService {
         details: {
           provider: 'whisper',
           error: (error as Error).message,
-          mode: this.config.server.useServer ? 'server' : 'cli',
+          mode: useServer ? 'server' : 'cli',
         },
         actor: 'system',
       });
@@ -123,25 +160,51 @@ export class WhisperService {
   /**
    * Transcribe via FastAPI server (preferred method)
    */
-  private async transcribeViaServer(audioBuffer: Buffer, audioFormat: string, hotwords?: string): Promise<TranscriptionResult> {
+  private async transcribeViaServer(
+    audioBuffer: Buffer,
+    audioFormat: AudioFormat,
+    hotwords?: string,
+    signal?: AbortSignal,
+  ): Promise<TranscriptionResult> {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     const serverUrl = getVoiceServiceUrl('whisper');
 
     // Ensure server is ready (auto-start if needed)
-    const serverReady = await this._ensureServerReady();
+    const serverReady = await this._ensureServerReady(signal);
     if (!serverReady) {
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
       // Check if server is loading
+      const probeController = new AbortController();
+      const probeTimeout = setTimeout(() => probeController.abort(), 2000);
+      const probeSignal = signal
+        ? AbortSignal.any([signal, probeController.signal])
+        : probeController.signal;
       try {
-        const healthResponse = await fetch(`${serverUrl}/health`);
+        const healthResponse = await fetch(`${serverUrl}/health`, {
+          signal: probeSignal,
+          redirect: 'error',
+        });
         if (healthResponse.ok) {
           const health = await healthResponse.json();
           if (health.status === 'loading') {
             throw new Error('WHISPER_LOADING: Model is still loading, please wait...');
           }
+        } else {
+          await healthResponse.body?.cancel?.().catch(() => {});
         }
       } catch (e) {
+        if (signal?.aborted) {
+          throw createAbortError(signal.reason);
+        }
         if ((e as Error).message.startsWith('WHISPER_LOADING:')) {
           throw e;
         }
+      } finally {
+        clearTimeout(probeTimeout);
       }
       throw new Error(`Whisper server could not be started at ${serverUrl}`);
     }
@@ -153,7 +216,7 @@ export class WhisperService {
     // Use Blob first to avoid Node.js/browser type incompatibility
     const blob = new Blob([audioBuffer as unknown as BlobPart], { type: `audio/${audioFormat}` });
     const file = new File([blob], `audio.${audioFormat}`, {
-      type: `audio/${audioFormat}`
+      type: `audio/${audioFormat}`,
     });
     formData.append('file', file);
     if (hotwords) formData.append('hotwords', hotwords);
@@ -162,51 +225,71 @@ export class WhisperService {
     const TRANSCRIBE_TIMEOUT_MS = 25000; // 25 seconds server-side timeout
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), TRANSCRIBE_TIMEOUT_MS);
+    const requestSignal = signal
+      ? AbortSignal.any([signal, controller.signal])
+      : controller.signal;
 
-    let response: Response;
     try {
-      response = await fetch(`${serverUrl}/transcribe?language=${this.config.language}`, {
+      const encodedLanguage = encodeURIComponent(this.config.language);
+      const response = await fetch(`${serverUrl}/transcribe?language=${encodedLanguage}`, {
         method: 'POST',
         body: formData,
-        signal: controller.signal,
+        signal: requestSignal,
+        redirect: 'error',
       });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        // Check if it's a "still loading" error from the server
+        if (response.status === 503 && errorText.includes('still loading')) {
+          throw new Error('WHISPER_LOADING: Model is still loading, please wait...');
+        }
+        throw new Error(`Whisper server error (${response.status}): ${errorText}`);
+      }
+
+      const result = await response.json() as TranscriptionResult;
+      return result;
     } catch (e) {
-      clearTimeout(timeoutId);
-      if (e instanceof Error && e.name === 'AbortError') {
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
+      if (controller.signal.aborted || (e instanceof Error && e.name === 'AbortError')) {
         throw new Error(`Whisper server timeout after ${TRANSCRIBE_TIMEOUT_MS}ms - server may be overloaded`);
       }
       throw e;
+    } finally {
+      clearTimeout(timeoutId);
     }
-    clearTimeout(timeoutId);
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      // Check if it's a "still loading" error from the server
-      if (response.status === 503 && errorText.includes('still loading')) {
-        throw new Error('WHISPER_LOADING: Model is still loading, please wait...');
-      }
-      throw new Error(`Whisper server error (${response.status}): ${errorText}`);
-    }
-
-    const result = await response.json() as TranscriptionResult;
-    return result;
   }
 
   /**
    * Transcribe via direct Python CLI (fallback method)
    */
-  private async transcribeViaCLI(audioBuffer: Buffer, audioFormat: string, hotwords?: string): Promise<TranscriptionResult> {
+  private async transcribeViaCLI(
+    audioBuffer: Buffer,
+    audioFormat: AudioFormat,
+    hotwords?: string,
+    signal?: AbortSignal,
+  ): Promise<TranscriptionResult> {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     const venvPython = path.join(ROOT, 'venv', 'bin', 'python3');
     if (!fs.existsSync(venvPython)) {
       throw new Error('Python venv not found. Cannot use CLI mode.');
     }
 
-    // Save audio buffer to temp file
-    const cacheDir = path.join(ROOT, 'out', 'voice-cache');
-    fs.mkdirSync(cacheDir, { recursive: true });
-    const tempAudioFile = path.join(cacheDir, `stt_${randomUUID()}.${audioFormat}`);
+    // Save audio buffer to a private temporary directory
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-stt-'));
     try {
-      fs.writeFileSync(tempAudioFile, audioBuffer);
+      try { fs.chmodSync(tempDir, 0o700); } catch {}
+      const tempAudioFile = path.join(tempDir, `stt_${randomUUID()}.${audioFormat}`);
+      fs.writeFileSync(tempAudioFile, audioBuffer, { flag: 'wx', mode: 0o600 });
+
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
+
       // Adjust compute type for GPU
       let computeType = this.config.computeType;
       if (this.config.device === 'cuda' && computeType === 'int8') {
@@ -233,6 +316,10 @@ print(json.dumps(result))
 `;
 
       const result = await new Promise<string>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(createAbortError(signal.reason));
+          return;
+        }
         const proc = spawn(venvPython, ['-c', pythonScript, this.config.model, this.config.device, computeType,
           tempAudioFile, this.config.language, hotwords ?? ''], {
           cwd: ROOT,
@@ -241,6 +328,23 @@ print(json.dumps(result))
 
         let stdout = '';
         let stderr = '';
+        let settled = false;
+
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener('abort', onAbort);
+          fn();
+        };
+
+        const onAbort = () => {
+          try {
+            proc.kill?.('SIGTERM');
+          } catch {}
+          finish(() => reject(createAbortError(signal?.reason)));
+        };
+
+        signal?.addEventListener('abort', onAbort, { once: true });
 
         proc.stdout.setEncoding('utf8');
         proc.stderr.setEncoding('utf8');
@@ -253,22 +357,24 @@ print(json.dumps(result))
         });
 
         proc.on('close', (code) => {
-          if (code !== 0) {
-            reject(new Error(`Whisper process exited with code ${code}: ${stderr}`));
-          } else {
-            resolve(stdout.trim());
-          }
+          finish(() => {
+            if (code !== 0) {
+              reject(new Error(`Whisper process exited with code ${code}: ${stderr}`));
+            } else {
+              resolve(stdout.trim());
+            }
+          });
         });
 
         proc.on('error', (err) => {
-          reject(err);
+          finish(() => reject(err));
         });
       });
 
       return JSON.parse(result) as TranscriptionResult;
     } finally {
       try {
-        fs.unlinkSync(tempAudioFile);
+        fs.rmSync(tempDir, { recursive: true, force: true });
       } catch {}
     }
   }
@@ -276,22 +382,33 @@ print(json.dumps(result))
   /**
    * Check if Whisper server is healthy
    */
-  private async checkServerHealth(serverUrl: string): Promise<boolean> {
+  private async checkServerHealth(serverUrl: string, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2000);
+    const probeSignal = signal
+      ? AbortSignal.any([signal, controller.signal])
+      : controller.signal;
     try {
       const response = await fetch(`${serverUrl}/health`, {
-        signal: controller.signal,
+        signal: probeSignal,
+        redirect: 'error',
       });
 
       if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
         return false;
       }
 
       // The probe includes reading the body, not just receiving headers.
       const health = await response.json();
       return health.status === 'ready';
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
       return false;
     } finally {
       clearTimeout(timeout);
@@ -313,19 +430,20 @@ print(json.dumps(result))
   }> {
     const pythonBin = path.join(ROOT, 'venv', 'bin', 'python3');
     const installed = fs.existsSync(pythonBin);
+    const useServer = this.serverConfig.useServer;
 
     let serverAvailable = false;
-    if (this.config.server.useServer) {
+    if (useServer) {
       serverAvailable = await this.checkServerHealth(getVoiceServiceUrl('whisper'));
     }
 
     return {
       provider: 'whisper',
-      available: installed && (serverAvailable || !this.config.server.useServer),
+      available: installed && (serverAvailable || !useServer),
       model: this.config.model,
       device: this.config.device,
       computeType: this.config.computeType,
-      serverUrl: this.config.server.useServer ? getVoiceServiceUrl('whisper') : undefined,
+      serverUrl: useServer ? getVoiceServiceUrl('whisper') : undefined,
       serverAvailable,
       error: !installed ? 'Python venv not found. Run: pnpm install' : undefined,
     };
@@ -334,19 +452,31 @@ print(json.dumps(result))
   /**
    * Ensure Whisper server is ready, auto-starting if necessary
    */
-  private async _ensureServerReady(): Promise<boolean> {
+  private async _ensureServerReady(signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     const serverUrl = getVoiceServiceUrl('whisper');
-    const available = await this.checkServerHealth(serverUrl);
+    const available = await this.checkServerHealth(serverUrl, signal);
     if (available) return true;
 
-    if (this.config.server.autoStart === false) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
+    if (this.serverConfig.autoStart === false) {
       return false;
     }
 
     try {
-      const status = await ensureVoiceServiceRunning('whisper');
+      const status = await ensureVoiceServiceRunning('whisper', signal ? { signal } : undefined);
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
       return status.healthy;
     } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        throw createAbortError(signal?.reason ?? error);
+      }
       console.error('[WhisperService] Auto-start server failed:', error);
       return false;
     }

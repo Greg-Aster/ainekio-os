@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
   getMountForDevice,
+  getMountForPath,
   isMountWritable,
   parseProcMounts,
 } from './external-storage.js'
@@ -30,4 +31,14 @@ test('getMountForDevice finds the configured mapper mount', () => {
     mounts[0]
   )
   assert.equal(getMountForDevice('/dev/mapper/metahuman-other', mounts), null)
+})
+
+test('getMountForPath enforces path-separator boundaries between sibling mount prefixes', () => {
+  const mounts = parseProcMounts([
+    '/dev/nvme0n1p1 / ext4 rw,relatime 0 0',
+    '/dev/sdb1 /media/usb ext4 rw,nosuid 0 0',
+  ].join('\n'))
+
+  assert.equal(getMountForPath('/media/usb/profile', mounts)?.mountPoint, '/media/usb')
+  assert.equal(getMountForPath('/media/usb2/profile', mounts)?.mountPoint, '/')
 })

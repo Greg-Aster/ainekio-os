@@ -38,6 +38,7 @@ import {
   type SafeUser,
 } from './users.js';
 import { getProfilePaths } from './paths.js';
+import { getDefaultProfilePath } from './path-builder.js';
 
 // Import encryption modules
 import {
@@ -173,15 +174,26 @@ export async function getEncryptionStatus(userId: string): Promise<EncryptionSta
 
   switch (encConfig.type) {
     case 'aes256': {
-      const profilePaths = getProfilePaths(user.username);
-      const isEncrypted = checkAesEncrypted(profilePaths.root);
-      const unlocked = isAesUnlocked(user.username);
+      let profileRoot: string;
+      try {
+        profileRoot = getProfilePaths(user.username).root;
+      } catch (err) {
+        return {
+          type: 'aes256',
+          unlocked: false,
+          available: false,
+          error: (err as Error).message,
+        };
+      }
+      const isEncrypted = checkAesEncrypted(profileRoot);
+      const unlocked = isEncrypted && isAesUnlocked(profileRoot);
 
       return {
         type: 'aes256',
         unlocked,
-        available: true,
-        mountPoint: profilePaths.root,
+        available: isEncrypted,
+        mountPoint: profileRoot,
+        ...(isEncrypted ? {} : { error: 'AES-256 encryption metadata not found at profile path' }),
       };
     }
 
@@ -288,18 +300,23 @@ export async function unlockProfile(
 
   switch (encConfig.type) {
     case 'aes256': {
-      const result = await unlockAesProfile(user.username, password);
-      if (result) {
-        audit({
-          level: 'info',
-          category: 'security',
-          event: 'profile_unlocked',
-          details: { userId, username: user.username, type: 'aes256' },
-          actor: userId,
-        });
-        return { success: true, mountPoint: getProfilePaths(user.username).root };
+      try {
+        const profileRoot = getProfilePaths(user.username).root;
+        const result = unlockAesProfile(profileRoot, password);
+        if (result) {
+          audit({
+            level: 'info',
+            category: 'security',
+            event: 'profile_unlocked',
+            details: { userId, username: user.username, type: 'aes256', profileRoot },
+            actor: userId,
+          });
+          return { success: true, mountPoint: profileRoot };
+        }
+        return { success: false, error: 'Incorrect password' };
+      } catch (err) {
+        return { success: false, error: (err as Error).message };
       }
-      return { success: false, error: 'Incorrect password' };
     }
 
     case 'luks': {
@@ -420,7 +437,18 @@ export async function lockProfile(userId: string): Promise<UnlockResult> {
 
   switch (encConfig.type) {
     case 'aes256': {
-      lockAesProfile(user.username);
+      // Resolve the key-cache path safely even if external storage was already disconnected
+      const configuredPath = profileStorage?.path || getDefaultProfilePath(user.username);
+      let resolvedPath = configuredPath;
+      try {
+        resolvedPath = getProfilePaths(user.username).root;
+      } catch {
+        // External drive may already be unplugged; still evict key cached under configuredPath
+      }
+      lockAesProfile(resolvedPath);
+      if (configuredPath !== resolvedPath) {
+        lockAesProfile(configuredPath);
+      }
 
       audit({
         level: 'info',
@@ -532,11 +560,8 @@ export async function setupEncryption(
       try {
         options?.onProgress?.('Initializing AES-256 encryption...');
 
-        // Initialize encryption with profile path and password
+        // Initialize encryption (writes metadata + verification file and caches derived key under profilePaths.root)
         initializeEncryption(profilePaths.root, password);
-
-        // Unlock the profile with the new key
-        await unlockAesProfile(user.username, password);
 
         // Update user config
         const encConfig: ProfileEncryptionConfig = {
@@ -703,6 +728,10 @@ export async function getEffectiveProfilePath(userId: string): Promise<string | 
   }
 
   const status = await getEncryptionStatus(userId);
+
+  if (!status.available || status.error) {
+    return null;
+  }
 
   if (status.type === 'none') {
     return getProfilePaths(user.username).root;

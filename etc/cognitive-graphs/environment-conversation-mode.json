@@ -10,15 +10,16 @@
   },
   "cognitiveMode": "environment",
   "name": "Environment Conversation Mode",
-  "description": "Conversation delivery by the existing buffer, memory and speech owners after finite Coordinator inference.",
+  "description": "Shared outward delivery subgraph owning Conversation/Terminal Buffer, long-term Memory Saver, Body Control text stream, Stream Writer, and optional standalone TTS (skipped when parent Environment Mode already spoke).",
   "nodes": [
     {
       "id": "response",
       "type": "environmentNode",
       "position": {
-        "x": 0,
-        "y": 0
+        "x": 40,
+        "y": 240
       },
+      "width": 260,
       "data": {
         "label": "Generated Conversation",
         "nodeType": "environment_conversation_result",
@@ -29,12 +30,12 @@
       "id": "conversation-buffer",
       "type": "outputNode",
       "position": {
-        "x": 5220,
-        "y": 80
+        "x": 400,
+        "y": 240
       },
-      "width": 250,
+      "width": 260,
       "data": {
-        "label": "Save User and Optional Response",
+        "label": "Save Conversation Entry",
         "nodeType": "conversation_buffer",
         "properties": {}
       }
@@ -43,10 +44,10 @@
       "id": "memory-capture",
       "type": "outputNode",
       "position": {
-        "x": 5680,
-        "y": 80
+        "x": 760,
+        "y": 240
       },
-      "width": 250,
+      "width": 260,
       "data": {
         "label": "Conversation Memory Saver",
         "nodeType": "memory_capture",
@@ -57,10 +58,10 @@
       "id": "body-control-text-out",
       "type": "outputNode",
       "position": {
-        "x": 6140,
-        "y": 480
+        "x": 1120,
+        "y": 60
       },
-      "width": 240,
+      "width": 260,
       "data": {
         "label": "Body Control Text Out",
         "nodeType": "environment_send_text",
@@ -71,34 +72,43 @@
       }
     },
     {
-      "id": "tts-out",
-      "type": "outputNode",
-      "position": {
-        "x": 6140,
-        "y": 878
-      },
-      "width": 240,
-      "data": {
-        "label": "Speak Optional Response",
-        "nodeType": "tts",
-        "properties": {
-          "source": "environment-mode",
-          "defaultMode": "conversation"
-        }
-      }
-    },
-    {
       "id": "12",
       "type": "outputNode",
       "position": {
-        "x": 6140,
-        "y": 1200
+        "x": 1120,
+        "y": 240
       },
-      "width": 180,
+      "width": 260,
       "data": {
         "label": "Return Optional Response",
         "nodeType": "stream_writer",
         "properties": {}
+      }
+    },
+    {
+      "id": "tts-out",
+      "type": "outputNode",
+      "position": {
+        "x": 1120,
+        "y": 420
+      },
+      "width": 260,
+      "data": {
+        "label": "Speak Standalone Response",
+        "nodeType": "tts",
+        "properties": {
+          "source": "environment-mode",
+          "defaultMode": "conversation"
+        },
+        "activation": {
+          "when": [
+            {
+              "nodeId": "response",
+              "output": "speak",
+              "truthy": true
+            }
+          ]
+        }
       }
     }
   ],
@@ -119,6 +129,28 @@
       }
     },
     {
+      "id": "e-response-user-entry-buffer",
+      "source": "response",
+      "target": "conversation-buffer",
+      "sourceHandle": "userEntry",
+      "targetHandle": "userEntry",
+      "type": "default",
+      "data": {
+        "type": "message"
+      }
+    },
+    {
+      "id": "response-origin-metadata",
+      "source": "response",
+      "sourceHandle": "metadata",
+      "target": "conversation-buffer",
+      "targetHandle": "metadata",
+      "type": "default",
+      "data": {
+        "type": "object"
+      }
+    },
+    {
       "id": "e-conversation-memory",
       "source": "conversation-buffer",
       "target": "memory-capture",
@@ -127,6 +159,17 @@
       "type": "default",
       "data": {
         "type": "array"
+      }
+    },
+    {
+      "id": "capture-response-forward",
+      "source": "conversation-buffer",
+      "target": "memory-capture",
+      "sourceHandle": "response",
+      "targetHandle": "passthrough",
+      "type": "default",
+      "data": {
+        "type": "string"
       }
     },
     {
@@ -156,21 +199,6 @@
       }
     },
     {
-      "id": "e-conversation-tts",
-      "source": "memory-capture",
-      "target": "tts-out",
-      "sourceHandle": "passthrough",
-      "targetHandle": "conversation",
-      "type": "default",
-      "data": {
-        "type": "string",
-        "when": {
-          "output": "passthrough",
-          "notEquals": ""
-        }
-      }
-    },
-    {
       "id": "e-conversation-stream",
       "source": "memory-capture",
       "target": "12",
@@ -186,25 +214,18 @@
       }
     },
     {
-      "id": "capture-response-forward",
-      "source": "conversation-buffer",
-      "target": "memory-capture",
-      "sourceHandle": "response",
-      "targetHandle": "passthrough",
+      "id": "e-conversation-tts",
+      "source": "memory-capture",
+      "target": "tts-out",
+      "sourceHandle": "passthrough",
+      "targetHandle": "conversation",
       "type": "default",
       "data": {
-        "type": "string"
-      }
-    },
-    {
-      "id": "response-origin-metadata",
-      "source": "response",
-      "sourceHandle": "metadata",
-      "target": "conversation-buffer",
-      "targetHandle": "metadata",
-      "type": "default",
-      "data": {
-        "type": "object"
+        "type": "string",
+        "when": {
+          "output": "passthrough",
+          "notEquals": ""
+        }
       }
     }
   ]

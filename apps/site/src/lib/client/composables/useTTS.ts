@@ -4,7 +4,7 @@
  * Supports both batch (full text) and streaming (sentence-by-sentence) modes
  */
 
-import { writable, get } from 'svelte/store';
+import { writable } from 'svelte/store';
 import { apiFetch } from '../api-config';
 
 // Types
@@ -19,7 +19,7 @@ interface VoiceProviderCache {
 
 interface AudioChunk {
   index: number;
-  buffer: AudioBuffer;
+  buffer: AudioBuffer | null;
   source: AudioBufferSourceNode | null;
   scheduled: boolean;
   played: boolean;
@@ -29,7 +29,6 @@ interface StreamingSpeechOptions {
   provider?: string;
   voice?: string;
   langCode?: string;
-  pitchShift?: number;
   speed?: number;
   source?: string;
   requestId?: string;
@@ -169,6 +168,34 @@ function createTTS() {
   let voiceModelsCacheTime = 0;
   let voiceProviderCache: VoiceProviderCache | null = null;
   let voiceProviderCacheTime = 0;
+  let voiceSettingsListenerTarget: EventTarget | null = null;
+
+  const handleVoiceSettingsUpdated = (event: Event) => {
+    voiceModelsCache = null;
+    voiceModelsCacheTime = 0;
+    const detail = (event as CustomEvent<{ provider?: string; tts?: { provider?: string } } | undefined>)?.detail;
+    const nextProvider = detail && typeof detail === 'object'
+      ? (detail.provider ?? detail.tts?.provider)
+      : undefined;
+    if (typeof nextProvider === 'string' && nextProvider) {
+      applyVoiceSettingsCache({ provider: nextProvider });
+    } else {
+      voiceProviderCache = null;
+      voiceProviderCacheTime = 0;
+    }
+  };
+
+  function ensureVoiceSettingsListener(): void {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    if (voiceSettingsListenerTarget === window) return;
+    if (voiceSettingsListenerTarget && typeof voiceSettingsListenerTarget.removeEventListener === 'function') {
+      voiceSettingsListenerTarget.removeEventListener('voice-settings-updated', handleVoiceSettingsUpdated);
+    }
+    window.addEventListener('voice-settings-updated', handleVoiceSettingsUpdated);
+    voiceSettingsListenerTarget = window;
+  }
+
+  ensureVoiceSettingsListener();
 
   // Svelte stores for reactive state
   const isPlaying = writable(false);
@@ -250,7 +277,11 @@ function createTTS() {
     streamReportedSpeaking = false;
     isPlaying.set(false);
 
-    // Reset streaming state
+    // Reset streaming state and release decoded AudioBuffer references
+    for (const chunk of audioQueue) {
+      chunk.buffer = null;
+      chunk.source = null;
+    }
     audioQueue = [];
     currentChunkIndex = 0;
     streamNextStartTime = 0;
@@ -267,7 +298,7 @@ function createTTS() {
   function cancelInFlightTts(reason: TTSStopReason = 'interrupted') {
     markPlaybackStopped(reason);
     if (currentTtsAbort) {
-      currentTtsAbort.abort();
+      currentTtsAbort.abort(reason);
       currentTtsAbort = null;
     }
     isLoading.set(false);
@@ -318,6 +349,7 @@ function createTTS() {
    * Fetch voice models from API (with caching)
    */
   async function fetchVoiceModels(): Promise<VoiceModelsCache> {
+    ensureVoiceSettingsListener();
     const now = Date.now();
     if (voiceModelsCache && now - voiceModelsCacheTime < VOICE_MODELS_CACHE_TTL) {
       return voiceModelsCache;
@@ -326,14 +358,19 @@ function createTTS() {
     try {
       const voiceModelsRes = await apiFetch('/api/voice-models');
       if (voiceModelsRes.ok) {
-        const voiceData = await voiceModelsRes.json();
-        const result: VoiceModelsCache = {
-          multiVoice: !!voiceData.multiVoice && Array.isArray(voiceData.models) && voiceData.models.length > 1,
-          models: Array.isArray(voiceData.models) ? voiceData.models : undefined,
-        };
-        voiceModelsCache = result;
-        voiceModelsCacheTime = now;
-        return result;
+        const voiceData = await voiceModelsRes.json().catch(() => null);
+        if (voiceData && typeof voiceData === 'object') {
+          const models = Array.isArray(voiceData.models)
+            ? voiceData.models.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+            : undefined;
+          const result: VoiceModelsCache = {
+            multiVoice: !!voiceData.multiVoice && !!models && models.length > 1,
+            models,
+          };
+          voiceModelsCache = result;
+          voiceModelsCacheTime = now;
+          return result;
+        }
       }
     } catch (error) {
       console.warn('[useTTS] Failed to fetch voice models:', error);
@@ -346,6 +383,7 @@ function createTTS() {
    * Fetch voice provider from API (with caching)
    */
   async function fetchVoiceProvider(): Promise<string | undefined> {
+    ensureVoiceSettingsListener();
     const now = Date.now();
     if (voiceProviderCache && now - voiceProviderCacheTime < VOICE_PROVIDER_CACHE_TTL) {
       return voiceProviderCache.provider;
@@ -354,12 +392,17 @@ function createTTS() {
     try {
       const settingsRes = await apiFetch('/api/voice-settings');
       if (settingsRes.ok) {
-        const settings = await settingsRes.json();
-        voiceProviderCache = {
-          provider: settings.provider,
-        };
-        voiceProviderCacheTime = now;
-        return settings.provider;
+        const settings = await settingsRes.json().catch(() => null);
+        if (settings && typeof settings === 'object') {
+          const provider = typeof settings.provider === 'string'
+            ? settings.provider
+            : typeof settings.tts?.provider === 'string'
+              ? settings.tts.provider
+              : undefined;
+          voiceProviderCache = { provider };
+          voiceProviderCacheTime = now;
+          return provider;
+        }
       }
     } catch (error) {
       console.warn('[useTTS] Failed to fetch voice provider:', error);
@@ -368,16 +411,38 @@ function createTTS() {
     return undefined;
   }
 
-  function refreshVoiceSettings(): void {
+  function applyVoiceSettingsCache(settings?: { provider?: string; tts?: { provider?: string } }): void {
+    if (!settings) return;
+    const provider = settings.provider ?? settings.tts?.provider;
+    voiceProviderCache = { provider };
+    voiceProviderCacheTime = Date.now();
+  }
+
+  function refreshVoiceSettings(prefetchedSettings?: { provider?: string; tts?: { provider?: string } }): void {
+    ensureVoiceSettingsListener();
     voiceProviderCache = null;
     voiceProviderCacheTime = 0;
+    voiceModelsCache = null;
+    voiceModelsCacheTime = 0;
+    if (prefetchedSettings) {
+      applyVoiceSettingsCache(prefetchedSettings);
+      return;
+    }
     void fetchVoiceProvider();
   }
 
   /**
    * Prefetch voice resources (models and provider) for faster TTS
    */
-  function prefetchVoiceResources(): void {
+  function prefetchVoiceResources(prefetchedSettings?: { provider?: string; tts?: { provider?: string } }): void {
+    ensureVoiceSettingsListener();
+    if (prefetchedSettings) {
+      applyVoiceSettingsCache(prefetchedSettings);
+      void fetchVoiceModels().catch(err => {
+        console.warn('[useTTS] Voice prefetch failed:', err);
+      });
+      return;
+    }
     Promise.all([fetchVoiceModels(), fetchVoiceProvider()]).catch(err => {
       console.warn('[useTTS] Voice prefetch failed:', err);
     });
@@ -398,7 +463,7 @@ function createTTS() {
     console.log('[useTTS] Fetching TTS from /api/tts...');
 
     const ttsBody = { text: speechText, provider, voiceId: options.voice,
-      speakingRate: options.speed, pitchShift: options.pitchShift, langCode: options.langCode,
+      speakingRate: options.speed, langCode: options.langCode,
       models: multiVoice ? voiceModels : undefined };
 
     return apiFetch('/api/tts', {
@@ -415,7 +480,7 @@ function createTTS() {
     return apiFetch('/api/tts-stream', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
       body: JSON.stringify({ text, provider, source: options.source, requestId: options.requestId,
-        voice: options.voice, langCode: options.langCode, pitchShift: options.pitchShift, speed: options.speed }),
+        voice: options.voice, langCode: options.langCode, speed: options.speed }),
     });
   }
 
@@ -424,6 +489,7 @@ function createTTS() {
   // Preparation follows admission order; the server still owns playback leases.
   let preparationTail = Promise.resolve();
   function prepareSpeech(text: string, options: StreamingSpeechOptions = {}): PreparedSpeech {
+    ensureVoiceSettingsListener();
     const controller = new AbortController();
     let resolve!: (value: Awaited<PreparedSpeech['result']>) => void;
     let reject!: (error: unknown) => void;
@@ -457,16 +523,25 @@ function createTTS() {
           status: response.status, statusText: response.statusText, headers: response.headers,
         }) });
         if (reader) {
+          let streamEnded = false;
           try {
             while (true) {
               const next = await reader.read();
               controller.signal.throwIfAborted();
-              if (next.done) break;
+              if (next.done) {
+                streamEnded = true;
+                break;
+              }
               sink!.enqueue(next.value);
             }
             closed = true;
             sink!.close();
-          } finally { reader.releaseLock(); }
+          } finally {
+            if (!streamEnded) {
+              try { await reader.cancel(); } catch {}
+            }
+            try { reader.releaseLock(); } catch {}
+          }
         }
       } catch (error) {
         reject(error);
@@ -479,6 +554,7 @@ function createTTS() {
   }
 
   async function speakText(text: string, prepared?: PreparedSpeech, options: StreamingSpeechOptions = {}): Promise<TTSPlaybackOutcome> {
+    ensureVoiceSettingsListener();
     console.log('[useTTS] 🔊 speakText called (WEB AUDIO API VERSION - no session steal)');
     console.log('[useTTS] speakText called with text length:', text.length);
     const speechText = normalizeTextForSpeech(text);
@@ -517,10 +593,15 @@ function createTTS() {
       const arrayBuffer = await ttsRes.arrayBuffer();
       if (playbackWasStopped(token)) return finishPlayback(token, false);
 
-      // Create/resume AudioContext
+      // Create/resume AudioContext with bounded timeout
       audioCtx = audioCtx || new (window.AudioContext || (window as any).webkitAudioContext)();
       if (audioCtx.state === 'suspended') {
-        await audioCtx.resume();
+        const resumed = await resumeAudioContextWithTimeout(audioCtx);
+        if (playbackWasStopped(token)) return finishPlayback(token, false);
+        if (!resumed) {
+          console.warn('[useTTS] AudioContext did not resume within timeout');
+          return finishPlayback(token, false);
+        }
       }
 
       // Decode the audio
@@ -550,13 +631,17 @@ function createTTS() {
       return finishPlayback(token, true);
 
     } catch (e) {
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || prepared?.signal.aborted) {
+        if (prepared?.signal.aborted && !playbackStopReasons.has(token)) {
+          playbackStopReasons.set(token, 'interrupted');
+        }
         return finishPlayback(token, false);
       }
       console.warn('[useTTS] speakText failed:', e);
       isPlaying.set(false);
       return finishPlayback(token, false);
     } finally {
+      if (prepared) controller.signal.removeEventListener('abort', prepared.cancel);
       if (currentTtsAbort === controller) {
         currentTtsAbort = null;
       }
@@ -572,6 +657,7 @@ function createTTS() {
    * @param options - Optional parameters for voice control
    */
   async function speakTextStreaming(text: string, options?: StreamingSpeechOptions): Promise<TTSPlaybackOutcome> {
+    ensureVoiceSettingsListener();
     console.log('[useTTS] speakTextStreaming called with text length:', text.length);
     const speechText = normalizeTextForSpeech(text);
     console.log('[useTTS] normalized text length:', speechText?.length || 0);
@@ -604,6 +690,18 @@ function createTTS() {
     isStreaming.set(true);
     isLoading.set(true);
 
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let streamEnded = false;
+    const releaseReader = async () => {
+      if (!reader) return;
+      const activeReader = reader;
+      reader = null;
+      if (!streamEnded) {
+        try { await activeReader.cancel(); } catch {}
+      }
+      try { activeReader.releaseLock(); } catch {}
+    };
+
     try {
       if (options?.prepared) controller.signal.addEventListener('abort', options.prepared.cancel, { once: true });
       const response = options?.prepared
@@ -619,7 +717,7 @@ function createTTS() {
         throw new Error('No response body for streaming');
       }
 
-      const reader = response.body.getReader();
+      reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
       let expectedChunks: number | undefined;
@@ -631,6 +729,7 @@ function createTTS() {
         if (playbackWasStopped(token)) return finishPlayback(token, false);
 
         if (done) {
+          streamEnded = true;
           console.log('[useTTS] SSE stream ended');
           break;
         }
@@ -690,7 +789,13 @@ function createTTS() {
             }
 
             audioCtx = audioCtx || new (window.AudioContext || (window as any).webkitAudioContext)();
-            if (audioCtx.state === 'suspended') await audioCtx.resume();
+            if (audioCtx.state === 'suspended') {
+              const resumed = await resumeAudioContextWithTimeout(audioCtx);
+              if (playbackWasStopped(token)) return finishPlayback(token, false);
+              if (!resumed) {
+                throw new Error('AudioContext did not resume within timeout');
+              }
+            }
             const decoded = await audioCtx.decodeAudioData(bytes.buffer);
             if (playbackWasStopped(token)) return finishPlayback(token, false);
 
@@ -719,7 +824,11 @@ function createTTS() {
       return finishPlayback(token, await playbackComplete);
 
     } catch (e) {
-      if ((e as Error).name === 'AbortError') {
+      await releaseReader();
+      if ((e as Error)?.name === 'AbortError' || controller.signal.aborted || options?.prepared?.signal.aborted) {
+        if ((options?.prepared?.signal.aborted || controller.signal.aborted) && !playbackStopReasons.has(token)) {
+          playbackStopReasons.set(token, 'interrupted');
+        }
         console.log('[useTTS] Streaming aborted');
         return finishPlayback(token, false);
       }
@@ -730,6 +839,8 @@ function createTTS() {
       }
       return finishPlayback(token, false);
     } finally {
+      if (options?.prepared) controller.signal.removeEventListener('abort', options.prepared.cancel);
+      await releaseReader();
       if (streamAbortController === controller) streamAbortController = null;
       if (token === ttsPlaybackToken) {
         isLoading.set(false);
@@ -742,6 +853,12 @@ function createTTS() {
     if (playbackWasStopped(token)) return;
     const allPlayed = audioQueue.length === 0 || audioQueue.every(chunk => chunk.played);
     if (!streamComplete || !allPlayed || streamSources.size > 0) return;
+    for (const chunk of audioQueue) {
+      chunk.buffer = null;
+      chunk.source = null;
+    }
+    audioQueue = [];
+    currentChunkIndex = 0;
     isPlaying.set(false);
     streamReportedSpeaking = false;
     if (streamPlaybackCompletion?.token === token) {
@@ -761,7 +878,7 @@ function createTTS() {
       const chunk = audioQueue.find(candidate => (
         candidate.index === currentChunkIndex && !candidate.scheduled
       ));
-      if (!chunk) break;
+      if (!chunk || !chunk.buffer) break;
 
       const source = audioCtx.createBufferSource();
       source.buffer = chunk.buffer;
@@ -775,6 +892,8 @@ function createTTS() {
       streamSources.add(source);
       source.onended = () => {
         chunk.played = true;
+        chunk.buffer = null;
+        chunk.source = null;
         streamSources.delete(source);
         console.log(`[useTTS] Chunk ${chunk.index} finished`);
         finishStreamingPlaybackIfComplete(token);
@@ -799,6 +918,10 @@ function createTTS() {
     cancelInFlightTts('cleanup');
     stopActiveAudio('cleanup');
     stopStreaming();
+    if (voiceSettingsListenerTarget && typeof voiceSettingsListenerTarget.removeEventListener === 'function') {
+      voiceSettingsListenerTarget.removeEventListener('voice-settings-updated', handleVoiceSettingsUpdated);
+    }
+    voiceSettingsListenerTarget = null;
     if (audioCtx) {
       try { audioCtx.close(); } catch {}
       audioCtx = null;
@@ -810,16 +933,40 @@ function createTTS() {
   async function speak(text: string, options?: StreamingSpeechOptions & {
     streaming?: boolean;
   }): Promise<TTSPlaybackOutcome> {
+    ensureVoiceSettingsListener();
     const playbackRequest = playbackRequests.begin(options?.requestId);
     try {
       if (options?.prepared) {
-        options.prepared.signal.throwIfAborted();
-        const prepared = await options.prepared.result;
-        options.prepared.signal.throwIfAborted();
-        if (!playbackRequests.isActive(playbackRequest)) return 'interrupted';
+        if (options.prepared.signal.aborted) return 'interrupted';
+        stopActiveAudio('superseded');
+        cancelInFlightTts('superseded');
+        const preparedAbort = new AbortController();
+        const onPreparedAbort = () => options.prepared!.cancel();
+        preparedAbort.signal.addEventListener('abort', onPreparedAbort, { once: true });
+        currentTtsAbort = preparedAbort;
+        let prepared: Awaited<PreparedSpeech['result']>;
+        try {
+          prepared = await options.prepared.result;
+        } catch (error) {
+          const abortReason = preparedAbort.signal.aborted ? preparedAbort.signal.reason : undefined;
+          if (abortReason === 'disabled') return 'suppressed';
+          if (preparedAbort.signal.aborted || options.prepared.signal.aborted || !playbackRequests.isActive(playbackRequest)) {
+            return 'interrupted';
+          }
+          console.warn('[useTTS] Prepared speech failed:', error);
+          return 'failed';
+        } finally {
+          preparedAbort.signal.removeEventListener('abort', onPreparedAbort);
+          if (currentTtsAbort === preparedAbort) currentTtsAbort = null;
+        }
+        if (options.prepared.signal.aborted || !playbackRequests.isActive(playbackRequest)) {
+          return preparedAbort.signal.aborted && preparedAbort.signal.reason === 'disabled'
+            ? 'suppressed'
+            : 'interrupted';
+        }
         return prepared.streaming
           ? await speakTextStreaming(text, { ...options, provider: prepared.provider })
-          : await speakText(text, options.prepared);
+          : await speakText(text, options.prepared, options);
       }
 
       // Use server TTS - auto-select streaming for slow providers
@@ -841,7 +988,6 @@ function createTTS() {
           provider: options?.provider,
           voice: options?.voice,
           langCode: options?.langCode,
-          pitchShift: options?.pitchShift,
           speed: options?.speed,
           source: options?.source,
           requestId: options?.requestId,

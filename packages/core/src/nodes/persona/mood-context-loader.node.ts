@@ -1,14 +1,15 @@
-import fs from 'node:fs';
+import { getUserContext } from '../../context.js';
 import {
   isPersonaSummaryGloballyEnabled,
   loadMoodSettings,
 } from '../../mood-settings.js';
 import {
   loadPersonaFacetConfig,
-  personaFacetResolvedPath,
+  readPersonaFacetFile,
   type PersonaFacetDefinition,
 } from '../../persona-facets.js';
 import { loadBufferForUser, type ConversationMessage } from '../../conversation-buffer.js';
+import { getUser } from '../../users.js';
 import { defineNode, type NodeDefinition } from '../types.js';
 
 interface MoodPersonaCandidate {
@@ -17,6 +18,19 @@ interface MoodPersonaCandidate {
   description: string;
   usageHints: string[];
   personaSummary: Record<string, unknown>;
+}
+
+function resolveMoodUsername(context: Record<string, any>): string {
+  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
+  if (fromContext) return fromContext;
+  const fromAls = getUserContext()?.username?.trim() || '';
+  if (fromAls && fromAls !== 'anonymous') return fromAls;
+  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+  if (userId) {
+    const resolved = getUser(userId)?.username?.trim() || '';
+    if (resolved) return resolved;
+  }
+  return '';
 }
 
 function clipMessages(messages: ConversationMessage[], limit: number, maxChars: number): Array<Record<string, unknown>> {
@@ -34,15 +48,10 @@ function clipMessages(messages: ConversationMessage[], limit: number, maxChars: 
 }
 
 function personaSummary(username: string, facet: PersonaFacetDefinition): Record<string, unknown> {
-  const filePath = personaFacetResolvedPath(username, facet);
-  if (!filePath || !fs.existsSync(filePath)) {
+  if (!facet.personaFile) {
     throw new Error(`Mood persona candidate is missing its configured persona file: ${facet.name}`);
   }
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`Mood persona candidate must contain a JSON object: ${facet.name}`);
-  }
-  const persona = parsed as Record<string, any>;
+  const persona = readPersonaFacetFile(facet.personaFile, username) as Record<string, any>;
   return {
     identity: persona.identity ? {
       name: persona.identity.name,
@@ -69,8 +78,8 @@ export const MoodContextLoaderNode: NodeDefinition = defineNode({
   propertySchemas: {},
   description: 'Loads the configured per-user conversation and inner-dialog buffers plus enabled persona facets.',
   execute: async (_inputs, context) => {
-    const username = context.username || context.userId;
-    if (!username) throw new Error('Mood Context Loader requires a user context');
+    const username = resolveMoodUsername(context);
+    if (!username || username === 'anonymous') throw new Error('Mood Context Loader requires a user context');
     const settings = loadMoodSettings(username);
     const facets = loadPersonaFacetConfig(username);
     const activeFacet = facets.activeFacet;

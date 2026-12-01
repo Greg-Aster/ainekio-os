@@ -14,11 +14,11 @@ test('body event workflow selection uses only the reported typed event', () => {
   assert.equal(resolveBodyEventGraph(observation('rapid_movement')), 'fast-body-event')
   assert.equal(resolveBodyEventGraph(observation('servo_stall')), 'fast-body-event')
   for (const kind of ['boot', 'request', 'unknown', undefined]) {
-    assert.equal(resolveBodyEventGraph(observation(kind)), 'body-event-trigger')
+    assert.equal(resolveBodyEventGraph(observation(kind)), 'environment')
   }
   const request = observation('request')
   request.text = [{ id: 'fixture-request', source: 'player', text: 'I tipped it and shook it.', timestamp: request.timestamp }]
-  assert.equal(resolveBodyEventGraph(request), 'body-event-trigger', 'Request wording does not select a typed event route')
+  assert.equal(resolveBodyEventGraph(request), 'environment', 'Request wording does not select a typed event route')
 })
 
 

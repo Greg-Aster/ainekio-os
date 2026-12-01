@@ -172,3 +172,30 @@ test('persona interview generation rejects a non-canonical target before calling
   )
   assert.equal(called, false)
 })
+
+test('persona interview generation forwards abort signal and camelCase maxTokens to callModel', async () => {
+  const controller = new AbortController()
+  let request: RouterCallOptions | undefined
+  await executePersonaInterviewQuestion(
+    { session: session(), config, targetCategory: 'values' },
+    { username: 'profile-a', userId: 'account-a', cognitiveMode: 'agent', abortSignal: controller.signal },
+    {},
+    {
+      callModel: async input => {
+        request = input
+        return {
+          content: '{"question":"What values matter most to you?","category":"values","reasoning":"Opening values question."}',
+          provider: 'test',
+          model: 'test',
+          modelId: 'test',
+          role: 'psychotherapist',
+        }
+      },
+      now: () => new Date('2026-09-03T01:02:03.000Z'),
+    },
+  )
+
+  assert.equal(request?.signal, controller.signal)
+  assert.equal(request?.options?.maxTokens, 512)
+  assert.equal('max_tokens' in (request?.options ?? {}), false)
+})

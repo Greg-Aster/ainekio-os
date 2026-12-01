@@ -1,126 +1,115 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import fs from 'node:fs'
-import { NodeInputValidationError } from '../types.js'
-import { withVisualObservationSchema } from '../../visual-observation.js'
 import {
-  buildRobotGoalReviewJsonSchema,
-  robotGoalReviewParserNode,
-} from './goal-review-parser.node.js'
+  EMBODIED_NATIVE_TOOLS,
+  buildEmbodiedNativeTools,
+  TOOL_LOOP_SYSTEM_HEADER,
+} from '../../environment-interface/tool-loop.js'
 import {
-  buildRobotAutonomyControllerJsonSchema,
-  robotAutonomyControllerParserNode,
-} from './autonomy-controller-parser.node.js'
-import { ENVIRONMENT_COMPLETION_BASES, ENVIRONMENT_TASK_OUTCOMES } from '../../environment-interface/task-selection.js'
+  SLIM_TRIAGE_JSON_SCHEMA,
+  SLIM_TRIAGE_SYSTEM_HEADER,
+  parseSlimTriageOutput,
+} from '../llm/orchestrator-llm.node.js'
 
-const ROBOT_GOAL_REVIEW_JSON_SCHEMA = buildRobotGoalReviewJsonSchema()
-
-test('human and autonomy Task instructions advertise the actual completion-basis contract', () => {
+test('Environment Mode graph enforces unified 2-speed native tool-loop topology with unbounded iterations', () => {
   const graph = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8'))
-  const task = graph.nodes.find((node: any) => node.data.nodeType === 'environment_context_builder' && node.data.properties.purpose === 'task')
-  for (const field of ['systemPrompt', 'autonomySystemPrompt']) {
-    const outcomes = task.data.properties[field].match(/outcome describes objective progress and allows ([^.]+)\./)[1]
-      .replace(/, or /g, ', ').split(', ')
-    assert.deepEqual(outcomes, [...ENVIRONMENT_TASK_OUTCOMES])
-    const listed = task.data.properties[field].match(/requiredCompletionBasis identifies evidence of completion and allows ([^.]+)\./)[1]
-      .replace(/, or /g, ', ').split(', ')
-    assert.deepEqual(listed, ENVIRONMENT_COMPLETION_BASES.filter(value => value !== 'none'))
+  assert.equal(graph.scheduler.maxLoopIterations, 0, 'Gate 3 forbidden: maxLoopIterations must stay 0 (unbounded)')
+  const ttsThinkingOut = graph.nodes.find((node: any) => node.id === 'tts-thinking-out')
+  assert.equal(graph.nodes.length, ttsThinkingOut ? 16 : 15)
+  const types = new Set(graph.nodes.map((node: any) => node.data.nodeType))
+  for (const expected of [
+    'environment_event_request',
+    'environment_bridge_input',
+    'conversation_history',
+    'orchestrator_llm',
+    'memory_router',
+    'environment_context_builder',
+    'model_router',
+    'embodied_tool_dispatch',
+    'inner_dialogue_buffer',
+    'inner_dialogue_saver',
+    'tts',
+    'embodied_tool_wait',
+    'workflow_call',
+    'robot_status_out',
+  ]) {
+    assert.ok(types.has(expected), `environment-mode.json must include ${expected}`)
   }
+  const ttsNodes = graph.nodes.filter((node: any) => node.data.nodeType === 'tts')
+  assert.equal(ttsNodes.length, ttsThinkingOut ? 2 : 1)
+  assert.equal(graph.nodes.filter((node: any) => node.data.nodeType === 'robot_status_out').length, 1)
+  assert.equal(graph.edges.filter((edge: any) => edge.data?.loop === true).length, 3)
+  const reasoningModel = graph.nodes.find((node: any) => node.id === 'reasoning-model')
+  assert.equal(reasoningModel?.data?.properties?.enableThinking, false, 'reasoning-model must keep enableThinking=false by default')
+  assert.equal(
+    graph.edges.some((edge: any) => edge.source === 'loop-context-init' && edge.sourceHandle === 'enableThinking' && edge.target === 'reasoning-model' && edge.targetHandle === 'enableThinking'),
+    true,
+  )
+  assert.equal(
+    graph.edges.some((edge: any) => edge.source === 'tool-wait' && edge.sourceHandle === 'enableThinking' && edge.target === 'reasoning-model' && edge.targetHandle === 'enableThinking' && edge.data?.loop === true),
+    true,
+  )
 })
 
-test('Goal Review does not expose conversation delivery as a goal completion basis', async () => {
-  for (const branch of ROBOT_GOAL_REVIEW_JSON_SCHEMA.anyOf) {
-    assert.deepEqual(branch.properties.requiredCompletionBasis.enum,
-      ['action_result', 'visual_observation', 'environment_state', 'user_input'])
-  }
-  await assert.rejects(robotGoalReviewParserNode.execute({ response: JSON.stringify({
-    outcome: 'complete', reason: 'Delivery alone.', objective: 'Find the cat.', completionCriteria: 'Identify the cat in visual evidence.', requiredCompletionBasis: 'response',
-    observationSummary: 'An answer was delivered.', completionEvidence: 'A buffer entry exists.' }),
-    execution: { task: { objective: 'Answer the question.' } } }, {}, {}), /completion basis is not supported/)
+test('Active Operator graph uses compact single-LLM activation assessment and dispatches selected operations', () => {
+  const graph = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/robot-autonomy-controller-mode.json', import.meta.url), 'utf8'))
+  const nodeTypes = graph.nodes.map((node: any) => node.data.nodeType)
+  assert.equal(nodeTypes.filter((type: string) => type === 'model_router').length, 1, 'Active Operator must run one activation-assessment LLM')
+  assert.equal(nodeTypes.includes('orchestrator_llm'), false, 'Active Operator must not reintroduce legacy 0.8B pre-router bloat')
+  assert.equal(nodeTypes.includes('robot_autonomy_controller_parser'), true)
+  assert.equal(nodeTypes.includes('active_operator_dispatch'), true)
+  assert.equal(nodeTypes.includes('inner_dialogue_buffer'), true)
+  assert.equal(nodeTypes.includes('tts'), true)
+  const llmNode = graph.nodes.find((node: any) => node.id === 'llm')
+  assert.equal(llmNode?.data?.properties?.enableThinking, false, 'Active Operator llm must keep enableThinking=false by default')
+  assert.equal(
+    graph.edges.some((edge: any) => edge.source === 'context' && edge.sourceHandle === 'fullMode' && edge.target === 'llm' && edge.targetHandle === 'enableThinking'),
+    true,
+  )
+  assert.equal(fs.existsSync(new URL('../../../../../etc/cognitive-graphs/robot-goal-review-mode.json', import.meta.url)), false)
+  assert.equal(fs.existsSync(new URL('../../../../../etc/cognitive-graphs/robot-status-mode.json', import.meta.url)), false)
 })
 
-test('confirmation review reports only the existing objective and has no activity selection', async () => {
-  for (const branch of ROBOT_GOAL_REVIEW_JSON_SCHEMA.anyOf) {
-    assert.equal('taskId' in branch.properties, false)
-    assert.equal('instruction' in branch.properties, false)
-    assert.equal('response' in branch.properties, false)
-    assert.equal(branch.additionalProperties, false)
-    assert.deepEqual(branch.required.slice().sort(), Object.keys(branch.properties).sort())
-    assert.equal(branch.properties.completionEvidence.minLength,
-      branch.properties.outcome.enum.includes('complete') ? 1 : undefined)
-  }
-  for (const outcome of ['complete', 'wait', 'request_user', 'abandon']) {
-    const output = { outcome, reason: 'Recorded assessment.',
-      objective: 'Find the cat.', completionCriteria: 'Identify the cat in visual evidence.', requiredCompletionBasis: 'visual_observation', observationSummary: 'Recorded frame.',
-      completionEvidence: outcome === 'complete' ? 'The requested target is visible in frame 7.' : '' }
-    const result = await robotGoalReviewParserNode.execute({ response: JSON.stringify(output),
-      execution: { task: { objective: 'Find the cat.' } } }, {}, {})
-    assert.equal(result.taskDecision.objective, 'Find the cat.')
-    assert.equal(result.taskDecision.objectiveComplete, outcome === 'complete')
-    assert.equal('awaitContinuation' in result, false)
-    assert.equal('invocation' in result, false)
-    assert.equal('response' in result, false)
-    assert.deepEqual(result.assessment, output)
-    assert.equal('agentDecision' in result, false)
-    assert.equal('executorDecision' in result, false)
-    await assert.rejects(robotGoalReviewParserNode.execute({
-      response: JSON.stringify({ ...output, taskId: 'boredom-reflection', instruction: 'Start another activity.' }),
-      execution: { task: { objective: 'Find the cat.' } } }, {}, {}), /unexpected or missing fields/)
-  }
-  await assert.rejects(robotGoalReviewParserNode.execute({ response: JSON.stringify({
-    outcome: 'complete', reason: 'Unsupported claim.', objective: 'Find the cat.', completionCriteria: 'Identify the cat in visual evidence.', requiredCompletionBasis: 'visual_observation',
-    observationSummary: 'No frame.', completionEvidence: '' }),
-    execution: { task: { objective: 'Find the cat.' } } }, {}, {}), /requires supplied completion evidence/)
+test('Embodied native tool-loop contract exposes exact 6 tools and filters head_pan_tilt on V2 bodies', () => {
+  assert.equal(TOOL_LOOP_SYSTEM_HEADER, 'Role: embodied_tool_loop_specialist')
+  assert.deepEqual(
+    EMBODIED_NATIVE_TOOLS.map(tool => tool.function.name),
+    [
+      'sense_environment',
+      'move_body',
+      'control_posture_or_expression',
+      'speak_aloud',
+      'delegate_operator',
+      'complete_or_park_objective',
+    ],
+  )
+  const v2Tools = buildEmbodiedNativeTools({ actions: ['move', 'requestMotion', 'captureImage', 'faceExpression', 'stop'] })
+  const posture = v2Tools.find(tool => tool.function.name === 'control_posture_or_expression')!
+  const kindEnum = (posture.function.parameters as any).properties.kind.enum as string[]
+  assert.equal(kindEnum.includes('head_pan_tilt'), false, 'V2 bodies without look must omit head_pan_tilt')
+  const complete = v2Tools.find(tool => tool.function.name === 'complete_or_park_objective')!
+  assert.deepEqual(
+    (complete.function.parameters as any).properties.status.enum,
+    ['completed', 'parked', 'failed', 'await_user'],
+  )
 })
 
-test('Goal Review continue requires a non-empty nextStepInstruction for bounded step chaining', async () => {
-  assert.equal(ROBOT_GOAL_REVIEW_JSON_SCHEMA.anyOf.some(branch => branch.properties.outcome.enum.includes('continue')), true)
-  const continueBranch = ROBOT_GOAL_REVIEW_JSON_SCHEMA.anyOf.find(branch => branch.properties.outcome.enum.includes('continue'))!
-  assert.equal(continueBranch.properties.nextStepInstruction.minLength, 1)
-  await assert.rejects(robotGoalReviewParserNode.execute({
-    response: JSON.stringify({ outcome: 'continue', reason: 'The objective remains unfinished.',
-      objective: 'Find the cat.', completionCriteria: 'Identify the cat in visual evidence.', requiredCompletionBasis: 'visual_observation', observationSummary: 'A dated observation.', completionEvidence: '', nextStepInstruction: '' }),
-    execution: { task: { objective: 'Original objective' } },
-  }, {}, {}), /non-empty nextStepInstruction/)
-  const valid = await robotGoalReviewParserNode.execute({
-    response: JSON.stringify({ outcome: 'continue', reason: 'The objective remains unfinished.',
-      objective: 'Find the cat.', completionCriteria: 'Identify the cat in visual evidence.', requiredCompletionBasis: 'visual_observation', observationSummary: 'A dated observation.', completionEvidence: '', nextStepInstruction: 'Turn toward the sofa and inspect the cushion.' }),
-    execution: { task: { objective: 'Original objective' } },
-  }, { operatorMode: 'full' } as any, {})
-  assert.equal(valid.taskDecision.outcome, 'continue')
-  assert.equal(valid.continuation?.robotOperatorContext?.plannerDecision?.instruction, 'Turn toward the sofa and inspect the cushion.')
-})
-
-test('Active Operator schema exposes the approved activation update contract', () => {
-  const schema = buildRobotAutonomyControllerJsonSchema([{ id: 'daydreamer' }])
-  assert.deepEqual(schema.required, ['updates'])
-  const item = schema.properties.updates.items.anyOf[0]
-  assert.deepEqual(item.properties.operationId, { const: 'daydreamer' })
-  assert.deepEqual(item.required, ['operationId', 'delta', 'reason', 'instruction'])
-  assert.equal('activation' in item.properties, false)
-  assert.ok('delta' in item.properties)
-  assert.deepEqual(item.properties.delta, { type: 'number', exclusiveMinimum: 0 })
-  const retained = buildRobotAutonomyControllerJsonSchema([{ id: 'daydreamer' }], 'semi', {
-    daydreamer: { operationId: 'daydreamer', activation: 35, reason: 'Previous evidence', instruction: 'Intention',
-      assessedAt: '2026-11-03T22:00:00Z' },
-  }).properties.updates.items.anyOf[0]
-  assert.ok('delta' in retained.properties)
-  assert.deepEqual(retained.properties.delta, { anyOf: [
-    { type: 'number', exclusiveMinimum: 0 }, { type: 'number', exclusiveMaximum: 0 },
-  ] })
-  assert.equal('response' in schema.properties, false)
-})
-
-
-test('Full requires a positive activity while Semi requires an adjustment without forcing execution', () => {
-  const schema = buildRobotAutonomyControllerJsonSchema([{ id: 'daydreamer' }], 'full')
-  assert.deepEqual(schema.required, ['updates', 'assessmentReason', 'memoryRequest'])
-  assert.deepEqual(schema.properties.assessmentReason, { type: 'string', minLength: 1 })
-  assert.equal(schema.properties.updates.minItems, 1)
-  assert.deepEqual(schema.properties.updates.contains, { type: 'object', required: ['activation'],
-    properties: { activation: { type: 'number', exclusiveMinimum: 0 } } })
-  const semi = buildRobotAutonomyControllerJsonSchema([], 'semi')
-  assert.equal('assessmentReason' in semi.properties, false)
-  assert.equal(semi.properties.updates.minItems, 1)
-  assert.equal('contains' in semi.properties.updates, false)
+test('Slim 4-way triage contract validates routes and rejects memory fields when needsMemory is false', () => {
+  assert.equal(SLIM_TRIAGE_SYSTEM_HEADER, 'Role: environment_intent_specialist')
+  assert.deepEqual(SLIM_TRIAGE_JSON_SCHEMA.required, ['route', 'needsMemory', 'needsToolUse'])
+  assert.deepEqual(SLIM_TRIAGE_JSON_SCHEMA.properties.route.enum, [
+    'simple_chat',
+    'one_shot_action',
+    'embodied_reply',
+    'multi_step_loop',
+  ])
+  const multi = parseSlimTriageOutput(JSON.stringify({ route: 'multi_step_loop', needsMemory: false, needsToolUse: false }))
+  assert.equal(multi.route, 'multi_step_loop')
+  const embodied = parseSlimTriageOutput(JSON.stringify({ route: 'embodied_reply', needsMemory: false, needsToolUse: false }))
+  assert.equal(embodied.route, 'embodied_reply')
+  assert.throws(
+    () => parseSlimTriageOutput(JSON.stringify({ route: 'simple_chat', needsMemory: false, needsToolUse: false, memoryQuery: 'keys' })),
+    /must omit memory fields/,
+  )
 })

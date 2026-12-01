@@ -94,6 +94,8 @@ function dreamEntry(
     meta: {
       type: role,
       source: 'agent',
+      tags: role === 'daydream' ? ['daydream', 'inner', 'musing'] : ['dream', 'subconscious', 'inner'],
+      displayColor: role === 'daydream' ? '#a78bfa' : '#3b82f6',
       dialogueSource: continuationIndex ? 'dreamer-continuation' : role === 'daydream' ? 'daydreamer' : 'dreamer',
       ...(eventId && eventId !== 'duplicate' ? { memoryEventId: eventId } : {}),
       ...(continuationIndex ? { continuation: true, continuationIndex } : {}),
@@ -178,8 +180,8 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     sourceIds: [...(Array.isArray(dreamInput?.sourceIds) ? dreamInput.sourceIds : []),
       ...(Array.isArray(inputs.sourceIds) ? inputs.sourceIds : [])],
   });
-  const username = context.userId || context.username;
-  const type = properties?.type === 'daydream' ? 'daydream' : 'dream';
+  const username = context.username || context.userId;
+  const type = (context.mode === 'daydream' || properties?.type === 'daydream') ? 'daydream' : 'dream';
   const initialThinking = typeof inputs.thinkingData === 'string' ? inputs.thinkingData.trim() : '';
   const continuations = normalizeDreamContinuations(inputs.continuationsData);
 

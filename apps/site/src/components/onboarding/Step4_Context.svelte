@@ -42,12 +42,13 @@
     ];
 
     const validFiles = files.filter(f => {
+      const lowerName = f.name.toLowerCase();
       return supportedTypes.includes(f.type) ||
-             f.name.endsWith('.txt') ||
-             f.name.endsWith('.md') ||
-             f.name.endsWith('.pdf') ||
-             f.name.endsWith('.json') ||
-             f.name.endsWith('.csv');
+             lowerName.endsWith('.txt') ||
+             lowerName.endsWith('.md') ||
+             lowerName.endsWith('.pdf') ||
+             lowerName.endsWith('.json') ||
+             lowerName.endsWith('.csv');
     });
 
     error = validFiles.length < files.length
@@ -62,7 +63,7 @@
   }
 
   async function handleUpload() {
-    if (!active) return;
+    if (!active || uploading) return;
     if (uploadedFiles.length === 0) {
       // Skip is OK - user might not have documents to import
       onNext();
@@ -89,8 +90,13 @@
           body: formData,
         });
 
-        const data = await response.json();
-        if (!response.ok || !data.success) throw new Error(`${file.name}: ${data.error || 'Failed to store file in inbox'}`);
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success) {
+          const fallback = !response.ok && response.statusText
+            ? `${response.statusText} (${response.status})`
+            : 'Failed to store file in inbox';
+          throw new Error(`${file.name}: ${data.error || fallback}`);
+        }
 
         removeFile(0);
         storedFiles++;
@@ -168,13 +174,13 @@
           {#each uploadedFiles as file, i}
             <div class="flex items-center gap-4 px-4 py-3 bg-white dark:bg-gray-700 border border-gray-200 dark:border-gray-600 rounded-lg transition-all hover:shadow-md">
               <div class="text-2xl flex-shrink-0">
-                {#if file.type === 'application/pdf' || file.name.endsWith('.pdf')}
+                {#if file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')}
                   📄
-                {:else if file.name.endsWith('.md')}
+                {:else if file.name.toLowerCase().endsWith('.md')}
                   📝
-                {:else if file.name.endsWith('.json')}
+                {:else if file.name.toLowerCase().endsWith('.json')}
                   🔧
-                {:else if file.name.endsWith('.csv')}
+                {:else if file.name.toLowerCase().endsWith('.csv')}
                   📊
                 {:else}
                   📃

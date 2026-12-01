@@ -1,9 +1,26 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { audit } from './audit.js'
+import { invalidateOperatorConfig } from './config.js'
+import { isProfileEncrypted } from './encryption.js'
+import { isBackendId } from './escalation-constants.js'
+import { loadBackendConfig, saveBackendConfig, type RemoteProviderType } from './llm-backend.js'
+import { systemPaths } from './path-builder.js'
 import { storageClient, type StorageRequest } from './storage-client.js'
 import { touchBufferNotification, type CanonicalBufferMode } from './conversation-buffer.js'
 import { withBufferLock } from './buffer-locks.js'
+import { getProfileStorageConfig, getUserByUsername } from './users.js'
+
+export class SyncValidationError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'SyncValidationError'
+  }
+}
+
+export function isProfileLockedError(error: unknown): boolean {
+  return error instanceof Error && /profile is locked|please unlock/i.test(error.message)
+}
 
 export const PROFILE_SYNC_BUNDLE_VERSION = '1.0.0'
 export const MAX_PROFILE_SYNC_FILES = 256
@@ -13,6 +30,7 @@ export const MAX_PROFILE_SYNC_BUNDLE_BYTES = 20 * 1024 * 1024
 const SYNC_CONFIG_FILE = 'sync-server.json'
 const TEXT_EXTENSIONS = new Set(['.json', '.md', '.txt', '.yaml', '.yml', '.toml', '.csv'])
 const PERSONA_BINARY_EXTENSIONS = new Set(['.gif', '.jpeg', '.jpg', '.png', '.webp'])
+const REMOTE_PROVIDER_TYPES = new Set<RemoteProviderType>(['claude', 'runpod', 'openrouter', 'openai', 'server'])
 const EXCLUDED_CONFIG_FILES = new Set([
   'etc/llm-backend.json',
   'etc/llm-credentials.json',
@@ -88,6 +106,8 @@ export interface SyncableCredentials {
   bigBrother?: {
     enabled: boolean
     provider: string
+    model?: string
+    reasoningEffort?: string
     delegateAll: boolean
     escalateOnStuck: boolean
     escalateOnRepeatedFailures: boolean
@@ -113,6 +133,11 @@ export interface ProfileSyncDependencies {
   read: typeof storageClient.read
   remove: typeof storageClient.delete
   resolveProfileRoot: typeof storageClient.resolveProfileRoot
+  loadBackendConfig?: typeof loadBackendConfig
+  saveBackendConfig?: typeof saveBackendConfig
+  invalidateOperatorConfig?: typeof invalidateOperatorConfig
+  isAesEncrypted?: (username: string, profileRoot: string) => boolean
+  getUserByUsername?: typeof getUserByUsername
 }
 
 const DEFAULT_DEPENDENCIES: ProfileSyncDependencies = {
@@ -130,39 +155,82 @@ function isIsoTimestamp(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && !Number.isNaN(Date.parse(value))
 }
 
-function normalizeServerUrl(value: unknown): string {
-  if (typeof value !== 'string' || !value.trim()) throw new Error('Sync server URL is required')
+function isBlockedSyncHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (!host) return true
+  if (
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '0:0:0:0:0:0:0:0' ||
+    host === '::ffff:0:0' ||
+    host === '::ffff:0.0.0.0' ||
+    host === 'metadata.google.internal'
+  ) {
+    return true
+  }
+  // IPv4 link-local & cloud metadata (169.254.0.0/16) and IPv4-mapped IPv6 forms
+  if (host.startsWith('169.254.') || host.startsWith('::ffff:169.254.') || host.startsWith('::ffff:a9fe:')) {
+    return true
+  }
+  // IPv6 link-local (fe80::/10 -> fe80..febf)
+  if (/^fe[89ab][0-9a-f]:/i.test(host)) {
+    return true
+  }
+  return false
+}
+
+export function normalizeServerUrl(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) throw new SyncValidationError('Sync server URL is required')
   let parsed: URL
   try {
     parsed = new URL(value.trim())
   } catch {
-    throw new Error('Sync server URL must be a valid URL')
+    throw new SyncValidationError('Sync server URL must be a valid URL')
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Sync server URL must use http or https')
+    throw new SyncValidationError('Sync server URL must use http or https')
   }
+  if (parsed.username || parsed.password) {
+    throw new SyncValidationError('Sync server URL must not contain embedded credentials')
+  }
+  if (isBlockedSyncHost(parsed.hostname)) {
+    throw new SyncValidationError('Sync server URL targets a disallowed host address')
+  }
+  parsed.username = ''
+  parsed.password = ''
   parsed.pathname = parsed.pathname.replace(/\/+$/, '')
   parsed.search = ''
   parsed.hash = ''
   return parsed.toString().replace(/\/$/, '')
 }
 
+function enforceSensitiveFileMode(writtenPath: string | undefined): void {
+  if (!writtenPath) return
+  try {
+    if (fs.existsSync(writtenPath)) {
+      fs.chmodSync(writtenPath, 0o600)
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+}
+
 export function validateProfileSyncConfig(value: unknown): ProfileSyncConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('Sync server configuration must be an object')
+    throw new SyncValidationError('Sync server configuration must be an object')
   }
   const input = value as Record<string, unknown>
   if (typeof input.username !== 'string' || !input.username.trim()) {
-    throw new Error('Sync server username is required')
+    throw new SyncValidationError('Sync server username is required')
   }
   if (typeof input.password !== 'string' || !input.password) {
-    throw new Error('Sync server password is required')
+    throw new SyncValidationError('Sync server password is required')
   }
   if (input.lastSyncAt !== undefined && !isIsoTimestamp(input.lastSyncAt)) {
-    throw new Error('Sync server lastSyncAt must be an ISO timestamp')
+    throw new SyncValidationError('Sync server lastSyncAt must be an ISO timestamp')
   }
   if (input.lastMemorySyncAt !== undefined && !isIsoTimestamp(input.lastMemorySyncAt)) {
-    throw new Error('Sync server lastMemorySyncAt must be an ISO timestamp')
+    throw new SyncValidationError('Sync server lastMemorySyncAt must be an ISO timestamp')
   }
   return {
     serverUrl: normalizeServerUrl(input.serverUrl),
@@ -201,6 +269,7 @@ export async function saveProfileSyncConfig(
     encoding: 'utf8',
   })
   if (!result.success) throw new Error(result.error || 'Cannot save sync server configuration')
+  enforceSensitiveFileMode(result.path)
   audit({
     level: 'info',
     category: 'data_change',
@@ -243,9 +312,9 @@ export async function updateProfileSyncCheckpoint(
   memoryCompletedAt: string | undefined,
   dependencies: ProfileSyncDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<void> {
-  if (!isIsoTimestamp(completedAt)) throw new Error('Sync completion timestamp must be valid')
+  if (!isIsoTimestamp(completedAt)) throw new SyncValidationError('Sync completion timestamp must be valid')
   if (memoryCompletedAt !== undefined && !isIsoTimestamp(memoryCompletedAt)) {
-    throw new Error('Memory sync completion timestamp must be valid')
+    throw new SyncValidationError('Memory sync completion timestamp must be valid')
   }
   const current = await loadProfileSyncConfig(username, dependencies)
   if (!current) throw new Error('Cannot update a missing sync server configuration')
@@ -258,15 +327,15 @@ export async function updateProfileSyncCheckpoint(
 
 function normalizedBundlePath(value: unknown): string {
   if (typeof value !== 'string' || !value || value.includes('\0') || value.includes('\\')) {
-    throw new Error('Profile bundle paths must be non-empty POSIX paths')
+    throw new SyncValidationError('Profile bundle paths must be non-empty POSIX paths')
   }
-  if (path.posix.isAbsolute(value)) throw new Error(`Profile bundle path must be relative: ${value}`)
+  if (path.posix.isAbsolute(value)) throw new SyncValidationError(`Profile bundle path must be relative: ${value}`)
   const normalized = path.posix.normalize(value)
   if (normalized !== value || normalized === '.' || normalized.startsWith('../') || normalized.includes('/../')) {
-    throw new Error(`Profile bundle path escapes the profile root: ${value}`)
+    throw new SyncValidationError(`Profile bundle path escapes the profile root: ${value}`)
   }
   if (normalized.split('/').some(part => !part || part === '.' || part === '..')) {
-    throw new Error(`Invalid profile bundle path: ${value}`)
+    throw new SyncValidationError(`Invalid profile bundle path: ${value}`)
   }
   return normalized
 }
@@ -276,8 +345,9 @@ function profileBufferMode(relativePath: string): CanonicalBufferMode | undefine
 }
 
 function isAllowedProfilePath(relativePath: string): boolean {
-  if (relativePath.includes('/.backups/') || relativePath.startsWith('.backups/')) return false
-  if (EXCLUDED_CONFIG_FILES.has(relativePath)) return false
+  const lower = relativePath.toLowerCase()
+  if (lower.includes('/.backups/') || lower.startsWith('.backups/')) return false
+  if (EXCLUDED_CONFIG_FILES.has(lower)) return false
   const extension = path.posix.extname(relativePath).toLowerCase()
   if (relativePath.startsWith('persona/')) {
     return TEXT_EXTENSIONS.has(extension) || PERSONA_BINARY_EXTENSIONS.has(extension)
@@ -291,26 +361,26 @@ function decodeBundleFile(file: ProfileSyncFile): Buffer {
   const extension = path.posix.extname(file.path).toLowerCase()
   if (file.isBase64) {
     if (!/^[A-Za-z0-9+/]*={0,2}$/.test(file.content) || file.content.length % 4 !== 0) {
-      throw new Error(`Invalid base64 content for ${file.path}`)
+      throw new SyncValidationError(`Invalid base64 content for ${file.path}`)
     }
     content = Buffer.from(file.content, 'base64')
-    if (content.toString('base64') !== file.content) throw new Error(`Invalid base64 content for ${file.path}`)
+    if (content.toString('base64') !== file.content) throw new SyncValidationError(`Invalid base64 content for ${file.path}`)
   } else {
     content = Buffer.from(file.content, 'utf8')
-    if (!TEXT_EXTENSIONS.has(extension)) throw new Error(`Binary profile file must use base64: ${file.path}`)
+    if (!TEXT_EXTENSIONS.has(extension)) throw new SyncValidationError(`Binary profile file must use base64: ${file.path}`)
   }
   if (content.byteLength > MAX_PROFILE_SYNC_FILE_BYTES) {
-    throw new Error(`Profile file exceeds ${MAX_PROFILE_SYNC_FILE_BYTES} bytes: ${file.path}`)
+    throw new SyncValidationError(`Profile file exceeds ${MAX_PROFILE_SYNC_FILE_BYTES} bytes: ${file.path}`)
   }
   if (TEXT_EXTENSIONS.has(extension)) {
-    if (content.includes(0)) throw new Error(`Profile text file contains binary data: ${file.path}`)
+    if (content.includes(0)) throw new SyncValidationError(`Profile text file contains binary data: ${file.path}`)
     const text = content.toString('utf8')
-    if (!Buffer.from(text, 'utf8').equals(content)) throw new Error(`Profile text file is not valid UTF-8: ${file.path}`)
+    if (!Buffer.from(text, 'utf8').equals(content)) throw new SyncValidationError(`Profile text file is not valid UTF-8: ${file.path}`)
     if (extension === '.json') {
       try {
         JSON.parse(text)
       } catch {
-        throw new Error(`Profile JSON file is malformed: ${file.path}`)
+        throw new SyncValidationError(`Profile JSON file is malformed: ${file.path}`)
       }
     }
   }
@@ -322,40 +392,40 @@ export function validateProfileSyncBundle(
   options: { expectedSourceUsername?: string } = {},
 ): ProfileSyncBundle {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('Profile bundle must be an object')
+    throw new SyncValidationError('Profile bundle must be an object')
   }
   const input = value as Record<string, unknown>
   if (input.version !== PROFILE_SYNC_BUNDLE_VERSION) {
-    throw new Error(`Unsupported profile bundle version: ${String(input.version)}`)
+    throw new SyncValidationError(`Unsupported profile bundle version: ${String(input.version)}`)
   }
-  if (!isIsoTimestamp(input.exportedAt)) throw new Error('Profile bundle exportedAt must be an ISO timestamp')
-  if (typeof input.username !== 'string' || !input.username.trim()) throw new Error('Profile bundle username is required')
+  if (!isIsoTimestamp(input.exportedAt)) throw new SyncValidationError('Profile bundle exportedAt must be an ISO timestamp')
+  if (typeof input.username !== 'string' || !input.username.trim()) throw new SyncValidationError('Profile bundle username is required')
   if (options.expectedSourceUsername && input.username !== options.expectedSourceUsername) {
-    throw new Error(`Profile bundle belongs to ${input.username}, not ${options.expectedSourceUsername}`)
+    throw new SyncValidationError(`Profile bundle belongs to ${input.username}, not ${options.expectedSourceUsername}`)
   }
   if (!Array.isArray(input.files) || input.files.length > MAX_PROFILE_SYNC_FILES) {
-    throw new Error(`Profile bundle must contain at most ${MAX_PROFILE_SYNC_FILES} files`)
+    throw new SyncValidationError(`Profile bundle must contain at most ${MAX_PROFILE_SYNC_FILES} files`)
   }
 
   const seen = new Set<string>()
   let totalBytes = 0
   const files = input.files.map((raw, index): ProfileSyncFile => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error(`Profile bundle file ${index} must be an object`)
+      throw new SyncValidationError(`Profile bundle file ${index} must be an object`)
     }
     const record = raw as Record<string, unknown>
     const relativePath = normalizedBundlePath(record.path)
-    if (!isAllowedProfilePath(relativePath)) throw new Error(`Unsupported profile bundle path: ${relativePath}`)
-    if (seen.has(relativePath)) throw new Error(`Duplicate profile bundle path: ${relativePath}`)
+    if (!isAllowedProfilePath(relativePath)) throw new SyncValidationError(`Unsupported profile bundle path: ${relativePath}`)
+    if (seen.has(relativePath)) throw new SyncValidationError(`Duplicate profile bundle path: ${relativePath}`)
     seen.add(relativePath)
-    if (typeof record.content !== 'string') throw new Error(`Profile bundle content must be a string: ${relativePath}`)
+    if (typeof record.content !== 'string') throw new SyncValidationError(`Profile bundle content must be a string: ${relativePath}`)
     if (record.isBase64 !== undefined && typeof record.isBase64 !== 'boolean') {
-      throw new Error(`Profile bundle isBase64 must be boolean: ${relativePath}`)
+      throw new SyncValidationError(`Profile bundle isBase64 must be boolean: ${relativePath}`)
     }
     const file = { path: relativePath, content: record.content, isBase64: record.isBase64 as boolean | undefined }
     totalBytes += decodeBundleFile(file).byteLength
     if (totalBytes > MAX_PROFILE_SYNC_BUNDLE_BYTES) {
-      throw new Error(`Profile bundle exceeds ${MAX_PROFILE_SYNC_BUNDLE_BYTES} bytes`)
+      throw new SyncValidationError(`Profile bundle exceeds ${MAX_PROFILE_SYNC_BUNDLE_BYTES} bytes`)
     }
     return file
   })
@@ -446,6 +516,7 @@ async function writeConfig(
   fileName: string,
   value: unknown,
   dependencies: ProfileSyncDependencies,
+  options: { sensitive?: boolean } = {},
 ): Promise<void> {
   const result = await dependencies.write({
     ...configRequest(username, fileName),
@@ -453,6 +524,119 @@ async function writeConfig(
     encoding: 'utf8',
   })
   if (!result.success) throw new Error(result.error || `Cannot write ${fileName}`)
+  if (options.sensitive) {
+    enforceSensitiveFileMode(result.path)
+  }
+}
+
+function validateNullableString(value: unknown, field: string): string | null {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string') {
+    throw new SyncValidationError(`${field} must be a string or null`)
+  }
+  return value
+}
+
+function validateSyncableCredentials(credentials: unknown): {
+  runpod?: NonNullable<SyncableCredentials['runpod']>
+  bigBrother?: NonNullable<SyncableCredentials['bigBrother']>
+  remote?: { provider: RemoteProviderType; serverUrl?: string; model?: string }
+} {
+  if (!credentials || typeof credentials !== 'object' || Array.isArray(credentials)) {
+    throw new SyncValidationError('Synced credentials must be an object')
+  }
+  const input = credentials as Record<string, unknown>
+  const validated: {
+    runpod?: NonNullable<SyncableCredentials['runpod']>
+    bigBrother?: NonNullable<SyncableCredentials['bigBrother']>
+    remote?: { provider: RemoteProviderType; serverUrl?: string; model?: string }
+  } = {}
+
+  if (input.runpod !== undefined) {
+    if (!input.runpod || typeof input.runpod !== 'object' || Array.isArray(input.runpod)) {
+      throw new SyncValidationError('runpod credentials must be an object')
+    }
+    const raw = input.runpod as Record<string, unknown>
+    if (raw.apiKey !== null && (typeof raw.apiKey !== 'string' || !raw.apiKey.trim())) {
+      throw new SyncValidationError('runpod.apiKey must be a non-empty string or null')
+    }
+    validated.runpod = {
+      apiKey: raw.apiKey === null ? null : raw.apiKey,
+      endpointId: validateNullableString(raw.endpointId, 'runpod.endpointId'),
+      templateId: validateNullableString(raw.templateId, 'runpod.templateId'),
+      gpuType: validateNullableString(raw.gpuType, 'runpod.gpuType'),
+    }
+  }
+
+  if (input.remote !== undefined) {
+    if (!input.remote || typeof input.remote !== 'object' || Array.isArray(input.remote)) {
+      throw new SyncValidationError('remote credentials must be an object')
+    }
+    const raw = input.remote as Record<string, unknown>
+    if (typeof raw.provider !== 'string' || !REMOTE_PROVIDER_TYPES.has(raw.provider as RemoteProviderType)) {
+      throw new SyncValidationError('remote.provider must be a supported remote provider')
+    }
+    let serverUrl: string | undefined
+    if (raw.serverUrl !== undefined && raw.serverUrl !== null && raw.serverUrl !== '') {
+      serverUrl = normalizeServerUrl(raw.serverUrl)
+    } else if (raw.serverUrl !== undefined && raw.serverUrl !== null && typeof raw.serverUrl !== 'string') {
+      throw new SyncValidationError('remote.serverUrl must be a string')
+    }
+    if (raw.model !== undefined && typeof raw.model !== 'string') {
+      throw new SyncValidationError('remote.model must be a string')
+    }
+    validated.remote = {
+      provider: raw.provider as RemoteProviderType,
+      ...(serverUrl !== undefined ? { serverUrl } : {}),
+      ...(raw.model !== undefined ? { model: raw.model } : {}),
+    }
+  }
+
+  if (input.bigBrother !== undefined) {
+    if (!input.bigBrother || typeof input.bigBrother !== 'object' || Array.isArray(input.bigBrother)) {
+      throw new SyncValidationError('bigBrother credentials must be an object')
+    }
+    const raw = input.bigBrother as Record<string, unknown>
+    if (!isBackendId(raw.provider)) {
+      throw new SyncValidationError('bigBrother.provider must be a supported backend id')
+    }
+    const boolFields = [
+      'enabled',
+      'delegateAll',
+      'escalateOnStuck',
+      'escalateOnRepeatedFailures',
+      'includeFullScratchpad',
+      'autoApplySuggestions',
+    ] as const
+    for (const field of boolFields) {
+      if (typeof raw[field] !== 'boolean') {
+        throw new SyncValidationError(`bigBrother.${field} must be a boolean`)
+      }
+    }
+    if (typeof raw.maxRetries !== 'number' || !Number.isInteger(raw.maxRetries) || raw.maxRetries < 0) {
+      throw new SyncValidationError('bigBrother.maxRetries must be a non-negative integer')
+    }
+    if (raw.model !== undefined && typeof raw.model !== 'string') {
+      throw new SyncValidationError('bigBrother.model must be a string')
+    }
+    if (raw.reasoningEffort !== undefined && typeof raw.reasoningEffort !== 'string') {
+      throw new SyncValidationError('bigBrother.reasoningEffort must be a string')
+    }
+    validated.bigBrother = {
+      enabled: raw.enabled as boolean,
+      provider: raw.provider,
+      ...(raw.model !== undefined ? { model: raw.model } : {}),
+      ...(raw.reasoningEffort !== undefined ? { reasoningEffort: raw.reasoningEffort } : {}),
+      delegateAll: raw.delegateAll as boolean,
+      escalateOnStuck: raw.escalateOnStuck as boolean,
+      escalateOnRepeatedFailures: raw.escalateOnRepeatedFailures as boolean,
+      maxRetries: raw.maxRetries,
+      includeFullScratchpad: raw.includeFullScratchpad as boolean,
+      autoApplySuggestions: raw.autoApplySuggestions as boolean,
+    }
+  }
+
+  return validated
 }
 
 export async function getSyncableCredentials(
@@ -461,9 +645,9 @@ export async function getSyncableCredentials(
 ): Promise<SyncableCredentials> {
   const credentials: SyncableCredentials = {}
   const runpod = await readOptionalConfig(username, 'runpod.json', dependencies)
-  if (runpod?.apiKey) {
+  if (typeof runpod?.apiKey === 'string' && runpod.apiKey.length > 0) {
     credentials.runpod = {
-      apiKey: typeof runpod.apiKey === 'string' ? runpod.apiKey : null,
+      apiKey: runpod.apiKey,
       endpointId: typeof runpod.endpointId === 'string' ? runpod.endpointId : null,
       templateId: typeof runpod.templateId === 'string' ? runpod.templateId : null,
       gpuType: typeof runpod.gpuType === 'string' ? runpod.gpuType : null,
@@ -476,6 +660,8 @@ export async function getSyncableCredentials(
     credentials.bigBrother = {
       enabled: value.enabled === true,
       provider: typeof value.provider === 'string' ? value.provider : 'claude-code',
+      ...(typeof value.model === 'string' ? { model: value.model } : {}),
+      ...(typeof value.reasoningEffort === 'string' ? { reasoningEffort: value.reasoningEffort } : {}),
       delegateAll: value.delegateAll === true,
       escalateOnStuck: value.escalateOnStuck !== false,
       escalateOnRepeatedFailures: value.escalateOnRepeatedFailures !== false,
@@ -484,14 +670,13 @@ export async function getSyncableCredentials(
       autoApplySuggestions: value.autoApplySuggestions === true,
     }
   }
-  const backend = await readOptionalConfig(username, 'llm-backend.json', dependencies)
+  const backend = (dependencies.loadBackendConfig ?? loadBackendConfig)(true)
   const remote = backend?.remote
   if (remote && typeof remote === 'object' && !Array.isArray(remote)) {
-    const value = remote as Record<string, unknown>
     credentials.remote = {
-      provider: typeof value.provider === 'string' ? value.provider : 'runpod',
-      serverUrl: typeof value.serverUrl === 'string' ? value.serverUrl : '',
-      model: typeof value.model === 'string' ? value.model : '',
+      provider: typeof remote.provider === 'string' ? remote.provider : 'runpod',
+      serverUrl: typeof remote.serverUrl === 'string' ? remote.serverUrl : '',
+      model: typeof remote.model === 'string' ? remote.model : '',
     }
   }
   return credentials
@@ -502,9 +687,12 @@ export async function applySyncableCredentials(
   credentials: SyncableCredentials,
   dependencies: ProfileSyncDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<CredentialsApplyResult> {
-  if (!credentials || typeof credentials !== 'object' || Array.isArray(credentials)) {
-    throw new Error('Synced credentials must be an object')
+  const resolveUser = dependencies.getUserByUsername ?? getUserByUsername
+  const user = resolveUser(username)
+  if (!user || user.role !== 'owner') {
+    throw new SyncValidationError('Owner role required to apply synced credentials')
   }
+  const validated = validateSyncableCredentials(credentials)
   const saved: string[] = []
   const errors: string[] = []
   const attempt = async (name: string, operation: () => Promise<void>) => {
@@ -515,19 +703,35 @@ export async function applySyncableCredentials(
       errors.push(`${name}: ${(error as Error).message}`)
     }
   }
-  if (credentials.runpod) {
-    await attempt('runpod', () => writeConfig(username, 'runpod.json', credentials.runpod, dependencies))
-  }
-  if (credentials.remote) {
-    await attempt('remote', async () => {
-      const current = await readOptionalConfig(username, 'llm-backend.json', dependencies) ?? {}
-      await writeConfig(username, 'llm-backend.json', { ...current, remote: credentials.remote }, dependencies)
+  if (validated.runpod) {
+    await attempt('runpod', async () => {
+      const current = await readOptionalConfig(username, 'runpod.json', dependencies) ?? {}
+      await writeConfig(username, 'runpod.json', { ...current, ...validated.runpod }, dependencies, { sensitive: true })
     })
   }
-  if (credentials.bigBrother) {
+  if (validated.remote) {
+    await attempt('remote', async () => {
+      if (!dependencies.saveBackendConfig) {
+        fs.mkdirSync(systemPaths.etc, { recursive: true })
+      }
+      const saveRemote = dependencies.saveBackendConfig ?? saveBackendConfig
+      saveRemote({ remote: validated.remote })
+    })
+  }
+  if (validated.bigBrother) {
     await attempt('bigBrother', async () => {
       const current = await readOptionalConfig(username, 'operator.json', dependencies) ?? {}
-      await writeConfig(username, 'operator.json', { ...current, bigBrotherMode: credentials.bigBrother }, dependencies)
+      const existingBigBrother =
+        current.bigBrotherMode && typeof current.bigBrotherMode === 'object' && !Array.isArray(current.bigBrotherMode)
+          ? (current.bigBrotherMode as Record<string, unknown>)
+          : {}
+      await writeConfig(
+        username,
+        'operator.json',
+        { ...current, bigBrotherMode: { ...existingBigBrother, ...validated.bigBrother } },
+        dependencies,
+      )
+      ;(dependencies.invalidateOperatorConfig ?? invalidateOperatorConfig)(username)
     })
   }
   return { success: errors.length === 0, saved, errors }
@@ -538,7 +742,11 @@ interface CollectedProfileFile {
   storageRequest: StorageRequest
 }
 
-function collectProfileFiles(root: string, username: string): { files: CollectedProfileFile[]; excluded: number } {
+function collectProfileFiles(
+  root: string,
+  username: string,
+  aesEncrypted: boolean,
+): { files: CollectedProfileFile[]; excluded: number } {
   const files: CollectedProfileFile[] = []
   const seen = new Set<string>()
   let excluded = 0
@@ -548,7 +756,19 @@ function collectProfileFiles(root: string, username: string): { files: Collected
     { directory: path.join(root, 'state'), prefix: 'state' },
   ]
   const walk = (directory: string, prefix: string): void => {
-    if (!fs.existsSync(directory)) return
+    let dirStat: fs.Stats
+    try {
+      dirStat = fs.lstatSync(directory)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    if (dirStat.isSymbolicLink()) {
+      excluded++
+      return
+    }
+    if (!dirStat.isDirectory()) return
+
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       if (entry.name === '.backups' || entry.name.startsWith('.')) {
         excluded++
@@ -565,7 +785,9 @@ function collectProfileFiles(root: string, username: string): { files: Collected
       }
       if (!entry.isFile()) continue
       const rawPath = `${prefix}/${entry.name}`
-      const logicalPath = rawPath.endsWith('.enc') ? rawPath.slice(0, -'.enc'.length) : rawPath
+      const logicalPath = aesEncrypted && rawPath.endsWith('.enc')
+        ? rawPath.slice(0, -'.enc'.length)
+        : rawPath
       if (!isAllowedProfilePath(logicalPath) || seen.has(logicalPath)) {
         excluded++
         continue
@@ -579,13 +801,18 @@ function collectProfileFiles(root: string, username: string): { files: Collected
   return { files, excluded }
 }
 
+function defaultIsAesEncrypted(username: string, profileRoot: string): boolean {
+  return getProfileStorageConfig(username)?.encryption?.type === 'aes256' || isProfileEncrypted(profileRoot)
+}
+
 export async function exportProfileSyncBundle(
   username: string,
   dependencies: ProfileSyncDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<ProfileSyncBundle> {
   const root = dependencies.resolveProfileRoot(username)
   if (!root.success || !root.path) throw new Error(root.error || 'Cannot resolve profile root')
-  const collected = collectProfileFiles(root.path, username)
+  const aesEncrypted = (dependencies.isAesEncrypted ?? defaultIsAesEncrypted)(username, root.path)
+  const collected = collectProfileFiles(root.path, username, aesEncrypted)
   if (collected.files.length > MAX_PROFILE_SYNC_FILES) {
     throw new Error(`Profile contains more than ${MAX_PROFILE_SYNC_FILES} supported sync files`)
   }

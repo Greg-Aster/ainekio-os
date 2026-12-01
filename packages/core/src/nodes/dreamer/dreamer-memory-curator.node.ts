@@ -74,8 +74,12 @@ const execute: NodeExecutor = async (_inputs, context, properties) => {
       : '';
   if (!username) throw new Error('Dreamer memory curator requires an authenticated username');
 
+  const isDaydream = context.mode === 'daydream';
+  const configuredSampleSize = isDaydream
+    ? (properties?.daydreamSampleSize ?? 5)
+    : properties?.sampleSize;
   const sampleSize = integerProperty(
-    properties?.sampleSize,
+    configuredSampleSize,
     DEFAULT_SAMPLE_SIZE,
     'Dreamer memory curator sampleSize',
     MIN_SAMPLE_SIZE,
@@ -245,6 +249,7 @@ export const DreamerMemoryCuratorNode: NodeDefinition = defineNode({
   ],
   properties: {
     sampleSize: DEFAULT_SAMPLE_SIZE,
+    daydreamSampleSize: 5,
     decayDays: DEFAULT_DECAY_DAYS,
     maxCandidateFiles: DEFAULT_MAX_CANDIDATE_FILES,
     maxFileSizeBytes: DEFAULT_MAX_FILE_SIZE_BYTES,
@@ -255,6 +260,15 @@ export const DreamerMemoryCuratorNode: NodeDefinition = defineNode({
       type: 'number',
       default: DEFAULT_SAMPLE_SIZE,
       label: 'Sample Size',
+      min: MIN_SAMPLE_SIZE,
+      max: MAX_SAMPLE_SIZE,
+      step: 1,
+    },
+    daydreamSampleSize: {
+      type: 'number',
+      default: 5,
+      label: 'Daydream Sample Size',
+      description: 'Sample size used when context.mode === "daydream"',
       min: MIN_SAMPLE_SIZE,
       max: MAX_SAMPLE_SIZE,
       step: 1,

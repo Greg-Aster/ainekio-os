@@ -43,52 +43,54 @@
   messages = [...messages, { role: 'assistant', content: questions[0] }];
 
   async function handleSendResponse() {
-    if (!active || !userResponse.trim()) return;
+    if (!active || processing || extracting || currentQuestion >= questions.length || !userResponse.trim()) return;
 
     processing = true;
     error = '';
 
-    // Add user response to conversation
-    messages = [
-      ...messages,
-      { role: 'user', content: userResponse.trim() },
-    ];
-
-    userResponse = '';
-
-    // Move to next question or finish
-    currentQuestion++;
-    if (currentQuestion < questions.length) {
-      // Add next question
+    try {
+      // Add user response to conversation
       messages = [
         ...messages,
-        {
-          role: 'assistant',
-          content: questions[currentQuestion],
-        },
-      ];
-    } else {
-      // All questions answered - show completion message
-      messages = [
-        ...messages,
-        {
-          role: 'assistant',
-          content: "Perfect! I have a good sense of who you are. Let me process this information and extract your personality profile...",
-        },
+        { role: 'user', content: userResponse.trim() },
       ];
 
-      // Extract personality from conversation
-      await extractPersonality();
+      userResponse = '';
+
+      // Move to next question or finish
+      currentQuestion++;
+      if (currentQuestion < questions.length) {
+        // Add next question
+        messages = [
+          ...messages,
+          {
+            role: 'assistant',
+            content: questions[currentQuestion],
+          },
+        ];
+      } else {
+        // All questions answered - show completion message
+        messages = [
+          ...messages,
+          {
+            role: 'assistant',
+            content: "Perfect! I have a good sense of who you are. Let me process this information and extract your personality profile...",
+          },
+        ];
+
+        // Extract personality from conversation
+        await extractPersonality();
+      }
+    } finally {
+      processing = false;
     }
-
-    processing = false;
 
     await tick();
     if (active && messagesContainer) messagesContainer.scrollTop = messagesContainer.scrollHeight;
   }
 
   async function extractPersonality() {
-    if (!active) return;
+    if (!active || extracting) return;
     extracting = true;
     error = '';
 
@@ -102,8 +104,13 @@
           }),
         });
 
-        const data = await response.json();
-        if (!response.ok || !data.success) throw new Error(data.error || 'Failed to extract personality');
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success) {
+          const fallback = !response.ok && response.statusText
+            ? `${response.statusText} (${response.status})`
+            : 'Failed to extract personality';
+          throw new Error(data.error || fallback);
+        }
         personalitySaved = true;
 
         // Show success message
@@ -129,8 +136,13 @@
           },
         }),
       });
-      const data = await progress.json();
-      if (!progress.ok || !data.state) throw new Error(data.error || 'Failed to save survey progress');
+      const data = await progress.json().catch(() => ({}));
+      if (!progress.ok || !data.state) {
+        const fallback = !progress.ok && progress.statusText
+          ? `${progress.statusText} (${progress.status})`
+          : 'Failed to save survey progress';
+        throw new Error(data.error || fallback);
+      }
       progressSaved = true;
 
     } catch (err) {
@@ -230,7 +242,7 @@
     <div class="h-2 bg-gray-200 dark:bg-gray-700 rounded overflow-hidden">
       <div
         class="h-full bg-gradient-to-r from-indigo-500 to-purple-600 transition-[width] duration-300"
-        style="width: {((currentQuestion + 1) / questions.length) * 100}%"
+        style="width: {(Math.min(currentQuestion, questions.length) / questions.length) * 100}%"
       ></div>
     </div>
   </div>

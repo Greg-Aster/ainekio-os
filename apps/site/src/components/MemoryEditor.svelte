@@ -43,10 +43,10 @@
     error = '';
     try {
       const res = await apiFetch(`/api/memory-content?relPath=${encodeURIComponent(path)}`, { signal: current.signal });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (current.signal.aborted) return;
       if (!res.ok || !data.success) {
-        throw new Error(data?.error || 'Failed to load memory');
+        throw new Error(data?.error || `Failed to load memory (${res.status})`);
       }
       content = data.content;
       loaded = { relPath: path, content };
@@ -68,9 +68,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ relPath: document.relPath, content: submitted }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
-        throw new Error(data?.error || 'Failed to save memory');
+        throw new Error(data?.error || `Failed to save memory (${res.status})`);
       }
       if (loaded === document) loaded = { ...document, content: submitted };
       dispatch('saved', { relPath: document.relPath });
@@ -93,6 +93,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    if (!isOpen) return;
     // Cmd/Ctrl + S to save
     if ((e.metaKey || e.ctrlKey) && e.key === 's') {
       e.preventDefault();
@@ -101,7 +102,7 @@
       }
     }
     // Escape to close
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !saving) {
       close();
     }
   }
@@ -122,7 +123,7 @@
             <div class="text-xs text-gray-500 dark:text-gray-400 font-mono">{relPath}</div>
           </div>
         </div>
-        <button class="p-2 rounded-md text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors" on:click={close} title="Close (Esc)">
+        <button class="p-2 rounded-md text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors disabled:opacity-50" on:click={close} disabled={saving} title="Close (Esc)">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
           </svg>

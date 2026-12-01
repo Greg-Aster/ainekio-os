@@ -1,18 +1,16 @@
 /**
  * Memory Metrics Cache
  *
- * Workstream B1-B3 from memory-continuity-performance-directive.md
- *
- * Provides stale-but-fast memory metrics by computing them in background
- * and serving from cache. Avoids expensive filesystem walks on every request.
+ * Provides stale-but-fast memory metrics by computing them through the
+ * canonical profile-scoped, encryption-aware episodic scanner and vector index
+ * status owner, and persisting state/memory-metrics.json through storageClient.
  */
 
-import fs from 'fs/promises';
-import fsSync from 'fs';
-import path from 'path';
-import { getProfilePaths } from './paths.js';
+import type { getProfilePaths } from './paths.js';
 import { audit } from './audit.js';
-import { readdirSync, existsSync, readFileSync, statSync } from 'fs';
+import { isProfileEncrypted, isProfileUnlocked } from './encryption.js';
+import { scanEpisodicMemoryRecords } from './memory.js';
+import { storageClient } from './storage-client.js';
 import { getIndexStatus } from './vector-index.js';
 
 type ProfilePaths = ReturnType<typeof getProfilePaths>;
@@ -33,32 +31,47 @@ export interface MemoryMetrics {
 const CACHE_FILE_NAME = 'memory-metrics.json';
 const CACHE_UPDATE_INTERVAL = 5 * 60 * 1000; // 5 minutes
 
+// Coalesce concurrent in-flight metrics computations per profile.
+const inFlightComputations = new Map<string, Promise<MemoryMetrics>>();
+
 export interface MemoryMetricsOptions {
   forceFresh?: boolean;
   profilePaths?: ProfilePaths;
   profileName?: string;
 }
 
-/**
- * Get the cache file path for a user profile
- */
-function getCacheFilePath(profilePaths: ProfilePaths): string {
-  return path.join(profilePaths.state, CACHE_FILE_NAME);
+function assertProfileMetricsReady(
+  profileName: string,
+  options: { write?: boolean } = {},
+): string {
+  const normalized = typeof profileName === 'string' ? profileName.trim() : '';
+  if (!normalized || normalized === 'anonymous') {
+    throw new Error('Memory metrics require an authenticated profile username');
+  }
+  const resolved = storageClient.resolveProfileRoot(normalized);
+  if (!resolved.success || !resolved.profileRoot) {
+    throw new Error(resolved.error || `Cannot resolve profile root for ${normalized}`);
+  }
+  if (options.write && resolved.usingFallback) {
+    throw new Error(
+      `Write blocked: profile is in read-only fallback mode (${resolved.error || 'primary storage unavailable'})`
+    );
+  }
+  const status = storageClient.status(normalized);
+  if (!status.available && !resolved.usingFallback) {
+    throw new Error(status.error || 'Profile is locked. Please unlock with your encryption password.');
+  }
+  if (isProfileEncrypted(resolved.profileRoot) && !isProfileUnlocked(resolved.profileRoot)) {
+    throw new Error('Profile is locked. Please unlock with your encryption password.');
+  }
+  return normalized;
 }
 
-/**
- * B1: Compute memory metrics for a user profile
- * Walks filesystem to count events by type and calculate coverage metrics
- */
-export async function computeMemoryMetrics(
-  profilePaths: ProfilePaths,
-  profileName: string
-): Promise<MemoryMetrics> {
+function runComputeMemoryMetrics(profileName: string): MemoryMetrics {
   const startTime = Date.now();
+  assertProfileMetricsReady(profileName);
 
-  const profilePath = profilePaths.root;
-  const episodicPath = profilePaths.episodic;
-  const indexStatus = getIndexStatus();
+  const indexStatus = getIndexStatus(undefined, profileName);
 
   let totalMemories = 0;
   const memoriesByType: Record<string, number> = {
@@ -81,94 +94,58 @@ export async function computeMemoryMetrics(
   let recentFileOperations = 0;
   let conversationSummaries = 0;
   const memoryTimestamps: string[] = [];
+  const now = Date.now();
 
-  // Scan episodic directory
-  if (existsSync(episodicPath)) {
-    try {
-      const yearDirs = readdirSync(episodicPath);
-
-      for (const year of yearDirs) {
-        const yearPath = path.join(episodicPath, year);
-        const stats = statSync(yearPath);
-
-        if (!stats.isDirectory()) continue;
-
-        const files = readdirSync(yearPath).filter(f => f.endsWith('.json'));
-
-        for (const file of files) {
-          const filepath = path.join(yearPath, file);
-          try {
-            const content = readFileSync(filepath, 'utf-8');
-            const event = JSON.parse(content);
-
-            totalMemories++;
-
-            // Count by type
-            const type = event.type || 'unknown';
-            memoriesByType[type] = (memoriesByType[type] || 0) + 1;
-
-            // Count summaries
-            if (type === 'summary') {
-              conversationSummaries++;
-            }
-
-            // Track timestamps
-            if (event.timestamp) {
-              memoryTimestamps.push(event.timestamp);
-
-              // Recent tool invocations (last 24 hours)
-              const ageMs = Date.now() - new Date(event.timestamp).getTime();
-              if (type === 'tool_invocation' && ageMs < 86400000) {
-                recentToolInvocations++;
-              }
-
-              // Recent file operations (last 24 hours)
-              if ((type === 'file_read' || type === 'file_write') && ageMs < 86400000) {
-                recentFileOperations++;
-              }
-
-              // Update last capture
-              if (!lastCaptureTimestamp || event.timestamp > lastCaptureTimestamp) {
-                lastCaptureTimestamp = event.timestamp;
-              }
-            }
-          } catch (error) {
-            // Skip malformed files
-            continue;
-          }
-        }
+  for (const outcome of scanEpisodicMemoryRecords(profileName)) {
+    if (outcome.status === 'failed') {
+      if (/locked/i.test(outcome.error)) {
+        throw new Error(outcome.error);
       }
-    } catch (error) {
-      audit({
-        level: 'warn',
-        category: 'system',
-        event: 'memory_metrics_episodic_scan_failed',
-        details: { profile: profileName, error: (error as Error).message },
-        actor: 'system',
-      });
+      continue;
+    }
+
+    const event = outcome.record.event;
+    totalMemories++;
+
+    const type = event.type || 'unknown';
+    memoriesByType[type] = (memoriesByType[type] || 0) + 1;
+
+    if (type === 'summary') {
+      conversationSummaries++;
+    }
+
+    if (event.timestamp) {
+      memoryTimestamps.push(event.timestamp);
+
+      const tsMs = Date.parse(event.timestamp);
+      const ageMs = now - tsMs;
+      if (type === 'tool_invocation' && Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 86_400_000) {
+        recentToolInvocations++;
+      }
+
+      if ((type === 'file_read' || type === 'file_write') && Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 86_400_000) {
+        recentFileOperations++;
+      }
+
+      if (!lastCaptureTimestamp || event.timestamp > lastCaptureTimestamp) {
+        lastCaptureTimestamp = event.timestamp;
+      }
     }
   }
 
-  // Calculate vector index coverage
-  const indexedItems = (indexStatus as any).items ?? (indexStatus as any).count ?? 0;
+  const indexedItems = indexStatus.exists ? indexStatus.items : 0;
   const vectorIndexCoverage = indexStatus.exists && totalMemories > 0
     ? Math.round((indexedItems / totalMemories) * 100)
     : 0;
 
-  // Calculate memory growth rate (last 7 days)
-  const sevenDaysAgo = Date.now() - (7 * 86400000);
+  const sevenDaysAgo = now - (7 * 86_400_000);
   const recentMemories = memoryTimestamps.filter(ts => {
-    try {
-      return new Date(ts).getTime() > sevenDaysAgo;
-    } catch {
-      return false;
-    }
+    const tsMs = Date.parse(ts);
+    return Number.isFinite(tsMs) && tsMs > sevenDaysAgo;
   });
-  const memoryGrowthRate = Math.round(recentMemories.length / 7 * 10) / 10; // Per day
+  const memoryGrowthRate = Math.round((recentMemories.length / 7) * 10) / 10;
 
-  const computationTimeMs = Date.now() - startTime;
-
-  const metrics: MemoryMetrics = {
+  return {
     totalMemories,
     memoriesByType,
     vectorIndexCoverage,
@@ -178,82 +155,155 @@ export async function computeMemoryMetrics(
     recentFileOperations,
     memoryGrowthRate,
     lastUpdated: new Date().toISOString(),
-    computationTimeMs,
+    computationTimeMs: Date.now() - startTime,
   };
-
-  return metrics;
 }
 
 /**
- * B2: Write metrics to cache file (async, non-blocking)
+ * Compute memory metrics for a user profile using the canonical episodic
+ * scanner and vector index status owner. Concurrent in-flight calls for the
+ * same profile coalesce onto one computation.
  */
+export async function computeMemoryMetrics(profileName: string): Promise<MemoryMetrics>;
+export async function computeMemoryMetrics(
+  profilePaths: ProfilePaths,
+  profileName: string,
+): Promise<MemoryMetrics>;
+export async function computeMemoryMetrics(
+  profilePathsOrName: ProfilePaths | string,
+  maybeProfileName?: string,
+): Promise<MemoryMetrics> {
+  const rawName = typeof profilePathsOrName === 'string' ? profilePathsOrName : maybeProfileName ?? '';
+  const profileName = assertProfileMetricsReady(rawName);
+
+  const existing = inFlightComputations.get(profileName);
+  if (existing) {
+    return existing;
+  }
+
+  const computation = Promise.resolve().then(() => runComputeMemoryMetrics(profileName));
+  inFlightComputations.set(profileName, computation);
+  try {
+    return await computation;
+  } finally {
+    if (inFlightComputations.get(profileName) === computation) {
+      inFlightComputations.delete(profileName);
+    }
+  }
+}
+
+/**
+ * Write metrics to state/memory-metrics.json through storageClient
+ * (atomic, encryption-aware, lock-enforcing, blocking fallback writes).
+ */
+export async function writeMetricsToCache(
+  profileName: string,
+  metrics: MemoryMetrics,
+): Promise<void>;
 export async function writeMetricsToCache(
   profilePaths: ProfilePaths,
   profileName: string,
-  metrics: MemoryMetrics
+  metrics: MemoryMetrics,
+): Promise<void>;
+export async function writeMetricsToCache(
+  profilePathsOrName: ProfilePaths | string,
+  profileNameOrMetrics: string | MemoryMetrics,
+  maybeMetrics?: MemoryMetrics,
 ): Promise<void> {
-  try {
-    const cacheFile = getCacheFilePath(profilePaths);
-    const cacheDir = path.dirname(cacheFile);
+  const rawName = typeof profilePathsOrName === 'string'
+    ? profilePathsOrName
+    : (profileNameOrMetrics as string);
+  const metrics = typeof profilePathsOrName === 'string'
+    ? (profileNameOrMetrics as MemoryMetrics)
+    : maybeMetrics!;
 
-    // Ensure state directory exists
-    await fs.mkdir(cacheDir, { recursive: true });
+  const profileName = assertProfileMetricsReady(rawName, { write: true });
+  const writeResult = storageClient.writeSync({
+    username: profileName,
+    category: 'state',
+    relativePath: CACHE_FILE_NAME,
+    data: JSON.stringify(metrics, null, 2),
+    encoding: 'utf8',
+  });
 
-    // Write cache file
-    await fs.writeFile(cacheFile, JSON.stringify(metrics, null, 2));
-
-    audit({
-      level: 'info',
-      category: 'system',
-      event: 'memory_metrics_cache_updated',
-      details: {
-        profile: profileName,
-        metrics,
-      },
-      actor: 'system',
-    });
-  } catch (error) {
+  if (!writeResult.success) {
     audit({
       level: 'warn',
       category: 'system',
       event: 'memory_metrics_cache_write_failed',
       details: {
         profile: profileName,
-        error: (error as Error).message,
+        error: writeResult.error || 'Unknown storage write error',
       },
       actor: 'system',
     });
+    throw new Error(writeResult.error || 'Failed to write memory metrics cache');
   }
+
+  audit({
+    level: 'info',
+    category: 'system',
+    event: 'memory_metrics_cache_updated',
+    details: {
+      profile: profileName,
+      metrics,
+    },
+    actor: 'system',
+  });
 }
 
 /**
- * B3: Read metrics from cache (stale-but-fast)
- * Returns cached metrics if available, otherwise computes fresh metrics
+ * Read metrics from state/memory-metrics.json through storageClient.
+ * Propagates locked-profile errors; returns null only on cache miss or corrupt cache.
  */
+export async function readMetricsFromCache(profileName: string): Promise<MemoryMetrics | null>;
 export async function readMetricsFromCache(
   profilePaths: ProfilePaths,
-  profileName: string
+  profileName: string,
+): Promise<MemoryMetrics | null>;
+export async function readMetricsFromCache(
+  profilePathsOrName: ProfilePaths | string,
+  maybeProfileName?: string,
 ): Promise<MemoryMetrics | null> {
-  const cacheFile = getCacheFilePath(profilePaths);
+  const rawName = typeof profilePathsOrName === 'string' ? profilePathsOrName : maybeProfileName ?? '';
+  const profileName = assertProfileMetricsReady(rawName);
+
+  const request = {
+    username: profileName,
+    category: 'state' as const,
+    relativePath: CACHE_FILE_NAME,
+  };
+  if (!storageClient.exists(request)) {
+    audit({
+      level: 'info',
+      category: 'system',
+      event: 'memory_metrics_cache_miss',
+      details: { profile: profileName, reason: 'cache_file_not_found' },
+      actor: 'system',
+    });
+    return null;
+  }
+
+  const readResult = storageClient.readSync({ ...request, encoding: 'utf8' });
+  if (!readResult.success || readResult.data === undefined) {
+    if (/locked/i.test(readResult.error || '')) {
+      throw new Error(readResult.error);
+    }
+    audit({
+      level: 'warn',
+      category: 'system',
+      event: 'memory_metrics_cache_read_failed',
+      details: {
+        profile: profileName,
+        error: readResult.error || 'Unknown storage read error',
+      },
+      actor: 'system',
+    });
+    return null;
+  }
 
   try {
-    const exists = fsSync.existsSync(cacheFile);
-    if (!exists) {
-      // Cache miss - return null to trigger fresh computation
-      audit({
-        level: 'info',
-        category: 'system',
-        event: 'memory_metrics_cache_miss',
-        details: { profile: profileName, reason: 'cache_file_not_found' },
-        actor: 'system',
-      });
-      return null;
-    }
-
-    const content = await fs.readFile(cacheFile, 'utf-8');
-    const metrics = JSON.parse(content) as MemoryMetrics;
-
-    return metrics;
+    return JSON.parse(String(readResult.data)) as MemoryMetrics;
   } catch (error) {
     audit({
       level: 'warn',
@@ -270,98 +320,111 @@ export async function readMetricsFromCache(
 }
 
 /**
- * B2: Update cache in background for a user
- * (Can be called from a background service or cron job)
+ * Recompute and persist the metrics cache for a profile.
+ * Propagates locked-profile and storage failures.
  */
 export async function updateMetricsCache(
   username: string,
-  options: { profilePaths?: ProfilePaths; profileName?: string } = {}
+  options: { profilePaths?: ProfilePaths; profileName?: string } = {},
 ): Promise<void> {
+  const profileName = options.profileName ?? username;
   try {
-    const profilePaths = options.profilePaths ?? getProfilePaths(username);
-    const profileName = options.profileName ?? path.basename(profilePaths.root);
-    const metrics = await computeMemoryMetrics(profilePaths, profileName);
-    await writeMetricsToCache(profilePaths, profileName, metrics);
+    const metrics = await computeMemoryMetrics(profileName);
+    await writeMetricsToCache(profileName, metrics);
   } catch (error) {
     audit({
       level: 'error',
       category: 'system',
       event: 'memory_metrics_cache_update_failed',
       details: {
-        profile: options.profileName ?? username,
+        profile: profileName,
         error: (error as Error).message,
       },
       actor: 'system',
     });
+    throw error;
   }
 }
 
 /**
- * B3: Get memory metrics with cache-first strategy
+ * Get memory metrics with cache-first strategy.
  * Returns cached metrics if fresh (< 5 minutes old), otherwise recomputes
+ * (coalescing concurrent in-flight computations per profile) and persists cache.
+ * Propagates locked-profile errors without caching or fabricating zeros.
  */
 export async function getMemoryMetrics(
   username: string,
-  options: MemoryMetricsOptions = {}
+  options: MemoryMetricsOptions = {},
 ): Promise<MemoryMetrics> {
-  const profilePaths = options.profilePaths ?? getProfilePaths(username);
-  const profileName = options.profileName ?? path.basename(profilePaths.root);
+  const profileName = assertProfileMetricsReady(options.profileName ?? username);
 
-  // Check cache first (unless forceFresh)
   if (!options.forceFresh) {
-    const cached = await readMetricsFromCache(profilePaths, profileName);
+    const cached = await readMetricsFromCache(profileName);
     if (cached) {
-      const cacheAge = Date.now() - new Date(cached.lastUpdated).getTime();
-
-      // Serve from cache if < 5 minutes old
-      if (cacheAge < CACHE_UPDATE_INTERVAL) {
+      const cacheAge = Date.now() - Date.parse(cached.lastUpdated);
+      if (Number.isFinite(cacheAge) && cacheAge >= 0 && cacheAge < CACHE_UPDATE_INTERVAL) {
         return cached;
       }
     }
   }
 
-  // Cache miss or stale - compute fresh metrics
-  const metrics = await computeMemoryMetrics(profilePaths, profileName);
+  const metrics = await computeMemoryMetrics(profileName);
 
-  // Update cache in background (fire-and-forget)
-  void writeMetricsToCache(profilePaths, profileName, metrics).catch(() => {});
+  try {
+    await writeMetricsToCache(profileName, metrics);
+  } catch (error) {
+    // Re-throw lock errors; tolerate read-only fallback cache-write refusal on reads
+    if (/locked/i.test((error as Error).message)) {
+      throw error;
+    }
+  }
 
   return metrics;
 }
 
 /**
- * Invalidate metrics cache for a user
- * (Call when memory changes significantly, e.g., bulk delete)
+ * Invalidate metrics cache for a user through storageClient.
  */
+export async function invalidateMetricsCache(profileName: string): Promise<void>;
 export async function invalidateMetricsCache(
   profilePaths: ProfilePaths,
-  profileName: string
+  profileName: string,
+): Promise<void>;
+export async function invalidateMetricsCache(
+  profilePathsOrName: ProfilePaths | string,
+  maybeProfileName?: string,
 ): Promise<void> {
-  const cacheFile = getCacheFilePath(profilePaths);
+  const rawName = typeof profilePathsOrName === 'string' ? profilePathsOrName : maybeProfileName ?? '';
+  const profileName = assertProfileMetricsReady(rawName, { write: true });
 
-  try {
-    await fs.unlink(cacheFile);
+  const result = await storageClient.delete({
+    username: profileName,
+    category: 'state',
+    relativePath: CACHE_FILE_NAME,
+  });
 
+  if (!result.success) {
     audit({
-      level: 'info',
+      level: 'warn',
       category: 'system',
-      event: 'memory_metrics_cache_invalidated',
-      details: { profile: profileName },
+      event: 'memory_metrics_cache_invalidation_failed',
+      details: {
+        profile: profileName,
+        error: result.error || 'Unknown storage delete error',
+      },
       actor: 'system',
     });
-  } catch (error) {
-    // File may not exist - that's fine
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      audit({
-        level: 'warn',
-        category: 'system',
-        event: 'memory_metrics_cache_invalidation_failed',
-        details: {
-          profile: profileName,
-          error: (error as Error).message,
-        },
-        actor: 'system',
-      });
+    if (/locked/i.test(result.error || '')) {
+      throw new Error(result.error);
     }
+    return;
   }
+
+  audit({
+    level: 'info',
+    category: 'system',
+    event: 'memory_metrics_cache_invalidated',
+    details: { profile: profileName },
+    actor: 'system',
+  });
 }

@@ -13,6 +13,8 @@ const manager = read('packages/core/src/voice-service-manager.ts')
 const voiceSettings = read('packages/core/src/api/handlers/voice-settings.ts')
 const voiceSettingsUi = read('apps/site/src/components/VoiceSettings.svelte')
 const kokoroServer = read('external/kokoro/kokoro_server.py')
+const whisperServer = read('external/whisper/whisper_server.py')
+const addonsHandler = read('packages/core/src/api/handlers/addons.ts')
 const stopLauncher = read('bin/stop-voice-server')
 
 for (const id of ['kokoro', 'whisper']) {
@@ -41,7 +43,6 @@ for (const file of agentMonitorOwners) {
 
 const voiceServerOwners = [
   'packages/core/src/voice-service-manager.ts',
-  'packages/core/src/api/handlers/whisper-server.ts',
   'packages/core/src/api/handlers/tts-service-routes.ts',
   'packages/cli/src/commands/voice-server.ts',
   'apps/site/src/components/ServerStatus.svelte',
@@ -97,6 +98,27 @@ assert.match(
   'Whisper CPU/CUDA selection must be editable for the installation owner',
 )
 assert.match(kokoroServer, /"device": processing_device/, 'Kokoro health must report its applied processing device')
+assert.doesNotMatch(kokoroServer, /server_defaults|\/synthesize-default/, 'Kokoro server must not retain retired server_defaults or /synthesize-default')
+assert.equal(fs.existsSync(path.join(ROOT, 'external/kokoro/server_defaults.py')), false, 'external/kokoro/server_defaults.py must remain removed')
+assert.doesNotMatch(whisperServer, /@app\.get\(["']\/config["']\)/, 'Whisper server must not expose retired GET /config endpoint')
+assert.match(addonsHandler, /isKokoroRuntimeInstalled/, 'addons handler must delegate Kokoro runtime checks to the canonical voice service manager')
+assert.doesNotMatch(addonsHandler, /server_defaults\.py/, 'addons handler must not check for retired server_defaults.py')
+
+const voiceTemplate = JSON.parse(read('etc/voice.json.template'))
+assert.equal(voiceTemplate.tts?.provider, 'kokoro', 'voice template must default tts.provider to kokoro')
+assert.equal(voiceTemplate.cache?.directory, '{PROFILE_DIR}/out/voice-cache', 'voice template cache directory must be profile-scoped')
+assert.deepEqual(voiceTemplate.stt?.whisper?.server, { useServer: true, autoStart: true }, 'voice template must include Whisper server preferences')
+assert.equal(voiceTemplate.stt?.whisper?.model, undefined, 'voice template must not carry machine-level Whisper model')
+assert.equal(voiceTemplate.stt?.whisper?.device, undefined, 'voice template must not carry machine-level Whisper device')
+assert.equal(voiceTemplate.stt?.whisper?.computeType, undefined, 'voice template must not carry machine-level Whisper computeType')
+
+const loggingConfig = JSON.parse(read('etc/logging.json'))
+assert.equal(loggingConfig.levels?.rvc, undefined, 'logging config must not retain retired rvc level')
+
+const installKokoro = read('bin/install-kokoro.sh')
+assert.doesNotMatch(installKokoro, /server_defaults\.py/, 'Kokoro installer must not check for retired server_defaults.py')
+assert.match(installKokoro, /pip uninstall -y onnxruntime onnxruntime-gpu/, 'Kokoro installer must uninstall conflicting onnxruntime packages before device install')
+assert.doesNotMatch(bootLauncher, /--background/, 'bin/start-services must not retain the dead --background flag')
 assert.match(launcher, /voice-server start --all --boot/, 'the voice launcher must use the standalone voice server command')
 assert.doesNotMatch(launcher, /default-user\.txt|profile path|mh" agent/, 'the voice launcher must not resolve a user or call Agent Monitor')
 assert.match(bootLauncher, /start_task voice-server/, 'system startup must launch the independent voice server owner')

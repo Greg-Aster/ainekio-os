@@ -1,18 +1,20 @@
-import fs from 'node:fs';
-import { getProfilePaths } from '../path-builder.js';
+import { storageClient } from '../storage-client.js';
 import {
   enqueueEnvironmentAction,
   getLatestEnvironmentObservation,
+  prepareEnvironmentCommand,
+  resolveEnvironmentSessionId,
+  summarizeEnvironmentBridgeState,
 } from '../environment-interface/store.js';
 import {
   combineRobotSpeechWavChunks,
   discardRobotSpeech,
+  scaleRobotSpeechVolume,
   stageRobotSpeech,
 } from './robot-audio.js';
 import { ROBOT_SPEECH_CHUNK_POLICY } from './speech-chunks.js';
 import { createKokoroTTSService } from '../tts.js';
 import type { EnvironmentAction } from '../environment-interface/types.js';
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
 
 export interface SpeechOutputSettings {
   provider: string;
@@ -57,6 +59,7 @@ interface KokoroRobotSpeechOptions {
   username: string;
   text: string;
   requestId: string;
+  mode?: 'conversation' | 'inner';
   signal?: AbortSignal;
   voice?: string;
   voiceId?: string;
@@ -66,13 +69,30 @@ interface KokoroRobotSpeechOptions {
 }
 
 function readVoiceConfig(username: string): Record<string, any> {
-  const voiceConfig = getProfilePaths(username).voiceConfig;
-  if (!fs.existsSync(voiceConfig)) return {};
+  const read = storageClient.readSync({
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'voice.json',
+    username,
+    encoding: 'utf8',
+  });
+  if (!read.success) {
+    if (read.error?.startsWith('File not found:')) {
+      return {};
+    }
+    throw new Error(`Voice configuration unavailable for ${username}: ${read.error || 'Unknown storage error'}`);
+  }
   try {
-    return JSON.parse(fs.readFileSync(voiceConfig, 'utf8')) as Record<string, any>;
+    const parsed = JSON.parse(String(read.data ?? ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Expected a configuration object');
+    }
+    return parsed as Record<string, any>;
   } catch (error) {
-    console.warn(`[robot-speech] Failed to load voice config for ${username}:`, error);
-    return {};
+    throw new Error(
+      `Invalid voice configuration for ${username}: ${(error as Error).message}`,
+      { cause: error },
+    );
   }
 }
 
@@ -83,6 +103,20 @@ export function getSpeechOutputSettings(username: string): SpeechOutputSettings 
     outputTarget: config.tts?.outputTarget === 'robot' ? 'robot' : 'local',
     speechDisabled: config.tts?.speechDisabled === true,
   };
+}
+
+async function assertRobotSpeechEnabled(username: string): Promise<void> {
+  const { getSpeechOutputSettings: readCurrentSettings } = await import('./robot-speech.js');
+  const settings = readCurrentSettings(username);
+  if (settings.speechDisabled) {
+    throw new DOMException('Speech is disabled by the main chat speaker control', 'AbortError');
+  }
+  if (settings.outputTarget !== 'robot') {
+    throw new DOMException('Speech output target is no longer set to robot', 'AbortError');
+  }
+  if (settings.provider !== 'kokoro') {
+    throw new Error('Robot speech currently requires Kokoro');
+  }
 }
 
 export function getRobotSpeakerSession(): string | undefined {
@@ -129,9 +163,18 @@ export function normalizeRobotSpeechText(text: string): string {
 export async function* prepareRobotSpeechChunks(
   options: KokoroRobotSpeechOptions,
 ): AsyncGenerator<{ action: Partial<EnvironmentAction>; index: number; totalChunks: number }> {
+  await assertRobotSpeechEnabled(options.username);
   const text = normalizeRobotSpeechText(options.text);
   if (!text) throw new Error('Robot speech contains no speakable text');
-  const sessionId = options.sessionId || getRobotSpeakerSession();
+  const verifiedBridgeSessionId = resolveEnvironmentSessionId(options.sessionId, {
+    fallbackToConnected: false,
+    requireConnected: true,
+  });
+  const sessionId = verifiedBridgeSessionId || (() => {
+    const speakerSessionId = getRobotSpeakerSession();
+    const hasBridgeState = summarizeEnvironmentBridgeState().sessions.length > 0 || Boolean(speakerSessionId);
+    return speakerSessionId || (!hasBridgeState && typeof options.sessionId === 'string' ? options.sessionId.trim() : '');
+  })();
   if (!sessionId) throw new Error('The Environment Bridge robot speaker is not ready');
   const service = createKokoroTTSService(options.username);
   const robotVolumePercent = getRobotVolumePercent(options.username);
@@ -142,30 +185,81 @@ export async function* prepareRobotSpeechChunks(
     chunkPolicy: ROBOT_SPEECH_CHUNK_POLICY,
   })) {
     options.signal?.throwIfAborted();
-    const artifact = stageRobotSpeech(combineRobotSpeechWavChunks([chunk.audio], robotVolumePercent));
+    await assertRobotSpeechEnabled(options.username);
+    const rawAudio = combineRobotSpeechWavChunks([chunk.audio]);
+    const leveledAudio = robotVolumePercent === undefined
+      ? rawAudio
+      : { pcm: scaleRobotSpeechVolume(rawAudio.pcm, robotVolumePercent), durationMs: rawAudio.durationMs };
+    const artifact = stageRobotSpeech(leveledAudio);
     count++;
     yield { action: { type: 'speak', sessionId, speechArtifactId: artifact.id,
       speechDurationMs: artifact.durationMs, metadata: { owner: 'tts-out',
         speechRequestId: options.requestId, speechChunkIndex: chunk.index, speechChunkCount: chunk.total,
+        ...(options.mode ? { speechMode: options.mode } : {}),
         ...(count === 1 ? { speechText: text.slice(0, 2000) } : {}) } },
       index: chunk.index, totalChunks: chunk.total };
   }
   if (!count) throw new Error('Kokoro returned no robot audio');
 }
 
-/** Finite Coordinator work; each chunk uses the same checkpointed playback owner. */
+/** Finite Coordinator work; each synthesized chunk commits durably under its parent execution or falls back to direct Bridge admission. */
 export async function runRobotSpeechWork(
-  input: KokoroRobotSpeechOptions & { graph: SvelteFlowGraph; generation?: number },
+  input: KokoroRobotSpeechOptions & { generation?: number },
   username: string,
   signal: AbortSignal,
 ): Promise<{ actionId: string; actionIds: string[] }> {
-  const { runGraph, requireGraphNodeOutput } = await import('../graph-runtime.js');
+  await assertRobotSpeechEnabled(username);
+  const { admitDurableChildDispatch } = await import('../durable-execution/runtime.js');
   const actionIds: string[] = [];
   for await (const prepared of prepareRobotSpeechChunks({ ...input, username, signal })) {
-    const result = await runGraph({ graph: input.graph, signal,
-      context: { username, userId: username, preparedRobotSpeech: prepared, ttsGeneration: input.generation } });
-    if (result.status !== 'completed') throw result.error ?? new Error('Robot speech admission did not complete');
-    actionIds.push(requireGraphNodeOutput(result, 'robot_speech_delivery').actionId);
+    let artifactCommitted = false;
+    try {
+      signal.throwIfAborted();
+      await assertRobotSpeechEnabled(username);
+      const durable = await admitDurableChildDispatch(
+        username,
+        `speech-chunk:${prepared.index}`,
+        () => {
+          const command = prepareEnvironmentCommand(prepared.action, {
+            allowedActions: ['speak'],
+            username,
+            source: 'system',
+            correlationId: input.requestId,
+            idempotencyKey: `tts-work:${input.requestId}:${prepared.index}`,
+          });
+          return { actionId: String(command.input.id), payload: command };
+        },
+        {
+          onCommitted: () => {
+            artifactCommitted = true;
+          },
+        },
+      );
+      if (durable.admitted) {
+        if (durable.reused && prepared.action.speechArtifactId) {
+          discardRobotSpeech(prepared.action.speechArtifactId);
+        }
+        actionIds.push(durable.actionId!);
+      } else {
+        const action = enqueueEnvironmentAction(prepared.action, {
+          allowedActions: ['speak'],
+          username,
+          source: 'system',
+          correlationId: input.requestId,
+          idempotencyKey: `tts-work:${input.requestId}:${prepared.index}`,
+        });
+        if (action.status === 'cancelled') {
+          throw new DOMException(action.result?.message || 'Robot speech was cancelled', 'AbortError');
+        }
+        artifactCommitted = true;
+        actionIds.push(action.id);
+      }
+    } catch (error) {
+      if (!artifactCommitted && prepared.action.speechArtifactId) {
+        discardRobotSpeech(prepared.action.speechArtifactId);
+      }
+      throw error;
+    }
   }
   return { actionId: actionIds[0]!, actionIds };
 }
@@ -179,6 +273,9 @@ export async function renderRobotSpeech(options: KokoroRobotSpeechOptions): Prom
         allowedActions: ['speak'], username: options.username, source: 'system',
         correlationId: options.requestId, idempotencyKey: `tts-render:${options.requestId}:${prepared.index}`,
       });
+      if (action.status === 'cancelled') {
+        throw new DOMException(action.result?.message || 'Robot speech was cancelled', 'AbortError');
+      }
       actionId ||= action.id;
       totalChunks = prepared.totalChunks;
     } catch (error) {

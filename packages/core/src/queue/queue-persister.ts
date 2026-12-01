@@ -33,19 +33,61 @@ export function createPersistedState(state: QueueState): PersistedQueueState {
 
 let ledger: Database.Database | undefined;
 
+export function closeQueueDatabase(): void {
+  if (!ledger) return;
+  try {
+    ledger.close();
+  } finally {
+    ledger = undefined;
+  }
+}
+
 function database(): Database.Database {
   if (ledger) return ledger;
   ensureStateDir();
   const db = new Database(WORK_FILE);
-  fs.chmodSync(WORK_FILE, 0o600);
-  db.pragma('journal_mode = WAL');
-  // WAL retains committed work across application crashes without a disk
-  // sync per lifecycle transition. Power loss may roll back recent commits.
-  db.pragma('synchronous = NORMAL');
-  db.exec(`CREATE TABLE IF NOT EXISTS work_items (id TEXT PRIMARY KEY, document TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS work_state (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL);`);
-  ledger = db;
-  return db;
+  try {
+    fs.chmodSync(WORK_FILE, 0o600);
+    db.pragma('journal_mode = WAL');
+    // WAL retains committed work across application crashes without a disk
+    // sync per lifecycle transition. Power loss may roll back recent commits.
+    db.pragma('synchronous = NORMAL');
+    db.pragma('busy_timeout = 5000');
+    db.exec(`CREATE TABLE IF NOT EXISTS work_items (
+        id TEXT PRIMARY KEY,
+        document TEXT NOT NULL,
+        handler TEXT,
+        state TEXT,
+        created_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS work_state (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL);`);
+    db.transaction(() => {
+      const columns = db.pragma('table_info(work_items)') as Array<{ name: string }>;
+      const columnNames = new Set(columns.map(column => column.name));
+      let addedColumn = false;
+      for (const column of ['handler', 'state', 'created_at'] as const) {
+        if (!columnNames.has(column)) {
+          db.exec(`ALTER TABLE work_items ADD COLUMN ${column} TEXT`);
+          addedColumn = true;
+        }
+      }
+      if (addedColumn) {
+        db.exec(`UPDATE work_items SET
+          handler = CASE WHEN json_valid(document) THEN json_extract(document, '$.handler') END,
+          state = CASE WHEN json_valid(document) THEN json_extract(document, '$.state') END,
+          created_at = CASE WHEN json_valid(document) THEN json_extract(document, '$.createdAt') END
+          WHERE handler IS NULL AND state IS NULL AND created_at IS NULL`);
+      }
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_work_items_handler_state ON work_items(handler, state);
+        CREATE INDEX IF NOT EXISTS idx_work_items_state_created ON work_items(state, created_at);
+        CREATE INDEX IF NOT EXISTS idx_work_items_created_at ON work_items(created_at);`);
+    }).immediate();
+    ledger = db;
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 /** One atomic ledger commit; unchanged task payloads do not get written again. */
@@ -54,16 +96,32 @@ export function saveQueueState(state: PersistedQueueState, changedTaskIds?: Read
   const { items = [], history = [], durableReceipts = [], ...metadata } = state;
   const tasks = new Map([...items, ...history, ...durableReceipts].map(task => [task.id, task]));
   const changed = [...tasks].filter(([id]) => !changedTaskIds || changedTaskIds.has(id))
-    .map(([id, task]) => [id, JSON.stringify(task)] as const);
+    .map(([id, task]) => [
+      id,
+      JSON.stringify(task),
+      typeof task.handler === 'string' ? task.handler : null,
+      typeof task.state === 'string' ? task.state : null,
+      typeof task.createdAt === 'string' ? task.createdAt : null,
+    ] as const);
   const document = JSON.stringify({ ...metadata, version: STATE_VERSION,
     items: items.map(task => task.id), history: history.map(task => task.id),
     durableReceipts: durableReceipts.map(task => task.id) });
   try {
     db.transaction(() => {
       const previous = db.prepare('SELECT id FROM work_items').all() as Array<{ id: string }>;
-      const put = db.prepare('INSERT INTO work_items VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET document=excluded.document WHERE work_items.document <> excluded.document');
+      const put = db.prepare(`INSERT INTO work_items (id, document, handler, state, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          document = excluded.document,
+          handler = excluded.handler,
+          state = excluded.state,
+          created_at = excluded.created_at
+        WHERE work_items.document <> excluded.document
+           OR work_items.handler IS NOT excluded.handler
+           OR work_items.state IS NOT excluded.state
+           OR work_items.created_at IS NOT excluded.created_at`);
       const remove = db.prepare('DELETE FROM work_items WHERE id=?');
-      for (const [id, value] of changed) put.run(id, value);
+      for (const [id, value, handler, taskState, createdAt] of changed) put.run(id, value, handler, taskState, createdAt);
       for (const { id } of previous) if (!tasks.has(id)) remove.run(id);
       db.prepare('INSERT INTO work_state VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET document=excluded.document').run(document);
     }).immediate();
@@ -112,13 +170,13 @@ export function readAgentWorkStats(agentId: string): {
   if (!db) return empty;
   const row = db.prepare(`SELECT
     COUNT(*) AS totalRuns,
-    COUNT(CASE WHEN json_extract(document, '$.state') = 'completed' THEN 1 END) AS successfulRuns,
-    COUNT(CASE WHEN json_extract(document, '$.state') = 'failed' THEN 1 END) AS failedRuns,
-    COUNT(CASE WHEN json_extract(document, '$.state') = 'cancelled' THEN 1 END) AS cancelledRuns,
+    COUNT(CASE WHEN COALESCE(state, json_extract(document, '$.state')) = 'completed' THEN 1 END) AS successfulRuns,
+    COUNT(CASE WHEN COALESCE(state, json_extract(document, '$.state')) = 'failed' THEN 1 END) AS failedRuns,
+    COUNT(CASE WHEN COALESCE(state, json_extract(document, '$.state')) = 'cancelled' THEN 1 END) AS cancelledRuns,
     MAX(json_extract(document, '$.startedAt')) AS lastRun
     FROM work_items WHERE COALESCE(json_extract(document, '$.metadata.monitorAgentId'),
-      json_extract(document, '$.input.agentId'), CASE WHEN json_extract(document, '$.handler') LIKE 'agent.%'
-        THEN SUBSTR(json_extract(document, '$.handler'), 7) END) = ?
+      json_extract(document, '$.input.agentId'), CASE WHEN COALESCE(handler, json_extract(document, '$.handler')) LIKE 'agent.%'
+        THEN SUBSTR(COALESCE(handler, json_extract(document, '$.handler')), 7) END) = ?
       AND json_extract(document, '$.startedAt') IS NOT NULL`).get(agentId) as {
       totalRuns: number; successfulRuns: number; failedRuns: number; cancelledRuns: number; lastRun: string | null;
     };

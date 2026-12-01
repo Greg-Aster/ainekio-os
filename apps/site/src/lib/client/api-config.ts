@@ -4,15 +4,6 @@
  * Profile sync has its own server selection, independent of UI transport.
  */
 
-// Default servers for explicit profile sync.
-// Local web/API calls remain same-origin; remote sync requires user input.
-const DEFAULT_SERVERS = {
-  local: ''
-};
-
-// Cache for server URL (avoid async calls on every request)
-let cachedServerUrl: string | null = null;
-
 declare const __METAHUMAN_STATIC_UI__: boolean | undefined;
 const BACKEND_STORAGE_KEY = 'mh_backend_url';
 
@@ -28,17 +19,12 @@ export function setBackendUrl(url: string): void {
 }
 
 /**
- * Check if running in React Native WebView
- * React Native WebView injects window.ReactNativeWebView
- * Also detect by checking if we're loading from localhost:4322 (mobile server)
+ * Check if running in React Native WebView.
+ * React Native WebView injects window.ReactNativeWebView when the native bridge is attached.
  */
 export function isReactNativeWebView(): boolean {
   if (typeof window === 'undefined') return false;
-  // React Native WebView injects this global
-  if ((window as any).ReactNativeWebView) return true;
-  // Also check URL - React Native loads from http://127.0.0.1:4322
-  if (window.location?.origin?.includes('127.0.0.1:4322')) return true;
-  return false;
+  return Boolean((window as any).ReactNativeWebView);
 }
 
 /**
@@ -57,35 +43,15 @@ export function isMobileApp(): boolean {
  */
 export function getApiBaseUrl(): string {
   if (isHostedUi() && typeof window !== 'undefined') {
-    return localStorage.getItem(BACKEND_STORAGE_KEY) || '';
+    const stored = localStorage.getItem(BACKEND_STORAGE_KEY);
+    if (!stored) return '';
+    try {
+      return normalizeUrl(stored);
+    } catch {
+      return '';
+    }
   }
   return '';
-}
-
-/**
- * Get the sync server URL for explicit sync operations ONLY
- * This is the ONLY place remote server should be used
- */
-export function getSyncServerUrl(): string {
-  return cachedServerUrl || DEFAULT_SERVERS.local;
-}
-
-/**
- * Get the base URL for API calls (async version)
- *
- * Uses the same transport destination as the synchronous owner.
- */
-export async function getApiBaseUrlAsync(): Promise<string> {
-  return getApiBaseUrl();
-}
-
-/**
- * Set the server URL
- * @param url - The server URL to use
- */
-export async function setServerUrl(url: string): Promise<void> {
-  cachedServerUrl = url;
-  console.log('[api-config] Server URL updated:', url);
 }
 
 /**
@@ -110,6 +76,7 @@ export function apiUrl(path: string): string {
 
 function shouldReportAuthFailure(path: string): boolean {
   return ![
+    '/api/auth/me',
     '/api/auth/login',
     '/api/auth/register',
     '/api/auth/guest',
@@ -157,12 +124,26 @@ function actionLabel(path: string, method: string): string {
 
 async function reportAuthFailure(path: string, response: Response): Promise<void> {
   if (typeof window === 'undefined' || !shouldReportAuthFailure(path)) return;
+  if (response.headers?.get('x-auth-failure-reason')?.trim().toLowerCase() === 'invalid-password') {
+    return;
+  }
 
   let payload: unknown;
   try {
     payload = await response.clone().json();
   } catch {
     payload = undefined;
+  }
+
+  if (
+    payload
+    && typeof payload === 'object'
+    && (
+      (payload as { sessionExpired?: unknown }).sessionExpired === false
+      || (payload as { code?: unknown }).code === 'INVALID_PASSWORD'
+    )
+  ) {
+    return;
   }
 
   window.dispatchEvent(new CustomEvent('mh:api-auth-failure', {
@@ -197,10 +178,11 @@ function reportAction(detail: {
  * @returns Fetch response
  */
 export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
-  const url = apiUrl(path);
+  const apiBaseUrl = path.startsWith('/api/') ? getApiBaseUrl() : '';
+  const url = apiBaseUrl ? `${apiBaseUrl}${path}` : path;
   const options: RequestInit = {
     ...init,
-    credentials: init?.credentials ?? (getApiBaseUrl() ? 'include' : 'same-origin'),
+    credentials: init?.credentials ?? (apiBaseUrl ? 'include' : 'same-origin'),
   };
   const method = options.method || 'GET';
   const shouldReport = shouldReportAction(path, method);
@@ -260,16 +242,24 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
  * @returns EventSource instance
  */
 export function apiEventSource(path: string): EventSource {
-  return new EventSource(apiUrl(path), { withCredentials: Boolean(getApiBaseUrl()) });
+  const useHostedCredentials = path.startsWith('/api/') && Boolean(getApiBaseUrl());
+  return new EventSource(apiUrl(path), { withCredentials: useHostedCredentials });
 }
 
-/** Normalize a server URL, preserving explicit HTTP for local servers. */
+/** Normalize a server URL to its origin, preserving explicit HTTP for local servers. */
 export function normalizeUrl(url: string): string {
   if (!url.trim()) return '';
   const input = url.trim();
-  const normalized = new URL(/^https?:/i.test(input) ? input : `https://${input}`);
+  const hasExplicitScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(input) || /^https?:/i.test(input);
+  const normalized = new URL(hasExplicitScheme ? input : `https://${input}`);
   if (normalized.protocol !== 'http:' && normalized.protocol !== 'https:') {
     throw new Error('Server URL must use http or https');
   }
-  return normalized.toString().replace(/\/+$/, '');
+  if (normalized.username || normalized.password) {
+    throw new Error('Server URL must not contain embedded credentials');
+  }
+  normalized.pathname = '';
+  normalized.search = '';
+  normalized.hash = '';
+  return normalized.origin;
 }

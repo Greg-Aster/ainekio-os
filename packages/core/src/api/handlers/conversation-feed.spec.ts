@@ -113,10 +113,22 @@ test('Stream Writer commits one live reply, relays through the existing feed and
 });
 
 test('live feed preserves authenticated profile isolation, selected view and listener lifecycle across reconnect', async () => {
-  const unauthenticated = await stream(user.username, 'conversation', false);
-  assert.equal(packet((await unauthenticated.iterator.next()).value!).type, 'error');
-  assert.equal((await unauthenticated.iterator.next()).done, true);
+  const unauthenticated = await handleBufferStream({
+    query: { mode: 'conversation' },
+    user: { ...user, isAuthenticated: false },
+  } as any);
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(unauthenticated.stream, undefined);
   assert.equal(listeners.size, 0);
+
+  const guest = await handleBufferStream({
+    query: { mode: 'conversation' },
+    user: { ...user, username: 'guest', role: 'guest', isAuthenticated: true },
+  } as any);
+  assert.equal(guest.status, 403);
+  assert.equal(guest.stream, undefined);
+  assert.equal(listeners.size, 0);
+
   for (let reconnect = 0; reconnect < 2; reconnect++) {
     const feed = await stream();
     await feed.iterator.next();

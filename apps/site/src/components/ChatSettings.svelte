@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { readable, type Readable } from 'svelte/store';
   import { apiFetch } from '../lib/client/api-config';
+  import { policyStore } from '../stores/security-policy';
+  import { currentUserStore } from '../stores/navigation';
 
   type ChatSettings = {
     conversationBufferLimit: number;
@@ -10,11 +13,29 @@
     unifiedConsciousness: boolean;
   };
 
+  function optionalStore<T>(store: Readable<T> | undefined): Readable<T | null> {
+    return store ?? (typeof readable === 'function' ? readable(null) : { subscribe: () => () => {} });
+  }
+
+  const safePolicyStore = optionalStore(typeof policyStore !== 'undefined' ? policyStore : undefined);
+  const safeCurrentUserStore = optionalStore(typeof currentUserStore !== 'undefined' ? currentUserStore : undefined);
+
+  let isReadOnly = false;
+  $: {
+    const role = (typeof $safePolicyStore !== 'undefined' ? $safePolicyStore?.role : undefined)
+      ?? (typeof $safeCurrentUserStore !== 'undefined' ? $safeCurrentUserStore?.role : undefined);
+    isReadOnly = role === 'guest' || role === 'anonymous';
+  }
+
   let settings: ChatSettings | null = null;
   let scope: { scope: 'user' | 'global'; hasUserOverride: boolean } | null = null;
   let loading = true;
+  let inFlightSaves = 0;
   let saving = false;
+  let mutationSeq = 0;
+  let latestAppliedSeq = 0;
   let presetEdits: Set<keyof ChatSettings> | null = null;
+  let presetSavedEdits: Set<keyof ChatSettings> | null = null;
   let error = '';
 
   onMount(async () => {
@@ -26,8 +47,8 @@
       loading = true;
       error = '';
       const res = await apiFetch('/api/chat-settings');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load chat settings');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to load chat settings (${res.status})`);
       settings = data.settings;
       scope = data.scope;
     } catch (cause) {
@@ -38,31 +59,52 @@
     }
   }
 
-  async function saveSettings(key: keyof ChatSettings) {
-    presetEdits?.add(key);
+  async function submitUpdates(updates: Partial<ChatSettings>) {
+    const seq = ++mutationSeq;
+    inFlightSaves += 1;
+    saving = inFlightSaves > 0;
+    error = '';
     try {
-      saving = true;
-      error = '';
       const res = await apiFetch('/api/chat-settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ updates: { [key]: settings![key] } }),
+        body: JSON.stringify({ updates }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to save settings');
-      scope = data.scope;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to save settings (${res.status})`);
+      if (seq >= latestAppliedSeq) {
+        latestAppliedSeq = seq;
+        if (data.scope) scope = data.scope;
+        error = '';
+      }
     } catch (cause) {
       console.error('Failed to save settings:', cause);
-      error = (cause as Error).message;
+      if (seq >= latestAppliedSeq) {
+        latestAppliedSeq = seq;
+        error = (cause as Error).message;
+      }
     } finally {
-      saving = false;
+      inFlightSaves = Math.max(0, inFlightSaves - 1);
+      saving = inFlightSaves > 0;
     }
   }
 
+  async function saveSettings(key: keyof ChatSettings) {
+    if (isReadOnly || !settings) return;
+    presetEdits?.add(key);
+    presetSavedEdits?.add(key);
+    await submitUpdates({ [key]: settings[key] });
+  }
+
   async function applyPreset(presetName: string) {
+    if (isReadOnly || presetEdits !== null) return;
+    const seq = ++mutationSeq;
     const edits = new Set<keyof ChatSettings>();
+    const savedEdits = new Set<keyof ChatSettings>();
+    let reconcileUpdates: Partial<ChatSettings> | null = null;
     try {
       presetEdits = edits;
+      presetSavedEdits = savedEdits;
       error = '';
       const res = await apiFetch('/api/chat-settings', {
         method: 'POST',
@@ -70,18 +112,38 @@
         body: JSON.stringify({ preset: presetName }),
       });
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to apply preset');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to apply preset (${res.status})`);
+      if (!data.settings || typeof data.settings !== 'object') {
+        throw new Error('Failed to apply preset');
+      }
       settings = {
         ...data.settings,
         ...Object.fromEntries([...edits].map(key => [key, settings![key]])),
       };
-      scope = data.scope;
+      if (seq >= latestAppliedSeq) {
+        latestAppliedSeq = seq;
+        if (data.scope) scope = data.scope;
+        error = '';
+      }
+      if (savedEdits.size > 0) {
+        reconcileUpdates = Object.fromEntries(
+          [...savedEdits].map(key => [key, settings![key]]),
+        ) as Partial<ChatSettings>;
+      }
     } catch (cause) {
       console.error('Failed to apply preset:', cause);
-      error = (cause as Error).message;
+      if (seq >= latestAppliedSeq) {
+        latestAppliedSeq = seq;
+        error = (cause as Error).message;
+      }
     } finally {
       presetEdits = null;
+      presetSavedEdits = null;
+    }
+
+    if (reconcileUpdates) {
+      await submitUpdates(reconcileUpdates);
     }
   }
 </script>
@@ -99,6 +161,12 @@
   {#if loading}
     <p class="text-gray-500 text-sm italic">Loading settings...</p>
   {:else if settings}
+    {#if isReadOnly}
+      <div class="mb-4 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200" role="status">
+        Guest sessions are read-only. Chat settings cannot be modified.
+      </div>
+    {/if}
+
     <div class="bg-white/5 rounded-md p-3 mb-4">
       <p class="my-1 text-sm">
         <strong>Scope:</strong> {scope?.scope === 'user' ? 'User-specific' : 'Global'}
@@ -120,28 +188,28 @@
         <button
           class="preset-btn"
           on:click={() => applyPreset('focused')}
-          disabled={presetEdits !== null}
+          disabled={isReadOnly || presetEdits !== null}
         >
           🎯 Focused
         </button>
         <button
           class="preset-btn"
           on:click={() => applyPreset('balanced')}
-          disabled={presetEdits !== null}
+          disabled={isReadOnly || presetEdits !== null}
         >
           ⚖️ Balanced
         </button>
         <button
           class="preset-btn"
           on:click={() => applyPreset('immersive')}
-          disabled={presetEdits !== null}
+          disabled={isReadOnly || presetEdits !== null}
         >
           🌊 Immersive
         </button>
         <button
           class="preset-btn"
           on:click={() => applyPreset('minimal')}
-          disabled={presetEdits !== null}
+          disabled={isReadOnly || presetEdits !== null}
         >
           ✨ Minimal
         </button>
@@ -158,7 +226,7 @@
           Conversation Buffer Messages: {settings.conversationBufferLimit}
           <span class="block text-xs text-gray-500 font-normal mt-0.5">Maximum spoken conversation messages to retain</span>
         </label>
-        <input id="conversation-buffer-limit" type="range" min="5" max="500" step="5" bind:value={settings.conversationBufferLimit} on:input={() => presetEdits?.add('conversationBufferLimit')} on:change={() => saveSettings('conversationBufferLimit')} class="range-slider" />
+        <input id="conversation-buffer-limit" type="range" min="5" max="500" step="5" bind:value={settings.conversationBufferLimit} disabled={isReadOnly} on:input={() => presetEdits?.add('conversationBufferLimit')} on:change={() => saveSettings('conversationBufferLimit')} class="range-slider" />
       </div>
 
       <!-- Inner Buffer Limit -->
@@ -167,7 +235,7 @@
           Inner Buffer Messages: {settings.innerBufferLimit}
           <span class="block text-xs text-gray-500 font-normal mt-0.5">Maximum unvoiced thoughts and generated inner dialogue to retain</span>
         </label>
-        <input id="inner-buffer-limit" type="range" min="20" max="500" step="10" bind:value={settings.innerBufferLimit} on:input={() => presetEdits?.add('innerBufferLimit')} on:change={() => saveSettings('innerBufferLimit')} class="range-slider" />
+        <input id="inner-buffer-limit" type="range" min="20" max="500" step="10" bind:value={settings.innerBufferLimit} disabled={isReadOnly} on:input={() => presetEdits?.add('innerBufferLimit')} on:change={() => saveSettings('innerBufferLimit')} class="range-slider" />
       </div>
 
       <!-- System Buffer Limit -->
@@ -176,7 +244,7 @@
           System Buffer Messages: {settings.systemBufferLimit}
           <span class="block text-xs text-gray-500 font-normal mt-0.5">Maximum durable system events to retain</span>
         </label>
-        <input id="system-buffer-limit" type="range" min="20" max="500" step="10" bind:value={settings.systemBufferLimit} on:input={() => presetEdits?.add('systemBufferLimit')} on:change={() => saveSettings('systemBufferLimit')} class="range-slider" />
+        <input id="system-buffer-limit" type="range" min="20" max="500" step="10" bind:value={settings.systemBufferLimit} disabled={isReadOnly} on:input={() => presetEdits?.add('systemBufferLimit')} on:change={() => saveSettings('systemBufferLimit')} class="range-slider" />
       </div>
 
       <!-- Robot Buffer Limit -->
@@ -185,7 +253,7 @@
           Robot Buffer Messages: {settings.robotBufferLimit}
           <span class="block text-xs text-gray-500 font-normal mt-0.5">Maximum outbound robot bridge records to retain</span>
         </label>
-        <input id="robot-buffer-limit" type="range" min="20" max="500" step="10" bind:value={settings.robotBufferLimit} on:input={() => presetEdits?.add('robotBufferLimit')} on:change={() => saveSettings('robotBufferLimit')} class="range-slider" />
+        <input id="robot-buffer-limit" type="range" min="20" max="500" step="10" bind:value={settings.robotBufferLimit} disabled={isReadOnly} on:input={() => presetEdits?.add('robotBufferLimit')} on:change={() => saveSettings('robotBufferLimit')} class="range-slider" />
       </div>
 
       <!-- Consciousness Settings -->
@@ -194,7 +262,7 @@
       <!-- Unified Consciousness -->
       <div class="setting-group">
         <label class="consciousness-toggle">
-          <input type="checkbox" bind:checked={settings.unifiedConsciousness} on:change={() => saveSettings('unifiedConsciousness')} class="absolute left-4 top-4 w-[18px] h-[18px] cursor-pointer" />
+          <input type="checkbox" bind:checked={settings.unifiedConsciousness} disabled={isReadOnly} on:change={() => saveSettings('unifiedConsciousness')} class="absolute left-4 top-4 w-[18px] h-[18px] cursor-pointer" />
           <span class="flex items-center gap-2 font-semibold pl-7">
             Unified Consciousness
             {#if settings.unifiedConsciousness}

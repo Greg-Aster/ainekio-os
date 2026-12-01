@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 
 type Check = {
   name: string;
@@ -7,13 +8,22 @@ type Check = {
   details?: string;
 };
 
-type RouteLine = {
+type ParsedRoute = {
   line: number;
+  methods: string[];
+  pattern: string;
+  rawPattern: string;
+  isRegex: boolean;
+  requiresAuth: boolean;
+  guard: string | null;
+  isPublic: boolean;
+  publicReason: string | null;
   text: string;
 };
 
 const ROOT = process.cwd();
 const ROUTER_PATH = path.join(ROOT, 'packages/core/src/api/router.ts');
+const UNIFIED_QUEUE_HANDLER_PATH = path.join(ROOT, 'packages/core/src/api/handlers/unified-queue.ts');
 const ASTRO_CONFIG_PATH = path.join(ROOT, 'apps/site/astro.config.mjs');
 const ASTRO_ADAPTER_PATH = path.join(ROOT, 'packages/core/src/api/adapters/astro.ts');
 const SITE_MIDDLEWARE_PATH = path.join(ROOT, 'apps/site/src/middleware.ts');
@@ -22,6 +32,7 @@ const START_SCRIPT_PATH = path.join(ROOT, 'start.sh');
 const CLOUDFLARE_TUNNEL_PATH = path.join(ROOT, 'packages/core/src/cloudflare-tunnel.ts');
 const CLOUDFLARE_EXPOSURE_PATH = path.join(ROOT, 'packages/core/src/cloudflare-exposure.ts');
 const SOURCE = fs.readFileSync(ROUTER_PATH, 'utf8');
+const UNIFIED_QUEUE_HANDLER_SOURCE = fs.readFileSync(UNIFIED_QUEUE_HANDLER_PATH, 'utf8');
 const ASTRO_CONFIG_SOURCE = fs.readFileSync(ASTRO_CONFIG_PATH, 'utf8');
 const ASTRO_ADAPTER_SOURCE = fs.readFileSync(ASTRO_ADAPTER_PATH, 'utf8');
 const SITE_MIDDLEWARE_SOURCE = fs.readFileSync(SITE_MIDDLEWARE_PATH, 'utf8');
@@ -29,10 +40,112 @@ const WEB_API_CONFIG_SOURCE = fs.readFileSync(WEB_API_CONFIG_PATH, 'utf8');
 const START_SCRIPT_SOURCE = fs.readFileSync(START_SCRIPT_PATH, 'utf8');
 const CLOUDFLARE_TUNNEL_SOURCE = fs.readFileSync(CLOUDFLARE_TUNNEL_PATH, 'utf8');
 const CLOUDFLARE_EXPOSURE_SOURCE = fs.readFileSync(CLOUDFLARE_EXPOSURE_PATH, 'utf8');
-const ROUTE_LINES: RouteLine[] = SOURCE
-  .split('\n')
-  .map((text, index) => ({ line: index + 1, text: text.trim() }))
-  .filter(route => route.text.startsWith('{ method:'));
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function normalizeRegexPattern(rawLiteral: string): string {
+  const lastSlash = rawLiteral.lastIndexOf('/');
+  const body = rawLiteral.startsWith('/') && lastSlash > 0
+    ? rawLiteral.slice(1, lastSlash)
+    : rawLiteral;
+  return body
+    .replace(/\\\//g, '/')
+    .replace(/^\^/, '')
+    .replace(/\$$/, '');
+}
+
+function parseRoutes(source: string): ParsedRoute[] {
+  const sourceFile = ts.createSourceFile('router.ts', source, ts.ScriptTarget.Latest, true);
+  const parsed: ParsedRoute[] = [];
+
+  const extractString = (node: ts.Expression): string | null => {
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+      return node.text;
+    }
+    return null;
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node)
+      && ts.isIdentifier(node.name)
+      && node.name.text === 'routes'
+      && node.initializer
+      && ts.isArrayLiteralExpression(node.initializer)
+    ) {
+      for (const element of node.initializer.elements) {
+        if (!ts.isObjectLiteralExpression(element)) continue;
+        const line = sourceFile.getLineAndCharacterOfPosition(element.getStart(sourceFile)).line + 1;
+        const methods: string[] = [];
+        let pattern = '';
+        let rawPattern = '';
+        let isRegex = false;
+        let requiresAuth = false;
+        let guard: string | null = null;
+        let isPublic = false;
+        let publicReason: string | null = null;
+
+        for (const prop of element.properties) {
+          if (!ts.isPropertyAssignment(prop)) continue;
+          const propName = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)
+            ? prop.name.text
+            : prop.name.getText(sourceFile);
+
+          if (propName === 'method') {
+            const single = extractString(prop.initializer);
+            if (single) {
+              methods.push(single.toUpperCase());
+            } else if (ts.isArrayLiteralExpression(prop.initializer)) {
+              for (const item of prop.initializer.elements) {
+                const method = extractString(item);
+                if (method) methods.push(method.toUpperCase());
+              }
+            }
+          } else if (propName === 'pattern') {
+            rawPattern = prop.initializer.getText(sourceFile);
+            const literal = extractString(prop.initializer);
+            if (literal !== null) {
+              pattern = literal;
+            } else if (ts.isRegularExpressionLiteral(prop.initializer)) {
+              isRegex = true;
+              pattern = normalizeRegexPattern(rawPattern);
+            } else {
+              pattern = rawPattern;
+            }
+          } else if (propName === 'requiresAuth') {
+            requiresAuth = prop.initializer.kind === ts.SyntaxKind.TrueKeyword;
+          } else if (propName === 'guard') {
+            guard = extractString(prop.initializer);
+          } else if (propName === 'public') {
+            isPublic = prop.initializer.kind === ts.SyntaxKind.TrueKeyword;
+          } else if (propName === 'publicReason') {
+            publicReason = extractString(prop.initializer);
+          }
+        }
+
+        parsed.push({
+          line,
+          methods,
+          pattern,
+          rawPattern,
+          isRegex,
+          requiresAuth,
+          guard,
+          isPublic,
+          publicReason,
+          text: element.getText(sourceFile).replace(/\s+/g, ' ').trim(),
+        });
+      }
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+  return parsed;
+}
+
+const ROUTES = parseRoutes(SOURCE);
 
 const AUTH_BOOTSTRAP_PATTERNS = [
   '/api/auth/login',
@@ -43,32 +156,87 @@ const AUTH_BOOTSTRAP_PATTERNS = [
   '/api/auth/reset-password',
   '/api/profile-sync/export-priority',
   '/api/profile-sync/memories',
+  '/api/environment-bridge/behavior-settings',
   '/api/environment-bridge/observation',
   '/api/environment-bridge/action-result',
   '/api/environment-bridge/diagnostics/audio',
   '/api/environment-bridge/telemetry',
+  '/api/environment-bridge/visual-result',
   '/api/internal/work-coordinator/enqueue',
 ];
 
+// Routes where every registered method (including GET) must require owner guard.
 const OWNER_ROUTE_PATTERNS = [
   '/api/architecture/',
+  '/api/server-info',
+  '/api/big-brother-status',
+  '/api/big-brother-config',
   '/api/terminal/',
   '/api/active-operator/config',
   '/api/active-operator/control',
   '/api/agents/',
+  '/api/environment-bridge/diagnostics/media',
+  '/outcome-review-stream',
+  '/api/addons',
+  '/api/training-config',
+  '/api/trust',
+  '/api/agent-config',
+  '/api/audit',
+  '/api/monitor',
+  '/api/runtime/mode',
+  '/api/profiles/create',
+  '/api/trigger-manager',
+  '/api/agent-catalog',
   '/api/unified-queue/control',
   '/api/unified-queue/clear',
-  '/api/unified-queue/trigger',
+  '/api/runpod/',
+  '/api/graph-traces',
+  '/api/execute-graph-stream',
+  '/api/llm-backend/config',
+  '/api/llm-backend/ollama',
   '/api/cloudflare/',
+  '/api/training/status',
   '/api/training/launch',
   '/api/training/cancel',
-  '/api/lifeline/trigger',
-  '/api/execute-graph-stream',
+  '/api/training/console-logs',
+  '/api/training/running',
+  '/api/training/automatic',
+  '/api/training/logs',
+  '/api/training/log-file',
+  '/api/training/history',
+  '/api/training/(?<id>',
+  '/api/profile-sync/credentials',
+  '/api/server-update',
+  '/api/remote-server/',
+  '/api/psychoanalyzer-config',
+  '/api/persona/generator/reset-persona',
+  '/api/persona/generator/purge-sessions',
+];
+
+// Routes whose mutating methods must require owner guard while GET stays broader or 405.
+const OWNER_MUTATING_ROUTE_PATTERNS = [
+  '/api/event-bus-status',
+  '/api/kokoro-server',
+  '/api/whisper-server',
+  '/api/cognitive-mode',
+  '/api/embeddings',
+  '/api/training-data',
+  '/api/logging-config',
+  '/api/agency/config',
+  '/api/ollama/loras',
+  '/api/reset-factory',
 ];
 
 const HIGH_RISK_READ_PATTERNS = [
   '/api/architecture/',
   '/api/big-brother',
+  '/api/buffer-stream',
+  '/api/kokoro-server',
+  '/api/whisper-server',
+  '/api/voice-settings',
+  '/api/voice-status',
+  '/api/voice-models',
+  '/api/tts-queue-stream',
   '/api/terminal/',
   '/api/active-operator/config',
   '/api/conversation-buffer',
@@ -83,55 +251,83 @@ const HIGH_RISK_READ_PATTERNS = [
   '/api/unified-queue',
   '/api/queue',
   '/api/memory-content',
+  '/api/memories_all',
+  '/api/recovery-codes',
   '/api/cognitive-graph',
   '/api/graph-traces',
   '/api/llm-backend/config',
   '/api/cloudflare/status',
   '/api/training/',
+  '/api/profile-sync/credentials',
+  '/api/runpod/config',
+  '/api/server-update',
+  '/api/agent-config',
+  '/api/agent-catalog',
+  '/api/trigger-manager',
 ];
 
 function check(name: string, pass: boolean, details?: string): Check {
   return { name, pass, details };
 }
 
-function isMutatingRoute(text: string): boolean {
-  return /method: ('POST'|'PUT'|'PATCH'|'DELETE|\[[^\]]*'POST'|\[[^\]]*'PUT'|\[[^\]]*'PATCH'|\[[^\]]*'DELETE')/.test(text);
+function isMutatingRoute(route: ParsedRoute): boolean {
+  return route.methods.some(method => MUTATING_METHODS.has(method));
 }
 
-function routeHasPublicReason(text: string): boolean {
-  return /public:\s*true/.test(text) && /publicReason:\s*'[^']+'/.test(text);
+function hasGetMethod(route: ParsedRoute): boolean {
+  return route.methods.includes('GET');
 }
 
-function routeRequiresAuth(text: string): boolean {
-  return /requiresAuth:\s*true/.test(text);
+function routeHasPublicReason(route: ParsedRoute): boolean {
+  return route.isPublic && typeof route.publicReason === 'string' && route.publicReason.trim().length > 0;
 }
 
-function routeRequiresOwner(text: string): boolean {
-  return /requiresAuth:\s*true/.test(text) && /guard:\s*'owner'/.test(text);
+function routeRequiresOwner(route: ParsedRoute): boolean {
+  return route.requiresAuth && route.guard === 'owner';
 }
 
-function containsAny(text: string, patterns: string[]): boolean {
-  return patterns.some(pattern => text.includes(pattern));
+function matchesAnyPattern(route: ParsedRoute, patterns: string[]): boolean {
+  return patterns.some(pattern => route.pattern.includes(pattern));
 }
 
-function formatRoutes(routes: RouteLine[]): string {
+function formatRoutes(routes: ParsedRoute[]): string {
   return routes.map(route => `${route.line}: ${route.text}`).join('\n');
 }
 
-const mutatingRoutes = ROUTE_LINES.filter(route => isMutatingRoute(route.text));
-const publicMutatingRoutes = mutatingRoutes.filter(route => /public:\s*true/.test(route.text));
-const unsafeMutatingRoutes = mutatingRoutes.filter(route => !routeRequiresAuth(route.text) && !routeHasPublicReason(route.text));
-const unexpectedPublicRoutes = publicMutatingRoutes.filter(route => !containsAny(route.text, AUTH_BOOTSTRAP_PATTERNS));
-const ownerRoutesMissingOwner = ROUTE_LINES
-  .filter(route => containsAny(route.text, OWNER_ROUTE_PATTERNS))
-  .filter(route => /method: 'GET'/.test(route.text) ? routeRequiresAuth(route.text) && !route.text.includes('/api/cloudflare/status') : true)
-  .filter(route => !routeRequiresOwner(route.text));
-const highRiskPublicReads = ROUTE_LINES
-  .filter(route => /method: 'GET'|method: \[[^\]]*'GET'/.test(route.text))
-  .filter(route => containsAny(route.text, HIGH_RISK_READ_PATTERNS))
-  .filter(route => !routeRequiresAuth(route.text));
+const mutatingRoutes = ROUTES.filter(isMutatingRoute);
+const publicMutatingRoutes = mutatingRoutes.filter(route => route.isPublic);
+const unsafeMutatingRoutes = mutatingRoutes.filter(route => !route.requiresAuth && !routeHasPublicReason(route));
+const unexpectedPublicRoutes = publicMutatingRoutes.filter(route => !matchesAnyPattern(route, AUTH_BOOTSTRAP_PATTERNS));
+
+const ownerRoutesMissingOwner = ROUTES.filter(route => {
+  const mustBeOwner = matchesAnyPattern(route, OWNER_ROUTE_PATTERNS)
+    || (isMutatingRoute(route) && matchesAnyPattern(route, OWNER_MUTATING_ROUTE_PATTERNS));
+  return mustBeOwner && !routeRequiresOwner(route);
+});
+
+const unmatchedOwnerPatterns = [
+  ...OWNER_ROUTE_PATTERNS.filter(pattern => !ROUTES.some(route => route.pattern.includes(pattern))),
+  ...OWNER_MUTATING_ROUTE_PATTERNS.filter(pattern => !mutatingRoutes.some(route => route.pattern.includes(pattern))),
+];
+
+const highRiskPublicReads = ROUTES
+  .filter(hasGetMethod)
+  .filter(route => matchesAnyPattern(route, HIGH_RISK_READ_PATTERNS))
+  .filter(route => !route.requiresAuth);
+
+const triggerAgentRoute = ROUTES.find(route =>
+  isMutatingRoute(route) && route.pattern.startsWith('/api/unified-queue/trigger/'),
+);
+const triggerAgentGuardValid = Boolean(triggerAgentRoute?.requiresAuth)
+  && /req\.user\.role\s*===\s*['"]guest['"]/.test(UNIFIED_QUEUE_HANDLER_SOURCE)
+  && /req\.user\.role\s*!==\s*['"]owner['"]\s*&&\s*agentId\s*!==\s*['"]profile-sync['"]\s*&&\s*agentId\s*!==\s*['"]environment-training-trainer['"]/.test(UNIFIED_QUEUE_HANDLER_SOURCE);
 
 const checks: Check[] = [
+  check(
+    'router AST parsed non-empty route registry',
+    ROUTES.length > 0,
+    `parsed ${ROUTES.length} routes`,
+  ),
   check(
     'mutating routes are authenticated or explicitly public',
     unsafeMutatingRoutes.length === 0,
@@ -144,13 +340,23 @@ const checks: Check[] = [
   ),
   check(
     'public mutating routes carry publicReason',
-    publicMutatingRoutes.every(route => routeHasPublicReason(route.text)),
-    formatRoutes(publicMutatingRoutes.filter(route => !routeHasPublicReason(route.text))),
+    publicMutatingRoutes.every(routeHasPublicReason),
+    formatRoutes(publicMutatingRoutes.filter(route => !routeHasPublicReason(route))),
   ),
   check(
     'high-impact routes require owner',
     ownerRoutesMissingOwner.length === 0,
     formatRoutes(ownerRoutesMissingOwner),
+  ),
+  check(
+    'owner route policy patterns match live routes',
+    unmatchedOwnerPatterns.length === 0,
+    unmatchedOwnerPatterns.join('\n'),
+  ),
+  check(
+    'unified-queue agent trigger requires auth, blocks guests, and restricts non-owners',
+    triggerAgentGuardValid,
+    triggerAgentRoute ? formatRoutes([triggerAgentRoute]) : 'missing POST /api/unified-queue/trigger/:agentId route',
   ),
   check(
     'high-risk read routes require auth',

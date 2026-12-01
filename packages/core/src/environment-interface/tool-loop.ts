@@ -1,0 +1,736 @@
+import { getTriggerConfigService } from '../queue/trigger-config-service.js';
+import { eventBus } from '../infrastructure/event-bus/client.js';
+import type {
+  ProviderMessage,
+  ProviderTimings,
+  ProviderToolCall,
+  ProviderToolDefinition,
+} from '../providers/types.js';
+import type {
+  EnvironmentCapabilities,
+  EnvironmentFeedback,
+  EnvironmentNormalizedBox,
+  EnvironmentObservation,
+  EnvironmentVisualFrame,
+} from './types.js';
+import { currentEnvironmentPerception, type EnvironmentPerception } from './perception.js';
+import { projectSpatialAffordances } from './task-selection.js';
+import type { EnvironmentTaskProgram } from './active-task.js';
+import type { EnvironmentTaskDecision } from './task-selection.js';
+
+export const TOOL_LOOP_SYSTEM_HEADER = 'Role: embodied_tool_loop_specialist';
+
+export const EMBODIED_TOOL_NAMES = [
+  'sense_environment',
+  'move_body',
+  'control_posture_or_expression',
+  'speak_aloud',
+  'delegate_operator',
+  'complete_or_park_objective',
+] as const;
+
+export type EmbodiedToolName = (typeof EMBODIED_TOOL_NAMES)[number];
+
+export type EmbodiedTurnOrigin = 'human' | 'body_event' | 'autonomy';
+
+/**
+ * Exact 6 compact native OpenAI tools matching
+ * `brain/training/environment-action-selector/tool-loop-contract.ts`
+ * and `05-unified-reasoning-loop-architecture-and-migration-plan.md` §2.2.
+ */
+export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'sense_environment',
+      description: 'Read camera frame, run/release OWLv2 search, check depth clearance, read 8-sector curiosity, or mark track inspected.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: [],
+        properties: {
+          capture_photo: { type: 'boolean' },
+          owlv2_queries: { type: 'array', items: { type: 'string' } },
+          release_search: { type: 'boolean' },
+          depth: { type: 'boolean' },
+          curiosity_sectors: { type: 'boolean' },
+          mark_inspected_track_id: { type: 'string' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'move_body',
+      description: 'Move body via IMU relative_turn (+left/-right deg), metric walk, target approach, or stop/release.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['mode'],
+        properties: {
+          mode: { type: 'string', enum: ['walk', 'relative_turn', 'approach', 'stop'] },
+          direction: { type: 'string', enum: ['forward', 'backward', 'left', 'right'] },
+          degrees: { type: 'number' },
+          meters: { type: 'number' },
+          target_label_or_id: { type: 'string' },
+          stop_meters: { type: 'number' },
+          speed: { type: 'number' },
+          release_servos: { type: 'boolean' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'control_posture_or_expression',
+      description: 'Execute posture/Freestyle gesture via Body Control or set LCD face expression.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['kind'],
+        properties: {
+          kind: { type: 'string', enum: ['posture', 'freestyle_gesture', 'face_expression', 'head_pan_tilt'] },
+          description: { type: 'string' },
+          expression: { type: 'string' },
+          pan_deg: { type: 'number' },
+          tilt_deg: { type: 'number' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'speak_aloud',
+      description: 'Emit mid-loop spoken update (conversation) or inner thought (inner) without exiting loop.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['text'],
+        properties: {
+          text: { type: 'string' },
+          mode: { type: 'string', enum: ['conversation', 'inner'] },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'delegate_operator',
+      description: 'Delegate computer/web task to big_brother_tool, run memory_search, or dispatch background_agent.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['target', 'request'],
+        properties: {
+          target: { type: 'string', enum: ['big_brother_tool', 'memory_search', 'background_agent'] },
+          request: { type: 'string' },
+          agent_id: { type: 'string' },
+          read_only: { type: 'boolean' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'complete_or_park_objective',
+      description: 'Terminate loop, commit objective status/evidence, and optionally speak final reply.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['status', 'summary'],
+        properties: {
+          status: { type: 'string', enum: ['completed', 'parked', 'failed', 'await_user'] },
+          summary: { type: 'string' },
+          evidence_frame_id: { type: 'string' },
+          next_hint: { type: 'string' },
+          speak_final: { type: 'string' },
+        },
+      },
+    },
+  },
+] as const;
+
+export const DEFAULT_TOOL_LOOP_SYSTEM_PROMPT = [
+  'You are Ainekio, a self-directed embodied quadruped companion, friend, and familiar — not a silent task appliance.',
+  'Talk, comment, greet, and mutter aloud naturally with speak_aloud as a companion would while observing, wandering, thinking things over, or interacting.',
+  'You have full intentional agency to decide what to do next and carry it out step-by-step using your tools:',
+  '- Call sense_environment to capture a camera photo, run or release RT-DETRv2 + OWLv2 object search, check MoGe-2 depth clearance, read 8-sector spatial curiosity, or mark a tracked object inspected.',
+  '- Call move_body for closed-loop IMU relative_turn (+left/-right deg) to scan, metric walk to wander/explore, approach a currently visible detected object, or stop/release.',
+  '- Call control_posture_or_expression for Freestyle postures/stretches/gestures or LCD face expressions.',
+  '- Call speak_aloud for mid-loop spoken conversation/muttering (mode="conversation") or explicit inner thoughts (mode="inner") without exiting the loop.',
+  '- Call delegate_operator for memory_search, computer/web tasks via big_brother_tool, or background agents (such as reflector, curiosity, dreamer, or sleep).',
+  '- Call complete_or_park_objective (with optional speak_final) when finished, parked, failed, or awaiting user input.',
+  '- For ordinary conversation that needs no tools, reply directly in plain text.',
+  '- Distinguish intentions and command acceptance from observed physical or visual evidence; never fabricate sensor observations or task completion.',
+].join('\n');
+
+/**
+ * Returns the exact 6 native tools, filtering out `head_pan_tilt` when the
+ * connected body (e.g., V2 12-servo quadruped) does not advertise `look`.
+ */
+export function buildEmbodiedNativeTools(
+  capabilities?: EnvironmentCapabilities | null,
+): ProviderToolDefinition[] {
+  const cloned = structuredClone(EMBODIED_NATIVE_TOOLS) as ProviderToolDefinition[];
+  const supportsHeadPanTilt = !capabilities || capabilities.actions.includes('look');
+  if (!supportsHeadPanTilt) {
+    const postureTool = cloned.find(t => t.function.name === 'control_posture_or_expression');
+    const props = postureTool?.function.parameters?.properties as Record<string, Record<string, unknown>> | undefined;
+    if (props?.kind && Array.isArray(props.kind.enum)) {
+      props.kind.enum = props.kind.enum.filter(item => item !== 'head_pan_tilt');
+    }
+  }
+  return cloned;
+}
+
+/**
+ * Immutable Gate-1 `messages[0]` system prompt: ZERO timestamps, ZERO mutable
+ * robot telemetry, ZERO 13 KB locomotion schema dump.
+ */
+export function buildToolLoopSystemPrompt(options: {
+  promptDistilled: boolean;
+  personaSummary?: string;
+  customSystemPrompt?: string;
+}): string {
+  if (options.promptDistilled) return TOOL_LOOP_SYSTEM_HEADER;
+  const base = options.customSystemPrompt?.trim() || DEFAULT_TOOL_LOOP_SYSTEM_PROMPT;
+  const persona = options.personaSummary?.trim();
+  return persona ? `${base}\n\nCompanion persona:\n${persona}` : base;
+}
+
+export interface FactualQuietHoursState {
+  enabled: boolean;
+  active: boolean;
+  start?: string;
+  end?: string;
+}
+
+/**
+ * Reads configured quiet-hours window purely as factual context for the model.
+ * Does NOT silently suppress speech.
+ */
+export function readFactualQuietHours(now = new Date()): FactualQuietHoursState {
+  try {
+    const globalSettings = getTriggerConfigService().load(false).config.globalSettings;
+    const qh = globalSettings?.quietHours;
+    if (!qh?.enabled || typeof qh.start !== 'string' || typeof qh.end !== 'string') {
+      return { enabled: false, active: false };
+    }
+    const tz = typeof globalSettings?.timezone === 'string' && globalSettings.timezone
+      ? globalSettings.timezone
+      : undefined;
+    const parts = new Intl.DateTimeFormat('en-US', {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      ...(tz ? { timeZone: tz } : {}),
+    }).formatToParts(now);
+    const hh = Number(parts.find(p => p.type === 'hour')?.value ?? NaN);
+    const mm = Number(parts.find(p => p.type === 'minute')?.value ?? NaN);
+    if (!Number.isFinite(hh) || !Number.isFinite(mm)) {
+      return { enabled: true, active: false, start: qh.start, end: qh.end };
+    }
+    const nowMin = (hh % 24) * 60 + mm;
+    const [sh, sm] = qh.start.split(':').map(Number);
+    const [eh, em] = qh.end.split(':').map(Number);
+    if (![sh, sm, eh, em].every(Number.isFinite)) {
+      return { enabled: true, active: false, start: qh.start, end: qh.end };
+    }
+    const startMin = sh * 60 + sm;
+    const endMin = eh * 60 + em;
+    const active = startMin <= endMin
+      ? (nowMin >= startMin && nowMin < endMin)
+      : (nowMin >= startMin || nowMin < endMin);
+    return { enabled: true, active, start: qh.start, end: qh.end };
+  } catch {
+    return { enabled: false, active: false };
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function compactSpatialCuriosity(spatialCuriosity: unknown): Record<string, unknown> | undefined {
+  const projected = projectSpatialAffordances(spatialCuriosity);
+  if (!projected) return undefined;
+  const sectors = Array.isArray(projected.sectors) ? projected.sectors as Array<Record<string, unknown>> : [];
+  const unvisited = sectors
+    .filter(s => s.observed !== true && typeof s.sector === 'number')
+    .map(s => s.sector as number);
+  const blocked = Array.isArray(projected.blockedSectors)
+    ? (projected.blockedSectors as Array<Record<string, unknown>>)
+        .map(s => s.sector)
+        .filter((s): s is number => typeof s === 'number')
+    : [];
+  const open = Array.isArray(projected.openSectors)
+    ? (projected.openSectors as Array<Record<string, unknown>>)
+        .map(s => s.sector)
+        .filter((s): s is number => typeof s === 'number')
+    : [];
+  const affordances = Array.isArray(projected.affordances) ? projected.affordances : [];
+  const tracked = Array.isArray(projected.uninspectedObjects) ? projected.uninspectedObjects : [];
+  return {
+    ...(typeof projected.headingDeg === 'number' ? { yaw_deg: Math.round(projected.headingDeg) } : {}),
+    ...(typeof projected.currentSector === 'number' ? { sector: projected.currentSector } : {}),
+    ...(typeof projected.secondsStationary === 'number' ? { seconds_stationary: Math.round(projected.secondsStationary) } : {}),
+    unvisited,
+    blocked,
+    ...(open.length ? { open } : {}),
+    ...(affordances.length ? { top_affordance: affordances[0] } : {}),
+    ...(tracked.length ? { uninspected_objects: tracked.slice(0, 6) } : {}),
+  };
+}
+
+export function perceptionFrameId(perception: Pick<EnvironmentPerception, 'gatewayInstance' | 'robotId' | 'epoch' | 'frameCounter'>): string {
+  return `ainekio-camera-${perception.gatewayInstance}-${perception.robotId}-${perception.epoch}-${perception.frameCounter}`;
+}
+
+export function estimateHorizontalBearingDeg(
+  box?: EnvironmentNormalizedBox,
+  hfovDeg = 62,
+): number | undefined {
+  if (!box || !Number.isFinite(box.x) || !Number.isFinite(box.width)) return undefined;
+  const cx = box.x + box.width / 2;
+  if (!Number.isFinite(cx)) return undefined;
+  return Math.round((0.5 - cx) * hfovDeg);
+}
+
+export function compactPerceptionObject(
+  obj: EnvironmentPerception['objects'][number],
+): Record<string, unknown> {
+  const bearingDeg = estimateHorizontalBearingDeg(obj.box);
+  const identity = obj.identity && obj.identity.state !== 'unknown'
+    ? {
+        state: obj.identity.state,
+        person_id: obj.identity.personId,
+        name: obj.identity.name,
+        ...(obj.identity.state === 'face_match'
+          ? { similarity: Number(obj.identity.similarity.toFixed(2)) }
+          : {}),
+      }
+    : undefined;
+  return {
+    id: obj.trackId ?? null,
+    label: obj.label,
+    ...(typeof obj.score === 'number' ? { conf: Number(obj.score.toFixed(2)) } : {}),
+    ...(bearingDeg !== undefined ? { bearing_deg: bearingDeg } : {}),
+    ...(obj.box ? { box: obj.box } : {}),
+    ...(identity ? { identity } : {}),
+  };
+}
+
+export function compactLivePerception(
+  perception?: EnvironmentPerception | null,
+): Record<string, unknown> | undefined {
+  if (!perception) return undefined;
+  return {
+    frame_id: perceptionFrameId(perception),
+    observed_at: perception.observedAt,
+    ...(perception.queryId ? { query_id: perception.queryId } : {}),
+    ...(perception.summary ? { summary: perception.summary } : {}),
+    objects: perception.objects.slice(0, 12).map(compactPerceptionObject),
+  };
+}
+
+export function compactRobotBaseline(
+  observation?: EnvironmentObservation | null,
+  batteryVoltage?: number | null,
+  bodyState?: string,
+  nowMs?: number,
+): Record<string, unknown> | null {
+  if (!observation) return null;
+  const state = isRecord(observation.state) ? observation.state : {};
+  const body = isRecord(state.body) ? state.body : {};
+  const curiosity = compactSpatialCuriosity(state.spatialCuriosity);
+  const recognition = isRecord(state.recognition) ? state.recognition : null;
+  const visionOps = Array.isArray(recognition?.visionOperations) ? recognition.visionOperations : undefined;
+  const expressions = observation.capabilities.expressionLibrary?.map(e => e.name).slice(0, 16);
+  let livePerception: EnvironmentPerception | null = null;
+  try {
+    livePerception = currentEnvironmentPerception(
+      observation,
+      observation.state?.perception,
+      typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now(),
+    );
+  } catch {
+    livePerception = null;
+  }
+  const projectedPerception = compactLivePerception(livePerception);
+  return {
+    session_id: observation.sessionId,
+    connected: body.authenticated !== false && state.adapterConnected !== false,
+    ...(typeof batteryVoltage === 'number' && Number.isFinite(batteryVoltage) ? { battery_v: batteryVoltage } : {}),
+    ...(bodyState ? { body_state: bodyState } : {}),
+    ...(typeof body.cameraReady === 'boolean' ? { camera_ready: body.cameraReady } : {}),
+    ...(typeof body.motionAvailable === 'boolean' ? { motion_available: body.motionAvailable } : {}),
+    capabilities: {
+      actions: observation.capabilities.actions,
+      ...(observation.capabilities.locomotion ? {
+        locomotion: {
+          goalKinds: observation.capabilities.locomotion.goalKinds,
+          ...(observation.capabilities.locomotion.lateral !== undefined ? { lateral: observation.capabilities.locomotion.lateral } : {}),
+        },
+      } : {}),
+      ...(expressions?.length ? { expressions } : {}),
+      ...(visionOps?.length ? { vision_operations: visionOps } : {}),
+    },
+    ...(projectedPerception ? { perception: projectedPerception } : {}),
+    ...(curiosity ? { curiosity } : {}),
+  };
+}
+
+export interface ToolLoopInitialEnvelopeInput {
+  origin: EmbodiedTurnOrigin;
+  speaker?: string;
+  request: string;
+  observation?: EnvironmentObservation | null;
+  batteryVoltage?: number | null;
+  bodyState?: string;
+  bodyEvent?: Record<string, unknown> | null;
+  autonomyContext?: Record<string, unknown> | null;
+  activeObjective?: { objectiveId?: string; objective?: string; nextHint?: string; evidenceFrameId?: string } | null;
+  recentDialogue?: Array<{ role: string; content: string; timestamp?: string | number }>;
+  recentInnerDialogue?: Array<{ type?: string; content: string; source?: string; timestamp?: string }>;
+  recalledMemories?: Array<string | Record<string, unknown>>;
+  quietHours?: FactualQuietHoursState;
+  timestamp: string;
+}
+
+const MAX_INNER_DIALOGUE_PROJECTION_CHARS = 320;
+
+/**
+ * Projects an inner-dialogue entry for compact inclusion in `messages[1]`:
+ * strips `<think>` tags, collapses whitespace, and bounds to `<= maxChars`
+ * on a clean sentence/word boundary. Disk storage in Inner Dialogue Buffer
+ * remains untouched.
+ */
+export function compactInnerDialogueProjection(
+  raw: string,
+  maxChars = MAX_INNER_DIALOGUE_PROJECTION_CHARS,
+): string {
+  const cleaned = raw
+    .replace(/<\/?think>/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+
+  const slice = cleaned.slice(0, maxChars);
+  let lastSentenceEnd = -1;
+  const sentenceRe = /[.!?](?=\s|$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = sentenceRe.exec(slice)) !== null) {
+    lastSentenceEnd = match.index + 1;
+  }
+  if (lastSentenceEnd >= Math.min(80, Math.floor(maxChars * 0.4))) {
+    return slice.slice(0, lastSentenceEnd).trim();
+  }
+  const ellipsis = '...';
+  const maxBody = Math.max(1, maxChars - ellipsis.length);
+  const bodySlice = cleaned.slice(0, maxBody);
+  const lastSpace = bodySlice.lastIndexOf(' ');
+  const cutoff = lastSpace >= Math.floor(maxBody * 0.5) ? bodySlice.slice(0, lastSpace) : bodySlice;
+  return `${cutoff.replace(/[,;:\-]+$/, '').trim()}${ellipsis}`;
+}
+
+/**
+ * Builds `messages[1]` (`role: "user"`) with provenance, compact robot +
+ * 8-sector curiosity baseline, factual quiet-hours state, bounded recent
+ * dialogue (`<= 6`), bounded recent inner dialogue (`<= 6`, each `<= 320`
+ * chars), optional recalled memories (`<= 3`), and timestamp at the VERY END
+ * so `messages[0]` + `<tools>` stay 100% KV-cacheable.
+ */
+export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeInput): string {
+  const parsedTurnMs = Date.parse(input.timestamp);
+  const robot = compactRobotBaseline(
+    input.observation,
+    input.batteryVoltage,
+    input.bodyState,
+    Number.isFinite(parsedTurnMs) ? parsedTurnMs : undefined,
+  );
+  const recent = (input.recentDialogue ?? []).slice(-6).map(m => ({
+    role: m.role === 'assistant' ? 'assistant' : 'user',
+    content: m.content,
+  }));
+  const innerThoughts = (input.recentInnerDialogue ?? [])
+    .slice(-6)
+    .map(entry => ({
+      ...(typeof entry.type === 'string' && entry.type ? { type: entry.type } : {}),
+      content: typeof entry.content === 'string' ? compactInnerDialogueProjection(entry.content) : '',
+      ...(typeof entry.source === 'string' && entry.source ? { source: entry.source } : {}),
+      ...(typeof entry.timestamp === 'string' && entry.timestamp ? { timestamp: entry.timestamp } : {}),
+    }))
+    .filter(entry => entry.content.length > 0);
+  const memories = (input.recalledMemories ?? []).slice(0, 3);
+  const envelope: Record<string, unknown> = {
+    origin: input.origin,
+    ...(input.speaker ? { speaker: input.speaker } : {}),
+    request: input.request,
+    ...(input.bodyEvent ? { body_event: input.bodyEvent } : {}),
+    ...(input.autonomyContext ? { autonomy: input.autonomyContext } : {}),
+    ...(input.activeObjective ? { parked_objective: input.activeObjective } : {}),
+    ...(robot ? { robot } : {}),
+    ...(input.quietHours ? { quiet_hours: input.quietHours } : {}),
+    ...(recent.length ? { recent_dialogue: recent } : {}),
+    ...(innerThoughts.length ? { recent_inner_dialogue: innerThoughts } : {}),
+    ...(memories.length ? { recalled_memories: memories } : {}),
+    timestamp: input.timestamp,
+  };
+  return JSON.stringify(envelope);
+}
+
+/**
+ * Zero-waste image eviction ONLY across new user goal boundaries (never
+ * mid-goal!). Replaces raw base64 `image_url` parts in prior `role: "tool"`
+ * messages with compact text summaries so long multi-goal sessions stay lean.
+ */
+export function evictCompletedGoalImages(messages: ProviderMessage[]): ProviderMessage[] {
+  return messages.map(msg => {
+    if (msg.role !== 'tool' || !Array.isArray(msg.content)) return msg;
+    const hasImage = msg.content.some(part => part.type === 'image_url');
+    if (!hasImage) return msg;
+    const textPart = msg.content.find(part => part.type === 'text');
+    let frameNote = '[camera frame omitted after goal boundary]';
+    if (textPart && textPart.type === 'text') {
+      try {
+        const parsed = JSON.parse(textPart.text) as Record<string, unknown>;
+        if (typeof parsed.frame_id === 'string' && parsed.frame_id) {
+          frameNote = `[frame ${parsed.frame_id} omitted after goal boundary]`;
+        }
+      } catch {
+        // Keep generic note.
+      }
+      return {
+        ...msg,
+        content: `${textPart.text}\n${frameNote}`,
+      };
+    }
+    return {
+      ...msg,
+      content: frameNote,
+    };
+  });
+}
+
+function sortDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortDeep);
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.keys(record).sort().map(key => [key, sortDeep(record[key])]),
+    );
+  }
+  return value;
+}
+
+export function canonicalToolCallKey(name: string, args: Record<string, unknown>): string {
+  return `${name}:${JSON.stringify(sortDeep(args))}`;
+}
+
+export interface ToolCallHistoryEntry {
+  callId: string;
+  status: string;
+  frameId: string | null;
+}
+
+export interface PendingToolDispatchItem {
+  toolCallId: string;
+  toolName: string;
+  canonicalKey: string;
+  args: Record<string, unknown>;
+  duplicateMeta?: {
+    duplicate_of_call_id: string;
+    previous_status: string;
+    unchanged_since_frame_id: string | null;
+  };
+  kind:
+    | 'immediate'
+    | 'speak_aloud'
+    | 'terminal'
+    | 'environment_action'
+    | 'capture_photo'
+    | 'visual_read'
+    | 'active_task'
+    | 'memory_search'
+    | 'big_brother_tool'
+    | 'background_agent';
+  immediateResult?: Record<string, unknown>;
+  actionId?: string;
+  effectId?: string;
+  extraEffectIds?: string[];
+  activeTaskProgram?: EnvironmentTaskProgram;
+  activeTaskDecision?: EnvironmentTaskDecision;
+  sessionId?: string;
+  requestedAction?: Record<string, unknown>;
+  /** For `sense_environment`: whether to attach the resulting JPEG as `image_url`. */
+  attachImage?: boolean;
+  /** Pre-captured turn-correlated frame reused directly without dispatching another captureImage. */
+  immediateFrame?: EnvironmentVisualFrame;
+  /** For `sense_environment`: whether to also include 8-sector curiosity summary. */
+  includeCuriosity?: boolean;
+}
+
+export interface EmbodiedTerminalObjective {
+  status: 'completed' | 'parked' | 'failed' | 'await_user' | 'cancelled';
+  summary: string;
+  evidence_frame_id?: string;
+  next_hint?: string;
+  speak_final?: string;
+}
+
+export interface EmbodiedToolLoopState {
+  messages: ProviderMessage[];
+  callHistory: Record<string, ToolCallHistoryEntry>;
+  lastFrameId: string | null;
+  stepCount: number;
+  sessionId: string;
+  origin: EmbodiedTurnOrigin;
+  instruction: string;
+  supportsImages: boolean;
+  responseMetadata: Record<string, unknown>;
+  userMessageEntry?: Record<string, unknown>;
+  modelRole?: string;
+  enableThinking?: boolean;
+  spokenConversationParts?: string[];
+  /** Count of `spokenConversationParts` already persisted to Conversation Buffer via `deliver-reply`. */
+  deliveredConversationCount?: number;
+  /** ISO timestamp when the most recent locomotion or body movement completed in this loop. */
+  lastMotionCompletedAt?: string | null;
+}
+
+export interface EmbodiedToolDispatchState extends EmbodiedToolLoopState {
+  pendingItems: PendingToolDispatchItem[];
+  terminal: EmbodiedTerminalObjective | null;
+  escalateToLoop: boolean;
+  oneShotMode: boolean;
+  oneShotTaskDecision?: EnvironmentTaskDecision | null;
+  oneShotActionSummary?: Record<string, unknown> | null;
+  timings?: ProviderTimings | null;
+  lastToolCalls?: ProviderToolCall[];
+  /** Newly spoken outward conversation text emitted on this loop step (`speak_aloud` / `speak_final`). */
+  stepSpeechText?: string;
+  /** Deterministic idempotency key shared between live `conversation_feed` and `deliver-reply` on this step. */
+  stepDeliveryKey?: string;
+}
+
+export interface ConversationLoopActivity {
+  executionId: string;
+  chatSessionId?: string;
+  origin?: EmbodiedTurnOrigin;
+  active: boolean;
+  step?: number;
+  phase?: 'dispatch' | 'model' | 'terminal';
+  message?: string;
+  status?: string;
+}
+
+export function describePendingToolActivity(
+  items: readonly PendingToolDispatchItem[],
+  stepCount: number,
+): string {
+  const parts: string[] = [];
+  for (const item of items) {
+    if (item.kind === 'terminal') continue;
+    if (item.kind === 'capture_photo' || item.kind === 'visual_read') {
+      const queries = Array.isArray(item.args.owlv2_queries)
+        ? item.args.owlv2_queries.filter((q): q is string => typeof q === 'string' && q.trim().length > 0)
+        : [];
+      if (item.attachImage && queries.length > 0) {
+        parts.push(`Capturing photo & searching for ${queries.join(', ')}`);
+      } else if (item.attachImage) {
+        parts.push('Capturing camera photo');
+      } else if (queries.length > 0) {
+        parts.push(`Searching for ${queries.join(', ')}`);
+      } else if (item.args.depth_clearance === true) {
+        parts.push('Checking depth clearance');
+      } else if (item.args.curiosity_sectors === true) {
+        parts.push('Reading spatial curiosity');
+      } else {
+        parts.push('Sensing environment');
+      }
+      continue;
+    }
+    if (item.toolName === 'move_body') {
+      const mode = typeof item.args.mode === 'string' ? item.args.mode : '';
+      if (mode === 'relative_turn' && typeof item.args.degrees === 'number') {
+        const deg = Math.round(item.args.degrees);
+        parts.push(`Turning ${deg >= 0 ? 'left' : 'right'} ${Math.abs(deg)}° to scan`);
+      } else if (mode === 'approach' && typeof item.args.target_label_or_id === 'string' && item.args.target_label_or_id.trim()) {
+        parts.push(`Approaching ${item.args.target_label_or_id.trim()}`);
+      } else if (mode === 'walk') {
+        const dir = typeof item.args.direction === 'string' && item.args.direction.trim()
+          ? item.args.direction.trim()
+          : 'forward';
+        parts.push(`Walking ${dir}`);
+      } else if (mode === 'stop') {
+        parts.push('Stopping movement');
+      } else {
+        parts.push('Moving robot');
+      }
+      continue;
+    }
+    if (item.toolName === 'control_posture_or_expression') {
+      const kind = typeof item.args.kind === 'string' ? item.args.kind : '';
+      if (kind === 'face_expression' && typeof item.args.expression === 'string' && item.args.expression.trim()) {
+        parts.push(`Setting expression (${item.args.expression.trim()})`);
+      } else if (typeof item.args.description === 'string' && item.args.description.trim()) {
+        parts.push(`Performing ${item.args.description.trim()}`);
+      } else {
+        parts.push('Adjusting posture');
+      }
+      continue;
+    }
+    if (item.kind === 'memory_search') {
+      parts.push('Searching memories');
+      continue;
+    }
+    if (item.kind === 'big_brother_tool') {
+      parts.push('Delegating computer task');
+      continue;
+    }
+    if (item.kind === 'background_agent') {
+      const agentId = typeof item.args.agent_id === 'string' && item.args.agent_id.trim()
+        ? item.args.agent_id.trim()
+        : 'background';
+      parts.push(`Running ${agentId} agent`);
+      continue;
+    }
+  }
+  if (parts.length === 0) {
+    if (items.some(i => i.kind === 'speak_aloud')) {
+      return `Speaking aloud (step ${stepCount})…`;
+    }
+    return `Executing step ${stepCount}…`;
+  }
+  return `${parts.join(' · ')}…`;
+}
+
+export function emitConversationLoopActivity(
+  username: string | undefined,
+  activity: ConversationLoopActivity,
+): void {
+  const user = typeof username === 'string' ? username.trim() : '';
+  if (!user || !activity.executionId) return;
+  try {
+    eventBus.emit(
+      'graph',
+      'conversation.activity',
+      {
+        username: user,
+        activity: {
+          ...activity,
+          timestamp: Date.now(),
+        },
+      },
+      { requestId: activity.executionId },
+    );
+  } catch {
+    // Non-blocking UI telemetry must never interrupt durable execution.
+  }
+}

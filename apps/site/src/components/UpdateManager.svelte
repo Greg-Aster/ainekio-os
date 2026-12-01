@@ -11,8 +11,10 @@
   } from '../lib/client/app-updater';
 
   let restartError: string | null = null;
+  let actionError: string | null = null;
   let restarting = false;
   let restartRequested = false;
+  $: effectiveRestartRequested = restartRequested || Boolean($updateState?.restartRequested);
 
   onMount(async () => {
     try {
@@ -23,18 +25,29 @@
   });
 
   async function handleCheckForUpdates() {
+    restartError = null;
+    actionError = null;
     try {
       await checkForUpdates();
-    } catch {
-      // checkForUpdates records the actionable error in the shared update state.
+    } catch (error) {
+      if (!$updateState?.error) {
+        actionError = error instanceof Error ? error.message : 'Failed to check for updates';
+      }
     }
   }
 
   async function handleUpdate() {
+    actionError = null;
+    restartError = null;
     try {
       await performUpdate();
-    } catch {
-      // performUpdate records the actionable error in the shared update state.
+      if (!$updateState?.restartRequested) {
+        restartRequested = false;
+      }
+    } catch (error) {
+      if (!$updateState?.error) {
+        actionError = error instanceof Error ? error.message : 'Update failed';
+      }
     }
   }
 
@@ -66,9 +79,19 @@
     </button>
   </div>
 
-  {#if $updateState.error || restartError}
+  {#if $updateState.error}
     <div class="p-3 bg-red-50 dark:bg-red-950 border border-red-200 dark:border-red-600 rounded-md mb-4 text-sm text-red-800 dark:text-red-200">
-      {$updateState.error || restartError}
+      {$updateState.error}
+    </div>
+  {:else if actionError}
+    <div class="p-3 bg-red-50 dark:bg-red-950 border border-red-200 dark:border-red-600 rounded-md mb-4 text-sm text-red-800 dark:text-red-200">
+      {actionError}
+    </div>
+  {/if}
+
+  {#if restartError}
+    <div class="p-3 bg-red-50 dark:bg-red-950 border border-red-200 dark:border-red-600 rounded-md mb-4 text-sm text-red-800 dark:text-red-200">
+      {restartError}
     </div>
   {/if}
 
@@ -85,8 +108,13 @@
       <div class="p-4 rounded-lg border {$updateState.updateAvailable ? 'bg-amber-50 dark:bg-amber-950 border-amber-300 dark:border-amber-700' : 'bg-green-50 dark:bg-green-950 border-green-300 dark:border-green-700'}">
         <strong>{$updateState.updateAvailable ? 'Update available' : 'App is up to date'}</strong>
         <p class="my-2 text-sm text-gray-600 dark:text-gray-300">
-          Version {$updateState.latestMobileVersion.version} · {formatFileSize($updateState.latestMobileVersion.fileSize)}
+          Version {$updateState.latestMobileVersion.version}{#if Number.isFinite($updateState.latestMobileVersion.fileSize)} · {formatFileSize($updateState.latestMobileVersion.fileSize)}{/if}
         </p>
+        {#if $updateState.latestMobileVersion.checksum}
+          <p class="my-2 text-xs text-gray-500 font-mono break-all">
+            SHA-256: {$updateState.latestMobileVersion.checksum}
+          </p>
+        {/if}
         {#if $updateState.latestMobileVersion.releaseNotes}
           <p class="my-2 text-xs text-gray-500 whitespace-pre-wrap">{$updateState.latestMobileVersion.releaseNotes}</p>
         {/if}
@@ -138,9 +166,9 @@
         <button
           class="w-full py-2.5 border-none bg-blue-600 text-white rounded-md text-sm font-medium cursor-pointer disabled:opacity-50"
           on:click={handleRestart}
-          disabled={restarting || restartRequested}
+          disabled={restarting || effectiveRestartRequested}
         >
-          {restartRequested ? 'Restart requested — reload when available' : restarting ? 'Requesting restart…' : 'Restart Server'}
+          {effectiveRestartRequested ? 'Restart requested — reload when available' : restarting ? 'Requesting restart…' : 'Restart Server'}
         </button>
       </div>
     {/if}

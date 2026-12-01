@@ -29,7 +29,7 @@ export interface RunRemoteTrainingOptions {
   username: string
   signal?: AbortSignal
   specialistJob?: {
-    specialist: 'intent' | 'task'
+    specialist: 'intent' | 'task' | 'triage'
     gpuType: string
     volumeInGb: number
     containerDiskInGb: number

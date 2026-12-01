@@ -106,7 +106,7 @@ service stack. Start optional background services separately when the feature
 under test requires them:
 
 ```bash
-./bin/start-services --background
+./bin/start-services
 ```
 
 Do not run development and production web servers on the same configured port.

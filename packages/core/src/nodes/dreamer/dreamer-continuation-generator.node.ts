@@ -111,7 +111,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   // inputs is an object keyed by handle name, not an array
   const previousDreamInput = inputs.previousDream;
   let lastDream = previousDreamInput?.dream || previousDreamInput;
-  const username = context.userId || context.username;
+  const username = context.username || context.userId;
   const temperature = numberProperty(properties?.temperature, 1.0, 'Dreamer temperature', 0, 2);
   const continuationChance = numberProperty(
     properties?.continuationChance,
@@ -120,7 +120,16 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     0,
     1,
   );
-  const maxContinuations = resolveContinuationLimit(properties?.maxContinuations, context.maxDreams);
+  numberProperty(
+    properties?.delaySeconds,
+    60,
+    'Dreamer delaySeconds',
+    0,
+    MAX_DELAY_SECONDS,
+  );
+  const maxContinuations = context.mode === 'daydream'
+    ? 0
+    : resolveContinuationLimit(properties?.maxContinuations, context.maxDreams);
   const maxTokens = integerProperty(
     properties?.maxTokens,
     800,
@@ -131,6 +140,14 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   const role = properties?.role ?? 'persona';
   const systemPrompt = properties?.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
   const userPromptTemplate = properties?.userPromptTemplate ?? DEFAULT_USER_PROMPT_TEMPLATE;
+
+  if (context.mode === 'daydream' || maxContinuations === 0) {
+    return {
+      dreams: [],
+      count: 0,
+      username,
+    };
+  }
 
   if (!lastDream || typeof lastDream !== 'string') {
     return {

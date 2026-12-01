@@ -6,9 +6,10 @@
   export let onComplete: () => void;
   export let onBack: () => void;
 
-  function getTotalDataPoints(): number {
-    return Object.values(state.dataCollected).reduce((total, count) => total + count, 0);
-  }
+  $: totalDataPoints = Object.values(state?.dataCollected ?? {}).reduce(
+    (total: number, count: unknown) => total + (typeof count === 'number' && Number.isFinite(count) ? count : 0),
+    0,
+  );
 </script>
 
 <div class="flex flex-col gap-10 max-w-4xl mx-auto p-8 md:p-4">
@@ -65,7 +66,7 @@
       </div>
 
       <div class="text-center text-lg text-gray-700 dark:text-gray-300 pt-4 border-t border-gray-200 dark:border-gray-600">
-        <strong class="text-indigo-500 text-xl">{getTotalDataPoints()}</strong> total recorded data points
+        <strong class="text-indigo-500 text-xl">{totalDataPoints}</strong> total recorded data points
       </div>
     </div>
 

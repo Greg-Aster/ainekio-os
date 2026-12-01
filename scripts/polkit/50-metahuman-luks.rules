@@ -1,8 +1,20 @@
 /*
  * MetaHuman OS - LUKS Encryption Polkit Rules
  *
- * This rules file allows members of the 'metahuman' group to manage
- * LUKS encrypted profiles without password prompts.
+ * Allows members of the 'metahuman' group to invoke the pinned LUKS helper
+ * (/usr/local/bin/metahuman-luks-helper) without interactive password prompts.
+ *
+ * Headless / SSH compatibility:
+ *   This rule intentionally does NOT require `subject.local && subject.active`
+ *   because MetaHuman OS runs as a headless/SSH web server where the Node
+ *   process unlocks and migrates LUKS profiles without an active graphical seat.
+ *
+ * Security boundary:
+ *   - com.metahuman.luks.policy pins execution strictly to
+ *     /usr/local/bin/metahuman-luks-helper without GUI environment passthrough.
+ *   - Per-user isolation is enforced inside metahuman-luks-helper via
+ *     $PKEXEC_UID ownership binding (volume, backing mapper, mountpoint,
+ *     chown target) and overmount prevention.
  *
  * Install to: /etc/polkit-1/rules.d/50-metahuman-luks.rules
  *
@@ -13,19 +25,26 @@
  */
 
 polkit.addRule(function(action, subject) {
-    // Only apply to MetaHuman LUKS action
+    // Only apply to the pinned MetaHuman LUKS action
     if (action.id !== "com.metahuman.luks.manage") {
         return polkit.Result.NOT_HANDLED;
     }
 
-    // Check if user is in the metahuman group
-    if (subject.isInGroup("metahuman")) {
-        // Log for debugging (check with journalctl -u polkit)
+    // Verify program matches the pinned helper when polkit provides it
+    var program = action.lookup("program");
+    if (program && program !== "/usr/local/bin/metahuman-luks-helper") {
+        polkit.log("MetaHuman LUKS: Rejecting unexpected program " + program);
+        return polkit.Result.NO;
+    }
+
+    // Allow members of the metahuman group (headless/SSH compatible);
+    // per-user volume and mount ownership are enforced by metahuman-luks-helper via $PKEXEC_UID.
+    if (subject.user && subject.isInGroup("metahuman")) {
         polkit.log("MetaHuman LUKS: Allowing action for user " + subject.user + " (in metahuman group)");
         return polkit.Result.YES;
     }
 
-    // For users not in the group, fall back to default (will prompt for password)
+    // For users not in the group, fall back to policy default (auth_admin)
     polkit.log("MetaHuman LUKS: User " + subject.user + " not in metahuman group, requiring auth");
     return polkit.Result.NOT_HANDLED;
 });

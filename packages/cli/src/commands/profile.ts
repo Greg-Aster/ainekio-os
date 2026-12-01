@@ -10,13 +10,19 @@
  * - mh profile migrate status    - Show migration status
  */
 
+import path from 'node:path';
 import {
   getProfilePaths,
   getProfilePathsWithStatus,
   getDefaultProfilePath,
+  getProfileStorageConfig,
   getUserByUsername,
   getUserContext,
   listUsers,
+  getEncryptionStatus,
+  isProfileEncrypted,
+  isProfileUnlocked,
+  type SafeUser,
 } from '@metahuman/core';
 import { validateProfilePath } from '@metahuman/core/path-security';
 import {
@@ -28,18 +34,38 @@ import {
   migrateProfile,
   resetProfileToDefault,
   estimateMigrationDuration,
+  findOverlappingProfileOwner,
+  type MigrationResult,
 } from '@metahuman/core/profile-migration';
 
 function resolveUsername(username?: string): string {
-  if (username?.trim()) return username.trim()
-  const contextUsername = getUserContext()?.username
-  if (contextUsername) return contextUsername
+  if (username?.trim()) return username.trim();
+  const contextUsername = getUserContext()?.username;
+  if (contextUsername) return contextUsername;
 
-  const users = listUsers()
-  const owners = users.filter(user => user.role === 'owner')
-  if (owners.length === 1) return owners[0].username
-  if (users.length === 1) return users[0].username
-  throw new Error('A username is required when there is no active user context. Pass the username explicitly.')
+  const nonGuestUsers = listUsers().filter(user => user.role !== 'guest');
+  if (nonGuestUsers.length === 1) return nonGuestUsers[0].username;
+  if (nonGuestUsers.length > 1) {
+    throw new Error(
+      'Multiple users exist. Specify a user explicitly with --user <username>.'
+    );
+  }
+  throw new Error(
+    'No non-guest user found. Specify a user explicitly with --user <username>.'
+  );
+}
+
+function requireNonGuestUser(username: string, actionDescription: string): SafeUser {
+  const userRecord = getUserByUsername(username);
+  if (!userRecord) {
+    console.error(`❌ User '${username}' not found`);
+    process.exit(1);
+  }
+  if (userRecord.role === 'guest') {
+    console.error(`❌ Guest accounts cannot ${actionDescription}`);
+    process.exit(1);
+  }
+  return userRecord;
 }
 
 /**
@@ -47,19 +73,66 @@ function resolveUsername(username?: string): string {
  */
 async function profilePath(username?: string): Promise<void> {
   const user = resolveUsername(username);
-
-  const { paths: profilePaths, resolution } = getProfilePathsWithStatus(user);
+  const userRecord = requireNonGuestUser(user, 'access profile path configuration');
   const defaultPath = getDefaultProfilePath(user);
-  const storageInfo = getStorageInfo(profilePaths.root);
+  const storageConfig = getProfileStorageConfig(user);
+  const encStatus = await getEncryptionStatus(userRecord.id);
+
+  let profilePaths: ReturnType<typeof getProfilePaths> | null = null;
+  let resolution: ReturnType<typeof getProfilePathsWithStatus>['resolution'] | null = null;
+  let lockedError: string | undefined;
+
+  try {
+    const resolved = getProfilePathsWithStatus(user);
+    profilePaths = resolved.paths;
+    resolution = resolved.resolution;
+  } catch (error) {
+    const configuredEncType = storageConfig?.encryption?.type;
+    if (configuredEncType === 'luks' || configuredEncType === 'veracrypt') {
+      lockedError = encStatus.error || (error as Error).message;
+    } else {
+      throw error;
+    }
+  }
+
+  const currentRoot = profilePaths?.root || storageConfig?.path || defaultPath;
+  const usingCustom = currentRoot !== defaultPath;
+  const storageType = resolution?.storageType || storageConfig?.type || 'encrypted';
+
+  // Determine encryption type matching handleGetProfilePath
+  let encryptionType: 'none' | 'aes256' | 'luks' | 'veracrypt' = 'none';
+  const configuredType = storageConfig?.encryption?.type;
+  if (configuredType === 'luks' || configuredType === 'veracrypt' || configuredType === 'aes256') {
+    encryptionType = configuredType;
+  } else if (profilePaths && isProfileEncrypted(profilePaths.root)) {
+    encryptionType = 'aes256';
+  }
+
+  let encryptionDisplay = 'none';
+  if (encryptionType === 'aes256') {
+    const unlocked = profilePaths ? isProfileUnlocked(profilePaths.root) : false;
+    encryptionDisplay = `aes256 (${unlocked ? 'unlocked' : 'locked'})`;
+  } else if (encryptionType === 'luks' || encryptionType === 'veracrypt') {
+    encryptionDisplay = `${encryptionType} (${encStatus.unlocked && !lockedError ? 'unlocked' : 'locked'})`;
+  }
+
+  const storageInfo = profilePaths ? getStorageInfo(profilePaths.root) : null;
 
   console.log('\nProfile Storage Configuration\n');
   console.log(`  Username:       ${user}`);
-  console.log(`  Current Path:   ${profilePaths.root}`);
+  console.log(`  Current Path:   ${currentRoot}`);
   console.log(`  Default Path:   ${defaultPath}`);
-  console.log(`  Using Custom:   ${resolution.root !== defaultPath ? 'Yes' : 'No'}`);
-  console.log(`  Storage Type:   ${resolution.storageType}`);
+  console.log(`  Using Custom:   ${usingCustom ? 'Yes' : 'No'}`);
+  console.log(`  Storage Type:   ${storageType}`);
+  console.log(`  Encryption:     ${encryptionDisplay}`);
 
-  if (resolution.usingFallback) {
+  if (lockedError) {
+    console.log(`  ⚠️  Locked:      ${lockedError}`);
+  } else if (encryptionType !== 'none' && encStatus.error) {
+    console.log(`  ⚠️  Encryption:  ${encStatus.error}`);
+  }
+
+  if (resolution?.usingFallback) {
     console.log(`  ⚠️  Fallback:    ${resolution.fallbackReason}`);
   }
 
@@ -111,7 +184,33 @@ async function profilePathSet(
   options: { keepSource?: boolean } = {}
 ): Promise<void> {
   const user = resolveUsername(username);
+  const userRecord = requireNonGuestUser(user, 'migrate profile paths');
   const { keepSource = true } = options;
+
+  // Detect locked encrypted source profiles upfront before attempting migration
+  const storageConfig = getProfileStorageConfig(user);
+  const configuredEncType = storageConfig?.encryption?.type;
+  if (configuredEncType === 'luks' || configuredEncType === 'veracrypt') {
+    const encStatus = await getEncryptionStatus(userRecord.id);
+    if (!encStatus.unlocked) {
+      console.error(`❌ Source profile is encrypted (${configuredEncType}) and currently locked.`);
+      console.error(
+        `   Unlock the profile before migrating.${encStatus.error ? ` (${encStatus.error})` : ''}`
+      );
+      process.exit(1);
+    }
+  }
+
+  const currentPaths = getProfilePaths(user);
+  if (configuredEncType === 'aes256' || isProfileEncrypted(currentPaths.root)) {
+    if (!isProfileUnlocked(currentPaths.root)) {
+      console.error('❌ Source profile is encrypted (aes256) and currently locked.');
+      console.error(
+        '   Unlock the profile before migrating (CLI cannot migrate a locked AES-256 profile; unlock and migrate via the web UI).'
+      );
+      process.exit(1);
+    }
+  }
 
   console.log('\nProfile Migration\n');
   console.log(`  Username:     ${user}`);
@@ -119,13 +218,21 @@ async function profilePathSet(
   console.log(`  Keep Source:  ${keepSource ? 'Yes' : 'No'}`);
   console.log('');
 
-  // Validate the new path
+  // Validate the new path (allow non-existent paths, matching migrateProfile and HTTP API)
   console.log('Validating destination...');
-  const validation = validateProfilePath(newPath, { checkExists: true });
+  const validation = validateProfilePath(newPath, { checkExists: false });
+  const validationErrors = [...validation.errors];
 
-  if (!validation.valid) {
+  if (validation.valid) {
+    const conflictingUser = findOverlappingProfileOwner(validation.resolvedPath, user);
+    if (conflictingUser) {
+      validationErrors.push('Destination path overlaps with storage owned by another account');
+    }
+  }
+
+  if (!validation.valid || validationErrors.length > 0) {
     console.error('\n❌ Path validation failed:');
-    for (const error of validation.errors) {
+    for (const error of validationErrors) {
       console.error(`   - ${error}`);
     }
     process.exit(1);
@@ -140,15 +247,7 @@ async function profilePathSet(
 
   console.log('✓ Path validated\n');
 
-  // Get user ID
-  const userRecord = getUserByUsername(user);
-  if (!userRecord) {
-    console.error(`❌ User '${user}' not found`);
-    process.exit(1);
-  }
-
   // Estimate migration
-  const currentPaths = getProfilePaths(user);
   try {
     const estimate = await estimateMigrationDuration(currentPaths.root);
     console.log(`Estimated migration:`);
@@ -160,15 +259,27 @@ async function profilePathSet(
     // Estimation failed, continue anyway
   }
 
-  // Run migration with progress output
+  // Run migration with progress output and inspect both yielded progress and final return value
   console.log('Starting migration...\n');
 
-  for await (const progress of migrateProfile(
+  const generator = migrateProfile(
     userRecord.id,
     user,
-    newPath,
+    validation.resolvedPath,
     { keepSource, validateIntegrity: true }
-  )) {
+  );
+
+  let failedStepError: string | undefined;
+  let migrationResult: MigrationResult | undefined;
+
+  while (true) {
+    const next = await generator.next();
+    if (next.done) {
+      migrationResult = next.value;
+      break;
+    }
+
+    const progress = next.value;
     const statusIcon =
       progress.status === 'completed' ? '✓' :
       progress.status === 'failed' ? '✗' :
@@ -186,10 +297,20 @@ async function profilePathSet(
     if (progress.error) {
       console.error(`    Error: ${progress.error}`);
     }
+
+    if (progress.status === 'failed') {
+      failedStepError = progress.error || progress.message;
+    }
+  }
+
+  if (!migrationResult?.success || failedStepError) {
+    const errorMessage = migrationResult?.error || failedStepError || 'Profile migration failed';
+    console.error(`\n❌ Migration failed: ${errorMessage}\n`);
+    process.exit(1);
   }
 
   console.log('\n✓ Migration complete!\n');
-  console.log(`Profile is now stored at: ${newPath}`);
+  console.log(`Profile is now stored at: ${migrationResult.destinationPath}`);
   console.log('');
 }
 
@@ -198,12 +319,7 @@ async function profilePathSet(
  */
 async function profilePathReset(username?: string): Promise<void> {
   const user = resolveUsername(username);
-
-  const userRecord = getUserByUsername(user);
-  if (!userRecord) {
-    console.error(`❌ User '${user}' not found`);
-    process.exit(1);
-  }
+  const userRecord = requireNonGuestUser(user, 'reset profile paths');
 
   const defaultPath = getDefaultProfilePath(user);
 
@@ -223,7 +339,7 @@ async function profilePathReset(username?: string): Promise<void> {
 /**
  * List available storage devices
  */
-async function profileDevices(): Promise<void> {
+async function profileDevices(username?: string): Promise<void> {
   console.log('\nAvailable Storage Devices\n');
 
   const devices = await detectStorageDevices();
@@ -234,9 +350,9 @@ async function profileDevices(): Promise<void> {
     return;
   }
 
-  let suggestedProfile = '<username>'
+  let suggestedProfile = '<username>';
   try {
-    suggestedProfile = resolveUsername()
+    suggestedProfile = resolveUsername(username);
   } catch {}
 
   for (const device of devices) {
@@ -266,20 +382,46 @@ async function profileDevices(): Promise<void> {
 /**
  * Validate a path for profile storage
  */
-async function profileValidate(testPath: string): Promise<void> {
+async function profileValidate(testPath: string, username?: string): Promise<void> {
+  const ctx = getUserContext();
+  if (ctx?.role === 'guest') {
+    console.error('❌ Guest accounts cannot validate profile paths');
+    process.exit(1);
+  }
+  if (username?.trim()) {
+    requireNonGuestUser(username.trim(), 'validate profile paths');
+  }
+
   console.log('\nPath Validation\n');
   console.log(`  Path: ${testPath}`);
   console.log('');
 
-  const validation = validateProfilePath(testPath);
+  const validation = validateProfilePath(testPath, { checkExists: false });
+  const errors = [...validation.errors];
+  let valid = validation.valid;
 
-  if (validation.valid) {
+  let currentUsername = '';
+  try {
+    currentUsername = resolveUsername(username);
+  } catch {
+    // No unique user context: check overlap against all accounts
+  }
+
+  if (path.isAbsolute(validation.resolvedPath)) {
+    const conflictingUser = findOverlappingProfileOwner(validation.resolvedPath, currentUsername);
+    if (conflictingUser) {
+      valid = false;
+      errors.push('Path overlaps with storage owned by another account');
+    }
+  }
+
+  if (valid) {
     console.log('✓ Path is valid for profile storage\n');
   } else {
-    console.log('❌ Path is NOT valid\n');
-    console.log('Errors:');
-    for (const error of validation.errors) {
-      console.log(`  - ${error}`);
+    console.error('❌ Path is NOT valid\n');
+    console.error('Errors:');
+    for (const error of errors) {
+      console.error(`  - ${error}`);
     }
   }
 
@@ -293,7 +435,7 @@ async function profileValidate(testPath: string): Promise<void> {
   console.log(`\nResolved Path: ${validation.resolvedPath}`);
 
   // Show storage info if available
-  if (validation.valid) {
+  if (valid) {
     const storageInfo = getStorageInfo(validation.resolvedPath);
     if (storageInfo) {
       console.log('\nStorage Info:');
@@ -304,22 +446,26 @@ async function profileValidate(testPath: string): Promise<void> {
   }
 
   console.log('');
+
+  if (!valid) {
+    process.exit(1);
+  }
 }
 
 /**
  * Main profile command handler
  */
-export function profileCommand(args: string[]): void {
+export async function profileCommand(args: string[], explicitUsername?: string): Promise<void> {
   const subcommand = args[0] || 'path';
   const rest = args.slice(1);
 
   switch (subcommand) {
     case 'path':
-      handlePathCommand(rest);
+      await handlePathCommand(rest, explicitUsername);
       break;
 
     case 'devices':
-      profileDevices();
+      await profileDevices(explicitUsername);
       break;
 
     case 'validate':
@@ -327,48 +473,65 @@ export function profileCommand(args: string[]): void {
         console.error('Usage: mh profile validate <path>');
         process.exit(1);
       }
-      profileValidate(rest[0]);
+      await profileValidate(rest[0], explicitUsername);
       break;
 
     case 'migrate':
-      if (rest[0] === 'status') {
-        // Show current migration status
-        profilePath();
-      } else {
-        console.error('Usage: mh profile migrate status');
-      }
+      await handleMigrateCommand(rest, explicitUsername);
       break;
 
     case 'help':
-    default:
+    case '--help':
+    case '-h':
       showHelp();
       break;
+
+    default:
+      console.error(`Unknown profile subcommand: ${subcommand}`);
+      showHelp();
+      process.exit(1);
   }
 }
 
-function handlePathCommand(args: string[]): void {
+async function handleMigrateCommand(args: string[], explicitUsername?: string): Promise<void> {
+  if (args[0] === 'status' && args.length === 1) {
+    await profilePath(explicitUsername);
+    return;
+  }
+  console.error('Usage: mh profile migrate status');
+  process.exit(1);
+}
+
+async function handlePathCommand(args: string[], explicitUsername?: string): Promise<void> {
   const subsubcommand = args[0];
 
   switch (subsubcommand) {
-    case '--voice-config':
-      printVoiceConfigPath(args[1]);
+    case undefined:
+      await profilePath(explicitUsername);
       break;
 
-    case 'set':
-      if (!args[1]) {
-        console.error('Usage: mh profile path set <path>');
+    case '--voice-config':
+      printVoiceConfigPath(args[1] || explicitUsername);
+      break;
+
+    case 'set': {
+      const targetPath = args[1];
+      if (!targetPath || targetPath.startsWith('-')) {
+        console.error('Usage: mh profile path set <path> [--delete-source]');
         process.exit(1);
       }
-      profilePathSet(args[1], undefined, { keepSource: !args.includes('--delete-source') });
+      await profilePathSet(targetPath, explicitUsername, { keepSource: !args.includes('--delete-source') });
       break;
+    }
 
     case 'reset':
-      profilePathReset();
+      await profilePathReset(explicitUsername);
       break;
 
     default:
-      profilePath();
-      break;
+      console.error(`Unknown profile path subcommand: ${subsubcommand}`);
+      console.error('Usage: mh profile path [set <path> [--delete-source] | reset | --voice-config]');
+      process.exit(1);
   }
 }
 

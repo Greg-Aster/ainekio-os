@@ -481,6 +481,29 @@ function idsFromRecords(value: unknown, label: string): string[] {
   });
 }
 
+function buildInnerCuriosityEntry(prepared: PreparedInnerCuriosityReceipt): Record<string, unknown> {
+  return {
+    role: 'reflection',
+    content: prepared.innerDialogue,
+    timestamp: prepared.timestamp,
+    meta: {
+      type: 'inner_question',
+      source: 'agent',
+      dialogueSource: 'inner-curiosity',
+      displayColor: '#8b5cf6',
+      tags: ['inner-curiosity', 'self-directed-question', 'inner'],
+      idempotencyKey: prepared.idempotencyKey,
+      skipDedup: true,
+      innerCuriosity: {
+        question: prepared.question,
+        answer: prepared.answer,
+        sourceMemoryIds: prepared.sourceMemoryIds,
+        searchResultIds: prepared.searchResultIds,
+      },
+    },
+  };
+}
+
 export async function executeInnerCuriosityPrepare(
   inputs: Record<string, unknown>,
   context: NodeExecutionContext,
@@ -488,7 +511,18 @@ export async function executeInnerCuriosityPrepare(
   dependencies: InnerCuriosityPrepareDependencies = DEFAULT_PREPARE_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
   throwIfAborted(context);
-  const execution = requiredExecution(inputs.execution);
+  if (inputs.prepared !== undefined) {
+    const prepared = requiredPreparedReceipt(inputs.prepared);
+    return {
+      prepared,
+      text: prepared.innerDialogue,
+      entry: buildInnerCuriosityEntry(prepared),
+      deduplicated: true,
+    };
+  }
+  const execution = inputs.execution !== undefined
+    ? requiredExecution(inputs.execution)
+    : executionIdentity(context);
   const question = requiredString(inputs.question, 'Inner Curiosity question', 1_500);
   const answer = requiredString(inputs.answer, 'Inner Curiosity answer', 10_000);
   const prepared: PreparedInnerCuriosityReceipt = {
@@ -506,7 +540,12 @@ export async function executeInnerCuriosityPrepare(
   };
   dependencies.saveReceipt(prepared);
   throwIfAborted(context);
-  return { prepared, text: prepared.innerDialogue };
+  return {
+    prepared,
+    text: prepared.innerDialogue,
+    entry: buildInnerCuriosityEntry(prepared),
+    deduplicated: false,
+  };
 }
 
 function requiredPreparedReceipt(value: unknown): PreparedInnerCuriosityReceipt {
@@ -523,26 +562,7 @@ export async function executeInnerCuriosityEntry(
   const prepared = requiredPreparedReceipt(inputs.prepared);
   return {
     prepared,
-    entry: {
-      role: 'reflection',
-      content: prepared.innerDialogue,
-      timestamp: prepared.timestamp,
-      meta: {
-        type: 'inner_question',
-        source: 'agent',
-        dialogueSource: 'inner-curiosity',
-        displayColor: '#8b5cf6',
-        tags: ['inner-curiosity', 'self-directed-question', 'inner'],
-        idempotencyKey: prepared.idempotencyKey,
-        skipDedup: true,
-        innerCuriosity: {
-          question: prepared.question,
-          answer: prepared.answer,
-          sourceMemoryIds: prepared.sourceMemoryIds,
-          searchResultIds: prepared.searchResultIds,
-        },
-      },
-    },
+    entry: buildInnerCuriosityEntry(prepared),
   };
 }
 
@@ -577,6 +597,12 @@ export async function executeInnerCuriosityComplete(
   dependencies: InnerCuriosityCompleteDependencies = DEFAULT_COMPLETE_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
   throwIfAborted(context);
+  if (inputs.prepared === undefined && inputs.memoryCount === 0) {
+    const execution = inputs.execution !== undefined
+      ? requiredExecution(inputs.execution)
+      : executionIdentity(context);
+    return executeInnerCuriosityNoMemories({ execution, memoryCount: 0 }, context);
+  }
   const prepared = requiredPreparedReceipt(inputs.prepared);
   if (inputs.bufferPersisted !== true || inputs.bufferSavedCount !== 1) {
     throw new Error('Inner Curiosity buffer did not durably admit exactly one result');
@@ -584,19 +610,26 @@ export async function executeInnerCuriosityComplete(
   if (inputs.memorySaved !== true || inputs.memorySavedCount !== 1) {
     throw new Error('Inner Curiosity memory saver did not durably capture exactly one result');
   }
-  const admitted = inputs.followOnAdmitted === true;
-  const skipped = inputs.followOnSkipped === true;
+  const followOnInput = inputs.followOn && typeof inputs.followOn === 'object' && !Array.isArray(inputs.followOn)
+    ? inputs.followOn as Record<string, unknown>
+    : null;
+  const admitted = (followOnInput ? followOnInput.admitted : inputs.followOnAdmitted) === true;
+  const skipped = (followOnInput ? followOnInput.skipped : inputs.followOnSkipped) === true;
   if (admitted === skipped) throw new Error('Inner Curiosity follow-on returned an invalid admission state');
-  const probability = optionalFiniteNumber(inputs.followOnProbability, 'Inner Curiosity follow-on probability');
-  const roll = optionalFiniteNumber(inputs.followOnRoll, 'Inner Curiosity follow-on roll');
+  const rawReason = followOnInput ? followOnInput.reason : inputs.followOnReason;
+  const rawTaskId = followOnInput ? followOnInput.taskId : inputs.followOnTaskId;
+  const rawProbability = followOnInput ? followOnInput.probability : inputs.followOnProbability;
+  const rawRoll = followOnInput ? followOnInput.roll : inputs.followOnRoll;
+  const probability = optionalFiniteNumber(rawProbability, 'Inner Curiosity follow-on probability');
+  const roll = optionalFiniteNumber(rawRoll, 'Inner Curiosity follow-on roll');
   const followOn: InnerCuriosityFollowOnReceipt = {
     admitted,
     skipped,
-    ...(typeof inputs.followOnReason === 'string' && inputs.followOnReason.trim()
-      ? { reason: inputs.followOnReason.trim() }
+    ...(typeof rawReason === 'string' && rawReason.trim()
+      ? { reason: rawReason.trim() }
       : {}),
-    ...(typeof inputs.followOnTaskId === 'string' && inputs.followOnTaskId.trim()
-      ? { taskId: inputs.followOnTaskId.trim() }
+    ...(typeof rawTaskId === 'string' && rawTaskId.trim()
+      ? { taskId: rawTaskId.trim() }
       : {}),
     ...(probability !== undefined ? { probability } : {}),
     ...(roll !== undefined ? { roll } : {}),
@@ -650,19 +683,22 @@ export const InnerCuriosityPrepareNode: NodeDefinition = defineNode({
   name: 'Prepare Inner Curiosity Result',
   category: 'curiosity',
   inputs: [
-    { name: 'execution', type: 'object' },
-    { name: 'question', type: 'string' },
-    { name: 'answer', type: 'string' },
-    { name: 'memories', type: 'array' },
-    { name: 'searchResults', type: 'array' },
-    { name: 'sampling', type: 'object' },
+    { name: 'execution', type: 'object', optional: true },
+    { name: 'prepared', type: 'object', optional: true },
+    { name: 'question', type: 'string', optional: true },
+    { name: 'answer', type: 'string', optional: true },
+    { name: 'memories', type: 'array', optional: true },
+    { name: 'searchResults', type: 'array', optional: true },
+    { name: 'sampling', type: 'object', optional: true },
   ],
   outputs: [
     { name: 'prepared', type: 'object' },
     { name: 'text', type: 'string' },
+    { name: 'entry', type: 'message' },
+    { name: 'deduplicated', type: 'boolean' },
   ],
   properties: {},
-  description: 'Durably checkpoints the exact generated question and answer before any buffer or memory effects.',
+  description: 'Durably checkpoints the exact generated question and answer (or reuses a prepared retry) and builds its private inner-dialogue entry.',
   execute: executeInnerCuriosityPrepare,
 });
 
@@ -705,14 +741,17 @@ export const InnerCuriosityCompleteNode: NodeDefinition = defineNode({
   name: 'Complete Inner Curiosity',
   category: 'curiosity',
   inputs: [
-    { name: 'prepared', type: 'object' },
-    { name: 'deduplicated', type: 'boolean' },
-    { name: 'bufferPersisted', type: 'boolean' },
-    { name: 'bufferSavedCount', type: 'number' },
-    { name: 'memorySaved', type: 'boolean' },
-    { name: 'memorySavedCount', type: 'number' },
-    { name: 'followOnAdmitted', type: 'boolean' },
-    { name: 'followOnSkipped', type: 'boolean' },
+    { name: 'execution', type: 'object', optional: true },
+    { name: 'memoryCount', type: 'number', optional: true },
+    { name: 'prepared', type: 'object', optional: true },
+    { name: 'deduplicated', type: 'boolean', optional: true },
+    { name: 'bufferPersisted', type: 'boolean', optional: true },
+    { name: 'bufferSavedCount', type: 'number', optional: true },
+    { name: 'memorySaved', type: 'boolean', optional: true },
+    { name: 'memorySavedCount', type: 'number', optional: true },
+    { name: 'followOn', type: 'object', optional: true },
+    { name: 'followOnAdmitted', type: 'boolean', optional: true },
+    { name: 'followOnSkipped', type: 'boolean', optional: true },
     { name: 'followOnReason', type: 'string', optional: true },
     { name: 'followOnTaskId', type: 'string', optional: true },
     { name: 'followOnProbability', type: 'number', optional: true },

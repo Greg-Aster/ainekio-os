@@ -78,6 +78,13 @@ export async function runProfileSyncAgent(
     return { success: false, error: data.error || `Could not queue Profile Sync (${response.status})` }
   }
   const taskId = String(data.taskId)
+  if (options.signal?.aborted) {
+    return {
+      success: false,
+      taskId,
+      error: `Stopped waiting for Profile Sync ${taskId}; the queued job may still be running`,
+    }
+  }
   onProgress?.({ phase: 'queued', message: `Profile Sync queued as ${taskId}` })
   return new Promise(resolve => {
     const stream = apiEventSource(`/api/unified-queue/tasks/${encodeURIComponent(taskId)}/stream`)

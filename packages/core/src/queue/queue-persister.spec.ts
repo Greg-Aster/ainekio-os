@@ -9,7 +9,7 @@ import type { PersistedQueueState } from './types.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-ledger-'));
 process.env.METAHUMAN_ROOT = root;
-const { saveQueueState, loadQueueState, readActiveQueueItems, readPendingSpeechArtifacts, clearQueueState, getQueueStateDir, readAgentWorkStats, persistQueueState } = await import('./queue-persister.js');
+const { saveQueueState, loadQueueState, readActiveQueueItems, readPendingSpeechArtifacts, clearQueueState, closeQueueDatabase, getQueueStateDir, readAgentWorkStats, persistQueueState } = await import('./queue-persister.js');
 const { UnifiedQueueManager } = await import('./unified-queue-manager.js');
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 after(() => { clearQueueState(); eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -324,5 +324,69 @@ test('agent statistics count retained execution identities and actual outcomes, 
   saveQueueState(retained);
   assert.equal(readAgentWorkStats('public-owner').cancelledRuns, 1);
   assert.equal(readAgentWorkStats('reflector').totalRuns, 3);
+  clearQueueState();
+});
+
+test('seamlessly migrates legacy 2-column work-items.sqlite to indexed handler/state/created_at columns without data loss', () => {
+  clearQueueState();
+  const dbPath = path.join(getQueueStateDir(), 'work-items.sqlite');
+  const legacyDb = new Database(dbPath);
+  try {
+    legacyDb.exec(`
+      CREATE TABLE work_items (id TEXT PRIMARY KEY, document TEXT NOT NULL);
+      CREATE TABLE work_state (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL);
+    `);
+    const taskOne = { id: 'legacy-1', handler: 'workflow.robot-autonomy-controller', state: 'failed', createdAt: '2026-11-27T01:00:00.000Z', input: {} };
+    const taskTwo = { id: 'legacy-2', handler: 'graph.resume', state: 'completed', createdAt: '2026-11-27T02:00:00.000Z', input: {} };
+    legacyDb.prepare('INSERT INTO work_items VALUES (?, ?)').run(taskOne.id, JSON.stringify(taskOne));
+    legacyDb.prepare('INSERT INTO work_items VALUES (?, ?)').run(taskTwo.id, JSON.stringify(taskTwo));
+    legacyDb.prepare('INSERT INTO work_state VALUES (1, ?)').run(JSON.stringify({
+      version: 2,
+      savedAt: '2026-11-27T02:00:00.000Z',
+      lastUpdated: '2026-11-27T02:00:00.000Z',
+      items: ['legacy-1'],
+      history: ['legacy-2'],
+      durableReceipts: [],
+    }));
+  } finally {
+    legacyDb.close();
+  }
+
+  closeQueueDatabase();
+  const loaded = loadQueueState()!;
+  assert.equal(loaded.items?.length, 1);
+  assert.equal(loaded.history?.length, 1);
+  assert.equal(loaded.items![0]!.id, 'legacy-1');
+  assert.equal(loaded.history![0]!.id, 'legacy-2');
+
+  const upgraded = new Database(dbPath, { readonly: true });
+  try {
+    const columns = (upgraded.pragma('table_info(work_items)') as Array<{ name: string }>).map(c => c.name);
+    assert.ok(columns.includes('handler'));
+    assert.ok(columns.includes('state'));
+    assert.ok(columns.includes('created_at'));
+    const indexes = (upgraded.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='work_items'").all() as Array<{ name: string }>).map(i => i.name);
+    assert.ok(indexes.includes('idx_work_items_handler_state'));
+    assert.ok(indexes.includes('idx_work_items_state_created'));
+    assert.ok(indexes.includes('idx_work_items_created_at'));
+    const backfilled = upgraded.prepare('SELECT id, handler, state, created_at FROM work_items ORDER BY id').all();
+    assert.deepEqual(backfilled, [
+      { id: 'legacy-1', handler: 'workflow.robot-autonomy-controller', state: 'failed', created_at: '2026-11-27T01:00:00.000Z' },
+      { id: 'legacy-2', handler: 'graph.resume', state: 'completed', created_at: '2026-11-27T02:00:00.000Z' },
+    ]);
+  } finally {
+    upgraded.close();
+  }
+
+  // Subsequent saves keep indexed columns synchronized with task transitions.
+  loaded.items![0]!.state = 'completed';
+  saveQueueState(loaded, new Set(['legacy-1']));
+  const afterUpdate = new Database(dbPath, { readonly: true });
+  try {
+    const row = afterUpdate.prepare("SELECT state FROM work_items WHERE id='legacy-1'").get() as { state: string };
+    assert.equal(row.state, 'completed');
+  } finally {
+    afterUpdate.close();
+  }
   clearQueueState();
 });

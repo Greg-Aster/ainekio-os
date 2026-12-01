@@ -7,6 +7,7 @@ import {
   claimRobotSpeech,
   combineRobotSpeechWavChunks,
   normalizeRobotSpeechVolume,
+  scaleRobotSpeechVolume,
   stageRobotSpeech,
   wavToRobotPcm,
 } from './robot-audio.js';
@@ -72,6 +73,46 @@ test('robot speech spool is permission-restricted and claim-once', () => {
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
     assert.deepEqual(claimRobotSpeech(staged.id)?.pcm, Buffer.alloc(640));
     assert.equal(claimRobotSpeech(staged.id), null);
+  } finally {
+    if (previous === undefined) delete process.env.MH_ENVIRONMENT_SPEECH_SPOOL;
+    else process.env.MH_ENVIRONMENT_SPEECH_SPOOL = previous;
+    fs.rmSync(spool, { recursive: true, force: true });
+  }
+});
+
+test('scaleRobotSpeechVolume applies fixed linear gain without boosting quiet chunks', () => {
+  const quiet = Buffer.alloc(4);
+  quiet.writeInt16LE(1_000, 0);
+  quiet.writeInt16LE(-2_000, 2);
+
+  const loud = Buffer.alloc(4);
+  loud.writeInt16LE(10_000, 0);
+  loud.writeInt16LE(-20_000, 2);
+
+  const scaledQuiet = scaleRobotSpeechVolume(quiet, 50);
+  const scaledLoud = scaleRobotSpeechVolume(loud, 50);
+  assert.equal(scaledQuiet.readInt16LE(0), 500);
+  assert.equal(scaledQuiet.readInt16LE(2), -1_000);
+  assert.equal(scaledLoud.readInt16LE(0), 5_000);
+  assert.equal(scaledLoud.readInt16LE(2), -10_000);
+  assert.deepEqual(scaleRobotSpeechVolume(quiet, 100), quiet);
+  assert.throws(() => scaleRobotSpeechVolume(quiet, 0), /between 1 and 100/);
+  assert.throws(() => scaleRobotSpeechVolume(quiet, 101), /between 1 and 100/);
+});
+
+test('robot speech spool cleanup removes expired .pcm.tmp debris and tolerates missing entries', () => {
+  const spool = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-speech-tmp-'));
+  const previous = process.env.MH_ENVIRONMENT_SPEECH_SPOOL;
+  process.env.MH_ENVIRONMENT_SPEECH_SPOOL = spool;
+  try {
+    const staleTmp = path.join(spool, 'speech-dead.pcm.tmp-123-abc');
+    fs.writeFileSync(staleTmp, Buffer.alloc(640), { mode: 0o600 });
+    const old = new Date(Date.now() - 10 * 60_000);
+    fs.utimesSync(staleTmp, old, old);
+
+    const staged = stageRobotSpeech({ pcm: Buffer.alloc(640, 2), durationMs: 20 });
+    assert.equal(fs.existsSync(staleTmp), false, 'expired temp staging files must be cleaned up');
+    assert.ok(claimRobotSpeech(staged.id));
   } finally {
     if (previous === undefined) delete process.env.MH_ENVIRONMENT_SPEECH_SPOOL;
     else process.env.MH_ENVIRONMENT_SPEECH_SPOOL = previous;

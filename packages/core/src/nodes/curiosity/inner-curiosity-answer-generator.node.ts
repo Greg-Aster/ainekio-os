@@ -3,6 +3,7 @@ import { callLLM, type RouterMessage } from '../../model-router.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js';
 import { innerCuriosityMemoryContext } from './inner-curiosity-memory-context.js';
+import { executeInnerCuriosityMemorySearch } from './inner-curiosity-memory-search.node.js';
 
 const DEFAULT_SYSTEM_PROMPT = `You are {{personaName}} thinking quietly to yourself in natural first-person inner monologue. Reflect on the question using the supplied memories in two to four plain spoken sentences (no markdown headers or bullet lists), staying honest about uncertainty or missing evidence.`;
 
@@ -61,7 +62,21 @@ export async function executeInnerCuriosityAnswerGenerator(
   const question = requiredText(inputs.question, 'Inner Curiosity answer question');
   const personaName = requiredText(inputs.personaName, 'Inner Curiosity answer personaName');
   const memoriesText = innerCuriosityMemoryContext(inputs.memories, 'Inner Curiosity memories');
-  const searchResults = Array.isArray(inputs.searchResults) ? inputs.searchResults : [];
+  let searchResults: unknown[];
+  if (inputs.searchResults === undefined) {
+    const search = await executeInnerCuriosityMemorySearch(
+      { question },
+      context,
+      {
+        maxTerms: properties.maxTerms ?? 3,
+        resultsPerTerm: properties.resultsPerTerm ?? 3,
+        maxResults: properties.maxResults ?? 9,
+      },
+    );
+    searchResults = Array.isArray(search.searchResults) ? search.searchResults : [];
+  } else {
+    searchResults = Array.isArray(inputs.searchResults) ? inputs.searchResults : [];
+  }
   const relatedText = searchResults.length > 0
     ? innerCuriosityMemoryContext(searchResults, 'Inner Curiosity search results')
     : '';
@@ -101,7 +116,7 @@ export async function executeInnerCuriosityAnswerGenerator(
   if (answer.length > MAX_ANSWER_CHARS) {
     throw new Error(`Inner Curiosity answer model exceeded the ${MAX_ANSWER_CHARS}-character limit`);
   }
-  return { question, answer, personaName, searchResultCount: searchResults.length };
+  return { question, answer, personaName, searchResultCount: searchResults.length, searchResults };
 }
 
 export const InnerCuriosityAnswerGeneratorNode: NodeDefinition = defineNode({
@@ -113,19 +128,23 @@ export const InnerCuriosityAnswerGeneratorNode: NodeDefinition = defineNode({
     { name: 'question', type: 'string' },
     { name: 'personaName', type: 'string' },
     { name: 'memories', type: 'array' },
-    { name: 'searchResults', type: 'array' },
+    { name: 'searchResults', type: 'array', optional: true },
   ],
   outputs: [
     { name: 'question', type: 'string' },
     { name: 'answer', type: 'string' },
     { name: 'personaName', type: 'string' },
     { name: 'searchResultCount', type: 'number' },
+    { name: 'searchResults', type: 'array', optional: true },
   ],
   properties: {
     enableThinking: false,
     temperature: 0.7,
     maxTokens: 768,
     timeout: 300_000,
+    maxTerms: 3,
+    resultsPerTerm: 3,
+    maxResults: 9,
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     userPromptTemplate: DEFAULT_USER_PROMPT,
   },
@@ -134,6 +153,9 @@ export const InnerCuriosityAnswerGeneratorNode: NodeDefinition = defineNode({
     temperature: { type: 'slider', default: 0.7, min: 0, max: 2, step: 0.05, label: 'Temperature' },
     maxTokens: { type: 'number', default: -1, min: -1, max: 4_096, label: 'Maximum Tokens' },
     timeout: { type: 'number', default: 300_000, min: 1_000, label: 'Timeout (ms)', advanced: true },
+    maxTerms: { type: 'number', default: 3, min: 1, max: 12, label: 'Maximum Search Terms', advanced: true },
+    resultsPerTerm: { type: 'number', default: 3, min: 1, max: 20, label: 'Results Per Term', advanced: true },
+    maxResults: { type: 'number', default: 9, min: 1, max: 50, label: 'Maximum Results', advanced: true },
     systemPrompt: {
       type: 'text_multiline',
       default: DEFAULT_SYSTEM_PROMPT,

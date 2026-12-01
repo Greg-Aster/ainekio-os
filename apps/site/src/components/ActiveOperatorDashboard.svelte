@@ -8,8 +8,6 @@
 
   const childLabels: Record<string, string> = {
     'robot-autonomy-controller': 'Autonomy Controller',
-    'robot-status': 'Robot Status',
-    'robot-goal-review': 'Robot Goal Review',
   };
 
   function localTime(value?: string): string {

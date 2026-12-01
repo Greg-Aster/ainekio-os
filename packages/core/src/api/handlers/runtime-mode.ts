@@ -9,11 +9,21 @@ import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 import { getRuntimeMode, setRuntimeMode } from '../../runtime-mode.js';
 
+const MAX_CLAIMED_BY_LENGTH = 256;
+
 /**
- * GET /api/runtime/mode - Get current runtime mode state
+ * GET /api/runtime/mode - Get current runtime mode state (owner-only)
  */
-export async function handleGetRuntimeMode(_req: UnifiedRequest): Promise<UnifiedResponse> {
+export async function handleGetRuntimeMode(req: UnifiedRequest): Promise<UnifiedResponse> {
   try {
+    if (!req.user?.isAuthenticated) {
+      return { status: 401, error: 'Authentication required' };
+    }
+
+    if (req.user.role !== 'owner') {
+      return { status: 403, error: 'Owner permission required to inspect runtime mode' };
+    }
+
     const mode = getRuntimeMode();
     return successResponse(mode);
   } catch (error) {
@@ -24,13 +34,13 @@ export async function handleGetRuntimeMode(_req: UnifiedRequest): Promise<Unifie
 
 /**
  * POST /api/runtime/mode - Update runtime mode (owner-only)
- * Body: { headless: boolean, claimedBy?: string }
+ * Body: { headless: boolean, claimedBy?: string | null }
  */
 export async function handleSetRuntimeMode(req: UnifiedRequest): Promise<UnifiedResponse> {
   const { user, body } = req;
 
   try {
-    if (!user.isAuthenticated) {
+    if (!user?.isAuthenticated) {
       return { status: 401, error: 'Authentication required' };
     }
 
@@ -45,6 +55,21 @@ export async function handleSetRuntimeMode(req: UnifiedRequest): Promise<Unified
       return { status: 400, error: 'Invalid request: headless must be a boolean' };
     }
 
+    let normalizedClaimedBy: string | null = null;
+    if (claimedBy !== undefined && claimedBy !== null) {
+      if (typeof claimedBy !== 'string') {
+        return { status: 400, error: 'Invalid request: claimedBy must be a string or null' };
+      }
+      const trimmed = claimedBy.trim();
+      if (trimmed.length > MAX_CLAIMED_BY_LENGTH) {
+        return {
+          status: 400,
+          error: `Invalid request: claimedBy must be at most ${MAX_CLAIMED_BY_LENGTH} characters`,
+        };
+      }
+      normalizedClaimedBy = trimmed.length > 0 ? trimmed : null;
+    }
+
     // Determine if this is a local or remote change
     // In unified handler, we assume local unless explicitly marked
     const isRemote = false; // Could be enhanced based on request metadata
@@ -55,7 +80,7 @@ export async function handleSetRuntimeMode(req: UnifiedRequest): Promise<Unified
       {
         headless,
         lastChangedBy: isRemote ? 'remote' : 'local',
-        claimedBy: claimedBy || null,
+        claimedBy: normalizedClaimedBy,
       },
       actor
     );

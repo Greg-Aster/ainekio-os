@@ -44,13 +44,36 @@
     closeInstallModal();
   });
 
+  async function readJsonSafe(response: Response): Promise<Record<string, any> | null> {
+    try {
+      const parsed = await response.json();
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, any>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function formatResponseError(data: Record<string, any> | null, status: number): string {
+    return typeof data?.error === 'string' && data.error.trim().length > 0
+      ? data.error
+      : `Request failed (${status})`;
+  }
+
   async function loadAddons() {
     try {
       const response = await apiFetch('/api/addons', { signal: catalogController.signal });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error);
-      addons = data.addons;
-      categories = data.categories;
+      const data = await readJsonSafe(response);
+      if (catalogController.signal.aborted) return;
+      if (!response.ok) throw new Error(formatResponseError(data, response.status));
+      if (!data?.addons || typeof data.addons !== 'object' || Array.isArray(data.addons)) {
+        throw new Error('Addon catalog response is malformed.');
+      }
+      addons = data.addons as Record<string, Addon>;
+      categories = data.categories && typeof data.categories === 'object' && !Array.isArray(data.categories)
+        ? (data.categories as Record<string, AddonCategory>)
+        : {};
       error = null;
     } catch (cause) {
       if (!catalogController.signal.aborted) error = String(cause);
@@ -79,8 +102,8 @@
         signal: controller.signal,
       });
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error);
+        const data = await readJsonSafe(response);
+        throw new Error(formatResponseError(data, response.status));
       }
 
       let completed = false;
@@ -131,8 +154,8 @@
         body: JSON.stringify({ addonId }),
         signal: controller.signal,
       });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error);
+      const data = await readJsonSafe(response);
+      if (!response.ok) throw new Error(formatResponseError(data, response.status));
       addons[addonId].installed = false;
     } catch (cause) {
       if (!controller.signal.aborted) error = `Uninstallation failed: ${String(cause)}`;

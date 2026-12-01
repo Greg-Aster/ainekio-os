@@ -1,11 +1,15 @@
 import {
   loadMoodSettings,
   loadMoodState,
+  MoodSettingsValidationError,
   saveMoodSettings,
   validateMoodSettingsUpdate,
   type MoodSettings,
 } from '../../mood-settings.js';
-import { loadPersonaFacetConfig } from '../../persona-facets.js';
+import {
+  loadPersonaFacetConfig,
+  PersonaFacetConfigurationError,
+} from '../../persona-facets.js';
 import { getTriggerConfigService } from '../../queue/trigger-config-service.js';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 
@@ -13,13 +17,32 @@ function response(status: number, data: Record<string, unknown>): UnifiedRespons
   return { status, data };
 }
 
+function isProfileLockedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /profile is locked|please unlock/i.test(message);
+}
+
+function moodErrorResponse(error: unknown): UnifiedResponse {
+  const message = error instanceof Error ? error.message : String(error);
+  if (isProfileLockedError(error)) {
+    return response(423, { success: false, error: message });
+  }
+  if (error instanceof MoodSettingsValidationError) {
+    return response(400, { success: false, error: message });
+  }
+  if (error instanceof PersonaFacetConfigurationError) {
+    return response(409, { success: false, error: message });
+  }
+  return response(500, { success: false, error: message });
+}
+
 function requireAuthenticated(req: UnifiedRequest): UnifiedResponse | null {
   if (!req.user.isAuthenticated) return response(401, { success: false, error: 'Authentication required' });
   return null;
 }
 
-function snapshot(username: string): Record<string, unknown> {
-  const trigger = getTriggerConfigService().load(false).config.agents.mood;
+function snapshot(username: string, includeTrigger: boolean): Record<string, unknown> {
+  const trigger = includeTrigger ? getTriggerConfigService().load(false).config.agents.mood : null;
   const facets = loadPersonaFacetConfig(username);
   return {
     success: true,
@@ -45,9 +68,9 @@ export async function handleGetMoodSettings(req: UnifiedRequest): Promise<Unifie
   const authError = requireAuthenticated(req);
   if (authError) return authError;
   try {
-    return response(200, snapshot(req.user.username));
+    return response(200, snapshot(req.user.username, req.user.role === 'owner'));
   } catch (error) {
-    return response(500, { success: false, error: (error as Error).message });
+    return moodErrorResponse(error);
   }
 }
 
@@ -57,6 +80,7 @@ export async function handleUpdateMoodSettings(req: UnifiedRequest): Promise<Uni
   if (req.user.role === 'guest') {
     return response(403, { success: false, error: 'Write access is required to change Mood settings' });
   }
+  const includeTrigger = req.user.role === 'owner';
   try {
     if (req.body !== undefined && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body))) {
       return response(400, { success: false, error: 'Mood update body must be an object' });
@@ -88,7 +112,6 @@ export async function handleUpdateMoodSettings(req: UnifiedRequest): Promise<Uni
       }
       if (Object.keys(body.settings).length > 0) {
         settingsPatch = body.settings as Partial<MoodSettings>;
-        validateMoodSettingsUpdate(req.user.username, settingsPatch);
       }
     }
     let triggerPatch: Record<string, unknown> | undefined;
@@ -105,16 +128,30 @@ export async function handleUpdateMoodSettings(req: UnifiedRequest): Promise<Uni
         if (body.trigger[key] !== undefined) triggerPatch[key] = body.trigger[key];
       }
       if (Object.keys(triggerPatch).length > 0) {
-        getTriggerConfigService().validateUpdate({ agents: { mood: triggerPatch } });
+        try {
+          getTriggerConfigService().validateUpdate({ agents: { mood: triggerPatch } });
+        } catch (triggerError) {
+          if (triggerError && typeof triggerError === 'object' && 'code' in triggerError) {
+            throw triggerError;
+          }
+          return response(400, { success: false, error: (triggerError as Error).message });
+        }
       }
     }
-    snapshot(req.user.username);
+    if (settingsPatch) {
+      validateMoodSettingsUpdate(req.user.username, settingsPatch);
+    }
+    snapshot(req.user.username, includeTrigger);
+    // Persist per-user Mood settings BEFORE mutating global system trigger config
+    // so a locked/fallback/invalid user write cannot leave etc/agents.json mutated.
+    if (settingsPatch) {
+      saveMoodSettings(req.user.username, settingsPatch, req.user.username);
+    }
     if (triggerPatch && Object.keys(triggerPatch).length > 0) {
       getTriggerConfigService().update({ agents: { mood: triggerPatch } }, req.user.username);
     }
-    if (settingsPatch) saveMoodSettings(req.user.username, settingsPatch, req.user.username);
-    return response(200, snapshot(req.user.username));
+    return response(200, snapshot(req.user.username, includeTrigger));
   } catch (error) {
-    return response(400, { success: false, error: (error as Error).message });
+    return moodErrorResponse(error);
   }
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { apiEventSource, apiFetch, apiUrl, getApiBaseUrl, getApiBaseUrlAsync, getSyncServerUrl, isHostedUi, isSessionAuthenticationFailure, setBackendUrl, setServerUrl } from './api-config.js';
+import { apiEventSource, apiFetch, apiUrl, getApiBaseUrl, isHostedUi, isReactNativeWebView, isSessionAuthenticationFailure, normalizeUrl, setBackendUrl } from './api-config.js';
 
 assert.equal(
   isSessionAuthenticationFailure(401),
@@ -15,7 +15,7 @@ assert.equal(
 
 console.log('API auth/session boundary contract passed');
 
-test('hosted transport selects a machine for requests, streams and media without changing profile sync', async () => {
+test('hosted transport selects a machine for /api requests and streams without leaking cookies to non-API URLs', async () => {
   const keys = ['window', 'localStorage', '__METAHUMAN_STATIC_UI__', 'fetch', 'EventSource'] as const;
   const original = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const values = new Map<string, string>();
@@ -42,10 +42,7 @@ test('hosted transport selects a machine for requests, streams and media without
     assert.equal(isHostedUi(), true);
     assert.equal(getApiBaseUrl(), '');
     setBackendUrl('https://desktop.ainek.io/');
-    assert.equal(await getApiBaseUrlAsync(), 'https://desktop.ainek.io');
-    await setServerUrl('https://sync.example.test');
     assert.equal(getApiBaseUrl(), 'https://desktop.ainek.io');
-    assert.equal(getSyncServerUrl(), 'https://sync.example.test');
 
     await apiFetch('/api/auth/login', { method: 'POST', body: '{"username":"fixture"}' });
     assert.equal(requests[0].url, 'https://desktop.ainek.io/api/auth/login');
@@ -54,16 +51,24 @@ test('hosted transport selects a machine for requests, streams and media without
     assert.equal(requests[0].options?.body, '{"username":"fixture"}');
     await apiFetch('/api/status', { credentials: 'omit' });
     assert.equal(requests[1].options?.credentials, 'omit');
+
+    await apiFetch('https://other.example.test/asset');
+    assert.equal(requests[2].url, 'https://other.example.test/asset');
+    assert.equal(requests[2].options?.credentials, 'same-origin', 'non-/api/ URLs must not default to cross-origin include');
+
     const stream = apiEventSource('/api/buffer-stream?mode=conversation') as unknown as Source;
     assert.equal(stream.url, 'https://desktop.ainek.io/api/buffer-stream?mode=conversation');
     assert.equal(stream.options?.withCredentials, true);
+    const externalStream = apiEventSource('https://other.example.test/stream') as unknown as Source;
+    assert.equal(externalStream.url, 'https://other.example.test/stream');
+    assert.equal(externalStream.options?.withCredentials, false, 'non-/api/ EventSource must not send cross-origin credentials');
+
     assert.equal(apiUrl('/api/persona-icon'), 'https://desktop.ainek.io/api/persona-icon');
     assert.equal(apiUrl('blob:fixture-audio'), 'blob:fixture-audio');
     assert.equal(apiUrl('https://other.example.test/asset'), 'https://other.example.test/asset');
 
     setBackendUrl('https://q6a.ainek.io');
     assert.equal(apiUrl('/api/status'), 'https://q6a.ainek.io/api/status');
-    assert.equal(getSyncServerUrl(), 'https://sync.example.test');
 
     Object.assign(globalThis, { __METAHUMAN_STATIC_UI__: false });
     assert.equal(getApiBaseUrl(), '', 'a saved hosted backend must not redirect the local app');
@@ -78,7 +83,102 @@ test('hosted transport selects a machine for requests, streams and media without
     setBackendUrl('');
     assert.equal(getApiBaseUrl(), '');
   } finally {
-    await setServerUrl('');
+    for (const key of keys) {
+      const descriptor = original.get(key);
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test('password-reverification 401 responses do not dispatch session auth failure while session-expired 401s still do', async () => {
+  const keys = ['window', 'fetch', '__METAHUMAN_STATIC_UI__'] as const;
+  const original = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const windowFixture = new EventTarget();
+  const authFailures: Array<{ path: string; status: number }> = [];
+  windowFixture.addEventListener('mh:api-auth-failure', event => {
+    const detail = (event as CustomEvent).detail;
+    authFailures.push({ path: detail.path, status: detail.status });
+  });
+
+  const responses: Response[] = [
+    new Response('Invalid password', { status: 401, headers: { 'X-Auth-Failure-Reason': 'invalid-password' } }),
+    new Response(JSON.stringify({ error: 'Current password is incorrect', code: 'INVALID_PASSWORD' }), { status: 401 }),
+    new Response(JSON.stringify({ error: 'Password mismatch', sessionExpired: false }), { status: 401 }),
+    new Response(JSON.stringify({ error: 'Wrong password', code: 'INVALID_PASSWORD', sessionExpired: false }), {
+      status: 401,
+      headers: { 'X-Auth-Failure-Reason': 'invalid-password' },
+    }),
+    new Response(JSON.stringify({ error: 'Session expired' }), { status: 401 }),
+    new Response('Unauthorized', { status: 401 }),
+  ];
+
+  try {
+    Object.assign(globalThis, {
+      window: windowFixture,
+      __METAHUMAN_STATIC_UI__: false,
+      fetch: async () => responses.shift()!,
+    });
+
+    await apiFetch('/api/auth/change-password', { method: 'POST' });
+    await apiFetch('/api/auth/change-username', { method: 'POST' });
+    await apiFetch('/api/security/recovery-codes', { method: 'POST' });
+    await apiFetch('/api/profiles/delete', { method: 'POST' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(authFailures, [], 'password-reverification 401s must not trigger logout');
+
+    await apiFetch('/api/status');
+    await apiFetch('/api/tasks');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(authFailures, [
+      { path: '/api/status', status: 401 },
+      { path: '/api/tasks', status: 401 },
+    ], 'normal session-expired 401s must still dispatch mh:api-auth-failure');
+  } finally {
+    for (const key of keys) {
+      const descriptor = original.get(key);
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test('normalizeUrl, stored backend re-validation, and WebView detection enforce strict URL and bridge contracts', () => {
+  const keys = ['window', 'localStorage', '__METAHUMAN_STATIC_UI__'] as const;
+  const original = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const values = new Map<string, string>();
+
+  try {
+    Object.assign(globalThis, {
+      window: { location: { origin: 'http://127.0.0.1:4322' } },
+      localStorage: {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => values.set(key, value),
+        removeItem: (key: string) => values.delete(key),
+      },
+      __METAHUMAN_STATIC_UI__: true,
+    });
+
+    assert.equal(normalizeUrl('https://desktop.ainek.io/chat?token=1#frag'), 'https://desktop.ainek.io');
+    assert.equal(normalizeUrl('http://192.0.2.1:4321/extra/?a=1#b'), 'http://192.0.2.1:4321');
+    assert.throws(() => normalizeUrl('https://user:pass@desktop.ainek.io'), /embedded credentials/i);
+    assert.throws(() => normalizeUrl('https://user@desktop.ainek.io'), /embedded credentials/i);
+    assert.throws(() => normalizeUrl('http://:pass@127.0.0.1:4321'), /embedded credentials/i);
+    assert.throws(() => normalizeUrl('ftp://desktop.ainek.io'), /http or https/i);
+    assert.throws(() => normalizeUrl('file:///etc/passwd'), /http or https/i);
+    assert.throws(() => normalizeUrl('javascript:alert(1)'));
+
+    values.set('mh_backend_url', 'https://user:pass@evil.example');
+    assert.equal(getApiBaseUrl(), '', 'stored URLs with embedded credentials must be rejected');
+    values.set('mh_backend_url', 'javascript:alert(1)');
+    assert.equal(getApiBaseUrl(), '', 'corrupt stored URLs must return empty string');
+    values.set('mh_backend_url', 'https://desktop.ainek.io/path?foo=bar#baz');
+    assert.equal(getApiBaseUrl(), 'https://desktop.ainek.io', 'stored backend URLs must be normalized to origin');
+
+    assert.equal(isReactNativeWebView(), false, 'origin string alone must not trigger React Native WebView detection');
+    Object.assign(globalThis, { window: { location: { origin: 'http://127.0.0.1:4322' }, ReactNativeWebView: { postMessage() {} } } });
+    assert.equal(isReactNativeWebView(), true, 'window.ReactNativeWebView anchors WebView detection');
+  } finally {
     for (const key of keys) {
       const descriptor = original.get(key);
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);

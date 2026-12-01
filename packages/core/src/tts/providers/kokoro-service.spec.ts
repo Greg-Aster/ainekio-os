@@ -168,3 +168,84 @@ test('Kokoro skips redundant per-utterance /health calls on a healthy server and
     fs.rmSync(cacheDir, { recursive: true, force: true });
   }
 });
+
+test('Kokoro passes redirect:error, cancels non-ok health bodies without leaking timers, and keys custom voicepacks by path, mtime, size, and normalization', async context => {
+  resetKokoroServerReadinessCache();
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-kokoro-custom-'));
+  const cacheDir = path.join(tempRoot, 'cache');
+  const voicepackPath = path.join(tempRoot, 'custom.pt');
+  fs.writeFileSync(voicepackPath, Buffer.from('voicepack-v1'));
+  const cache: CacheConfig = { enabled: true, directory: cacheDir, maxSizeMB: 10 };
+  const originalFetch = globalThis.fetch;
+  const seenRedirects: Array<string | undefined> = [];
+  let synthCalls = 0;
+
+  globalThis.fetch = async (input, init) => {
+    seenRedirects.push(init?.redirect);
+    const url = String(input);
+    if (url.endsWith('/health')) return Response.json({ status: 'ok' });
+    if (url.endsWith('/synthesize')) {
+      synthCalls += 1;
+      return new Response(Buffer.from(`wav-${synthCalls}`), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/wav' },
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  };
+
+  try {
+    const customConfig: KokoroConfig = {
+      ...config,
+      useCustomVoicepack: true,
+      customVoicepackPath: voicepackPath,
+      normalizeCustomVoicepacks: true,
+    };
+
+    const first = await new KokoroService(customConfig, cache).synthesize('Custom voice check.');
+    const cached = await new KokoroService(customConfig, cache).synthesize('Custom voice check.');
+    assert.equal(first.toString(), 'wav-1');
+    assert.equal(cached.toString(), 'wav-1');
+    assert.equal(synthCalls, 1);
+    assert.ok(seenRedirects.length > 0 && seenRedirects.every(r => r === 'error'));
+
+    // Toggling normalizeCustomVoicepacks must produce a distinct cache key
+    const unnormalized = await new KokoroService(
+      { ...customConfig, normalizeCustomVoicepacks: false },
+      cache,
+    ).synthesize('Custom voice check.');
+    assert.equal(unnormalized.toString(), 'wav-2');
+    assert.equal(synthCalls, 2);
+
+    // Updating the voicepack file content/size/mtime must invalidate the old cache key
+    fs.writeFileSync(voicepackPath, Buffer.from('voicepack-v2-updated-bytes'));
+    const bumped = new Date(Date.now() + 2000);
+    fs.utimesSync(voicepackPath, bumped, bumped);
+    const updated = await new KokoroService(customConfig, cache).synthesize('Custom voice check.');
+    assert.equal(updated.toString(), 'wav-3');
+    assert.equal(synthCalls, 3);
+
+    // Non-ok /health probe must cancel its response body and clear its timeout timer
+    context.mock.timers.enable({ apis: ['setTimeout'] });
+    let healthSignal: AbortSignal | undefined;
+    let bodyCancelled = false;
+    globalThis.fetch = async (_url, init) => {
+      assert.equal(init?.redirect, 'error');
+      healthSignal = init?.signal as AbortSignal;
+      return {
+        ok: false,
+        status: 503,
+        body: { cancel: async () => { bodyCancelled = true; } },
+      } as unknown as Response;
+    };
+    const status = await new KokoroService(config, { enabled: false, directory: cacheDir, maxSizeMB: 10 }).getStatus();
+    assert.equal(status.available, false);
+    assert.equal(bodyCancelled, true);
+    context.mock.timers.tick(2500);
+    assert.equal(healthSignal?.aborted, false, 'checkServerHealth must clear its timer in finally');
+  } finally {
+    resetKokoroServerReadinessCache();
+    globalThis.fetch = originalFetch;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

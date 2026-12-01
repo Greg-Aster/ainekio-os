@@ -11,7 +11,7 @@ import {
   type ResponsePipelineRequest,
 } from './response-pipeline.js';
 
-const responseGraph: SvelteFlowGraph = JSON.parse(readFileSync(new URL('../../../../../etc/cognitive-graphs/response-pipeline.json', import.meta.url), 'utf8'));
+const responseGraph: SvelteFlowGraph = JSON.parse(readFileSync(new URL('../../../../../etc/cognitive-graphs/dual-mode.json', import.meta.url), 'utf8'));
 
 function request(cardType: string, cardData: ResponsePipelineRequest['cardData']): ResponsePipelineRequest {
   return {
@@ -152,12 +152,28 @@ test('response pipeline execution propagates cognitive mode and cancellation', (
 test('focused response identity comes from the saved card exchange through its real graph wiring', () => {
   const receipt = completedGraph();
   const outputsByType = new Map([...receipt.nodes.values()].map(node => [node.definition!.type!, node.outputs!]));
+  const activeCardNodes = new Set([
+    'user-input',
+    'card-input',
+    'card-context',
+    'card-llm',
+    'card-action-router',
+    'card-context-writer',
+    'thinking-stripper',
+    'stream-writer',
+    'conversation-buffer',
+    'memory-capture',
+  ]);
   const nodes = new Map<string, NodeExecutionState>();
   for (const graphNode of responseGraph.nodes) {
     const type = graphNode.data.nodeType;
+    if (!activeCardNodes.has(graphNode.id)) {
+      nodes.set(graphNode.id, { nodeId: graphNode.id, status: 'skipped', definition: { type } });
+      continue;
+    }
     nodes.set(graphNode.id, { nodeId: graphNode.id, status: 'completed', definition: { type },
       inputs: { response: 'Thanks for answering.' },
-      outputs: { response: 'Thanks for answering.', ...outputsByType.get(type),
+      outputs: { response: 'Thanks for answering.', stripped: 'Thanks for answering.', ...outputsByType.get(type),
         ...(type === 'conversation_buffer' ? { entries: [
           { role: 'user', content: 'Original answer', meta: { idempotencyKey: 'saved-user' } },
           { role: 'assistant', content: 'Thanks for answering.', meta: { idempotencyKey: 'saved-card-reply' } },

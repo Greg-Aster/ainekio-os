@@ -52,19 +52,23 @@ function createNavigationStore(defaultValue: string) {
   const store = writable<string>(getInitialValue());
 
   if (typeof window !== 'undefined') {
-    // Sync store changes to URL hash and localStorage
+    let initialized = false;
+    // Sync store changes to localStorage and URL hash without polluting an empty pre-login URL
     store.subscribe(value => {
-      // Update URL hash without triggering navigation
+      const isInitial = !initialized;
+      initialized = true;
+      // Persist normalized view to localStorage as backup
+      try {
+        localStorage.setItem('mh_active_view', value);
+      } catch {}
+      if (isInitial && !window.location.hash) return;
+      // Update URL hash without triggering navigation or dropping history.state
       const params = new URLSearchParams(window.location.hash.slice(1));
       params.set('view', value);
       const newHash = params.toString();
       if (window.location.hash !== `#${newHash}`) {
-        history.replaceState(null, '', `#${newHash}`);
+        history.replaceState(history.state, '', `#${newHash}`);
       }
-      // Also persist to localStorage as backup
-      try {
-        localStorage.setItem('mh_active_view', value);
-      } catch {}
     });
 
     // Listen for browser back/forward navigation

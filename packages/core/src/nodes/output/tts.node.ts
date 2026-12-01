@@ -21,9 +21,8 @@ import {
   type SpeechOutputSettings,
   type TTSOutputDelivery,
 } from '../../tts/robot-speech.js';
-import { prepareEnvironmentCommand } from '../../environment-interface/store.js';
+import { resolveEnvironmentSessionId, summarizeEnvironmentBridgeState } from '../../environment-interface/store.js';
 import type { GraphNodeExecution } from '../../durable-execution/graph-contract.js';
-import { loadGraphForMode } from '../../graph-streaming.js';
 
 export type { TTSOutputDelivery } from '../../tts/robot-speech.js';
 
@@ -35,6 +34,8 @@ interface TTSOutputDependencies {
     text: string;
     requestId: string;
     sessionId?: string;
+    mode?: 'conversation' | 'inner';
+    signal?: AbortSignal;
   }) => Promise<RobotSpeechDelivery>;
   createRequestId: () => string;
 }
@@ -86,16 +87,23 @@ export async function deliverTTSOutput(
     }
 
     try {
+      const verifiedBridgeSessionId = resolveEnvironmentSessionId(request.sessionId, {
+        fallbackToConnected: false,
+        requireConnected: true,
+      });
+      const effectiveSessionId = verifiedBridgeSessionId || (() => {
+        const speakerSessionId = getRobotSpeakerSession();
+        const hasBridgeState = summarizeEnvironmentBridgeState().sessions.length > 0 || Boolean(speakerSessionId);
+        return speakerSessionId || (!hasBridgeState && typeof request.sessionId === 'string' ? request.sessionId.trim() : '');
+      })();
       if (request.execution) {
-        const sessionId = request.sessionId || getRobotSpeakerSession();
-        if (!sessionId) throw new Error('The Environment Bridge robot speaker is not ready');
-        const loaded = await loadGraphForMode('robot-speech', request.username);
+        if (!effectiveSessionId) throw new Error('The Environment Bridge robot speaker is not ready');
         request.signal?.throwIfAborted();
         const work = request.execution.dispatch({ kind: 'coordinator_work', payload: {
           type: 'generic', handler: 'tts.robot-speech', resource: 'robot-speech-render', executionScope: 'invocation', source: 'system',
           username: request.username, maxAttempts: 1,
-          input: { text: request.text, sessionId, requestId: request.execution.occurrenceId,
-            generation: request.generation, graph: loaded.graph },
+          input: { text: request.text, mode: request.mode, sessionId: effectiveSessionId, requestId: request.execution.occurrenceId,
+            generation: request.generation },
         } });
         return { accepted: true, deliveryId: work.effectId, route: 'robot' };
       }
@@ -103,7 +111,9 @@ export async function deliverTTSOutput(
         username: request.username,
         text: request.text,
         requestId: dependencies.createRequestId(),
-        sessionId: request.sessionId,
+        sessionId: effectiveSessionId || undefined,
+        mode: request.mode,
+        signal: request.signal,
       });
       return {
         accepted: true,
@@ -142,21 +152,6 @@ export async function deliverTTSOutput(
     reason: item ? undefined : 'TTS queue rejected the item',
   };
 }
-
-/** Audio preparation runs outside the parent lease; this node commits playback. */
-export const RobotSpeechDeliveryNode = defineNode({
-  id: 'robot_speech_delivery', name: 'Deliver Prepared Robot Speech', category: 'output',
-  inputs: [],
-  outputs: [{ name: 'actionId', type: 'string', description: 'Durable speech playback action identity' }],
-  description: 'Admits prepared audio through the existing Environment Bridge command owner.',
-  async execute(_inputs, context) {
-    const command = prepareEnvironmentCommand(context.preparedRobotSpeech.action, {
-      allowedActions: ['speak'], username: context.username, source: 'system',
-    });
-    context.graphExecution!.dispatch({ kind: 'coordinator_work', actionId: command.input.id, payload: command });
-    return { actionId: command.input.id };
-  },
-});
 
 // ============================================================================
 // TTS Node Definition
@@ -217,7 +212,7 @@ export const TTSNode: NodeDefinition = defineNode({
       innerDialogueType: typeof inputs?.innerDialogue,
     });
 
-    if (!username || username === 'anonymous') {
+    if (!username || username === 'anonymous' || username === 'guest') {
       console.log('[TTS Node] Skipping - no authenticated user');
       return {
         queued: false,
@@ -243,9 +238,14 @@ export const TTSNode: NodeDefinition = defineNode({
       ? genericText
       : genericText?.response || genericText?.content || '';
 
-    const source = properties?.source || context.cognitiveMode || 'graph';
+    const source = (typeof context.ttsSource === 'string' && context.ttsSource.trim())
+      || properties?.source
+      || context.cognitiveMode
+      || 'graph';
     const defaultMode = properties?.defaultMode || 'conversation';
     let queued = false;
+    let conversationQueued = false;
+    let innerQueued = false;
     let itemId = '';
     let spokenText = '';
     let lastDelivery: TTSOutputDelivery | undefined;
@@ -315,6 +315,7 @@ export const TTSNode: NodeDefinition = defineNode({
       const delivery = await deliver(conversationStr, 'conversation');
       if (delivery.accepted) {
         queued = true;
+        conversationQueued = true;
         itemId = delivery.deliveryId;
         spokenText = conversationStr;
       }
@@ -325,17 +326,20 @@ export const TTSNode: NodeDefinition = defineNode({
       const delivery = await deliver(innerStr, 'inner');
       if (delivery.accepted) {
         queued = true;
+        innerQueued = true;
         itemId = delivery.deliveryId;
         spokenText = innerStr;
       }
     }
 
-    // Deliver generic text if no specific inputs were accepted
-    if (!queued && genericStr?.trim()) {
+    // Deliver generic text only when neither specific input handle supplied text
+    if (!conversationStr?.trim() && !innerStr?.trim() && genericStr?.trim()) {
       const mode = defaultMode as 'conversation' | 'inner';
       const delivery = await deliver(genericStr, mode);
       if (delivery.accepted) {
         queued = true;
+        if (mode === 'inner') innerQueued = true;
+        else conversationQueued = true;
         itemId = delivery.deliveryId;
         spokenText = genericStr;
       }
@@ -345,8 +349,8 @@ export const TTSNode: NodeDefinition = defineNode({
       queued,
       itemId,
       text: spokenText,
-      conversationQueued: !!conversationStr?.trim(),
-      innerQueued: !!innerStr?.trim(),
+      conversationQueued,
+      innerQueued,
       delivery: lastDelivery,
     };
   },

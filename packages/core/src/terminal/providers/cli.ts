@@ -307,9 +307,6 @@ function ensureConfigOverride(args: string[], key: string, value: string | numbe
 function materializeCodexImages(tempDir: string, options: EscalationOptions): string[] {
   const images = options.images || []
   if (images.length === 0) return []
-  if (images.length > DEFAULT_PROVIDER_IMAGE_POLICY.maxImages) {
-    throw new Error(`Codex Big Brother accepts at most ${DEFAULT_PROVIDER_IMAGE_POLICY.maxImages} images per request`)
-  }
 
   const extensions: Record<string, string> = {
     'image/jpeg': 'jpg',

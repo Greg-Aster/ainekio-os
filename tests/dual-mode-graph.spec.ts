@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 
 import type { SvelteFlowGraph } from '../packages/core/src/cognitive-graph-schema.js'
 import { scheduleAcceptedOutput, scheduleLoopIteration } from '../packages/core/src/graph-executor.js'
 import { eventBus } from '../packages/core/src/infrastructure/event-bus/client.js'
-import { getNode, getNodeExecutor } from '../packages/core/src/nodes/index.js'
+import {
+  getNode,
+  getNodeExecutor,
+  parseSlimTriageOutput,
+  SLIM_TRIAGE_JSON_SCHEMA,
+} from '../packages/core/src/nodes/index.js'
 
 const ROOT = process.cwd()
 const GRAPH_PATH = path.join(ROOT, 'etc', 'cognitive-graphs', 'dual-mode.json')
@@ -63,29 +69,21 @@ function validateContracts(graph: SvelteFlowGraph): void {
 
 function validateWorkflowShape(graph: SvelteFlowGraph): void {
   assert.equal(graph.cognitiveMode, 'dual')
-  assert.equal(graph.nodes.length, 23)
+  assert.equal(graph.nodes.length, 19)
 
-  assert.equal(graph.nodes.find(node => node.id === 'input-conversation-buffer')?.data.nodeType, 'conversation_buffer')
-  assert.equal(graph.nodes.find(node => node.id === 'input-memory-capture')?.data.nodeType, 'memory_capture')
-  assert(edgeExists(graph, '1', 'message', 'input-conversation-buffer', 'userMessage'))
-  assert(edgeExists(graph, '1', 'entry', 'input-conversation-buffer', 'entry'))
-  assert(edgeExists(graph, 'input-conversation-buffer', 'entries', 'input-memory-capture', 'entries'))
-  assert(edgeExists(graph, '1', 'message', 'input-memory-capture', 'passthrough'))
-  for (const [target, handle] of [
-    ['24', 'message'],
-    ['6', 'userMessage'],
-    ['32', 'userQuery'],
-    ['8', 'query'],
-    ['33', 'originalQuery'],
-  ]) {
-    assert(edgeExists(graph, 'input-memory-capture', 'passthrough', target, handle))
-  }
-  assert(graph.edges.filter(edge => edge.source === '1').every(edge =>
-    edge.target === 'input-conversation-buffer' || edge.target === 'input-memory-capture'),
-  'User input must pass through persistence before cognition')
+  const userInput = graph.nodes.find(node => node.id === 'user-input')
+  assert.equal(userInput?.data.nodeType, 'user_input')
+  assert.equal(userInput?.data.properties?.saveToBuffer, true)
+  assert.equal(userInput?.data.properties?.saveToLongTermMemory, true)
 
   const nodeTypes = new Set(graph.nodes.map(node => node.data.nodeType))
-  const runtimeCruft = [
+  const retiredOrCruft = [
+    'operator_eligibility',
+    'claude_full_task',
+    'persona_llm',
+    'reflector_llm',
+    'quality_scorer',
+    'feedback_router',
     'session_context',
     'system_settings',
     'cot_stripper',
@@ -94,46 +92,119 @@ function validateWorkflowShape(graph: SvelteFlowGraph): void {
     'text_input',
     'chat_view',
   ]
-  for (const nodeType of runtimeCruft) {
-    assert(!nodeTypes.has(nodeType), `Runtime graph still contains ${nodeType}`)
+  for (const nodeType of retiredOrCruft) {
+    assert(!nodeTypes.has(nodeType), `Unified dual-mode.json must not contain ${nodeType}`)
   }
 
-  assert(edgeExists(graph, '24', 'analysis', '25', 'orchestratorAnalysis'))
-  assert(edgeExists(graph, '25', 'memoryHints', '6', 'orchestratorHints'))
-  assert(edgeExists(graph, '29', 'persona', '30', 'persona'))
-  assert(edgeExists(graph, '30', 'formatted', '17', 'personaText'))
-  assert(edgeExists(graph, '29', 'persona', '8', 'persona'))
-  assert(edgeExists(graph, '29', 'persona', '33', 'persona'))
+  // LLM-decided triage, conditional recall, conditional Big Brother admission, and Model Router
+  assert(edgeExists(graph, 'user-input', 'message', 'semantic-triage', 'message'))
+  assert(edgeExists(graph, 'semantic-triage', 'analysis', 'memory-router', 'orchestratorHints'))
+  assert(edgeExists(graph, 'user-input', 'message', 'big-brother-tool', 'request'))
+  assert(edgeExists(graph, 'semantic-triage', 'analysis', 'big-brother-tool', 'selectedContext'))
+  assert(edgeExists(graph, 'persona-loader', 'formatted', 'context-builder', 'personaText'))
+  assert(edgeExists(graph, 'context-builder', 'messages', 'chat-model', 'messages'))
 
-  const backEdges = graph.edges.filter(edge => edge.sourceHandle === 'feedbackContext')
-  assert.equal(backEdges.length, 1)
-  assert.equal(backEdges[0].source, '34')
-  assert.equal(backEdges[0].target, '8')
+  // Card-response branch shares canonical persistence and output tail
+  assert(edgeExists(graph, 'card-input', 'message', 'conversation-buffer', 'userMessage'))
+  assert(edgeExists(graph, 'card-context-writer', 'response', 'thinking-stripper', 'response'))
+  assert(edgeExists(graph, 'card-context-writer', 'responseBufferId', 'conversation-buffer', 'responseBufferId'))
 
-  const loopBody = new Set<string>()
-  const queue = [backEdges[0].target]
-  while (queue.length > 0) {
-    const nodeId = queue.shift()!
-    if (nodeId === '34' || loopBody.has(nodeId)) continue
-    loopBody.add(nodeId)
-    for (const edge of graph.edges.filter(candidate => candidate.source === nodeId)) {
-      if (edge.sourceHandle !== 'feedbackContext') queue.push(edge.target)
-    }
-  }
-  assert.deepEqual([...loopBody].sort(), ['17', '19', '20', '33', '8'])
-
-  assert(edgeExists(graph, '34', 'response', '35', 'data'))
-  assert(edgeExists(graph, '34', 'shouldContinueLoop', '35', 'open'))
-  assert(edgeExists(graph, '35', 'output', '31', 'response'))
-  assert(edgeExists(graph, '31', 'stripped', '23', 'response'))
-  assert(edgeExists(graph, '31', 'stripped', '26', 'response'))
-  assert(edgeExists(graph, '26', 'entries', '21', 'entries'))
-  assert(edgeExists(graph, '26', 'response', '21', 'passthrough'))
-  assert(edgeExists(graph, '21', 'passthrough', '36', 'conversation'))
-  assert(!edgeExists(graph, '26', 'response', '36', 'conversation'),
+  // Shared outward delivery preserves raw presentation for UI and stripped persistence for memory/TTS
+  assert(edgeExists(graph, 'chat-model', 'response', 'stream-writer', 'response'))
+  assert(edgeExists(graph, 'chat-model', 'response', 'thinking-stripper', 'response'))
+  assert(edgeExists(graph, 'thinking-stripper', 'stripped', 'conversation-buffer', 'response'))
+  assert(edgeExists(graph, 'conversation-buffer', 'entries', 'memory-capture', 'entries'))
+  assert(edgeExists(graph, 'conversation-buffer', 'response', 'memory-capture', 'passthrough'))
+  assert(edgeExists(graph, 'memory-capture', 'passthrough', 'tts-out', 'conversation'))
+  assert(edgeExists(graph, 'memory-capture', 'passthrough', 'body-control-text-out', 'text'))
+  assert(!edgeExists(graph, 'conversation-buffer', 'response', 'tts-out', 'conversation'),
     'Speech must follow conversation memory persistence')
-  assert(edgeExists(graph, '21', 'saved', '22', 'data'))
-  assert(edgeExists(graph, '26', 'persisted', '22', 'status'))
+}
+
+function validateRetiredNodesAndGraphs(): void {
+  for (const retiredNode of [
+    'operator_eligibility',
+    'claude_full_task',
+    'persona_llm',
+    'reflector_llm',
+    'desire_safety_reviewer',
+    'audio_transcript_input',
+    'audio_memory_saver',
+    'curiosity_question_generator',
+    'daydreamer_generator',
+  ]) {
+    assert.equal(getNode(retiredNode), undefined, `Retired node ${retiredNode} must be deleted from registry`)
+    assert.equal(getNodeExecutor(retiredNode), null, `Retired executor ${retiredNode} must be removed`)
+  }
+
+  for (const retiredGraph of [
+    'agent-mode.json',
+    'emulation-mode.json',
+    'response-pipeline.json',
+    'robot-buffer-admission.json',
+  ]) {
+    assert.equal(
+      existsSync(path.join(ROOT, 'etc', 'cognitive-graphs', retiredGraph)),
+      false,
+      `Retired graph ${retiredGraph} must be removed`,
+    )
+  }
+}
+
+async function validateSemanticRoutingAndModeGating(): Promise<void> {
+  // Regression guard: words that previously triggered operator_eligibility substring regex
+  // ("forget", "running", "listening", "creative", "showed") are strictly LLM-decided via slim_triage.
+  const formerKeywordTraps = [
+    'Please do not forget to bring water tomorrow.',
+    'I went running by the lake this morning.',
+    'Thanks for listening to my story.',
+    'That was such a creative painting.',
+    'She showed me photos of her garden.',
+  ]
+  assert.deepEqual(SLIM_TRIAGE_JSON_SCHEMA.required, ['route', 'needsMemory', 'needsToolUse'])
+  for (const message of formerKeywordTraps) {
+    const conversational = parseSlimTriageOutput(JSON.stringify({
+      route: 'simple_chat',
+      needsMemory: false,
+      needsToolUse: false,
+    }))
+    assert.equal(conversational.needsToolUse, false, `LLM conversational route for "${message}" must not be forced into tool use`)
+    const delegated = parseSlimTriageOutput(JSON.stringify({
+      route: 'multi_step_loop',
+      needsMemory: false,
+      needsToolUse: true,
+    }))
+    assert.equal(delegated.needsToolUse, true, `LLM tool route for "${message}" must remain selectable`)
+  }
+
+  const userInput = getNodeExecutor('user_input')!
+  const emulation = await userInput({}, {
+    userMessage: 'List my files',
+    cognitiveMode: 'emulation',
+    useOperator: true,
+  }, {})
+  assert.equal(emulation.allowTools, false, 'Emulation mode must skip Big Brother tool admission')
+  assert.equal(emulation.isChatTurn, true)
+  assert.equal(emulation.isCardResponse, false)
+
+  const agent = await userInput({}, {
+    userMessage: 'List my files',
+    cognitiveMode: 'agent',
+    useOperator: true,
+  }, {})
+  assert.equal(agent.allowTools, true, 'Agent mode with owner authorization permits tool admission')
+  assert.equal(agent.isChatTurn, true)
+
+  const cardReply = await userInput({}, {
+    userMessage: 'Here is my curiosity answer.',
+    cardType: 'curiosity_response',
+    cognitiveMode: 'dual',
+    useOperator: true,
+  }, { saveToBuffer: true, saveToLongTermMemory: true })
+  assert.equal(cardReply.isCardResponse, true)
+  assert.equal(cardReply.isChatTurn, false)
+  assert.equal(cardReply.allowTools, false)
+  assert.equal(cardReply.bufferSaved, false, 'Card replies persist their 2-entry exchange in the card branch')
 }
 
 function validateLoopScheduling(): void {
@@ -154,129 +225,13 @@ function validateLoopScheduling(): void {
   assert.deepEqual(acceptedQueue, [...outputPath, 'unrelated'])
 }
 
-async function validateRoutingExecutors(): Promise<void> {
-  const smartRouter = getNodeExecutor('smart_router')
-  const feedbackRouter = getNodeExecutor('feedback_router')
-  const searchInterpreter = getNodeExecutor('search_interpreter')
-  const qualityScorer = getNodeExecutor('quality_scorer')
-  assert(smartRouter)
-  assert(feedbackRouter)
-  assert(searchInterpreter)
-  assert(qualityScorer)
-
-  const skippedMemory = await smartRouter({
-    orchestratorAnalysis: {
-      complexity: 0.1,
-      needsMemory: false,
-      memoryTier: 'hot',
-      memoryQuery: '',
-    },
-  }, {}, { routeOnComplexity: true, simpleThreshold: 0.3 })
-  assert.equal(skippedMemory.memoryHints.needsMemory, false)
-  assert.equal(skippedMemory.routeToMemory, false)
-
-  const requestedMemory = await smartRouter({
-    orchestratorAnalysis: {
-      complexity: 0.1,
-      needsMemory: true,
-      memoryTier: 'deep',
-      memoryQuery: 'a remembered preference',
-    },
-  }, {}, { routeOnComplexity: true, simpleThreshold: 0.3 })
-  assert.equal(requestedMemory.memoryHints.needsMemory, true)
-  assert.equal(requestedMemory.memoryHints.memoryTier, 'deep')
-  assert.equal(requestedMemory.routeToMemory, true)
-
-  const noMemoryNeeded = await searchInterpreter({
-    searchResults: [],
-    userQuery: 'hello',
-    orchestratorIntent: { needsMemory: false },
-  }, {}, {})
-  assert.equal(noMemoryNeeded.unknownSignal, false)
-  assert.equal(noMemoryNeeded.fullResult.unknownSignal, false)
-
-  const missingRequestedMemory = await searchInterpreter({
-    searchResults: [],
-    userQuery: 'what did I say before?',
-    orchestratorIntent: { needsMemory: true },
-  }, {}, {})
-  assert.equal(missingRequestedMemory.unknownSignal, true)
-  assert.equal(missingRequestedMemory.fullResult.unknownSignal, true)
-
-  const ordinaryLoraOnlyTurn = await qualityScorer({
-    response: 'Hello there.',
-    originalQuery: 'hello',
-    memories: [],
-    unknownSignal: false,
-    persona: null,
-  }, {}, { qualityThreshold: 0.7, strictHallucinationCheck: true })
-  assert.equal(ordinaryLoraOnlyTurn.evaluationSkipped, true)
-  assert.equal(ordinaryLoraOnlyTurn.passesThreshold, true)
-
-  const qualityPassed = {
-    qualityScore: 1,
-    passesThreshold: true,
-    needsRefinement: false,
-    issues: [],
-    suggestions: [],
-  }
-
-  const critical = await feedbackRouter({
-    response: 'unsafe raw response',
-    qualityResult: qualityPassed,
-    safetyResult: {
-      safe: false,
-      issues: [{ description: 'critical policy violation', severity: 'critical' }],
-    },
-    currentIteration: 1,
-  }, {}, { maxIterations: 3, allowPartialSuccess: true })
-  assert.equal(critical.safetyPassed, false)
-  assert.equal(critical.shouldContinueLoop, false)
-  assert.notEqual(critical.response, 'unsafe raw response')
-
-  const retry = await feedbackRouter({
-    response: 'repairable response',
-    qualityResult: qualityPassed,
-    safetyResult: {
-      safe: false,
-      issues: [{ description: 'repairable issue', severity: 'high' }],
-    },
-    currentIteration: 1,
-  }, {}, { maxIterations: 3, allowPartialSuccess: true })
-  assert.equal(retry.safetyPassed, false)
-  assert.equal(retry.shouldContinueLoop, true)
-  assert.equal(retry.routedTo, 'orchestrator')
-
-  const exhausted = await feedbackRouter({
-    response: 'unsafe final attempt',
-    qualityResult: qualityPassed,
-    safetyResult: {
-      safe: false,
-      issues: [{ description: 'still unsafe', severity: 'high' }],
-    },
-    currentIteration: 3,
-  }, {}, { maxIterations: 3, allowPartialSuccess: true })
-  assert.equal(exhausted.shouldContinueLoop, false)
-  assert.notEqual(exhausted.response, 'unsafe final attempt')
-}
-
-async function validateArtifacts(graph: SvelteFlowGraph): Promise<void> {
-  const paths = [
-    path.join(ROOT, 'apps', 'site', 'public', 'cognitive-graphs', 'dual-mode.json'),
-  ]
-
-  for (const artifactPath of paths) {
-    assert.deepEqual(await loadGraph(artifactPath), graph, `${artifactPath} drifted from canonical graph`)
-  }
-}
-
 async function main(): Promise<void> {
   const graph = await loadGraph()
   validateContracts(graph)
   validateWorkflowShape(graph)
+  validateRetiredNodesAndGraphs()
+  await validateSemanticRoutingAndModeGating()
   validateLoopScheduling()
-  await validateRoutingExecutors()
-  await validateArtifacts(graph)
   console.log('Dual-mode graph contract validation passed')
 }
 

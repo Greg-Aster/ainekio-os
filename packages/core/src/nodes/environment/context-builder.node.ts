@@ -1,11 +1,10 @@
 import { compactLiveRobotStatusForModel, projectRobotStatusContext } from '../../robot-status.js';
 import { readRobotStatusLive } from '../../robot-status-live.js';
 import { serializeContext } from '../../context-serialization.js';
-import { resolveModel, resolveModelForCognitiveMode } from '../../model-resolver.js';
+import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../model-resolver.js';
 import { selectedEnvironmentRoutes } from './context-routing.js';
 import { resolveMemoryWork } from '../memory/memory-router.node.js';
 import { compactLocomotionMeasurement, filterExecutionLoopChurn } from '../utility/execution-context.node.js';
-import { getTriggerConfigService } from '../../queue/trigger-config-service.js';
 import { defineNode } from '../types.js';
 import { withVisualObservationSchema } from '../../visual-observation.js';
 import type { EnvironmentObservation, EnvironmentVisualFrame } from '../../environment-interface/index.js';
@@ -18,71 +17,26 @@ import {
   projectSpatialAffordances,
   type EnvironmentExecutionTarget,
 } from '../../environment-interface/task-selection.js';
+import {
+  DEFAULT_TOOL_LOOP_SYSTEM_PROMPT,
+  TOOL_LOOP_SYSTEM_HEADER,
+  buildEmbodiedNativeTools,
+  buildToolLoopInitialUserMessage,
+  buildToolLoopSystemPrompt,
+  compactInnerDialogueProjection,
+  readFactualQuietHours,
+  type EmbodiedTurnOrigin,
+} from '../../environment-interface/tool-loop.js';
 
 export const PROMPT_DISTILLED_SPECIALIST_HEADERS = {
   intent: 'Role: environment_intent_specialist',
   'autonomy-context': 'Role: autonomy_context_specialist',
   task: 'Role: environment_task_specialist',
+  'tool-loop': TOOL_LOOP_SYSTEM_HEADER,
 } as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-const AUTONOMOUS_SPEECH_COOLDOWN_MS = 90_000;
-
-function isQuietHoursNow(): boolean {
-  try {
-    const globalSettings = getTriggerConfigService().load(false).config.globalSettings;
-    const qh = globalSettings?.quietHours;
-    if (!qh?.enabled || typeof qh.start !== 'string' || typeof qh.end !== 'string') return false;
-    const tz = typeof globalSettings?.timezone === 'string' && globalSettings.timezone ? globalSettings.timezone : undefined;
-    const parts = new Intl.DateTimeFormat('en-US', {
-      hour12: false,
-      hour: '2-digit',
-      minute: '2-digit',
-      ...(tz ? { timeZone: tz } : {}),
-    }).formatToParts(new Date());
-    const hh = Number(parts.find(p => p.type === 'hour')?.value ?? NaN);
-    const mm = Number(parts.find(p => p.type === 'minute')?.value ?? NaN);
-    if (!Number.isFinite(hh) || !Number.isFinite(mm)) return false;
-    const nowMin = (hh % 24) * 60 + mm;
-    const [sh, sm] = qh.start.split(':').map(Number);
-    const [eh, em] = qh.end.split(':').map(Number);
-    if (![sh, sm, eh, em].every(Number.isFinite)) return false;
-    const startMin = sh * 60 + sm;
-    const endMin = eh * 60 + em;
-    return startMin <= endMin
-      ? (nowMin >= startMin && nowMin < endMin)
-      : (nowMin >= startMin || nowMin < endMin);
-  } catch {
-    return false;
-  }
-}
-
-function isAutonomousSpeechOnCooldown(rawHistory: unknown, nowMs = Date.now()): boolean {
-  const entries = Array.isArray(rawHistory)
-    ? rawHistory
-    : isRecord(rawHistory) && Array.isArray(rawHistory.messages)
-      ? rawHistory.messages
-      : [];
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i];
-    if (!isRecord(entry)) continue;
-    if (entry.role === 'user') return false;
-    if (entry.role === 'assistant' && typeof entry.content === 'string' && entry.content.trim()) {
-      const ts = typeof entry.timestamp === 'number'
-        ? entry.timestamp
-        : typeof entry.timestamp === 'string'
-          ? Date.parse(entry.timestamp)
-          : NaN;
-      if (Number.isFinite(ts) && nowMs - ts >= 0 && nowMs - ts < AUTONOMOUS_SPEECH_COOLDOWN_MS) {
-        return true;
-      }
-      return false;
-    }
-  }
-  return false;
 }
 
 function conversationMessages(
@@ -227,6 +181,13 @@ export const environmentContextBuilderNode = defineNode({
   name: 'Environment Context Builder',
   category: 'environment',
   inputs: [
+    { name: 'origin', type: 'string', optional: true, description: 'Turn provenance: human, body_event, or autonomy.' },
+    { name: 'triageRoute', type: 'string', optional: true, description: 'Slim 4-way triage route (simple_chat, one_shot_action, embodied_reply, or multi_step_loop).' },
+    { name: 'autonomyTasks', type: 'array', optional: true, description: 'Available autonomy tasks supplied on an autonomous tick.' },
+    { name: 'activeDesires', type: 'array', optional: true, description: 'Active desires supplied on an autonomous tick.' },
+    { name: 'activationState', type: 'object', optional: true, description: 'Autonomy activation snapshot supplied on an autonomous tick.' },
+    { name: 'batteryVoltage', type: 'number', optional: true, description: 'Reported battery voltage from Environment Bridge Input.' },
+    { name: 'bodyState', type: 'string', optional: true, description: 'Reported body state string from Environment Bridge Input.' },
     { name: 'event', type: 'object', optional: true, description: 'Original autonomous event with its recorded source and time.' },
     { name: 'persona', type: 'object', optional: true, description: 'Active persona supplied by Persona Loader.' },
     { name: 'autonomy', type: 'boolean', optional: true, description: 'Select the saved autonomous-input instructions.' },
@@ -262,6 +223,14 @@ export const environmentContextBuilderNode = defineNode({
     { name: 'robotStatus', type: 'object', optional: true, description: 'Reusable Robot Status supporting context' },
   ],
   outputs: [
+    { name: 'tools', type: 'array', description: 'Exact 6 native OpenAI tool definitions filtered to advertised body capabilities.' },
+    { name: 'loopMessages', type: 'array', description: 'Immutable messages[0] + initial user messages[1] for native tool-loop execution or escalation.' },
+    { name: 'oneShotMessages', type: 'array', optional: true, description: 'Compact 1-shot specialist messages when triage selected one_shot_action.' },
+    { name: 'oneShotJsonSchema', type: 'object', optional: true, description: 'Constrained JSON schema for 1-shot specialist execution.' },
+    { name: 'supportsImages', type: 'boolean', description: 'Whether the resolved loop model advertises multimodal image capability.' },
+    { name: 'modelRole', type: 'string', description: 'Resolved semantic role for the reasoning loop (persona, autonomy, or fallback planner).' },
+    { name: 'enableThinking', type: 'boolean', description: 'True only for self-directed autonomy or multi_step_loop planning; false for conversation, general tasks, and reactive body events.' },
+    { name: 'isOneShotAction', type: 'boolean', description: 'True when triage selected the 0.8B 1-shot fast action lane.' },
     { name: 'activeExecutions', type: 'array', description: 'Execution targets supplied to this task decision and its parser' },
     { name: 'currentVisualEvidence', type: 'boolean', description: 'Current images supplied to this task decision' },
     { name: 'receivedInput', type: 'object', description: 'Input received while awaiting selected context' },
@@ -293,8 +262,13 @@ export const environmentContextBuilderNode = defineNode({
       description: 'Instructions for the small Task model only; excluded from delegated and direct larger-planner messages.', rows: 5 },
     planningDelegation: { type: 'boolean', default: false, label: 'Allow Planning Delegation', description: 'Expose the approved optional larger-model planning output for task-only decisions.' },
     purpose: { type: 'select', default: 'combined', label: 'Context Purpose',
-      description: 'Task and conversation select their own evidence. Combined preserves the contract of existing saved graphs.',
-      options: [{ value: 'combined', label: 'Combined Selection' }, { value: 'task', label: 'Task Decision' }, { value: 'conversation', label: 'Conversation' }] },
+      description: 'Tool Loop builds an immutable KV-cacheable prefix and 6 compact tools; Conversation serves single-turn wake-up/delivery; Combined/Task preserve legacy contracts.',
+      options: [
+        { value: 'tool_loop', label: 'Native Tool Loop Init' },
+        { value: 'combined', label: 'Combined Selection' },
+        { value: 'task', label: 'Task Decision' },
+        { value: 'conversation', label: 'Conversation' },
+      ] },
     systemPrompt: {
       type: 'text_multiline',
       default: '',
@@ -305,6 +279,251 @@ export const environmentContextBuilderNode = defineNode({
   },
   description: 'Builds independently selected task or conversation context from shared sources and correlated recall. Conversation includes the validated selection and returned evidence.',
   async execute(inputs, context, properties) {
+    // ------------------------------------------------------------------------
+    // Gate 1 Native Tool-Loop Init (`purpose: 'tool_loop'`)
+    // ------------------------------------------------------------------------
+    if (properties?.purpose === 'tool_loop') {
+      const origin: EmbodiedTurnOrigin = inputs.origin === 'autonomy'
+        ? 'autonomy'
+        : inputs.origin === 'body_event'
+          ? 'body_event'
+          : 'human';
+      const triageRoute = typeof inputs.triageRoute === 'string'
+        ? inputs.triageRoute
+        : (isRecord(inputs.routingAnalysis) && typeof inputs.routingAnalysis.route === 'string'
+          ? inputs.routingAnalysis.route
+          : '');
+      const isOneShotAction = origin === 'human' && triageRoute === 'one_shot_action';
+      const enableThinking = origin === 'autonomy' || triageRoute === 'multi_step_loop';
+      const rawInstruction = (typeof inputs.instruction === 'string' && inputs.instruction.trim())
+        || (typeof inputs.userInstruction === 'string' && inputs.userInstruction.trim())
+        || (isRecord(inputs.plannerDecision) && typeof inputs.plannerDecision.instruction === 'string'
+          ? inputs.plannerDecision.instruction.trim()
+          : '')
+        || (typeof context.userMessage === 'string' ? context.userMessage.trim() : '');
+      const observation = isRecord(inputs.observation)
+        ? inputs.observation as unknown as EnvironmentObservation
+        : null;
+      const recalled = inputs.memoryWork
+        ? await resolveMemoryWork(inputs.memoryWork, context)
+        : undefined;
+      const memoryItems = relevantMemoryItems(recalled?.memories ?? inputs.memories).slice(0, 3);
+      const suppliedHistory = projectEnvironmentHistory(inputs.conversationHistory);
+      const recentDialogue = conversationMessages(suppliedHistory.conversation, true, rawInstruction).slice(-6);
+      const recentInnerDialogue = suppliedHistory.innerDialogue
+        .slice(-6)
+        .map(entry => ({
+          ...(typeof entry.type === 'string' && entry.type ? { type: entry.type } : {}),
+          content: typeof entry.content === 'string' ? compactInnerDialogueProjection(entry.content) : '',
+          ...(typeof entry.source === 'string' && entry.source ? { source: entry.source } : {}),
+          ...(typeof entry.timestamp === 'string' && entry.timestamp ? { timestamp: entry.timestamp } : {}),
+        }))
+        .filter(entry => entry.content.length > 0);
+      const personaText = typeof inputs.personaText === 'string' ? inputs.personaText.trim() : '';
+      const quietHours = readFactualQuietHours();
+
+      let modelRole: ModelRole = origin === 'autonomy' ? 'autonomy' : 'persona';
+      const owner = context.username || context.userId;
+      let loopPromptDistilled = (context as Record<string, unknown>).promptDistilledToolLoop === true;
+      let supportsImages = false;
+      if (owner || context.cognitiveMode) {
+        const resolveForRole = (role: ModelRole) => (
+          context.cognitiveMode
+            ? resolveModelForCognitiveMode(context.cognitiveMode, role, owner)
+            : resolveModel(role, undefined, owner)
+        );
+        try {
+          const resolved = resolveForRole(modelRole);
+          if (resolved.metadata?.promptDistilled === true || resolved.options?.promptDistilled === true) {
+            loopPromptDistilled = true;
+          }
+          supportsImages = Array.isArray(resolved.capabilities) && resolved.capabilities.includes('image');
+        } catch {
+          if (modelRole === 'persona') {
+            try {
+              const fallback = resolveForRole('planner');
+              modelRole = 'planner';
+              if (fallback.metadata?.promptDistilled === true || fallback.options?.promptDistilled === true) {
+                loopPromptDistilled = true;
+              }
+              supportsImages = Array.isArray(fallback.capabilities) && fallback.capabilities.includes('image');
+            } catch {
+              // Leave defaults when no profile registry is present (e.g., isolated unit test).
+            }
+          }
+        }
+      }
+
+      const tools = buildEmbodiedNativeTools(observation?.capabilities ?? null);
+      const systemContent = buildToolLoopSystemPrompt({
+        promptDistilled: loopPromptDistilled,
+        personaSummary: personaText || undefined,
+        customSystemPrompt: typeof properties?.systemPrompt === 'string' ? properties.systemPrompt : undefined,
+      });
+
+      const currentTask = context.graphExecution?.task?.();
+      const activeObjective = currentTask && !currentTask.decision.objectiveComplete
+        ? {
+            objectiveId: currentTask.objectiveId,
+            objective: currentTask.objective,
+            ...(currentTask.decision.nextInstruction ? { nextHint: currentTask.decision.nextInstruction } : {}),
+            ...(currentTask.decision.completionEvidence ? { evidenceFrameId: currentTask.decision.completionEvidence } : {}),
+          }
+        : null;
+
+      const autonomyTasks = Array.isArray(inputs.autonomyTasks) ? inputs.autonomyTasks : [];
+      const activeDesires = Array.isArray(inputs.activeDesires) ? inputs.activeDesires : [];
+      const activationState = isRecord(inputs.activationState) ? inputs.activationState : null;
+      const autonomyContext = origin === 'autonomy'
+        ? {
+            ...(activationState?.mode ? { mode: activationState.mode } : {}),
+            ...(activationState?.inactivity ? { inactivity: activationState.inactivity } : {}),
+            ...(autonomyTasks.length
+              ? {
+                  available_agents: autonomyTasks.map((t: any) => ({
+                    id: t.id,
+                    name: t.name,
+                    description: t.description,
+                  })),
+                }
+              : {}),
+            ...(activeDesires.length
+              ? {
+                  active_desires: activeDesires.slice(0, 5).map((d: any) => ({
+                    id: d.id,
+                    title: d.title,
+                    status: d.status,
+                    ...(d.description ? { description: String(d.description).slice(0, 200) } : {}),
+                  })),
+                }
+              : {}),
+          }
+        : null;
+
+      const userContent = buildToolLoopInitialUserMessage({
+        origin,
+        speaker: origin === 'human' ? (owner || 'user') : origin,
+        request: rawInstruction,
+        observation,
+        batteryVoltage: typeof inputs.batteryVoltage === 'number' ? inputs.batteryVoltage : null,
+        bodyState: typeof inputs.bodyState === 'string' ? inputs.bodyState : undefined,
+        bodyEvent: isRecord(inputs.event) ? inputs.event : null,
+        autonomyContext,
+        activeObjective,
+        recentDialogue,
+        recentInnerDialogue,
+        recalledMemories: memoryItems,
+        quietHours,
+        timestamp: typeof context.currentTime === 'string' ? context.currentTime : new Date().toISOString(),
+      });
+
+      const loopMessages = [
+        { role: 'system' as const, content: systemContent },
+        { role: 'user' as const, content: userContent },
+      ];
+
+      // Build compact 1-shot specialist envelope only when Triage selected one_shot_action
+      let oneShotMessages: Array<{ role: 'system' | 'user'; content: string }> | null = null;
+      let oneShotJsonSchema: Record<string, unknown> | null = null;
+      if (isOneShotAction) {
+        let selectorPromptDistilled = (context as Record<string, unknown>).promptDistilledSpecialist === true;
+        try {
+          if (!selectorPromptDistilled && (owner || context.cognitiveMode)) {
+            const resolvedSelector = context.cognitiveMode
+              ? resolveModelForCognitiveMode(context.cognitiveMode, 'environmentActionSelector', owner)
+              : resolveModel('environmentActionSelector', undefined, owner);
+            selectorPromptDistilled = resolvedSelector.metadata?.promptDistilled === true
+              || resolvedSelector.options?.promptDistilled === true;
+          }
+        } catch {
+          // Keep false in isolated tests.
+        }
+        const oneShotActions = (observation?.capabilities.actions ?? []).filter(action => action !== 'sendText');
+        const baseSchema = buildEnvironmentSelectorJsonSchema({
+          includeResponse: false,
+          activeExecutions: [],
+          actions: oneShotActions,
+          locomotion: observation?.capabilities.locomotion,
+          expressions: observation?.capabilities.expressionLibrary?.map(entry => entry.name) ?? [],
+          actionRouteSelected: Boolean(oneShotActions.length),
+          visionOperations: (observation?.state?.recognition as { visionOperations?: string[] } | undefined)?.visionOperations ?? [],
+        });
+        oneShotJsonSchema = {
+          ...baseSchema,
+          anyOf: [
+            ...(baseSchema.anyOf as Record<string, unknown>[]),
+            {
+              type: 'object',
+              description: PLANNING_DELEGATION_DESCRIPTION,
+              properties: { delegatePlanning: { const: true } },
+              required: ['delegatePlanning'],
+              additionalProperties: false,
+            },
+          ],
+        };
+        const rawOneShotEnvelope = JSON.parse(buildEnvironmentSelectorEnvelope({
+          instruction: rawInstruction,
+          observation: observation ? { ...observation, visual: undefined, visuals: undefined } : null,
+          currentTime: typeof context.currentTime === 'string' ? context.currentTime : undefined,
+          inputSource: 'user',
+          routing: { needsAction: true, needsResponse: false },
+          currentObservation: false,
+          currentVisionAvailable: false,
+        }));
+        if (rawOneShotEnvelope.currentEnvironment) {
+          rawOneShotEnvelope.currentEnvironment = compactEnvironmentPayload(rawOneShotEnvelope.currentEnvironment, {
+            includeExpressions: true,
+            includeProgramSteps: false,
+            includeLocomotionMeasurement: true,
+            includeActiveMovementUpdates: true,
+            includeVisionOperations: true,
+          });
+        }
+        const { capabilityRules: _omitRules, ...cleanOneShot } = selectorPromptDistilled
+          ? rawOneShotEnvelope
+          : { capabilityRules: undefined, ...rawOneShotEnvelope };
+        oneShotMessages = [
+          {
+            role: 'system',
+            content: selectorPromptDistilled
+              ? PROMPT_DISTILLED_SPECIALIST_HEADERS.task
+              : [DEFAULT_TOOL_LOOP_SYSTEM_PROMPT, PLANNING_DELEGATION_DESCRIPTION].join('\n\n'),
+          },
+          {
+            role: 'user',
+            content: serializeContext(selectorPromptDistilled ? cleanOneShot : rawOneShotEnvelope),
+          },
+        ];
+      }
+
+      return {
+        tools,
+        loopMessages,
+        messages: isOneShotAction ? null : loopMessages,
+        oneShotMessages,
+        oneShotJsonSchema,
+        supportsImages,
+        modelRole,
+        enableThinking,
+        isOneShotAction,
+        message: userContent,
+        currentInstruction: rawInstruction,
+        instructionSource: origin === 'human' ? 'user' : 'autonomy',
+        availableActions: observation?.capabilities.actions ?? [],
+        context: {
+          kind: 'environment_tool_loop',
+          origin,
+          triageRoute,
+          enableThinking,
+          quietHours,
+          supportsImages,
+          modelRole,
+          memoryCount: memoryItems.length,
+          recentDialogueCount: recentDialogue.length,
+          recentInnerDialogueCount: recentInnerDialogue.length,
+        },
+      };
+    }
 
     const userTurnRequestsReply = Boolean(typeof inputs.userInstruction === 'string' && inputs.userInstruction.trim())
       && (inputs.selectedTask?.taskDecision?.outcome === 'request_user'
@@ -315,8 +534,7 @@ export const environmentContextBuilderNode = defineNode({
     // An interrupted program hands input to continuation before conversation recall.
     if (properties?.purpose === 'conversation'
       && (!needsConversation || inputs.continueHere === false || inputs.program && inputs.taskResult?.done !== true)) return {};
-    if (properties?.purpose === 'conversation' && inputs.autonomy === true && !inputs.userInstruction
-      && (isQuietHoursNow() || isAutonomousSpeechOnCooldown(inputs.conversationHistory))) return {};
+    // Quiet hours are supplied as factual context rather than silently suppressing speech.
     const consumer = properties?.purpose === 'conversation' ? 'conversation' : 'task';
     const useTaskSelectedContext = consumer === 'conversation'
       && (!Array.isArray(inputs.routingAnalysis?.conversationContext)
@@ -520,7 +738,7 @@ export const environmentContextBuilderNode = defineNode({
       const includeTelemetrySnapshots = inputs.routingAnalysis?.needsExecutionContext === true || !hasCurrentEnvironment;
       const compactExecution = (exec: unknown) => {
         if (!isRecord(exec) || !Array.isArray(exec.events)) return exec;
-        const events = filterExecutionLoopChurn(exec.events as any[])
+        const events = (filterExecutionLoopChurn(exec.events as any[]) as any[])
           .filter(event => {
             if (includeTelemetrySnapshots || !isRecord(event)) return true;
             if (event.kind === 'perception_received') return false;
@@ -619,23 +837,6 @@ export const environmentContextBuilderNode = defineNode({
 
     const delegation = properties?.purpose === 'task' && properties.planningDelegation === true;
     const readableContext = JSON.parse(message);
-    if (properties?.purpose === 'task' && isRecord(readableContext.execution) && Array.isArray(readableContext.execution.events)) {
-      readableContext.execution = {
-        ...readableContext.execution,
-        events: filterExecutionLoopChurn(readableContext.execution.events as any[]),
-      };
-      message = JSON.stringify(readableContext);
-    }
-    if (properties?.purpose === 'task' && readableContext.currentEnvironment) {
-      readableContext.currentEnvironment = compactEnvironmentPayload(readableContext.currentEnvironment, {
-        includeExpressions: true,
-        includeProgramSteps: false,
-        includeLocomotionMeasurement: true,
-        includeActiveMovementUpdates: true,
-        includeVisionOperations: true,
-      });
-      message = JSON.stringify(readableContext);
-    }
     const promptDistilledSelector = delegation && (
       (context as Record<string, unknown>).promptDistilledSpecialist === true
       || (() => {
@@ -651,34 +852,32 @@ export const environmentContextBuilderNode = defineNode({
         }
       })()
     );
-    const specialistReadableContext = promptDistilledSelector
-      ? (() => {
-          const { capabilityRules: _capabilityRules, ...rest } = readableContext;
-          return rest;
-        })()
-      : readableContext;
+    const specialistReadableContext = (() => {
+      let next = readableContext;
+      if (delegation && next.currentEnvironment) {
+        next = {
+          ...next,
+          currentEnvironment: compactEnvironmentPayload(next.currentEnvironment, {
+            includeExpressions: true,
+            includeProgramSteps: false,
+            includeLocomotionMeasurement: true,
+            includeActiveMovementUpdates: true,
+            includeVisionOperations: true,
+          }),
+        };
+      }
+      if (promptDistilledSelector) {
+        const { capabilityRules: _capabilityRules, ...rest } = next;
+        return rest;
+      }
+      return next;
+    })();
     const specialistMessage = delegation ? serializeContext(specialistReadableContext) : undefined;
     const plannerAffordances = isRecord(effectiveObservation?.state)
       ? projectSpatialAffordances((effectiveObservation.state as Record<string, unknown>).spatialCuriosity)
       : undefined;
     if (plannerAffordances && isRecord(readableContext.currentEnvironment)) {
       readableContext.currentEnvironment.spatialAffordances = plannerAffordances;
-      message = JSON.stringify(readableContext);
-    }
-    if (readableContext.currentEnvironment?.capabilities?.locomotion) {
-      const programSteps: Record<string, unknown>[] = [];
-      for (const branch of (jsonSchema as any).anyOf ?? []) {
-        const items = branch.properties?.program?.properties?.steps?.items;
-        for (const step of items?.anyOf ?? (items ? [items] : [])) {
-          if (step.properties?.kind?.const === 'behavior') programSteps.push(step);
-          if (step.properties?.kind?.const === 'action') {
-            const action = step.properties.action;
-            const locomotion = (action.anyOf ?? [action]).filter((choice: any) => choice.properties?.type?.enum?.includes('move'));
-            if (locomotion.length) programSteps.push({ ...step, properties: { ...step.properties, action: { anyOf: locomotion } } });
-          }
-        }
-      }
-      readableContext.currentEnvironment.capabilities.locomotion.programSteps = programSteps;
       message = JSON.stringify(readableContext);
     }
     const modelMessage = serializeContext(readableContext);

@@ -31,6 +31,9 @@ async function ensureBackendFunctions(): Promise<boolean> {
  * GET /api/llm-backend/status - Get LLM backend status
  */
 export async function handleGetLlmBackendStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (!req.user.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
   try {
     const available = await ensureBackendFunctions();
     if (!available) {

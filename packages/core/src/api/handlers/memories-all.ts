@@ -10,9 +10,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { errorResponse, forbiddenResponse, successResponse, unauthorizedResponse } from '../types.js';
-import { getProfilePaths } from '../../index.js';
+import { withUserContext } from '../../context.js';
 import { CuriosityQuestionStore } from '../../curiosity-questions.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { listActiveTasks as listCanonicalActiveTasks, scanEpisodicMemoryRecords } from '../../memory.js';
+import { scanCuratedMemories } from '../../nodes/curator/curated-store.js';
+import { isProfileLockedError } from '../../profile-sync.js';
 import { getSecurityPolicy } from '../../security-policy.js';
+import { storageClient } from '../../storage-client.js';
 
 export interface EpisodicItem {
   id: string;
@@ -151,6 +156,44 @@ function episodicItemFromFile(profileRoot: string, fullPath: string): EpisodicIt
   }
 }
 
+function isLockedError(error: unknown): boolean {
+  return isProfileLockedError(error)
+    || (error instanceof Error && /encryption key is unavailable|while the profile is locked/i.test(error.message));
+}
+
+function isLockedMessage(message?: string): boolean {
+  return Boolean(message && isLockedError(new Error(message)));
+}
+
+function partitionEpisodicItems(active: EpisodicItem[], limit?: number): EpisodicInventory {
+  sortNewestFirst(active);
+
+  const activeWindow = limited(active, limit);
+  const reflections = activeWindow.filter(item => isReflectionMemory(item) && !isCuriosityMemory(item));
+  const dreams = activeWindow.filter(item => DREAM_TYPES.has(normalizedType(item)));
+  const curiosity = activeWindow.filter(isCuriosityMemory);
+  const aiIngestor = activeWindow.filter(isAiIngestorMemory);
+  const audio = activeWindow.filter(isAudioMemory);
+  const episodic = activeWindow.filter(item => {
+    const type = normalizedType(item);
+    return !isReflectionMemory(item)
+      && !DREAM_TYPES.has(type)
+      && !isCuriosityMemory(item)
+      && !isAiIngestorMemory(item)
+      && !isAudioMemory(item);
+  });
+
+  return {
+    episodic,
+    reflections,
+    dreams,
+    curiosity,
+    aiIngestor,
+    audio,
+    activeTotal: active.length,
+  };
+}
+
 /**
  * Scan every persisted episodic category once, then partition records by
  * stored type and tags.
@@ -182,56 +225,64 @@ export function scanEpisodicInventory(
   };
 
   walk(episodicRoot);
-  sortNewestFirst(active);
-
-  const activeWindow = limited(active, limit);
-  const reflections = activeWindow.filter(item => isReflectionMemory(item) && !isCuriosityMemory(item));
-  const dreams = activeWindow.filter(item => DREAM_TYPES.has(normalizedType(item)));
-  const curiosity = activeWindow.filter(isCuriosityMemory);
-  const aiIngestor = activeWindow.filter(isAiIngestorMemory);
-  const audio = activeWindow.filter(isAudioMemory);
-  const episodic = activeWindow.filter(item => {
-    const type = normalizedType(item);
-    return !isReflectionMemory(item)
-      && !DREAM_TYPES.has(type)
-      && !isCuriosityMemory(item)
-      && !isAiIngestorMemory(item)
-      && !isAudioMemory(item);
-  });
-
-  return {
-    episodic,
-    reflections,
-    dreams,
-    curiosity,
-    aiIngestor,
-    audio,
-    activeTotal: active.length,
-  };
+  return partitionEpisodicItems(active, limit);
 }
 
-function listActiveTasks(profileRoot: string, tasksRoot: string): TaskItem[] {
-  const directory = path.join(tasksRoot, 'active');
-  if (!fs.existsSync(directory)) return [];
+function scanEpisodicInventoryForUser(username: string, limit?: number): EpisodicInventory {
+  const active: EpisodicItem[] = [];
+  const seenIds = new Set<string>();
 
-  const tasks: TaskItem[] = [];
-  for (const filename of fs.readdirSync(directory)) {
-    if (!filename.endsWith('.json')) continue;
-    try {
-      const fullPath = path.join(directory, filename);
-      const obj = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
-      tasks.push({
-        id: obj.id,
-        title: obj.title,
-        status: obj.status,
-        priority: obj.priority,
-        updated: obj.updated,
-        relPath: 'profile:' + path.relative(profileRoot, fullPath),
-      });
-    } catch {}
+  for (const outcome of scanEpisodicMemoryRecords(username)) {
+    if (outcome.status === 'failed') {
+      if (isLockedMessage(outcome.error)) {
+        throw new Error(outcome.error);
+      }
+      continue;
+    }
+
+    const obj = outcome.record.event;
+    if (!obj?.id || !obj?.timestamp || typeof obj.content !== 'string') continue;
+    if (seenIds.has(obj.id)) continue;
+    seenIds.add(obj.id);
+
+    const logicalRelative = outcome.record.relativePath
+      .replace(/\\/g, '/')
+      .replace(/\.enc$/, '');
+
+    active.push({
+      id: obj.id,
+      timestamp: obj.timestamp,
+      content: obj.content,
+      type: obj.type,
+      tags: Array.isArray(obj.tags) ? obj.tags : [],
+      entities: Array.isArray(obj.entities) ? obj.entities : [],
+      links: Array.isArray(obj.links) ? obj.links : [],
+      relPath: `profile:memory/episodic/${logicalRelative}`,
+      validation: obj.validation || undefined,
+      metadata: obj.metadata || undefined,
+    });
   }
 
-  return tasks.sort((a, b) => (a.updated || '') < (b.updated || '') ? 1 : -1);
+  return partitionEpisodicItems(active, limit);
+}
+
+function listCuratedConversationsForUser(username: string): CuratedItem[] {
+  const items: CuratedItem[] = [];
+  for (const outcome of scanCuratedMemories(username)) {
+    if (outcome.status === 'failed') {
+      if (isLockedMessage(outcome.error)) {
+        throw new Error(outcome.error);
+      }
+      continue;
+    }
+    const memory = outcome.memory;
+    items.push({
+      name: memory.conversationalEssence || memory.userMessage || outcome.filename,
+      relPath: `profile:memory/curated/conversations/${outcome.filename}`,
+      timestamp: memory.curatedAt || memory.originalTimestamp,
+    });
+  }
+  return sortNewestFirst(items);
 }
 
 /** Load the JSON records written by curated_memory_saver. */
@@ -312,20 +363,64 @@ export async function handleGetAllMemories(req: UnifiedRequest): Promise<Unified
     return unauthorizedResponse('Authentication required. Please log in to view memories.');
   }
 
-  const policy = getSecurityPolicy({ username: req.user.username });
-  if (!policy.canReadMemory) {
+  if (req.user.role === 'guest') {
     return forbiddenResponse('Access not permitted. Please log in to view memories.');
   }
 
   try {
-    const profilePaths = getProfilePaths(req.user.username);
+    const profileRootResult = storageClient.resolveProfileRoot(req.user.username);
+    if (!profileRootResult.success || !profileRootResult.profileRoot) {
+      const msg = profileRootResult.error || 'Profile storage is unavailable';
+      return errorResponse(msg, isLockedMessage(msg) ? 423 : 500);
+    }
+
+    const storageStatus = storageClient.status(req.user.username);
+    if (!storageStatus.available && !profileRootResult.usingFallback) {
+      const msg = storageStatus.error || 'Profile is locked. Please unlock with your encryption password.';
+      return errorResponse(msg, isLockedMessage(msg) ? 423 : 500);
+    }
+
+    if (isProfileEncrypted(profileRootResult.profileRoot) && !isProfileUnlocked(profileRootResult.profileRoot)) {
+      return errorResponse('Profile is locked. Please unlock with your encryption password.', 423);
+    }
+
+    const policy = getSecurityPolicy({
+      username: req.user.username,
+      userId: req.user.userId,
+      role: req.user.role,
+    });
+    if (!policy.canReadMemory) {
+      return forbiddenResponse('Access not permitted. Please log in to view memories.');
+    }
+
     const requestedLimit = Number.parseInt(req.query?.limit || '500', 10);
     const limit = requestedLimit === 0
       ? undefined
       : Number.isFinite(requestedLimit) && requestedLimit > 0
         ? Math.min(requestedLimit, 10_000)
         : 500;
-    const inventory = scanEpisodicInventory(profilePaths.root, profilePaths.episodic, limit);
+
+    const inventory = scanEpisodicInventoryForUser(req.user.username, limit);
+    const activeTasks = await withUserContext(
+      { userId: req.user.userId, username: req.user.username, role: req.user.role },
+      () => listCanonicalActiveTasks(),
+    );
+    const tasks: TaskItem[] = activeTasks
+      .map(task => ({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        priority: task.priority,
+        updated: task.updated,
+        relPath: `profile:memory/tasks/active/${task.id}.json`,
+      }))
+      .sort((a, b) => (a.updated || '') < (b.updated || '') ? 1 : -1);
+
+    const curated = listCuratedConversationsForUser(req.user.username);
+    const stateResult = storageClient.resolvePath({ username: req.user.username, category: 'state' });
+    const stateRoot = stateResult.success && stateResult.path
+      ? stateResult.path
+      : path.join(profileRootResult.profileRoot, 'state');
 
     return successResponse({
       episodic: inventory.episodic,
@@ -333,10 +428,10 @@ export async function handleGetAllMemories(req: UnifiedRequest): Promise<Unified
       dreams: inventory.dreams,
       aiIngestor: inventory.aiIngestor,
       audio: inventory.audio,
-      tasks: listActiveTasks(profilePaths.root, profilePaths.tasks),
-      curated: listCuratedConversations(profilePaths.root, profilePaths.memory),
+      tasks,
+      curated,
       curiosityQuestions: mergeCuriosityQuestions(
-        await listCuriosityQuestions(profilePaths.root, profilePaths.state, req.user.username),
+        await listCuriosityQuestions(profileRootResult.profileRoot, stateRoot, req.user.username),
         inventory.curiosity,
       ),
       pagination: {
@@ -346,6 +441,9 @@ export async function handleGetAllMemories(req: UnifiedRequest): Promise<Unified
       },
     });
   } catch (error) {
+    if (isLockedError(error)) {
+      return errorResponse((error as Error).message, 423);
+    }
     return errorResponse((error as Error).message, 500);
   }
 }

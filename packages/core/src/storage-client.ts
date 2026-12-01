@@ -6,6 +6,7 @@
  * file category.
  */
 
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { audit } from './audit.js'
@@ -62,6 +63,7 @@ export interface StorageResponse {
   path?: string
   profileRoot?: string
   storageType?: ProfileStorageConfig['type']
+  usingFallback?: boolean
   error?: string
 }
 
@@ -100,8 +102,14 @@ export interface ReadResult {
   error?: string
 }
 
+function isPathWithin(target: string, root: string): boolean {
+  const normalizedTarget = path.resolve(target)
+  const normalizedRoot = path.resolve(root)
+  return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(normalizedRoot + path.sep)
+}
+
 function writeAtomically(filePath: string, data: Buffer | string, encoding?: BufferEncoding): void {
-  const temporary = `${filePath}.tmp.${process.pid}.${Date.now()}`
+  const temporary = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}`
   try {
     if (Buffer.isBuffer(data)) fs.writeFileSync(temporary, data)
     else fs.writeFileSync(temporary, data, encoding ?? 'utf8')
@@ -175,6 +183,7 @@ export function resolveProfileRoot(username?: string): StorageResponse {
       path: resolution.root,
       profileRoot: resolution.root,
       storageType,
+      usingFallback: resolution.usingFallback,
       error: resolution.usingFallback ? resolution.fallbackReason : undefined,
     }
   } catch (error) {
@@ -242,11 +251,29 @@ export function resolvePath(request: StorageRequest): StorageResponse {
       }
   }
 
+  const resolvedCategoryPath = path.resolve(categoryPath)
+  if (!isPathWithin(resolvedCategoryPath, profileRoot)) {
+    return {
+      success: false,
+      error: 'Invalid storage subcategory: path traversal outside profile root',
+    }
+  }
+
+  const finalPath = relativePath ? path.resolve(resolvedCategoryPath, relativePath) : resolvedCategoryPath
+  if (!isPathWithin(finalPath, resolvedCategoryPath)) {
+    return {
+      success: false,
+      error: 'Invalid relativePath: path traversal outside storage category',
+    }
+  }
+
   return {
     success: true,
-    path: relativePath ? path.join(categoryPath, relativePath) : categoryPath,
+    path: finalPath,
     profileRoot,
     storageType: profileResponse.storageType,
+    usingFallback: profileResponse.usingFallback,
+    error: profileResponse.error,
   }
 }
 
@@ -324,6 +351,13 @@ export function writeFileSync(request: WriteRequest): WriteResult {
     return {
       success: false,
       error: pathResponse.error,
+    }
+  }
+
+  if (pathResponse.usingFallback) {
+    return {
+      success: false,
+      error: `Write blocked: profile is in read-only fallback mode (${pathResponse.error || 'primary storage unavailable'})`,
     }
   }
 
@@ -447,7 +481,9 @@ export function readFileSync(request: ReadRequest): ReadResult {
 
   try {
     if (useAesEncryption) {
-      const encryptedPath = filePath + ENCRYPTED_EXTENSION
+      const encryptedPath = filePath.endsWith(ENCRYPTED_EXTENSION)
+        ? filePath
+        : filePath + ENCRYPTED_EXTENSION
 
       if (fs.existsSync(encryptedPath)) {
         const key = getCachedKey(pathResponse.profileRoot!)
@@ -498,9 +534,19 @@ export async function readFile(request: ReadRequest): Promise<ReadResult> {
  * Check if a path exists in storage.
  */
 export function exists(request: StorageRequest): boolean {
+  const resolvedUsername = resolveUsername(request.username)
   const pathResponse = resolvePath(request)
   if (!pathResponse.success || !pathResponse.path) {
     return false
+  }
+  const storageConfig = resolvedUsername ? getProfileStorageConfig(resolvedUsername) : undefined
+  if (resolvedUsername && isAesEncryptionEnabled(resolvedUsername, storageConfig)) {
+    const readyStatus = isProfileReady(resolvedUsername, storageConfig)
+    if (!readyStatus.ready) return false
+    const encryptedPath = pathResponse.path.endsWith(ENCRYPTED_EXTENSION)
+      ? pathResponse.path
+      : pathResponse.path + ENCRYPTED_EXTENSION
+    return fs.existsSync(encryptedPath) || fs.existsSync(pathResponse.path)
   }
   return fs.existsSync(pathResponse.path)
 }
@@ -511,12 +557,24 @@ export function exists(request: StorageRequest): boolean {
 export async function deleteFile(request: StorageRequest): Promise<WriteResult> {
   const { username } = request
   const resolvedUsername = resolveUsername(username)
+  if (resolvedUsername && (request.category === 'memory'
+    || (request.category === 'config' && request.subcategory === 'desires'))) {
+    try { assertProfileMemoryAvailable(resolvedUsername) }
+    catch (error) { return { success: false, error: (error as Error).message } }
+  }
   const pathResponse = resolvePath(request)
 
   if (!pathResponse.success) {
     return {
       success: false,
       error: pathResponse.error,
+    }
+  }
+
+  if (pathResponse.usingFallback) {
+    return {
+      success: false,
+      error: `Delete blocked: profile is in read-only fallback mode (${pathResponse.error || 'primary storage unavailable'})`,
     }
   }
 
@@ -546,11 +604,11 @@ export async function deleteFile(request: StorageRequest): Promise<WriteResult> 
       category: 'data',
       event: 'storage_delete',
       details: {
-        username,
+        username: resolvedUsername,
         category: request.category,
         path: existing,
       },
-      actor: username,
+      actor: resolvedUsername || 'system',
     })
 
     return {
@@ -633,8 +691,9 @@ export async function listFiles(request: StorageRequest): Promise<{
   const dirPath = pathResponse.path!
 
   try {
+    const storageConfig = resolvedUsername ? getProfileStorageConfig(resolvedUsername) : undefined
     if (resolvedUsername) {
-      const readyStatus = isProfileReady(resolvedUsername)
+      const readyStatus = isProfileReady(resolvedUsername, storageConfig)
       if (!readyStatus.ready) return { success: false, error: readyStatus.error }
     }
     if (!fs.existsSync(dirPath)) {
@@ -644,9 +703,32 @@ export async function listFiles(request: StorageRequest): Promise<{
       }
     }
 
+    const useAes = Boolean(resolvedUsername && isAesEncryptionEnabled(resolvedUsername, storageConfig))
+    const rawNames = fs.readdirSync(dirPath, { withFileTypes: true }).map(entry => entry.name)
+    if (!useAes) {
+      return {
+        success: true,
+        files: rawNames,
+      }
+    }
+
+    // Expose logical filenames for AES-256 profiles so callers filtering on extension
+    // (e.g. .json) discover encrypted files and pass logical names back to readFileSync.
+    const logicalNames: string[] = []
+    const seen = new Set<string>()
+    for (const name of rawNames) {
+      const logical = name.endsWith(ENCRYPTED_EXTENSION)
+        ? name.slice(0, -ENCRYPTED_EXTENSION.length)
+        : name
+      if (!seen.has(logical)) {
+        seen.add(logical)
+        logicalNames.push(logical)
+      }
+    }
+
     return {
       success: true,
-      files: fs.readdirSync(dirPath, { withFileTypes: true }).map(entry => entry.name),
+      files: logicalNames,
     }
   } catch (error) {
     return {
@@ -680,19 +762,39 @@ export function getStorageStatus(username?: string): {
   const storageConfig = getProfileStorageConfig(resolvedUsername)
 
   if (!storageConfig?.path) {
+    const readiness = isProfileReady(resolvedUsername, storageConfig)
     return {
-      configured: false,
-      available: true,
+      configured: Boolean(storageConfig?.encryption && storageConfig.encryption.type !== 'none'),
+      available: readiness.ready,
       path: getDefaultProfilePath(resolvedUsername),
-      type: 'internal',
+      type: storageConfig?.type ?? 'internal',
+      error: readiness.error,
     }
   }
 
   const profileResponse = resolveProfileRoot(resolvedUsername)
-  const readiness = profileResponse.success ? isProfileReady(resolvedUsername) : { ready: false, error: profileResponse.error }
+  if (!profileResponse.success) {
+    return {
+      configured: true,
+      available: false,
+      path: storageConfig.path,
+      type: storageConfig.type,
+      error: profileResponse.error,
+    }
+  }
+  if (profileResponse.usingFallback) {
+    return {
+      configured: true,
+      available: false,
+      path: storageConfig.path,
+      type: storageConfig.type,
+      error: profileResponse.error || 'Primary storage unavailable (read-only fallback active)',
+    }
+  }
+  const readiness = isProfileReady(resolvedUsername, storageConfig)
   return {
     configured: true,
-    available: profileResponse.success && readiness.ready,
+    available: readiness.ready,
     path: storageConfig.path,
     type: storageConfig.type,
     error: readiness.error,

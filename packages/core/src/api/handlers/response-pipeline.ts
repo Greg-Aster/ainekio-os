@@ -146,12 +146,12 @@ export function buildResponsePipelineExecutionContext(
 const graphCache: Record<string, CachedGraphEntry | null> = {};
 
 /**
- * Load the response pipeline graph with caching
+ * Load the unified interactive/card-response graph with caching
  */
 async function loadResponsePipelineGraph(): Promise<SvelteFlowGraph | null> {
-  const loaded = await loadGraphFile(cognitiveGraphPath('response-pipeline.json'), {
+  const loaded = await loadGraphFile(cognitiveGraphPath('dual-mode.json'), {
     cache: graphCache,
-    cacheKey: 'response-pipeline',
+    cacheKey: 'dual-mode',
     logPrefix: '[response-pipeline]',
   });
   return loaded?.graph ?? null;

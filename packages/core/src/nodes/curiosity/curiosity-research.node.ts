@@ -157,8 +157,12 @@ async function executeCuriosityResearch(
   throwIfAborted(context)
   const username = typeof context.username === 'string' ? context.username.trim() : ''
   if (!username) throw new Error('Curiosity Researcher requires a resolved username')
-  const question = parseQuestion(inputs.question)
-  const priorResearch = parsePriorResearch(inputs.priorResearch)
+  const directInput = inputs.question === undefined && context.curiosityResearchInput
+    && typeof context.curiosityResearchInput === 'object' && !Array.isArray(context.curiosityResearchInput)
+    ? context.curiosityResearchInput as Record<string, unknown>
+    : null
+  const question = parseQuestion(inputs.question ?? directInput?.question)
+  const priorResearch = parsePriorResearch(inputs.priorResearch ?? directInput?.priorResearch)
   const topicMessages: RouterMessage[] = [
     {
       role: 'system',
@@ -270,8 +274,8 @@ export const CuriosityResearchNode: NodeDefinition = defineNode({
   category: 'curiosity',
   inputs: [
     { name: 'taskBrief', type: 'string', optional: true, description: 'Purpose and observations supplied by the delegating autonomy decision' },
-    { name: 'question', type: 'object' },
-    { name: 'priorResearch', type: 'array' },
+    { name: 'question', type: 'object', optional: true },
+    { name: 'priorResearch', type: 'array', optional: true },
   ],
   outputs: [
     { name: 'finding', type: 'object', description: 'Grounded research finding with exact sources' },

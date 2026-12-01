@@ -1,17 +1,23 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { storageClient } from '../../storage-client.js';
 import { audit } from '../../audit.js';
+import { assertProfileMemoryAvailable } from '../../locks.js';
 import { captureEvent } from '../../memory.js';
 import {
   startSession,
   addQuestion,
+  assertValidPersonaSessionId,
   findPendingPersonaQuestion,
   loadSession,
   listSessions,
+  purgeAllSessions,
+  readSessionSummary,
   recordAnswer,
   updateAnswer,
   saveSession,
   discardSession,
+  withPersonaSessionLock,
+  writeSessionSummary,
   type Session,
 } from '../../persona/session-manager.js';
 import {
@@ -30,70 +36,14 @@ import {
   generateDiffText,
   type MergeStrategy,
 } from '../../persona/merger.js';
-import { loadPersonaCore } from '../../identity.js';
-import fs from 'node:fs';
-import path from 'node:path';
+import {
+  archivePersonaCore,
+  getDefaultPersonaCore,
+  loadPersonaCore,
+  savePersonaCore,
+} from '../../identity.js';
 
-const DEFAULT_PERSONA = {
-  version: '1.0.0',
-  identity: {
-    name: '',
-    pronouns: [],
-    age: null,
-    location: '',
-    occupation: '',
-    background: '',
-  },
-  personality: {
-    traits: {
-      openness: 50,
-      conscientiousness: 50,
-      extraversion: 50,
-      agreeableness: 50,
-      neuroticism: 50,
-    },
-    communication_style: {
-      formality: 'balanced',
-      verbosity: 'moderate',
-      humor: 'occasional',
-      directness: 'balanced',
-      emotional_expression: 'moderate',
-    },
-    cognitive_patterns: {
-      decision_making: 'balanced',
-      problem_solving: 'systematic',
-      learning_style: 'visual',
-      attention_to_detail: 'moderate',
-    },
-  },
-  values: {
-    core_values: [],
-    ethical_principles: [],
-    priorities: [],
-  },
-  goals: {
-    short_term: [],
-    long_term: [],
-    aspirations: [],
-  },
-  interests: {
-    hobbies: [],
-    topics_of_interest: [],
-    skills: [],
-  },
-  context: {
-    daily_routine: '',
-    current_projects: [],
-    relationships: [],
-    challenges: [],
-  },
-  metadata: {
-    created_at: new Date().toISOString(),
-    last_updated: new Date().toISOString(),
-    sources: ['system_default'],
-    confidence: 0,
-  },
-};
+const MERGE_STRATEGIES = new Set<MergeStrategy>(['replace', 'merge', 'append']);
 
 function json(data: unknown, status = 200): UnifiedResponse {
   return { status, data };
@@ -106,21 +56,97 @@ function error(error: string, status = 500, details?: string): UnifiedResponse {
   };
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isProfileLockedError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /profile is locked|please unlock/i.test(message);
+}
+
+function handleGeneratorError(
+  err: unknown,
+  fallbackMessage: string,
+  includeDetails = false,
+): UnifiedResponse {
+  const message = err instanceof Error ? err.message : String(err);
+  if (err instanceof Error && err.name === 'AbortError') {
+    return error('Request aborted', 499);
+  }
+  if (isProfileLockedError(err)) {
+    return error(message, 423);
+  }
+  if (message === 'Invalid persona interview session ID') {
+    return error(message, 400);
+  }
+  if (
+    message.includes('read-only fallback mode')
+    || message.includes('Guest users cannot')
+    || message === 'Session does not belong to this user'
+  ) {
+    return error(message, 403);
+  }
+  if (message.includes('resetting its memory')) {
+    return error(message, 409);
+  }
+  if (includeDetails) {
+    return error(fallbackMessage, 500, message);
+  }
+  return error(err instanceof Error ? err.message : fallbackMessage, 500);
+}
+
 function requireAuthenticated(req: UnifiedRequest): UnifiedResponse | null {
   if (!req.user.isAuthenticated) {
     return error('Authentication required', 401);
   }
+  if (req.user.role === 'guest') {
+    return error('Guest accounts cannot access Persona Generator', 403);
+  }
   return null;
 }
 
-function resolvePersonaPath(relativePath: string): string | null {
+function requireOwner(req: UnifiedRequest): UnifiedResponse | null {
+  const authError = requireAuthenticated(req);
+  if (authError) return authError;
+  if (req.user.role !== 'owner') {
+    return error('Owner permission required', 403);
+  }
+  return null;
+}
+
+function validateSessionId(value: unknown): { sessionId?: string; response?: UnifiedResponse } {
+  if (typeof value !== 'string' || !value) {
+    return { response: error('sessionId is required', 400) };
+  }
+  try {
+    return { sessionId: assertValidPersonaSessionId(value) };
+  } catch {
+    return { response: error('Invalid persona interview session ID', 400) };
+  }
+}
+
+function assertWritablePersonaStorage(username: string): UnifiedResponse | null {
+  const status = storageClient.status(username);
+  if (!status.available) {
+    const statusCode = isProfileLockedError(new Error(status.error || '')) ? 423 : 403;
+    return error(status.error || 'Profile storage is unavailable', statusCode);
+  }
   const pathResult = storageClient.resolvePath({
+    username,
     category: 'config',
     subcategory: 'persona',
-    relativePath,
+    relativePath: 'therapy',
   });
-
-  return pathResult.success && pathResult.path ? pathResult.path : null;
+  if (!pathResult.success || !pathResult.path) {
+    return error(pathResult.error || 'Write access denied', 403);
+  }
+  if (pathResult.usingFallback) {
+    return error(`Write blocked: profile is in read-only fallback mode (${pathResult.error || 'primary storage unavailable'})`, 403);
+  }
+  return null;
 }
 
 async function loadOwnedSession(
@@ -145,12 +171,11 @@ export async function handlePersonaGeneratorStart(req: UnifiedRequest): Promise<
     const authError = requireAuthenticated(req);
     if (authError) return authError;
 
-    if (!resolvePersonaPath('therapy')) {
-      return error('Write access denied', 403);
-    }
+    const storageError = assertWritablePersonaStorage(req.user.username);
+    if (storageError) return storageError;
 
     const session = await startSession(req.user.userId, req.user.username);
-    const result = await generateNextQuestion(session);
+    const result = await generateNextQuestion(session, req.signal);
     if (!result) throw new Error('Persona interview completed before its first question');
     const firstQuestion = await addQuestion(req.user.username, session.sessionId, result.question);
 
@@ -162,7 +187,7 @@ export async function handlePersonaGeneratorStart(req: UnifiedRequest): Promise<
     });
   } catch (err) {
     console.error('[persona/generator/start] Error:', err);
-    return error(err instanceof Error ? err.message : 'Failed to start session');
+    return handleGeneratorError(err, 'Failed to start session');
   }
 }
 
@@ -171,32 +196,38 @@ export async function handlePersonaGeneratorLoad(req: UnifiedRequest): Promise<U
     const authError = requireAuthenticated(req);
     if (authError) return authError;
 
-    const interviewsPath = resolvePersonaPath('therapy');
-    if (!interviewsPath) {
-      return error('Access denied', 403);
-    }
-
-    const sessionId = req.query?.sessionId;
-    if (!sessionId) {
+    const rawSessionId = req.query?.sessionId;
+    if (!rawSessionId) {
       const sessions = await listSessions(req.user.username);
       return json({ success: true, sessions });
     }
 
-    const { session, response } = await loadOwnedSession(req.user.username, req.user.userId, sessionId);
+    const { sessionId, response: idError } = validateSessionId(rawSessionId);
+    if (idError) return idError;
+
+    const { session, response } = await loadOwnedSession(req.user.username, req.user.userId, sessionId!);
     if (response) return response;
 
     if (session!.status === 'finalized') {
-      const summary = JSON.parse(fs.readFileSync(path.join(interviewsPath, sessionId, 'summary.json'), 'utf-8'));
-      return json({ success: true, session, reviewData: {
-        extracted: summary.extracted,
-        diff: { ...summary.diff, text: summary.diffText },
-        confidence: summary.extracted.confidence,
-      } });
+      const summary = await readSessionSummary(req.user.username, sessionId!);
+      if (!summary || typeof summary !== 'object') {
+        return error('Finalized session summary not found', 500);
+      }
+      const extracted = summary.extracted as { confidence?: unknown } | undefined;
+      return json({
+        success: true,
+        session,
+        reviewData: {
+          extracted: summary.extracted,
+          diff: { ...summary.diff, text: summary.diffText },
+          confidence: extracted?.confidence,
+        },
+      });
     }
     return json({ success: true, session });
   } catch (err) {
     console.error('[persona/generator/load] Error:', err);
-    return error(err instanceof Error ? err.message : 'Failed to load session');
+    return handleGeneratorError(err, 'Failed to load session');
   }
 }
 
@@ -205,25 +236,25 @@ export async function handlePersonaGeneratorAnswer(req: UnifiedRequest): Promise
     const authError = requireAuthenticated(req);
     if (authError) return authError;
 
-    if (!resolvePersonaPath('therapy')) {
-      return error('Write access denied', 403);
+    const storageError = assertWritablePersonaStorage(req.user.username);
+    if (storageError) return storageError;
+
+    if (!isPlainObject(req.body)) {
+      return error('sessionId, questionId, and answer are required', 400);
     }
 
-    const { sessionId, questionId, answer: answerContent } = req.body ?? {};
-    if (typeof sessionId !== 'string' || !sessionId
+    const { sessionId: rawSessionId, questionId, answer: answerContent } = req.body;
+    if (typeof rawSessionId !== 'string' || !rawSessionId
       || typeof questionId !== 'string' || !questionId
       || typeof answerContent !== 'string') {
       return error('sessionId, questionId, and answer are required', 400);
     }
 
-    const { session, response } = await loadOwnedSession(req.user.username, req.user.userId, sessionId);
-    if (response) return response;
+    const { sessionId, response: idError } = validateSessionId(rawSessionId);
+    if (idError) return idError;
 
-    if (session!.status !== 'active' && session!.status !== 'completed') {
-      return error('Session is not active', 400);
-    }
-
-    const config = await loadPersonaInterviewConfig(req.user.username);
+    const username = req.user.username;
+    const config = await loadPersonaInterviewConfig(username);
     const answerLength = answerContent.trim().length;
     if (answerLength < config.sessionDefaults.minAnswerLength
       || answerLength > config.sessionDefaults.maxAnswerLength) {
@@ -232,62 +263,148 @@ export async function handlePersonaGeneratorAnswer(req: UnifiedRequest): Promise
         400,
       );
     }
-    const existingQuestion = session!.questions.find(question => question.id === questionId);
-    if (!existingQuestion) return error('Question not found in session', 404);
-    const existingAnswer = session!.answers.find(answer => answer.questionId === questionId);
-    if (existingAnswer && existingAnswer.content.trim() !== answerContent.trim()) {
-      return error('An answer has already been recorded for this question', 409);
-    }
-    if (session!.status === 'completed' && !existingAnswer) {
-      return error('Session is not active', 400);
-    }
-    await recordAnswer(req.user.username, sessionId, questionId, answerContent, {
-      minLength: config.sessionDefaults.minAnswerLength,
-      maxLength: config.sessionDefaults.maxAnswerLength,
+
+    const phase1 = await withPersonaSessionLock(username, async (): Promise<
+      | { response: UnifiedResponse }
+      | { snapshotForLlm: Session }
+    > => {
+      const { session, response } = await loadOwnedSession(username, req.user.userId, sessionId!);
+      if (response) return { response };
+
+      if (session!.status !== 'active' && session!.status !== 'completed') {
+        return { response: error('Session is not active', 400) };
+      }
+
+      const existingQuestion = session!.questions.find(question => question.id === questionId);
+      if (!existingQuestion) return { response: error('Question not found in session', 404) };
+      const existingAnswer = session!.answers.find(answer => answer.questionId === questionId);
+      if (existingAnswer && existingAnswer.content.trim() !== answerContent.trim()) {
+        return { response: error('An answer has already been recorded for this question', 409) };
+      }
+      if (session!.status === 'completed' && !existingAnswer) {
+        return { response: error('Session is not active', 400) };
+      }
+
+      await recordAnswer(username, sessionId!, questionId, answerContent, {
+        minLength: config.sessionDefaults.minAnswerLength,
+        maxLength: config.sessionDefaults.maxAnswerLength,
+      });
+
+      const updatedSession = await loadSession(username, sessionId!);
+      if (!updatedSession) {
+        throw new Error('Failed to reload session after recording answer');
+      }
+
+      const status = evaluatePersonaInterviewCompletion(updatedSession, config);
+      const pendingQuestion = findPendingPersonaQuestion(updatedSession);
+      if (pendingQuestion) {
+        return {
+          response: json({
+            success: true,
+            nextQuestion: pendingQuestion,
+            reasoning: null,
+            progress: status.progress,
+            isComplete: status.isComplete,
+            questionsRemaining: status.questionsRemaining,
+            message: status.message,
+          }),
+        };
+      }
+
+      if (status.isComplete) {
+        updatedSession.status = 'completed';
+        await saveSession(username, updatedSession);
+        const completedStatus = evaluatePersonaInterviewCompletion(updatedSession, config);
+        return {
+          response: json({
+            success: true,
+            nextQuestion: null,
+            reasoning: null,
+            progress: completedStatus.progress,
+            isComplete: completedStatus.isComplete,
+            questionsRemaining: completedStatus.questionsRemaining,
+            message: completedStatus.message,
+          }),
+        };
+      }
+
+      return { snapshotForLlm: updatedSession };
     });
 
-    const updatedSession = await loadSession(req.user.username, sessionId);
-    if (!updatedSession) {
-      throw new Error('Failed to reload session after recording answer');
+    if ('response' in phase1) {
+      return phase1.response;
     }
 
-    let status = evaluatePersonaInterviewCompletion(updatedSession, config);
-    let nextQuestion = null;
-    let reasoning = null;
+    // Release session lock during LLM inference so concurrent edits/discards are not blocked.
+    const result = await generateNextQuestion(phase1.snapshotForLlm, req.signal);
 
-    const pendingQuestion = findPendingPersonaQuestion(updatedSession);
-    if (pendingQuestion) {
-      nextQuestion = pendingQuestion;
-    } else if (!status.isComplete) {
-      const result = await generateNextQuestion(updatedSession);
-      if (result) {
-        nextQuestion = await addQuestion(req.user.username, sessionId, result.question);
-        reasoning = result.reasoning;
-        const withNextQuestion = await loadSession(req.user.username, sessionId);
-        if (!withNextQuestion) throw new Error('Failed to reload session after adding question');
-        status = evaluatePersonaInterviewCompletion(withNextQuestion, config);
-      } else {
-        updatedSession.status = 'completed';
-        await saveSession(req.user.username, updatedSession);
-        status = evaluatePersonaInterviewCompletion(updatedSession, config);
+    // Re-read authoritative session state inside the lock before persisting post-LLM transition.
+    return await withPersonaSessionLock(username, async (): Promise<UnifiedResponse> => {
+      const { session: latestSession, response } = await loadOwnedSession(username, req.user.userId, sessionId!);
+      if (response) return response;
+
+      if (latestSession!.status !== 'active') {
+        if (latestSession!.status === 'completed') {
+          const completedStatus = evaluatePersonaInterviewCompletion(latestSession!, config);
+          return json({
+            success: true,
+            nextQuestion: null,
+            reasoning: null,
+            progress: completedStatus.progress,
+            isComplete: completedStatus.isComplete,
+            questionsRemaining: completedStatus.questionsRemaining,
+            message: completedStatus.message,
+          });
+        }
+        return error(`Session is no longer active (current status: ${latestSession!.status})`, 409);
       }
-    } else {
-      updatedSession.status = 'completed';
-      await saveSession(req.user.username, updatedSession);
-    }
 
-    return json({
-      success: true,
-      nextQuestion,
-      reasoning,
-      progress: status.progress,
-      isComplete: status.isComplete,
-      questionsRemaining: status.questionsRemaining,
-      message: status.message,
+      const existingPending = findPendingPersonaQuestion(latestSession!);
+      if (existingPending) {
+        const status = evaluatePersonaInterviewCompletion(latestSession!, config);
+        return json({
+          success: true,
+          nextQuestion: existingPending,
+          reasoning: null,
+          progress: status.progress,
+          isComplete: status.isComplete,
+          questionsRemaining: status.questionsRemaining,
+          message: status.message,
+        });
+      }
+
+      if (result) {
+        const nextQuestion = await addQuestion(username, sessionId!, result.question);
+        const withNextQuestion = await loadSession(username, sessionId!);
+        if (!withNextQuestion) throw new Error('Failed to reload session after adding question');
+        const status = evaluatePersonaInterviewCompletion(withNextQuestion, config);
+        return json({
+          success: true,
+          nextQuestion,
+          reasoning: result.reasoning,
+          progress: status.progress,
+          isComplete: status.isComplete,
+          questionsRemaining: status.questionsRemaining,
+          message: status.message,
+        });
+      }
+
+      latestSession!.status = 'completed';
+      await saveSession(username, latestSession!);
+      const status = evaluatePersonaInterviewCompletion(latestSession!, config);
+      return json({
+        success: true,
+        nextQuestion: null,
+        reasoning: null,
+        progress: status.progress,
+        isComplete: status.isComplete,
+        questionsRemaining: status.questionsRemaining,
+        message: status.message,
+      });
     });
   } catch (err) {
     console.error('[persona/generator/answer] Error:', err);
-    return error(err instanceof Error ? err.message : 'Failed to process answer');
+    return handleGeneratorError(err, 'Failed to process answer');
   }
 }
 
@@ -296,28 +413,25 @@ export async function handlePersonaGeneratorUpdateAnswer(req: UnifiedRequest): P
     const authError = requireAuthenticated(req);
     if (authError) return authError;
 
-    if (!resolvePersonaPath('therapy')) {
-      return error('Access denied', 403);
-    }
+    const storageError = assertWritablePersonaStorage(req.user.username);
+    if (storageError) return storageError;
 
-    const { sessionId, questionId, content } = req.body ?? {};
-    if (!sessionId || !questionId || typeof content !== 'string') {
+    if (!isPlainObject(req.body)) {
       return error('sessionId, questionId, and content are required', 400);
     }
 
-    const { session, response } = await loadOwnedSession(req.user.username, req.user.userId, sessionId);
-    if (response) {
-      return response.status === 403 ? error('Access denied', 403) : response;
+    const { sessionId: rawSessionId, questionId, content } = req.body;
+    if (typeof rawSessionId !== 'string' || !rawSessionId
+      || typeof questionId !== 'string' || !questionId
+      || typeof content !== 'string') {
+      return error('sessionId, questionId, and content are required', 400);
     }
 
-    if (!session!.answers.some(answer => answer.questionId === questionId)) {
-      return error('Answer not found', 404);
-    }
-    if (session!.status !== 'active' && session!.status !== 'completed') {
-      return error('Session answers can no longer be edited', 400);
-    }
+    const { sessionId, response: idError } = validateSessionId(rawSessionId);
+    if (idError) return idError;
 
-    const config = await loadPersonaInterviewConfig(req.user.username);
+    const username = req.user.username;
+    const config = await loadPersonaInterviewConfig(username);
     const answerLength = content.trim().length;
     if (answerLength < config.sessionDefaults.minAnswerLength
       || answerLength > config.sessionDefaults.maxAnswerLength) {
@@ -326,18 +440,33 @@ export async function handlePersonaGeneratorUpdateAnswer(req: UnifiedRequest): P
         400,
       );
     }
-    const answer = await updateAnswer(req.user.username, sessionId, questionId, content, {
-      minLength: config.sessionDefaults.minAnswerLength,
-      maxLength: config.sessionDefaults.maxAnswerLength,
-    });
 
-    return json({
-      success: true,
-      answer,
+    return await withPersonaSessionLock(username, async (): Promise<UnifiedResponse> => {
+      const { session, response } = await loadOwnedSession(username, req.user.userId, sessionId!);
+      if (response) {
+        return response.status === 403 ? error('Access denied', 403) : response;
+      }
+
+      if (!session!.answers.some(answer => answer.questionId === questionId)) {
+        return error('Answer not found', 404);
+      }
+      if (session!.status !== 'active' && session!.status !== 'completed') {
+        return error('Session answers can no longer be edited', 400);
+      }
+
+      const answer = await updateAnswer(username, sessionId!, questionId, content, {
+        minLength: config.sessionDefaults.minAnswerLength,
+        maxLength: config.sessionDefaults.maxAnswerLength,
+      });
+
+      return json({
+        success: true,
+        answer,
+      });
     });
   } catch (err) {
     console.error('[persona/generator/update-answer] Error:', err);
-    return error(err instanceof Error ? err.message : 'Failed to update answer');
+    return handleGeneratorError(err, 'Failed to update answer');
   }
 }
 
@@ -346,71 +475,125 @@ export async function handlePersonaGeneratorFinalize(req: UnifiedRequest): Promi
     const authError = requireAuthenticated(req);
     if (authError) return authError;
 
-    const interviewsPath = resolvePersonaPath('therapy');
-    if (!interviewsPath) {
-      return error('Write access denied', 403);
-    }
+    const storageError = assertWritablePersonaStorage(req.user.username);
+    if (storageError) return storageError;
 
-    const { sessionId, strategy = 'merge', copyToTraining = false } = req.body ?? {};
-    if (!sessionId) {
+    if (!isPlainObject(req.body)) {
       return error('sessionId is required', 400);
     }
 
-    const { session, response } = await loadOwnedSession(req.user.username, req.user.userId, sessionId);
+    const { sessionId: rawSessionId, strategy = 'merge', copyToTraining = false } = req.body;
+    const { sessionId, response: idError } = validateSessionId(rawSessionId);
+    if (idError) return idError;
+
+    if (typeof strategy !== 'string' || !MERGE_STRATEGIES.has(strategy as MergeStrategy)) {
+      return error('strategy must be one of: replace, merge, append', 400);
+    }
+    if (typeof copyToTraining !== 'boolean') {
+      return error('copyToTraining must be a boolean', 400);
+    }
+    const validStrategy = strategy as MergeStrategy;
+    const username = req.user.username;
+
+    const { session, response } = await loadOwnedSession(username, req.user.userId, sessionId!);
     if (response) return response;
 
-    if (session!.status === 'finalized') {
-      return error('Session already finalized', 400);
+    if (session!.status !== 'active' && session!.status !== 'completed') {
+      return error(
+        session!.status === 'finalized' || session!.status === 'applied'
+          ? 'Session already finalized'
+          : `Session cannot be finalized in status "${session!.status}"`,
+        409,
+      );
+    }
+    if (session!.answers.length === 0) {
+      return error('Cannot finalize a session with no answers', 400);
     }
 
-    const extracted = await extractPersonaFromSession(session!);
-    const personaCorePath = resolvePersonaPath('core.json');
-    if (!personaCorePath) {
-      throw new Error('Failed to resolve persona core path');
+    const extracted = await extractPersonaFromSession(session!, req.signal);
+
+    // Re-read session state inside lock after async extraction to prevent duplicate finalize or reviving aborted sessions.
+    const commit = await withPersonaSessionLock(username, async (): Promise<
+      | { response: UnifiedResponse }
+      | { finalizedSession: Session; diff: ReturnType<typeof mergePersonaDraft>['diff']; diffText: string }
+    > => {
+      const { session: latestSession, response: latestResponse } = await loadOwnedSession(username, req.user.userId, sessionId!);
+      if (latestResponse) return { response: latestResponse };
+
+      if (latestSession!.status !== 'active' && latestSession!.status !== 'completed') {
+        return {
+          response: error(
+            latestSession!.status === 'finalized' || latestSession!.status === 'applied'
+              ? 'Session already finalized'
+              : `Session cannot be finalized in status "${latestSession!.status}"`,
+            409,
+          ),
+        };
+      }
+      if (latestSession!.answers.length === 0) {
+        return { response: error('Cannot finalize a session with no answers', 400) };
+      }
+
+      const currentPersona = loadPersonaCore(username);
+      const { updated, diff } = mergePersonaDraft(currentPersona, extracted, validStrategy);
+      const diffText = generateDiffText(diff);
+      const finalizedAt = new Date().toISOString();
+
+      const summary = {
+        sessionId: sessionId!,
+        userId: req.user.userId,
+        username,
+        finalizedAt,
+        extracted,
+        diff: {
+          changes: diff.changes,
+          summary: diff.summary,
+        },
+        diffText,
+        strategy: validStrategy,
+        previewPersona: updated,
+      };
+      await writeSessionSummary(username, sessionId!, summary);
+
+      latestSession!.status = 'finalized';
+      latestSession!.finalizedAt = finalizedAt;
+      await saveSession(username, latestSession!);
+
+      return { finalizedSession: latestSession!, diff, diffText };
+    });
+
+    if ('response' in commit) {
+      return commit.response;
     }
 
-    const currentPersona = loadPersonaCore();
-    const { updated, diff } = mergePersonaDraft(currentPersona, extracted, strategy);
-    const diffText = generateDiffText(diff);
-
-    const sessionDir = path.join(interviewsPath, sessionId);
-    if (!fs.existsSync(sessionDir)) {
-      fs.mkdirSync(sessionDir, { recursive: true });
-    }
-
-    const summaryPath = path.join(sessionDir, 'summary.json');
-    const summary = {
-      sessionId,
-      userId: req.user.userId,
-      username: req.user.username,
-      finalizedAt: new Date().toISOString(),
-      extracted,
-      diff: {
-        changes: diff.changes,
-        summary: diff.summary,
-      },
-      diffText,
-      strategy,
-      previewPersona: updated,
-    };
-    fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2), 'utf-8');
-
-    session!.status = 'finalized';
-    session!.finalizedAt = new Date().toISOString();
-    await saveSession(req.user.username, session!);
+    const { finalizedSession, diff, diffText } = commit;
+    const summaryPath = `persona/therapy/${sessionId!}/summary.json`;
 
     let trainingPath: string | null = null;
+    let trainingExported = false;
+    let trainingExportError: string | undefined;
     if (copyToTraining) {
       try {
-        const trainingDir = path.join(interviewsPath, '..', '..', 'memory', 'training', 'persona-interviews');
-        fs.mkdirSync(trainingDir, { recursive: true });
-
+        assertProfileMemoryAvailable(username);
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        trainingPath = path.join(trainingDir, `${sessionId}-${timestamp}.jsonl`);
+        const filename = `${sessionId!}-${timestamp}.jsonl`;
+        const trainingRequest = {
+          username,
+          category: 'memory' as const,
+          subcategory: 'training/persona-interviews',
+          relativePath: filename,
+        };
+        const resolvedTraining = storageClient.resolvePath(trainingRequest);
+        if (!resolvedTraining.success || !resolvedTraining.path) {
+          throw new Error(resolvedTraining.error || 'Failed to resolve training export path');
+        }
+        if (resolvedTraining.usingFallback) {
+          throw new Error(`Write blocked: profile is in read-only fallback mode (${resolvedTraining.error || 'primary storage unavailable'})`);
+        }
 
         const lines: string[] = [];
-        for (const question of session!.questions) {
-          const answer = session!.answers.find((a) => a.questionId === question.id);
+        for (const question of finalizedSession.questions) {
+          const answer = finalizedSession.answers.find((a) => a.questionId === question.id);
           if (answer) {
             lines.push(JSON.stringify({
               messages: [
@@ -418,27 +601,40 @@ export async function handlePersonaGeneratorFinalize(req: UnifiedRequest): Promi
                 { role: 'user', content: answer.content },
               ],
               category: question.category,
-              timestamp: (answer as any).answeredAt,
+              timestamp: answer.capturedAt,
             }));
           }
         }
 
-        fs.writeFileSync(trainingPath, lines.join('\n'), 'utf-8');
+        const writeResult = await storageClient.write({
+          ...trainingRequest,
+          data: lines.join('\n'),
+          encoding: 'utf8',
+        });
+        if (!writeResult.success) {
+          throw new Error(writeResult.error || 'Failed to export training data');
+        }
+
+        trainingPath = `memory/training/persona-interviews/${filename}`;
+        trainingExported = true;
 
         await audit({
           category: 'action',
           level: 'info',
           event: 'persona_training_data_exported',
-          actor: req.user.username,
+          actor: username,
           details: {
             action: 'persona_training_data_exported',
-            sessionId,
+            sessionId: sessionId!,
             trainingPath,
-            questionCount: session!.questions.length,
+            questionCount: finalizedSession.questions.length,
           },
         });
-      } catch (err) {
-        console.error('[finalize] Failed to copy to training data:', err);
+      } catch (exportErr) {
+        console.error('[finalize] Failed to copy to training data:', exportErr);
+        trainingPath = null;
+        trainingExported = false;
+        trainingExportError = exportErr instanceof Error ? exportErr.message : String(exportErr);
       }
     }
 
@@ -446,18 +642,19 @@ export async function handlePersonaGeneratorFinalize(req: UnifiedRequest): Promi
       category: 'action',
       level: 'info',
       event: 'persona_session_finalized',
-      actor: req.user.username,
+      actor: username,
       userId: req.user.userId,
       details: {
         action: 'persona_session_finalized',
-        sessionId,
+        sessionId: sessionId!,
         userId: req.user.userId,
-        username: req.user.username,
-        questionCount: session!.questions.length,
-        answerCount: session!.answers.length,
+        username,
+        questionCount: finalizedSession.questions.length,
+        answerCount: finalizedSession.answers.length,
         confidence: extracted.confidence,
         diffSummary: diff.summary,
-        trainingExported: copyToTraining,
+        trainingExported,
+        ...(trainingExportError ? { trainingExportError } : {}),
       },
     });
 
@@ -472,11 +669,13 @@ export async function handlePersonaGeneratorFinalize(req: UnifiedRequest): Promi
       },
       summaryPath,
       trainingPath,
+      trainingExported,
+      ...(trainingExportError ? { trainingExportError } : {}),
       confidence: extracted.confidence,
     });
   } catch (err) {
     console.error('[persona/generator/finalize] Error:', err);
-    return error(err instanceof Error ? err.message : 'Failed to finalize session');
+    return handleGeneratorError(err, 'Failed to finalize session');
   }
 }
 
@@ -485,81 +684,88 @@ export async function handlePersonaGeneratorApply(req: UnifiedRequest): Promise<
     const authError = requireAuthenticated(req);
     if (authError) return authError;
 
-    const interviewsPath = resolvePersonaPath('therapy');
-    if (!interviewsPath) {
-      return error('Write access denied', 403);
-    }
+    const storageError = assertWritablePersonaStorage(req.user.username);
+    if (storageError) return storageError;
 
-    const personaCorePath = resolvePersonaPath('core.json');
-    if (!personaCorePath) {
-      return error('Cannot access persona core', 403);
-    }
-
-    const { sessionId, strategy } = req.body ?? {};
-    if (!sessionId || !strategy) {
+    if (!isPlainObject(req.body)) {
       return error('sessionId and strategy are required', 400);
     }
 
-    if (!['replace', 'merge', 'append'].includes(strategy)) {
+    const { sessionId: rawSessionId, strategy } = req.body;
+    if (typeof rawSessionId !== 'string' || !rawSessionId || typeof strategy !== 'string' || !strategy) {
+      return error('sessionId and strategy are required', 400);
+    }
+
+    const { sessionId, response: idError } = validateSessionId(rawSessionId);
+    if (idError) return idError;
+
+    if (!MERGE_STRATEGIES.has(strategy as MergeStrategy)) {
       return error('strategy must be one of: replace, merge, append', 400);
     }
+    const validStrategy = strategy as MergeStrategy;
+    const username = req.user.username;
 
-    const { session, response } = await loadOwnedSession(req.user.username, req.user.userId, sessionId);
-    if (response) return response;
+    return await withPersonaSessionLock(username, async (): Promise<UnifiedResponse> => {
+      const { session, response } = await loadOwnedSession(username, req.user.userId, sessionId!);
+      if (response) return response;
 
-    if (session!.status !== 'finalized') {
-      return error('Session must be finalized before applying', 400);
-    }
+      if (session!.status === 'applied') {
+        return error('Session has already been applied', 409);
+      }
+      if (session!.status !== 'finalized') {
+        return error('Session must be finalized before applying', 400);
+      }
 
-    const summaryPath = path.join(interviewsPath, sessionId, 'summary.json');
-    if (!fs.existsSync(summaryPath)) {
-      return error('Summary not found - session may not be finalized', 400);
-    }
+      const summary = await readSessionSummary(username, sessionId!);
+      if (!summary || !summary.extracted) {
+        return error('Summary not found - session may not be finalized', 400);
+      }
 
-    const summary = JSON.parse(fs.readFileSync(summaryPath, 'utf-8'));
-    const extracted = summary.extracted;
-    const { diff, archiveFilename } = applyPersonaDraft(extracted, strategy);
-    const backupPath = path.join(path.dirname(personaCorePath), 'archives', archiveFilename);
+      const { diff, archiveFilename } = applyPersonaDraft(summary.extracted, validStrategy, username);
+      const backupPath = `persona/archives/${archiveFilename}`;
+      const personaPath = 'persona/core.json';
+      const diffText = generateDiffText(diff);
 
-    const diffText = generateDiffText(diff);
+      session!.status = 'applied';
+      session!.appliedAt = new Date().toISOString();
+      session!.appliedStrategy = validStrategy;
+      await saveSession(username, session!);
 
-    session!.status = 'applied';
-    session!.appliedAt = new Date().toISOString();
-    session!.appliedStrategy = strategy;
-    await saveSession(req.user.username, session!);
-
-    await audit({
-      category: 'data_change',
-      level: 'info',
-      event: 'persona_draft_applied',
-      actor: req.user.username,
-      userId: req.user.userId,
-      details: {
-        action: 'persona_draft_applied',
-        sessionId,
+      await audit({
+        category: 'data_change',
+        level: 'info',
+        event: 'persona_draft_applied',
+        actor: username,
         userId: req.user.userId,
-        username: req.user.username,
-        strategy,
-        diffSummary: diff.summary,
-        backupPath,
-        personaPath: personaCorePath,
-      },
-    });
+        details: {
+          action: 'persona_draft_applied',
+          sessionId: sessionId!,
+          userId: req.user.userId,
+          username,
+          strategy: validStrategy,
+          diffSummary: diff.summary,
+          archiveFilename,
+          backupPath,
+          personaPath,
+        },
+      });
 
-    return json({
-      success: true,
-      message: `Persona updated successfully using ${strategy} strategy`,
-      diff: {
-        changes: diff.changes,
-        summary: diff.summary,
-        text: diffText,
-      },
-      backupPath,
-      personaPath: personaCorePath,
+      return json({
+        success: true,
+        message: `Persona updated successfully using ${validStrategy} strategy`,
+        diff: {
+          changes: diff.changes,
+          summary: diff.summary,
+          text: diffText,
+        },
+        archiveFilename,
+        backupPath,
+        personaPath,
+      });
     });
   } catch (err) {
     console.error('[persona/generator/apply] Error:', err);
-    return error(err instanceof Error ? err.message : 'Failed to apply persona draft');
+    return handleGeneratorError(err, 'Failed to apply persona draft');
   }
 }
 
@@ -568,27 +774,32 @@ export async function handlePersonaGeneratorDiscard(req: UnifiedRequest): Promis
     const authError = requireAuthenticated(req);
     if (authError) return authError;
 
-    if (!resolvePersonaPath('therapy')) {
-      return error('Write access denied', 403);
-    }
+    const storageError = assertWritablePersonaStorage(req.user.username);
+    if (storageError) return storageError;
 
-    const { sessionId } = req.body ?? {};
-    if (!sessionId) {
+    if (!isPlainObject(req.body)) {
       return error('sessionId is required', 400);
     }
 
-    const { response } = await loadOwnedSession(req.user.username, req.user.userId, sessionId);
-    if (response) return response;
+    const { sessionId, response: idError } = validateSessionId(req.body.sessionId);
+    if (idError) return idError;
 
-    await discardSession(req.user.username, sessionId);
+    const username = req.user.username;
 
-    return json({
-      success: true,
-      message: 'Session discarded successfully',
+    return await withPersonaSessionLock(username, async (): Promise<UnifiedResponse> => {
+      const { response } = await loadOwnedSession(username, req.user.userId, sessionId!);
+      if (response) return response;
+
+      await discardSession(username, sessionId!);
+
+      return json({
+        success: true,
+        message: 'Session discarded successfully',
+      });
     });
   } catch (err) {
     console.error('[persona/generator/discard] Error:', err);
-    return error(err instanceof Error ? err.message : 'Failed to discard session');
+    return handleGeneratorError(err, 'Failed to discard session');
   }
 }
 
@@ -597,10 +808,20 @@ export async function handlePersonaGeneratorAddNotes(req: UnifiedRequest): Promi
     const authError = requireAuthenticated(req);
     if (authError) return authError;
 
-    const { notes } = req.body ?? {};
-    if (!notes || typeof notes !== 'string' || notes.trim().length === 0) {
+    const storageError = assertWritablePersonaStorage(req.user.username);
+    if (storageError) return storageError;
+
+    if (!isPlainObject(req.body)) {
       return error('Notes text is required', 400);
     }
+
+    const { notes } = req.body;
+    if (typeof notes !== 'string' || notes.trim().length === 0) {
+      return error('Notes text is required', 400);
+    }
+
+    const username = req.user.username;
+    assertProfileMemoryAvailable(username);
 
     const messages: ChatMessage[] = [
       {
@@ -613,14 +834,11 @@ export async function handlePersonaGeneratorAddNotes(req: UnifiedRequest): Promi
       },
     ];
 
-    const extracted = await extractPersonaFromTranscript(messages);
-    const personaPath = resolvePersonaPath('core.json');
-    if (!personaPath) {
-      return error('Access denied', 403);
-    }
+    const extracted = await extractPersonaFromTranscript(messages, req.signal);
 
-    const { archiveFilename } = applyPersonaDraft(extracted, 'merge');
-    const backupPath = path.join(path.dirname(personaPath), 'archives', archiveFilename);
+    assertProfileMemoryAvailable(username);
+    const { archiveFilename } = applyPersonaDraft(extracted, 'merge', username);
+    const backupPath = `persona/archives/${archiveFilename}`;
 
     await captureEvent(`Persona Notes - Self-Reflection\n\n${notes}`, {
       type: 'observation',
@@ -636,10 +854,11 @@ export async function handlePersonaGeneratorAddNotes(req: UnifiedRequest): Promi
       category: 'action',
       level: 'info',
       event: 'persona_notes_added',
-      actor: req.user.username,
+      actor: username,
       details: {
         action: 'persona_notes_added',
         notesLength: notes.length,
+        archiveFilename,
         backupPath,
         confidence: extracted.confidence?.overall || 0,
         timestamp: new Date().toISOString(),
@@ -650,100 +869,79 @@ export async function handlePersonaGeneratorAddNotes(req: UnifiedRequest): Promi
       success: true,
       message: 'Notes processed and merged with persona',
       extracted,
+      archiveFilename,
       backupPath,
     });
   } catch (err) {
     console.error('[persona/generator/add-notes] POST error:', err);
-    return error('Failed to process notes', 500, (err as Error).message);
+    return handleGeneratorError(err, 'Failed to process notes', true);
   }
 }
 
 export async function handlePersonaGeneratorResetPersona(req: UnifiedRequest): Promise<UnifiedResponse> {
   try {
-    const authError = requireAuthenticated(req);
-    if (authError) return authError;
+    const ownerError = requireOwner(req);
+    if (ownerError) return ownerError;
 
-    const personaPath = resolvePersonaPath('core.json');
-    if (!personaPath) {
-      return error('Access denied', 403);
-    }
-
-    const backupDir = path.join(path.dirname(personaPath), 'backups');
-    fs.mkdirSync(backupDir, { recursive: true });
-
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupPath = path.join(backupDir, `persona-core-reset-${timestamp}.json`);
-
-    let currentPersona = DEFAULT_PERSONA;
-    if (fs.existsSync(personaPath)) {
-      currentPersona = JSON.parse(fs.readFileSync(personaPath, 'utf-8'));
-    }
-
-    fs.writeFileSync(backupPath, JSON.stringify(currentPersona, null, 2), 'utf-8');
-    fs.writeFileSync(personaPath, JSON.stringify(DEFAULT_PERSONA, null, 2), 'utf-8');
+    const username = req.user.username;
+    const now = new Date();
+    const currentPersona = loadPersonaCore(username);
+    const archiveFilename = archivePersonaCore(currentPersona, now, username);
+    savePersonaCore(getDefaultPersonaCore(), now, username);
+    const backupPath = `persona/archives/${archiveFilename}`;
 
     audit({
       category: 'action',
       level: 'info',
       event: 'persona_file_reset',
-      actor: req.user.username,
+      actor: username,
       details: {
         action: 'persona_file_reset',
+        reason: 'persona_generator_reset',
+        archiveFilename,
         backupPath,
-        timestamp: new Date().toISOString(),
+        timestamp: now.toISOString(),
       },
     });
 
     return json({
       success: true,
+      archiveFilename,
       backupPath,
       message: 'Persona file reset to defaults',
     });
   } catch (err) {
     console.error('[persona/generator/reset-persona] POST error:', err);
-    return error('Failed to reset persona', 500, (err as Error).message);
+    return handleGeneratorError(err, 'Failed to reset persona', true);
   }
 }
 
 export async function handlePersonaGeneratorPurgeSessions(req: UnifiedRequest): Promise<UnifiedResponse> {
   try {
-    const authError = requireAuthenticated(req);
-    if (authError) return authError;
+    const ownerError = requireOwner(req);
+    if (ownerError) return ownerError;
 
-    const interviewsDir = resolvePersonaPath('therapy');
-    if (!interviewsDir) {
-      return error('Access denied', 403);
-    }
-
-    if (!fs.existsSync(interviewsDir)) {
-      return json({ success: true, deletedCount: 0 });
-    }
-
-    const files = fs.readdirSync(interviewsDir);
-    const sessionFiles = files.filter((f) => f.endsWith('.json'));
-
-    for (const file of sessionFiles) {
-      fs.unlinkSync(path.join(interviewsDir, file));
-    }
+    const username = req.user.username;
+    const deletedCount = await purgeAllSessions(username);
 
     audit({
       category: 'action',
       level: 'info',
       event: 'persona_sessions_purged',
-      actor: req.user.username,
+      actor: username,
       details: {
         action: 'persona_sessions_purged',
-        deletedCount: sessionFiles.length,
+        deletedCount,
         timestamp: new Date().toISOString(),
       },
     });
 
     return json({
       success: true,
-      deletedCount: sessionFiles.length,
+      deletedCount,
     });
   } catch (err) {
     console.error('[persona/generator/purge-sessions] POST error:', err);
-    return error('Failed to purge sessions', 500, (err as Error).message);
+    return handleGeneratorError(err, 'Failed to purge sessions', true);
   }
 }

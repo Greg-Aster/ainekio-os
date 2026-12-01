@@ -69,7 +69,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
   // Ensure server lifecycle startup has completed before serving API requests.
   await ensureServerLifecycleStarted();
 
-  // Get Origin header for CORS (mobile app sends 'null' from file://)
+  // Get Origin header for CORS
   const origin = context.request.headers.get('Origin');
   const preflightMethod = context.request.headers.get('Access-Control-Request-Method');
   const corsMethod = context.request.method === 'OPTIONS' && preflightMethod

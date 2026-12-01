@@ -8,6 +8,7 @@ const originalWindow = globalThis.window;
 const tts = useTTS();
 const encoder = new TextEncoder();
 const requests = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+const pendingHeaderResolvers = new Map<string, { abort: () => void }>();
 const sources: Source[] = [];
 let syntheses = 0;
 const batchBodies: Record<string, unknown>[] = [];
@@ -44,10 +45,10 @@ function finish(id: string) {
   emit(id, { event: 'complete', total_chunks: 1 });
   requests.get(id)!.close();
 }
-globalThis.window = { AudioContext: Context, dispatchEvent: () => true } as unknown as Window & typeof globalThis;
+globalThis.window = Object.assign(new EventTarget(), { AudioContext: Context }) as unknown as Window & typeof globalThis;
 globalThis.fetch = async (url, init) => {
   if (String(url) === '/api/voice-settings') return Response.json({ provider: 'piper' });
-  if (String(url) === '/api/voice-models') return Response.json({ multiVoice: true, models: ['/first.onnx', '/second.onnx'] });
+  if (String(url) === '/api/voice-models') return Response.json({ multiVoice: true, models: ['en_US-amy-medium', 'en_US-ryan-high'] });
   if (String(url) === '/api/tts') {
     syntheses++;
     batchBodies.push(JSON.parse(String(init?.body)));
@@ -56,6 +57,13 @@ globalThis.fetch = async (url, init) => {
   assert.equal(String(url), '/api/tts-stream');
   const body = JSON.parse(String(init?.body));
   syntheses++;
+  if (body.requestId === 'pending-headers') {
+    return await new Promise<Response>((_resolve, reject) => {
+      const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+      pendingHeaderResolvers.set(body.requestId, { abort: onAbort });
+      init?.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
   return new Response(new ReadableStream<Uint8Array>({ start(controller) {
     requests.set(body.requestId, controller);
     init?.signal?.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')), { once: true });
@@ -88,14 +96,22 @@ try {
   const following = tts.prepareSpeech('Preparation after cancellation.', { provider: 'kokoro', requestId: 'following' });
   await until(() => requests.has('cancelled'));
   cancelled.cancel();
-  await assert.rejects(tts.speak(cancelled.text, { prepared: cancelled }), /abort/i);
+  assert.equal(await tts.speak(cancelled.text, { prepared: cancelled }), 'interrupted');
   await until(() => requests.has('following'));
   audio('following');
   finish('following');
   await following.finished;
   following.cancel();
-  await assert.rejects(tts.speak(following.text, { prepared: following }), /abort/i);
+  assert.equal(await tts.speak(following.text, { prepared: following }), 'interrupted');
   assert.equal(sources.length, 2, 'interrupted preparation cannot later play, even after all audio was buffered');
+
+  // Interrupting while prepared.result is still waiting for headers must immediately cancel the prepared stream.
+  const pendingHeaders = tts.prepareSpeech('Slow server headers.', { provider: 'kokoro', requestId: 'pending-headers' });
+  const speakingPending = tts.speak(pendingHeaders.text, { requestId: 'pending-headers', prepared: pendingHeaders });
+  await until(() => pendingHeaderResolvers.has('pending-headers'));
+  tts.interruptPlayback('interrupted');
+  assert.equal(pendingHeaders.signal.aborted, true, 'interruptPlayback must immediately cancel in-flight prepared stream');
+  assert.equal(await speakingPending, 'interrupted');
 
   const broken = tts.prepareSpeech('Transport failure.', { provider: 'kokoro', requestId: 'broken' });
   await until(() => requests.has('broken'));
@@ -112,19 +128,20 @@ try {
   sources[2]!.onended?.();
   assert.equal(await batchPlayback, 'completed');
   assert.equal(syntheses, requestsBeforePlayback, 'batch playback also consumes its preparation without another synthesis');
-  assert.deepEqual(batchBodies.at(-1)?.models, ['/first.onnx', '/second.onnx'], 'ordinary profile speech retains every configured voice');
+  assert.deepEqual(batchBodies.at(-1)?.models, ['en_US-amy-medium', 'en_US-ryan-high'], 'ordinary profile speech retains every configured logical voice ID');
 
   const preview = tts.speak('<think>Hidden thought</think>**Exact** preview speech.\n```ignored code```', { provider: 'piper', streaming: false,
-    voice: '/draft-voice.onnx', speed: 1.3, requestId: 'draft-preview' });
+    voice: 'en_US-lessac-medium', speed: 1.3, requestId: 'draft-preview' });
   await until(() => sources.length === 4);
-  assert.deepEqual(batchBodies.at(-1), { text: 'Exact preview speech.', provider: 'piper', voiceId: '/draft-voice.onnx', speakingRate: 1.3 },
+  assert.deepEqual(batchBodies.at(-1), { text: 'Exact preview speech.', provider: 'piper', voiceId: 'en_US-lessac-medium', speakingRate: 1.3 },
     'an explicit batch preview honors the existing provider/voice/speed options without profile multi-voice substitution');
+  assert.equal('pitchShift' in batchBodies.at(-1)!, false, 'dead pitchShift field must not be sent');
   sources[3]!.onended?.();
   assert.equal(await preview, 'completed');
 
-  const draft = tts.prepareSpeech('Prepared preview.', { provider: 'piper', voice: '/prepared.onnx', speed: 0.8 });
+  const draft = tts.prepareSpeech('Prepared preview.', { provider: 'piper', voice: 'en_US-joe-medium', speed: 0.8 });
   await draft.finished;
-  assert.deepEqual(batchBodies.at(-1), { text: 'Prepared preview.', provider: 'piper', voiceId: '/prepared.onnx', speakingRate: 0.8 });
+  assert.deepEqual(batchBodies.at(-1), { text: 'Prepared preview.', provider: 'piper', voiceId: 'en_US-joe-medium', speakingRate: 0.8 });
   draft.cancel();
   console.log('useTTS-preparation.spec.ts: overlapping preparation, ordered playback, cancellation, failure and batch audio passed');
 } finally {

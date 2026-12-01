@@ -126,13 +126,12 @@ function feedbackGraph(fail = false) {
     scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 0 },
     nodes: [
       { id: 'input', type: 'inputNode', position: { x: 0, y: 0 }, data: { nodeType: 'user_input', properties: {} } },
-      { id: 'thinking', type: 'environmentNode', position: { x: 1, y: 0 }, data: { nodeType: 'environment_expression_feedback', properties: { timeoutMs: 12345 } } },
-      { id: 'on', type: 'environmentNode', position: { x: 2, y: 0 }, data: { nodeType: 'environment_face_expression', properties: { sessionId: 'body' } } },
-      { id: 'off', type: 'environmentNode', position: { x: 3, y: 0 }, data: { nodeType: 'environment_face_expression', properties: { operation: 'release', sessionId: 'body' } } },
+      { id: 'on', type: 'environmentNode', position: { x: 2, y: 0 },
+        data: { nodeType: 'environment_face_expression', properties: { expression: 'thinking', timeoutMs: 12345, background: true, sessionId: 'body' } } },
+      { id: 'off', type: 'environmentNode', position: { x: 3, y: 0 },
+        data: { nodeType: 'environment_face_expression', properties: { operation: 'release', sessionId: 'body' } } },
     ], edges: [
-      { id: 'input-thinking', source: 'input', sourceHandle: 'message', target: 'thinking', targetHandle: 'control' },
-      { id: 'thinking-control', source: 'thinking', sourceHandle: 'control', target: 'on', targetHandle: 'control' },
-      { id: 'thinking-face', source: 'thinking', sourceHandle: 'feedback', target: 'on', targetHandle: 'feedback' },
+      { id: 'input-on', source: 'input', sourceHandle: 'message', target: 'on', targetHandle: 'control' },
       { id: 'on-off', source: 'on', sourceHandle: 'control', target: 'off', targetHandle: 'control' },
       ...(!fail ? [{ id: 'token', source: 'on', sourceHandle: 'token', target: 'off', targetHandle: 'token' }] : []),
     ] })
@@ -185,48 +184,45 @@ test('Pass-through thinking, conditional release and replay preserve input and d
   } finally { unsubscribe() }
 })
 
-test('Graph failure admits a display-only conditional error through the same Coordinator', async () => {
+test('Missing release token fails the graph cleanly and display-feedback handler enqueues directly without a separate graph', async () => {
   const unsubscribe = subscribeEnvironmentActions('body', () => {})
   try {
     const result = await runFixture(feedbackGraph(true))
     assert.equal(result.status, 'failed')
     assert.match(result.error!.message, /requires its token/)
-    const on = result.nodes.get('on')!.outputs!
-    const report = manager.getAllTasks().find(task => task.handler === 'environment.display-feedback' && task.input.feedback?.token === on.token)
-    assert.ok(report)
-    assert.equal(report.input.feedback.ifToken, on.token)
-    assert.equal(report.input.feedback.expression, 'confused')
-    assert.equal(report.input.feedback.timeoutMs, 5000)
-    assert.equal(report.input.feedback.background, false)
-    assert.equal(report.input.feedback.sessionId, 'body')
+    assert.equal(
+      fs.existsSync(new URL('../../../../etc/cognitive-graphs/robot-display-feedback-mode.json', import.meta.url)),
+      false,
+      'robot-display-feedback-mode.json is retired in favor of direct Coordinator dispatch',
+    )
+    const { createUser } = await import('../users.js')
+    try { createUser('fixture', 'fixture-password', 'owner') } catch { /* already exists */ }
+    const { ExecutionEngine } = await import('../queue/execution-engine.js')
+    const engine = new ExecutionEngine({}, manager)
+    const token = displayFeedbackToken('err-turn')
+    const work = await submitDisplayFeedback('fixture', {
+      token,
+      ifToken: token,
+      operation: 'set',
+      expression: 'confused',
+      timeoutMs: 5000,
+      background: false,
+      sessionId: 'body',
+    }, 'fb-direct-err')
+    assert.equal(work.handler, 'environment.display-feedback')
+    const handler = (engine as any).handlers.get('environment.display-feedback')
+    assert.equal(typeof handler, 'function')
+    const handled = await handler(work, { signal: new AbortController().signal })
+    assert.equal(handled.success, true)
+    assert.equal(handled.token, token)
+    const command = handled.commands[0]
+    assert.equal(command.type, 'faceExpression')
+    assert.equal(command.expression, 'confused')
+    assert.equal(command.displayToken, token)
+    assert.equal(command.displayIfToken, token)
+    assert.equal(command.displayTimeoutMs, 5000)
+    assert.equal(command.displayBackground, false)
   } finally { unsubscribe() }
-})
-
-test('joined finite-work failures select the configured error face, including after receipt replay', async () => {
-  const { workResultWaitNode } = await import('../nodes/utility/work-result-wait.node.js')
-  const { environmentExpressionFeedbackNode } = await import('../nodes/environment/expression.node.js')
-  for (const state of ['failed', 'expired', 'completed', 'cancelled']) {
-    const event = { eventId: 'terminal', kind: 'work_result', payload: {
-      effectId: 'conversation-work', result: { state, result: null,
-        error: state === 'failed' ? { code: 'handler_failed', message: 'Backend disconnected' } : null },
-    } }
-    for (const replay of [false, true]) {
-      const context = { graphExecution: { occurrenceId: 'display-occurrence',
-        pendingEvents: () => replay ? [] : [event], events: () => [event], waitForEvent: () => event } } as any
-      const joined = await workResultWaitNode.execute({ work: { effectId: 'conversation-work' } }, context, {})
-      const result = await environmentExpressionFeedbackNode.execute({ token: 'current-turn', workResult: joined.result }, context,
-        { ...environmentExpressionFeedbackNode.properties, operation: 'release', errorExpression: 'confused', errorTimeoutMs: 4321 })
-      const failed = state === 'failed' || state === 'expired'
-      assert.equal(result.feedback.operation, failed ? 'set' : 'release', `${state}, replay=${replay}`)
-      assert.equal(result.token, 'current-turn')
-      if (failed) {
-        assert.equal(result.feedback.expression, 'confused')
-        assert.equal(result.feedback.timeoutMs, 4321)
-        assert.equal(result.feedback.ifToken, 'current-turn', 'An old failure cannot replace a newer turn face')
-        assert.equal(result.feedback.background, false)
-      }
-    }
-  }
 })
 
 test('The model contract exposes only advertised expressions and keeps display actions distinct from motion', async () => {
@@ -256,7 +252,7 @@ test('The model contract exposes only advertised expressions and keeps display a
   assert.match(rejected.error, /expression library/)
 })
 
-test('Environment Mode thinking/response-thinking/release dispatches do not block or trigger spurious graph_resume wakes', async () => {
+test('Face expression background/release dispatches do not block or trigger spurious graph_resume wakes', async () => {
   const timestamp = new Date().toISOString()
   writeEnvironmentBridgeState({ enabled: true, updatedAt: timestamp, feedback: [], sessions: {
     body: { sessionId: 'body', environmentId: 'fixture', adapter: 'ainekio-gateway', status: 'connected',
@@ -271,37 +267,25 @@ test('Environment Mode thinking/response-thinking/release dispatches do not bloc
       scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 0 },
       nodes: [
         { id: 'input', type: 'inputNode', position: { x: 0, y: 0 }, data: { nodeType: 'user_input', properties: {} } },
-        { id: 'thinking-on', type: 'environmentNode', position: { x: 1, y: 0 },
-          data: { nodeType: 'environment_expression_feedback', properties: { operation: 'set', expression: 'thinking', timeoutMs: 60000, background: true } } },
         { id: 'thinking-out', type: 'environmentNode', position: { x: 2, y: 0 },
-          data: { nodeType: 'environment_face_expression', properties: { operation: 'set', timeoutMs: 60000, background: true, sessionId: 'body' } } },
+          data: { nodeType: 'environment_face_expression', properties: { operation: 'set', expression: 'thinking', timeoutMs: 60000, background: true, sessionId: 'body' } } },
         { id: 'json', type: 'utilityNode', position: { x: 3, y: 0 }, data: { nodeType: 'json_parser', properties: {} } },
         { id: 'wait', type: 'utilityNode', position: { x: 4, y: 0 }, data: { nodeType: 'work_result_wait', properties: {} } },
-        { id: 'response-thinking', type: 'environmentNode', position: { x: 5, y: 0 },
-          data: { nodeType: 'environment_expression_feedback', properties: { operation: 'set', expression: 'thinking', timeoutMs: 60000, background: true },
-            activation: { mode: 'required-inputs', requiredInputs: ['control'] } } },
         { id: 'response-thinking-out', type: 'environmentNode', position: { x: 6, y: 0 },
-          data: { nodeType: 'environment_face_expression', properties: { operation: 'set', timeoutMs: 60000, background: true, sessionId: 'body' } } },
-        { id: 'thinking-off', type: 'environmentNode', position: { x: 7, y: 0 },
-          data: { nodeType: 'environment_expression_feedback', properties: { operation: 'release', timeoutMs: 60000, background: true },
+          data: { nodeType: 'environment_face_expression', properties: { operation: 'set', expression: 'thinking', timeoutMs: 60000, background: true, sessionId: 'body' },
             activation: { mode: 'required-inputs', requiredInputs: ['control'] } } },
         { id: 'thinking-off-out', type: 'environmentNode', position: { x: 8, y: 0 },
-          data: { nodeType: 'environment_face_expression', properties: { operation: 'set', timeoutMs: 60000, background: false, sessionId: 'body' } } },
+          data: { nodeType: 'environment_face_expression', properties: { operation: 'release', timeoutMs: 60000, background: false, sessionId: 'body' },
+            activation: { mode: 'required-inputs', requiredInputs: ['control'] } } },
       ],
       edges: [
-        { id: 'in-on', source: 'input', sourceHandle: 'message', target: 'thinking-on', targetHandle: 'control' },
-        { id: 'on-ctrl', source: 'thinking-on', sourceHandle: 'control', target: 'thinking-out', targetHandle: 'control' },
-        { id: 'on-fb', source: 'thinking-on', sourceHandle: 'feedback', target: 'thinking-out', targetHandle: 'feedback' },
+        { id: 'in-on', source: 'input', sourceHandle: 'message', target: 'thinking-out', targetHandle: 'control' },
         { id: 'out-json', source: 'thinking-out', sourceHandle: 'control', target: 'json', targetHandle: 'text' },
         { id: 'json-wait', source: 'json', sourceHandle: 'data', target: 'wait', targetHandle: 'work' },
-        { id: 'wait-resp', source: 'wait', sourceHandle: 'result', target: 'response-thinking', targetHandle: 'control' },
-        { id: 'on-resp-tok', source: 'thinking-on', sourceHandle: 'token', target: 'response-thinking', targetHandle: 'token' },
-        { id: 'resp-ctrl', source: 'response-thinking', sourceHandle: 'control', target: 'response-thinking-out', targetHandle: 'control' },
-        { id: 'resp-fb', source: 'response-thinking', sourceHandle: 'feedback', target: 'response-thinking-out', targetHandle: 'feedback' },
-        { id: 'resp-off', source: 'response-thinking-out', sourceHandle: 'control', target: 'thinking-off', targetHandle: 'control' },
-        { id: 'on-off-tok', source: 'thinking-on', sourceHandle: 'token', target: 'thinking-off', targetHandle: 'token' },
-        { id: 'off-ctrl', source: 'thinking-off', sourceHandle: 'control', target: 'thinking-off-out', targetHandle: 'control' },
-        { id: 'off-fb', source: 'thinking-off', sourceHandle: 'feedback', target: 'thinking-off-out', targetHandle: 'feedback' },
+        { id: 'wait-resp', source: 'wait', sourceHandle: 'result', target: 'response-thinking-out', targetHandle: 'control' },
+        { id: 'on-resp-tok', source: 'thinking-out', sourceHandle: 'token', target: 'response-thinking-out', targetHandle: 'token' },
+        { id: 'resp-off', source: 'response-thinking-out', sourceHandle: 'control', target: 'thinking-off-out', targetHandle: 'control' },
+        { id: 'on-off-tok', source: 'thinking-out', sourceHandle: 'token', target: 'thinking-off-out', targetHandle: 'token' },
       ],
     })
     const work1 = manager.enqueue({ type: 'generic', handler: 'graph.resume', username: 'fixture', source: 'user', input: {} })
@@ -372,62 +356,5 @@ test('Environment Mode thinking/response-thinking/release dispatches do not bloc
         'only the work-1-done resume may be scheduled; display accepted/observation/completed/work_result must enqueue zero graph_resume dispatches',
       )
     } finally { store2.close() }
-  } finally { unsubscribe() }
-})
-
-test('Environment Mode static thinking-out properties and Robot Display Feedback settle without spurious graph_resume', async () => {
-  const envGraph = JSON.parse(fs.readFileSync(new URL('../../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8'))
-  const feedbackGraphDef = validateSvelteFlowGraph(JSON.parse(
-    fs.readFileSync(new URL('../../../../etc/cognitive-graphs/robot-display-feedback-mode.json', import.meta.url), 'utf8')))
-  for (const nodeId of ['thinking-out', 'response-thinking-out']) {
-    const node = envGraph.nodes.find((n: any) => n.id === nodeId)
-    assert.equal(node.data.properties.background, true, `${nodeId} static background property must be true`)
-  }
-  const timestamp = new Date().toISOString()
-  writeEnvironmentBridgeState({ enabled: true, updatedAt: timestamp, feedback: [], sessions: {
-    body: { sessionId: 'body', environmentId: 'fixture', adapter: 'ainekio-gateway', status: 'connected',
-      firstSeenAt: timestamp, lastSeenAt: timestamp,
-      latestObservation: { sessionId: 'body', environmentId: 'fixture', adapter: 'ainekio-gateway', timestamp,
-        capabilities: { actions: ['faceExpression'], expressionLibrary: [{ name: 'thinking', label: 'Thinking' }, { name: 'confused', label: 'Confused' }] },
-        state: { body: { authenticated: true } } } },
-  } })
-  const unsubscribe = subscribeEnvironmentActions('body', () => {})
-  try {
-    const bgToken = displayFeedbackToken('bg-turn')
-    const errToken = displayFeedbackToken('err-turn')
-    for (const scenario of [
-      { id: 'bg', feedback: { token: bgToken, operation: 'set' as const, expression: 'thinking', timeoutMs: 60000, background: true, sessionId: 'body' } },
-      { id: 'err', feedback: { token: errToken, ifToken: errToken, operation: 'set' as const, expression: 'confused', timeoutMs: 5000, background: false, sessionId: 'body' } },
-    ]) {
-      const work = await submitDisplayFeedback('fixture', scenario.feedback, `fb-${scenario.id}`)
-      assert.ok(manager.claim(work.id))
-      let executionId = ''
-      try {
-        const res = await withGraphWork(work, id => manager.attachExecution(work.id, id),
-          () => runDurableGraph({ graph: feedbackGraphDef, context: { username: 'fixture', environmentDisplayFeedback: scenario.feedback } }),
-          async input => manager.enqueue(input))
-        executionId = res.executionId!
-      } finally { manager.complete(work.id, true) }
-
-      const action = manager.getAllTasks().find(t => t.type === 'environment_command' && t.durable?.executionId === executionId)!
-      assert.equal(action.input.displayToken, scenario.feedback.token)
-      assert.equal(action.input.displayIfToken, scenario.feedback.ifToken)
-      assert.equal(action.input.displayBackground, scenario.feedback.background)
-      assert.ok(manager.claim(action.id))
-      recordEnvironmentActionResult({ id: `fb-${scenario.id}-accepted`, actionId: String(action.input.id), timestamp, type: 'accepted', message: 'Accepted' })
-      publishEnvironmentObservation({ id: `obs-fb-${scenario.id}`, sessionId: 'body', environmentId: 'fixture', adapter: 'ainekio-gateway', timestamp,
-        metadata: { actionId: String(action.input.id) },
-        capabilities: { actions: ['faceExpression'], expressionLibrary: [{ name: 'thinking', label: 'Thinking' }, { name: 'confused', label: 'Confused' }] },
-        state: { body: { authenticated: true } } }, { username: 'fixture' })
-      recordEnvironmentActionResult({ id: `fb-${scenario.id}-completed`, actionId: String(action.input.id), timestamp, type: 'completed', message: 'Applied' })
-      await deliverDurableWorkReceipt(action, manager)
-
-      const store = openExecutionStore('fixture')
-      try {
-        assert.equal(store.get(executionId).status, 'completed', `${scenario.id} display feedback must settle to completed`)
-        assert.equal(store.dispatches(executionId).filter(d => d.kind === 'graph_resume').length, 0,
-          `${scenario.id} display feedback must enqueue zero graph_resume dispatches`)
-      } finally { store.close() }
-    }
   } finally { unsubscribe() }
 })

@@ -100,7 +100,6 @@ export async function handleLlmChat(req: UnifiedRequest): Promise<UnifiedRespons
         jsonSchema: options?.format && typeof options.format === 'object' ? options.format : undefined,
         contextWindow: options?.num_ctx || options?.contextWindow,
         enableThinking: options?.think ?? options?.enableThinking,
-        maxImages: options?.maxImages,
         maxImageBytes: options?.maxImageBytes,
         allowedImageMimeTypes: options?.allowedImageMimeTypes,
       }

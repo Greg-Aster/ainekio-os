@@ -3,11 +3,10 @@
  * Uploads training models to S3 to avoid keeping expensive GPU pods running during download
  */
 
-import { S3Client, PutObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
-import fs from 'node:fs';
+import fs, { createReadStream } from 'node:fs';
 import path from 'node:path';
-import { createReadStream } from 'node:fs';
 
 export interface S3Config {
   accessKeyId: string;
@@ -25,10 +24,60 @@ export interface S3UploadResult {
   uploadedBytes?: number;
 }
 
+function validateS3Endpoint(rawEndpoint: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawEndpoint);
+  } catch {
+    throw new Error('Invalid S3 endpoint URL');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('S3 endpoint must use https:');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('S3 endpoint must not contain embedded credentials');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('S3 endpoint must not contain query parameters or fragments');
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+function normalizeS3Path(rawPath: string, label: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new Error(`${label} must be non-empty`);
+  }
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\')) {
+    throw new Error(`${label} must not start with a leading slash`);
+  }
+  const posixRaw = trimmed.replace(/\\/g, '/');
+  if (posixRaw.split('/').some(segment => segment === '..')) {
+    throw new Error(`${label} must not contain '..' segments`);
+  }
+  const normalized = path.posix.normalize(posixRaw).replace(/\/+$/, '');
+  if (
+    !normalized
+    || normalized === '.'
+    || normalized === '..'
+    || normalized.startsWith('/')
+    || normalized.split('/').includes('..')
+  ) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return normalized;
+}
+
+function compileExcludePattern(pattern: string): RegExp {
+  const collapsed = pattern.replace(/\*+/g, '*');
+  const escaped = collapsed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, 's');
+}
+
 /**
- * Create S3 client from config
+ * Create S3 client from validated config
  */
-export function createS3Client(config: S3Config): S3Client {
+function createS3Client(config: S3Config): S3Client {
   return new S3Client({
     region: config.region || 'us-east-1',
     endpoint: config.endpoint,
@@ -44,12 +93,24 @@ export function createS3Client(config: S3Config): S3Client {
  * Load S3 config from environment variables
  */
 export function loadS3ConfigFromEnv(): S3Config | null {
-  const accessKeyId = process.env.RUNPOD_S3_ACCESS_KEY;
-  const secretAccessKey = process.env.RUNPOD_S3_SECRET_KEY;
-  const endpoint = process.env.RUNPOD_S3_ENDPOINT || 'https://storage.runpod.io';
-  const bucket = process.env.RUNPOD_S3_BUCKET || 'metahuman-training';
+  const accessKeyId = process.env.RUNPOD_S3_ACCESS_KEY?.trim();
+  const secretAccessKey = process.env.RUNPOD_S3_SECRET_KEY?.trim();
+  const rawEndpoint = process.env.RUNPOD_S3_ENDPOINT?.trim() || 'https://storage.runpod.io';
+  const bucket = process.env.RUNPOD_S3_BUCKET?.trim() || 'metahuman-training';
+  const region = process.env.RUNPOD_S3_REGION?.trim() || 'us-east-1';
 
-  if (!accessKeyId || !secretAccessKey) {
+  if (!accessKeyId || !secretAccessKey || !bucket) {
+    return null;
+  }
+
+  let endpoint: string;
+  try {
+    endpoint = validateS3Endpoint(rawEndpoint);
+  } catch (error) {
+    console.warn(
+      '[s3-upload] Ignoring invalid RUNPOD_S3_ENDPOINT:',
+      error instanceof Error ? error.message : String(error),
+    );
     return null;
   }
 
@@ -58,59 +119,8 @@ export function loadS3ConfigFromEnv(): S3Config | null {
     secretAccessKey,
     endpoint,
     bucket,
+    region,
   };
-}
-
-/**
- * Upload a single file to S3
- */
-export async function uploadFileToS3(
-  filePath: string,
-  s3Key: string,
-  config: S3Config,
-  onProgress?: (uploadedBytes: number, totalBytes: number) => void
-): Promise<S3UploadResult> {
-  try {
-    const client = createS3Client(config);
-    const fileStats = fs.statSync(filePath);
-    const fileStream = createReadStream(filePath);
-
-    const upload = new Upload({
-      client,
-      params: {
-        Bucket: config.bucket,
-        Key: s3Key,
-        Body: fileStream,
-      },
-      // 10MB parts for faster parallel uploads
-      partSize: 10 * 1024 * 1024,
-      queueSize: 4, // 4 parallel uploads
-    });
-
-    if (onProgress) {
-      upload.on('httpUploadProgress', (progress) => {
-        if (progress.loaded) {
-          onProgress(progress.loaded, fileStats.size);
-        }
-      });
-    }
-
-    await upload.done();
-
-    const s3Url = `${config.endpoint}/${config.bucket}/${s3Key}`;
-
-    return {
-      success: true,
-      s3Key,
-      s3Url,
-      uploadedBytes: fileStats.size,
-    };
-  } catch (error) {
-    return {
-      success: false,
-      error: (error as Error).message,
-    };
-  }
 }
 
 /**
@@ -121,30 +131,59 @@ export async function uploadDirectoryToS3(
   s3Prefix: string,
   config: S3Config,
   excludePatterns: string[] = [],
-  onProgress?: (currentFile: string, filesComplete: number, totalFiles: number) => void
+  onProgress?: (currentFile: string, filesComplete: number, totalFiles: number) => void,
+  signal?: AbortSignal,
 ): Promise<S3UploadResult> {
+  let client: S3Client | null = null;
   try {
-    const client = createS3Client(config);
+    signal?.throwIfAborted();
+    const normalizedEndpoint = validateS3Endpoint(config.endpoint);
+    const normalizedPrefix = normalizeS3Path(s3Prefix, 's3Prefix');
+    const bucket = config.bucket.trim();
+    if (!bucket || bucket.includes('/') || bucket.includes('..')) {
+      throw new Error('Invalid S3 bucket name');
+    }
+
+    const rootStats = fs.lstatSync(localDir);
+    if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+      throw new Error('Local upload path must be a regular directory');
+    }
+
+    const validatedConfig: S3Config = {
+      ...config,
+      endpoint: normalizedEndpoint,
+      bucket,
+      region: config.region || 'us-east-1',
+    };
+
+    client = createS3Client(validatedConfig);
     const files = getAllFiles(localDir, excludePatterns);
     let filesComplete = 0;
+    let uploadedBytes = 0;
 
     console.log(`📤 Uploading ${files.length} files to S3...`);
 
     for (const file of files) {
-      const relativePath = path.relative(localDir, file);
-      const s3Key = path.join(s3Prefix, relativePath).replace(/\\/g, '/'); // Normalize path separators
+      signal?.throwIfAborted();
+
+      const fileStats = fs.lstatSync(file);
+      if (fileStats.isSymbolicLink() || !fileStats.isFile()) {
+        continue;
+      }
+
+      const relativePath = path.relative(localDir, file).split(path.sep).join('/');
+      const safeRelative = normalizeS3Path(relativePath, 'S3 object relative path');
+      const s3Key = normalizeS3Path(path.posix.join(normalizedPrefix, safeRelative), 'S3 object key');
 
       if (onProgress) {
         onProgress(relativePath, filesComplete, files.length);
       }
 
       const fileStream = createReadStream(file);
-      const fileStats = fs.statSync(file);
-
       const upload = new Upload({
         client,
         params: {
-          Bucket: config.bucket,
+          Bucket: validatedConfig.bucket,
           Key: s3Key,
           Body: fileStream,
         },
@@ -152,71 +191,79 @@ export async function uploadDirectoryToS3(
         queueSize: 4,
       });
 
-      await upload.done();
+      const onAbort = () => {
+        fileStream.destroy();
+        void upload.abort().catch(() => {});
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      try {
+        if (signal?.aborted) {
+          onAbort();
+          signal.throwIfAborted();
+        }
+        await upload.done();
+      } catch (uploadError) {
+        fileStream.destroy();
+        void upload.abort().catch(() => {});
+        throw uploadError;
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+      }
+
+      uploadedBytes += fileStats.size;
       filesComplete++;
 
       const sizeMB = (fileStats.size / (1024 * 1024)).toFixed(2);
       console.log(`  ✓ ${relativePath} (${sizeMB}MB)`);
     }
 
-    const s3Url = `${config.endpoint}/${config.bucket}/${s3Prefix}`;
+    const s3Url = `${normalizedEndpoint}/${validatedConfig.bucket}/${normalizedPrefix}`;
 
     return {
       success: true,
-      s3Key: s3Prefix,
+      s3Key: normalizedPrefix,
       s3Url,
-      uploadedBytes: files.reduce((sum, f) => sum + fs.statSync(f).size, 0),
+      uploadedBytes,
     };
   } catch (error) {
     return {
       success: false,
-      error: (error as Error).message,
+      error: error instanceof Error ? error.message : String(error),
     };
+  } finally {
+    client?.destroy();
   }
 }
 
 /**
- * Check if a file exists in S3
- */
-export async function checkS3FileExists(s3Key: string, config: S3Config): Promise<boolean> {
-  try {
-    const client = createS3Client(config);
-    await client.send(new HeadObjectCommand({
-      Bucket: config.bucket,
-      Key: s3Key,
-    }));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Get all files in a directory recursively, excluding patterns
+ * Get all regular files in a directory recursively, excluding patterns
  */
 function getAllFiles(dirPath: string, excludePatterns: string[] = []): string[] {
   const files: string[] = [];
+  const compiledExcludes = excludePatterns.map(compileExcludePattern);
 
   function walk(currentPath: string) {
     const entries = fs.readdirSync(currentPath, { withFileTypes: true });
 
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+
       const fullPath = path.join(currentPath, entry.name);
-      const relativePath = path.relative(dirPath, fullPath);
+      const relativePath = path.relative(dirPath, fullPath).split(path.sep).join('/');
 
-      // Check if this path matches any exclude pattern
-      const shouldExclude = excludePatterns.some(pattern => {
-        const regex = new RegExp(pattern.replace(/\*/g, '.*'));
-        return regex.test(relativePath) || regex.test(entry.name);
-      });
-
+      const shouldExclude = compiledExcludes.some(
+        regex => regex.test(relativePath) || regex.test(entry.name),
+      );
       if (shouldExclude) {
         continue;
       }
 
       if (entry.isDirectory()) {
         walk(fullPath);
-      } else {
+      } else if (entry.isFile()) {
         files.push(fullPath);
       }
     }

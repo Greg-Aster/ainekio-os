@@ -82,8 +82,8 @@ test('Reflector returns typed skips only for expected no-work conditions', () =>
 
 test('Reflector propagates graph, model, and persistence failures', () => {
   const failed = graphState({}, 'failed')
-  failed.nodes.set(nodeIds.reflector_llm, {
-    nodeId: nodeIds.reflector_llm,
+  failed.nodes.set(nodeIds.model_router, {
+    nodeId: nodeIds.model_router,
     status: 'failed',
     error: new Error('model unavailable'),
   })
@@ -93,7 +93,7 @@ test('Reflector propagates graph, model, and persistence failures', () => {
   )
   assert.throws(
     () => evaluateReflectorGraph(graph, graphState({
-      [nodeIds.reflector_llm]: { error: 'generation rejected' },
+      [nodeIds.model_router]: { error: 'generation rejected' },
     }), { username: 'test-user', executionId: 'task-1' }),
     /generation rejected/,
   )
@@ -125,8 +125,8 @@ test('Reflector never reports interrupted or unfinished generation as saved outp
     assert.throws(() => evaluateReflectorGraph(graph, graphState({}, status), identity), /did not complete/)
   }
   const cancelled = graphState({}, 'failed')
-  cancelled.nodes.set(nodeIds.reflector_llm, {
-    nodeId: nodeIds.reflector_llm, status: 'failed',
+  cancelled.nodes.set(nodeIds.model_router, {
+    nodeId: nodeIds.model_router, status: 'failed',
     error: new DOMException('Graph execution cancelled', 'AbortError'),
   })
   assert.throws(() => evaluateReflectorGraph(graph, cancelled, identity), /Graph execution cancelled/)
@@ -137,8 +137,8 @@ test('Reflector never reports interrupted or unfinished generation as saved outp
   suspended.pending = [{ value: { reason: 'awaiting input' } }]
   assert.throws(() => evaluateReflectorGraph(graph, suspended, identity), /did not complete/)
   const pendingModel = graphState({}, 'waiting')
-  pendingModel.nodes.get(nodeIds.reflector_llm)!.status = 'running'
-  assert.throws(() => evaluateReflectorGraph(graph, pendingModel, identity), /reflector_llm ended with status running/)
+  pendingModel.nodes.get(nodeIds.model_router)!.status = 'running'
+  assert.throws(() => evaluateReflectorGraph(graph, pendingModel, identity), /model_router ended with status running/)
 })
 
 test('Reflector resolves real identity and forwards stable retry and cancellation context', async () => {

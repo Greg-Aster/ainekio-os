@@ -29,7 +29,7 @@ if (process.argv[2]?.startsWith('--worker')) {
   const reflection = process.argv[2] !== '--worker';
   if (reflection) {
     const source = JSON.parse(fs.readFileSync(new URL('../../etc/cognitive-graphs/reflector-mode.json', import.meta.url), 'utf8'));
-    const retained = new Set(['10', '11', '2', 'reasoning-memory', 'reflection-memory']);
+    const retained = new Set(['10', '2', 'reflection-memory']);
     graph = core.validateSvelteFlowGraph({ ...source, name: 'Reflection persistence regression',
       nodes: [...source.nodes.filter(node => retained.has(node.id)), {
         id: 'fixture', type: 'inputNode', position: { x: 0, y: 0 },
@@ -51,7 +51,7 @@ if (process.argv[2]?.startsWith('--worker')) {
     assert.equal(saved?.text, 'Fixture reflection.');
     assert.ok(fs.existsSync(saved.eventPath));
     assert.equal(JSON.parse(fs.readFileSync(saved.eventPath, 'utf8')).content, 'Fixture reflection.');
-    if (process.argv[2] === '--worker-thinking') assert.equal(result.nodes.get('reasoning-memory')?.outputs?.text, 'Fixture reasoning.');
+    assert.equal(result.nodes.has('reasoning-memory'), false);
   }
   console.log('FIXTURE_RESULT=' + JSON.stringify({
     status: result.status, executionId: result.executionId,

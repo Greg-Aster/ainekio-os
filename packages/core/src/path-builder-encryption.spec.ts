@@ -54,3 +54,32 @@ test('resolveProfileRoot blocks an underlying directory when its LUKS mapper is 
     fs.rmSync(profileRoot, { recursive: true, force: true })
   }
 })
+
+test('resolveProfileRoot blocks an unmounted VeraCrypt directory and rejects invalid usernames', () => {
+  const profileRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-locked-vc-'))
+  const username = `locked-vc-${process.pid}`
+
+  registerProfileStorageConfigGetter((requestedUsername) => {
+    if (requestedUsername !== username) return undefined
+    return {
+      path: profileRoot,
+      type: 'encrypted',
+      fallbackBehavior: 'readonly',
+      encryption: {
+        type: 'veracrypt',
+        mountPoint: profileRoot,
+      },
+    }
+  })
+
+  try {
+    assert.throws(
+      () => resolveProfileRoot(username),
+      /VeraCrypt volume is not mounted.*No unencrypted fallback is allowed/
+    )
+    assert.throws(() => resolveProfileRoot('../escape'), /Invalid profile username/)
+  } finally {
+    registerProfileStorageConfigGetter(getProfileStorageConfig)
+    fs.rmSync(profileRoot, { recursive: true, force: true })
+  }
+})

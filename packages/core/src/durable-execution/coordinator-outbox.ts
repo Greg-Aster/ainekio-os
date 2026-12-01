@@ -6,6 +6,7 @@ import { ExecutionDeliveryError } from './types.js'
 import { saveRobotStatus, type RobotStatusSituation, type RobotStatusSourceFacts } from '../robot-status.js'
 import type { DispatchRecord } from './types.js'
 import { queueTTS, getTTSQueueState, TTS_DELIVERY_MAX_AGE_MS } from '../tts/delivery-queue.js'
+import { getSpeechOutputSettings } from '../tts/robot-speech.js'
 import { writeBufferEntry, type CanonicalBufferMode, type ConversationMessage } from '../conversation-buffer.js'
 import { getAuthenticatedRuntimeId, getCurrentlyActiveUser } from '../sessions.js'
 import { eventBus } from '../infrastructure/event-bus/client.js'
@@ -94,6 +95,10 @@ export async function relayExecutionOutbox(
     if (effect.kind === 'local_tts') {
       const request = effect.payload as { text: string; mode: 'conversation' | 'inner'; source: string; generation?: number; createdAt: number }
       const username = store.get(executionId).username
+      if (getSpeechOutputSettings(username).speechDisabled) {
+        store.completeProjection(effect.effectId)
+        continue
+      }
       const item = queueTTS(username, request.text, request.mode, request.source, request.generation,
         { id: effect.effectId, createdAt: request.createdAt })
       const superseded = request.generation !== undefined && request.generation !== getTTSQueueState(username).generation
@@ -110,11 +115,14 @@ export async function relayExecutionOutbox(
       continue
     }
     if (effect.kind === 'conversation_feed') {
-      const request = effect.payload as { content: string; timestamp: number; cognitiveMode?: string }
+      const request = effect.payload as { content: string; timestamp: number; cognitiveMode?: string; idempotencyKey?: string }
+      const idempotencyKey = typeof request.idempotencyKey === 'string' && request.idempotencyKey.trim()
+        ? request.idempotencyKey.trim()
+        : effect.effectId
       eventBus.emit('graph', 'conversation.feed', {
         username: execution.username,
         message: { role: 'assistant', content: request.content, timestamp: request.timestamp,
-          meta: { liveConversation: true, idempotencyKey: effect.effectId,
+          meta: { liveConversation: true, idempotencyKey,
             executionId, source: 'stream_writer',
             ...(request.cognitiveMode ? { cognitiveMode: request.cognitiveMode } : {}) } },
       }, { requestId: executionId })

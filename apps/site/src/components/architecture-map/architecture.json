@@ -1,6 +1,6 @@
 {
   "sourceDocument": "docs/robot/SYSTEM_ARCHITECTURE.md",
-  "sourceSha256": "45351298a0ccc6a316fdda886e53eadc97a5d0d60073c6628bdab46406290a2c",
+  "sourceSha256": "b45071698c750c071f75e2dbfd6c4a105c5865b5da0528a0e6a952803fd3dcf4",
   "title": "Ainekio system architecture",
   "description": "Ainekio OS software ownership, runtime processes, stored state and external dependencies. This map is not live deployment or health status.",
   "groups": [
@@ -53,7 +53,7 @@
         "Collects the information for a model request, sends it to the selected provider, then runs workflows that process the reply.",
         "Reads and writes profiles, conversations and memory. Tracks task progress, results and cancellation.",
         "Connects workflows to speech services, tools and Body Control. Records what those calls return.",
-        "Code: /home/greggles/metahuman/packages/core/src/. Expand this group to see the individual functions."
+        "Code: packages/core/src/. Expand this group to see the individual functions."
       ],
       "sourcePaths": [
         "packages/core/src/",
@@ -93,7 +93,7 @@
         "A Python application that manages robot connections, sends commands, receives telemetry and serves the Body Control dashboard.",
         "Its environment adapter accepts Ainekio OS actions. GatewayService sends commands to the selected robot. Freestyle turns movement requests into programs.",
         "Can run beside Ainekio OS on the desktop or on the computer near the robot, such as Q6A.",
-        "Code: /home/greggles/Ainekio/Master/gateway/. The Freestyle generator runs as a separate HTTP service."
+        "Code: ../Ainekio/Master/gateway/. The Freestyle generator runs as a separate HTTP service."
       ],
       "parent": null,
       "boundary": "external"
@@ -109,7 +109,7 @@
       "details": [
         "The ESP32-P4 controller receives commands from Body Control and drives the body hardware.",
         "Microphone audio, camera images, IMU readings and joint feedback travel back through Body Control.",
-        "Hardware specifications and firmware are kept in /home/greggles/Ainekio/. The map describes the design and code; it does not certify installed hardware or physical operation."
+        "Hardware specifications and firmware are kept in ../Ainekio/. The map describes the design and code; it does not certify installed hardware or physical operation."
       ],
       "parent": null,
       "boundary": "hardware"
@@ -199,7 +199,7 @@
       "details": [
         "Personalization training uses profile-owned examples. Action-selector training uses its own dataset and evaluation cases.",
         "Each launched job produces datasets, reports or model files. Deployment and model selection are separate steps.",
-        "Code: /home/greggles/metahuman/brain/training/. Core starts personalization jobs through training-launch.ts."
+        "Code: brain/training/. Core starts personalization jobs through training-launch.ts."
       ],
       "sourcePaths": [
         "brain/training/README.md",
@@ -231,7 +231,7 @@
       "details": [
         "Runs the Svelte interface in the user's browser. Sends button clicks and messages to the Ainekio OS web server and displays the replies.",
         "Shows task progress and system status. Also provides terminal sessions and configuration screens.",
-        "Interface code: /home/greggles/metahuman/apps/site/src/. The browser runs on the user's device."
+        "Interface code: apps/site/src/. The browser runs on the user's device."
       ],
       "sourcePaths": [
         "apps/site/src/pages/index.astro",
@@ -254,8 +254,8 @@
       "details": [
         "Accepts commands and typed messages in a terminal. Prints replies, results and errors.",
         "Runs in Node.js and calls the Ainekio OS engine directly.",
-        "Code: /home/greggles/metahuman/packages/cli/src/. bin/mh launches entry.ts; main.ts selects the command handler from commands/.",
-        "Run ./bin/mh help from /home/greggles/metahuman/ to list commands."
+        "Code: packages/cli/src/. bin/mh launches entry.ts; main.ts selects the command handler from commands/.",
+        "Run ./bin/mh help from the repository root to list commands."
       ],
       "sourcePaths": [
         "bin/mh",
@@ -279,7 +279,7 @@
         "An Astro application running in Node.js on the Ainekio OS host.",
         "Receives page and API requests. Checks API login sessions, calls the requested engine functions and returns pages, data or audio.",
         "At startup, starts the engine's work queue, configured operating mode and model-service connections.",
-        "Code: /home/greggles/metahuman/apps/site/. Pages are in src/pages/; API routes are in src/pages/api/; src/middleware.ts handles API sessions and startup.",
+        "Code: apps/site/. Pages are in src/pages/; API routes are in src/pages/api/; src/middleware.ts handles API sessions and startup.",
         "Development command: pnpm --dir apps/site dev. Production launcher: start.sh."
       ],
       "sourcePaths": [
@@ -688,15 +688,13 @@
     {
       "id": "MEMAGENTS",
       "title": "Memory agents",
-      "description": "Turns files and transcripts into memories, then adds tags and other metadata.",
+      "description": "Turns inbox files into memories, then adds tags and other metadata.",
       "details": [
         "Inbox Ingestor reads files from the memory inbox and saves them as memories.",
-        "Audio Organizer turns completed audio transcripts into memories when requested.",
         "Organizer adds tags, entities and metadata to selected memories."
       ],
       "sourcePaths": [
         "brain/agents/ingestor/",
-        "brain/agents/audio-organizer/",
         "brain/agents/organizer/"
       ],
       "sourceLabels": [],
@@ -848,11 +846,11 @@
     {
       "id": "ROBOTWORKFLOWS",
       "title": "Robot Operator workflows",
-      "description": "Builds robot context, proposes activity and reviews progress toward the current goal.",
+      "description": "Builds robot context, assesses autonomous activity and executes embodied companion turns.",
       "details": [
-        "Robot Status combines telemetry, action history, conversation and desires into a situational summary.",
-        "Autonomy Controller evaluates the available operations and dispatches selected intentions or stimulus work. Goal Review checks the current objective against returned results.",
-        "Their outputs feed the robot execution workflows used by Active Operator."
+        "Robot Status projects live telemetry, action history, conversation and active executions into state/robot-status.json.",
+        "The 14-node LLM-assessed Autonomy Controller evaluates available operations for Semi and Full modes and logs intentions to Inner Dialogue and visible TTS Output.",
+        "The 16-node Environment Mode native tool loop runs embodied turns, persists thoughts via Inner Dialogue Buffer and Inner Dialogue Memory Saver, and commits terminal objective state via complete_or_park_objective."
       ],
       "sourcePaths": [
         "packages/core/src/nodes/robot-operator/",
@@ -874,7 +872,7 @@
       "title": "Active Operator",
       "description": "Runs the robot autonomy cycle according to the selected operating mode.",
       "details": [
-        "In Reactive mode this service stays dormant. In Semi mode it selects activation updates at 100; in Full mode it selects the highest activation returned by Autonomy Controller.",
+        "In Reactive mode this service stays dormant and cancels active autonomous executions and movement on entry. In Semi mode operations start at 0% on boot, accumulate signed deltas on semiAssessmentMinutes, and trigger only at 100%; in Full mode it selects the highest positive activation returned by Autonomy Controller.",
         "Submits selected work to the engine's Work Coordinator and shared Environment workflow, then uses returned results in later assessments."
       ],
       "sourcePaths": [
@@ -1103,7 +1101,7 @@
       "details": [
         "Receives commands over the robot connection and applies them to the body hardware.",
         "Executes joint targets through the servo driver, updates the display and plays audio. Reports sensor readings and command results back to Body Control.",
-        "Firmware code: /home/greggles/Ainekio/Slave/firmware/esp32p4-wifi6/."
+        "Firmware code: ../Ainekio/Slave/firmware/esp32p4-wifi6/."
       ],
       "sourcePaths": [
         "../Ainekio/Slave/firmware/esp32p4-wifi6/main/app_main.c",
@@ -1163,6 +1161,7 @@
       "description": "Generates language responses and interprets images for assigned model roles.",
       "details": [
         "llama.cpp preset alias: qwen3.5:9b. Receives text and, for vision requests, images; returns model-generated output.",
+        "Pre-registers :0-initialized Persona GGUF LoRAs dynamically scaled per request for persona and autonomy roles, avoiding prompt stuffing while sharing base weights across roles.",
         "The installed desktop preset offloads model layers to the GPU. Role assignments determine which requests use it."
       ],
       "sourcePaths": [
@@ -1385,7 +1384,7 @@
       "details": [
         "React Native opens the Ainekio OS interface in a WebView and handles native microphone permission and speech recognition.",
         "The interface talks to an embedded Node.js server inside the app. The native bridge carries messages between web code and Android features.",
-        "Code: /home/greggles/metahuman/apps/react-native/."
+        "Code: apps/react-native/."
       ],
       "class": "ui",
       "shape": "(",
@@ -1537,7 +1536,7 @@
         "ChatInterface.svelte displays the conversation, message composer and response controls. CenterContent.svelte opens it as the Chat view.",
         "Submits chat work through /api/unified-queue and follows task streams for replies and progress. Buffer streams supply updates for the selected conversation views.",
         "Uses the shared microphone and speech playback code for voice interaction.",
-        "Code: /home/greggles/metahuman/apps/site/src/components/ChatInterface.svelte."
+        "Code: apps/site/src/components/ChatInterface.svelte."
       ],
       "sourcePaths": [
         "apps/site/src/components/ChatInterface.svelte",
@@ -1558,7 +1557,7 @@
         "Uses the @xyflow/svelte library to draw and edit workflow graphs in the browser.",
         "Loads graph definitions and node schemas through the web API. Saves graph changes through /api/cognitive-graph and starts runs through /api/execute-graph-stream.",
         "The engine executes the graph and streams run events back to the editor.",
-        "Code: /home/greggles/metahuman/apps/site/src/components/flow-editor/. FlowEditor.svelte draws the canvas; FlowEditorLayout.svelte loads, saves and runs graphs."
+        "Code: apps/site/src/components/flow-editor/. FlowEditor.svelte draws the canvas; FlowEditorLayout.svelte loads, saves and runs graphs."
       ],
       "sourcePaths": [
         "apps/site/src/components/flow-editor/FlowEditor.svelte",
@@ -1579,7 +1578,7 @@
         "This page at /architecture uses @xyflow/svelte to display the system map. architecture.json supplies its nodes, groups, descriptions and connections.",
         "canvas-model.ts builds the visible nodes and connections. App.svelte displays the canvas and information panel. Dragged positions and expanded groups are saved in this browser.",
         "Read aloud sends the selected information through the shared TTS client. The map describes the software; its diagram nodes do not execute workflows.",
-        "Code: /home/greggles/metahuman/apps/site/src/components/architecture-map/."
+        "Code: apps/site/src/components/architecture-map/."
       ],
       "sourcePaths": [
         "apps/site/src/pages/architecture.astro",

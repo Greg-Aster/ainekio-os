@@ -1,7 +1,35 @@
 import { audit } from '../../audit.js';
+import { getUserContext } from '../../context.js';
 import { saveMoodState } from '../../mood-settings.js';
 import { setActivePersonaFacet } from '../../persona-facets.js';
+import { getUser } from '../../users.js';
 import { defineNode, type NodeDefinition } from '../types.js';
+
+function resolveMoodUsername(context: Record<string, any>, review: Record<string, any> | undefined): string {
+  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
+  if (fromContext) return fromContext;
+  const fromReview = typeof review?.username === 'string' ? review.username.trim() : '';
+  if (fromReview) return fromReview;
+  const fromAls = getUserContext()?.username?.trim() || '';
+  if (fromAls && fromAls !== 'anonymous') return fromAls;
+  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+  if (userId) {
+    const resolved = getUser(userId)?.username?.trim() || '';
+    if (resolved) return resolved;
+  }
+  return '';
+}
+
+function parseDecisionConfidence(value: unknown): { value: number; valid: boolean } {
+  if (value === undefined || value === null) return { value: 0, valid: true };
+  const numeric = typeof value === 'number'
+    ? value
+    : (typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN);
+  if (!Number.isFinite(numeric) || numeric < 0 || numeric > 1) {
+    return { value: 0, valid: false };
+  }
+  return { value: numeric, valid: true };
+}
 
 export const MoodPersonaSwitchNode: NodeDefinition = defineNode({
   id: 'mood_persona_switch',
@@ -22,13 +50,18 @@ export const MoodPersonaSwitchNode: NodeDefinition = defineNode({
   execute: async (inputs, context) => {
     const decision = inputs.decision || inputs[0];
     const review = inputs.reviewContext || inputs[1];
-    const username = context.username || context.userId || review?.username;
-    if (!username || !decision || !review) throw new Error('Mood Persona Switch requires user, decision, and review context');
+    const username = resolveMoodUsername(context, review);
+    if (!username || username === 'anonymous' || !decision || !review) {
+      throw new Error('Mood Persona Switch requires user, decision, and review context');
+    }
     const now = new Date().toISOString();
-    const confidence = Number(decision.confidence || 0);
+    const { value: confidence, valid: confidenceValid } = parseDecisionConfidence(decision.confidence);
     const forcedBaseline = decision.forcedBaseline === true || review.forceBaseline === true;
     let skippedReason = decision.skipped ? decision.reason : undefined;
     if (!skippedReason && !review.eligible) skippedReason = review.ineligibleReason || 'Mood review is not eligible.';
+    if (!skippedReason && !forcedBaseline && !confidenceValid) {
+      skippedReason = 'Classifier confidence is invalid.';
+    }
     if (!skippedReason && !forcedBaseline && confidence < review.settings.minimumConfidence) {
       skippedReason = `Confidence ${confidence.toFixed(2)} is below ${review.settings.minimumConfidence.toFixed(2)}.`;
     }

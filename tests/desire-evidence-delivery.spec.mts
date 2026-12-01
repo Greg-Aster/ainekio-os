@@ -66,9 +66,10 @@ mock.module('@metahuman/core', { namedExports: {
       callModel: async request => {
         modelCalls++
         delivered = String(request.messages[1]?.content ?? '')
-        if (context.desireGeneratorInput.operation === 'reinforce') deliveredReview = delivered
+        const isReinforce = delivered.includes('Existing desires keyed by the only permitted response keys:')
+        if (isReinforce) deliveredReview = delivered
         if (failModel) throw new Error('provider capacity exceeded')
-        return { content: context.desireGeneratorInput.operation === 'reinforce' ? JSON.stringify({ ...Object.fromEntries(context.desireGeneratorInput.existingDesires.map((desire: any) => [desire.id, { targetStrength: emptyEvidence ? desire.strength : targetStrength, reason: 'Fresh task evidence', evidenceIds: emptyEvidence ? [] : ['task:strong-desire-evidence'] }])) }) : '[]', model: 'test', modelId: 'test', role: 'persona', provider: 'test' }
+        return { content: isReinforce ? JSON.stringify({ ...Object.fromEntries(context.desireGeneratorInput.existingDesires.map((desire: any) => [desire.id, { targetStrength: emptyEvidence ? desire.strength : targetStrength, reason: 'Fresh task evidence', evidenceIds: emptyEvidence ? [] : ['task:strong-desire-evidence'] }])) }) : '[]', model: 'test', modelId: 'test', role: 'persona', provider: 'test' }
       },
     })
     return { status: 'completed' }

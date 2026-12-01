@@ -5,4 +5,3 @@
  */
 
 export { ResponseSynthesizerNode } from './response-synthesizer.node.js';
-export { ClaudeFullTaskNode } from './claude-full-task.node.js';

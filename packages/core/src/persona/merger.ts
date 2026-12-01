@@ -5,6 +5,7 @@
  * while identity.ts remains the sole owner of persona persistence and archives.
  */
 
+import { getUserContext } from '../context.js';
 import {
   archivePersonaCore,
   loadPersonaCore,
@@ -17,6 +18,7 @@ import {
   type BigFive,
   type PersonaDraft,
 } from '../nodes/persona/persona-profile-extractor.node.js';
+import { reconcilePersonaLearningProvenance } from '../persona-learning.js';
 
 export type MergeStrategy = 'replace' | 'merge' | 'append';
 
@@ -155,7 +157,12 @@ export function mergePersonaDraft(
   }
 
   if (draft.interests?.length) {
-    const oldInterests = updated.personality?.interests || [];
+    if (!updated.personality || typeof updated.personality !== 'object') {
+      updated.personality = {};
+    }
+    const oldInterests = Array.isArray(updated.personality.interests)
+      ? updated.personality.interests
+      : [];
     updated.personality.interests = mergeStrings(oldInterests, draft.interests, strategy);
     recordChange(changes, 'personality.interests', oldInterests, updated.personality.interests);
   }
@@ -181,18 +188,24 @@ export function mergePersonaDraft(
 
   if (draft.background) {
     const existing = updated.background;
-    const oldNarrative = typeof existing === 'string' ? existing : existing?.narrative;
-    if (strategy !== 'append' || !oldNarrative) {
-      updated.background = strategy === 'merge' && existing && typeof existing === 'object'
-        ? { ...existing, narrative: draft.background }
+    const isStructured = Boolean(existing) && typeof existing === 'object' && !Array.isArray(existing);
+    const oldNarrative = typeof existing === 'string'
+      ? existing
+      : isStructured
+        ? (existing as Record<string, unknown>).narrative
+        : undefined;
+    const hasOldNarrative = typeof oldNarrative === 'string' && oldNarrative.trim().length > 0;
+    if (strategy !== 'append' || !hasOldNarrative) {
+      updated.background = (strategy === 'merge' || strategy === 'append') && isStructured
+        ? { ...(existing as Record<string, unknown>), narrative: draft.background }
         : draft.background;
     }
     const nextNarrative = typeof updated.background === 'string'
       ? updated.background
-      : updated.background?.narrative;
+      : (updated.background as Record<string, unknown> | undefined)?.narrative;
     recordChange(
       changes,
-      existing && typeof existing === 'object' ? 'background.narrative' : 'background',
+      isStructured ? 'background.narrative' : 'background',
       oldNarrative,
       nextNarrative,
     );
@@ -223,13 +236,22 @@ export function mergePersonaDraft(
 export function applyPersonaDraft(
   draft: unknown,
   strategy: MergeStrategy = 'merge',
+  username?: string,
 ): { updated: PersonaCore; diff: PersonaDiff; archiveFilename: string } {
   const validatedDraft = validatePersonaDraft(draft);
-  const currentPersona = loadPersonaCore();
+  const ctx = getUserContext();
+  if (username?.trim().toLowerCase() === 'guest'
+    || ctx?.role === 'guest'
+    || ctx?.username.trim().toLowerCase() === 'guest') {
+    throw new Error('Guest users cannot modify persona core');
+  }
+  const currentPersona = loadPersonaCore(username);
   const { updated, diff } = mergePersonaDraft(currentPersona, validatedDraft, strategy);
-  const archiveFilename = archivePersonaCore(currentPersona);
-  savePersonaCore(updated);
-  return { updated, diff, archiveFilename };
+  const reconciled = reconcilePersonaLearningProvenance(currentPersona, updated);
+  const now = new Date();
+  const archiveFilename = archivePersonaCore(currentPersona, now, username);
+  savePersonaCore(reconciled, now, username);
+  return { updated: reconciled, diff, archiveFilename };
 }
 
 export function generateDiffText(diff: PersonaDiff): string {

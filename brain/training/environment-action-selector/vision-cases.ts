@@ -3,9 +3,9 @@ import { addCase, intentOutput, noTask, observation, task, TIME, type CaseSplit 
 // Synthetic supervised examples for the existing vision contract. No runtime
 // prompt, target-loss policy, motion limit, or automatic model routing is added.
 function intent(suite: string, instructions: string[], taskContext: string[], conversationContext: string[],
-  action = true, split: CaseSplit = 'development', response = true) {
+  action = true, split: CaseSplit = 'development', response = true, goalReview = false) {
   return addCase('intent', `vision-tracking-${suite}`, instructions, [],
-    { ...intentOutput(taskContext, conversationContext, response, action), taskPlanner: action ? 'vision' : 'specialist' }, {}, split)
+    { ...intentOutput(taskContext, conversationContext, response, action, goalReview), taskPlanner: action ? 'vision' : 'specialist' }, {}, split)
 }
 const sensing = ['environment', 'vision']
 intent('stationary-acquisition', [
@@ -13,7 +13,7 @@ intent('stationary-acquisition', [
   'Keep your feet in place and visually track the green backpack. Report when tracking starts.',
   'Without walking anywhere, locate the yellow toy and keep it selected in the video. Tell me the result.',
   'Please track the water bottle with your camera, not by following it with your body, and report the result.',
-], sensing, ['robotStatus', 'environment'])
+], sensing, ['robotStatus', 'environment'], true, 'development', true, true)
 intent('category-search', [
   'Search the camera stream for umbrellas and report detections; keep the body still.',
   'Configure visual detection for scissors without moving, and tell me when the search is running.',
@@ -55,7 +55,7 @@ intent('explicit-reacquisition', [
   'Reacquire the bag using the saved reference, stay still, and tell me whether you found it.',
   'Look again for the previously selected toy without turning, and tell me what you find.',
   'Retry finding the lost cup in the current view, without moving, and report whether it matches.',
-], [...sensing, 'executionContext'], ['environment', 'robotStatus'])
+], [...sensing, 'executionContext'], ['environment', 'robotStatus'], true, 'development', true, true)
 const silence = intent('silence', [
   'Search the camera frames for a stapler while staying still and say nothing.',
   'Release the visual selection silently, without moving.',
@@ -65,7 +65,7 @@ const silence = intent('silence', [
 silence.targets = {
   0: { ...intentOutput(['environment'], [], false, true), taskPlanner: 'vision' },
   1: { ...intentOutput(['environment'], [], false, true), taskPlanner: 'vision' },
-  2: { ...intentOutput(sensing, [], false, true), taskPlanner: 'vision' },
+  2: { ...intentOutput(sensing, [], false, true, true), taskPlanner: 'vision' },
   3: { ...intentOutput(['environment'], [], false, true), taskPlanner: 'vision' },
 }
 const heldoutStationary = intent('heldout-stationary', [
@@ -76,7 +76,7 @@ const heldoutStationary = intent('heldout-stationary', [
 // Acquisition needs image evidence; configuring category search or releasing a
 // selection needs the interface/status, just as in the development examples.
 heldoutStationary.targets = {
-  0: { ...intentOutput(sensing, ['environment', 'robotStatus'], true, true), taskPlanner: 'vision' },
+  0: { ...intentOutput(sensing, ['environment', 'robotStatus'], true, true, true), taskPlanner: 'vision' },
   1: { ...intentOutput(['environment'], ['environment', 'robotStatus'], true, true), taskPlanner: 'vision' },
   2: { ...intentOutput(['environment'], ['environment', 'robotStatus'], true, true), taskPlanner: 'vision' },
 }
@@ -90,7 +90,7 @@ intent('heldout-status', [
 ], [], ['environment', 'robotStatus', 'executionContext'], false, 'evaluation')
 
 export const LIVE_TRACKING_REGRESSION = 'Without moving your body, find and visually track the empty chair in front of the desk. Tell me when tracking is active.'
-intent('live-regression', [LIVE_TRACKING_REGRESSION], sensing, ['environment', 'robotStatus'], true, 'regression')
+intent('live-regression', [LIVE_TRACKING_REGRESSION], sensing, ['environment', 'robotStatus'], true, 'regression', true, true)
 
 function visionObservation(operations = ['search', 'select', 'release']) {
   const value = observation()

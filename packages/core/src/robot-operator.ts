@@ -12,18 +12,13 @@ const AGENTS_CONFIG_PATH = path.join(systemPaths.etc, 'agents.json')
 export const ROBOT_OPERATOR_RUNTIME_FILE = path.join(systemPaths.logs, 'run', 'robot-operator-state.json')
 
 export type RobotObserverTriggerSource = 'user' | 'autonomy'
-export type RobotOperatorStimulusAgent =
-  | 'robot-autonomy-controller'
-  | 'robot-status'
-  | 'robot-goal-review'
+export type RobotOperatorStimulusAgent = 'robot-autonomy-controller'
 export type RobotOperatorCycleRequester =
   | RobotOperatorStimulusAgent
   | 'environment-perception'
 
 const ROBOT_AUTONOMY_HANDLERS = new Set([
   'workflow.robot-autonomy-controller',
-  'workflow.robot-status',
-  'workflow.robot-goal-review',
 ])
 
 export interface RobotObserverCycleMetadata {
@@ -45,9 +40,7 @@ export function robotAutonomyControllerContext(cycleId: string, graph: string, s
 
 export interface RobotOperatorConfig {
   enabled: boolean
-  robotStatusGraph: string
   robotAutonomyControllerGraph: string
-  robotGoalReviewGraph: string
   environmentGraph: string
   sessionId?: string
 }
@@ -74,9 +67,7 @@ export interface RobotOperatorRuntimeState {
 
 const DEFAULT_CONFIG: RobotOperatorConfig = {
   enabled: true,
-  robotStatusGraph: 'robot-status',
   robotAutonomyControllerGraph: 'robot-autonomy-controller',
-  robotGoalReviewGraph: 'robot-goal-review',
   environmentGraph: 'environment',
 }
 
@@ -105,12 +96,10 @@ export function loadRobotOperatorConfig(): RobotOperatorConfig {
     : undefined
   return {
     enabled: typeof configured.enabled === 'boolean' ? configured.enabled : DEFAULT_CONFIG.enabled,
-    robotStatusGraph: configuredGraph(configured.robotStatusGraph, DEFAULT_CONFIG.robotStatusGraph),
     robotAutonomyControllerGraph: configuredGraph(
       configured.robotAutonomyControllerGraph,
       DEFAULT_CONFIG.robotAutonomyControllerGraph,
     ),
-    robotGoalReviewGraph: configuredGraph(configured.robotGoalReviewGraph, DEFAULT_CONFIG.robotGoalReviewGraph),
     environmentGraph,
     sessionId,
   }
@@ -150,23 +139,15 @@ export function readRobotOperatorBodyConnection(sessionId?: string) {
     connected, reason: connected ? null : 'Selected robot body is disconnected or unavailable' }
 }
 
-export function isRobotStatusEnabled(): boolean {
-  return isConfiguredAgentEnabled('robot-status')
-}
-
 export function isRobotOperatorChildEnabled(agent: RobotOperatorStimulusAgent): boolean {
-  if (agent === 'robot-autonomy-controller') return isConfiguredAgentEnabled('robot-autonomy-controller')
-  if (agent === 'robot-status') return isRobotStatusEnabled()
-  return isConfiguredAgentEnabled('robot-goal-review')
+  return isConfiguredAgentEnabled(agent)
 }
 
 export function robotOperatorChildGraph(
   config: RobotOperatorConfig,
-  agent: RobotOperatorStimulusAgent,
+  _agent: RobotOperatorStimulusAgent,
 ): string {
-  if (agent === 'robot-autonomy-controller') return config.robotAutonomyControllerGraph
-  if (agent === 'robot-status') return config.robotStatusGraph
-  return config.robotGoalReviewGraph
+  return config.robotAutonomyControllerGraph
 }
 
 /** Live graph executions, not a reconstruction from the Robot Status display. */
@@ -210,8 +191,6 @@ function parseRobotOperatorRuntimeRecord(parsed: Record<string, any>): RobotOper
   if (!['starting', 'armed', 'dormant', 'admitting', 'failed', 'stopped'].includes(parsed.lifecycle)) return null
   const childIds: RobotOperatorStimulusAgent[] = [
     'robot-autonomy-controller',
-    'robot-status',
-    'robot-goal-review',
   ]
   const optionalText = (value: unknown, maxLength: number): string | undefined => (
     typeof value === 'string' && value.trim() ? value.trim().slice(0, maxLength) : undefined
@@ -312,8 +291,6 @@ export function parseRobotObserverCycle(value: unknown): RobotObserverCycleMetad
     || (triggerSource !== 'user' && triggerSource !== 'autonomy')
     || (
       requestedBy !== 'robot-autonomy-controller'
-      && requestedBy !== 'robot-status'
-      && requestedBy !== 'robot-goal-review'
       && requestedBy !== 'environment-perception'
     )
   ) return null

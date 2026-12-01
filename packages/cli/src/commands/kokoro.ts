@@ -1,6 +1,6 @@
 /**
  * Kokoro TTS Management Commands
- * Install, configure, and manage Kokoro StyleTTS2 voice synthesis
+ * Install, configure, and manage Kokoro ONNX voice synthesis
  */
 
 import fs from 'node:fs';
@@ -8,11 +8,11 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
   ROOT,
+  createTTSService,
   ensureVoiceServiceRunning,
   getVoiceServiceStatus,
   stopVoiceService,
 } from '@metahuman/core';
-import { createTTSService } from '@metahuman/core';
 
 const KOKORO_DIR = path.join(ROOT, 'external', 'kokoro');
 
@@ -21,7 +21,7 @@ export async function kokoroCommand(args: string[]): Promise<void> {
 
   switch (subcommand) {
     case 'install':
-      await installKokoro();
+      await installKokoro(args.slice(1));
       break;
     case 'status':
       await checkStatus();
@@ -50,38 +50,68 @@ Kokoro TTS Management
 Usage: mh kokoro <command> [options]
 
 Commands:
-  install                  Install Kokoro TTS and dependencies
-  status                   Check Kokoro installation and server status
-  serve <start|stop>       Start or stop the Kokoro FastAPI server
-  voices                   List available built-in voices
-  test [--text TEXT]       Test synthesis with sample text
-  uninstall                Remove Kokoro installation
+  install [--device cpu|cuda] [--yes]   Install Kokoro ONNX TTS and dependencies
+  status                                Check Kokoro installation and server status
+  serve <start|stop>                    Start or stop the Kokoro FastAPI server
+  voices                                List available built-in voices
+  test [--text TEXT] [--voice VOICE]    Test synthesis with sample text
+  uninstall                             Remove Kokoro installation
 
 Examples:
-  mh kokoro install                       # Install Kokoro
-  mh kokoro serve start                   # Start FastAPI server
-  mh kokoro voices                        # List all voices
-  mh kokoro test --text "Hello world"    # Test synthesis
-  mh kokoro status                        # Check status
+  mh kokoro install --device cpu --yes  # Install Kokoro (CPU)
+  mh kokoro install --device cuda       # Install Kokoro (CUDA)
+  mh kokoro serve start                 # Start FastAPI server
+  mh kokoro voices                      # List all voices
+  mh kokoro test --text "Hello world"   # Test synthesis
+  mh kokoro status                      # Check status
 
-Server Options:
-  mh kokoro serve start
-  mh kokoro serve stop
+Voice preferences are configured per profile in profiles/<user>/etc/voice.json
+or via the Voice Settings UI.
 `);
 }
 
-async function installKokoro(): Promise<void> {
+function parseInstallArgs(args: string[]): string[] {
+  const forwarded: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--yes' || arg === '-y') {
+      forwarded.push('--yes');
+      continue;
+    }
+    if (arg === '--device') {
+      const value = args[i + 1];
+      if (!value || (value !== 'cpu' && value !== 'cuda')) {
+        throw new Error('--device requires cpu or cuda');
+      }
+      forwarded.push('--device', value);
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--device=')) {
+      const value = arg.slice('--device='.length);
+      if (value !== 'cpu' && value !== 'cuda') {
+        throw new Error('--device requires cpu or cuda');
+      }
+      forwarded.push('--device', value);
+      continue;
+    }
+    throw new Error(`Unknown install option: ${arg}`);
+  }
+  return forwarded;
+}
+
+async function installKokoro(args: string[]): Promise<void> {
+  const installArgs = parseInstallArgs(args);
   console.log('Starting Kokoro TTS installation...\n');
 
   const scriptPath = path.join(ROOT, 'bin', 'install-kokoro.sh');
 
   if (!fs.existsSync(scriptPath)) {
-    console.error('✗ Installation script not found:', scriptPath);
-    process.exit(1);
+    throw new Error(`Installation script not found: ${scriptPath}`);
   }
 
   return new Promise((resolve, reject) => {
-    const install = spawn('bash', [scriptPath], {
+    const install = spawn('bash', [scriptPath, ...installArgs], {
       cwd: ROOT,
       stdio: 'inherit',
     });
@@ -90,7 +120,7 @@ async function installKokoro(): Promise<void> {
       if (code === 0) {
         console.log('\n✓ Kokoro installation completed successfully!');
         console.log('\nNext steps:');
-        console.log('  1. Enable Kokoro in Voice Settings UI');
+        console.log('  1. Enable Kokoro in Voice Settings UI (profiles/<user>/etc/voice.json)');
         console.log('  2. Test synthesis: mh kokoro test');
         console.log('  3. Start server: mh kokoro serve start');
         resolve();
@@ -111,26 +141,37 @@ async function checkStatus(): Promise<void> {
   console.log('Kokoro TTS Status\n');
   console.log('─'.repeat(50));
 
-  // Check installation
-  const pythonBin = path.join(KOKORO_DIR, 'venv', 'bin', 'python3');
-  const installed = fs.existsSync(pythonBin);
+  const status = await getVoiceServiceStatus('kokoro');
+  const isRemote = status.target === 'remote';
 
-  console.log(`Installation:     ${installed ? '✓ Installed' : '✗ Not installed'}`);
+  if (isRemote) {
+    console.log(`Target:           remote`);
+    console.log(`Server URL:       ${status.url}`);
+    console.log(`Server:           ${status.running ? '✓ Reachable' : '✗ Unreachable'}`);
+    console.log(`Server Health:    ${status.healthy ? '✓ Healthy' : status.running ? `⚠ ${status.readiness}` : '✗ Stopped'}`);
+    if (status.health?.device) console.log(`Device:           ${status.health.device}`);
+    if (status.health?.lang) console.log(`Language:         ${status.health.lang}`);
+    if (status.error) console.log(`Error:            ${status.error}`);
+    console.log('\n─'.repeat(50));
+    return;
+  }
 
-  if (!installed) {
+  console.log(`Target:           local`);
+  console.log(`Installation:     ${status.installed ? '✓ Installed' : '✗ Not installed'}`);
+
+  if (!status.installed) {
+    if (status.error) console.log(`Details:          ${status.error}`);
     console.log('\nRun: mh kokoro install');
     return;
   }
 
   console.log(`Directory:        ${KOKORO_DIR}`);
-
-  const status = await getVoiceServiceStatus('kokoro');
   console.log(`Server:           ${status.running ? `✓ Running${status.pid ? ` (PID ${status.pid})` : ''}` : '✗ Not running'}`);
   console.log(`Server Health:    ${status.healthy ? '✓ Healthy' : status.running ? `⚠ ${status.readiness}` : '✗ Stopped'}`);
   console.log(`Server URL:       ${status.url}`);
+  if (status.health?.device) console.log(`Device:           ${status.health.device}`);
   if (status.health?.lang) console.log(`Language:         ${status.health.lang}`);
 
-  // Check voices catalog
   const voicesFile = path.join(KOKORO_DIR, 'VOICES.md');
   if (fs.existsSync(voicesFile)) {
     console.log(`Voices Catalog:   ✓ Available`);
@@ -149,8 +190,7 @@ async function manageServer(args: string[]): Promise<void> {
   } else if (action === 'stop') {
     await stopServer();
   } else {
-    console.error('Usage: mh kokoro serve <start|stop>');
-    process.exit(1);
+    throw new Error('Usage: mh kokoro serve <start|stop>');
   }
 }
 
@@ -164,43 +204,36 @@ async function startServer(args: string[]): Promise<void> {
 }
 
 async function stopServer(): Promise<void> {
-  try {
-    const result = await stopVoiceService('kokoro');
-    console.log(`✓ ${result.message}`);
-  } catch (err) {
-    console.error('✗ Failed to stop server:', (err as Error).message);
-    process.exit(1);
+  const result = await stopVoiceService('kokoro');
+  if (!result.success) {
+    console.error(`✗ ${result.message}`);
+    throw new Error(result.message);
   }
+  console.log(`✓ ${result.message}`);
 }
 
 async function listVoices(): Promise<void> {
   const voicesFile = path.join(KOKORO_DIR, 'VOICES.md');
 
   if (!fs.existsSync(voicesFile)) {
-    console.error('✗ Voice catalog not found');
-    console.error('  Run: mh kokoro install');
-    process.exit(1);
+    throw new Error('Voice catalog not found. Run: mh kokoro install');
   }
 
   console.log('Kokoro Built-in Voices\n');
   console.log('─'.repeat(70));
 
   const content = fs.readFileSync(voicesFile, 'utf-8');
-
-  // Parse VOICES.md (simple parsing - assumes specific format)
   const lines = content.split('\n');
   const voices: { name: string; lang: string; gender: string; quality: string }[] = [];
 
   for (const line of lines) {
-    // Look for voice entries (format varies, this is a simple heuristic)
-    // Example: `af_heart` - English (US), Female, High Quality
     const match = line.match(/`([a-z_]+)`.*?([A-Z][a-z]+).*?(Male|Female).*?(High|Medium|Low)/i);
     if (match) {
       voices.push({
-        name: match[1],
-        lang: match[2],
-        gender: match[3],
-        quality: match[4],
+        name: match[1]!,
+        lang: match[2]!,
+        gender: match[3]!,
+        quality: match[4]!,
       });
     }
   }
@@ -211,11 +244,10 @@ async function listVoices(): Promise<void> {
     return;
   }
 
-  // Group by language
   const byLang: Record<string, typeof voices> = {};
   for (const voice of voices) {
     if (!byLang[voice.lang]) byLang[voice.lang] = [];
-    byLang[voice.lang].push(voice);
+    byLang[voice.lang]!.push(voice);
   }
 
   for (const [lang, voiceList] of Object.entries(byLang)) {
@@ -227,51 +259,84 @@ async function listVoices(): Promise<void> {
 
   console.log('\n─'.repeat(70));
   console.log(`Total: ${voices.length} voices`);
-  console.log('\nUsage: Configure voice in etc/voice.json or Voice Settings UI');
+  console.log('\nUsage: Configure voice in profiles/<user>/etc/voice.json or Voice Settings UI');
+}
+
+function parseTestArgs(args: string[]): { text: string; voice: string } {
+  let text = 'Hello! This is a test of Kokoro text to speech synthesis.';
+  let voice = 'af_heart';
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--text') {
+      const value = args[i + 1];
+      if (!value || value === '--voice' || value === '--text') {
+        throw new Error('--text requires a non-empty value');
+      }
+      text = value;
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--text=')) {
+      const value = arg.slice('--text='.length);
+      if (!value.trim()) throw new Error('--text requires a non-empty value');
+      text = value;
+      continue;
+    }
+    if (arg === '--voice') {
+      const value = args[i + 1];
+      if (!value || value.startsWith('-')) {
+        throw new Error('--voice requires a valid voice name');
+      }
+      voice = value;
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--voice=')) {
+      const value = arg.slice('--voice='.length);
+      if (!value.trim() || value.startsWith('-')) {
+        throw new Error('--voice requires a valid voice name');
+      }
+      voice = value;
+      continue;
+    }
+    throw new Error(`Unknown test option: ${arg}`);
+  }
+
+  if (!text.trim()) throw new Error('--text requires a non-empty value');
+  return { text, voice };
 }
 
 async function testSynthesis(args: string[]): Promise<void> {
-  const textIndex = args.indexOf('--text');
-  const text = textIndex !== -1 && args[textIndex + 1]
-    ? args[textIndex + 1]
-    : 'Hello! This is a test of Kokoro text to speech synthesis.';
-
-  const voiceIndex = args.indexOf('--voice');
-  const voice = voiceIndex !== -1 && args[voiceIndex + 1]
-    ? args[voiceIndex + 1]
-    : 'af_heart';
+  const { text, voice } = parseTestArgs(args);
 
   console.log(`Testing Kokoro synthesis...`);
   console.log(`  Voice: ${voice}`);
   console.log(`  Text: "${text}"\n`);
 
-  try {
-    const service = createTTSService('kokoro');
-    const audioBuffer = await service.synthesize(text, { voice });
+  const service = createTTSService('kokoro');
+  const audioBuffer = await service.synthesize(text, { voice });
 
-    const outDir = path.join(ROOT, 'out', 'test-audio');
-    if (!fs.existsSync(outDir)) {
-      fs.mkdirSync(outDir, { recursive: true });
-    }
-
-    const outputFile = path.join(outDir, `kokoro-test-${Date.now()}.wav`);
-    fs.writeFileSync(outputFile, audioBuffer);
-
-    console.log(`✓ Synthesis successful!`);
-    console.log(`  Output: ${outputFile}`);
-    console.log(`  Size: ${(audioBuffer.length / 1024).toFixed(1)} KB`);
-    console.log(`\nPlay with: aplay ${outputFile}`);
-    console.log(`       or: ffplay ${outputFile}`);
-  } catch (err) {
-    console.error('✗ Synthesis failed:', (err as Error).message);
-    process.exit(1);
+  const outDir = path.join(ROOT, 'out', 'test-audio');
+  if (!fs.existsSync(outDir)) {
+    fs.mkdirSync(outDir, { recursive: true });
   }
+
+  const outputFile = path.join(outDir, `kokoro-test-${Date.now()}.wav`);
+  fs.writeFileSync(outputFile, audioBuffer);
+
+  console.log(`✓ Synthesis successful!`);
+  console.log(`  Output: ${outputFile}`);
+  console.log(`  Size: ${(audioBuffer.length / 1024).toFixed(1)} KB`);
+  console.log(`\nPlay with: aplay ${outputFile}`);
+  console.log(`       or: ffplay ${outputFile}`);
 }
 
 async function uninstallKokoro(): Promise<void> {
   console.log('⚠ Uninstalling Kokoro TTS...\n');
 
   // Stop the shared voice server before removing its installation.
+  // Throws and aborts uninstall if stopVoiceService fails.
   await stopServer();
 
   const venvDir = path.join(KOKORO_DIR, 'venv');
@@ -287,12 +352,7 @@ async function uninstallKokoro(): Promise<void> {
     process.stdin.once('data', () => resolve());
   });
 
-  try {
-    fs.rmSync(venvDir, { recursive: true, force: true });
-    fs.rmSync(path.join(KOKORO_DIR, '__pycache__'), { recursive: true, force: true });
-    console.log('\n✓ Kokoro uninstalled successfully');
-  } catch (err) {
-    console.error('✗ Uninstall failed:', (err as Error).message);
-    process.exit(1);
-  }
+  fs.rmSync(venvDir, { recursive: true, force: true });
+  fs.rmSync(path.join(KOKORO_DIR, '__pycache__'), { recursive: true, force: true });
+  console.log('\n✓ Kokoro uninstalled successfully');
 }

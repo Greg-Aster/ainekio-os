@@ -26,15 +26,15 @@ const config: TriggerManagerConfig = {
     quietHours: { enabled: false, start: '22:00', end: '08:00' },
   },
   agents: {
-    'robot-status': {
-      id: 'robot-status',
+    'robot-autonomy-controller': {
+      id: 'robot-autonomy-controller',
       enabled: true,
       type: 'manual',
       lifecycle: 'workflow',
       runtimeOwner: 'robot-operator',
-      handler: 'workflow.robot-status',
+      handler: 'workflow.robot-autonomy-controller',
       priority: 'low',
-      allowedModes: ['reactive', 'semi', 'full'],
+      allowedModes: ['semi', 'full'],
       startupPolicy: 'skip',
       maxRetries: 1,
     },
@@ -139,13 +139,13 @@ try {
   );
   assert.equal(manager.getSnapshot().config.runtimeRevision, 1);
   assert.equal(manager.getSnapshot().timezone, 'UTC');
-  assert.equal(manager.getSnapshot().triggers.some(trigger => trigger.id === 'robot-status'), false);
+  assert.equal(manager.getSnapshot().triggers.some(trigger => trigger.id === 'robot-autonomy-controller'), false);
   assert.throws(
-    () => service.update({ agents: { 'robot-status': { enabled: false } } }, 'owner'),
+    () => service.update({ agents: { 'robot-autonomy-controller': { enabled: false } } }, 'owner'),
     /owned by Robot Operator/i,
   );
   assert.throws(
-    () => service.unregisterAgent('robot-status', 'owner'),
+    () => service.unregisterAgent('robot-autonomy-controller', 'owner'),
     /owned by Robot Operator/i,
   );
 

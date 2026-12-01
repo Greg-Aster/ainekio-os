@@ -9,7 +9,8 @@ import { getProfileStorageConfig } from '../../users.js';
 import { getDefaultPersonaCore, loadPersonaCore, savePersonaCore } from '../../identity.js';
 import { handleGetPersonaCore, handleUpdatePersonaCore } from './persona.js';
 import { withUserContext } from '../../context.js';
-import { startSession, saveSession } from '../../persona/session-manager.js';
+import { startSession, saveSession, writeSessionSummary } from '../../persona/session-manager.js';
+import { storageClient } from '../../storage-client.js';
 import { handlePersonaGeneratorLoad } from './persona-generator.js';
 import { setAuditEnabled } from '../../audit.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
@@ -58,10 +59,11 @@ test('persona-core edits use encrypted profile storage, preserve unedited entrie
     const session = await startSession(request.user.userId, username);
     session.status = 'finalized';
     await saveSession(username, session);
-    const summaryPath = path.join(root, 'persona/therapy', session.sessionId, 'summary.json');
-    fs.mkdirSync(path.dirname(summaryPath), { recursive: true });
     const summary = { extracted: { confidence: { overall: 0.8 } }, diff: { changes: [], summary: { additions: 1, updates: 0 } }, diffText: 'Saved review' };
-    fs.writeFileSync(summaryPath, JSON.stringify(summary));
+    await writeSessionSummary(username, session.sessionId, summary);
+    const plaintextSummaryPath = path.join(root, 'persona/therapy', session.sessionId, 'summary.json');
+    assert.equal(fs.existsSync(plaintextSummaryPath), false, 'encrypted profile must not write plaintext summary.json');
+    assert.equal(fs.existsSync(`${plaintextSummaryPath}.enc`), true, 'encrypted profile must store summary.json.enc');
     const load = { ...request, path: '/api/persona/generator/load', method: 'GET' as const, query: { sessionId: session.sessionId } };
     const restored = await handlePersonaGeneratorLoad(load);
     assert.equal(restored.status, 200);
@@ -70,7 +72,7 @@ test('persona-core edits use encrypted profile storage, preserve unedited entrie
       diff: { ...summary.diff, text: summary.diffText } });
     const denied = await handlePersonaGeneratorLoad({ ...load, user: { ...load.user, userId: 'another-owner' } });
     assert.equal(denied.status, 403, 'review data must remain behind existing session ownership');
-    fs.unlinkSync(summaryPath);
+    await storageClient.delete({ username, category: 'config', subcategory: 'persona', relativePath: `therapy/${session.sessionId}/summary.json` });
     assert.equal((await handlePersonaGeneratorLoad(load)).status, 500, 'missing saved evidence must not become a fabricated review');
     session.status = 'applied'; await saveSession(username, session);
     const applied = await handlePersonaGeneratorLoad(load);
@@ -80,8 +82,8 @@ test('persona-core edits use encrypted profile storage, preserve unedited entrie
   // A stale plaintext copy cannot bypass a locked encrypted profile.
   fs.writeFileSync(path.join(root, 'persona/core.json'), JSON.stringify(initial));
   lockProfile(root);
-  assert.equal((await handleGetPersonaCore({ ...request, method: 'GET' })).status, 500);
-  assert.equal((await handleUpdatePersonaCore({ ...request, body: { goals: { shortTerm: ['Must not write'] } } })).status, 500);
+  assert.equal((await handleGetPersonaCore({ ...request, method: 'GET' })).status, 423);
+  assert.equal((await handleUpdatePersonaCore({ ...request, body: { goals: { shortTerm: ['Must not write'] } } })).status, 423);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'persona/core.json'), 'utf8')), initial);
   assert.equal((await handleGetPersonaCore({ ...request, user: { ...request.user, isAuthenticated: false } })).status, 401);
 });

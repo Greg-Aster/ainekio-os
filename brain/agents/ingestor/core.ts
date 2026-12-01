@@ -5,10 +5,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {
   acquireLock,
+  assertProfileMemoryAvailable,
   audit,
   auditAction,
   captureEventWithDetails,
   getTargetUser,
+  getUserContext,
   storageClient,
   withUserContext,
   type CaptureResult,
@@ -66,25 +68,205 @@ export interface IngestorResult {
   errors: string[]
 }
 
+export interface IngestorInboxStorage {
+  assertReady(username?: string): void
+  listFiles(username?: string): Promise<string[]>
+  readFile(fileName: string, username?: string): Promise<{ data: Buffer; mtime: Date }>
+  archiveFile(
+    fileName: string,
+    archiveRelativePath: string,
+    sourceHash: string,
+    username?: string,
+  ): Promise<void>
+}
+
 export interface IngestorDependencies {
   captureEvent: (content: string, options: Parameters<typeof captureEventWithDetails>[1]) => CaptureResult
-  archiveFile: (source: string, destination: string, sourceHash: string) => void
-  resolveInboxPaths: () => InboxPaths
+  inboxStorage: IngestorInboxStorage
   recordAction: typeof auditAction
   now: () => Date
 }
 
-const DEFAULT_DEPENDENCIES: IngestorDependencies = {
-  captureEvent: captureEventWithDetails,
-  archiveFile: archiveSourceFile,
-  resolveInboxPaths,
-  recordAction: auditAction,
-  now: () => new Date(),
+function resolveEffectiveUsername(username?: string): string {
+  const explicit = typeof username === 'string' ? username.trim() : ''
+  if (explicit) return explicit
+  const active = getUserContext()?.username?.trim() || ''
+  if (active && active !== 'anonymous') return active
+  throw new Error('Ingestor requires an authenticated profile username')
 }
 
-interface InboxPaths {
-  inbox: string
-  archive: string
+const DEFAULT_INBOX_STORAGE: IngestorInboxStorage = {
+  assertReady(username?: string): void {
+    const resolvedUsername = resolveEffectiveUsername(username)
+    const resolved = storageClient.resolvePath({
+      username: resolvedUsername,
+      category: 'memory',
+      subcategory: 'inbox',
+    })
+    if (!resolved.success || !resolved.path) {
+      throw new Error(resolved.error || 'Cannot resolve the profile memory inbox')
+    }
+    if (resolved.usingFallback) {
+      throw new Error(
+        `Ingestor blocked: profile is in read-only fallback mode (${resolved.error || 'primary storage unavailable'})`,
+      )
+    }
+    const status = storageClient.status(resolvedUsername)
+    if (!status.available) {
+      throw new Error(status.error || `Profile storage is unavailable for "${resolvedUsername}"`)
+    }
+    assertProfileMemoryAvailable(resolvedUsername)
+  },
+
+  async listFiles(username?: string): Promise<string[]> {
+    const resolvedUsername = resolveEffectiveUsername(username)
+    const listed = await storageClient.list({
+      username: resolvedUsername,
+      category: 'memory',
+      subcategory: 'inbox',
+    })
+    if (!listed.success) {
+      throw new Error(listed.error || 'Cannot list the profile memory inbox')
+    }
+    const candidates: string[] = []
+    for (const name of listed.files ?? []) {
+      if (!name || name === '_archive') continue
+      const entryPath = storageClient.resolvePath({
+        username: resolvedUsername,
+        category: 'memory',
+        subcategory: 'inbox',
+        relativePath: name,
+      })
+      if (!entryPath.success || !entryPath.path) continue
+      try {
+        if (fs.lstatSync(entryPath.path).isDirectory()) continue
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue
+      }
+      candidates.push(name)
+    }
+    return candidates.sort((left, right) => left.localeCompare(right))
+  },
+
+  async readFile(fileName: string, username?: string): Promise<{ data: Buffer; mtime: Date }> {
+    const resolvedUsername = resolveEffectiveUsername(username)
+    const resolved = storageClient.resolvePath({
+      username: resolvedUsername,
+      category: 'memory',
+      subcategory: 'inbox',
+      relativePath: fileName,
+    })
+    if (!resolved.success || !resolved.path) {
+      throw new Error(resolved.error || `Cannot resolve inbox file: ${fileName}`)
+    }
+    for (const candidate of [`${resolved.path}.enc`, resolved.path]) {
+      try {
+        const stat = fs.lstatSync(candidate)
+        if (!stat.isFile()) {
+          throw new Error(`${fileName} is not a regular file`)
+        }
+        const maxPhysicalBytes = candidate.endsWith('.enc')
+          ? MAX_FILE_BYTES * 2 + 4096
+          : MAX_FILE_BYTES
+        if (stat.size > maxPhysicalBytes) {
+          throw new Error(`${fileName} exceeds the ${MAX_FILE_BYTES}-byte ingestion limit`)
+        }
+        break
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw error
+      }
+    }
+
+    const read = await storageClient.read({
+      username: resolvedUsername,
+      category: 'memory',
+      subcategory: 'inbox',
+      relativePath: fileName,
+    })
+    if (!read.success || read.data === undefined) {
+      throw new Error(read.error || `Cannot read inbox file: ${fileName}`)
+    }
+    const data = Buffer.isBuffer(read.data) ? read.data : Buffer.from(read.data, 'utf8')
+    const physicalStat = read.path ? fs.statSync(read.path) : undefined
+    if (physicalStat && !physicalStat.isFile()) {
+      throw new Error(`${fileName} is not a regular file`)
+    }
+    return {
+      data,
+      mtime: physicalStat?.mtime ?? new Date(),
+    }
+  },
+
+  async archiveFile(
+    fileName: string,
+    archiveRelativePath: string,
+    sourceHash: string,
+    username?: string,
+  ): Promise<void> {
+    const resolvedUsername = resolveEffectiveUsername(username)
+    const currentRead = await storageClient.read({
+      username: resolvedUsername,
+      category: 'memory',
+      subcategory: 'inbox',
+      relativePath: fileName,
+    })
+    if (!currentRead.success || currentRead.data === undefined) {
+      throw new Error(currentRead.error || `Cannot verify ${fileName} before archiving`)
+    }
+    const currentBuffer = Buffer.isBuffer(currentRead.data)
+      ? currentRead.data
+      : Buffer.from(currentRead.data, 'utf8')
+    if (hashBuffer(currentBuffer) !== sourceHash) {
+      throw new Error(`${fileName} changed while it was being ingested`)
+    }
+
+    const archiveRequest = {
+      username: resolvedUsername,
+      category: 'memory' as const,
+      subcategory: 'inbox',
+      relativePath: archiveRelativePath,
+    }
+    if (storageClient.exists(archiveRequest)) {
+      const existingRead = await storageClient.read(archiveRequest)
+      if (!existingRead.success || existingRead.data === undefined) {
+        throw new Error(
+          existingRead.error || `Cannot verify existing archive ${path.basename(archiveRelativePath)}`,
+        )
+      }
+      const existingBuffer = Buffer.isBuffer(existingRead.data)
+        ? existingRead.data
+        : Buffer.from(existingRead.data, 'utf8')
+      if (hashBuffer(existingBuffer) !== sourceHash) {
+        throw new Error(`Archive collision at ${path.basename(archiveRelativePath)}`)
+      }
+    } else {
+      const write = await storageClient.write({
+        ...archiveRequest,
+        data: currentBuffer,
+      })
+      if (!write.success) {
+        throw new Error(write.error || `Cannot archive ${fileName}`)
+      }
+    }
+
+    const removed = await storageClient.delete({
+      username: resolvedUsername,
+      category: 'memory',
+      subcategory: 'inbox',
+      relativePath: fileName,
+    })
+    if (!removed.success) {
+      throw new Error(removed.error || `Cannot remove archived inbox file ${fileName}`)
+    }
+  },
+}
+
+const DEFAULT_DEPENDENCIES: IngestorDependencies = {
+  captureEvent: captureEventWithDetails,
+  inboxStorage: DEFAULT_INBOX_STORAGE,
+  recordAction: auditAction,
+  now: () => new Date(),
 }
 
 interface InboxFile {
@@ -138,17 +320,6 @@ export function parseIngestorOptions(
   return parsed
 }
 
-function resolveInboxPaths(): InboxPaths {
-  const inboxResult = storageClient.resolvePath({ category: 'memory', subcategory: 'inbox' })
-  if (!inboxResult.success || !inboxResult.path) {
-    throw new Error('Cannot resolve the profile memory inbox')
-  }
-  return {
-    inbox: inboxResult.path,
-    archive: path.join(inboxResult.path, '_archive'),
-  }
-}
-
 function hashBuffer(value: Buffer | string): string {
   return createHash('sha256').update(value).digest('hex')
 }
@@ -162,8 +333,11 @@ function decodeUtf8(buffer: Buffer, fileName: string): string {
   }
 }
 
-function readInboxFile(filePath: string): InboxFile {
-  const fileName = path.basename(filePath)
+async function readInboxFile(
+  fileName: string,
+  username: string | undefined,
+  inboxStorage: IngestorInboxStorage,
+): Promise<InboxFile> {
   const extension = path.extname(fileName).toLowerCase()
   if (!SUPPORTED_EXTENSIONS.has(extension)) {
     throw new Error(
@@ -171,13 +345,7 @@ function readInboxFile(filePath: string): InboxFile {
     )
   }
 
-  const stat = fs.statSync(filePath)
-  if (!stat.isFile()) throw new Error(`${fileName} is not a regular file`)
-  if (stat.size > MAX_FILE_BYTES) {
-    throw new Error(`${fileName} exceeds the ${MAX_FILE_BYTES}-byte ingestion limit`)
-  }
-
-  const source = fs.readFileSync(filePath)
+  const { data: source, mtime } = await inboxStorage.readFile(fileName, username)
   if (source.byteLength > MAX_FILE_BYTES) {
     throw new Error(`${fileName} exceeds the ${MAX_FILE_BYTES}-byte ingestion limit`)
   }
@@ -204,7 +372,7 @@ function readInboxFile(filePath: string): InboxFile {
     contentHash: hashBuffer(content),
     sourceHash: hashBuffer(source),
     bytes: source.byteLength,
-    timestamp: stat.mtime.toISOString(),
+    timestamp: mtime.toISOString(),
   }
 }
 
@@ -232,22 +400,6 @@ function archiveName(fileName: string, sourceHash: string): string {
   return `${stem}.${sourceHash.slice(0, 12)}${extension}`
 }
 
-function archiveSourceFile(source: string, destination: string, sourceHash: string): void {
-  const currentHash = hashBuffer(fs.readFileSync(source))
-  if (currentHash !== sourceHash) {
-    throw new Error(`${path.basename(source)} changed while it was being ingested`)
-  }
-  if (!fs.existsSync(destination)) {
-    fs.renameSync(source, destination)
-    return
-  }
-  const existingHash = hashBuffer(fs.readFileSync(destination))
-  if (existingHash !== sourceHash) {
-    throw new Error(`Archive collision at ${path.basename(destination)}`)
-  }
-  fs.unlinkSync(source)
-}
-
 function failedFile(file: string, error: unknown, partial: Partial<IngestedFileOutcome> = {}): IngestedFileOutcome {
   return {
     file,
@@ -261,15 +413,13 @@ function failedFile(file: string, error: unknown, partial: Partial<IngestedFileO
 }
 
 async function ingestFile(
-  filePath: string,
-  paths: InboxPaths,
-  options: Pick<IngestorOptions, 'maxChars' | 'signal'> = {},
+  fileName: string,
+  options: Pick<IngestorOptions, 'username' | 'maxChars' | 'signal'> = {},
   dependencies: IngestorDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<IngestedFileOutcome> {
-  const fileName = path.basename(filePath)
   let source: InboxFile
   try {
-    source = readInboxFile(filePath)
+    source = await readInboxFile(fileName, options.username, dependencies.inboxStorage)
   } catch (error) {
     return failedFile(fileName, error)
   }
@@ -296,6 +446,7 @@ async function ingestFile(
     const key = idempotencyKey(fileName, source.contentHash, index, chunks.length)
     try {
       const capture = dependencies.captureEvent(chunks[index], {
+        ...(options.username ? { username: options.username } : {}),
         type: 'observation',
         timestamp: source.timestamp,
         idempotencyKey: key,
@@ -351,16 +502,23 @@ async function ingestFile(
     }
   }
 
-  const archiveDir = path.join(paths.archive, dependencies.now().toISOString().slice(0, 10))
-  const destination = path.join(archiveDir, archiveName(fileName, source.sourceHash))
+  const archiveRelativePath = path.posix.join(
+    '_archive',
+    dependencies.now().toISOString().slice(0, 10),
+    archiveName(fileName, source.sourceHash),
+  )
   try {
-    fs.mkdirSync(archiveDir, { recursive: true })
-    dependencies.archiveFile(filePath, destination, source.sourceHash)
+    await dependencies.inboxStorage.archiveFile(
+      fileName,
+      archiveRelativePath,
+      source.sourceHash,
+      options.username,
+    )
     dependencies.recordAction({
       skill: 'ingestor:archive',
       inputs: { source: fileName, sourceHash: source.sourceHash },
       success: true,
-      output: { archivePath: destination, chunks: chunks.length },
+      output: { archivePath: archiveRelativePath, chunks: chunks.length },
     })
   } catch (error) {
     dependencies.recordAction({
@@ -382,33 +540,50 @@ async function ingestFile(
     status: 'processed',
     bytes: source.bytes,
     contentHash: source.contentHash,
-    archivePath: path.relative(paths.inbox, destination),
+    archivePath: archiveRelativePath,
     chunks: outcomes,
     warnings,
   }
 }
 
 export async function processInbox(
-  options: Pick<IngestorOptions, 'limit' | 'maxChars' | 'signal'> = {},
+  options: Pick<IngestorOptions, 'username' | 'limit' | 'maxChars' | 'signal'> = {},
   dependencies: IngestorDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<IngestorResult> {
   const limit = positiveInteger(options.limit, 'limit', MAX_FILES_PER_RUN)
   const maxChars = positiveInteger(options.maxChars, 'maxChars', MAX_CHUNK_CHARS) ?? DEFAULT_CHUNK_CHARS
-  const paths = dependencies.resolveInboxPaths()
-  fs.mkdirSync(paths.inbox, { recursive: true })
-  fs.mkdirSync(paths.archive, { recursive: true })
+  const result = emptyResult(options.username)
+  if (options.signal?.aborted) {
+    const reason = options.signal.reason instanceof Error
+      ? options.signal.reason.message
+      : 'Ingestion cancelled'
+    result.errors.push(reason)
+    return result
+  }
 
-  const discovered = fs.readdirSync(paths.inbox, { withFileTypes: true })
-    .filter(entry => entry.isFile())
-    .map(entry => path.join(paths.inbox, entry.name))
-    .sort((left, right) => left.localeCompare(right))
+  dependencies.inboxStorage.assertReady(options.username)
+  const discovered = await dependencies.inboxStorage.listFiles(options.username)
   const files = limit === undefined ? discovered : discovered.slice(0, limit)
-  const result = emptyResult()
   result.filesDiscovered = discovered.length
 
-  for (const file of files) {
-    const outcome = await ingestFile(file, paths, { maxChars, signal: options.signal }, dependencies)
+  const cancellationErrors: string[] = []
+  for (const fileName of files) {
+    if (options.signal?.aborted) {
+      const reason = options.signal.reason instanceof Error
+        ? options.signal.reason.message
+        : 'Ingestion cancelled'
+      cancellationErrors.push(reason)
+      break
+    }
+    const outcome = await ingestFile(
+      fileName,
+      { username: options.username, maxChars, signal: options.signal },
+      dependencies,
+    )
     result.outcomes.push(outcome)
+    if (options.signal?.aborted) {
+      break
+    }
   }
 
   result.filesProcessed = result.outcomes.filter(outcome => outcome.status === 'processed').length
@@ -417,8 +592,9 @@ export async function processInbox(
     .filter(outcome => outcome.status === 'created').length
   result.chunksDeduplicated = result.outcomes.flatMap(outcome => outcome.chunks)
     .filter(outcome => outcome.status === 'deduplicated').length
-  result.errors = result.outcomes.flatMap(outcome => outcome.error ? [`${outcome.file}: ${outcome.error}`] : [])
-  result.success = result.filesFailed === 0
+  const outcomeErrors = result.outcomes.flatMap(outcome => outcome.error ? [`${outcome.file}: ${outcome.error}`] : [])
+  result.errors = [...outcomeErrors, ...cancellationErrors]
+  result.success = result.filesFailed === 0 && cancellationErrors.length === 0
   return result
 }
 
@@ -428,8 +604,14 @@ export async function runIngestor(options: IngestorOptions = {}): Promise<Ingest
   try {
     positiveInteger(options.limit, 'limit', MAX_FILES_PER_RUN)
     positiveInteger(options.maxChars, 'maxChars', MAX_CHUNK_CHARS)
-    target = getTargetUser({ username: options.username })
+    if (options.username !== undefined && !options.username.trim()) {
+      throw new Error('Ingestor requires a non-empty authenticated profile username')
+    }
+    target = getTargetUser({ username: options.username?.trim() })
     if (!target) throw new Error('Ingestor requires an explicit or active authenticated profile')
+    if (target.role === 'guest' || target.username.trim().toLowerCase() === 'guest') {
+      throw new Error('Guest profiles cannot run inbox ingestion')
+    }
   } catch (error) {
     result.errors.push(error instanceof Error ? error.message : String(error))
     return result
@@ -449,7 +631,7 @@ export async function runIngestor(options: IngestorOptions = {}): Promise<Ingest
     })
     const processed = await withUserContext(
       { userId: target.userId, username: target.username, role: target.role },
-      () => processInbox(options),
+      () => processInbox({ ...options, username: target.username }),
     )
     processed.username = target.username
     audit({
@@ -486,8 +668,12 @@ export async function runIngestor(options: IngestorOptions = {}): Promise<Ingest
 export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentResult> {
   const startedAt = Date.now()
   try {
+    const username = typeof ctx.username === 'string' ? ctx.username.trim() : ''
+    if (!username || username === 'anonymous' || username.toLowerCase() === 'guest') {
+      throw new Error('Ingestor requires an explicit non-empty authenticated username')
+    }
     const parsed = parseIngestorOptions(input.args, input.options)
-    const result = await runIngestor({ ...parsed, username: ctx.username, signal: ctx.signal })
+    const result = await runIngestor({ ...parsed, username, signal: ctx.signal })
     return {
       success: result.success,
       data: result,

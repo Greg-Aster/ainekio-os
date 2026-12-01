@@ -26,7 +26,7 @@ const { listAllDesires, saveDesire, saveGeneratorScratchpad } = await import('..
 const { acquireLock, profileMemoryResetLockName, isLocked } = await import('../../locks.js')
 const { persistQueueState, loadQueueState } = await import('../../queue/queue-persister.js')
 const { initializeEncryption, lockProfile } = await import('../../encryption.js')
-const { createTTSDeliveryQueueStore, getTTSQueuePath, getFallbackTTSQueuePath } = await import('../../tts/delivery-queue.js')
+const { createTTSDeliveryQueueStore, getTTSQueuePath } = await import('../../tts/delivery-queue.js')
 
 after(() => { mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }) })
 function put(relative: string, content = 'synthetic sentinel') {
@@ -43,6 +43,7 @@ function fixture(username = 'reset-owner') {
   const prefix = `profiles/${username}/`
   const erased = ['memory/episodic/example.json', 'memory/curated/conversations/example.json',
     'memory/index/example.json', 'memory/semantic/example.json', 'memory/audio/transcripts/example.txt',
+    'state/memory-metrics.json',
     'state/recent-tools/example.jsonl', 'state/response-buffers/example.json', 'state/response-buffers/archive/example.json',
     'state/conversation-buffer-inner.json.corrupted-old',
     'logs/audit/example.ndjson', 'out/chat/example.json',
@@ -53,7 +54,7 @@ function fixture(username = 'reset-owner') {
     'persona/desires/reviews/legacy.json', 'persona/desires/migration-backups/old/desire.json',
     'persona/desires/generator-scratchpad.json', 'persona/desires/metrics/agency-stats.json']
   const kept = ['memory/tasks/task.json', 'memory/projects/project.json', 'memory/README.md',
-    'memory/schema.json', 'persona/core.json', 'persona/desires/config.json', 'persona/desires/config.json.enc', 'etc/models.json', 'etc/training.json',
+    'memory/README.md.enc', 'memory/schema.json', 'memory/schema.json.enc', 'persona/core.json', 'persona/desires/config.json', 'persona/desires/config.json.enc', 'etc/models.json', 'etc/training.json',
     'out/adapters/model/adapter_model.safetensors', 'state/robot-status.json']
   for (const relative of [...erased, ...kept]) put(prefix + relative)
   for (const [id, relative] of [['old-desire', 'folders/old-desire/manifest.json'], ['legacy', 'pending/legacy.json'], ['nested-legacy', 'desires/pending/nested-legacy.json']]) {
@@ -254,28 +255,25 @@ test('confirmed reset closes inactive workflows through Work Coordinator even wh
   assert.equal((await handleResetFactory(request(username), dependencies)).status, 200)
 })
 
-test('reset removes speech text from both stores and advances interruption and generation fences', async () => {
+test('reset removes speech text from the delivery queue and advances interruption and generation fences', async () => {
   fixture()
   const speech = createTTSDeliveryQueueStore('reset-owner')
   const item = speech.enqueue('synthetic old speech', 'conversation', undefined, undefined, { id: 'old-speech', createdAt: Date.now() })!
   const claimed = speech.claimNext('fixture-browser').item!
   const previous = speech.readQueue()
   assert.ok(previous.admissions?.[item.id])
-  const fallback = getFallbackTTSQueuePath('reset-owner')
-  fs.mkdirSync(path.dirname(fallback), { recursive: true })
-  fs.writeFileSync(fallback, JSON.stringify({ ...previous, generation: 30, interruptionRevision: 20 }))
-  fs.writeFileSync(getTTSQueuePath('reset-owner') + '.corrupted-old', 'synthetic old speech backup')
+  const queueFile = getTTSQueuePath('reset-owner')
+  fs.writeFileSync(queueFile, JSON.stringify({ ...previous, generation: 30, interruptionRevision: 20 }))
+  fs.writeFileSync(queueFile + '.corrupted-old', 'synthetic old speech backup')
   assert.equal((await handleResetFactory(request(), deps())).status, 200)
-  for (const file of [getTTSQueuePath('reset-owner'), fallback]) {
-    const next = JSON.parse(fs.readFileSync(file, 'utf8'))
-    assert.deepEqual(next.items, [])
-    assert.deepEqual(next.failed, [])
-    assert.equal(Object.keys(next.admissions ?? {}).length, 0)
-    assert.equal(next.generation, 31)
-    assert.equal(next.interruptionRevision, 21)
-    assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /synthetic old speech/)
-  }
-  assert.equal(fs.existsSync(getTTSQueuePath('reset-owner') + '.corrupted-old'), false)
+  const next = JSON.parse(fs.readFileSync(queueFile, 'utf8'))
+  assert.deepEqual(next.items, [])
+  assert.deepEqual(next.failed, [])
+  assert.equal(Object.keys(next.admissions ?? {}).length, 0)
+  assert.equal(next.generation, 31)
+  assert.equal(next.interruptionRevision, 21)
+  assert.doesNotMatch(fs.readFileSync(queueFile, 'utf8'), /synthetic old speech/)
+  assert.equal(fs.existsSync(queueFile + '.corrupted-old'), false)
   assert.equal(speech.updateDelivery(item.id, claimed.leaseToken, 'complete').accepted, false)
   assert.equal(speech.enqueue('late old synthesis', 'conversation', undefined, previous.generation), null)
 })

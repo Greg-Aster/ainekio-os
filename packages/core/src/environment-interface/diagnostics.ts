@@ -101,10 +101,36 @@ export function recordEnvironmentBodyConnections(value: unknown): EnvironmentBri
     || typeof item.connected !== 'boolean' || typeof item.active !== 'boolean')) {
     throw new Error('Invalid bridge connection availability');
   }
-  connections = value.map(item => ({ endpoint: item.endpoint, adapterConnected: item.adapterConnected === true,
+  const previous = connections;
+  const next: EnvironmentBodyConnection[] = value.map(item => ({ endpoint: item.endpoint, adapterConnected: item.adapterConnected === true,
     connected: item.connected, active: item.active, ready: item.ready === true,
     ...Object.fromEntries(['sessionId', 'gatewayInstance', 'robotId', 'error']
       .filter(key => typeof item[key] === 'string').map(key => [key, item[key]])) }));
+  const activeSessionIds = new Set(
+    next
+      .filter(item => (item.connected || item.adapterConnected) && typeof item.sessionId === 'string' && item.sessionId.trim())
+      .map(item => item.sessionId!.trim()),
+  );
+  const nextByEndpoint = new Map(next.map(item => [item.endpoint, item]));
+  const staleSessionIds = new Set<string>();
+  for (const prior of previous) {
+    const priorId = prior.sessionId?.trim();
+    if (!priorId || activeSessionIds.has(priorId)) continue;
+    const replacement = nextByEndpoint.get(prior.endpoint);
+    if (!replacement || replacement.sessionId?.trim() !== priorId || (!replacement.connected && !replacement.adapterConnected)) {
+      staleSessionIds.add(priorId);
+    }
+  }
+  for (const current of next) {
+    const currentId = current.sessionId?.trim();
+    if (currentId && !current.connected && !current.adapterConnected && !activeSessionIds.has(currentId)) {
+      staleSessionIds.add(currentId);
+    }
+  }
+  connections = next;
+  for (const sessionId of staleSessionIds) {
+    clearDiagnosticMediaWithoutNotify(sessionId);
+  }
   notify();
   return getEnvironmentBridgeDiagnosticsSnapshot();
 }
@@ -381,6 +407,38 @@ export function storeEnvironmentBridgeDiagnosticAudio(
   sessions.set(sessionId, { ...current, updatedAt: timestamp, latestAudio });
   notify();
   return latestAudio;
+}
+
+function clearDiagnosticMediaWithoutNotify(sessionId: string): boolean {
+  const trimmed = sessionId.trim();
+  if (!trimmed) return false;
+  let changed = media.delete(trimmed);
+  const current = sessions.get(trimmed);
+  if (current && (current.latestImage?.available || current.latestAudio?.available)) {
+    sessions.set(trimmed, {
+      ...current,
+      ...(current.latestImage ? { latestImage: { ...current.latestImage, available: false } } : {}),
+      ...(current.latestAudio ? { latestAudio: { ...current.latestAudio, available: false } } : {}),
+    });
+    changed = true;
+  }
+  return changed;
+}
+
+export function clearEnvironmentBridgeDiagnosticMedia(sessionId: string): void {
+  if (clearDiagnosticMediaWithoutNotify(sessionId)) {
+    notify();
+  }
+}
+
+export function evictEnvironmentBridgeDiagnosticSession(sessionId: string): void {
+  const trimmed = sessionId.trim();
+  if (!trimmed) return;
+  const removedMedia = media.delete(trimmed);
+  const removedSession = sessions.delete(trimmed);
+  if (removedMedia || removedSession) {
+    notify();
+  }
 }
 
 export function getEnvironmentBridgeDiagnosticMedia(

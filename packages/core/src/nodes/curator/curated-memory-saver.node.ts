@@ -25,8 +25,9 @@ const execute: NodeExecutor = async (inputs, context, _properties) => {
   // Inputs are keyed by targetHandle name from graph edges, not array index
   const curatedResults = inputs.curatedMemories?.curatedMemories || inputs.curatedMemories || inputs[0]?.curatedMemories || [];
 
-  if (!context.userId) {
-    throw new Error('Curator requires a userId to save curated memories');
+  const username = context.username || context.userId;
+  if (!username) {
+    throw new Error('Curator requires a username or userId to save curated memories');
   }
 
   if (!curatedResults || curatedResults.length === 0) {
@@ -38,7 +39,7 @@ const execute: NodeExecutor = async (inputs, context, _properties) => {
     };
   }
 
-  const saved = saveCuratedResults(curatedResults as CuratorItemResult[], context.userId);
+  const saved = saveCuratedResults(curatedResults as CuratorItemResult[], username);
   return {
     success: true,
     curatedMemories: curatedResults,

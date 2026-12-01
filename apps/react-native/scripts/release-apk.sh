@@ -93,12 +93,22 @@ METAHUMAN_MOBILE_BUILD_VARIANT=release \
 [ -f "$APK_SOURCE" ] || { echo "Error: signed APK not found at $APK_SOURCE"; exit 1; }
 
 APK_VERSIONED="$RELEASES_DIR/metahuman-$NEW_VERSION.apk"
-cp "$APK_SOURCE" "$APK_VERSIONED"
+TEMP_APK_FILE=""
+TEMP_VERSION_FILE=""
+cleanup_temp_files() {
+    rm -f "${TEMP_APK_FILE:-}" "${TEMP_VERSION_FILE:-}"
+}
+trap cleanup_temp_files EXIT
 
-APK_SIZE_BYTES="$(stat -c%s "$APK_VERSIONED")"
-APK_CHECKSUM="$(sha256sum "$APK_VERSIONED" | awk '{print $1}')"
+TEMP_APK_FILE="$(mktemp "$RELEASES_DIR/.apk.tmp.XXXXXX")"
+cp "$APK_SOURCE" "$TEMP_APK_FILE"
+chmod 0644 "$TEMP_APK_FILE"
+APK_SIZE_BYTES="$(stat -c%s "$TEMP_APK_FILE")"
+APK_CHECKSUM="$(sha256sum "$TEMP_APK_FILE" | awk '{print $1}')"
+mv -f "$TEMP_APK_FILE" "$APK_VERSIONED"
+TEMP_APK_FILE=""
+
 TEMP_VERSION_FILE="$(mktemp "$RELEASES_DIR/.version.XXXXXX")"
-trap 'rm -f "$TEMP_VERSION_FILE"' EXIT
 jq -n \
     --arg version "$NEW_VERSION" \
     --argjson versionCode "$NEW_VERSION_CODE" \
@@ -115,7 +125,9 @@ jq -n \
         fileSize: $fileSize,
         checksum: $checksum
     }' > "$TEMP_VERSION_FILE"
-mv "$TEMP_VERSION_FILE" "$VERSION_FILE"
+chmod 0644 "$TEMP_VERSION_FILE"
+mv -f "$TEMP_VERSION_FILE" "$VERSION_FILE"
+TEMP_VERSION_FILE=""
 trap - EXIT
 
 echo "Published signed APK v$NEW_VERSION (code $NEW_VERSION_CODE)."

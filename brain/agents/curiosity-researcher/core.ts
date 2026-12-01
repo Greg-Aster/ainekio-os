@@ -258,17 +258,6 @@ async function captureResearchLearning(record: PreparedCuriosityResearch, userna
   )
   const memory = receipt.memoryResults[0]
   if (!memory?.filePath) throw new Error(`Memory capture returned no durable result for ${record.questionId}`)
-  if (!memory.deduplicated) {
-    const { deliverTTSOutput } = await import('@metahuman/core')
-    await deliverTTSOutput({
-      username,
-      text: `${record.question} ${record.summary}`,
-      mode: 'inner',
-      source: 'curiosity-researcher',
-    }).catch(error => {
-      console.warn(`${LOG_PREFIX} Inner TTS delivery skipped:`, error instanceof Error ? error.message : String(error))
-    })
-  }
   return memory
 }
 

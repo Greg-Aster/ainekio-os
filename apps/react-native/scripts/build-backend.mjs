@@ -9,7 +9,6 @@ const scriptDirectory = path.dirname(fileURLToPath(import.meta.url))
 const mobileDirectory = path.dirname(scriptDirectory)
 const repositoryRoot = path.resolve(mobileDirectory, '../..')
 const coreDirectory = path.join(repositoryRoot, 'packages/core')
-const brainDirectory = path.join(repositoryRoot, 'brain')
 const nodeProjectDirectory = process.env.METAHUMAN_MOBILE_NODE_PROJECT
   ? path.resolve(process.env.METAHUMAN_MOBILE_NODE_PROJECT)
   : path.join(mobileDirectory, 'nodejs-assets/nodejs-project')
@@ -19,7 +18,7 @@ const configOutputDirectory = path.join(nodeProjectDirectory, 'etc')
 const importMetaUrlPlugin = {
   name: 'import-meta-url',
   setup(build) {
-    build.onLoad({ filter: /\.[jt]sx?$/ }, async args => {
+    build.onLoad({ filter: /\.[jt]sx?$/, namespace: 'file' }, async args => {
       const contents = await fs.promises.readFile(args.path, 'utf8')
       if (!contents.includes('import.meta.url')) return null
 
@@ -40,9 +39,21 @@ const importMetaUrlPlugin = {
   },
 }
 
-async function buildBundle(label, entryPoint, outputFile) {
+async function buildUnifiedBackend(outputFile) {
+  const entrypointContents = [
+    `export { handleHttpRequest, buildUnifiedRequest, parseCookies, resolveUserFromCookie } from './packages/core/src/api/adapters/http.ts'`,
+    `export { isHostAllowed, isOriginAllowed, isMutatingMethod, getExposureMode } from './packages/core/src/api/request-boundary.ts'`,
+    `export { listRoutes } from './packages/core/src/api/router.ts'`,
+    `export { initializeMobileAgents, stopMobileAgents } from './brain/mobile-handlers.ts'`,
+  ].join('\n')
+
   await esbuild.build({
-    entryPoints: [entryPoint],
+    stdin: {
+      contents: entrypointContents,
+      resolveDir: repositoryRoot,
+      sourcefile: 'mobile-backend-entry.ts',
+      loader: 'ts',
+    },
     bundle: true,
     platform: 'node',
     target: 'node18',
@@ -57,7 +68,7 @@ async function buildBundle(label, entryPoint, outputFile) {
     logLevel: 'warning',
   })
   const sizeKiB = fs.statSync(outputFile).size / 1024
-  console.log(`[mobile-backend] ${label}: ${sizeKiB.toFixed(1)} KiB`)
+  console.log(`[mobile-backend] unified backend: ${sizeKiB.toFixed(1)} KiB`)
 }
 
 function copyJsonFiles(sourceDirectory, destinationDirectory) {
@@ -95,16 +106,7 @@ async function main() {
   fs.rmSync(outputDirectory, { recursive: true, force: true })
   fs.mkdirSync(outputDirectory, { recursive: true })
 
-  await buildBundle(
-    'agent handlers',
-    path.join(brainDirectory, 'mobile-handlers.ts'),
-    path.join(outputDirectory, 'handlers.js'),
-  )
-  await buildBundle(
-    'HTTP adapter',
-    path.join(coreDirectory, 'src/api/adapters/http.ts'),
-    path.join(outputDirectory, 'http-adapter.js'),
-  )
+  await buildUnifiedBackend(path.join(outputDirectory, 'http-adapter.js'))
   syncConfigAssets()
 }
 

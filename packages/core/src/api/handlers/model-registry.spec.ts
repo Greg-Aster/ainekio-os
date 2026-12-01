@@ -16,8 +16,7 @@ import { MODEL_ROLE_OPTIONS, isModelRole } from '../../model-roles.js'
 test('all configurable model nodes expose the same saved roles as the sidebar', () => {
   const modelNodes = getAllSchemas().filter(schema => isModelRole(schema.properties?.role))
   assert(modelNodes.some(schema => schema.id === 'orchestrator_llm'))
-  assert(modelNodes.some(schema => schema.id === 'persona_llm'))
-  assert(modelNodes.some(schema => schema.id === 'environment_task_planner'))
+  assert(modelNodes.some(schema => schema.id === 'model_router'))
   for (const schema of modelNodes) {
     assert.deepEqual(schema.propertySchemas?.role?.options, [...MODEL_ROLE_OPTIONS], schema.id)
     assert.equal(schema.propertySchemas?.role?.type, 'select', schema.id)

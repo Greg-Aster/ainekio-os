@@ -11,16 +11,16 @@ import {
   cognitiveGraphPath,
   getFirstFailedNode,
   getTargetUser,
+  isDurableExecutionCompleted,
   loadGraphFile,
   loadPersonaCore,
   loadPsychoanalyzerConfig,
+  readPersonaInsights,
   requireGraphNodeOutput,
   runGraph,
   savePersonaCore,
   scanEpisodicMemoryRecords,
-  storageClient,
   validatePersonaLearningProposal,
-  validatePsychoanalyzerConfig,
   withUserContext,
   type AppliedPersonaLearningChange,
   type CachedGraphEntry,
@@ -33,10 +33,7 @@ import {
 
 export type { PsychoanalyzerConfig }
 
-const EXECUTION_STATE_VERSION = '1.0.0'
 const ANALYSIS_ALGORITHM_VERSION = 'psychoanalyzer-v3'
-const MAX_EXECUTION_STATE_BYTES = 2 * 1024 * 1024
-const MAX_RECEIPTS = 100
 const PSYCHOANALYZER_GRAPH_FILE = 'psychoanalyzer.json'
 const psychoanalyzerGraphCache: Record<string, CachedGraphEntry | null> = {}
 
@@ -61,7 +58,6 @@ export interface UserPsychoanalyzerStats {
   confidence: number
   changesApplied: number
   changesRejected: number
-  resumed?: boolean
   skipped?: boolean
   skipReason?: string
 }
@@ -79,26 +75,13 @@ export interface PsychoanalyzerTarget {
   role: string
 }
 
-interface PsychoanalyzerExecutionReceipt {
-  runId: string
-  status: 'prepared' | 'completed'
+export interface PsychoanalyzerInsightContext {
+  sessionId: string
   preparedAt: string
-  updatedAt: string
-  sourceInputDigest: string
-  completionInputDigest: string
-  sourcePersonaDigest: string
-  completionPersonaDigest: string
-  memoryIds: string[]
-  config: PsychoanalyzerConfig
-  proposal: PersonaLearningProposal
-  appliedIndexes: number[]
-  rejected: Array<{ index: number; reason: string }>
+  memoriesAnalyzed: number
+  confidence: number
   archiveFilename?: string
-}
-
-export interface PsychoanalyzerExecutionState {
-  version: typeof EXECUTION_STATE_VERSION
-  receipts: PsychoanalyzerExecutionReceipt[]
+  config: PsychoanalyzerConfig
 }
 
 export interface PsychoanalyzerExecutionDependencies {
@@ -114,13 +97,13 @@ export interface PsychoanalyzerExecutionDependencies {
     signal?: AbortSignal,
   ) => Promise<PsychoanalyzerMemory[]>
   loadPersona: () => PersonaCore
-  loadExecutionState: (username: string) => Promise<PsychoanalyzerExecutionState>
-  saveExecutionState: (username: string, state: PsychoanalyzerExecutionState) => Promise<void>
+  hasCompletedReview: (username: string, inputDigest: string) => Promise<boolean>
   analyze: (
     memories: PsychoanalyzerMemory[],
     persona: PersonaCore,
     config: PsychoanalyzerConfig,
     signal?: AbortSignal,
+    executionId?: string,
   ) => Promise<PersonaLearningProposal>
   apply: (
     persona: PersonaCore,
@@ -132,7 +115,7 @@ export interface PsychoanalyzerExecutionDependencies {
   savePersona: (persona: PersonaCore, updatedAt: Date) => void
   persistInsights: (
     username: string,
-    receipt: PsychoanalyzerExecutionReceipt,
+    context: PsychoanalyzerInsightContext,
     applied: AppliedPersonaLearningChange[],
   ) => void | Promise<void>
 }
@@ -141,15 +124,6 @@ function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw signal.reason instanceof Error ? signal.reason : new Error('Psychoanalyzer run cancelled')
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
-
-function requireString(value: unknown, label: string): string {
-  if (typeof value !== 'string' || value.length === 0) throw new Error(`${label} must be a non-empty string`)
-  return value
 }
 
 function extractUserContent(content: string): string {
@@ -268,10 +242,6 @@ function hashJson(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
-function computePersonaDigest(persona: PersonaCore): string {
-  return hashJson(learnablePersona(persona))
-}
-
 function analysisConfig(config: PsychoanalyzerConfig): Record<string, unknown> {
   return {
     memorySelection: config.memorySelection,
@@ -281,7 +251,7 @@ function analysisConfig(config: PsychoanalyzerConfig): Record<string, unknown> {
   }
 }
 
-function computeInputDigest(
+export function computePsychoanalyzerInputDigest(
   memories: PsychoanalyzerMemory[],
   persona: PersonaCore,
   config: PsychoanalyzerConfig,
@@ -295,11 +265,16 @@ function computeInputDigest(
   })
 }
 
+export function psychoanalyzerRunIdForDigest(inputDigest: string): string {
+  return `psych-${inputDigest.slice(0, 24)}`
+}
+
 export async function analyzePersonaEvidence(
   memories: PsychoanalyzerMemory[],
   persona: PersonaCore,
   config: PsychoanalyzerConfig,
   signal?: AbortSignal,
+  executionId?: string,
 ): Promise<PersonaLearningProposal> {
   throwIfAborted(signal)
   const target = getTargetUser()
@@ -312,6 +287,7 @@ export async function analyzePersonaEvidence(
   if (!loaded) throw new Error(`Psychoanalyzer graph ${PSYCHOANALYZER_GRAPH_FILE} could not be loaded`)
   const graphState = await runGraph({
     graph: loaded.graph,
+    ...(executionId ? { executionId } : {}),
     signal,
     context: {
       username: target.username,
@@ -339,271 +315,39 @@ function formatChangeValue(change: AppliedPersonaLearningChange): string {
 
 async function persistInsights(
   username: string,
-  receipt: PsychoanalyzerExecutionReceipt,
+  context: PsychoanalyzerInsightContext,
   applied: AppliedPersonaLearningChange[],
 ): Promise<void> {
-  if (!receipt.config.insights.enabled || applied.length === 0) return
+  if (!context.config.insights.enabled || applied.length === 0) return
   const entries: PersonaInsightEntry[] = applied.map(change => ({
-    timestamp: receipt.preparedAt,
+    timestamp: context.preparedAt,
     type: change.operation === 'add' ? 'addition' : change.operation === 'remove' ? 'removal' : 'update',
     category: change.path.split('.')[0],
     section: change.path,
     items: [formatChangeValue(change)],
-    memoriesAnalyzed: receipt.memoryIds.length,
-    confidence: receipt.proposal.confidence,
+    memoriesAnalyzed: context.memoriesAnalyzed,
+    confidence: context.confidence,
     reasoning: change.reason,
-    archiveCompared: receipt.archiveFilename,
-    sessionId: receipt.runId,
+    archiveCompared: context.archiveFilename,
+    sessionId: context.sessionId,
   }))
 
   await appendPersonaInsights(
     username,
     entries,
-    receipt.config.insights.maxEntries,
-    receipt.preparedAt,
+    context.config.insights.maxEntries,
+    context.preparedAt,
   )
 }
 
-function executionStateRequest(username: string) {
-  return {
-    username,
-    category: 'state' as const,
-    subcategory: 'psychoanalyzer',
-    relativePath: 'executions.json',
-  }
-}
-
-function parseReceipt(value: unknown, index: number): PsychoanalyzerExecutionReceipt {
-  if (!isRecord(value)) throw new Error(`Psychoanalyzer receipt ${index} must be an object`)
-  if (value.status !== 'prepared' && value.status !== 'completed') {
-    throw new Error(`Psychoanalyzer receipt ${index} has an invalid status`)
-  }
-  if (!Array.isArray(value.memoryIds)
-    || value.memoryIds.length === 0
-    || value.memoryIds.some(id => typeof id !== 'string' || id.length === 0)
-    || new Set(value.memoryIds).size !== value.memoryIds.length) {
-    throw new Error(`Psychoanalyzer receipt ${index} has invalid memoryIds`)
-  }
-  const config = validatePsychoanalyzerConfig(value.config)
-  const proposal = validatePersonaLearningProposal(value.proposal, new Set(value.memoryIds as string[]))
-  if (!Array.isArray(value.appliedIndexes)
-    || value.appliedIndexes.some(item => !Number.isInteger(item) || (item as number) < 0 || (item as number) >= proposal.changes.length)
-    || new Set(value.appliedIndexes).size !== value.appliedIndexes.length) {
-    throw new Error(`Psychoanalyzer receipt ${index} has invalid appliedIndexes`)
-  }
-  if (!Array.isArray(value.rejected)) {
-    throw new Error(`Psychoanalyzer receipt ${index} has invalid rejected outcomes`)
-  }
-  const rejected = value.rejected.map((item, rejectedIndex) => {
-    if (!isRecord(item) || !Number.isInteger(item.index) || (item.index as number) < 0
-      || (item.index as number) >= proposal.changes.length || typeof item.reason !== 'string' || item.reason.length === 0) {
-      throw new Error(`Psychoanalyzer receipt ${index} rejected[${rejectedIndex}] is invalid`)
-    }
-    return { index: item.index as number, reason: item.reason }
-  })
-  const outcomeIndexes = [...value.appliedIndexes as number[], ...rejected.map(item => item.index)]
-  if (new Set(outcomeIndexes).size !== outcomeIndexes.length
-    || outcomeIndexes.length !== proposal.changes.length) {
-    throw new Error(`Psychoanalyzer receipt ${index} does not account for every proposed change`)
-  }
-
-  return {
-    runId: requireString(value.runId, `Psychoanalyzer receipt ${index}.runId`),
-    status: value.status,
-    preparedAt: requireString(value.preparedAt, `Psychoanalyzer receipt ${index}.preparedAt`),
-    updatedAt: requireString(value.updatedAt, `Psychoanalyzer receipt ${index}.updatedAt`),
-    sourceInputDigest: requireString(value.sourceInputDigest, `Psychoanalyzer receipt ${index}.sourceInputDigest`),
-    completionInputDigest: requireString(value.completionInputDigest, `Psychoanalyzer receipt ${index}.completionInputDigest`),
-    sourcePersonaDigest: requireString(value.sourcePersonaDigest, `Psychoanalyzer receipt ${index}.sourcePersonaDigest`),
-    completionPersonaDigest: requireString(value.completionPersonaDigest, `Psychoanalyzer receipt ${index}.completionPersonaDigest`),
-    memoryIds: value.memoryIds as string[],
-    config,
-    proposal,
-    appliedIndexes: value.appliedIndexes as number[],
-    rejected,
-    ...(value.archiveFilename === undefined
-      ? {}
-      : { archiveFilename: requireString(value.archiveFilename, `Psychoanalyzer receipt ${index}.archiveFilename`) }),
-  }
-}
-
-async function loadExecutionState(username: string): Promise<PsychoanalyzerExecutionState> {
-  const read = await storageClient.read({ ...executionStateRequest(username), encoding: 'utf8' })
-  if (!read.success) {
-    if (read.error?.startsWith('File not found:')) {
-      return { version: EXECUTION_STATE_VERSION, receipts: [] }
-    }
-    throw new Error(`Cannot read psychoanalyzer execution state: ${read.error ?? 'unknown storage error'}`)
-  }
-  const serialized = typeof read.data === 'string' ? read.data : read.data?.toString('utf8')
-  if (serialized === undefined) throw new Error('Psychoanalyzer execution state is empty')
-  if (Buffer.byteLength(serialized) > MAX_EXECUTION_STATE_BYTES) {
-    throw new Error(`Psychoanalyzer execution state exceeds ${MAX_EXECUTION_STATE_BYTES} bytes`)
-  }
-
-  let raw: unknown
-  try {
-    raw = JSON.parse(serialized)
-  } catch (error) {
-    throw new Error(`Cannot parse psychoanalyzer execution state: ${(error as Error).message}`)
-  }
-  if (!isRecord(raw) || raw.version !== EXECUTION_STATE_VERSION || !Array.isArray(raw.receipts)) {
-    throw new Error(`Psychoanalyzer execution state must use version ${EXECUTION_STATE_VERSION}`)
-  }
-  if (raw.receipts.length > MAX_RECEIPTS) {
-    throw new Error(`Psychoanalyzer execution state exceeds ${MAX_RECEIPTS} receipts`)
-  }
-  const receipts = raw.receipts.map(parseReceipt)
-  if (receipts.filter(receipt => receipt.status === 'prepared').length > 1) {
-    throw new Error('Psychoanalyzer execution state contains competing prepared runs')
-  }
-  return { version: EXECUTION_STATE_VERSION, receipts }
-}
-
-async function saveExecutionState(
-  username: string,
-  state: PsychoanalyzerExecutionState,
-): Promise<void> {
-  const prepared = state.receipts.filter(receipt => receipt.status === 'prepared')
-  if (prepared.length > 1) throw new Error('Cannot persist competing psychoanalyzer prepared runs')
-  const completed = state.receipts
-    .filter(receipt => receipt.status === 'completed')
-    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-    .slice(0, MAX_RECEIPTS - prepared.length)
-  let bounded: PsychoanalyzerExecutionState
-  let serialized: string
-  while (true) {
-    bounded = {
-      version: EXECUTION_STATE_VERSION,
-      receipts: [...prepared, ...completed],
-    }
-    serialized = JSON.stringify(bounded, null, 2)
-    if (Buffer.byteLength(serialized) <= MAX_EXECUTION_STATE_BYTES) break
-    if (completed.length === 0) break
-    completed.pop()
-  }
-  if (Buffer.byteLength(serialized) > MAX_EXECUTION_STATE_BYTES) {
-    throw new Error(`Psychoanalyzer execution state exceeds ${MAX_EXECUTION_STATE_BYTES} bytes`)
-  }
-  const write = await storageClient.write({
-    ...executionStateRequest(username),
-    data: serialized,
-    encoding: 'utf8',
-  })
-  if (!write.success) {
-    throw new Error(`Cannot persist psychoanalyzer execution state: ${write.error ?? 'unknown storage error'}`)
-  }
-}
-
-function archiveFilenameFor(timestamp: string): string {
-  return `core-${timestamp.replace(/[:.]/g, '-')}.json`
-}
-
-function appliedFromReceipt(receipt: PsychoanalyzerExecutionReceipt): AppliedPersonaLearningChange[] {
-  return receipt.appliedIndexes.map(index => ({ ...receipt.proposal.changes[index], index }))
-}
-
-function outcomesMatchReceipt(
-  result: PersonaLearningApplyResult,
-  receipt: PsychoanalyzerExecutionReceipt,
-): boolean {
-  return JSON.stringify(result.applied.map(change => change.index)) === JSON.stringify(receipt.appliedIndexes)
-    && JSON.stringify(result.rejected) === JSON.stringify(receipt.rejected)
-}
-
-function createPreparedReceipt(
-  memories: PsychoanalyzerMemory[],
-  persona: PersonaCore,
-  result: PersonaLearningApplyResult,
-  proposal: PersonaLearningProposal,
-  config: PsychoanalyzerConfig,
-  preparedAt: string,
-): PsychoanalyzerExecutionReceipt {
-  const sourceInputDigest = computeInputDigest(memories, persona, config)
-  const completionInputDigest = computeInputDigest(memories, result.persona, config)
-  return {
-    runId: `psych-${sourceInputDigest.slice(0, 24)}`,
-    status: 'prepared',
-    preparedAt,
-    updatedAt: preparedAt,
-    sourceInputDigest,
-    completionInputDigest,
-    sourcePersonaDigest: computePersonaDigest(persona),
-    completionPersonaDigest: computePersonaDigest(result.persona),
-    memoryIds: memories.map(memory => memory.id),
-    config,
-    proposal,
-    appliedIndexes: result.applied.map(change => change.index),
-    rejected: result.rejected,
-    ...(result.applied.length > 0 ? { archiveFilename: archiveFilenameFor(preparedAt) } : {}),
-  }
-}
-
-async function completePreparedReceipt(
-  username: string,
-  persona: PersonaCore,
-  receipt: PsychoanalyzerExecutionReceipt,
-  state: PsychoanalyzerExecutionState,
-  dependencies: PsychoanalyzerExecutionDependencies,
-  resumed: boolean,
-  signal?: AbortSignal,
-): Promise<UserPsychoanalyzerStats> {
-  const personaDigest = computePersonaDigest(persona)
-  let applied: AppliedPersonaLearningChange[]
-
-  if (personaDigest === receipt.sourcePersonaDigest) {
-    const result = dependencies.apply(
-      persona,
-      receipt.proposal,
-      receipt.config,
-      receipt.preparedAt,
-    )
-    if (!outcomesMatchReceipt(result, receipt)
-      || computePersonaDigest(result.persona) !== receipt.completionPersonaDigest) {
-      throw new Error(`Prepared psychoanalyzer run ${receipt.runId} is not deterministic`)
-    }
-    applied = result.applied
-    throwIfAborted(signal)
-    if (applied.length > 0) {
-      const appliedAt = new Date(receipt.preparedAt)
-      if (Number.isNaN(appliedAt.getTime())) throw new Error(`Prepared psychoanalyzer run ${receipt.runId} has an invalid timestamp`)
-      const archiveFilename = dependencies.archivePersona(persona, appliedAt)
-      if (archiveFilename !== receipt.archiveFilename) {
-        throw new Error(`Psychoanalyzer archive name does not match prepared run ${receipt.runId}`)
-      }
-      throwIfAborted(signal)
-      dependencies.savePersona(result.persona, appliedAt)
-    }
-  } else if (personaDigest === receipt.completionPersonaDigest) {
-    applied = appliedFromReceipt(receipt)
-  } else {
-    throw new Error(
-      `Prepared psychoanalyzer run ${receipt.runId} conflicts with the current persona; manual review is required`,
-    )
-  }
-
-  throwIfAborted(signal)
-  await dependencies.persistInsights(username, receipt, applied)
-  throwIfAborted(signal)
-
-  const completedAt = dependencies.now().toISOString()
-  const completedReceipt: PsychoanalyzerExecutionReceipt = {
-    ...receipt,
-    status: 'completed',
-    updatedAt: completedAt,
-  }
-  await dependencies.saveExecutionState(username, {
-    ...state,
-    receipts: state.receipts.map(candidate => candidate.runId === receipt.runId ? completedReceipt : candidate),
-  })
-
-  return {
-    memoriesAnalyzed: receipt.memoryIds.length,
-    confidence: receipt.proposal.confidence,
-    changesApplied: receipt.appliedIndexes.length,
-    changesRejected: receipt.rejected.length,
-    ...(resumed ? { resumed: true } : {}),
-  }
+async function hasCompletedReview(username: string, inputDigest: string): Promise<boolean> {
+  const shortDigest = inputDigest.slice(0, 24)
+  const runId = psychoanalyzerRunIdForDigest(inputDigest)
+  if (isDurableExecutionCompleted(username, runId)) return true
+  const insights = await readPersonaInsights(username)
+  return insights.entries.some(entry => entry.sessionId === runId
+    || entry.sessionId.startsWith(`${runId}:`)
+    || entry.sessionId.endsWith(`:${shortDigest}`))
 }
 
 const productionDependencies: PsychoanalyzerExecutionDependencies = {
@@ -618,8 +362,7 @@ const productionDependencies: PsychoanalyzerExecutionDependencies = {
   loadConfig,
   selectMemories: (username, config, now, signal) => selectMemories(config, { username, now, signal }),
   loadPersona: loadPersonaCore,
-  loadExecutionState,
-  saveExecutionState,
+  hasCompletedReview,
   analyze: analyzePersonaEvidence,
   apply: (persona, proposal, config, appliedAt) => applyPersonaLearningProposal(
     persona,
@@ -642,24 +385,6 @@ export async function executePsychoanalysis(
     const lock = dependencies.acquireRunLock(lockName)
     try {
       throwIfAborted(options.signal)
-      const [config, state] = await Promise.all([
-        dependencies.loadConfig(target.username),
-        dependencies.loadExecutionState(target.username),
-      ])
-      const persona = dependencies.loadPersona()
-      const prepared = state.receipts.find(receipt => receipt.status === 'prepared')
-      if (prepared) {
-        return completePreparedReceipt(
-          target.username,
-          persona,
-          prepared,
-          state,
-          dependencies,
-          true,
-          options.signal,
-        )
-      }
-
       if (!dependencies.isEnabled()) {
         return {
           memoriesAnalyzed: 0,
@@ -671,6 +396,8 @@ export async function executePsychoanalysis(
         }
       }
 
+      const config = await dependencies.loadConfig(target.username)
+      const persona = dependencies.loadPersona()
       const runStartedAt = dependencies.now()
       const memories = await dependencies.selectMemories(
         target.username,
@@ -690,9 +417,8 @@ export async function executePsychoanalysis(
         }
       }
 
-      const inputDigest = computeInputDigest(memories, persona, config)
-      if (state.receipts.some(receipt => receipt.status === 'completed'
-        && (receipt.sourceInputDigest === inputDigest || receipt.completionInputDigest === inputDigest))) {
+      const sourceInputDigest = computePsychoanalyzerInputDigest(memories, persona, config)
+      if (await dependencies.hasCompletedReview(target.username, sourceInputDigest)) {
         return {
           memoriesAnalyzed: memories.length,
           confidence: 0,
@@ -703,26 +429,44 @@ export async function executePsychoanalysis(
         }
       }
 
-      const proposal = await dependencies.analyze(memories, persona, config, options.signal)
-      throwIfAborted(options.signal)
-      const preparedAt = runStartedAt.toISOString()
-      const result = dependencies.apply(persona, proposal, config, preparedAt)
-      const receipt = createPreparedReceipt(memories, persona, result, proposal, config, preparedAt)
-      await dependencies.saveExecutionState(target.username, {
-        ...state,
-        receipts: [receipt, ...state.receipts],
-      })
+      const runId = psychoanalyzerRunIdForDigest(sourceInputDigest)
+      const proposal = await dependencies.analyze(memories, persona, config, options.signal, runId)
       throwIfAborted(options.signal)
 
-      return completePreparedReceipt(
+      const appliedAt = runStartedAt.toISOString()
+      const result = dependencies.apply(persona, proposal, config, appliedAt)
+      const completionInputDigest = computePsychoanalyzerInputDigest(memories, result.persona, config)
+      const sessionId = completionInputDigest === sourceInputDigest
+        ? runId
+        : `${runId}:${completionInputDigest.slice(0, 24)}`
+
+      let archiveFilename: string | undefined
+      if (result.applied.length > 0) {
+        archiveFilename = dependencies.archivePersona(persona, runStartedAt)
+        throwIfAborted(options.signal)
+        dependencies.savePersona(result.persona, runStartedAt)
+      }
+
+      throwIfAborted(options.signal)
+      await dependencies.persistInsights(
         target.username,
-        persona,
-        receipt,
-        { ...state, receipts: [receipt, ...state.receipts] },
-        dependencies,
-        false,
-        options.signal,
+        {
+          sessionId,
+          preparedAt: appliedAt,
+          memoriesAnalyzed: memories.length,
+          confidence: proposal.confidence,
+          archiveFilename,
+          config,
+        },
+        result.applied,
       )
+
+      return {
+        memoriesAnalyzed: memories.length,
+        confidence: proposal.confidence,
+        changesApplied: result.applied.length,
+        changesRejected: result.rejected.length,
+      }
     } finally {
       lock.release()
     }

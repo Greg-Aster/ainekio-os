@@ -90,7 +90,7 @@ test('tracked Desire Planner configuration satisfies the strict owner contract',
 
   assert.throws(
     () => parsePlannerConfig({ ...parsed, graph: { ...parsed.graph, planner: '../escape.json' } }),
-    /local planner and reviewer JSON filenames/,
+    /local planner JSON filename/,
   );
   assert.throws(
     () => parsePlannerConfig({ ...parsed, processing: { ...parsed.processing, batchSize: 0 } }),
@@ -127,7 +127,7 @@ test('planner consumes canonical capabilities and stable graph node contracts', 
   assert.doesNotMatch(source, /getCachedCatalog\(\)/);
   assert.doesNotMatch(source, /callLLM(?:Text)?\(/);
   assert.match(source, /evaluateDesirePlanningAdmission\(planResult\)/);
-  assert.match(source, /evaluateDesireReviewGraph\(reviewResult\)/);
+  assert.match(source, /evaluateDesireReviewGraph\(/);
   assert.doesNotMatch(source, /Full computer access/);
   assert.doesNotMatch(source, /planResult\.nodes\.get\('5'\)/);
   assert.doesNotMatch(source, /reviewResult\.nodes\.get\('7'\)/);
@@ -142,8 +142,13 @@ test('review retries resume only persisted reviewing plans', () => {
   assert.equal(isReviewResumeCandidate(desire('planning')), false);
 });
 
-test('planner and reviewer graph edges match registered named contracts', () => {
-  for (const filename of ['desire-planner.json', 'desire-reviewer.json']) {
+test('unified plan-and-review graph edges match registered named contracts', () => {
+  assert.equal(
+    fs.existsSync(path.join(ROOT, 'etc', 'cognitive-graphs', 'desire-reviewer.json')),
+    false,
+    'desire-reviewer.json is merged into desire-planner.json',
+  );
+  for (const filename of ['desire-planner.json']) {
     const graph = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc', 'cognitive-graphs', filename), 'utf8')) as {
       nodes: Array<{ id: string; data: { nodeType: string; properties?: Record<string, unknown> } }>;
       edges: Array<{ id: string; source: string; target: string; sourceHandle: string; targetHandle: string }>;

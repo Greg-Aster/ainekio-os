@@ -34,7 +34,6 @@ const {
   robotAutonomyControllerContextNode,
   robotGoalReviewContextNode,
 } = await import('./context-builder.node.js');
-const { robotAutonomyControllerParserNode } = await import('./autonomy-controller-parser.node.js');
 const { robotAutonomyTaskCatalogNode } = await import('./task-catalog.node.js');
 const { robotOperatorInputNode } = await import('./input.node.js');
 
@@ -273,8 +272,8 @@ test('configured Inner Buffer history does not fall back to conversation context
   assert.equal(result.loadedFromBuffer, false);
 });
 
-test('the configured History-to-Controller path keeps the latest user turn after autonomous replies', async () => {
-  const graph = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'), 'utf8'));
+test('the configured History-to-Environment path keeps recent user turns bounded cleanly', async () => {
+  const graph = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/cognitive-graphs/environment-mode.json'), 'utf8'));
   const historyProperties = graph.nodes.find((node: any) => node.id === 'conversation-history').data.properties;
   const user = { role: 'user', content: 'Keep track of this request while considering the results.' };
   const history = await ConversationHistoryNode.execute({}, {
@@ -546,8 +545,8 @@ test('Robot Goal Review context includes current active desires with its other d
       cycleId: 'goal-review-cycle',
       step: 1,
       triggerSource: 'autonomy',
-      graph: 'robot-goal-review',
-      requestedBy: 'robot-goal-review',
+      graph: 'robot-autonomy-controller',
+      requestedBy: 'robot-autonomy-controller',
     },
   }, {}, {});
 
@@ -557,54 +556,56 @@ test('Robot Goal Review context includes current active desires with its other d
   assert.match(JSON.stringify(result.messages), /Please help me find the missing keys/);
 });
 
-test('Full autonomy graph visibly loads the decision context and routes one catalog-backed choice', () => {
+test('Active Operator autonomy controller graph runs compact single-LLM activation assessment with surviving catalog tasks', () => {
   const graph = JSON.parse(fs.readFileSync(
     path.join(ROOT, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'),
     'utf8',
   ));
   const nodeTypes = graph.nodes.map((node: any) => node.data?.nodeType);
   assert.equal(nodeTypes.filter((type: string) => type === 'model_router').length, 1);
+  assert.equal(nodeTypes.filter((type: string) => type === 'orchestrator_llm').length, 0);
   for (const required of [
+    'robot_operator_input',
     'environment_bridge_input',
-    'robot_status',
-    'conversation_history',
-    'persona_loader',
+    'robot_autonomy_task_catalog',
     'active_desires',
-        'robot_autonomy_task_catalog',
+    'conversation_history',
+    'text_input',
     'robot_autonomy_controller_context',
+    'model_router',
     'robot_autonomy_controller_parser',
     'active_operator_dispatch',
+    'inner_dialogue_buffer',
+    'inner_dialogue_saver',
+    'tts',
   ]) {
-    assert.equal(nodeTypes.includes(required), true, `${required} must be visible in the controller graph`);
+    assert.equal(nodeTypes.includes(required), true, `${required} must be visible in the Active Operator controller graph`);
   }
-  assert.equal(nodeTypes.filter((type: string) => type === 'conversation_history').length, 3);
-  assert.equal(
-    graph.nodes.find((node: any) => node.id === 'conversation-history')?.data?.properties?.limit,
-    12,
-  );
-  assert.match(
-    graph.nodes.find((node: any) => node.id === 'policy')?.data?.properties?.message ?? '',
-    /Each updated function whose resulting activation reaches 100 requests its operation through the Work Coordinator/,
-  );
   const configuredTasks = graph.nodes.find((node: any) => node.id === 'task-catalog')
     ?.data?.properties?.taskIds ?? [];
-  assert.equal(configuredTasks.includes('robot-status'), true);
-  assert.equal(configuredTasks.includes('robot-goal-review'), false);
-  assert.equal(configuredTasks.includes('robot-autonomy-executor'), true);
-  for (const retired of ['boredom-observer', 'boredom-movement', 'boredom-reflection']) {
+  assert.deepEqual(configuredTasks, [
+    'robot-autonomy-executor',
+    'reflector',
+    'dreamer',
+    'curiosity',
+    'train-of-thought',
+    'desire-agent',
+    'mood',
+  ]);
+  for (const retired of ['robot-status', 'robot-goal-review', 'boredom-observer', 'boredom-movement', 'boredom-reflection']) {
     assert.equal(configuredTasks.includes(retired), false);
   }
   assert.ok(graph.edges.some((edge: any) => (
-    edge.source === 'task-catalog'
-    && edge.sourceHandle === 'tasks'
-    && edge.target === 'parser'
-    && edge.targetHandle === 'availableTasks'
+    edge.source === 'parser'
+    && edge.sourceHandle === 'assessment'
+    && edge.target === 'activation-dispatch'
+    && edge.targetHandle === 'assessment'
   )));
   assert.ok(graph.edges.some((edge: any) => (
-    edge.source === 'task-catalog'
-    && edge.sourceHandle === 'activationState'
-    && edge.target === 'context'
-    && edge.targetHandle === 'activationState'
+    edge.source === 'autonomy-inner-output'
+    && edge.sourceHandle === 'text'
+    && edge.target === 'tts-thinking-out'
+    && edge.targetHandle === 'innerDialogue'
   )));
 });
 
@@ -630,7 +631,8 @@ test('Robot Operator input preserves directly delegated records without changing
   const services = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/services.json'), 'utf8'));
   const service = services.services['robot-operator'];
   assert.equal('graph' in service, false);
-  assert.equal(service.robotStatusGraph, 'robot-status');
+  assert.equal(Object.hasOwn(service, 'robotStatusGraph'), false);
+  assert.equal(Object.hasOwn(service, 'robotGoalReviewGraph'), false);
   assert.equal(Object.hasOwn(service, 'boredomObserverGraph'), false);
   assert.equal(Object.hasOwn(service, 'autonomyGraph'), false);
   assert.equal(service.environmentGraph, 'environment');
@@ -720,4 +722,91 @@ test('Full assessment separates dated operation decisions from current capabilit
   assert.equal(narrative[0].context.operationId, 'boredom-movement')
   assert.equal(narrative[1].context.executionId, 'different-decision')
   assert.deepEqual(narrative.map((entry: any) => entry.timestamp), [1000, 2000])
+})
+
+test('Full assessment omits raw firmware calibration, sprite tables, redundant workReceipt wrappers, and <think> reasoning scratchpads while preserving genuine evidence', async () => {
+  const result = await robotAutonomyControllerContextNode.execute({
+    instruction: 'Fixture policy.',
+    fullInstruction: 'Fixture full policy.',
+    activationState: {
+      mode: 'full',
+      operations: [{
+        id: 'robot-autonomy-executor',
+        name: 'Executor',
+        activation: 85,
+        activationThreshold: 100,
+        lastAssessment: { operationId: 'robot-autonomy-executor', activation: 85, reason: 'Explore', instruction: 'Scan', assessedAt: '2026-11-28T00:00:00Z' },
+        recordedActivity: [{
+          taskId: 'task-1',
+          capabilityId: 'robot-autonomy-executor',
+          handler: 'environment.observation',
+          state: 'completed',
+          createdAt: '2026-11-28T00:00:00Z',
+          executionIds: ['exec-1'],
+          result: {
+            workReceipt: { state: 'completed', result: { robotObserver: { cycleId: 'c1' }, executionId: 'exec-1', graphExecuted: true } },
+            executions: [{
+              executionId: 'exec-1',
+              status: 'completed',
+              objective: { objectiveId: 'obj-1', instruction: 'Scan', objective: 'Scan', status: 'completed' },
+              results: [{
+                eventId: 'ev-1',
+                executionId: 'exec-1',
+                sequence: 2,
+                kind: 'physical_result',
+                actionId: 'act-1',
+                workItemId: 'work-1',
+                receivedAt: '2026-11-28T00:00:02Z',
+                timestamp: '2026-11-28T00:00:02Z',
+                requested: { id: 'act-1', type: 'requestMotion', description: 'Look around', extra: 'drop' },
+                feedback: { type: 'completed', message: 'Motion finished', data: { raw: 123 } },
+              }],
+            }],
+          },
+        }],
+      }],
+    },
+    observation: {
+      ...robotObservation(),
+      capabilities: {
+        actions: ['move', 'requestMotion', 'captureImage'],
+        expressionLibrary: Array.from({ length: 24 }, (_, i) => ({ name: `expr_${i}`, frames: [1, 2, 3] })),
+        locomotion: { gaits: ['walk'], programSteps: ['raw_step_schema'] },
+      },
+      state: {
+        body: { robotId: 'p4', authenticated: true },
+        freestyleMovement: { internal: 'verbose' },
+        locomotionMeasurement: { available: true, headingDeg: 90, moving: false, rawSamples: [1, 2, 3] },
+        gateway: {
+          robots: {
+            p4: {
+              model: 'v2-12servo',
+              connection_state: 'online',
+              status: { vbat: 8.1, state: 'idle', output_ready: true, output_armed: true, calibration: { joints: [500, 2500] }, imu: { covariance: [0, 1] } },
+              last_terminal: { t: 'calibration', joints: [500, 2500], pulse_max_us: 2500 },
+            },
+          },
+        },
+      },
+    },
+    innerHistory: [
+      { role: 'reasoning', content: 'Long token-by-token scratchpad that should stay in UI buffer only.', timestamp: 1000 },
+      { role: 'reflection', content: 'Concise autonomous reflection retained for continuity.', timestamp: 2000 },
+    ],
+  }, {}, {})
+  const envelope = modelInputEnvelope(result)
+  assert.deepEqual(envelope.robotStimulus.capabilities.actions, ['move', 'requestMotion', 'captureImage'])
+  assert.equal(envelope.robotStimulus.capabilities.expressionLibrary, undefined)
+  assert.equal(envelope.robotStimulus.capabilities.expressionCount, 24)
+  assert.equal(envelope.robotStimulus.capabilities.locomotion.programSteps, undefined)
+  assert.equal(envelope.robotStimulus.state.freestyleMovement, undefined)
+  assert.equal(envelope.robotStimulus.state.locomotionMeasurement.rawSamples, undefined)
+  assert.equal(envelope.robotStimulus.state.gateway.selectedRobot.status.vbat, 8.1)
+  assert.equal(envelope.robotStimulus.state.gateway.selectedRobot.status.calibration, undefined)
+  assert.equal(envelope.robotStimulus.state.gateway.selectedRobot.lastTerminal, undefined)
+  const historyItem = envelope.activeOperator.history[0].recordedActivity[0]
+  assert.equal(historyItem.result.workReceipt, undefined)
+  assert.equal(historyItem.result.executions[0].results[0].feedback.message, 'Motion finished')
+  assert.equal(envelope.robotOperatorContext.recentNarrativeContext.entries.length, 1)
+  assert.equal(envelope.robotOperatorContext.recentNarrativeContext.entries[0].content, 'Concise autonomous reflection retained for continuity.')
 })

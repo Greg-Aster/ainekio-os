@@ -219,9 +219,11 @@ async function callGemini(
 
   for (const message of messages) {
     if (message.role === 'system') {
-      const text = typeof message.content === 'string'
-        ? message.content
-        : message.content.filter(p => p.type === 'text').map(p => p.text).join('\n')
+      const text = message.content == null
+        ? ''
+        : typeof message.content === 'string'
+          ? message.content
+          : message.content.filter(p => p.type === 'text').map(p => p.text).join('\n')
       if (text.trim()) systemParts.push({ text })
       continue
     }
@@ -230,7 +232,7 @@ async function callGemini(
     const parts: Array<JsonRecord> = []
     if (typeof message.content === 'string') {
       if (message.content) parts.push({ text: message.content })
-    } else {
+    } else if (Array.isArray(message.content)) {
       for (const part of message.content) {
         if (part.type === 'text') {
           if (part.text) parts.push({ text: part.text })

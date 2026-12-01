@@ -4,15 +4,18 @@ Ainekio OS supports microphone transcription and conversational speech synthesis
 
 ## Open Voice
 
-Select **Voice** in the left sidebar to configure speech-to-text, text-to-speech, provider, device, voice, speed, and voice-activity settings.
+Select **Voice** in the left sidebar to configure speech-to-text, text-to-speech, provider, output target, speech mute state, voice, speed, and voice-activity settings.
 
-Save settings before testing a provider.
+Voice previews in **Voice Settings** test the currently selected Piper voice or built-in/imported Kokoro voice directly without silently saving unrelated draft changes. Save settings when you want those preferences applied to normal chat and workflow speech.
 
-Voice preferences and the audio cache belong to the selected profile. A complete
-profile voice configuration works without a global `etc/voice.json`; if that
-installation defaults file exists, profile settings override it. Missing or
-invalid configuration is reported as an error. Shared Kokoro/Whisper process and
-device settings remain in `etc/voice-servers.json`.
+Voice preferences, the browser TTS delivery queue, and the audio cache belong to the selected profile (encrypted at rest when AES-256 profile encryption is enabled; guest accounts receive read-only voice defaults). Shared Kokoro/Whisper process, target, and device settings remain host-scoped in `etc/voice-servers.json` and require the **owner** role to modify or start/stop.
+
+## Speech Destination Switch
+
+Workflow speech is admitted solely through visible `TTS Output` graph nodes and follows a two-stage destination switch:
+
+1. **Stage 1 — MetaHuman speaker control (`Off` / `Browser` / `Body Control`):** Shared across Chat, Server Status, and Voice Settings and persisted in profile `etc/voice.json`. Switching to `Off` or changing destination immediately interrupts in-flight playback and clears pending queue items so browser and robot speech do not overlap.
+2. **Stage 2 — Body Control speech output (`robot` / `computer`):** When Stage 1 is set to `Body Control`, Body Control directs playback either to the robot's physical I2S speaker or to the Body Control host computer's speakers.
 
 ## Providers and Roles
 

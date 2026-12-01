@@ -83,26 +83,12 @@
       loading = !data && !statusError;
       if (data) {
         identity = data.identity;
-      }
-    });
-  }
-
-  async function loadTrustOptions() {
-    if (!$isOwner) {
-      return;
-    }
-    try {
-      const res = await apiFetch('/api/trust');
-      const data = await res.json();
-      if (res.ok) {
-        if (data.level !== 'adaptive_auto') {
+        if (data.identity?.trustLevel && data.identity.trustLevel !== 'adaptive_auto' && get(yoloModeStore)) {
           yoloModeStore.set(false);
           saveChatPrefs();
         }
       }
-    } catch (e) {
-      console.error('Failed to load trust options:', e);
-    }
+    });
   }
 
   async function setTrust(level: string) {
@@ -230,7 +216,6 @@
     closed = false;
     const unsubscribeStatus = subscribeStatus();
     loadFacets();
-    loadTrustOptions();
 
     return () => {
       closed = true;

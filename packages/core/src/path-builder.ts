@@ -18,7 +18,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { getMountForDevice, isMountWritable } from './external-storage.js';
+import { getMountForDevice, isMountWritable, readProcMounts } from './external-storage.js';
 
 /**
  * Profile path resolution result
@@ -251,6 +251,60 @@ function assertLuksProfileReady(
   }
 }
 
+function assertValidProfileUsername(username: string): void {
+  if (
+    !username ||
+    typeof username !== 'string' ||
+    username.includes('\0') ||
+    username === '.' ||
+    username === '..' ||
+    username.includes('/') ||
+    username.includes('\\')
+  ) {
+    throw new Error(`[path-builder] Invalid profile username: ${String(username)}`);
+  }
+}
+
+function assertVeraCryptProfileReady(
+  username: string,
+  customPath: string,
+  config: ProfileStorageConfigFull
+): void {
+  if (config.encryption?.type !== 'veracrypt') return;
+
+  const expectedMountPoint = path.resolve(config.encryption.mountPoint || customPath);
+  if (config.encryption.mountPoint && expectedMountPoint !== path.resolve(customPath)) {
+    throw new Error(
+      `[path-builder] SECURITY: VeraCrypt mount point does not match the configured profile path for user ${username}. ` +
+      'Encrypted profile access is blocked.'
+    );
+  }
+
+  const mount = readProcMounts().find(entry => path.resolve(entry.mountPoint) === expectedMountPoint);
+  if (!mount) {
+    throw new Error(
+      `[path-builder] SECURITY: Encrypted profile is locked for user ${username}; ` +
+      `the VeraCrypt volume is not mounted at ${expectedMountPoint}. No unencrypted fallback is allowed.`
+    );
+  }
+
+  if (!isMountWritable(mount)) {
+    throw new Error(
+      `[path-builder] SECURITY: Encrypted profile for user ${username} is mounted read-only. ` +
+      'Read/write profile access is required.'
+    );
+  }
+
+  try {
+    fs.accessSync(customPath, fs.constants.R_OK | fs.constants.W_OK);
+  } catch {
+    throw new Error(
+      `[path-builder] SECURITY: Encrypted profile for user ${username} is not readable and writable. ` +
+      'Profile access is blocked.'
+    );
+  }
+}
+
 /**
  * Check if running on mobile (nodejs-mobile)
  */
@@ -275,6 +329,7 @@ function isMobileEnvironment(): boolean {
  * @throws Error if custom path is unavailable and fallbackBehavior is 'error'
  */
 export function resolveProfileRoot(username: string): ProfilePathResolution {
+  assertValidProfileUsername(username);
   const defaultRoot = path.join(ROOT, 'profiles', username);
 
   // On mobile, always use mobile default paths
@@ -301,10 +356,11 @@ export function resolveProfileRoot(username: string): ProfilePathResolution {
 
   const customPath = storageConfig.path;
 
-  // Managed volume encryption must be backed by the configured live mapper.
-  // A visible directory at the mount point is not sufficient: when LUKS is
-  // locked that directory may expose the underlying host filesystem.
+  // Managed volume encryption must be backed by the configured live mount.
+  // A visible directory at the mount point is not sufficient: when LUKS or
+  // VeraCrypt is locked that directory may expose the underlying host filesystem.
   assertLuksProfileReady(username, customPath, storageConfig);
+  assertVeraCryptProfileReady(username, customPath, storageConfig);
 
   // Validate the custom path
   // 1. Must be absolute
@@ -474,6 +530,7 @@ export const systemPaths = {
  * @returns Default profile path
  */
 export function getDefaultProfilePath(username: string): string {
+  assertValidProfileUsername(username);
   return path.join(ROOT, 'profiles', username);
 }
 

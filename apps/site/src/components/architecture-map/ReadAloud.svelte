@@ -1,20 +1,29 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
+  import { assistantSpeechPreference, createClientId } from '../../lib/client/assistant-speech-preference'
   import { useTTS } from '../../lib/client/composables/useTTS'
 
   let { text }: { text: string } = $props()
   const tts = useTTS()
   let requestId = $state<string | null>(null)
   let error = $state('')
+  let unsubscribeSpeech: (() => void) | null = null
 
   function stop() {
     if (requestId) tts.interruptPlaybackRequest(requestId)
     requestId = null
   }
 
+  function handleVoiceSettingsUpdated(event: Event) {
+    const detail = (event as CustomEvent<{ speechDisabled?: boolean; tts?: { speechDisabled?: boolean } } | undefined>)?.detail
+    if (detail?.speechDisabled === true || detail?.tts?.speechDisabled === true) {
+      stop()
+    }
+  }
+
   async function read() {
     if (requestId) { stop(); return }
-    const id = `architecture-${crypto.randomUUID()}`
+    const id = `architecture-${createClientId()}`
     requestId = id
     error = ''
     try {
@@ -30,7 +39,23 @@
     }
   }
 
-  onDestroy(stop)
+  onMount(() => {
+    unsubscribeSpeech = assistantSpeechPreference.subscribe((state) => {
+      if (state.loaded && state.speechDisabled) stop()
+    })
+    if (typeof window !== 'undefined') {
+      window.addEventListener('voice-settings-updated', handleVoiceSettingsUpdated)
+    }
+  })
+
+  onDestroy(() => {
+    unsubscribeSpeech?.()
+    unsubscribeSpeech = null
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('voice-settings-updated', handleVoiceSettingsUpdated)
+    }
+    stop()
+  })
 </script>
 
 <button class="read-aloud" onclick={read} aria-label={requestId ? 'Stop reading' : 'Read aloud'} title={requestId ? 'Stop reading' : 'Read this information aloud'}>

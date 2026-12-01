@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { activeView, rightSidebarOpen, statusRefreshTrigger, currentUserStore, systemSection } from '../stores/navigation';
   import ProfileDangerZone from './ProfileDangerZone.svelte';
   import ProfileCreation from './ProfileCreation.svelte';
@@ -46,11 +46,15 @@
 
   // Recovery codes state
   let recoveryCodes: string[] | null = null;
+  let recoveryRemainingCount: number | null = null;
+  let recoveryTotalCount = 10;
   let recoveryError = '';
   let recoveryCodesLoading = true;
   let showRecoveryCodes = false;
   let regeneratingCodes = false;
   let showRegenerateConfirm = false;
+
+  $: displayedRecoveryRemaining = recoveryRemainingCount ?? (recoveryCodes?.length ?? 0);
 
   // Profile memory reset state
   let resettingFactory = false;
@@ -58,17 +62,122 @@
   let resetError = '';
   let resetComplete = false;
 
-  $: currentUser = $currentUserStore;
+  // Profile list refresh trigger for ProfileDangerZone
+  let profilesRefreshKey = 0;
 
-  onMount(() => { void loadSettings(); });
+  // Lifecycle and stale-response protection
+  let mounted = false;
+  let disposed = false;
+  let loadedUserSignature = '';
+  let userGeneration = 0;
+  const reads = { visibility: 0, recovery: 0, trust: 0, agentConfig: 0, coupling: 0 };
+
+  function isGuestUser(user: User | null): boolean {
+    return user?.role === 'guest' || user?.role === 'anonymous';
+  }
+
+  function resetAccountScopedState() {
+    userGeneration += 1;
+    reads.visibility += 1;
+    reads.recovery += 1;
+    reads.trust += 1;
+    reads.agentConfig += 1;
+    reads.coupling += 1;
+
+    error = '';
+    success = '';
+
+    showChangeUsername = false;
+    newUsername = '';
+    usernamePassword = '';
+    usernameChanging = false;
+
+    showChangePassword = false;
+    currentPassword = '';
+    newPassword = '';
+    confirmPassword = '';
+    passwordChanging = false;
+
+    showChangeProfile = false;
+    newDisplayName = '';
+    newEmail = '';
+    profileChanging = false;
+
+    profileVisibility = null;
+    visibilityError = '';
+    savingVisibility = false;
+
+    recoveryCodes = null;
+    recoveryRemainingCount = null;
+    recoveryTotalCount = 10;
+    recoveryError = '';
+    showRecoveryCodes = false;
+    regeneratingCodes = false;
+    showRegenerateConfirm = false;
+
+    trustLevel = null;
+    trustOptions = [];
+    trustError = '';
+    trustSaving = false;
+
+    includePersonaSummary = null;
+    personaSummaryError = '';
+    personaSummarySaving = false;
+
+    trustCoupled = null;
+    couplingMappings = {};
+    couplingDescriptions = {};
+    couplingError = '';
+    couplingSaving = false;
+
+    resettingFactory = false;
+    resetUsername = '';
+    resetError = '';
+    resetComplete = false;
+  }
+
+  function handleUserChange(user: User | null) {
+    resetAccountScopedState();
+    if (!user || isGuestUser(user)) {
+      visibilityLoading = false;
+      recoveryCodesLoading = false;
+      trustLoading = false;
+      personaSummaryLoading = false;
+      couplingLoading = false;
+      return;
+    }
+    void loadSettings();
+  }
+
+  $: currentUser = $currentUserStore;
+  $: isGuest = isGuestUser(currentUser);
+  $: userSignature = currentUser ? `${currentUser.id}:${currentUser.username}:${currentUser.role}` : '';
+  $: if (mounted && !disposed && userSignature !== loadedUserSignature) {
+    loadedUserSignature = userSignature;
+    handleUserChange(currentUser);
+  }
+
+  onMount(() => {
+    mounted = true;
+  });
+
+  onDestroy(() => {
+    disposed = true;
+  });
 
   async function loadSettings() {
-    if (currentUser) {
-      await Promise.all([
-        fetchVisibility(), loadRecoveryCodes(),
-        ...(currentUser.role === 'owner' ? [loadTrustLevel(), loadAgentConfig(), loadTrustCoupling()] : []),
-      ]);
+    if (!currentUser || isGuestUser(currentUser)) {
+      visibilityLoading = false;
+      recoveryCodesLoading = false;
+      trustLoading = false;
+      personaSummaryLoading = false;
+      couplingLoading = false;
+      return;
     }
+    await Promise.all([
+      fetchVisibility(), loadRecoveryCodes(),
+      ...(currentUser.role === 'owner' ? [loadTrustLevel(), loadAgentConfig(), loadTrustCoupling()] : []),
+    ]);
   }
 
   async function handleChangeUsername() {
@@ -78,6 +187,7 @@
     }
 
     const account = currentUser!;
+    const gen = userGeneration;
     usernameChanging = true;
     error = '';
     success = '';
@@ -90,6 +200,7 @@
       });
 
       const data = await response.json();
+      if (disposed || gen !== userGeneration || currentUser !== account) return;
 
       if (response.ok && data.success) {
         success = 'Username changed successfully!';
@@ -97,14 +208,19 @@
         newUsername = '';
         usernamePassword = '';
         account.username = data.username;
+        profilesRefreshKey += 1;
+        loadedUserSignature = `${account.id}:${account.username}:${account.role}`;
         currentUserStore.update(user => user);
       } else {
         error = data.error || 'Failed to change username';
       }
     } catch (err) {
+      if (disposed || gen !== userGeneration || currentUser !== account) return;
       error = (err as Error).message;
     } finally {
-      usernameChanging = false;
+      if (!disposed && gen === userGeneration) {
+        usernameChanging = false;
+      }
     }
   }
 
@@ -155,6 +271,7 @@
 
   async function handleChangeProfile() {
     const account = currentUser!;
+    const gen = userGeneration;
     profileChanging = true;
     error = '';
     success = '';
@@ -170,6 +287,7 @@
       });
 
       const data = await response.json();
+      if (disposed || gen !== userGeneration || currentUser !== account) return;
 
       if (response.ok && data.success) {
         success = 'Profile updated successfully!';
@@ -180,9 +298,12 @@
         error = data.error || 'Failed to update profile';
       }
     } catch (err) {
+      if (disposed || gen !== userGeneration || currentUser !== account) return;
       error = (err as Error).message;
     } finally {
-      profileChanging = false;
+      if (!disposed && gen === userGeneration) {
+        profileChanging = false;
+      }
     }
   }
 
@@ -216,17 +337,24 @@
 
   // Profile visibility functions
   async function fetchVisibility() {
+    const gen = userGeneration;
+    const seq = ++reads.visibility;
+    const expectedUsername = currentUser?.username;
     visibilityLoading = true;
     visibilityError = '';
     try {
       const res = await apiFetch('/api/profiles/visibility');
       const data = await res.json();
+      if (disposed || gen !== userGeneration || seq !== reads.visibility || currentUser?.username !== expectedUsername) return;
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load visibility');
       profileVisibility = data.visibility;
     } catch (err) {
+      if (disposed || gen !== userGeneration || seq !== reads.visibility || currentUser?.username !== expectedUsername) return;
       visibilityError = (err as Error).message;
     } finally {
-      visibilityLoading = false;
+      if (!disposed && gen === userGeneration && seq === reads.visibility && currentUser?.username === expectedUsername) {
+        visibilityLoading = false;
+      }
     }
   }
 
@@ -274,18 +402,25 @@
   let couplingSaving = false;
 
   async function loadTrustLevel() {
+    const gen = userGeneration;
+    const seq = ++reads.trust;
+    const expectedUsername = currentUser?.username;
     trustLoading = true;
     trustError = '';
     try {
       const response = await apiFetch('/api/trust');
       const data = await response.json();
+      if (disposed || gen !== userGeneration || seq !== reads.trust || currentUser?.username !== expectedUsername) return;
       if (!response.ok) throw new Error(data.error || 'Failed to load trust level');
       trustLevel = data.level;
       trustOptions = data.available;
     } catch (err) {
+      if (disposed || gen !== userGeneration || seq !== reads.trust || currentUser?.username !== expectedUsername) return;
       trustError = (err as Error).message;
     } finally {
-      trustLoading = false;
+      if (!disposed && gen === userGeneration && seq === reads.trust && currentUser?.username === expectedUsername) {
+        trustLoading = false;
+      }
     }
   }
 
@@ -326,17 +461,24 @@
   }
 
   async function loadAgentConfig() {
+    const gen = userGeneration;
+    const seq = ++reads.agentConfig;
+    const expectedUsername = currentUser?.username;
     personaSummaryLoading = true;
     personaSummaryError = '';
     try {
       const response = await apiFetch('/api/agent-config');
       const data = await response.json();
+      if (disposed || gen !== userGeneration || seq !== reads.agentConfig || currentUser?.username !== expectedUsername) return;
       if (!response.ok || !data.success) throw new Error(data.error || 'Failed to load persona summary setting');
       includePersonaSummary = data.config.includePersonaSummary;
     } catch (err) {
+      if (disposed || gen !== userGeneration || seq !== reads.agentConfig || currentUser?.username !== expectedUsername) return;
       personaSummaryError = (err as Error).message;
     } finally {
-      personaSummaryLoading = false;
+      if (!disposed && gen === userGeneration && seq === reads.agentConfig && currentUser?.username === expectedUsername) {
+        personaSummaryLoading = false;
+      }
     }
   }
 
@@ -372,19 +514,26 @@
   }
 
   async function loadTrustCoupling() {
+    const gen = userGeneration;
+    const seq = ++reads.coupling;
+    const expectedUsername = currentUser?.username;
     couplingLoading = true;
     couplingError = '';
     try {
       const response = await apiFetch('/api/trust-coupling');
       const data = await response.json();
+      if (disposed || gen !== userGeneration || seq !== reads.coupling || currentUser?.username !== expectedUsername) return;
       if (!response.ok || !data.success) throw new Error(data.error || 'Failed to load trust coupling');
       trustCoupled = data.coupled;
       couplingMappings = data.mappings;
       couplingDescriptions = data.descriptions;
     } catch (err) {
+      if (disposed || gen !== userGeneration || seq !== reads.coupling || currentUser?.username !== expectedUsername) return;
       couplingError = (err as Error).message;
     } finally {
-      couplingLoading = false;
+      if (!disposed && gen === userGeneration && seq === reads.coupling && currentUser?.username === expectedUsername) {
+        couplingLoading = false;
+      }
     }
   }
 
@@ -423,21 +572,34 @@
 
   // Recovery codes functions
   async function loadRecoveryCodes() {
+    const gen = userGeneration;
+    const seq = ++reads.recovery;
+    const expectedUsername = currentUser?.username;
     recoveryCodesLoading = true;
     recoveryError = '';
     try {
       const response = await apiFetch('/api/recovery-codes');
       const data = await response.json();
+      if (disposed || gen !== userGeneration || seq !== reads.recovery || currentUser?.username !== expectedUsername) return;
       if (!response.ok || !data.success) throw new Error(data.error || 'Failed to load recovery codes');
-      recoveryCodes = data.codes;
+      const codes = Array.isArray(data.codes) ? data.codes : [];
+      recoveryCodes = codes;
+      recoveryRemainingCount = typeof data.remaining === 'number' ? data.remaining : codes.length;
+      recoveryTotalCount = typeof data.total === 'number' && data.total > 0 ? data.total : 10;
     } catch (err) {
+      if (disposed || gen !== userGeneration || seq !== reads.recovery || currentUser?.username !== expectedUsername) return;
       recoveryError = (err as Error).message;
     } finally {
-      recoveryCodesLoading = false;
+      if (!disposed && gen === userGeneration && seq === reads.recovery && currentUser?.username === expectedUsername) {
+        recoveryCodesLoading = false;
+      }
     }
   }
 
   async function handleRegenerateCodes() {
+    const gen = userGeneration;
+    const seq = ++reads.recovery;
+    const expectedUsername = currentUser?.username;
     regeneratingCodes = true;
     error = '';
     success = '';
@@ -449,9 +611,13 @@
       });
 
       const data = await response.json();
+      if (disposed || gen !== userGeneration || seq !== reads.recovery || currentUser?.username !== expectedUsername) return;
 
       if (response.ok && data.success) {
-        recoveryCodes = data.codes;
+        const codes = Array.isArray(data.codes) ? data.codes : [];
+        recoveryCodes = codes;
+        recoveryRemainingCount = typeof data.remaining === 'number' ? data.remaining : codes.length;
+        recoveryTotalCount = typeof data.total === 'number' && data.total > 0 ? data.total : Math.max(codes.length, 10);
         recoveryError = '';
         showRecoveryCodes = true;
         showRegenerateConfirm = false;
@@ -460,9 +626,12 @@
         error = data.error || 'Failed to regenerate recovery codes';
       }
     } catch (err) {
+      if (disposed || gen !== userGeneration || seq !== reads.recovery || currentUser?.username !== expectedUsername) return;
       error = (err as Error).message;
     } finally {
-      regeneratingCodes = false;
+      if (!disposed && gen === userGeneration && seq === reads.recovery && currentUser?.username === expectedUsername) {
+        regeneratingCodes = false;
+      }
     }
   }
 
@@ -563,6 +732,14 @@
       </div>
     </div>
 
+    {#if isGuest}
+      <div role="status" class="panel mb-6 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800">
+        <h2 class="text-xl font-semibold text-blue-900 dark:text-blue-200 m-0 mb-2">Guest Session (Read-Only)</h2>
+        <p class="text-sm text-blue-800 dark:text-blue-300 m-0">
+          You are exploring in a read-only guest session. Account credentials, profile information, recovery codes, visibility settings, and profile management are unavailable for guest accounts.
+        </p>
+      </div>
+    {:else}
     <!-- Change Username -->
     <div class="panel mb-6">
       <h2 class="text-xl font-semibold text-gray-900 dark:text-gray-100 m-0 mb-4">Change Username</h2>
@@ -668,15 +845,20 @@
 
       {#if recoveryCodesLoading}
         <p class="text-gray-500 dark:text-gray-400 italic">Loading recovery codes...</p>
-      {:else if recoveryCodes === null}
+      {:else if recoveryCodes === null && recoveryRemainingCount === null}
         <p role="alert">{recoveryError}</p>
         <button class="btn-secondary" on:click={loadRecoveryCodes}>Retry loading recovery codes</button>
       {:else}
         <div class="mb-6">
           <div class="mb-4">
-            <strong class="text-lg text-gray-900 dark:text-gray-100">{recoveryCodes.length} of 10 codes remaining</strong>
+            <strong class="text-lg text-gray-900 dark:text-gray-100">{displayedRecoveryRemaining} of {recoveryTotalCount} codes remaining</strong>
+            {#if displayedRecoveryRemaining > 0 && (!recoveryCodes || recoveryCodes.length === 0)}
+              <p class="mt-1 mb-0 text-xs text-gray-500 dark:text-gray-400">
+                Codes are stored hashed for security and are only displayed when generated or regenerated.
+              </p>
+            {/if}
           </div>
-          {#if recoveryCodes.length <= 3 && recoveryCodes.length > 0}
+          {#if displayedRecoveryRemaining <= 3 && displayedRecoveryRemaining > 0}
             <div class="flex gap-3 p-4 bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-300 dark:border-yellow-700 rounded-lg mb-4">
               <svg class="flex-shrink-0 w-5 h-5 text-yellow-600 dark:text-yellow-400" width="16" height="16" viewBox="0 0 16 16" fill="none">
                 <path d="M8 1L1 14h14L8 1z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
@@ -684,10 +866,10 @@
               </svg>
               <div class="flex-1">
                 <strong class="block text-yellow-800 dark:text-yellow-300 mb-1 text-sm">Low Recovery Codes</strong>
-                <p class="m-0 text-sm text-yellow-700 dark:text-yellow-400">You have {recoveryCodes.length} code{recoveryCodes.length === 1 ? '' : 's'} remaining. Consider regenerating new codes soon.</p>
+                <p class="m-0 text-sm text-yellow-700 dark:text-yellow-400">You have {displayedRecoveryRemaining} code{displayedRecoveryRemaining === 1 ? '' : 's'} remaining. Consider regenerating new codes soon.</p>
               </div>
             </div>
-          {:else if recoveryCodes.length === 0}
+          {:else if displayedRecoveryRemaining === 0}
             <div class="flex gap-3 p-4 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg mb-4">
               <svg class="flex-shrink-0 w-5 h-5 text-red-600 dark:text-red-400" width="16" height="16" viewBox="0 0 16 16" fill="none">
                 <path d="M8 1L1 14h14L8 1z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
@@ -933,7 +1115,7 @@
 
     {#if currentUser.role === 'owner'}
       <div class="panel mb-6">
-        <ProfileCreation />
+        <ProfileCreation on:created={() => { profilesRefreshKey += 1; }} />
       </div>
     {/if}
 
@@ -993,7 +1175,7 @@
       <!-- Profile Deletion / Account Removal -->
       <div class="py-6 border-b border-red-500/30 first:pt-0 last:border-b-0 last:pb-0">
         {#if currentUser.role === 'owner' || currentUser.role === 'standard'}
-          <ProfileDangerZone {currentUser} />
+          <ProfileDangerZone {currentUser} refreshKey={profilesRefreshKey} />
         {/if}
       </div>
 
@@ -1032,6 +1214,7 @@
         </div>
       {/if}
     </div>
+    {/if}
 
     <!-- Security Information -->
     <div class="panel mb-6">
@@ -1039,7 +1222,7 @@
       <ul class="m-0 pl-6">
         <li class="text-gray-500 dark:text-gray-400 mb-2">Your password is hashed and never stored in plain text</li>
         <li class="text-gray-500 dark:text-gray-400 mb-2">Session cookies are HTTPOnly</li>
-        <li class="text-gray-500 dark:text-gray-400 mb-2">Owner and standard sessions last 24 hours; guest sessions last 1 hour</li>
+        <li class="text-gray-500 dark:text-gray-400 mb-2">Owner and standard sessions remain active until explicit logout; guest sessions last 1 hour.</li>
         <li class="text-gray-500 dark:text-gray-400 mb-2">Clearing this browser’s cookies signs out this browser</li>
         {#if currentUser.role === 'owner'}
           <li class="text-gray-500 dark:text-gray-400 mb-2">Trust level changes are audited and logged for security</li>

@@ -6,12 +6,15 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
-import { getRemainingCodes, generateRecoveryCodes, saveRecoveryCodes } from '../../recovery-codes.js';
+import {
+  generateRecoveryCodes,
+  getRecoveryCodesStatus,
+  saveRecoveryCodes,
+} from '../../recovery-codes.js';
 import { auditSecurity } from '../../audit.js';
 
 /**
- * GET /api/recovery-codes - View remaining (unused) recovery codes
+ * GET /api/recovery-codes - View recovery code status/counts (never returns plaintext codes)
  */
 export async function handleGetRecoveryCodes(req: UnifiedRequest): Promise<UnifiedResponse> {
   const { user } = req;
@@ -20,15 +23,26 @@ export async function handleGetRecoveryCodes(req: UnifiedRequest): Promise<Unifi
     if (!user.isAuthenticated) {
       return { status: 401, error: 'Not authenticated' };
     }
+    if (user.role === 'guest') {
+      return { status: 403, error: 'Guest users do not have recovery codes' };
+    }
 
-    // Get remaining recovery codes
-    const remaining = getRemainingCodes(user.username);
+    const status = getRecoveryCodesStatus(user.username);
 
-    return successResponse({
-      success: true,
-      codes: remaining,
-      total: remaining.length,
-    });
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      data: {
+        success: true,
+        hasCodes: status.hasCodes,
+        total: status.total,
+        remaining: status.remaining,
+        used: status.used,
+        generatedAt: status.createdAt,
+        createdAt: status.createdAt,
+        codes: [],
+      },
+    };
   } catch (error) {
     console.error('[recovery-codes] GET error:', error);
     return {
@@ -39,7 +53,7 @@ export async function handleGetRecoveryCodes(req: UnifiedRequest): Promise<Unifi
 }
 
 /**
- * POST /api/recovery-codes - Regenerate all recovery codes (invalidates old ones)
+ * POST /api/recovery-codes - Regenerate all recovery codes (invalidates old ones; returns plaintext once)
  */
 export async function handleRegenerateRecoveryCodes(req: UnifiedRequest): Promise<UnifiedResponse> {
   const { user } = req;
@@ -48,24 +62,37 @@ export async function handleRegenerateRecoveryCodes(req: UnifiedRequest): Promis
     if (!user.isAuthenticated) {
       return { status: 401, error: 'Not authenticated' };
     }
+    if (user.role === 'guest') {
+      return { status: 403, error: 'Guest users cannot regenerate recovery codes' };
+    }
 
-    // Generate new recovery codes
+    // Generate new recovery codes and store only hashes on disk
     const newCodes = generateRecoveryCodes();
     saveRecoveryCodes(user.username, newCodes);
+    const status = getRecoveryCodesStatus(user.username);
 
-    // Audit the regeneration
+    // Audit the regeneration using canonical user.userId
     auditSecurity({
       type: 'recovery_codes_regenerated',
       severity: 'medium',
       description: 'Recovery codes regenerated',
-      details: { userId: user.id || user.username },
+      details: { userId: user.userId || user.username, username: user.username },
     });
 
-    return successResponse({
-      success: true,
-      codes: newCodes,
-      message: 'Recovery codes regenerated successfully',
-    });
+    return {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      data: {
+        success: true,
+        codes: newCodes,
+        hasCodes: status.hasCodes,
+        total: status.total,
+        remaining: status.remaining,
+        used: status.used,
+        generatedAt: status.createdAt,
+        message: 'Recovery codes regenerated successfully',
+      },
+    };
   } catch (error) {
     console.error('[recovery-codes] POST error:', error);
     return {

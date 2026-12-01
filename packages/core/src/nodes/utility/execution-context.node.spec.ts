@@ -462,8 +462,9 @@ test('executionEventContext strips image_url data URIs and autonomy_trigger sele
 })
 
 
-test('finite action_result physical step settles objectiveComplete and completionEvidence without Goal Review, including Desire robot steps', async () => {
-  let recordedTask: any = {
+test('executionContextNode stays read-only and never silently mutates task completion via recordTask', async () => {
+  let recordCalls = 0
+  const recordedTask: any = {
     objectiveId: 'obj-desire-move',
     executionId: 'exec-desire-move',
     desireId: 'desire-123',
@@ -496,41 +497,16 @@ test('finite action_result physical step settles objectiveComplete and completio
   const graphExecution = {
     executionId: 'exec-desire-move',
     task: () => recordedTask,
-    recordTask: (next: any) => { recordedTask = next },
+    recordTask: () => { recordCalls += 1 },
     events: () => [],
     activeExecutions: () => [],
   }
-  const settled = await executionContextNode.execute(
+  const read = await executionContextNode.execute(
     { taskResult: { done: true } },
     { graphExecution, autonomy: true } as any,
     {},
   )
-  assert.equal(settled.needsGoalReview, false)
-  assert.equal(settled.hasActiveTask, false)
-  assert.equal(recordedTask.decision.objectiveComplete, true)
-  assert.equal(recordedTask.decision.outcome, 'complete')
-  assert.match(recordedTask.decision.completionEvidence, /Locomotion endpoint/)
-
-  // Verify failed physical move sets outcome='failed' and objectiveComplete=false without manufacturing Goal Review
-  let failedTask: any = {
-    ...recordedTask,
-    feedback: { ...recordedTask.feedback, type: 'rejected', message: 'Motion rejected' },
-    decision: { ...recordedTask.decision, outcome: 'act', objectiveComplete: false, completionEvidence: '' },
-  }
-  const failedExec = {
-    executionId: 'exec-desire-move',
-    task: () => failedTask,
-    recordTask: (next: any) => { failedTask = next },
-    events: () => [],
-    activeExecutions: () => [],
-  }
-  const settledFail = await executionContextNode.execute(
-    { taskResult: { done: true } },
-    { graphExecution: failedExec, autonomy: true } as any,
-    {},
-  )
-  assert.equal(settledFail.needsGoalReview, false)
-  assert.equal(settledFail.hasActiveTask, false)
-  assert.equal(failedTask.decision.objectiveComplete, false)
-  assert.equal(failedTask.decision.outcome, 'failed')
+  assert.equal(recordCalls, 0, 'executionContextNode must never silently mutate task state during read')
+  assert.equal(read.task.decision.objectiveComplete, false)
+  assert.equal(read.hasActiveTask, true)
 })

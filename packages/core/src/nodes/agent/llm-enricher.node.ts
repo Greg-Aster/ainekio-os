@@ -29,7 +29,7 @@ export interface OrganizerAnalysis {
   summary?: string;
 }
 
-const GENERIC_TAGS = new Set(['ingested', 'inbox', 'ai', 'curated', 'audio', 'transcript']);
+const GENERIC_TAGS = new Set(['ingested', 'inbox', 'ai', 'curated']);
 const MAX_VALUES = 50;
 const MAX_VALUE_LENGTH = 100;
 
@@ -92,7 +92,7 @@ export async function enrichOrganizerMemory(
   properties: Record<string, any> = {},
   call: typeof callLLM = callLLM,
 ): Promise<Record<string, any>> {
-  const username = context.userId || context.username;
+  const username = context.username || context.userId;
   const systemPrompt = properties?.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
   const promptTemplate = properties?.promptTemplate ?? DEFAULT_PROMPT_TEMPLATE;
   const maxTokens = properties?.maxTokens ?? 512;
@@ -133,28 +133,8 @@ export async function enrichOrganizerMemory(
     };
   }
 
-  const includeSummary = context.organizerIncludeSummary === true;
-  const extractEntities = context.organizerExtractEntities !== false;
-  if (context.organizerSkipEnrichment === true) {
-    return {
-      memory: {
-        ...memory,
-        tags: mergeValues(memory.tags, []),
-        entities: mergeValues(memory.entities, []),
-        metadata: {
-          ...memory.metadata,
-          processed: true,
-          processedAt: timestamp,
-          organizerStatus: 'skipped',
-        },
-      },
-      success: true,
-      outcome: 'skipped',
-      analysis: { tags: [], entities: [], ...(includeSummary ? { summary: '' } : {}) },
-    };
-  }
-
-  throwIfAborted(context.abortSignal);
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
+  throwIfAborted(signal);
   const prompt = renderPromptTemplate(promptTemplate, { content: memoryContent, memory });
   const response = await call({
     role,
@@ -164,12 +144,13 @@ export async function enrichOrganizerMemory(
     ],
     userId: username,
     cognitiveMode: context.cognitiveMode || 'dual',
+    signal,
     options: { enableThinking: properties?.enableThinking === true, maxTokens, repeatPenalty, temperature, format: 'json' },
     keepAlive: 0,
   });
-  throwIfAborted(context.abortSignal);
+  throwIfAborted(signal);
 
-  const analysis = parseOrganizerAnalysis(response.content, { includeSummary });
+  const analysis = parseOrganizerAnalysis(response.content);
   const reprocess = context.organizerReprocess === true;
   const baseTags = reprocess
     ? (Array.isArray(memory.tags) ? memory.tags.filter((tag: unknown) =>
@@ -178,7 +159,7 @@ export async function enrichOrganizerMemory(
   const tags = mergeValues(baseTags, analysis.tags);
   const entities = mergeValues(
     reprocess ? [] : memory.entities,
-    extractEntities ? analysis.entities : [],
+    analysis.entities,
   );
   const outcome = analysis.tags.length > 0 || analysis.entities.length > 0 ? 'updated' : 'skipped';
 

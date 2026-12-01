@@ -13,7 +13,7 @@ setAuditEnabled(false);
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-agent-catalog-'));
 process.once('exit', () => { fs.rmSync(root, { recursive: true, force: true }); eventBus.disconnect(); setAuditEnabled(true); });
-const operatorChildren = ['robot-autonomy-controller', 'robot-status', 'robot-goal-review'];
+const operatorChildren = ['robot-autonomy-controller'];
 const brainDir = path.join(root, 'brain');
 const agentsDir = path.join(brainDir, 'agents');
 const etcDir = path.join(root, 'etc');
@@ -100,6 +100,8 @@ assert.deepEqual(
 assert.equal(live.agents.find(agent => agent.id === 'curiosity')?.sourceAgentId, 'curiosity-service', 'source aliases must not create duplicate catalog entries');
 assert.equal(live.agents.some(agent => agent.id === 'curiosity-service'), false, 'aliased source id must not appear as a second agent');
 assert.equal(live.agents.some(agent => agent.id === 'transcriber'), false, 'the retired duplicate Transcriber must not return to the agent catalog');
+assert.equal(live.agents.some(agent => agent.id === 'robot-status'), false, 'retired robot-status workflow must not remain in the agent catalog');
+assert.equal(live.agents.some(agent => agent.id === 'robot-goal-review'), false, 'retired robot-goal-review workflow must not remain in the agent catalog');
 assert.deepEqual(live.agents.filter(agent => agent.id.startsWith('environment-bridge')).map(agent => agent.id), ['environment-bridge'], 'only the automatic bridge is offered');
 assert.equal(live.agents.find(agent => agent.id === 'mood')?.enabled, false, 'Mood must remain opt-in even while registered');
 assert.equal(AGENT_CATALOG_DEFINITIONS.mood.defaultTrigger?.enabled, false, 're-registering Mood must preserve its disabled default');

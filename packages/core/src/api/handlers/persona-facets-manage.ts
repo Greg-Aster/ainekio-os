@@ -31,6 +31,17 @@ const DEFAULT_FACETS = {
   }
 };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isProfileLockedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /profile is locked|please unlock/i.test(message);
+}
+
 /**
  * GET /api/persona-facets-manage - Get complete facets.json
  */
@@ -53,6 +64,9 @@ export async function handleGetPersonaFacetsManage(req: UnifiedRequest): Promise
       facets: facetsData
     });
   } catch (error) {
+    if (isProfileLockedError(error)) {
+      return { status: 423, error: (error as Error).message };
+    }
     console.error('[persona-facets-manage] GET error:', error);
     return {
       status: error instanceof PersonaFacetConfigurationError ? 409 : 500,
@@ -74,9 +88,17 @@ export async function handleUpdatePersonaFacetsManage(req: UnifiedRequest): Prom
       return { status: 401, error: 'Authentication required' };
     }
 
-    const { facets } = body || {};
+    if (user.role === 'guest') {
+      return { status: 403, error: 'Guest accounts cannot modify persona facets' };
+    }
 
-    if (!facets || typeof facets !== 'object') {
+    if (!isPlainObject(body)) {
+      return { status: 400, error: 'Invalid facets data' };
+    }
+
+    const { facets } = body;
+
+    if (!isPlainObject(facets)) {
       return { status: 400, error: 'Invalid facets data' };
     }
 
@@ -87,12 +109,16 @@ export async function handleUpdatePersonaFacetsManage(req: UnifiedRequest): Prom
       message: 'Facets configuration saved successfully'
     });
   } catch (error) {
+    if (isProfileLockedError(error)) {
+      return { status: 423, error: (error as Error).message };
+    }
+    if (error instanceof PersonaFacetConfigurationError) {
+      return { status: 400, error: error.message };
+    }
     console.error('[persona-facets-manage] POST error:', error);
     return {
-      status: error instanceof PersonaFacetConfigurationError ? 400 : 500,
-      error: error instanceof PersonaFacetConfigurationError
-        ? error.message
-        : 'Failed to save facets configuration',
+      status: 500,
+      error: 'Failed to save facets configuration',
     };
   }
 }

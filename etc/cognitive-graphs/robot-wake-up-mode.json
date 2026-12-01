@@ -2,7 +2,7 @@
   "version": "1.0",
   "format": "svelte-flow",
   "name": "Robot Wake-Up",
-  "description": "Body Control supplies startup evidence. Explicit Robot Status, context and Persona nodes generate one greeting; Conversation Buffer, Conversation Output and TTS deliver it.",
+  "description": "Body Control supplies startup evidence. Explicit Robot Status, context and Persona nodes generate one greeting; Conversation Buffer, Memory Saver, Conversation Output and TTS deliver it.",
   "cognitiveMode": "environment",
   "scheduler": {
     "version": 1,
@@ -14,12 +14,12 @@
   "nodes": [
     {
       "id": "input",
-      "type": "default",
+      "type": "inputNode",
       "position": {
-        "x": 0,
-        "y": 0
+        "x": 40,
+        "y": 240
       },
-      "width": 340,
+      "width": 300,
       "data": {
         "label": "Environment Bridge Input",
         "nodeType": "environment_bridge_input",
@@ -28,28 +28,13 @@
       }
     },
     {
-      "id": "photo",
-      "type": "default",
-      "position": {
-        "x": 500,
-        "y": 0
-      },
-      "width": 340,
-      "data": {
-        "label": "Camera Image Input",
-        "nodeType": "environment_image_input",
-        "properties": {},
-        "comment": "Formats the supplied image for the model; sends no capture request."
-      }
-    },
-    {
       "id": "persona",
-      "type": "default",
+      "type": "personaNode",
       "position": {
-        "x": 500,
-        "y": -820
+        "x": 420,
+        "y": 40
       },
-      "width": 340,
+      "width": 300,
       "data": {
         "label": "Persona Loader",
         "nodeType": "persona_loader",
@@ -60,31 +45,63 @@
       }
     },
     {
-      "id": "context",
-      "type": "default",
+      "id": "photo",
+      "type": "environmentNode",
       "position": {
-        "x": 1000,
-        "y": 0
+        "x": 420,
+        "y": 240
       },
-      "width": 340,
+      "width": 300,
+      "data": {
+        "label": "Camera Image Input",
+        "nodeType": "environment_image_input",
+        "properties": {},
+        "comment": "Formats the supplied image for the model; sends no capture request."
+      }
+    },
+    {
+      "id": "status",
+      "type": "contextNode",
+      "position": {
+        "x": 420,
+        "y": 440
+      },
+      "width": 300,
+      "data": {
+        "label": "Robot Status",
+        "nodeType": "robot_status",
+        "properties": {
+          "historyLimit": 0
+        },
+        "comment": "Reads current robot state, task, last action and dated live status."
+      }
+    },
+    {
+      "id": "context",
+      "type": "contextNode",
+      "position": {
+        "x": 820,
+        "y": 240
+      },
+      "width": 300,
       "data": {
         "label": "Conversation Context",
         "nodeType": "environment_context_builder",
         "properties": {
           "purpose": "conversation",
-          "systemPrompt": "You are the robot described by activePersona. This is your autonomous startup, not a message from the user. Greet the people around you in one or two sentences and say something relevant to the supplied fresh camera image. event identifies why this workflow began; actionResults records what the body reported. Missing measurements remain unknown."
+          "systemPrompt": "You are the robot described by activePersona. This is your autonomous startup, not a message from the user. Greet the people around you in one or two sentences and say something relevant to the supplied fresh camera image. event identifies why this workflow began; robotStatus records what the body reported. Missing measurements remain unknown."
         },
         "comment": "Combines event, personality, supplied image and recorded body status."
       }
     },
     {
       "id": "greeting",
-      "type": "default",
+      "type": "llmNode",
       "position": {
-        "x": 1500,
-        "y": 0
+        "x": 1220,
+        "y": 240
       },
-      "width": 340,
+      "width": 300,
       "data": {
         "label": "Persona Model",
         "nodeType": "environment_conversation",
@@ -104,30 +121,13 @@
       }
     },
     {
-      "id": "status",
-      "type": "default",
-      "position": {
-        "x": 500,
-        "y": 820
-      },
-      "width": 340,
-      "data": {
-        "label": "Robot Status",
-        "nodeType": "robot_status",
-        "properties": {
-          "historyLimit": 0
-        },
-        "comment": "Reads current robot state, task, last action and dated live status."
-      }
-    },
-    {
       "id": "result",
-      "type": "default",
+      "type": "environmentNode",
       "position": {
-        "x": 2000,
-        "y": 0
+        "x": 1620,
+        "y": 240
       },
-      "width": 340,
+      "width": 300,
       "data": {
         "label": "Persona Response",
         "nodeType": "environment_conversation_result",
@@ -137,12 +137,12 @@
     },
     {
       "id": "buffer",
-      "type": "default",
+      "type": "outputNode",
       "position": {
-        "x": 2500,
-        "y": 0
+        "x": 2020,
+        "y": 240
       },
-      "width": 340,
+      "width": 300,
       "data": {
         "label": "Conversation Buffer",
         "nodeType": "conversation_buffer",
@@ -151,13 +151,28 @@
       }
     },
     {
-      "id": "tts",
-      "type": "default",
+      "id": "memory-capture",
+      "type": "outputNode",
       "position": {
-        "x": 3000,
-        "y": 0
+        "x": 2420,
+        "y": 240
       },
-      "width": 340,
+      "width": 300,
+      "data": {
+        "label": "Conversation Memory Saver",
+        "nodeType": "memory_capture",
+        "properties": {},
+        "comment": "Saves the admitted wake-up greeting to long-term memory when writes are enabled."
+      }
+    },
+    {
+      "id": "tts",
+      "type": "outputNode",
+      "position": {
+        "x": 2820,
+        "y": 40
+      },
+      "width": 300,
       "data": {
         "label": "TTS Output",
         "nodeType": "tts",
@@ -172,10 +187,10 @@
       "id": "body-control-text",
       "type": "outputNode",
       "position": {
-        "x": 3000,
-        "y": 360
+        "x": 2820,
+        "y": 240
       },
-      "width": 340,
+      "width": 300,
       "data": {
         "label": "Body Control Text Out",
         "nodeType": "environment_send_text",
@@ -188,12 +203,12 @@
     },
     {
       "id": "feed",
-      "type": "default",
+      "type": "outputNode",
       "position": {
-        "x": 3000,
-        "y": 720
+        "x": 2820,
+        "y": 440
       },
-      "width": 340,
+      "width": 300,
       "data": {
         "label": "Conversation Output",
         "nodeType": "stream_writer",
@@ -210,7 +225,9 @@
       "target": "context",
       "targetHandle": "sourceObservation",
       "type": "default",
-      "data": { "kind": "data" }
+      "data": {
+        "kind": "data"
+      }
     },
     {
       "id": "input-current-context-observationCurrent",
@@ -219,7 +236,9 @@
       "target": "context",
       "targetHandle": "observationCurrent",
       "type": "default",
-      "data": { "kind": "data" }
+      "data": {
+        "kind": "data"
+      }
     },
     {
       "id": "input-bodyEvent-context-event",
@@ -354,9 +373,31 @@
       }
     },
     {
-      "id": "buffer-response-tts-conversation",
+      "id": "buffer-entries-memory-entries",
+      "source": "buffer",
+      "sourceHandle": "entries",
+      "target": "memory-capture",
+      "targetHandle": "entries",
+      "type": "default",
+      "data": {
+        "kind": "data"
+      }
+    },
+    {
+      "id": "buffer-response-memory-passthrough",
       "source": "buffer",
       "sourceHandle": "response",
+      "target": "memory-capture",
+      "targetHandle": "passthrough",
+      "type": "default",
+      "data": {
+        "kind": "data"
+      }
+    },
+    {
+      "id": "memory-passthrough-tts-conversation",
+      "source": "memory-capture",
+      "sourceHandle": "passthrough",
       "target": "tts",
       "targetHandle": "conversation",
       "type": "default",
@@ -365,9 +406,9 @@
       }
     },
     {
-      "id": "buffer-response-body-control-text",
-      "source": "buffer",
-      "sourceHandle": "response",
+      "id": "memory-passthrough-body-control-text",
+      "source": "memory-capture",
+      "sourceHandle": "passthrough",
       "target": "body-control-text",
       "targetHandle": "text",
       "type": "default",
@@ -376,9 +417,9 @@
       }
     },
     {
-      "id": "buffer-response-feed-response",
-      "source": "buffer",
-      "sourceHandle": "response",
+      "id": "memory-passthrough-feed-response",
+      "source": "memory-capture",
+      "sourceHandle": "passthrough",
       "target": "feed",
       "targetHandle": "response",
       "type": "default",

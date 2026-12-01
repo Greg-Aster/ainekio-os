@@ -32,7 +32,7 @@ Autonomy task context, when supplied: {{taskBrief}}`;
 
 const execute: NodeExecutor = async (inputs, context, properties) => {
   const input0 = inputs.context || {};
-  const username = context.userId || context.username;
+  const username = context.username || context.userId;
 
   const relatedMemories = Array.isArray(input0?.relatedMemories)
     ? input0.relatedMemories

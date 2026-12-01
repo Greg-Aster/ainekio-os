@@ -14,7 +14,7 @@ import {
 } from './types.js'
 
 // Bump when the owned schema or migrations change. Publish only after migration commits.
-const EXECUTION_SCHEMA_VERSION = 2
+const EXECUTION_SCHEMA_VERSION = 3
 
 type ClaimedActionReceipt = Pick<import('../queue/types.js').QueuedTask,
   'id' | 'type' | 'handler' | 'state' | 'username' | 'input' | 'durable' | 'startedAt' | 'bodyLease'>
@@ -32,7 +32,19 @@ const SORTED_KEY_CACHE_LIMIT = 4096
 const sortedKeyCache = new Map<string, { keys: string[]; jsonKeys: string[] }>()
 const BLOB_REF_PREFIX = '\u0000mh-blob:'
 const LITERAL_PREFIX = '\u0000mh-literal:'
+const CHUNK_ARRAY_MARKER = '\u0000mh-chunks'
+const ARRAY_CHUNK_SIZE = 8
+const ARRAY_ELEMENT_BLOB_THRESHOLD = 768
 const BLOB_REF_JSON_LEN = JSON.stringify(`${BLOB_REF_PREFIX}${'0'.repeat(64)}`).length
+
+function isChunkedArray(value: unknown): value is { [CHUNK_ARRAY_MARKER]: 1; len: number; size: number; chunks: unknown } {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && Object.prototype.hasOwnProperty.call(value, CHUNK_ARRAY_MARKER),
+  )
+}
 
 function jsonStringLiteral(value: string): string {
   const len = value.length
@@ -177,7 +189,8 @@ export class ExecutionStore {
         status TEXT NOT NULL, checkpoint_version INTEGER NOT NULL DEFAULT 0,
         last_sequence INTEGER NOT NULL DEFAULT 0, processed_sequence INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, cancelled_at INTEGER,
-        owner TEXT, owner_generation INTEGER NOT NULL DEFAULT 0, lease_until INTEGER, origin_runtime_id TEXT
+        owner TEXT, owner_generation INTEGER NOT NULL DEFAULT 0, lease_until INTEGER, origin_runtime_id TEXT,
+        deferred_resume_sequence INTEGER NOT NULL DEFAULT 0, deferred_resume_event_id TEXT
       );
       CREATE TABLE IF NOT EXISTS execution_events (
         execution_id TEXT NOT NULL REFERENCES executions(execution_id) ON DELETE CASCADE,
@@ -300,6 +313,12 @@ export class ExecutionStore {
       }
       if (!(this.db.pragma('table_info(executions)') as { name: string }[]).some(column => column.name === 'origin_runtime_id')) {
         this.db.exec('ALTER TABLE executions ADD COLUMN origin_runtime_id TEXT')
+      }
+      if (!(this.db.pragma('table_info(executions)') as { name: string }[]).some(column => column.name === 'deferred_resume_sequence')) {
+        this.db.exec('ALTER TABLE executions ADD COLUMN deferred_resume_sequence INTEGER NOT NULL DEFAULT 0')
+      }
+      if (!(this.db.pragma('table_info(executions)') as { name: string }[]).some(column => column.name === 'deferred_resume_event_id')) {
+        this.db.exec('ALTER TABLE executions ADD COLUMN deferred_resume_event_id TEXT')
       }
       if (!(this.db.pragma('table_info(execution_outbox)') as { name: string }[]).some(column => column.name === 'attempt_generation')) {
         this.db.exec('ALTER TABLE execution_outbox ADD COLUMN attempt_generation INTEGER')
@@ -490,14 +509,19 @@ export class ExecutionStore {
       const pendingForCompleted = this.hasPendingEffectDelivery(lease.executionId, false)
       const pendingForIdle = this.hasPendingEffectDelivery(lease.executionId, true)
       const pendingInput = this.hasPendingInput(lease.executionId)
+      const hasDeferredResume = this.hasDeferredResume(lease.executionId)
+      const nextStatus = status === 'completed' && (pendingForCompleted || pendingInput) ? 'waiting'
+        : status === 'waiting' && waitingReason === 'user_or_autonomy' && !pendingForIdle && !pendingInput && !hasDeferredResume ? 'idle' : status
       this.db.prepare('UPDATE executions SET status = ?, updated_at = ? WHERE execution_id = ?')
-        .run(status === 'completed' && (pendingForCompleted || pendingInput) ? 'waiting'
-          : status === 'waiting' && waitingReason === 'user_or_autonomy' && !pendingForIdle && !pendingInput ? 'idle' : status,
-          Date.now(), lease.executionId)
-      if (['waiting', 'idle'].includes(this.get(lease.executionId).status)) {
+        .run(nextStatus, Date.now(), lease.executionId)
+      if (['waiting', 'idle'].includes(nextStatus)) {
         this.db.prepare('INSERT INTO execution_waits VALUES (?, ?) ON CONFLICT(execution_id) DO UPDATE SET reason=excluded.reason')
           .run(lease.executionId, waitingReason ?? (pendingInput ? 'pending_input' : 'effect_delivery'))
-      } else this.db.prepare('DELETE FROM execution_waits WHERE execution_id=?').run(lease.executionId)
+        this.flushDeferredResume(lease.executionId)
+      } else {
+        this.db.prepare('DELETE FROM execution_waits WHERE execution_id=?').run(lease.executionId)
+        this.clearDeferredResume(lease.executionId)
+      }
       this.noteWaitStateChange()
       this.settleFinishedDispatches(lease.executionId)
     }).immediate()
@@ -779,11 +803,14 @@ export class ExecutionStore {
   }
 
   release(lease: ExecutionLease): void {
-    const writer = this.writerLocation(lease)
-    this.db.prepare(`UPDATE ${writer.table} SET owner=NULL, lease_until=NULL
-      WHERE ${writer.where} AND owner=? AND owner_generation=?`)
-      .run(...writer.keys, lease.owner, lease.generation)
-    this.settleEffectDelivery(lease.executionId)
+    this.db.transaction(() => {
+      const writer = this.writerLocation(lease)
+      this.db.prepare(`UPDATE ${writer.table} SET owner=NULL, lease_until=NULL
+        WHERE ${writer.where} AND owner=? AND owner_generation=?`)
+        .run(...writer.keys, lease.owner, lease.generation)
+      if (!lease.invocationId) this.flushDeferredResume(lease.executionId)
+      this.settleEffectDelivery(lease.executionId)
+    }).immediate()
   }
 
   appendEvent(executionId: string, event: NewExecutionEvent): ExecutionEvent {
@@ -921,8 +948,11 @@ export class ExecutionStore {
       }
       for (const dispatch of transition.dispatches ?? []) this.insertDispatch(executionId, checkpointId, dispatch)
     } else if (transition.dispatches?.length) throw new ExecutionCancelledError(executionId)
-    this.db.prepare(`UPDATE executions SET processed_sequence = ?, status = ?, updated_at = ? WHERE execution_id = ?`)
-      .run(sequence, state.cancelledAt !== null ? 'cancelled' : transition.status ?? state.status, Date.now(), executionId)
+    this.db.prepare(`UPDATE executions SET processed_sequence = ?, status = ?, updated_at = ?,
+      deferred_resume_sequence = CASE WHEN deferred_resume_sequence <= ? THEN 0 ELSE deferred_resume_sequence END,
+      deferred_resume_event_id = CASE WHEN deferred_resume_sequence <= ? THEN NULL ELSE deferred_resume_event_id END
+      WHERE execution_id = ?`)
+      .run(sequence, state.cancelledAt !== null ? 'cancelled' : transition.status ?? state.status, Date.now(), sequence, sequence, executionId)
     this.noteWaitStateChange()
     this.settleFinishedDispatches(executionId)
     this.db.prepare('INSERT INTO execution_transitions VALUES (?, ?, ?)').run(executionId, transition.transitionId, identity)
@@ -1269,10 +1299,72 @@ export class ExecutionStore {
     }).immediate()
   }
 
+  private isRunningWithActiveLease(execution: ExecutionRecord, now = Date.now()): boolean {
+    return execution.status === 'running' && Boolean(execution.owner) && (execution.leaseUntil ?? 0) > now
+  }
+
+  private hasDeferredResume(executionId: string): boolean {
+    const row = this.stmt('SELECT deferred_resume_sequence, processed_sequence FROM executions WHERE execution_id=?')
+      .get(executionId) as { deferred_resume_sequence: number; processed_sequence: number } | undefined
+    return Boolean(row && row.deferred_resume_sequence > row.processed_sequence)
+  }
+
+  private clearDeferredResume(executionId: string): void {
+    this.stmt('UPDATE executions SET deferred_resume_sequence = 0, deferred_resume_event_id = NULL WHERE execution_id = ?')
+      .run(executionId)
+  }
+
+  private flushDeferredResume(executionId: string): void {
+    const row = this.stmt(`SELECT status, cancelled_at, owner, lease_until, processed_sequence,
+      deferred_resume_sequence, deferred_resume_event_id FROM executions WHERE execution_id = ?`)
+      .get(executionId) as {
+        status: ExecutionRecord['status']
+        cancelled_at: number | null
+        owner: string | null
+        lease_until: number | null
+        processed_sequence: number
+        deferred_resume_sequence: number
+        deferred_resume_event_id: string | null
+      } | undefined
+    if (!row || row.deferred_resume_sequence === 0) return
+    if (row.status === 'running' && row.owner && (row.lease_until ?? 0) > Date.now()) return
+    this.clearDeferredResume(executionId)
+    if (row.cancelled_at !== null || ['completed', 'failed'].includes(row.status)) return
+    if (row.deferred_resume_sequence <= row.processed_sequence) return
+    if (this.finishedEffectDelivery(executionId)) {
+      if (!this.hasPendingInput(executionId)) return
+      const inputRow = this.stmt(`SELECT * FROM execution_events
+        WHERE execution_id = ? AND sequence > ? AND kind IN ('user_steering', 'autonomy_trigger')
+        ORDER BY sequence DESC LIMIT 1`).get(executionId, row.processed_sequence) as any
+      if (inputRow) this.scheduleResume(this.readEvent(inputRow))
+      return
+    }
+    const deferredEvent = row.deferred_resume_event_id
+      ? this.findEvent(executionId, row.deferred_resume_event_id)
+      : null
+    if (deferredEvent) {
+      this.scheduleResume(deferredEvent)
+      return
+    }
+    const fallbackRow = this.stmt(`SELECT * FROM execution_events
+      WHERE execution_id = ? AND sequence = ? LIMIT 1`).get(executionId, row.deferred_resume_sequence) as any
+    if (fallbackRow) this.scheduleResume(this.readEvent(fallbackRow))
+  }
+
   private scheduleResume(event: ExecutionEvent): void {
     const execution = this.get(event.executionId)
     if (execution.cancelledAt !== null || ['completed', 'failed'].includes(execution.status)
       || event.sequence <= execution.lastProcessedSequence) return
+    // Do not enqueue redundant graph_resume outbox rows while a live writer holds
+    // an active lease on a running execution; defer until settle()/release() if
+    // unconsumed events remain.
+    if (this.isRunningWithActiveLease(execution)) {
+      this.stmt(`UPDATE executions
+        SET deferred_resume_event_id = CASE WHEN ? >= deferred_resume_sequence THEN ? ELSE deferred_resume_event_id END,
+            deferred_resume_sequence = MAX(deferred_resume_sequence, ?)
+        WHERE execution_id = ?`).run(event.sequence, event.eventId, event.sequence, event.executionId)
+      return
+    }
     if (execution.status === 'idle') {
       this.db.prepare("UPDATE executions SET status='running', updated_at=? WHERE execution_id=?")
         .run(Date.now(), event.executionId)
@@ -1462,6 +1554,7 @@ export class ExecutionStore {
       this.db.prepare(`UPDATE executions SET cancelled_at = COALESCE(cancelled_at, ?), status = 'cancelled', updated_at = ?
         WHERE execution_id = ?`).run(Date.now(), Date.now(), executionId)
       this.db.prepare('DELETE FROM execution_waits WHERE execution_id=?').run(executionId)
+      this.clearDeferredResume(executionId)
       this.noteWaitStateChange()
       this.db.prepare(`UPDATE execution_outbox SET status = 'cancelled'
         WHERE execution_id = ? AND status IN ('pending', 'admitted')`).run(executionId)
@@ -1511,11 +1604,60 @@ export class ExecutionStore {
         if (Array.isArray(item)) {
           const length = item.length
           packed = new Array(length)
+          const childLens = new Array<number>(length)
           totalLen = length > 0 ? 2 + (length - 1) : 2
           for (let i = 0; i < length; i++) {
             const child = packNode(item[i])
             packed[i] = child.val
+            childLens[i] = child.len
             totalLen += child.len
+          }
+          if (totalLen > 4096 && length > 1) {
+            // Content-address individual large elements first so append-only
+            // collections (like nodeEntries) share prior entries in O(N) space.
+            let nextTotalLen = 2 + (length - 1)
+            for (let i = 0; i < length; i++) {
+              const entry = packed[i]
+              if (childLens[i] > ARRAY_ELEMENT_BLOB_THRESHOLD
+                && !(typeof entry === 'string' && entry.startsWith(BLOB_REF_PREFIX))) {
+                packed[i] = reference(entry)
+                childLens[i] = BLOB_REF_JSON_LEN
+              }
+              nextTotalLen += childLens[i]
+            }
+            totalLen = nextTotalLen
+            if (totalLen > 4096 && length > ARRAY_CHUNK_SIZE) {
+              // Chunk growing arrays into fixed-size content-addressed blocks so
+              // completed prefix blocks are stored once and never rewritten.
+              const chunks: unknown[] = []
+              let chunksTotalLen = 2
+              for (let start = 0; start < length; start += ARRAY_CHUNK_SIZE) {
+                const end = Math.min(start + ARRAY_CHUNK_SIZE, length)
+                const slice = packed.slice(start, end)
+                let sliceLen = slice.length > 0 ? 2 + (slice.length - 1) : 2
+                for (let j = start; j < end; j++) sliceLen += childLens[j]
+                const isFullChunk = slice.length === ARRAY_CHUNK_SIZE
+                if (isFullChunk || sliceLen > 4096) {
+                  chunks.push(reference(slice))
+                  chunksTotalLen += BLOB_REF_JSON_LEN
+                } else {
+                  chunks.push(slice)
+                  chunksTotalLen += sliceLen
+                }
+              }
+              if (chunks.length > 1) chunksTotalLen += chunks.length - 1
+              const chunksVal = chunksTotalLen > 4096 ? reference(chunks) : chunks
+              const chunksEncodedLen = chunksTotalLen > 4096 ? BLOB_REF_JSON_LEN : chunksTotalLen
+              const descriptor = {
+                [CHUNK_ARRAY_MARKER]: 1,
+                len: length,
+                size: ARRAY_CHUNK_SIZE,
+                chunks: chunksVal,
+              }
+              const out = { val: descriptor, len: 64 + chunksEncodedLen }
+              objects.set(item, out)
+              return out
+            }
           }
         } else {
           packed = {}
@@ -1527,12 +1669,13 @@ export class ExecutionStore {
             const entry = item[key]
             if (entry === undefined || typeof entry === 'function' || typeof entry === 'symbol') continue
             const child = packNode(entry)
-            if (key === '__proto__') {
-              Object.defineProperty(packed, key, { value: child.val, enumerable: true, configurable: true, writable: true })
+            const encodedKey = key.startsWith('\u0000mh-') ? `${LITERAL_PREFIX}${key}` : key
+            if (encodedKey === '__proto__') {
+              Object.defineProperty(packed, encodedKey, { value: child.val, enumerable: true, configurable: true, writable: true })
             } else {
-              packed[key] = child.val
+              packed[encodedKey] = child.val
             }
-            totalLen += jsonStringLength(key) + 1 + child.len
+            totalLen += jsonStringLength(encodedKey) + 1 + child.len
             propCount++
           }
           if (propCount > 1) totalLen += propCount - 1
@@ -1607,11 +1750,24 @@ export class ExecutionStore {
         return out
       }
       if (item && typeof item === 'object') {
+        if (isChunkedArray(item)) {
+          const chunkList = dereference(item.chunks) as unknown[]
+          const out = new Array(item.len)
+          let pos = 0
+          for (let c = 0; c < chunkList.length; c++) {
+            const chunk = dereference(chunkList[c]) as unknown[]
+            for (let j = 0; j < chunk.length; j++) {
+              out[pos++] = unpack(chunk[j])
+            }
+          }
+          return out
+        }
         const keys = Object.keys(item)
         const out: Record<string, any> = {}
         for (let i = 0; i < keys.length; i++) {
-          const key = keys[i]
-          const val = unpack(item[key])
+          const rawKey = keys[i]
+          const key = rawKey.startsWith(LITERAL_PREFIX) ? rawKey.slice(LITERAL_PREFIX.length) : rawKey
+          const val = unpack(item[rawKey])
           if (key === '__proto__') {
             Object.defineProperty(out, key, { value: val, enumerable: true, configurable: true, writable: true })
           } else {
@@ -1635,7 +1791,30 @@ export class ExecutionStore {
     } else {
       selected = this.codec.decode(value)
     }
-    for (const key of path) selected = dereference(selected)?.[key]
+    for (const key of path) {
+      selected = dereference(selected)
+      if (isChunkedArray(selected)) {
+        if (key === 'length') {
+          selected = selected.len
+          continue
+        }
+        const idx = typeof key === 'number'
+          ? key
+          : (typeof key === 'string' && /^\d+$/.test(key) ? Number(key) : -1)
+        if (Number.isInteger(idx) && idx >= 0 && idx < selected.len) {
+          const chunkList = dereference(selected.chunks) as unknown[]
+          const chunkIdx = Math.floor(idx / selected.size)
+          const offset = idx % selected.size
+          const chunk = dereference(chunkList?.[chunkIdx]) as unknown[] | undefined
+          selected = chunk?.[offset]
+          continue
+        }
+        selected = undefined
+        continue
+      }
+      const lookupKey = typeof key === 'string' && key.startsWith('\u0000mh-') ? `${LITERAL_PREFIX}${key}` : key
+      selected = selected?.[lookupKey]
+    }
     return unpack(selected)
   }
 }

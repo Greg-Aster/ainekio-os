@@ -18,7 +18,12 @@ import { getRuntimeMode } from '../../runtime-mode.js';
 import { getProfilePaths, systemPaths } from '../../index.js';
 import { loadCuriosityConfig, loadOperatorConfig } from '../../config.js';
 import { getMemoryMetrics } from '../../memory-metrics-cache.js';
-import { fetchRemoteModels } from './remote-server.js';
+import {
+  fetchRemoteModels,
+  validateRemoteServerUrl,
+  assertResolvedRemoteHostSafe,
+} from './remote-server.js';
+import { loadRemoteServerCredentials } from '../../llm-config.js';
 import { hasRunpodCredentials } from '../../runpod-config.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -30,7 +35,7 @@ import path from 'node:path';
 interface BackendAvailability {
   llamaCpp: { available: boolean; running: boolean; active: boolean; model?: string };
   ollama: { available: boolean; running: boolean; active: boolean; model?: string };
-  runpod: { available: boolean; configured: boolean; active: boolean };
+  runpod: { available: boolean; configured?: boolean; active: boolean };
   bigBrother: { available: boolean; enabled: boolean; provider?: string };
   remoteServer: { available: boolean; configured: boolean; serverUrl?: string };
 }
@@ -92,9 +97,11 @@ function detectBigBrotherAvailability(username?: string): { available: boolean; 
 }
 
 /**
- * Detect Remote Server (Cloudflare tunnel) configuration
+ * Detect Remote Server (Cloudflare tunnel) configuration for one authenticated non-guest user.
+ * Only reports availability when etc/llm-backend.json has remote.provider === 'server'
+ * and loads session credentials strictly from the caller's profile.
  */
-function detectRemoteServerAvailability(): {
+function detectRemoteServerAvailability(username: string): {
   available: boolean;
   configured: boolean;
   serverUrl?: string;
@@ -105,12 +112,32 @@ function detectRemoteServerAvailability(): {
       fs.readFileSync(path.join(systemPaths.root, 'etc', 'llm-backend.json'), 'utf-8')
     );
     const remote = backendConfig.remote || {};
+    if (remote.provider !== 'server') {
+      return {
+        available: false,
+        configured: false,
+      };
+    }
+
+    let userCreds: ReturnType<typeof loadRemoteServerCredentials> = null;
+    try {
+      userCreds = loadRemoteServerCredentials(username);
+    } catch (error) {
+      console.error('[status] Failed to load remote server credentials:', error);
+      return {
+        available: false,
+        configured: false,
+      };
+    }
+
+    const serverUrl = userCreds?.serverUrl || remote.serverUrl;
+    const sessionId = userCreds?.sessionId;
 
     return {
-      available: remote.provider === 'server' && !!remote.serverUrl,
-      configured: !!remote.serverUrl,
-      serverUrl: remote.serverUrl,
-      sessionId: remote.credentials?.sessionId,  // Session cookie auth (secure)
+      available: Boolean(serverUrl),
+      configured: Boolean(serverUrl),
+      ...(serverUrl ? { serverUrl } : {}),
+      ...(sessionId ? { sessionId } : {}),
     };
   } catch {
     return {
@@ -336,7 +363,7 @@ export async function handleGetStatus(req: UnifiedRequest): Promise<UnifiedRespo
       activeBackend: 'unknown',
       resolvedBackend: 'offline',
       llmBackend: 'unknown',
-      auditLogSize: 0,
+      ...(isAuthenticated ? { auditLogSize: 0 } : {}),
     };
 
     try {
@@ -345,7 +372,9 @@ export async function handleGetStatus(req: UnifiedRequest): Promise<UnifiedRespo
       systemHealth.resolvedBackend = backendStatus.resolvedBackend;
       systemHealth.llmBackend = backendStatus.health === 'healthy' ? 'connected' : 'disconnected';
       systemHealth.backendModel = backendStatus.model;
-      systemHealth.backendEndpoint = backendStatus.endpoint;
+      if (isAuthenticated) {
+        systemHealth.backendEndpoint = backendStatus.endpoint;
+      }
       systemHealth.backendReason = backendStatus.reason;
 
       // Set specific backend status
@@ -356,42 +385,59 @@ export async function handleGetStatus(req: UnifiedRequest): Promise<UnifiedRespo
         systemHealth.remoteProvider = backendStatus.remoteProvider;
       }
 
-      // Load cloud models from user's profile models.json
-      const cloudUsername = isAuthenticated ? user.username : undefined;
-      const registryModels = loadCloudModelsFromRegistry(cloudUsername);
-
-      // Also fetch remote server models if configured
-      const remoteServerStatus = detectRemoteServerAvailability();
+      // Only authenticated non-guest callers load remote server info or probe remote servers
+      const canProbeRemoteServer = isAuthenticated && user.role !== 'guest';
+      let remoteServerStatus: {
+        available: boolean;
+        configured: boolean;
+        serverUrl?: string;
+        sessionId?: string;
+      } = { available: false, configured: false };
       let remoteServerModels: Array<{ id: string; model: string; provider: string }> = [];
-      if (remoteServerStatus.configured && remoteServerStatus.serverUrl) {
-        try {
-          // Pass sessionId if available (session cookie auth - secure)
-          const result = await fetchRemoteModels(
-            remoteServerStatus.serverUrl,
-            remoteServerStatus.sessionId ? { sessionId: remoteServerStatus.sessionId } : undefined
-          );
-          if (result.success && result.models) {
-            // Transform to match cloudModels format with 'remote-server' provider
-            remoteServerModels = result.models.map(m => ({
-              id: `remote-server:${m.id}`,
-              model: m.model,
-              provider: 'remote-server'
-            }));
-          }
-        } catch (err) {
-          // Ignore remote server errors - just don't include models
-          console.error('[status] Failed to fetch remote server models:', err);
-        }
-      }
 
-      // Combine registry models and remote server models
-      systemHealth.cloudModels = [...registryModels, ...remoteServerModels];
+      if (isAuthenticated) {
+        const registryModels = loadCloudModelsFromRegistry(user.username);
+        if (canProbeRemoteServer) {
+          remoteServerStatus = detectRemoteServerAvailability(user.username);
+          if (remoteServerStatus.available && remoteServerStatus.configured && remoteServerStatus.serverUrl) {
+            const validated = validateRemoteServerUrl(remoteServerStatus.serverUrl);
+            if (!validated.ok) {
+              console.warn('[status] Skipping remote server probe for disallowed URL:', validated.error);
+              remoteServerStatus = { available: false, configured: false };
+            } else {
+              try {
+                await assertResolvedRemoteHostSafe(validated.origin);
+                // Pass per-user sessionId if available (session cookie auth)
+                const result = await fetchRemoteModels(
+                  validated.origin,
+                  remoteServerStatus.sessionId ? { sessionId: remoteServerStatus.sessionId } : undefined
+                );
+                if (result.success && result.models) {
+                  // Transform to match cloudModels format with 'remote-server' provider
+                  remoteServerModels = result.models.map(m => ({
+                    id: `remote-server:${m.id}`,
+                    model: m.model,
+                    provider: 'remote-server'
+                  }));
+                }
+              } catch (err) {
+                // Ignore remote server errors - just don't include models
+                console.error('[status] Failed to fetch remote server models:', err);
+              }
+            }
+          }
+        }
+        systemHealth.cloudModels = [...registryModels, ...remoteServerModels];
+      } else {
+        systemHealth.cloudModels = [];
+      }
 
       // Build backend availability for status widget icons
       // availableBackends already declared above for availableProviders check
-      const runpodStatus = detectRunPodAvailability(isAuthenticated ? user.username : undefined);
+      const runpodStatus = isAuthenticated
+        ? detectRunPodAvailability(user.username)
+        : { available: false, configured: false };
       const bigBrotherStatus = detectBigBrotherAvailability(isAuthenticated ? user.username : undefined);
-      // remoteServerStatus already defined above for fetching models
 
       // Determine which backend is the "active" one
       const activeBackendType = backendStatus.resolvedBackend;
@@ -405,34 +451,46 @@ export async function handleGetStatus(req: UnifiedRequest): Promise<UnifiedRespo
           active: activeBackendType === 'ollama',
           model: availableBackends.ollama.model,
         },
-        runpod: {
-          available: runpodStatus.available,
-          configured: runpodStatus.configured,
-          active: isRunPodActive,
-        },
+        runpod: isAuthenticated
+          ? {
+              available: runpodStatus.available,
+              configured: runpodStatus.configured,
+              active: isRunPodActive,
+            }
+          : {
+              available: false,
+              active: false,
+            },
         bigBrother: {
           available: bigBrotherStatus.available,
           enabled: bigBrotherStatus.enabled,
           provider: bigBrotherStatus.provider,
         },
-        remoteServer: {
-          available: remoteServerStatus.available,
-          configured: remoteServerStatus.configured,
-          serverUrl: remoteServerStatus.serverUrl,
-        },
+        remoteServer: canProbeRemoteServer
+          ? {
+              available: remoteServerStatus.available,
+              configured: remoteServerStatus.configured,
+              ...(remoteServerStatus.serverUrl ? { serverUrl: remoteServerStatus.serverUrl } : {}),
+            }
+          : {
+              available: false,
+              configured: false,
+            },
       } as BackendAvailability;
     } catch {
       systemHealth.llmBackend = 'error';
     }
 
-    try {
-      const today = new Date().toISOString().split('T')[0];
-      const auditFile = path.join(systemPaths.logs, 'audit', `${today}.ndjson`);
-      if (fs.existsSync(auditFile)) {
-        const stats = fs.statSync(auditFile);
-        systemHealth.auditLogSize = stats.size;
-      }
-    } catch {}
+    if (isAuthenticated) {
+      try {
+        const today = new Date().toISOString().split('T')[0];
+        const auditFile = path.join(systemPaths.logs, 'audit', `${today}.ndjson`);
+        if (fs.existsSync(auditFile)) {
+          const stats = fs.statSync(auditFile);
+          systemHealth.auditLogSize = stats.size;
+        }
+      } catch {}
+    }
 
     // Recent activity
     let recentActivity: any[] = [];
@@ -532,11 +590,15 @@ export async function handleGetStatus(req: UnifiedRequest): Promise<UnifiedRespo
       memoryStats,
       systemHealth,
       recentActivity,
-      runtime: {
-        headless: runtimeMode.headless,
-        lastChangedBy: runtimeMode.lastChangedBy,
-        changedAt: runtimeMode.changedAt,
-      },
+      runtime: isAuthenticated
+        ? {
+            headless: runtimeMode.headless,
+            lastChangedBy: runtimeMode.lastChangedBy,
+            changedAt: runtimeMode.changedAt,
+          }
+        : {
+            headless: runtimeMode.headless,
+          },
       curiosity: {
         enabled: (curiosityConfig.maxOpenQuestions || 0) > 0,
         openQuestions: 0,

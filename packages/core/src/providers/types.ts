@@ -21,13 +21,48 @@ export interface ProviderImageContentPart {
 export type ProviderContentPart = ProviderTextContentPart | ProviderImageContentPart;
 export type ProviderMessageContent = string | ProviderContentPart[];
 
+export interface ProviderToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export interface ProviderToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description?: string;
+    parameters?: Record<string, unknown>;
+  };
+}
+
+export type ProviderToolChoice =
+  | 'auto'
+  | 'required'
+  | 'none'
+  | { type: 'function'; function: { name: string } };
+
+export interface ProviderTimings {
+  cacheN?: number;
+  promptN?: number;
+  promptMs?: number;
+  predictedN?: number;
+  predictedMs?: number;
+}
+
 export interface ProviderMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: ProviderMessageContent;
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: ProviderMessageContent | null;
+  tool_call_id?: string;
+  name?: string;
+  reasoning_content?: string;
+  tool_calls?: ProviderToolCall[];
 }
 
 export interface ProviderImagePolicy {
-  maxImages: number;
   maxImageBytes: number;
   allowedMimeTypes: string[];
 }
@@ -45,12 +80,10 @@ export interface ProviderMessageInspection {
 }
 
 export const DEFAULT_PROVIDER_IMAGE_POLICY: ProviderImagePolicy = {
-  maxImages: 4,
   maxImageBytes: 5 * 1024 * 1024,
   allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
 }
 
-const MAX_PROVIDER_IMAGES = 16
 const MAX_PROVIDER_IMAGE_BYTES = 20 * 1024 * 1024
 
 export class ProviderInputError extends Error {
@@ -68,13 +101,9 @@ function normalizeMimeType(value: string): string {
 }
 
 export function providerImagePolicyFromOptions(options: ProviderOptions): ProviderImagePolicy {
-  const maxImages = options.maxImages ?? DEFAULT_PROVIDER_IMAGE_POLICY.maxImages
   const maxImageBytes = options.maxImageBytes ?? DEFAULT_PROVIDER_IMAGE_POLICY.maxImageBytes
   const allowedMimeTypes = options.allowedImageMimeTypes ?? DEFAULT_PROVIDER_IMAGE_POLICY.allowedMimeTypes
 
-  if (!Number.isInteger(maxImages) || maxImages < 1 || maxImages > MAX_PROVIDER_IMAGES) {
-    throw new ProviderInputError(`maxImages must be an integer between 1 and ${MAX_PROVIDER_IMAGES}.`)
-  }
   if (!Number.isInteger(maxImageBytes) || maxImageBytes < 1 || maxImageBytes > MAX_PROVIDER_IMAGE_BYTES) {
     throw new ProviderInputError(`maxImageBytes must be an integer between 1 and ${MAX_PROVIDER_IMAGE_BYTES}.`)
   }
@@ -84,7 +113,6 @@ export function providerImagePolicyFromOptions(options: ProviderOptions): Provid
   }
 
   return {
-    maxImages,
     maxImageBytes,
     allowedMimeTypes: allowedMimeTypes.map(normalizeMimeType),
   }
@@ -140,6 +168,32 @@ export function inspectProviderMessages(
   const mimeTypes = new Set<string>()
 
   for (const message of messages) {
+    if (message.role === 'tool') {
+      if (typeof message.tool_call_id !== 'string' || !message.tool_call_id.trim()) {
+        throw new ProviderInputError('Tool messages must include a non-empty tool_call_id.')
+      }
+    }
+    if (message.tool_calls !== undefined) {
+      if (!Array.isArray(message.tool_calls)) {
+        throw new ProviderInputError('Message tool_calls must be an array of function tool calls.')
+      }
+      for (const toolCall of message.tool_calls) {
+        if (!toolCall || typeof toolCall !== 'object'
+          || typeof toolCall.id !== 'string' || !toolCall.id.trim()
+          || toolCall.type !== 'function'
+          || !toolCall.function || typeof toolCall.function !== 'object'
+          || typeof toolCall.function.name !== 'string' || !toolCall.function.name.trim()
+          || typeof toolCall.function.arguments !== 'string') {
+          throw new ProviderInputError('Each tool call must define id, type "function", function.name, and string function.arguments.')
+        }
+      }
+    }
+    if (message.content === null || message.content === undefined) {
+      if (message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+        continue
+      }
+      throw new ProviderInputError('Message content must be text or an array of supported content parts.')
+    }
     if (typeof message.content === 'string') continue
     if (!Array.isArray(message.content)) {
       throw new ProviderInputError('Message content must be text or an array of supported content parts.')
@@ -160,9 +214,6 @@ export function inspectProviderMessages(
       }
 
       imageCount += 1
-      if (imageCount > policy.maxImages) {
-        throw new ProviderInputError(`Request contains more than the selected model's ${policy.maxImages}-image limit.`)
-      }
       const parsed = parseProviderImageDataUrl(part.image_url?.url, policy)
       totalImageBytes += parsed.bytes
       mimeTypes.add(parsed.mimeType)
@@ -201,11 +252,20 @@ export interface ProviderOptions {
   /** Normal model options, applied regardless of input modality. */
   contextWindow?: number;
   enableThinking?: boolean;
-  maxImages?: number;
   maxImageBytes?: number;
   allowedImageMimeTypes?: string[];
   /** Capabilities declared/discovered for the already-selected model. */
   modelCapabilities?: string[];
+  /** Native OpenAI-compatible tool definitions exposed to the model. */
+  tools?: ProviderToolDefinition[];
+  /** Native OpenAI-compatible tool selection directive. */
+  toolChoice?: ProviderToolChoice;
+  /** Whether the model may emit multiple tool calls in one turn. */
+  parallelToolCalls?: boolean;
+  /** Whether llama.cpp should retain/reuse KV prompt prefix cache across turns. */
+  cachePrompt?: boolean;
+  /** Explicit llama.cpp server slot pin for KV prefix reuse. */
+  idSlot?: number;
   // Cloud-specific
   endpointTier?: string;
   // Big Brother hybrid mode - request Big Brother for this specific call
@@ -218,6 +278,12 @@ export interface ProviderResponse {
   content: string;
   /** Provider-native reasoning channel, separate from user-visible content. */
   thinking?: string | null;
+  /** Native OpenAI-compatible tool calls emitted by the assistant. */
+  toolCalls?: ProviderToolCall[];
+  /** Provider stop/finish reason (e.g. "stop", "tool_calls", "length"). */
+  finishReason?: string;
+  /** Provider prompt/cache/decode timing telemetry when reported. */
+  timings?: ProviderTimings;
   model: string;
   provider: string;
   usage?: {

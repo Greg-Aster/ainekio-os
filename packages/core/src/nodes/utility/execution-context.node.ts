@@ -140,6 +140,7 @@ export function filterExecutionLoopChurn(events: ExecutionEvent[]): ExecutionEve
 }
 
 export function executionEventContext(events: ExecutionEvent[]) {
+  events = filterExecutionLoopChurn(events)
   let previousObservation: unknown
   let previousMeasurement: unknown
   return events.map(event => {
@@ -249,51 +250,8 @@ export const executionContextNode = defineNode({
   propertySchemas: {},
   async execute(inputs, context) {
     if (!context.graphExecution) throw new Error('Current Execution requires the durable graph runtime')
-    let task = context.graphExecution.task()
+    const task = context.graphExecution.task()
     const events = context.graphExecution.events()
-    if (
-      task
-      && inputs.taskResult?.done === true
-      && !task.decision.objectiveComplete
-      && task.decision.continuationPolicy === 'none'
-      && task.decision.requiredCompletionBasis === 'action_result'
-      && !['wait', 'request_user', 'report', 'abandon', 'cancel', 'complete', 'failed'].includes(task.decision.outcome)
-      && task.actionId
-      && task.feedback?.actionId === task.actionId
-    ) {
-      if (
-        task.feedback.type === 'completed'
-        && !inputs.taskResult.failure
-        && !inputs.taskResult.identificationError
-        && task.selectedAction?.type !== 'stop'
-      ) {
-        const evidence = task.decision.completionEvidence?.trim()
-          || task.feedback.message?.trim()
-          || `Action ${task.actionId} (${task.selectedAction?.type ?? 'robot'}) completed`
-        task = {
-          ...task,
-          decision: {
-            ...task.decision,
-            outcome: 'complete',
-            objectiveComplete: true,
-            completionEvidence: evidence,
-          },
-          updatedAt: new Date().toISOString(),
-        }
-        context.graphExecution.recordTask(task)
-      } else if (['failed', 'rejected', 'expired', 'cancelled'].includes(task.feedback.type)) {
-        task = {
-          ...task,
-          decision: {
-            ...task.decision,
-            outcome: 'failed',
-            objectiveComplete: false,
-          },
-          updatedAt: new Date().toISOString(),
-        }
-        context.graphExecution.recordTask(task)
-      }
-    }
     const finishedReport = task?.decision.outcome === 'report' && task.decision.continuationPolicy === 'none'
     const hasActiveTask = Boolean(task && !task.decision.objectiveComplete && !finishedReport && !['abandon', 'cancel', 'complete', 'failed'].includes(task.decision.outcome))
     const awaitingInput = (
@@ -304,9 +262,10 @@ export const executionContextNode = defineNode({
     const hasReviewableGoal = hasActiveTask && (!task?.desireId || allowDesireStepReview)
     const responseEntry = inputs.responseEntry ?? context.environmentResponseEntry
     const routingAnalysis = inputs.routingAnalysis ?? context.environmentRoutingAnalysis
-    const needsGoalReview = (routingAnalysis?.needsGoalReview === true || context.autonomy === true || Boolean(context.robotOperatorContext?.plannerDecision))
-      && hasReviewableGoal
-      && !awaitingInput && (!inputs.taskResult || inputs.taskResult.done === true)
+    const needsGoalReview = hasReviewableGoal
+      && !awaitingInput
+      && (!inputs.taskResult || inputs.taskResult.done === true)
+      && (routingAnalysis?.needsGoalReview === true || context.autonomy === true || Boolean(context.robotOperatorContext?.plannerDecision))
     return {
       reviewContext: { ...inputs.resultContext,
         environmentRoutingAnalysis: routingAnalysis,
@@ -318,7 +277,7 @@ export const executionContextNode = defineNode({
         ...(responseEntry ? { responseEntry } : {}),
         latestEventSequence: events.at(-1)?.sequence ?? 0,
         observationEncoding: EXECUTION_OBSERVATION_ENCODING,
-        events: executionEventContext(filterExecutionLoopChurn(events)) },
+        events: executionEventContext(events) },
       task,
       hasActiveTask,
       awaitContext: hasActiveTask && !task?.desireId && awaitingInput,

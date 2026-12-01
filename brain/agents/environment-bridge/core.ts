@@ -310,7 +310,12 @@ export async function consumeActionStream(
   }
 }
 
-async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: () => void): Promise<void> {
+async function connectOnce(
+  config: BridgeConfig,
+  signal: AbortSignal,
+  ready?: () => void,
+  shutdownSignal: AbortSignal = signal,
+): Promise<void> {
   if (signal.aborted) return;
   const websocket = new WebSocket(config.adapterUrl, {
     maxPayload: 0,
@@ -318,7 +323,11 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
   });
   const localAbort = new AbortController();
   let diagnosticTimer: NodeJS.Timeout | undefined;
+  let cancelActiveContinuousMovesOnShutdown: (() => void) | undefined;
   const abort = () => {
+    if (shutdownSignal.aborted && websocket.readyState === WebSocket.OPEN) {
+      try { cancelActiveContinuousMovesOnShutdown?.(); } catch {}
+    }
     localAbort.abort();
     if (websocket.readyState === WebSocket.CONNECTING) websocket.terminate();
     else websocket.close(1000, 'environment bridge stopping');
@@ -347,6 +356,7 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
     let diagnosticSessionId = '';
     let observedTelemetryFlush: Promise<void> | undefined;
     const awaitingAdapterAcceptance = new Set<string>();
+    const activeContinuousMoves = new Map<string, { actionId: string; sessionId: string; bodyLease?: unknown }>();
     const actionTimings = new Map<string, EnvironmentActionTiming>();
     const terminalActionsAwaitingObservation = new Set<string>();
     const rememberActionTiming = (actionId: string, timing: EnvironmentActionTiming) => {
@@ -412,6 +422,23 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
       websocket.send(encoded);
     };
 
+    cancelActiveContinuousMovesOnShutdown = () => {
+      if (websocket.readyState !== WebSocket.OPEN || activeContinuousMoves.size === 0) return;
+      const now = Date.now();
+      for (const move of activeContinuousMoves.values()) {
+        sendMessage({
+          type: 'environment.cancel',
+          version: PROTOCOL_VERSION,
+          sessionId: move.sessionId || diagnosticSessionId,
+          actionId: move.actionId,
+          cancellationId: `${move.actionId}:bridge-shutdown:${now}`,
+          ...(move.bodyLease !== undefined ? { bodyLease: move.bodyLease } : {}),
+          reason: 'MetaHuman Environment Bridge shutting down',
+        });
+      }
+      activeContinuousMoves.clear();
+    };
+
     const reportActionDelivery = async (actionId: string, message: string, stage: 'prepare' | 'send' | 'acceptance') => {
       await postJson(config, '/api/environment-bridge/action-result', {
         id: `delivery-feedback-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -472,6 +499,17 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
       rememberActionTiming(actionId, actionTiming);
       if (actionId) awaitingAdapterAcceptance.add(actionId);
       if (action.type !== 'speak') {
+        const isContinuousMove = action.type === 'move'
+          && (action.continuous === true || Boolean(action.locomotionGoal));
+        if (isContinuousMove && actionId) {
+          activeContinuousMoves.set(actionId, {
+            actionId,
+            sessionId: typeof action.sessionId === 'string' && action.sessionId.trim()
+              ? action.sessionId.trim()
+              : diagnosticSessionId,
+            bodyLease: action.bodyLease,
+          });
+        }
         try {
           sendMessage({
             type: 'environment.action',
@@ -480,6 +518,7 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
           });
         } catch (error) {
           if (actionId) {
+            activeContinuousMoves.delete(actionId);
             awaitingAdapterAcceptance.delete(actionId);
             actionTimings.delete(actionId);
             await reportActionDelivery(actionId, (error as Error).message, 'send');
@@ -662,8 +701,17 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
         console.error(`${LOG_PREFIX} rejected audio utterance: ${(error as Error).message}`);
         return;
       }
-      diagnosticSessionId = utterance.metadata.sessionId;
-      const displayEnabled = latestObservation?.capabilities.expressionFeedback === true;
+      if (!latestObservation) {
+        sendAudioResult(utterance.metadata, 'failed', 'Environment observation is not ready');
+        return;
+      }
+      if (utterance.metadata.sessionId !== latestObservation.sessionId) {
+        sendAudioResult(utterance.metadata, 'failed', 'Audio utterance session does not match the connected environment');
+        return;
+      }
+      const sourceObservation = latestObservation;
+      diagnosticSessionId = sourceObservation.sessionId;
+      const displayEnabled = sourceObservation.capabilities.expressionFeedback === true;
       const displayUpdate = async (stage: 'processing' | 'ignored' | 'failed') => {
         if (!displayEnabled) return;
         try {
@@ -702,15 +750,10 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
       });
       mediaUploads.add(mediaUpload);
       void mediaUpload.finally(() => mediaUploads.delete(mediaUpload));
-      if (!latestObservation) {
-        finishAudio('failed', 'Environment observation is not ready');
-        return;
-      }
       if (pendingAudioUtterances >= MAX_PENDING_AUDIO_UTTERANCES) {
         finishAudio('failed', 'Transcription queue is full');
         return;
       }
-      const sourceObservation = latestObservation;
       pendingAudioUtterances += 1;
       const processUtterance = async () => {
         try {
@@ -720,6 +763,8 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
             utterance,
             sourceObservation,
             transcribeAudio,
+            undefined,
+            localAbort.signal,
           );
           if (!observation) {
             diagnostics.transcriptionStatus = 'ignored';
@@ -755,6 +800,9 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
             + ` durationMs=${utterance.metadata.durationMs}`,
           );
         } catch (error) {
+          if (localAbort.signal.aborted || (error as Error)?.name === 'AbortError') {
+            return;
+          }
           const message = (error as Error).message;
           diagnostics.transcriptionStatus = 'failed';
           diagnosticEvent({
@@ -1036,6 +1084,7 @@ async function connectOnce(config: BridgeConfig, signal: AbortSignal, ready?: ()
                 rememberActionTiming(receivedFeedback.actionId, actionTiming);
                 if (['completed', 'rejected', 'cancelled', 'expired', 'failed'].includes(receivedFeedback.type)) {
                   terminalActionsAwaitingObservation.add(receivedFeedback.actionId);
+                  activeContinuousMoves.delete(receivedFeedback.actionId);
                 }
               }
               if (receivedFeedback.actionId) {
@@ -1132,7 +1181,7 @@ export async function runEnvironmentBridgeAgent(
           ? [{ url: config.remoteAdapterUrl, remote: true }] : [])]
         : [{ url: remote ? config.remoteAdapterUrl! : config.adapterUrl, remote }],
       token: config.adapterToken,
-      connect: (adapterUrl, connectionSignal, ready) => connectOnce({ ...config, adapterUrl }, connectionSignal, ready),
+      connect: (adapterUrl, connectionSignal, ready) => connectOnce({ ...config, adapterUrl }, connectionSignal, ready, signal),
       changed: connections => postJson(
         config,
         '/api/environment-bridge/telemetry',

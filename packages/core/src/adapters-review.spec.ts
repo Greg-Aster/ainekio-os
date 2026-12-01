@@ -133,7 +133,6 @@ test('legacy adapter toggles cannot bypass role selection and persona controls s
   fs.writeFileSync(file, JSON.stringify(migrateModelRegistry(registry as any).registry))
   const { ModelResolverNode } = await import('./nodes/llm/model-resolver.node.js')
   const { handleGetAgentConfig, handleSetAgentConfig } = await import('./api/handlers/agent-config.js')
-  const { handleSetPersonaToggle, handleGetPersonaToggle } = await import('./api/handlers/persona-toggle.js')
   const { handleUpdateModelSettings } = await import('./api/handlers/model-registry.js')
   const user = { username, userId: username, role: 'owner', isAuthenticated: true }
   const persona = path.join(root, 'profiles', username, 'persona')
@@ -148,14 +147,15 @@ test('legacy adapter toggles cannot bypass role selection and persona controls s
   const initial = fs.readFileSync(file, 'utf8')
   assert.equal((await handleSetAgentConfig({ user, body: { useAdapter: true } } as any)).status, 400)
   assert.equal(fs.readFileSync(file, 'utf8'), initial)
-  assert.equal((await handleSetPersonaToggle({ user, body: { enabled: false } } as any)).status, 200)
+  assert.equal((await handleSetAgentConfig({ user, body: { includePersonaSummary: false } } as any)).status, 200)
   assert.equal((await handleGetAgentConfig({ user } as any)).data?.config.includePersonaSummary, false)
   assert.equal((await handleUpdateModelSettings({ user, body: { globalSettings: { includePersonaSummary: true } } } as any)).status, 200)
-  assert.equal((await handleGetPersonaToggle({ user } as any)).data?.includePersonaSummary, true)
+  assert.equal((await handleGetAgentConfig({ user } as any)).data?.config.includePersonaSummary, true)
   const final = JSON.parse(fs.readFileSync(file, 'utf8'))
   assert.deepEqual(final.globalSettings, { includePersonaSummary: true })
   assert.deepEqual(final.defaults, JSON.parse(initial).defaults)
-  assert.equal((await handleGetPersonaToggle({ user: { isAuthenticated: false } } as any)).status, 401)
+  assert.equal((await handleGetAgentConfig({ user: { isAuthenticated: false } } as any)).status, 401)
+  assert.equal((await handleSetAgentConfig({ user: { ...user, role: 'standard' }, body: { includePersonaSummary: false } } as any)).status, 403)
 })
 
 test('historical candidates from retired providers remain readable without becoming launchable', async () => {

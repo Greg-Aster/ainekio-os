@@ -19,6 +19,7 @@ import { getNodeExecutor } from './nodes/index.js'
 import { ROOT } from './path-builder.js'
 import type { DurableGraphOptions } from './durable-execution/graph-contract.js'
 import { runDurableGraph } from './durable-execution/runtime.js'
+import { openExecutionStore } from './durable-execution/storage.js'
 
 export interface GraphRunParams {
   graph: SvelteFlowGraph;
@@ -28,6 +29,8 @@ export interface GraphRunParams {
   execution?: DurableGraphOptions;
   executionId?: string;
   resumeEventId?: string;
+  /** Set false for stateless 1-pass enrichers that do not require durable checkpoints. */
+  durable?: boolean;
 }
 
 export { loadGraphFile, type CachedGraphEntry } from './graph-streaming.js'
@@ -98,13 +101,49 @@ export function namedSse(event: string, data: any): string {
 }
 
 export async function runGraph(params: GraphRunParams): Promise<GraphExecutionState> {
-  return params.execution
-    ? executeGraph(params.graph, params.context, params.eventHandler, params.signal, params.execution)
-    : runDurableGraph(params)
+  if (params.execution) {
+    return executeGraph(params.graph, params.context, params.eventHandler, params.signal, params.execution)
+  }
+  if (params.durable === false) {
+    if (params.executionId || params.resumeEventId) {
+      throw new Error('Non-durable graph execution cannot specify executionId or resumeEventId')
+    }
+    return executeGraph(params.graph, params.context, params.eventHandler, params.signal)
+  }
+  return runDurableGraph(params)
 }
 
 export function extractGraphOutput(graphState: GraphExecutionState): Record<string, any> | null {
   return getGraphOutput(graphState)
+}
+
+function extractWorkflowCallResponseEntryId(outputs: Record<string, any> | undefined): string | undefined {
+  const direct = outputs?.responseEntry
+  if (direct && typeof direct === 'object') {
+    if (direct.mode === 'conversation' && typeof direct.id === 'string' && direct.id) {
+      return direct.id
+    }
+    return undefined
+  }
+  const nodeOutputs = outputs?.nodeOutputs
+  if (!nodeOutputs || typeof nodeOutputs !== 'object' || Array.isArray(nodeOutputs)) return undefined
+  const ids: string[] = []
+  for (const childOut of Object.values(nodeOutputs)) {
+    if (!childOut || typeof childOut !== 'object' || (childOut as Record<string, unknown>).persisted !== true) continue
+    const bufferPath = typeof (childOut as Record<string, unknown>).bufferPath === 'string'
+      ? String((childOut as Record<string, unknown>).bufferPath)
+      : ''
+    if (bufferPath.endsWith('-terminal.json')) continue
+    const rawEntries = (childOut as Record<string, unknown>).entries
+    const entries = Array.isArray(rawEntries)
+      ? rawEntries.filter((entry: { role?: string }) => entry?.role === 'assistant')
+      : []
+    if (entries.length !== 1 || typeof entries[0]?.meta?.idempotencyKey !== 'string' || !entries[0].meta.idempotencyKey) {
+      continue
+    }
+    ids.push(entries[0].meta.idempotencyKey)
+  }
+  return ids.length === 1 ? ids[0] : undefined
 }
 
 /** Identify a saved response only when its actual output wiring proves the association. */
@@ -116,12 +155,13 @@ export function findResponseEntryReference(
 ): ResponseEntryReference | undefined {
   const selected = [...state.nodes].filter(([, node]) => node.status === 'completed' && node.outputs === output)
   if (selected.length !== 1) return undefined
-  const passthrough: Record<string, readonly string[]> = {
-    stream_writer: ['output', 'response'],
-    thinking_stripper: ['stripped', 'content', 'response'],
-    response_action_router: ['response'],
-    response_context_writer: ['response'],
-    conversation_buffer: ['response'],
+  const passthrough: Record<string, { outputs: readonly string[]; input: string }> = {
+    stream_writer: { outputs: ['output', 'response'], input: 'response' },
+    thinking_stripper: { outputs: ['stripped', 'content', 'response'], input: 'response' },
+    response_action_router: { outputs: ['response'], input: 'response' },
+    response_context_writer: { outputs: ['response'], input: 'response' },
+    conversation_buffer: { outputs: ['response'], input: 'response' },
+    memory_capture: { outputs: ['passthrough'], input: 'passthrough' },
   }
   const origin = (nodeId: string, port: string): string | undefined => {
     const visited = new Set<string>()
@@ -131,10 +171,15 @@ export function findResponseEntryReference(
       if (visited.has(key) || node?.status !== 'completed' || node.outputs?.[port] == null) return undefined
       visited.add(key)
       const type = node.definition?.type || ''
-      if (!passthrough[type]?.includes(port)) return key
+      const spec = passthrough[type]
+      if (!spec?.outputs.includes(port)) return key
       if (type === 'conversation_buffer' && node.inputs?.entry?.role === 'assistant') return key
-      if (!node.inputs || !Object.hasOwn(node.inputs, 'response')) return undefined
-      const incoming = graph.edges.filter(edge => edge.target === nodeId && edge.targetHandle === 'response')
+      if (!node.inputs || !Object.hasOwn(node.inputs, spec.input)) return undefined
+      const incoming = graph.edges.filter(edge => {
+        if (edge.target !== nodeId || edge.targetHandle !== spec.input) return false
+        const source = state.nodes.get(edge.source)
+        return source?.status === 'completed' && Boolean(edge.sourceHandle) && source.outputs?.[edge.sourceHandle] != null
+      })
       // A Buffer may receive an explicit typed entry instead of a response input.
       if (type === 'conversation_buffer' && incoming.length === 0) return key
       if (incoming.length !== 1 || !incoming[0].sourceHandle) return undefined
@@ -142,8 +187,10 @@ export function findResponseEntryReference(
       port = incoming[0].sourceHandle
     }
   }
-  const selectedOrigin = origin(selected[0][0], outputPort)
+  const selectedNodeId = selected[0][0]
+  const selectedOrigin = origin(selectedNodeId, outputPort)
   if (!selectedOrigin) return undefined
+  const [selectedOriginNodeId] = JSON.parse(selectedOrigin) as [string, string]
   const candidates: string[] = []
   for (const [nodeId, node] of state.nodes) {
     if (node.definition?.type !== 'conversation_buffer' || node.status !== 'completed' || node.outputs?.persisted !== true) continue
@@ -154,6 +201,57 @@ export function findResponseEntryReference(
     if (entries?.length !== 1 || typeof entries[0].meta?.idempotencyKey !== 'string' || !entries[0].meta.idempotencyKey) continue
     candidates.push(entries[0].meta.idempotencyKey)
   }
+
+  const isWorkflowCallFedFromSelected = (workflowNodeId: string): boolean => {
+    if (workflowNodeId === selectedNodeId || workflowNodeId === selectedOriginNodeId) return true
+    const workflowNode = state.nodes.get(workflowNodeId)
+    if (!workflowNode?.inputs) return false
+
+    const queue: Array<{ nodeId: string; targetHandles: readonly string[] }> = [
+      { nodeId: workflowNodeId, targetHandles: ['context', 'invocation'] },
+    ]
+    const visited = new Set<string>()
+
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      const visitKey = `${current.nodeId}:${current.targetHandles.join(',')}`
+      if (visited.has(visitKey)) continue
+      visited.add(visitKey)
+
+      const targetNode = state.nodes.get(current.nodeId)
+      if (!targetNode?.inputs) continue
+
+      for (const edge of graph.edges) {
+        if (edge.target !== current.nodeId) continue
+        if (!edge.targetHandle || !current.targetHandles.includes(edge.targetHandle)) continue
+        if (!Object.hasOwn(targetNode.inputs, edge.targetHandle)) continue
+        const source = state.nodes.get(edge.source)
+        if (source?.status !== 'completed' || !edge.sourceHandle || source.outputs?.[edge.sourceHandle] == null) continue
+
+        if (edge.source === selectedNodeId || edge.source === selectedOriginNodeId) return true
+        if (origin(edge.source, edge.sourceHandle) === selectedOrigin) return true
+
+        const sourceType = source.definition?.type || ''
+        if (sourceType === 'embodied_tool_wait') {
+          queue.push({ nodeId: edge.source, targetHandles: ['dispatchState'] })
+        } else if (sourceType === 'embodied_tool_dispatch') {
+          queue.push({ nodeId: edge.source, targetHandles: ['response', 'oneShotResponse'] })
+        } else if (passthrough[sourceType]?.outputs.includes(edge.sourceHandle)) {
+          queue.push({ nodeId: edge.source, targetHandles: [passthrough[sourceType].input] })
+        }
+      }
+    }
+    return false
+  }
+
+  for (const [nodeId, node] of state.nodes) {
+    if (node.definition?.type !== 'workflow_call' || node.status !== 'completed') continue
+    if (!isWorkflowCallFedFromSelected(nodeId)) continue
+    const entryId = extractWorkflowCallResponseEntryId(node.outputs)
+    if (!entryId) continue
+    candidates.push(entryId)
+  }
+
   return candidates.length === 1 ? { mode: 'conversation', id: candidates[0] } : undefined
 }
 
@@ -279,4 +377,13 @@ export function findMissingExecutors(graph: SvelteFlowGraph): MissingExecutorInf
 
 export function cognitiveGraphPath(fileName: string): string {
   return path.join(ROOT, 'etc', 'cognitive-graphs', fileName)
+}
+
+export function isDurableExecutionCompleted(username: string, executionId: string): boolean {
+  const store = openExecutionStore(username)
+  try {
+    return store.find(executionId)?.status === 'completed'
+  } finally {
+    store.close()
+  }
 }

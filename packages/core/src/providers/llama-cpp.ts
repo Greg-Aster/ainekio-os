@@ -9,7 +9,100 @@ import {
   type ProviderOptions,
   type ProviderResponse,
   type ProviderProgressCallback,
+  type ProviderTimings,
+  type ProviderToolCall,
 } from './types.js'
+
+const LLAMA_CPP_CACHE_TTL_MS = 5 * 60_000
+const adapterCache = new Map<string, { adapters: Array<{ id: number; path: string; scale: number }>; cachedAt: number }>()
+const verifiedAliasCache = new Map<string, number>()
+
+function normalizeEndpoint(endpoint: string): string {
+  return endpoint.replace(/\/$/, '')
+}
+
+function adapterCacheKey(endpoint: string, model: string): string {
+  return `${normalizeEndpoint(endpoint)}\0${model}`
+}
+
+function aliasCacheKey(endpoint: string, responseModel: string, requestedModel: string): string {
+  return `${normalizeEndpoint(endpoint)}\0${responseModel}\0${requestedModel}`
+}
+
+/** Clear cached adapter and alias discovery entries (used on errors or fixture swaps). */
+export function clearLlamaCppCaches(endpoint?: string): void {
+  if (!endpoint) {
+    adapterCache.clear()
+    verifiedAliasCache.clear()
+    return
+  }
+  const prefix = `${normalizeEndpoint(endpoint)}\0`
+  for (const key of adapterCache.keys()) {
+    if (key.startsWith(prefix)) adapterCache.delete(key)
+  }
+  for (const key of verifiedAliasCache.keys()) {
+    if (key.startsWith(prefix)) verifiedAliasCache.delete(key)
+  }
+}
+
+function invalidateEndpointModelCaches(endpoint: string, model: string): void {
+  adapterCache.delete(adapterCacheKey(endpoint, model))
+  const prefix = `${normalizeEndpoint(endpoint)}\0`
+  const suffix = `\0${model}`
+  for (const key of verifiedAliasCache.keys()) {
+    if (key.startsWith(prefix) && key.endsWith(suffix)) verifiedAliasCache.delete(key)
+  }
+}
+
+function normalizeLlamaCppToolCalls(raw: unknown): ProviderToolCall[] {
+  if (!Array.isArray(raw)) return []
+  const normalized: ProviderToolCall[] = []
+  for (let index = 0; index < raw.length; index++) {
+    const entry = raw[index] as Record<string, unknown> | null | undefined
+    if (!entry || typeof entry !== 'object') {
+      throw new Error('llama.cpp returned an invalid tool call entry')
+    }
+    const fn = entry.function as Record<string, unknown> | null | undefined
+    const name = typeof fn?.name === 'string' ? fn.name.trim() : ''
+    if (!name) {
+      throw new Error('llama.cpp returned a tool call without a function name')
+    }
+    const id = typeof entry.id === 'string' && entry.id.trim()
+      ? entry.id
+      : `call_${index}`
+    const rawArgs = fn?.arguments
+    const args = typeof rawArgs === 'string'
+      ? rawArgs
+      : rawArgs !== undefined
+        ? JSON.stringify(rawArgs)
+        : '{}'
+    normalized.push({
+      id,
+      type: 'function',
+      function: { name, arguments: args },
+    })
+  }
+  return normalized
+}
+
+function normalizeLlamaCppTimings(raw: unknown): ProviderTimings | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const source = raw as Record<string, unknown>
+  const timings: ProviderTimings = {}
+  const readFinite = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined
+  const cacheN = readFinite(source.cache_n ?? source.cacheN)
+  const promptN = readFinite(source.prompt_n ?? source.promptN)
+  const promptMs = readFinite(source.prompt_ms ?? source.promptMs)
+  const predictedN = readFinite(source.predicted_n ?? source.predictedN)
+  const predictedMs = readFinite(source.predicted_ms ?? source.predictedMs)
+  if (cacheN !== undefined) timings.cacheN = cacheN
+  if (promptN !== undefined) timings.promptN = promptN
+  if (promptMs !== undefined) timings.promptMs = promptMs
+  if (predictedN !== undefined) timings.predictedN = predictedN
+  if (predictedMs !== undefined) timings.predictedMs = predictedMs
+  return Object.keys(timings).length > 0 ? timings : undefined
+}
 
 export interface LlamaCppConfig {
   endpoint: string
@@ -124,6 +217,40 @@ export async function getLlamaCppProperties(config: LlamaCppConfig, signal?: Abo
   return requestJson(config.endpoint, `/props?model=${encodeURIComponent(config.model)}`, { signal })
 }
 
+/**
+ * Query the live context window (`n_ctx`) for an already-loaded llama.cpp model.
+ * Inspects `/v1/models` first so unloaded router presets are never woken.
+ */
+export async function getLoadedLlamaCppContextSize(
+  endpoint: string,
+  model: string,
+  signal?: AbortSignal,
+): Promise<number | null> {
+  if (!endpoint?.trim() || !model?.trim()) return null
+  try {
+    const inventory = await requestJson(endpoint, '/v1/models', { signal }, 2000)
+    const entries = Array.isArray(inventory?.data) ? inventory.data : []
+    const expectedLower = model.toLowerCase()
+    const matched = entries.find((entry: { id?: string; aliases?: string[]; status?: { value?: string } }) => {
+      if (typeof entry?.id !== 'string') return false
+      if (entry.id === model || entry.id.toLowerCase() === expectedLower) return true
+      return Array.isArray(entry.aliases) && entry.aliases.some(alias =>
+        typeof alias === 'string' && (alias === model || alias.toLowerCase() === expectedLower))
+    }) as { id?: string; status?: { value?: string } } | undefined
+    if (!matched?.id) return null
+    // In router mode, models advertise status.value ('loaded' | 'unloaded' | 'loading').
+    // Never hit /props for an unloaded model because doing so wakes/cold-loads it.
+    if (matched.status?.value !== undefined && matched.status.value !== 'loaded') {
+      return null
+    }
+    const props = await requestJson(endpoint, `/props?model=${encodeURIComponent(matched.id)}`, { signal }, 2000)
+    const nCtx = props?.default_generation_settings?.n_ctx ?? props?.n_ctx
+    return typeof nCtx === 'number' && Number.isInteger(nCtx) && nCtx > 0 ? nCtx : null
+  } catch {
+    return null
+  }
+}
+
 /** Embeddings use the same native host and select their own model preset. */
 export async function embedWithLlamaCpp(
   text: string,
@@ -159,60 +286,121 @@ export async function callLlamaCpp(
     throw new ProviderInputError('Requested output tokens must be -1 (unlimited) or positive and smaller than the llama.cpp context window')
   }
   onProgress?.({ phase: 'running', message: `Generating with llama.cpp (${config.model})` })
-  // Server IDs may change when adapters are reloaded in a different order.
-  const loadedAdapters = options.lora?.some(adapter => adapter.path)
-    ? await getLlamaCppAdapters(config, options.signal) : []
+  // Cache resolved adapter IDs per (endpoint, model) and refresh on miss, expiry, or error.
+  const requestedPaths = (options.lora ?? [])
+    .map(adapter => adapter.path)
+    .filter((value): value is string => typeof value === 'string' && value.length > 0)
+  let loadedAdapters: Array<{ id: number; path: string; scale: number }> = []
+  if (requestedPaths.length > 0) {
+    const key = adapterCacheKey(config.endpoint, config.model)
+    const cached = adapterCache.get(key)
+    if (
+      cached
+      && Date.now() - cached.cachedAt < LLAMA_CPP_CACHE_TTL_MS
+      && requestedPaths.every(adapterPath => cached.adapters.some(loaded => loaded.path === adapterPath))
+    ) {
+      loadedAdapters = cached.adapters
+    } else {
+      try {
+        loadedAdapters = await getLlamaCppAdapters(config, options.signal)
+        adapterCache.set(key, { adapters: loadedAdapters, cachedAt: Date.now() })
+      } catch (error) {
+        adapterCache.delete(key)
+        throw error
+      }
+    }
+  }
   const lora = options.lora?.map(adapter => {
     const id = adapter.path ? loadedAdapters.find(loaded => loaded.path === adapter.path)?.id : adapter.id
-    if (id === undefined) throw new Error(`llama.cpp adapter is not loaded: ${adapter.path}`)
+    if (id === undefined) {
+      adapterCache.delete(adapterCacheKey(config.endpoint, config.model))
+      throw new Error(`llama.cpp adapter is not loaded: ${adapter.path}`)
+    }
     return { id, scale: adapter.scale }
   })
-  const response = await requestJson(config.endpoint, '/v1/chat/completions', {
-    signal: options.signal,
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: config.model,
-      ...(lora !== undefined ? { lora } : {}),
-      messages,
-      stream: false,
-      max_tokens: maxTokens,
-      temperature: options.temperature ?? config.temperature,
-      top_p: options.topP ?? config.topP,
-      ...(options.topK !== undefined ? { top_k: options.topK } : {}),
-      ...(options.minP !== undefined ? { min_p: options.minP } : {}),
-      ...(options.repeatPenalty !== undefined ? { repeat_penalty: options.repeatPenalty } : {}),
-      ...(options.seed !== undefined ? { seed: options.seed } : {}),
-      chat_template_kwargs: { enable_thinking: options.enableThinking ?? config.enableThinking },
-      // Some chat templates treat an empty schema as no output constraint.
-      // Preserve JSON-object mode with an explicit object schema, without applying field constraints.
-      ...(options.jsonSchema ? { response_format: options.jsonSchemaMode === 'json-object'
-          ? { type: 'json_object', schema: { type: 'object' } }
-          : { type: 'json_schema', json_schema: { name: 'response', schema: options.jsonSchema } } }
-        : options.format === 'json' ? { response_format: { type: 'json_object', schema: { type: 'object' } } } : {}),
-    }),
-  })
+  const hasTools = Array.isArray(options.tools) && options.tools.length > 0
+  let response: any
+  try {
+    response = await requestJson(config.endpoint, '/v1/chat/completions', {
+      signal: options.signal,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: config.model,
+        ...(lora !== undefined ? { lora } : {}),
+        messages,
+        stream: false,
+        cache_prompt: options.cachePrompt ?? true,
+        ...(options.idSlot !== undefined ? { id_slot: options.idSlot } : {}),
+        ...(hasTools ? { tools: options.tools } : {}),
+        ...(options.toolChoice !== undefined ? { tool_choice: options.toolChoice } : {}),
+        ...(options.parallelToolCalls !== undefined ? { parallel_tool_calls: options.parallelToolCalls } : {}),
+        max_tokens: maxTokens,
+        temperature: options.temperature ?? config.temperature,
+        top_p: options.topP ?? config.topP,
+        ...(options.topK !== undefined ? { top_k: options.topK } : {}),
+        ...(options.minP !== undefined ? { min_p: options.minP } : {}),
+        ...(options.repeatPenalty !== undefined ? { repeat_penalty: options.repeatPenalty } : {}),
+        ...(options.seed !== undefined ? { seed: options.seed } : {}),
+        chat_template_kwargs: { enable_thinking: options.enableThinking ?? config.enableThinking },
+        // Do not combine response_format JSON schema with native tools; let llama-server's
+        // lazy tool grammar own tool-call formatting.
+        // Some chat templates treat an empty schema as no output constraint.
+        // Preserve JSON-object mode with an explicit object schema, without applying field constraints.
+        ...(!hasTools ? (
+          options.jsonSchema ? { response_format: options.jsonSchemaMode === 'json-object'
+              ? { type: 'json_object', schema: { type: 'object' } }
+              : { type: 'json_schema', json_schema: { name: 'response', schema: options.jsonSchema } } }
+            : options.format === 'json' ? { response_format: { type: 'json_object', schema: { type: 'object' } } } : {}
+        ) : {}),
+      }),
+    })
+  } catch (error) {
+    invalidateEndpointModelCaches(config.endpoint, config.model)
+    throw error
+  }
   const choice = response?.choices?.[0]
   const message = choice?.message
-  if (typeof message?.content !== 'string' || !message.content.trim()) {
-    throw new Error(`llama.cpp returned no assistant text (finish reason: ${choice?.finish_reason || 'missing'})`)
+  const toolCalls = normalizeLlamaCppToolCalls(message?.tool_calls)
+  const content = typeof message?.content === 'string' ? message.content : ''
+  if (!content.trim() && toolCalls.length === 0) {
+    throw new Error(`llama.cpp returned no assistant text or tool calls (finish reason: ${choice?.finish_reason || 'missing'})`)
   }
   if (response.model && response.model !== config.model) {
-    // Native router presets may canonicalize an identifier while retaining the
-    // configured name as an explicit alias. Accept only that advertised identity.
-    const inventory = await requestJson(config.endpoint, '/v1/models', { signal: options.signal })
-    const matches = inventory?.data?.some((model: { id?: string; aliases?: string[] }) =>
-      model.id === response.model && model.aliases?.includes(config.model))
-    if (!matches) throw new Error('llama.cpp returned a different model than requested')
+    // Native router presets may canonicalize an identifier (including casing like
+    // qwen3.5:9b vs qwen3.5:9B) while retaining the configured name as an alias.
+    // Verify once against /v1/models and cache the confirmed alias pair.
+    const key = aliasCacheKey(config.endpoint, response.model, config.model)
+    const cachedAt = verifiedAliasCache.get(key)
+    if (cachedAt === undefined || Date.now() - cachedAt >= LLAMA_CPP_CACHE_TTL_MS) {
+      const inventory = await requestJson(config.endpoint, '/v1/models', { signal: options.signal })
+      const expectedLower = config.model.toLowerCase()
+      const matches = Array.isArray(inventory?.data) && inventory.data.some((model: { id?: string; aliases?: string[] }) => {
+        if (typeof model?.id !== 'string' || model.id !== response.model) return false
+        if (model.id.toLowerCase() === expectedLower) return true
+        return Array.isArray(model.aliases) && model.aliases.some(alias =>
+          typeof alias === 'string' && (alias === config.model || alias.toLowerCase() === expectedLower))
+      })
+      if (!matches) {
+        verifiedAliasCache.delete(key)
+        throw new Error('llama.cpp returned a different model than requested')
+      }
+      verifiedAliasCache.set(key, Date.now())
+    }
   }
   const usage = response.usage
   if (usage && ['prompt_tokens', 'completion_tokens', 'total_tokens'].some(key => !Number.isFinite(usage[key]) || usage[key] < 0)) {
     throw new Error('llama.cpp returned invalid token usage')
   }
+  const timings = normalizeLlamaCppTimings(response.timings)
+  const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : undefined
   onProgress?.({ phase: 'completed', message: 'llama.cpp response received' })
   return {
-    content: message.content,
+    content,
     thinking: typeof message.reasoning_content === 'string' ? message.reasoning_content : undefined,
+    ...(toolCalls.length > 0 ? { toolCalls } : {}),
+    ...(finishReason !== undefined ? { finishReason } : {}),
+    ...(timings ? { timings } : {}),
     model: config.model,
     provider: 'llama-cpp',
     usage: usage ? { promptTokens: usage.prompt_tokens, completionTokens: usage.completion_tokens, totalTokens: usage.total_tokens } : undefined,

@@ -2,7 +2,10 @@ import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 import { readLoggingConfig, updateLoggingConfig } from '../../logger.js';
 
-export async function handleGetLoggingConfig(_req: UnifiedRequest): Promise<UnifiedResponse> {
+export async function handleGetLoggingConfig(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (req?.user && !req.user.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
   try { return successResponse(readLoggingConfig()); }
   catch (error) {
     console.error('[logging-config] GET error:', error);

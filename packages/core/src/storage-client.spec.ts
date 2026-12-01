@@ -7,7 +7,7 @@ import test from 'node:test'
 import { setAuditEnabled } from './audit.js'
 import { initializeEncryption, lockProfile } from './encryption.js'
 import { systemPaths, registerProfileStorageConfigGetter } from './path-builder.js'
-import { profileDataCodec, readFileSync, writeFileSync } from './storage-client.js'
+import { exists, listFiles, profileDataCodec, readFileSync, resolvePath, writeFileSync } from './storage-client.js'
 import { getProfileStorageConfig } from './users.js'
 import { withUserContext } from './context.js'
 import { captureEventWithDetails } from './memory.js'
@@ -43,6 +43,15 @@ test('storage uses the resolved profile key for encrypted files, captures and ro
   const read = readFileSync({ ...request, encoding: 'utf8' })
   assert.equal(read.success, true, read.error)
   assert.deepEqual(JSON.parse(String(read.data)), { value: 'synthetic training example' })
+  assert.equal(exists(request), true, 'exists() must detect AES-256 .enc files')
+  const listed = await listFiles({ username, category: 'memory', subcategory: 'curated/conversations' })
+  assert.equal(listed.success, true)
+  assert.deepEqual(listed.files, ['sample.json'], 'listFiles() must expose logical filenames without .enc')
+  assert.equal(
+    resolvePath({ username, category: 'memory', subcategory: 'episodic', relativePath: '../../etc/models.json' }).success,
+    false,
+    'resolvePath() must reject .. traversal outside category'
+  )
 
   const codec = profileDataCodec(username)
   const row = codec.encode({ identity: 'synthetic run' })

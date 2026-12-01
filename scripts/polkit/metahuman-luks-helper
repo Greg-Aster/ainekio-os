@@ -3,7 +3,9 @@
 # MetaHuman OS - LUKS Helper Script
 #
 # This script is called via pkexec to perform privileged LUKS operations.
-# It validates arguments to prevent arbitrary command execution.
+# It validates arguments and binds every operation to the invoking user's
+# UID ($PKEXEC_UID) to prevent cross-user volume access, ownership takeover,
+# or mountpoint overmounting.
 #
 # Install to: /usr/local/bin/metahuman-luks-helper
 # Make executable: chmod 755 /usr/local/bin/metahuman-luks-helper
@@ -15,8 +17,42 @@
 #   metahuman-luks-helper unmount <mount-point>
 #   metahuman-luks-helper format <volume.luks>
 #   metahuman-luks-helper mkfs <mapper-name>
+#   metahuman-luks-helper uuid <volume.luks>
+#   metahuman-luks-helper dump <volume.luks>
+#   metahuman-luks-helper chown <mount-point> <uid>:<gid>
 
-set -e
+set -euo pipefail
+
+PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Resolve and validate caller identity.
+# When invoked via pkexec, PKEXEC_UID identifies the invoking non-root user.
+# Direct invocation without PKEXEC_UID is permitted only when already running as root.
+CALLER_UID=""
+CALLER_GID=""
+
+resolve_caller_identity() {
+    if [ -n "${PKEXEC_UID+x}" ]; then
+        if [[ ! "$PKEXEC_UID" =~ ^[0-9]+$ ]]; then
+            echo "Error: Invalid PKEXEC_UID" >&2
+            exit 1
+        fi
+        CALLER_UID="$PKEXEC_UID"
+    elif [ "$(id -u)" -eq 0 ]; then
+        CALLER_UID="0"
+    else
+        echo "Error: Unable to determine caller identity (PKEXEC_UID unset and caller is not root)" >&2
+        exit 1
+    fi
+
+    if [ "$CALLER_UID" -ne 0 ]; then
+        CALLER_GID="$(id -g "$CALLER_UID" 2>/dev/null || getent passwd "$CALLER_UID" 2>/dev/null | awk -F: 'NR == 1 { print $4 }' || true)"
+        if [[ ! "$CALLER_GID" =~ ^[0-9]+$ ]]; then
+            echo "Error: Unable to resolve primary group for caller UID $CALLER_UID" >&2
+            exit 1
+        fi
+    fi
+}
 
 # Validate mapper name (must be metahuman-*)
 validate_mapper() {
@@ -30,6 +66,10 @@ validate_mapper() {
 # Validate volume path (must be *.luks and exist or be creatable)
 validate_volume() {
     local volume="$1"
+    if [[ -z "$volume" || "$volume" == -* ]]; then
+        echo "Error: Invalid volume path" >&2
+        exit 1
+    fi
     if [[ ! "$volume" =~ \.luks$ ]]; then
         echo "Error: Volume must have .luks extension" >&2
         exit 1
@@ -39,14 +79,50 @@ validate_volume() {
         echo "Error: Path traversal not allowed" >&2
         exit 1
     fi
+    # Reject symlinks directly on the volume path
+    if [ -L "$volume" ]; then
+        echo "Error: Symlinks are not allowed for volume path" >&2
+        exit 1
+    fi
+    local parent_dir base_name real_parent expected_target
+    parent_dir="$(dirname -- "$volume")"
+    base_name="$(basename -- "$volume")"
+    if [ ! -d "$parent_dir" ] || [ -L "$parent_dir" ]; then
+        echo "Error: Volume parent directory does not exist or is a symlink" >&2
+        exit 1
+    fi
+    real_parent="$(realpath -e -- "$parent_dir")" || {
+        echo "Error: Cannot resolve volume parent directory" >&2
+        exit 1
+    }
+    if [ "$real_parent" != "$(realpath -s -- "$parent_dir")" ]; then
+        echo "Error: Volume parent path must not traverse symlinks" >&2
+        exit 1
+    fi
+    expected_target="$real_parent/$base_name"
+    if [ -e "$volume" ]; then
+        local real_target
+        real_target="$(realpath -e -- "$volume")" || {
+            echo "Error: Cannot resolve volume path" >&2
+            exit 1
+        }
+        if [ "$real_target" != "$expected_target" ] || [ ! -f "$real_target" ] || [[ ! "$real_target" =~ \.luks$ ]]; then
+            echo "Error: Volume must resolve to a regular .luks file inside its parent directory" >&2
+            exit 1
+        fi
+    fi
 }
 
-# Validate mount point (must be under allowed directories)
+# Validate mount point (must be under allowed directories without symlink traversal)
 validate_mountpoint() {
     local mountpoint="$1"
-    # Allow mount points under /media/ or /mnt/
-    if [[ ! "$mountpoint" =~ ^/(media|mnt)/ ]]; then
-        echo "Error: Mount point must be under /media/ or /mnt/" >&2
+    if [[ -z "$mountpoint" || "$mountpoint" == -* ]]; then
+        echo "Error: Invalid mount point" >&2
+        exit 1
+    fi
+    # Allow mount points under /media/, /mnt/, or /run/media/
+    if [[ ! "$mountpoint" =~ ^/(media|mnt|run/media)/ ]]; then
+        echo "Error: Mount point must be under /media/, /mnt/, or /run/media/" >&2
         exit 1
     fi
     # Check for path traversal attempts
@@ -54,59 +130,360 @@ validate_mountpoint() {
         echo "Error: Path traversal not allowed" >&2
         exit 1
     fi
+    # Reject symlinks directly on mount point
+    if [ -L "$mountpoint" ]; then
+        echo "Error: Symlinks are not allowed for mount point" >&2
+        exit 1
+    fi
+    local resolved_mp logical_mp
+    resolved_mp="$(realpath -m -- "$mountpoint")" || {
+        echo "Error: Cannot resolve mount point" >&2
+        exit 1
+    }
+    logical_mp="$(realpath -s -- "$mountpoint")" || {
+        echo "Error: Cannot normalize mount point" >&2
+        exit 1
+    }
+    if [ "$resolved_mp" != "$logical_mp" ]; then
+        echo "Error: Mount point path must not traverse symlinks" >&2
+        exit 1
+    fi
+    if [[ ! "$resolved_mp" =~ ^/(media|mnt|run/media)/ ]]; then
+        echo "Error: Resolved mount point must be under /media/, /mnt/, or /run/media/" >&2
+        exit 1
+    fi
 }
 
+# Verify that a regular file is owned by the invoking non-root caller
+verify_file_owned_by_caller() {
+    local target="$1"
+    local label="${2:-file}"
+    if [ "$CALLER_UID" -eq 0 ]; then
+        return 0
+    fi
+    if [ ! -f "$target" ] || [ -L "$target" ]; then
+        echo "Error: Target $label not found or is not a regular file: $target" >&2
+        exit 1
+    fi
+    local owner_uid
+    owner_uid="$(stat -c '%u' -- "$target" 2>/dev/null || true)"
+    if [[ ! "$owner_uid" =~ ^[0-9]+$ ]] || [ "$owner_uid" -ne "$CALLER_UID" ]; then
+        echo "Error: Caller (UID $CALLER_UID) does not own $label: $target" >&2
+        exit 1
+    fi
+}
+
+# Inspect an active /dev/mapper/metahuman-* device and print its backing file path.
+# Returns non-zero if the backing file cannot be determined.
+resolve_mapper_backing_file() {
+    local mapper="$1"
+    if [ ! -e "/dev/mapper/$mapper" ]; then
+        return 1
+    fi
+
+    local status_output backing_dev loop_file backing_file=""
+    status_output="$(/usr/sbin/cryptsetup status -- "$mapper" 2>/dev/null || true)"
+    if [ -z "$status_output" ]; then
+        return 1
+    fi
+
+    backing_dev="$(printf '%s\n' "$status_output" | awk '$1 == "device:" { sub(/^[[:space:]]*device:[[:space:]]+/, ""); print; exit }')"
+    loop_file="$(printf '%s\n' "$status_output" | awk '$1 == "loop:" { sub(/^[[:space:]]*loop:[[:space:]]+/, ""); print; exit }')"
+
+    if [[ "$backing_dev" =~ ^/dev/loop[0-9]+$ ]]; then
+        local loop_name="${backing_dev#/dev/}"
+        if [ -r "/sys/block/$loop_name/loop/backing_file" ]; then
+            IFS= read -r backing_file < "/sys/block/$loop_name/loop/backing_file" || true
+        fi
+        if [ -z "$backing_file" ] && command -v losetup >/dev/null 2>&1; then
+            backing_file="$(losetup -n -O BACK-FILE -- "$backing_dev" 2>/dev/null | head -n 1 || true)"
+        fi
+        if [ -z "$backing_file" ]; then
+            backing_file="$loop_file"
+        fi
+    elif [ -n "$backing_dev" ] && [ -f "$backing_dev" ] && [ ! -L "$backing_dev" ]; then
+        backing_file="$backing_dev"
+    elif [ -n "$loop_file" ]; then
+        backing_file="$loop_file"
+    fi
+
+    if [ -z "$backing_file" ]; then
+        return 1
+    fi
+
+    printf '%s\n' "$backing_file"
+    return 0
+}
+
+# Verify that an active LUKS mapper's backing volume belongs to the invoking caller.
+# Fails closed if backing ownership cannot be verified.
+verify_mapper_owned_by_caller() {
+    local mapper="$1"
+    if [ "$CALLER_UID" -eq 0 ]; then
+        return 0
+    fi
+    if [ ! -e "/dev/mapper/$mapper" ]; then
+        echo "Error: Mapper device not found: /dev/mapper/$mapper" >&2
+        exit 1
+    fi
+    local backing_file
+    backing_file="$(resolve_mapper_backing_file "$mapper" || true)"
+    if [ -z "$backing_file" ] || [ ! -f "$backing_file" ] || [ -L "$backing_file" ]; then
+        echo "Error: Unable to verify backing volume ownership for mapper $mapper" >&2
+        exit 1
+    fi
+    verify_file_owned_by_caller "$backing_file" "LUKS backing volume"
+}
+
+# Check whether canonical mountpoint is already mounted (fails closed on resolution error)
+is_already_mounted() {
+    local target_mp
+    target_mp="$(realpath -m -- "$1")" || return 0
+    if [ -d "$target_mp" ] && mountpoint -q -- "$target_mp" 2>/dev/null; then
+        return 0
+    fi
+    local dev mp _rest decoded_mp
+    while read -r dev mp _rest; do
+        printf -v decoded_mp '%b' "$mp"
+        if [ "$decoded_mp" = "$target_mp" ]; then
+            return 0
+        fi
+    done < /proc/self/mounts
+    return 1
+}
+
+# Print the active metahuman-* mapper name mounted at canonical mountpoint (topmost mount)
+get_mounted_metahuman_mapper() {
+    local target_mp
+    target_mp="$(realpath -m -- "$1")" || return 1
+    local dev mp _rest decoded_mp last_dev=""
+    while read -r dev mp _rest; do
+        printf -v decoded_mp '%b' "$mp"
+        if [ "$decoded_mp" = "$target_mp" ]; then
+            last_dev="$dev"
+        fi
+    done < /proc/self/mounts
+
+    if [ -z "$last_dev" ]; then
+        return 1
+    fi
+    if [[ "$last_dev" =~ ^/dev/mapper/(metahuman-[a-zA-Z0-9_-]+)$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    if [[ "$last_dev" =~ ^/dev/dm-[0-9]+$ ]]; then
+        local mapper_link resolved_mapper mapper_base
+        for mapper_link in /dev/mapper/metahuman-*; do
+            if [ -e "$mapper_link" ]; then
+                resolved_mapper="$(realpath -e -- "$mapper_link" 2>/dev/null || true)"
+                if [ "$resolved_mapper" = "$last_dev" ]; then
+                    mapper_base="$(basename -- "$mapper_link")"
+                    if [[ "$mapper_base" =~ ^metahuman-[a-zA-Z0-9_-]+$ ]]; then
+                        printf '%s\n' "$mapper_base"
+                        return 0
+                    fi
+                fi
+            fi
+        done
+    fi
+    return 1
+}
+
+# Validate and prepare a mount point directory while preventing overmounts and cross-user takeover
+prepare_mountpoint() {
+    local resolved_mp="$1"
+
+    if is_already_mounted "$resolved_mp"; then
+        echo "Error: Mount point is already mounted: $resolved_mp" >&2
+        exit 1
+    fi
+
+    if [ -e "$resolved_mp" ]; then
+        if [ ! -d "$resolved_mp" ] || [ -L "$resolved_mp" ]; then
+            echo "Error: Mount point must be a directory and not a symlink: $resolved_mp" >&2
+            exit 1
+        fi
+        if [ "$CALLER_UID" -ne 0 ]; then
+            local mp_uid
+            mp_uid="$(stat -c '%u' -- "$resolved_mp" 2>/dev/null || true)"
+            if [[ ! "$mp_uid" =~ ^[0-9]+$ ]]; then
+                echo "Error: Cannot inspect mount point ownership: $resolved_mp" >&2
+                exit 1
+            fi
+            if [ "$mp_uid" -ne "$CALLER_UID" ]; then
+                # Allow mounting onto a legacy empty root-owned /media/metahuman/<name> directory
+                if [ "$mp_uid" -eq 0 ] \
+                    && [[ "$resolved_mp" =~ ^/media/metahuman/[a-zA-Z0-9._-]+$ ]] \
+                    && [ -z "$(ls -A -- "$resolved_mp")" ]; then
+                    :
+                else
+                    echo "Error: Mount point is not owned by caller (UID $CALLER_UID): $resolved_mp" >&2
+                    exit 1
+                fi
+            fi
+        fi
+    else
+        if [ "$CALLER_UID" -eq 0 ]; then
+            mkdir -p -- "$resolved_mp"
+        elif [[ "$resolved_mp" =~ ^/media/metahuman/[a-zA-Z0-9._-]+$ ]]; then
+            if [ -L /media/metahuman ]; then
+                echo "Error: /media/metahuman must not be a symlink" >&2
+                exit 1
+            fi
+            if [ ! -e /media/metahuman ]; then
+                install -d -o root -g root -m 0755 -- /media/metahuman
+            elif [ ! -d /media/metahuman ] || [ "$(stat -c '%u' -- /media/metahuman)" -ne 0 ]; then
+                echo "Error: /media/metahuman must be a root-owned directory" >&2
+                exit 1
+            fi
+            install -d -o "$CALLER_UID" -g "$CALLER_GID" -m 0700 -- "$resolved_mp"
+        else
+            # Outside /media/metahuman/<name>, require the deepest existing ancestor to be owned by caller
+            local ancestor
+            ancestor="$(dirname -- "$resolved_mp")"
+            local -a missing_parts=()
+            missing_parts+=("$(basename -- "$resolved_mp")")
+            while [ ! -e "$ancestor" ] && [ "$ancestor" != "/" ]; do
+                missing_parts=("$(basename -- "$ancestor")" "${missing_parts[@]}")
+                ancestor="$(dirname -- "$ancestor")"
+            done
+            if [ ! -d "$ancestor" ] || [ -L "$ancestor" ]; then
+                echo "Error: Mount point parent is not a valid directory: $ancestor" >&2
+                exit 1
+            fi
+            local ancestor_uid
+            ancestor_uid="$(stat -c '%u' -- "$ancestor" 2>/dev/null || true)"
+            if [[ ! "$ancestor_uid" =~ ^[0-9]+$ ]] || [ "$ancestor_uid" -ne "$CALLER_UID" ]; then
+                echo "Error: Caller (UID $CALLER_UID) does not own parent directory $ancestor" >&2
+                exit 1
+            fi
+            local cur="$ancestor" part
+            for part in "${missing_parts[@]}"; do
+                cur="$cur/$part"
+                install -d -o "$CALLER_UID" -g "$CALLER_GID" -m 0755 -- "$cur"
+            done
+        fi
+    fi
+
+    if [ ! -d "$resolved_mp" ] || [ -L "$resolved_mp" ]; then
+        echo "Error: Mount point is invalid or a symlink: $resolved_mp" >&2
+        exit 1
+    fi
+    if is_already_mounted "$resolved_mp"; then
+        echo "Error: Mount point is already mounted: $resolved_mp" >&2
+        exit 1
+    fi
+}
+
+if [ $# -lt 1 ]; then
+    echo "Usage: $0 <action> [args...]" >&2
+    exit 1
+fi
+
 ACTION="$1"
-shift || { echo "Usage: $0 <action> [args...]" >&2; exit 1; }
+shift
+
+resolve_caller_identity
 
 case "$ACTION" in
     open)
+        if [ $# -ne 2 ]; then
+            echo "Usage: $0 open <volume.luks> <mapper-name>" >&2
+            exit 1
+        fi
         VOLUME="$1"
         MAPPER="$2"
         validate_volume "$VOLUME"
         validate_mapper "$MAPPER"
 
-        if [ ! -f "$VOLUME" ]; then
+        if [ ! -f "$VOLUME" ] || [ -L "$VOLUME" ]; then
             echo "Error: Volume file not found: $VOLUME" >&2
             exit 1
         fi
+        verify_file_owned_by_caller "$VOLUME" "volume"
 
         # Read password from stdin
-        /usr/sbin/cryptsetup luksOpen "$VOLUME" "$MAPPER"
+        /usr/sbin/cryptsetup luksOpen -- "$VOLUME" "$MAPPER"
         ;;
 
     close)
+        if [ $# -ne 1 ]; then
+            echo "Usage: $0 close <mapper-name>" >&2
+            exit 1
+        fi
         MAPPER="$1"
         validate_mapper "$MAPPER"
-        /usr/sbin/cryptsetup luksClose "$MAPPER"
+        verify_mapper_owned_by_caller "$MAPPER"
+        /usr/sbin/cryptsetup luksClose -- "$MAPPER"
         ;;
 
     mount)
+        if [ $# -ne 2 ]; then
+            echo "Usage: $0 mount <mapper-name> <mount-point>" >&2
+            exit 1
+        fi
         MAPPER="$1"
         MOUNTPOINT="$2"
         validate_mapper "$MAPPER"
         validate_mountpoint "$MOUNTPOINT"
+        if is_already_mounted "$MOUNTPOINT"; then
+            echo "Error: Mount point is already mounted: $MOUNTPOINT" >&2
+            exit 1
+        fi
+        verify_mapper_owned_by_caller "$MAPPER"
 
-        # Create mount point if it doesn't exist
-        mkdir -p "$MOUNTPOINT"
+        RESOLVED_MP="$(realpath -m -- "$MOUNTPOINT")"
+        prepare_mountpoint "$RESOLVED_MP"
 
-        /usr/bin/mount "/dev/mapper/$MAPPER" "$MOUNTPOINT"
+        /usr/bin/mount -o nosuid,nodev -- "/dev/mapper/$MAPPER" "$RESOLVED_MP"
         ;;
 
     unmount)
+        if [ $# -ne 1 ]; then
+            echo "Usage: $0 unmount <mount-point>" >&2
+            exit 1
+        fi
         MOUNTPOINT="$1"
         validate_mountpoint "$MOUNTPOINT"
-        /usr/bin/umount "$MOUNTPOINT"
+        MOUNTED_MAPPER="$(get_mounted_metahuman_mapper "$MOUNTPOINT" || true)"
+        if [ -z "$MOUNTED_MAPPER" ]; then
+            echo "Error: Mount point is not backed by an active MetaHuman LUKS mapper" >&2
+            exit 1
+        fi
+        if [ "$CALLER_UID" -ne 0 ]; then
+            BACKING_FILE="$(resolve_mapper_backing_file "$MOUNTED_MAPPER" || true)"
+            if [ -n "$BACKING_FILE" ] && [ -e "$BACKING_FILE" ]; then
+                verify_file_owned_by_caller "$BACKING_FILE" "LUKS backing volume"
+            else
+                # Fallback only when backing file is no longer accessible on disk (e.g. disconnected drive):
+                # require the mounted filesystem root itself to be owned by the invoking caller.
+                if [ ! -d "$MOUNTPOINT" ] || [ -L "$MOUNTPOINT" ]; then
+                    echo "Error: Unable to verify mount point ownership for unmount: $MOUNTPOINT" >&2
+                    exit 1
+                fi
+                MP_UID="$(stat -c '%u' -- "$MOUNTPOINT" 2>/dev/null || true)"
+                if [[ ! "$MP_UID" =~ ^[0-9]+$ ]] || [ "$MP_UID" -ne "$CALLER_UID" ]; then
+                    echo "Error: Caller (UID $CALLER_UID) does not own mounted volume at $MOUNTPOINT" >&2
+                    exit 1
+                fi
+            fi
+        fi
+        /usr/bin/umount -- "$MOUNTPOINT"
         ;;
 
     format)
+        if [ $# -ne 1 ]; then
+            echo "Usage: $0 format <volume.luks>" >&2
+            exit 1
+        fi
         VOLUME="$1"
         validate_volume "$VOLUME"
 
-        if [ ! -f "$VOLUME" ]; then
+        if [ ! -f "$VOLUME" ] || [ -L "$VOLUME" ]; then
             echo "Error: Volume file not found: $VOLUME" >&2
             exit 1
         fi
+        verify_file_owned_by_caller "$VOLUME" "volume"
 
         # Read password from stdin
         /usr/sbin/cryptsetup luksFormat \
@@ -116,10 +493,15 @@ case "$ACTION" in
             --hash sha256 \
             --iter-time 2000 \
             --batch-mode \
+            -- \
             "$VOLUME"
         ;;
 
     mkfs)
+        if [ $# -ne 1 ]; then
+            echo "Usage: $0 mkfs <mapper-name>" >&2
+            exit 1
+        fi
         MAPPER="$1"
         validate_mapper "$MAPPER"
 
@@ -127,32 +509,71 @@ case "$ACTION" in
             echo "Error: Mapper device not found: /dev/mapper/$MAPPER" >&2
             exit 1
         fi
+        verify_mapper_owned_by_caller "$MAPPER"
 
-        /usr/sbin/mkfs.ext4 -L metahuman "/dev/mapper/$MAPPER"
+        /usr/sbin/mkfs.ext4 -L metahuman -- "/dev/mapper/$MAPPER"
         ;;
 
     uuid)
+        if [ $# -ne 1 ]; then
+            echo "Usage: $0 uuid <volume.luks>" >&2
+            exit 1
+        fi
         VOLUME="$1"
         validate_volume "$VOLUME"
-        /usr/sbin/cryptsetup luksUUID "$VOLUME"
+        if [ ! -f "$VOLUME" ] || [ -L "$VOLUME" ]; then
+            echo "Error: Volume file not found: $VOLUME" >&2
+            exit 1
+        fi
+        verify_file_owned_by_caller "$VOLUME" "volume"
+        /usr/sbin/cryptsetup luksUUID -- "$VOLUME"
         ;;
 
     dump)
+        if [ $# -ne 1 ]; then
+            echo "Usage: $0 dump <volume.luks>" >&2
+            exit 1
+        fi
         VOLUME="$1"
         validate_volume "$VOLUME"
-        /usr/sbin/cryptsetup luksDump "$VOLUME"
+        if [ ! -f "$VOLUME" ] || [ -L "$VOLUME" ]; then
+            echo "Error: Volume file not found: $VOLUME" >&2
+            exit 1
+        fi
+        verify_file_owned_by_caller "$VOLUME" "volume"
+        /usr/sbin/cryptsetup luksDump -- "$VOLUME"
         ;;
 
     chown)
+        if [ $# -ne 2 ]; then
+            echo "Usage: $0 chown <mount-point> <uid>:<gid>" >&2
+            exit 1
+        fi
         MOUNTPOINT="$1"
         OWNER="$2"
         validate_mountpoint "$MOUNTPOINT"
-        # Validate owner format (user:group or just user)
-        if [[ ! "$OWNER" =~ ^[a-zA-Z0-9_-]+(:?[a-zA-Z0-9_-]+)?$ ]]; then
-            echo "Error: Invalid owner format" >&2
+        # Validate owner format strictly as numeric uid:gid
+        if [[ ! "$OWNER" =~ ^[0-9]+:[0-9]+$ ]]; then
+            echo "Error: Invalid owner format (expected uid:gid)" >&2
             exit 1
         fi
-        /usr/bin/chown "$OWNER" "$MOUNTPOINT"
+        if [ "$CALLER_UID" -ne 0 ] && [ "$OWNER" != "${CALLER_UID}:${CALLER_GID}" ]; then
+            echo "Error: Caller (UID $CALLER_UID) may only chown mount point to ${CALLER_UID}:${CALLER_GID}" >&2
+            exit 1
+        fi
+        if [ ! -d "$MOUNTPOINT" ] || [ -L "$MOUNTPOINT" ]; then
+            echo "Error: Mount point must be a directory and not a symlink" >&2
+            exit 1
+        fi
+        MOUNTED_MAPPER="$(get_mounted_metahuman_mapper "$MOUNTPOINT" || true)"
+        if [ -z "$MOUNTED_MAPPER" ]; then
+            echo "Error: Mount point is not backed by an active MetaHuman LUKS mapper" >&2
+            exit 1
+        fi
+        if [ "$CALLER_UID" -ne 0 ]; then
+            verify_mapper_owned_by_caller "$MOUNTED_MAPPER"
+        fi
+        /usr/bin/chown -h -- "$OWNER" "$MOUNTPOINT"
         ;;
 
     *)

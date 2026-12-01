@@ -8,7 +8,17 @@ import {
   TTS_DELIVERY_LEASE_MS,
   TTS_DELIVERY_RETRY_DELAY_MS,
   TTS_DELIVERY_MAX_AGE_MS,
+  beginTTSUserTurn,
+  claimNextTTS,
+  getTTSQueueState,
+  interruptTTSQueue,
+  peekTTSQueue,
+  queueTTS,
+  updateTTSDelivery,
 } from './delivery-queue.js';
+import { initializeEncryption, lockProfile, unlockProfile } from '../encryption.js';
+import { registerProfileStorageConfigGetter, systemPaths } from '../path-builder.js';
+import { getProfileStorageConfig } from '../users.js';
 
 function createTestStore() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-tts-delivery-'));
@@ -215,4 +225,94 @@ test('an explicit playback interruption is terminal rather than retryable', () =
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }
+});
+
+test('guest and anonymous users are rejected consistently across all exported TTS queue operations', () => {
+  for (const unauthenticated of ['guest', 'anonymous', '']) {
+    assert.equal(queueTTS(unauthenticated, 'No speech', 'conversation'), null);
+    assert.equal(claimNextTTS(unauthenticated, 'client-1').item, null);
+    assert.deepEqual(peekTTSQueue(unauthenticated), []);
+    assert.equal(getTTSQueueState(unauthenticated).generation, 0);
+    assert.equal(interruptTTSQueue(unauthenticated, 'manual-stop'), null);
+    assert.equal(beginTTSUserTurn(unauthenticated, 'user-input'), null);
+    assert.equal(updateTTSDelivery(unauthenticated, 'id-1', 'lease-token-1234567890', 'complete').state, 'missing');
+  }
+});
+
+test('speech-disabled, manual-stop, and barge-in advance generation by default', () => {
+  const fixture = createTestStore();
+  try {
+    let expectedGen = 0;
+    for (const reason of ['speech-disabled', 'manual-stop', 'barge-in'] as const) {
+      expectedGen += 1;
+      const result = fixture.store.interrupt(reason);
+      assert.equal(result.generation, expectedGen, `${reason} must advance generation by default`);
+    }
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('corrupt queue JSON recovery preserves monotonic interruptionRevision and generation', () => {
+  const fixture = createTestStore();
+  try {
+    fixture.setNow(50_000);
+    const first = fixture.store.interrupt('barge-in');
+    assert.equal(first.revision, 1);
+    assert.equal(first.generation, 1);
+
+    fs.writeFileSync(path.join(fixture.root, 'tts-queue.json'), '{corrupted json');
+    fixture.setNow(60_000);
+    const recovered = fixture.store.interrupt('manual-stop');
+    assert.ok(recovered.revision > first.revision);
+    assert.ok(recovered.generation > first.generation);
+    assert.equal(fixture.store.readState().interruptionRevision, recovered.revision);
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('AES-256 profile TTS delivery queue encrypts state via storageClient and fails closed when locked', t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-tts-queue-aes-'));
+  const profileRoot = path.join(base, 'alice');
+  fs.mkdirSync(profileRoot, { recursive: true });
+  const username = `queue-alice-${process.pid}-${Date.now()}`;
+  const prevUsersDb = systemPaths.usersDb;
+  const prevRun = systemPaths.run;
+  const usersDb = path.join(base, 'users.json');
+  fs.writeFileSync(usersDb, JSON.stringify({
+    version: 1,
+    users: [{
+      id: 'alice-id',
+      username,
+      role: 'owner',
+      metadata: { profileStorage: { path: profileRoot, type: 'encrypted', encryption: { type: 'aes256' } } },
+    }],
+  }));
+  systemPaths.usersDb = usersDb;
+  systemPaths.run = path.join(base, 'run');
+  registerProfileStorageConfigGetter(getProfileStorageConfig);
+  initializeEncryption(profileRoot, 'queue-passphrase');
+  t.after(() => {
+    lockProfile(profileRoot);
+    systemPaths.usersDb = prevUsersDb;
+    systemPaths.run = prevRun;
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+
+  const item = queueTTS(username, 'Secret spoken utterance.', 'conversation', 'chat');
+  assert.ok(item);
+  const encPath = path.join(profileRoot, 'state', 'tts-queue.json.enc');
+  const plainPath = path.join(profileRoot, 'state', 'tts-queue.json');
+  assert.equal(fs.existsSync(encPath), true, 'AES-256 queue must persist as tts-queue.json.enc');
+  assert.equal(fs.existsSync(plainPath), false, 'AES-256 queue must never write plaintext tts-queue.json');
+  assert.equal(fs.readFileSync(encPath).includes(Buffer.from('Secret spoken utterance.')), false);
+  assert.equal(peekTTSQueue(username).length, 1);
+
+  lockProfile(profileRoot);
+  assert.throws(() => queueTTS(username, 'Should fail closed.', 'conversation'), /locked/i);
+  assert.throws(() => peekTTSQueue(username), /locked/i);
+
+  unlockProfile(profileRoot, 'queue-passphrase');
+  assert.equal(peekTTSQueue(username).length, 1);
 });

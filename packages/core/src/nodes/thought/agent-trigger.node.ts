@@ -55,7 +55,10 @@ export async function executeAgentTrigger(
   dependencies: AgentTriggerDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, any>> {
   const seed = resolveSeed(inputs)
-  if (!seed) return { admitted: false, skipped: true, reason: 'empty-seed' }
+  if (!seed) {
+    const followOn = { admitted: false, skipped: true, reason: 'empty-seed' }
+    return { ...followOn, followOn }
+  }
 
   const username = safeIdentityPart(context.username)
   if (!username || username === 'anonymous') {
@@ -78,7 +81,7 @@ export async function executeAgentTrigger(
   const roll = deterministicRoll(idempotencyKey, dependencies.random)
 
   if (probability === 0 || roll >= probability) {
-    return {
+    const followOn = {
       admitted: false,
       skipped: true,
       reason: 'probability',
@@ -86,6 +89,7 @@ export async function executeAgentTrigger(
       roll,
       agentName,
     }
+    return { ...followOn, followOn }
   }
 
   const task: QueuedTask = await dependencies.submit({
@@ -99,7 +103,7 @@ export async function executeAgentTrigger(
     correlationId: safeIdentityPart(context.correlationId) || undefined,
   })
 
-  return {
+  const followOn = {
     admitted: true,
     skipped: false,
     taskId: task.id,
@@ -107,6 +111,7 @@ export async function executeAgentTrigger(
     roll,
     agentName,
   }
+  return { ...followOn, followOn }
 }
 
 export const AgentTriggerNode: NodeDefinition = defineNode({
@@ -124,6 +129,7 @@ export const AgentTriggerNode: NodeDefinition = defineNode({
     { name: 'probability', type: 'number', optional: true, description: 'Configured admission probability' },
     { name: 'roll', type: 'number', optional: true, description: 'Deterministic admission roll' },
     { name: 'agentName', type: 'string', optional: true, description: 'Target follow-on agent' },
+    { name: 'followOn', type: 'object', optional: true, description: 'Structured follow-on admission decision' },
   ],
   properties: {
     agentName: 'train-of-thought',

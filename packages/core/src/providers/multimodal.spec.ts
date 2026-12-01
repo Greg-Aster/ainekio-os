@@ -24,11 +24,10 @@ import {
 
 const dataUrl = 'data:image/jpeg;base64,/9j/2Q==';
 const environmentDataUrl = `data:image/jpeg;base64,${fs.readFileSync(new URL(
-  '../../../../vendor/whisper.cpp/examples/whisper.android.java/README_files/1.jpg',
+  './fixtures/test-1x1.jpg',
   import.meta.url,
 )).toString('base64')}`;
 const policy = providerImagePolicyFromOptions({
-  maxImages: 2,
   maxImageBytes: 1024,
   allowedImageMimeTypes: ['image/jpeg', 'image/png'],
 });
@@ -121,9 +120,14 @@ assert.throws(
   () => parseProviderImageDataUrl('https://example.test/frame.jpg', policy),
   (error: unknown) => error instanceof ProviderInputError && /remote image URLs are not accepted/.test(error.message),
 );
-assert.throws(
-  () => inspectProviderMessages([...messages, ...messages, ...messages], policy),
-  (error: unknown) => error instanceof ProviderInputError && /2-image limit/.test(error.message),
+// Multi-frame searches with >4 images (e.g. 6 frames across tool results) must not be blocked by application-imposed count caps.
+assert.deepEqual(
+  inspectProviderMessages(Array.from({ length: 6 }, () => messages[0]!), policy),
+  {
+    imageCount: 6,
+    totalImageBytes: 24,
+    mimeTypes: ['image/jpeg'],
+  },
 );
 assert.throws(
   () => assertAdapterPreservesImageInput('Text-only Big Brother backend', 1),

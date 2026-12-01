@@ -20,16 +20,20 @@ export async function handleGetSecurityPolicy(req: UnifiedRequest): Promise<Unif
   const { user } = req;
 
   try {
-    // Get cognitive mode for write permission check  
-    let cognitiveMode: CognitiveModeId = 'dual';
-    try {
-      const mode = await loadCognitiveMode();
-      cognitiveMode = mode.currentMode;
-    } catch {
-      // Use default
+    const isAuthenticated = user.isAuthenticated;
+    const isGuestSession = !isAuthenticated || user.role === 'guest';
+
+    // Match getSecurityPolicy(): guests and unauthenticated callers always get emulation mode.
+    let cognitiveMode: CognitiveModeId = isGuestSession ? 'emulation' : 'dual';
+    if (!isGuestSession) {
+      try {
+        const mode = loadCognitiveMode();
+        cognitiveMode = mode.currentMode;
+      } catch {
+        // Use default
+      }
     }
 
-    const isAuthenticated = user.isAuthenticated;
     const session: SessionInfo | null = isAuthenticated
       ? {
           id: user.userId,
@@ -73,7 +77,7 @@ export async function handleGetSecurityPolicy(req: UnifiedRequest): Promise<Unif
         // Context
         role: policy.role,
         mode: policy.mode,
-        sessionId: user.sessionId,
+        sessionId: req.sessionId ?? user.sessionId,
 
         // Computed helpers for UI
         isReadOnly: !policy.canWriteMemory,

@@ -98,6 +98,7 @@ export function buildDreamerGraphContext(
   return {
     userId: username,
     username,
+    mode: 'dream' as const,
     allowMemoryWrites: true,
     cognitiveMode: 'agent' as const,
     maxDreams,

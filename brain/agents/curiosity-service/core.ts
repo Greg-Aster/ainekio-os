@@ -181,6 +181,7 @@ export async function generateUserQuestion(
     userId: username,
     username,
     curiosityMode: 'outward' as const,
+    ttsSource: 'curiosity',
     allowMemoryWrites: true,
     cognitiveMode: 'agent' as const,
     ...(stableQuestionId ? {

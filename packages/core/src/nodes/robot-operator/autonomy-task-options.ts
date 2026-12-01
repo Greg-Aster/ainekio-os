@@ -3,17 +3,13 @@ import { AGENT_CATALOG_DEFINITIONS } from '../../agent-catalog-definitions.js'
 export const ROBOT_AUTONOMY_EXECUTOR_TASK_ID = 'robot-autonomy-executor'
 export const ROBOT_AUTONOMY_LIFECYCLE_TASK_IDS = new Set([
   'robot-autonomy-controller',
-  'robot-goal-review',
 ])
 
 export const DEFAULT_ROBOT_AUTONOMY_TASK_IDS = [
   ROBOT_AUTONOMY_EXECUTOR_TASK_ID,
-  'robot-status',
   'reflector',
-  'daydreamer',
+  'dreamer',
   'curiosity',
-  'curiosity-researcher',
-  'inner-curiosity',
   'train-of-thought',
   'desire-agent',
   'mood',

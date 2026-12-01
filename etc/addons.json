@@ -6,7 +6,7 @@
       "category": "tts",
       "size": "~1.5 GB",
       "requirements": {
-        "python": ">=3.9",
+        "python": ">=3.10",
         "gpu": "optional",
         "vram": "2 GB+ recommended"
       },

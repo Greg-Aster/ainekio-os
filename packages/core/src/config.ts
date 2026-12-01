@@ -5,7 +5,7 @@
  * user-specific (stored in profiles/{username}/etc/).
  *
  * These functions automatically use the current user context to resolve
- * the correct config file path.
+ * the correct config file path via the encryption-aware storage client.
  *
  * ╔═══════════════════════════════════════════════════════════════════════════╗
  * ║  IMPORTANT: NO SILENT DEFAULTS POLICY                                     ║
@@ -24,50 +24,79 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { ENCRYPTED_EXTENSION, isProfileEncrypted } from './encryption.js';
+import { systemPaths } from './path-builder.js';
 import { storageClient } from './storage-client.js';
-import { safeReadJSON, safeWriteJSON, listFileBackups, restoreFromBackup, recoverCorruptedFiles, isValidJSON } from './safe-file.js';
+import {
+  backupFile,
+  listFileBackups,
+  restoreFromBackup,
+  recoverCorruptedFiles,
+  isValidJSON,
+} from './safe-file.js';
 import type { TrustLevel } from './skills.js';
 
-// Get project root for fallback paths
-const ROOT = process.cwd().includes('/apps/site')
-  ? path.resolve(process.cwd(), '../..')
-  : process.cwd();
+/**
+ * Validate a profile etc/ config filename against traversal and separator injection.
+ */
+function assertValidConfigFilename(filename: string): string {
+  if (
+    typeof filename !== 'string'
+    || !filename.trim()
+    || filename !== filename.trim()
+    || filename.includes('\0')
+    || filename.includes('/')
+    || filename.includes('\\')
+    || filename.includes('..')
+    || filename === '.'
+    || path.basename(filename) !== filename
+  ) {
+    throw new Error(`Invalid config filename: ${String(filename)}`);
+  }
+  return filename;
+}
 
 /**
- * Helper to resolve etc directory path via storage router
- *
- * ALL configs are user-specific. No fallback to system etc/.
- * Throws error if username cannot be resolved.
+ * Resolve a profile's etc/ directory or file path via the storage router.
+ * Fails closed if user context is missing, profile is in read-only fallback mode,
+ * or profile encryption is locked.
  */
-function resolveEtcPath(username?: string): string {
+function resolveEtcLocation(username?: string, filename?: string): { path: string; profileRoot: string } {
+  const validFilename = filename !== undefined ? assertValidConfigFilename(filename) : undefined;
   const result = storageClient.resolvePath({
     username,
     category: 'config',
     subcategory: 'etc',
+    ...(validFilename ? { relativePath: validFilename } : {}),
   });
 
-  if (result.success && result.path) {
-    return result.path;
+  if (!result.success || !result.path || !result.profileRoot) {
+    throw new Error(`Cannot resolve config path: ${result.error || 'No authenticated user context'}`);
+  }
+  if (result.usingFallback) {
+    throw new Error(
+      `Profile config storage unavailable (fallback blocked): ${result.error || 'primary storage unavailable'}`,
+    );
   }
 
-  // No fallback to system etc/ - all configs are user-specific
-  throw new Error(`Cannot resolve config path: ${result.error || 'No authenticated user context'}`);
+  const status = storageClient.status(username);
+  if (!status.available) {
+    throw new Error(status.error || 'Profile config storage is locked or unavailable');
+  }
+
+  return { path: result.path, profileRoot: result.profileRoot };
 }
 
 /**
  * Get the system-level etc/ directory path (for templates)
  */
 function getSystemEtcPath(): string {
-  return path.join(ROOT, 'etc');
+  return systemPaths.etc;
 }
 
 /**
- * Ensure a user config file exists by copying from system template if missing.
- *
- * This function implements the NO SILENT DEFAULTS policy:
- * - If user config exists: do nothing
- * - If user config missing: copy from system etc/ (template) OR generate default
- * - Always ensures user has their own copy
+ * Ensure a user config file exists by seeding from system template if missing.
+ * Routes all profile writes through storageClient so AES-256 profiles stay encrypted.
  *
  * @param filename - Config filename (e.g., 'runtime.json')
  * @param defaultGenerator - Function to generate default config if no template exists
@@ -75,130 +104,151 @@ function getSystemEtcPath(): string {
  * @returns true if config was created, false if already existed
  */
 function ensureUserConfig<T>(filename: string, defaultGenerator: () => T, username?: string): boolean {
-  const userEtcPath = resolveEtcPath(username);
-  const userConfigPath = path.join(userEtcPath, filename);
+  const validFilename = assertValidConfigFilename(filename);
+  resolveEtcLocation(username, validFilename);
 
-  // If user already has the config, nothing to do
-  if (fs.existsSync(userConfigPath)) {
+  if (storageClient.exists({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: validFilename,
+  })) {
     return false;
   }
 
-  // Ensure user's etc/ directory exists
-  if (!fs.existsSync(userEtcPath)) {
-    fs.mkdirSync(userEtcPath, { recursive: true });
+  const systemEtcPath = getSystemEtcPath();
+  const templatePath = path.join(systemEtcPath, `${validFilename}.template`);
+  const systemConfigPath = path.join(systemEtcPath, validFilename);
+
+  let serialized: string;
+  let sourceLabel: string;
+  if (fs.existsSync(templatePath)) {
+    serialized = fs.readFileSync(templatePath, 'utf8');
+    sourceLabel = 'from template';
+  } else if (fs.existsSync(systemConfigPath)) {
+    serialized = fs.readFileSync(systemConfigPath, 'utf8');
+    sourceLabel = 'from system config';
+  } else {
+    const defaultConfig = defaultGenerator();
+    const json = JSON.stringify(defaultConfig, null, 2);
+    if (json === undefined) {
+      throw new Error(`Failed to serialize default ${validFilename}: value is not JSON-serializable`);
+    }
+    serialized = json;
+    sourceLabel = 'from generated default';
   }
 
-  // Try to copy from system template first (check both .template and regular name)
-  const systemEtcPath = getSystemEtcPath();
-  const templatePath = path.join(systemEtcPath, `${filename}.template`);
-  const systemConfigPath = path.join(systemEtcPath, filename);
+  const writeResult = storageClient.writeSync({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: validFilename,
+    data: serialized,
+    encoding: 'utf8',
+  });
+  if (!writeResult.success) {
+    throw new Error(writeResult.error || `Failed to create ${validFilename} for user profile`);
+  }
 
-  if (fs.existsSync(templatePath)) {
-    // Copy from .template file
-    fs.copyFileSync(templatePath, userConfigPath);
-    console.log(`[config] ✓ Created ${filename} from template for user profile`);
-    return true;
-  } else if (fs.existsSync(systemConfigPath)) {
-    // Copy from system config (using it as template)
-    fs.copyFileSync(systemConfigPath, userConfigPath);
-    console.log(`[config] ✓ Created ${filename} from system config for user profile`);
-    return true;
-  } else {
-    // No template exists - generate default and save to user profile
-    // Use safeWriteJSON which creates automatic backups
-    const defaultConfig = defaultGenerator();
-    safeWriteJSON(userConfigPath, defaultConfig);
-    console.log(`[config] ✓ Generated default ${filename} for user profile`);
-    return true;
+  console.log(`[config] ✓ Created ${validFilename} ${sourceLabel} for user profile`);
+  return true;
+}
+
+function readUserConfigJSON<T>(filename: string, username?: string): T {
+  const validFilename = assertValidConfigFilename(filename);
+  const { path: resolvedPath } = resolveEtcLocation(username, validFilename);
+
+  const readResult = storageClient.readSync({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: validFilename,
+    encoding: 'utf8',
+  });
+  if (!readResult.success || typeof readResult.data !== 'string') {
+    throw new Error(readResult.error || `Failed to read ${validFilename}`);
+  }
+
+  try {
+    if (!readResult.data.trim()) {
+      throw new Error(`Config file is empty: ${validFilename}`);
+    }
+    return JSON.parse(readResult.data) as T;
+  } catch (parseError) {
+    const isEncryptedFile = Boolean(readResult.path?.endsWith(ENCRYPTED_EXTENSION));
+    if (!isEncryptedFile && restoreFromBackup(readResult.path ?? resolvedPath)) {
+      const recovered = storageClient.readSync({
+        username,
+        category: 'config',
+        subcategory: 'etc',
+        relativePath: validFilename,
+        encoding: 'utf8',
+      });
+      if (recovered.success && typeof recovered.data === 'string' && recovered.data.trim()) {
+        return JSON.parse(recovered.data) as T;
+      }
+    }
+    throw parseError;
   }
 }
 
 /**
  * Load user-specific config file
  *
- * Resolves to the authenticated user's etc/ directory. The system etc/
+ * Resolves to the authenticated user's etc/ directory through storageClient
+ * (AES-256 aware, fail-closed on locked or fallback storage). The system etc/
  * directory is used only to seed a missing profile file.
- *
- * ╔═══════════════════════════════════════════════════════════════════════════╗
- * ║  NO SILENT DEFAULTS: If config is missing, it will be created from        ║
- * ║  template or generated default BEFORE loading. The defaultValue param     ║
- * ║  is used as a generator fallback, NOT returned directly.                  ║
- * ╚═══════════════════════════════════════════════════════════════════════════╝
  *
  * @param filename - Config filename (e.g., 'models.json', 'training.json')
  * @param defaultValue - Default value used to GENERATE config if template missing (NOT returned directly)
  * @param username - Optional explicit username; otherwise uses the active user context
  * @returns Parsed JSON config from user's profile
- *
- * @example
- * ```typescript
- * // Without username - resolves the active user's profile
- * const config = loadUserConfig('models.json', {});
- *
- * // With username - loads from profiles/alice/etc/models.json
- * // If missing, copies from etc/models.json or generates default
- * const config = loadUserConfig('models.json', {}, 'alice');
- * ```
  */
 export function loadUserConfig<T = any>(filename: string, defaultValue: T, username?: string): T {
-  const etcPath = resolveEtcPath(username);
-  const configPath = path.join(etcPath, filename);
-
-  // Ensure config exists (copies from template or generates if missing)
-  // This implements the NO SILENT DEFAULTS policy
-  ensureUserConfig(filename, () => defaultValue, username);
-
-  // Now load from user's profile (which is guaranteed to exist)
-  // Use safeReadJSON which will auto-recover from corrupted files using backups
-  try {
-    return safeReadJSON<T>(configPath, defaultValue);
-  } catch (error) {
-    // This should rarely happen now, but handle gracefully
-    console.error(`[config] ✗ CRITICAL: Failed to load ${filename} after ensuring it exists:`, error);
-    console.error(`[config] ✗ This indicates a serious configuration issue. Check file permissions.`);
-    // Last resort: return the default (but this is now an error condition)
-    return defaultValue;
-  }
+  const validFilename = assertValidConfigFilename(filename);
+  ensureUserConfig(validFilename, () => defaultValue, username);
+  return readUserConfigJSON<T>(validFilename, username);
 }
 
 /**
- * Save user-specific config file
- *
- * Saves to the user's etc/ directory if username provided,
- * otherwise saves to system etc/.
- *
- * Creates the etc/ directory if it doesn't exist.
+ * Save user-specific config file through storageClient (AES-256 aware, atomic, fail-closed).
  *
  * @param filename - Config filename (e.g., 'models.json', 'training.json')
  * @param data - Data to save (will be JSON.stringify'd)
  * @param username - Optional explicit username; otherwise uses the active user context
- *
- * @example
- * ```typescript
- * // Without username - saves to system etc/models.json
- * saveUserConfig('models.json', { defaultModel: 'phi3:mini' });
- *
- * // With username - saves to profiles/alice/etc/models.json
- * saveUserConfig('models.json', { defaultModel: 'phi3:mini' }, 'alice');
- * ```
  */
 export function saveUserConfig<T = any>(filename: string, data: T, username?: string): void {
-  const etcDir = resolveEtcPath(username);
-  const configPath = path.join(etcDir, filename);
+  const validFilename = assertValidConfigFilename(filename);
+  const { path: resolvedPath, profileRoot } = resolveEtcLocation(username, validFilename);
 
-  // Ensure etc/ directory exists
-  if (!fs.existsSync(etcDir)) {
-    fs.mkdirSync(etcDir, { recursive: true });
-  }
-
+  let jsonString: string | undefined;
   try {
-    // Use safeWriteJSON which creates automatic backups before writing
-    safeWriteJSON(configPath, data);
-    console.log(`[config] ✓ Saved config to: ${configPath}`);
+    jsonString = JSON.stringify(data, null, 2);
   } catch (error) {
-    console.error(`[config] Failed to save ${filename}:`, error);
-    throw error;
+    throw new Error(`Failed to serialize ${validFilename}: ${(error as Error).message}`);
   }
+  if (jsonString === undefined) {
+    throw new Error(`Failed to serialize ${validFilename}: value is not JSON-serializable`);
+  }
+
+  // Keep backup recovery for plaintext profiles without ever writing plaintext backups for AES-256 profiles.
+  if (!isProfileEncrypted(profileRoot) && fs.existsSync(resolvedPath)) {
+    backupFile(resolvedPath);
+  }
+
+  const writeResult = storageClient.writeSync({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: validFilename,
+    data: jsonString,
+    encoding: 'utf8',
+  });
+  if (!writeResult.success) {
+    console.error(`[config] Failed to save ${validFilename}:`, writeResult.error);
+    throw new Error(writeResult.error || `Failed to save ${validFilename}`);
+  }
+  console.log(`[config] ✓ Saved config to: ${writeResult.path ?? resolvedPath}`);
 }
 
 /**
@@ -209,8 +259,14 @@ export function saveUserConfig<T = any>(filename: string, data: T, username?: st
  * @returns true if file exists
  */
 export function userConfigExists(filename: string, username?: string): boolean {
-  const configPath = path.join(resolveEtcPath(username), filename);
-  return fs.existsSync(configPath);
+  const validFilename = assertValidConfigFilename(filename);
+  resolveEtcLocation(username, validFilename);
+  return storageClient.exists({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: validFilename,
+  });
 }
 
 // ============================================================================
@@ -286,15 +342,6 @@ export function loadOperatorConfig(username: string, skipCache = false): Operato
 
 /**
  * Load operator config with guaranteed fresh state (always skips cache).
- *
- * Use this for any code that makes routing/behavior decisions where stale
- * config could cause incorrect behavior (e.g., Big Brother enabled/disabled).
- *
- * Examples of when to use this:
- * - LLM routing decisions (bridge.ts)
- * - Big Brother mode checks
- * - Feature flag checks that affect behavior
- * - Any config read that occurs during user-initiated actions
  *
  * @param username - Username to load config for
  * @returns Fresh OperatorConfig (never from cache)
@@ -392,17 +439,28 @@ export function loadRuntimeConfig(username: string): RuntimeConfig {
  * List all config files in user's etc/ directory
  *
  * @param username - Optional username to list configs for
- * @returns Array of config filenames
+ * @returns Array of logical config filenames
  */
 export function listUserConfigs(username?: string): string[] {
-  const etcDir = resolveEtcPath(username);
+  const { path: etcDir } = resolveEtcLocation(username);
 
   if (!fs.existsSync(etcDir)) {
     return [];
   }
 
   try {
-    return fs.readdirSync(etcDir).filter((file) => file.endsWith('.json'));
+    const seen = new Set<string>();
+    const results: string[] = [];
+    for (const name of fs.readdirSync(etcDir)) {
+      const logical = name.endsWith(ENCRYPTED_EXTENSION)
+        ? name.slice(0, -ENCRYPTED_EXTENSION.length)
+        : name;
+      if (logical.endsWith('.json') && !seen.has(logical)) {
+        seen.add(logical);
+        results.push(logical);
+      }
+    }
+    return results;
   } catch (error) {
     console.warn(`[config] Failed to list configs:`, error);
     return [];
@@ -488,14 +546,12 @@ export function loadCuriosityConfig(username: string): CuriosityConfig {
   const cached = curiosityConfigCache.get(username);
   if (cached) return cached;
 
-  const etcPath = resolveEtcPath(username);
   ensureUserConfig('curiosity.json', getDefaultCuriosityConfig, username);
-  const configPath = path.join(etcPath, 'curiosity.json');
-  const raw = safeReadJSON<unknown>(configPath);
+  const raw = readUserConfigJSON<unknown>('curiosity.json', username);
   const config = parseCuriosityConfig(raw, { allowLegacy: true });
   if (JSON.stringify(raw) !== JSON.stringify(config)) {
     console.log(`[config] Migrating legacy curiosity.json for ${username} to the canonical contract`);
-    safeWriteJSON(configPath, config);
+    saveUserConfig('curiosity.json', config, username);
   }
   curiosityConfigCache.set(username, config);
   return config;
@@ -552,14 +608,11 @@ export { listFileBackups, restoreFromBackup, recoverCorruptedFiles, isValidJSON 
 /**
  * Recover corrupted config files for a user from their backups
  *
- * This function scans the user's etc/ directory and attempts to recover
- * any corrupted JSON config files from their automatic backups.
- *
  * @param username - Username whose configs to recover
  * @returns Object with arrays of recovered and failed file paths
  */
 export function recoverUserConfigs(username: string): { recovered: string[]; failed: string[] } {
-  const etcPath = resolveEtcPath(username);
+  const { path: etcPath } = resolveEtcLocation(username);
   console.log(`[config] Scanning ${etcPath} for corrupted configs...`);
   return recoverCorruptedFiles(etcPath);
 }
@@ -572,7 +625,7 @@ export function recoverUserConfigs(username: string): { recovered: string[]; fai
  * @returns Array of backup info objects
  */
 export function listConfigBackups(filename: string, username: string): Array<{ path: string; timestamp: Date; size: number }> {
-  const configPath = path.join(resolveEtcPath(username), filename);
+  const { path: configPath } = resolveEtcLocation(username, filename);
   return listFileBackups(configPath);
 }
 
@@ -584,12 +637,13 @@ export function listConfigBackups(filename: string, username: string): Array<{ p
  * @returns true if restored successfully
  */
 export function restoreConfigFromBackup(filename: string, username: string): boolean {
-  const configPath = path.join(resolveEtcPath(username), filename);
+  const validFilename = assertValidConfigFilename(filename);
+  const { path: configPath } = resolveEtcLocation(username, validFilename);
 
   // Invalidate caches for this config
-  if (filename === 'operator.json') {
+  if (validFilename === 'operator.json') {
     operatorConfigCache.delete(username);
-  } else if (filename === 'curiosity.json') {
+  } else if (validFilename === 'curiosity.json') {
     curiosityConfigCache.delete(username);
   }
 

@@ -2,8 +2,11 @@ import assert from 'node:assert/strict'
 import test, { after, mock } from 'node:test'
 const identity = await import('../../identity.js')
 let persona: any = identity.getDefaultPersonaCore()
+const loadCalls: Array<string | undefined> = []
+const facetCalls: Array<string | undefined> = []
 mock.module('../../identity.js', { namedExports: { ...identity,
-  loadPersonaWithFacet: () => persona, getActiveFacet: () => persona ? 'default' : 'inactive',
+  loadPersonaWithFacet: (username?: string) => { loadCalls.push(username); return persona },
+  getActiveFacet: (username?: string) => { facetCalls.push(username); return persona ? 'default' : 'inactive' },
 } })
 const { PersonaLoaderNode } = await import('./persona-loader.node.js')
 const { PersonaFormatterNode } = await import('../cognitive/persona-formatter.node.js')
@@ -55,4 +58,40 @@ test('routed persona sections differ per consumer without implicit identity or b
   assert.equal(none.taskFormatted, '')
   assert.match(none.conversationFormatted, /## Identity/)
   assert.doesNotMatch(none.conversationFormatted, /Unselected background/)
+})
+
+test('persona loader forwards context.username and derives snapshot state without live disk reads', async () => {
+  persona = identity.getDefaultPersonaCore()
+  loadCalls.length = 0
+  facetCalls.length = 0
+  await PersonaLoaderNode.execute({}, { username: 'alice' }, {})
+  assert.deepEqual(loadCalls, ['alice'])
+  assert.deepEqual(facetCalls, ['alice'])
+
+  // Supplied inactive snapshot must not mix with live disk activeFacet
+  loadCalls.length = 0
+  facetCalls.length = 0
+  const inactiveSnap = await PersonaLoaderNode.execute(
+    { selectedContext: { sources: { persona: { value: null, scope: {} } } } },
+    { username: 'alice' },
+    {},
+  )
+  assert.equal(inactiveSnap.inactive, true)
+  assert.equal(inactiveSnap.activeFacet, 'inactive')
+  assert.deepEqual(loadCalls, [])
+  assert.deepEqual(facetCalls, [])
+
+  // Supplied active snapshot derives activeFacet from snapshot without disk reads
+  persona = null
+  const snapPersona = identity.getDefaultPersonaCore()
+  const activeSnap = await PersonaLoaderNode.execute(
+    { selectedContext: { sources: { persona: { value: snapPersona, scope: { activeFacet: 'work' } } } } },
+    { username: 'alice' },
+    {},
+  )
+  assert.equal(activeSnap.inactive, false)
+  assert.equal(activeSnap.activeFacet, 'work')
+  assert.equal(activeSnap.persona, snapPersona)
+  assert.deepEqual(loadCalls, [])
+  assert.deepEqual(facetCalls, [])
 })

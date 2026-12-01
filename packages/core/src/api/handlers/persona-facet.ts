@@ -10,7 +10,6 @@ import { successResponse } from '../types.js';
 import {
   loadPersonaFacetConfig,
   PersonaFacetConfigurationError,
-  personaFacetResolvedPath,
   setActivePersonaFacet,
 } from '../../persona-facets.js';
 
@@ -22,6 +21,11 @@ const INACTIVE_FACET = {
   color: 'gray',
 };
 
+function isProfileLockedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /profile is locked|please unlock/i.test(message);
+}
+
 /**
  * GET /api/persona-facet - Get active facet and available facets
  */
@@ -31,8 +35,8 @@ export async function handleGetPersonaFacet(req: UnifiedRequest): Promise<Unifie
   try {
     if (!user.isAuthenticated) {
       return successResponse({
-        activeFacet: 'default',
-        facets: { inactive: { ...INACTIVE_FACET, resolvedPath: null } },
+        activeFacet: 'inactive',
+        facets: { inactive: { ...INACTIVE_FACET } },
       });
     }
 
@@ -41,12 +45,14 @@ export async function handleGetPersonaFacet(req: UnifiedRequest): Promise<Unifie
     return successResponse({
       success: true,
       activeFacet: facetsData.activeFacet,
-      facets: Object.fromEntries(Object.entries(facetsData.facets).map(([id, facet]) => [id, {
-        ...facet,
-        resolvedPath: personaFacetResolvedPath(user.username, facet),
-      }])),
+      facets: Object.fromEntries(
+        Object.entries(facetsData.facets).map(([id, facet]) => [id, { ...facet }]),
+      ),
     });
   } catch (error) {
+    if (isProfileLockedError(error)) {
+      return { status: 423, error: (error as Error).message };
+    }
     console.error('[persona-facet] GET error:', error);
     return {
       status: error instanceof PersonaFacetConfigurationError ? 409 : 500,
@@ -67,8 +73,16 @@ export async function handleSetPersonaFacet(req: UnifiedRequest): Promise<Unifie
     return { status: 401, error: 'Authentication required' };
   }
 
+  if (user.role === 'guest') {
+    return { status: 403, error: 'Guest accounts cannot change persona facets' };
+  }
+
   try {
-    const { facet } = body || {};
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { status: 400, error: 'Invalid request body' };
+    }
+
+    const { facet } = body;
 
     if (!facet || typeof facet !== 'string') {
       return {
@@ -86,12 +100,23 @@ export async function handleSetPersonaFacet(req: UnifiedRequest): Promise<Unifie
       message: `Switched to ${result.facet.name} facet`,
     });
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (isProfileLockedError(error)) {
+      return { status: 423, error: message };
+    }
+    if (error instanceof PersonaFacetConfigurationError) {
+      return { status: 400, error: error.message };
+    }
+    if (message === 'Invalid persona facet id' || message.startsWith('Persona facet is disabled:')) {
+      return { status: 400, error: message };
+    }
+    if (message.startsWith('Persona facet not found:')) {
+      return { status: 404, error: message };
+    }
     console.error('[persona-facet] POST error:', error);
     return {
-      status: error instanceof PersonaFacetConfigurationError ? 409 : 500,
-      error: error instanceof PersonaFacetConfigurationError
-        ? error.message
-        : 'Failed to switch facet',
+      status: 500,
+      error: 'Failed to switch facet',
     };
   }
 }

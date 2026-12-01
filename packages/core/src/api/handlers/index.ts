@@ -29,7 +29,6 @@ export * from './tts-queue-stream.js';
 export * from './big-brother-terminal.js';
 export * from './profile-encryption.js';
 export * from './tts-service-routes.js';
-export * from './whisper-server.js';
 export * from './buffer-stream.js';
 export * from './monitor-stream.js';
 export * from './tts-stream.js';

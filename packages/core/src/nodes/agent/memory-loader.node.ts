@@ -1,4 +1,4 @@
-/** Supplies one Core-owned memory record to the Organizer graph. */
+/** Supplies one Core-owned episodic memory record to the Organizer graph. */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 

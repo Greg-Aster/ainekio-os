@@ -344,3 +344,100 @@ test('duplicate, missing, and unchanged proposals are explicit rejected outcomes
   assert.match(result.rejected[1].reason, /does not exist/)
   assert.match(result.rejected[2].reason, /already has/)
 })
+
+test('trait learning initializes missing or null personality and traits on sparse personas', () => {
+  const proposal = validatePersonaLearningProposal({
+    summary: 'stable trait evidence on sparse persona',
+    confidence: 0.9,
+    changes: [{
+      operation: 'update',
+      path: 'personality.traits',
+      value: { trait: 'openness', score: 0.82 },
+      evidenceIds: ['memory-1'],
+      reason: 'Repeated curiosity evidence',
+    }],
+  }, new Set(['memory-1']))
+
+  for (const sparsePersonality of [undefined, null, { traits: null }]) {
+    const sparse = persona() as any
+    sparse.personality = sparsePersonality
+    const result = applyPersonaLearningProposal(sparse, proposal, config(), {
+      appliedAt: '2026-03-04T05:06:07.000Z',
+    })
+    assert.equal(result.applied.length, 1)
+    assert.equal(result.persona.personality.traits?.openness, 0.82)
+    assert.equal(result.persona.personality.traits?.conscientiousness, 0.5)
+  }
+})
+
+test('context.projects learning writes canonical project objects and reconciles both object and legacy string entries', () => {
+  const source = persona()
+  source.context.projects = [
+    'Legacy String Project',
+    { name: 'Existing Object Project', status: 'active', summary: 'Tracked' },
+  ]
+
+  const addProposal = validatePersonaLearningProposal({
+    summary: 'learned project additions and dedup checks',
+    confidence: 0.9,
+    changes: [
+      {
+        operation: 'add',
+        path: 'context.projects',
+        value: 'Robot Companion',
+        evidenceIds: ['memory-1'],
+        reason: 'Repeated active robotics work',
+      },
+      {
+        operation: 'add',
+        path: 'context.projects',
+        value: 'legacy string project',
+        evidenceIds: ['memory-1'],
+        reason: 'Duplicate of legacy string',
+      },
+      {
+        operation: 'add',
+        path: 'context.projects',
+        value: 'existing object project',
+        evidenceIds: ['memory-1'],
+        reason: 'Duplicate of object entry',
+      },
+    ],
+  }, new Set(['memory-1']))
+
+  const added = applyPersonaLearningProposal(source, addProposal, config())
+  assert.equal(added.applied.length, 1)
+  assert.equal(added.rejected.length, 2)
+  assert.deepEqual(added.persona.context.projects[2], {
+    name: 'Robot Companion',
+    status: 'active',
+    summary: 'Repeated active robotics work',
+  })
+
+  const removeProposal = validatePersonaLearningProposal({
+    summary: 'remove both legacy string and structured project entries',
+    confidence: 0.9,
+    changes: [
+      {
+        operation: 'remove',
+        path: 'context.projects',
+        value: 'Legacy String Project',
+        evidenceIds: ['memory-2'],
+        reason: 'Explicitly completed',
+      },
+      {
+        operation: 'remove',
+        path: 'context.projects',
+        value: 'Robot Companion',
+        evidenceIds: ['memory-2'],
+        reason: 'Explicitly paused',
+      },
+    ],
+  }, new Set(['memory-2']))
+
+  const removed = applyPersonaLearningProposal(added.persona, removeProposal, config())
+  assert.equal(removed.applied.length, 2)
+  assert.deepEqual(removed.persona.context.projects, [
+    { name: 'Existing Object Project', status: 'active', summary: 'Tracked' },
+  ])
+})

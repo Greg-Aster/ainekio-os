@@ -1,6 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { systemPaths } from './path-builder.js';
 import { storageClient } from './storage-client.js';
 import { audit } from './audit.js';
 import type { CognitiveModeId } from './cognitive-mode.js';
@@ -14,76 +11,85 @@ export interface TrustCouplingConfig {
   description_text: Record<CognitiveModeId, string>;
 }
 
-// Use storage router for user-specific config, fallback to system etc
-function getCouplingConfigPath(): string {
-  const result = storageClient.resolvePath({
+function defaultTrustCouplingConfig(): TrustCouplingConfig {
+  return {
+    version: '1.0.0',
+    description: 'Trust level coupling with cognitive modes',
+    coupled: true,
+    mappings: {
+      dual: 'supervised_auto',
+      agent: 'suggest',
+      emulation: 'observe',
+      environment: 'suggest',
+    },
+    description_text: {
+      dual: 'Full cognitive mirroring with supervised autonomy',
+      agent: 'Assistant mode with suggestion-based trust',
+      emulation: 'Read-only demonstration mode with observe-only trust',
+      environment: 'Environment bridge mode with bounded semantic actions',
+    },
+  };
+}
+
+/**
+ * Load trust coupling configuration via the canonical storage client.
+ * Fails closed when storage is locked/unavailable/corrupt and never writes on read.
+ */
+export function loadTrustCoupling(username?: string): TrustCouplingConfig {
+  const read = storageClient.readSync({
+    username,
     category: 'config',
     subcategory: 'etc',
     relativePath: 'trust-coupling.json',
+    encoding: 'utf8',
   });
-  return result.success && result.path ? result.path : path.join(systemPaths.etc, 'trust-coupling.json');
+
+  if (!read.success) {
+    if (read.error?.startsWith('File not found:')) {
+      return defaultTrustCouplingConfig();
+    }
+    throw new Error(read.error || 'Failed to read trust coupling configuration');
+  }
+
+  const raw = typeof read.data === 'string' ? read.data : read.data?.toString('utf8');
+  if (!raw) {
+    throw new Error('Trust coupling configuration is empty');
+  }
+
+  const parsed = JSON.parse(raw) as Partial<TrustCouplingConfig>;
+  if (
+    !parsed
+    || typeof parsed !== 'object'
+    || typeof parsed.coupled !== 'boolean'
+    || !parsed.mappings
+    || typeof parsed.mappings !== 'object'
+  ) {
+    throw new Error('Invalid trust coupling configuration');
+  }
+
+  return parsed as TrustCouplingConfig;
 }
 
 /**
- * Load trust coupling configuration
+ * Save trust coupling configuration via the canonical storage client.
  */
-export function loadTrustCoupling(): TrustCouplingConfig {
-  const COUPLING_CONFIG_PATH = getCouplingConfigPath();
-  if (!fs.existsSync(COUPLING_CONFIG_PATH)) {
-    const fallback: TrustCouplingConfig = {
-      version: '1.0.0',
-      description: 'Trust level coupling with cognitive modes',
-      coupled: true,
-      mappings: {
-        dual: 'supervised_auto',
-        agent: 'suggest',
-        emulation: 'observe',
-        environment: 'suggest',
-      },
-      description_text: {
-        dual: 'Full cognitive mirroring with supervised autonomy',
-        agent: 'Assistant mode with suggestion-based trust',
-        emulation: 'Read-only demonstration mode with observe-only trust',
-        environment: 'Environment bridge mode with bounded semantic actions',
-      },
-    };
-    fs.writeFileSync(COUPLING_CONFIG_PATH, JSON.stringify(fallback, null, 2), 'utf-8');
-    return fallback;
-  }
+export function saveTrustCoupling(
+  config: TrustCouplingConfig,
+  actor: string = 'system',
+  username?: string
+): void {
+  const write = storageClient.writeSync({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'trust-coupling.json',
+    data: JSON.stringify(config, null, 2),
+    encoding: 'utf8',
+  });
 
-  try {
-    const raw = fs.readFileSync(COUPLING_CONFIG_PATH, 'utf-8');
-    return JSON.parse(raw) as TrustCouplingConfig;
-  } catch (error) {
-    console.error('[trust-coupling] Failed to parse config, using defaults:', error);
-    const fallback: TrustCouplingConfig = {
-      version: '1.0.0',
-      description: 'Trust level coupling with cognitive modes',
-      coupled: true,
-      mappings: {
-        dual: 'supervised_auto',
-        agent: 'suggest',
-        emulation: 'observe',
-        environment: 'suggest',
-      },
-      description_text: {
-        dual: 'Full cognitive mirroring with supervised autonomy',
-        agent: 'Assistant mode with suggestion-based trust',
-        emulation: 'Read-only demonstration mode with observe-only trust',
-        environment: 'Environment bridge mode with bounded semantic actions',
-      },
-    };
-    fs.writeFileSync(COUPLING_CONFIG_PATH, JSON.stringify(fallback, null, 2), 'utf-8');
-    return fallback;
+  if (!write.success) {
+    throw new Error(write.error || 'Failed to save trust coupling configuration');
   }
-}
-
-/**
- * Save trust coupling configuration
- */
-export function saveTrustCoupling(config: TrustCouplingConfig, actor: string = 'system'): void {
-  const COUPLING_CONFIG_PATH = getCouplingConfigPath();
-  fs.writeFileSync(COUPLING_CONFIG_PATH, JSON.stringify(config, null, 2), 'utf-8');
 
   audit({
     level: 'info',
@@ -100,18 +106,18 @@ export function saveTrustCoupling(config: TrustCouplingConfig, actor: string = '
 /**
  * Check if trust level is coupled to cognitive mode
  */
-export function isCoupled(): boolean {
-  const config = loadTrustCoupling();
+export function isCoupled(username?: string): boolean {
+  const config = loadTrustCoupling(username);
   return config.coupled;
 }
 
 /**
  * Toggle coupling state
  */
-export function toggleCoupling(actor: string = 'system'): boolean {
-  const config = loadTrustCoupling();
+export function toggleCoupling(actor: string = 'system', username?: string): boolean {
+  const config = loadTrustCoupling(username);
   config.coupled = !config.coupled;
-  saveTrustCoupling(config, actor);
+  saveTrustCoupling(config, actor, username);
 
   audit({
     level: 'info',
@@ -129,8 +135,8 @@ export function toggleCoupling(actor: string = 'system'): boolean {
 /**
  * Get the mapped trust level for a cognitive mode
  */
-export function getMappedTrustLevel(mode: CognitiveModeId): TrustLevel {
-  const config = loadTrustCoupling();
+export function getMappedTrustLevel(mode: CognitiveModeId, username?: string): TrustLevel {
+  const config = loadTrustCoupling(username);
   return config.mappings[mode] ?? 'suggest';
 }
 
@@ -140,9 +146,10 @@ export function getMappedTrustLevel(mode: CognitiveModeId): TrustLevel {
 export function setMappedTrustLevel(
   mode: CognitiveModeId,
   trustLevel: TrustLevel,
-  actor: string = 'system'
+  actor: string = 'system',
+  username?: string
 ): void {
-  const config = loadTrustCoupling();
+  const config = loadTrustCoupling(username);
   config.mappings[mode] = trustLevel;
-  saveTrustCoupling(config, actor);
+  saveTrustCoupling(config, actor, username);
 }

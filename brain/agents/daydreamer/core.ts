@@ -125,9 +125,12 @@ export function evaluateDaydreamerGraph(
     };
   }
 
-  const generator = getNodeOutputs(graph, graphResult, 'daydreamer_generator');
+  const generator = getNodeOutputs(graph, graphResult, 'dreamer_dream_generator');
   if (generator.error) throw new Error(`Daydream generation failed: ${generator.error}`);
-  if (typeof generator.daydream !== 'string' || !generator.daydream.trim()) {
+  const daydreamText = typeof generator.daydream === 'string' && generator.daydream.trim()
+    ? generator.daydream
+    : generator.dream;
+  if (typeof daydreamText !== 'string' || !daydreamText.trim()) {
     throw new Error('Daydream generator completed without daydream content');
   }
 
@@ -152,7 +155,7 @@ export function evaluateDaydreamerGraph(
  * Load daydreamer cognitive graph
  */
 export async function loadDaydreamerGraph(): Promise<SvelteFlowGraph> {
-  const graphPath = path.join(ROOT, 'etc', 'cognitive-graphs', 'daydreamer-mode.json');
+  const graphPath = path.join(ROOT, 'etc', 'cognitive-graphs', 'dreamer-mode.json');
   const raw = await fsp.readFile(graphPath, 'utf-8');
   const parsed = JSON.parse(raw);
   return validateSvelteFlowGraph(parsed);
@@ -192,6 +195,8 @@ export async function generateUserDaydream(
     const graphContext = {
       userId: username,
       username,
+      mode: 'daydream' as const,
+      maxDreams: 1,
       allowMemoryWrites: true,
       cognitiveMode: 'agent' as const,
       idempotencyKey: `daydreamer:${username}:${identity.executionId}`,

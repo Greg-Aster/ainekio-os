@@ -73,6 +73,12 @@ const METAHUMAN_INTERNAL_PATHS = [
   'docs',
   'scripts',
   'external',
+  'persona',
+  'etc',
+  'logs',
+  'out',
+  'backups',
+  'profiles',
 ];
 
 /**
@@ -122,21 +128,18 @@ export function validateProfilePath(
     errors.push('Path contains suspicious sequences');
   }
 
-  // 3. Check if path exists and resolve symlinks
+  // 3. Check if path exists and resolve symlinks (including parent directories)
+  const resolvedInput = path.resolve(inputPath);
   if (checkExists) {
     try {
-      // Get the real path (resolves symlinks)
+      // Get the real path (resolves symlinks along the entire chain)
       resolvedPath = fs.realpathSync(inputPath);
 
-      // If symlinks aren't allowed, check if the path was a symlink
-      if (!allowSymlinks && resolvedPath !== path.resolve(inputPath)) {
-        // The path involved symlinks
-        const stats = fs.lstatSync(inputPath);
-        if (stats.isSymbolicLink()) {
-          errors.push(
-            'Symlinks are not allowed for profile paths (security risk)'
-          );
-        }
+      // If symlinks aren't allowed, reject any symlink anywhere in the path chain
+      if (!allowSymlinks && resolvedPath !== resolvedInput) {
+        errors.push(
+          'Symlinks are not allowed for profile paths (security risk)'
+        );
       }
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -149,12 +152,39 @@ export function validateProfilePath(
       return { valid: false, errors, warnings, resolvedPath };
     }
   } else {
-    // Even without existence check, normalize the path
-    resolvedPath = path.resolve(inputPath);
+    // Resolve symlinks on the deepest existing ancestor so symlinked parents
+    // cannot bypass forbidden/internal directory checks when checkExists=false.
+    resolvedPath = resolvedInput;
+    let ancestor = resolvedInput;
+    const remainder: string[] = [];
+    while (ancestor && ancestor !== path.dirname(ancestor)) {
+      if (fs.existsSync(ancestor)) {
+        try {
+          const realAncestor = fs.realpathSync(ancestor);
+          if (!allowSymlinks && realAncestor !== ancestor) {
+            errors.push('Symlinks are not allowed for profile paths (security risk)');
+          }
+          resolvedPath = remainder.length > 0
+            ? path.join(realAncestor, ...remainder)
+            : realAncestor;
+        } catch (e) {
+          errors.push(`Cannot access ancestor path: ${(e as Error).message}`);
+        }
+        break;
+      }
+      remainder.unshift(path.basename(ancestor));
+      ancestor = path.dirname(ancestor);
+    }
   }
 
-  // 4. Block forbidden system directories
+  // 4. Block forbidden system directories (allow /run/media/ for automounted external drives)
   for (const forbidden of FORBIDDEN_SYSTEM_PATHS) {
+    if (
+      forbidden === '/run' &&
+      (resolvedPath === '/run/media' || resolvedPath.startsWith('/run/media/'))
+    ) {
+      continue;
+    }
     if (
       resolvedPath === forbidden ||
       resolvedPath.startsWith(forbidden + '/')

@@ -66,8 +66,12 @@ export const activeOperatorDispatchNode = defineNode({
       }
       let innerEntry: any
       if (task.kind === 'environment-executor') {
-        const rawObs = inputs.observation as EnvironmentObservation | undefined
-        if (!rawObs?.sessionId) throw new Error('Active Operator intention could not be prepared: missing_observation_session')
+        const rawObs = inputs.observation && typeof inputs.observation === 'object'
+          ? inputs.observation as EnvironmentObservation
+          : undefined
+        const obsSessionId = typeof rawObs?.sessionId === 'string' && rawObs.sessionId.trim()
+          ? rawObs.sessionId.trim()
+          : undefined
         const username = typeof context.username === 'string' ? context.username.trim() : ''
         if (!username || username === 'system') throw new Error('Active Operator intention could not be prepared: missing_user_owner')
         const graph = typeof context.robotOperatorEnvironmentGraph === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(context.robotOperatorEnvironmentGraph.trim())
@@ -78,25 +82,28 @@ export const activeOperatorDispatchNode = defineNode({
           ? { ...parsedObserver, graph }
           : { cycleId: cycleId || `robot-operator-${randomUUID()}`, step: 1, triggerSource: 'autonomy', graph, requestedBy: 'robot-autonomy-controller' }
         const frames = inputs.frames as EnvironmentVisualFrame[] | undefined
-        const nextObservation: EnvironmentObservation = sanitizeEnvironmentBridgeObservation({
-          ...rawObs,
-          ...(frames ? { visual: frames.at(-1), visuals: frames } : {}),
-          feedback: rawObs.feedback ?? [],
-          metadata: { ...(rawObs.metadata ?? {}), correlationId: cycle.cycleId },
-        })
+        const nextObservation: EnvironmentObservation | undefined = rawObs && obsSessionId
+          ? sanitizeEnvironmentBridgeObservation({
+              ...rawObs,
+              ...(frames ? { visual: frames.at(-1), visuals: frames } : {}),
+              feedback: rawObs.feedback ?? [],
+              metadata: { ...(rawObs.metadata ?? {}), correlationId: cycle.cycleId },
+            })
+          : undefined
         const robotOperatorContext: Record<string, unknown> = {
           robotObserver: cycle,
-          sourceObservationAt: rawObs.timestamp,
+          ...(rawObs?.timestamp ? { sourceObservationAt: rawObs.timestamp } : {}),
           currentVisualEvidence: inputs.currentVisualEvidence === true,
-          sessionId: rawObs.sessionId,
+          ...(obsSessionId ? { sessionId: obsSessionId } : {}),
           plannerDecision,
           ...(inputs.selectedContext ? { selectedContext: inputs.selectedContext } : {}),
         }
         input = {
           ...input,
+          sessionId: obsSessionId,
           graph,
-          observation: nextObservation,
-          observationCurrent: inputs.observationCurrent === true,
+          ...(nextObservation ? { observation: nextObservation } : {}),
+          observationCurrent: Boolean(nextObservation) && inputs.observationCurrent === true,
           robotOperatorContext,
         }
         innerEntry = {
@@ -110,23 +117,17 @@ export const activeOperatorDispatchNode = defineNode({
             agentId: cycle.requestedBy,
             triggerSource: cycle.triggerSource,
             cognitiveMode: context.cognitiveMode ?? 'environment',
-            sessionId: rawObs.sessionId,
+            ...(obsSessionId ? { sessionId: obsSessionId } : {}),
             executionId: context.graphExecution?.executionId ?? assessment.executionId,
             correlationId: cycle.cycleId,
             cycleId: cycle.cycleId,
             step: cycle.step,
             targetGraph: graph,
-            sourceObservationAt: rawObs.timestamp,
+            ...(rawObs?.timestamp ? { sourceObservationAt: rawObs.timestamp } : {}),
             plannerDecision,
           },
         }
       } else {
-        if (task.id === 'robot-status') {
-          input.robotOperatorContext = {
-            plannerDecision, sessionId: input.sessionId,
-            frames: inputs.frames ?? [], currentVisualEvidence: inputs.currentVisualEvidence === true,
-          }
-        }
         innerEntry = { role: 'reflection', timestamp: assessment.assessedAt,
           content: `Operation: ${task.name}\n\nIntention: ${update.instruction}\n\nReason: ${update.reason}`,
           meta: { source: 'autonomy', dialogueSource: 'robot-autonomy-controller', agentId: 'robot-autonomy-controller',

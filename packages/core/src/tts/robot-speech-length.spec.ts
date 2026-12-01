@@ -8,17 +8,28 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-long-speech-'));
 process.env.METAHUMAN_ROOT = root;
 process.env.MH_ENVIRONMENT_SPEECH_SPOOL = path.join(root, 'speech');
 const { claimRobotSpeech, stageRobotSpeech, wavToRobotPcm } = await import('./robot-audio.js');
-const { prepareRobotSpeechChunks } = await import('./robot-speech.js');
+const { prepareRobotSpeechChunks, renderRobotSpeech } = await import('./robot-speech.js');
 const { KokoroService } = await import('./providers/kokoro-service.js');
-const { prepareEnvironmentCommand } = await import('../environment-interface/store.js');
+const { prepareEnvironmentCommand, recordEnvironmentObservation, setEnvironmentBridgeEnabled } = await import('../environment-interface/store.js');
 const { getProfilePaths } = await import('../path-builder.js');
 const { persistQueueState } = await import('../queue/queue-persister.js');
+const { getQueueManager, resetQueueManager } = await import('../queue/unified-queue-manager.js');
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 const configFile = getProfilePaths('fixture').voiceConfig;
 fs.mkdirSync(path.dirname(configFile), { recursive: true });
-fs.writeFileSync(configFile, JSON.stringify({ tts: { provider: 'kokoro', kokoro: {
-  langCode: 'a', voice: 'af_heart', speed: 1, autoFallbackToPiper: false,
-} }, cache: { enabled: false, directory: path.join(root, 'cache') } }));
+function writeFixtureVoiceConfig(overrides: Record<string, unknown> = {}) {
+  fs.writeFileSync(configFile, JSON.stringify({
+    tts: {
+      provider: 'kokoro',
+      outputTarget: 'robot',
+      speechDisabled: false,
+      kokoro: { langCode: 'a', voice: 'af_heart', speed: 1, autoFallbackToPiper: false },
+      ...overrides,
+    },
+    cache: { enabled: false, directory: path.join(root, 'cache') },
+  }));
+}
+writeFixtureVoiceConfig();
 
 after(() => { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }); });
 
@@ -102,4 +113,95 @@ test('first audio is available before later synthesis; abort does not admit a la
     assert.equal(claimRobotSpeech(first.value!.action.speechArtifactId!)!.durationMs, 1000);
     await assert.rejects(iterator.next(), { name: 'AbortError' });
   } finally { synthesis.mock.restore(); }
+});
+
+test('robotVolumePercent applies fixed linear gain across chunks without per-chunk pumping', async () => {
+  writeFixtureVoiceConfig({ robotVolumePercent: 50 });
+  const quiet = wav(1);
+  quiet.writeInt16LE(1_000, 44);
+  const loud = wav(1);
+  loud.writeInt16LE(10_000, 44);
+  const synthesis = mock.method(KokoroService.prototype, 'synthesizeStream', async function* () {
+    yield { index: 0, total: 2, audio: quiet, text: 'quiet', isFinal: false, synthesisMs: 0, cacheHit: false };
+    yield { index: 1, total: 2, audio: loud, text: 'loud', isFinal: true, synthesisMs: 0, cacheHit: false };
+  });
+  try {
+    const firstSamples: number[] = [];
+    for await (const prepared of prepareRobotSpeechChunks({
+      username: 'fixture', sessionId: 'robot', text: 'Quiet then loud.', requestId: 'volume-ratio',
+    })) {
+      const artifact = claimRobotSpeech(prepared.action.speechArtifactId!)!;
+      firstSamples.push(artifact.pcm.readInt16LE(0));
+    }
+    assert.deepEqual(firstSamples, [500, 5_000]);
+  } finally {
+    synthesis.mock.restore();
+    writeFixtureVoiceConfig();
+  }
+});
+
+test('prepareRobotSpeechChunks aborts before synthesis when speech is disabled or outputTarget is local', async () => {
+  let synthesized = false;
+  const synthesis = mock.method(KokoroService.prototype, 'synthesizeStream', async function* () {
+    synthesized = true;
+    yield { index: 0, total: 1, audio: wav(1), text: 'nope', isFinal: true, synthesisMs: 0, cacheHit: false };
+  });
+  try {
+    writeFixtureVoiceConfig({ speechDisabled: true });
+    const disabledIter = prepareRobotSpeechChunks({ username: 'fixture', sessionId: 'robot', text: 'Blocked.', requestId: 'disabled-1' });
+    await assert.rejects(disabledIter.next(), { name: 'AbortError' });
+    assert.equal(synthesized, false);
+
+    writeFixtureVoiceConfig({ speechDisabled: false, outputTarget: 'local' });
+    const localIter = prepareRobotSpeechChunks({ username: 'fixture', sessionId: 'robot', text: 'Blocked.', requestId: 'local-1' });
+    await assert.rejects(localIter.next(), { name: 'AbortError' });
+    assert.equal(synthesized, false);
+  } finally {
+    synthesis.mock.restore();
+    writeFixtureVoiceConfig();
+  }
+});
+
+test('renderRobotSpeech stops synthesizing remaining chunks and discards artifact when admission is cancelled', async () => {
+  writeFixtureVoiceConfig();
+  resetQueueManager();
+  setEnvironmentBridgeEnabled(true);
+  recordEnvironmentObservation({
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId: 'robot',
+    timestamp: new Date().toISOString(),
+    capabilities: { actions: ['speak'] },
+    state: { adapterConnected: true, body: { authenticated: true, speakerReady: true } },
+  });
+  // Seed a cancelled chunk for the same requestId so new chunks for that requestId are admitted cancelled
+  const manager = getQueueManager();
+  const prior = manager.enqueue({
+    type: 'environment_command',
+    handler: 'environment.command',
+    username: 'fixture',
+    resource: 'environment-speech:robot',
+    input: { type: 'speak', sessionId: 'robot', id: 'prior-cancel', metadata: { speechRequestId: 'cancelled-req', speechChunkIndex: 0 } },
+  });
+  manager.cancel(prior.id, 'Preempted');
+
+  let chunksYielded = 0;
+  const synthesis = mock.method(KokoroService.prototype, 'synthesizeStream', async function* () {
+    chunksYielded += 1;
+    yield { index: 0, total: 2, audio: wav(1), text: 'first', isFinal: false, synthesisMs: 0, cacheHit: false };
+    chunksYielded += 1;
+    yield { index: 1, total: 2, audio: wav(1), text: 'second', isFinal: true, synthesisMs: 0, cacheHit: false };
+  });
+  try {
+    await assert.rejects(
+      () => renderRobotSpeech({ username: 'fixture', sessionId: 'robot', text: 'Two chunks.', requestId: 'cancelled-req' }),
+      { name: 'AbortError' },
+    );
+    assert.equal(chunksYielded, 1, 'must stop synthesizing after cancelled chunk admission');
+    const remainingSpoolFiles = fs.readdirSync(path.join(root, 'speech')).filter(f => f.endsWith('.pcm'));
+    assert.equal(remainingSpoolFiles.length, 0, 'cancelled chunk artifact must be discarded');
+  } finally {
+    synthesis.mock.restore();
+    resetQueueManager();
+  }
 });

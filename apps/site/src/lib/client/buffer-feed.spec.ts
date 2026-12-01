@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import {
+  MAX_LIVE_CONVERSATION_MESSAGES,
   projectBufferFeed,
   receiveLiveConversation,
+  reconcileLivePresentations,
   replaceBufferSlice,
   stampBufferSource,
   type BufferView,
@@ -131,6 +133,95 @@ for (const mode of ['conversation', 'inner'] as const) {
     'Separate task-only outputs with identical text stay distinct');
   assert.equal(projectBufferFeed([saved], views, [{ ...raw, responseEntry: { mode: mode === 'inner' ? 'conversation' : 'inner', id: 'saved-answer' } }]).length, 2,
     'IDs are scoped to their actual source buffer');
+}
+
+// M7: Bound live conversation presentations so unbounded growth cannot occur.
+let boundedLive: TestMessage[] = [];
+for (let i = 0; i < MAX_LIVE_CONVERSATION_MESSAGES + 25; i++) {
+  boundedLive = receiveLiveConversation(boundedLive, {
+    role: 'assistant',
+    content: `live-${i}`,
+    timestamp: i,
+    meta: { liveConversation: true, idempotencyKey: `live-${i}` },
+  });
+}
+assert.equal(boundedLive.length, MAX_LIVE_CONVERSATION_MESSAGES, 'Live presentations stay bounded');
+assert.equal(boundedLive[0].content, 'live-25', 'Oldest live presentations roll off first');
+assert.equal(boundedLive.at(-1)?.content, `live-${MAX_LIVE_CONVERSATION_MESSAGES + 24}`);
+
+// M7: Evicted canonical messages must not be resurrected by stale presentations.
+{
+  const firstSaved: TestMessage = {
+    role: 'assistant', content: 'First saved', timestamp: 100,
+    meta: { idempotencyKey: 'conv-1' },
+  };
+  const secondSaved: TestMessage = {
+    role: 'assistant', content: 'Second saved', timestamp: 200,
+    meta: { idempotencyKey: 'conv-2' },
+  };
+  const firstRaw: TestMessage = {
+    role: 'assistant', content: '<think>reasoning</think>First saved', timestamp: 105,
+    taskId: 'task-1', responseEntry: { mode: 'conversation', id: 'conv-1' },
+    meta: { bufferSource: 'conversation' },
+  };
+  let buffers = replaceBufferSlice<TestMessage>([], 'conversation', [firstSaved]);
+  let presentations = receiveLiveConversation<TestMessage>([], firstRaw);
+  assert.deepEqual(
+    projectBufferFeed(buffers, new Set<BufferView>(['conversation']), presentations).map(m => m.content),
+    ['<think>reasoning</think>First saved'],
+    'Active canonical record merges with its presentation',
+  );
+  // Authoritative update evicts conv-1 and retains only conv-2.
+  buffers = replaceBufferSlice(buffers, 'conversation', [secondSaved]);
+  assert.deepEqual(
+    projectBufferFeed(buffers, new Set<BufferView>(['conversation']), presentations).map(m => m.content),
+    ['Second saved'],
+    'Evicted canonical entry is not resurrected by projectBufferFeed',
+  );
+  presentations = reconcileLivePresentations(presentations, buffers, 'conversation');
+  assert.equal(presentations.length, 0, 'reconcileLivePresentations drops evicted presentations');
+}
+
+// M7: Cross-tab buffer clear (authoritative empty slice) drops older presentations for that source
+// without affecting other sources or newer post-clear replies.
+{
+  const convLive: TestMessage = {
+    role: 'assistant', content: 'Pre-clear live reply', timestamp: 100,
+    meta: { liveConversation: true, idempotencyKey: 'pre-clear-conv' },
+  };
+  const innerLive: TestMessage = {
+    role: 'reflection', content: 'Unrelated inner thought', timestamp: 110,
+    taskId: 'inner-task', responseEntry: { mode: 'inner', id: 'inner-1' },
+    meta: { bufferSource: 'inner' },
+  };
+  let presentations = receiveLiveConversation<TestMessage>([], convLive);
+  presentations = receiveLiveConversation(presentations, innerLive);
+
+  let buffers = replaceBufferSlice<TestMessage>([], 'conversation', [
+    { role: 'user', content: 'Hello', timestamp: 90, meta: { idempotencyKey: 'u-1' } },
+  ]);
+  // Another tab clears the conversation buffer, emitting an authoritative empty slice.
+  buffers = replaceBufferSlice(buffers, 'conversation', []);
+
+  assert.deepEqual(
+    projectBufferFeed(buffers, new Set<BufferView>(['conversation', 'inner']), presentations).map(m => m.content),
+    ['Unrelated inner thought'],
+    'Cleared conversation presentations do not resurrect while other sources survive',
+  );
+  presentations = reconcileLivePresentations(presentations, buffers, 'conversation');
+  assert.deepEqual(presentations.map(m => m.content), ['Unrelated inner thought']);
+
+  // A new live presentation arriving after the clear still displays.
+  const postClearLive: TestMessage = {
+    role: 'assistant', content: 'Post-clear reply', timestamp: 200,
+    meta: { liveConversation: true, idempotencyKey: 'post-clear-conv' },
+  };
+  presentations = receiveLiveConversation(presentations, postClearLive);
+  assert.deepEqual(
+    projectBufferFeed(buffers, new Set<BufferView>(['conversation']), presentations).map(m => m.content),
+    ['Post-clear reply'],
+    'New live replies received after a clear remain visible',
+  );
 }
 
 console.log('buffer-feed.spec.ts: all assertions passed');

@@ -8,9 +8,22 @@ import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { audit } from '../audit.js';
+import { getUserContext } from '../context.js';
+import {
+  decrypt,
+  encrypt,
+  ENCRYPTED_EXTENSION,
+  getCachedKey,
+  isProfileEncrypted,
+  isProfileUnlocked,
+  type EncryptedData,
+} from '../encryption.js';
+import { getDefaultProfilePath, resolveProfileRoot, systemPaths } from '../path-builder.js';
+import { getProfileStorageConfig } from '../users.js';
 import type { CacheConfig } from './interface.js';
 
 interface CacheDirIndex {
+  dirMtimeMs: number;
   totalBytes: number;
   entries: Map<string, { size: number; mtimeMs: number }>;
 }
@@ -20,6 +33,11 @@ interface PendingCacheWrite {
   directory: string;
   generation: number;
 }
+
+type CacheEncryptionState =
+  | { mode: 'plain' }
+  | { mode: 'aes256-locked'; profileRoot: string }
+  | { mode: 'aes256-unlocked'; profileRoot: string; key: Buffer };
 
 const directoryIndexCache = new Map<string, CacheDirIndex>();
 const loadingDirIndexPromises = new Map<string, Promise<CacheDirIndex>>();
@@ -35,6 +53,76 @@ function normalizeDir(directory: string): string {
 
 function getDirectoryGeneration(directory: string): number {
   return directoryGenerations.get(directory) ?? 0;
+}
+
+function isAudioCacheFile(filename: string): boolean {
+  return filename.endsWith('.wav') || filename.endsWith(`.wav${ENCRYPTED_EXTENSION}`);
+}
+
+function isPathWithin(target: string, root: string): boolean {
+  const normalizedTarget = path.resolve(target);
+  const normalizedRoot = path.resolve(root);
+  return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(normalizedRoot + path.sep);
+}
+
+function resolveCacheEncryption(cacheConfig: CacheConfig, directory: string): CacheEncryptionState {
+  let profileUsername: string | undefined;
+  if (cacheConfig.username && cacheConfig.username !== 'anonymous' && cacheConfig.username !== 'guest') {
+    profileUsername = cacheConfig.username;
+  } else {
+    const context = getUserContext();
+    if (
+      context?.username
+      && context.username !== 'anonymous'
+      && context.username !== 'guest'
+      && context.profilePaths?.root
+      && isPathWithin(directory, context.profilePaths.root)
+    ) {
+      profileUsername = context.username;
+    }
+  }
+
+  if (profileUsername) {
+    try {
+      const storageConfig = getProfileStorageConfig(profileUsername);
+      if (storageConfig?.encryption?.type === 'aes256') {
+        const profileRoot = storageConfig.path
+          ? resolveProfileRoot(profileUsername).root
+          : getDefaultProfilePath(profileUsername);
+        if (isProfileUnlocked(profileRoot)) {
+          const key = getCachedKey(profileRoot);
+          if (key) {
+            return { mode: 'aes256-unlocked', profileRoot, key };
+          }
+        }
+        return { mode: 'aes256-locked', profileRoot };
+      }
+    } catch {
+      return { mode: 'aes256-locked', profileRoot: directory };
+    }
+  }
+
+  // Also detect AES-256 profile encryption from the target directory ancestry
+  // so direct callers without username metadata never leak plaintext audio.
+  const systemRoot = path.resolve(systemPaths.root);
+  let cursor = directory;
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (cursor === systemRoot) break;
+    if (isProfileEncrypted(cursor)) {
+      if (isProfileUnlocked(cursor)) {
+        const key = getCachedKey(cursor);
+        if (key) {
+          return { mode: 'aes256-unlocked', profileRoot: cursor, key };
+        }
+      }
+      return { mode: 'aes256-locked', profileRoot: cursor };
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+
+  return { mode: 'plain' };
 }
 
 /**
@@ -57,8 +145,16 @@ export function getCachedAudio(
   if (!cacheConfig.enabled) return null;
 
   const directory = normalizeDir(cacheConfig.directory);
+  const encryption = resolveCacheEncryption(cacheConfig, directory);
+  if (encryption.mode === 'aes256-locked') {
+    return null;
+  }
+
   const cacheKey = getCacheKey(text, identifier, speakingRate);
-  const cachePath = path.join(directory, `${cacheKey}.wav`);
+  const cachePath = path.join(
+    directory,
+    encryption.mode === 'aes256-unlocked' ? `${cacheKey}.wav${ENCRYPTED_EXTENSION}` : `${cacheKey}.wav`,
+  );
 
   const pending = pendingWrites.get(cachePath);
   if (pending && pending.generation === getDirectoryGeneration(directory)) {
@@ -73,7 +169,14 @@ export function getCachedAudio(
   }
 
   try {
-    const buffer = fs.readFileSync(cachePath);
+    let buffer: Buffer;
+    if (encryption.mode === 'aes256-unlocked') {
+      const encryptedContent = fs.readFileSync(cachePath, 'utf8');
+      const encryptedData = JSON.parse(encryptedContent) as EncryptedData;
+      buffer = decrypt(encryptedData, encryption.key);
+    } else {
+      buffer = fs.readFileSync(cachePath);
+    }
     audit({
       level: 'info',
       category: 'action',
@@ -87,46 +190,68 @@ export function getCachedAudio(
     if (code === 'ENOENT' || code === 'ENOTDIR') {
       return null;
     }
+    if (encryption.mode === 'aes256-unlocked') {
+      return null;
+    }
     throw error;
   }
 }
 
 function loadDirIndexSync(directory: string): CacheDirIndex {
+  let dirStat: fs.Stats;
+  try {
+    dirStat = fs.statSync(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') {
+      directoryIndexCache.delete(directory);
+      knownDirectories.delete(directory);
+      return { dirMtimeMs: 0, totalBytes: 0, entries: new Map() };
+    }
+    throw error;
+  }
+
   const cached = directoryIndexCache.get(directory);
-  if (cached && fs.existsSync(directory)) {
+  if (cached && cached.dirMtimeMs === dirStat.mtimeMs) {
     return cached;
   }
+
   const entries = new Map<string, { size: number; mtimeMs: number }>();
   let totalBytes = 0;
-  if (fs.existsSync(directory)) {
-    for (const file of fs.readdirSync(directory)) {
-      if (!file.endsWith('.wav')) continue;
-      const filePath = path.join(directory, file);
-      try {
-        const stat = fs.statSync(filePath);
-        totalBytes += stat.size;
-        entries.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs });
-      } catch {
-        // Ignore files deleted concurrently
-      }
+  for (const file of fs.readdirSync(directory)) {
+    if (!isAudioCacheFile(file)) continue;
+    const filePath = path.join(directory, file);
+    try {
+      const stat = fs.statSync(filePath);
+      totalBytes += stat.size;
+      entries.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs });
+    } catch {
+      // Ignore files deleted concurrently
     }
   }
-  const index = { totalBytes, entries };
+  const index: CacheDirIndex = { dirMtimeMs: dirStat.mtimeMs, totalBytes, entries };
   directoryIndexCache.set(directory, index);
   return index;
 }
 
 async function getOrLoadDirIndexAsync(directory: string, expectedGeneration: number): Promise<CacheDirIndex | null> {
-  const existing = directoryIndexCache.get(directory);
-  if (existing) {
-    try {
-      await fsPromises.access(directory);
-      return existing;
-    } catch {
+  let dirStat: fs.Stats;
+  try {
+    dirStat = await fsPromises.stat(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') {
       directoryIndexCache.delete(directory);
       knownDirectories.delete(directory);
       return null;
     }
+    throw error;
+  }
+
+  const existing = directoryIndexCache.get(directory);
+  if (existing && existing.dirMtimeMs === dirStat.mtimeMs) {
+    return existing;
+  }
+  if (existing) {
+    directoryIndexCache.delete(directory);
   }
 
   const inFlight = loadingDirIndexPromises.get(directory);
@@ -135,7 +260,7 @@ async function getOrLoadDirIndexAsync(directory: string, expectedGeneration: num
   const loadPromise = (async (): Promise<CacheDirIndex> => {
     const entries = new Map<string, { size: number; mtimeMs: number }>();
     let totalBytes = 0;
-    const files = (await fsPromises.readdir(directory)).filter(file => file.endsWith('.wav'));
+    const files = (await fsPromises.readdir(directory)).filter(isAudioCacheFile);
     const batchSize = 64;
     for (let offset = 0; offset < files.length; offset += batchSize) {
       if (getDirectoryGeneration(directory) !== expectedGeneration) break;
@@ -157,7 +282,11 @@ async function getOrLoadDirIndexAsync(directory: string, expectedGeneration: num
         entries.set(item.filePath, { size: item.size, mtimeMs: item.mtimeMs });
       }
     }
-    const index: CacheDirIndex = { totalBytes, entries };
+    let finalMtimeMs = dirStat.mtimeMs;
+    try {
+      finalMtimeMs = (await fsPromises.stat(directory)).mtimeMs;
+    } catch {}
+    const index: CacheDirIndex = { dirMtimeMs: finalMtimeMs, totalBytes, entries };
     if (getDirectoryGeneration(directory) === expectedGeneration) {
       directoryIndexCache.set(directory, index);
     }
@@ -215,17 +344,30 @@ export async function cacheAudio(
   if (!cacheConfig.enabled) return;
 
   const directory = normalizeDir(cacheConfig.directory);
+  const encryption = resolveCacheEncryption(cacheConfig, directory);
+  if (encryption.mode === 'aes256-locked') {
+    // Never write unencrypted audio to disk for a locked AES-256 profile.
+    return;
+  }
+
   const generation = getDirectoryGeneration(directory);
   const cacheKey = getCacheKey(text, identifier, speakingRate);
-  const cachePath = path.join(directory, `${cacheKey}.wav`);
+  const plainPath = path.join(directory, `${cacheKey}.wav`);
+  const cachePath = encryption.mode === 'aes256-unlocked'
+    ? path.join(directory, `${cacheKey}.wav${ENCRYPTED_EXTENSION}`)
+    : plainPath;
   const stagedCopy = Buffer.from(audioBuffer);
+  const diskPayload = encryption.mode === 'aes256-unlocked'
+    ? Buffer.from(JSON.stringify(encrypt(stagedCopy, encryption.key)), 'utf8')
+    : stagedCopy;
   const pendingEntry: PendingCacheWrite = { buffer: stagedCopy, directory, generation };
   pendingWrites.set(cachePath, pendingEntry);
 
   const tempPath = `${cachePath}.${process.pid}.${++tempFileSequence}.tmp`;
   try {
     if (!knownDirectories.has(directory)) {
-      await fsPromises.mkdir(directory, { recursive: true });
+      await fsPromises.mkdir(directory, { recursive: true, mode: 0o700 });
+      await fsPromises.chmod(directory, 0o700).catch(() => {});
       knownDirectories.add(directory);
     }
     if (getDirectoryGeneration(directory) !== generation) {
@@ -233,13 +375,14 @@ export async function cacheAudio(
     }
 
     try {
-      await fsPromises.writeFile(tempPath, stagedCopy);
+      await fsPromises.writeFile(tempPath, diskPayload, { mode: 0o600 });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      await fsPromises.mkdir(directory, { recursive: true });
+      await fsPromises.mkdir(directory, { recursive: true, mode: 0o700 });
+      await fsPromises.chmod(directory, 0o700).catch(() => {});
       knownDirectories.add(directory);
       if (getDirectoryGeneration(directory) !== generation) return;
-      await fsPromises.writeFile(tempPath, stagedCopy);
+      await fsPromises.writeFile(tempPath, diskPayload, { mode: 0o600 });
     }
 
     if (getDirectoryGeneration(directory) !== generation) {
@@ -247,6 +390,18 @@ export async function cacheAudio(
       return;
     }
     await fsPromises.rename(tempPath, cachePath);
+
+    // Re-check generation after rename so a concurrent clearCache() cannot be
+    // resurrected by an in-flight rename.
+    if (getDirectoryGeneration(directory) !== generation) {
+      await fsPromises.rm(cachePath, { force: true }).catch(() => {});
+      return;
+    }
+
+    if (encryption.mode === 'aes256-unlocked') {
+      await fsPromises.rm(plainPath, { force: true }).catch(() => {});
+    }
+
     const writtenAt = Date.now();
 
     audit({
@@ -257,6 +412,7 @@ export async function cacheAudio(
         cacheKey,
         textLength: text.length,
         audioSize: stagedCopy.length,
+        encrypted: encryption.mode === 'aes256-unlocked',
         identifier,
         speakingRate,
       },
@@ -272,9 +428,12 @@ export async function cacheAudio(
         if (previous) {
           index.totalBytes = Math.max(0, index.totalBytes - previous.size);
         }
-        index.entries.set(cachePath, { size: stagedCopy.length, mtimeMs: writtenAt });
-        index.totalBytes += stagedCopy.length;
+        index.entries.set(cachePath, { size: diskPayload.length, mtimeMs: writtenAt });
+        index.totalBytes += diskPayload.length;
         await enforceCacheLimitAsync(cacheConfig, directory, cachePath, index, generation);
+        try {
+          index.dirMtimeMs = (await fsPromises.stat(directory)).mtimeMs;
+        } catch {}
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
         console.warn('[tts-cache] Background cache maintenance failed:', error);
@@ -368,11 +527,13 @@ export function clearCache(cacheConfig: CacheConfig): number {
     return 0;
   }
 
-  const files = fs.readdirSync(directory).filter((f) => f.endsWith('.wav'));
+  const files = fs.readdirSync(directory).filter((f) => isAudioCacheFile(f) || f.endsWith('.tmp'));
+  let audioDeleted = 0;
 
   for (const file of files) {
     try {
       fs.unlinkSync(path.join(directory, file));
+      if (isAudioCacheFile(file)) audioDeleted += 1;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
@@ -383,9 +544,9 @@ export function clearCache(cacheConfig: CacheConfig): number {
     level: 'info',
     category: 'action',
     event: 'tts_cache_cleared',
-    details: { filesDeleted: files.length },
+    details: { filesDeleted: audioDeleted },
     actor: 'system',
   });
 
-  return files.length;
+  return audioDeleted;
 }

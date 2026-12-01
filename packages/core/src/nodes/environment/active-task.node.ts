@@ -3,17 +3,27 @@ import { randomUUID } from 'node:crypto'
 import { defineNode, type NodeExecutionContext } from '../types.js'
 import { getLatestEnvironmentObservation, getEnvironmentPerception, prepareEnvironmentCommand, getActiveEnvironmentDepthConsumer } from '../../environment-interface/store.js'
 import type { EnvironmentTaskProgram, ActiveTaskState, ActiveTaskContinuation, EnvironmentTaskSteering, ImageRelativeTargetSighting } from '../../environment-interface/active-task.js'
-import { observeSinglePerson, personFrameKey, evaluateLocomotionGoal, trackLocomotionProgress, summarizeDepthSpatialClearance, IMAGE_RELATIVE_COAST_WINDOW_MS, IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS, IMAGE_RELATIVE_REACQUIRE_WINDOW_MS } from '../../environment-interface/active-task.js'
+import { observeSinglePerson, personFrameKey, evaluateLocomotionGoal, trackLocomotionProgress, summarizeDepthSpatialClearance, interpretationBody, IMAGE_RELATIVE_COAST_WINDOW_MS, IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS, IMAGE_RELATIVE_REACQUIRE_WINDOW_MS } from '../../environment-interface/active-task.js'
 import { environmentActionHasEnded } from '../../environment-interface/types.js'
+import { validEnvironmentJpegDataUrl } from '../../environment-interface/visual-correlation.js'
 import type { EnvironmentAction, EnvironmentObservation, EnvironmentVisualFrame, EnvironmentLocomotionMeasurement } from '../../environment-interface/types.js'
 import type { EnvironmentTaskDecision } from '../../environment-interface/task-selection.js'
 import { loadGraphForMode } from '../../graph-streaming.js'
 import { requireGraphNodeOutput } from '../../graph-runtime.js'
 import { environmentSendActionNode } from './send-action.node.js'
 import { environmentFaceExpressionNode } from './expression.node.js'
-import { interpretationBody } from '../../environment-interface/interpretation.js'
-import { graphContextSnapshot } from '../../durable-execution/graph-contract.js'
-import { projectRobotStatus } from '../robot-status/out.node.js'
+import { resolveModelForCognitiveMode, type ModelProvider } from '../../model-resolver.js'
+
+const LOCAL_VISION_PROVIDERS = new Set<ModelProvider>(['llama-cpp', 'ollama'])
+
+function identifyQueueResource(username?: string): 'local-llm' | 'remote-llm' {
+  try {
+    const resolved = resolveModelForCognitiveMode('environment', 'environmentVision', username)
+    return LOCAL_VISION_PROVIDERS.has(resolved.provider) ? 'local-llm' : 'remote-llm'
+  } catch {
+    return 'local-llm'
+  }
+}
 
 const INTERPRETATION_OWNER_CHANGED = 'Body ownership or session changed while interpreting; pending instructions were not applied'
 const FINISH_TIMEOUT_MS = 5_000
@@ -68,7 +78,7 @@ function releaseDepth(state: ActiveTaskState, context: NodeExecutionContext) {
 
 function stepNeedsDepth(step: EnvironmentTaskProgram['steps'][number] | undefined): boolean {
   const goal = step?.kind === 'action' ? step.action.locomotionGoal : step?.kind === 'behavior' ? step.motion?.locomotionGoal : undefined
-  return goal?.kind === 'distance' || ((goal?.kind === 'approach' || goal?.kind === 'follow') && goal.proximity.kind === 'metric')
+  return goal?.kind === 'distance' || goal?.kind === 'visual' || ((goal?.kind === 'approach' || goal?.kind === 'follow') && goal.proximity.kind === 'metric')
 }
 
 // A terminal receipt settles command identity before input may reuse a program.
@@ -77,7 +87,7 @@ function stepNeedsDepth(step: EnvironmentTaskProgram['steps'][number] | undefine
 function settleAction(state: ActiveTaskState, context: NodeExecutionContext) {
   clearDeadline(state, context)
   if (state.motionId) state.completedActionId = state.motionId
-  for (const field of ['motionId', 'action', 'accepted', 'snapshotId', 'identificationEffectId', 'identificationRequest', 'image', 'identification', 'lastIdentifiedFrame', 'finishRequestedAt', 'cancellationRequestedAt', 'pendingControls', 'desiredControls', 'acknowledgedControls', 'retrySteering', 'steeringOffset', 'captureRequestedAt', 'captureCompleted', 'visionEffectId', 'locomotion', 'locomotionTargetAcquired'] as const) delete state[field]
+  for (const field of ['motionId', 'action', 'accepted', 'snapshotId', 'identificationEffectId', 'identificationRequest', 'image', 'identification', 'lastIdentifiedFrame', 'finishRequestedAt', 'cancellationRequestedAt', 'pendingControls', 'desiredControls', 'acknowledgedControls', 'retrySteering', 'steeringOffset', 'captureRequestedAt', 'captureCompleted', 'visionEffectId', 'targetFrameEffectId', 'targetFrameLookupAttempted', 'locomotion', 'locomotionTargetAcquired'] as const) delete state[field]
   state.updateRevision = 0
 }
 
@@ -265,18 +275,6 @@ export const environmentActiveTaskStepNode = defineNode({
       feedback: feedback ? { ...(feedback.data?.executionEnded === true ? { executionEnded: true } : {}), type: feedback.type, actionId: feedback.actionId ?? '', message: feedback.message, observedAt: feedback.timestamp } : null,
       baselineFrame: previous?.baselineFrame ?? null, updatedAt: new Date().toISOString() }
       execution.recordTask(task)
-      // Project changes to the existing action record, including receipts that
-      // arrive before the complete program finishes. Gait ticks alone do not
-      // create another status effect.
-      const facts = (value: typeof task | typeof previous) => value && [value.actionId, value.selectedAction, value.actionStatus, value.feedback]
-      if (task.actionId && task.selectedAction && JSON.stringify(facts(task)) !== JSON.stringify(facts(previous))) {
-        const terminal = task.feedback?.actionId === task.actionId
-          && ['completed', 'failed', 'cancelled', 'rejected'].includes(task.feedback.type) ? task.feedback : null
-        projectRobotStatus({ observation: state.observation,
-          bridgeRecord: { requestedActions: [task.selectedAction], commands: [{ id: task.actionId }], status: terminal?.type ?? task.actionStatus },
-          ...(terminal ? { terminalFeedback: { ...terminal, timestamp: terminal.observedAt } } : {}),
-        }, context)
-      }
     }
     const send = async (action: Partial<EnvironmentAction>): Promise<string> => {
       const guarded = state.interpretationFence && !['captureImage', 'sendText'].includes(action.type!)
@@ -290,32 +288,8 @@ export const environmentActiveTaskStepNode = defineNode({
       return (output.commands as Array<{ id: string }>)[0].id
     }
     if (state.userInput) {
-      const current = state.interpretation
-      const body = interpretationBody(observation ?? undefined)
-      const ownCancellation = [state.motionId, state.completedActionId].includes(state.feedback?.actionId)
-        && JSON.stringify(state.feedback?.data?.cancellationBody) === body
-      if (ownCancellation && state.interpretationError === INTERPRETATION_OWNER_CHANGED) delete state.interpretationError
-      if (current && (current.revision !== state.instructionRevision || current.motionId !== state.motionId
-        || current.stepIndex !== state.stepIndex || current.body !== body)) {
-        cancelOwnedWork(context, { interpretationEffectId: current.effectId, reason: 'Instruction interpretation superseded' })
-        if (current.body !== body && current.revision === state.instructionRevision && !ownCancellation)
-          state.interpretationError = INTERPRETATION_OWNER_CHANGED
-        delete state.interpretation; delete state.interpretationResult
-      }
-      if (state.userInput.sessionId && state.userInput.sessionId !== sessionId) state.interpretationError = INTERPRETATION_OWNER_CHANGED
-      if (!state.interpretation && !state.interpretationError) {
-        const identity = { executionId: execution.executionId, sessionId, revision: state.instructionRevision!,
-          motionId: state.motionId, stepIndex: state.stepIndex, body }
-        const turns = ((state.userInput.executionEvents as Array<{ kind: string; payload: Record<string, unknown> }>) ?? [])
-          .filter(event => event.kind === 'user_steering').map(event => event.payload)
-        const effect = execution.dispatch({ kind: 'coordinator_work', payload: {
-          type: 'generic', handler: 'environment.interpret', resource: 'local-llm', source: 'environment',
-          username: context.username, maxAttempts: 1,
-          input: { identity, turns, context: graphContextSnapshot({ ...context, ...state.userInput,
-            graphExecution: undefined, environmentObservation: observation, environmentObservationCurrent: false,
-            activeTaskContinuation: { program, decision: execution.task()?.decision ?? decision, state: { ...state, userInput: undefined } } }) },
-        } })
-        state.interpretation = { ...identity, effectId: effect.effectId }
+      if (state.userInput.sessionId && state.userInput.sessionId !== sessionId) {
+        state.interpretationError = INTERPRETATION_OWNER_CHANGED
       }
     }
     if (state.done) { record(); return { state } }
@@ -392,7 +366,7 @@ export const environmentActiveTaskStepNode = defineNode({
       execution.recordFrames([state.image])
       state.capturedFrameIds = [...new Set([...(state.capturedFrameIds ?? []), state.image.id])]
       const effect = execution.dispatch({ kind: 'coordinator_work', payload: {
-        type: 'generic', handler: 'environment.identify', resource: 'remote-llm', source: 'environment',
+        type: 'generic', handler: 'environment.identify', resource: identifyQueueResource(context.username), source: 'environment',
         username: context.username, maxAttempts: 1,
         input: { target, objective: decision.objective, completionCriteria, purpose, referenceImage, image: state.image, perception: state.perception },
         metadata: { producer: 'environment-active-task', sessionId },
@@ -494,6 +468,25 @@ export const environmentActiveTaskStepNode = defineNode({
       state.identificationError = 'Measured Crab movement requires negotiated lateral control'
       state.done = true; state.objectiveComplete = false; record(); return { state }
     }
+    if (step.kind === 'action' && goal?.kind === 'visual') {
+      state.identificationError = 'Visual search locomotionGoal requires a behavior step with identification, not a bare action step'
+      state.done = true; state.objectiveComplete = false; record(); return { state }
+    }
+    if (goal?.kind === 'visual') {
+      const measurement = observation?.state?.locomotionMeasurement as EnvironmentLocomotionMeasurement | undefined
+      const camera = measurement?.camera
+      const available = camera?.available === true && Number.isFinite(Date.parse(camera.observedAt))
+        && Date.parse(camera.observedAt) <= Date.now() && (!camera.expiresAt || Date.now() < Date.parse(camera.expiresAt))
+      if (!available || state.locomotion?.incomplete) {
+        state.locomotion = { initial: state.locomotion?.initial ?? {}, latest: measurement ?? {}, reached: false,
+          incomplete: state.locomotion?.incomplete ?? camera?.reason ?? 'Visual goal evidence is unavailable' }
+        if (!state.motionId) { state.identificationError = state.locomotion.incomplete; state.done = true; state.objectiveComplete = false; record(); return { state } }
+        state.finishRequestedAt ??= Date.now()
+        updateMovement({ ...requestedMotion!, stride: undefined, rate: undefined, speed: 0,
+          ...(observation?.capabilities.locomotion?.lateral === true ? { lateral: 0 } : {}) }, null)
+        record(); return { state }
+      }
+    }
     const needsDepth = stepNeedsDepth(step)
     if (needsDepth && !state.depthDemand?.ready) {
       if (!state.depthDemand) {
@@ -517,18 +510,7 @@ export const environmentActiveTaskStepNode = defineNode({
     }
     if (goal?.kind === 'visual') {
       const measurement = observation?.state?.locomotionMeasurement as EnvironmentLocomotionMeasurement | undefined
-      const camera = measurement?.camera
-      const available = camera?.available === true && Number.isFinite(Date.parse(camera.observedAt))
-        && Date.parse(camera.observedAt) <= Date.now() && (!camera.expiresAt || Date.now() < Date.parse(camera.expiresAt))
-      if (!available || state.locomotion?.incomplete) {
-        state.locomotion = { initial: state.locomotion?.initial ?? {}, latest: measurement ?? {}, reached: false,
-          incomplete: state.locomotion?.incomplete ?? camera?.reason ?? 'Visual goal evidence is unavailable' }
-        if (!state.motionId) { state.identificationError = state.locomotion.incomplete; state.done = true; state.objectiveComplete = false; record(); return { state } }
-        state.finishRequestedAt ??= Date.now()
-        updateMovement({ ...requestedMotion!, stride: undefined, rate: undefined, speed: 0,
-          ...(observation?.capabilities.locomotion?.lateral === true ? { lateral: 0 } : {}) }, null)
-        record(); return { state }
-      }
+      const camera = measurement?.camera!
       state.locomotion = { initial: state.locomotion?.initial ?? measurement!, latest: measurement!, reached: false }
       const visualPos = measurement?.position
       const visualPosValid = visualPos?.available === true && Number.isFinite(Date.parse(visualPos.observedAt))
@@ -554,6 +536,16 @@ export const environmentActiveTaskStepNode = defineNode({
     }
     if (goal && goal.kind !== 'visual') {
       if ((goal.kind === 'approach' || goal.kind === 'follow') && !state.motionId && !execution.frame(goal.target.frameId)?.dataUrl) {
+        if (sessionId && observation?.capabilities.visual && state.targetFrameLookupAttempted !== goal.target.frameId) {
+          if (!state.targetFrameEffectId) {
+            state.targetFrameEffectId = execution.dispatch({ kind: 'coordinator_work', payload: {
+              type: 'generic', handler: 'environment.visual-read', resource: `environment-visual-read:${sessionId}`,
+              source: 'environment', username: context.username, maxAttempts: 1,
+              input: { sessionId, frameId: goal.target.frameId },
+            } }).effectId
+          }
+          record(); return { state }
+        }
         state.identificationError = 'Selected locomotion target frame is not retained'; state.done = true; state.objectiveComplete = false; record(); return { state }
       }
       if ((goal.kind === 'approach' || goal.kind === 'follow') && goal.proximity.kind === 'imageRelative'
@@ -756,14 +748,9 @@ export const environmentActiveTaskWaitNode = defineNode({
         if (event.kind !== 'user_steering') return true
         bufferInput(event); return false
       })
-      if (state.personLoss || !state.userInput || !state.interpretationResult) return false
+      if (state.personLoss || !state.userInput) return false
       if (state.pendingEvents?.length || execution.pendingEvents().length) return false
-      const result = state.interpretationResult
-      if (result.revision !== state.instructionRevision || result.executionId !== execution.executionId
-        || result.sessionId !== context.activeTaskSessionId || result.motionId !== state.motionId
-        || result.stepIndex !== state.stepIndex || result.body !== interpretationBody(getLatestEnvironmentObservation(result.sessionId) ?? undefined)
-        || state.finishRequestedAt || state.cancellationRequestedAt || state.feedback?.type === 'outcome_unknown') return false
-      state.userInput.environmentInterpretation = result
+      if (state.finishRequestedAt || state.cancellationRequestedAt || state.feedback?.type === 'outcome_unknown') return false
       state.userInput.pendingInstructionTurns = ((state.userInput.executionEvents as Array<{ kind: string; payload: unknown }>) ?? [])
         .filter(event => event.kind === 'user_steering').map(event => event.payload)
       // Build this only at the handoff, after phase advancement or termination
@@ -873,6 +860,23 @@ export const environmentActiveTaskWaitNode = defineNode({
       if (event.kind === 'action_accepted' && event.actionId === state.motionId) {
         state.accepted = true; return { state, continue: true }
       }
+      if (event.kind === 'work_result' && payload.effectId === state.targetFrameEffectId) {
+        const targetGoal = (step?.kind === 'action' ? step.action : step?.kind === 'behavior' ? step.motion : null)?.locomotionGoal
+        const requestedFrameId = (targetGoal?.kind === 'approach' || targetGoal?.kind === 'follow') ? targetGoal.target.frameId : undefined
+        delete state.targetFrameEffectId
+        if (requestedFrameId) state.targetFrameLookupAttempted = requestedFrameId
+        if (payload.result.state === 'completed') {
+          const vis = payload.result.result?.visual as EnvironmentVisualFrame | null | undefined
+          if (vis?.id && validEnvironmentJpegDataUrl(vis.dataUrl)) {
+            execution.recordFrames([vis])
+            return { state, continue: true }
+          }
+        }
+        state.identificationError = 'Selected locomotion target frame is not retained'
+        state.done = true
+        state.objectiveComplete = false
+        return { state, continue: true }
+      }
       if (event.kind === 'work_result' && payload.effectId === state.visionEffectId) {
         delete state.visionEffectId
         if (payload.result.state !== 'completed') {
@@ -955,14 +959,6 @@ export const environmentActiveTaskWaitNode = defineNode({
       if (event.kind !== 'physical_result') continue
       const feedback = payload.feedback as import('../../environment-interface/types.js').EnvironmentFeedback
       if (feedback.actionId !== event.actionId) continue
-      if ([state.motionId, state.snapshotId].includes(event.actionId)) {
-        const action = event.actionId === state.snapshotId ? { type: 'captureImage' }
-          : state.action
-        if (action) projectRobotStatus({ observation: state.observation,
-          bridgeRecord: { requestedActions: [action], commands: [{ id: event.actionId }], status: feedback.type },
-          ...(environmentActionHasEnded(feedback) ? { terminalFeedback: feedback } : {}),
-        }, context)
-      }
       if (state.pendingControls && event.actionId === state.pendingControls.commandId) {
         const pending = state.pendingControls
         const reply = feedback.data?.movementUpdate as Record<string, unknown> | undefined

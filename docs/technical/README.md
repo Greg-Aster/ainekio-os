@@ -7,6 +7,16 @@
 - Audit protocol: [AUDIT_PROTOCOL.md](AUDIT_PROTOCOL.md)
 - Architecture boundary contract: [ARCHITECTURE.md](ARCHITECTURE.md)
 
+## Component System Architecture
+
+- Startup, services, and shutdown lifecycle: [systems/startup-and-boot.md](systems/startup-and-boot.md)
+- Auth, sessions, request context, and profile storage/encryption: [systems/auth-sessions-storage-encryption.md](systems/auth-sessions-storage-encryption.md)
+- Memory, vector index, conversation buffers, and persona: [systems/memory-buffers-persona.md](systems/memory-buffers-persona.md)
+- External perimeter, tunnels, addons, and updater: [systems/perimeter-tunnels-updater.md](systems/perimeter-tunnels-updater.md)
+- Voice pipeline (TTS, STT, and audio): [systems/voice-pipeline.md](systems/voice-pipeline.md)
+- Big Brother diagnostics and terminal delegation: [BIG_BROTHER.md](BIG_BROTHER.md)
+- Robot and embodied companion software map: [../robot/SYSTEM_ARCHITECTURE.md](../robot/SYSTEM_ARCHITECTURE.md)
+
 ## Maintained Technical Evidence
 
 - Consolidation history: [../audits/consolidation-progress.md](../audits/consolidation-progress.md).

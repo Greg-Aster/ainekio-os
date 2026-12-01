@@ -8,7 +8,10 @@
 
   let isMobile = false;
   let loading = true;
+  let tunnelMutating = false;
+  let headlessMutating = false;
   let testing = false;
+  let active = true;
   let error: string | null = null;
   let successMessage: string | null = null;
   let currentServerUrl = '';
@@ -46,14 +49,48 @@
   let tunnelStatus: TunnelStatus | null = null;
   let runtimeMode: RuntimeMode | undefined;
   $: runtimeMode = $statusStore?.data?.runtime;
+  $: mutating = tunnelMutating || headlessMutating;
+  $: tunnelPublicUrl = tunnelStatus?.hostname ? formatTunnelPublicUrl(tunnelStatus.hostname) : '';
   $: healthChecked = $healthStatus.connected || $healthStatus.consecutiveFailures > 0 || $healthStatus.error !== undefined;
+
+  async function readJsonSafe(response: Response): Promise<Record<string, any> | null> {
+    try {
+      const parsed = await response.json();
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, any>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function formatResponseError(data: Record<string, any> | null, status: number, fallback: string): string {
+    return typeof data?.error === 'string' && data.error.trim().length > 0
+      ? data.error
+      : `${fallback} (HTTP ${status})`;
+  }
+
+  function formatTunnelPublicUrl(hostname: string): string {
+    const trimmed = hostname.trim();
+    if (!trimmed) return '';
+    const candidate = /^https?:\/\//i.test(trimmed)
+      ? trimmed.replace(/^https?:\/\//i, protocol => protocol.toLowerCase())
+      : `https://${trimmed.replace(/^\/+/, '')}`;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+      return parsed.href.replace(/\/$/, '');
+    } catch {
+      return candidate;
+    }
+  }
 
   async function testCurrentConnection() {
     testing = true;
     try {
       await forceHealthCheck();
     } finally {
-      testing = false;
+      if (active) testing = false;
     }
   }
 
@@ -61,26 +98,31 @@
     loadingServerInfo = true;
     try {
       const response = await apiFetch('/api/server-info', { signal });
-      const data = await response.json();
-      if (signal.aborted) return;
-      if (!response.ok || !data.success) throw new Error(data.error || 'Failed to load server info');
+      const data = await readJsonSafe(response);
+      if (signal.aborted || !active) return;
+      if (!response.ok) {
+        throw new Error(formatResponseError(data, response.status, 'Failed to load server info'));
+      }
+      if (!data?.success || !data.server) {
+        throw new Error(typeof data?.error === 'string' && data.error ? data.error : 'Failed to load server info');
+      }
       localServerInfo = data.server;
     } catch (err) {
-      if (!signal.aborted) error = err instanceof Error ? err.message : 'Failed to load server info';
+      if (!signal.aborted && active) error = err instanceof Error ? err.message : 'Failed to load server info';
     } finally {
-      if (!signal.aborted) loadingServerInfo = false;
+      if (!signal.aborted && active) loadingServerInfo = false;
     }
   }
 
   async function copyToClipboard(url: string) {
     try {
       await navigator.clipboard.writeText(url);
-      if (settingsRead?.signal.aborted) return;
+      if (!active || settingsRead?.signal.aborted) return;
       copiedUrl = url;
       clearTimeout(copyNotice);
-      copyNotice = setTimeout(() => { copiedUrl = ''; }, 2000);
+      copyNotice = setTimeout(() => { if (active) copiedUrl = ''; }, 2000);
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to copy address';
+      if (active) error = err instanceof Error ? err.message : 'Failed to copy address';
     }
   }
 
@@ -90,12 +132,17 @@
     const signal = AbortSignal.any([pageSignal, tunnelRead.signal]);
     try {
       const response = await apiFetch('/api/cloudflare/status', { signal });
-      const data = await response.json();
-      if (signal.aborted) return;
-      if (!response.ok) throw new Error(data.error || 'Failed to load tunnel status');
-      tunnelStatus = data;
+      const data = await readJsonSafe(response);
+      if (signal.aborted || !active) return;
+      if (!response.ok) {
+        throw new Error(formatResponseError(data, response.status, 'Failed to load tunnel status'));
+      }
+      if (!data) {
+        throw new Error('Failed to load tunnel status: invalid server response');
+      }
+      tunnelStatus = data as TunnelStatus;
     } catch (err) {
-      if (!signal.aborted) error = err instanceof Error ? err.message : 'Failed to load tunnel status';
+      if (!signal.aborted && active) error = err instanceof Error ? err.message : 'Failed to load tunnel status';
     }
   }
 
@@ -109,13 +156,19 @@
       loadTunnelStatus(current.signal),
       isMobile ? Promise.resolve() : loadLocalServerInfo(current.signal),
     ]);
-    if (!current.signal.aborted) loading = false;
+    if (!current.signal.aborted && active) loading = false;
+  }
+
+  function handleWindowFocus() {
+    if (tunnelMutating || headlessMutating) return;
+    void refreshSettings();
   }
 
   async function changeTunnel(action: 'toggle' | 'start' | 'stop', enabled?: boolean) {
+    if (tunnelMutating) return;
     error = null;
     successMessage = null;
-    loading = true;
+    tunnelMutating = true;
     try {
       const response = await apiFetch(`/api/cloudflare/${action}`, {
         method: 'POST',
@@ -124,31 +177,42 @@
           body: JSON.stringify({ enabled }),
         } : {}),
       });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Failed to change tunnel');
+      const data = await readJsonSafe(response);
+      if (!active) return;
+      if (!response.ok) {
+        throw new Error(formatResponseError(data, response.status, 'Failed to change tunnel'));
+      }
       successMessage = action === 'toggle'
         ? `Tunnel auto-start ${enabled ? 'enabled' : 'disabled'}.`
         : action === 'start' ? 'Tunnel start requested.' : 'Tunnel stopped.';
       if (settingsRead && !settingsRead.signal.aborted) await loadTunnelStatus(settingsRead.signal);
     } catch (err) {
+      if (!active) return;
       error = err instanceof Error ? err.message : 'Failed to change tunnel';
     } finally {
-      loading = false;
+      if (active) tunnelMutating = false;
     }
   }
 
   async function toggleHeadlessMode(headless: boolean) {
+    if (headlessMutating) return;
     error = null;
     successMessage = null;
-    loading = true;
+    headlessMutating = true;
     try {
       const response = await apiFetch('/api/runtime/mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ headless }),
       });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Failed to change headless mode');
+      const data = await readJsonSafe(response);
+      if (!active) return;
+      if (!response.ok) {
+        throw new Error(formatResponseError(data, response.status, 'Failed to change headless mode'));
+      }
+      if (!data?.mode || typeof data.mode.headless !== 'boolean') {
+        throw new Error('Server returned an invalid runtime mode response');
+      }
       statusStore.update(snapshot => snapshot ? {
         ...snapshot, data: { ...snapshot.data, runtime: data.mode },
       } : snapshot);
@@ -157,20 +221,24 @@
         ? 'Headless mode saved. Boot-managed agents will be skipped at the next system start.'
         : 'Headless mode cleared. Boot-managed agents may start at the next system start.';
     } catch (err) {
+      if (!active) return;
       error = err instanceof Error ? err.message : 'Failed to change headless mode';
     } finally {
-      loading = false;
+      if (active) headlessMutating = false;
     }
   }
 
   onMount(() => {
+    active = true;
     isMobile = isMobileApp();
     currentServerUrl = getApiBaseUrl() || window.location.origin;
     void refreshSettings();
-    window.addEventListener('focus', refreshSettings);
+    window.addEventListener('focus', handleWindowFocus);
     return () => {
-      window.removeEventListener('focus', refreshSettings);
+      active = false;
+      window.removeEventListener('focus', handleWindowFocus);
       settingsRead?.abort();
+      tunnelRead?.abort();
       clearTimeout(copyNotice);
     };
   });
@@ -181,7 +249,7 @@
   <div class="mb-8">
     <h1 class="text-2xl font-semibold mb-2 text-gray-800 dark:text-gray-50">🌐 Network & Server</h1>
     <p class="text-gray-500 dark:text-gray-400">Connection health, server addresses, and tunnel controls.</p>
-    <button class="btn-secondary mt-3" on:click={refreshSettings} disabled={loading}>Refresh network settings</button>
+    <button class="btn-secondary mt-3" on:click={refreshSettings} disabled={loading || mutating}>Refresh network settings</button>
   </div>
 
   {#if loading && !tunnelStatus && !localServerInfo}
@@ -317,7 +385,7 @@
           {isMobile ? 'Open the desktop server interface to inspect its network addresses.' : 'Server addresses are unavailable.'}
         </p>
         {#if !isMobile}
-          <button class="btn-secondary" on:click={refreshSettings} disabled={loading}>Retry server addresses</button>
+          <button class="btn-secondary" on:click={refreshSettings} disabled={loading || mutating}>Retry server addresses</button>
         {/if}
       {/if}
     </div>
@@ -353,11 +421,11 @@
               {/if}
             </div>
 
-            {#if tunnelStatus.hostname}
+            {#if tunnelPublicUrl}
               <div class="mb-4 p-3 bg-white dark:bg-gray-800 rounded border border-gray-200 dark:border-gray-700">
                 <strong>Public URL:</strong>
-                <a href="https://{tunnelStatus.hostname}" target="_blank" rel="noopener noreferrer" class="text-blue-500 hover:underline break-all">
-                  https://{tunnelStatus.hostname}
+                <a href={tunnelPublicUrl} target="_blank" rel="noopener noreferrer" class="text-blue-500 hover:underline break-all">
+                  {tunnelPublicUrl}
                 </a>
               </div>
             {/if}
@@ -370,9 +438,9 @@
                   on:change={async (event) => {
                     const input = event.currentTarget;
                     await changeTunnel('toggle', input.checked);
-                    input.checked = tunnelStatus?.enabled ?? false;
+                    if (active) input.checked = tunnelStatus?.enabled ?? false;
                   }}
-                  disabled={loading}
+                  disabled={loading || tunnelMutating}
                 />
                 <span>Auto-start with Ainekio OS</span>
               </label>
@@ -381,14 +449,14 @@
                 <button
                   class="btn-primary"
                   on:click={() => changeTunnel('start')}
-                  disabled={loading || tunnelStatus.running}
+                  disabled={loading || tunnelMutating || tunnelStatus.running}
                 >
                   Start Tunnel
                 </button>
                 <button
                   class="btn-danger"
                   on:click={() => changeTunnel('stop')}
-                  disabled={loading || !tunnelStatus.running}
+                  disabled={loading || tunnelMutating || !tunnelStatus.running}
                 >
                   Stop Tunnel
                 </button>
@@ -439,9 +507,9 @@
                 on:change={async (event) => {
                   const input = event.currentTarget;
                   await toggleHeadlessMode(input.checked);
-                  input.checked = runtimeMode?.headless ?? false;
+                  if (active) input.checked = runtimeMode?.headless ?? false;
                 }}
-                disabled={loading}
+                disabled={loading || headlessMutating}
               />
               <span>Enable Headless Mode</span>
             </label>

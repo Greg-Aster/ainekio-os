@@ -66,9 +66,15 @@ pnpm dev   # or: pnpm --dir apps/site dev
 ```
 
 The development command runs only the Site dev server. Start optional background
-services separately with `./bin/start-services --background` when needed.
+services separately with `./bin/start-services` when needed.
 
 ## Mobile
 
 The maintained mobile shell is `apps/react-native`; its build and release
 commands are documented in that package.
+
+## Technical Reference
+
+For process ownership, voice server startup, post-auth model activation,
+Work Coordinator boot recovery, and shutdown handoffs, see
+[docs/technical/systems/startup-and-boot.md](docs/technical/systems/startup-and-boot.md).

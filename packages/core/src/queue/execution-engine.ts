@@ -90,7 +90,10 @@ export function summarizeEnvironmentGraphEffect(
   graphState: GraphExecutionState,
 ): Record<string, unknown> {
   const effect: Record<string, unknown> = {};
-  const bridge = completedNodeOutput(graphState, 'environment_send_action');
+  const toolWait = completedNodeOutput(graphState, 'embodied_tool_wait');
+  const bridge = isRecord(toolWait?.bridgeRecord)
+    ? toolWait.bridgeRecord
+    : completedNodeOutput(graphState, 'environment_send_action');
   if (bridge) {
     const commands = Array.isArray(bridge.commands)
       ? bridge.commands.map(compactQueuedEnvironmentAction).filter(Boolean)
@@ -104,9 +107,8 @@ export function summarizeEnvironmentGraphEffect(
     };
   }
 
-  const actionResult = completedNodeOutput(graphState, 'robot_goal_review_parser');
-  const taskDecision = compactTaskDecision(actionResult?.taskDecision);
-  if (taskDecision) effect.objectiveEvaluation = taskDecision;
+  const loopDecision = compactTaskDecision(toolWait?.taskDecision);
+  if (loopDecision) effect.objectiveEvaluation = loopDecision;
   const activeTask = completedNodeOutput(graphState, 'environment_active_task');
   if (activeTask?.finished) effect.objectiveEvaluation = compactTaskDecision(activeTask.taskDecision);
 
@@ -214,17 +216,41 @@ export class ExecutionEngine {
     }));
     // Deadlines use the existing Coordinator's durable notBefore admission.
     this.registerHandler('environment.active-task-deadline', async task => task.input);
-    this.registerHandler('environment.display-feedback', (task, context) => withTaskUserContext(task, async () => {
-      const [{ loadGraphForMode }, { runGraph }] = await Promise.all([
-        import('../graph-streaming.js'), import('../graph-runtime.js'),
-      ]);
-      const loaded = await loadGraphForMode('robot-display-feedback', task.username);
-      const state = await runGraph({ graph: loaded.graph, signal: context.signal,
-        context: { username: task.username, environmentDisplayFeedback: task.input.feedback } });
-      if (state.status === 'failed') throw state.error ?? new Error('Display feedback workflow failed');
-      const result = completedNodeOutput(state, 'environment_face_expression');
-      if (!result?.success) throw new Error(String(result?.message ?? 'Display feedback was not admitted'));
-      return result;
+    this.registerHandler('environment.display-feedback', (task) => withTaskUserContext(task, async () => {
+      const { enqueueEnvironmentAction } = await import('../environment-interface/store.js');
+      const feedback = isRecord(task.input.feedback) ? task.input.feedback : {};
+      const release = feedback.operation === 'release';
+      const token = typeof feedback.token === 'string' ? feedback.token.trim() : '';
+      const expression = release
+        ? undefined
+        : (typeof feedback.expression === 'string' && feedback.expression.trim()
+            ? feedback.expression.trim()
+            : feedback.stage === 'error' ? 'confused' : 'thinking');
+      const command = enqueueEnvironmentAction(
+        {
+          type: 'faceExpression',
+          expression,
+          displayToken: token || undefined,
+          displayIfToken: typeof feedback.ifToken === 'string' ? feedback.ifToken : undefined,
+          displayRelease: release,
+          displayTimeoutMs: typeof feedback.timeoutMs === 'number'
+            ? feedback.timeoutMs
+            : (feedback.stage === 'error' ? 5_000 : 60_000),
+          displayBackground: typeof feedback.background === 'boolean'
+            ? feedback.background
+            : feedback.stage !== 'error',
+          sessionId: typeof feedback.sessionId === 'string' && feedback.sessionId.trim()
+            ? feedback.sessionId.trim()
+            : undefined,
+        },
+        {
+          allowedActions: ['faceExpression'],
+          username: task.username,
+          source: 'system',
+          correlationId: task.correlationId ?? task.id,
+        },
+      );
+      return { success: true, commands: [command], token, status: 'coordinated_for_adapter' };
     }));
     this.registerHandler('environment.conversation', (task, context) => withTaskUserContext(task, async () => {
       const { runEnvironmentConversationWork } = await import('../environment-interface/conversation.js');
@@ -245,41 +271,17 @@ export class ExecutionEngine {
       if (result.state === 'failed') throw new Error(result.error || 'Big Brother tool request failed');
       return result;
     }));
-    this.registerHandler('environment.interpret', (task, context) => withTaskUserContext(task, async () => {
-      if (!task.durable || task.durable.executionId !== task.input.identity?.executionId)
-        throw new Error('Instruction interpretation requires its durable execution owner');
-      const { interpretInstructions } = await import('../environment-interface/interpretation.js');
-      context.signal.throwIfAborted();
-      let abort!: () => void;
-      const cancelled = new Promise<never>((_resolve, reject) => {
-        abort = () => reject(new DOMException('Instruction interpretation cancelled', 'AbortError'));
-        context.signal.addEventListener('abort', abort, { once: true });
-      });
-      try {
-        // This handler only reads and proposes: abandoning its result releases
-        // the Coordinator lane even if a provider ignores abort. Promise.race
-        // still observes detached failures; the proposal cannot deliver effects.
-        return await Promise.race([
-          interpretInstructions(task.input as Parameters<typeof interpretInstructions>[0], task.username!, context.signal),
-          cancelled,
-        ]);
-      } finally {
-        context.signal.removeEventListener('abort', abort);
-      }
-    }));
     this.registerHandler('environment.cancel-owned-work', async task => {
       if (!task.durable) throw new Error('Active task cleanup requires a durable owner');
       const owned = this.queueManager.findTask(candidate => candidate.username === task.username
         && candidate.durable?.executionId === task.durable!.executionId
-        && (typeof task.input.interpretationEffectId === 'string'
-          ? candidate.handler === 'environment.interpret' && candidate.durable?.effectId === task.input.interpretationEffectId
-          : typeof task.input.deadlineEffectId === 'string'
+        && (typeof task.input.deadlineEffectId === 'string'
           ? candidate.handler === 'environment.active-task-deadline' && candidate.durable?.effectId === task.input.deadlineEffectId
           : typeof task.input.actionId === 'string' && candidate.type === 'environment_command'
             && candidate.input.id === task.input.actionId && candidate.input.sessionId === task.input.sessionId));
       if (!owned) return { requested: false };
       this.queueManager.cancel(owned.id, String(task.input.reason ?? 'Active task deadline superseded'));
-      if (['environment.active-task-deadline', 'environment.interpret'].includes(owned.handler ?? '')) {
+      if (owned.handler === 'environment.active-task-deadline') {
         const { deliverDurableWorkReceipt } = await import('../durable-execution/work-results.js');
         await deliverDurableWorkReceipt(owned, this.queueManager);
       }
@@ -293,18 +295,42 @@ export class ExecutionEngine {
     this.registerHandler('graph.resume', async (task, context) => {
       const { openExecutionStore } = await import('../durable-execution/storage.js');
       const { runGraph } = await import('../graph-runtime.js');
+      const { emitConversationLoopActivity } = await import('../environment-interface/tool-loop.js');
       const executionId = String(task.input.executionId || '');
       const store = openExecutionStore(task.username);
       let entry;
       try { entry = store.entry(executionId); } finally { store.close(); }
+      const chatSessionId = typeof entry?.context?.sessionId === 'string' && entry.context.sessionId
+        ? entry.context.sessionId
+        : undefined;
       return withTaskUserContext(task, async () => {
-        const state = await runGraph({
-          graph: entry.graph, context: entry.context, executionId,
-          resumeEventId: typeof task.input.eventId === 'string' ? task.input.eventId : undefined,
-          signal: context.signal,
-        });
-        if (state.status === 'failed') throw state.error ?? new Error('Resumed workflow failed');
-        return { executionId, status: state.status, effect: summarizeEnvironmentGraphEffect(state) };
+        try {
+          const state = await runGraph({
+            graph: entry.graph, context: entry.context, executionId,
+            resumeEventId: typeof task.input.eventId === 'string' ? task.input.eventId : undefined,
+            signal: context.signal,
+          });
+          if (state.status === 'failed') {
+            emitConversationLoopActivity(task.username, {
+              executionId,
+              ...(chatSessionId ? { chatSessionId } : {}),
+              active: false,
+              phase: 'terminal',
+              status: 'failed',
+            });
+            throw state.error ?? new Error('Resumed workflow failed');
+          }
+          return { executionId, status: state.status, effect: summarizeEnvironmentGraphEffect(state) };
+        } catch (error) {
+          emitConversationLoopActivity(task.username, {
+            executionId,
+            ...(chatSessionId ? { chatSessionId } : {}),
+            active: false,
+            phase: 'terminal',
+            status: context.signal.aborted ? 'cancelled' : 'failed',
+          });
+          throw error;
+        }
       });
     });
     this.registerHandler('vector.index-build', async (task) => {
@@ -486,16 +512,10 @@ export class ExecutionEngine {
         effect: summarizeEnvironmentGraphEffect(graphState),
       };
     });
-    for (const handler of [
-      'workflow.robot-autonomy-controller',
-      'workflow.robot-status',
-      'workflow.robot-goal-review',
-    ]) {
-      this.registerHandler(handler, async (task, context) => {
-        const { executeRobotAutonomyTriggerWork } = await import('./robot-autonomy-trigger-handler.js');
-        return executeRobotAutonomyTriggerWork(task, context);
-      });
-    }
+    this.registerHandler('workflow.robot-autonomy-controller', async (task, context) => {
+      const { executeRobotAutonomyTriggerWork } = await import('./robot-autonomy-trigger-handler.js');
+      return executeRobotAutonomyTriggerWork(task, context);
+    });
 
     this.registerHandler('training.personalization', async (task, context) => {
       const { runAutomaticTrainingForSleep } = await import('../training-automation.js');

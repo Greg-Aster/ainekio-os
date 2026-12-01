@@ -1,7 +1,10 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
+  import { readable, type Readable } from 'svelte/store';
   import ReviewApplyDialog from './ReviewApplyDialog.svelte';
   import { apiFetch } from '../lib/client/api-config';
+  import { isOwner, policyStore } from '../stores/security-policy';
+  import { currentUserStore } from '../stores/navigation';
 
   export let copyToTraining = true;
   export let onComplete: (() => void) | undefined = undefined;
@@ -17,7 +20,8 @@
   interface Answer {
     questionId: string;
     content: string;
-    answeredAt: string;
+    capturedAt?: string;
+    answeredAt?: string;
     editedAt?: string;
   }
 
@@ -27,6 +31,23 @@
     questions: Question[];
     answers: Answer[];
     categoryCoverage: Record<string, number>;
+  }
+
+  function optionalStore<T>(store: Readable<T> | undefined): Readable<T | null> {
+    return store ?? (typeof readable === 'function' ? readable(null) : { subscribe: () => () => {} });
+  }
+
+  const safeIsOwner = optionalStore(typeof isOwner !== 'undefined' ? isOwner : undefined);
+  const safePolicyStore = optionalStore(typeof policyStore !== 'undefined' ? policyStore : undefined);
+  const safeCurrentUserStore = optionalStore(typeof currentUserStore !== 'undefined' ? currentUserStore : undefined);
+
+  let isGuestSession = false;
+  let ownerAccess = false;
+  $: {
+    const role = (typeof $safePolicyStore !== 'undefined' ? $safePolicyStore?.role : undefined)
+      ?? (typeof $safeCurrentUserStore !== 'undefined' ? $safeCurrentUserStore?.role : undefined);
+    isGuestSession = role === 'guest' || role === 'anonymous';
+    ownerAccess = !isGuestSession && Boolean(typeof $safeIsOwner !== 'undefined' ? $safeIsOwner : false);
   }
 
   let currentSession: Session | null = null;
@@ -39,6 +60,12 @@
   let editingAnswerId: string | null = null;
   let editedAnswerText = '';
   let editLoading = false;
+
+  // GET request cancellation & sequencing
+  let historyReadController: AbortController | null = null;
+  let historyReadSeq = 0;
+  let resumeReadController: AbortController | null = null;
+  let resumeReadSeq = 0;
 
   // Session history
   let sessions: any[] = [];
@@ -67,7 +94,7 @@
 
   // Fun loading messages
   let loadingMessageIndex = 0;
-  let loadingInterval: NodeJS.Timeout | null = null;
+  let loadingInterval: ReturnType<typeof setInterval> | null = null;
 
   const THINKING_MESSAGES = [
     "🧠 Analyzing your psyche's WiFi password...",
@@ -92,8 +119,23 @@
     "🎭 Rehearsing for the play of your life story...",
   ];
 
+  async function readJson(response: Response): Promise<Record<string, any>> {
+    try {
+      const parsed = await response.json();
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function getAnswerTimestamp(answer: Answer): string | undefined {
+    return answer.capturedAt || answer.answeredAt;
+  }
+
   onMount(async () => {
+    if (isGuestSession) return;
     await loadSessionHistory();
+    if (!active || isGuestSession) return;
     // Check for active session to resume
     const savedSessionId = localStorage.getItem('persona-generator-session');
     if (savedSessionId && sessions.some(s => s.sessionId === savedSessionId && s.status !== 'aborted')) {
@@ -104,12 +146,15 @@
 
   onDestroy(() => {
     active = false;
-    if (loadingInterval) {
-      clearInterval(loadingInterval);
-    }
+    historyReadController?.abort();
+    historyReadController = null;
+    resumeReadController?.abort();
+    resumeReadController = null;
+    stopLoadingMessages();
   });
 
   function startLoadingMessages() {
+    stopLoadingMessages();
     loadingMessageIndex = 0;
     loadingInterval = setInterval(() => {
       loadingMessageIndex = (loadingMessageIndex + 1) % THINKING_MESSAGES.length;
@@ -124,19 +169,27 @@
   }
 
   async function loadSessionHistory() {
-    if (!active) return;
+    if (!active || isGuestSession) return;
+    historyReadController?.abort();
+    const controller = new AbortController();
+    historyReadController = controller;
+    const seq = ++historyReadSeq;
     try {
-      const response = await apiFetch('/api/persona/generator/load');
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Failed to load session history');
-      sessions = data.sessions;
+      const response = await apiFetch('/api/persona/generator/load', { signal: controller.signal });
+      const data = await readJson(response);
+      if (!active || controller.signal.aborted || seq !== historyReadSeq) return;
+      if (!response.ok) throw new Error(data.error || `Failed to load session history (${response.status})`);
+      sessions = Array.isArray(data.sessions) ? data.sessions : [];
     } catch (err) {
+      if (!active || controller.signal.aborted || seq !== historyReadSeq) return;
       error = (err as Error).message;
+    } finally {
+      if (historyReadController === controller) historyReadController = null;
     }
   }
 
   async function startNewSession() {
-    if (!active) return;
+    if (!active || isGuestSession || loading) return;
     loading = true;
     error = '';
 
@@ -145,46 +198,52 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
-
+      const data = await readJson(response);
+      if (!active) return;
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to start session');
+        throw new Error(data.error || `Failed to start session (${response.status})`);
       }
 
-      const data = await response.json();
       currentSession = {
         sessionId: data.sessionId,
         status: 'active',
-        questions: [data.question],
+        questions: data.question ? [data.question] : [],
         answers: [],
-        categoryCoverage: data.progress,
+        categoryCoverage: data.progress || {},
       };
+      reviewData = null;
+      showReviewDialog = false;
       editingAnswerId = null;
       editedAnswerText = '';
 
       localStorage.setItem('persona-generator-session', data.sessionId);
     } catch (err: any) {
-      error = err.message;
+      if (active) error = err.message;
     } finally {
-      loading = false;
+      if (active) loading = false;
     }
   }
 
   async function resumeSession(sessionId: string, options?: { persist?: boolean }) {
-    if (!active) return;
+    if (!active || isGuestSession) return false;
+    resumeReadController?.abort();
+    const controller = new AbortController();
+    resumeReadController = controller;
+    const seq = ++resumeReadSeq;
     loading = true;
     error = '';
     const shouldPersist = options?.persist ?? true;
 
     try {
-      const response = await apiFetch(`/api/persona/generator/load?sessionId=${sessionId}`);
-
+      const response = await apiFetch(`/api/persona/generator/load?sessionId=${encodeURIComponent(sessionId)}`, {
+        signal: controller.signal,
+      });
+      const data = await readJson(response);
+      if (!active || controller.signal.aborted || seq !== resumeReadSeq) return false;
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to load session');
+        throw new Error(data.error || `Failed to load session (${response.status})`);
       }
 
-      const data = await response.json();
       currentSession = data.session;
       reviewData = data.reviewData ?? null;
       showReviewDialog = currentSession?.status === 'finalized' && !!reviewData;
@@ -197,24 +256,28 @@
       }
       return true;
     } catch (err: any) {
+      if (!active || controller.signal.aborted || seq !== resumeReadSeq) return false;
       error = err.message;
       return false;
     } finally {
-      loading = false;
+      if (resumeReadController === controller) resumeReadController = null;
+      if (active && seq === resumeReadSeq) loading = false;
     }
   }
 
   async function retryFinalize() {
-    if (!active || !currentSession) return;
+    if (!active || isGuestSession || loading || !currentSession) return;
     const loaded = await resumeSession(currentSession.sessionId);
-    if (active && loaded && currentSession.status === 'completed') await finalizeSession();
+    if (active && loaded && currentSession?.status === 'completed') await finalizeSession();
   }
 
   function reviewSession(sessionId: string) {
-    resumeSession(sessionId, { persist: false });
+    if (loading || isGuestSession) return;
+    void resumeSession(sessionId, { persist: false });
   }
 
   function startEditAnswer(questionId: string, content: string) {
+    if (loading || editLoading || isGuestSession) return;
     editingAnswerId = questionId;
     editedAnswerText = content;
   }
@@ -225,7 +288,7 @@
   }
 
   async function saveEditedAnswer(questionId: string) {
-    if (!active) return;
+    if (!active || isGuestSession || loading || editLoading) return;
     if (!currentSession) return;
     if (!editedAnswerText.trim()) {
       error = 'Answer cannot be empty';
@@ -246,90 +309,101 @@
           content: editedAnswerText.trim(),
         }),
       });
-
+      const data = await readJson(response);
+      if (!active) return;
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to update answer');
+        throw new Error(data.error || `Failed to update answer (${response.status})`);
       }
 
-      const data = await response.json();
       const updatedAnswer = data.answer;
-      const updatedAnswers = session.answers.map((answer) =>
-        answer.questionId === questionId ? updatedAnswer : answer
-      );
-      if (currentSession === session) currentSession = { ...session, answers: updatedAnswers };
-      editingAnswerId = null;
-      editedAnswerText = '';
+      if (currentSession === session && updatedAnswer) {
+        const updatedAnswers = session.answers.map((answer) =>
+          answer.questionId === questionId ? updatedAnswer : answer
+        );
+        currentSession = { ...session, answers: updatedAnswers };
+        editingAnswerId = null;
+        editedAnswerText = '';
+      }
     } catch (err: any) {
-      error = err.message;
+      if (active) error = err.message;
     } finally {
-      editLoading = false;
+      if (active) editLoading = false;
     }
   }
 
   async function submitAnswer() {
-    if (!active) return;
+    if (!active || isGuestSession || loading || editLoading) return;
     if (!currentAnswer.trim() || !currentSession) return;
+
+    const session = currentSession;
+    const lastQuestion = session.questions[session.questions.length - 1];
+    if (!lastQuestion) return;
+    const answer = currentAnswer;
 
     loading = true;
     error = '';
     startLoadingMessages();
-
-    const lastQuestion = currentSession.questions[currentSession.questions.length - 1];
-    const answer = currentAnswer;
 
     try {
       const response = await apiFetch('/api/persona/generator/answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sessionId: currentSession.sessionId,
+          sessionId: session.sessionId,
           questionId: lastQuestion.id,
           answer,
         }),
       });
-
+      const data = await readJson(response);
+      if (!active) return;
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to submit answer');
+        throw new Error(data.error || `Failed to submit answer (${response.status})`);
       }
+      if (currentSession !== session) return;
 
-      const data = await response.json();
-
-      currentSession.answers = [
-        ...currentSession.answers,
-        {
-          questionId: lastQuestion.id,
-          content: answer,
-          answeredAt: new Date().toISOString(),
-        },
-      ];
+      const recordedAnswer: Answer = {
+        questionId: lastQuestion.id,
+        content: answer,
+        capturedAt: new Date().toISOString(),
+      };
+      const existingIndex = session.answers.findIndex((entry) => entry.questionId === lastQuestion.id);
+      session.answers = existingIndex >= 0
+        ? session.answers.map((entry, idx) => idx === existingIndex ? recordedAnswer : entry)
+        : [...session.answers, recordedAnswer];
 
       currentAnswer = '';
 
-      if (!active) return;
+      if (data.progress && typeof data.progress === 'object') {
+        session.categoryCoverage = data.progress;
+      }
+
       if (data.isComplete) {
-        currentSession.status = 'completed';
-        await finalizeSession();
+        session.status = 'completed';
+        currentSession = session;
+        await finalizeSession(true);
       } else if (data.nextQuestion) {
-        currentSession.questions = [...currentSession.questions, data.nextQuestion];
-        currentSession.categoryCoverage = data.progress;
+        if (!session.questions.some((question) => question.id === data.nextQuestion.id)) {
+          session.questions = [...session.questions, data.nextQuestion];
+        }
+        currentSession = session;
       }
 
       await tick();
       if (active && messagesContainer) messagesContainer.scrollTop = messagesContainer.scrollHeight;
     } catch (err: any) {
-      error = err.message;
+      if (active) error = err.message;
     } finally {
-      loading = false;
       stopLoadingMessages();
+      if (active) loading = false;
     }
   }
 
-  async function finalizeSession() {
-    if (!active) return;
+  async function finalizeSession(fromSubmit = false) {
+    if (!active || isGuestSession) return;
+    if (!fromSubmit && loading) return;
     if (!currentSession) return;
 
+    const session = currentSession;
     loading = true;
     error = '';
 
@@ -338,32 +412,34 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sessionId: currentSession.sessionId,
+          sessionId: session.sessionId,
           strategy: 'merge',
           copyToTraining,
         }),
       });
-
+      const data = await readJson(response);
+      if (!active) return;
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to finalize session');
+        throw new Error(data.error || `Failed to finalize session (${response.status})`);
       }
+      if (currentSession !== session) return;
 
-      const data = await response.json();
       reviewData = data;
       showReviewDialog = true;
-      currentSession.status = 'finalized';
+      session.status = 'finalized';
+      currentSession = session;
     } catch (err: any) {
-      error = err.message;
+      if (active) error = err.message;
     } finally {
-      loading = false;
+      if (active && !fromSubmit) loading = false;
     }
   }
 
   async function handleApply(strategy: 'replace' | 'merge' | 'append') {
-    if (!active) return;
+    if (!active || isGuestSession || loading) return;
     if (!currentSession) return;
 
+    const session = currentSession;
     loading = true;
     error = '';
     try {
@@ -371,61 +447,81 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sessionId: currentSession.sessionId,
+          sessionId: session.sessionId,
           strategy,
         }),
       });
-
+      const data = await readJson(response);
+      if (!active) return;
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to apply persona');
+        throw new Error(data.error || `Failed to apply persona (${response.status})`);
       }
 
-      await response.json();
       localStorage.removeItem('persona-generator-session');
-      currentSession.status = 'applied';
-      showReviewDialog = false;
+      if (currentSession === session) {
+        session.status = 'applied';
+        currentSession = session;
+        showReviewDialog = false;
+        reviewData = null;
+      }
       if (active) await loadSessionHistory();
     } catch (err: any) {
-      error = 'Failed to apply persona: ' + err.message;
+      if (active) error = 'Failed to apply persona: ' + err.message;
     } finally {
-      loading = false;
+      if (active) loading = false;
     }
   }
 
   function handleDiscard() {
     showReviewDialog = false;
+    reviewData = null;
+    editingAnswerId = null;
+    editedAnswerText = '';
     localStorage.removeItem('persona-generator-session');
     currentSession = null;
+    if (active && !isGuestSession) void loadSessionHistory();
   }
 
   async function discardSession() {
-    if (!active) return;
+    if (!active || isGuestSession || loading) return;
     if (!currentSession) return;
     if (!confirm('Are you sure you want to discard this interview session?')) return;
 
+    const session = currentSession;
     loading = true;
     error = '';
     try {
       const response = await apiFetch('/api/persona/generator/discard', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: currentSession.sessionId }),
+        body: JSON.stringify({ sessionId: session.sessionId }),
       });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Failed to discard session');
+      const data = await readJson(response);
+      if (!active) return;
+      if (!response.ok) throw new Error(data.error || `Failed to discard session (${response.status})`);
       localStorage.removeItem('persona-generator-session');
-      currentSession = null;
+      if (currentSession === session) {
+        currentSession = null;
+        reviewData = null;
+        showReviewDialog = false;
+        editingAnswerId = null;
+        editedAnswerText = '';
+      }
       if (active) await loadSessionHistory();
     } catch (err) {
-      error = (err as Error).message;
+      if (active) error = (err as Error).message;
     } finally {
-      loading = false;
+      if (active) loading = false;
     }
   }
 
   function pauseSession() {
     currentSession = null;
+    reviewData = null;
+    showReviewDialog = false;
+    editingAnswerId = null;
+    editedAnswerText = '';
+    if (active && !isGuestSession) void loadSessionHistory();
   }
 
   function getCategoryColor(percentage: number): string {
@@ -435,7 +531,7 @@
   }
 
   async function handleQuickNotes() {
-    if (!active) return;
+    if (!active || isGuestSession || quickNotesLoading) return;
     if (!quickNotesText.trim()) {
       quickNotesError = 'Please enter some notes or observations';
       return;
@@ -451,25 +547,23 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ notes: quickNotesText }),
       });
-
+      const data = await readJson(response);
+      if (!active) return;
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to add notes');
+        throw new Error(data.error || `Failed to add notes (${response.status})`);
       }
 
-      await response.json();
       quickNotesSuccess = 'Notes processed and merged with your persona!';
       quickNotesText = '';
-
     } catch (err: any) {
-      quickNotesError = err.message;
+      if (active) quickNotesError = err.message;
     } finally {
-      quickNotesLoading = false;
+      if (active) quickNotesLoading = false;
     }
   }
 
   async function handlePurgeSessions() {
-    if (!active) return;
+    if (!active || isGuestSession || !ownerAccess || ownerActionLoading) return;
     ownerActionLoading = true;
     ownerActionError = '';
 
@@ -477,26 +571,27 @@
       const response = await apiFetch('/api/persona/generator/purge-sessions', {
         method: 'POST',
       });
-
+      const data = await readJson(response);
+      if (!active) return;
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to purge sessions');
+        throw new Error(data.error || `Failed to purge sessions (${response.status})`);
       }
 
-      const data = await response.json();
       showPurgeConfirm = false;
+      showResumeNotification = false;
+      resumableSessionId = '';
       localStorage.removeItem('persona-generator-session');
       if (active) await loadSessionHistory();
-      alert(`Successfully purged ${data.deletedCount} session(s)`);
+      alert(`Successfully purged ${data.deletedCount ?? 0} session(s)`);
     } catch (err: any) {
-      ownerActionError = err.message;
+      if (active) ownerActionError = err.message;
     } finally {
-      ownerActionLoading = false;
+      if (active) ownerActionLoading = false;
     }
   }
 
   async function handleResetPersona() {
-    if (!active) return;
+    if (!active || isGuestSession || !ownerAccess || ownerActionLoading) return;
     if (resetConfirmText !== 'RESET') {
       ownerActionError = 'Please type "RESET" to confirm';
       return;
@@ -509,20 +604,22 @@
       const response = await apiFetch('/api/persona/generator/reset-persona', {
         method: 'POST',
       });
-
+      const data = await readJson(response);
+      if (!active) return;
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to reset persona');
+        throw new Error(data.error || `Failed to reset persona (${response.status})`);
       }
 
-      const data = await response.json();
       showResetConfirm = false;
       resetConfirmText = '';
-      alert(`Persona file reset successfully. Backup saved at: ${data.backupPath}`);
+      const backupRef = data.backupFile || data.backupFilename || data.backupPath;
+      alert(backupRef
+        ? `Persona file reset successfully. Backup saved: ${backupRef}`
+        : (data.message || 'Persona file reset successfully. A backup was created.'));
     } catch (err: any) {
-      ownerActionError = err.message;
+      if (active) ownerActionError = err.message;
     } finally {
-      ownerActionLoading = false;
+      if (active) ownerActionLoading = false;
     }
   }
 </script>
@@ -544,6 +641,11 @@
     </div>
   {/if}
 
+  {#if isGuestSession}
+    <div class="bg-amber-900/40 border border-amber-600/50 rounded-lg p-6 text-amber-200 text-sm" role="status">
+      Guest sessions are read-only. Persona Generator cannot create sessions or modify persona data.
+    </div>
+  {:else}
   {#if showResumeNotification && !currentSession}
     <div class="bg-blue-900 border border-blue-500 rounded-lg p-6 mb-6 flex flex-col gap-4">
       <div class="flex items-start gap-4">
@@ -554,13 +656,13 @@
         </div>
       </div>
       <div class="flex gap-3">
-        <button class="btn-primary" on:click={() => {
-          resumeSession(resumableSessionId);
+        <button class="btn-primary" disabled={loading} on:click={() => {
+          void resumeSession(resumableSessionId);
           showResumeNotification = false;
         }}>
           Resume Interview
         </button>
-        <button class="btn-secondary" on:click={() => {
+        <button class="btn-secondary" disabled={loading} on:click={() => {
           localStorage.removeItem('persona-generator-session');
           showResumeNotification = false;
         }}>
@@ -677,15 +779,15 @@
                   <span>{new Date(session.createdAt).toLocaleDateString()}</span>
                 </div>
                 {#if session.status === 'active'}
-                  <button class="btn-primary btn-sm" on:click={() => resumeSession(session.sessionId)}>
+                  <button class="btn-primary btn-sm" disabled={loading} on:click={() => resumeSession(session.sessionId)}>
                     Resume
                   </button>
                 {:else if session.status === 'completed'}
-                  <button class="btn-primary btn-sm" on:click={() => reviewSession(session.sessionId)}>
+                  <button class="btn-primary btn-sm" disabled={loading} on:click={() => reviewSession(session.sessionId)}>
                     Edit Session
                   </button>
                 {:else if session.status === 'finalized' || session.status === 'applied'}
-                  <button class="btn-secondary btn-sm" on:click={() => reviewSession(session.sessionId)}>
+                  <button class="btn-secondary btn-sm" disabled={loading} on:click={() => reviewSession(session.sessionId)}>
                     View
                   </button>
                 {/if}
@@ -696,22 +798,26 @@
       {/if}
 
       <!-- Owner Section -->
-      <div class="bg-gray-800 border-2 border-red-900 rounded-lg p-6 mt-6">
-        <h4 class="m-0 mb-3 text-red-300 text-base">⚠️ Owner Actions</h4>
-        <p class="m-0 mb-4 text-red-300 text-sm">
-          These actions are irreversible. Use with caution.
-        </p>
-        <div class="flex gap-3 flex-wrap">
-          <button class="btn-danger" on:click={() => showPurgeConfirm = true}>
-            Purge All Sessions
-          </button>
-          <button class="btn-danger" on:click={() => showResetConfirm = true}>
-            Reset Persona File
-          </button>
+      {#if ownerAccess}
+        <div class="bg-gray-800 border-2 border-red-900 rounded-lg p-6 mt-6">
+          <h4 class="m-0 mb-3 text-red-300 text-base">⚠️ Owner Actions</h4>
+          <p class="m-0 mb-4 text-red-300 text-sm">
+            These actions are irreversible. Use with caution.
+          </p>
+          <div class="flex gap-3 flex-wrap">
+            <button class="btn-danger" on:click={() => showPurgeConfirm = true}>
+              Purge All Sessions
+            </button>
+            <button class="btn-danger" on:click={() => showResetConfirm = true}>
+              Reset Persona File
+            </button>
+          </div>
         </div>
-      </div>
+      {/if}
     </div>
   {:else}
+    {@const lastQuestion = currentSession?.questions?.[currentSession.questions.length - 1]}
+    {@const hasPendingQuestion = Boolean(lastQuestion && !(currentSession?.answers || []).some((entry) => entry.questionId === lastQuestion.id))}
     <div class="flex flex-col gap-4 flex-1 min-h-0">
       <!-- Compact Progress Meter -->
       <div class="bg-gray-800 rounded-lg px-4 py-3 shrink-0">
@@ -728,7 +834,8 @@
 
       <!-- Conversation -->
       <div class="flex-1 overflow-y-auto bg-gray-800 rounded-lg p-4 flex flex-col gap-4 min-h-0" bind:this={messagesContainer}>
-        {#each currentSession?.questions || [] as question, i}
+        {#each currentSession?.questions || [] as question (question.id)}
+          {@const answer = (currentSession?.answers || []).find((entry) => entry.questionId === question.id)}
           <div class="flex justify-start">
             <div class="max-w-[75%] p-4 rounded-lg leading-relaxed bg-gray-700">
               <strong class="block mb-2 text-gray-50">Psychotherapist:</strong>
@@ -737,8 +844,8 @@
             </div>
           </div>
 
-          {#if currentSession?.answers?.[i]}
-            {@const answer = currentSession.answers[i]}
+          {#if answer}
+            {@const answerTimestamp = getAnswerTimestamp(answer)}
             <div class="flex justify-end">
               <div class="max-w-[75%] p-4 rounded-lg leading-relaxed bg-blue-900">
                 <strong class="block mb-2 text-gray-50">You:</strong>
@@ -747,17 +854,17 @@
                     class="w-full mt-2 bg-gray-900 border border-gray-600 text-gray-50 rounded-md p-3 font-inherit resize-y"
                     bind:value={editedAnswerText}
                     rows="4"
-                    disabled={editLoading}
+                    disabled={editLoading || loading}
                   ></textarea>
                   <div class="flex gap-3 mt-3">
                     <button
                       class="btn-primary"
                       on:click={() => saveEditedAnswer(question.id)}
-                      disabled={editLoading}
+                      disabled={editLoading || loading}
                     >
                       {editLoading ? 'Saving...' : 'Save Changes'}
                     </button>
-                    <button class="btn-secondary" on:click={cancelEditAnswer} disabled={editLoading}>
+                    <button class="btn-secondary" on:click={cancelEditAnswer} disabled={editLoading || loading}>
                       Cancel
                     </button>
                   </div>
@@ -768,10 +875,15 @@
                       <span class="text-xs text-gray-400 italic">
                         Edited {new Date(answer.editedAt).toLocaleString()}
                       </span>
+                    {:else if answerTimestamp}
+                      <span class="text-xs text-gray-400 italic">
+                        Answered {new Date(answerTimestamp).toLocaleString()}
+                      </span>
                     {/if}
                     {#if currentSession.status === 'active' || currentSession.status === 'completed'}
                     <button
-                      class="bg-transparent border-none text-blue-300 p-0 text-sm underline cursor-pointer hover:text-blue-200"
+                      class="bg-transparent border-none text-blue-300 p-0 text-sm underline cursor-pointer hover:text-blue-200 disabled:opacity-50 disabled:cursor-not-allowed"
+                      disabled={loading || editLoading}
                       on:click={() => startEditAnswer(question.id, answer.content)}
                     >
                       Edit Response
@@ -795,13 +907,13 @@
       </div>
 
       <!-- Input Area -->
-      {#if currentSession?.status === 'active' && (currentSession?.questions?.length || 0) > (currentSession?.answers?.length || 0)}
+      {#if currentSession?.status === 'active' && hasPendingQuestion}
         <div class="bg-gray-800 rounded-lg p-4 shrink-0">
           <textarea
             bind:value={currentAnswer}
             placeholder="Type your answer here..."
             rows="4"
-            disabled={loading}
+            disabled={loading || editLoading}
             on:keydown={(e) => {
               if (e.key === 'Enter' && e.ctrlKey) {
                 submitAnswer();
@@ -810,7 +922,7 @@
             class="w-full bg-gray-900 border border-gray-700 rounded-md p-3 text-gray-200 text-sm resize-y mb-3 focus:outline-none focus:border-blue-500 placeholder:text-gray-500"
           ></textarea>
           <div class="flex gap-3">
-            <button class="btn-primary" on:click={submitAnswer} disabled={loading || !currentAnswer.trim()}>
+            <button class="btn-primary" on:click={submitAnswer} disabled={loading || editLoading || !currentAnswer.trim()}>
               {loading ? 'Submitting...' : 'Submit Answer'}
             </button>
             <button class="btn-secondary" on:click={pauseSession} disabled={loading}>
@@ -851,9 +963,10 @@
       {/if}
     </div>
   {/if}
+  {/if}
 </div>
 
-{#if showReviewDialog && reviewData}
+{#if !isGuestSession && showReviewDialog && reviewData}
   <ReviewApplyDialog
     {reviewData}
     pending={loading}
@@ -865,7 +978,7 @@
 {/if}
 
 <!-- Purge Confirmation Modal -->
-{#if showPurgeConfirm}
+{#if ownerAccess && showPurgeConfirm}
   <div class="fixed inset-0 bg-black/75 flex items-center justify-center z-[10000] p-4">
     <div class="bg-gray-800 border border-gray-700 rounded-lg max-w-[500px] w-full p-8 shadow-2xl" role="dialog" aria-modal="true" tabindex="-1">
       <h3 class="m-0 mb-4 text-red-300">⚠️ Purge All Sessions</h3>
@@ -894,7 +1007,7 @@
 {/if}
 
 <!-- Reset Persona Confirmation Modal -->
-{#if showResetConfirm}
+{#if ownerAccess && showResetConfirm}
   <div class="fixed inset-0 bg-black/75 flex items-center justify-center z-[10000] p-4">
     <div class="bg-gray-800 border border-gray-700 rounded-lg max-w-[500px] w-full p-8 shadow-2xl" role="dialog" aria-modal="true" tabindex="-1">
       <h3 class="m-0 mb-4 text-red-300">⚠️ Reset Persona File</h3>

@@ -351,6 +351,8 @@ test('event bursts share one pending wake without losing inputs or changing admi
   const f = fixture()
   try {
     const id = f.execution.executionId
+    f.store.settle(f.lease, 'waiting', 'observation')
+    f.store.release(f.lease)
     const first = f.store.deliverEvent(id, { eventId: 'event-0', kind: 'observation_received', payload: { index: 0 } })
     const wake = f.store.pendingDispatches()[0]
     f.store.acknowledgeAdmission(wake.effectId, 'queued-wake')
@@ -362,7 +364,10 @@ test('event bursts share one pending wake without losing inputs or changing admi
     assert.equal(f.store.dispatch(wake.effectId).workItemId, 'queued-wake')
     assert.equal(f.store.dispatch(wake.effectId).checkpointId, 'event:100')
     assert.deepEqual(f.store.events(id).map(event => event.payload), Array.from({ length: 100 }, (_, index) => ({ index })))
-    const config = await checkpoint(f, { transitionId: 'first-event', processedEventIds: [first.eventId] })
+    const lease = f.store.claim(id, definition)
+    const saver = new ExecutionCheckpointer(f.store, lease)
+    const active = { ...f, lease, saver }
+    const config = await checkpoint(active, { transitionId: 'first-event', processedEventIds: [first.eventId] })
     assert.equal(f.store.dispatch(wake.effectId).status, 'admitted', 'consuming the original anchor must not lose later inputs')
     const reopened = new ExecutionStore(f.filename)
     try {
@@ -370,8 +375,10 @@ test('event bursts share one pending wake without losing inputs or changing admi
       assert.equal(reopened.dispatches(id).length, 1, 'coalescing survives reopening the store')
       assert.equal(reopened.dispatch(wake.effectId).checkpointId, 'event:101')
     } finally { reopened.close() }
-    await checkpoint(f, { transitionId: 'rest', processedEventIds: f.store.events(id, 1).map(event => event.eventId) }, config)
+    await checkpoint(active, { transitionId: 'rest', processedEventIds: f.store.events(id, 1).map(event => event.eventId) }, config)
     assert.equal(f.store.dispatch(wake.effectId).status, 'completed')
+    f.store.settle(lease, 'waiting', 'user_or_autonomy')
+    f.store.release(lease)
     f.store.deliverEvent(id, { eventId: 'next', kind: 'user_steering', payload: { text: 'next request' } })
     assert.equal(f.store.pendingDispatches().length, 1, 'new inputs still wake the execution after the previous batch settles')
   } finally { f.store.close(); fs.rmSync(f.directory, { recursive: true, force: true }) }
@@ -381,10 +388,10 @@ test('events arriving during an accepted wake share one follow-up without alteri
   const f = fixture()
   try {
     const id = f.execution.executionId
+    f.store.release(f.lease)
     f.store.deliverEvent(id, { eventId: 'initial', kind: 'user_steering', payload: {} })
     const wake = f.store.pendingDispatches()[0]
     f.store.acknowledgeAdmission(wake.effectId, 'running-wake')
-    f.store.release(f.lease)
     f.store.acceptAction(wake.effectId)
     const accepted = f.store.dispatch(wake.effectId)
     for (let index = 0; index < 100; index++) {
@@ -849,12 +856,15 @@ test('successful output includes its channel and terminal transitions cannot rev
 
 test('a result consumed by a live graph settles its unneeded resume intent', async () => {
   const f = fixture()
+  f.store.release(f.lease)
   const event = f.store.deliverEvent(f.execution.executionId, { eventId: 'arrived', kind: 'observation', payload: {} })
   assert.equal(f.store.pendingDispatches().length, 1)
-  await checkpoint(f, { transitionId: 'consumed', processedEventIds: [event.eventId], status: 'completed' })
+  const lease = f.store.claim(f.execution.executionId, definition)
+  const saver = new ExecutionCheckpointer(f.store, lease)
+  await checkpoint({ ...f, lease, saver }, { transitionId: 'consumed', processedEventIds: [event.eventId], status: 'completed' })
   assert.equal(f.store.dispatch(`${f.execution.executionId}:resume:${event.eventId}`).status, 'completed')
-  f.store.release(f.lease)
-  assert.equal(await f.saver.pruneTerminal(Date.now() + 1), 1)
+  f.store.release(lease)
+  assert.equal(await saver.pruneTerminal(Date.now() + 1), 1)
   f.store.close()
 })
 
@@ -1742,6 +1752,135 @@ test('user_or_autonomy waits settle to idle across admitted and delayed unawaite
     store.deliverWorkResult(`${awaited.executionId}:speech`, 'work-speech', { state: 'completed' })
     assert.equal(store.get(awaited.executionId).status, 'waiting', 'Awaited speech schedules graph_resume before idling')
     assert.equal(store.dispatches(awaited.executionId).filter(d => d.kind === 'graph_resume' && d.status === 'pending').length, 1)
+  } finally {
+    store.close()
+  }
+})
+
+test('active-lease event delivery inserts zero redundant graph_resume rows and schedules one coalesced resume on settle or release if unconsumed', async t => {
+  // 1. Live writer consumes delivered action/event/work results while running -> 0 graph_resume rows ever created.
+  const consumed = fixture()
+  try {
+    const id = consumed.execution.executionId
+    let config = await checkpoint(consumed, {
+      transitionId: 'dispatch-two',
+      dispatches: [
+        { effectId: 'act-1', kind: 'coordinator_work', actionId: 'move-1', payload: { type: 'environment_command', input: { type: 'move' } } },
+        { effectId: 'work-1', kind: 'coordinator_work', payload: { type: 'generic', handler: 'vector.semantic-search', input: {} } },
+      ],
+    })
+    consumed.store.acknowledgeAdmission('act-1', 'job-act-1')
+    consumed.store.acceptAction('act-1')
+    consumed.store.acknowledgeAdmission('work-1', 'job-work-1')
+
+    const e1 = consumed.store.deliverEvent(id, { eventId: 'obs-1', kind: 'observation_received', actionId: 'move-1', payload: {} })
+    const e2 = consumed.store.deliverActionResult(id, 'move-1', { eventId: 'phys-1', kind: 'physical_result', actionId: 'move-1', payload: { ok: true } })
+    const e3 = consumed.store.deliverWorkResult('work-1', 'job-work-1', { state: 'completed', result: { hits: [] } })!
+    assert.equal(
+      consumed.store.dispatches(id).filter(d => d.kind === 'graph_resume').length,
+      0,
+      'Active-lease running execution must not enqueue redundant graph_resume rows',
+    )
+    await checkpoint(consumed, { transitionId: 'consume-all', processedEventIds: [e1.eventId, e2.eventId, e3.eventId], status: 'completed' }, config)
+    consumed.store.settle(consumed.lease, 'completed')
+    consumed.store.release(consumed.lease)
+    assert.equal(consumed.store.dispatches(id).filter(d => d.kind === 'graph_resume').length, 0)
+  } finally {
+    consumed.store.close()
+    fs.rmSync(consumed.directory, { recursive: true, force: true })
+  }
+
+  // 2. Unconsumed events delivered while running flush into ONE coalesced graph_resume on settle('waiting').
+  const unsettled = fixture()
+  try {
+    const id = unsettled.execution.executionId
+    const otherConn = new ExecutionStore(unsettled.filename)
+    try {
+      otherConn.deliverEvent(id, { eventId: 'ev-1', kind: 'observation_received', payload: { n: 1 } })
+      otherConn.deliverEvent(id, { eventId: 'ev-2', kind: 'observation_received', payload: { n: 2 } })
+      otherConn.deliverEvent(id, { eventId: 'ev-3', kind: 'user_steering', payload: { text: 'look left' } })
+    } finally {
+      otherConn.close()
+    }
+    assert.equal(unsettled.store.dispatches(id).filter(d => d.kind === 'graph_resume').length, 0)
+    unsettled.store.settle(unsettled.lease, 'waiting', 'robot_result')
+    const wakes = unsettled.store.dispatches(id).filter(d => d.kind === 'graph_resume')
+    assert.equal(wakes.length, 1, 'Transitioning to waiting with unconsumed events must schedule one coalesced resume')
+    assert.equal(wakes[0].checkpointId, 'event:3')
+    assert.equal(wakes[0].status, 'pending')
+    unsettled.store.release(unsettled.lease)
+    assert.equal(unsettled.store.dispatches(id).filter(d => d.kind === 'graph_resume').length, 1)
+  } finally {
+    unsettled.store.close()
+    fs.rmSync(unsettled.directory, { recursive: true, force: true })
+  }
+
+  // 3. Unconsumed events delivered while running flush into ONE coalesced graph_resume on release() without settle().
+  const released = fixture()
+  try {
+    const id = released.execution.executionId
+    released.store.deliverEvent(id, { eventId: 'rel-1', kind: 'observation_received', payload: {} })
+    released.store.deliverEvent(id, { eventId: 'rel-2', kind: 'user_steering', payload: { text: 'steer' } })
+    assert.equal(released.store.dispatches(id).filter(d => d.kind === 'graph_resume').length, 0)
+    released.store.release(released.lease)
+    const wakes = released.store.dispatches(id).filter(d => d.kind === 'graph_resume')
+    assert.equal(wakes.length, 1, 'Releasing a lease with unconsumed deferred events must schedule one coalesced resume')
+    assert.equal(wakes[0].checkpointId, 'event:2')
+  } finally {
+    released.store.close()
+    fs.rmSync(released.directory, { recursive: true, force: true })
+  }
+
+  // 4. Expired lease on a running execution does not suppress scheduleResume().
+  const expired = fixture()
+  try {
+    const id = expired.execution.executionId
+    const afterExpiry = expired.store.get(id).leaseUntil! + 1
+    const clock = t.mock.method(Date, 'now', () => afterExpiry)
+    try {
+      expired.store.deliverEvent(id, { eventId: 'after-expiry', kind: 'user_steering', payload: {} })
+      assert.equal(expired.store.dispatches(id).filter(d => d.kind === 'graph_resume').length, 1)
+    } finally {
+      clock.mock.restore()
+    }
+  } finally {
+    expired.store.close()
+    fs.rmSync(expired.directory, { recursive: true, force: true })
+  }
+})
+
+test('chunked array storage decodes path projections and full arrays faithfully with O(N) blob growth', () => {
+  const store = new ExecutionStore(':memory:')
+  try {
+    const exec = store.create('owner', definition)
+    const entries: Array<[string, { status: string; definition: { type: string }; outputs: { detail: string; literalKey: Record<string, string> } }]> = []
+    for (let i = 0; i < 45; i++) {
+      entries.push([`node-${i}`, {
+        status: 'completed',
+        definition: { type: 'synthetic_step' },
+        outputs: {
+          detail: `step-${i}-${'x'.repeat(1200)}`,
+          literalKey: { '\u0000mh-chunks': 'user-value' },
+        },
+      }])
+      const doc = { json: { channel_values: { nodeEntries: entries } } }
+      const encoded = store.encodeDocument(exec.executionId, doc)
+      assert.equal(store.decodeDocument(encoded, ['json', 'channel_values', 'nodeEntries', 'length']), i + 1)
+      assert.equal(store.decodeDocument(encoded, ['json', 'channel_values', 'nodeEntries', i, 0]), `node-${i}`)
+      assert.equal(
+        store.decodeDocument(encoded, ['json', 'channel_values', 'nodeEntries', i, 1, 'outputs', 'literalKey', '\u0000mh-chunks']),
+        'user-value',
+      )
+      if (i === 44) {
+        assert.deepEqual(store.decodeDocument(encoded), doc)
+      }
+    }
+    const stats = store.db.prepare('SELECT COUNT(*) AS count, COALESCE(SUM(length(value)), 0) AS bytes FROM execution_blobs').get() as { count: number; bytes: number }
+    const rawTotalBytes = JSON.stringify(entries).length
+    assert.ok(
+      stats.bytes < rawTotalBytes * 2,
+      `Expected O(N) blob storage (< ${rawTotalBytes * 2} B), got ${stats.bytes} B across ${stats.count} blobs`,
+    )
   } finally {
     store.close()
   }

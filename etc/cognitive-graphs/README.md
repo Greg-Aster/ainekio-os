@@ -1,84 +1,62 @@
 # Cognitive Graphs
 
-This directory contains the built-in executable graphs used by Core's graph
+This directory contains the 23 built-in executable graphs used by Core's graph
 executor and the web editor.
 
+## Complete Built-In Graph Inventory (23 Graphs)
+
+| Graph file | Purpose and primary owner |
+| --- | --- |
+| `dual-mode.json` | Unified interactive chat graph serving `dual`, `agent`, and `emulation` modes plus structured card replies (`response-pipeline`), with LLM `slim_triage`, conditional `memory_router`, conditional `big_brother_tool_request`, `model_router` (`persona`), and shared outward delivery (`conversation_buffer`, `memory_capture`, `stream_writer`, `tts`, `environment_send_text`). |
+| `environment-mode.json` | Unified 16-node 2-speed embodied companion graph for human turns, non-fast body events (`origin: "body_event"`), and embodied autonomous intentions (`origin: "autonomy"`): `Turn Input`, `Robot State`, `Conversation History` (`includeInnerDialogue: true`), `Fast Triage 0.8B`, `Memory Recall`, `Loop Context Init` (wiring `modelRole: persona \| autonomy` for dynamic `Qwen3.5-9B` LoRA), `Fast One-Shot 0.8B`, `Embodied Reasoning Loop`, `Embodied Tool Dispatch`, `Conversation TTS Output` (`tts-out`), `Inner Dialogue Buffer`, `Inner Dialogue Memory Saver`, `Speak Thoughts Aloud (Dev) TTS Output` (`tts-thinking-out`), `Embodied Tool Wait`, `Deliver Final Reply`, and single-owner `Robot Status Out`. |
+| `environment-conversation-mode.json` | Shared outward delivery subgraph owning Conversation/Terminal Buffer, long-term Memory Saver, Body Control text stream, Stream Writer, and conditional standalone `TTS Output` (skipped when parent `environment-mode.json` already spoke). |
+| `robot-autonomy-controller-mode.json` | 14-node LLM-assessed Active Operator controller shared by `Semi` (`[0, 100]` signed `delta`s triggering only at `100%`) and `Full` (highest positive activation): loads inputs, observation, task catalog, active desires, recent conversation, recent inner dialogue, and assessment contract through `robot_autonomy_controller_context` → `model_router` (`role: "autonomy"`) → `robot_autonomy_controller_parser` → `active_operator_dispatch`, plus `Inner Dialogue Buffer`, `Inner Dialogue Memory Saver`, and visible `Thinking Aloud TTS Output (Dev)`. |
+| `robot-active-task-mode.json` | Sole physical task executor invoked inside durable Environment Mode executions for exploratory/metric `walk` & `relative_turn`, visible-detection `approach`, Freestyle gestures, ongoing visual behaviors, asynchronous identification, and live gait steering. |
+| `robot-wake-up-mode.json` | Boot/wake greeting workflow under Robot Autonomy: consumes Body Control's fresh wake photo, event, and status (while Body Control dispatches local stretch) to generate one Persona greeting through explicit `conversation_buffer`, `memory_capture`, `stream_writer`, and `tts` nodes. |
+| `fast-body-event-mode.json` | Live-only fast reaction graph for `tipped`, `rapid_movement`, and `servo_stall` events: sends preset foreground `be_` expressions and uses one `lightweight` model call for brief speech and live feed output without saving to conversation buffers or memory. |
+| `big-brother-tool-mode.json` | Executes delegated Big Brother computer/web tool work through Terminal and returns attributed results through conversation, memory, and visible `TTS Output`. |
+| `curiosity-mode.json` | Unified parameterized curiosity workflow owning outward user questions (`curiosityMode: "outward"`), private inner curiosity Q&A with optional Train of Thought admission (`curiosityMode: "inner"`), and pending-question memory/external research (`curiosityMode: "research"`). |
+| `dreamer-mode.json` | Unified parameterized dream and daydream workflow (`mode: "dream" \| "daydream"`) curating weighted episodic memories into imaginative stories saved with dream attribution and visible `TTS Output`. |
+| `reflector-mode.json` | Mind Wandering / Reflector workflow loading persona and sampled historical memories via `model_router` to generate attributed reflections, optionally seeding Train of Thought. |
+| `train-of-thought.json` | Extends one supplied thought or bounded profile-memory seed through related historical memories into an associative reasoning chain persisted to Inner Dialogue and memory. |
+| `desire-generator.json` | Agency desire nurturing and candidate generation pass (`psychotherapist` role) over canonical attributed evidence and standing persona goals. |
+| `desire-planner.json` | Combined Agency plan-and-review workflow assessing feasibility, clarifying when needed, and producing validated finite plans. |
+| `desire-executor.json` | Unified Agency desire execution, outcome review, and check-in workflow (`execute` / `review` / `checkin`), advancing persisted plans one step at a time. |
+| `curator-mode.json` | Sleep/memory Curator validating episodic memories into canonical curated training conversation records. |
+| `environment-training-curator-mode.json` | Reviews one saved Environment decision through the configured curator model and saves a correction proposal for human review. |
+| `organizer-agent.json` | Enriches one Core-selected episodic memory or completed audio transcript with validated tags, entities, and optional summary. |
+| `mood-review.json` | Reviews configured conversation buffers and selects an enabled per-user persona facet (including idle reset). |
+| `psychoanalyzer.json` | Reviews one canonical agent-selected evidence set and returns a validated persona-learning proposal (sole autonomous persona editor). |
+| `persona-extraction.json` | Admits an authenticated interview transcript and extracts one validated draft matching the canonical persona schema. |
+| `persona-interview-question.json` | Admits an authenticated persona interview and generates one non-duplicate question for its target category. |
+| `system-code-review-mode.json` | Investigates unresolved technical help-ticket issues using Model Router and Big Brother Tool Execution, recording diagnosis, authorized repairs, and outcomes. |
+
+## Ownership and Speech Invariants
+
 - Graphs that retain outward conversation own one `conversation_buffer`
-  instance and routes its exact admitted entries to `memory_capture`. Interactive
-  modes connect both user input and response; autonomous conversational graphs
-  connect only their response.
+  instance and route its exact admitted entries to `memory_capture`. Interactive
+  modes admit user inputs via `user_input` (`saveToBuffer` / `saveToLongTermMemory`)
+  before cognition; autonomous conversational graphs connect only their response.
+- **Visible `TTS Output` only:** Every workflow that speaks aloud admits audio
+  solely through a visible `TTS Output` (`nodeType: "tts"`) node on its canvas
+  (enforced mechanically by `scripts/check-architecture.ts` and
+  `packages/core/src/tts-node-ownership.spec.ts`). In `environment-mode.json`,
+  `Conversation TTS Output` (`tts-out`, `defaultMode: "conversation"`) handles
+  outward companion dialogue and muttering aloud, while `Speak Thoughts Aloud
+  (Dev) TTS Output` (`tts-thinking-out`, `defaultMode: "inner"`) is wired from
+  `Inner Dialogue Buffer` during development and turned off in production by
+  disconnecting or removing that node in the workflow editor.
 - `fast-body-event-mode.json` is the owner-approved live-only exception: typed
-  tipping and rapid-movement events send editable preset faces immediately and
-  use one Lightweight model call for brief speech. Existing Stream Writer feed
-  publication and TTS delivery do not append conversational buffers or memories.
-  Execution evidence and command receipts remain durable. Boot/wake uses
-  **Robot Wake-Up** (`robot-wake-up-mode.json`) under **Robot Autonomy**. Body Control owns the fresh capture and stretch (which already returns to
-  standing), then supplies one wake observation with the photo and recorded status.
-  The graph composes existing Bridge/image inputs, Robot Status, Persona Loader,
-  context, model and model-result nodes. Conversation Buffer, Memory Capture,
-  Conversation Output and TTS Output are explicit nodes in this graph. One Persona
-  call produces one feed entry, memory and speech request; no Environment Mode
-  child call, motion dispatch, motion-result wait, Intent or Goal Review is involved. Other
-  interpreted body events use **Other Body Events** (`body-event-trigger-mode.json`)
-  with its existing Environment delegation.
-- `dual-mode.json`, `agent-mode.json`, `emulation-mode.json`, and
-  `environment-mode.json` own the four interactive conversation modes. Agent Mode
-  delegates its command branch through `claude_full_task` to the configured Big
-  Brother provider; it has no local skill registry or separate approval queue.
-- Agent and workflow graphs own bounded background work such as curation,
-  reflection, dreaming, agency, and Robot Operator behavior.
-- Desire Agent remains the sole public Agency controller. `desire-executor.json`
-  loads the persisted reviewed plan, prepares one finite step, and records its
-  result before advancing. Digital steps use the configured operator; native
-  robot steps call `environment` within the same durable execution. Returned
-  action evidence is bound to the Desire, plan version, and step. A failed step
-  stops the plan; finalization admits one outcome review through Desire Agent.
-  The parent closes after that review returns. Recurring outcomes rest in
-  nascent when the current cycle is satisfied; another cycle requires fresh
-  evidence and review.
-  Reduced inhibition remains part of Agency approval policy.
-- Model-backed product operations that are not cataloged Brain agents are also
-  explicit graphs: Desire Check-in, persona extraction and interview questions,
-  self-healing analysis, and semantic-turn classification.
-  Their API and domain services load these graphs; they do not reproduce prompts
-  or model calls.
-- `curiosity-mode.json` is the unified curiosity workflow owning outward user
-  curiosity questions (`curiosityMode: "outward"`), private self-directed inner
-  curiosity Q&A with optional Train of Thought admission (`curiosityMode: "inner"`),
-  and pending-question memory/external research (`curiosityMode: "research"`).
-- Active Operator (`robot-autonomy-controller-mode.json`) is the shared Semi/Full
-  activation-assessment workflow. Its catalog supplies operation meanings,
-  retained levels and dated work/execution activity. Semi requests each returned
-  update at 100; Full requests the highest returned activation, with returned
-  order resolving ties. Selected operations are independent Coordinator work.
-  The assessment records its decisions and emits selected intentions through
-  Inner Dialogue Buffer and Memory Saver; it neither waits for those operations
-  nor authors outward speech. Physical and perceptual autonomy intentions
-  (`robot-autonomy-executor`) dispatch directly to the Autonomy Input of
-  `environment-mode.json`, where Human Input and Autonomy Input join before
-  Intent in a single execution graph without middleman boredom planner graphs.
-- `robot-active-task-mode.json` is the sole physical task executor called by
-  the shared Environment Mode graph. Its ordered semantic actions,
-  generated gestures and ongoing behaviors run inside the existing durable parent.
-  It updates an ongoing gait from fresh perception while image identification runs
-  as finite Coordinator work. Identification finishes a behavior phase; remaining
-  gestures complete before the whole objective. No per-movement model review runs.
-- `robot-goal-review-mode.json` reviews an unfinished Current Execution objective
-  inside the same durable parent after a correlated result. It receives
-  conversation and reflection, verified outcomes, Robot Status, bridge facts,
-  and time-labelled camera evidence. It updates the durable goal, including its
-  objective, completion criteria, completion or abandonment, and returned evidence.
-  It cannot start another workflow or publish speech. Full Auto or an appropriate
-  Semi Auto trigger supplies goal state to planning through the existing operator
-  and agent owners; Robot Status projects the durable record.
-  Agency-owned steps return to their Desire plan and outcome review instead of
-  entering this goal assessment workflow. Pending Desire summaries convey
-  lifecycle work, not robot motion instructions.
-- `robot-status-mode.json` performs one bounded situational update. Its reusable
-  Robot Status input node supplies supporting context without replacing fresh
-  Environment evidence.
-- Separate admission graphs remain only for the distinct Inner, System, and
-  Robot buffers. There is no standalone Conversation Buffer admission graph.
+  tipping, rapid-movement, and `servo_stall` events send editable preset faces
+  immediately and use one Lightweight model call for brief speech without
+  appending conversational buffers or memories.
+- Inner, System, and Robot buffer admissions outside a graph reuse their canonical
+  buffer nodes directly in `packages/core/src/buffer-admission.ts`; there are no
+  standalone single-node buffer admission graphs.
+- Desire Agent remains the sole public Agency controller; `desire-executor.json`
+  binds returned action evidence to the Desire, plan version, and step, stops on
+  failure, and admits outcome review through Desire Agent. Reduced inhibition
+  remains part of Agency approval policy.
 
 Built-in graphs in this directory are the source used by the editor and runtime.
 The mobile backend build packages this same source; no manually synchronized

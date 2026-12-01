@@ -2,18 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { audit } from '../audit.js'
 import { getOperatorMode } from '../active-operator/mode-controller.js'
 import { withUserContext } from '../context.js'
-import { canWriteMemory } from '../cognitive-mode.js'
-import {
-  getEnvironmentActionSubscriberCount,
-  summarizeEnvironmentBridgeState,
-} from '../environment-interface/index.js'
 import {
   isRobotOperatorChildEnabled,
   loadRobotOperatorConfig,
   robotAutonomyControllerContext,
   robotObserverSourceAllowed,
   robotOperatorChildGraph,
-  type RobotObserverCycleMetadata,
   type RobotOperatorStimulusAgent,
 } from '../robot-operator.js'
 import type { QueuedTask } from './types.js'
@@ -34,53 +28,7 @@ function stimulusAgent(task: QueuedTask): RobotOperatorStimulusAgent {
   ) {
     return 'robot-autonomy-controller'
   }
-  if (task.handler === 'workflow.robot-status' || task.input.agentId === 'robot-status') {
-    return 'robot-status'
-  }
-  return 'robot-goal-review'
-}
-
-async function executeRobotStatusGraph(
-  task: QueuedTask,
-  graphName: string,
-  signal: AbortSignal,
-): Promise<Record<string, unknown>> {
-  const [{ loadGraphForMode }, { collectNodeOutputs, listFailedNodes, runGraph }] = await Promise.all([
-    import('../graph-streaming.js'),
-    import('../graph-runtime.js'),
-  ])
-  const user = getUserByUsername(task.username)
-  if (!user) throw new Error(`Robot Status user not found: ${task.username}`)
-  const loaded = await loadGraphForMode(graphName, user.username)
-  const graphState = await withUserContext(
-    { userId: user.id, username: user.username, role: user.role },
-    () => runGraph({
-      graph: loaded.graph,
-      signal,
-      context: {
-        userId: user.id,
-        username: user.username,
-        cognitiveMode: 'environment',
-        mode: 'system',
-        dialogueType: 'system',
-        environment: 'server',
-        robotOperatorContext: {
-          ...task.input.robotOperatorContext,
-          sessionId: requestedSessionId(task),
-          plannerDecision: task.input.plannerDecision,
-        },
-        abortSignal: signal,
-      },
-    }),
-  )
-  const failures = listFailedNodes(graphState)
-  if (graphState.status === 'failed' || graphState.error || failures.length > 0) {
-    throw new Error(`Robot Status graph failed: ${graphState.error?.message || failures[0]?.error || graphState.status}`, { cause: graphState.error })
-  }
-  const outputs = collectNodeOutputs(graphState)
-  const persisted = Object.values(outputs).some(output => output?.persisted === true)
-  if (!persisted) throw new Error('Robot Status graph completed without persisting a snapshot')
-  return { graphExecuted: true, graph: graphName, persisted: true, agentId: 'robot-status' }
+  throw new Error(`Unsupported robot autonomy workflow: ${task.handler || String(task.input.agentId ?? 'unknown')}`)
 }
 
 async function executeRobotAutonomyControllerGraph(
@@ -90,7 +38,7 @@ async function executeRobotAutonomyControllerGraph(
   sessionId: string | undefined,
   signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  const [{ loadGraphForMode }, { listFailedNodes, requireGraphNodeOutput, runGraph }] = await Promise.all([
+  const [{ loadGraphForMode }, { collectNodeOutputs, listFailedNodes, runGraph }] = await Promise.all([
     import('../graph-streaming.js'),
     import('../graph-runtime.js'),
   ])
@@ -139,11 +87,19 @@ async function executeRobotAutonomyControllerGraph(
       cycle: robotObserver,
     }
   }
-  const parsed = requireGraphNodeOutput(graphState, 'robot_autonomy_controller_parser')
-  const dispatch = requireGraphNodeOutput(graphState, 'active_operator_dispatch')
-  return { graphExecuted: true, executionId: graphState.executionId, executionStatus: graphState.status,
-    graph: graphName, agentId: 'robot-autonomy-controller', cycle: robotObserver,
-    assessment: parsed.assessment, requests: dispatch.requests }
+  const outputs = collectNodeOutputs(graphState)
+  const embodiedRun = Object.values(outputs).find(output => output && 'childResult' in output) as
+    | { childResult?: Record<string, unknown>; nodeOutputs?: Record<string, any>; completed?: boolean }
+    | undefined
+  return {
+    graphExecuted: true,
+    executionId: graphState.executionId,
+    executionStatus: graphState.status,
+    graph: graphName,
+    agentId: 'robot-autonomy-controller',
+    cycle: robotObserver,
+    ...(embodiedRun ? { childResult: embodiedRun.childResult, completed: embodiedRun.completed } : {}),
+  }
 }
 
 export async function executeRobotAutonomyTriggerWork(
@@ -161,99 +117,21 @@ export async function executeRobotAutonomyTriggerWork(
   }
 
   const config = loadRobotOperatorConfig()
-  if (agentId === 'robot-autonomy-controller') {
-    const requestedSession = requestedSessionId(task, config.sessionId)
-    const result = await executeRobotAutonomyControllerGraph(
-      task,
-      robotOperatorChildGraph(config, agentId),
-      config.environmentGraph,
-      requestedSession,
-      context.signal,
-    )
-    audit({
-      level: 'info',
-      category: 'action',
-      event: 'robot_autonomy_controller_completed',
-      actor: agentId,
-      details: { taskId: task.id, mode, graph: robotOperatorChildGraph(config, agentId) },
-    })
-    return result
-  }
-  if (agentId === 'robot-status') {
-    const result = await executeRobotStatusGraph(task, robotOperatorChildGraph(config, agentId), context.signal)
-    audit({
-      level: 'info',
-      category: 'data',
-      event: 'robot_status_updated',
-      actor: agentId,
-      details: { taskId: task.id, mode, graph: robotOperatorChildGraph(config, agentId) },
-    })
-    return result
-  }
-  const summary = summarizeEnvironmentBridgeState()
-  if (!summary.enabled) return { skipped: true, reason: 'environment_bridge_disabled', agentId }
-
   const requestedSession = requestedSessionId(task, config.sessionId)
-  const session = summary.sessions
-    .filter(candidate => candidate.status === 'connected')
-    .find(candidate => !requestedSession || candidate.sessionId === requestedSession)
-  if (!session?.latestObservation) {
-    return { skipped: true, reason: 'no_connected_robot_session', sessionId: requestedSession, agentId }
-  }
-  if (getEnvironmentActionSubscriberCount(session.sessionId) < 1) {
-    return { skipped: true, reason: 'robot_action_stream_unavailable', sessionId: session.sessionId, agentId }
-  }
-
-  const cycleId = typeof task.input.cycleId === 'string' && task.input.cycleId.trim()
-    ? task.input.cycleId.trim()
-    : task.correlationId?.trim()
-      ? task.correlationId.trim()
-      : randomUUID()
-  const cycle: RobotObserverCycleMetadata = {
-    cycleId,
-    step: 1,
-    // Agent Monitor supplies user authorization to run this agent, but the
-    // resulting stimulus is still authored by an autonomy service. Keeping
-    // those concepts separate prevents a manual agent run from masquerading
-    // as conversational user input downstream.
-    triggerSource: 'autonomy',
-    graph: robotOperatorChildGraph(config, agentId),
-    requestedBy: agentId,
-  }
-
-  const observation = session.latestObservation
-  const [{ loadGraphForMode }, { runGraph }] = await Promise.all([
-    import('../graph-streaming.js'), import('../graph-runtime.js'),
-  ])
-  const user = getUserByUsername(task.username)
-  if (!user) throw new Error(`Robot workflow user not found: ${task.username}`)
-  const loaded = await loadGraphForMode(cycle.graph, user.username)
-  const graphState = await withUserContext({ userId: user.id, username: user.username, role: user.role }, () => runGraph({
-    graph: loaded.graph, signal: context.signal,
-    context: { userId: user.id, username: user.username, cognitiveMode: 'environment',
-      mode: 'system', dialogueType: 'system', environment: 'server',
-      allowMemoryWrites: false,
-      environmentObservation: observation, environmentObservationCurrent: false,
-      robotOperatorEnvironmentGraph: config.environmentGraph,
-      robotOperatorContext: { robotObserver: cycle, stimulusAgent: agentId,
-        ...(task.input.plannerDecision ? { plannerDecision: task.input.plannerDecision } : {}),
-        sourceObservationAt: observation.timestamp, currentVisualEvidence: false },
-    },
-  }))
-  if (graphState.status === 'failed') throw graphState.error ?? new Error(`Robot workflow failed: ${cycle.graph}`)
+  const graphName = robotOperatorChildGraph(config, agentId)
+  const result = await executeRobotAutonomyControllerGraph(
+    task,
+    graphName,
+    config.environmentGraph,
+    requestedSession,
+    context.signal,
+  )
   audit({
     level: 'info',
     category: 'action',
-    event: 'robot_operator_autonomy_stimulus_executed',
+    event: 'robot_autonomy_controller_completed',
     actor: agentId,
-    details: { taskId: task.id, executionId: graphState.executionId, sessionId: session.sessionId, cycleId, mode },
+    details: { taskId: task.id, mode, graph: graphName },
   })
-  return {
-    graphExecuted: true,
-    executionId: graphState.executionId,
-    executionStatus: graphState.status,
-    sessionId: session.sessionId,
-    agentId,
-    cycle,
-  }
+  return result
 }

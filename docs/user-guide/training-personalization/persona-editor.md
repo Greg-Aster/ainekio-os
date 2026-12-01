@@ -42,7 +42,7 @@ The Facets tab lets you:
 - enable or disable it;
 - maintain usage hints.
 
-Choose **Save Facets** after editing. A facet configuration does not train or activate a model adapter; it changes persona presentation and selection data.
+Choose **Save Facets** after editing. The built-in `inactive` (`Persona Off`) facet keeps `personaFile` unset (`null`) and cannot be assigned a file path. A facet configuration does not train or activate a model adapter; it changes persona presentation and selection data.
 
 ## Review Insights
 

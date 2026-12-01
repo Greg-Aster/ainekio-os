@@ -2,9 +2,8 @@
  * Admission boundary for producers outside an existing cognitive graph.
  *
  * Conversation persistence belongs to the conversational graph that produced
- * or received the text. Inner Dialogue reuses its canonical buffer and memory
- * saver nodes directly; System and Robot records retain their distinct graph
- * workflows.
+ * or received the text. Inner Dialogue, System, and Robot events reuse their
+ * canonical buffer nodes directly without single-node graph wrappers.
  */
 
 import type { CanonicalBufferMode, ConversationMessage } from './conversation-buffer.js';
@@ -31,13 +30,6 @@ export interface BufferAdmissionReceipt {
 
 type AdmissionBufferMode = Exclude<CanonicalBufferMode, 'conversation' | 'terminal'>;
 
-type GraphAdmissionBufferMode = Exclude<AdmissionBufferMode, 'inner'>;
-
-const WORKFLOW_FILES: Record<GraphAdmissionBufferMode, string> = {
-  system: 'system-event.json',
-  robot: 'robot-buffer-admission.json',
-};
-
 async function runBufferAdmission(
   username: string,
   mode: AdmissionBufferMode,
@@ -48,11 +40,17 @@ async function runBufferAdmission(
   if (!entry?.content?.trim()) throw new Error(`${mode} admission requires non-empty content`);
 
   const activeContext = getUserContext();
+  if (activeContext?.role === 'guest') {
+    throw new Error(`Guest accounts cannot perform ${mode} buffer admission`);
+  }
   const activeContextMatches = Boolean(
     activeContext
-    && (activeContext.username === username || activeContext.activeProfile === username),
+    && activeContext.username === username,
   );
   const account = activeContextMatches ? null : getUserByUsername(username);
+  if (account?.role === 'guest') {
+    throw new Error(`Guest accounts cannot perform ${mode} buffer admission`);
+  }
   const userId = activeContextMatches ? activeContext!.userId : account?.id || username;
   const context: Record<string, unknown> = {
     username,
@@ -88,28 +86,27 @@ async function runBufferAdmission(
       };
     }
 
-    const {
-      cognitiveGraphPath,
-      listFailedNodes,
-      loadGraphFile,
-      requireGraphNodeOutput,
-      runGraph,
-    } = await import('./graph-runtime.js');
-    const loaded = await loadGraphFile(cognitiveGraphPath(WORKFLOW_FILES[mode]), {
-      logPrefix: `[buffer-admission:${mode}]`,
-    });
-    if (!loaded) throw new Error(`Could not load ${mode} buffer admission workflow`);
-
-    const state = await runGraph({ graph: loaded.graph, context });
-    const failures = listFailedNodes(state);
-    if (state.status !== 'completed' || state.error || failures.length > 0) {
-      throw new Error(`${mode} buffer admission failed: ${state.error?.message || failures[0]?.error || state.status}`, { cause: state.error });
+    if (mode === 'system') {
+      const { SystemBufferNode } = await import('./nodes/output/system-buffer.node.js');
+      const bufferOutput = await SystemBufferNode.execute({ event: entry }, context, {});
+      if (bufferOutput.persisted !== true) {
+        throw new Error(`system buffer node did not persist the entry: ${bufferOutput.reason || 'unknown reason'}`);
+      }
+      return {
+        mode,
+        entries: Array.isArray(bufferOutput.entries) ? bufferOutput.entries : [],
+        memoryResults: [],
+      };
     }
 
-    const bufferNodeType = mode === 'system' ? 'system_buffer' : 'robot_buffer';
-    const bufferOutput = requireGraphNodeOutput(state, bufferNodeType);
+    const { RobotBufferNode } = await import('./nodes/output/robot-buffer.node.js');
+    const bufferOutput = await RobotBufferNode.execute(
+      { bridgeRecord: context.bridgeRecord },
+      context,
+      { recordNoAction: true },
+    );
     if (bufferOutput.persisted !== true) {
-      throw new Error(`${mode} buffer node completed without durable persistence`);
+      throw new Error(`robot buffer node did not persist the entry: ${bufferOutput.reason || 'unknown reason'}`);
     }
 
     return {

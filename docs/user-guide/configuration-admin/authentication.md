@@ -10,7 +10,7 @@ On a new installation, choose **Create Account**. The first account becomes the 
 - password: at least 6 characters;
 - display name and email: optional.
 
-After creation, the interface displays 10 recovery codes. Save them outside the Ainekio OS repository in a password manager or another secure location. Each code is single-use.
+After creation, the interface displays 10 recovery codes once. Save them outside the Ainekio OS repository in a password manager or another secure location—only PBKDF2 hashes are retained on disk, so later visits to Security Settings display the remaining count rather than the plaintext codes. Each code is single-use.
 
 Complete the onboarding flow before relying on the profile for normal work.
 
@@ -50,7 +50,7 @@ These local owner operations are privileged. Do not expose them through an untru
 
 ## Multi-Device Profile Sync
 
-The login screen can bootstrap a profile from a configured Ainekio OS server. **Sync from Server** requires the remote URL, username, and password. The flow verifies remote credentials, imports priority profile data, creates or updates the local account through the sync owner, imports profile files, and saves sync configuration.
+The login screen can bootstrap a profile from a configured Ainekio OS server. **Sync from Server** requires the remote URL, username, and password. The flow verifies remote credentials, imports priority profile data, creates or updates the local account through the sync owner, imports profile files, and saves sync configuration. Syncing host-wide LLM backend credentials requires the local `owner` role; standard accounts sync only their own profile data and memories.
 
 A successful login is not proof that sync completed. Confirm the explicit sync result and imported profile state. If profile import succeeds but saving sync configuration fails, address the reported partial state before assuming future synchronization is configured.
 

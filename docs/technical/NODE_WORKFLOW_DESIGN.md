@@ -123,6 +123,30 @@ This table is the required design. Existing editor colors must be checked when
 implementing a presentation change; documenting the rule does not establish that
 the current renderer already follows it.
 
+## Native tool-loop pattern (`embodied_tool_dispatch` and `embodied_tool_wait`)
+
+Embodied reasoning in `environment-mode.json` uses a 2-step Orange (`#fb923c`,
+`category: "skill"`) dispatch/wait loop around `model_router` (Red `#ef4444`):
+
+1. **`model_router`** executes with `cachePrompt: true`, an immutable
+   timestamp-free `messages[0]` system prompt, and native OpenAI-compatible
+   `tools` definitions, emitting structured `toolCalls`.
+2. **`embodied_tool_dispatch`** (`skill`, Orange `#fb923c`) validates each
+   tool call, dispatches physical (`robot-active-task-mode.json` / Environment
+   Bridge), sensing, and delegated Work Coordinator effects concurrently, and
+   exposes immediate `speechText` / `innerSpeechText` directly to `TTS Output`
+   without waiting for the turn to end.
+3. **`embodied_tool_wait`** (`skill`, Orange `#fb923c`) waits for correlated
+   receipts and observations, appends compact `role: "tool"` deltas (evicting
+   completed-objective image bytes from retained history), and either re-enters
+   `model_router` via an explicit `data.loop: true` edge (`hasMoreSteps === true`)
+   or commits the terminal `ExecutionObjective` as the sole task-lifecycle
+   terminator (`done === true`). Loop termination is model-driven via
+   `complete_or_park_objective` (within the 6-tool contract: `sense_environment`,
+   `move_body`, `control_posture_or_expression`, `speak_aloud`, `delegate_operator`,
+   `complete_or_park_objective`) or explicit cancellation—never by hardcoded step caps or
+   wall-clock cutoffs.
+
 ## Preserve one execution and output owner
 
 - Nodes use the existing command, execution, storage, model, and delivery owners.

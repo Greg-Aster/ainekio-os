@@ -24,6 +24,9 @@ import {
  *   - category: string (optional) - Get schemas by category
  */
 export async function handleGetNodeSchemas(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (req?.user && !req.user.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
   try {
     const { id, category } = req.query || {};
 

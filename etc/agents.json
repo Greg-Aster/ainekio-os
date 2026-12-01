@@ -22,26 +22,6 @@
     }
   },
   "agents": {
-    "audio-organizer": {
-      "id": "audio-organizer",
-      "displayName": "Audio Organizer",
-      "description": "Converts existing completed audio transcripts into episodic memories when explicitly requested.",
-      "enabled": true,
-      "type": "manual",
-      "lifecycle": "scheduled-work",
-      "handler": "agent.audio-organizer",
-      "priority": "normal",
-      "agentPath": "audio-organizer/cli.ts",
-      "usesLLM": true,
-      "allowedModes": [
-        "reactive",
-        "semi",
-        "full"
-      ],
-      "startupPolicy": "skip",
-      "maxRetries": 1,
-      "comment": "Finite one-shot work. Never starts on boot and always receives a durable coordinator task id."
-    },
     "organizer": {
       "id": "organizer",
       "enabled": true,
@@ -127,7 +107,7 @@
     "robot-autonomy-controller": {
       "id": "robot-autonomy-controller",
       "displayName": "Robot Autonomy Controller",
-      "description": "Evaluates activation levels for the supplied operations using the supplied context. Semi requests updates at 100; Full requests the highest returned activation.",
+      "description": "Single-LLM Active Operator activation assessment graph for Semi and Full modes. Semi applies signed delta updates in [0, 100] and triggers at 100%; Full selects the highest positive activation.",
       "enabled": true,
       "type": "manual",
       "lifecycle": "workflow",
@@ -142,49 +122,7 @@
       ],
       "startupPolicy": "skip",
       "maxRetries": 1,
-      "comment": "Active Operator assesses activation and admits selected operations through Work Coordinator."
-    },
-    "robot-status": {
-      "id": "robot-status",
-      "displayName": "Robot Status",
-      "description": "Runs the editable Robot Status workflow to update the robot's bounded situational snapshot and publish it to the System Feed.",
-      "enabled": true,
-      "type": "manual",
-      "lifecycle": "workflow",
-      "runtimeOwner": "robot-operator",
-      "handler": "workflow.robot-status",
-      "priority": "low",
-      "agentPath": "coordinator:workflow.robot-status",
-      "usesLLM": true,
-      "allowedModes": [
-        "reactive",
-        "semi",
-        "full"
-      ],
-      "startupPolicy": "skip",
-      "maxRetries": 1,
-      "comment": "Finite Robot Operator child. Its graph gathers canonical status inputs, performs one semantic update, writes the profile Robot Status snapshot, and publishes through System Buffer."
-    },
-    "robot-goal-review": {
-      "id": "robot-goal-review",
-      "displayName": "Robot Goal Review",
-      "description": "Reviews one Robot Status objective from current perception, recent dialogue and reflection, verified action outcomes, active persona, and status. One LLM may complete, continue, wait, request the user, abandon, or speak; continuation delegates one high-level intention to Robot Autonomy Executor.",
-      "enabled": true,
-      "type": "manual",
-      "lifecycle": "workflow",
-      "runtimeOwner": "robot-operator",
-      "handler": "workflow.robot-goal-review",
-      "priority": "low",
-      "agentPath": "coordinator:workflow.robot-goal-review",
-      "usesLLM": true,
-      "allowedModes": [
-        "reactive",
-        "semi",
-        "full"
-      ],
-      "startupPolicy": "skip",
-      "maxRetries": 1,
-      "comment": "Finite Robot Operator child. Reactive permits explicit manual runs only; Semi uses its configured idle timer; Full admits it after a correlated action result reports an incomplete or failed objective. Its own decision is not immediately reviewed again."
+      "comment": "Single-LLM Active Operator assessment graph: Semi applies signed [0, 100] deltas triggering at 100%; Full selects the highest positive activation and admits selected operations through Work Coordinator."
     },
     "reflector": {
       "id": "reflector",

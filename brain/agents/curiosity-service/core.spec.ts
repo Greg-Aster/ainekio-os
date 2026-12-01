@@ -87,10 +87,11 @@ test('delivery completion requires the exact buffered question and Persona Memor
 
 test('graph routes the persisted question through conversation, memory, and TTS owners', () => {
   const graph = JSON.parse(fs.readFileSync(`${ROOT}/etc/cognitive-graphs/curiosity-mode.json`, 'utf8'));
-  const ttsEdge = graph.edges.find((edge: { target: string }) => edge.target === '9');
+  const ttsEdge = graph.edges.find((edge: { target: string; targetHandle: string }) => edge.target === '9' && edge.targetHandle === 'conversation');
   const bufferEdge = graph.edges.find((edge: { target: string }) => edge.target === '8');
   const memoryEdge = graph.edges.find((edge: { target: string }) => edge.target === '10');
-  const personaEdge = graph.edges.find((edge: { target: string }) => edge.target === '7');
+  const personaEdge = graph.edges.find((edge: { source: string; target: string; targetHandle: string }) => edge.source === '6' && edge.target === 'question' && edge.targetHandle === 'personaPrompt');
+  const personaNode = graph.nodes.find((node: any) => node.id === '6');
   assert.equal(ttsEdge.source, '8');
   assert.equal(ttsEdge.sourceHandle, 'response');
   assert.equal(ttsEdge.targetHandle, 'conversation');
@@ -99,8 +100,9 @@ test('graph routes the persisted question through conversation, memory, and TTS 
   assert.equal(memoryEdge.source, '8');
   assert.equal(memoryEdge.sourceHandle, 'entries');
   assert.equal(memoryEdge.targetHandle, 'entries');
-  assert.equal(personaEdge.sourceHandle, 'persona');
-  assert.equal(personaEdge.targetHandle, 'persona');
+  assert.equal(personaNode?.data?.properties?.formatContext, true);
+  assert.equal(personaEdge?.sourceHandle, 'formatted');
+  assert.equal(personaEdge?.targetHandle, 'personaPrompt');
   assert.equal(graph.nodes.some((node: any) => node.data?.nodeType === 'audit_logger'), false);
 
   const nodes = new Map(graph.nodes.map((node: any) => [node.id, node]));

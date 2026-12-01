@@ -1,6 +1,8 @@
 /** Canonical finite Organizer agent orchestration. */
 
+import { createHash } from 'node:crypto'
 import {
+  acquireLock,
   audit,
   cognitiveGraphPath,
   getUserByUsername,
@@ -77,6 +79,7 @@ export interface OrganizerDependencies {
     graph: SvelteFlowGraph;
     context: Record<string, unknown>;
     signal?: AbortSignal;
+    durable?: boolean;
   }): Promise<GraphExecutionState>;
   now(): string;
 }
@@ -209,7 +212,12 @@ function throwIfAborted(signal?: AbortSignal): void {
 }
 
 function isCancellation(error: unknown): boolean {
-  return error instanceof DOMException && error.name === 'AbortError'
+  return (error instanceof DOMException && error.name === 'AbortError')
+    || (error instanceof Error && error.name === 'AbortError')
+}
+
+function organizerLockName(username: string): string {
+  return `organizer-${createHash('sha256').update(username).digest('hex').slice(0, 16)}`
 }
 
 function memoryContext(record: EpisodicMemoryRecord): Record<string, unknown> {
@@ -230,6 +238,7 @@ async function executeMemory(
   throwIfAborted(options.signal)
   const graphState = await dependencies.executeGraph({
     graph,
+    durable: false,
     context: {
       username: user.username,
       userId: user.id,
@@ -273,6 +282,9 @@ export async function runOrganizer(
   if (!user || user.username !== options.username) {
     throw new Error(`Organizer user does not exist: ${options.username}`)
   }
+  if (user.role === 'guest' || user.username.trim().toLowerCase() === 'guest') {
+    throw new Error('Guest profiles cannot run memory organization')
+  }
 
   const result: OrganizerResult = {
     success: false,
@@ -286,88 +298,112 @@ export async function runOrganizer(
     errors: [],
   }
 
-  audit({
-    level: 'info',
-    category: 'action',
-    event: 'agent_cycle_started',
-    details: { agent: 'organizer', username: user.username, limit: options.limit },
-    actor: 'agent',
-  })
-
+  const lock = acquireLock(organizerLockName(user.username), { exitOnSignal: false })
   try {
-    await withUserContext(
-      { userId: user.id, username: user.username, role: user.role },
-      async () => {
-        const loaded = await dependencies.loadGraph()
-        const selected: EpisodicMemoryRecord[] = []
+    audit({
+      level: 'info',
+      category: 'action',
+      event: 'agent_cycle_started',
+      details: { agent: 'organizer', username: user.username, limit: options.limit },
+      actor: 'agent',
+    })
 
-        for (const outcome of dependencies.scanMemories(user.username)) {
-          throwIfAborted(options.signal)
-          if (outcome.status === 'failed') {
-            result.outcomes.push({
-              relativePath: outcome.relativePath,
-              status: 'failed',
-              error: outcome.error,
-            })
-            result.errors.push(`${outcome.relativePath}: ${outcome.error}`)
-            continue
-          }
-          if (!needsEnrichment(outcome.record.event, options.reprocess)) continue
-          selected.push(outcome.record)
-          if (selected.length >= options.limit) break
-        }
+    try {
+      await withUserContext(
+        { userId: user.id, username: user.username, role: user.role },
+        async () => {
+          const loaded = await dependencies.loadGraph()
+          const selected: EpisodicMemoryRecord[] = []
 
-        result.totalConsidered = selected.length
-        for (const record of selected) {
-          try {
-            result.outcomes.push(await executeMemory(
-              loaded.graph,
-              user,
-              record,
-              options,
-              dependencies,
-            ))
-          } catch (error) {
-            if (isCancellation(error)) throw error
-            const message = (error as Error).message
-            result.outcomes.push({
-              relativePath: record.relativePath,
-              status: 'failed',
-              encrypted: record.encrypted,
-              error: message,
-            })
-            result.errors.push(`${record.relativePath}: ${message}`)
+          for (const outcome of dependencies.scanMemories(user.username)) {
+            throwIfAborted(options.signal)
+            if (outcome.status === 'failed') {
+              result.outcomes.push({
+                relativePath: outcome.relativePath,
+                status: 'failed',
+                error: outcome.error,
+              })
+              result.errors.push(`${outcome.relativePath}: ${outcome.error}`)
+              continue
+            }
+            if (!needsEnrichment(outcome.record.event, options.reprocess)) continue
+            selected.push(outcome.record)
+            if (selected.length >= options.limit) break
           }
-        }
+
+          result.totalConsidered = selected.length
+          for (const record of selected) {
+            try {
+              result.outcomes.push(await executeMemory(
+                loaded.graph,
+                user,
+                record,
+                options,
+                dependencies,
+              ))
+            } catch (error) {
+              if (isCancellation(error)) throw error
+              const message = (error as Error).message
+              result.outcomes.push({
+                relativePath: record.relativePath,
+                status: 'failed',
+                encrypted: record.encrypted,
+                error: message,
+              })
+              result.errors.push(`${record.relativePath}: ${message}`)
+            }
+          }
+        },
+      )
+    } catch (error) {
+      if (isCancellation(error)) {
+        audit({
+          level: 'warn',
+          category: 'action',
+          event: 'agent_cycle_cancelled',
+          details: {
+            agent: 'organizer',
+            username: user.username,
+            graph: 'organizer-agent.json',
+            cancelled: true,
+            considered: result.totalConsidered,
+            updated: result.outcomes.filter(outcome => outcome.status === 'updated').length,
+            skipped: result.outcomes.filter(outcome => outcome.status === 'skipped').length,
+            failed: result.outcomes.filter(outcome => outcome.status === 'failed').length,
+            error: (error as Error).message,
+          },
+          actor: 'agent',
+        })
+        throw error
+      }
+      const message = (error as Error).message
+      result.errors.push(message)
+    }
+
+    result.totalProcessed = result.outcomes.filter(outcome => outcome.status === 'updated').length
+    result.totalSkipped = result.outcomes.filter(outcome => outcome.status === 'skipped').length
+    result.totalFailed = result.outcomes.filter(outcome => outcome.status === 'failed').length
+    result.success = result.errors.length === 0
+
+    audit({
+      level: result.success ? 'info' : 'error',
+      category: 'action',
+      event: result.success ? 'agent_cycle_completed' : 'agent_cycle_failed',
+      details: {
+        agent: 'organizer',
+        username: user.username,
+        graph: 'organizer-agent.json',
+        considered: result.totalConsidered,
+        updated: result.totalProcessed,
+        skipped: result.totalSkipped,
+        failed: result.totalFailed,
       },
-    )
-  } catch (error) {
-    if (isCancellation(error)) throw error
-    const message = (error as Error).message
-    result.errors.push(message)
+      actor: 'agent',
+    })
+    return result
+  } finally {
+    lock.release()
   }
-
-  result.totalProcessed = result.outcomes.filter(outcome => outcome.status === 'updated').length
-  result.totalSkipped = result.outcomes.filter(outcome => outcome.status === 'skipped').length
-  result.totalFailed = result.outcomes.filter(outcome => outcome.status === 'failed').length
-  result.success = result.errors.length === 0
-
-  audit({
-    level: result.success ? 'info' : 'error',
-    category: 'action',
-    event: result.success ? 'agent_cycle_completed' : 'agent_cycle_failed',
-    details: {
-      agent: 'organizer',
-      username: user.username,
-      graph: 'organizer-agent.json',
-      considered: result.totalConsidered,
-      updated: result.totalProcessed,
-      skipped: result.totalSkipped,
-      failed: result.totalFailed,
-    },
-    actor: 'agent',
-  })
-  return result
 }
 
 /** Drain bounded Organizer batches without moving selection or persistence into the caller. */

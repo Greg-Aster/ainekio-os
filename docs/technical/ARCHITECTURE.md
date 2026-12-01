@@ -18,6 +18,22 @@ owns application behavior; Brain owns asynchronous cognitive work.
 | Operator defaults, deployment configuration, and editable graph composition | `etc` |
 | Policy checks and maintained automation | `scripts`, `bin` |
 
+## Component Systems
+
+Subsystem technical guides live under `docs/technical/systems/` and are updated
+as each subsystem is audited and hardened:
+
+| Component system | Reference | Status |
+| --- | --- | --- |
+| Startup, Services, and Shutdown Lifecycle | [systems/startup-and-boot.md](systems/startup-and-boot.md) | Audited & documented (2026-11-28) |
+| Auth, Sessions, Request Context, and Profile Storage / Encryption | [systems/auth-sessions-storage-encryption.md](systems/auth-sessions-storage-encryption.md) | Audited & documented (2026-11-28) |
+| Robot & Embodied Companion Software | [../robot/SYSTEM_ARCHITECTURE.md](../robot/SYSTEM_ARCHITECTURE.md) | Maintained canonical map |
+| Big Brother Diagnostics & Terminal Delegation | [BIG_BROTHER.md](BIG_BROTHER.md) | Maintained canonical guide |
+| Memory, Vector Index, Conversation Buffers, and Persona | [systems/memory-buffers-persona.md](systems/memory-buffers-persona.md) | Audited & documented (2026-11-28) |
+| External Perimeter, Tunnels, Addons, and Updater | [systems/perimeter-tunnels-updater.md](systems/perimeter-tunnels-updater.md) | Audited & documented (2026-11-29) |
+| Voice Pipeline (TTS / STT / Audio) | [systems/voice-pipeline.md](systems/voice-pipeline.md) | Audited & documented (2026-11-29) |
+| Model Routing and LLM Backends | `docs/technical/systems/model-routing-backends.md` | Next to audit |
+
 ## Request Flow
 
 ```text

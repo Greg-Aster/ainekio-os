@@ -9,9 +9,9 @@
     "maxLoopIterations": 5
   },
   "name": "Desire Generator",
-  "description": "Generates new desires or evaluates reinforcement from canonical Agency inputs",
+  "description": "Runs one combined reinforce-and-generate pass per cycle from canonical Agency inputs",
   "cognitiveMode": "agent",
-  "last_modified": "2026-09-03",
+  "last_modified": "2026-11-27",
   "nodes": [
     {
       "id": "input",
@@ -36,7 +36,7 @@
       "width": 370,
       "height": 240,
       "data": {
-        "label": "Generate or Reinforce Desires",
+        "label": "Reinforce and Generate Desires",
         "nodeType": "desire_generation",
         "properties": { "role": "psychotherapist",
           "enableThinking": false },

@@ -7,6 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { streamResponse } from '../types.js';
+import { getExposureMode, isOriginAllowed } from '../request-boundary.js';
 import {
   loadDesire,
   type Desire,
@@ -336,7 +337,57 @@ async function loadReviewableDesire(username: string, id: string): Promise<Desir
   return desire;
 }
 
+function getRequestHeader(req: UnifiedRequest, name: string): string | undefined {
+  const headers = req.headers || {};
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function checkOutcomeReviewGetOrigin(req: UnifiedRequest): UnifiedResponse | undefined {
+  if (req.method !== 'GET') return undefined;
+
+  const mode = getExposureMode();
+  const host = getRequestHeader(req, 'host');
+  const secFetchSite = getRequestHeader(req, 'sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return { status: 403, error: 'Cross-site GET requests are not allowed for outcome review' };
+  }
+
+  const origin = getRequestHeader(req, 'origin')?.trim().replace(/\/+$/, '');
+  if (origin && !isOriginAllowed(origin, host, 'POST', mode)) {
+    return { status: 403, error: 'Origin is not allowed for outcome review' };
+  }
+
+  const referer = getRequestHeader(req, 'referer')?.trim();
+  if (referer) {
+    let refererOrigin: string | undefined;
+    try {
+      refererOrigin = new URL(referer).origin;
+    } catch {
+      return { status: 403, error: 'Referer is not allowed for outcome review' };
+    }
+    if (!isOriginAllowed(refererOrigin, host, 'POST', mode)) {
+      return { status: 403, error: 'Referer is not allowed for outcome review' };
+    }
+  }
+
+  return undefined;
+}
+
 export async function handleOutcomeReviewStream(req: UnifiedRequest): Promise<UnifiedResponse> {
+  const auth = requireOwner(req, 'review outcomes');
+  if (auth) {
+    return auth;
+  }
+  const csrfRejection = checkOutcomeReviewGetOrigin(req);
+  if (csrfRejection) {
+    return csrfRejection;
+  }
   return streamResponse(outcomeReviewStream(req));
 }
 

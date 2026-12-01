@@ -58,9 +58,12 @@ export function projectDesireExecutionEvidence(
       } else if (node.definition?.type === 'environment_event_request') {
         instructions.push({ ...provenance, message: output.message, plannerDecision: output.plannerDecision })
       }
-      if (node.definition?.type === 'environment_task_planner') {
-        selections.push({ ...provenance, program: output.program, taskDecision: output.taskDecision,
-          selection: output.selection, valid: output.valid, error: output.error })
+      if (node.definition?.type === 'embodied_tool_wait') {
+        selections.push({ ...provenance, taskDecision: output.taskDecision,
+          bridgeRecord: output.bridgeRecord, terminalFeedback: output.terminalFeedback,
+          finalReply: output.finalReply, done: output.done })
+      } else if (node.definition?.type === 'embodied_tool_dispatch') {
+        selections.push({ ...provenance, speechText: output.speechText })
       }
     }
   }
@@ -174,7 +177,8 @@ export async function readDesireOperationalContext(
       const checkpoints = await reader.completedNodeOccurrences({
         user_input: ['message', 'entry', 'instructionSource'],
         environment_event_request: ['message', 'plannerDecision'],
-        environment_task_planner: ['program', 'taskDecision', 'selection', 'valid', 'error'],
+        embodied_tool_wait: ['taskDecision', 'bridgeRecord', 'terminalFeedback', 'finalReply', 'done'],
+        embodied_tool_dispatch: ['speechText'],
       })
       executions.push(projectDesireExecutionEvidence(record, store.entry(id), store.task(id), store.events(id), checkpoints))
     }

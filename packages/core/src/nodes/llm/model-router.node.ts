@@ -26,7 +26,7 @@ export const ModelRouterNode: NodeDefinition = defineNode({
       && !Array.isArray(inputs.jsonSchema)
       ? inputs.jsonSchema as Record<string, unknown>
       : null;
-    const username = context.userId || context.username;
+    const username = context.username || context.userId;
 
     if (!Array.isArray(suppliedMessages) || suppliedMessages.length === 0) {
       return { response: '', skipped: true };
@@ -39,6 +39,18 @@ export const ModelRouterNode: NodeDefinition = defineNode({
       { role: 'user' as const, content: `Output validation failed: ${feedback.error}\nReturn a corrected response to the original input using the supplied output contract.` },
     ] : suppliedMessages;
 
+    const rawTools = inputs.tools ?? properties?.tools;
+    const tools = Array.isArray(rawTools) && rawTools.length > 0 ? rawTools : undefined;
+    const toolChoice = inputs.toolChoice !== undefined
+      ? inputs.toolChoice
+      : (tools && properties?.toolChoice !== undefined ? properties.toolChoice : undefined);
+    const parallelToolCalls = typeof inputs.parallelToolCalls === 'boolean'
+      ? inputs.parallelToolCalls
+      : (tools && typeof properties?.parallelToolCalls === 'boolean' ? properties.parallelToolCalls : undefined);
+    const cachePrompt = typeof inputs.cachePrompt === 'boolean'
+      ? inputs.cachePrompt
+      : (typeof properties?.cachePrompt === 'boolean' ? properties.cachePrompt : undefined);
+
     const response = await callLLM({
         role,
         messages,
@@ -46,14 +58,18 @@ export const ModelRouterNode: NodeDefinition = defineNode({
         cognitiveMode: context.cognitiveMode,
         options: {
           ...(inputs.toolAccess === 'read-only' ? { toolAccess: 'read-only' } : {}),
+          ...(tools ? { tools } : {}),
+          ...(toolChoice !== undefined ? { toolChoice } : {}),
+          ...(parallelToolCalls !== undefined ? { parallelToolCalls } : {}),
+          ...(cachePrompt !== undefined ? { cachePrompt } : {}),
           enableThinking: typeof inputs.enableThinking === 'boolean'
             ? inputs.enableThinking
             : properties?.enableThinking === true,
           maxTokens: properties?.maxTokens ?? 2048,
           repeatPenalty: properties?.repeatPenalty ?? 1.15,
           temperature: properties?.temperature ?? 0.7,
-          format: properties?.format === 'json' ? 'json' : undefined,
-          jsonSchema: properties?.format === 'json'
+          format: !tools && properties?.format === 'json' ? 'json' : undefined,
+          jsonSchema: !tools && properties?.format === 'json'
             ? jsonSchema ?? (role === 'environmentActionSelector'
               ? ENVIRONMENT_SELECTOR_JSON_SCHEMA
               : undefined)
@@ -63,6 +79,12 @@ export const ModelRouterNode: NodeDefinition = defineNode({
         signal: context.abortSignal,
       });
 
-    return { response: response.content };
+    return {
+      response: response.content,
+      thinking: response.thinking ?? null,
+      toolCalls: response.toolCalls ?? [],
+      finishReason: response.finishReason ?? null,
+      timings: response.timings ?? null,
+    };
   },
 });

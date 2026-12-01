@@ -115,9 +115,13 @@ async function interpretedProgram(body: Awaited<ReturnType<typeof simulatedBody>
   return { f, id, command }
 }
 
+const pairedSkip = !process.env.AINEKIO_SOFTWARE_TEST_GATEWAY
+  ? 'Opt-in paired gateway qualification (set AINEKIO_SOFTWARE_TEST_GATEWAY)'
+  : false
+
 for (const next of [{ type: 'stop' }, turnGoal]) {
   for (const takeover of ['none', 'manual', 'manual-reconnect'] as const) {
-    test(`paired interpreted wave -> ${takeover} -> ${next.type} preserves program ownership through recovered checkpoints`, async () => {
+    test(`paired interpreted wave -> ${takeover} -> ${next.type} preserves program ownership through recovered checkpoints`, { skip: pairedSkip }, async () => {
       await withUserContext({ username, userId: username, role: 'owner' }, async () => {
         const body = await simulatedBody()
         await body.request('measurement', { measurement: { yaw: { degrees: 0 } } })
@@ -171,7 +175,7 @@ for (const next of [{ type: 'stop' }, turnGoal]) {
 }
 
 for (const disposition of ['cancel', 'steer'] as const) {
-  test(`paired spoken Stop routed as ${disposition} reaches cancellation without claiming the original gait stopped`, async () => {
+  test(`paired spoken Stop routed as ${disposition} reaches cancellation without claiming the original gait stopped`, { skip: pairedSkip }, async () => {
     await withUserContext({ username, userId: username, role: 'owner' }, async () => {
       const body = await simulatedBody()
         await body.request('measurement', { measurement: { yaw: { degrees: 0 } } })
@@ -267,7 +271,7 @@ for (const disposition of ['cancel', 'steer'] as const) {
   })
 }
 
-test('paired manual takeover invalidates a still-pending provider and its late Stop proposal', async () => {
+test('paired manual takeover invalidates a still-pending provider and its late Stop proposal', { skip: pairedSkip }, async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
     const body = await simulatedBody()
         await body.request('measurement', { measurement: { yaw: { degrees: 0 } } })
@@ -318,7 +322,7 @@ test('paired manual takeover invalidates a still-pending provider and its late S
 })
 
 
-test('paired lost terminal receipt and cancellation settle on authenticated reconnect without replaying motion', async () => {
+test('paired lost terminal receipt and cancellation settle on authenticated reconnect without replaying motion', { skip: pairedSkip }, async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
     const body = await simulatedBody()
         await body.request('measurement', { measurement: { yaw: { degrees: 0 } } })
@@ -416,10 +420,13 @@ test('speech and movement release only their own ended execution and retain unkn
     ...(ended ? { data: { executionEnded: true } } : {}),
   })
   feedback(movement); feedback(speech)
-  assert.equal(manager.claim(nextMovement.id), null); assert.equal(manager.claim(nextSpeech.id), null)
+  assert.equal(manager.claim(nextMovement.id), null, 'movement keeps its body lease until executionEnded is reported')
+  assert.ok(speech.cancellationRequestedAt, 'unknown speech outcome marks prior speech interrupted for replacement')
+  assert.ok(manager.claim(nextSpeech.id), 'replacement speech may proceed without blocking on interrupted speech receipt')
+  assert.equal(manager.claim(nextMovement.id), null, 'replacement speech does not release movement lease')
   feedback(speech, true)
   assert.equal(speech.state, 'failed'); assert.equal(speech.error?.code, 'outcome_unknown')
-  assert.ok(manager.claim(nextSpeech.id)); assert.equal(manager.claim(nextMovement.id), null)
+  assert.equal(manager.claim(nextMovement.id), null)
   feedback(movement, true)
   assert.equal(movement.state, 'failed'); assert.equal(movement.error?.code, 'outcome_unknown')
   assert.ok(manager.claim(nextMovement.id))

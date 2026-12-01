@@ -87,7 +87,8 @@ def main() -> None:
 
     dtype = torch.bfloat16 if config.get("dtype") == "bfloat16" else torch.float16
     from transformers import AutoTokenizer
-    native_tokenizer = AutoTokenizer.from_pretrained(config["base_model"])
+    offline = os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}
+    native_tokenizer = AutoTokenizer.from_pretrained(config["base_model"], local_files_only=offline)
     prompts = [prompt(record, native_tokenizer) for record in records]
     prompt_token_ids = native_tokenizer(prompts, add_special_tokens=False, truncation=False)["input_ids"]
     max_new_tokens = int(config.get("generation_max_new_tokens", 384))

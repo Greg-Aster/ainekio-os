@@ -27,12 +27,9 @@ export {
 
 export {
   selectActivatedOperations,
-  extractEnvironmentalConditionSnapshot,
-  detectEnvironmentalConditionTrigger,
-  SEMI_ENVIRONMENTAL_DEBOUNCE_MS,
+  resolveActivationBaseline,
   type ActivationAssessment,
   type ActivationUpdate,
   type AutonomyMemoryRequest,
   type AutonomyTarget,
-  type EnvironmentalConditionSnapshot,
 } from './activation.js';

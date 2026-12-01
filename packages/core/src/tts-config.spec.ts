@@ -10,9 +10,19 @@ const { setAuditEnabled } = await import('./audit.js');
 setAuditEnabled(false);
 const { eventBus } = await import('./infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { getProfilePaths } = await import('./path-builder.js');
+const { getProfilePaths, registerProfileStorageConfigGetter, systemPaths } = await import('./path-builder.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('./encryption.js');
+const { getProfileStorageConfig } = await import('./users.js');
+const { storageClient } = await import('./storage-client.js');
 const { withUserContext } = await import('./context.js');
-const { createKokoroTTSService, generateSpeech } = await import('./tts.js');
+const {
+  clearTTSCache,
+  createKokoroTTSService,
+  generateSpeech,
+  getTTSStatus,
+  mixWAVBuffers,
+} = await import('./tts.js');
+const { PiperService } = await import('./tts/providers/piper-service.js');
 const { handleTtsStream } = await import('./api/handlers/tts-stream.js');
 const originalFetch = globalThis.fetch;
 const globalFile = path.join(root, 'etc', 'voice.json');
@@ -132,3 +142,196 @@ for (const provider of ['kitten', 'gpt-sovits', 'rvc']) {
     assert.equal(requests.length, 0);
   });
 }
+
+test('explicit username overrides ambient userContext and never shares root voice-cache', async () => {
+  const globalCfg = voiceConfig('af_heart', 1);
+  globalCfg.cache = { enabled: true, directory: './out/voice-cache', maxSizeMB: 10 };
+  fs.writeFileSync(globalFile, JSON.stringify(globalCfg));
+  writeProfile('ambient', voiceConfig('am_adam', 1));
+  writeProfile('explicit', { tts: { kokoro: { voice: 'bf_emma' } } });
+
+  await withUserContext({ userId: 'ambient', username: 'ambient', role: 'owner' }, async () => {
+    await generateSpeech('Explicit overrides ambient.', { username: 'explicit' });
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].voice, 'bf_emma');
+  const explicitCache = path.join(getProfilePaths('explicit').root, 'out', 'voice-cache');
+  assert.equal(fs.existsSync(explicitCache), true, 'authenticated profile must use its own voice-cache');
+  assert.equal(
+    fs.readdirSync(explicitCache).filter(f => f.endsWith('.wav')).length,
+    1,
+  );
+  assert.equal(fs.existsSync(path.join(root, 'out', 'voice-cache')), false, 'must not write to shared root voice-cache');
+});
+
+test('AES-256 profile voice.json.enc is decrypted when unlocked and fails closed when locked', async t => {
+  fs.writeFileSync(globalFile, JSON.stringify(voiceConfig('af_heart', 1)));
+  const profileRoot = path.join(root, 'profiles', 'encrypted-alice');
+  fs.mkdirSync(profileRoot, { recursive: true });
+  const username = `tts-aes-${process.pid}-${Date.now()}`;
+  const prevUsersDb = systemPaths.usersDb;
+  const usersDb = path.join(root, 'users.json');
+  fs.writeFileSync(usersDb, JSON.stringify({
+    version: 1,
+    users: [{
+      id: 'alice-id',
+      username,
+      role: 'owner',
+      metadata: { profileStorage: { path: profileRoot, type: 'encrypted', encryption: { type: 'aes256' } } },
+    }],
+  }));
+  systemPaths.usersDb = usersDb;
+  registerProfileStorageConfigGetter(getProfileStorageConfig);
+  initializeEncryption(profileRoot, 'voice-cfg-secret');
+  t.after(() => {
+    lockProfile(profileRoot);
+    systemPaths.usersDb = prevUsersDb;
+  });
+
+  const write = storageClient.writeSync({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'voice.json',
+    data: JSON.stringify(voiceConfig('bm_george', 1.1)),
+    encoding: 'utf8',
+  });
+  assert.equal(write.success, true);
+
+  await generateSpeech('Unlocked encrypted profile.', { username });
+  assert.equal(requests.at(-1)?.voice, 'bm_george');
+
+  lockProfile(profileRoot);
+  await assert.rejects(
+    () => generateSpeech('Locked encrypted profile.', { username }),
+    /locked|voice configuration/i,
+  );
+  unlockProfile(profileRoot, 'voice-cfg-secret');
+});
+
+test('customVoicepackPath is ignored when useCustomVoicepack is false and strictly confined when true', async () => {
+  // Without user context (e.g. `mh kokoro test`), useCustomVoicepack: false must succeed
+  fs.writeFileSync(globalFile, JSON.stringify(voiceConfig('af_heart', 1)));
+  const audio = await generateSpeech('No profile context needed.');
+  assert.equal(audio.toString(), 'synthetic-audio');
+
+  // With useCustomVoicepack: true, traversal outside kokoroVoicepacks must be rejected
+  const traversalCfg = voiceConfig('af_heart', 1);
+  traversalCfg.tts.kokoro.useCustomVoicepack = true;
+  traversalCfg.tts.kokoro.customVoicepackPath = '{PROFILE_DIR}/etc/../../outside.pt';
+  writeProfile('vp-user', traversalCfg);
+  await assert.rejects(
+    () => generateSpeech('Traversal blocked.', { username: 'vp-user' }),
+    /inside the profile voicepacks directory/i,
+  );
+
+  // Non-.pt extension must also be rejected
+  const badExtCfg = voiceConfig('af_heart', 1);
+  badExtCfg.tts.kokoro.useCustomVoicepack = true;
+  badExtCfg.tts.kokoro.customVoicepackPath = '{PROFILE_DIR}/out/voices/kokoro-voicepacks/voice.bin';
+  writeProfile('vp-user', badExtCfg);
+  await assert.rejects(
+    () => generateSpeech('Bad extension blocked.', { username: 'vp-user' }),
+    /\.pt/i,
+  );
+
+  // Valid contained .pt file succeeds
+  const validPack = path.join(getProfilePaths('vp-user').kokoroVoicepacks, 'custom.pt');
+  fs.mkdirSync(path.dirname(validPack), { recursive: true });
+  fs.writeFileSync(validPack, Buffer.from('pt-fixture'));
+  const validCfg = voiceConfig('af_heart', 1);
+  validCfg.tts.kokoro.useCustomVoicepack = true;
+  validCfg.tts.kokoro.customVoicepackPath = '{PROFILE_DIR}/out/voices/kokoro-voicepacks/custom.pt';
+  writeProfile('vp-user', validCfg);
+  await generateSpeech('Contained voicepack.', { username: 'vp-user' });
+  assert.equal(requests.at(-1)?.custom_voicepack, fs.realpathSync(validPack));
+});
+
+test('mixWAVBuffers parses non-44-byte RIFF headers with LIST/INFO metadata chunks accurately', () => {
+  function buildWavWithListChunk(samples: number[]): Buffer {
+    const fmt = Buffer.alloc(24);
+    fmt.write('fmt ', 0, 'ascii');
+    fmt.writeUInt32LE(16, 4);
+    fmt.writeUInt16LE(1, 8);
+    fmt.writeUInt16LE(1, 10);
+    fmt.writeUInt32LE(24_000, 12);
+    fmt.writeUInt32LE(48_000, 16);
+    fmt.writeUInt16LE(2, 20);
+    fmt.writeUInt16LE(16, 22);
+
+    const listBody = Buffer.from('INFOINAM\x04\x00\x00\x00test');
+    const list = Buffer.alloc(8 + listBody.length);
+    list.write('LIST', 0, 'ascii');
+    list.writeUInt32LE(listBody.length, 4);
+    listBody.copy(list, 8);
+
+    const pcm = Buffer.alloc(samples.length * 2);
+    samples.forEach((s, i) => pcm.writeInt16LE(s, i * 2));
+    const data = Buffer.alloc(8 + pcm.length);
+    data.write('data', 0, 'ascii');
+    data.writeUInt32LE(pcm.length, 4);
+    pcm.copy(data, 8);
+
+    const payload = Buffer.concat([Buffer.from('WAVE', 'ascii'), fmt, list, data]);
+    const riff = Buffer.alloc(8);
+    riff.write('RIFF', 0, 'ascii');
+    riff.writeUInt32LE(payload.length, 4);
+    return Buffer.concat([riff, payload]);
+  }
+
+  const a = buildWavWithListChunk([1000, -2000, 3000, 4000]);
+  const b = buildWavWithListChunk([500, 1000]);
+  const mixed = mixWAVBuffers([a, b]);
+  assert.equal(mixed.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(mixed.toString('ascii', 36, 40), 'data');
+  assert.equal(mixed.readUInt32LE(40), 4);
+  assert.equal(mixed.readInt16LE(44), Math.round((1000 + 500) / 2));
+  assert.equal(mixed.readInt16LE(46), Math.round((-2000 + 1000) / 2));
+});
+
+test('PiperService confines voice models to systemPaths.voiceModels and validates speakingRate', async () => {
+  const voiceModelsDir = systemPaths.voiceModels;
+  fs.mkdirSync(voiceModelsDir, { recursive: true });
+  const fakeBinary = path.join(root, 'fake-piper');
+  fs.writeFileSync(fakeBinary, '#!/bin/sh\n', { mode: 0o700 });
+  const validModel = path.join(voiceModelsDir, 'en_US-amy-medium.onnx');
+  fs.writeFileSync(validModel, 'onnx');
+
+  const piper = new PiperService(
+    {
+      binary: fakeBinary,
+      model: validModel,
+      config: `${validModel}.json`,
+      speakingRate: 1,
+      outputFormat: 'wav',
+    },
+    { enabled: false, directory: path.join(root, 'piper-cache'), maxSizeMB: 10 },
+  );
+
+  await assert.rejects(
+    () => piper.synthesize('hello', { voice: '../../etc/passwd' }),
+    /Invalid Piper voice model/i,
+  );
+  await assert.rejects(
+    () => piper.synthesize('hello', { speakingRate: 0 }),
+    /speakingRate must be a finite positive number/i,
+  );
+  await assert.rejects(
+    () => piper.synthesize('hello', { speakingRate: Number.NaN }),
+    /speakingRate must be a finite positive number/i,
+  );
+});
+
+test('getTTSStatus and clearTTSCache support explicit kokoro provider', async () => {
+  const cfg = voiceConfig('af_heart', 1);
+  cfg.cache.enabled = true;
+  writeProfile('status-user', cfg);
+  await generateSpeech('Cache me for clear.', { username: 'status-user' });
+  const status = await getTTSStatus('kokoro', 'status-user');
+  assert.equal(status.provider, 'kokoro');
+  assert.equal(status.cacheFiles, 1);
+  clearTTSCache('kokoro', 'status-user');
+  const afterClear = await getTTSStatus('kokoro', 'status-user');
+  assert.equal(afterClear.cacheFiles, 0);
+});

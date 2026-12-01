@@ -29,7 +29,30 @@ mock.module('../../runtime-mode.js', { namedExports: { getRuntimeMode: () => ({ 
 mock.module('../../index.js', { namedExports: { systemPaths: { root, logs: root }, getProfilePaths: () => ({ episodic: root, etc: root }) } });
 mock.module('../../config.js', { namedExports: { loadCuriosityConfig: () => ({}), loadOperatorConfig: () => ({}) } });
 mock.module('../../memory-metrics-cache.js', { namedExports: { getMemoryMetrics: async () => ({ totalMemories: 0, memoriesByType: {} }) } });
-mock.module('./remote-server.js', { namedExports: { fetchRemoteModels: async () => { throw new Error('No remote configured'); } } });
+let remoteFetchCalls: Array<{ serverUrl: string; auth?: { sessionId: string } }> = [];
+let remoteCredsByUser: Record<string, { serverUrl: string; sessionId: string; username?: string } | null> = {};
+let remoteHostSafeError: Error | null = null;
+mock.module('./remote-server.js', { namedExports: {
+  fetchRemoteModels: async (serverUrl: string, auth?: { sessionId: string }) => {
+    remoteFetchCalls.push({ serverUrl, auth });
+    return { success: true, models: [{ id: 'remote-model-1', model: 'qwen-remote', provider: 'remote-ollama' }] };
+  },
+  validateRemoteServerUrl: (rawUrl: unknown) => {
+    if (typeof rawUrl !== 'string' || !rawUrl.startsWith('http://') && !rawUrl.startsWith('https://')) {
+      return { ok: false as const, error: 'Invalid URL' };
+    }
+    if (rawUrl.includes('169.254.169.254') || rawUrl.includes('fd00:ec2::254') || rawUrl.includes('metadata.google.internal')) {
+      return { ok: false as const, error: 'Server URL host is not allowed' };
+    }
+    return { ok: true as const, origin: new URL(rawUrl).origin };
+  },
+  assertResolvedRemoteHostSafe: async () => {
+    if (remoteHostSafeError) throw remoteHostSafeError;
+  },
+} });
+mock.module('../../llm-config.js', { namedExports: {
+  loadRemoteServerCredentials: (username: string) => remoteCredsByUser[username] ?? null,
+} });
 mock.module('../../runpod-config.js', { namedExports: { hasRunpodCredentials: () => false } });
 mock.module('../../tts.js', { namedExports: { getTTSStatus: async () => ({ provider: 'kokoro', available: true }) } });
 mock.module('../../paths.js', { namedExports: { getProfilePaths: () => ({ root }) } });
@@ -79,4 +102,145 @@ test('voice status reports the synthesis owner without retired training metrics'
   assert.equal(data.tts.available, true);
   assert.equal(data.username, 'fixture');
   assert.equal('training' in data, false);
+});
+
+test('status skips remote-server probing for guest and unauthenticated sessions and requires server provider + per-user creds + host validation', async () => {
+  const etcDir = path.join(root, 'etc');
+  const backendPath = path.join(etcDir, 'llm-backend.json');
+  mkdirSync(etcDir, { recursive: true });
+  try {
+    // Configure global etc/llm-backend.json with remote.provider === 'server' and a legacy global sessionId
+    writeFileSync(backendPath, JSON.stringify({
+      activeBackend: 'remote',
+      remote: {
+        provider: 'server',
+        serverUrl: 'http://192.168.1.50:4321',
+        credentials: { sessionId: 'global-leaked-session-should-never-be-used' },
+      },
+    }));
+    remoteCredsByUser = {
+      ownerUser: { serverUrl: 'http://192.168.1.99:4321', sessionId: 'owner-profile-session-1234' },
+      guest: { serverUrl: 'http://192.168.1.50:4321', sessionId: 'guest-should-never-probe' },
+    };
+    remoteHostSafeError = null;
+
+    // 1. Unauthenticated session never probes and hides serverUrl
+    remoteFetchCalls = [];
+    const unauthRes = await handleGetStatus({
+      method: 'GET',
+      path: '/api/status',
+      user: { username: 'unauthenticated', userId: 'unauthenticated', role: 'guest', isAuthenticated: false },
+    });
+    assert.equal(unauthRes.status, 200);
+    assert.equal(remoteFetchCalls.length, 0);
+    assert.deepEqual(unauthRes.data.systemHealth.backendAvailability.remoteServer, {
+      available: false,
+      configured: false,
+    });
+
+    // 2. Authenticated guest session never probes and hides serverUrl
+    remoteFetchCalls = [];
+    const guestRes = await handleGetStatus({
+      method: 'GET',
+      path: '/api/status',
+      user: { username: 'guest', userId: 'guest-id', role: 'guest', isAuthenticated: true },
+    });
+    assert.equal(guestRes.status, 200);
+    assert.equal(remoteFetchCalls.length, 0);
+    assert.deepEqual(guestRes.data.systemHealth.backendAvailability.remoteServer, {
+      available: false,
+      configured: false,
+    });
+
+    // 3. Authenticated owner uses per-user credentials (never global remote.credentials.sessionId)
+    remoteFetchCalls = [];
+    const ownerRes = await handleGetStatus({
+      method: 'GET',
+      path: '/api/status',
+      user: { username: 'ownerUser', userId: 'owner-id', role: 'owner', isAuthenticated: true },
+    });
+    assert.equal(ownerRes.status, 200);
+    assert.equal(remoteFetchCalls.length, 1);
+    assert.equal(remoteFetchCalls[0].serverUrl, 'http://192.168.1.99:4321');
+    assert.deepEqual(remoteFetchCalls[0].auth, { sessionId: 'owner-profile-session-1234' });
+    assert.equal(ownerRes.data.systemHealth.backendAvailability.remoteServer.available, true);
+    assert.equal(ownerRes.data.systemHealth.backendAvailability.remoteServer.serverUrl, 'http://192.168.1.99:4321');
+
+    // 4. User without profile credentials does NOT receive global remote.credentials.sessionId
+    remoteFetchCalls = [];
+    const noCredsRes = await handleGetStatus({
+      method: 'GET',
+      path: '/api/status',
+      user: { username: 'otherUser', userId: 'other-id', role: 'standard', isAuthenticated: true },
+    });
+    assert.equal(noCredsRes.status, 200);
+    assert.equal(remoteFetchCalls.length, 1);
+    assert.equal(remoteFetchCalls[0].serverUrl, 'http://192.168.1.50:4321');
+    assert.equal(remoteFetchCalls[0].auth, undefined);
+
+    // 5. Non-'server' remote provider (e.g. runpod) does NOT trigger remote-server probing
+    writeFileSync(backendPath, JSON.stringify({
+      activeBackend: 'remote',
+      remote: {
+        provider: 'runpod',
+        serverUrl: 'http://192.168.1.50:4321',
+      },
+    }));
+    remoteFetchCalls = [];
+    const runpodRes = await handleGetStatus({
+      method: 'GET',
+      path: '/api/status',
+      user: { username: 'ownerUser', userId: 'owner-id', role: 'owner', isAuthenticated: true },
+    });
+    assert.equal(runpodRes.status, 200);
+    assert.equal(remoteFetchCalls.length, 0);
+    assert.deepEqual(runpodRes.data.systemHealth.backendAvailability.remoteServer, {
+      available: false,
+      configured: false,
+    });
+
+    // 6. Disallowed URL fails validateRemoteServerUrl before fetchRemoteModels
+    writeFileSync(backendPath, JSON.stringify({
+      activeBackend: 'remote',
+      remote: {
+        provider: 'server',
+        serverUrl: 'http://169.254.169.254',
+      },
+    }));
+    remoteCredsByUser = {};
+    remoteFetchCalls = [];
+    const ssrfRes = await handleGetStatus({
+      method: 'GET',
+      path: '/api/status',
+      user: { username: 'ownerUser', userId: 'owner-id', role: 'owner', isAuthenticated: true },
+    });
+    assert.equal(ssrfRes.status, 200);
+    assert.equal(remoteFetchCalls.length, 0);
+    assert.deepEqual(ssrfRes.data.systemHealth.backendAvailability.remoteServer, {
+      available: false,
+      configured: false,
+    });
+
+    // 7. DNS rebinding check failure blocks fetchRemoteModels
+    writeFileSync(backendPath, JSON.stringify({
+      activeBackend: 'remote',
+      remote: {
+        provider: 'server',
+        serverUrl: 'http://rebind.example:4321',
+      },
+    }));
+    remoteHostSafeError = new Error('Server URL resolves to a disallowed host address');
+    remoteFetchCalls = [];
+    const rebindRes = await handleGetStatus({
+      method: 'GET',
+      path: '/api/status',
+      user: { username: 'ownerUser', userId: 'owner-id', role: 'owner', isAuthenticated: true },
+    });
+    assert.equal(rebindRes.status, 200);
+    assert.equal(remoteFetchCalls.length, 0);
+  } finally {
+    remoteHostSafeError = null;
+    remoteCredsByUser = {};
+    rmSync(backendPath, { force: true });
+  }
 });

@@ -16,8 +16,6 @@ export interface TTSSynthesizeOptions {
   langCode?: string;
   /** Correlation id retained across synthesis and playback telemetry */
   requestId?: string;
-  /** Pitch shift in semitones (-12 to +12) */
-  pitchShift?: number;
   /** Optional phrase chunking policy for streaming synthesis */
   chunkPolicy?: SpeechChunkPolicy;
   /** Additional provider-specific options */
@@ -80,8 +78,10 @@ export interface KokoroConfig {
   outputFormat: 'wav';
 }
 
+export type TTSProvider = 'piper' | 'kokoro';
+
 export interface TTSConfig {
-  provider: 'piper' | 'kokoro';
+  provider: TTSProvider;
   piper: PiperConfig;
   kokoro?: KokoroConfig;
 }
@@ -90,4 +90,5 @@ export interface CacheConfig {
   enabled: boolean;
   directory: string;
   maxSizeMB: number;
+  username?: string;
 }

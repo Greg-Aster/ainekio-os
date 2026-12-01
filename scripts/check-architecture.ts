@@ -8,14 +8,26 @@ import {
   isMaintainedSourcePath,
   loadMaintainedSourcePolicy,
   MAINTAINED_SURFACE_DOCUMENT,
+  type MaintainedSourcePolicy,
 } from './maintained-source-policy.js';
 
-type Violation = {
+export type Violation = {
   id: string;
   rule: string;
   file: string;
   message: string;
 };
+
+export const CANONICAL_ARCHITECTURE_DOCS = [
+  'AGENTS.md',
+  'docs/robot/ROBOT_BIBLE.md',
+  'docs/robot/COMPANION_BEHAVIOR.md',
+  'docs/robot/BODY_CAPABILITIES.md',
+  'docs/robot/SYSTEM_ARCHITECTURE.md',
+  'docs/robot/QUALIFICATION.md',
+  'docs/technical/MAINTAINED_SURFACE.md',
+  'etc/cognitive-graphs/README.md',
+] as const;
 
 type Baseline = {
   version: 1;
@@ -262,7 +274,408 @@ function resolveImportPath(file: string, specifier: string): string | null {
   return resolved.startsWith('../') ? null : resolved;
 }
 
-function collectViolations(files: string[], maintainedFiles: string[]): Violation[] {
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripMarkdownFencedBlocks(markdown: string): string {
+  return markdown.replace(/^[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?^[ \t]*(?:```|~~~)[ \t]*$/gm, '');
+}
+
+function isExcludedDocReference(candidate: string, policy?: MaintainedSourcePolicy): boolean {
+  if (!policy) return false;
+  const clean = candidate.replace(/\/+$/, '');
+  if (policy.excludePaths.includes(clean)) return true;
+  return policy.excludePrefixes.some((prefix) => {
+    const bare = prefix.slice(0, -1);
+    return clean === bare || `${clean}/`.startsWith(prefix);
+  });
+}
+
+function walkTsFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+      results.push(...walkTsFiles(full));
+    } else if (entry.isFile() && /\.(ts|mts)$/.test(entry.name)) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+export function checkCanonicalDocBrokenPaths(
+  rootDir: string,
+  options: {
+    policy?: MaintainedSourcePolicy;
+    docs?: readonly string[];
+    ainekioRoot?: string;
+  } = {},
+): Violation[] {
+  const violations: Violation[] = [];
+  const seen = new Set<string>();
+  const docs = options.docs ?? CANONICAL_ARCHITECTURE_DOCS;
+  const ainekioRoot = options.ainekioRoot ?? path.resolve(rootDir, '../Ainekio');
+  const hasAinekio = existsSync(ainekioRoot);
+
+  for (const docFile of docs) {
+    const fullDocPath = path.join(rootDir, docFile);
+    if (!existsSync(fullDocPath)) continue;
+    const stripped = stripMarkdownFencedBlocks(readFileSync(fullDocPath, 'utf8'));
+
+    // 1. Check relative markdown links.
+    const mdLinkPattern = /\[[^\]]*\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g;
+    for (const match of stripped.matchAll(mdLinkPattern)) {
+      const rawTarget = match[1].trim();
+      if (/^(?:https?|mailto|file|conversation):/i.test(rawTarget) || rawTarget.startsWith('#')) continue;
+      const targetPath = rawTarget.split('#')[0].split('?')[0];
+      if (!targetPath || /[*<>{}]/.test(targetPath)) continue;
+
+      const resolved = path.resolve(path.dirname(fullDocPath), targetPath);
+      const inAinekio = resolved === ainekioRoot || resolved.startsWith(`${ainekioRoot}${path.sep}`);
+      if (inAinekio) {
+        if (hasAinekio && !existsSync(resolved)) {
+          const relAinekio = path.relative(ainekioRoot, resolved).split(path.sep).join('/');
+          add(
+            violations,
+            seen,
+            'canonical-doc-broken-path',
+            docFile,
+            `broken Ainekio link "${rawTarget}" (missing "../Ainekio/${relAinekio}")`,
+          );
+        }
+        continue;
+      }
+
+      const inRoot = resolved === rootDir || resolved.startsWith(`${rootDir}${path.sep}`);
+      if (inRoot) {
+        const rel = path.relative(rootDir, resolved).split(path.sep).join('/');
+        if (!existsSync(resolved) && !isExcludedDocReference(rel, options.policy)) {
+          add(
+            violations,
+            seen,
+            'canonical-doc-broken-path',
+            docFile,
+            `broken markdown link "${rawTarget}" (missing "${rel}")`,
+          );
+        }
+      }
+    }
+
+    // 2. Check concrete repo-relative paths inside inline code backticks.
+    const inlineCodePattern = /`([^`\n]+)`/g;
+    const repoPathPattern = /(?:^|[\s(['"=])((?:\.\.\/Ainekio\/|(?:etc|packages|brain|apps|scripts|tests|docs)\/)[A-Za-z0-9_./-]+)/g;
+    for (const codeMatch of stripped.matchAll(inlineCodePattern)) {
+      const span = codeMatch[1];
+      if (/[*<>{}]|\.\.\.|:\/\//.test(span)) continue;
+      for (const pathMatch of span.matchAll(repoPathPattern)) {
+        const candidate = pathMatch[1].replace(/[.,;:)'"]+$/, '').split('#')[0];
+        if (!candidate) continue;
+
+        if (candidate.startsWith('../Ainekio/')) {
+          const relAinekio = candidate.slice('../Ainekio/'.length).replace(/\/+$/, '');
+          if (hasAinekio && relAinekio.length > 0 && !existsSync(path.join(ainekioRoot, relAinekio))) {
+            add(
+              violations,
+              seen,
+              'canonical-doc-broken-path',
+              docFile,
+              `references missing Ainekio path "${candidate}"`,
+            );
+          }
+          continue;
+        }
+
+        const clean = candidate.replace(/\/+$/, '');
+        if (!existsSync(path.join(rootDir, clean)) && !isExcludedDocReference(clean, options.policy)) {
+          add(
+            violations,
+            seen,
+            'canonical-doc-broken-path',
+            docFile,
+            `references missing path "${candidate}"`,
+          );
+        }
+      }
+    }
+  }
+
+  return violations.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function checkCognitiveGraphInventoryDrift(rootDir: string): Violation[] {
+  const violations: Violation[] = [];
+  const seen = new Set<string>();
+  const graphsDir = path.join(rootDir, 'etc/cognitive-graphs');
+  const readmeRel = 'etc/cognitive-graphs/README.md';
+  const readmePath = path.join(rootDir, readmeRel);
+
+  if (!existsSync(graphsDir)) return violations;
+  if (!existsSync(readmePath)) {
+    add(violations, seen, 'cognitive-graph-inventory-drift', readmeRel, `${readmeRel} is missing`);
+    return violations;
+  }
+
+  const actualGraphs = readdirSync(graphsDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
+    .map((entry) => entry.name)
+    .sort();
+  const actualSet = new Set(actualGraphs);
+  const strippedReadme = stripMarkdownFencedBlocks(readFileSync(readmePath, 'utf8'));
+
+  for (const graphFile of actualGraphs) {
+    const present = new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRegex(graphFile)}(?=[^A-Za-z0-9_.-]|$)`);
+    if (!present.test(strippedReadme)) {
+      add(
+        violations,
+        seen,
+        'cognitive-graph-inventory-drift',
+        readmeRel,
+        `maintained cognitive graph "etc/cognitive-graphs/${graphFile}" is not documented in ${readmeRel}`,
+      );
+    }
+  }
+
+  const graphMentionPattern = /(?:^|[\s(`'"\[])((?:etc\/cognitive-graphs\/)?([A-Za-z0-9][A-Za-z0-9_.-]*\.json))(?=$|[\s)`'"\],.;:])/g;
+  for (const match of strippedReadme.matchAll(graphMentionPattern)) {
+    const graphName = match[2];
+    if (graphName === 'package.json' || graphName === 'tsconfig.json') continue;
+    if (!actualSet.has(graphName)) {
+      add(
+        violations,
+        seen,
+        'cognitive-graph-inventory-drift',
+        readmeRel,
+        `documents non-existent cognitive graph "${graphName}"`,
+      );
+    }
+  }
+
+  return violations.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function checkCompanionTtsAndInnerContract(rootDir: string): Violation[] {
+  const violations: Violation[] = [];
+  const seen = new Set<string>();
+
+  const envGraphRel = 'etc/cognitive-graphs/environment-mode.json';
+  const envGraphPath = path.join(rootDir, envGraphRel);
+  if (!existsSync(envGraphPath)) {
+    add(violations, seen, 'companion-tts-and-inner-contract', envGraphRel, `${envGraphRel} is missing`);
+  } else {
+    try {
+      const parsed = JSON.parse(readFileSync(envGraphPath, 'utf8')) as {
+        nodes?: Array<{ data?: { nodeType?: string } }>;
+      };
+      const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+      const hasInnerBuffer = nodes.some((node) => node?.data?.nodeType === 'inner_dialogue_buffer');
+      const hasTtsNode = nodes.some((node) => node?.data?.nodeType === 'tts');
+      if (!hasInnerBuffer) {
+        add(
+          violations,
+          seen,
+          'companion-tts-and-inner-contract',
+          envGraphRel,
+          'environment-mode.json must contain at least one "inner_dialogue_buffer" node',
+        );
+      }
+      if (!hasTtsNode) {
+        add(
+          violations,
+          seen,
+          'companion-tts-and-inner-contract',
+          envGraphRel,
+          'environment-mode.json must contain at least one visible "tts" output node',
+        );
+      }
+    } catch (error) {
+      add(
+        violations,
+        seen,
+        'companion-tts-and-inner-contract',
+        envGraphRel,
+        `cannot parse ${envGraphRel}: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  for (const scanRoot of [path.join(rootDir, 'packages'), path.join(rootDir, 'brain')]) {
+    for (const fullFile of walkTsFiles(scanRoot)) {
+      const rel = path.relative(rootDir, fullFile).split(path.sep).join('/');
+      if (rel === 'packages/core/src/nodes/output/tts.node.ts') continue;
+      if (/\.(spec|test)\.(ts|mts)$/.test(rel)) continue;
+      const stripped = stripComments(readFileSync(fullFile, 'utf8'));
+      if (/\bdeliverTTSOutput\b/.test(stripped)) {
+        add(
+          violations,
+          seen,
+          'companion-tts-and-inner-contract',
+          rel,
+          'source file must not import or call deliverTTSOutput directly; route speech exclusively through a visible "tts" graph node',
+        );
+      }
+    }
+  }
+
+  return violations.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function checkSelectiveThinkingContract(rootDir: string): Violation[] {
+  const violations: Violation[] = [];
+  const seen = new Set<string>();
+
+  type GraphNodeShape = {
+    id?: string;
+    data?: {
+      nodeType?: string;
+      properties?: Record<string, unknown>;
+    };
+  };
+  type GraphEdgeShape = {
+    source?: string;
+    sourceHandle?: string;
+    target?: string;
+    targetHandle?: string;
+    data?: { loop?: boolean };
+  };
+
+  const envGraphRel = 'etc/cognitive-graphs/environment-mode.json';
+  const envGraphPath = path.join(rootDir, envGraphRel);
+  if (!existsSync(envGraphPath)) {
+    add(violations, seen, 'selective-thinking-contract', envGraphRel, `${envGraphRel} is missing`);
+  } else {
+    try {
+      const parsed = JSON.parse(readFileSync(envGraphPath, 'utf8')) as {
+        nodes?: GraphNodeShape[];
+        edges?: GraphEdgeShape[];
+      };
+      const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+      const edges = Array.isArray(parsed.edges) ? parsed.edges : [];
+      const reasoningModel = nodes.find((node) => node?.id === 'reasoning-model');
+      if (!reasoningModel) {
+        add(
+          violations,
+          seen,
+          'selective-thinking-contract',
+          envGraphRel,
+          'environment-mode.json must define node "reasoning-model"',
+        );
+      } else if (reasoningModel.data?.properties?.enableThinking !== false) {
+        add(
+          violations,
+          seen,
+          'selective-thinking-contract',
+          envGraphRel,
+          'reasoning-model must keep data.properties.enableThinking === false by default',
+        );
+      }
+      const hasInitThinkingEdge = edges.some(
+        (edge) => edge?.source === 'loop-context-init'
+          && edge?.target === 'reasoning-model'
+          && edge?.targetHandle === 'enableThinking',
+      );
+      if (!hasInitThinkingEdge) {
+        add(
+          violations,
+          seen,
+          'selective-thinking-contract',
+          envGraphRel,
+          'reasoning-model must receive an incoming enableThinking edge from loop-context-init',
+        );
+      }
+      const hasLoopThinkingEdge = edges.some(
+        (edge) => edge?.source === 'tool-wait'
+          && edge?.target === 'reasoning-model'
+          && edge?.targetHandle === 'enableThinking'
+          && edge?.data?.loop === true,
+      );
+      if (!hasLoopThinkingEdge) {
+        add(
+          violations,
+          seen,
+          'selective-thinking-contract',
+          envGraphRel,
+          'reasoning-model must receive a loop:true enableThinking back-edge from tool-wait',
+        );
+      }
+    } catch (error) {
+      add(
+        violations,
+        seen,
+        'selective-thinking-contract',
+        envGraphRel,
+        `cannot parse ${envGraphRel}: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  const controllerGraphRel = 'etc/cognitive-graphs/robot-autonomy-controller-mode.json';
+  const controllerGraphPath = path.join(rootDir, controllerGraphRel);
+  if (!existsSync(controllerGraphPath)) {
+    add(violations, seen, 'selective-thinking-contract', controllerGraphRel, `${controllerGraphRel} is missing`);
+  } else {
+    try {
+      const parsed = JSON.parse(readFileSync(controllerGraphPath, 'utf8')) as {
+        nodes?: GraphNodeShape[];
+        edges?: GraphEdgeShape[];
+      };
+      const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+      const edges = Array.isArray(parsed.edges) ? parsed.edges : [];
+      const llmNode = nodes.find((node) => node?.id === 'llm');
+      if (!llmNode) {
+        add(
+          violations,
+          seen,
+          'selective-thinking-contract',
+          controllerGraphRel,
+          'robot-autonomy-controller-mode.json must define node "llm"',
+        );
+      } else if (llmNode.data?.properties?.enableThinking !== false) {
+        add(
+          violations,
+          seen,
+          'selective-thinking-contract',
+          controllerGraphRel,
+          'llm must keep data.properties.enableThinking === false by default',
+        );
+      }
+      const hasFullModeThinkingEdge = edges.some(
+        (edge) => edge?.source === 'context'
+          && edge?.sourceHandle === 'fullMode'
+          && edge?.target === 'llm'
+          && edge?.targetHandle === 'enableThinking',
+      );
+      if (!hasFullModeThinkingEdge) {
+        add(
+          violations,
+          seen,
+          'selective-thinking-contract',
+          controllerGraphRel,
+          'llm must receive an incoming enableThinking edge from context (sourceHandle "fullMode")',
+        );
+      }
+    } catch (error) {
+      add(
+        violations,
+        seen,
+        'selective-thinking-contract',
+        controllerGraphRel,
+        `cannot parse ${controllerGraphRel}: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  return violations.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function collectViolations(
+  files: string[],
+  maintainedFiles: string[],
+  policy?: MaintainedSourcePolicy,
+): Violation[] {
   const violations: Violation[] = [];
   const seen = new Set<string>();
 
@@ -472,6 +885,16 @@ function collectViolations(files: string[], maintainedFiles: string[]): Violatio
     }
   }
 
+  // Living-architecture guardrails: canonical docs, cognitive graph inventory, companion TTS/inner, and selective thinking contracts.
+  for (const violation of [
+    ...checkCanonicalDocBrokenPaths(ROOT, { policy }),
+    ...checkCognitiveGraphInventoryDrift(ROOT),
+    ...checkCompanionTtsAndInnerContract(ROOT),
+    ...checkSelectiveThinkingContract(ROOT),
+  ]) {
+    add(violations, seen, violation.rule, violation.file, violation.message);
+  }
+
   return violations.sort((a, b) => a.id.localeCompare(b.id));
 }
 
@@ -550,66 +973,77 @@ function writeBaseline(baselinePath: string, violations: Violation[]): void {
   renameSync(tempPath, baselinePath);
 }
 
-const options = parseArgs(process.argv.slice(2));
-const files = gitLsFiles();
-const maintainedPolicy = loadMaintainedSourcePolicy(ROOT);
-const maintainedFiles = files.filter(file => (
-  existsSync(path.join(ROOT, file)) && isMaintainedSourcePath(file, maintainedPolicy)
-));
-const violations = collectViolations(files, maintainedFiles);
+function runCli(): void {
+  const options = parseArgs(process.argv.slice(2));
+  const files = gitLsFiles();
+  const maintainedPolicy = loadMaintainedSourcePolicy(ROOT);
+  const maintainedFiles = files.filter(file => (
+    existsSync(path.join(ROOT, file)) && isMaintainedSourcePath(file, maintainedPolicy)
+  ));
+  const violations = collectViolations(files, maintainedFiles, maintainedPolicy);
 
-if (options.updateBaseline) {
-  writeBaseline(options.baselinePath, violations);
-  console.log(`Wrote architecture baseline: ${repoRelative(options.baselinePath)}`);
-  printSummary('Current violations recorded', violations);
-  process.exit(0);
-}
-
-const baseline = loadBaseline(options.baselinePath);
-const baselineViolations = normalizedViolations(baseline.violations);
-const baselineIds = new Set(baselineViolations.map((violation) => violation.id));
-const currentIds = new Set(violations.map((violation) => violation.id));
-const newViolations = violations.filter((violation) => !baselineIds.has(violation.id));
-const resolvedViolations = baselineViolations.filter((violation) => !currentIds.has(violation.id));
-
-console.log(`Architecture baseline: ${repoRelative(options.baselinePath)}`);
-console.log(`Maintained source policy: ${MAINTAINED_SURFACE_DOCUMENT} (${maintainedFiles.length}/${files.length} tracked files)`);
-printSummary('Current architecture violations', violations);
-if (resolvedViolations.length > 0) {
-  printSummary('Stale baseline violations', resolvedViolations);
-}
-
-if (options.strict && violations.length > 0) {
-  console.error('\nStrict architecture check failed. Existing violations remain.');
-  process.exit(1);
-}
-
-if (newViolations.length > 0) {
-  console.error('\nNew architecture violations:');
-  for (const violation of newViolations.slice(0, 50)) {
-    console.error(`- [${violation.rule}] ${violation.file}: ${violation.message}`);
+  if (options.updateBaseline) {
+    writeBaseline(options.baselinePath, violations);
+    console.log(`Wrote architecture baseline: ${repoRelative(options.baselinePath)}`);
+    printSummary('Current violations recorded', violations);
+    process.exit(0);
   }
-  if (newViolations.length > 50) {
-    console.error(`... ${newViolations.length - 50} more`);
+
+  const baseline = loadBaseline(options.baselinePath);
+  const baselineViolations = normalizedViolations(baseline.violations);
+  const baselineIds = new Set(baselineViolations.map((violation) => violation.id));
+  const currentIds = new Set(violations.map((violation) => violation.id));
+  const newViolations = violations.filter((violation) => !baselineIds.has(violation.id));
+  const resolvedViolations = baselineViolations.filter((violation) => !currentIds.has(violation.id));
+
+  console.log(`Architecture baseline: ${repoRelative(options.baselinePath)}`);
+  console.log(`Maintained source policy: ${MAINTAINED_SURFACE_DOCUMENT} (${maintainedFiles.length}/${files.length} tracked files)`);
+  printSummary('Current architecture violations', violations);
+  if (resolvedViolations.length > 0) {
+    printSummary('Stale baseline violations', resolvedViolations);
   }
-  console.error('\nFix the drift or intentionally refresh the baseline with: pnpm check:architecture:update-baseline');
-  process.exit(1);
+
+  if (options.strict && violations.length > 0) {
+    console.error('\nStrict architecture check failed. Existing violations remain.');
+    for (const violation of violations.slice(0, 50)) {
+      console.error(`- [${violation.rule}] ${violation.file}: ${violation.message}`);
+    }
+    process.exit(1);
+  }
+
+  if (newViolations.length > 0) {
+    console.error('\nNew architecture violations:');
+    for (const violation of newViolations.slice(0, 50)) {
+      console.error(`- [${violation.rule}] ${violation.file}: ${violation.message}`);
+    }
+    if (newViolations.length > 50) {
+      console.error(`... ${newViolations.length - 50} more`);
+    }
+    console.error('\nFix the drift or intentionally refresh the baseline with: pnpm check:architecture:update-baseline');
+    process.exit(1);
+  }
+
+  if (options.failOnStaleBaseline && resolvedViolations.length > 0) {
+    console.error('\nArchitecture baseline is stale: current cleanup resolved violations that remain in the baseline.');
+    for (const violation of resolvedViolations.slice(0, 50)) {
+      console.error(`- [${violation.rule}] ${violation.file}: ${violation.message}`);
+    }
+    if (resolvedViolations.length > 50) {
+      console.error(`... ${resolvedViolations.length - 50} more`);
+    }
+    console.error('\nRefresh the baseline after intentional cleanup with: pnpm check:architecture:update-baseline');
+    process.exit(1);
+  }
+
+  if (resolvedViolations.length > 0) {
+    console.log('\nArchitecture guardrail passed: no new drift beyond baseline. Stale baseline entries were detected.');
+  } else {
+    console.log('\nArchitecture guardrail passed: no new or stale drift beyond baseline.');
+  }
 }
 
-if (options.failOnStaleBaseline && resolvedViolations.length > 0) {
-  console.error('\nArchitecture baseline is stale: current cleanup resolved violations that remain in the baseline.');
-  for (const violation of resolvedViolations.slice(0, 50)) {
-    console.error(`- [${violation.rule}] ${violation.file}: ${violation.message}`);
-  }
-  if (resolvedViolations.length > 50) {
-    console.error(`... ${resolvedViolations.length - 50} more`);
-  }
-  console.error('\nRefresh the baseline after intentional cleanup with: pnpm check:architecture:update-baseline');
-  process.exit(1);
-}
-
-if (resolvedViolations.length > 0) {
-  console.log('\nArchitecture guardrail passed: no new drift beyond baseline. Stale baseline entries were detected.');
-} else {
-  console.log('\nArchitecture guardrail passed: no new or stale drift beyond baseline.');
+const isDirectRun = process.argv[1] !== undefined
+  && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectRun) {
+  runCli();
 }

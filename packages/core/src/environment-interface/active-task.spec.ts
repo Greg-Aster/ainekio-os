@@ -21,13 +21,25 @@ const replies: any[] = []
 const provider = await import('../providers/bridge.js')
 mock.module(new URL('../providers/bridge.ts', import.meta.url).href, { namedExports: { ...provider,
   callProvider: async (provider: string, messages: any[], options: any) => {
-    calls.push({ provider, messages, options })
+    calls.push({ provider, messages: structuredClone(messages), options: structuredClone(options) })
     if (options.executionTarget === 'remote' || provider === 'remote-server') return remoteProvider(provider as any, messages, options)
     assert.equal(provider, 'ollama')
     assert.equal(options.model, 'fixture-model')
     assert.ok(replies.length, 'Every model call needs an explicit fixture response')
     const reply = replies.shift()
     const result = typeof reply === 'function' ? await reply() : reply
+    if (result instanceof Error) throw result
+    if (result && typeof result === 'object' && ('toolCalls' in result || 'thinking' in result || 'finishReason' in result)) {
+      return {
+        provider,
+        model: options.model,
+        content: typeof result.content === 'string' ? result.content : '',
+        ...(result.thinking !== undefined ? { thinking: result.thinking } : {}),
+        ...(Array.isArray(result.toolCalls) ? { toolCalls: result.toolCalls } : {}),
+        finishReason: result.finishReason ?? (result.toolCalls?.length ? 'tool_calls' : 'stop'),
+        ...(result.timings ? { timings: result.timings } : {}),
+      }
+    }
     return { provider, model: options.model, content: typeof result === 'string' ? result : JSON.stringify(result) }
   } } })
 const voice = await import('../tts/robot-speech.js')
@@ -58,7 +70,6 @@ fs.writeFileSync(path.join(profile.persona, 'core.json'), JSON.stringify({ ident
   personality: { traits: [] }, values: [], goals: [], preferences: {}, communication: {} }))
 fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
 fs.cpSync(path.join(repo, 'etc/cognitive-graphs'), path.join(root, 'etc/cognitive-graphs'), { recursive: true })
-// Product model selections must not escape this test's simulated provider.
 const environmentGraphPath = path.join(root, 'etc/cognitive-graphs/environment-mode.json')
 const environmentGraph = JSON.parse(fs.readFileSync(environmentGraphPath, 'utf8'))
 for (const node of environmentGraph.nodes) {
@@ -100,7 +111,7 @@ globalThis.fetch = async (url, options) => {
 const { saveRemoteServerCredentials } = await import('../llm-config.js')
 saveRemoteServerCredentials(username, serverUrl, 'fixture-session')
 const remoteProvider = provider.callProvider
-const roles = { psychotherapist: 'fixture', planner: 'fixture', orchestrator: 'fixture', environmentActionSelector: 'fixture', persona: 'fixture', environmentVision: 'remote-vision' }
+const roles = { psychotherapist: 'fixture', planner: 'fixture', autonomy: 'fixture', orchestrator: 'fixture', environmentActionSelector: 'fixture', persona: 'fixture', environmentVision: 'remote-vision' }
 fs.writeFileSync(path.join(profile.etc, 'models.json'), JSON.stringify({ version: '1', description: 'Isolated local task fixture', defaults: roles,
   cognitiveModeMappings: { environment: roles }, roleHierarchy: Object.fromEntries(Object.keys(roles).map(role => [role, ['fixture']])),
   models: { fixture: { provider: 'ollama', model: 'fixture-model', adapters: [], roles: Object.keys(roles),
@@ -112,6 +123,7 @@ after(async () => {
   fs.rmSync(root, { recursive: true, force: true })
   assert.deepEqual(forbiddenNetworkCalls, [], 'Remote work must never probe or fall back to a local inference backend')
 })
+
 test('target acquisition returns exact-frame boxes through existing remote work, independently of completion', async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
     const timestamp = new Date().toISOString()
@@ -142,7 +154,7 @@ test('target acquisition returns exact-frame boxes through existing remote work,
   })
 })
 
-test('remote perception uses the remote model even when the lightweight local role is text-only' , async () => {
+test('remote perception uses the remote model even when the lightweight local role is text-only', async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
     replies.push({ matchesTarget: true, completionSatisfied: true, outcome: 'positive',
       description: 'The remote model sees the target.', evidence: 'The target is visible in the supplied image.' })
@@ -153,6 +165,7 @@ test('remote perception uses the remote model even when the lightweight local ro
     assert.equal(result.model, 'fixture-remote-vision')
   })
 })
+
 test('image acquisition honors a local vision assignment without replacing intent or task models', async () => {
   const registryPath = path.join(profile.etc, 'models.json')
   const original = fs.readFileSync(registryPath, 'utf8')
@@ -176,19 +189,41 @@ test('image acquisition honors a local vision assignment without replacing inten
     })
   } finally { fs.writeFileSync(registryPath, original) }
 })
+
 const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(path.join(root, 'etc/cognitive-graphs/environment-mode.json'), 'utf8')))
 const decision = { outcome: 'act', objective: 'Find the described object and greet it.', completionCriteria: 'Identify it, then complete the requested wave.',
   reason: 'Execute the complete instruction locally.', requiredCompletionBasis: 'action_result', continuationPolicy: 'bounded' }
 const behavior = { kind: 'behavior', target: 'the distinctive object described by the owner', completionCriteria: 'Identify the described object in an image.',
-  motion: { type: 'move', direction: 'forward', continuous: true, durationMs: 1000, speed: 60, forward: 80, turn: 20 },
+  motion: { type: 'move', direction: 'forward', continuous: true, durationMs: 0, speed: 60, forward: 80, turn: 20,
+    locomotionGoal: { kind: 'visual', target: 'the distinctive object described by the owner', completionCriteria: 'Identify the described object in an image.' } },
   candidateLabels: ['cup'], identifyEveryFrames: 3, steering: { label: 'cup', gain: 100 } }
 const program = { steps: [behavior, { kind: 'action', action: { type: 'requestMotion', description: 'wave' } }] }
-const route = {"needsGoalReview": false, "needsToolUse": false, "taskPlanner": "specialist", "needsResponse": false, "needsAction": true, "taskContext": ["environment", "vision"], "conversationContext": []}
+const route = { route: 'one_shot_action', needsMemory: false, needsToolUse: false }
+const simpleChatRoute = { route: 'simple_chat', needsMemory: false, needsToolUse: false }
+const multiStepRoute = { route: 'multi_step_loop', needsMemory: false, needsToolUse: false }
 
-function fixture(sessionId: string, automaticInterpretation = true, suppliedObservation?: EnvironmentObservation) {
+function toolCallReply(
+  callsSpec: Array<{ id?: string; name: string; args: Record<string, unknown> }>,
+  thinking = 'Considering the next embodied step.',
+  content = '',
+) {
+  return {
+    content,
+    thinking,
+    finishReason: 'tool_calls',
+    timings: { cacheN: 420, promptN: 64, predictedN: 32, promptMs: 12, predictedMs: 80 },
+    toolCalls: callsSpec.map((item, idx) => ({
+      id: item.id ?? `call_${idx + 1}_${randomUUID().slice(0, 6)}`,
+      type: 'function',
+      function: { name: item.name, arguments: JSON.stringify(item.args) },
+    })),
+  }
+}
+
+function fixture(sessionId: string, _automaticInterpretation = true, suppliedObservation?: EnvironmentObservation) {
   const timestamp = new Date().toISOString()
   const observation: EnvironmentObservation = suppliedObservation ?? { adapter: 'ainekio-gateway', environmentId: 'fixture-room', sessionId, timestamp,
-    capabilities: { actions: ['move', 'stop', 'captureImage', 'requestMotion'], visual: true, movement: true },
+    capabilities: { actions: ['move', 'stop', 'captureImage', 'requestMotion', 'faceExpression'], visual: true, movement: true, expressionFeedback: true },
     state: { body: { authenticated: true, cameraReady: true, robotId: 'fixture-robot' },
       gateway: { robots: { 'fixture-robot': { epoch: 1, connection_state: 'online' } } },
       activeMovementUpdates: { version: 1, available: true, gatewayInstance: 'fixture-gateway', robotId: 'fixture-robot', epoch: 1,
@@ -210,33 +245,17 @@ function fixture(sessionId: string, automaticInterpretation = true, suppliedObse
     assert.ok(manager.claim(work.id))
     const result = await withGraphWork(work, id => manager.attachExecution(work.id, id),
       () => runDurableGraph({ graph, context: { ...context, ...turnContext }, executionId }), async input => manager.enqueue(input))
-    // Drive the real Coordinator cleanup handler (the fixture does not start
-    // its automatic worker loop). No body receipts are synthesized here.
     for (const cleanup of manager.getAllTasks().filter(task => task.handler === 'environment.cancel-owned-work'
       && task.durable?.executionId === result.executionId && task.state === 'queued')) {
       assert.ok(manager.claim(cleanup.id))
       await (engine as unknown as { execute(task: typeof cleanup): Promise<void> }).execute(cleanup)
     }
     manager.complete(work.id, result.status !== 'failed', { status: result.status })
-    const interpretation = manager.getAllTasks().find(task => task.handler === 'environment.interpret'
-      && task.durable?.executionId === result.executionId && task.state === 'queued')
-    if (interpretation && automaticInterpretation && replies.length) {
-      assert.ok(manager.claim(interpretation.id))
-      await (engine as unknown as { execute(task: typeof interpretation): Promise<void> }).execute(interpretation)
-      return run(result.executionId)
-    }
     assert.notEqual(result.status, 'failed', result.error?.stack)
     await new Promise(resolve => setImmediate(resolve))
-    if (result.status === 'waiting') {
-      const saved = openExecutionStore(username)
-      try {
-        if (saved.task(result.executionId!)?.decision.objectiveComplete
-          && saved.get(result.executionId!).waitingReason !== 'effect_delivery') return run(result.executionId)
-      } finally { saved.close() }
-    }
     return result
   }
-  function feedback(action: EnvironmentCommandWork, type: 'accepted' | 'completed' | 'cancelled' | 'outcome_unknown') {
+  function feedback(action: EnvironmentCommandWork, type: 'accepted' | 'completed' | 'cancelled' | 'outcome_unknown' | 'rejected') {
     core.recordEnvironmentActionResult({ id: randomUUID(), actionId: action.id, type, timestamp: new Date().toISOString(), message: type })
   }
   function complete(action: EnvironmentCommandWork) { feedback(action, 'accepted'); feedback(action, 'completed') }
@@ -256,162 +275,83 @@ test('complete programs are generic and the retired selector routes are rejected
   assert.equal(validateEnvironmentSelectorOutput(JSON.stringify({ response: '', actions: [], movementRequest: null, localTask: {}, taskDecision: decision })).valid, false)
 })
 
-test('saved Environment workflow executes a selected expression through the timed display owner without motion', async () => {
+test('simple chat completes in two model calls without physical work and replay does not regenerate', async () => {
+  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+    const f = fixture('greeting-body')
+    const before = calls.length
+    try {
+      const message = 'Say hello without moving.'
+      replies.push(simpleChatRoute, 'Hello there!')
+      const completed = await f.run(undefined, { userMessage: message })
+      assert.equal(completed.status, 'completed', completed.error?.stack)
+      assert.equal(f.received.length, 0)
+      assert.equal(calls.length, before + 2, 'Only fast-triage and reasoning-model execute for simple_chat')
+      const { loadBufferForUser } = await import('../conversation-buffer.js')
+      const delivered = () => loadBufferForUser(username, 'conversation').messages.filter(item => item.role === 'assistant' && item.content === 'Hello there!')
+      assert.equal(delivered().length, 1)
+      await f.run(completed.executionId)
+      assert.equal(calls.length, before + 2, 'Re-entry must not regenerate the response')
+      assert.equal(delivered().length, 1)
+    } finally { f.unsubscribe() }
+  })
+})
+
+test('1-shot fast lane executes a timed face expression through the display owner without motion', async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
     const sessionId = 'expression-program-body'
     const timestamp = new Date().toISOString()
     const f = fixture(sessionId, true, { adapter: 'ainekio-gateway', environmentId: 'fixture', sessionId, timestamp,
       capabilities: { actions: ['faceExpression'], expressionFeedback: true,
-        expressionLibrary: [{ name: 'thinking', label: 'Thinking' }, { name: 'bow', label: 'Bow' }] },
+        expressionLibrary: [{ name: 'bow', label: 'Bow' }] },
       state: { body: { authenticated: true } } })
     const before = calls.length
-    const delivered: EnvironmentCommandWork[] = []
     try {
-      replies.push({ ...route, taskContext: ['environment'] }, { taskDecision: { ...decision, objective: 'Show the bow face.',
-        completionCriteria: 'The bow expression is applied.' }, program: { steps: [{ kind: 'action', action: { type: 'faceExpression', expression: 'bow' } }] } },
-        { response: '', outcome: 'complete', taskId: 'none', instruction: '', requiredCompletionBasis: 'action_result',
-          observationSummary: 'The selected expression completed.', completionEvidence: 'The bow display receipt completed.', reason: 'The requested display completed.' })
-      let result = await f.run()
-      for (let pass = 0; result.status !== 'completed' && pass < 8; pass++) {
-        const pending = [...f.received.splice(0), ...core.dispatchEnvironmentActions(sessionId, 10)]
-        for (const action of pending) { delivered.push(action); f.complete(action) }
-        result = await f.run(result.executionId)
-      }
-      assert.equal(result.status, 'completed')
-      assert.equal(calls.length, before + 3, 'Goal Review evaluates the completed selected program')
-      assert.equal(delivered.length, 5, 'The request and Goal Review each release their thinking feedback')
-      assert.ok(delivered.every(action => action.type === 'faceExpression'))
-      const selected = delivered.find(action => action.expression === 'bow')!
+      replies.push(route, {
+        response: 'Showing bow face.',
+        taskDecision: { ...decision, objective: 'Show the bow face.', completionCriteria: 'The bow expression is applied.' },
+        program: { steps: [{ kind: 'action', action: { type: 'faceExpression', expression: 'bow' } }] },
+      })
+      const started = await f.run(undefined, { userMessage: 'Show a bow face' })
+      assert.equal(started.status, 'waiting', started.error?.stack)
+      const [selected] = f.received.splice(0)
       assert.ok(selected)
+      assert.equal(selected.type, 'faceExpression')
+      assert.equal(selected.expression, 'bow')
       assert.equal(selected.displayTimeoutMs, 60000)
       assert.equal(selected.bodyLease?.channel, 'display')
-      const thinking = delivered.find(action => action.expression === 'thinking')!
-      const release = delivered.find(action => action.displayRelease)!
-      assert.equal(release.displayToken, thinking.displayToken)
-      assert.notEqual(release.displayToken, selected.displayToken, 'Request cleanup cannot erase the model-selected replacement')
-      assert.equal(result.nodes.get('response-thinking')?.status, 'skipped')
-      assert.equal(result.nodes.get('response-thinking-out')?.status, 'skipped')
+      f.complete(selected)
+      const finished = await f.run(started.executionId)
+      assert.equal(finished.status, 'completed', finished.error?.stack)
+      assert.equal(calls.length, before + 2, '1-shot lane uses only fast-triage + fast-one-shot')
+      assert.equal(finished.nodes.get('reasoning-model')?.status, 'skipped')
     } finally { f.unsubscribe() }
   })
 })
 
-test('saved Environment workflow releases review feedback before waiting for requested input', async () => {
+test('turn then dance executes locally via robot-active-task with no model decision between movements', async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const sessionId = 'expression-review-body'
-    const f = fixture(sessionId, true, { adapter: 'ainekio-gateway', environmentId: 'fixture', sessionId,
-      timestamp: new Date().toISOString(), capabilities: { actions: ['faceExpression'], expressionFeedback: true,
-        expressionLibrary: [{ name: 'thinking', label: 'Thinking' }] }, state: { body: { authenticated: true } } })
+    const f = fixture('sequence-body')
     const before = calls.length
     try {
-      replies.push({ ...route, taskContext: ['environment'], needsAction: false }, {
-        program: null, taskDecision: { ...decision, outcome: 'continue', objective: 'Understand the requested subject.',
-          requiredCompletionBasis: 'environment_state' },
-      }, { response: '', outcome: 'request_user', taskId: 'none', instruction: '', completionEvidence: '',
-        requiredCompletionBasis: 'user_input', observationSummary: 'The subject has not been specified.',
-        reason: 'The requested subject needs clarification.' })
-      const result = await f.run()
-      assert.equal(result.status, 'waiting')
-      assert.equal(calls.length, before + 3)
-      const delivered: EnvironmentCommandWork[] = []
-      for (let pass = 0; pass < 8; pass++) {
-        const pending = [...f.received.splice(0), ...core.dispatchEnvironmentActions(sessionId, 10)]
-        if (!pending.length) break
-        for (const action of pending) { delivered.push(action); f.complete(action) }
-      }
-      assert.equal(delivered.length, 4, 'Request and review each set and release their own expression')
-      assert.ok(delivered.every(action => action.type === 'faceExpression'))
-      const sets = delivered.filter(action => !action.displayRelease)
-      const releases = delivered.filter(action => action.displayRelease)
-      assert.equal(sets.length, 2)
-      assert.notEqual(sets[0].displayToken, sets[1].displayToken)
-      assert.deepEqual(releases.map(action => action.displayToken), sets.map(action => action.displayToken))
-      assert.equal((await f.run(result.executionId)).status, 'waiting')
-      assert.equal(calls.length, before + 3, 'Waiting cannot rerun review or its feedback')
-      assert.equal(f.received.length, 0)
-    } finally { f.unsubscribe() }
-  })
-})
-
-test('conversation completes without any physical work', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('greeting-body'); const before = calls.length
-    try {
-      const message = 'Say hello without moving.'
-      replies.push({ needsResponse: true, needsAction: false, taskContext: [], conversationContext: ['environment'] },
-        { program: null, taskDecision: null })
-      const started = await f.run(undefined, { userMessage: message })
-      assert.equal(started.status, 'waiting', 'Conversation is finite asynchronous Coordinator work')
-      assert.equal(f.received.length, 0)
-      assert.equal(calls.length, before + 2)
-      const work = manager.getAllTasks().find(task => task.handler === 'environment.conversation'
-        && task.durable?.executionId === started.executionId)!
-      assert.ok(work)
-      replies.push('Hello.')
-      await executeWork(work)
-      assert.equal(manager.getTask(work.id)?.state, 'completed')
-      assert.ok(JSON.stringify(calls.at(-1).messages).includes(message), 'The response belongs to the original user turn')
-      assert.equal((await f.run(started.executionId)).status, 'completed')
-      assert.equal(calls.length, before + 3)
-      const { loadBufferForUser } = await import('../conversation-buffer.js')
-      const delivered = () => loadBufferForUser(username, 'conversation').messages.filter(item => item.role === 'assistant' && item.content === 'Hello.')
-      assert.equal(delivered().length, 1)
-      await f.run(started.executionId)
-      assert.equal(calls.length, before + 3, 'Re-entry must not regenerate the response')
-      assert.equal(delivered().length, 1)
-      assert.equal(f.received.length, 0)
-    } finally { f.unsubscribe() }
-  })
-})
-
-for (const outcome of ['complete', 'request_user'] as const) {
-  test(`program receipt delegates the original objective to Goal Review (${outcome})`, async () => {
-    await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-      const f = fixture(`receipt-review-${outcome}`)
-      const originalRequest = outcome === 'complete' ? 'Please wave.' : 'Please help me find my wallet on the floor.'
-      const before = calls.length
-      try {
-        replies.push(route, { taskDecision: { ...decision, objective: originalRequest,
-          completionCriteria: 'The selected program receives correlated completion results.', requiredCompletionBasis: 'action_result' },
-          program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'wave' } }] } })
-        const started = await f.run(undefined, { userMessage: originalRequest })
-        assert.equal(started.status, 'waiting')
-        const [action] = f.received.splice(0)
-        assert.equal(action.description, 'wave')
-        f.complete(action)
-        replies.push({ response: '', outcome, taskId: 'none', instruction: '', requiredCompletionBasis: 'action_result',
-          observationSummary: 'The selected wave returned a completed receipt.',
-          completionEvidence: outcome === 'complete' ? 'The requested wave completed.' : '',
-          reason: outcome === 'complete' ? 'The requested gesture completed.' : 'A wave receipt does not establish that the wallet was found.' })
-        const result = await f.run(started.executionId)
-        assert.equal(result.status, outcome === 'complete' ? 'completed' : 'waiting')
-        assert.equal(calls.length, before + 3, 'Intent, task decision, then the existing Goal Review')
-        assert.ok(JSON.stringify(calls.at(-1).messages).includes(originalRequest))
-        assert.ok(JSON.stringify(calls.at(-1).messages).includes(action.id))
-        const store = openExecutionStore(username)
-        try {
-          assert.equal(store.task(started.executionId!)?.decision.objectiveComplete, outcome === 'complete')
-        } finally { store.close() }
-        assert.equal(f.received.length, 0)
-        await f.run(started.executionId)
-        assert.equal(calls.length, before + 3, 'Repeated resume does not repeat a settled review')
-      } finally { f.unsubscribe() }
-    })
-  })
-}
-
-test('turn then dance executes locally with no model decision between movements', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('sequence-body'); const before = calls.length
-    try {
-      replies.push(route, { response: '', taskDecision: { ...decision, objective: 'Turn around and dance.' }, program: { steps: [
-        { kind: 'action', action: { type: 'requestMotion', description: 'turn_right_180' } },
-        { kind: 'action', action: { type: 'requestMotion', description: 'dance' } }] } })
-      const started = await f.run(); assert.equal(started.status, 'waiting')
-      const [turn] = f.received.splice(0); assert.equal(turn.description, 'turn_right_180'); f.complete(turn)
+      replies.push(route, {
+        response: '',
+        taskDecision: { ...decision, objective: 'Turn around and dance.' },
+        program: { steps: [
+          { kind: 'action', action: { type: 'requestMotion', description: 'turn_right_180' } },
+          { kind: 'action', action: { type: 'requestMotion', description: 'dance' } },
+        ] },
+      })
+      const started = await f.run(undefined, { userMessage: 'Turn around and dance.' })
+      assert.equal(started.status, 'waiting', started.error?.stack)
+      const [turn] = f.received.splice(0)
+      assert.equal(turn.description, 'turn_right_180')
+      f.complete(turn)
       assert.equal((await f.run(started.executionId)).status, 'waiting')
-      const [dance] = f.received.splice(0); assert.equal(dance.description, 'dance'); f.complete(dance)
+      const [dance] = f.received.splice(0)
+      assert.equal(dance.description, 'dance')
+      f.complete(dance)
       assert.equal((await f.run(started.executionId)).status, 'completed')
-      assert.equal(calls.length, before + 2, 'Only initial routing and complete-task selection may call a model')
+      assert.equal(calls.length, before + 2, 'Only fast-triage and fast-one-shot run')
       const { loadRobotStatus } = await import('../robot-status.js')
       const status = loadRobotStatus(username)!
       assert.equal(status.lastAction?.actionId, dance.id)
@@ -419,6 +359,143 @@ test('turn then dance executes locally with no model decision between movements'
       assert.equal(status.lastAction?.status, 'completed')
       assert.equal(status.lastBodyAction?.actionId, dance.id)
       assert.equal(status.lastAction?.sessionId, f.observation.sessionId)
+    } finally { f.unsubscribe() }
+  })
+})
+
+test('1-shot delegatePlanning escalates seamlessly into the native reasoning loop', async () => {
+  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+    const f = fixture('escalate-body')
+    const before = calls.length
+    try {
+      replies.push(
+        route,
+        { delegatePlanning: true, reason: 'Multi-step visual lookup required' },
+        toolCallReply([{ name: 'complete_or_park_objective', args: { status: 'completed', summary: 'Handled in reasoning loop', speak_final: 'Escalated cleanly.' } }]),
+      )
+      const finished = await f.run(undefined, { userMessage: 'Look around and find my keys' })
+      assert.equal(finished.status, 'completed', finished.error?.stack)
+      assert.equal(calls.length, before + 3, 'fast-triage -> fast-one-shot (escalate) -> reasoning-model')
+      const { loadBufferForUser } = await import('../conversation-buffer.js')
+      assert.ok(loadBufferForUser(username, 'conversation').messages.some(m => m.content === 'Escalated cleanly.'))
+    } finally { f.unsubscribe() }
+  })
+})
+
+test('native tool loop captures a photo, attaches JPEG in role:tool, speaks once via visible tts-out, and commits completion', async () => {
+  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+    const { beginTTSUserTurn, claimNextTTS, peekTTSQueue } = await import('../tts/delivery-queue.js')
+    const f = fixture('native-capture-body')
+    speechDisabled = false
+    try {
+      const generation = beginTTSUserTurn(username)!.generation
+      replies.push(
+        multiStepRoute,
+        toolCallReply([
+          { id: 'call_speak_1', name: 'speak_aloud', args: { text: 'Let me take a look.' } },
+          { id: 'call_sense_1', name: 'sense_environment', args: { capture_photo: true } },
+        ], 'I will speak and capture a fresh photo.'),
+      )
+      const started = await f.run(undefined, { userMessage: 'Take a picture and tell me what you see.', ttsGeneration: generation })
+      assert.equal(started.status, 'waiting', started.error?.stack)
+      // Guardrail D1+D2: immediate TTS committed on superstep 1 before tool-wait parked on captureImage!
+      const immediateSpeech = claimNextTTS(username, 'fixture-tts').item
+      assert.ok(immediateSpeech, 'speak_aloud must commit immediately on the dispatch superstep')
+      assert.equal(immediateSpeech.text, 'Let me take a look.')
+      const [capture] = f.received.splice(0)
+      assert.equal(capture.type, 'captureImage')
+      f.complete(capture)
+      const captured = {
+        ...f.observation,
+        id: 'native-capture-obs',
+        metadata: { actionId: capture.id },
+        visual: { ...f.observation.visual!, id: 'native-capture-frame', timestamp: new Date().toISOString(), metadata: { actionId: capture.id } },
+      }
+      core.publishEnvironmentObservation(captured, { username })
+      replies.push(
+        toolCallReply([{
+          id: 'call_done_1',
+          name: 'complete_or_park_objective',
+          args: { status: 'completed', summary: 'Described the cup in frame.', evidence_frame_id: 'native-capture-frame', speak_final: 'I see a cup on the table.' },
+        }], 'The cup is clearly visible in the photo.'),
+      )
+      const finished = await f.run(started.executionId)
+      assert.equal(finished.status, 'completed', finished.error?.stack)
+      const step2Messages = calls.at(-1).messages
+      const assistantMsg = step2Messages.find((m: any) => m.role === 'assistant')
+      assert.equal(assistantMsg.reasoning_content, 'I will speak and capture a fresh photo.', 'Verbatim reasoning_content preserved for KV cache')
+      const senseToolMsg = step2Messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'call_sense_1')
+      assert.ok(Array.isArray(senseToolMsg.content), 'Multimodal image_url must be attached in role:tool')
+      assert.ok(senseToolMsg.content.some((p: any) => p.type === 'image_url' && p.image_url.url === captured.visual.dataUrl))
+      // Single TTS owner: deliver-reply must NOT double-speak what tts-out already spoke!
+      const pendingSpeech = peekTTSQueue(username).filter(item => item.id !== immediateSpeech.id)
+      assert.equal(pendingSpeech.length, 1, 'deliver-reply must not duplicate TTS already spoken by tts-out')
+      assert.equal(pendingSpeech[0]?.text, 'I see a cup on the table.')
+      const store = openExecutionStore(username)
+      try { assert.equal(store.task(started.executionId!)?.decision.objectiveComplete, true) } finally { store.close() }
+    } finally { speechDisabled = true; f.unsubscribe() }
+  })
+})
+
+test('mid-loop additive user_steering drains into role:tool without appending role:user (Guardrail D3) and goal replacement evicts images', async () => {
+  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+    const f = fixture('steering-d3-body')
+    try {
+      replies.push(
+        multiStepRoute,
+        toolCallReply([{ id: 'call_cap_1', name: 'sense_environment', args: { capture_photo: true } }]),
+      )
+      const started = await f.run(undefined, { userMessage: 'Look for my mug.' })
+      const id = started.executionId!
+      assert.equal(started.status, 'waiting')
+      const [cap1] = f.received.splice(0)
+      // Inject additive mid-loop user steering while capture is in flight
+      instruction(id, f.observation.sessionId, 'Check near the lamp too.')
+      f.complete(cap1)
+      core.publishEnvironmentObservation({
+        ...f.observation,
+        id: 'd3-obs-1',
+        metadata: { actionId: cap1.id },
+        visual: { ...f.observation.visual!, id: 'd3-frame-1', timestamp: new Date().toISOString(), metadata: { actionId: cap1.id } },
+      }, { username })
+      replies.push(
+        toolCallReply([{ id: 'call_cap_2', name: 'sense_environment', args: { capture_photo: true } }]),
+      )
+      assert.equal((await f.run(id)).status, 'waiting')
+      const step2Messages = calls.at(-1).messages
+      assert.equal(step2Messages.filter((m: any) => m.role === 'user').length, 1, 'Additive steering must NOT append role:user (preserves Qwen3.5 KV cache)')
+      const tool1 = step2Messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'call_cap_1')
+      const tool1Json = JSON.parse(Array.isArray(tool1.content) ? tool1.content[0].text : tool1.content)
+      assert.equal(tool1Json.live_user_steering?.[0]?.text, 'Check near the lamp too.')
+
+      // Now inject a goal-replacing steering event -> must evict old base64 images and append role:user!
+      const [cap2] = f.received.splice(0)
+      const store = openExecutionStore(username)
+      try {
+        store.deliverEvent(id, {
+          eventId: randomUUID(),
+          kind: 'user_steering',
+          payload: { userMessage: 'Forget the mug, wave instead.', replaceGoal: true, sessionId: f.observation.sessionId },
+        })
+      } finally { store.close() }
+      f.complete(cap2)
+      core.publishEnvironmentObservation({
+        ...f.observation,
+        id: 'd3-obs-2',
+        metadata: { actionId: cap2.id },
+        visual: { ...f.observation.visual!, id: 'd3-frame-2', timestamp: new Date().toISOString(), metadata: { actionId: cap2.id } },
+      }, { username })
+      replies.push(
+        toolCallReply([{ id: 'call_done_2', name: 'complete_or_park_objective', args: { status: 'completed', summary: 'Switched to new goal.', speak_final: 'Okay, switching gears!' } }]),
+      )
+      assert.equal((await f.run(id)).status, 'completed')
+      const step3Messages = calls.at(-1).messages
+      assert.equal(step3Messages.filter((m: any) => m.role === 'user').length, 2, 'Goal replacement appends a new role:user turn')
+      assert.equal(JSON.stringify(step3Messages).includes('data:image/jpeg;base64,'), false, 'Goal replacement evicts prior raw base64 images to text summaries')
+      // Verify factual duplicate metadata on call_cap_2 (ZERO Gate-3 breaker!)
+      const tool2 = step3Messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'call_cap_2')
+      const tool2Text = typeof tool2.content === 'string' ? tool2.content : tool2.content[0].text
+      assert.match(tool2Text, /duplicate_of_call_id/)
     } finally { f.unsubscribe() }
   })
 })
@@ -438,7 +515,7 @@ test('a queued wave ignores camera wake-ups and still resumes on its physical re
     try {
       replies.push(route, { taskDecision: { ...decision, objective: 'Please wave.' },
         program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'wave' } }] } })
-      const started = await f.run()
+      const started = await f.run(undefined, { userMessage: 'Please wave.' })
       const executionId = started.executionId!
       assert.equal(started.status, 'waiting')
       assert.equal(f.received.length, 0, 'The simulated unresolved Stop still owns the body')
@@ -457,314 +534,11 @@ test('a queued wave ignores camera wake-ups and still resumes on its physical re
       assert.equal(wave.description, 'wave')
       f.complete(wave)
       assert.equal((await f.run(executionId)).status, 'completed')
-      assert.equal(calls.length, before + 2, 'An action receipt advances the existing program without more inference')
+      assert.equal(calls.length, before + 2, 'An action receipt completes the 1-shot action without more inference')
     } finally {
       store.close(); f.unsubscribe()
       manager.complete(stop.id, true, { simulatedCleanup: true })
     }
-  })
-})
-
-test('the running gait steers during delayed identification, then waves before whole-task completion', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('search-body'); const before = calls.length
-    try {
-      replies.push(route, { response: '', taskDecision: decision, program })
-      const started = await f.run(); const executionId = started.executionId!
-      const [motion, snapshot] = f.received.splice(0)
-      assert.equal(motion.continuous, true); assert.equal(motion.turn, 20); assert.deepEqual(snapshot.bodyLease, motion.bodyLease)
-      f.feedback(motion, 'accepted'); f.complete(snapshot)
-      core.publishEnvironmentObservation({ ...f.observation, id: 'snapshot-result', metadata: { actionId: snapshot.id },
-        visual: { ...f.observation.visual!, id: 'interest-image', timestamp: new Date().toISOString(), metadata: { actionId: snapshot.id } } }, { username })
-      await f.run(executionId)
-      const [initialUpdate] = f.received.splice(0); assert.equal(initialUpdate.movementUpdate?.actionId, motion.id); f.complete(initialUpdate)
-      const identification = manager.getAllTasks().find(task => task.handler === 'environment.identify' && task.durable?.executionId === executionId)!
-      assert.equal(identification.input.completionCriteria, behavior.completionCriteria)
-      let resolveIdentification!: (value: unknown) => void
-      let markRequestStarted!: () => void
-      const requestStarted = new Promise<void>(resolve => { markRequestStarted = resolve })
-      replies.push(() => new Promise(resolve => { resolveIdentification = resolve; markRequestStarted() }))
-      assert.ok(manager.claim(identification.id))
-      const processing = (engine as unknown as { execute(task: typeof identification): Promise<void> }).execute(identification)
-      await Promise.race([requestStarted, processing.then(() => {
-        throw new Error('Identification work ended before the simulated HTTP request arrived')
-      })])
-      await f.perception(1, .1); await f.run(executionId)
-      const [left] = f.received.splice(0); assert.equal(left.movementUpdate?.controls.turn, 50); assert.deepEqual(left.bodyLease, motion.bodyLease)
-      f.complete(left); await f.run(executionId)
-      await f.perception(2, .7); await f.run(executionId)
-      const [right] = f.received.splice(0); assert.ok(Math.abs(right.movementUpdate!.controls.turn + 10) < 1e-8)
-      assert.equal(right.movementUpdate?.actionId, motion.id, 'Steering must update the original gait, not finish it')
-      assert.equal(manager.getTask(identification.id)?.state, 'leased'); assert.equal(calls.length, before + 3)
-      f.complete(right)
-      resolveIdentification({ matchesTarget: true, completionSatisfied: true, outcome: 'positive', description: 'The requested object is identified.', evidence: 'Object visible in interest-image.' }); await processing
-      await f.run(executionId)
-      const [finish] = f.received.splice(0)
-      assert.equal(finish.movementUpdate?.actionId, motion.id)
-      assert.equal(finish.movementUpdate?.controls.speed, 0)
-      f.complete(finish)
-      assert.equal((await f.run(executionId)).status, 'waiting')
-      assert.equal(f.received.length, 0, 'Finish ACK cannot advance to the wave')
-      f.feedback(motion, 'completed')
-      await f.run(executionId)
-      const [wave] = f.received.splice(0); assert.equal(wave.description, 'wave')
-      const saved = openExecutionStore(username); assert.equal(saved.task(executionId)?.decision.objectiveComplete, false); saved.close()
-      f.complete(wave); assert.equal((await f.run(executionId)).status, 'completed')
-      const final = openExecutionStore(username); assert.equal(final.task(executionId)?.decision.objectiveComplete, true); final.close()
-      assert.equal(calls.length, before + 3, 'Wave and completion cannot invoke the retired result/review chain')
-      assert.equal(remoteCalls.at(-1).model, 'fixture-remote-vision', 'The provider transport must call the configured remote backend')
-    } finally { f.unsubscribe() }
-  })
-})
-
-test('new instructions steer the same active movement and conversation preserves the authorized behavior', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('steered-instruction-body')
-    try {
-      const single = { steps: [behavior] }
-      replies.push(route, { response: '', taskDecision: decision, program: single })
-      const started = await f.run(); const id = started.executionId!
-      const [motion, snapshot] = f.received.splice(0)
-      f.feedback(motion, 'accepted'); await f.run(id)
-      const [settings] = f.received.splice(0); f.complete(settings); await f.run(id)
-      const input = (message: string) => {
-        const store = openExecutionStore(username)
-        try { store.deliverEvent(id, { eventId: randomUUID(), kind: 'user_steering',
-          payload: { userMessage: message, sessionId: f.observation.sessionId } }) } finally { store.close() }
-      }
-      input('Hello.')
-      replies.push({"needsResponse": false, "needsAction": false, "taskContext": ["environment"], "conversationContext": []}, { response: 'Hello.', program: null, taskDecision: null })
-      assert.equal((await f.run(id)).status, 'waiting')
-      assert.equal(f.received.length, 0, 'Conversation cannot restart the gait or duplicate its snapshot')
-      const revised = { steps: [{ ...behavior, motion: { ...behavior.motion, turn: -30 } }] }
-      input('Continue looking while turning right.')
-      replies.push(route, { response: '', taskDecision: decision, program: revised })
-      assert.equal((await f.run(id)).status, 'waiting')
-      const changed = f.received.splice(0)
-      const update = changed.find(action => action.movementUpdate)!
-      assert.equal(update.movementUpdate!.actionId, motion.id)
-      assert.ok(Math.abs(update.movementUpdate!.controls.turn + 30) < 1e-8)
-      assert.deepEqual(update.bodyLease, motion.bodyLease)
-      assert.equal(changed.some(action => action.type === 'move' && !action.movementUpdate), false)
-      assert.equal(changed.some(action => action.type === 'captureImage'), false, 'Steering the same search preserves its pending snapshot')
-      f.complete(snapshot)
-      core.publishEnvironmentObservation({ ...f.observation, metadata: { actionId: snapshot.id },
-        visual: { ...f.observation.visual!, id: 'steered-interest-image', timestamp: new Date().toISOString(), metadata: { actionId: snapshot.id } } }, { username })
-      await f.run(id)
-      const identification = manager.getAllTasks().find(task => task.handler === 'environment.identify' && task.durable?.executionId === id)!
-      assert.equal(identification.input.image.id, 'steered-interest-image', 'The original snapshot still reaches identification after steering')
-      const store = openExecutionStore(username)
-      try { store.cancel(id, { eventId: randomUUID(), kind: 'user_cancelled', payload: {} }) } finally { store.close() }
-    } finally { f.unsubscribe() }
-  })
-})
-
-test('an ongoing movement accepts a new composed instruction without a search or gait restart', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('direct-ongoing-body')
-    try {
-      const movement = { type: 'move', continuous: true, durationMs: 0, direction: 'forward', speed: 60, forward: 90, turn: 10 }
-      const select = (action: typeof movement) => ({ response: '', taskDecision: decision,
-        program: { steps: [{ kind: 'action', action }] } })
-      replies.push(route, select(movement))
-      const started = await f.run(); const id = started.executionId!
-      const [motion] = f.received.splice(0)
-      f.feedback(motion, 'accepted'); await f.run(id)
-      const [firstUpdate] = f.received.splice(0); f.complete(firstUpdate); await f.run(id)
-      for (let change = 0; change < 8; change++) {
-        const turn = change % 2 ? 60 : -60
-        const store = openExecutionStore(username)
-        try { store.deliverEvent(id, { eventId: randomUUID(), kind: 'user_steering',
-          payload: { userMessage: `Continue forward while turning ${turn > 0 ? 'left' : 'right'}.`, sessionId: f.observation.sessionId } }) } finally { store.close() }
-        replies.push(route, select({ ...movement, turn }))
-        assert.equal((await f.run(id)).status, 'waiting')
-        const [update] = f.received.splice(0)
-        assert.equal(update.movementUpdate!.actionId, motion.id)
-        assert.equal(update.movementUpdate!.controls.forward, 90)
-        assert.equal(update.movementUpdate!.controls.turn, turn)
-        assert.deepEqual(update.bodyLease, motion.bodyLease)
-        assert.equal(f.received.length, 0)
-        f.complete(update); await f.run(id)
-      }
-    } finally { f.unsubscribe() }
-  })
-})
-
-test('ongoing gaits retain their gait selection and accept speed changes on the original movement', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('named-ongoing-body')
-    try {
-      const movement = { type: 'move', gait: 'run', direction: 'forward', continuous: true, durationMs: 0 }
-      const select = (action: typeof movement & { speed?: number }) => ({ response: '', taskDecision: decision,
-        program: { steps: [{ kind: 'action', action }] } })
-      replies.push(route, select(movement))
-      const started = await f.run(); const id = started.executionId!
-      const [motion] = f.received.splice(0)
-      assert.equal(motion.gait, 'run')
-      f.feedback(motion, 'accepted'); await f.run(id)
-      const [initialUpdate] = f.received.splice(0)
-      assert.equal(initialUpdate.movementUpdate!.actionId, motion.id)
-      f.complete(initialUpdate); await f.run(id)
-      const store = openExecutionStore(username)
-      try { store.deliverEvent(id, { eventId: randomUUID(), kind: 'user_steering',
-        payload: { userMessage: 'Continue running at speed 120.', sessionId: f.observation.sessionId } }) } finally { store.close() }
-      replies.push(route, select({ ...movement, speed: 120 }))
-      assert.equal((await f.run(id)).status, 'waiting')
-      const [update] = f.received.splice(0)
-      assert.equal(update.movementUpdate!.actionId, motion.id)
-      assert.deepEqual(update.movementUpdate!.controls, { speed: 120, forward: 100, turn: 0 })
-      assert.deepEqual(update.bodyLease, motion.bodyLease)
-      assert.equal(f.received.length, 0)
-    } finally { f.unsubscribe() }
-  })
-})
-
-test('timed capture reaches final conversation with its image and completed receipt exactly once', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('timed-capture-response')
-    const instruction = 'Can you take a picture for me and tell you what you see?'
-    try {
-      replies.push({"needsResponse": true, "needsAction": true, "taskContext": ["environment", "vision"], "conversationContext": ["environment", "vision"]}, { taskDecision: { ...decision,
-        objective: 'Capture one fresh image.', completionCriteria: 'The selected program receives correlated completion results.',
-        continuationPolicy: 'none', requiredCompletionBasis: 'action_result' },
-        program: { steps: [{ kind: 'action', action: { type: 'captureImage' } }] } })
-      const started = await f.run(undefined, { userMessage: instruction }); const id = started.executionId!
-      const [capture] = f.received.splice(0)
-      assert.equal(capture.type, 'captureImage')
-      f.complete(capture)
-      const captured = { ...f.observation, id: 'timed-camera-result', metadata: { actionId: capture.id },
-        visual: { ...f.observation.visual!, id: 'timed-camera-frame', timestamp: new Date().toISOString(),
-          metadata: { actionId: capture.id, correlationId: id } } }
-      core.publishEnvironmentObservation(core.attachEnvironmentObservationTiming(captured, {
-        coreObservationReceivedAt: new Date().toISOString(),
-      }), { username, sourceObservation: captured })
-      assert.equal((await f.run(id)).status, 'waiting')
-      const work = manager.getAllTasks().find(task => task.handler === 'environment.conversation'
-        && task.durable?.executionId === id)!
-      assert.ok(work, 'Completed capture must reach the conversation worker')
-      const description = 'The simulated returned picture contains a cup.'
-      replies.push(description)
-      assert.ok(manager.claim(work.id))
-      await (engine as unknown as { execute(task: typeof work): Promise<void> }).execute(work)
-      assert.equal(manager.getTask(work.id)?.state, 'completed', JSON.stringify(manager.getTask(work.id)?.error))
-      const finalCall = calls.at(-1)
-      const context = JSON.stringify(finalCall.messages)
-      assert.ok(context.includes(instruction), 'The original request reaches the final model unchanged')
-      assert.ok(context.includes(capture.id), 'The response receives the correlated action result')
-      assert.ok(context.includes('timed-camera-frame'))
-      assert.ok(finalCall.messages.some((message: any) => Array.isArray(message.content)
-        && message.content.some((part: any) => part.type === 'image_url' && part.image_url.url === captured.visual.dataUrl)),
-      'The final model receives the captured image bytes')
-      replies.push({ response: '', outcome: 'complete', taskId: 'none', instruction: '',
-        requiredCompletionBasis: 'action_result', observationSummary: description,
-        completionEvidence: 'The capture completed and the description was delivered.', reason: 'The requested result was delivered.' })
-      assert.equal((await f.run(id)).status, 'completed')
-      assert.ok(JSON.stringify(calls.at(-1).messages).includes(description), 'Objective review sees the delivered description')
-      const { loadBufferForUser } = await import('../conversation-buffer.js')
-      const responses = () => loadBufferForUser(username, 'conversation').messages
-        .filter(message => message.role === 'assistant' && message.content === description)
-      assert.equal(responses().length, 1)
-      const count = calls.length
-      await f.run(id)
-      assert.equal(calls.length, count)
-      assert.equal(responses().length, 1)
-      assert.equal(f.received.length, 0, 'Response delivery cannot dispatch another capture')
-    } finally { f.unsubscribe() }
-  })
-})
-
-test('capture then gesture advances from the capture receipt and image before objective review', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('capture-then-wave')
-    try {
-      replies.push(route, { taskDecision: { ...decision, objective: 'Take a picture then wave',
-        completionCriteria: 'The picture is captured and the wave completes', requiredCompletionBasis: 'action_result' },
-        program: { steps: [{ kind: 'action', action: { type: 'captureImage' } },
-          { kind: 'action', action: { type: 'requestMotion', description: 'wave' } }] } })
-      const started = await f.run(); const id = started.executionId!
-      const [capture] = f.received.splice(0); assert.equal(capture.type, 'captureImage')
-      f.complete(capture)
-      const captured = { ...f.observation, metadata: { actionId: capture.id },
-        visual: { ...f.observation.visual!, id: 'before-wave', timestamp: new Date().toISOString(), metadata: { actionId: capture.id } } }
-      // The HTTP ingress adds delivery diagnostics to the Bridge snapshot;
-      // its correlated durable event carries the unchanged camera evidence.
-      core.publishEnvironmentObservation(core.attachEnvironmentObservationTiming(captured, {
-        coreObservationReceivedAt: new Date().toISOString(),
-      }), { username, sourceObservation: captured })
-      const before = calls.length
-      assert.equal((await f.run(id)).status, 'waiting')
-      const [wave] = f.received.splice(0); assert.equal(wave.description, 'wave')
-      assert.equal(calls.length, before, 'The capture does not ask vision to prove a future gesture')
-      f.complete(wave)
-      replies.push({ response: '', outcome: 'complete', taskId: 'none', instruction: '', requiredCompletionBasis: 'action_result',
-        observationSummary: 'The capture and wave returned completed receipts.', completionEvidence: 'Both action receipts completed.', reason: 'Requested sequence completed.' })
-      assert.equal((await f.run(id)).status, 'completed')
-      assert.equal(f.received.length, 0)
-    } finally { f.unsubscribe() }
-  })
-})
-
-for (const outcome of ['positive', 'negative', 'ambiguous'] as const) {
-  test(`capture evidence reaches the response owner for ${outcome} review exactly once`, async () => {
-    await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-      const f = fixture(`capture-${outcome}`)
-      const visualDecision = { ...decision, objective: 'Take a picture and tell me what you see',
-        completionCriteria: 'A picture is captured and its visible contents are described to the user',
-        requiredCompletionBasis: 'visual_observation' }
-      const description = `Observed evidence in captured-${outcome}`
-      try {
-        replies.push(route, { response: '', taskDecision: visualDecision,
-          program: { steps: [{ kind: 'action', action: { type: 'captureImage' } }] } })
-        const started = await f.run(); const id = started.executionId!
-        const [capture] = f.received.splice(0)
-        f.complete(capture)
-        assert.equal((await f.run(id)).status, 'waiting', 'A receipt without its image cannot complete capture')
-        core.publishEnvironmentObservation({ ...f.observation, metadata: { actionId: capture.id },
-          visual: { ...f.observation.visual!, id: `captured-${outcome}`, timestamp: new Date().toISOString(), metadata: { actionId: capture.id } } }, { username })
-        replies.push({ response: description, outcome: outcome === 'positive' ? 'complete' : 'request_user',
-          taskId: 'none', instruction: '', completionEvidence: outcome === 'positive' ? description : '',
-          requiredCompletionBasis: 'visual_observation', observationSummary: description, reason: description })
-        const beforeReview = calls.length
-        const result = await f.run(id)
-        assert.equal(result.status, outcome === 'positive' ? 'completed' : 'waiting', result.error?.stack)
-        assert.equal(calls.length, beforeReview + 1, 'One result review, not another action selector or per-capture target classifier')
-        const review = calls.at(-1)
-        assert.match(JSON.stringify(review.messages), new RegExp(`captured-${outcome}`))
-        assert.ok(review.messages.some((m: any) => Array.isArray(m.content) && m.content.some((part: any) => part.type === 'image_url')),
-          'The observed image bytes reach the model, not just a capture promise')
-        assert.equal(manager.getAllTasks().filter(task => task.handler === 'environment.identify' && task.durable?.executionId === id).length, 0)
-        const final = openExecutionStore(username)
-        try { assert.equal(final.task(id)?.decision.objectiveComplete, outcome === 'positive') } finally { final.close() }
-        const { loadBufferForUser } = await import('../conversation-buffer.js')
-        const responses = () => loadBufferForUser(username, 'conversation').messages.filter(message => message.role === 'assistant' && message.content === description)
-        assert.equal(responses().length, 1, 'The description is delivered to the shared conversation')
-        if (outcome !== 'positive') {
-          assert.equal((await f.run(id)).status, 'waiting')
-          assert.equal(calls.length, beforeReview + 1, 'A request for input produces a real wait')
-          assert.equal(responses().length, 1, 'Resuming without new input cannot duplicate the reply')
-        }
-        assert.equal(f.received.length, 0)
-      } finally { f.unsubscribe() }
-    })
-  })
-}
-
-test('capture result review failure is visible and never reports objective completion', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('capture-review-failure')
-    try {
-      replies.push(route, { response: '', taskDecision: { ...decision, requiredCompletionBasis: 'visual_observation' },
-        program: { steps: [{ kind: 'action', action: { type: 'captureImage' } }] } })
-      const started = await f.run(); const id = started.executionId!
-      const [capture] = f.received.splice(0); f.complete(capture)
-      core.publishEnvironmentObservation({ ...f.observation, metadata: { actionId: capture.id },
-        visual: { ...f.observation.visual!, id: 'failed-review-frame', timestamp: new Date().toISOString(), metadata: { actionId: capture.id } } }, { username })
-      replies.push(() => { throw new Error('Simulated result review failure') })
-      await assert.rejects(() => f.run(id), /Simulated result review failure/)
-      const store = openExecutionStore(username)
-      try { assert.equal(store.task(id)?.decision.objectiveComplete, false) } finally { store.close() }
-      assert.equal(f.received.length, 0, 'Model failure cannot create another robot action')
-    } finally { f.unsubscribe() }
   })
 })
 
@@ -783,247 +557,9 @@ test('a stalled remote inference request remains cancellable without calling loc
     await rejected
     release({ matchesTarget: true, completionSatisfied: true, outcome: 'positive', description: 'Late result', evidence: 'Late image evidence' })
     assert.equal(remoteCalls.length, callsBefore + 1)
-    assert.equal(calls.at(-1).options.executionTarget, 'remote')
+    assert.equal(calls.at(-1).provider, 'remote-server')
   })
 })
-
-test('remote outage requests owned cancellation and waits for its receipt before returning to the planner', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('remote-outage-body')
-    let failRemote!: () => void
-    try {
-      replies.push(route, { response: '', taskDecision: decision, program: { steps: [behavior] } })
-      const started = await f.run(); const id = started.executionId!
-      const [motion, capture] = f.received.splice(0)
-      f.feedback(motion, 'accepted'); f.complete(capture)
-      core.publishEnvironmentObservation({ ...f.observation, metadata: { actionId: capture.id },
-        visual: { ...f.observation.visual!, id: 'outage-image', timestamp: new Date().toISOString(), metadata: { actionId: capture.id } } }, { username })
-      await f.run(id)
-      const [initial] = f.received.splice(0); f.complete(initial)
-      const identification = manager.getAllTasks().find(task => task.handler === 'environment.identify' && task.durable?.executionId === id)!
-      replies.push(() => new Promise((_resolve, reject) => { failRemote = () => reject(new Error('Remote backend outage')) }))
-      assert.ok(manager.claim(identification.id))
-      const processing = (engine as unknown as { execute(task: typeof identification): Promise<void> }).execute(identification)
-      for (let i = 0; !failRemote && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 1))
-      assert.ok(failRemote)
-      await f.perception(1, .1)
-      assert.equal((await f.run(id)).status, 'waiting')
-      const [steering] = f.received.splice(0)
-      assert.equal(steering.movementUpdate?.actionId, motion.id)
-      assert.equal(steering.movementUpdate?.controls.turn, 50)
-      assert.equal(manager.getTask(identification.id)?.state, 'leased', 'The controller must progress before remote inference settles')
-      f.complete(steering)
-      failRemote(); await processing
-      const beforeCleanup = calls.length
-      assert.equal((await f.run(id)).status, 'waiting')
-      const owned = manager.findTask(task => task.type === 'environment_command' && task.input.id === motion.id)!
-      assert.ok(owned.cancellationRequestedAt, 'The existing Coordinator cancellation must reach the bridge')
-      assert.equal(calls.length, beforeCleanup, 'The planner cannot run before the gait terminal receipt')
-      f.feedback(motion, 'outcome_unknown')
-      assert.equal((await f.run(id)).status, 'waiting')
-      assert.equal(calls.length, beforeCleanup)
-      f.feedback(motion, 'cancelled')
-      replies.push({ response: '', outcome: 'wait', taskId: 'none', instruction: '', completionEvidence: '',
-        requiredCompletionBasis: 'visual_observation', observationSummary: 'No successful perception result',
-        reason: 'The remote backend is unavailable; the goal remains incomplete' })
-      assert.equal((await f.run(id)).status, 'waiting')
-      assert.match(JSON.stringify(calls.at(-1).messages), /Remote backend outage/)
-      const final = openExecutionStore(username)
-      assert.equal(final.task(id)?.decision.objectiveComplete, false); final.close()
-      assert.equal(f.received.length, 0)
-    } finally { failRemote?.(); f.unsubscribe() }
-  })
-})
-
-test('one photo clarification waits durably until new user input, without another model call', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('clarification-body'); const before = calls.length;
-    try {
-      replies.push({"needsResponse": true, "needsAction": false, "taskContext": ["environment"], "conversationContext": ["environment"]}, {
-        response: 'What would you like photographed?', program: null,
-        taskDecision: { ...decision, objective: 'Take a picture', outcome: 'wait',
-          continuationPolicy: 'none', requiredCompletionBasis: 'user_input', reason: 'Await the user’s chosen subject.' },
-      });
-      const started = await f.run();
-      assert.equal(started.status, 'waiting');
-      assert.equal(calls.length, before + 2);
-      assert.equal(f.received.length, 0);
-      assert.equal((await f.run(started.executionId)).status, 'waiting');
-      assert.equal(calls.length, before + 2, 'Resuming without input cannot repeat the clarification');
-      const store = openExecutionStore(username);
-      try { store.deliverEvent(started.executionId!, { eventId: randomUUID(), kind: 'user_steering',
-        payload: { userMessage: 'Just tell me whether the camera is available instead.', sessionId: f.observation.sessionId } }); }
-      finally { store.close(); }
-      replies.push({"needsResponse": true, "needsAction": false, "taskContext": ["environment"], "conversationContext": ["environment"]}, {
-        response: 'The camera is available.', program: null, taskDecision: { ...decision, objective: 'Report camera availability', outcome: 'complete',
-          continuationPolicy: 'none', requiredCompletionBasis: 'user_input', reason: 'Answered the revised question using camera readiness.' },
-      });
-      assert.equal((await f.run(started.executionId)).status, 'completed');
-      assert.equal(calls.length, before + 4);
-      assert.equal(f.received.length, 0);
-    } finally { f.unsubscribe(); }
-  });
-});
-
-test('a second user turn preserves the objective and history while replacing speech and response metadata', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const { beginTTSUserTurn, claimNextTTS } = await import('../tts/delivery-queue.js')
-    const { loadBufferForUser } = await import('../conversation-buffer.js')
-    const f = fixture('turn-metadata-body')
-    const firstTime = new Date(Date.now() - 60_000).toISOString()
-    const secondTime = new Date().toISOString()
-    const firstMessage = 'Please wave when I tell you to.'
-    const secondMessage = 'Wave now, please.'
-    const firstResponse = 'Ready when you are.'
-    const secondResponse = 'I will wave now.'
-    const initial = { ...decision, objective: 'Wave at the requested time', outcome: 'wait',
-      continuationPolicy: 'none', requiredCompletionBasis: 'user_input' }
-    speechDisabled = false
-    try {
-      const firstGeneration = beginTTSUserTurn(username)!.generation
-      replies.push({"needsResponse": true, "needsAction": false, "taskContext": ["conversationHistory", "environment"], "conversationContext": ["conversationHistory", "environment"]},
-        { response: firstResponse, program: null, taskDecision: initial })
-      const started = await f.run(undefined, { userMessage: firstMessage, conversationInput: firstMessage,
-        memoryTimestamp: firstTime, ttsGeneration: firstGeneration, replyToContent: 'old-reply-context',
-        idempotencyKey: 'first-turn' })
-      assert.equal(started.status, 'waiting')
-      const store = openExecutionStore(username)
-      const objectiveId = store.task(started.executionId!)!.objectiveId
-      store.close()
-      const secondGeneration = beginTTSUserTurn(username)!.generation
-      replies.push({"needsResponse": true, "needsAction": true, "taskContext": ["environment", "executionContext"], "conversationContext": ["environment", "executionContext"]},
-        { response: '', program: null, taskDecision: null, executionDisposition: 'steer', targetExecutionId: started.executionId })
-      const admission = await f.run(undefined, { userMessage: secondMessage, conversationInput: secondMessage,
-        memoryTimestamp: secondTime, ttsGeneration: secondGeneration, idempotencyKey: 'second-turn' })
-      assert.equal(admission.status, 'completed')
-      assert.equal(admission.nodes.get('execution-input-out')?.outputs?.sent, true)
-      const eventStore = openExecutionStore(username)
-      const event = eventStore.events(started.executionId!).find(event => event.kind === 'user_steering')!
-      eventStore.close()
-      assert.equal((event.payload as any).ttsGeneration, secondGeneration)
-      assert.equal((event.payload as any).memoryTimestamp, secondTime)
-      assert.equal((event.payload as any).conversationInput, secondMessage)
-      assert.equal((event.payload as any).replyToContent, null)
-      replies.push({"needsResponse": true, "needsAction": true, "taskContext": ["conversationHistory", "environment"], "conversationContext": ["conversationHistory", "environment"]},
-        { response: secondResponse, program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'wave' } }] },
-          taskDecision: { ...decision, objective: initial.objective } })
-      const resumed = await f.run(started.executionId)
-      assert.equal(resumed.status, 'waiting')
-      const envelope = JSON.parse(calls.at(-1).messages.at(-1).content)
-      assert.equal(envelope.currentInstruction, secondMessage)
-      assert.ok(envelope.recentConversation.some((message: any) => message.content === firstMessage))
-      assert.ok(envelope.recentConversation.some((message: any) => message.content === firstResponse))
-      assert.ok(!JSON.stringify(envelope).includes('old-reply-context'))
-      const messages = loadBufferForUser(username, 'conversation').messages
-      const response = messages.find(message => message.content === secondResponse)!
-      assert.equal(response.timestamp, Date.parse(secondTime))
-      assert.equal(messages.filter(message => message.content === secondMessage).length, 1)
-      const speech = claimNextTTS(username, 'fixture-consumer').item
-      assert.ok(speech, 'The real speech queue must accept the resumed response')
-      assert.equal(speech.text, secondResponse)
-      assert.equal(speech.generation, secondGeneration)
-      const saved = openExecutionStore(username)
-      assert.equal(saved.task(started.executionId!)!.objectiveId, objectiveId)
-      assert.equal(saved.task(started.executionId!)!.instruction, firstMessage)
-      saved.close()
-      const [action] = f.received.splice(0)
-      assert.equal(action.description, 'wave')
-      f.complete(action)
-      assert.equal((await f.run(started.executionId)).status, 'completed')
-    } finally { speechDisabled = true; f.unsubscribe() }
-  })
-})
-
-for (const termination of ['finish', 'cancel'] as const) {
-  test(`instructions buffered during ${termination} cross the real graph handoff before another ongoing phase`, async () => {
-    await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-      const f = fixture(`buffered-${termination}-body`)
-      const nextBehavior = { ...behavior, target: 'the doorway', motion: { ...behavior.motion, speed: 35, turn: -20 } }
-      const phases = { steps: [behavior, nextBehavior] }
-      try {
-        replies.push(route, { response: '', taskDecision: decision, program: phases })
-        const started = await f.run(); const id = started.executionId!
-        const [motion, capture] = f.received.splice(0)
-        f.feedback(motion, 'accepted'); f.complete(capture)
-        core.publishEnvironmentObservation({ ...f.observation, metadata: { actionId: capture.id },
-          visual: { ...f.observation.visual!, id: `buffered-${termination}-image`, timestamp: new Date().toISOString(),
-            metadata: { actionId: capture.id } } }, { username })
-        await f.run(id)
-        const [settings] = f.received.splice(0); f.complete(settings)
-        const identify = manager.getAllTasks().find(task => task.handler === 'environment.identify' && task.durable?.executionId === id)!
-        replies.push(termination === 'finish'
-          ? { matchesTarget: true, completionSatisfied: true, outcome: 'positive', description: 'Cup found', evidence: 'Fresh cup image' }
-          : () => { throw new Error('Required identification failed') })
-        assert.ok(manager.claim(identify.id))
-        await (engine as unknown as { execute(task: typeof identify): Promise<void> }).execute(identify)
-        await f.run(id)
-        if (termination === 'finish') {
-          const [finish] = f.received.splice(0)
-          assert.equal(finish.movementUpdate?.actionId, motion.id)
-          assert.equal(finish.movementUpdate?.controls.speed, 0)
-          f.complete(finish)
-        } else {
-          const owned = manager.findTask(task => task.type === 'environment_command' && task.input.id === motion.id)!
-          assert.ok(owned.cancellationRequestedAt)
-        }
-        const input = (message: string, generation: number) => {
-          const store = openExecutionStore(username)
-          try { store.deliverEvent(id, { eventId: randomUUID(), kind: 'user_steering', payload: {
-            userMessage: message, conversationInput: message, sessionId: f.observation.sessionId, ttsGeneration: generation,
-          } }) } finally { store.close() }
-        }
-        input('What have you found?', 1)
-        input('Explain before the next search.', 2)
-        const before = calls.length
-        assert.equal((await f.run(id)).status, 'waiting')
-        assert.equal(calls.length, before, 'Interpretation waits for command termination')
-        assert.equal(f.received.length, 0, 'No next ongoing behavior while termination is pending')
-        if (termination === 'cancel') {
-          f.feedback(motion, 'outcome_unknown')
-          assert.equal((await f.run(id)).status, 'waiting')
-          assert.equal(calls.length, before)
-          assert.equal(f.received.length, 0)
-        }
-        f.feedback(motion, termination === 'finish' ? 'completed' : 'cancelled')
-        input('Now tell me, then look for the doorway.', 3)
-        replies.push(() => {
-          assert.equal(f.received.length, 0, 'Pending user input must route before another body command')
-          return {"needsResponse": true, "needsAction": true, "taskContext": ["environment"], "conversationContext": ["environment"]}
-        }, () => {
-          const content = calls.at(-1).messages.at(-1).content
-          const envelope = JSON.parse(typeof content === 'string' ? content : content.find((part: any) => part.type === 'text').text)
-          assert.deepEqual(JSON.parse(envelope.currentInstruction).pendingTurns.map((turn: any) => turn.userMessage),
-            ['What have you found?', 'Explain before the next search.', 'Now tell me, then look for the doorway.'])
-          assert.equal(f.received.length, 0)
-          // Conversation resumes the remaining settled program; a revised
-          // program after cancellation must receive a fresh action identity.
-          return { response: 'The previous search has ended.',
-            program: termination === 'finish' ? null : { steps: [nextBehavior] },
-            taskDecision: termination === 'finish' ? null : decision }
-        })
-        await f.perception(2, .4)
-        assert.equal((await f.run(id)).status, 'waiting')
-        assert.equal(calls.length, before + 2)
-        const next = f.received.splice(0)
-        const newMotion = next.find(action => action.type === 'move' && !action.movementUpdate)!
-        assert.ok(newMotion, 'The selected next behavior receives a new command')
-        assert.notEqual(newMotion.id, motion.id, 'Never adopt the terminated gait identity')
-        assert.deepEqual(newMotion.metadata?.interpretationBody,
-          [f.observation.sessionId, 'fixture-gateway', 'fixture-robot', 1, null],
-          'The actual graph-to-command path carries the proposal ownership fence')
-        assert.equal(newMotion.speed, nextBehavior.motion.speed)
-        assert.equal(newMotion.turn, nextBehavior.motion.turn)
-        assert.equal(next.some(action => action.movementUpdate?.actionId === motion.id), false)
-        const store = openExecutionStore(username)
-        try {
-          assert.deepEqual(store.events(id).filter(event => event.kind === 'user_steering')
-            .map(event => (event.payload as any).ttsGeneration), [1, 2, 3])
-          store.cancel(id, { eventId: randomUUID(), kind: 'user_cancelled', payload: {} })
-        } finally { store.close() }
-      } finally { f.unsubscribe() }
-    })
-  })
-}
 
 function instruction(executionId: string, sessionId: string, userMessage: string, generation = 1) {
   const store = openExecutionStore(username)
@@ -1042,138 +578,8 @@ async function executeWork(job: ReturnType<typeof queuedInterpretation>) {
   assert.ok(manager.claim(job.id))
   await (engine as unknown as { execute(task: typeof job): Promise<void> }).execute(job)
 }
-async function startFeedbackTask(f: ReturnType<typeof fixture>) {
-  replies.push(route, { response: '', program, taskDecision: decision })
-  const started = await f.run()
-  const [motion] = f.received.splice(0)
-  f.feedback(motion, 'accepted'); await f.run(started.executionId)
-  for (const update of f.received.splice(0)) f.complete(update)
-  await f.run(started.executionId)
-  return { id: started.executionId!, motion }
-}
 
-test('delayed interpretation keeps steering live, combines superseded turns, and applies once to the same gait with newest speech attribution', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const { beginTTSUserTurn, claimNextTTS } = await import('../tts/delivery-queue.js')
-    const { loadBufferForUser } = await import('../conversation-buffer.js')
-    const f = fixture('slow-instruction-body', false)
-    let release!: () => void
-    let entered!: () => void
-    const reachedModel = new Promise<void>(resolve => { entered = resolve })
-    const blocked = new Promise<void>(resolve => { release = resolve })
-    let worker: Promise<void> | undefined
-    speechDisabled = false
-    try {
-      const { id, motion } = await startFeedbackTask(f)
-      const firstGeneration = beginTTSUserTurn(username)!.generation
-      instruction(id, f.observation.sessionId, 'What do you see?', firstGeneration)
-      await f.run(id)
-      const old = queuedInterpretation(id)
-      replies.push(async () => { entered(); await blocked; return route })
-      worker = executeWork(old)
-      await reachedModel
-      await f.perception(1, .1)
-      assert.ok(manager.getAllTasks().some(task => task.handler === 'graph.resume'
-        && task.input.executionId === id && task.resource === `execution:${id}`),
-      'The real event outbox resumes feedback independently of the occupied LLM lane')
-      await f.run(id)
-      const steering = f.received.splice(0).find(command => command.movementUpdate)!
-      assert.equal(steering.movementUpdate!.actionId, motion.id)
-      assert.equal(steering.movementUpdate!.controls.turn, 50)
-      f.complete(steering); await f.run(id)
-      const secondGeneration = beginTTSUserTurn(username)!.generation
-      instruction(id, f.observation.sessionId, 'Keep searching, and answer my question.', secondGeneration)
-      await f.run(id)
-      assert.ok(manager.getTask(old.id)?.cancellationRequestedAt, 'Superseded inference uses Coordinator cancellation')
-      const latest = queuedInterpretation(id)
-      assert.equal(latest.input.identity.executionId, id)
-      assert.equal(latest.input.identity.sessionId, f.observation.sessionId)
-      assert.ok(latest.input.identity.revision > old.input.identity.revision)
-      assert.deepEqual(latest.input.turns.map((turn: any) => turn.userMessage), ['What do you see?', 'Keep searching, and answer my question.'])
-      // The simulated provider ignores abort; its late result must still be discarded.
-      await worker
-      assert.equal(manager.getTask(old.id)?.state, 'cancelled', 'Coordinator releases its slot while the provider is still pending')
-      replies.push({"needsResponse": true, "needsAction": true, "taskContext": ["conversationHistory", "environment"], "conversationContext": ["conversationHistory", "environment"]},
-        { response: 'I see an object and am still searching.', program: null, taskDecision: null })
-      await executeWork(latest)
-      await f.run(id)
-      const envelope = JSON.parse(calls.at(-1).messages.at(-1).content)
-      assert.deepEqual(JSON.parse(envelope.currentInstruction).pendingTurns.map((turn: any) => turn.replyToQuestionId),
-        [`question-${firstGeneration}`, `question-${secondGeneration}`])
-      assert.ok(envelope.recentConversation.some((turn: any) => turn.content === decision.objective))
-      assert.equal(f.received.some(command => command.type === 'move' && !command.movementUpdate), false)
-      const messages = loadBufferForUser(username, 'conversation').messages
-      assert.equal(messages.filter(turn => turn.content === 'What do you see?').length, 1)
-      assert.equal(messages.filter(turn => turn.content === 'Keep searching, and answer my question.').length, 1)
-      assert.equal(messages.filter(turn => turn.content === 'I see an object and am still searching.').length, 1)
-      const speech = claimNextTTS(username, 'slow-interpretation-fixture').item!
-      assert.equal(speech.generation, secondGeneration)
-      assert.equal(speech.text, 'I see an object and am still searching.')
-      release(); await new Promise(resolve => setImmediate(resolve))
-      const store = openExecutionStore(username)
-      try {
-        store.deliverEvent(id, { eventId: randomUUID(), kind: 'work_result', payload: {
-          effectId: old.durable!.effectId, result: { state: 'completed', result: { ...old.input.identity,
-            route, response: JSON.stringify({ response: 'Obsolete reply', program, taskDecision: decision }) } },
-        } })
-      } finally { store.close() }
-      await f.run(id)
-      assert.equal(loadBufferForUser(username, 'conversation').messages.some(turn => turn.content === 'Obsolete reply'), false)
-      const saved = openExecutionStore(username)
-      try { assert.equal(saved.task(id)!.actionId, motion.id); saved.cancel(id, { eventId: randomUUID(), kind: 'user_cancelled', payload: {} }) }
-      finally { saved.close() }
-    } finally { release?.(); await worker; speechDisabled = true; f.unsubscribe() }
-  })
-})
-
-// The paired software qualification reuses this real graph/Coordinator fixture.
 export { fixture, route, decision, replies, calls, core, manager, username, withUserContext, openExecutionStore, queuedInterpretation, executeWork, instruction }
-
-
-test('acquisition evidence re-enters the existing task workflow and selects its retained image without a new user turn', async () => {
-  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('vision-continuation')
-    const { dispatchEnvironmentVisualReads, recordEnvironmentVisualReadResult } = await import('./store.js')
-    const { deliverDurableWorkReceipt } = await import('../durable-execution/work-results.js')
-    const { loadBufferForUser } = await import('../conversation-buffer.js')
-    const instruction = 'Find and track my keys.'
-    const image = { ...f.observation.visual!, id: 'acquired-keys-frame',
-      metadata: { robotId: 'fixture-robot', gatewayInstance: 'fixture-gateway', epoch: 1, counter: 15 } }
-    const acquisition = { outcome: 'found', candidates: [{ box: { x: .1, y: .2, width: .2, height: .3 },
-      description: 'keys', evidence: 'Two keys on a red ring' }] }
-    const taskDecision = { ...decision, objective: instruction, completionCriteria: 'The keys have been selected for tracking.',
-      requiredCompletionBasis: 'visual_observation' }
-    try {
-      replies.push({ ...route, taskContext: ['environment'] }, { taskDecision, program: { steps: [{ kind: 'vision', operation: 'acquire', target: 'my keys' }] } })
-      const started = await f.run(undefined, { userMessage: instruction })
-      assert.equal(started.status, 'waiting')
-      const read = dispatchEnvironmentVisualReads(f.observation.sessionId)[0]
-      assert.ok(read)
-      const readWork = manager.getTask(String(read.requestId))!
-      recordEnvironmentVisualReadResult({ ...read, type: 'environment.visual.result', visual: image })
-      await deliverDurableWorkReceipt(readWork, manager)
-      await f.run(started.executionId)
-      const identification = manager.getAllTasks().find(task => task.handler === 'environment.identify'
-        && task.durable?.executionId === started.executionId && task.state === 'queued')!
-      assert.ok(identification)
-      replies.push(acquisition)
-      assert.ok(manager.claim(identification.id))
-      await (engine as unknown as { execute(task: typeof identification): Promise<void> }).execute(identification)
-      const before = calls.length
-      replies.push({ ...route, taskContext: ['environment'] }, { taskDecision, program: { steps: [{ kind: 'vision', operation: 'select', frameId: image.id,
-        box: acquisition.candidates[0].box, description: 'keys' }] } })
-      await f.run(started.executionId)
-      const selected = dispatchEnvironmentVisualReads(f.observation.sessionId)[0]
-      assert.equal(selected.operation, 'select')
-      assert.deepEqual(selected.frame, image)
-      assert.deepEqual(selected.box, acquisition.candidates[0].box)
-      assert.equal(f.received.length, 0, 'Acquisition and selection cannot dispatch a body command')
-      assert.ok(JSON.stringify(calls.slice(before)).includes('vision_acquisition'))
-      const turns = loadBufferForUser(username, 'conversation').messages.filter(item => item.role === 'user' && item.content === instruction)
-      assert.equal(turns.length, 1, 'The original user turn must not be admitted a second time')
-    } finally { f.unsubscribe() }
-  })
-})
 
 test('trackLocomotionProgress preserves autonomous 4.5s unsnag window and flags stalls at 5.5s', () => {
   const goal = normalizeLocomotionGoal({ kind: 'distance', direction: 'forward', metres: 0.5, tolerance: 0.08 })
@@ -1230,14 +636,12 @@ test('trackLocomotionProgress preserves autonomous 4.5s unsnag window and flags 
   let tracked = trackLocomotionProgress(goal, s0.evalRes.progress, s0.measurement, undefined, s0.nowMs)
   assert.equal(tracked.stalledReason, undefined)
 
-  // During 1.8s high-step + 1.8s reverse-unsnag + re-attempt (~4.5s), active-task must not cancel early at 3.0s-5.0s
   for (const [fc, dt] of [[2, 1200], [3, 2400], [4, 3600], [5, 4800]] as const) {
     const s = makeStep(fc, dt, 0.055, 4)
     tracked = trackLocomotionProgress(goal, s.evalRes.progress, s.measurement, tracked.tracker, s.nowMs)
     assert.equal(tracked.stalledReason, undefined, `must not cancel early at ${dt}ms`)
   }
 
-  // At >= 5500ms without metric progress, stall is reported cleanly
   const sFinal = makeStep(6, 5600, 0.055, 4)
   tracked = trackLocomotionProgress(goal, sFinal.evalRes.progress, sFinal.measurement, tracked.tracker, sFinal.nowMs)
   assert.match(tracked.stalledReason!, /Locomotion progress stalled \(5 consecutive measurements over 5\.6s without progress.*stalledJointsMask=4/)

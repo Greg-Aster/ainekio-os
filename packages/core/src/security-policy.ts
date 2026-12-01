@@ -245,21 +245,25 @@ export function computeSecurityPolicy(
         });
       }
 
-      // Normalize and sanitize path
-      const normalizedPath = filePath
-        .replace(/\\/g, '/') // Convert backslashes to forward slashes
-        .replace(/\/+/g, '/') // Remove duplicate slashes  
-        .replace(/\/\./g, '/') // Remove single dot segments
-        .replace(/\/\.\.\//g, '/'); // Remove double dot segments (basic traversal prevention)
+      // Normalize slashes and inspect segments BEFORE stripping anything so '..' traversal
+      // cannot be silently removed and dotfiles (e.g., '.env') are never corrupted.
+      const slashNormalized = filePath
+        .replace(/\\/g, '/')
+        .replace(/\/+/g, '/');
 
-      // Additional security check for path traversal attempts
-      if (normalizedPath.includes('../') || normalizedPath.includes('..\\') || normalizedPath.includes('..')) {
+      if (slashNormalized.includes('\0') || slashNormalized.split('/').some(segment => segment === '..')) {
         throw new SecurityError('Path traversal attempt detected', {
           reason: 'path_traversal',
-          filePath: normalizedPath,
+          filePath: slashNormalized,
           originalPath: filePath,
         });
       }
+
+      const normalizedPath = slashNormalized
+        .split('/')
+        .filter((segment, index) => segment !== '.' || index === 0)
+        .join('/')
+        .replace(/^\.\//, '');
 
       // System directories (brain/, packages/, apps/, bin/)
       const systemDirs = ['brain/', 'packages/', 'apps/', 'bin/', 'scripts/'];
@@ -389,8 +393,6 @@ export function computeSecurityPolicy(
  * NO ANONYMOUS ACCESS - null means authentication required.
  */
 function extractSession(context?: RequestContext): SessionInfo | null {
-  console.log(`${LOG_PREFIX} extractSession called`);
-
   if (context?.username) {
     const user = getUserByUsername(context.username);
     const role = context.role ?? user?.role ?? 'guest';
@@ -408,8 +410,6 @@ function extractSession(context?: RequestContext): SessionInfo | null {
   const sessionCookie = context?.cookies?.get('mh_session');
 
   if (!sessionCookie) {
-    console.log(`${LOG_PREFIX} No session cookie found`);
-    // No cookie = authentication required
     return null;
   }
 
@@ -423,12 +423,11 @@ function extractSession(context?: RequestContext): SessionInfo | null {
   }
 
   if (!session) {
-    console.log(`${LOG_PREFIX} Session validation returned null - invalid/expired`);
-    // Invalid/expired session = authentication required
     return null;
   }
 
-  // Get user details
+  // Get CURRENT user details from database so deleted users and role changes
+  // take effect immediately rather than trusting a stale role on the session.
   let user;
   try {
     user = getUser(session.userId);
@@ -437,18 +436,16 @@ function extractSession(context?: RequestContext): SessionInfo | null {
     return null;
   }
 
-  const username = user?.username;
+  if (!user) {
+    return null;
+  }
 
-  // Return session info
-  const sessionInfo = {
-    role: session.role,
-    id: session.userId,
-    email: user?.metadata?.email,
-    username,
+  return {
+    role: user.role,
+    id: user.id,
+    email: user.metadata?.email,
+    username: user.username,
   };
-  
-  console.log(`${LOG_PREFIX} Session extracted successfully for user: ${username}, role: ${session.role}`);
-  return sessionInfo;
 }
 
 // Request-scoped cache to avoid recomputing policy multiple times per request
@@ -471,12 +468,8 @@ const REQUEST_POLICY_CACHE = new WeakMap<RequestContext, SecurityPolicy>();
  * const policy = getSecurityPolicy(); // No context = use current global mode
  */
 export function getSecurityPolicy(context?: RequestContext): SecurityPolicy {
-  console.log(`${LOG_PREFIX} ========== getSecurityPolicy CALLED ==========`);
-  console.log(`${LOG_PREFIX} Input: hasContext=${!!context}`);
-
   // If context provided, check cache
   if (context && REQUEST_POLICY_CACHE.has(context)) {
-    console.log(`${LOG_PREFIX} Returning cached policy`);
     return REQUEST_POLICY_CACHE.get(context)!;
   }
 
@@ -499,10 +492,7 @@ export function getSecurityPolicy(context?: RequestContext): SecurityPolicy {
 
   // PRIORITY 2: Extract session from HTTP request (if no AsyncLocalStorage context)
   if (!session) {
-    console.log(`${LOG_PREFIX} No user context found, extracting from HTTP session`);
     session = extractSession(context);
-  } else {
-    console.log(`${LOG_PREFIX} Using AsyncLocalStorage session for user: ${session.username}`);
   }
 
   // Load current cognitive mode from file system
@@ -521,15 +511,11 @@ export function getSecurityPolicy(context?: RequestContext): SecurityPolicy {
 
   // SECURITY: Guests get emulation mode only (read-only access)
   if (session?.role === 'guest') {
-    console.log(`${LOG_PREFIX} Guest user detected, forcing emulation mode`);
     mode = 'emulation';
   }
 
   // Compute policy
   const policy = computeSecurityPolicy(mode, session);
-
-  console.log(`${LOG_PREFIX} Policy computed for user: ${policy.username}, role: ${policy.role}, mode: ${policy.mode}`);
-  console.log(`${LOG_PREFIX} Key permissions: read=${policy.canReadMemory}, write=${policy.canWriteMemory}, operator=${policy.canUseOperator}, owner=${policy.role === 'owner'}`);
 
   // Cache if we have context
   if (context) {

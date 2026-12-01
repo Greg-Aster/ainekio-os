@@ -34,21 +34,3 @@ export const faceExpressionSchema = {
   },
   description: 'Sends a display expression through the existing Environment Bridge command owner.',
 } satisfies Pick<NodeDefinition, 'id' | 'name' | 'category' | 'inputs' | 'outputs' | 'properties' | 'propertySchemas' | 'description'>
-
-export const expressionFeedbackSchema = {
-  id: 'environment_expression_feedback', name: 'Expression Feedback', category: 'environment',
-  inputs: [{ name: 'control', type: 'any', optional: true }, { name: 'token', type: 'string', optional: true },
-    { name: 'actionResult', type: 'object', optional: true }, { name: 'workResult', type: 'object', optional: true }],
-  outputs: [{ name: 'control', type: 'any' }, { name: 'feedback', type: 'object' }, { name: 'token', type: 'string' }],
-  properties: { operation: 'set', expression: 'thinking', timeoutMs: 60000, background: true,
-    errorExpression: 'confused', errorTimeoutMs: 5000 },
-  propertySchemas: {
-    operation: faceExpressionSchema.propertySchemas.operation,
-    expression: { ...faceExpressionSchema.propertySchemas.expression, default: 'thinking' },
-    timeoutMs: faceExpressionSchema.propertySchemas.timeoutMs,
-    background: { ...faceExpressionSchema.propertySchemas.background, default: true },
-    errorExpression: { ...faceExpressionSchema.propertySchemas.expression, default: 'confused', label: 'Failure Expression' },
-    errorTimeoutMs: { ...faceExpressionSchema.propertySchemas.timeoutMs, default: 5000, label: 'Failure Timeout (ms)' },
-  },
-  description: 'Passes its input through unchanged and supplies a display update to Face Expression. A new expression replaces the active expression.',
-} satisfies Pick<NodeDefinition, 'id' | 'name' | 'category' | 'inputs' | 'outputs' | 'properties' | 'propertySchemas' | 'description'>

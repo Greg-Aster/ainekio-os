@@ -8,6 +8,49 @@
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { loadBufferForUser } from '../../conversation-buffer.js';
 
+const SIGNAL_ONLY_KEYS = new Set([
+  'completed',
+  'done',
+  'ok',
+  'persisted',
+  'saved',
+  'skipped',
+  'status',
+  'streamed',
+  'success',
+  'triggered',
+]);
+
+function isSignalOnlyObject(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length === 0) return true;
+  return entries.every(([key, val]) => (
+    SIGNAL_ONLY_KEYS.has(key)
+    && (typeof val === 'boolean' || val === null || val === undefined || typeof val === 'string')
+  ));
+}
+
+function safeStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2) ?? '';
+  } catch {
+    const seen = new WeakSet<object>();
+    try {
+      return JSON.stringify(value, (_key, current) => {
+        if (typeof current === 'bigint') return current.toString();
+        if (current && typeof current === 'object') {
+          if (seen.has(current)) return '[Circular]';
+          seen.add(current);
+        }
+        return current;
+      }, 2) ?? '';
+    } catch {
+      return '';
+    }
+  }
+}
+
 const execute: NodeExecutor = async (inputs, context) => {
   // Trigger input - any truthy value triggers the display
   const trigger = inputs.trigger ?? inputs[0];
@@ -34,28 +77,27 @@ const execute: NodeExecutor = async (inputs, context) => {
     displayContent = trigger.content;
   } else if (trigger?.text && typeof trigger.text === 'string') {
     displayContent = trigger.text;
-  } else if (typeof trigger === 'object' && trigger !== null) {
-    // For objects, try to extract meaningful content
-    displayContent = JSON.stringify(trigger, null, 2);
+  } else if (typeof trigger === 'object' && trigger !== null && !isSignalOnlyObject(trigger)) {
+    // For non-signal objects, serialize safely without failing on circular graphs
+    displayContent = safeStringify(trigger);
   }
 
-  // If still empty, try to load from buffer file
-  if (!displayContent && context.username) {
-    try {
-      const mode = context.mode || context.dialogueType || 'conversation';
-      const bufferMode = mode === 'inner' ? 'inner' : 'conversation';
-      const messages = loadBufferForUser(context.username, bufferMode).messages;
+  // If still empty, load from buffer file (propagating locked-profile / storage errors)
+  const username = typeof context.username === 'string' && context.username.trim() && context.username.trim() !== 'anonymous'
+    ? context.username.trim()
+    : '';
+  if (!displayContent && username) {
+    const mode = context.mode || context.dialogueType || 'conversation';
+    const bufferMode = mode === 'inner' ? 'inner' : 'conversation';
+    const messages = loadBufferForUser(username, bufferMode).messages;
 
-      // Get the last generated entry for the selected dialogue buffer.
-      const generatedRoles = bufferMode === 'inner'
-        ? new Set(['reflection', 'dream', 'daydream', 'reasoning'])
-        : new Set(['assistant']);
-      const lastGenerated = [...messages].reverse().find(message => generatedRoles.has(message.role));
-      if (lastGenerated) {
-        displayContent = lastGenerated.content;
-      }
-    } catch (error) {
-      console.error('[DisplayBuffer] Error reading buffer:', error);
+    // Get the last generated entry for the selected dialogue buffer.
+    const generatedRoles = bufferMode === 'inner'
+      ? new Set(['reflection', 'dream', 'daydream', 'reasoning'])
+      : new Set(['assistant']);
+    const lastGenerated = [...messages].reverse().find(message => generatedRoles.has(message.role));
+    if (lastGenerated) {
+      displayContent = lastGenerated.content;
     }
   }
 

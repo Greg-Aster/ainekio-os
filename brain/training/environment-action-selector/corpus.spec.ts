@@ -729,6 +729,7 @@ test('embodied enactment separates physical roleplay and expressive motion from 
     if (isVisualNav) {
       assert.deepEqual(out.taskContext, ['environment', 'vision'], row.metadata.recordId)
       assert.equal(out.taskPlanner, 'vision', row.metadata.recordId)
+      assert.equal(out.needsGoalReview, true, `${row.metadata.recordId}: visual navigation must enable goal review`)
     } else if (isEnactment) {
       assert.deepEqual(out.taskContext, ['environment'], row.metadata.recordId)
     }

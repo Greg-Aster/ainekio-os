@@ -26,7 +26,6 @@ const { robotStatusNode } = await import('./nodes/robot-status/status.node.js')
 const { robotStatusOutNode } = await import('./nodes/robot-status/out.node.js')
 const { robotStatusWriterNode } = await import('./nodes/robot-status/writer.node.js')
 const { buildEnvironmentSelectorEnvelope } = await import('./environment-interface/task-selection.js')
-const { robotGoalReviewParserNode } = await import('./nodes/robot-operator/goal-review-parser.node.js')
 const { runDurableGraph } = await import('./durable-execution/runtime.js')
 const { openExecutionStore } = await import('./durable-execution/storage.js')
 const { ExecutionCheckpointer } = await import('./durable-execution/checkpointer.js')
@@ -930,100 +929,48 @@ test('Environment selector receives the decision-bearing Robot Status fields', a
   assert.match(envelope.robotStatus.agency.purpose, /Pending work for Desire Agent/)
 })
 
-test('Robot Status has one editable refresh graph and is read and written by action executors', () => {
+test('Robot Status has one projection writer in Environment Mode and retires standalone status/goal-review graphs', () => {
   const repositoryRoot = path.resolve(import.meta.dirname, '../../..')
-  const graphPath = path.join(repositoryRoot, 'etc/cognitive-graphs/robot-status-mode.json')
-  const graph = JSON.parse(fs.readFileSync(graphPath, 'utf8'))
-  const nodeTypes = graph.nodes.map((node: any) => node.data?.nodeType)
-  assert.equal(nodeTypes.filter((type: string) => type === 'model_router').length, 1)
-  assert.equal(nodeTypes.filter((type: string) => type === 'robot_status_writer').length, 1)
-  assert.equal(nodeTypes.filter((type: string) => type === 'system_buffer').length, 1)
-  assert.equal(nodeTypes.includes('active_desires'), true)
-  assert.equal(nodeTypes.includes('environment_send_action'), false)
-  assert.equal(nodeTypes.includes('robot_buffer'), false)
+  assert.equal(fs.existsSync(path.join(repositoryRoot, 'etc/cognitive-graphs/robot-status-mode.json')), false)
+  assert.equal(fs.existsSync(path.join(repositoryRoot, 'etc/cognitive-graphs/robot-goal-review-mode.json')), false)
+  assert.equal(fs.existsSync(path.join(repositoryRoot, 'etc/cognitive-graphs/body-event-trigger-mode.json')), false)
 
-  for (const workflow of ['environment']) {
-    const consumer = JSON.parse(fs.readFileSync(
-      path.join(repositoryRoot, `etc/cognitive-graphs/${workflow}-mode.json`),
-      'utf8',
-    ))
-    assert.equal(consumer.nodes.filter((node: any) => node.data?.nodeType === 'robot_status').length, 1)
-    assert.equal(consumer.nodes.filter((node: any) => node.data?.nodeType === 'robot_status_out').length, 2)
-    assert.equal(consumer.edges.some((edge: any) => edge.targetHandle === 'robotStatus'), true)
-    assert.equal(consumer.edges.some((edge: any) => edge.source === 'active-task' && edge.targetHandle === 'taskDecision'
-      && consumer.nodes.find((node: any) => node.id === edge.target)?.data?.nodeType === 'robot_status_out'), true)
-    for (const retired of [
-      'environment_task_input',
-      'environment_task_preparation',
-      'environment_task_reducer',
-    ]) {
-      assert.equal(consumer.nodes.some((node: any) => node.data?.nodeType === retired), false)
-    }
+  const consumer = JSON.parse(fs.readFileSync(
+    path.join(repositoryRoot, 'etc/cognitive-graphs/environment-mode.json'),
+    'utf8',
+  ))
+  assert.equal(consumer.scheduler.maxLoopIterations, 0, 'Gate 3 forbidden: environment-mode loop remains unbounded')
+  assert.equal(consumer.nodes.filter((node: any) => node.data?.nodeType === 'robot_status_out').length, 1)
+  assert.equal(consumer.edges.some((edge: any) => edge.source === 'tool-wait' && edge.targetHandle === 'taskDecision'
+    && consumer.nodes.find((node: any) => node.id === edge.target)?.data?.nodeType === 'robot_status_out'), true)
+  for (const retired of [
+    'environment_task_input',
+    'environment_task_preparation',
+    'environment_task_reducer',
+    'environment_task_planner',
+    'environment_expression_feedback',
+  ]) {
+    assert.equal(consumer.nodes.some((node: any) => node.data?.nodeType === retired), false)
   }
 })
 
-test('Robot task programs use the sole active executor and retain task-level cognitive review', async () => {
+test('Robot task programs retain the sole low-level active executor while Environment Mode runs the unified native tool loop', async () => {
   const repositoryRoot = path.resolve(import.meta.dirname, '../../..')
   const readGraph = (name: string) => JSON.parse(fs.readFileSync(
     path.join(repositoryRoot, `etc/cognitive-graphs/${name}-mode.json`), 'utf8'))
-  for (const name of ['environment']) {
-    const graph = readGraph(name)
-    const active = graph.nodes.filter((node: any) => node.data?.nodeType === 'environment_active_task')
-    assert.equal(active.length, 1)
-    assert.equal(graph.nodes.some((node: any) => node.data?.nodeType === 'environment_send_action'), false)
-    assert.equal(graph.nodes.some((node: any) => node.data?.properties?.graph === 'robot-action-result'), false)
-    const planner = graph.nodes.find((node: any) => node.data?.nodeType === 'environment_task_planner')
-    assert.ok(planner, 'The task planner owns parsing and optional planning delegation')
-    assert.ok(graph.edges.some((edge: any) => edge.source === planner.id && edge.sourceHandle === 'program'
-      && edge.target === active[0].id && edge.targetHandle === 'program'))
-  }
+  const envGraph = readGraph('environment')
+  assert.equal(envGraph.nodes.filter((node: any) => node.data?.nodeType === 'embodied_tool_dispatch').length, 1)
+  assert.equal(envGraph.nodes.filter((node: any) => node.data?.nodeType === 'embodied_tool_wait').length, 1)
+  const ttsThinkingOut = envGraph.nodes.find((node: any) => node.id === 'tts-thinking-out')
+  assert.equal(envGraph.nodes.filter((node: any) => node.data?.nodeType === 'tts').length, ttsThinkingOut ? 2 : 1)
+  assert.equal(envGraph.nodes.some((node: any) => node.data?.nodeType === 'environment_send_action'), false)
+  assert.equal(envGraph.nodes.some((node: any) => node.data?.properties?.graph === 'robot-action-result'), false)
+
   const activeGraph = readGraph('robot-active-task')
   assert.deepEqual(activeGraph.nodes.map((node: any) => node.data.nodeType).sort(),
     ['environment_active_task_step', 'environment_active_task_wait'])
   assert.equal(fs.existsSync(path.join(repositoryRoot, 'etc/cognitive-graphs/robot-action-result-mode.json')), false)
-  const reviewGraph = readGraph('robot-goal-review')
-  const reviewTypes = reviewGraph.nodes.map((node: any) => node.data?.nodeType)
-  assert.equal(reviewTypes.filter((type: string) => type === 'model_router').length, 1)
-  assert.equal(reviewTypes.filter((type: string) => type === 'robot_status_out').length, 1)
-  assert.equal(reviewTypes.includes('robot_autonomy_task_catalog'), false)
-  assert.equal(reviewTypes.filter((type: string) => type === 'robot_operator_environment_dispatch').length, 0)
-  assert.equal(reviewTypes.filter((type: string) => type === 'environment_image_input').length, 1)
-  assert.equal(reviewTypes.includes('environment_send_action'), false)
-  assert.equal(reviewTypes.includes('conditional_branch'), false)
-  assert.deepEqual(
-    reviewGraph.nodes
-      .filter((node: any) => node.data?.nodeType === 'conversation_history')
-      .map((node: any) => node.data?.properties?.mode)
-      .sort(),
-    ['conversation', 'inner', 'robot'],
-  )
-  assert.equal(
-    reviewGraph.nodes.find((node: any) => node.data?.nodeType === 'model_router')?.data?.properties?.role,
-    'psychotherapist',
-  )
-  assert.equal(reviewTypes.includes('workflow_call'), false)
-  assert.equal(reviewGraph.edges.some((edge: any) => (
-    edge.source === 'parser'
-    && edge.sourceHandle === 'executorDecision'
-    && edge.target === 'prompt-out'
-    && edge.targetHandle === 'decision'
-  )), false)
-
-  const reviewed = await robotGoalReviewParserNode.execute({
-    response: JSON.stringify({
-      outcome: 'wait',
-      objective: 'Find the cat near the doorway.',
-      completionCriteria: 'Identify the cat in current visual evidence.',
-      reason: 'Another viewpoint may reveal the target.',
-      requiredCompletionBasis: 'visual_observation',
-      observationSummary: 'The last view did not contain the cat.',
-      completionEvidence: '',
-    }),
-    execution: { task: { objective: 'Find the cat.' } },
-  }, {}, {})
-  assert.equal('invocation' in reviewed, false)
-  assert.equal(reviewed.taskDecision.objective, 'Find the cat near the doorway.')
-  assert.equal(reviewed.taskDecision.objectiveComplete, false)
+  assert.equal(fs.existsSync(path.join(repositoryRoot, 'etc/cognitive-graphs/robot-goal-review-mode.json')), false)
 })
 
 test('speech and camera projections preserve the last body action as historical evidence', async () => {
@@ -1060,68 +1007,65 @@ test('reading a legacy snapshot removes stale current intent without deleting it
     && entry.currentIntent === legacy.situation.currentIntent))
 })
 
-test('saved Robot Status graph delivers the delegated JPEG and matching recognition to its model', async () => {
-  const { nodeRegistry, nodeExecutors } = await import('./nodes/index.js')
-  const graph = JSON.parse(fs.readFileSync(new URL('../../../etc/cognitive-graphs/robot-status-mode.json', import.meta.url), 'utf8'))
-  const originalPrompt = graph.nodes.find((node: any) => node.id === 'instructions').data.properties.message
+test('Robot Status context builder and writer deliver delegated JPEG and matching recognition without retired standalone graph', async () => {
+  assert.equal(
+    fs.existsSync(new URL('../../../etc/cognitive-graphs/robot-status-mode.json', import.meta.url)),
+    false,
+    'robot-status-mode.json is retired',
+  )
   const at = '2026-10-24T01:46:41.000Z'
   const identities = [
     { trackId: 'p1', state: 'face_match', name: 'Greg', personId: 'greg', faceAgeMs: 0, similarity: 0.82 },
     { trackId: 'p1', state: 'tracked', name: 'Greg', personId: 'greg', faceAgeMs: 500 },
     { trackId: 'p1', state: 'unknown' },
   ]
-  let expected: any
-  let modelCalls = 0
-  const replacements: Record<string, any> = {
-    environment_bridge_status: async () => ({ summary: { sessions: [
-      { sessionId: 'another-body', status: 'connected', lastSeenAt: '2099-01-01T00:00:00Z' },
-      { sessionId: 'selected-body', environmentId: 'ainekio', status: 'connected', latestObservation: {
-        timestamp: at, state: { body: { robotId: 'p4' } }, capabilities: {} } },
-    ] }, robotTelemetry: [] }),
-    conversation_history: async () => ({ history: [] }),
-    active_desires: async () => ({ desires: [] }),
-    robot_status: async () => ({ historyContext: null }),
-    model_router: async (inputs: any) => {
-      modelCalls++
-      assert.equal(inputs.messages[0].content, originalPrompt)
-      const parts = inputs.messages[1].content
-      assert.equal(parts[1].image_url.url, expected.dataUrl)
-      const data = JSON.parse(parts[0].text)
-      assert.equal(data.sourceFacts.body.sessionId, 'selected-body')
-      assert.deepEqual(data.sourceFacts.visualFrames[0].recognition, expected.metadata.recognition)
-      assert.equal(data.sourceFacts.visualFrames[0].timestamp, at)
-      assert.equal(data.plannerDecision.instruction, 'Update the situation from this frame.')
-      assert.ok(!parts[0].text.includes('base64'))
-      return { response: JSON.stringify(situation) }
-    },
-  }
-  const originals = new Map<string, any>()
-  for (const [id, fn] of Object.entries(replacements)) {
-    originals.set(id, nodeRegistry.get(id)!.execute)
-    nodeRegistry.get(id)!.execute = fn
-    nodeExecutors.set(id, fn)
-  }
-  try {
-    for (const identity of identities) {
-      expected = { id: 'frame-43', timestamp: at, mimeType: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
-        metadata: { robotId: 'p4', gatewayInstance: 'gateway-1', epoch: 1, counter: 43,
-          recognition: { robotId: 'p4', gatewayInstance: 'gateway-1', epoch: 1, frameCounter: 43,
-            observedAt: at, timeBasis: 'gateway_receipt', backend: 'ultralytics+sface',
-            objects: [{ label: 'person', score: 0.9, box: { x: 0.1, y: 0.2, width: 0.3, height: 0.4 }, identity }] } } }
-      const username = `status-camera-${identity.state}`
-      const result = await runDurableGraph({ graph: validateSvelteFlowGraph(graph), context: {
-        username, userId: username, requestId: randomUUID(), environment: 'server',
-        robotOperatorContext: { sessionId: 'selected-body', frames: [expected], currentVisualEvidence: true,
-          plannerDecision: { observed: 'Frame 43 selected', instruction: 'Update the situation from this frame.', reason: 'New camera evidence', decidedAt: at } },
-      } })
-      assert.equal(result.status, 'completed', result.error?.stack)
-      assert.deepEqual(loadRobotStatus(username)?.visualFrames?.[0].recognition, expected.metadata.recognition)
-      const envelope = JSON.parse(buildEnvironmentSelectorEnvelope({ observation: { sessionId: 'selected-body', capabilities: { actions: [] } }, visualFrames: [expected] } as any))
-      assert.ok(JSON.stringify(envelope).includes(JSON.stringify(expected.metadata.recognition)))
+  for (const identity of identities) {
+    const expected = {
+      id: 'frame-43',
+      timestamp: at,
+      mimeType: 'image/jpeg',
+      dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+      metadata: {
+        robotId: 'p4',
+        gatewayInstance: 'gateway-1',
+        epoch: 1,
+        counter: 43,
+        recognition: {
+          robotId: 'p4',
+          gatewayInstance: 'gateway-1',
+          epoch: 1,
+          frameCounter: 43,
+          observedAt: at,
+          timeBasis: 'gateway_receipt',
+          backend: 'ultralytics+sface',
+          objects: [{ label: 'person', score: 0.9, box: { x: 0.1, y: 0.2, width: 0.3, height: 0.4 }, identity }],
+        },
+      },
     }
-    assert.equal(modelCalls, identities.length)
-  } finally {
-    for (const [id, fn] of originals) { nodeRegistry.get(id)!.execute = fn; nodeExecutors.set(id, fn) }
+    const built = await robotStatusContextBuilderNode.execute({
+      instruction: 'Refresh robot status.',
+      sessionId: 'selected-body',
+      environmentSummary: {
+        sessions: [
+          { sessionId: 'another-body', status: 'connected', lastSeenAt: '2099-01-01T00:00:00Z' },
+          { sessionId: 'selected-body', environmentId: 'ainekio', status: 'connected', latestObservation: {
+            timestamp: at, state: { body: { robotId: 'p4' } }, capabilities: {},
+          } },
+        ],
+      },
+      frames: [expected],
+      images: [{ type: 'image_url', image_url: { url: expected.dataUrl } }],
+      plannerDecision: { observed: 'Frame 43 selected', instruction: 'Update the situation from this frame.', reason: 'New camera evidence', decidedAt: at },
+    }, { robotOperatorContext: { sessionId: 'selected-body' } } as any, {})
+    const parts = built.messages[1].content
+    assert.equal(parts[1].image_url.url, expected.dataUrl)
+    const data = JSON.parse(parts[0].text)
+    assert.equal(data.sourceFacts.body.sessionId, 'selected-body')
+    assert.deepEqual(data.sourceFacts.visualFrames[0].recognition, expected.metadata.recognition)
+    assert.equal(data.sourceFacts.visualFrames[0].timestamp, at)
+    assert.ok(!parts[0].text.includes('base64'))
+    const envelope = JSON.parse(buildEnvironmentSelectorEnvelope({ observation: { sessionId: 'selected-body', capabilities: { actions: [] } }, visualFrames: [expected] } as any))
+    assert.ok(JSON.stringify(envelope).includes(JSON.stringify(expected.metadata.recognition)))
   }
 })
 

@@ -83,27 +83,45 @@ test('corrected definitions reload even when a deployment preserves the old mtim
   assert.ok(await loadGraphForMode('timestamps'))
 })
 
-function responseFixture(mode: 'dual' | 'agent' | 'emulation') {
-  const graph = JSON.parse(fs.readFileSync(new URL(`../../../etc/cognitive-graphs/${mode}-mode.json`, import.meta.url), 'utf8'));
+const dualGraph = JSON.parse(fs.readFileSync(new URL('../../../etc/cognitive-graphs/dual-mode.json', import.meta.url), 'utf8'));
+fs.writeFileSync(path.join(directory, 'dual-mode.json'), JSON.stringify(dualGraph));
+
+const CARD_BRANCH_NODE_IDS = new Set([
+  'card-input',
+  'card-context',
+  'card-llm',
+  'card-action-router',
+  'card-context-writer',
+]);
+
+async function responseFixture(mode: 'dual' | 'agent' | 'emulation') {
+  const loaded = await loadGraphForMode(mode);
+  const graph = structuredClone(loaded.graph) as any;
   const state: import('./graph-executor.js').GraphExecutionState = {
     status: 'completed', startTime: 1,
-    nodes: new Map(graph.nodes.map((node: { id: string; data: { nodeType: string } }) => [node.id, {
-      nodeId: node.id, status: 'completed', definition: { type: node.data.nodeType }, inputs: { response: '<think>Raw reasoning</think>Reply' },
-      outputs: { response: 'Reply', output: '<think>Raw reasoning</think>Reply', stripped: 'Reply', content: 'Reply',
-        persisted: true, entries: [{ role: 'assistant', content: 'Reply', meta: { idempotencyKey: `saved-${node.id}` } }] },
-    }])),
+    nodes: new Map(graph.nodes.map((node: { id: string; data: { nodeType: string } }) => [node.id,
+      CARD_BRANCH_NODE_IDS.has(node.id)
+        ? { nodeId: node.id, status: 'skipped' as const, definition: { type: node.data.nodeType } }
+        : {
+            nodeId: node.id, status: 'completed' as const, definition: { type: node.data.nodeType },
+            inputs: { response: '<think>Raw reasoning</think>Reply' },
+            outputs: { response: 'Reply', output: '<think>Raw reasoning</think>Reply', stripped: 'Reply', content: 'Reply',
+              persisted: true, entries: [{ role: 'assistant', content: 'Reply', meta: { idempotencyKey: `saved-${node.id}` } }] },
+          },
+    ])),
   };
   const writer = graph.nodes.find((node: { data: { nodeType: string } }) => node.data.nodeType === 'stream_writer');
   const output = state.nodes.get(writer.id)!.outputs!;
   const buffer = graph.nodes.find((node: { id: string; data: { nodeType: string } }) => node.data.nodeType === 'conversation_buffer'
     && graph.edges.some((edge: { target: string; targetHandle: string }) => edge.target === node.id && edge.targetHandle === 'response'));
-  return { graph, state, writer, output, buffer };
+  return { graph, state, writer, output, buffer, source: loaded.source };
 }
 
 for (const mode of ['dual', 'agent', 'emulation'] as const) {
-  test(`${mode} graph associates raw response presentation with its actual saved entry through output wiring`, async () => {
+  test(`${mode} mode resolves unified dual-mode graph and associates raw response presentation with its saved entry`, async () => {
     const { findResponseEntryReference } = await import('./graph-runtime.js');
-    const fixture = responseFixture(mode);
+    const fixture = await responseFixture(mode);
+    assert.ok(fixture.source.endsWith('dual-mode.json'), `${mode} must resolve unified dual-mode.json`);
     assert.deepEqual(findResponseEntryReference(fixture.graph, fixture.state, fixture.output, 'output'),
       { mode: 'conversation', id: `saved-${fixture.buffer.id}` });
     assert.equal(fixture.output.output, '<think>Raw reasoning</think>Reply', 'identity discovery cannot strip the presented response');
@@ -112,7 +130,7 @@ for (const mode of ['dual', 'agent', 'emulation'] as const) {
 
 test('custom response with no Buffer or unrelated equal-text publication has no asserted saved identity', async () => {
   const { findResponseEntryReference } = await import('./graph-runtime.js');
-  const fixture = responseFixture('dual');
+  const fixture = await responseFixture('dual');
   fixture.graph.edges = fixture.graph.edges.filter((edge: { target: string }) => edge.target !== fixture.buffer.id);
   assert.equal(findResponseEntryReference(fixture.graph, fixture.state, fixture.output, 'output'), undefined);
   fixture.graph.nodes.push({ id: 'unrelated', data: { nodeType: 'fixture' } });
@@ -124,7 +142,7 @@ test('custom response with no Buffer or unrelated equal-text publication has no 
 
 test('ambiguous custom publications retain distinct identities instead of choosing the first entry', async () => {
   const { findResponseEntryReference } = await import('./graph-runtime.js');
-  const fixture = responseFixture('dual');
+  const fixture = await responseFixture('dual');
   fixture.graph.nodes.push({ ...fixture.buffer, id: 'second-buffer' });
   fixture.state.nodes.set('second-buffer', { ...fixture.state.nodes.get(fixture.buffer.id)!, nodeId: 'second-buffer',
     outputs: { ...fixture.state.nodes.get(fixture.buffer.id)!.outputs, entries: [
@@ -137,11 +155,165 @@ test('ambiguous custom publications retain distinct identities instead of choosi
 
 test('inactive or ambiguous response inputs cannot associate a custom output with a saved entry', async () => {
   const { findResponseEntryReference } = await import('./graph-runtime.js');
-  const fixture = responseFixture('agent');
+  const fixture = await responseFixture('agent');
   fixture.state.nodes.get(fixture.writer.id)!.inputs = {};
   assert.equal(findResponseEntryReference(fixture.graph, fixture.state, fixture.output, 'output'), undefined);
   fixture.state.nodes.get(fixture.writer.id)!.inputs = { response: 'Reply' };
-  const edge = fixture.graph.edges.find((edge: { target: string; targetHandle: string }) => edge.target === fixture.writer.id && edge.targetHandle === 'response');
-  fixture.graph.edges.push({ ...edge, id: 'ambiguous-input' });
+  fixture.state.nodes.set('card-context-writer', {
+    nodeId: 'card-context-writer', status: 'completed', definition: { type: 'response_context_writer' },
+    inputs: { response: 'Reply' }, outputs: { response: 'Reply' },
+  });
   assert.equal(findResponseEntryReference(fixture.graph, fixture.state, fixture.output, 'output'), undefined);
+});
+
+const envModeGraph = JSON.parse(
+  fs.readFileSync(new URL('../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8'),
+);
+const envConversationGraph = JSON.parse(
+  fs.readFileSync(new URL('../../../etc/cognitive-graphs/environment-conversation-mode.json', import.meta.url), 'utf8'),
+);
+fs.writeFileSync(path.join(directory, 'environment-mode.json'), JSON.stringify(envModeGraph));
+fs.writeFileSync(path.join(directory, 'environment-conversation-mode.json'), JSON.stringify(envConversationGraph));
+
+test('environment-mode resolves workflow_call child conversation_buffer responseEntry without matching unwired calls', async () => {
+  const { findResponseEntryReference, extractGraphOutput } = await import('./graph-runtime.js');
+  const { workflowCallNode } = await import('./nodes/utility/workflow-call.node.js');
+
+  const replyText = 'Good morning! I am doing well.';
+  const entryKey = 'exec-env-1:occ-1:assistant';
+
+  // 1. Execute workflowCallNode against real environment-conversation-mode.json topology
+  //    (response -> conversation-buffer -> memory-capture passthrough -> stream_writer)
+  const childState: import('./graph-executor.js').GraphExecutionState = {
+    status: 'completed',
+    startTime: 1,
+    nodes: new Map([
+      ['response', {
+        nodeId: 'response', status: 'completed', definition: { type: 'environment_conversation_result' },
+        inputs: {}, outputs: { response: replyText, metadata: {}, userEntry: null, speak: false },
+      }],
+      ['conversation-buffer', {
+        nodeId: 'conversation-buffer', status: 'completed', definition: { type: 'conversation_buffer' },
+        inputs: { response: replyText },
+        outputs: {
+          persisted: true,
+          response: replyText,
+          bufferPath: '/tmp/conversation-buffer-conversation.json',
+          entries: [{ role: 'assistant', content: replyText, meta: { idempotencyKey: entryKey } }],
+        },
+      }],
+      ['memory-capture', {
+        nodeId: 'memory-capture', status: 'completed', definition: { type: 'memory_capture' },
+        inputs: { entries: [{ role: 'assistant', content: replyText }], passthrough: replyText },
+        outputs: { saved: true, savedCount: 1, passthrough: replyText },
+      }],
+      ['12', {
+        nodeId: '12', status: 'completed', definition: { type: 'stream_writer' },
+        inputs: { response: replyText },
+        outputs: { output: replyText, response: replyText, completed: true },
+      }],
+    ]),
+  };
+
+  const workflowResult = await workflowCallNode.execute(
+    { context: { environmentConversationResponse: replyText } },
+    {
+      username: 'fixture-owner',
+      graphExecution: {
+        callGraph: async () => childState,
+      } as any,
+    },
+    { graph: 'environment-conversation' },
+  );
+  assert.deepEqual(workflowResult.responseEntry, { mode: 'conversation', id: entryKey });
+
+  // 2. Real environment-mode.json chain: reasoning-model -> tool-dispatch -> tool-wait -> deliver-reply (workflow_call)
+  const deliveryContext = { environmentConversationResponse: replyText, environmentConversationSpeak: false };
+  const parentState: import('./graph-executor.js').GraphExecutionState = {
+    status: 'completed',
+    startTime: 1,
+    nodes: new Map([
+      ['reasoning-model', {
+        nodeId: 'reasoning-model', status: 'completed', definition: { type: 'model_router' },
+        inputs: { messages: [] },
+        outputs: { response: replyText, thinking: '', toolCalls: [], finishReason: 'stop' },
+      }],
+      ['tool-dispatch', {
+        nodeId: 'tool-dispatch', status: 'completed', definition: { type: 'embodied_tool_dispatch' },
+        inputs: { response: replyText },
+        outputs: { dispatchState: { stepCount: 1 }, hasConversationSpeech: true, speechText: replyText },
+      }],
+      ['tool-wait', {
+        nodeId: 'tool-wait', status: 'completed', definition: { type: 'embodied_tool_wait' },
+        inputs: { dispatchState: { stepCount: 1 } },
+        outputs: { done: true, hasFinalReply: true, finalReply: replyText, deliveryContext },
+      }],
+      ['deliver-reply', {
+        nodeId: 'deliver-reply', status: 'completed', definition: { type: 'workflow_call' },
+        inputs: { context: deliveryContext },
+        outputs: workflowResult,
+      }],
+      ['robot-status-out', {
+        nodeId: 'robot-status-out', status: 'completed', definition: { type: 'robot_status_out' },
+        inputs: { response: replyText },
+        outputs: { persisted: true },
+      }],
+    ]),
+  };
+
+  const parentOutput = extractGraphOutput(parentState);
+  assert.equal(parentOutput, parentState.nodes.get('reasoning-model')!.outputs);
+  assert.deepEqual(
+    findResponseEntryReference(envModeGraph, parentState, parentOutput, 'response'),
+    { mode: 'conversation', id: entryKey },
+  );
+
+  // 3. Direct tool-wait -> deliver-reply selection also resolves via nodeOutputs fallback
+  const toolWaitSelectedState = structuredClone(parentState);
+  const toolWaitOutputs = {
+    done: true,
+    hasFinalReply: true,
+    finalReply: replyText,
+    response: replyText,
+    deliveryContext,
+  };
+  toolWaitSelectedState.nodes.get('tool-wait')!.outputs = toolWaitOutputs;
+  toolWaitSelectedState.nodes.get('deliver-reply')!.outputs = {
+    childResult: workflowResult.childResult,
+    nodeOutputs: workflowResult.nodeOutputs,
+    completed: true,
+    summary: '',
+  };
+  assert.deepEqual(
+    findResponseEntryReference(envModeGraph, toolWaitSelectedState, toolWaitOutputs, 'response'),
+    { mode: 'conversation', id: entryKey },
+  );
+
+  // 4. Unwired or unrelated workflow_call cannot falsely match
+  const unwiredGraph = structuredClone(envModeGraph);
+  unwiredGraph.edges = unwiredGraph.edges.filter((edge: { target: string }) => edge.target !== 'deliver-reply');
+  assert.equal(
+    findResponseEntryReference(unwiredGraph, parentState, parentOutput, 'response'),
+    undefined,
+    'unwired workflow_call must not assert saved response identity',
+  );
+
+  unwiredGraph.nodes.push({ id: 'unrelated-source', data: { nodeType: 'fixture' } });
+  const unrelatedState = structuredClone(parentState);
+  unrelatedState.nodes.set('unrelated-source', {
+    nodeId: 'unrelated-source', status: 'completed', definition: { type: 'fixture' },
+    inputs: {}, outputs: { deliveryContext },
+  });
+  unwiredGraph.edges.push({
+    id: 'unrelated-to-deliver',
+    source: 'unrelated-source',
+    sourceHandle: 'deliveryContext',
+    target: 'deliver-reply',
+    targetHandle: 'context',
+  });
+  assert.equal(
+    findResponseEntryReference(unwiredGraph, unrelatedState, unrelatedState.nodes.get('reasoning-model')!.outputs!, 'response'),
+    undefined,
+    'workflow_call fed from an unrelated upstream node must not match',
+  );
 });

@@ -24,7 +24,7 @@ function episode(target: string, index: number, split: CaseSplit) {
           `Acquire the ${target} in the camera feed and hold stationary visual tracking.`,
         ]
     const routing = addCase('intent', `vision-continuation-route-${index}`, instructions, [],
-      { ...intentOutput(['environment', 'vision'], inputSource === 'user' ? ['environment', 'robotStatus'] : [], inputSource === 'user', true), taskPlanner: 'vision' }, {}, split)
+      { ...intentOutput(['environment', 'vision'], inputSource === 'user' ? ['environment', 'robotStatus'] : [], inputSource === 'user', true, true), taskPlanner: 'vision' }, {}, split)
     routing.inputSource = inputSource
     routing.fold = fold
     for (const stage of ['initial', 'acquired'] as const) {

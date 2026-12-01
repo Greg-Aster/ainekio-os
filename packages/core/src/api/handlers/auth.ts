@@ -8,9 +8,9 @@
 import { randomUUID } from 'node:crypto';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { getUser, getUserByUsername, authenticateUser, listUsers, createUser, hasOwner, updateUserMetadata, getProfileStorageConfig, deleteUser, updatePassword, verifyUserPassword, updateUsername } from '../../users.js';
+import { getUser, getUserByUsername, authenticateUser, listUsers, createUser, hasOwner, isReservedUsername, updateUserMetadata, getProfileStorageConfig, deleteUser, updatePassword, verifyUserPassword, updateUsername } from '../../users.js';
 import type { ProfileStorageConfig } from '../../users.js';
-import { createSession, deleteSession, selectAuthenticatedSession, clearAuthenticatedUser } from '../../sessions.js';
+import { createSession, deleteSession, deleteUserSessions, selectAuthenticatedSession, clearAuthenticatedUser } from '../../sessions.js';
 import { isWorkCoordinatorOwner } from '../../queue/work-coordinator-ownership.js';
 import { initializeProfile } from '../../profile.js';
 import { unlockProfile, lockProfile, getEncryptionStatus } from '../../encryption-manager.js';
@@ -35,11 +35,11 @@ export async function handleLogin(req: UnifiedRequest): Promise<UnifiedResponse>
   const { body } = req;
 
   const { username, password } = (body || {}) as {
-    username?: string;
-    password?: string;
+    username?: unknown;
+    password?: unknown;
   };
 
-  if (!username || !password) {
+  if (typeof username !== 'string' || !username || typeof password !== 'string' || !password) {
     return {
       status: 400,
       error: 'Username and password are required',
@@ -360,13 +360,13 @@ export async function handleRegister(req: UnifiedRequest): Promise<UnifiedRespon
   const { body } = req;
 
   const { username, password, displayName, email } = (body || {}) as {
-    username?: string;
-    password?: string;
+    username?: unknown;
+    password?: unknown;
     displayName?: string;
     email?: string;
   };
 
-  if (!username || !password) {
+  if (typeof username !== 'string' || !username || typeof password !== 'string' || !password) {
     return {
       status: 400,
       error: 'Username and password are required',
@@ -388,6 +388,13 @@ export async function handleRegister(req: UnifiedRequest): Promise<UnifiedRespon
     };
   }
 
+  if (isReservedUsername(username)) {
+    return {
+      status: 400,
+      error: `Username '${username}' is reserved`,
+    };
+  }
+
   if (password.length < 6) {
     return {
       status: 400,
@@ -395,8 +402,8 @@ export async function handleRegister(req: UnifiedRequest): Promise<UnifiedRespon
     };
   }
 
-  // Check if user already exists
-  const existing = getUser(username);
+  // Check if user already exists (lookup by username, not UUID)
+  const existing = getUserByUsername(username);
   if (existing) {
     return {
       status: 409,
@@ -419,7 +426,7 @@ export async function handleRegister(req: UnifiedRequest): Promise<UnifiedRespon
   } catch (profileError) {
     console.error('[auth-handler] Profile init failed, rolling back user:', profileError);
     try {
-      deleteUser(user.id);
+      deleteUser(user.id, { allowOwnerRollback: true });
       audit({
         level: 'error',
         category: 'security',
@@ -754,6 +761,13 @@ export async function handleChangePassword(req: UnifiedRequest): Promise<Unified
     };
   }
 
+  if (user.role === 'guest') {
+    return {
+      status: 403,
+      error: 'Guest accounts cannot change passwords',
+    };
+  }
+
   const { currentPassword, newPassword } = (body || {}) as {
     currentPassword?: string;
     newPassword?: string;
@@ -799,6 +813,11 @@ export async function handleChangePassword(req: UnifiedRequest): Promise<Unified
     return {
       status: 401,
       error: 'Current password is incorrect',
+      headers: { 'X-Auth-Failure-Reason': 'invalid-password' },
+      data: {
+        code: 'INVALID_PASSWORD',
+        sessionExpired: false,
+      },
     };
   }
 
@@ -834,12 +853,16 @@ export async function handleResetPassword(req: UnifiedRequest): Promise<UnifiedR
   const { body } = req;
 
   const { username, recoveryCode, newPassword } = (body || {}) as {
-    username?: string;
-    recoveryCode?: string;
-    newPassword?: string;
+    username?: unknown;
+    recoveryCode?: unknown;
+    newPassword?: unknown;
   };
 
-  if (!username || !recoveryCode || !newPassword) {
+  if (
+    typeof username !== 'string' || !username
+    || typeof recoveryCode !== 'string' || !recoveryCode
+    || typeof newPassword !== 'string' || !newPassword
+  ) {
     return {
       status: 400,
       error: 'Username, recovery code, and new password are required',
@@ -855,8 +878,8 @@ export async function handleResetPassword(req: UnifiedRequest): Promise<UnifiedR
 
   // Get user by username
   const targetUser = getUserByUsername(username);
-  if (!targetUser) {
-    // Don't reveal whether username exists
+  if (!targetUser || targetUser.role === 'guest') {
+    // Don't reveal whether username exists or is ineligible for recovery
     audit({
       level: 'warn',
       category: 'security',
@@ -864,7 +887,7 @@ export async function handleResetPassword(req: UnifiedRequest): Promise<UnifiedR
       actor: 'anonymous',
       details: {
         username,
-        reason: 'user_not_found',
+        reason: targetUser ? 'guest_account_not_resettable' : 'user_not_found',
       },
     });
     return {
@@ -893,8 +916,9 @@ export async function handleResetPassword(req: UnifiedRequest): Promise<UnifiedR
     };
   }
 
-  // Update password
+  // Update password and revoke all previously issued sessions
   updatePassword(targetUser.id, newPassword);
+  deleteUserSessions(targetUser.id);
 
   // Generate new recovery codes (old ones are now invalid)
   const newRecoveryCodes = generateRecoveryCodes();
@@ -934,6 +958,13 @@ export async function handleChangeUsername(req: UnifiedRequest): Promise<Unified
     return {
       status: 401,
       error: 'Authentication required',
+    };
+  }
+
+  if (user.role === 'guest') {
+    return {
+      status: 403,
+      error: 'Guest accounts cannot change usernames',
     };
   }
 
@@ -991,6 +1022,11 @@ export async function handleChangeUsername(req: UnifiedRequest): Promise<Unified
     return {
       status: 401,
       error: 'Password is incorrect',
+      headers: { 'X-Auth-Failure-Reason': 'invalid-password' },
+      data: {
+        code: 'INVALID_PASSWORD',
+        sessionExpired: false,
+      },
     };
   }
 
@@ -1042,6 +1078,13 @@ export async function handleUpdateProfile(req: UnifiedRequest): Promise<UnifiedR
     return {
       status: 401,
       error: 'Authentication required',
+    };
+  }
+
+  if (user.role === 'guest') {
+    return {
+      status: 403,
+      error: 'Guest accounts cannot update profile metadata',
     };
   }
 

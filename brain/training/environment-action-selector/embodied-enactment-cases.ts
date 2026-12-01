@@ -962,7 +962,7 @@ for (const [split, entries] of [['development', visualNavDev], ['evaluation', vi
     'embodied-visual-navigation',
     instructions,
     [],
-    { ...intentOutput([E, 'vision'], [P, E], true, true, false), taskPlanner: 'vision' },
+    { ...intentOutput([E, 'vision'], [P, E], true, true, true), taskPlanner: 'vision' },
     {},
     split,
   )

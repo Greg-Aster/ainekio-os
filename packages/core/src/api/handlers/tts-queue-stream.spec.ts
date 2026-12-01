@@ -18,9 +18,18 @@ eventBus.disconnect();
 const { setAuditEnabled } = await import('../../audit.js');
 setAuditEnabled(false);
 const { runGraph } = await import('../../graph-runtime.js');
-const { handleTtsQueueDelivery, handleTtsQueueStream } = await import('./tts-queue-stream.js');
-const { claimNextTTS, createTTSDeliveryQueueStore, queueTTS, TTS_DELIVERY_LEASE_MS } =
-  await import('../../tts/delivery-queue.js');
+const {
+  handleTtsQueueDelivery,
+  handleTtsQueueInterrupt,
+  handleTtsQueueStream,
+} = await import('./tts-queue-stream.js');
+const {
+  claimNextTTS,
+  createTTSDeliveryQueueStore,
+  getTTSQueueState,
+  queueTTS,
+  TTS_DELIVERY_LEASE_MS,
+} = await import('../../tts/delivery-queue.js');
 const username = 'tts-api-fixture';
 assert.ok(getProfilePaths(username).state.startsWith(root + path.sep));
 after(() => {
@@ -105,7 +114,7 @@ test('the active stream exposes pending preparation without granting a second pl
   const first = queueTTS(owner, 'First queued speech.', 'conversation')!;
   const second = queueTTS(owner, 'Second queued speech.', 'conversation')!;
   const controller = new AbortController();
-  const response = await handleTtsQueueStream({ user: { username: owner, isAuthenticated: true },
+  const response = await handleTtsQueueStream({ user: { username: owner, userId: owner, role: 'owner', isAuthenticated: true },
     query: { consumerId: 'preparing-browser' }, signal: controller.signal } as unknown as UnifiedRequest);
   const stream = response.stream![Symbol.asyncIterator]();
   const next = async () => JSON.parse(String((await stream.next()).value).slice(6));
@@ -124,7 +133,7 @@ test('the active stream exposes pending preparation without granting a second pl
     assert.equal(update.type, 'prepare');
     assert.deepEqual(update.items.map((item: any) => item.id), [first.id, second.id, third.id]);
     assert.equal(createTTSDeliveryQueueStore(owner).peek().filter(item => item.lease).length, 1);
-    const req = { user: { username: owner, isAuthenticated: true },
+    const req = { user: { username: owner, userId: owner, role: 'owner', isAuthenticated: true },
       body: { itemId: first.id, leaseToken: delivery.item.leaseToken, action: 'complete' } } as unknown as UnifiedRequest;
     assert.equal((await handleTtsQueueDelivery(req)).status, 200);
     assert.equal((await next()).type, 'prepare');
@@ -133,4 +142,177 @@ test('the active stream exposes pending preparation without granting a second pl
     controller.abort();
     await stream.return?.();
   }
+});
+
+test('guest sessions are rejected with 403 across stream, delivery, and interrupt handlers', async () => {
+  const guestUser = { userId: 'guest-id', username: 'guest', role: 'guest' as const, isAuthenticated: true };
+  const streamRes = await handleTtsQueueStream({
+    method: 'GET',
+    path: '/api/tts-queue-stream',
+    query: { consumerId: 'guest-tab' },
+    user: guestUser,
+  });
+  assert.equal(streamRes.status, 403);
+
+  const deliveryRes = await handleTtsQueueDelivery({
+    method: 'POST',
+    path: '/api/tts-queue-delivery',
+    body: { itemId: 'item-1', leaseToken: '1234567890abcdef1234567890abcdef', action: 'complete' },
+    user: guestUser,
+  });
+  assert.equal(deliveryRes.status, 403);
+
+  const interruptRes = await handleTtsQueueInterrupt({
+    method: 'POST',
+    path: '/api/tts-queue-interrupt',
+    body: { reason: 'manual-stop' },
+    user: guestUser,
+  });
+  assert.equal(interruptRes.status, 403);
+});
+
+test('pre-aborted signal terminates immediately without stealing ownership or claiming queued items', { timeout: 5000 }, async () => {
+  const owner = 'pre-aborted-fixture';
+  const item = queueTTS(owner, 'Must remain unclaimed by aborted stream.', 'conversation')!;
+
+  const abortedController = new AbortController();
+  abortedController.abort();
+  const abortedRes = await handleTtsQueueStream({
+    method: 'GET',
+    path: '/api/tts-queue-stream',
+    query: { consumerId: 'already-closed-tab' },
+    user: { userId: owner, username: owner, role: 'owner', isAuthenticated: true },
+    signal: abortedController.signal,
+  });
+  assert.equal(abortedRes.status, 200);
+  const abortedIter = abortedRes.stream![Symbol.asyncIterator]();
+  const firstResult = await abortedIter.next();
+  assert.equal(firstResult.done, true, 'pre-aborted stream must emit nothing and finish immediately');
+
+  // Verify the aborted stream did not register as owner or claim the queued item
+  const liveController = new AbortController();
+  const liveRes = await handleTtsQueueStream({
+    method: 'GET',
+    path: '/api/tts-queue-stream',
+    query: { consumerId: 'live-tab' },
+    user: { userId: owner, username: owner, role: 'owner', isAuthenticated: true },
+    signal: liveController.signal,
+  });
+  const liveIter = liveRes.stream![Symbol.asyncIterator]();
+  const next = async () => JSON.parse(String((await liveIter.next()).value).slice(6));
+  try {
+    const connected = await next();
+    assert.equal(connected.type, 'connected');
+    assert.equal(connected.active, true);
+    assert.equal((await next()).type, 'prepare');
+    const delivered = await next();
+    assert.equal(delivered.type, 'tts');
+    assert.equal(delivered.item.id, item.id);
+  } finally {
+    liveController.abort();
+    await liveIter.return?.();
+  }
+});
+
+test('handleTtsQueueInterrupt advances generation for speech-disabled, manual-stop, and barge-in', async () => {
+  const owner = 'interrupt-generation-fixture';
+  const initialGen = getTTSQueueState(owner).generation;
+
+  for (const [offset, reason] of (['speech-disabled', 'manual-stop', 'barge-in'] as const).entries()) {
+    const expectedPrevGen = initialGen + offset;
+    const queued = queueTTS(owner, `Speech before ${reason}`, 'conversation', 'test', expectedPrevGen);
+    assert.ok(queued);
+
+    const res = await handleTtsQueueInterrupt({
+      method: 'POST',
+      path: '/api/tts-queue-interrupt',
+      body: { reason },
+      user: { userId: owner, username: owner, role: 'owner', isAuthenticated: true },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.data.generation, expectedPrevGen + 1, `${reason} must advance generation`);
+    assert.equal(getTTSQueueState(owner).generation, expectedPrevGen + 1);
+    assert.equal(
+      queueTTS(owner, 'Stale speech from old generation', 'conversation', 'test', expectedPrevGen),
+      null,
+      `stale speech from generation ${expectedPrevGen} must be fenced out after ${reason}`,
+    );
+  }
+});
+
+test('expired/revoked sessions and locked encrypted profiles are denied on stream and claims', { timeout: 5000 }, async () => {
+  const { createUser, updateUserMetadata } = await import('../../users.js');
+  const { createSession, deleteSession } = await import('../../sessions.js');
+  const { initializeEncryption, lockProfile } = await import('../../encryption.js');
+
+  const account = createUser('tts-session-lock-user', 'fixture-password', 'standard');
+  const session = createSession(account.id, 'standard');
+  const userAuth = { userId: account.id, username: account.username, role: 'standard' as const, isAuthenticated: true };
+
+  // Revoke session before opening stream -> 401
+  deleteSession(session.id);
+  const revokedRes = await handleTtsQueueStream({
+    method: 'GET',
+    path: '/api/tts-queue-stream',
+    query: { consumerId: 'revoked-tab' },
+    sessionId: session.id,
+    user: userAuth,
+  });
+  assert.equal(revokedRes.status, 401);
+
+  // Open stream with valid session, then revoke session and trigger queue change -> stream emits error and closes
+  const liveSession = createSession(account.id, 'standard');
+  const controller = new AbortController();
+  const streamRes = await handleTtsQueueStream({
+    method: 'GET',
+    path: '/api/tts-queue-stream',
+    query: { consumerId: 'live-session-tab' },
+    sessionId: liveSession.id,
+    user: userAuth,
+    signal: controller.signal,
+  });
+  assert.equal(streamRes.status, 200);
+  const iter = streamRes.stream![Symbol.asyncIterator]();
+  const next = async () => {
+    const res = await iter.next();
+    return res.done ? null : JSON.parse(String(res.value).slice(6));
+  };
+  try {
+    assert.equal((await next())?.type, 'connected');
+    assert.equal((await next())?.type, 'prepare');
+    deleteSession(liveSession.id);
+    queueTTS(account.username, 'Should trigger session check.', 'conversation');
+    const errorEvent = await next();
+    assert.equal(errorEvent?.type, 'error');
+    assert.match(String(errorEvent?.error), /expired|revoked/i);
+    assert.equal((await iter.next()).done, true, 'stream must close after session revocation');
+  } finally {
+    controller.abort();
+    await iter.return?.();
+  }
+
+  // Locked AES-256 profile -> 423 on stream, delivery, and interrupt
+  const lockedRoot = getProfilePaths(account.username).root;
+  fs.mkdirSync(lockedRoot, { recursive: true });
+  updateUserMetadata(account.id, {
+    profileStorage: { path: lockedRoot, type: 'encrypted', encryption: { type: 'aes256', useLoginPassword: true } },
+  });
+  initializeEncryption(lockedRoot, 'fixture-password');
+  lockProfile(lockedRoot);
+
+  const lockedStream = await handleTtsQueueStream({
+    method: 'GET',
+    path: '/api/tts-queue-stream',
+    query: { consumerId: 'locked-tab' },
+    user: userAuth,
+  });
+  assert.equal(lockedStream.status, 423);
+
+  const lockedInterrupt = await handleTtsQueueInterrupt({
+    method: 'POST',
+    path: '/api/tts-queue-interrupt',
+    body: { reason: 'manual-stop' },
+    user: userAuth,
+  });
+  assert.equal(lockedInterrupt.status, 423);
 });

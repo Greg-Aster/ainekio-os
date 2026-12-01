@@ -12,7 +12,7 @@ const { getBufferPathForUser, getBufferNotificationPath, loadBufferForUser } = a
 const { getProfilePaths } = await import('./paths.js')
 const { exportProfileSyncBundle, importProfileSyncBundle, validateProfileSyncBundle } = await import('./profile-sync.js')
 const { storageClient } = await import('./storage-client.js')
-const { listActiveLocks } = await import('./buffer-locks.js')
+const { acquireBufferLock, listActiveLocks, releaseBufferLock } = await import('./buffer-locks.js')
 const { handleBufferStream } = await import('./api/handlers/buffer-stream.js')
 setAuditEnabled(false)
 eventBus.disconnect()
@@ -31,12 +31,15 @@ test('sync exports the actual per-user buffer paths and imports only into the se
   const otherOriginals = new Map<string, string>()
   for (const mode of modes) {
     const file = getBufferPathForUser(source, mode)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
     const content = JSON.stringify({ messages: [{ role: 'assistant', content: `Synthetic ${mode} entry`, timestamp: 1000 }], lastUpdated: '2026-09-29T12:00:00.000Z', userMessageCount: 0 })
     fs.writeFileSync(file, content)
     originals.set(mode, content)
     const otherContent = JSON.stringify({ messages: [{ role: 'user', content: `Other profile ${mode}`, timestamp: 500 }] })
     otherOriginals.set(mode, otherContent)
-    fs.writeFileSync(getBufferPathForUser(other, mode), otherContent)
+    const otherFile = getBufferPathForUser(other, mode)
+    fs.mkdirSync(path.dirname(otherFile), { recursive: true })
+    fs.writeFileSync(otherFile, otherContent)
   }
   const obsolete = path.join(getProfilePaths(source).state, 'conversation-buffer.inner.json')
   fs.writeFileSync(obsolete, '{"messages":[]}')
@@ -63,6 +66,7 @@ test('buffer import uses the selected profile lock and emits an update to its ex
   const source = 'stream-source'
   const target = 'stream-target'
   const file = getBufferPathForUser(source, 'conversation')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(file, JSON.stringify({ messages: [{ role: 'assistant', content: 'Synthetic imported history', timestamp: 2000 }], lastUpdated: '2026-09-29T12:00:00.000Z' }))
   const bundle = await exportProfileSyncBundle(source)
   const abort = new AbortController()
@@ -92,4 +96,19 @@ test('buffer import uses the selected profile lock and emits an update to its ex
     abort.abort()
     await stream.return('')
   }
+})
+
+test('buffer lock acquisition is atomic and mutually exclusive per user and mode', () => {
+  const first = acquireBufferLock('atomic-user', 'conversation', 'import-a', 'win-a')
+  assert.ok(first)
+  assert.equal(acquireBufferLock('atomic-user', 'conversation', 'import-b', 'win-b'), null)
+  const otherMode = acquireBufferLock('atomic-user', 'inner', 'inner-write', 'win-c')
+  assert.ok(otherMode)
+  assert.equal(listActiveLocks().filter(lock => lock.username === 'atomic-user').length, 2)
+  assert.equal(releaseBufferLock(first.lockId), true)
+  assert.equal(releaseBufferLock(first.lockId), false)
+  const reacquired = acquireBufferLock('atomic-user', 'conversation', 'import-c', 'win-d')
+  assert.ok(reacquired)
+  releaseBufferLock(otherMode.lockId)
+  releaseBufferLock(reacquired.lockId)
 })

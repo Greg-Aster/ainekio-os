@@ -786,8 +786,6 @@ export function graphNameToFilename(name: string): string {
 export function isBuiltInTemplate(name: string): boolean {
   return [
     'dual-mode',
-    'agent-mode',
-    'emulation-mode',
     'environment-mode',
   ].includes(name);
 }

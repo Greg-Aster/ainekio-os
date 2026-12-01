@@ -2,8 +2,8 @@ import { addCase, action, intentOutput, noTask, observation, task, TIME } from '
 
 // Fresh development families for the verified interpretation failures. Evaluation,
 // regression and observed requests remain outside these families.
-const route = (name: string, texts: string[], taskContext: string[], conversationContext: string[], response: boolean, acts: boolean) =>
-  addCase('intent', `refinement-${name}`, texts, [], intentOutput(taskContext, conversationContext, response, acts))
+const route = (name: string, texts: string[], taskContext: string[], conversationContext: string[], response: boolean, acts: boolean, goalReview = false, taskPlanner?: 'specialist' | 'vision') =>
+  addCase('intent', `refinement-${name}`, texts, [], { ...intentOutput(taskContext, conversationContext, response, acts, goalReview), ...(taskPlanner ? { taskPlanner } : {}) })
 route('silent-body', [
   'Give a single nod; keep your answer channel silent.', 'A wave is all I want; omit any verbal acknowledgement.',
   'Carry out a seated pose with no reply at all.', 'Make the pushup gesture, and do not say anything before or afterward.',
@@ -32,13 +32,13 @@ route('silent-sensing', [
   'Keep still and acquire the checked scarf in the image; remain silent.',
   'Find the copper watering can for tracking, but do not produce a chat response.',
   'Visually acquire the folded newspaper without walking or answering aloud.',
-], ['environment', 'vision'], [], false, true)
+], ['environment', 'vision'], [], false, true, true, 'vision')
 route('sensing-request', [
   'Start tracking the striped cushion in view from this position and report its status.',
   'Keep the body still while acquiring the blue folder for tracking; tell me the result.',
   'Find the red measuring tape in the image for visual tracking and report back without moving.',
   'Acquire the white lunchbox in the current view and report when it is tracked, staying here.',
-], ['environment', 'vision'], ['environment', 'robotStatus'], true, true)
+], ['environment', 'vision'], ['environment', 'robotStatus'], true, true, true, 'vision')
 route('picture-description', [
   'Describe the visible striped cushion, leaving its tracking selection unchanged.',
   'How many blue folders are in this picture? Answer without setting up a search.',
@@ -62,13 +62,13 @@ route('silent-release', [
   'Deselect the tracked target with no conversational acknowledgement.',
   'Release the selected object and keep both the body and voice still.',
   'Remove the tracker selection; no reply is wanted.',
-], ['environment'], [], false, true)
+], ['environment'], [], false, true, false, 'vision')
 route('detector-config', [
   'Configure category detection for forks and report the result without walking.',
   'Set up a stationary stream search for handbags; tell me when the query is accepted.',
   'Change the detector categories to clocks and report the resulting state.',
   'Look for spoons in incoming video using category search and tell me the outcome.',
-], ['environment'], ['environment', 'robotStatus'], true, true)
+], ['environment'], ['environment', 'robotStatus'], true, true, false, 'vision')
 
 type Variant = { text: string; output: Record<string, any> }
 let foldIndex = 0

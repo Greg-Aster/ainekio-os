@@ -17,7 +17,7 @@ const manager = getQueueManager();
 const { dispatchEnvironmentVisualReads, recordEnvironmentVisualReadResult, releaseEnvironmentStreamWork,
   subscribeEnvironmentActions, writeEnvironmentBridgeState, readEnvironmentBridgeState,
   recordEnvironmentObservation, reconcileEnvironmentDepthDemands, getActiveEnvironmentDepthConsumer,
-  prepareEnvironmentCommand, enqueueConnectedEnvironmentStops, dispatchEnvironmentActions } = await import('./store.js');
+  prepareEnvironmentCommand, enqueueConnectedEnvironmentStops, dispatchEnvironmentActions, recordEnvironmentActionResult } = await import('./store.js');
 const { environmentImageInputNode } = await import('../nodes/environment/image-input.node.js');
 const { nodeRegistry, nodeExecutors, nodeSchemas, extractSchema } = await import('../nodes/index.js');
 const { runDurableGraph, withGraphWork } = await import('../durable-execution/runtime.js');
@@ -42,9 +42,9 @@ const graph = validateSvelteFlowGraph({ name: 'Selected camera read', version: '
     { id: 'read-select', source: 'read', sourceHandle: 'work', target: 'select', targetHandle: 'work' },
   ] });
 
-function connect() {
+function connect(onAction: () => void = () => {}) {
   writeEnvironmentBridgeState({ enabled: true, updatedAt: new Date().toISOString(), sessions: {}, feedback: [] });
-  return subscribeEnvironmentActions(sessionId, () => {});
+  return subscribeEnvironmentActions(sessionId, onAction);
 }
 
 test('depth registration survives observations and reconnect, and cancellation releases its resource', () => {
@@ -383,4 +383,493 @@ test('depth registration stays warm across idle continuation, reconnects while i
     assert.equal(releaseReads[0].enabled, false);
     recordEnvironmentVisualReadResult({ ...releaseReads[0], vision: { enabled: false } });
   } finally { store.close(); disconnect(); }
+});
+
+test('compactRobotBaseline projects live perception + face identity, and embodied dispatch binds approach/search to exact perception frames', async () => {
+  const disconnect = connect();
+  try {
+    const { compactRobotBaseline } = await import('./tool-loop.js');
+    const { recordEnvironmentPerception } = await import('./store.js');
+    const { embodiedToolDispatchNode } = await import('../nodes/environment/embodied-tool-dispatch.node.js');
+    const { embodiedToolWaitNode } = await import('../nodes/environment/embodied-tool-wait.node.js');
+
+    const nowMs = Date.now();
+    const obsIso = new Date(nowMs - 200).toISOString();
+    const expIso = new Date(nowMs + 4_000).toISOString();
+    const staleStill = {
+      id: 'ainekio-camera-gw1-bot1-2-10750',
+      timestamp: new Date(nowMs - 20_000).toISOString(),
+      mimeType: 'image/jpeg',
+      dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+      metadata: { robotId: 'bot1', gatewayInstance: 'gw1', epoch: 2, counter: 10750 },
+    };
+    const baseObservation = {
+      environmentId: 'fixture',
+      adapter: 'ainekio-gateway',
+      sessionId,
+      timestamp: obsIso,
+      capabilities: {
+        actions: ['sendText', 'move', 'captureImage', 'stop'] as any,
+        visual: true,
+        movement: true,
+      },
+      visual: staleStill,
+      state: {
+        adapterConnected: true,
+        body: { authenticated: true, cameraReady: true, motionAvailable: true, robotId: 'bot1' },
+        activeMovementUpdates: { gatewayInstance: 'gw1', available: true, version: 1 },
+        gateway: { robots: { bot1: { epoch: 2, connection_state: 'online' } } },
+        recognition: { visionOperations: ['search', 'select', 'release'] },
+      },
+    };
+    recordEnvironmentObservation(baseObservation as any);
+    const livePerception = {
+      version: 1 as const,
+      robotId: 'bot1',
+      epoch: 2,
+      gatewayInstance: 'gw1',
+      frameCounter: 10763,
+      timeBasis: 'gateway_receipt' as const,
+      observedAt: obsIso,
+      expiresAt: expIso,
+      backend: 'owlv2+sface',
+      model: 'person-identity@abc',
+      queryId: 'q-duck',
+      summary: '1 people; 1 enrolled face matches.',
+      objects: [
+        {
+          label: 'person',
+          score: 0.92,
+          box: { x: 0.35, y: 0.1, width: 0.2, height: 0.7 },
+          trackId: 'trk-person-1',
+          identity: {
+            trackId: 'trk-person-1',
+            state: 'face_match' as const,
+            personId: 'p-alex',
+            name: 'Alex',
+            faceAgeMs: 0,
+            similarity: 0.64,
+          },
+        },
+        {
+          label: 'yellow duck',
+          score: 0.522,
+          box: { x: 0.6, y: 0.65, width: 0.12, height: 0.15 },
+          trackId: 'trk-duck-7',
+        },
+      ],
+      uncertainties: [],
+    };
+    await recordEnvironmentPerception(sessionId, livePerception);
+
+    // 1. compactRobotBaseline includes live perception + face_match + bearing_deg
+    const withLive = {
+      ...baseObservation,
+      state: { ...baseObservation.state, perception: livePerception },
+    };
+    const baseline = compactRobotBaseline(withLive as any, 8.1, 'standing') as any;
+    assert.ok(baseline?.perception, 'compactRobotBaseline must project unexpired live perception');
+    assert.equal(baseline.perception.frame_id, 'ainekio-camera-gw1-bot1-2-10763');
+    assert.equal(baseline.perception.objects[0].identity.name, 'Alex');
+    assert.equal(baseline.perception.objects[0].identity.state, 'face_match');
+    assert.equal(typeof baseline.perception.objects[1].bearing_deg, 'number');
+
+    // 2. move_body(mode="approach") binds to perception's exact frameId (10763), NOT staleStill (10750),
+    //    and robot-active-task durably fetches + commits frame 10763 via state.targetFrameEffectId without
+    //    any pre-callGraph waitForEvent conflict in embodied_tool_wait!
+    const dispatches: any[] = [];
+    const recordedFrames: any[] = [];
+    const fakeGraphExecution: any = {
+      executionId: 'exec-approach-1',
+      occurrenceId: 'occ-1',
+      frame: () => undefined,
+      recordFrames: (frames: any[]) => recordedFrames.push(...frames),
+      dispatch: (intent: any) => {
+        const effectId = `eff-${dispatches.length + 1}`;
+        dispatches.push({ effectId, ...intent });
+        return { effectId };
+      },
+    };
+    const approachRes = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'Role: embodied_tool_loop_specialist' }, { role: 'user', content: '{}' }],
+        toolCalls: [{
+          id: 'call_app',
+          type: 'function',
+          function: { name: 'move_body', arguments: JSON.stringify({ mode: 'approach', target_label_or_id: 'yellow duck', stop_meters: 0.4 }) },
+        }],
+        supportsImages: true,
+        sessionId,
+        observation: baseObservation,
+        origin: 'human',
+      },
+      { username, sessionId, graphExecution: fakeGraphExecution } as any,
+      {},
+    );
+    const pendingApproach = (approachRes.dispatchState as any).pendingItems[0];
+    assert.equal(pendingApproach.kind, 'active_task');
+    assert.equal(pendingApproach.extraEffectIds, undefined, 'active_task must not stage pre-callGraph extraEffectIds');
+    const goal = pendingApproach.activeTaskProgram.steps[0].action.locomotionGoal;
+    assert.equal(goal.target.frameId, 'ainekio-camera-gw1-bot1-2-10763', 'Approach must target the live perception frameId, not stale observation.visual');
+    assert.equal(dispatches.length, 0);
+
+    // 2b. End-to-end runDurableGraph check for stream-only move_body(mode="approach") AND move_body(mode="relative_turn")
+    const repoGraphsDir = path.resolve(import.meta.dirname, '../../../../etc/cognitive-graphs');
+    fs.mkdirSync(path.join(root, 'etc/cognitive-graphs'), { recursive: true });
+    fs.copyFileSync(
+      path.join(repoGraphsDir, 'robot-active-task-mode.json'),
+      path.join(root, 'etc/cognitive-graphs/robot-active-task-mode.json'),
+    );
+
+    const ctxInputId = 'visual_read_tool_ctx_fixture';
+    const ctxInputNode = {
+      ...environmentImageInputNode,
+      id: ctxInputId,
+      name: 'Ctx Input Fixture',
+      description: 'Fixture',
+      inputs: [],
+      outputs: [
+        { name: 'initialMessages', type: 'array' as const },
+        { name: 'toolCalls', type: 'array' as const },
+        { name: 'observation', type: 'object' as const },
+      ],
+      properties: {},
+      propertySchemas: {},
+      execute: async (_inputs: Record<string, any>, context: Record<string, any>) => ({
+        initialMessages: context.initialMessages,
+        toolCalls: context.toolCalls,
+        observation: context.observationInput,
+      }),
+    };
+    nodeRegistry.set(ctxInputId, ctxInputNode as any);
+    nodeExecutors.set(ctxInputId, ctxInputNode.execute as any);
+    nodeSchemas.set(ctxInputId, extractSchema(ctxInputNode as any));
+
+    const buildToolPairGraph = () => validateSvelteFlowGraph({
+      name: 'Embodied tool pair durable test',
+      version: '1.0',
+      format: 'svelte-flow',
+      scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 5 },
+      nodes: [
+        {
+          id: 'ctx_in',
+          type: 'inputNode',
+          position: { x: 0, y: 0 },
+          data: { label: 'Ctx', nodeType: ctxInputId, properties: {} },
+        },
+        {
+          id: 'dispatch',
+          type: 'environmentNode',
+          position: { x: 1, y: 0 },
+          data: { label: 'Dispatch', nodeType: 'embodied_tool_dispatch', properties: {} },
+        },
+        {
+          id: 'wait',
+          type: 'environmentNode',
+          position: { x: 2, y: 0 },
+          data: { label: 'Wait', nodeType: 'embodied_tool_wait', properties: {} },
+        },
+      ],
+      edges: [
+        { id: 'e1', source: 'ctx_in', sourceHandle: 'initialMessages', target: 'dispatch', targetHandle: 'initialMessages' },
+        { id: 'e2', source: 'ctx_in', sourceHandle: 'toolCalls', target: 'dispatch', targetHandle: 'toolCalls' },
+        { id: 'e3', source: 'ctx_in', sourceHandle: 'observation', target: 'dispatch', targetHandle: 'observation' },
+        { id: 'e4', source: 'dispatch', sourceHandle: 'dispatchState', target: 'wait', targetHandle: 'dispatchState' },
+      ],
+    });
+
+    const runPair = async (pairGraph: any, pairCtx: Record<string, any>, executionId?: string) => {
+      if (executionId) {
+        const s = openExecutionStore(username);
+        const cur = s.get(executionId).status;
+        s.close();
+        if (cur === 'completed') {
+          return runDurableGraph({
+            graph: pairGraph,
+            executionId,
+            context: { username, sessionId, requestId: randomUUID(), environment: 'server', ...pairCtx },
+          });
+        }
+      }
+      const work = manager.enqueue({ type: 'generic', handler: 'graph.resume', source: 'user', username, input: { id: randomUUID() } });
+      assert.ok(manager.claim(work.id));
+      const result = await withGraphWork(work, id => manager.attachExecution(work.id, id), () => runDurableGraph({
+        graph: pairGraph,
+        executionId,
+        context: { username, sessionId, requestId: randomUUID(), environment: 'server', ...pairCtx },
+      }), async input => manager.enqueue(input));
+      manager.complete(work.id, result.status !== 'failed', { status: result.status });
+      return result;
+    };
+
+    // Durable stream-only approach: depthDemand -> targetFrameEffectId (10763) -> groundRange -> move completion!
+    const approachGraph = buildToolPairGraph();
+    const approachCtx = {
+      initialMessages: [{ role: 'system', content: 'Role: embodied_tool_loop_specialist' }, { role: 'user', content: '{}' }],
+      toolCalls: [{
+        id: 'call_dur_app',
+        type: 'function',
+        function: { name: 'move_body', arguments: JSON.stringify({ mode: 'approach', target_label_or_id: 'yellow duck', stop_meters: 0.4 }) },
+      }],
+      observationInput: baseObservation,
+    };
+    let stepResult = await runPair(approachGraph, approachCtx);
+    assert.equal(stepResult.status, 'waiting', stepResult.error?.stack);
+    const approachExecId = stepResult.executionId!;
+
+    // 1st visual read: depthDemand(enabled: true)
+    const [depthReq] = dispatchEnvironmentVisualReads(sessionId);
+    assert.equal(depthReq?.operation, 'depthDemand');
+    const nowMeas = new Date().toISOString();
+    const expMeas = new Date(Date.now() + 5000).toISOString();
+    recordEnvironmentVisualReadResult({
+      ...depthReq!,
+      type: 'environment.visual.result',
+      vision: {
+        operation: 'depthDemand',
+        enabled: true,
+        locomotionMeasurement: {
+          position: { available: true, source: 'moge2', observedAt: nowMeas, expiresAt: expMeas, xMetres: 0, yMetres: 0 },
+        },
+      },
+    } as any);
+    await new Promise(resolve => setImmediate(resolve));
+
+    // Resume -> dispatches targetFrameEffectId for 'ainekio-camera-gw1-bot1-2-10763'
+    stepResult = await runPair(approachGraph, approachCtx, approachExecId);
+    assert.equal(stepResult.status, 'waiting', stepResult.error?.stack);
+    const [frameReq] = dispatchEnvironmentVisualReads(sessionId);
+    assert.equal(frameReq?.frameId, 'ainekio-camera-gw1-bot1-2-10763');
+    const retained10763 = {
+      id: 'ainekio-camera-gw1-bot1-2-10763',
+      timestamp: obsIso,
+      mimeType: 'image/jpeg',
+      dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+      metadata: { robotId: 'bot1', gatewayInstance: 'gw1', epoch: 2, counter: 10763 },
+    };
+    recordEnvironmentVisualReadResult({
+      ...frameReq!,
+      type: 'environment.visual.result',
+      visual: retained10763,
+    } as any);
+    await new Promise(resolve => setImmediate(resolve));
+
+    // Resume -> frame 10763 is committed in execution_frames and groundRange receives sourceFrame JPEG!
+    stepResult = await runPair(approachGraph, approachCtx, approachExecId);
+    assert.equal(stepResult.status, 'waiting', stepResult.error?.stack);
+    const checkStore = openExecutionStore(username);
+    try {
+      assert.equal(Boolean(checkStore.frame(approachExecId, 'ainekio-camera-gw1-bot1-2-10763')?.dataUrl), true);
+    } finally {
+      checkStore.close();
+    }
+    const [rangeReq] = dispatchEnvironmentVisualReads(sessionId);
+    assert.equal(rangeReq?.operation, 'groundRange');
+    assert.equal(rangeReq?.frameId, 'ainekio-camera-gw1-bot1-2-10763');
+    assert.equal(typeof (rangeReq as any)?.sourceFrame?.jpeg, 'string');
+    recordEnvironmentVisualReadResult({
+      ...rangeReq!,
+      type: 'environment.visual.result',
+      vision: {
+        operation: 'groundRange',
+        locomotionMeasurement: {
+          position: { available: true, source: 'moge2', observedAt: nowMeas, expiresAt: expMeas, xMetres: 0, yMetres: 0 },
+          target: {
+            available: true,
+            source: 'moge2',
+            robotId: 'bot1',
+            referenceId: 'ref-1',
+            observedAt: nowMeas,
+            expiresAt: expMeas,
+            frameId: 'ainekio-camera-gw1-bot1-2-10763',
+            forwardMetres: 0.39,
+            lateralMetres: 0.0,
+            rangeMetres: 0.39,
+            bearingDegrees: 0,
+            uncertaintyMetres: 0.05,
+          },
+        },
+      },
+    } as any);
+    await new Promise(resolve => setImmediate(resolve));
+
+    // Target is already at 0.39m (within stop_meters=0.4 +- tolerance), so approach finishes cleanly without ExecutionConflictError!
+    stepResult = await runPair(approachGraph, approachCtx, approachExecId);
+    assert.equal(stepResult.status, 'completed', stepResult.error?.stack);
+
+    // Durable relative_turn with older perception completes cleanly with zero deadlock!
+    const turnStartIso = new Date(Date.now() - 50).toISOString();
+    const turnObservation = {
+      ...baseObservation,
+      state: {
+        ...baseObservation.state,
+        locomotionMeasurement: {
+          yaw: { available: true, source: 'imu', robotId: 'bot1', referenceId: 'yaw-ref-1', observedAt: turnStartIso, degrees: 0 },
+        },
+      },
+    };
+    recordEnvironmentObservation(turnObservation as any);
+    const turnCtx = {
+      initialMessages: [{ role: 'system', content: 'Role: embodied_tool_loop_specialist' }, { role: 'user', content: '{}' }],
+      toolCalls: [{
+        id: 'call_dur_turn',
+        type: 'function',
+        function: { name: 'move_body', arguments: JSON.stringify({ mode: 'relative_turn', degrees: 90 }) },
+      }],
+      observationInput: turnObservation,
+    };
+    // Clear any leased environment_command left by earlier tests so dispatchEnvironmentActions claims cleanly
+    for (const old of manager.getAllTasks().filter((t: any) => t.type === 'environment_command' && ['leased', 'waiting'].includes(t.state))) {
+      manager.complete(old.id, true, { status: 'completed' });
+    }
+
+    let turnRes = await runPair(approachGraph, turnCtx);
+    assert.equal(turnRes.status, 'waiting', turnRes.error?.stack);
+    const turnExecId = turnRes.executionId!;
+    await new Promise(resolve => setImmediate(resolve));
+    const [claimedTurn] = dispatchEnvironmentActions(sessionId);
+    assert.ok(claimedTurn, 'Expected dispatched relative_turn command');
+    const turnActionId = claimedTurn.id!;
+    const turnTask = manager.getTask(String(claimedTurn.workItemId))!;
+
+    recordEnvironmentActionResult({ id: 'fb-turn-acc', actionId: turnActionId, type: 'accepted', message: 'accepted', timestamp: new Date().toISOString() });
+    await new Promise(resolve => setImmediate(resolve));
+    turnRes = await runPair(approachGraph, turnCtx, turnExecId);
+    assert.equal(turnRes.status, 'waiting', turnRes.error?.stack);
+
+    const turnDoneIso = new Date().toISOString();
+    const doneObs = {
+      ...turnObservation,
+      timestamp: turnDoneIso,
+      state: {
+        ...turnObservation.state,
+        locomotionMeasurement: {
+          yaw: { available: true, source: 'imu', robotId: 'bot1', referenceId: 'yaw-ref-1', observedAt: turnDoneIso, degrees: 90 },
+          position: {
+            available: true,
+            source: 'moge2',
+            observedAt: turnDoneIso,
+            depthSpatial: {
+              available: true,
+              schema: 'ainekio-depth-grid-v1',
+              rows: 8,
+              columns: 8,
+              values: new Array(64).fill(1.5),
+              valid: new Array(64).fill(true),
+            },
+          },
+        },
+      },
+    };
+    recordEnvironmentObservation(doneObs as any);
+    const sObs = openExecutionStore(username);
+    try {
+      sObs.deliverEvent(turnExecId, {
+        eventId: 'turn-obs',
+        kind: 'observation_received',
+        actionId: turnActionId,
+        workItemId: turnTask.id,
+        payload: { environmentObservation: doneObs },
+      });
+    } finally { sObs.close(); }
+
+    turnRes = await runPair(approachGraph, turnCtx, turnExecId);
+    assert.equal(turnRes.status, 'waiting', turnRes.error?.stack);
+    await new Promise(resolve => setImmediate(resolve));
+
+    while (turnRes.status !== 'completed') {
+      const stopCmds = dispatchEnvironmentActions(sessionId);
+      if (stopCmds.length === 0) break;
+      for (const upd of stopCmds) {
+        if (upd.id) {
+          recordEnvironmentActionResult({ id: `fb-acc-${upd.id}`, actionId: upd.id, type: 'accepted', message: 'accepted', timestamp: new Date().toISOString() });
+          recordEnvironmentActionResult({ id: `fb-done-${upd.id}`, actionId: upd.id, type: 'completed', message: 'completed', timestamp: new Date().toISOString() });
+          await new Promise(resolve => setImmediate(resolve));
+          turnRes = await runPair(approachGraph, turnCtx, turnExecId);
+          await new Promise(resolve => setImmediate(resolve));
+          if (turnRes.status === 'completed') break;
+        }
+      }
+    }
+
+    if (turnRes.status !== 'completed') {
+      recordEnvironmentActionResult({
+        id: 'fb-turn-done',
+        actionId: turnActionId,
+        type: 'completed',
+        message: 'completed',
+        timestamp: new Date().toISOString(),
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      turnRes = await runPair(approachGraph, turnCtx, turnExecId);
+    }
+    assert.equal(turnRes.status, 'completed', turnRes.error?.stack);
+    const turnToolMsg = (turnRes.nodes.get('wait')?.outputs?.messages as any[]).find(m => m.role === 'tool');
+    const turnDelta = JSON.parse(turnToolMsg.content);
+    assert.equal(turnDelta.status, 'completed');
+    assert.equal(turnDelta.perception_fresh_after_motion, false);
+    assert.deepEqual(turnDelta.visible_hits, []);
+    assert.equal(turnDelta.clearance_m, 1.5);
+
+    // 3. sense_environment(capture_photo=false, owlv2_queries=["yellow duck"]) awaits fresh analysis,
+    //    records matched visual in execution_frames, and does NOT attach image_url to LLM messages.
+    dispatches.length = 0;
+    const senseDispatch = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'Role: embodied_tool_loop_specialist' }, { role: 'user', content: '{}' }],
+        toolCalls: [{
+          id: 'call_sense',
+          type: 'function',
+          function: { name: 'sense_environment', arguments: JSON.stringify({ capture_photo: false, owlv2_queries: ['yellow duck'] }) },
+        }],
+        supportsImages: true,
+        sessionId,
+        observation: baseObservation,
+        origin: 'human',
+      },
+      { username, sessionId, graphExecution: fakeGraphExecution } as any,
+      {},
+    );
+    assert.equal(dispatches[0].payload.input.vision.awaitFreshAnalysis, true);
+    assert.equal(dispatches[0].payload.input.vision.includeMatchedVisual, true);
+
+    const matchedPreviewFrame = {
+      id: 'ainekio-camera-gw1-bot1-2-10764',
+      timestamp: new Date().toISOString(),
+      mimeType: 'image/jpeg',
+      dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+      metadata: { robotId: 'bot1', gatewayInstance: 'gw1', epoch: 2, counter: 10764 },
+    };
+    const nextPerception = { ...livePerception, frameCounter: 10764, objects: [livePerception.objects[1]] };
+    const waitExec: any = {
+      executionId: 'exec-sense-1',
+      events: () => [{
+        kind: 'work_result',
+        payload: {
+          effectId: dispatches[0].effectId,
+          result: {
+            state: 'completed',
+            result: {
+              vision: { operation: 'search', queryId: 'q-duck', frameId: matchedPreviewFrame.id, perception: nextPerception },
+              visual: matchedPreviewFrame,
+            },
+          },
+        },
+      }],
+      pendingEvents: () => [],
+      recordFrames: (frames: any[]) => recordedFrames.push(...frames),
+    };
+    const waitOut = await embodiedToolWaitNode.execute(
+      { dispatchState: senseDispatch.dispatchState },
+      { username, sessionId, graphExecution: waitExec } as any,
+      {},
+    );
+    assert.equal(recordedFrames.some(f => f.id === 'ainekio-camera-gw1-bot1-2-10764'), true, 'Matched preview frame must be retained in execution_frames');
+    const toolMsg = (waitOut.messages as any[]).find(m => m.role === 'tool');
+    assert.equal(typeof toolMsg.content, 'string', 'capture_photo=false must not attach image_url content parts to LLM messages');
+    const parsedDelta = JSON.parse(toolMsg.content);
+    assert.equal(parsedDelta.frame_id, 'ainekio-camera-gw1-bot1-2-10764');
+    assert.equal(parsedDelta.detections[0].label, 'yellow duck');
+    assert.equal(parsedDelta.depth_clearance_m, 1.5);
+  } finally { disconnect(); }
 });

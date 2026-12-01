@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { ReflectionPromptNode } from './reflection-prompt.node.js'
-import { ReflectorLLMNode } from '../llm/reflector-llm.node.js'
+import { ModelRouterNode } from '../llm/model-router.node.js'
 import {
   extractReflectionMemoryText,
   selectReflectionMemories,
@@ -28,55 +28,50 @@ test('Reflector graph owns persona, memory, prompt, generation, and persistence'
 
   for (const required of [
     'persona_loader',
-    'persona_formatter',
     'reflection_memory_sampler',
     'reflection_prompt',
-    'reflector_llm',
+    'model_router',
+    'thinking_stripper',
     'inner_dialogue_buffer',
     'inner_dialogue_saver',
+    'tts',
+    'agent_trigger',
   ]) {
     assert.ok(nodeTypes.includes(required), `missing ${required}`)
   }
 
   const personaLoader = node('persona_loader')
-  const personaFormatter = node('persona_formatter')
   const memorySampler = node('reflection_memory_sampler')
   const prompt = node('reflection_prompt')
-  const model = node('reflector_llm')
+  const model = node('model_router')
   const reflectionBuffer = node(
     'inner_dialogue_buffer',
     candidate => candidate.data.properties?.role === 'reflection',
-  )
-  const reasoningBuffer = node(
-    'inner_dialogue_buffer',
-    candidate => candidate.data.properties?.role === 'reasoning',
   )
   const reflectionSaver = node(
     'inner_dialogue_saver',
     candidate => candidate.data.properties?.roles?.includes('reflection'),
   )
-  const reasoningSaver = node(
-    'inner_dialogue_saver',
-    candidate => candidate.data.properties?.roles?.includes('reasoning'),
-  )
-  const audit = node('audit_logger')
   const tts = node('tts')
 
-  assert.equal(edge(prompt.id, 'personaContext')?.source, personaFormatter.id)
+  assert.equal(personaLoader.data.properties?.formatContext, true)
+  assert.equal(graph.nodes.some((candidate: any) => candidate.data.nodeType === 'persona_formatter'), false)
+  assert.equal(graph.nodes.some((candidate: any) => candidate.data.properties?.role === 'reasoning'), false)
+  assert.equal(graph.nodes.some((candidate: any) => candidate.data.properties?.roles?.includes('reasoning')), false)
+  assert.equal(graph.nodes.some((candidate: any) => candidate.data.nodeType === 'audit_logger'), false)
+  assert.equal(edge(prompt.id, 'personaContext')?.source, personaLoader.id)
+  assert.equal(edge(prompt.id, 'personaContext')?.sourceHandle, 'formatted')
   assert.equal(edge(prompt.id, 'activeFacet')?.source, personaLoader.id)
   assert.equal(edge(prompt.id, 'memories')?.source, memorySampler.id)
-  assert.equal(edge(model.id, 'systemPrompt')?.source, prompt.id)
-  assert.equal(edge(model.id, 'prompt')?.source, prompt.id)
+  assert.equal(edge(model.id, 'messages')?.source, prompt.id)
+  assert.equal(edge(model.id, 'messages')?.sourceHandle, 'messages')
   assert.equal(memorySampler.data.properties.contentMode, 'configured')
   assert.equal(memorySampler.data.properties.maxCandidateFiles, 2000)
   assert.equal(memorySampler.data.properties.maxFileSizeBytes, 2097152)
-  assert.equal(edge(reasoningSaver.id, 'entries')?.source, reasoningBuffer.id)
   assert.equal(edge(reflectionSaver.id, 'entries')?.source, reflectionBuffer.id)
   assert.equal(edge(reflectionSaver.id, 'gate'), undefined)
   assert.equal(edge(reflectionBuffer.id, 'text')?.source, node('thinking_stripper').id)
-  assert.equal(edge(audit.id, 'data')?.source, reflectionSaver.id)
   assert.equal(edge(tts.id, 'innerDialogue')?.source, reflectionSaver.id)
-  assert.equal(audit.data.properties.event, 'reflection_persisted')
 
   const agentSource = fs.readFileSync(agentPath, 'utf8')
   assert.match(agentSource, /runGraph/)
@@ -163,8 +158,13 @@ test('reflection memory sampling returns multiple distinct historical excerpts',
   assert.equal(new Set(selected.map(memory => memory.id)).size, 3)
 })
 
-test('reflector LLM refuses generation without a persona-aware system prompt', async () => {
-  const outputs = await ReflectorLLMNode.execute({ prompt: 'Two memory excerpts' }, { userId: 'avery' }, {})
+test('reflector model skips generation when reflection prompt fails closed without persona', async () => {
+  const promptOutput = await ReflectionPromptNode.execute({
+    personaContext: '',
+    memories: [{ text: 'One memory' }, { text: 'Another memory' }],
+  }, {}, {})
+  assert.deepEqual(promptOutput.messages, [])
+  const outputs = await ModelRouterNode.execute({ messages: promptOutput.messages }, { userId: 'avery' }, {})
   assert.equal(outputs.response, '')
-  assert.match(outputs.error, /persona-aware system prompt/)
+  assert.equal(outputs.skipped, true)
 })

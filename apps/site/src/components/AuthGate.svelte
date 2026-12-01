@@ -2,20 +2,11 @@
   import { onMount } from 'svelte';
   import OnboardingWizard from './OnboardingWizard.svelte';
   import ProfileSelector from './ProfileSelector.svelte';
-  import { apiFetch, getApiBaseUrl, getSyncServerUrl, normalizeUrl, isMobileApp, isHostedUi, setBackendUrl } from '../lib/client/api-config';
+  import { apiFetch, getApiBaseUrl, normalizeUrl, isMobileApp, isHostedUi, setBackendUrl } from '../lib/client/api-config';
   import { canSyncOnLogin } from '../lib/client/sync-settings';
   import { getRemoteSyncConfig, runProfileSyncAgent } from '../lib/client/profile-sync';
   import { clearSecurityPolicy, fetchSecurityPolicy } from '../stores/security-policy';
   import { currentUserStore, statusStore } from '../stores/navigation';
-
-  function storeSession(sessionId: string, username: string): void {
-    if (!isMobileApp()) return;
-    localStorage.setItem('mh_session', JSON.stringify({ sessionId, username }));
-  }
-
-  function clearStoredSession(): void {
-    localStorage.removeItem('mh_session');
-  }
 
   let handlingAuthFailure = false;
   let apiActionNotice: { state: 'pending' | 'success' | 'error'; message: string } | null = null;
@@ -35,16 +26,10 @@
     if (handlingAuthFailure || !isAuthenticated) return;
 
     handlingAuthFailure = true;
-    let storageError = '';
-    try { clearStoredSession(); }
-    catch (cause) {
-      storageError = ' The saved browser session could not be removed.';
-      console.warn('[AuthGate] Saved session cleanup failed:', cause);
-    }
     clearSessionState();
     await clearServerSessionCookie();
 
-    error = `Your session expired or became invalid. Please log in again.${storageError}`;
+    error = 'Your session expired or became invalid. Please log in again.';
     view = 'login';
     isAuthenticated = false;
     isCheckingAuth = false;
@@ -95,7 +80,7 @@
   let email = '';
 
   // Sync server URL (for pulling profiles from a remote server)
-  let syncServerUrl = getSyncServerUrl();
+  let syncServerUrl = '';
   let syncLoading = false;
 
   // Recovery code fields
@@ -148,8 +133,8 @@
         await fetchSecurityPolicy();
         currentUserStore.set(data.user);
         isAuthenticated = true;
-      } else if (data.data?.encryptionLocked) {
-        username = data.data.username;
+      } else if (data.encryptionLocked || data.data?.encryptionLocked) {
+        username = data.username || data.data?.username || '';
         error = 'Your encrypted storage is locked. Please enter your password to unlock.';
         view = 'login';
       } else if (!response.ok && response.status !== 401) {
@@ -164,8 +149,7 @@
   }
 
   // Handle login - IDENTICAL for web and mobile
-  // Uses the API endpoint which validates against users.json
-  // Web: cookie set automatically | Mobile: session ID returned and stored
+  // Uses the API endpoint which validates against users.json and sets the mh_session cookie.
   async function handleLogin(e: Event) {
     e.preventDefault();
     error = '';
@@ -197,11 +181,6 @@
       }
 
       if (data.success && data.user) {
-        // Store session ID in localStorage (mobile needs this, web uses cookie)
-        if (data.sessionId) {
-          storeSession(data.sessionId, data.user.username);
-        }
-
         // VALIDATE PROFILE COMPLETENESS - Don't allow login with empty profile
         try {
           const personaRes = await apiFetch('/api/persona-core');
@@ -297,9 +276,6 @@
         error = createData.error || 'Failed to import the remote profile';
         return;
       }
-      if (createData.sessionId) {
-        storeSession(createData.sessionId, username);
-      }
 
       // Finish through the same finite agent used by authenticated sync.
       // Its checkpoint and terminal task state prove the memory phase completed.
@@ -338,7 +314,6 @@
     });
     const data = await response.json();
     if (!response.ok || !data.success) throw new Error(data.error || 'Failed to create profile');
-    if (data.sessionId) storeSession(data.sessionId, data.user?.username || username);
   }
 
   // The sync screen's local-profile shortcut uses the same Core registration.
@@ -478,9 +453,11 @@
   }
 
   // Handle profile selector cancel
-  function handleProfileCancel() {
+  async function handleProfileCancel(): Promise<void> {
     showProfileSelector = false;
     guestSessionError = '';
+    clearSessionState();
+    await clearServerSessionCookie();
   }
 
   onMount(() => {

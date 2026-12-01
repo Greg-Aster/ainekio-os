@@ -1,9 +1,12 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { systemPaths } from './path-builder.js';
 import { storageClient } from './storage-client.js';
 import {
-  loadPersonaFacetConfigFile,
+  loadPersonaFacetConfig,
   PersonaFacetConfigurationError,
+  readPersonaFacetFile,
   resolvePersonaFacetPath,
 } from './persona-facets.js';
 
@@ -25,11 +28,6 @@ const LOG_PREFIX = '[identity]';
  * ║  The getDefault*() functions are ONLY for generating initial templates.   ║
  * ╚═══════════════════════════════════════════════════════════════════════════╝
  */
-
-// Get project root for template paths
-const ROOT = process.cwd().includes('/apps/site')
-  ? path.resolve(process.cwd(), '../..')
-  : process.cwd();
 
 export interface PersonaCore {
   version: string;
@@ -111,9 +109,15 @@ export interface GoalEntry {
   approvedAt?: string;
 }
 
+export interface PersonaProjectEntry {
+  name: string;
+  status?: string;
+  summary?: string;
+}
+
 interface ContextConfig {
   domains: string[];
-  projects: string[];
+  projects: Array<string | PersonaProjectEntry>;
   currentFocus: string[];
   [key: string]: unknown;
 }
@@ -220,64 +224,20 @@ export function getDefaultPersonaCore(): PersonaCore {
   };
 }
 
-/**
- * Ensure persona file exists by copying from system template or generating default
- */
-function ensurePersonaFile(filename: string, defaultGenerator: () => PersonaCore | DecisionRules): string {
-  const result = storageClient.resolvePath({
-    category: 'config',
-    subcategory: 'persona',
-    relativePath: filename,
-  });
-
-  if (!result.success || !result.path) {
-    throw new Error(`Cannot resolve persona path for ${filename}`);
-  }
-
-  const userFilePath = result.path;
-
-  // If user already has the file, return the path
-  if (fs.existsSync(userFilePath)) {
-    return userFilePath;
-  }
-
-  // Ensure persona directory exists
-  const personaDir = path.dirname(userFilePath);
-  if (!fs.existsSync(personaDir)) {
-    fs.mkdirSync(personaDir, { recursive: true });
-  }
-
-  // Try to copy from system template first
-  const systemPersonaDir = path.join(ROOT, 'persona');
-  const templatePath = path.join(systemPersonaDir, `${filename}.template`);
-  const systemFilePath = path.join(systemPersonaDir, filename);
-
-  if (fs.existsSync(templatePath)) {
-    fs.copyFileSync(templatePath, userFilePath);
-    console.log(`${LOG_PREFIX} ✓ Created ${filename} from template for user profile`);
-  } else if (fs.existsSync(systemFilePath)) {
-    fs.copyFileSync(systemFilePath, userFilePath);
-    console.log(`${LOG_PREFIX} ✓ Created ${filename} from system persona for user profile`);
-  } else {
-    // No template exists - generate default and save
-    const defaultConfig = defaultGenerator();
-    fs.writeFileSync(userFilePath, JSON.stringify(defaultConfig, null, 2), 'utf8');
-    console.log(`${LOG_PREFIX} ✓ Generated default ${filename} for user profile`);
-  }
-
-  return userFilePath;
-}
-
 function createInitialPersonaCore(): PersonaCore {
-  const systemPersonaDir = path.join(ROOT, 'persona');
-  const candidates = [
-    path.join(systemPersonaDir, 'core.json.template'),
-    path.join(systemPersonaDir, 'core.json'),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return JSON.parse(fs.readFileSync(candidate, 'utf8')) as PersonaCore;
+  const templatePath = path.join(systemPaths.root, 'persona', 'core.json.template');
+  if (fs.existsSync(templatePath)) {
+    return JSON.parse(fs.readFileSync(templatePath, 'utf8')) as PersonaCore;
   }
   return getDefaultPersonaCore();
+}
+
+function createInitialDecisionRules(): DecisionRules {
+  const templatePath = path.join(systemPaths.root, 'persona', 'decision-rules.json.template');
+  if (fs.existsSync(templatePath)) {
+    return JSON.parse(fs.readFileSync(templatePath, 'utf8')) as DecisionRules;
+  }
+  return getDefaultDecisionRules();
 }
 
 export function loadPersonaCore(username?: string): PersonaCore {
@@ -381,11 +341,36 @@ export function getDefaultDecisionRules(): DecisionRules {
   };
 }
 
-export function loadDecisionRules(): DecisionRules {
+export function loadDecisionRules(username?: string): DecisionRules {
   try {
-    const filePath = ensurePersonaFile('decision-rules.json', getDefaultDecisionRules);
-    const content = fs.readFileSync(filePath, 'utf8');
-    return JSON.parse(content);
+    const request = {
+      username,
+      category: 'config' as const,
+      subcategory: 'persona',
+      relativePath: 'decision-rules.json',
+    };
+    const read = storageClient.readSync({ ...request, encoding: 'utf8' });
+    if (read.success) {
+      const content = typeof read.data === 'string' ? read.data : read.data?.toString('utf8');
+      if (!content) throw new Error('Decision rules are empty');
+      return JSON.parse(content) as DecisionRules;
+    }
+    if (!read.error?.startsWith('File not found:')) {
+      throw new Error(read.error || 'Unknown storage error');
+    }
+
+    const initial = createInitialDecisionRules();
+    const resolved = storageClient.resolvePath(request);
+    if (resolved.success && !resolved.usingFallback) {
+      const write = storageClient.writeSync({
+        ...request,
+        data: JSON.stringify(initial, null, 2),
+        encoding: 'utf8',
+      });
+      if (!write.success) throw new Error(write.error || 'Unknown storage error');
+      console.log(`${LOG_PREFIX} ✓ Created decision-rules.json for user profile`);
+    }
+    return initial;
   } catch (error) {
     console.error(`${LOG_PREFIX} Error loading decision rules:`, error);
     throw new Error(`Failed to load decision rules: ${(error as Error).message}`);
@@ -412,7 +397,8 @@ export function savePersonaCore(persona: PersonaCore, updatedAt = new Date(), us
 
 export function archivePersonaCore(persona: PersonaCore, archivedAt = new Date(), username?: string): string {
   const timestamp = archivedAt.toISOString().replace(/[:.]/g, '-');
-  const filename = `core-${timestamp}.json`;
+  const nonce = crypto.randomBytes(3).toString('hex');
+  const filename = `core-${timestamp}-${nonce}.json`;
   const result = storageClient.writeSync({
     username,
     category: 'config',
@@ -436,7 +422,7 @@ export interface PersonaArchiveInfo {
 }
 
 function requirePersonaArchiveFilename(filename: string): string {
-  const current = /^core-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json$/;
+  const current = /^core-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z(?:-[a-f0-9]{6})?\.json$/;
   const legacyPreRestore = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-pre-restore\.json$/;
   if (!current.test(filename) && !legacyPreRestore.test(filename)) {
     throw new Error('Invalid persona archive filename');
@@ -447,8 +433,7 @@ function requirePersonaArchiveFilename(filename: string): string {
 function archiveCreatedAt(filename: string): string {
   const legacy = filename.match(/^(\d{4}-\d{2}-\d{2}T)(\d{2})-(\d{2})-(\d{2})-pre-restore\.json$/);
   if (legacy) return `${legacy[1]}${legacy[2]}:${legacy[3]}:${legacy[4]}.000Z`;
-  const value = filename.slice('core-'.length, -'.json'.length);
-  const match = value.match(/^(\d{4}-\d{2}-\d{2}T)(\d{2})-(\d{2})-(\d{2})-(\d{3}Z)$/);
+  const match = filename.match(/^core-(\d{4}-\d{2}-\d{2}T)(\d{2})-(\d{2})-(\d{2})-(\d{3}Z)(?:-[a-f0-9]{6})?\.json$/);
   if (!match) throw new Error('Invalid persona archive timestamp');
   return `${match[1]}${match[2]}:${match[3]}:${match[4]}.${match[5]}`;
 }
@@ -477,7 +462,6 @@ export async function listPersonaCoreArchives(username?: string): Promise<Person
   });
   if (!listed.success) throw new Error(listed.error || 'Cannot list persona archives');
   const filenames = [...new Set((listed.files ?? [])
-    .map(filename => filename.endsWith('.enc') ? filename.slice(0, -'.enc'.length) : filename)
     .filter(filename => {
       try {
         requirePersonaArchiveFilename(filename);
@@ -510,13 +494,27 @@ export async function listPersonaCoreArchives(username?: string): Promise<Person
 
 export async function deletePersonaCoreArchive(filename: string, username?: string): Promise<void> {
   const logicalFilename = requirePersonaArchiveFilename(filename);
-  readPersonaCoreArchive(logicalFilename, username);
-  const deleted = await storageClient.delete({
+  const request = {
     username,
-    category: 'config',
+    category: 'config' as const,
     subcategory: 'persona',
     relativePath: `archives/${logicalFilename}`,
-  });
+  };
+  const resolved = storageClient.resolvePath(request);
+  if (!resolved.success || !resolved.path) {
+    throw new Error(resolved.error || 'Cannot resolve persona archive path');
+  }
+  if (resolved.usingFallback) {
+    throw new Error(`Delete blocked: profile is in read-only fallback mode (${resolved.error || 'primary storage unavailable'})`);
+  }
+  const status = storageClient.status(username);
+  if (!status.available) {
+    throw new Error(status.error || 'Profile storage is unavailable');
+  }
+  if (!storageClient.exists(request)) {
+    throw new Error(`File not found: ${resolved.path}`);
+  }
+  const deleted = await storageClient.delete(request);
   if (!deleted.success) throw new Error(deleted.error || 'Cannot delete persona archive');
 }
 
@@ -534,30 +532,44 @@ export function restorePersonaCoreArchive(filename: string, username?: string): 
   return backupFile;
 }
 
-export function saveDecisionRules(rules: DecisionRules): void {
+export function saveDecisionRules(rules: DecisionRules, username?: string): void {
   try {
-    const result = storageClient.resolvePath({
+    rules.lastUpdated = new Date().toISOString();
+    const result = storageClient.writeSync({
+      username,
       category: 'config',
       subcategory: 'persona',
       relativePath: 'decision-rules.json',
+      data: JSON.stringify(rules, null, 2),
+      encoding: 'utf8',
     });
-    if (!result.success || !result.path) {
-      throw new Error('Cannot resolve decision rules path');
-    }
-    rules.lastUpdated = new Date().toISOString();
-    fs.writeFileSync(result.path, JSON.stringify(rules, null, 2));
+    if (!result.success) throw new Error(result.error || 'Unknown storage error');
   } catch (error) {
     console.error(`${LOG_PREFIX} Error saving decision rules:`, error);
     throw new Error(`Failed to save decision rules: ${(error as Error).message}`);
   }
 }
 
-export function getIdentitySummary(): string {
-  try {
-    const persona = loadPersonaCore();
-    const rules = loadDecisionRules();
+export function getIdentitySummary(username?: string): string {
+  const read = storageClient.readSync({
+    username,
+    category: 'config',
+    subcategory: 'persona',
+    relativePath: 'core.json',
+    encoding: 'utf8',
+  });
+  if (!read.success) {
+    if (read.error?.startsWith('File not found:')) {
+      return 'Identity not initialized. Run: mh init';
+    }
+    throw new Error(read.error || 'Failed to load persona core');
+  }
+  const content = typeof read.data === 'string' ? read.data : read.data?.toString('utf8');
+  if (!content) throw new Error('Persona core is empty');
+  const persona = JSON.parse(content) as PersonaCore;
+  const rules = loadDecisionRules(username);
 
-    return `
+  return `
 MetaHuman Identity Status
 =========================
 
@@ -573,14 +585,11 @@ ${persona.goals.shortTerm.map((g) => `  • ${g.goal} (${g.status})`).join('\n')
 
 Last Updated: ${persona.lastUpdated}
 `.trim();
-  } catch (error) {
-    return 'Identity not initialized. Run: mh init';
-  }
 }
 
-export function setTrustLevel(level: string): void {
+export function setTrustLevel(level: string, username?: string): void {
   try {
-    const rules = loadDecisionRules();
+    const rules = loadDecisionRules(username);
     const validModes = rules.availableModes;
 
     if (!validModes.includes(level)) {
@@ -588,7 +597,7 @@ export function setTrustLevel(level: string): void {
     }
 
     rules.trustLevel = level;
-    saveDecisionRules(rules);
+    saveDecisionRules(rules, username);
     console.log(`${LOG_PREFIX} Trust level set to: ${level}`);
   } catch (error) {
     console.error(`${LOG_PREFIX} Error setting trust level:`, error);
@@ -602,24 +611,13 @@ export function setTrustLevel(level: string): void {
  * Refuses to load when facets.json is missing or invalid. The default facet
  * explicitly points to core.json; it is not an implicit recovery path.
  */
-export function loadPersonaWithFacet(): PersonaCore | null {
+export function loadPersonaWithFacet(username?: string): PersonaCore | null {
   try {
-    // Resolve persona directory via storage router
-    const personaResult = storageClient.resolvePath({
-      category: 'config',
-      subcategory: 'persona',
-    });
-    if (!personaResult.success || !personaResult.path) {
-      throw new Error('Cannot resolve persona path');
-    }
-    const personaDir = personaResult.path;
-
-    const facetsPath = path.join(personaDir, 'facets.json');
-
-    const facetsConfig = loadPersonaFacetConfigFile(facetsPath, 'for the active profile');
+    const facetsConfig = loadPersonaFacetConfig(username);
     const activeFacet = facetsConfig.activeFacet;
-
-    const facetInfo = facetsConfig.facets[activeFacet];
+    const facetInfo = Object.hasOwn(facetsConfig.facets, activeFacet)
+      ? facetsConfig.facets[activeFacet]
+      : undefined;
 
     // INACTIVE FACET: Return null to rely entirely on LoRA
     // No system prompt persona context will be added
@@ -628,21 +626,31 @@ export function loadPersonaWithFacet(): PersonaCore | null {
       return null;
     }
 
+    const personaResult = storageClient.resolvePath({
+      username,
+      category: 'config',
+      subcategory: 'persona',
+    });
+    if (!personaResult.success || !personaResult.path) {
+      throw new Error(personaResult.error || 'Cannot resolve persona path');
+    }
+    const personaDir = personaResult.path;
+
     const facetFilePath = resolvePersonaFacetPath(personaDir, facetInfo);
     if (!facetFilePath) {
       throw new PersonaFacetConfigurationError(
         'persona_file_invalid',
-        `Persona facet configuration for the active profile has an invalid persona file for "${activeFacet}". Persona loading is blocked until facets.json is repaired.`,
+        `Persona facet configuration ${username ? `for "${username}"` : 'for the active profile'} has an invalid persona file for "${activeFacet}". Persona loading is blocked until facets.json is repaired.`,
       );
     }
 
     if (path.resolve(facetFilePath) === path.resolve(personaDir, 'core.json')) {
-      return loadPersonaCore();
+      return loadPersonaCore(username);
     }
 
-    // Load facet persona and merge with core for any missing fields
-    const facetPersona = JSON.parse(fs.readFileSync(facetFilePath, 'utf-8'));
-    const corePersona = loadPersonaCore();
+    // Load facet persona via canonical encryption-aware reader and merge with core
+    const facetPersona = readPersonaFacetFile(facetInfo.personaFile, username) as Partial<PersonaCore>;
+    const corePersona = loadPersonaCore(username);
 
     // Merge facet with core (facet takes precedence)
     return {
@@ -667,152 +675,9 @@ export function loadPersonaWithFacet(): PersonaCore | null {
   }
 }
 
-// ============================================================================
-// Recorded Goal Management
-// ============================================================================
-
-/**
- * Approve a proposed goal (change status from 'proposed' to 'active').
- *
- * @param goalId - The ID of the goal to approve
- * @param targetTier - Which tier to move it to (shortTerm, midTerm, longTerm)
- * @returns Success status and message
- */
-export function approveProposedGoal(
-  goalId: string,
-  targetTier: 'shortTerm' | 'midTerm' | 'longTerm' = 'shortTerm'
-): { approved: boolean; message: string } {
-  try {
-    const persona = loadPersonaCore();
-
-    // Find the proposed goal across all tiers
-    let foundGoal: GoalEntry | null = null;
-
-    for (const tier of ['shortTerm', 'midTerm', 'longTerm'] as const) {
-      const goals = persona.goals?.[tier] || [];
-      const idx = goals.findIndex((g) => g.id === goalId);
-      if (idx !== -1) {
-        foundGoal = goals[idx];
-        // Remove from source tier
-        persona.goals[tier].splice(idx, 1);
-        break;
-      }
-    }
-
-    if (!foundGoal) {
-      return { approved: false, message: `Goal ${goalId} not found` };
-    }
-
-    if (foundGoal.status !== 'proposed') {
-      return { approved: false, message: `Goal ${goalId} is not in 'proposed' status` };
-    }
-
-    // Update status and add approval metadata
-    foundGoal.status = 'active';
-    foundGoal.approvedAt = new Date().toISOString();
-
-    // Add to target tier
-    if (!persona.goals[targetTier]) {
-      persona.goals[targetTier] = [];
-    }
-    persona.goals[targetTier].push(foundGoal);
-
-    savePersonaCore(persona);
-
-    console.log(`${LOG_PREFIX} ✓ Approved goal "${foundGoal.goal}" → ${targetTier}`);
-
-    return {
-      approved: true,
-      message: `Goal "${foundGoal.goal}" approved and added to ${targetTier}`,
-    };
-  } catch (error) {
-    console.error(`${LOG_PREFIX} Error approving goal:`, error);
-    return { approved: false, message: `Error: ${(error as Error).message}` };
-  }
-}
-
-/**
- * Reject a proposed goal.
- *
- * @param goalId - The ID of the goal to reject
- * @param reason - Reason for rejection
- * @returns Success status and message
- */
-export function rejectProposedGoal(goalId: string, reason?: string): { rejected: boolean; message: string } {
-  try {
-    const persona = loadPersonaCore();
-
-    // Find and remove the proposed goal
-    for (const tier of ['shortTerm', 'midTerm', 'longTerm'] as const) {
-      const goals = persona.goals?.[tier] || [];
-      const idx = goals.findIndex((g) => g.id === goalId);
-      if (idx !== -1) {
-        const goal = goals[idx];
-        if (goal.status !== 'proposed') {
-          return { rejected: false, message: `Goal ${goalId} is not in 'proposed' status` };
-        }
-
-        // Remove the goal
-        persona.goals[tier].splice(idx, 1);
-        savePersonaCore(persona);
-
-        console.log(`${LOG_PREFIX} ✓ Rejected proposed goal "${goal.goal}"${reason ? `: ${reason}` : ''}`);
-
-        return {
-          rejected: true,
-          message: `Goal "${goal.goal}" rejected${reason ? `: ${reason}` : ''}`,
-        };
-      }
-    }
-
-    return { rejected: false, message: `Goal ${goalId} not found` };
-  } catch (error) {
-    console.error(`${LOG_PREFIX} Error rejecting goal:`, error);
-    return { rejected: false, message: `Error: ${(error as Error).message}` };
-  }
-}
-
-/**
- * Get all proposed goals awaiting approval.
- */
-export type ProposedGoal = GoalEntry & { id: string; tier: GoalTier };
-
-export function getProposedGoals(): ProposedGoal[] {
-  try {
-    const persona = loadPersonaCore();
-    const proposed: ProposedGoal[] = [];
-
-    for (const tier of ['shortTerm', 'midTerm', 'longTerm'] satisfies GoalTier[]) {
-      const goals = persona.goals?.[tier] || [];
-      for (const goal of goals) {
-        if (goal.status === 'proposed' && typeof goal.id === 'string' && goal.id.trim()) {
-          proposed.push({ ...goal, id: goal.id, tier });
-        }
-      }
-    }
-
-    return proposed;
-  } catch (error) {
-    console.error(`${LOG_PREFIX} Error getting proposed goals:`, error);
-    return [];
-  }
-}
-
 /**
  * Get current active facet name
  */
-export function getActiveFacet(): string {
-  const personaResult = storageClient.resolvePath({
-    category: 'config',
-    subcategory: 'persona',
-  });
-  if (!personaResult.success || !personaResult.path) {
-    throw new PersonaFacetConfigurationError(
-      'missing',
-      'Persona facet configuration for the active profile cannot be resolved. Persona loading is blocked until the profile storage is available.',
-    );
-  }
-
-  const facetsPath = path.join(personaResult.path, 'facets.json');
-  return loadPersonaFacetConfigFile(facetsPath, 'for the active profile').activeFacet;
+export function getActiveFacet(username?: string): string {
+  return loadPersonaFacetConfig(username).activeFacet;
 }

@@ -3,7 +3,9 @@ import path from 'node:path';
 import { audit } from './audit.js';
 import { getUserContext } from './context.js';
 import { loadModelRegistry } from './model-resolver.js';
-import { getProfilePaths, systemPaths } from './path-builder.js';
+import { systemPaths } from './path-builder.js';
+import { loadPersonaFacetConfig } from './persona-facets.js';
+import { storageClient } from './storage-client.js';
 
 export type MoodBufferSource = 'conversation' | 'inner' | 'both';
 
@@ -27,6 +29,13 @@ export interface MoodState {
   lastTrigger?: string;
 }
 
+export class MoodSettingsValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MoodSettingsValidationError';
+  }
+}
+
 const DEFAULTS: MoodSettings = {
   bufferSource: 'conversation',
   maxMessagesPerBuffer: 20,
@@ -36,31 +45,42 @@ const DEFAULTS: MoodSettings = {
   minimumConfidence: 0.6,
 };
 
+const FACET_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+const FORBIDDEN_FACET_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 const GLOBAL_CONFIG_PATH = path.join(systemPaths.etc, 'mood.json');
 
 function normalize(raw: unknown): MoodSettings {
   const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
   const bufferSource = value.bufferSource ?? DEFAULTS.bufferSource;
   if (bufferSource !== 'conversation' && bufferSource !== 'inner' && bufferSource !== 'both') {
-    throw new Error('bufferSource must be conversation, inner, or both');
+    throw new MoodSettingsValidationError('bufferSource must be conversation, inner, or both');
   }
   const maxMessagesPerBuffer = value.maxMessagesPerBuffer ?? DEFAULTS.maxMessagesPerBuffer;
   if (!Number.isInteger(maxMessagesPerBuffer) || Number(maxMessagesPerBuffer) < 1 || Number(maxMessagesPerBuffer) > 50) {
-    throw new Error('maxMessagesPerBuffer must be an integer between 1 and 50');
+    throw new MoodSettingsValidationError('maxMessagesPerBuffer must be an integer between 1 and 50');
   }
   const maxContextChars = value.maxContextChars ?? DEFAULTS.maxContextChars;
   if (!Number.isInteger(maxContextChars) || Number(maxContextChars) < 1_000 || Number(maxContextChars) > 100_000) {
-    throw new Error('maxContextChars must be an integer between 1000 and 100000');
+    throw new MoodSettingsValidationError('maxContextChars must be an integer between 1000 and 100000');
   }
   const baselineFacet = value.baselineFacet ?? DEFAULTS.baselineFacet;
-  if (typeof baselineFacet !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(baselineFacet)) {
-    throw new Error('baselineFacet must be a valid facet id');
+  if (
+    typeof baselineFacet !== 'string'
+    || !FACET_ID_PATTERN.test(baselineFacet)
+    || FORBIDDEN_FACET_IDS.has(baselineFacet)
+  ) {
+    throw new MoodSettingsValidationError('baselineFacet must be a valid facet id');
+  }
+  if (baselineFacet === 'inactive') {
+    throw new MoodSettingsValidationError('baselineFacet cannot be "inactive"');
   }
   const overridePersonaDisabled = value.overridePersonaDisabled ?? DEFAULTS.overridePersonaDisabled;
-  if (typeof overridePersonaDisabled !== 'boolean') throw new Error('overridePersonaDisabled must be boolean');
+  if (typeof overridePersonaDisabled !== 'boolean') {
+    throw new MoodSettingsValidationError('overridePersonaDisabled must be boolean');
+  }
   const minimumConfidence = value.minimumConfidence ?? DEFAULTS.minimumConfidence;
   if (typeof minimumConfidence !== 'number' || !Number.isFinite(minimumConfidence) || minimumConfidence < 0 || minimumConfidence > 1) {
-    throw new Error('minimumConfidence must be between 0 and 1');
+    throw new MoodSettingsValidationError('minimumConfidence must be between 0 and 1');
   }
   return {
     bufferSource,
@@ -72,10 +92,41 @@ function normalize(raw: unknown): MoodSettings {
   };
 }
 
-function readSettings(filePath: string): Partial<MoodSettings> {
+function parseSettingsPayload(contents: string, label: string): Partial<MoodSettings> {
+  if (!contents.trim()) {
+    throw new Error(`Mood settings file is empty: ${label}`);
+  }
+  const parsed = JSON.parse(contents) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Mood settings must contain a JSON object: ${label}`);
+  }
+  const record = parsed as Record<string, unknown>;
+  const settings = record.settings !== undefined ? record.settings : record;
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+    throw new Error(`Mood settings must contain a settings object: ${label}`);
+  }
+  return settings as Partial<MoodSettings>;
+}
+
+function readGlobalSettings(filePath: string): Partial<MoodSettings> {
   if (!fs.existsSync(filePath)) return {};
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-  return (parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : parsed) as Partial<MoodSettings>;
+  return parseSettingsPayload(fs.readFileSync(filePath, 'utf8'), filePath);
+}
+
+function readUserSettings(username: string): Partial<MoodSettings> {
+  const read = storageClient.readSync({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'mood.json',
+    encoding: 'utf8',
+  });
+  if (!read.success) {
+    if (read.error?.startsWith('File not found:')) return {};
+    throw new Error(read.error || `Cannot read mood settings for "${username}"`);
+  }
+  const contents = typeof read.data === 'string' ? read.data : read.data?.toString('utf8') ?? '';
+  return parseSettingsPayload(contents, `profile "${username}" etc/mood.json`);
 }
 
 function resolveUsername(username?: string): string | undefined {
@@ -83,28 +134,44 @@ function resolveUsername(username?: string): string | undefined {
 }
 
 export function loadMoodSettings(username?: string): MoodSettings {
-  const global = readSettings(GLOBAL_CONFIG_PATH);
+  const global = readGlobalSettings(GLOBAL_CONFIG_PATH);
   const resolvedUsername = resolveUsername(username);
-  const userPath = resolvedUsername ? path.join(getProfilePaths(resolvedUsername).etc, 'mood.json') : undefined;
-  const user = userPath ? readSettings(userPath) : {};
+  const user = resolvedUsername ? readUserSettings(resolvedUsername) : {};
   return normalize({ ...DEFAULTS, ...global, ...user });
 }
 
 export function validateMoodSettingsUpdate(username: string, updates: Partial<MoodSettings>): MoodSettings {
-  return normalize({ ...loadMoodSettings(username), ...updates });
+  const next = normalize({ ...loadMoodSettings(username), ...updates });
+  const facets = loadPersonaFacetConfig(username);
+  const baseline = Object.hasOwn(facets.facets, next.baselineFacet)
+    ? facets.facets[next.baselineFacet]
+    : undefined;
+  if (!baseline || !baseline.enabled || !baseline.personaFile) {
+    throw new MoodSettingsValidationError(
+      `baselineFacet must reference an enabled persona facet with a persona file: "${next.baselineFacet}"`,
+    );
+  }
+  return next;
 }
 
 export function saveMoodSettings(username: string, updates: Partial<MoodSettings>, actor: string): MoodSettings {
   const next = validateMoodSettingsUpdate(username, updates);
-  const filePath = path.join(getProfilePaths(username).etc, 'mood.json');
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const temporary = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(temporary, `${JSON.stringify({
+  const payload = `${JSON.stringify({
     version: '1.0.0',
     lastUpdated: new Date().toISOString(),
     settings: next,
-  }, null, 2)}\n`, 'utf8');
-  fs.renameSync(temporary, filePath);
+  }, null, 2)}\n`;
+  const write = storageClient.writeSync({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'mood.json',
+    data: payload,
+    encoding: 'utf8',
+  });
+  if (!write.success) {
+    throw new Error(write.error || `Cannot persist mood settings for "${username}"`);
+  }
   audit({
     level: 'info',
     category: 'data_change',
@@ -116,23 +183,40 @@ export function saveMoodSettings(username: string, updates: Partial<MoodSettings
 }
 
 export function loadMoodState(username: string): MoodState {
-  const filePath = path.join(getProfilePaths(username).state, 'mood-state.json');
-  if (!fs.existsSync(filePath)) return {};
-  const value = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+  const read = storageClient.readSync({
+    username,
+    category: 'state',
+    relativePath: 'mood-state.json',
+    encoding: 'utf8',
+  });
+  if (!read.success) {
+    if (read.error?.startsWith('File not found:')) return {};
+    throw new Error(read.error || `Cannot read mood state for "${username}"`);
+  }
+  const contents = typeof read.data === 'string' ? read.data : read.data?.toString('utf8') ?? '';
+  if (!contents.trim()) {
+    throw new Error(`Mood state file is empty for "${username}"`);
+  }
+  const value = JSON.parse(contents) as unknown;
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(`Mood state must contain a JSON object: ${filePath}`);
+    throw new Error(`Mood state must contain a JSON object for "${username}"`);
   }
   return value as MoodState;
 }
 
 export function saveMoodState(username: string, patch: MoodState): MoodState {
-  const filePath = path.join(getProfilePaths(username).state, 'mood-state.json');
   const definedPatch = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
   const next = { ...loadMoodState(username), ...definedPatch };
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const temporary = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-  fs.renameSync(temporary, filePath);
+  const write = storageClient.writeSync({
+    username,
+    category: 'state',
+    relativePath: 'mood-state.json',
+    data: `${JSON.stringify(next, null, 2)}\n`,
+    encoding: 'utf8',
+  });
+  if (!write.success) {
+    throw new Error(write.error || `Cannot persist mood state for "${username}"`);
+  }
   return next;
 }
 

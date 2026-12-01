@@ -25,6 +25,23 @@ function buildDesireSearchQuery(desire: Desire | null | undefined): string {
     .join('\n');
 }
 
+function stageFromContext(context: Record<string, any>): string {
+  return typeof context.desireStage === 'string' && context.desireStage.trim()
+    ? context.desireStage.trim()
+    : 'execute';
+}
+
+function loaderFlags(desire: Desire | null | undefined, context: Record<string, any>) {
+  const found = Boolean(desire);
+  const needsReviewOnly = Boolean(desire && desire.status === 'reviewing' && desire.plan);
+  return {
+    found,
+    needsPlanning: found && !needsReviewOnly,
+    needsReviewOnly,
+    stage: stageFromContext(context),
+  };
+}
+
 const execute: NodeExecutor = async (inputs, context, properties) => {
   // Check if desire is already provided in context (e.g., from planner passing to reviewer)
   // This allows the reviewer graph to receive the desire WITH the plan attached
@@ -35,7 +52,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       desire,
       plan: desire.plan,
       query: buildDesireSearchQuery(desire),
-      found: true,
+      ...loaderFlags(desire, context),
     };
   }
 
@@ -63,8 +80,8 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       plan: desire?.plan,
       query: buildDesireSearchQuery(desire),
       desires,
-      found: desires.length > 0,
       count: desires.length,
+      ...loaderFlags(desire, context),
     };
   }
 
@@ -72,7 +89,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   if (!desireId) {
     return {
       desire: null,
-      found: false,
+      ...loaderFlags(null, context),
       error: 'No desireId provided',
     };
   }
@@ -86,7 +103,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     desire,
     plan: desire?.plan,
     query: buildDesireSearchQuery(desire),
-    found: desire !== null,
+    ...loaderFlags(desire, context),
   };
 };
 
@@ -105,6 +122,9 @@ export const DesireLoaderNode: NodeDefinition = defineNode({
     { name: 'query', type: 'string', description: 'Stable title, description, and reason query for contextual search' },
     { name: 'desires', type: 'array', optional: true, description: 'List of desires if filtered by status' },
     { name: 'found', type: 'boolean', description: 'Whether desire(s) were found' },
+    { name: 'needsPlanning', type: 'boolean', optional: true, description: 'Whether the loaded desire needs plan generation before review' },
+    { name: 'needsReviewOnly', type: 'boolean', optional: true, description: 'Whether the loaded desire already has a persisted reviewing plan' },
+    { name: 'stage', type: 'string', optional: true, description: 'Active execution/evaluation stage (execute | outcome_review | checkin)' },
     { name: 'count', type: 'number', optional: true, description: 'Count of desires found' },
     { name: 'error', type: 'string', optional: true, description: 'Error message if failed' },
   ],

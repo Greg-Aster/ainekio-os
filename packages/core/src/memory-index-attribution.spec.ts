@@ -78,6 +78,7 @@ test('index migration preserves evidence and append commits only the new item wi
     data: Array.from({ length: 3000 }, (_, i) => ({ id: `old-${i}`, path: '', type: 'episodic' as const,
       text: `evidence ${i}`, timestamp: '2026-10-01T00:00:00Z', vector: [1, 0] })) }
   const legacy = dest.replace(/\.sqlite$/, '.json')
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
   fs.writeFileSync(legacy, JSON.stringify(original))
   assert.deepEqual(vector.loadIndex(model, username), original)
   assert.equal(fs.existsSync(legacy), false, 'Committed migration removes the superseded file')

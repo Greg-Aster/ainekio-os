@@ -7,10 +7,11 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { getUserByUsername, createUser, deleteUser, listVisibleProfiles } from '../../users.js';
+import { getUserByUsername, createUser, deleteUser, hasOwner, isReservedUsername, listVisibleProfiles } from '../../users.js';
 import { profileExists, copyPersonaToGuest, deleteProfileComplete, initializeProfile, createMutantSuperIntelligence } from '../../profile.js';
+import { generateRecoveryCodes, saveRecoveryCodes } from '../../recovery-codes.js';
 import { audit } from '../../audit.js';
-import { getSession, updateSession } from '../../sessions.js';
+import { updateSessionMetadata } from '../../sessions.js';
 import { ROOT } from '../../paths.js';
 import path from 'node:path';
 import fs from 'fs-extra';
@@ -23,9 +24,9 @@ export async function handleSelectProfile(req: UnifiedRequest): Promise<UnifiedR
   const { user, body, sessionId } = req;
 
   try {
-    // Only guests/anonymous can select profiles
-    if (user.role === 'owner') {
-      return { status: 403, error: 'Owners cannot select guest profiles' };
+    // Only guest sessions can select public profiles to view
+    if (!user.isAuthenticated || user.role !== 'guest') {
+      return { status: 403, error: 'Only guest sessions can select public profiles' };
     }
 
     const { username } = body || {};
@@ -47,14 +48,11 @@ export async function handleSelectProfile(req: UnifiedRequest): Promise<UnifiedR
 
       // Store all public profile usernames in session for memory merging
       if (sessionId) {
-        const session = getSession(sessionId);
-        if (session) {
-          session.metadata = session.metadata || {};
-          session.metadata.activeProfile = 'guest';
-          session.metadata.sourceProfile = 'mutant-super-intelligence';
-          session.metadata.mergedProfiles = publicProfiles.map(p => p.username);
-          updateSession(session);
-        }
+        updateSessionMetadata(sessionId, {
+          activeProfile: 'guest',
+          sourceProfile: 'mutant-super-intelligence',
+          mergedProfiles: publicProfiles.map(p => p.username),
+        });
       }
 
       audit({
@@ -92,13 +90,10 @@ export async function handleSelectProfile(req: UnifiedRequest): Promise<UnifiedR
 
     // Update session with guest profile
     if (sessionId) {
-      const session = getSession(sessionId);
-      if (session) {
-        session.metadata = session.metadata || {};
-        session.metadata.activeProfile = 'guest';
-        session.metadata.sourceProfile = username;
-        updateSession(session);
-      }
+      updateSessionMetadata(sessionId, {
+        activeProfile: 'guest',
+        sourceProfile: username,
+      });
     }
 
     audit({
@@ -154,22 +149,35 @@ export async function handleDeleteProfile(req: UnifiedRequest): Promise<UnifiedR
     }
 
     // Perform deletion with full cascading cleanup
+    const actorId = user.userId || user.id || user.username;
     const actor = user.role === 'owner'
-      ? `${user.id || user.username} (owner)`
-      : `${user.id || user.username} (self-delete)`;
-    const result = await deleteProfileComplete(username, user.id || user.username, actor);
+      ? `${actorId} (owner)`
+      : `${actorId} (self-delete)`;
+    const result = await deleteProfileComplete(username, actorId, actor);
 
     if (result.success) {
-      return successResponse({
-        success: true,
-        message: `Profile '${username}' deleted successfully`,
-        details: {
-          username: result.username,
-          sessionsDeleted: result.sessionsDeleted,
-          userDeleted: result.userDeleted,
-          profileDeleted: result.profileDeleted,
+      return {
+        status: 200,
+        data: {
+          success: true,
+          message: `Profile '${username}' deleted successfully`,
+          details: {
+            username: result.username,
+            sessionsDeleted: result.sessionsDeleted,
+            userDeleted: result.userDeleted,
+            profileDeleted: result.profileDeleted,
+          },
         },
-      });
+        ...(isSelfDelete
+          ? {
+              cookies: [{
+                action: 'delete' as const,
+                name: 'mh_session',
+                options: { path: '/' },
+              }],
+            }
+          : {}),
+      };
     } else {
       return {
         status: 400,
@@ -213,6 +221,10 @@ export async function handleCreateProfile(req: UnifiedRequest): Promise<UnifiedR
       return { status: 400, error: 'Username can only contain letters, numbers, underscore, and hyphen' };
     }
 
+    if (isReservedUsername(username)) {
+      return { status: 400, error: `Username '${username}' is reserved` };
+    }
+
     // Validate password
     if (!password || typeof password !== 'string') {
       return { status: 400, error: 'Password is required' };
@@ -225,6 +237,10 @@ export async function handleCreateProfile(req: UnifiedRequest): Promise<UnifiedR
     // Validate role
     if (role !== 'owner' && role !== 'standard' && role !== 'guest') {
       return { status: 400, error: 'Role must be either "owner", "standard", or "guest"' };
+    }
+
+    if (role === 'owner' && hasOwner()) {
+      return { status: 400, error: 'Owner account already exists' };
     }
 
     // Validate email (if provided)
@@ -241,7 +257,8 @@ export async function handleCreateProfile(req: UnifiedRequest): Promise<UnifiedR
       return { status: 400, error: `Username '${username}' already exists` };
     }
 
-    const actor = `${user.id || user.username} (owner)`;
+    const actorId = user.userId || user.id || user.username;
+    const actor = `${actorId} (owner)`;
 
     let newUserId: string | null = null;
     try {
@@ -256,6 +273,10 @@ export async function handleCreateProfile(req: UnifiedRequest): Promise<UnifiedR
       // Initialize profile directory structure
       await initializeProfile(username);
 
+      // Generate and save recovery codes for password reset
+      const recoveryCodes = generateRecoveryCodes();
+      saveRecoveryCodes(username, recoveryCodes);
+
       // Audit successful creation
       audit({
         level: 'info',
@@ -267,6 +288,7 @@ export async function handleCreateProfile(req: UnifiedRequest): Promise<UnifiedR
           role,
           hasDisplayName: !!displayName,
           hasEmail: !!email,
+          createdBy: actorId,
         },
         actor,
       });
@@ -282,6 +304,7 @@ export async function handleCreateProfile(req: UnifiedRequest): Promise<UnifiedR
             role: newUser.role,
             displayName: displayName || username,
           },
+          recoveryCodes,
         },
       };
     } catch (createError) {
@@ -290,7 +313,7 @@ export async function handleCreateProfile(req: UnifiedRequest): Promise<UnifiedR
       // Attempt rollback if user was created
       if (newUserId) {
         try {
-          deleteUser(newUserId);
+          deleteUser(newUserId, { allowOwnerRollback: true });
         } catch (rollbackError) {
           console.error('[profiles/create] Failed to rollback user:', rollbackError);
         }
@@ -312,6 +335,7 @@ export async function handleCreateProfile(req: UnifiedRequest): Promise<UnifiedR
           username,
           role,
           error: errorMessage,
+          createdBy: actorId,
         },
         actor,
       });

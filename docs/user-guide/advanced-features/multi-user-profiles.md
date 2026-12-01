@@ -59,7 +59,7 @@ merge or modify the source profiles.
 
 ## Storage location
 
-Use **System → Profile Location** to inspect the resolved path, scan available devices, validate a custom path, migrate data, or switch to an existing profile directory. Configuration, device discovery and VeraCrypt status report their own read errors. A failed device scan does not establish that no devices exist. Editing a custom path clears its previous validation.
+Use **System → Profile Location** (or `./bin/mh --user USERNAME profile path`) to inspect the resolved path and encryption/lock status, scan available devices, validate a custom path, migrate data, or switch to an existing profile directory. Configuration, device discovery and VeraCrypt status report their own read errors. A failed device scan does not establish that no devices exist. Editing a custom path clears its previous validation. Both web and CLI migrations enforce canonical cross-user overlap validation so a migration cannot overwrite, nest inside, or wrap another account's storage.
 
 Migration streams recorded progress and updates the profile storage configuration before its completion event. The screen refreshes configuration afterward; a second switch is unnecessary. Source-file retention and encryption follow the submitted migration options and reported progress. In-place encryption and decryption report their terminal results separately. Closing the view ends read observation while an already submitted operation continues; reopening reads the current configuration without replaying the operation.
 

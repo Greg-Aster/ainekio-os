@@ -28,21 +28,36 @@ async function main(): Promise<void> {
   }
   const target = getTargetUser({ username: triggerUsername || parsed.username })
   if (!target) throw new Error('Profile Sync requires an existing active or explicitly selected user')
+  if (target.role === 'guest') throw new Error('Guest users cannot run Profile Sync')
   const options = parseSyncOptions(parsed.syncArgs)
-  const result = await withUserContext(target, () => syncUserProfile(target.username, options, progress => {
-    console.log(`[profile-sync] ${progress.phase}: ${progress.message}`)
-  }))
-  console.log(JSON.stringify({
-    agent: 'profile-sync',
-    username: target.username,
-    success: result.success,
-    profileFiles: result.profileFiles,
-    memoriesImported: result.memoriesImported,
-    memoriesDeduplicated: result.memoriesDeduplicated,
-    credentialKeys: result.credentialKeys,
-    errors: result.errors,
-  }))
-  if (!result.success) throw new Error(result.errors.join('; ') || 'Profile sync failed')
+  const controller = new AbortController()
+  const onSigterm = () => controller.abort(new DOMException('Profile sync cancelled by SIGTERM', 'AbortError'))
+  const onSigint = () => controller.abort(new DOMException('Profile sync cancelled by SIGINT', 'AbortError'))
+  process.once('SIGTERM', onSigterm)
+  process.once('SIGINT', onSigint)
+  try {
+    const result = await withUserContext(target, () => syncUserProfile(
+      target.username,
+      { ...options, signal: controller.signal },
+      progress => {
+        console.log(`[profile-sync] ${progress.phase}: ${progress.message}`)
+      },
+    ))
+    console.log(JSON.stringify({
+      agent: 'profile-sync',
+      username: target.username,
+      success: result.success,
+      profileFiles: result.profileFiles,
+      memoriesImported: result.memoriesImported,
+      memoriesDeduplicated: result.memoriesDeduplicated,
+      credentialKeys: result.credentialKeys,
+      errors: result.errors,
+    }))
+    if (!result.success) throw new Error(result.errors.join('; ') || 'Profile sync failed')
+  } finally {
+    process.off('SIGTERM', onSigterm)
+    process.off('SIGINT', onSigint)
+  }
 }
 
 main().catch(error => {

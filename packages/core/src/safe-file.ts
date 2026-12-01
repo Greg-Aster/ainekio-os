@@ -7,11 +7,60 @@
  * - Can recover from corrupted files
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const LOG_PREFIX = '[safe-file]';
 const MAX_BACKUPS = 5;
+const SENSITIVE_FILENAMES = new Set([
+  'runpod.json',
+  'users.json',
+  'sync-server.json',
+  'recovery-codes.json',
+  'llm-credentials.json',
+]);
+
+/**
+ * Resolve permissions to apply on write/restore:
+ * - Always enforce 0o600 on sensitive credential/account files
+ * - Otherwise preserve existing file permissions if the file already exists
+ */
+function resolveFileMode(filePath: string): number | undefined {
+  if (SENSITIVE_FILENAMES.has(path.basename(filePath).toLowerCase())) {
+    return 0o600;
+  }
+  try {
+    return fs.statSync(filePath).mode & 0o777;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Atomically write validated JSON text using a unique temporary file + rename.
+ */
+function writeJsonAtomically(filePath: string, jsonString: string, mode?: number): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+
+  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tempPath, jsonString, mode !== undefined ? { encoding: 'utf-8', mode } : 'utf-8');
+    if (mode !== undefined) {
+      fs.chmodSync(tempPath, mode);
+    }
+
+    // Verify the temp file is valid JSON before swapping into place
+    const written = fs.readFileSync(tempPath, 'utf-8');
+    JSON.parse(written);
+
+    fs.renameSync(tempPath, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(tempPath); } catch {}
+    throw error;
+  }
+}
 
 /**
  * Get the backup directory for a file
@@ -30,17 +79,36 @@ function getBackupName(filePath: string): string {
   return `${basename}.${timestamp}.bak`;
 }
 
+function isBackupForFile(entryName: string, basename: string): boolean {
+  return entryName.startsWith(`${basename}.`) && entryName.endsWith('.bak');
+}
+
 /**
- * Create a backup of a file before modifying it
+ * Create a backup of a file before modifying it.
+ * Only backs up non-empty, syntactically valid JSON files.
  */
 export function backupFile(filePath: string): string | null {
   if (!fs.existsSync(filePath)) {
     return null;
   }
 
-  const stats = fs.statSync(filePath);
+  let stats: fs.Stats;
+  try {
+    stats = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
   if (stats.size === 0) {
     // Don't backup empty/corrupted files
+    return null;
+  }
+
+  let content: string;
+  try {
+    content = fs.readFileSync(filePath, 'utf-8');
+    JSON.parse(content);
+  } catch {
+    // Don't copy corrupt JSON into .backups/
     return null;
   }
 
@@ -48,8 +116,15 @@ export function backupFile(filePath: string): string | null {
     const backupDir = getBackupDir(filePath);
     fs.mkdirSync(backupDir, { recursive: true });
 
-    const backupPath = path.join(backupDir, getBackupName(filePath));
-    fs.copyFileSync(filePath, backupPath);
+    let backupPath = path.join(backupDir, getBackupName(filePath));
+    if (fs.existsSync(backupPath)) {
+      const basename = path.basename(filePath);
+      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      backupPath = path.join(backupDir, `${basename}.${timestamp}.${crypto.randomBytes(2).toString('hex')}.bak`);
+    }
+
+    const mode = resolveFileMode(filePath);
+    writeJsonAtomically(backupPath, content, mode);
 
     // Clean up old backups (keep only MAX_BACKUPS)
     cleanupOldBackups(filePath);
@@ -72,7 +147,7 @@ function cleanupOldBackups(filePath: string): void {
   if (!fs.existsSync(backupDir)) return;
 
   const backups = fs.readdirSync(backupDir)
-    .filter(f => f.startsWith(basename) && f.endsWith('.bak'))
+    .filter(f => isBackupForFile(f, basename))
     .map(f => ({
       name: f,
       path: path.join(backupDir, f),
@@ -98,7 +173,7 @@ export function listFileBackups(filePath: string): Array<{ path: string; timesta
   if (!fs.existsSync(backupDir)) return [];
 
   return fs.readdirSync(backupDir)
-    .filter(f => f.startsWith(basename) && f.endsWith('.bak'))
+    .filter(f => isBackupForFile(f, basename))
     .map(f => {
       const fullPath = path.join(backupDir, f);
       const stats = fs.statSync(fullPath);
@@ -112,7 +187,7 @@ export function listFileBackups(filePath: string): Array<{ path: string; timesta
 }
 
 /**
- * Restore a file from its most recent backup
+ * Restore a file from its most recent syntactically valid backup atomically
  */
 export function restoreFromBackup(filePath: string): boolean {
   const backups = listFileBackups(filePath);
@@ -122,16 +197,19 @@ export function restoreFromBackup(filePath: string): boolean {
     return false;
   }
 
-  // Find the first non-empty backup
+  const mode = resolveFileMode(filePath);
+
+  // Find the newest non-empty, syntactically valid JSON backup
   for (const backup of backups) {
-    if (backup.size > 0) {
-      try {
-        fs.copyFileSync(backup.path, filePath);
-        console.log(`${LOG_PREFIX} Restored ${filePath} from ${backup.path}`);
-        return true;
-      } catch (error) {
-        console.error(`${LOG_PREFIX} Failed to restore from ${backup.path}:`, error);
-      }
+    if (backup.size <= 0) continue;
+    try {
+      const content = fs.readFileSync(backup.path, 'utf-8');
+      JSON.parse(content);
+      writeJsonAtomically(filePath, content, mode);
+      console.log(`${LOG_PREFIX} Restored ${filePath} from ${backup.path}`);
+      return true;
+    } catch (error) {
+      console.error(`${LOG_PREFIX} Skipping invalid/unreadable backup ${backup.path}:`, error);
     }
   }
 
@@ -143,41 +221,28 @@ export function restoreFromBackup(filePath: string): boolean {
  * Safely write JSON to a file with backup
  */
 export function safeWriteJSON(filePath: string, data: unknown): void {
-  // Validate the data is serializable
-  let jsonString: string;
+  // Validate the data is serializable before creating backups or temp files
+  let jsonString: string | undefined;
   try {
     jsonString = JSON.stringify(data, null, 2);
   } catch (error) {
     throw new Error(`Failed to serialize data: ${(error as Error).message}`);
   }
+  if (jsonString === undefined) {
+    throw new Error('Failed to serialize data: value is not JSON-serializable');
+  }
 
-  // Backup existing file
+  const mode = resolveFileMode(filePath);
+
+  // Backup existing valid file before replacing it
   backupFile(filePath);
 
-  // Ensure directory exists
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-
-  // Write to temp file first (atomic write)
-  const tempPath = `${filePath}.tmp.${process.pid}`;
-  try {
-    fs.writeFileSync(tempPath, jsonString, 'utf-8');
-
-    // Verify the temp file is valid
-    const written = fs.readFileSync(tempPath, 'utf-8');
-    JSON.parse(written); // Validate JSON
-
-    // Rename temp to final (atomic on most filesystems)
-    fs.renameSync(tempPath, filePath);
-  } catch (error) {
-    // Clean up temp file
-    try { fs.unlinkSync(tempPath); } catch {}
-    throw error;
-  }
+  // Atomic temp-file write + rename
+  writeJsonAtomically(filePath, jsonString, mode);
 }
 
 /**
- * Safely read JSON from a file, recovering from backup if corrupted
+ * Safely read JSON from a file, recovering from backup at most once if corrupted
  */
 export function safeReadJSON<T>(filePath: string, defaultValue?: T): T {
   // Check if file exists
@@ -188,39 +253,36 @@ export function safeReadJSON<T>(filePath: string, defaultValue?: T): T {
     throw new Error(`File not found: ${filePath}`);
   }
 
-  // Check if file is empty
-  const stats = fs.statSync(filePath);
-  if (stats.size === 0) {
-    console.warn(`${LOG_PREFIX} File is empty/corrupted: ${filePath}`);
-
-    // Try to restore from backup
-    if (restoreFromBackup(filePath)) {
-      return safeReadJSON(filePath, defaultValue);
-    }
-
-    if (defaultValue !== undefined) {
-      return defaultValue;
-    }
-    throw new Error(`File is corrupted and no backup available: ${filePath}`);
-  }
-
-  // Try to read and parse
+  let initialError: unknown;
   try {
+    const stats = fs.statSync(filePath);
+    if (stats.size === 0) {
+      throw new Error(`File is empty/corrupted: ${filePath}`);
+    }
     const content = fs.readFileSync(filePath, 'utf-8');
     return JSON.parse(content) as T;
   } catch (error) {
-    console.warn(`${LOG_PREFIX} Failed to parse ${filePath}:`, error);
-
-    // Try to restore from backup
-    if (restoreFromBackup(filePath)) {
-      return safeReadJSON(filePath, defaultValue);
-    }
-
-    if (defaultValue !== undefined) {
-      return defaultValue;
-    }
-    throw error;
+    initialError = error;
+    console.warn(`${LOG_PREFIX} Failed to read/parse ${filePath}:`, error);
   }
+
+  // Single bounded restore attempt (never recurse)
+  if (restoreFromBackup(filePath)) {
+    try {
+      const restoredContent = fs.readFileSync(filePath, 'utf-8');
+      return JSON.parse(restoredContent) as T;
+    } catch (error) {
+      initialError = error;
+      console.warn(`${LOG_PREFIX} Restored file could not be parsed for ${filePath}:`, error);
+    }
+  }
+
+  if (defaultValue !== undefined) {
+    return defaultValue;
+  }
+  throw initialError instanceof Error
+    ? initialError
+    : new Error(`File is corrupted and no backup available: ${filePath}`);
 }
 
 /**

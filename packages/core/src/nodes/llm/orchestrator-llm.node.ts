@@ -176,6 +176,104 @@ export function parseEnvironmentIntentRouting(value: unknown, requestOnly = true
 
 const AUTONOMY_CONTEXT_SOURCES = [...ENVIRONMENT_CONTEXT_ENTRIES,
   'innerDialogue', 'robotActions', 'activityHistory', 'observationHistory', 'desires'] as const;
+
+export const SLIM_TRIAGE_ROUTES = ['simple_chat', 'one_shot_action', 'embodied_reply', 'multi_step_loop'] as const;
+export type SlimTriageRoute = (typeof SLIM_TRIAGE_ROUTES)[number];
+export const SLIM_TRIAGE_SYSTEM_HEADER = PROMPT_DISTILLED_SPECIALIST_HEADERS.intent;
+export const SLIM_TRIAGE_USER_PROMPT_TEMPLATE = 'Current user message: {{userMessage}}';
+
+export const SLIM_TRIAGE_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['route', 'needsMemory', 'needsToolUse'],
+  properties: {
+    route: { type: 'string', enum: [...SLIM_TRIAGE_ROUTES] },
+    needsMemory: { type: 'boolean' },
+    needsToolUse: { type: 'boolean' },
+    memoryQuery: { type: 'string' },
+    memoryTypes: { type: 'array', items: { type: 'string' } },
+    ...temporalMemoryProperties,
+  },
+} as const;
+
+export interface SlimTriageOutput {
+  route: SlimTriageRoute;
+  needsMemory: boolean;
+  needsToolUse: boolean;
+  memoryQuery?: string;
+  memoryTypes?: string[];
+  memoryOrder?: 'relevance' | 'newest';
+  memoryTimeRange?: { from?: string; before?: string };
+  memorySleepCycle?: 'latest';
+}
+
+const SLIM_TRIAGE_ALLOWED_KEYS = new Set([
+  'route', 'needsMemory', 'needsToolUse',
+  'memoryQuery', 'memoryTypes', 'memoryOrder', 'memoryTimeRange', 'memorySleepCycle',
+]);
+
+const SLIM_TRIAGE_MEMORY_OPTIONAL_KEYS = [
+  'memoryQuery', 'memoryTypes', 'memoryOrder', 'memoryTimeRange', 'memorySleepCycle',
+] as const;
+
+export function parseSlimTriageOutput(raw: unknown): SlimTriageOutput {
+  if (typeof raw !== 'string') throw new Error('Slim triage output must be strict JSON text');
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw.trim()); }
+  catch { throw new Error('Slim triage output is not strict JSON'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Slim triage output must be one JSON object');
+  }
+  const record = parsed as Record<string, unknown>;
+  const unexpected = Object.keys(record).filter(key => !SLIM_TRIAGE_ALLOWED_KEYS.has(key));
+  if (unexpected.length > 0) {
+    throw new Error(`Slim triage output contains unsupported field(s): ${unexpected.join(', ')}`);
+  }
+  if (!SLIM_TRIAGE_ROUTES.includes(record.route as SlimTriageRoute)) {
+    throw new Error(`Slim triage output requires route in ${SLIM_TRIAGE_ROUTES.join('|')}`);
+  }
+  if (typeof record.needsMemory !== 'boolean') {
+    throw new Error('Slim triage output requires boolean needsMemory');
+  }
+  if (typeof record.needsToolUse !== 'boolean') {
+    throw new Error('Slim triage output requires boolean needsToolUse');
+  }
+  if (record.memoryQuery !== undefined && typeof record.memoryQuery !== 'string') {
+    throw new Error('Invalid memoryQuery');
+  }
+  if (record.memoryTypes !== undefined && (!Array.isArray(record.memoryTypes) || record.memoryTypes.some(item => typeof item !== 'string'))) {
+    throw new Error('Invalid memoryTypes');
+  }
+  if (record.memoryOrder !== undefined && record.memoryOrder !== 'relevance' && record.memoryOrder !== 'newest') {
+    throw new Error('Invalid memoryOrder');
+  }
+  if (record.memorySleepCycle !== undefined && record.memorySleepCycle !== 'latest') {
+    throw new Error('Invalid memorySleepCycle');
+  }
+  if (record.memoryTimeRange !== undefined) {
+    const range = record.memoryTimeRange;
+    if (!range || typeof range !== 'object' || Array.isArray(range)) {
+      throw new Error('Invalid memoryTimeRange');
+    }
+    for (const [key, timestamp] of Object.entries(range)) {
+      if (
+        (key !== 'from' && key !== 'before')
+        || typeof timestamp !== 'string'
+        || !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp)
+        || !Number.isFinite(Date.parse(timestamp))
+      ) {
+        throw new Error('Invalid memoryTimeRange timestamp');
+      }
+    }
+  }
+  if (!record.needsMemory) {
+    const leaked = SLIM_TRIAGE_MEMORY_OPTIONAL_KEYS.filter(key => record[key] !== undefined);
+    if (leaked.length > 0) {
+      throw new Error(`Slim triage output must omit memory fields when needsMemory is false: ${leaked.join(', ')}`);
+    }
+  }
+  return record as unknown as SlimTriageOutput;
+}
 export const AUTONOMY_CONTEXT_JSON_SCHEMA = {
   ...ENVIRONMENT_REQUEST_INTENT_JSON_SCHEMA,
   properties: {
@@ -241,6 +339,14 @@ export const OrchestratorLLMNode: NodeDefinition = defineNode({
     { name: 'feedbackContext', type: 'object', optional: true, description: 'Feedback from previous iteration (for refinement loops)' },
   ],
   outputs: [
+    { name: 'route', type: 'string', description: 'Slim 4-way triage route: simple_chat, one_shot_action, embodied_reply, or multi_step_loop.' },
+    { name: 'isSimpleChat', type: 'boolean', description: 'Whether slim triage routed to simple_chat.' },
+    { name: 'isOneShotAction', type: 'boolean', description: 'Whether slim triage routed to one_shot_action.' },
+    { name: 'isEmbodiedReply', type: 'boolean', description: 'Whether slim triage routed to embodied_reply.' },
+    { name: 'isMultiStepLoop', type: 'boolean', description: 'Whether slim triage routed to multi_step_loop.' },
+    { name: 'memoryOrder', type: 'string', description: 'Optional semantic memory ordering (relevance or newest).' },
+    { name: 'memoryTimeRange', type: 'object', description: 'Optional ISO 8601 memory time range filter.' },
+    { name: 'memorySleepCycle', type: 'string', description: 'Optional latest sleep cycle memory filter.' },
     { name: 'personaSections', type: 'array', description: 'Context sources selected for this autonomy assessment.' },
     ...Object.entries(autonomySourceOutputs).map(([name, [, description]]) => ({ name, type: 'boolean' as const, description })),
     { name: 'taskPlanner', type: 'string', description: 'Model-selected task planner' },
@@ -309,6 +415,7 @@ export const OrchestratorLLMNode: NodeDefinition = defineNode({
       description: 'Selects the typed intent fields this instance must return. Environment routing emits route switches only.',
       options: [
         { value: 'general', label: 'General' },
+        { value: 'slim_triage', label: 'Slim 4-Way Triage' },
         { value: 'environment', label: 'Environment' },
         { value: 'environment-request', label: 'Environment Request Only' },
         { value: 'autonomy-context', label: 'Autonomy Context' },
@@ -336,8 +443,9 @@ export const OrchestratorLLMNode: NodeDefinition = defineNode({
     if (context.environmentInterpretation?.route) return context.environmentInterpretation.route;
     if (context.precomputedEnvironmentPlan?.route) return context.precomputedEnvironmentPlan.route;
     // Named inputs from graph edges with array fallbacks
+    const slimTriage = properties?.outputContract === 'slim_triage';
     const autonomyContext = properties?.outputContract === 'autonomy-context';
-    const requestOnly = properties?.outputContract === 'environment-request' || autonomyContext;
+    const requestOnly = slimTriage || properties?.outputContract === 'environment-request' || autonomyContext;
     const environmentContract = requestOnly || properties?.outputContract === 'environment';
     const inputData = inputs.message || inputs[0];
     const conversationHistory = requestOnly ? [] : inputs.conversationHistory || inputs[1] || context.conversationHistory || [];
@@ -360,6 +468,7 @@ export const OrchestratorLLMNode: NodeDefinition = defineNode({
       }
       return withAnalysis({
         needsMemory: false,
+        needsToolUse: false,
         memoryTier: 'hot',
         memoryQuery: '',
         memoryTypes: [],
@@ -422,8 +531,9 @@ Adjust your routing based on this feedback. If memory search already failed, con
       const effectiveRole = (inputs.autonomy === true && typeof properties?.autonomyRole === 'string' && properties.autonomyRole.trim())
         ? properties.autonomyRole.trim()
         : (properties?.role || 'orchestrator');
-      const promptDistilled = requestOnly && (
+      const promptDistilled = (requestOnly || slimTriage) && (
         (context as Record<string, unknown>).promptDistilledSpecialist === true
+        || (context as Record<string, unknown>).promptDistilledOrchestrator === true
         || (() => {
           try {
             const owner = context.username || context.userId;
@@ -438,15 +548,21 @@ Adjust your routing based on this feedback. If memory search already failed, con
         })()
       );
       const renderedSystemPrompt = promptDistilled
-        ? (autonomyContext
-            ? PROMPT_DISTILLED_SPECIALIST_HEADERS['autonomy-context']
-            : PROMPT_DISTILLED_SPECIALIST_HEADERS.intent)
+        ? (slimTriage
+            ? SLIM_TRIAGE_SYSTEM_HEADER
+            : autonomyContext
+              ? PROMPT_DISTILLED_SPECIALIST_HEADERS['autonomy-context']
+              : PROMPT_DISTILLED_SPECIALIST_HEADERS.intent)
         : renderPromptTemplate(
-            (inputs.autonomy === true ? properties?.autonomySystemPrompt : properties?.systemPrompt) || DEFAULT_SYSTEM_PROMPT_TEMPLATE,
+            (inputs.autonomy === true ? properties?.autonomySystemPrompt : properties?.systemPrompt)
+              || (slimTriage
+                ? 'Classify the user request for an embodied robot companion. Output strict JSON with route ("simple_chat" | "one_shot_action" | "embodied_reply" | "multi_step_loop": simple_chat = spoken reply only with no physical body motion, vision search, or external tool use; one_shot_action = pure physical gesture/posture/finite movement with no requested spoken output; embodied_reply = physical body gesture/posture/movement combined with spoken words, narration, greeting, counting, recall, or roleplay dialogue; multi_step_loop = camera/vision inspection, room/object search, open-ended multi-step exploration, or external operator tool use), needsMemory (boolean), needsToolUse (boolean), and optional memoryQuery/memoryTypes/memoryOrder/memoryTimeRange/memorySleepCycle ONLY when needsMemory is true.'
+                : DEFAULT_SYSTEM_PROMPT_TEMPLATE),
             promptValues,
           );
       const userPrompt = renderPromptTemplate(
-        (inputs.autonomy === true ? properties?.autonomyUserPromptTemplate : properties?.userPromptTemplate) || DEFAULT_USER_PROMPT_TEMPLATE,
+        (inputs.autonomy === true ? properties?.autonomyUserPromptTemplate : properties?.userPromptTemplate)
+          || (slimTriage ? SLIM_TRIAGE_USER_PROMPT_TEMPLATE : DEFAULT_USER_PROMPT_TEMPLATE),
         promptValues,
       );
 
@@ -462,15 +578,46 @@ Adjust your routing based on this feedback. If memory search already failed, con
         cognitiveMode: context.cognitiveMode,
         options: {
           enableThinking: properties?.enableThinking === true,
-          maxTokens: properties?.maxTokens || 768,
+          maxTokens: properties?.maxTokens ?? 768,
           ...(requestOnly ? {} : { repeatPenalty: 1.15 }),
-          temperature: properties?.temperature ?? 0.2,
+          temperature: properties?.temperature ?? (slimTriage ? 0.1 : 0.2),
           format: environmentContract ? 'json' : undefined,
-          jsonSchema: autonomyContext ? AUTONOMY_CONTEXT_JSON_SCHEMA : requestOnly ? ENVIRONMENT_REQUEST_INTENT_JSON_SCHEMA : environmentContract ? ENVIRONMENT_INTENT_JSON_SCHEMA : undefined,
+          jsonSchema: slimTriage
+            ? SLIM_TRIAGE_JSON_SCHEMA
+            : autonomyContext
+              ? AUTONOMY_CONTEXT_JSON_SCHEMA
+              : requestOnly
+                ? ENVIRONMENT_REQUEST_INTENT_JSON_SCHEMA
+                : environmentContract
+                  ? ENVIRONMENT_INTENT_JSON_SCHEMA
+                  : undefined,
         },
         onProgress: context.emitProgress,
       });
 
+      if (slimTriage) {
+        const triage = parseSlimTriageOutput(response.content);
+        return {
+          route: triage.route,
+          isSimpleChat: triage.route === 'simple_chat',
+          isOneShotAction: triage.route === 'one_shot_action',
+          isEmbodiedReply: triage.route === 'embodied_reply',
+          isMultiStepLoop: triage.route === 'multi_step_loop',
+          needsMemory: triage.needsMemory,
+          needsToolUse: triage.needsToolUse,
+          memoryQuery: triage.memoryQuery ?? '',
+          memoryTypes: triage.memoryTypes ?? [],
+          memoryOrder: triage.memoryOrder,
+          memoryTimeRange: triage.memoryTimeRange,
+          memorySleepCycle: triage.memorySleepCycle,
+          needsResponse: triage.route !== 'one_shot_action',
+          needsAction: triage.route !== 'simple_chat',
+          analysis: triage,
+          raw: response.content,
+          modelMessages: messages,
+          thinking: response.thinking,
+        };
+      }
       if (autonomyContext) return { ...withAnalysis(parseAutonomyContext(response.content)), raw: response.content, modelMessages: messages };
       if (environmentContract) {
         const routing = parseEnvironmentIntentRouting(response.content, requestOnly);
@@ -515,6 +662,7 @@ Adjust your routing based on this feedback. If memory search already failed, con
 
         return withAnalysis({
           needsMemory: parsed.needsMemory ?? false,
+          needsToolUse: parsed.needsToolUse === true || triggersBigBrother,
           memoryTier: parsed.memoryTier || 'hot',
           memoryQuery: parsed.memoryQuery || '',
           memoryTypes: Array.isArray(parsed.memoryTypes) ? parsed.memoryTypes : [],
@@ -550,8 +698,16 @@ Adjust your routing based on this feedback. If memory search already failed, con
         const needsAction = needsActionMatch?.[1]?.toLowerCase() === 'true';
         const actionType = actionTypeMatch?.[1]?.toLowerCase() || 'none';
 
+        const resolvedNeedsAction = resolveOrchestratorActionRequirement({
+          declaredNeedsAction: needsAction,
+          actionType,
+          complexity,
+          cognitiveMode: context.cognitiveMode,
+        });
+
         return withAnalysis({
           needsMemory: needsMemoryMatch?.[1]?.toLowerCase() === 'true' || false,
+          needsToolUse: resolvedNeedsAction,
           memoryTier: tierMatch?.[1]?.toLowerCase() || 'hot',
           memoryQuery: '',
           memoryTypes: [],
@@ -561,12 +717,7 @@ Adjust your routing based on this feedback. If memory search already failed, con
           needsVision: needsVisionMatch
             ? needsVisionMatch[1]?.toLowerCase() === 'true'
             : undefined,
-          needsAction: resolveOrchestratorActionRequirement({
-            declaredNeedsAction: needsAction,
-            actionType,
-            complexity,
-            cognitiveMode: context.cognitiveMode,
-          }),
+          needsAction: resolvedNeedsAction,
           actionType,
           actionParams: {},
           complexity,
@@ -584,6 +735,7 @@ Adjust your routing based on this feedback. If memory search already failed, con
       if (environmentContract) throw error;
       return withAnalysis({
         needsMemory: false,
+        needsToolUse: false,
         memoryTier: 'hot',
         memoryQuery: '',
         memoryTypes: [],

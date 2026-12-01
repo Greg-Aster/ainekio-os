@@ -5,11 +5,13 @@
  * Stores users in persona/users.json with bcrypt password hashing.
  */
 
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
 import { generateUUID } from './uuid.js';
 import { systemPaths, registerProfileStorageConfigGetter } from './path-builder.js';
+import { rekeyCachedProfile } from './encryption.js';
 import { audit } from './audit.js';
 import type { OnboardingState } from './types/onboarding.js';
 
@@ -136,7 +138,10 @@ function getUsersFilePath(): string {
 }
 
 /**
- * Load users from file
+ * Load users from file.
+ * Returns an empty store only when the database file does not exist yet;
+ * parse/IO errors throw instead of silently returning an empty list that
+ * a subsequent write could use to wipe persona/users.json.
  */
 function loadUsers(): UserStore {
   const usersFile = getUsersFilePath();
@@ -144,30 +149,30 @@ function loadUsers(): UserStore {
     return { users: [], version: 1 };
   }
 
-  try {
-    const raw = fs.readFileSync(usersFile, 'utf-8');
-    return JSON.parse(raw) as UserStore;
-  } catch (error) {
-    console.error(`${LOG_PREFIX} Failed to load users:`, error);
-    return { users: [], version: 1 };
+  const raw = fs.readFileSync(usersFile, 'utf-8');
+  const parsed = JSON.parse(raw) as UserStore;
+  if (!parsed || !Array.isArray(parsed.users)) {
+    throw new Error(`Invalid users database format in ${usersFile}`);
   }
+  return parsed;
 }
 
 /**
- * Save users to file
+ * Save users to file atomically (temp file + rename) with 0600 permissions.
  */
 function saveUsers(store: UserStore): void {
+  const usersFile = getUsersFilePath();
+  const usersDir = path.dirname(usersFile);
+  if (!fs.existsSync(usersDir)) {
+    fs.mkdirSync(usersDir, { recursive: true });
+  }
+
+  const tempFile = `${usersFile}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
   try {
-    const usersFile = getUsersFilePath();
-    const usersDir = path.dirname(usersFile);
-
-    // Ensure directory exists (important for mobile first-run)
-    if (!fs.existsSync(usersDir)) {
-      fs.mkdirSync(usersDir, { recursive: true });
-    }
-
-    fs.writeFileSync(usersFile, JSON.stringify(store, null, 2), 'utf-8');
+    fs.writeFileSync(tempFile, JSON.stringify(store, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    fs.renameSync(tempFile, usersFile);
   } catch (error) {
+    try { fs.unlinkSync(tempFile); } catch {}
     console.error(`${LOG_PREFIX} Failed to save users:`, error);
     throw error;
   }
@@ -244,6 +249,25 @@ export function hasOwner(): boolean {
   return store.users.some((u) => u.role === 'owner');
 }
 
+const RESERVED_USERNAMES = new Set(['_template', '.', '..', 'unauthenticated', 'anonymous']);
+
+export function isReservedUsername(username: string, role?: 'owner' | 'standard' | 'guest'): boolean {
+  const normalized = username.toLowerCase();
+  return RESERVED_USERNAMES.has(normalized) || (normalized === 'guest' && role !== 'guest');
+}
+
+function validateUsernameFormat(username: string, role?: 'owner' | 'standard' | 'guest'): void {
+  if (!username || typeof username !== 'string' || username.length < 3 || username.length > 50) {
+    throw new Error('Username must be 3-50 characters');
+  }
+  if (!/^[a-zA-Z0-9_-]+$/.test(username)) {
+    throw new Error('Username can only contain letters, numbers, underscore, and hyphen');
+  }
+  if (isReservedUsername(username, role)) {
+    throw new Error(`Username '${username}' is reserved`);
+  }
+}
+
 /**
  * Create a new user
  */
@@ -253,6 +277,7 @@ export function createUser(
   role: 'owner' | 'standard' | 'guest',
   metadata?: { displayName?: string; email?: string }
 ): SafeUser {
+  validateUsernameFormat(username, role);
   const store = loadUsers();
 
   // Check if username already exists
@@ -261,7 +286,7 @@ export function createUser(
   }
 
   // Only allow one owner
-  if (role === 'owner' && hasOwner()) {
+  if (role === 'owner' && store.users.some((u) => u.role === 'owner')) {
     throw new Error('Owner account already exists');
   }
 
@@ -369,7 +394,7 @@ export function listUsers(): SafeUser[] {
 /**
  * Delete user by ID
  */
-export function deleteUser(id: string): boolean {
+export function deleteUser(id: string, options?: { allowOwnerRollback?: boolean }): boolean {
   const store = loadUsers();
   const user = store.users.find((u) => u.id === id);
 
@@ -377,8 +402,8 @@ export function deleteUser(id: string): boolean {
     return false;
   }
 
-  // Cannot delete owner
-  if (user.role === 'owner') {
+  // Cannot delete owner unless rolling back an incomplete registration
+  if (user.role === 'owner' && !options?.allowOwnerRollback) {
     throw new Error('Cannot delete owner account');
   }
 
@@ -515,14 +540,8 @@ export function updateUsername(userId: string, newUsername: string): void {
     throw new Error('User not found');
   }
 
-  // Validate username
-  if (!newUsername || newUsername.length < 3 || newUsername.length > 50) {
-    throw new Error('Username must be 3-50 characters');
-  }
-
-  if (!/^[a-zA-Z0-9_-]+$/.test(newUsername)) {
-    throw new Error('Username can only contain letters, numbers, underscore, and hyphen');
-  }
+  // Validate username (and disallow reserved names)
+  validateUsernameFormat(newUsername, user.role);
 
   // Check if username already exists
   const existing = store.users.find((u) => u.username === newUsername && u.id !== userId);
@@ -531,8 +550,44 @@ export function updateUsername(userId: string, newUsername: string): void {
   }
 
   const oldUsername = user.username;
-  user.username = newUsername;
-  saveUsers(store);
+  if (oldUsername === newUsername) return;
+
+  // Migrate default profile directory so renaming does not strand existing data.
+  const oldDefaultDir = path.join(systemPaths.profiles, oldUsername);
+  const newDefaultDir = path.join(systemPaths.profiles, newUsername);
+  const storage = user.metadata?.profileStorage;
+  const usesDefaultDir = !storage?.path || path.resolve(storage.path) === path.resolve(oldDefaultDir);
+  let renamedDir = false;
+
+  if (usesDefaultDir && fs.existsSync(oldDefaultDir)) {
+    if (fs.existsSync(newDefaultDir)) {
+      throw new Error(`Target profile directory already exists for '${newUsername}'`);
+    }
+    fs.renameSync(oldDefaultDir, newDefaultDir);
+    renamedDir = true;
+  }
+
+  try {
+    // Preserve explicit LUKS mapper name if it previously relied on the default metahuman-${oldUsername}
+    if (storage?.encryption?.type === 'luks' && !storage.encryption.mapperName) {
+      storage.encryption.mapperName = `metahuman-${oldUsername}`;
+    }
+    if (renamedDir && storage?.path && path.resolve(storage.path) === path.resolve(oldDefaultDir)) {
+      storage.path = newDefaultDir;
+    }
+
+    user.username = newUsername;
+    saveUsers(store);
+
+    if (renamedDir) {
+      rekeyCachedProfile(oldDefaultDir, newDefaultDir);
+    }
+  } catch (error) {
+    if (renamedDir && fs.existsSync(newDefaultDir) && !fs.existsSync(oldDefaultDir)) {
+      try { fs.renameSync(newDefaultDir, oldDefaultDir); } catch {}
+    }
+    throw error;
+  }
 
   audit({
     level: 'info',

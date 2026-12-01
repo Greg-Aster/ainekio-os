@@ -45,7 +45,7 @@ const { loadBufferForUser } = await import('../../conversation-buffer.js')
 const username = 'fast-body-fixture'
 const user = createUser(username, 'fixture-password-only', 'owner')
 fs.mkdirSync(path.join(root, 'etc/cognitive-graphs'), { recursive: true })
-for (const name of ['fast-body-event-mode.json', 'robot-speech-mode.json']) {
+for (const name of ['fast-body-event-mode.json']) {
   fs.copyFileSync(path.join(repository, 'etc/cognitive-graphs', name), path.join(root, 'etc/cognitive-graphs', name))
 }
 const { graph } = await loadGraphForMode('fast-body-event', username)

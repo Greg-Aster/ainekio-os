@@ -9,12 +9,26 @@ import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 import { loadTrustCoupling, saveTrustCoupling } from '../../trust-coupling.js';
 
+function errorStatus(error: unknown): number {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/profile is locked|please unlock/i.test(message)) return 423;
+  return 500;
+}
+
 /**
- * GET /api/trust-coupling - Get current coupling state and mappings
+ * GET /api/trust-coupling - Get current coupling state and mappings (owner only)
  */
-export async function handleGetTrustCoupling(_req: UnifiedRequest): Promise<UnifiedResponse> {
+export async function handleGetTrustCoupling(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (!req.user.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
+
+  if (req.user.role !== 'owner') {
+    return { status: 403, error: 'Owner role required' };
+  }
+
   try {
-    const config = loadTrustCoupling();
+    const config = loadTrustCoupling(req.user.username);
 
     return successResponse({
       success: true,
@@ -24,7 +38,7 @@ export async function handleGetTrustCoupling(_req: UnifiedRequest): Promise<Unif
     });
   } catch (error) {
     console.error('[trust-coupling] GET error:', error);
-    return { status: 500, error: (error as Error).message };
+    return { status: errorStatus(error), error: (error as Error).message };
   }
 }
 
@@ -42,13 +56,14 @@ export async function handleSetTrustCoupling(req: UnifiedRequest): Promise<Unifi
     return { status: 403, error: 'Owner role required' };
   }
 
-  try {
-    const config = loadTrustCoupling();
+  if (typeof body?.coupled !== 'boolean') {
+    return { status: 400, error: 'coupled must be a boolean' };
+  }
 
-    if (typeof body?.coupled === 'boolean') {
-      config.coupled = body.coupled;
-      saveTrustCoupling(config, user.username);
-    }
+  try {
+    const config = loadTrustCoupling(user.username);
+    config.coupled = body.coupled;
+    saveTrustCoupling(config, user.username, user.username);
 
     return successResponse({
       success: true,
@@ -57,6 +72,6 @@ export async function handleSetTrustCoupling(req: UnifiedRequest): Promise<Unifi
     });
   } catch (error) {
     console.error('[trust-coupling] POST error:', error);
-    return { status: 500, error: (error as Error).message };
+    return { status: errorStatus(error), error: (error as Error).message };
   }
 }

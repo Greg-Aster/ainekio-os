@@ -7,3 +7,4 @@ export * from './timing.js';
 export * from './visual-approach.js';
 export * from './perception.js';
 export * from './active-task.js';
+export * from './tool-loop.js';

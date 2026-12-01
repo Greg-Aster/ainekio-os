@@ -4,10 +4,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 LOG_DIR="$REPO_ROOT/logs/run"
 
-case "${1:-}" in
-  ""|--background) ;;
-  *) echo "Usage: ./bin/start-services [--background]" >&2; exit 2 ;;
-esac
+if [ "$#" -gt 0 ]; then
+  echo "Usage: ./bin/start-services" >&2
+  exit 2
+fi
 
 mkdir -p "$LOG_DIR"
 
@@ -23,9 +23,16 @@ start_task() {
 
 cloudflare_autostart_enabled() {
   local cfg="$REPO_ROOT/etc/cloudflare.json"
-  [ -f "$cfg" ] || return 1
-  grep -qE '"enabled"[[:space:]]*:[[:space:]]*true' "$cfg" || return 1
-  ! grep -qE '"autoStart"[[:space:]]*:[[:space:]]*false' "$cfg"
+  [ -r "$cfg" ] || return 1
+  node -e '
+    const fs = require("node:fs")
+    try {
+      const config = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
+      process.exit(config.enabled === true && config.autoStart === true ? 0 : 1)
+    } catch {
+      process.exit(1)
+    }
+  ' "$cfg"
 }
 
 cancel_launchers() {

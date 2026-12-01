@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { normalizeUrl } from './api-config'
 import { configureRemoteSyncServer, getRemoteSyncConfig, runProfileSyncAgent } from './profile-sync'
+import { canSyncOnLogin, type SyncSettings } from './sync-settings'
 
 test('remote configuration reads release their request when the observing view closes', async t => {
   const controller = new AbortController()
@@ -115,4 +116,62 @@ test('cancelling the wait closes the stream without cancelling or resubmitting w
   assert.match(result.error || '', /may still be running/)
   assert.equal(streams[0].closed, true)
   assert.equal(requests, 1)
+})
+
+test('aborting while trigger POST is in flight skips queued progress and never opens an EventSource', async t => {
+  const controller = new AbortController()
+  const streams = taskEvents(t, [{ type: 'queued_task_completed', data: { taskId: 'fixture-task' } }])
+  const progressEvents: string[] = []
+  let finishTrigger!: (response: Response) => void
+  t.mock.method(globalThis, 'fetch', () => new Promise<Response>(resolve => { finishTrigger = resolve }))
+
+  const pending = runProfileSyncAgent([], progress => { progressEvents.push(progress.phase) }, { signal: controller.signal })
+  controller.abort()
+  finishTrigger(Response.json({ taskId: 'fixture-task' }))
+
+  const result = await pending
+  assert.deepEqual(result, {
+    success: false,
+    taskId: 'fixture-task',
+    error: 'Stopped waiting for Profile Sync fixture-task; the queued job may still be running',
+  })
+  assert.deepEqual(progressEvents, [])
+  assert.equal(streams.length, 0)
+})
+
+test('desktop Chromium effectiveType=4g without connection.type is not misclassified as cellular', async t => {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  t.after(() => {
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+  })
+  const defaultSettings: SyncSettings = { syncOnLogin: true, syncOnWifiOnly: true, manualSyncOnly: false }
+  const setNavigator = (value: unknown) => {
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value })
+  }
+
+  // Desktop Chromium on Ethernet/WiFi exposes effectiveType: '4g' and omits type
+  setNavigator({ onLine: true, connection: { effectiveType: '4g' } })
+  assert.equal(await canSyncOnLogin(async () => defaultSettings), true)
+
+  // Explicit type: 'unknown' with effectiveType: '4g' remains allowed
+  setNavigator({ onLine: true, connection: { type: 'unknown', effectiveType: '4g' } })
+  assert.equal(await canSyncOnLogin(async () => defaultSettings), true)
+
+  // Explicit wifi/ethernet allowed
+  for (const type of ['wifi', 'ethernet']) {
+    setNavigator({ onLine: true, connection: { type, effectiveType: '4g' } })
+    assert.equal(await canSyncOnLogin(async () => defaultSettings), true)
+  }
+
+  // Explicit cellular blocked when syncOnWifiOnly is enabled, allowed when disabled
+  setNavigator({ onLine: true, connection: { type: 'cellular', effectiveType: '4g' } })
+  assert.equal(await canSyncOnLogin(async () => defaultSettings), false)
+  assert.equal(await canSyncOnLogin(async () => ({ ...defaultSettings, syncOnWifiOnly: false })), true)
+
+  // Offline blocked
+  setNavigator({ onLine: false, connection: { type: 'wifi' } })
+  assert.equal(await canSyncOnLogin(async () => defaultSettings), false)
+  setNavigator({ onLine: true, connection: { type: 'none' } })
+  assert.equal(await canSyncOnLogin(async () => defaultSettings), false)
 })

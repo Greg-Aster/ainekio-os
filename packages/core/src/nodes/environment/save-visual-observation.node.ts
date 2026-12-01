@@ -1,6 +1,3 @@
-import { InnerDialogueSaverNode } from '../cognitive/inner-dialogue-saver.node.js'
-import { InnerDialogueBufferNode } from '../output/inner-dialogue-buffer.node.js'
-import { parseRobotObserverCycle } from '../../robot-operator.js'
 import { saveVisualObservationSchema } from './observation.schemas.js'
 import { defineNode } from '../types.js'
 import type { EnvironmentObservation, EnvironmentVisualFrame } from '../../environment-interface/types.js'
@@ -26,30 +23,6 @@ export const saveVisualObservationNode = defineNode({
     }
     context.graphExecution.recordFrames(selected)
     context.graphExecution.recordObservation(observation)
-    const robotObserver = parseRobotObserverCycle(context.robotOperatorContext?.robotObserver)
-    const isAutonomous = Boolean(context.graphExecution.task?.()?.desireId) || robotObserver?.triggerSource === 'autonomy'
-    const username = typeof context.username === 'string' ? context.username.trim() : ''
-    if (isAutonomous && username && typeof context.graphExecution.dispatch === 'function') {
-      const content = visual.changes
-        ? `[Observed] ${visual.summary} (${visual.changes})`
-        : `[Observed] ${visual.summary}`
-      const bufferOutput = await InnerDialogueBufferNode.execute({
-        entry: {
-          role: 'thought',
-          content,
-          meta: {
-            source: 'save_visual_observation',
-            observationId: observation.observationId,
-            frameIds: visual.frameIds,
-            ...(robotObserver?.cycleId ? { correlationId: robotObserver.cycleId } : {}),
-            tags: ['autonomy', 'visual-observation', 'inner'],
-          },
-        },
-      }, context, {})
-      if (bufferOutput.persisted === true && context.recordPersonaMemory) {
-        await InnerDialogueSaverNode.execute({ entries: bufferOutput.entries }, context, {})
-      }
-    }
     return { observation, saved: true }
   },
 })

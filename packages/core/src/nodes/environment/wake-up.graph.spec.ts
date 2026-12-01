@@ -35,7 +35,7 @@ const { getAllSchemas } = await import('../index.js')
 const username = 'wake-fixture'
 const user = createUser(username, 'fixture-only-password', 'owner')
 fs.mkdirSync(path.join(root, 'etc/cognitive-graphs'), { recursive: true })
-for (const file of ['robot-wake-up-mode.json', 'robot-speech-mode.json']) {
+for (const file of ['robot-wake-up-mode.json']) {
   fs.copyFileSync(path.join(repo, 'etc/cognitive-graphs', file), path.join(root, 'etc/cognitive-graphs', file))
 }
 const manager = getQueueManager()
@@ -44,19 +44,18 @@ after(() => { eventBus.disconnect(); mock.restoreAll(); fs.rmSync(root, { recurs
 test('wake-up reuses existing nodes and functional colors without a startup node type', async () => {
   const { graph } = await loadGraphForMode('robot-wake-up', username)
   const schemas = getAllSchemas()
-  assert.equal(graph.nodes.length, 11)
-  for (const type of ['robot_status', 'conversation_buffer', 'tts', 'environment_send_text', 'stream_writer']) {
+  assert.equal(graph.nodes.length, 12)
+  for (const type of ['robot_status', 'conversation_buffer', 'memory_capture', 'tts', 'environment_send_text', 'stream_writer']) {
     assert.equal(graph.nodes.filter(node => node.data.nodeType === type).length, 1)
   }
-  assert.ok(!graph.nodes.some(node => node.data.nodeType === 'memory_capture'))
   assert.ok(!graph.nodes.some(node => node.data.nodeType === 'environment_conversation_delivery'))
   assert.ok(!schemas.some(node => /robot_(startup|wake_up)/.test(node.id)))
   const colors = Object.fromEntries(schemas.map(node => [node.id, node.color]))
-  for (const id of ['environment_bridge_input', 'environment_image_input', 'environment_result_wait', 'persona_loader', 'robot_status', 'environment_conversation_result']) assert.equal(colors[id], '#60a5fa')
+  for (const id of ['environment_bridge_input', 'environment_image_input', 'persona_loader', 'robot_status', 'environment_conversation_result']) assert.equal(colors[id], '#60a5fa')
   assert.equal(colors.environment_context_builder, '#22d3ee')
   assert.equal(colors.environment_conversation, '#ef4444')
   for (const id of ['environment_send_action', 'environment_send_text', 'environment_conversation_delivery']) assert.equal(colors[id], '#4ade80')
-  assert.ok(!graph.nodes.some(node => ['workflow_call', 'orchestrator_llm', 'execution_context', 'environment_send_action', 'environment_result_wait'].includes(node.data.nodeType)))
+  assert.ok(!graph.nodes.some(node => ['workflow_call', 'orchestrator_llm', 'execution_context', 'environment_send_action'].includes(node.data.nodeType)))
 })
 
 for (const failed of [false, true]) test(`wake-up uses one Persona call and one delivery with ${failed ? 'failed' : 'completed'} capture`, async () => {
@@ -150,10 +149,11 @@ for (const failed of [false, true]) test(`wake-up uses one Persona call and one 
               .map(file => JSON.parse(fs.readFileSync(path.join(profile.episodic, String(file)), 'utf8')))
               .filter(entry => entry.content === 'Good morning, Greg.')
           : []
-        assert.equal(memories().length, 0, 'Wake-up greetings stay in short-term conversation buffer without polluting long-term episodic memory')
+        assert.ok(memories().length >= 1, 'Wake-up greeting passes through Conversation Memory Saver when writes are enabled')
+        const savedMemoryCount = memories().length
         await run(executionId)
         assert.equal(speech().length, 1)
-        assert.equal(memories().length, 0)
+        assert.equal(memories().length, savedMemoryCount)
         messagesInBuffer = loadBufferForUser(username, 'conversation').messages
         assert.equal(messagesInBuffer.length, before + 1, 'Replay does not publish again')
         assert.equal(manager.getAllTasks().filter(task => task.handler === 'environment.conversation' && task.durable?.executionId === executionId).length, 1)

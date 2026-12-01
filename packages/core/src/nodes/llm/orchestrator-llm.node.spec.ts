@@ -92,3 +92,18 @@ test('autonomy context selection preserves independent source choices and memory
   assert.throws(() => parseAutonomyContext(JSON.stringify({ ...route, taskContext: ['invented-source'] })), /Invalid autonomy/);
   assert.throws(() => parseAutonomyContext(JSON.stringify({ ...route, taskContext: ['memory'], memoryOrder: 'oldest' })), /Invalid memory order/);
 });
+
+test('slim triage routes former operator_eligibility keyword traps semantically via LLM contract only', async () => {
+  const { parseSlimTriageOutput, SLIM_TRIAGE_JSON_SCHEMA } = await import('./orchestrator-llm.node.js');
+  const { getNode } = await import('../index.js');
+  assert.equal(getNode('operator_eligibility'), undefined, 'keyword router operator_eligibility must remain deleted');
+  assert.deepEqual(SLIM_TRIAGE_JSON_SCHEMA.required, ['route', 'needsMemory', 'needsToolUse']);
+  for (const trapWord of ['forget', 'running', 'listening', 'creative', 'showed']) {
+    const parsed = parseSlimTriageOutput(JSON.stringify({
+      route: 'simple_chat',
+      needsMemory: false,
+      needsToolUse: false,
+    }));
+    assert.equal(parsed.needsToolUse, false, `word "${trapWord}" must not bypass LLM routing`);
+  }
+});

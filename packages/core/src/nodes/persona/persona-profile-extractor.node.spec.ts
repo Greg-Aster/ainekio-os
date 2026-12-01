@@ -118,3 +118,54 @@ test('persona extraction honors cancellation before model execution', async () =
     /cancelled by caller/,
   )
 })
+
+test('persona extraction normalizes confidence to 0..1 and forwards signal and maxTokens', async () => {
+  const controller = new AbortController()
+  let request: RouterCallOptions | undefined
+  const output = await executePersonaProfileExtractor(
+    { messages: [{ role: 'user', content: 'I care about honesty, robotics, and directness.' }] },
+    {
+      username: 'profile-a',
+      userId: 'account-a',
+      cognitiveMode: 'agent',
+      abortSignal: controller.signal,
+    },
+    {},
+    {
+      callModel: async input => {
+        request = input
+        return {
+          content: JSON.stringify({
+            traits: { openness: 0.9, conscientiousness: 0.8, extraversion: 0.5, agreeableness: 0.7, neuroticism: 0.2 },
+            values: [
+              { priority: 1, value: 'Honesty', description: 'Direct truth' },
+              { priority: 2, value: 'Craft', description: 'Careful work' },
+              { priority: 3, value: 'Curiosity', description: 'Learning' },
+            ],
+            goals: { shortTerm: ['Ship'], midTerm: ['Scale'], longTerm: ['Endure'] },
+            background: 'Engineer',
+            currentFocus: ['Robotics'],
+          }),
+          provider: 'test',
+          model: 'test',
+          modelId: 'test',
+          role: 'psychotherapist',
+        }
+      },
+    },
+  )
+
+  assert.equal(request?.signal, controller.signal)
+  assert.equal(request?.options?.maxTokens, 2_000)
+  assert.equal('max_tokens' in (request?.options ?? {}), false)
+  const confidence = output.confidence as { overall: number; categories: Record<string, number> }
+  assert.equal(confidence.overall, 0.8)
+  assert.equal(confidence.categories.personality, 1)
+  assert.equal(confidence.categories.values, 1)
+  assert.equal(confidence.categories.goals, 1)
+  assert.equal(confidence.categories.style, 0)
+  assert.equal(confidence.categories.background, 1)
+  for (const score of [confidence.overall, ...Object.values(confidence.categories)]) {
+    assert.ok(score >= 0 && score <= 1, `Expected 0..1 confidence score, got ${score}`)
+  }
+})

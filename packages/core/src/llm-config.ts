@@ -17,35 +17,60 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { getProfilePaths, systemPaths } from './paths.js';
+import { systemPaths } from './paths.js';
 import { storageClient } from './storage-client.js';
 
-/**
- * Resolve the correct path for user config files
- * Uses storage router (handles external drives, encryption, device-specific paths)
- * This is the ONLY source of truth for user profile locations.
- */
-function resolveUserConfigPath(username: string, filename: string): string {
-  // ALWAYS use storage router for proper path resolution
-  // Handles: external drives, encrypted storage, device-specific paths
-  try {
-    const result = storageClient.resolvePath({
-      username,
-      category: 'config',
-      subcategory: 'etc',
-      relativePath: filename,
-    });
-    if (result.success && result.path) {
-      return result.path;
-    }
-    console.warn(`[llm-config] Storage router returned failure for ${username}/${filename}:`, result.error);
-  } catch (e) {
-    console.warn(`[llm-config] Storage router error for ${username}/${filename}:`, e);
-  }
+function configStorageRequest(username: string, relativePath: string) {
+  return {
+    username,
+    category: 'config' as const,
+    subcategory: 'etc',
+    relativePath,
+  };
+}
 
-  // Fallback to getProfilePaths (only if storage router completely fails)
-  const profilePaths = getProfilePaths(username);
-  return path.join(profilePaths.etc, filename);
+function enforceSensitiveFileMode(writtenPath: string | undefined): void {
+  if (!writtenPath || process.platform === 'win32') return;
+  try {
+    if (fs.existsSync(writtenPath)) {
+      fs.chmodSync(writtenPath, 0o600);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+function readUserConfigJson<T>(username: string, filename: string): T | null {
+  if (!username || !username.trim()) {
+    throw new Error(`Username is required to read ${filename}`);
+  }
+  const result = storageClient.readSync({
+    ...configStorageRequest(username, filename),
+    encoding: 'utf8',
+  });
+  if (!result.success) {
+    if (result.error?.startsWith('File not found:')) {
+      return null;
+    }
+    throw new Error(result.error || `Failed to read ${filename} for ${username}`);
+  }
+  return JSON.parse(String(result.data)) as T;
+}
+
+function writeUserConfigJson(username: string, filename: string, data: unknown): string {
+  if (!username || !username.trim()) {
+    throw new Error(`Username is required to save ${filename}`);
+  }
+  const result = storageClient.writeSync({
+    ...configStorageRequest(username, filename),
+    data: JSON.stringify(data, null, 2),
+    encoding: 'utf8',
+  });
+  if (!result.success || !result.path) {
+    throw new Error(result.error || `Failed to save ${filename} for ${username}`);
+  }
+  enforceSensitiveFileMode(result.path);
+  return result.path;
 }
 
 // ============================================================================
@@ -76,17 +101,25 @@ export interface UserCredentials {
     apiKey: string;
   };
   /** Remote MetaHuman server (via Cloudflare tunnel, etc.) */
-  server?: {
-    /** Server URL (e.g., https://mh.example.com) */
-    serverUrl: string;
-    /** Session ID from remote server login (mh_session cookie value) */
-    sessionId: string;
-    /** Username for display purposes */
-    username?: string;
-  };
+  server?: RemoteServerCredentials;
 
   /** Whether to fall back to system defaults if user has no keys */
   allowSystemFallback?: boolean;
+}
+
+/**
+ * Stored per-user remote MetaHuman server session credentials.
+ * File: profiles/<username>/etc/remote-server.json (or .enc on AES-256 profiles)
+ */
+export interface RemoteServerCredentials {
+  /** Server URL (e.g., https://mh.example.com) */
+  serverUrl: string;
+  /** Session ID from remote server login (mh_session cookie value) */
+  sessionId: string;
+  /** Username for display purposes */
+  username?: string;
+  /** ISO timestamp of when the session was stored */
+  savedAt?: string;
 }
 
 /**
@@ -210,73 +243,89 @@ export function loadProviderPolicy(): ProviderPolicy {
 }
 
 /**
+ * Load remote-server credentials for a user from encrypted/storage-routed profile config.
+ * Checks remote-server.json first, then unified llm-credentials.json.
+ * Fails closed (throws) when an AES-256 profile is locked or storage cannot be read.
+ */
+export function loadRemoteServerCredentials(username: string): RemoteServerCredentials | null {
+  const serverConfig = readUserConfigJson<Partial<RemoteServerCredentials>>(username, 'remote-server.json');
+  if (serverConfig?.serverUrl && serverConfig?.sessionId) {
+    return {
+      serverUrl: serverConfig.serverUrl,
+      sessionId: serverConfig.sessionId,
+      username: serverConfig.username,
+      savedAt: serverConfig.savedAt,
+    };
+  }
+
+  const unified = readUserConfigJson<UserCredentials>(username, 'llm-credentials.json');
+  if (unified?.server?.serverUrl && unified?.server?.sessionId) {
+    return {
+      serverUrl: unified.server.serverUrl,
+      sessionId: unified.server.sessionId,
+      username: unified.server.username,
+      savedAt: unified.server.savedAt,
+    };
+  }
+
+  return null;
+}
+
+/**
  * Load user's credentials
  * Checks llm-credentials.json (unified), runpod.json (legacy), and remote-server.json
+ * Fails closed (throws) when an AES-256 profile is locked or storage cannot be read.
  */
 export function loadUserCredentials(username: string): UserCredentials | null {
-  try {
-    let creds: UserCredentials = {};
+  const creds: UserCredentials =
+    readUserConfigJson<UserCredentials>(username, 'llm-credentials.json') ?? {};
 
-    // First try the new unified credentials file
-    const credPath = resolveUserConfigPath(username, 'llm-credentials.json');
-    if (fs.existsSync(credPath)) {
-      creds = JSON.parse(fs.readFileSync(credPath, 'utf-8'));
+  // Merge in runpod.json if it exists and creds doesn't have runpod
+  if (!creds.runpod) {
+    const runpodConfig = readUserConfigJson<{ apiKey?: string; endpointId?: string; templateId?: string }>(
+      username,
+      'runpod.json',
+    );
+    if (runpodConfig?.apiKey) {
+      creds.runpod = {
+        apiKey: runpodConfig.apiKey,
+        endpointId: runpodConfig.endpointId || runpodConfig.templateId,
+      };
     }
+  }
 
-    // Merge in runpod.json if it exists and creds doesn't have runpod
-    if (!creds.runpod) {
-      const runpodPath = resolveUserConfigPath(username, 'runpod.json');
-      if (fs.existsSync(runpodPath)) {
-        const runpodConfig = JSON.parse(fs.readFileSync(runpodPath, 'utf-8'));
-        if (runpodConfig.apiKey) {
-          creds.runpod = {
-            apiKey: runpodConfig.apiKey,
-            endpointId: runpodConfig.endpointId || runpodConfig.templateId,
-          };
-        }
-      }
+  // Merge in remote-server.json if it exists and creds doesn't have server
+  if (!creds.server) {
+    const serverConfig = readUserConfigJson<Partial<RemoteServerCredentials>>(username, 'remote-server.json');
+    if (serverConfig?.serverUrl && serverConfig?.sessionId) {
+      creds.server = {
+        serverUrl: serverConfig.serverUrl,
+        sessionId: serverConfig.sessionId,
+        username: serverConfig.username,
+        savedAt: serverConfig.savedAt,
+      };
     }
+  }
 
-    // Merge in remote-server.json if it exists and creds doesn't have server
-    if (!creds.server) {
-      const serverPath = resolveUserConfigPath(username, 'remote-server.json');
-      if (fs.existsSync(serverPath)) {
-        const serverConfig = JSON.parse(fs.readFileSync(serverPath, 'utf-8'));
-        if (serverConfig.serverUrl && serverConfig.sessionId) {
-          creds.server = {
-            serverUrl: serverConfig.serverUrl,
-            sessionId: serverConfig.sessionId,
-            username: serverConfig.username,
-          };
-        }
-      }
-    }
-
-    // Return null if no credentials found at all
-    if (Object.keys(creds).length === 0) {
-      return null;
-    }
-
-    return creds;
-  } catch (e) {
-    console.warn(`[llm-config] Failed to load credentials for ${username}:`, e);
+  // Return null if no credentials found at all
+  if (Object.keys(creds).length === 0) {
     return null;
   }
+
+  return creds;
 }
 
 /**
- * Save user's credentials
+ * Save user's credentials via storageClient (AES-256 encrypted when enabled, atomic, 0o600 mode).
  */
 export function saveUserCredentials(username: string, creds: UserCredentials): void {
-  const credPath = resolveUserConfigPath(username, 'llm-credentials.json');
-
-  fs.mkdirSync(path.dirname(credPath), { recursive: true });
-  fs.writeFileSync(credPath, JSON.stringify(creds, null, 2), 'utf-8');
+  writeUserConfigJson(username, 'llm-credentials.json', creds);
 }
 
 /**
- * Save remote-server credentials for a user
- * Writes to remote-server.json in the user's profile config directory
+ * Save remote-server credentials for a user via storageClient.
+ * Enforces AES-256 encryption when configured, locked-profile / read-only fallback blocks,
+ * atomic writes, and 0o600 permissions on disk.
  *
  * @param username - Local username (profile owner)
  * @param serverUrl - Remote server URL
@@ -289,36 +338,48 @@ export function saveRemoteServerCredentials(
   sessionId: string,
   remoteUsername?: string
 ): void {
-  const serverPath = resolveUserConfigPath(username, 'remote-server.json');
-
-  const config = {
+  const config: RemoteServerCredentials = {
     serverUrl,
     sessionId,
     username: remoteUsername,
     savedAt: new Date().toISOString(),
   };
 
-  fs.mkdirSync(path.dirname(serverPath), { recursive: true });
-  fs.writeFileSync(serverPath, JSON.stringify(config, null, 2), 'utf-8');
-  console.log(`[llm-config] Saved remote-server session for ${username} to ${serverPath}`);
+  writeUserConfigJson(username, 'remote-server.json', config);
+  console.log(`[llm-config] Saved remote-server session for ${username}`);
 }
 
 /**
- * Delete remote-server credentials for a user
+ * Delete remote-server credentials (both plaintext and .enc) for a user via storageClient.
+ * Fails closed (throws) when an AES-256 profile is locked or profile is in read-only fallback mode.
  */
-export function deleteRemoteServerCredentials(username: string): boolean {
-  const serverPath = resolveUserConfigPath(username, 'remote-server.json');
-  try {
-    if (fs.existsSync(serverPath)) {
-      fs.unlinkSync(serverPath);
-      console.log(`[llm-config] Deleted remote-server credentials for ${username}`);
-      return true;
-    }
-    return false;
-  } catch (e) {
-    console.warn(`[llm-config] Failed to delete remote-server credentials:`, e);
-    return false;
+export async function deleteRemoteServerCredentials(username: string): Promise<boolean> {
+  if (!username || !username.trim()) {
+    throw new Error('Username is required to delete remote-server credentials');
   }
+  const plainReq = configStorageRequest(username, 'remote-server.json');
+  const encReq = configStorageRequest(username, 'remote-server.json.enc');
+
+  const hadPlainOrAesEnc = storageClient.exists(plainReq);
+  const plainResult = await storageClient.delete(plainReq);
+  if (!plainResult.success) {
+    throw new Error(plainResult.error || `Failed to delete remote-server credentials for ${username}`);
+  }
+
+  // Remove any residual .enc file if the profile is no longer AES-256 configured
+  const hadResidualEnc = storageClient.exists(encReq);
+  if (hadResidualEnc) {
+    const encResult = await storageClient.delete(encReq);
+    if (!encResult.success) {
+      throw new Error(encResult.error || `Failed to delete encrypted remote-server credentials for ${username}`);
+    }
+  }
+
+  if (hadPlainOrAesEnc || hadResidualEnc) {
+    console.log(`[llm-config] Deleted remote-server credentials for ${username}`);
+    return true;
+  }
+  return false;
 }
 
 // ============================================================================

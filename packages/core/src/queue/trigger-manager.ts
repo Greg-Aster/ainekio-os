@@ -10,7 +10,7 @@ import { EventEmitter } from 'node:events';
 import { audit } from '../audit.js';
 import {
   readLastActiveUsername,
-  readSystemActivityTimestamp,
+  readSystemActivityState,
   recordSystemActivity,
 } from '../system-activity.js';
 import { agentHandlerId, agentTaskType, defaultAgentLifecycle } from './agent-work-catalog.js';
@@ -267,6 +267,7 @@ export class TriggerManager extends EventEmitter {
       });
     }
     if (this.running) this.scheduleAll();
+    this.syncActivityTimer();
     this.emitState('configChanged');
   }
 
@@ -297,6 +298,7 @@ export class TriggerManager extends EventEmitter {
       lastProbabilityPassed: existing?.lastProbabilityPassed,
     });
     if (this.running && config.enabled) this.schedule(config.id);
+    this.syncActivityTimer();
     this.emitState('configChanged');
   }
 
@@ -304,7 +306,31 @@ export class TriggerManager extends EventEmitter {
     const existing = this.triggers.get(agentId);
     if (existing) this.clearStateTimers(existing);
     this.triggers.delete(agentId);
+    this.syncActivityTimer();
     this.emitState('configChanged');
+  }
+
+  private hasActivityTriggers(): boolean {
+    for (const state of this.triggers.values()) {
+      if (!state.config.enabled) continue;
+      if (state.config.type === 'activity' && state.config.inactivityThreshold) return true;
+      if (state.config.type === 'event' && state.config.idleResetSeconds) return true;
+    }
+    return false;
+  }
+
+  private syncActivityTimer(): void {
+    if (!this.running || !this.hasActivityTriggers()) {
+      if (this.activityTimer) {
+        clearInterval(this.activityTimer);
+        this.activityTimer = undefined;
+      }
+      return;
+    }
+    if (!this.activityTimer) {
+      this.activityTimer = setInterval(() => this.evaluateActivityTriggers(), 30_000);
+      this.activityTimer.unref?.();
+    }
   }
 
   start(): boolean {
@@ -312,8 +338,7 @@ export class TriggerManager extends EventEmitter {
     this.running = true;
     this.syncLastActivityFromDisk();
     this.scheduleAll();
-    this.activityTimer = setInterval(() => this.evaluateActivityTriggers(), 30_000);
-    this.activityTimer.unref?.();
+    this.syncActivityTimer();
     audit({ level: 'info', category: 'system', event: 'trigger_manager_started', actor: 'trigger_manager', details: { triggerCount: this.triggers.size } });
     this.emitState('lifecycle');
     return true;
@@ -399,19 +424,50 @@ export class TriggerManager extends EventEmitter {
     }
     if (delay === undefined) return;
 
-    state.nextRun = new Date(Date.now() + Math.max(1, delay));
-    state.timerId = setTimeout(() => {
-      this.clockLagMs = Math.max(0, Date.now() - (state.nextRun?.getTime() ?? Date.now()));
-      state.timerId = undefined;
-      this.fireTrigger(agentId, state.config.type);
-      this.schedule(agentId);
-    }, Math.max(1, delay));
-    state.timerId.unref?.();
+    const targetMs = Date.now() + Math.max(1, delay);
+    state.nextRun = new Date(targetMs);
+    const armTimer = () => {
+      const remaining = targetMs - Date.now();
+      if (remaining > 0) {
+        // Clamp to signed 32-bit max (~24.85 days) to prevent Node setTimeout overflow.
+        const chunkMs = Math.min(remaining, 2_147_483_647);
+        state.timerId = setTimeout(() => {
+          state.timerId = undefined;
+          if (!this.running || !state.config.enabled) return;
+          if (Date.now() < targetMs) {
+            armTimer();
+            return;
+          }
+          this.clockLagMs = Math.max(0, Date.now() - targetMs);
+          this.fireTrigger(agentId, state.config.type);
+          this.schedule(agentId);
+        }, chunkMs);
+        state.timerId.unref?.();
+      } else {
+        this.clockLagMs = Math.max(0, Date.now() - targetMs);
+        this.fireTrigger(agentId, state.config.type);
+        this.schedule(agentId);
+      }
+    };
+    armTimer();
+  }
+
+  private zonedDateKey(now: number): string {
+    try {
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: this.config.globalSettings.timezone || 'UTC',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date(now));
+    } catch {
+      return new Date(now).toISOString().slice(0, 10);
+    }
   }
 
   private idempotencyKey(agentId: string, state: TriggerState, now: number): string {
     if (state.config.type === 'activity') return `activity:${agentId}:${this.lastActivity.toISOString()}`;
-    if (state.config.type === 'time-of-day') return `time-of-day:${agentId}:${new Date(now).toISOString().slice(0, 10)}`;
+    if (state.config.type === 'time-of-day') return `time-of-day:${agentId}:${this.zonedDateKey(now)}`;
     if (state.config.type === 'event') {
       const debounceMs = state.config.debounce ?? 0;
       return debounceMs > 0
@@ -495,16 +551,17 @@ export class TriggerManager extends EventEmitter {
       });
       this.emitState('admitted');
       return task.id;
-    } catch {
+    } catch (error) {
       state.errorCount += 1;
       state.lastOutcome = 'failed';
       state.lastSuppressionReason = 'queue-unavailable';
+      const detail = error instanceof Error ? error.message : String(error);
       audit({
         level: 'error',
         category: 'system',
         event: 'trigger_admission_failed',
         actor: 'trigger_manager',
-        details: { agentId, reason: 'queue-unavailable' },
+        details: { agentId, reason: 'queue-unavailable', error: detail },
       });
       this.emitState('error');
       return null;
@@ -533,7 +590,7 @@ export class TriggerManager extends EventEmitter {
       return this.suppress(agentId, state, this.autonomyMode === 'reactive' ? 'mode:reactive' : 'mode:not-allowed', dueKey);
     }
     if (this.config.globalSettings.pauseAll) return this.suppress(agentId, state, 'global-pause', dueKey);
-    if (triggerType !== 'manual' && agentId !== 'sleep-workflow' && isSleepRuntimeActive()) {
+    if (triggerType !== 'manual' && agentId !== 'sleep-workflow' && !state.config.conditions?.requiresSleepMode && isSleepRuntimeActive()) {
       return this.suppress(agentId, state, 'sleep-active', dueKey);
     }
     if (triggerType !== 'manual' && agentId !== 'sleep-workflow' && !fireContext.idleReset && this.isQuietHours()) {
@@ -575,13 +632,7 @@ export class TriggerManager extends EventEmitter {
   triggerManual(agentId: string, username?: string, args: string[] = []): string | null {
     const state = this.triggers.get(agentId);
     if (!state) return null;
-    const previousUsername = this.lastActiveUsername;
-    if (username) this.lastActiveUsername = username;
-    try {
-      return this.fireTrigger(agentId, 'manual', false, args);
-    } finally {
-      this.lastActiveUsername = previousUsername;
-    }
+    return this.fireTrigger(agentId, 'manual', false, args, username ? { username } : {});
   }
 
   triggerEvent(eventName: string, data?: Record<string, unknown>): string[] {
@@ -698,9 +749,12 @@ export class TriggerManager extends EventEmitter {
   }
 
   private syncLastActivityFromDisk(): void {
-    const timestamp = readSystemActivityTimestamp();
-    if (timestamp && timestamp > this.lastActivity.getTime()) this.lastActivity = new Date(timestamp);
-    this.lastActiveUsername = readLastActiveUsername() || this.lastActiveUsername;
+    const state = readSystemActivityState();
+    if (!state) return;
+    if (Number.isFinite(state.timestamp) && state.timestamp > this.lastActivity.getTime()) {
+      this.lastActivity = new Date(state.timestamp);
+    }
+    if (state.username) this.lastActiveUsername = state.username;
   }
 
   private isQuietHours(): boolean {

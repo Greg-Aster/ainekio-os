@@ -195,13 +195,24 @@ export function parseAudioUtteranceMessage(raw: Buffer): ParsedAudioUtterance {
 export async function transcribeAudioUtterance(
   utterance: ParsedAudioUtterance,
   latestObservation: EnvironmentObservation,
-  transcribe: (audio: Buffer, format: 'wav') => Promise<string>,
+  transcribe: (
+    audio: Buffer,
+    format: 'wav',
+    options?: { username?: string; signal?: AbortSignal },
+  ) => Promise<string>,
   now: () => Date = () => new Date(),
+  signal?: AbortSignal,
 ): Promise<EnvironmentObservation | null> {
   if (utterance.metadata.sessionId !== latestObservation.sessionId) {
     throw new Error('Audio utterance session does not match the connected environment');
   }
-  const transcript = (await transcribe(utterance.wav, 'wav')).trim();
+  signal?.throwIfAborted();
+  const transcript = (await transcribe(
+    utterance.wav,
+    'wav',
+    signal ? { signal } : undefined,
+  )).trim();
+  signal?.throwIfAborted();
   if (!transcript) return null;
 
   const timestamp = now().toISOString();

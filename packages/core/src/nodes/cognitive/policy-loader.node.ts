@@ -6,11 +6,11 @@
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { loadDecisionRules } from '../../identity.js';
 
-const execute: NodeExecutor = async (_inputs, _context, properties) => {
+const execute: NodeExecutor = async (_inputs, context, properties) => {
   const include = properties?.include ?? ['decision-rules', 'hard-rules'];
 
   try {
-    const rules = loadDecisionRules();
+    const rules = loadDecisionRules(context.username);
 
     const sections: string[] = [];
 

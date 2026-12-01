@@ -211,13 +211,89 @@ for (const entry of fs.readdirSync(apiHandlerRoot, { withFileTypes: true })) {
   );
 }
 
+const environmentModeGraph = JSON.parse(
+  read('etc/cognitive-graphs/environment-mode.json'),
+) as {
+  nodes: Array<{
+    id: string;
+    type?: string;
+    data?: { nodeType?: string; label?: string; title?: string; properties?: Record<string, unknown>; activation?: Record<string, unknown> };
+  }>;
+  edges: Array<{
+    source?: string;
+    target?: string;
+    sourceHandle?: string;
+    targetHandle?: string;
+  }>;
+};
+
+const modeTtsNodes = environmentModeGraph.nodes.filter(node => node.data?.nodeType === 'tts');
+assert.ok(
+  modeTtsNodes.length === 1 || modeTtsNodes.length === 2,
+  `Environment Mode must contain 1 or 2 standard TTS Output nodes (found ${modeTtsNodes.length})`,
+);
+for (const node of modeTtsNodes) {
+  assert.equal(node.type, 'outputNode', `Environment Mode TTS node ${node.id} must be an outputNode`);
+}
+
+const conversationTtsNodes = modeTtsNodes.filter(
+  node => node.data?.properties?.defaultMode === 'conversation',
+);
+assert.equal(
+  conversationTtsNodes.length,
+  1,
+  'Environment Mode must contain exactly one outward Conversation TTS Output node',
+);
+assert.equal(conversationTtsNodes[0]?.data?.properties?.source, 'environment-mode');
+assert.deepEqual(
+  environmentModeGraph.edges
+    .filter(edge => edge.target === conversationTtsNodes[0]!.id && edge.targetHandle === 'conversation')
+    .map(edge => [edge.source, edge.sourceHandle]),
+  [['tool-dispatch', 'speechText']],
+  'Environment Mode outward Conversation TTS Output must be driven solely by the visible Embodied Tool Dispatch speechText port',
+);
+
+const innerTtsNodes = modeTtsNodes.filter(
+  node => node.data?.properties?.defaultMode === 'inner',
+);
+assert.ok(
+  innerTtsNodes.length <= 1,
+  'Environment Mode may contain at most one optional dev Speak Thoughts Aloud (Dev) TTS Output node',
+);
+assert.equal(
+  conversationTtsNodes.length + innerTtsNodes.length,
+  modeTtsNodes.length,
+  'Every Environment Mode TTS Output node must declare defaultMode "conversation" or "inner"',
+);
+if (innerTtsNodes.length === 1) {
+  const innerTts = innerTtsNodes[0]!;
+  assert.equal(innerTts.data?.properties?.source, 'environment-mode-inner');
+  assert.deepEqual(
+    environmentModeGraph.edges
+      .filter(edge => edge.target === innerTts.id && (edge.targetHandle === 'conversation' || edge.targetHandle === 'text'))
+      .map(edge => [edge.source, edge.sourceHandle]),
+    [],
+    'Environment Mode dev thinking-aloud TTS Output must not accept conversation or generic text ports',
+  );
+  const innerEdges = environmentModeGraph.edges
+    .filter(edge => edge.target === innerTts.id && edge.targetHandle === 'innerDialogue')
+    .map(edge => [edge.source, edge.sourceHandle]);
+  if (innerEdges.length > 0) {
+    assert.deepEqual(
+      innerEdges,
+      [['inner-dialogue-out', 'passthrough']],
+      'When connected, Environment Mode dev thinking-aloud TTS Output must be driven solely by Inner Dialogue Buffer passthrough',
+    );
+  }
+}
+
 const environmentGraph = JSON.parse(
   read('etc/cognitive-graphs/environment-conversation-mode.json'),
 ) as {
   nodes: Array<{
     id: string;
     type?: string;
-    data?: { nodeType?: string; label?: string; title?: string; properties?: Record<string, unknown> };
+    data?: { nodeType?: string; label?: string; title?: string; properties?: Record<string, unknown>; activation?: Record<string, unknown> };
   }>;
   edges: Array<{
     source?: string;
@@ -228,9 +304,12 @@ const environmentGraph = JSON.parse(
 };
 
 const ttsNodes = environmentGraph.nodes.filter(node => node.data?.nodeType === 'tts');
-assert.equal(ttsNodes.length, 1, 'Environment Mode must contain exactly one standard TTS Output node');
+assert.equal(ttsNodes.length, 1, 'Environment Conversation Mode retains one conditional standalone TTS Output node');
 assert.equal(ttsNodes[0]?.type, 'outputNode');
-assert.equal(ttsNodes[0]?.data?.properties?.source, 'environment-mode');
+assert.ok(
+  Array.isArray((ttsNodes[0]?.data?.activation as { when?: unknown[] } | undefined)?.when),
+  'Environment Conversation Mode TTS must be gated on standalone speak activation so parent Environment Mode never double-speaks',
+);
 
 const ttsNodeId = ttsNodes[0]!.id;
 assert.equal(environmentGraph.nodes.find(node => node.id === 'conversation-buffer')?.data?.nodeType, 'conversation_buffer');
@@ -242,22 +321,61 @@ for (const [sourceHandle, targetHandle] of [['entries', 'entries'], ['response',
     && edge.target === 'memory-capture'
     && edge.targetHandle === targetHandle
   ),
-  'Environment Mode must save the admitted buffer entries and forward the same response to speech');
+  'Environment Conversation Mode must save the admitted buffer entries and forward the same response to speech');
 }
 assert.deepEqual(
   environmentGraph.edges.filter(edge => edge.target === ttsNodeId && edge.targetHandle === 'conversation')
     .map(edge => [edge.source, edge.sourceHandle]),
   [['memory-capture', 'passthrough']],
-  'Environment Mode responses and refinement updates must pass through Conversation Buffer and Memory Saver before the standard TTS input',
+  'Standalone conversation delivery must pass through Conversation Buffer and Memory Saver before the standard TTS input',
 );
 
-for (const node of environmentGraph.nodes) {
-  const displayName = `${node.data?.label || ''} ${node.data?.title || ''}`;
-  if (/\b(?:speech|tts)\b/i.test(displayName)) {
-    assert.equal(
-      node.data?.nodeType,
-      'tts',
-      `speech-labelled Environment Mode node ${node.id} must use the standard TTS executor`,
+for (const graph of [environmentModeGraph, environmentGraph]) {
+  for (const node of graph.nodes) {
+    const displayName = `${node.data?.label || ''} ${node.data?.title || ''}`;
+    if (/\b(?:speech|tts)\b/i.test(displayName)) {
+      assert.equal(
+        node.data?.nodeType,
+        'tts',
+        `speech-labelled Environment Mode node ${node.id} must use the standard TTS executor`,
+      );
+    }
+  }
+}
+
+assert.equal(
+  fs.existsSync(path.join(ROOT, 'etc/cognitive-graphs/robot-speech-mode.json')),
+  false,
+  'Single-node robot-speech-mode.json wrapper must be retired in favor of direct Coordinator playback admission',
+);
+
+function walkSourceFiles(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const files: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+      files.push(...walkSourceFiles(full));
+    } else if (entry.isFile() && /\.(ts|mts)$/.test(entry.name)) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+for (const rootDir of ['packages', 'brain']) {
+  for (const fullPath of walkSourceFiles(path.join(ROOT, rootDir))) {
+    const relative = path.relative(ROOT, fullPath).split(path.sep).join('/');
+    if (relative === 'packages/core/src/nodes/output/tts.node.ts') continue;
+    if (/\.(spec|test)\.(ts|mts)$/.test(relative)) continue;
+    const source = fs.readFileSync(fullPath, 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    assert.doesNotMatch(
+      source,
+      /\bdeliverTTSOutput\b/,
+      `${relative} must not import or call deliverTTSOutput directly; route speech exclusively through a visible TTS Output graph node`,
     );
   }
 }

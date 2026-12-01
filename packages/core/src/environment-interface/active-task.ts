@@ -284,6 +284,27 @@ export interface ActiveTaskContinuation {
   decision: import('./task-selection.js').EnvironmentTaskDecision
   state: ActiveTaskState
 }
+export interface InstructionInterpretation {
+  executionId: string
+  sessionId: string
+  revision: number
+  motionId?: string
+  stepIndex: number
+  body: string
+  route?: Record<string, unknown>
+  response?: string
+  memory?: Record<string, unknown>
+}
+
+/** The existing gateway dispatch fence includes manual commands and reconnects. */
+export function interpretationBody(observation?: EnvironmentObservation): string {
+  const updates = observation?.state?.activeMovementUpdates as Record<string, any> | undefined
+  const gateway = observation?.state?.gateway as any
+  const robot = gateway?.robots?.[updates?.robotId]
+  return JSON.stringify([observation?.sessionId, updates?.gatewayInstance, updates?.robotId,
+    updates?.epoch, robot?.body_command_sequence])
+}
+
 export interface ActiveTaskState {
   depthDemand?: { consumerId: string; effectId?: string; ready: boolean };
   locomotionTargetAcquired?: boolean;
@@ -312,6 +333,8 @@ export interface ActiveTaskState {
   snapshotId?: string
   identificationEffectId?: string
   visionEffectId?: string
+  targetFrameEffectId?: string
+  targetFrameLookupAttempted?: string
   planningRequired?: boolean
   acquisition?: ActiveTaskAcquisition
   visionResult?: Record<string, unknown>
@@ -342,8 +365,8 @@ export interface ActiveTaskState {
   done?: boolean
   interpretationFence?: string
   instructionRevision?: number
-  interpretation?: import('./interpretation.js').InstructionInterpretation & { effectId: string }
-  interpretationResult?: import('./interpretation.js').InstructionInterpretation
+  interpretation?: InstructionInterpretation & { effectId: string }
+  interpretationResult?: InstructionInterpretation
   interpretationError?: string
   userInput?: Record<string, unknown>
   observation?: EnvironmentObservation
@@ -439,7 +462,7 @@ export async function identifyActiveTaskImage(input: ActiveTaskImageRequest, sig
         ...(input.referenceImage?.dataUrl ? [{ type: 'image_url' as const, image_url: { url: input.referenceImage.dataUrl } }] : []),
       ] },
     ],
-    options: { format: 'json', jsonSchema: input.purpose === 'locate' ? {
+    options: { enableThinking: false, format: 'json', jsonSchema: input.purpose === 'locate' ? {
       type: 'object', additionalProperties: false, required: ['outcome', 'candidates'],
       properties: {
         outcome: { type: 'string', enum: ['found', 'not_found', 'ambiguous'] },

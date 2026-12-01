@@ -2,7 +2,7 @@
 
 This is the canonical software map for **V2** across Ainekio and Ainekio OS:
 processes, interfaces, execution paths and state owners. V1 work is paused.
-Source paths were traced on **2026-11-12**; this is not a claim that every
+Source paths were traced on **2026-11-28**; this is not a claim that every
 checkout change is deployed.
 The [design core](ROBOT_BIBLE.md) owns product intent; [V2 specifications](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/docs/v2-12servo/SPECIFICATIONS.md)
 own the physical assembly. Read this page before changing robot software.
@@ -192,11 +192,11 @@ flowchart LR
   DESIRE["Desire Agent<br/>Review desires and plans;<br/>call internal Desire Planner"]:::software
   UTILITY["Profile and body-event jobs<br/>Synchronize data or analyze an event"]:::software
   RESULT["Saved result or error"]:::data
-  OP["Active Operator"]:::service
-  WORKFLOWS["Robot workflows<br/>Robot Status, Autonomy Controller<br/>and Goal Review"]:::software
+  OP["Active Operator<br/>LLM-assessed Semi/Full autonomy"]:::service
+  WORKFLOWS["Robot workflows<br/>Environment Mode (16-node tool loop),<br/>Autonomy Controller (14-node LLM), Wake-Up &amp; Fast Body Event"]:::software
   JOB --> MEM & TRAIN & THOUGHT & CURIOSITY & PERSONA & DESIRE & UTILITY
   MEM & TRAIN & THOUGHT & CURIOSITY & PERSONA & DESIRE & UTILITY --> RESULT
-  OP <-->|"Context, activation and goal review"| WORKFLOWS
+  OP <-->|"LLM-assessed autonomy &amp; status"| WORKFLOWS
   classDef human fill:#263344,stroke:#cbd5e1,color:#f1f5f9
   classDef ui fill:#172d47,stroke:#60a5fa,color:#dbeafe
   classDef software fill:#29233e,stroke:#b39aef,color:#ede9fe
@@ -289,8 +289,8 @@ flowchart LR
   ROUTER["Ainekio OS model routing"]:::software
   MOTION["Freestyle generator"]:::software
   LLAMA["llama.cpp HTTP API<br/>8080 · native model workers"]:::service
-  Q9["Qwen3.5 9B<br/>Text and vision"]:::service
-  ENV08["Environment 0.8B<br/>Shared base + Intent, Task & Freestyle LoRAs"]:::service
+  Q9["Qwen3.5 9B (256K dynamic ctx)<br/>Text, vision, tool loop &amp; dynamic Persona LoRA"]:::service
+  ENV08["Environment 0.8B Q8_0 (811.8 MB)<br/>Shared base + Triage, Task, Freestyle &amp; Tool-Loop LoRAs"]:::service
   EQ["Qwen3 Embedding 0.6B<br/>CPU · 1024 dimensions"]:::service
   EN["Nomic Embed Text v1.5<br/>CPU · 768 dimensions"]:::service
   BB["Big Brother<br/>Codex · Claude Code · Gemini ACP"]:::service
@@ -380,6 +380,7 @@ model does not move durable task state to that server.
 | --- | --- |
 | Robot → Body Control | Robot initiates authenticated `/robot`, default port **8790**; gateway assigns session epochs and command sequences |
 | Operator → Body Control | Dashboard HTTP, default **8791**, independent of Ainekio OS's web UI |
+| Simulator browser → Body Control | Body Control serves the local simulator on **8792** by default. The virtual robot connects through authenticated `/robot` on **8790** |
 | Bridge → Body Control | Authenticated `/environment` on **8790**; gateway accepts loopback peers. Remote SSH/Cloudflare forwarding terminates there |
 | Bridge ↔ Ainekio OS Core | Authenticated `/api/environment-bridge/*`: observation and result POSTs; `/stream` carries outbound work |
 | Freestyle executor → generator | Configured HTTP endpoint, default `127.0.0.1:8794`; generator calls shared `llama.cpp` or Big Brother over SSH |
@@ -388,6 +389,25 @@ model does not move durable task state to that server.
 These are bidirectional information paths, not a serial execution sequence.
 Speech, sensing, motion and inference can overlap. For physical V2 startup, use
 the [startup guide](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/docs/STARTUP.md).
+
+### Virtual robot simulator
+
+Body Control supports a simulator in an interactive browser tab or in a headless
+Chrome process on the Body Control host. The cockpit's **Open remote simulator**
+control prepares pairing and opens the hosted simulator in the browser. The
+dashboard's authenticated `/api/simulation` endpoint and `SimulationManager` own
+the background process used by both the cockpit and `Master/simctl`.
+[Dashboard API](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/dashboard/server.py),
+[simulation manager](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/simulation.py).
+
+The simulator pairs with its own virtual robot ID and uses the same `/robot` and
+Environment Bridge interfaces as a physical body. `simctl start` reuses the
+configured virtual robot when connected or starts the background simulator using
+the saved cockpit settings. It reports readiness when Body Control sees the
+virtual robot online and the connected Environment Bridge has selected that same
+ID. A ready connection establishes the test target. Movement, camera capture,
+and speech each require their own test evidence.
+[Simulator startup runbook](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/docs/STARTUP.md#5-start-and-verify-a-simulated-robot).
 
 ## Shared llama.cpp hosting
 
@@ -417,7 +437,14 @@ arguments. Native demand loading and idle sleep own weight residency. Inventory
 and health reads do not load weights; model-qualified property or adapter reads
 can load the selected worker. The service runs with `--models-max 0` so router
 mode does not impose an artificial model-count eviction cap alongside actual
-hardware memory limits.
+hardware memory limits. The desktop `:8080` preset pairs `qwen3.5:9b` (`ctx-size = 32768`,
+`cache-type-k = q8_0`, `cache-type-v = q4_0`, `mmproj-on-demand = true`, with
+`:0`-initialized request-local Persona GGUF LoRAs via `lora-scaled` mapped to
+`persona` and `autonomy` roles in profile `etc/models.json`,
+`includePersonaSummary: false`) with `environment-0.8b-base`
+(`base.Q8_0.gguf`, `811.8 MB`) and four `:0`-initialized request-local LoRAs
+(`triage-distilled-v36`, `task-distilled-v35b`, `freestyle`, and
+`tool-loop-distilled-0.8b-v1`).
 
 Native router mode spawns inference worker processes per loaded model. The
 adaptive-KV, proxy-cancellation, and number-sign schema patches live in
@@ -459,20 +486,51 @@ changes.
 
 ### A request to move
 
-1. Human input or an admitted autonomous intention reaches
-   [`environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json).
-   Intent selects relevant context; Task Decision selects a program. The graph
-   can use current execution, conversation, persona, memory and robot observations.
-2. [`robot-active-task-mode.json`](../../etc/cognitive-graphs/robot-active-task-mode.json)
-   advances that program inside the existing durable execution. Its
+1. Human input, non-fast body events (`origin: "body_event"`), and embodied
+   autonomous intentions selected by the LLM-assessed 14-node
+   [`robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
+   (`origin: "autonomy"`, applying `[0, 100]` signed `delta`s in `Semi` and
+   highest positive activation in `Full`) all enter the unified 16-node
+   [`environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)
+   at `Turn Input` (`environment_event_request`).
+2. Human turns pass through 0.8B `Fast Triage` (`orchestrator_llm` with
+   `outputContract: "slim_triage"`, routed to `triage-distilled-v36`), which classifies
+   into `simple_chat`, `one_shot_action`, or `multi_step_loop` plus `needsMemory`.
+   `Conversation History` loads bounded recent turns with `includeInnerDialogue: true`
+   for continuity of thought. `Loop Context Init` selects `modelRole` (`persona` for
+   human turns, `autonomy` for autonomous turns) so `Embodied Reasoning Loop`
+   dynamically applies the `Qwen3.5-9B` Persona LoRA per request. One-shot physical
+   requests execute directly via `task-distilled-v35b` without waking the 9B model;
+   conversational, multi-step, body-event, and autonomous turns enter the KV-cached
+   native tool loop (`model_router` → `embodied_tool_dispatch` → `embodied_tool_wait`
+   back-edge) exposing 6 compact tools (`sense_environment`, `move_body`,
+   `control_posture_or_expression`, `speak_aloud`, `delegate_operator`,
+   `complete_or_park_objective`). `embodied_tool_dispatch` routes outward speech
+   (`speechText`) to `Conversation TTS Output` (`tts-out`, `defaultMode: "conversation"`)
+   and internal reasoning (`thinking`) to `Inner Dialogue Buffer` (persisted to
+   long-term Persona Memory via `Inner Dialogue Memory Saver` and wired during
+   development to `Speak Thoughts Aloud (Dev) TTS Output`, `tts-thinking-out`,
+   `defaultMode: "inner"`).
+3. For exploratory or goal-directed locomotion (`move_body` modes `walk` and
+   `relative_turn` using IMU + `MoGe-2` depth clearance, and `approach` requiring
+   a currently visible `RT-DETRv2 + OWLv2` detection and returning `target_not_visible`
+   otherwise; `move_body` also owns direct `stop` with optional `release_servos: true`)
+   and ongoing visual behaviors,
+   `embodied_tool_dispatch` admits [`robot-active-task-mode.json`](../../etc/cognitive-graphs/robot-active-task-mode.json)
+   inside the existing durable execution. Its
    [Active Task node](../../packages/core/src/nodes/environment/active-task.node.ts)
    uses Core's [environment contract/store](../../packages/core/src/environment-interface/)
-   to admit actions and retain their identities.
-3. [Environment Bridge](../../brain/agents/environment-bridge/core.ts) consumes
+   to admit actions and retain their identities. Entering `Reactive` cancels
+   active autonomous durable executions and in-flight movement; graceful
+   MetaHuman shutdown cancels active leased continuous walks before closing the
+   Bridge socket, while transient network drops (`< 8 s`) preserve in-flight work
+   and Body Control stops any orphaned `steps: 0` (`continuous: true`)
+   `locomotionGoal` walk if the bridge stays disconnected past `8.0 s`.
+4. [Environment Bridge](../../brain/agents/environment-bridge/core.ts) consumes
    Core's stream and sends the action to the gateway's
    [environment adapter](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/environment_adapter/server.py).
    The adapter translates the semantic request (including direct `stop` with `detach: true` when requested) and correlates its result.
-4. For `requestMotion.description`,
+5. For `requestMotion.description` (`control_posture_or_expression` with `posture` or `freestyle_gesture`),
    [`GatewayService.request_motion`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/server/service.py)
    calls the [Freestyle coordinator](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/bridge.py).
    Its [generator](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/generator.py) produces one
@@ -480,17 +538,20 @@ changes.
    projects those goals onto the closed 4-bar manifold and streams 50 Hz `walk_target`
    foot offsets through the gateway connection, adapting continuously to measured 4th-wire
    positions, floor friction and attitude without re-invoking the generator.
-5. P4's [controller](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/firmware/esp32p4-wifi6/main/controller.c)
+6. P4's [controller](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/firmware/esp32p4-wifi6/main/controller.c)
    receives the wire command. Its [body executor](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/firmware/esp32p4-wifi6/main/body.c)
    owns calibrated output, 4th-wire shaft telemetry and independent `I²t` thermal
    cutoff (`jam_enabled`); the
    [PCA9685 driver](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/firmware/esp32p4-wifi6/components/ainekio_pca9685/pca9685.c)
    writes servo signals. LLM token generation does not clock servo frames.
-6. Firmware receipts and telemetry return through GatewayService, adapter and
-   Bridge to the same Core action/execution. Active Task consumes them; the
-   [Goal Review graph](../../etc/cognitive-graphs/robot-goal-review-mode.json)
-   assesses an eligible unfinished objective. Submission, execution completion
-   and achievement of a physical goal are different results.
+7. Firmware receipts and telemetry return through GatewayService, adapter and
+   Bridge to the same Core action/execution. `embodied_tool_wait` joins those
+   receipts, appends compact `role: "tool"` deltas back to the native tool loop
+   until `complete_or_park_objective` is called, commits the terminal `ExecutionObjective`
+   as the sole task-lifecycle terminator (replacing retired `robot-goal-review-mode.json`),
+   and updates `state/robot-status.json` via the single `robot-status-out` writer
+   (replacing retired `robot-status-mode.json`). Submission, execution completion
+   and achievement of a physical goal remain distinct results.
 
 **Motion ownership:** Freestyle owns one-shot semantic program generation (including
 startup/wake stretch); `NeuralPose` owns 50 Hz closed-loop posture and gesture
@@ -536,10 +597,19 @@ earlier movement's outcome. See
 - **Hearing:** P4 microphone capture → gateway audio transport → Environment Bridge
   transcription through Core's STT owner → attributed observation → Environment
   Mode. A transcript and a body sensor event retain different source identities.
-- **Speaking:** graph response → Core [robot speech delivery](../../packages/core/src/tts/robot-speech.ts)
-  and configured TTS → Bridge → gateway speech transport → selected robot or host
-  playback. Playback receipts return to the originating work. Browser audio uses
-  the existing browser delivery selection.
+- **Speaking:** visible graph `TTS Output` nodes (`tts-out` for outward companion
+  speech and `tts-thinking-out` for dev spoken internal thoughts in
+  `environment-mode.json`, plus visible `TTS Output` nodes in speaking workflows) →
+  Switch Stage 1 (MetaHuman profile `etc/voice.json`: `Off`, `Browser`, or
+  `Body Control`) → for `Body Control`, Core
+  [robot speech delivery](../../packages/core/src/tts/robot-speech.ts)
+  (`tts.robot-speech` Coordinator playback, directly admitting chunks to Environment
+  Bridge without a `robot-speech-mode.json` wrapper) and configured Kokoro TTS →
+  Bridge → Switch Stage 2 (Body Control `speech-output.json`: `robot` physical I2S
+  speaker via `gateway.tts_speak` or `computer` host audio device via
+  `_process_computer_speech` with `set_external_speech`). Playback receipts return
+  to the originating work. Browser audio uses the existing browser delivery
+  selection (`<TTSQueueConsumer />`).
 - **Seeing:** P4 camera frames → gateway [camera plugin](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/plugins.py)
   and configured [perception owner](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/perception.py) →
   adapter/Bridge → selected graph image or observation. Acquisition, recognition,
@@ -596,11 +666,12 @@ through normal consumption rather than compensated for with a separate cleanup
 sweep.
 
 Autonomy, Desire, reflection and sleep initiate work through the Coordinator and
-graph owners. Active Operator assesses which operations to request, Desire owns
-reviewed multi-step plans, and Active Task executes body programs. Standing
-persona context, Orchestrator source selection, and context reuse across
-Active Operator and Environment Mode follow the
-[assessment context contract](COMPANION_BEHAVIOR.md#active-operator-execution-contract)
+graph owners. Active Operator assesses which operations to request through the
+14-node LLM-assessed `robot-autonomy-controller-mode.json`, Desire owns
+reviewed multi-step plans, and Active Task executes body programs. Dynamic
+`Qwen3.5-9B` Persona LoRA routing (`persona` / `autonomy`), Inner Dialogue
+continuity, and context reuse across Active Operator and Environment Mode follow
+the [assessment context contract](COMPANION_BEHAVIOR.md#active-operator-execution-contract)
 and [Full Auto contract](COMPANION_BEHAVIOR.md#full-auto-continuity--owner-contract).
 [Models and learning](MODELS_AND_LEARNING.md) owns the learning and activation
 contracts.

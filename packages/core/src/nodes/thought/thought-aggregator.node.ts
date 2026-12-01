@@ -43,7 +43,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   const role = properties?.role ?? 'persona';
   const systemPromptTemplate = properties?.systemPromptTemplate ?? DEFAULT_SYSTEM_PROMPT_TEMPLATE;
   const userPromptTemplate = properties?.userPromptTemplate ?? DEFAULT_USER_PROMPT_TEMPLATE;
-  const username = context.userId || context.username;
+  const username = context.username || context.userId;
 
   if (thoughts.length === 0) {
     throw new Error('Thought Aggregator requires at least one generated thought');

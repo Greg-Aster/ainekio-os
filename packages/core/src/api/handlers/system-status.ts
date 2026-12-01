@@ -12,7 +12,10 @@ import { getSystemStatus } from '../../env-config.js';
 /**
  * GET /api/system-status - Get system configuration status
  */
-export async function handleGetSystemStatus(_req: UnifiedRequest): Promise<UnifiedResponse> {
+export async function handleGetSystemStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (req?.user && !req.user.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
   try {
     const status = getSystemStatus();
 

@@ -45,7 +45,7 @@ function formatMemories(memories: Array<Record<string, any>>): string {
   }).join('\n\n')
 }
 
-const execute: NodeExecutor = async (inputs, _context, properties) => {
+const execute: NodeExecutor = async (inputs, context, properties) => {
   const personaContext = typeof inputs.personaContext === 'string'
     ? inputs.personaContext.trim()
     : ''
@@ -59,6 +59,7 @@ const execute: NodeExecutor = async (inputs, _context, properties) => {
       ready: false,
       systemPrompt: '',
       userPrompt: '',
+      messages: [],
       memoryCount: memories.length,
       personaApplied: false,
       error: 'No active persona context',
@@ -70,6 +71,7 @@ const execute: NodeExecutor = async (inputs, _context, properties) => {
       ready: false,
       systemPrompt: '',
       userPrompt: '',
+      messages: [],
       memoryCount: memories.length,
       personaApplied: true,
       error: `At least ${minMemories} historical memories are required`,
@@ -85,15 +87,24 @@ const execute: NodeExecutor = async (inputs, _context, properties) => {
     properties?.systemPrompt || DEFAULT_REFLECTION_SYSTEM_PROMPT,
     { persona: personaWithFacet, maxWords },
   ).trim()
+  const taskBrief = typeof inputs.taskBrief === 'string'
+    ? inputs.taskBrief
+    : typeof context.taskBrief === 'string'
+      ? context.taskBrief
+      : ''
   const userPrompt = renderPromptTemplate(
     properties?.userPrompt || DEFAULT_REFLECTION_USER_PROMPT,
-    { memories: memoryText, memoryCount: memories.length, taskBrief: inputs.taskBrief || '' },
+    { memories: memoryText, memoryCount: memories.length, taskBrief },
   ).trim()
 
   return {
     ready: true,
     systemPrompt,
     userPrompt,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
     memoryCount: memories.length,
     personaApplied: true,
     activeFacet,
@@ -113,6 +124,7 @@ export const ReflectionPromptNode: NodeDefinition = defineNode({
   outputs: [
     { name: 'systemPrompt', type: 'string' },
     { name: 'userPrompt', type: 'string' },
+    { name: 'messages', type: 'array', description: 'Complete system/user prompt messages for Model Router' },
     { name: 'memoryCount', type: 'number' },
     { name: 'personaApplied', type: 'boolean' },
     { name: 'activeFacet', type: 'string' },

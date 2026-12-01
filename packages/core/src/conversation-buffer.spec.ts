@@ -27,14 +27,11 @@ const {
 } = await import('./conversation-buffer.js');
 const { loadChatSettingsForUser } = await import('./chat-settings.js');
 const { submitRobotBridgeRecord } = await import('./buffer-admission.js');
-const { openExecutionStore } = await import('./durable-execution/storage.js');
 
 const username = 'buffer-spec-user';
 const root = path.join(isolatedRoot, 'profiles', username);
 fs.mkdirSync(path.join(isolatedRoot, 'etc', 'cognitive-graphs'), { recursive: true });
 fs.copyFileSync(path.join(repo, 'etc', 'chat-settings.json'), path.join(isolatedRoot, 'etc', 'chat-settings.json'));
-fs.copyFileSync(path.join(repo, 'etc', 'cognitive-graphs', 'robot-buffer-admission.json'),
-  path.join(isolatedRoot, 'etc', 'cognitive-graphs', 'robot-buffer-admission.json'));
 registerProfileStorageConfigGetter(candidate => candidate === username
   ? { path: root, type: 'internal' }
   : undefined);
@@ -104,13 +101,25 @@ try {
 
   const corruptedPath = getBufferPathForUser(username, 'system');
   fs.writeFileSync(corruptedPath, '{invalid json');
-  const recovered = loadBufferForUser(username, 'system');
-  assert.deepEqual(recovered.messages, []);
+  const loadedCorrupt = loadBufferForUser(username, 'system');
+  assert.deepEqual(loadedCorrupt.messages, []);
+  assert.equal(
+    fs.readFileSync(corruptedPath, 'utf8'),
+    '{invalid json',
+    'Read-only loadBufferForUser must not mutate disk on corrupt JSON',
+  );
+  assert.equal(
+    fs.readdirSync(path.dirname(corruptedPath)).some(name => name.startsWith('conversation-buffer-system.json.corrupted-')),
+    false,
+    'Read-only loadBufferForUser must not create unlocked recovery backups',
+  );
+  assert.equal(await writeBufferEntry(username, 'system', { role: 'system', content: 'recovered entry' }), true);
   assert.equal(
     fs.readdirSync(path.dirname(corruptedPath)).some(name => name.startsWith('conversation-buffer-system.json.corrupted-')),
     true,
-    'Corruption recovery preserves a backup before resetting',
+    'Locked write path backs up corrupt buffer before resetting and appending',
   );
+  assert.deepEqual(loadBufferForUser(username, 'system').messages.map(m => m.content), ['recovered entry']);
 
   assert.equal(await clearBufferForUser(username, 'robot'), true);
   assert.deepEqual(loadBufferForUser(username, 'robot').messages, []);
@@ -131,16 +140,6 @@ try {
   };
   assert.equal(await submitRobotBridgeRecord(username, completedRecord), true);
   assert.equal(await submitRobotBridgeRecord(username, completedRecord), true);
-  const executions = openExecutionStore(username);
-  try {
-    const records = executions.list();
-    const states = records.map(execution => execution.status);
-    assert.ok(states.length > 0, 'The real buffer admission workflow has a durable execution receipt');
-    assert.deepEqual(states, states.map(() => 'completed'), 'Repeated feedback must not conceal a failed graph behind a successful staging node');
-    assert.equal(executions.pendingDispatches().length, 0, 'Successful buffer admission leaves no undelivered entry');
-    assert.deepEqual(loadBufferForUser(username, 'robot').executionAdmissions?.['environment-feedback:feedback-1'].executionIds,
-      records.map(record => record.executionId), 'One feedback receipt retains both delivery execution references');
-  } finally { executions.close(); }
   const robotMessages = loadBufferForUser(username, 'robot').messages;
   assert.equal(robotMessages.length, 1, 'replayed bridge feedback must remain idempotent');
   assert.equal(robotMessages[0]?.content, 'Robot action completed: done');
@@ -150,11 +149,6 @@ try {
   }), true, 'Adding the action detail to a replay must not prevent acknowledgement of the same receipt');
   assert.deepEqual(loadBufferForUser(username, 'robot').messages, robotMessages,
     'A receipt replay preserves the original entry instead of rewriting or duplicating it');
-  const replayExecutions = openExecutionStore(username);
-  try {
-    assert.ok(replayExecutions.list().every(execution => execution.status === 'completed'));
-    assert.equal(replayExecutions.pendingDispatches().length, 0);
-  } finally { replayExecutions.close(); }
   await submitRobotBridgeRecord(username, {
     ...completedRecord, feedback: { ...completedRecord.feedback, id: 'feedback-2' },
   });

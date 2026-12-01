@@ -49,6 +49,17 @@ const coreMock = mock.module('@metahuman/core', { namedExports: {
     return runtime
   },
 } })
+const eventListeners = new Set<(event: { event: string; data?: Record<string, unknown> }) => void>()
+const eventBusMock = mock.module('@metahuman/core/event-bus', { namedExports: {
+  eventBus: {
+    subscribe: (listener: (event: { event: string; data?: Record<string, unknown> }) => void) => {
+      eventListeners.add(listener)
+      return () => { eventListeners.delete(listener) }
+    },
+    emit: () => {},
+    disconnect: () => {},
+  },
+} })
 const queueMock = mock.module('@metahuman/core/queue', { namedExports: {
   submitCoordinatorWork: async (input: any) => {
     if (submitWorkImpl) return submitWorkImpl(input)
@@ -58,7 +69,7 @@ const queueMock = mock.module('@metahuman/core/queue', { namedExports: {
   },
 } })
 after(() => {
-  mock.timers.reset(); coreMock.restore(); queueMock.restore()
+  mock.timers.reset(); coreMock.restore(); eventBusMock.restore(); queueMock.restore()
   fs.rmSync(root, { recursive: true, force: true })
 })
 const { run } = await import('./index.js')
@@ -67,6 +78,9 @@ async function until(predicate: () => boolean) {
   while (!predicate()) { assert.ok(realNow() < deadline, `Active Operator did not reach expected state: ${runtime?.reason}`); await sleep(10) }
 }
 function wakeQueue() { core.persistQueueState({ items, history: [], lastUpdated: new Date().toISOString() }) }
+function emitDomainEvent(event: string, data?: Record<string, unknown>) {
+  for (const listener of [...eventListeners]) listener({ event, data })
+}
 function setMode(value: typeof mode) {
   mode = value
   fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: mode, semiAssessmentMinutes }))
@@ -90,17 +104,17 @@ test('Full continuously assesses after empty, failed and cancelled assessments w
     assert.equal(first.handler, 'workflow.robot-autonomy-controller')
     assert.equal(first.source, 'autonomy')
     assert.equal(first.metadata?.producer, 'robot-operator')
-    for (let i = 0; i < 3; i++) { wakeQueue(); await sleep(20) }
+    for (let i = 0; i < 3; i++) { emitDomainEvent('graph.execution.completed'); await sleep(20) }
     assert.equal(admitted, 1, 'Notifications do not duplicate an in-flight assessment')
     items = []
-    wakeQueue()
+    emitDomainEvent('graph.execution.completed')
     await until(() => admitted === 2)
     assert.notEqual(items[0].idempotencyKey, first.idempotencyKey, 'A fresh assessment is new work, not a replay of its predecessor')
     const independent = { ...items[0], id: 'independent-reflection', handler: 'agent.reflector', input: { agentId: 'reflector' }, metadata: { producer: 'trigger-manager' } }
     for (const state of ['completed', 'failed', 'cancelled'] as const) {
       const before = admitted
       items = [{ ...items.at(-1)!, state }, independent]
-      wakeQueue()
+      emitDomainEvent('autonomy.goal_settled')
       await until(() => admitted === before + 1)
       assert.ok(items.includes(independent), 'Selected tasks remain independent and are not cancelled or replayed')
     }
@@ -111,37 +125,37 @@ test('Full continuously assesses after empty, failed and cancelled assessments w
     assert.equal(admitted, beforeRestart, 'Restart observes an already-admitted assessment')
     items = [independent]
     executions = [{ stimulusAgent: 'robot-autonomy-controller' }] as any
-    wakeQueue(); await sleep(40)
+    emitDomainEvent('graph.execution.completed'); await sleep(40)
     assert.equal(admitted, beforeRestart, 'A durable assessment still running has the same owner')
     executions = []
-    wakeQueue(); await until(() => admitted === beforeRestart + 1)
+    emitDomainEvent('graph.execution.completed'); await until(() => admitted === beforeRestart + 1)
     const offlineCount = admitted
     bodyConnected = false
     items = [independent]
     fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), '{}')
     await until(() => admitted === offlineCount + 1)
     assert.equal(runtime?.lifecycle, 'armed', 'A disconnected body does not suspend cognitive assessment')
-    wakeQueue(); await sleep(30)
+    emitDomainEvent('graph.execution.completed'); await sleep(30)
     assert.equal(admitted, offlineCount + 1, 'The offline assessment retains the same admission owner')
     bodyConnected = true
     fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), '{}')
     await sleep(30)
     assert.equal(admitted, offlineCount + 1, 'Reconnect does not duplicate the in-flight assessment')
     setMode('reactive'); await until(() => runtime?.lifecycle === 'dormant')
-    items = []; wakeQueue(); await sleep(30)
+    items = []; emitDomainEvent('graph.execution.completed'); await sleep(30)
     const semiBaseline = admitted
     mock.timers.enable({ apis: ['Date', 'setTimeout'], now: realNow() })
     setMode('semi')
     await until(() => runtime?.reason.startsWith('Periodic Semi assessment every 5 minutes') === true)
-    mock.timers.tick(299_999); wakeQueue(); await sleep(30)
+    mock.timers.tick(299_999); emitDomainEvent('graph.execution.completed'); await sleep(30)
     assert.equal(admitted, semiBaseline)
     mock.timers.tick(1); await until(() => admitted === semiBaseline + 1)
-    items = []; wakeQueue()
+    items = []; emitDomainEvent('graph.execution.completed')
     await until(() => runtime?.reason.startsWith('Periodic Semi assessment every 5 minutes') === true)
     mock.timers.tick(299_999); await sleep(30)
     assert.equal(admitted, semiBaseline + 1)
     mock.timers.tick(1); await until(() => admitted === semiBaseline + 2)
-    items = []; wakeQueue()
+    items = []; emitDomainEvent('graph.execution.completed')
     await until(() => runtime?.reason.startsWith('Periodic Semi assessment every 5 minutes') === true)
     semiAssessmentMinutes = 1; setMode('semi')
     await until(() => runtime?.reason.startsWith('Periodic Semi assessment every 1 minutes') === true)
@@ -182,8 +196,19 @@ test('FSWatcher scopes non-recursively away from ephemeral logs/run trees and ha
       const recursive = (entry.options as { recursive?: boolean } | undefined)?.recursive
       assert.notEqual(recursive, true, `fs.watch(${entry.target}) must not be recursive`)
       assert.ok(!entry.target.includes('terminal/jobs'), `must not watch ephemeral terminal job tree: ${entry.target}`)
+      assert.notEqual(path.resolve(entry.target), path.resolve(core.getQueueStateDir()), 'must not watch raw queue SQLite directory')
       assert.ok(entry.watcher.listenerCount('error') >= 1, `watcher for ${entry.target} must attach an error handler`)
     }
+
+    // Queue SQLite WAL writes from a failed autonomy item must NOT re-trigger assess() in a tight feedback loop.
+    items = [{ ...items[0], state: 'failed' }]
+    for (let i = 0; i < 5; i++) {
+      wakeQueue()
+      await sleep(15)
+    }
+    emitDomainEvent('graph.node.error')
+    await sleep(30)
+    assert.equal(admitted, baseline + 1, 'Queue SQLite churn and graph.node.error must not trigger a retry storm')
 
     const ephemeralDir = path.join(root, 'logs/run/terminal/jobs/metahuman-gemini-acp-test/home/.gemini/antigravity-cli/brain/test/.system_generated/logs')
     fs.mkdirSync(ephemeralDir, { recursive: true })
@@ -224,7 +249,7 @@ test('Admission failure reports failure cleanly, recovers on watched transition,
     assert.equal(runtime?.reason, 'Coordinator submission failed (503)')
     assert.equal(admitted, baseline)
 
-    wakeQueue()
+    emitDomainEvent('graph.execution.completed')
     await until(() => admitted === baseline + 1 && runtime?.lifecycle === 'armed')
 
     // If mode switches to reactive while admission is failing in-flight, settle to dormant instead of failed.
@@ -235,7 +260,7 @@ test('Admission failure reports failure cleanly, recovers on watched transition,
       await blocked
       throw new Error('Coordinator submission failed (503)')
     }
-    wakeQueue()
+    emitDomainEvent('graph.execution.completed')
     await until(() => runtime?.lifecycle === 'admitting')
     mode = 'reactive'
     releaseAttempt()
@@ -248,7 +273,7 @@ test('Admission failure reports failure cleanly, recovers on watched transition,
 
 test('writeRobotOperatorRuntimeState and robot-operator skip unchanged semantic state and bridge telemetry while publishing real changes immediately', async () => {
   const sampleChildren = Object.fromEntries(
-    (['robot-autonomy-controller', 'robot-status', 'robot-goal-review'] as const)
+    (['robot-autonomy-controller'] as const)
       .map(id => [id, { id, enabled: true, handler: `workflow.${id}`, graph: id }]),
   ) as RobotOperatorRuntimeState['children']
 
@@ -319,5 +344,64 @@ test('writeRobotOperatorRuntimeState and robot-operator skip unchanged semantic 
     bodyConnected = true
     setMode('reactive')
     await stop()
+  }
+})
+
+test('Semi-Auto cold boot and body connection stay armed on semiAssessmentMinutes without immediate admission', async () => {
+  bodyConnected = false
+  semiAssessmentMinutes = 5
+  items = []
+  executions = []
+  const baseline = admitted
+  fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), JSON.stringify({
+    sessions: { 'fixture-body': { sessionId: 'fixture-body', status: 'disconnected', latestObservation: null } },
+  }))
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: realNow() })
+  setMode('semi')
+  const stop = await start()
+  try {
+    await until(() => runtime?.lifecycle === 'armed' && runtime?.reason.startsWith('Periodic Semi assessment every 5 minutes') === true)
+    assert.equal(admitted, baseline, 'Cold boot in Semi-Auto must not admit immediately')
+
+    // Body connects on startup — must update baseline without triggering an immediate Semi assessment.
+    bodyConnected = true
+    fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), JSON.stringify({
+      sessions: {
+        'fixture-body': {
+          sessionId: 'fixture-body',
+          status: 'connected',
+          latestObservation: {
+            state: {
+              body: { robotId: 'p4' },
+              gateway: { robots: { p4: { posture: 'stand', mode: 'idle', status: { output_fault: false } } } },
+              spatialCuriosity: { secondsStationary: 0, sectors: [{ sector: 0, objects: ['chair'] }] },
+            },
+          },
+        },
+      },
+    }))
+    // Cold-boot startup buffer notification must respect semiAssessmentSince.
+    fs.writeFileSync(path.join(root, 'logs/run/buffer-notifications/fixture-owner-inner.notify'), new Date().toISOString())
+    await sleep(40)
+    assert.equal(admitted, baseline, 'Body connection and startup buffer writes must not bypass Semi-Auto periodic timer')
+
+    // Mid-interval conversation and inner buffer writes must neither bypass nor reset the Semi timer.
+    mock.timers.tick(60_000)
+    fs.writeFileSync(path.join(root, 'logs/run/buffer-notifications/fixture-owner-conversation.notify'), new Date().toISOString())
+    fs.writeFileSync(path.join(root, 'logs/run/buffer-notifications/fixture-owner-inner.notify'), new Date().toISOString())
+    await sleep(40)
+    assert.equal(admitted, baseline, 'Conversation and inner buffer writes in Semi-Auto must not bypass waitForSemiAssessment()')
+
+    mock.timers.tick(239_999)
+    await sleep(30)
+    assert.equal(admitted, baseline, 'Semi-Auto stays armed until the original semiAssessmentMinutes elapses')
+
+    mock.timers.tick(1)
+    await until(() => admitted === baseline + 1)
+  } finally {
+    bodyConnected = true
+    setMode('reactive')
+    await stop()
+    mock.timers.reset()
   }
 })

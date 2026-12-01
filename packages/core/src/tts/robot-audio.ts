@@ -34,17 +34,29 @@ function cleanupSpool(now = Date.now()): void {
   // Preserve audio referenced by active Coordinator work; completed receipts
   // and browsing history do not own pending audio files.
   const expired = fs.readdirSync(dir)
-    .filter(name => /^speech-[a-zA-Z0-9-]{1,96}\.(?:pcm|claim-\d+)$/.test(name))
-    .map(name => {
+    .filter(name => /^speech-[a-zA-Z0-9-]{1,96}\.(?:pcm(?:\.tmp-[^.]+)?|claim-\d+)$/.test(name))
+    .flatMap(name => {
       const file = path.join(dir, name);
-      return { file, id: name.replace(/\.(?:pcm|claim-\d+)$/, ''), mtimeMs: fs.statSync(file).mtimeMs };
+      try {
+        const mtimeMs = fs.statSync(file).mtimeMs;
+        const isTemp = /\.pcm\.tmp-[^.]+$/.test(name);
+        return [{
+          file,
+          id: name.replace(/\.(?:pcm(?:\.tmp-[^.]+)?|claim-\d+)$/, ''),
+          isTemp,
+          mtimeMs,
+        }];
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+      }
     })
     .filter(artifact => now - artifact.mtimeMs > ARTIFACT_TTL_MS);
 
   if (expired.length === 0) return;
   const pending = readPendingSpeechArtifacts();
   for (const artifact of expired) {
-    if (!pending.has(artifact.id)) {
+    if (artifact.isTemp || !pending.has(artifact.id)) {
       try { fs.unlinkSync(artifact.file); } catch {}
     }
   }
@@ -155,6 +167,36 @@ export function normalizeRobotSpeechVolume(
   return normalized;
 }
 
+/**
+ * Apply consistent fixed linear gain scaling (1..100%) without boosting quiet
+ * chunks independently.
+ */
+export function scaleRobotSpeechVolume(
+  pcm: Buffer,
+  volumePercent: number,
+): Buffer {
+  if (
+    !Number.isFinite(volumePercent)
+    || volumePercent < 1
+    || volumePercent > 100
+  ) {
+    throw new Error('Robot speech volume must be between 1 and 100 percent');
+  }
+  if (pcm.length % 2 !== 0) {
+    throw new Error('Robot speech PCM must contain complete 16-bit samples');
+  }
+
+  const gain = volumePercent / 100;
+  if (gain === 1) return Buffer.from(pcm);
+
+  const scaled = Buffer.allocUnsafe(pcm.length);
+  for (let offset = 0; offset < pcm.length; offset += 2) {
+    const sample = Math.round(pcm.readInt16LE(offset) * gain);
+    scaled.writeInt16LE(Math.max(-32_768, Math.min(32_767, sample)), offset);
+  }
+  return scaled;
+}
+
 export function combineRobotSpeechWavChunks(
   chunks: Buffer[],
   volumePercent?: number,
@@ -190,9 +232,14 @@ export function stageRobotSpeech(audio: RobotSpeechAudio): RobotSpeechArtifact {
   cleanupSpool();
   const id = `speech-${Date.now()}-${randomBytes(6).toString('hex')}`;
   const file = artifactPath(id);
-  const temporary = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(temporary, audio.pcm, { flag: 'wx', mode: 0o600 });
-  fs.renameSync(temporary, file);
+  const temporary = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(temporary, audio.pcm, { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    try { fs.unlinkSync(temporary); } catch {}
+    throw error;
+  }
   return { id, pcm: audio.pcm, durationMs: audio.durationMs };
 }
 

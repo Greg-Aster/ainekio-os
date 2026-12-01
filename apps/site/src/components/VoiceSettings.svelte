@@ -3,14 +3,16 @@
   import { useTTS } from '../lib/client/composables/useTTS';
   import { calculateVoiceVolume } from '../lib/client/utils/audio-utils.js';
   import { apiFetch } from '../lib/client/api-config';
+  import {
+    applyAssistantSpeechPreference,
+    createClientId,
+  } from '../lib/client/assistant-speech-preference';
 
   interface PiperVoice {
     id: string;
     name: string;
     language: string;
     quality: string;
-    modelPath: string;
-    configPath: string;
   }
 
   interface KokoroVoice {
@@ -20,7 +22,6 @@
     gender: string;
     quality: string;
     isCustom?: boolean;
-    voicepackPath?: string;
   }
 
   interface VoiceConfig {
@@ -33,6 +34,7 @@
     };
     provider: 'piper' | 'kokoro';
     outputTarget: 'local' | 'robot';
+    speechDisabled?: boolean;
     piper?: {
       voices: PiperVoice[];
       currentVoice: string;
@@ -62,6 +64,8 @@
   }
 
   let config: VoiceConfig | null = null;
+  let savedOutputTarget: 'local' | 'robot' = 'local';
+  let savedSpeechDisabled = false;
   let loading = true;
   let saving = false;
   let error: string | null = null;
@@ -70,6 +74,8 @@
   const ttsApi = useTTS();
   let previewRequestId: string | null = null;
   let testingVoice = false;
+  let ignoringSelfVoiceUpdate = false;
+  let externalSyncRead: AbortController | null = null;
 
   let hardwareButtonsEnabled = false;
 
@@ -82,6 +88,8 @@
     controller: AbortController;
     chunks: Blob[];
     startedAt: number;
+    contentType: string;
+    queryFormat: 'webm' | 'wav' | 'mp3';
     recorder?: MediaRecorder;
     stream?: MediaStream;
     context?: AudioContext;
@@ -110,14 +118,90 @@
   type ProviderInfo = (typeof providerInfo)[Provider];
   const providerEntries = Object.entries(providerInfo) as [Provider, ProviderInfo][];
 
+  async function parseJsonSafe(response: Response): Promise<any> {
+    const contentType = response.headers?.get?.('content-type') || '';
+    if (contentType && !contentType.includes('application/json') && !contentType.includes('+json')) {
+      return null;
+    }
+    return response.json().catch(() => null);
+  }
+
+  function normalizeLoadedConfig(raw: any): VoiceConfig {
+    const provider: 'piper' | 'kokoro' = (raw.provider ?? raw.tts?.provider) === 'kokoro' ? 'kokoro' : 'piper';
+    const outputTarget: 'local' | 'robot' = (raw.outputTarget ?? raw.tts?.outputTarget) === 'robot' ? 'robot' : 'local';
+    const speechDisabled = Boolean(raw.speechDisabled ?? raw.tts?.speechDisabled ?? false);
+    const piperRaw = raw.piper ?? raw.tts?.piper;
+    const piperVoices = Array.isArray(piperRaw?.voices)
+      ? piperRaw.voices
+      : Array.isArray(raw.availableVoices)
+        ? raw.availableVoices
+        : [];
+    const kokoroRaw = raw.kokoro ?? raw.tts?.kokoro;
+    const kokoroVoices = Array.isArray(kokoroRaw?.voices)
+      ? kokoroRaw.voices
+      : Array.isArray(kokoroRaw?.customVoicepacks)
+        ? kokoroRaw.customVoicepacks
+        : undefined;
+    return {
+      ...raw,
+      provider,
+      outputTarget,
+      speechDisabled,
+      ...(piperRaw ? {
+        piper: {
+          voices: piperVoices.map((v: any) => ({
+            id: v.id,
+            name: v.name,
+            language: v.language,
+            quality: v.quality,
+          })),
+          currentVoice: piperRaw.currentVoice ?? piperRaw.voiceId ?? '',
+          speakingRate: typeof piperRaw.speakingRate === 'number' ? piperRaw.speakingRate : 1.0,
+        },
+      } : {}),
+      ...(kokoroRaw ? {
+        kokoro: {
+          langCode: kokoroRaw.langCode ?? 'a',
+          voice: kokoroRaw.voice ?? 'af_heart',
+          speed: typeof kokoroRaw.speed === 'number' ? kokoroRaw.speed : 1.0,
+          autoFallbackToPiper: kokoroRaw.autoFallbackToPiper ?? true,
+          normalizeCustomVoicepacks: kokoroRaw.normalizeCustomVoicepacks ?? true,
+          ...(kokoroRaw.device ? { device: kokoroRaw.device } : {}),
+          ...(kokoroVoices ? {
+            voices: kokoroVoices.map((v: any) => ({
+              id: v.id,
+              name: v.name,
+              lang: v.lang ?? 'Custom Trained',
+              gender: v.gender ?? 'Custom',
+              quality: v.quality ?? 'User Trained',
+              isCustom: v.isCustom,
+            })),
+          } : {}),
+        },
+      } : {}),
+    };
+  }
+
   async function loadSettings() {
     try {
       loading = true;
-      hardwareButtonsEnabled = localStorage.getItem('mh-hardware-buttons') === 'true';
+      hardwareButtonsEnabled = typeof localStorage !== 'undefined' && localStorage.getItem('mh-hardware-buttons') === 'true';
 
       const response = await apiFetch('/api/voice-settings');
-      if (!response.ok) throw new Error('Failed to load voice settings');
-      config = await response.json();
+      const data = await parseJsonSafe(response);
+      if (!response.ok || !data || typeof data !== 'object') {
+        throw new Error(data?.error || `Failed to load voice settings (${response.status})`);
+      }
+      config = normalizeLoadedConfig(data);
+      savedOutputTarget = config.outputTarget;
+      savedSpeechDisabled = Boolean(config.speechDisabled);
+      if (typeof applyAssistantSpeechPreference === 'function') {
+        applyAssistantSpeechPreference({
+          speechDisabled: config.speechDisabled,
+          outputTarget: config.outputTarget,
+          provider: config.provider,
+        });
+      }
 
       error = null;
     } catch (e) {
@@ -127,15 +211,94 @@
     }
   }
 
+  async function syncExternalVoiceSettings(event: Event) {
+    if (ignoringSelfVoiceUpdate || !config) return;
+    const detail = (event as CustomEvent<Record<string, any> | undefined>)?.detail;
+    if (detail && typeof detail === 'object') {
+      const nextDisabled = detail.speechDisabled ?? detail.tts?.speechDisabled;
+      const nextTarget = detail.outputTarget ?? detail.tts?.outputTarget;
+      const nextProvider = detail.provider ?? detail.tts?.provider;
+      let changed = false;
+      const patched: VoiceConfig = { ...config };
+      if (typeof nextDisabled === 'boolean') {
+        patched.speechDisabled = nextDisabled;
+        savedSpeechDisabled = nextDisabled;
+        changed = true;
+      }
+      if (nextTarget === 'local' || nextTarget === 'robot') {
+        patched.outputTarget = nextTarget;
+        savedOutputTarget = nextTarget;
+        changed = true;
+      }
+      if (nextProvider === 'piper' || nextProvider === 'kokoro') {
+        patched.provider = nextProvider;
+        changed = true;
+      }
+      if (changed) {
+        config = patched;
+        return;
+      }
+    }
+
+    externalSyncRead?.abort();
+    const controller = new AbortController();
+    externalSyncRead = controller;
+    try {
+      const response = await apiFetch('/api/voice-settings', { signal: controller.signal, cache: 'no-store' });
+      const data = await parseJsonSafe(response);
+      if (controller.signal.aborted || !response.ok || !data || typeof data !== 'object' || !config) return;
+      const synced = normalizeLoadedConfig(data);
+      savedOutputTarget = synced.outputTarget;
+      savedSpeechDisabled = Boolean(synced.speechDisabled);
+      config = {
+        ...config,
+        provider: synced.provider,
+        outputTarget: synced.outputTarget,
+        speechDisabled: synced.speechDisabled,
+      };
+    } catch {
+      // Non-fatal background sync
+    } finally {
+      if (externalSyncRead === controller) externalSyncRead = null;
+    }
+  }
+
   async function saveSettings() {
     try {
       saving = true;
       successMessage = null;
       error = null;
-      const settings = config?.kokoro ? {
-        ...config,
-        kokoro: { ...config.kokoro, useCustomVoicepack: config.kokoro.voice.startsWith('custom_') },
-      } : config;
+      const settings = config ? {
+        provider: config.provider,
+        outputTarget: config.outputTarget,
+        speechDisabled: Boolean(config.speechDisabled),
+        ...(config.piper ? {
+          piper: {
+            currentVoice: config.piper.currentVoice,
+            voiceId: config.piper.currentVoice,
+            speakingRate: config.piper.speakingRate,
+          },
+        } : {}),
+        ...(config.kokoro ? {
+          kokoro: {
+            langCode: config.kokoro.langCode,
+            voice: config.kokoro.voice,
+            speed: config.kokoro.speed,
+            autoFallbackToPiper: config.kokoro.autoFallbackToPiper,
+            useCustomVoicepack: config.kokoro.voice.startsWith('custom_'),
+            normalizeCustomVoicepacks: config.kokoro.normalizeCustomVoicepacks,
+            ...(config.kokoro.device ? { device: config.kokoro.device } : {}),
+          },
+        } : {}),
+        ...(config.stt ? {
+          stt: {
+            language: config.stt.language,
+            useServer: config.stt.useServer,
+            ...(config.stt.device ? { device: config.stt.device } : {}),
+            ...(config.stt.vad ? { vad: config.stt.vad } : {}),
+          },
+        } : {}),
+      } : null;
 
       const response = await apiFetch('/api/voice-settings', {
         method: 'POST',
@@ -143,32 +306,93 @@
         body: JSON.stringify(settings),
       });
 
-      const result = await response.json();
+      const result = await parseJsonSafe(response);
 
       if (!response.ok) {
-        throw new Error(result.error || 'Failed to save settings');
+        throw new Error(result?.error || `Failed to save settings (${response.status})`);
       }
 
-      if (config?.kokoro && (result.kokoroDevice === 'cpu' || result.kokoroDevice === 'cuda' || result.kokoroDevice === 'auto')) {
+      if (config?.kokoro && (result?.kokoroDevice === 'cpu' || result?.kokoroDevice === 'cuda' || result?.kokoroDevice === 'auto')) {
         config.kokoro.device = result.kokoroDevice;
       }
       if (config?.systemVoiceControl) {
-        config.systemVoiceControl.kokoroActiveDevice = result.kokoroActiveDevice === 'cpu' || result.kokoroActiveDevice === 'cuda'
+        config.systemVoiceControl.kokoroActiveDevice = result?.kokoroActiveDevice === 'cpu' || result?.kokoroActiveDevice === 'cuda'
           ? result.kokoroActiveDevice
           : null;
-        config.systemVoiceControl.kokoroFallbackReason = typeof result.kokoroFallbackReason === 'string'
+        config.systemVoiceControl.kokoroFallbackReason = typeof result?.kokoroFallbackReason === 'string'
           ? result.kokoroFallbackReason
           : null;
       }
-      if (config?.stt && (result.whisperDevice === 'cpu' || result.whisperDevice === 'cuda')) {
+      if (config?.stt && (result?.whisperDevice === 'cpu' || result?.whisperDevice === 'cuda')) {
         config.stt.device = result.whisperDevice;
-        if (result.whisperComputeType === 'int8' || result.whisperComputeType === 'float16' || result.whisperComputeType === 'float32') {
+        if (result?.whisperComputeType === 'int8' || result?.whisperComputeType === 'float16' || result?.whisperComputeType === 'float32') {
           config.stt.computeType = result.whisperComputeType;
         }
       }
 
-      successMessage = result.message || 'Settings saved successfully!';
-      window.dispatchEvent(new CustomEvent('voice-settings-updated'));
+      if (config) {
+        const nextSpeechDisabled = Boolean(config.speechDisabled);
+        const nextOutputTarget = config.outputTarget;
+        const wasBrowserActive = !savedSpeechDisabled && savedOutputTarget === 'local';
+        const isDisablingOrSwitchingOffBrowser = (nextSpeechDisabled && !savedSpeechDisabled)
+          || (wasBrowserActive && nextOutputTarget === 'robot');
+        const isSwitchingOffRobot = !savedSpeechDisabled && savedOutputTarget === 'robot'
+          && (nextSpeechDisabled || nextOutputTarget === 'local');
+
+        savedOutputTarget = nextOutputTarget;
+        savedSpeechDisabled = nextSpeechDisabled;
+
+        if (typeof applyAssistantSpeechPreference === 'function') {
+          applyAssistantSpeechPreference({
+            speechDisabled: nextSpeechDisabled,
+            outputTarget: nextOutputTarget,
+            provider: config.provider,
+          });
+        }
+        if (typeof localStorage !== 'undefined') {
+          try {
+            const raw = localStorage.getItem('chatPrefs');
+            const prefs = raw ? JSON.parse(raw) : {};
+            delete prefs.ttsEnabled;
+            prefs.speechDisabled = nextSpeechDisabled;
+            localStorage.setItem('chatPrefs', JSON.stringify(prefs));
+          } catch {}
+        }
+        if (isDisablingOrSwitchingOffBrowser) {
+          ttsApi.interruptPlayback?.('disabled');
+          await apiFetch('/api/tts-queue-interrupt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason: 'speech-disabled' }),
+          }).catch(() => {});
+        } else if (isSwitchingOffRobot) {
+          await apiFetch('/api/tts-queue-interrupt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason: 'manual-stop' }),
+          }).catch(() => {});
+        }
+        ttsApi.refreshVoiceSettings?.({ provider: config.provider });
+      }
+
+      successMessage = result?.message || 'Settings saved successfully!';
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        ignoringSelfVoiceUpdate = true;
+        try {
+          const detail = config ? {
+            provider: config.provider,
+            outputTarget: config.outputTarget,
+            speechDisabled: Boolean(config.speechDisabled),
+          } : undefined;
+          if (typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('voice-settings-updated', { detail }));
+          } else if (typeof Event === 'function') {
+            window.dispatchEvent(new Event('voice-settings-updated'));
+          }
+        } finally {
+          ignoringSelfVoiceUpdate = false;
+        }
+      }
       return true;
     } catch (e) {
       if (!error) error = String(e);
@@ -182,7 +406,8 @@
     if (!config) return;
     const provider = forceProvider || config.provider;
     if (previewRequestId) ttsApi.interruptPlaybackRequest(previewRequestId, 'superseded');
-    const requestId = `voice-preview-${crypto.randomUUID()}`;
+    const id = typeof createClientId === 'function' ? createClientId() : crypto.randomUUID();
+    const requestId = `voice-preview-${id}`;
     previewRequestId = requestId;
     testingVoice = true;
     error = null;
@@ -195,14 +420,11 @@
         const piper = config.piper;
         const voice = piper.voices.find(v => v.id === piper.currentVoice);
         if (!voice) throw new Error('Please select a voice');
-        options.voice = voice.modelPath;
+        options.voice = voice.id;
         options.speed = config.piper.speakingRate;
       } else if (provider === 'kokoro' && config.kokoro) {
-        if (config.kokoro.voice.startsWith('custom_')) {
-          if (!await saveSettings()) return;
-        } else {
-          options.voice = config.kokoro.voice;
-        }
+        // Preview built-in or custom_<id> voicepacks directly without saving unrelated form drafts.
+        options.voice = config.kokoro.voice;
         options.langCode = config.kokoro.langCode;
         options.speed = config.kokoro.speed;
       }
@@ -225,11 +447,37 @@
     }
   }
 
+  function selectVADRecorderFormat(): { mimeType?: string; contentType: string; queryFormat: 'webm' | 'wav' | 'mp3' } {
+    const canCheck = typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function';
+    const candidates: Array<{ mimeType: string; contentType: string; queryFormat: 'webm' | 'wav' | 'mp3' }> = [
+      { mimeType: 'audio/webm;codecs=opus', contentType: 'audio/webm', queryFormat: 'webm' },
+      { mimeType: 'audio/webm', contentType: 'audio/webm', queryFormat: 'webm' },
+      { mimeType: 'audio/mp4', contentType: 'audio/mp4', queryFormat: 'mp3' },
+      { mimeType: 'audio/ogg;codecs=opus', contentType: 'audio/ogg', queryFormat: 'webm' },
+    ];
+    if (canCheck) {
+      for (const candidate of candidates) {
+        if (MediaRecorder.isTypeSupported(candidate.mimeType)) {
+          return candidate;
+        }
+      }
+      return { contentType: 'audio/webm', queryFormat: 'webm' };
+    }
+    return { mimeType: 'audio/webm', contentType: 'audio/webm', queryFormat: 'webm' };
+  }
+
   async function startVADTest() {
     if (!config?.stt?.vad) return;
     const vad = config.stt.vad;
     cancelVADTest();
-    const capture: VADCapture = { controller: new AbortController(), chunks: [], startedAt: Date.now() };
+    const format = selectVADRecorderFormat();
+    const capture: VADCapture = {
+      controller: new AbortController(),
+      chunks: [],
+      startedAt: Date.now(),
+      contentType: format.contentType,
+      queryFormat: format.queryFormat,
+    };
     vadCapture = capture;
     try {
       vadTestError = null;
@@ -247,7 +495,18 @@
       capture.analyser.smoothingTimeConstant = 0.8;
       source.connect(capture.analyser);
 
-      capture.recorder = new MediaRecorder(capture.stream, { mimeType: 'audio/webm' });
+      capture.recorder = format.mimeType
+        ? new MediaRecorder(capture.stream, { mimeType: format.mimeType })
+        : new MediaRecorder(capture.stream);
+      const recordedMimeType = (capture.recorder.mimeType || format.contentType).split(';')[0].trim();
+      if (recordedMimeType) {
+        capture.contentType = recordedMimeType;
+        capture.queryFormat = recordedMimeType.includes('wav')
+          ? 'wav'
+          : recordedMimeType.includes('mp3') || recordedMimeType.includes('mpeg') || recordedMimeType.includes('mp4')
+            ? 'mp3'
+            : 'webm';
+      }
       capture.recorder.ondataavailable = (e) => {
         if (e.data.size > 0) capture.chunks.push(e.data);
       };
@@ -310,7 +569,7 @@
             reject(new Error('No audio data recorded'));
             return;
           }
-          resolve(new Blob(capture.chunks, { type: 'audio/webm' }));
+          resolve(new Blob(capture.chunks, { type: capture.contentType }));
         };
         recorder.onstop = finish;
         recorder.onerror = (event) => reject((event as Event & { error?: Error }).error || new Error('Microphone recording failed'));
@@ -323,20 +582,21 @@
       const buf = await audioBlob.arrayBuffer();
       capture.controller.signal.throwIfAborted();
 
-      const response = await apiFetch('/api/stt?format=webm', {
+      const response = await apiFetch(`/api/stt?format=${encodeURIComponent(capture.queryFormat)}`, {
         method: 'POST',
+        headers: { 'Content-Type': capture.contentType },
         body: buf,
         signal: capture.controller.signal,
       });
 
       if (!response.ok) {
-        const errorBody = await response.text();
+        const errorBody = await response.text().catch(() => '');
         throw new Error(`STT failed: ${response.status} - ${errorBody}`);
       }
 
-      const result = await response.json();
+      const result = await parseJsonSafe(response);
       capture.controller.signal.throwIfAborted();
-      vadTestTranscription = result.transcript || result.text || '(no speech detected)';
+      vadTestTranscription = result?.transcript || result?.text || '(no speech detected)';
     } catch (err) {
       if (!capture.controller.signal.aborted) {
         vadTestError = (err as Error).message;
@@ -386,8 +646,18 @@
     vadTestTranscription = '';
   }
 
-  onMount(loadSettings);
+  onMount(() => {
+    void loadSettings();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('voice-settings-updated', syncExternalVoiceSettings);
+    }
+  });
   onDestroy(() => {
+    externalSyncRead?.abort();
+    externalSyncRead = null;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('voice-settings-updated', syncExternalVoiceSettings);
+    }
     cancelVADTest();
     if (previewRequestId) ttsApi.interruptPlaybackRequest(previewRequestId, 'cleanup');
     previewRequestId = null;
@@ -415,6 +685,18 @@
     {/if}
 
     <div class="mb-6">
+      <label class="flex items-center gap-2 cursor-pointer font-medium text-gray-700 dark:text-gray-300 text-sm mb-3">
+        <input
+          id="speech-enabled-toggle"
+          type="checkbox"
+          checked={!config.speechDisabled}
+          on:change={(e) => {
+            if (config) config = { ...config, speechDisabled: !e.currentTarget.checked };
+          }}
+          disabled={saving}
+        />
+        <span>Enable assistant speech</span>
+      </label>
       <label for="speech-output-target" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Speech output</label>
       <select id="speech-output-target" bind:value={config.outputTarget} disabled={saving} class="select-field">
         <option value="local">Browser</option>

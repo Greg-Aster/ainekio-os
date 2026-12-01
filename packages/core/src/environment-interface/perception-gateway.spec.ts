@@ -10,8 +10,18 @@ import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { fixture, route, decision, replies, core, manager, username, withUserContext,
   openExecutionStore, queuedInterpretation, executeWork, instruction } from './active-task.spec.js'
 
+const perceptionSkip = !(
+  process.env.AINEKIO_SOFTWARE_TEST_GATEWAY
+  && process.env.AINEKIO_SOFTWARE_TEST_PYTHON
+  && (process.env.AINEKIO_DETECTOR_WEIGHTS || process.env.AINEKIO_YOLO_WEIGHTS)
+  && process.env.AINEKIO_RECORDED_IMAGE
+  && process.env.AINEKIO_PERCEPTION_ARTIFACTS
+)
+  ? 'Opt-in recorded-image perception qualification (requires gateway, python, weights, image, and artifact path)'
+  : false
+
 const endings = ['loss-confirmed', 'loss-unknown', 'explicit-cancel'] as const
-for (const ending of endings) test(`recorded detector frames: ${ending}`, { timeout: 90000 }, async () => {
+for (const ending of endings) test(`recorded detector frames: ${ending}`, { timeout: 90000, skip: perceptionSkip }, async () => {
   assert.ok(process.env.AINEKIO_SOFTWARE_TEST_GATEWAY)
   assert.ok(process.env.AINEKIO_SOFTWARE_TEST_PYTHON)
   const detectorWeights = process.env.AINEKIO_DETECTOR_WEIGHTS || process.env.AINEKIO_YOLO_WEIGHTS

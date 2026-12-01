@@ -53,7 +53,9 @@ const execute: NodeExecutor = async (inputs, _context, properties) => {
     const style = persona.personality?.communicationStyle;
     const writing = persona.writingStyle as Record<string, unknown> | undefined;
     const descriptions = Object.entries({
-      Tone: style?.tone?.join(', '),
+      Tone: Array.isArray(style?.tone)
+        ? style.tone.filter((item: unknown): item is string => typeof item === 'string' && Boolean(item.trim())).join(', ')
+        : style?.tone,
       Humor: style?.humor,
       Formality: style?.formality,
       Verbosity: style?.verbosity,

@@ -25,6 +25,7 @@ export interface LoadedGraph {
 // ============================================================================
 
 const activeCancellations = new Map<string, { cancelled: boolean; reason?: string }>();
+const cancellationListeners = new Map<string, Set<(reason?: string) => void>>();
 
 /**
  * Request cancellation of a streaming operation
@@ -32,6 +33,39 @@ const activeCancellations = new Map<string, { cancelled: boolean; reason?: strin
 export function requestCancellation(requestId: string, reason: string = 'User requested stop'): void {
   activeCancellations.set(requestId, { cancelled: true, reason });
   console.log(`[graph-streaming] Request ${requestId} marked for cancellation: ${reason}`);
+  const listeners = cancellationListeners.get(requestId);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(reason);
+      } catch (error) {
+        console.error(`[graph-streaming] Cancellation listener error for ${requestId}:`, error);
+      }
+    }
+  }
+}
+
+/**
+ * Subscribe to immediate cancellation notifications for a request/session ID.
+ */
+export function onCancellation(requestId: string, listener: (reason?: string) => void): () => void {
+  const existing = activeCancellations.get(requestId);
+  if (existing?.cancelled) {
+    listener(existing.reason);
+    return () => {};
+  }
+  let listeners = cancellationListeners.get(requestId);
+  if (!listeners) {
+    listeners = new Set();
+    cancellationListeners.set(requestId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = cancellationListeners.get(requestId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) cancellationListeners.delete(requestId);
+  };
 }
 
 /**
@@ -111,9 +145,16 @@ export async function loadGraphFile(
   return { graph, source: filePath };
 }
 
+/** Interactive modes consolidated into unified dual-mode.json when no custom/mode-specific file exists. */
+const MODE_GRAPH_FALLBACKS: Record<string, string> = {
+  agent: 'dual-mode',
+  emulation: 'dual-mode',
+  'response-pipeline': 'dual-mode',
+};
+
 /**
  * Load a cognitive graph by mode name with caching
- * @param graphKey - The cognitive mode key (e.g., 'dual', 'agent', 'emulation')
+ * @param graphKey - The cognitive mode key (e.g., 'dual', 'agent', 'emulation', 'environment')
  * @param _username - Deprecated: Big Brother routing now handled at LLM call level
  */
 export async function loadGraphForMode(graphKey: string, _username?: string): Promise<LoadedGraph> {
@@ -124,11 +165,19 @@ export async function loadGraphForMode(graphKey: string, _username?: string): Pr
   const normalizedKey = graphKey.toLowerCase();
 
   // Big Brother follows model-role assignments through the shared provider bridge.
-  // Separate -bigbrother graph variants are no longer used. All modes use the standard graph.
+  // Separate -bigbrother graph variants are no longer used. Interactive chat modes
+  // ('dual', 'agent', 'emulation') and card replies share unified dual-mode.json.
   const baseName = `${normalizedKey}-mode`;
+  const fallbackBaseName = MODE_GRAPH_FALLBACKS[normalizedKey];
   const pathsToCheck = [
     path.join(ROOT, 'etc', 'cognitive-graphs', 'custom', `${baseName}.json`),
     path.join(ROOT, 'etc', 'cognitive-graphs', `${baseName}.json`),
+    ...(fallbackBaseName
+      ? [
+          path.join(ROOT, 'etc', 'cognitive-graphs', 'custom', `${fallbackBaseName}.json`),
+          path.join(ROOT, 'etc', 'cognitive-graphs', `${fallbackBaseName}.json`),
+        ]
+      : []),
   ];
 
   for (const filePath of pathsToCheck) {

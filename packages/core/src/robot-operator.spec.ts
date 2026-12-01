@@ -6,7 +6,6 @@ import { AGENT_CATALOG_DEFINITIONS } from './agent-catalog-definitions.js'
 import { ROOT } from './path-builder.js'
 import {
   beginEnvironmentPerceptionCycle,
-  isRobotStatusEnabled,
   nextRobotObserverCycle,
   isRobotAutonomyWorkItem,
   readRobotObserverCycle,
@@ -39,9 +38,15 @@ test('full autonomy admits the controller instead of rotating child workflows', 
 })
 
 test('robot autonomy activity follows the canonical correlated work chain', () => {
-  const child = {
-    id: 'child-1',
+  const retiredStatus = {
+    id: 'retired-status-1',
     handler: 'workflow.robot-status',
+    state: 'queued',
+    input: {},
+  } as any
+  const retiredGoalReview = {
+    id: 'retired-goal-review-1',
+    handler: 'workflow.robot-goal-review',
     state: 'queued',
     input: {},
   } as any
@@ -83,7 +88,8 @@ test('robot autonomy activity follows the canonical correlated work chain', () =
     state: 'queued',
     input: {},
   } as any
-  assert.equal(isRobotAutonomyWorkItem(child), true)
+  assert.equal(isRobotAutonomyWorkItem(retiredStatus), false)
+  assert.equal(isRobotAutonomyWorkItem(retiredGoalReview), false)
   assert.equal(isRobotAutonomyWorkItem(controller), true)
   assert.equal(isRobotAutonomyWorkItem(selectedAgent), true)
   assert.equal(isRobotAutonomyWorkItem(observation), true)
@@ -229,28 +235,29 @@ test('shared environment workflow retains autonomous intention routing while mid
     path.join(ROOT, 'etc/cognitive-graphs', 'environment-mode.json'),
     'utf8',
   ))
-  const taskContext = shared.nodes.find((node: any) => node.id === '3')
-  assert.match(taskContext.data.properties.autonomySystemPrompt, /internally authored planner intention/)
-  assert.ok(shared.nodes.some((node: any) => node.data.nodeType === 'robot_operator_input'))
-  assert.ok(shared.nodes.some((node: any) => node.data.nodeType === 'user_input'))
+  const turnInput = shared.nodes.find((node: any) => node.id === 'turn-input')
+  assert.equal(turnInput?.data?.nodeType, 'environment_event_request')
+  const loopInit = shared.nodes.find((node: any) => node.id === 'loop-context-init')
+  assert.equal(loopInit?.data?.nodeType, 'environment_context_builder')
+  assert.equal(loopInit?.data?.properties?.purpose, 'tool_loop')
+  assert.ok(shared.nodes.some((node: any) => node.data.nodeType === 'embodied_tool_dispatch'))
+  assert.ok(shared.nodes.some((node: any) => node.data.nodeType === 'embodied_tool_wait'))
   for (const retired of [
     'boredom-autonomy-mode.json',
     'boredom-observer-mode.json',
     'boredom-movement-mode.json',
     'boredom-reflection-mode.json',
+    'robot-status-mode.json',
+    'robot-goal-review-mode.json',
   ]) {
     assert.equal(fs.existsSync(path.join(ROOT, 'etc/cognitive-graphs', retired)), false)
   }
 })
 
-test('Robot Operator owns scheduling while Controller, Robot Status, and Goal Review own finite graph work', () => {
+test('Robot Operator owns scheduling while Controller owns finite trigger work and retired workflows stay unregistered', () => {
   assert.equal(AGENT_CATALOG_DEFINITIONS['robot-autonomy-controller'].lifecycle, 'workflow')
   assert.equal(AGENT_CATALOG_DEFINITIONS['robot-autonomy-controller'].handler, 'workflow.robot-autonomy-controller')
-  assert.equal(AGENT_CATALOG_DEFINITIONS['robot-status'].lifecycle, 'workflow')
-  assert.equal(AGENT_CATALOG_DEFINITIONS['robot-status'].handler, 'workflow.robot-status')
-  assert.equal(AGENT_CATALOG_DEFINITIONS['robot-goal-review'].lifecycle, 'workflow')
-  assert.equal(AGENT_CATALOG_DEFINITIONS['robot-goal-review'].handler, 'workflow.robot-goal-review')
-  for (const retired of ['boredom-observer', 'boredom-movement', 'boredom-reflection']) {
+  for (const retired of ['robot-status', 'robot-goal-review', 'boredom-observer', 'boredom-movement', 'boredom-reflection']) {
     assert.equal(retired in AGENT_CATALOG_DEFINITIONS, false)
   }
   assert.equal(AGENT_CATALOG_DEFINITIONS['robot-operator'].lifecycle, 'service')
@@ -258,15 +265,15 @@ test('Robot Operator owns scheduling while Controller, Robot Status, and Goal Re
 
   const agents = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc', 'agents.json'), 'utf8'))
   const services = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc', 'services.json'), 'utf8'))
-  assert.equal(agents.agents['robot-status'].enabled, true)
-  assert.equal(isRobotStatusEnabled(), true)
-  assert.equal(agents.agents['robot-goal-review'].enabled, true)
-  for (const retired of ['boredom-observer', 'boredom-movement', 'boredom-reflection']) {
+  for (const retired of ['robot-status', 'robot-goal-review', 'boredom-observer', 'boredom-movement', 'boredom-reflection']) {
     assert.equal(retired in agents.agents, false)
   }
   assert.equal(services.services['robot-operator'].startOnSystemBoot, true)
   const catalog = getAgentCatalogSnapshot()
-  for (const child of ['robot-autonomy-controller', 'robot-status', 'robot-goal-review']) {
+  for (const retired of ['robot-status', 'robot-goal-review']) {
+    assert.equal(catalog.agents.some(agent => agent.id === retired), false)
+  }
+  for (const child of ['robot-autonomy-controller']) {
     const catalogItem = catalog.agents.find(agent => agent.id === child)
     assert.equal(catalogItem?.owner, 'robot-operator')
     assert.equal(catalogItem?.triggerRegistered, false)
@@ -305,9 +312,9 @@ test('Robot Operator owns scheduling while Controller, Robot Status, and Goal Re
   ).variables
   assert.equal(variables.some(variable => variable.key === 'maxCycleSteps'), false)
   assert.equal(variables.some(variable => variable.key === 'graph'), false)
-  assert.equal(variables.find(variable => variable.key === 'robotStatusGraph')?.value, 'robot-status')
+  assert.equal(variables.some(variable => variable.key === 'robotStatusGraph'), false)
   assert.equal(variables.find(variable => variable.key === 'robotAutonomyControllerGraph')?.value, 'robot-autonomy-controller')
-  assert.equal(variables.find(variable => variable.key === 'robotGoalReviewGraph')?.value, 'robot-goal-review')
+  assert.equal(variables.some(variable => variable.key === 'robotGoalReviewGraph'), false)
   assert.equal(variables.some(variable => variable.key === 'boredomObserverGraph'), false)
   assert.equal(variables.some(variable => variable.key === 'boredomMovementGraph'), false)
   assert.equal(variables.some(variable => variable.key === 'boredomReflectionGraph'), false)
@@ -315,36 +322,30 @@ test('Robot Operator owns scheduling while Controller, Robot Status, and Goal Re
   assert.equal(variables.find(variable => variable.key === 'environmentGraph')?.value, 'environment')
   const config = loadRobotOperatorConfig()
   assert.equal('maxCycleSteps' in config, false)
-  assert.equal(config.robotStatusGraph, 'robot-status')
+  assert.equal(Object.hasOwn(config, 'robotStatusGraph'), false)
   assert.equal(config.robotAutonomyControllerGraph, 'robot-autonomy-controller')
-  assert.equal(config.robotGoalReviewGraph, 'robot-goal-review')
+  assert.equal(Object.hasOwn(config, 'robotGoalReviewGraph'), false)
   assert.equal(Object.hasOwn(config, 'boredomObserverGraph'), false)
   assert.equal(Object.hasOwn(config, 'autonomyGraph'), false)
   assert.equal(config.environmentGraph, 'environment')
-  assert.equal(robotOperatorChildGraph(config, 'robot-status'), 'robot-status')
   assert.equal(robotOperatorChildGraph(config, 'robot-autonomy-controller'), 'robot-autonomy-controller')
-  assert.equal(robotOperatorChildGraph(config, 'robot-goal-review'), 'robot-goal-review')
 
   const engine = fs.readFileSync(path.join(ROOT, 'packages/core/src/queue/execution-engine.ts'), 'utf8')
   const observerHandler = fs.readFileSync(path.join(ROOT, 'packages/core/src/queue/robot-autonomy-trigger-handler.ts'), 'utf8')
   const controller = fs.readFileSync(path.join(ROOT, 'brain/agents/active-operator/core.ts'), 'utf8')
   assert.equal(fs.existsSync(path.join(ROOT, 'packages/core/src/queue/boredom-movement-handler.ts')), false)
-  assert.match(engine, /workflow\.robot-status/)
-  assert.match(engine, /workflow\.robot-goal-review/)
-  assert.doesNotMatch(engine, /workflow\.boredom-/)
-  assert.doesNotMatch(observerHandler, /hasActiveRobotAutonomyCycle/)
-  assert.match(observerHandler, /const observation = session\.latestObservation/)
+  assert.match(engine, /workflow\.robot-autonomy-controller/)
+  assert.doesNotMatch(engine, /workflow\.robot-status|workflow\.robot-goal-review|workflow\.boredom-/)
+  assert.doesNotMatch(observerHandler, /hasActiveRobotAutonomyCycle|executeRobotStatusGraph|robot-status|robot-goal-review/)
   assert.doesNotMatch(observerHandler, /actions\.filter\(/)
-  assert.match(observerHandler, /graph: robotOperatorChildGraph\(config, agentId\)/)
+  assert.match(observerHandler, /robotOperatorChildGraph\(config, agentId\)/)
   assert.doesNotMatch(observerHandler, /enqueueEnvironmentAction|type: 'captureImage'/)
-  assert.match(observerHandler, /triggerSource: 'autonomy'/)
   assert.match(observerHandler, /runGraph\(\{/)
-  assert.match(observerHandler, /environmentObservation: observation, environmentObservationCurrent: false/)
   assert.doesNotMatch(observerHandler, /enqueueEnvironmentObservation|enqueueRobotOperatorEnvironment/)
   assert.doesNotMatch(observerHandler, /type: 'robotCommand'|chooseBoredomMovementCommand/)
   assert.match(controller, /isSleepRuntimeActive\(\)/)
-  assert.match(controller, /getQueueStateDir\(\)/)
-  assert.match(controller, /(?:fs\.watch|watchDirectory)\(getQueueStateDir\(\)/)
+  assert.doesNotMatch(controller, /(?:fs\.watch|watchDirectory)\(getQueueStateDir\(\)/)
+  assert.match(controller, /eventBus\.subscribe/)
   assert.match(controller, /\$\{SERVICE_ID\}:assessment:/)
   assert.match(controller, /execution.stimulusAgent === CONTROLLER/)
   assert.doesNotMatch(controller, /cooldownMs|lastFullCycleCompletedAt|robotOperatorFullDueAt|FULL_IDLE_CONFIRMATIONS|cycle-settling/)
@@ -355,9 +356,12 @@ test('Robot Operator owns scheduling while Controller, Robot Status, and Goal Re
 test('structured captureImage remains available and capability gated', async () => {
   const allowed = environmentSendActionNode.properties?.allowedActions as string[]
   assert.equal(allowed.includes('captureImage'), true)
-  const graph = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc', 'cognitive-graphs', 'environment-mode.json'), 'utf8'))
-  assert.equal(graph.nodes.filter((node: any) => node.data?.nodeType === 'environment_active_task').length, 1)
-  assert.equal(graph.nodes.some((node: any) => node.data?.nodeType === 'boredom_movement'), false)
+  const envGraph = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc', 'cognitive-graphs', 'environment-mode.json'), 'utf8'))
+  const activeTaskGraph = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc', 'cognitive-graphs', 'robot-active-task-mode.json'), 'utf8'))
+  assert.equal(activeTaskGraph.nodes.filter((node: any) => node.data?.nodeType === 'environment_active_task_step').length, 1)
+  assert.equal(activeTaskGraph.nodes.filter((node: any) => node.data?.nodeType === 'environment_active_task_wait').length, 1)
+  assert.equal(envGraph.nodes.filter((node: any) => node.data?.nodeType === 'embodied_tool_dispatch').length, 1)
+  assert.equal(envGraph.nodes.some((node: any) => node.data?.nodeType === 'boredom_movement'), false)
 
   const parsed = await environmentActionParserNode.execute({
     response: JSON.stringify({
@@ -434,9 +438,8 @@ test('Active Operator dashboard exposes Robot Operator children without private 
   const dashboard = fs.readFileSync(path.join(ROOT, 'apps/site/src/components/ActiveOperatorDashboard.svelte'), 'utf8')
   const statusHandler = fs.readFileSync(path.join(ROOT, 'packages/core/src/api/handlers/active-operator.ts'), 'utf8')
   const reflectionCard = fs.readFileSync(path.join(ROOT, 'apps/site/src/components/chat/cards/ReflectionCard.svelte'), 'utf8')
-  for (const child of ['robot-autonomy-controller', 'robot-status', 'robot-goal-review']) {
-    assert.match(dashboard, new RegExp(child))
-  }
+  assert.match(dashboard, /robot-autonomy-controller/)
+  assert.doesNotMatch(dashboard, /robot-status|robot-goal-review/)
   assert.match(reflectionCard, /robot-autonomy-controller/)
   assert.match(dashboard, /Active Operator/)
   assert.match(dashboard, /activationPoints/)

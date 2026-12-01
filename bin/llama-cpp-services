@@ -20,7 +20,11 @@ def option(arguments, name, default=None):
     for index, argument in enumerate(arguments):
         key, separator, value = argument.partition('=')
         if key == name:
-            return value if separator else arguments[index + 1]
+            if separator:
+                return value
+            if index + 1 >= len(arguments):
+                raise ValueError(f'{name} requires a value')
+            return arguments[index + 1]
     return default
 
 

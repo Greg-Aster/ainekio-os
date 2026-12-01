@@ -1,8 +1,30 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
-import { deliverTTSOutput } from './tts.node.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after, mock } from 'node:test';
 import type { TTSQueueItem } from '../../tts/delivery-queue.js';
-import { normalizeRobotSpeechText } from '../../tts/robot-speech.js';
+
+const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-tts-routing-'));
+process.env.METAHUMAN_ROOT = isolatedRoot;
+process.env.MH_ENVIRONMENT_SPEECH_SPOOL = path.join(isolatedRoot, 'speech');
+
+const { eventBus } = await import('../../infrastructure/event-bus/client.js');
+eventBus.disconnect();
+const { deliverTTSOutput, TTSNode } = await import('./tts.node.js');
+const { normalizeRobotSpeechText, prepareRobotSpeechChunks } = await import('../../tts/robot-speech.js');
+const { KokoroService } = await import('../../tts/providers/kokoro-service.js');
+const { getProfilePaths } = await import('../../path-builder.js');
+const {
+  recordEnvironmentObservation,
+  resolveEnvironmentSessionId,
+  setEnvironmentBridgeEnabled,
+} = await import('../../environment-interface/store.js');
+
+after(() => {
+  eventBus.disconnect();
+  fs.rmSync(isolatedRoot, { recursive: true, force: true });
+});
 
 const request = {
   username: 'test-user',
@@ -193,6 +215,7 @@ test('a reflection stages speech through the same durable owner as conversation'
   assert.equal(effects.length, 1);
   assert.equal(effects[0].kind, 'coordinator_work');
   assert.equal(effects[0].payload.handler, 'tts.robot-speech');
+  assert.equal(effects[0].payload.input.mode, 'inner');
   assert.equal(effects[0].payload.input.sessionId, 'origin-body');
   assert.equal(effects[0].payload.input.text, request.text);
   assert.equal(effects[0].payload.input.requestId, 'reflection-tts');
@@ -213,5 +236,210 @@ test('server-owned robot speech strips non-speakable model formatting', () => {
   assert.equal(
     normalizeRobotSpeechText('<think>hidden</think> **Hello** [friend](https://example.com).'),
     'Hello friend.',
+  );
+});
+
+test('Web Chat sessionId resolves to connected Environment Bridge speaker session in deliverTTSOutput and prepareRobotSpeechChunks', async () => {
+  const now = new Date().toISOString();
+  setEnvironmentBridgeEnabled(true);
+  recordEnvironmentObservation({
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId: 'ainekio-01',
+    timestamp: now,
+    capabilities: { actions: ['speak', 'sendText'] },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-v2', speakerReady: true },
+    },
+  });
+
+  const webChatSessionId = '1788301024970-qpj1h3';
+  const effects: any[] = [];
+  const execution = {
+    occurrenceId: 'web-chat-tts',
+    dispatch: (effect: unknown) => {
+      effects.push(effect);
+      return { effectId: 'web-chat-delivery' };
+    },
+  } as NonNullable<Parameters<typeof deliverTTSOutput>[0]['execution']>;
+
+  const durableResult = await deliverTTSOutput({
+    ...request,
+    mode: 'conversation',
+    sessionId: webChatSessionId,
+    execution,
+  }, {
+    getSettings: () => ({ provider: 'kokoro', outputTarget: 'robot', speechDisabled: false }),
+    queue: () => { throw new Error('Must not enqueue browser playback'); },
+    renderRobot: async () => { throw new Error('Durable work must own rendering'); },
+  });
+  assert.deepEqual(durableResult, { accepted: true, route: 'robot', deliveryId: 'web-chat-delivery' });
+  assert.equal(effects[0].payload.input.sessionId, 'ainekio-01');
+  assert.equal(effects[0].payload.input.mode, 'conversation');
+
+  let directSessionId: string | undefined;
+  const directResult = await deliverTTSOutput({
+    ...request,
+    sessionId: 'conv-1788301024970-abc123',
+  }, {
+    getSettings: () => ({ provider: 'kokoro', outputTarget: 'robot', speechDisabled: false }),
+    queue: () => { throw new Error('Must not enqueue browser playback'); },
+    renderRobot: async (options) => {
+      directSessionId = options.sessionId;
+      return { actionId: 'direct-speech-1', requestId: options.requestId, totalChunks: 1 };
+    },
+  });
+  assert.equal(directResult.accepted, true);
+  assert.equal(directSessionId, 'ainekio-01');
+
+  const voiceConfigPath = getProfilePaths('test-user').voiceConfig;
+  fs.mkdirSync(path.dirname(voiceConfigPath), { recursive: true });
+  fs.writeFileSync(voiceConfigPath, JSON.stringify({
+    tts: {
+      provider: 'kokoro',
+      outputTarget: 'robot',
+      speechDisabled: false,
+      kokoro: { langCode: 'a', voice: 'af_heart', speed: 1, autoFallbackToPiper: false },
+    },
+    cache: { enabled: false, directory: path.join(isolatedRoot, 'cache') },
+  }));
+
+  const wav = Buffer.alloc(44 + 4800);
+  wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(24_000, 24); wav.writeUInt32LE(48_000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write('data', 36); wav.writeUInt32LE(wav.length - 44, 40);
+
+  const synthesis = mock.method(KokoroService.prototype, 'synthesizeStream', async function* () {
+    yield { index: 0, total: 1, text: 'Good morning!', audio: wav, isFinal: true, synthesisMs: 0, cacheHit: false };
+  });
+  try {
+    const chunks = [];
+    for await (const prepared of prepareRobotSpeechChunks({
+      username: 'test-user',
+      text: 'Good morning!',
+      requestId: 'web-chat-req',
+      mode: 'conversation',
+      sessionId: webChatSessionId,
+    })) {
+      chunks.push(prepared);
+    }
+    assert.equal(chunks.length, 1);
+    assert.equal(chunks[0]!.action.sessionId, 'ainekio-01');
+    assert.equal(chunks[0]!.action.metadata?.speechMode, 'conversation');
+  } finally {
+    synthesis.mock.restore();
+  }
+});
+
+test('Kokoro AbortError rethrows directly without triggering Piper fallback', async () => {
+  const { PiperService } = await import('../../tts/providers/piper-service.js');
+
+  let piperCalled = false;
+  const cacheConfig = { enabled: false, directory: path.join(isolatedRoot, 'cache'), maxSizeMB: 10 };
+  const piper = new PiperService(
+    {
+      binary: '/nonexistent/piper',
+      model: '/nonexistent/model.onnx',
+      config: '/nonexistent/model.onnx.json',
+      speakingRate: 1,
+      outputFormat: 'wav',
+    },
+    cacheConfig,
+  );
+  const piperSpy = mock.method(piper, 'synthesize', async () => {
+    piperCalled = true;
+    return Buffer.alloc(44);
+  });
+
+  const kokoro = new KokoroService(
+    {
+      langCode: 'a',
+      voice: 'af_heart',
+      speed: 1,
+      outputFormat: 'wav',
+      useCustomVoicepack: false,
+      customVoicepackPath: '',
+      autoFallbackToPiper: true,
+    },
+    cacheConfig,
+    piper,
+  );
+
+  const originalFetch = globalThis.fetch;
+  const controller = new AbortController();
+  controller.abort(new DOMException('TTS generation aborted', 'AbortError'));
+  globalThis.fetch = async () => {
+    throw new DOMException('TTS generation aborted', 'AbortError');
+  };
+  try {
+    await assert.rejects(
+      () => kokoro.synthesize('Thinking aloud.', { signal: controller.signal, requestId: 'abort-test-1' }),
+      { name: 'AbortError' },
+    );
+    assert.equal(piperCalled, false, 'Aborted Kokoro synthesis must never fall back to Piper');
+  } finally {
+    globalThis.fetch = originalFetch;
+    piperSpy.mock.restore();
+  }
+});
+
+test('deliverTTSOutput forwards mode and signal to renderRobot', async () => {
+  const controller = new AbortController();
+  let receivedMode: string | undefined;
+  let receivedSignal: AbortSignal | undefined;
+  const result = await deliverTTSOutput({
+    ...request,
+    mode: 'inner',
+    signal: controller.signal,
+  }, {
+    getSettings: () => ({ provider: 'kokoro', outputTarget: 'robot', speechDisabled: false }),
+    renderRobot: async (options) => {
+      receivedMode = options.mode;
+      receivedSignal = options.signal;
+      return { actionId: 'robot-inner-1', requestId: options.requestId, totalChunks: 1 };
+    },
+  });
+  assert.equal(result.accepted, true);
+  assert.equal(receivedMode, 'inner');
+  assert.equal(receivedSignal, controller.signal);
+});
+
+test('TTSNode rejects guest users, reports true queued booleans, and does not fall back to generic text when conversation was rejected', async () => {
+  const guestResult = await TTSNode.execute({ conversation: 'Hello' }, { username: 'guest' }, {});
+  assert.equal(guestResult.queued, false);
+
+  // Configure speechDisabled: true so conversation delivery is rejected
+  const voiceConfigPath = getProfilePaths('reject-user').voiceConfig;
+  fs.mkdirSync(path.dirname(voiceConfigPath), { recursive: true });
+  fs.writeFileSync(voiceConfigPath, JSON.stringify({
+    tts: { provider: 'kokoro', outputTarget: 'local', speechDisabled: true },
+  }));
+
+  const rejected = await TTSNode.execute(
+    { conversation: 'Primary reply.', text: 'Fallback text.' },
+    { username: 'reject-user' },
+    {},
+  );
+  assert.equal(rejected.queued, false);
+  assert.equal(rejected.conversationQueued, false);
+  assert.equal(rejected.innerQueued, false);
+  assert.equal(rejected.text, '');
+});
+
+test('resolveEnvironmentSessionId rejects stale disconnected sessions when requireConnected is true', () => {
+  const staleTimestamp = new Date(Date.now() - 120_000).toISOString();
+  recordEnvironmentObservation({
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId: 'stale-robot-session',
+    timestamp: staleTimestamp,
+    capabilities: { actions: ['speak'] },
+    state: { adapterConnected: false },
+  });
+  assert.equal(
+    resolveEnvironmentSessionId('stale-robot-session', { fallbackToConnected: false, requireConnected: true }),
+    '',
   );
 });

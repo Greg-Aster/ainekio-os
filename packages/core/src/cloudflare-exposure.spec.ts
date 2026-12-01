@@ -8,6 +8,7 @@ import { once } from 'node:events'
 import {
   activateTunnelExposure,
   deactivateTunnelExposure,
+  parseTunnelEndpoint,
 } from './cloudflare-exposure.js'
 
 const EXPOSURE_KEYS = [
@@ -16,6 +17,8 @@ const EXPOSURE_KEYS = [
   'MH_EXPOSURE_SOURCE',
   'MH_ALLOWED_HOSTS',
   'MH_ALLOWED_ORIGINS',
+  'MH_TUNNEL_ADDED_HOSTS',
+  'MH_TUNNEL_ADDED_ORIGINS',
 ] as const
 
 const original = Object.fromEntries(EXPOSURE_KEYS.map(key => [key, process.env[key]]))
@@ -73,19 +76,66 @@ try {
   const deactivated = deactivateTunnelExposure()
   assert.equal(deactivated.mode, 'local')
   assert.equal(deactivated.source, null)
+  assert.equal(process.env.MH_ALLOWED_HOSTS, undefined)
+  assert.equal(process.env.MH_ALLOWED_ORIGINS, undefined)
 
+  // Explicit unrestricted shared LAN mode must not be narrowed to only the tunnel host
   resetEnvironment()
   process.env.MH_EXPOSURE_MODE = 'shared'
   process.env.HOST = '0.0.0.0'
   activateTunnelExposure('mh.example.com')
+  assert.equal(process.env.MH_ALLOWED_HOSTS, undefined)
+  assert.equal(process.env.MH_ALLOWED_ORIGINS, undefined)
   deactivateTunnelExposure()
   assert.equal(process.env.MH_EXPOSURE_MODE, 'shared')
   assert.equal(process.env.HOST, '0.0.0.0')
 
-  assert.throws(
-    () => activateTunnelExposure('https://mh.example.com/not-allowed'),
-    /Invalid Cloudflare tunnel hostname/,
-  )
+  // Pre-existing user hosts/origins are preserved when tunnel deactivates
+  resetEnvironment()
+  process.env.MH_EXPOSURE_MODE = 'shared'
+  process.env.MH_ALLOWED_HOSTS = 'lan.example.com'
+  process.env.MH_ALLOWED_ORIGINS = 'https://lan.example.com'
+  activateTunnelExposure('https://mh.example.com/')
+  assert.equal(process.env.MH_ALLOWED_HOSTS, 'lan.example.com,mh.example.com')
+  assert.equal(process.env.MH_ALLOWED_ORIGINS, 'https://lan.example.com,https://mh.example.com')
+  deactivateTunnelExposure()
+  assert.equal(process.env.MH_EXPOSURE_MODE, 'shared')
+  assert.equal(process.env.MH_ALLOWED_HOSTS, 'lan.example.com')
+  assert.equal(process.env.MH_ALLOWED_ORIGINS, 'https://lan.example.com')
+
+  // Boot-script tunnel entries tracked via MH_TUNNEL_ADDED_* are cleaned on deactivate
+  resetEnvironment()
+  process.env.MH_EXPOSURE_MODE = 'shared'
+  process.env.MH_EXPOSURE_SOURCE = 'cloudflare-tunnel'
+  process.env.MH_ALLOWED_HOSTS = 'user.example.com,mh.example.com'
+  process.env.MH_ALLOWED_ORIGINS = 'https://user.example.com,https://mh.example.com'
+  process.env.MH_TUNNEL_ADDED_HOSTS = 'mh.example.com'
+  process.env.MH_TUNNEL_ADDED_ORIGINS = 'https://mh.example.com'
+  deactivateTunnelExposure()
+  assert.equal(process.env.MH_EXPOSURE_MODE, 'local')
+  assert.equal(process.env.MH_EXPOSURE_SOURCE, undefined)
+  assert.equal(process.env.MH_ALLOWED_HOSTS, 'user.example.com')
+  assert.equal(process.env.MH_ALLOWED_ORIGINS, 'https://user.example.com')
+  assert.equal(process.env.MH_TUNNEL_ADDED_HOSTS, undefined)
+  assert.equal(process.env.MH_TUNNEL_ADDED_ORIGINS, undefined)
+
+  assert.deepEqual(parseTunnelEndpoint('https://MH.EXAMPLE.COM/'), {
+    hostname: 'mh.example.com',
+    origin: 'https://mh.example.com',
+  })
+
+  for (const invalid of [
+    'https://mh.example.com/not-allowed',
+    'http://mh.example.com',
+    '-evil.example.com',
+    'mh.example.com evil',
+    'https://user:pass@mh.example.com',
+  ]) {
+    assert.throws(
+      () => activateTunnelExposure(invalid),
+      /Invalid Cloudflare tunnel hostname/,
+    )
+  }
 
   console.log('cloudflare exposure contract passed')
 } finally {

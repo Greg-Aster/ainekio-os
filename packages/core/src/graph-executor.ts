@@ -14,13 +14,23 @@ import {
 } from './cognitive-graph-schema.js';
 import { createLogger } from './logger.js';
 import { eventBus, EventTypes, generateRequestId } from './infrastructure/event-bus/index.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { systemPaths } from './path-builder.js';
 import { getNode, getNodeExecutor, materializeNodeProperties } from './nodes/index.js';
 import { NodeInputValidationError, type ModelOutputFeedback } from './nodes/types.js';
 import { Annotation, Command, END, START, StateGraph, interrupt, isGraphInterrupt } from '@langchain/langgraph';
-import { ExecutionCheckpointer } from './durable-execution/checkpointer.js';
+import {
+  BaseCheckpointSaver,
+  type ChannelVersions,
+  type Checkpoint,
+  type CheckpointListOptions,
+  type CheckpointMetadata,
+  type CheckpointTuple,
+  type PendingWrite,
+} from '@langchain/langgraph-checkpoint';
+import { ExecutionCheckpointer, type CheckpointConfig } from './durable-execution/checkpointer.js';
 import { contentHash } from './durable-execution/store.js';
 import { executionAbortError, executionDefinition, graphContextSnapshot, resolveExecutionGraph, type DurableGraphOptions, type GraphNodeExecution } from './durable-execution/graph-contract.js';
 import type { CheckpointTransition, DispatchIntent } from './durable-execution/types.js';
@@ -562,18 +572,22 @@ function getLoopNodes(loopSourceId: string, graph: SvelteFlowGraph, backEdges: S
   return Array.from(loopBody);
 }
 
+function isPerIterationEdge(edge: SvelteFlowEdge): boolean {
+  return (edge.data as { perIteration?: boolean } | undefined)?.perIteration === true;
+}
+
 /**
- * Get nodes downstream of a loop source via non-loop edges (the output path).
- * These nodes receive data when the loop exits
+ * Get nodes downstream of a loop source via non-loop, non-perIteration edges (the output path).
+ * These nodes receive data when the loop exits.
  */
 function getOutputPathNodes(loopSourceId: string, graph: SvelteFlowGraph, backEdges: Set<string>): string[] {
   const outputTargets: string[] = [];
 
-  // Find all non-loop edges from this source (these are output paths).
+  // Find all non-loop, non-perIteration edges from this source (these are post-loop output paths).
   graph.edges.forEach(edge => {
     if (edge.source === loopSourceId) {
       const edgeKey = getEdgeKey(edge);
-      if (!backEdges.has(edgeKey)) {
+      if (!backEdges.has(edgeKey) && !isPerIterationEdge(edge)) {
         outputTargets.push(edge.target);
       }
     }
@@ -607,20 +621,71 @@ function getOutputPathNodes(loopSourceId: string, graph: SvelteFlowGraph, backEd
   return Array.from(outputPath);
 }
 
+/**
+ * Get leaf/isolated side-effect nodes attached to a loop source via `edge.data.perIteration === true`
+ * that do not flow into terminal post-loop output nodes or re-enter the loop body.
+ */
+function getPerIterationNodes(
+  loopSourceId: string,
+  graph: SvelteFlowGraph,
+  backEdges: Set<string>,
+  loopNodes: readonly string[],
+  outputPathNodes: readonly string[],
+): string[] {
+  const perIterTargets: string[] = [];
+  graph.edges.forEach(edge => {
+    if (edge.source === loopSourceId && !backEdges.has(getEdgeKey(edge)) && isPerIterationEdge(edge)) {
+      perIterTargets.push(edge.target);
+    }
+  });
+  if (perIterTargets.length === 0) return [];
+
+  const forbidden = new Set<string>([loopSourceId, ...loopNodes, ...outputPathNodes]);
+  const perIterSet = new Set<string>();
+
+  for (const target of perIterTargets) {
+    if (forbidden.has(target)) continue;
+    const subgraph = new Set<string>();
+    const queue = [target];
+    let touchesForbidden = false;
+    while (queue.length > 0) {
+      const nodeId = queue.shift()!;
+      if (forbidden.has(nodeId)) {
+        touchesForbidden = true;
+        break;
+      }
+      if (subgraph.has(nodeId)) continue;
+      subgraph.add(nodeId);
+      graph.edges.forEach(edge => {
+        if (edge.source === nodeId && !backEdges.has(getEdgeKey(edge))) {
+          queue.push(edge.target);
+        }
+      });
+    }
+    if (!touchesForbidden) {
+      subgraph.forEach(id => perIterSet.add(id));
+    }
+  }
+
+  return Array.from(perIterSet);
+}
+
 /** @internal Pure queue helper exported for loop-scheduling regression tests. */
 export function scheduleLoopIteration(
   executionQueue: string[],
   sortedLoopNodes: string[],
   outputPathNodes: string[],
   loopSourceId: string,
+  sortedPerIterationNodes: string[] = [],
 ): string[] {
   const deferredNodeSet = new Set([
+    ...sortedPerIterationNodes,
     ...sortedLoopNodes,
     ...outputPathNodes,
     loopSourceId,
   ]);
   const remainingQueue = executionQueue.filter(id => !deferredNodeSet.has(id));
-  return [...sortedLoopNodes, loopSourceId, ...remainingQueue];
+  return [...sortedPerIterationNodes, ...sortedLoopNodes, loopSourceId, ...remainingQueue];
 }
 
 /** @internal Pure queue helper exported for loop-scheduling regression tests. */
@@ -631,6 +696,469 @@ export function scheduleAcceptedOutput(
   const outputPathSet = new Set(sortedOutputPathNodes);
   const remainingQueue = executionQueue.filter(id => !outputPathSet.has(id));
   return [...sortedOutputPathNodes, ...remainingQueue];
+}
+
+interface NodeEntriesDelta {
+  __mhNodeEntriesDelta: true;
+  upsert?: Array<[string, NodeExecutionState]>;
+  remove?: string[];
+}
+
+type NodeEntriesUpdate = Array<[string, NodeExecutionState]> | NodeEntriesDelta;
+
+function applyNodeEntriesUpdate(
+  current: Array<[string, NodeExecutionState]> | undefined,
+  update: NodeEntriesUpdate,
+): Array<[string, NodeExecutionState]> {
+  if (Array.isArray(update)) return update;
+  const map = new Map<string, NodeExecutionState>(current ?? []);
+  if (update.remove) {
+    for (const id of update.remove) map.delete(id);
+  }
+  if (update.upsert) {
+    for (const [id, state] of update.upsert) map.set(id, state);
+  }
+  return [...map];
+}
+
+const Schedule = Annotation.Root({
+  queue: Annotation<string[]>(),
+  counts: Annotation<Record<string, number>>(),
+  nodeEntries: Annotation<Array<[string, NodeExecutionState]>, NodeEntriesUpdate>({
+    reducer: applyNodeEntriesUpdate,
+    default: () => [],
+  }),
+  modelFeedback: Annotation<Record<string, ModelOutputFeedback>>(),
+  contextSnapshot: Annotation<Record<string, any>>(),
+  executionTransition: Annotation<CheckpointTransition | undefined>(),
+  startedAt: Annotation<number>(),
+});
+
+interface GraphInvocationContext {
+  graph: SvelteFlowGraph;
+  contextData: Record<string, any>;
+  eventHandler?: ExecutionEventHandler;
+  signal?: AbortSignal;
+  durable?: DurableGraphOptions;
+  readExecution?: GraphNodeExecution;
+  executionState: Map<string, NodeExecutionState>;
+  graphState: GraphExecutionState;
+  requestId: string;
+  topology: CachedGraphTopology;
+  checkpointer?: ExecutionCheckpointer;
+  correctionError?: NodeInputValidationError;
+}
+
+const invocationStorage = new AsyncLocalStorage<GraphInvocationContext>();
+
+class DelegatingCheckpointer extends BaseCheckpointSaver {
+  private active(): ExecutionCheckpointer {
+    const current = invocationStorage.getStore()?.checkpointer;
+    if (!current) throw new Error('Durable graph checkpointer invoked outside an active graph execution');
+    return current;
+  }
+
+  override getTuple(config: CheckpointConfig): Promise<CheckpointTuple | undefined> {
+    return this.active().getTuple(config);
+  }
+
+  override list(config: CheckpointConfig, options?: CheckpointListOptions): AsyncGenerator<CheckpointTuple> {
+    return this.active().list(config, options);
+  }
+
+  override put(
+    config: CheckpointConfig,
+    checkpoint: Checkpoint,
+    metadata: CheckpointMetadata,
+    _newVersions: ChannelVersions,
+  ): Promise<CheckpointConfig> {
+    return this.active().put(config, checkpoint, metadata);
+  }
+
+  override putWrites(config: CheckpointConfig, writes: PendingWrite[], taskId: string): Promise<void> {
+    return this.active().putWrites(config, writes, taskId);
+  }
+
+  override deleteThread(threadId: string): Promise<void> {
+    return this.active().deleteThread(threadId);
+  }
+
+  override getNextVersion(current: number | undefined): number {
+    return this.active().getNextVersion(current);
+  }
+}
+
+const sharedDelegatingCheckpointer = new DelegatingCheckpointer();
+
+function buildScheduleGraph() {
+  return new StateGraph(Schedule).addNode('execute', async (schedule, runtimeConfig) => {
+    const invocation = invocationStorage.getStore();
+    if (!invocation) throw new Error('Graph schedule node invoked outside an active graph execution');
+    const {
+      graph, contextData, eventHandler, signal, durable, readExecution,
+      executionState, graphState, requestId, topology,
+    } = invocation;
+    const { executionOrder, outgoingLoopEdgesByNode, loopNodesBySource, outputPathNodesBySource, perIterationNodesBySource } = topology;
+    const maxLoopIterations = graph.scheduler.maxLoopIterations;
+
+    signal?.throwIfAborted();
+    // The preceding synchronous checkpoint saved the rejected output and its
+    // correction position. Return this attempt's error to the Work Coordinator;
+    // its next invocation resumes that position under the existing retry policy.
+    if (invocation.correctionError) throw invocation.correctionError;
+    if (durable) {
+      durable.store.assertLease(durable.lease);
+      if (durable.store.get(durable.lease.executionId).cancelledAt !== null) throw new DOMException('Graph execution cancelled', 'AbortError');
+    }
+    const executionQueue = [...schedule.queue];
+    const executedCount = new Map(Object.entries(schedule.counts));
+    const modelFeedback = { ...schedule.modelFeedback };
+    executionState.clear();
+    schedule.nodeEntries.forEach(([id, state]) => executionState.set(id, state));
+    const upsertedIds = new Set<string>();
+    const removedIds = new Set<string>();
+    let selected: { node: SvelteFlowGraph['nodes'][number]; inputs: Record<string, any> } | undefined;
+    // Inactive branches perform no node work. Carry their visible skipped
+    // state into the next executed node's checkpoint instead of creating a
+    // LangGraph execution/write/checkpoint cycle for each inactive node.
+    while (executionQueue.length) {
+      signal?.throwIfAborted();
+      const nodeId = executionQueue.shift()!;
+      const node = graph.nodes.find(n => n.id === nodeId);
+      if (!node) throw new Error(`Node ${nodeId} not found in graph`);
+      graphState.currentNodeId = nodeId;
+      const readiness = getNodeReadiness(node, graph, executionState);
+      if (!node.data.muted && readiness.ready) {
+        selected = { node, inputs: readiness.inputs };
+        break;
+      }
+      skipNode(
+        node,
+        executionState,
+        readiness.inputs,
+        node.data.muted ? 'Muted by graph configuration' : readiness.reason || 'Node was not activated',
+        eventHandler,
+      );
+      upsertedIds.add(node.id);
+    }
+    const buildDelta = (): NodeEntriesDelta => ({
+      __mhNodeEntriesDelta: true,
+      ...(upsertedIds.size > 0
+        ? { upsert: [...upsertedIds].filter(id => !removedIds.has(id) && executionState.has(id)).map(id => [id, executionState.get(id)!] as [string, NodeExecutionState]) }
+        : {}),
+      ...(removedIds.size > 0 ? { remove: [...removedIds] } : {}),
+    });
+    if (!selected) return { queue: executionQueue, counts: Object.fromEntries(executedCount), nodeEntries: buildDelta() };
+    const { node, inputs } = selected;
+    const nodeId = node.id;
+
+    const iterCount = (executedCount.get(nodeId) || 0) + 1;
+    executedCount.set(nodeId, iterCount);
+    const dispatches: DispatchIntent[] = [];
+    const processedEventIds: string[] = [];
+    let taskUpdate: import('./durable-execution/types.js').ExecutionObjective | undefined;
+    const frames: import('./environment-interface/types.js').EnvironmentVisualFrame[] = [];
+    const observations: import('./visual-observation.js').VisualObservationRecord[] = [];
+    const retainedObservations: import('./visual-observation.js').VisualObservationRecord[] = [];
+    let childIndex = 0;
+    const executionId = durable?.lease.executionId ?? requestId;
+    // Parentage lives in the saved graph/checkpoint records. An occurrence is
+    // an opaque, replay-stable identity, not a recursively expanded call path.
+    const occurrenceId = `${executionId}:${contentHash([executionId, durable?.invocationId ?? '', nodeId, iterCount])}`;
+    const nodeExecution: GraphNodeExecution | undefined = durable ? {
+      executionId: durable.lease.executionId,
+      occurrenceId,
+      activeExecutions: () => durable.store.active(durable.store.get(durable.lease.executionId).username)
+        .filter(record => record.executionId !== durable.lease.executionId)
+        .map(record => {
+          const saved = durable.store.entry(record.executionId);
+          const entry = saved.context;
+          let resumeError: string | undefined;
+          try { resolveExecutionGraph(durable.store, record.executionId); }
+          catch (error) { resumeError = error instanceof Error ? error.message : String(error); }
+          return { executionId: record.executionId, status: record.status, graphId: record.definition.graphId,
+            waitingReason: record.waitingReason, task: durable.store.task(record.executionId),
+            ...(entry.environmentObservation ? { sourceObservation: {
+              id: entry.environmentObservation.id,
+              sessionId: entry.environmentObservation.sessionId,
+              timestamp: entry.environmentObservation.timestamp,
+              bodyEvent: entry.environmentObservation.state?.bodyEvent,
+            } } : {}),
+            canSteer: !resumeError && Boolean(saved.graph.scheduler.eventInputNodeId),
+            ...(resumeError ? { resumeError } : {}),
+            instruction: entry.userMessage || entry.robotOperatorContext?.plannerDecision?.instruction || '' };
+        }),
+      task: () => taskUpdate ?? durable.store.task(durable.lease.executionId),
+      recordTask: task => { taskUpdate = task; },
+      events: () => durable.store.events(durable.lease.executionId),
+      pendingEvents: () => durable.store.events(durable.lease.executionId,
+        durable.store.get(durable.lease.executionId).lastProcessedSequence + processedEventIds.length),
+      frame: id => frames.find(frame => frame.id === id) ?? durable.store.frame(durable.lease.executionId, id),
+      recordFrames: supplied => { frames.push(...supplied); },
+      observationHistory: query => {
+        const history = durable.store.readObservationHistory(executionId, query);
+        frames.push(...history.frames);
+        retainedObservations.push(...history.observations);
+        return history.observations;
+      },
+      recordObservation: observation => { observations.push(observation); },
+      dispatch: intent => {
+        const dispatch = { ...intent, effectId: `${occurrenceId}:effect:${dispatches.length}` };
+        dispatches.push(dispatch);
+        return dispatch;
+      },
+      callGraph: async (childGraph, childContext) => {
+        const child = await executeGraph(childGraph, childContext, eventHandler, childContext.abortSignal ?? signal, {
+          store: durable.store, lease: durable.lease, afterCheckpoint: durable.afterCheckpoint,
+          checkpointNamespace: durable.checkpointNamespace,
+          config: runtimeConfig, invocationId: `${occurrenceId}:child:${childIndex++}`,
+        });
+        if (child.status === 'failed') throw child.error ?? [...child.nodes.values()].find(node => node.error)?.error
+          ?? new Error(`Child graph ${childGraph.name} failed`);
+        return child;
+      },
+      waitForEvent: (reason = 'external_event') => {
+        const owner = durable.store.get(durable.lease.executionId);
+        const sequence = owner.lastProcessedSequence + processedEventIds.length + 1;
+        const existing = durable.store.events(owner.executionId, sequence - 1)[0];
+        const scratchpad = (runtimeConfig?.configurable as Record<string, any> | undefined)?.['__pregel_scratchpad'] as
+          | { interruptCounter: number; resume: unknown[]; nullResume?: unknown }
+          | undefined;
+        const hasLangGraphResume = Boolean(
+          scratchpad && (scratchpad.interruptCounter + 1 < scratchpad.resume.length || scratchpad.nullResume !== undefined),
+        );
+        if (!existing || hasLangGraphResume) {
+          interrupt({ executionId: owner.executionId, occurrenceId, reason, sequence });
+        }
+        const admitted = existing ?? durable.store.events(owner.executionId, sequence - 1)[0];
+        if (!admitted || admitted.sequence !== sequence) throw new Error('Resume event is not the next admitted execution event');
+        processedEventIds.push(admitted.eventId);
+        return admitted;
+      },
+    } : undefined;
+
+    // Inject iteration count into context for feedback_router and other loop-aware nodes
+    // Also add emitEvent for nodes to emit arbitrary events (e.g., Claude CLI streaming)
+    const nodeContext = {
+      ...(durable ? schedule.contextSnapshot : contextData),
+      ...Object.fromEntries(Object.entries(contextData).filter(([, value]) => typeof value === 'function')),
+      abortSignal: signal,
+      graphExecution: nodeExecution ?? readExecution,
+      _graphExecutorIteration: iterCount,
+      modelOutputFeedback: modelFeedback[nodeId],
+      emitEvent: eventHandler
+        ? (type: ExecutionEvent['type'], data: any) => eventHandler({ type, data, nodeId, timestamp: Date.now() })
+        : undefined,
+    };
+
+    // Execute the node
+    try {
+      await executeNode(nodeId, graph, executionState, inputs, nodeContext, eventHandler);
+      upsertedIds.add(nodeId);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!(error instanceof NodeInputValidationError) || !durable) throw error;
+      upsertedIds.add(nodeId);
+      const sources = graph.edges.filter(edge => edge.target === nodeId
+        && edge.targetHandle === error.input && isEdgeActive(edge, executionState));
+      const source = sources.length === 1 ? graph.nodes.find(node => node.id === sources[0].source) : undefined;
+      const output = source && getNode(source.data.nodeType)?.execution.modelOutput;
+      const response = source && output ? readOutputPath(executionState.get(source.id)?.outputs ?? {}, output).value : undefined;
+      // Regenerate only an explicitly declared model output that no other
+      // consumer has evaluated (including inactive branches). Never change a
+      // committed branch decision, rewind an effect, or replay a child.
+      const alreadyEvaluated = source && (graph.edges.some(edge => edge.source === source.id
+        && edge.target !== nodeId && executionState.has(edge.target))
+        || graph.nodes.some(node => node.id !== nodeId && executionState.has(node.id)
+          && node.data.activation?.when?.some(condition => condition.nodeId === source.id)));
+      if (!source || !output || sources[0].sourceHandle !== output || typeof response !== 'string'
+        || alreadyEvaluated || dispatches.length || taskUpdate || processedEventIds.length || frames.length || observations.length || retainedObservations.length || childIndex) throw error;
+      modelFeedback[source.id] = { response, error: error.message, consumerId: nodeId };
+      invocation.correctionError = error;
+      // The rejected answer remains in earlier immutable checkpoints. This
+      // checkpoint records the feedback and the next model occurrence together,
+      // so recovery cannot replay a parser against the same rejected answer.
+      return { queue: [source.id, nodeId, ...executionQueue], counts: Object.fromEntries(executedCount),
+        nodeEntries: buildDelta(), modelFeedback,
+        executionTransition: durable ? { transitionId: `${occurrenceId}:validation-feedback` } : undefined };
+    }
+    delete modelFeedback[nodeId];
+    signal?.throwIfAborted();
+    const transition: CheckpointTransition | undefined = durable ? {
+      transitionId: occurrenceId, dispatches, processedEventIds, frames, observations, retainedObservations, ...(taskUpdate ? { task: taskUpdate } : {}),
+    } : undefined;
+
+    const outgoingLoopEdges = outgoingLoopEdgesByNode.get(nodeId) ?? [];
+    if (outgoingLoopEdges.length === 0) {
+      return { queue: executionQueue, counts: Object.fromEntries(executedCount), nodeEntries: buildDelta(), modelFeedback, executionTransition: transition };
+    }
+
+    const activeLoopEdges = outgoingLoopEdges.filter(edge => isEdgeActive(edge, executionState));
+    const sortedPerIterationNodes = perIterationNodesBySource.get(nodeId) ?? [];
+    if (activeLoopEdges.length > 0) {
+      if (maxLoopIterations > 0 && iterCount >= maxLoopIterations) {
+        throw new Error(`Loop at node ${nodeId} exceeded maximum iterations (${maxLoopIterations})`);
+      }
+
+      const sortedLoopNodes = loopNodesBySource.get(nodeId) ?? [];
+      if (sortedLoopNodes.length === 0) {
+        throw new Error(`Active loop edge from node ${nodeId} has no schedulable loop body`);
+      }
+
+      sortedPerIterationNodes.forEach(id => { executionState.delete(id); removedIds.add(id); });
+      sortedLoopNodes.forEach(id => { executionState.delete(id); removedIds.add(id); });
+      const outputPathNodes = outputPathNodesBySource.get(nodeId) ?? [];
+      const scheduledQueue = scheduleLoopIteration(
+        executionQueue,
+        sortedLoopNodes,
+        outputPathNodes,
+        nodeId,
+        sortedPerIterationNodes,
+      );
+      executionQueue.length = 0;
+      executionQueue.push(...scheduledQueue);
+      log.debug(`   Explicit loop ${nodeId}: scheduled iteration ${iterCount + 1}`);
+    } else {
+      const outputPathNodes = outputPathNodesBySource.get(nodeId) ?? [];
+      const finalSet = new Set([...sortedPerIterationNodes, ...outputPathNodes]);
+      const sortedFinalNodes = executionOrder.filter(id => finalSet.has(id));
+      sortedFinalNodes.forEach(id => { executionState.delete(id); removedIds.add(id); });
+      const scheduledQueue = scheduleAcceptedOutput(executionQueue, sortedFinalNodes);
+      executionQueue.length = 0;
+      executionQueue.push(...scheduledQueue);
+    }
+    return { queue: executionQueue, counts: Object.fromEntries(executedCount), nodeEntries: buildDelta(), modelFeedback, executionTransition: transition };
+  }).addNode('receive_input', () => {
+    const invocation = invocationStorage.getStore();
+    if (!invocation) throw new Error('Graph receive_input invoked outside an active graph execution');
+    const { graph, durable, topology } = invocation;
+    const receiver = graph.scheduler.eventInputNodeId;
+    if (!durable || !receiver) throw new Error('Graph has no declared event input node');
+    // Only the declared input tail runs again. The earlier decisions, effects
+    // and result interpretation retain their immutable checkpointed outputs.
+    const reachable = new Set<string>([receiver]);
+    const pending = [receiver];
+    while (pending.length) {
+      const source = pending.pop()!;
+      for (const edge of graph.edges.filter(edge => edge.source === source)) {
+        if (!reachable.has(edge.target)) { reachable.add(edge.target); pending.push(edge.target); }
+      }
+    }
+    return {
+      queue: topology.executionOrder.filter(id => reachable.has(id)),
+      nodeEntries: { __mhNodeEntriesDelta: true as const, remove: [...reachable] },
+      executionTransition: undefined,
+    };
+  }).addEdge('receive_input', 'execute')
+    .addConditionalEdges(START, schedule => schedule.queue.length ? 'execute' : END)
+    .addConditionalEdges('execute', schedule => schedule.queue.length ? 'execute' : END);
+}
+
+type CompiledScheduleProgram = ReturnType<ReturnType<typeof buildScheduleGraph>['compile']>;
+
+interface CachedGraphTopology {
+  topologyHash: string;
+  backEdges: Set<string>;
+  executionOrder: string[];
+  outgoingLoopEdgesByNode: Map<string, SvelteFlowEdge[]>;
+  loopNodesBySource: Map<string, string[]>;
+  outputPathNodesBySource: Map<string, string[]>;
+  perIterationNodesBySource: Map<string, string[]>;
+  directProgram: CompiledScheduleProgram;
+  durableProgram: CompiledScheduleProgram;
+}
+
+const COMPILED_TOPOLOGY_CACHE_LIMIT = 256;
+const compiledTopologyCache = new Map<string, CachedGraphTopology>();
+let compiledTopologyHits = 0;
+let compiledTopologyCompilations = 0;
+
+/** @internal Read-only cache statistics for topology caching regression tests. */
+export function getCompiledTopologyCacheStats(): { size: number; hits: number; compilations: number } {
+  return {
+    size: compiledTopologyCache.size,
+    hits: compiledTopologyHits,
+    compilations: compiledTopologyCompilations,
+  };
+}
+
+function graphTopologyHash(graph: SvelteFlowGraph): string {
+  return contentHash({
+    name: graph.name,
+    scheduler: graph.scheduler,
+    nodes: graph.nodes.map(node => ({
+      id: node.id,
+      nodeType: node.data.nodeType,
+      muted: Boolean(node.data.muted),
+      activation: node.data.activation,
+    })),
+    edges: graph.edges.map(edge => ({
+      id: edge.id,
+      source: edge.source,
+      target: edge.target,
+      sourceHandle: edge.sourceHandle,
+      targetHandle: edge.targetHandle,
+      data: edge.data,
+    })),
+  });
+}
+
+function getCompiledGraphTopology(graph: SvelteFlowGraph): CachedGraphTopology {
+  const topologyHash = graphTopologyHash(graph);
+  const cached = compiledTopologyCache.get(topologyHash);
+  if (cached) {
+    compiledTopologyHits += 1;
+    return cached;
+  }
+
+  const backEdges = identifyBackEdges(graph);
+  const executionOrder = topologicalSort(graph);
+  const outgoingLoopEdgesByNode = new Map<string, SvelteFlowEdge[]>();
+  const loopNodesBySource = new Map<string, string[]>();
+  const outputPathNodesBySource = new Map<string, string[]>();
+  const perIterationNodesBySource = new Map<string, string[]>();
+
+  for (const edge of graph.edges) {
+    if (edge.data?.loop !== true) continue;
+    const list = outgoingLoopEdgesByNode.get(edge.source) ?? [];
+    list.push(edge);
+    outgoingLoopEdgesByNode.set(edge.source, list);
+  }
+
+  for (const loopSourceId of outgoingLoopEdgesByNode.keys()) {
+    const loopNodes = getLoopNodes(loopSourceId, graph, backEdges);
+    const loopNodeSet = new Set(loopNodes);
+    const sortedLoopNodes = executionOrder.filter(id => loopNodeSet.has(id));
+    const outputPathNodes = getOutputPathNodes(loopSourceId, graph, backEdges);
+    const perIterationNodes = getPerIterationNodes(loopSourceId, graph, backEdges, sortedLoopNodes, outputPathNodes);
+    const perIterationSet = new Set(perIterationNodes);
+    const sortedPerIterationNodes = executionOrder.filter(id => perIterationSet.has(id));
+    loopNodesBySource.set(loopSourceId, sortedLoopNodes);
+    outputPathNodesBySource.set(loopSourceId, outputPathNodes);
+    perIterationNodesBySource.set(loopSourceId, sortedPerIterationNodes);
+  }
+
+  const directProgram = buildScheduleGraph().compile();
+  const durableProgram = buildScheduleGraph().compile({ checkpointer: sharedDelegatingCheckpointer });
+  compiledTopologyCompilations += 1;
+
+  const entry: CachedGraphTopology = {
+    topologyHash,
+    backEdges,
+    executionOrder,
+    outgoingLoopEdgesByNode,
+    loopNodesBySource,
+    outputPathNodesBySource,
+    perIterationNodesBySource,
+    directProgram,
+    durableProgram,
+  };
+  if (compiledTopologyCache.size >= COMPILED_TOPOLOGY_CACHE_LIMIT) {
+    const oldestKey = compiledTopologyCache.keys().next().value;
+    if (oldestKey !== undefined) compiledTopologyCache.delete(oldestKey);
+  }
+  compiledTopologyCache.set(topologyHash, entry);
+  return entry;
 }
 
 /**
@@ -701,266 +1229,17 @@ export async function executeGraph(
       signal = controller.signal;
     }
     signal?.throwIfAborted();
-    // Identify back-edges for conditional loops
-    const backEdges = identifyBackEdges(graph);
+    const topology = getCompiledGraphTopology(graph);
+    const { backEdges, executionOrder } = topology;
     if (backEdges.size > 0) log.debug(`   Detected ${backEdges.size} explicit loop edge(s)`);
-
-    // Get initial execution order (excluding back-edges)
-    const executionOrder = topologicalSort(graph);
     log.debug(`   Execution Order: ${executionOrder.length} nodes`);
     console.log(`[GraphExecutor] Topological order: ${executionOrder.join(' → ')}`);
 
-    // The same LangGraph program drives direct and durable graph invocations.
-    // SvelteFlow scheduling remains data in the checkpoint: no second executor.
-    const Schedule = Annotation.Root({
-      queue: Annotation<string[]>(),
-      counts: Annotation<Record<string, number>>(),
-      nodeEntries: Annotation<Array<[string, NodeExecutionState]>>(),
-      modelFeedback: Annotation<Record<string, ModelOutputFeedback>>(),
-      contextSnapshot: Annotation<Record<string, any>>(),
-      executionTransition: Annotation<CheckpointTransition | undefined>(),
-      startedAt: Annotation<number>(),
-    });
     const maxLoopIterations = graph.scheduler.maxLoopIterations;
-    let correctionError: NodeInputValidationError | undefined;
-    const program = new StateGraph(Schedule).addNode('execute', async (schedule, runtimeConfig) => {
-      signal?.throwIfAborted();
-      // The preceding synchronous checkpoint saved the rejected output and its
-      // correction position. Return this attempt's error to the Work Coordinator;
-      // its next invocation resumes that position under the existing retry policy.
-      if (correctionError) throw correctionError;
-      if (durable) {
-        durable.store.assertLease(durable.lease);
-        if (durable.store.get(durable.lease.executionId).cancelledAt !== null) throw new DOMException('Graph execution cancelled', 'AbortError');
-      }
-      const executionQueue = [...schedule.queue];
-      const executedCount = new Map(Object.entries(schedule.counts));
-      const modelFeedback = { ...schedule.modelFeedback };
-      executionState.clear();
-      schedule.nodeEntries.forEach(([id, state]) => executionState.set(id, state));
-      let selected: { node: SvelteFlowGraph['nodes'][number]; inputs: Record<string, any> } | undefined;
-      // Inactive branches perform no node work. Carry their visible skipped
-      // state into the next executed node's checkpoint instead of creating a
-      // LangGraph execution/write/checkpoint cycle for each inactive node.
-      while (executionQueue.length) {
-        signal?.throwIfAborted();
-        const nodeId = executionQueue.shift()!;
-        const node = graph.nodes.find(n => n.id === nodeId);
-        if (!node) throw new Error(`Node ${nodeId} not found in graph`);
-        graphState.currentNodeId = nodeId;
-        const readiness = getNodeReadiness(node, graph, executionState);
-        if (!node.data.muted && readiness.ready) {
-          selected = { node, inputs: readiness.inputs };
-          break;
-        }
-        skipNode(
-          node,
-          executionState,
-          readiness.inputs,
-          node.data.muted ? 'Muted by graph configuration' : readiness.reason || 'Node was not activated',
-          eventHandler,
-        );
-      }
-      if (!selected) return { queue: executionQueue, counts: Object.fromEntries(executedCount), nodeEntries: [...executionState] };
-      const { node, inputs } = selected;
-      const nodeId = node.id;
-
-      const iterCount = (executedCount.get(nodeId) || 0) + 1;
-      executedCount.set(nodeId, iterCount);
-      const dispatches: DispatchIntent[] = [];
-      const processedEventIds: string[] = [];
-      let taskUpdate: import('./durable-execution/types.js').ExecutionObjective | undefined;
-      const frames: import('./environment-interface/types.js').EnvironmentVisualFrame[] = [];
-      const observations: import('./visual-observation.js').VisualObservationRecord[] = [];
-      const retainedObservations: import('./visual-observation.js').VisualObservationRecord[] = [];
-      let childIndex = 0;
-      const executionId = durable?.lease.executionId ?? requestId;
-      // Parentage lives in the saved graph/checkpoint records. An occurrence is
-      // an opaque, replay-stable identity, not a recursively expanded call path.
-      const occurrenceId = `${executionId}:${contentHash([executionId, durable?.invocationId ?? '', nodeId, iterCount])}`;
-      const nodeExecution: GraphNodeExecution | undefined = durable ? {
-        executionId: durable.lease.executionId,
-        occurrenceId,
-        activeExecutions: () => durable.store.active(durable.store.get(durable.lease.executionId).username)
-          .filter(record => record.executionId !== durable.lease.executionId)
-          .map(record => {
-            const saved = durable.store.entry(record.executionId);
-            const entry = saved.context;
-            let resumeError: string | undefined;
-            try { resolveExecutionGraph(durable.store, record.executionId); }
-            catch (error) { resumeError = error instanceof Error ? error.message : String(error); }
-            return { executionId: record.executionId, status: record.status, graphId: record.definition.graphId,
-              waitingReason: record.waitingReason, task: durable.store.task(record.executionId),
-              ...(entry.environmentObservation ? { sourceObservation: {
-                id: entry.environmentObservation.id,
-                sessionId: entry.environmentObservation.sessionId,
-                timestamp: entry.environmentObservation.timestamp,
-                bodyEvent: entry.environmentObservation.state?.bodyEvent,
-              } } : {}),
-              canSteer: !resumeError && Boolean(saved.graph.scheduler.eventInputNodeId),
-              ...(resumeError ? { resumeError } : {}),
-              instruction: entry.userMessage || entry.robotOperatorContext?.plannerDecision?.instruction || '' };
-          }),
-        task: () => taskUpdate ?? durable.store.task(durable.lease.executionId),
-        recordTask: task => { taskUpdate = task; },
-        events: () => durable.store.events(durable.lease.executionId),
-        pendingEvents: () => durable.store.events(durable.lease.executionId,
-          durable.store.get(durable.lease.executionId).lastProcessedSequence + processedEventIds.length),
-        frame: id => frames.find(frame => frame.id === id) ?? durable.store.frame(durable.lease.executionId, id),
-        recordFrames: supplied => { frames.push(...supplied); },
-        observationHistory: query => {
-          const history = durable.store.readObservationHistory(executionId, query);
-          frames.push(...history.frames);
-          retainedObservations.push(...history.observations);
-          return history.observations;
-        },
-        recordObservation: observation => { observations.push(observation); },
-        dispatch: intent => {
-          const dispatch = { ...intent, effectId: `${occurrenceId}:effect:${dispatches.length}` };
-          dispatches.push(dispatch);
-          return dispatch;
-        },
-        callGraph: async (childGraph, childContext) => {
-          const child = await executeGraph(childGraph, childContext, eventHandler, childContext.abortSignal ?? signal, {
-            store: durable.store, lease: durable.lease, afterCheckpoint: durable.afterCheckpoint,
-            checkpointNamespace: durable.checkpointNamespace,
-            config: runtimeConfig, invocationId: `${occurrenceId}:child:${childIndex++}`,
-          });
-          if (child.status === 'failed') throw child.error ?? [...child.nodes.values()].find(node => node.error)?.error
-            ?? new Error(`Child graph ${childGraph.name} failed`);
-          return child;
-        },
-        waitForEvent: (reason = 'external_event') => {
-          const owner = durable.store.get(durable.lease.executionId);
-          const sequence = owner.lastProcessedSequence + processedEventIds.length + 1;
-          const existing = durable.store.events(owner.executionId, sequence - 1)[0];
-          const scratchpad = (runtimeConfig?.configurable as Record<string, any> | undefined)?.['__pregel_scratchpad'] as
-            | { interruptCounter: number; resume: unknown[]; nullResume?: unknown }
-            | undefined;
-          const hasLangGraphResume = Boolean(
-            scratchpad && (scratchpad.interruptCounter + 1 < scratchpad.resume.length || scratchpad.nullResume !== undefined),
-          );
-          if (!existing || hasLangGraphResume) {
-            interrupt({ executionId: owner.executionId, occurrenceId, reason, sequence });
-          }
-          const admitted = existing ?? durable.store.events(owner.executionId, sequence - 1)[0];
-          if (!admitted || admitted.sequence !== sequence) throw new Error('Resume event is not the next admitted execution event');
-          processedEventIds.push(admitted.eventId);
-          return admitted;
-        },
-      } : undefined;
-
-      // Inject iteration count into context for feedback_router and other loop-aware nodes
-      // Also add emitEvent for nodes to emit arbitrary events (e.g., Claude CLI streaming)
-      const nodeContext = {
-        ...(durable ? schedule.contextSnapshot : contextData),
-        ...Object.fromEntries(Object.entries(contextData).filter(([, value]) => typeof value === 'function')),
-        abortSignal: signal,
-        graphExecution: nodeExecution ?? readExecution,
-        _graphExecutorIteration: iterCount,
-        modelOutputFeedback: modelFeedback[nodeId],
-        emitEvent: eventHandler
-          ? (type: ExecutionEvent['type'], data: any) => eventHandler({ type, data, nodeId, timestamp: Date.now() })
-          : undefined,
-      };
-
-      // Execute the node
-      try {
-        await executeNode(nodeId, graph, executionState, inputs, nodeContext, eventHandler);
-      } catch (error) {
-        signal?.throwIfAborted();
-        if (!(error instanceof NodeInputValidationError) || !durable) throw error;
-        const sources = graph.edges.filter(edge => edge.target === nodeId
-          && edge.targetHandle === error.input && isEdgeActive(edge, executionState));
-        const source = sources.length === 1 ? graph.nodes.find(node => node.id === sources[0].source) : undefined;
-        const output = source && getNode(source.data.nodeType)?.execution.modelOutput;
-        const response = source && output ? readOutputPath(executionState.get(source.id)?.outputs ?? {}, output).value : undefined;
-        // Regenerate only an explicitly declared model output that no other
-        // consumer has evaluated (including inactive branches). Never change a
-        // committed branch decision, rewind an effect, or replay a child.
-        const alreadyEvaluated = source && (graph.edges.some(edge => edge.source === source.id
-          && edge.target !== nodeId && executionState.has(edge.target))
-          || graph.nodes.some(node => node.id !== nodeId && executionState.has(node.id)
-            && node.data.activation?.when?.some(condition => condition.nodeId === source.id)));
-        if (!source || !output || sources[0].sourceHandle !== output || typeof response !== 'string'
-          || alreadyEvaluated || dispatches.length || taskUpdate || processedEventIds.length || frames.length || observations.length || retainedObservations.length || childIndex) throw error;
-        modelFeedback[source.id] = { response, error: error.message, consumerId: nodeId };
-        correctionError = error;
-        // The rejected answer remains in earlier immutable checkpoints. This
-        // checkpoint records the feedback and the next model occurrence together,
-        // so recovery cannot replay a parser against the same rejected answer.
-        return { queue: [source.id, nodeId, ...executionQueue], counts: Object.fromEntries(executedCount),
-          nodeEntries: [...executionState], modelFeedback,
-          executionTransition: durable ? { transitionId: `${occurrenceId}:validation-feedback` } : undefined };
-      }
-      delete modelFeedback[nodeId];
-      signal?.throwIfAborted();
-      const transition: CheckpointTransition | undefined = durable ? {
-        transitionId: occurrenceId, dispatches, processedEventIds, frames, observations, retainedObservations, ...(taskUpdate ? { task: taskUpdate } : {}),
-      } : undefined;
-
-      const outgoingLoopEdges = graph.edges.filter(edge => (
-        edge.source === nodeId
-        && edge.data?.loop === true
-      ));
-      if (outgoingLoopEdges.length === 0) {
-        return { queue: executionQueue, counts: Object.fromEntries(executedCount), nodeEntries: [...executionState], modelFeedback, executionTransition: transition };
-      }
-
-      const activeLoopEdges = outgoingLoopEdges.filter(edge => isEdgeActive(edge, executionState));
-      if (activeLoopEdges.length > 0) {
-        if (maxLoopIterations > 0 && iterCount >= maxLoopIterations) {
-          throw new Error(`Loop at node ${nodeId} exceeded maximum iterations (${maxLoopIterations})`);
-        }
-
-        const loopNodes = getLoopNodes(nodeId, graph, backEdges);
-        const loopNodeSet = new Set(loopNodes);
-        const sortedLoopNodes = executionOrder.filter(id => loopNodeSet.has(id));
-        if (sortedLoopNodes.length === 0) {
-          throw new Error(`Active loop edge from node ${nodeId} has no schedulable loop body`);
-        }
-
-        sortedLoopNodes.forEach(id => executionState.delete(id));
-        const outputPathNodes = getOutputPathNodes(nodeId, graph, backEdges);
-        const scheduledQueue = scheduleLoopIteration(
-          executionQueue,
-          sortedLoopNodes,
-          outputPathNodes,
-          nodeId,
-        );
-        executionQueue.length = 0;
-        executionQueue.push(...scheduledQueue);
-        log.debug(`   Explicit loop ${nodeId}: scheduled iteration ${iterCount + 1}`);
-      } else {
-        const outputPathNodes = getOutputPathNodes(nodeId, graph, backEdges);
-        const outputPathSet = new Set(outputPathNodes);
-        const sortedOutputPathNodes = executionOrder.filter(id => outputPathSet.has(id));
-        sortedOutputPathNodes.forEach(id => executionState.delete(id));
-        const scheduledQueue = scheduleAcceptedOutput(executionQueue, sortedOutputPathNodes);
-        executionQueue.length = 0;
-        executionQueue.push(...scheduledQueue);
-      }
-      return { queue: executionQueue, counts: Object.fromEntries(executedCount), nodeEntries: [...executionState], modelFeedback, executionTransition: transition };
-    }).addNode('receive_input', schedule => {
-      const receiver = graph.scheduler.eventInputNodeId;
-      if (!durable || !receiver) throw new Error('Graph has no declared event input node');
-      // Only the declared input tail runs again. The earlier decisions, effects
-      // and result interpretation retain their immutable checkpointed outputs.
-      const reachable = new Set<string>([receiver]);
-      const pending = [receiver];
-      while (pending.length) {
-        const source = pending.pop()!;
-        for (const edge of graph.edges.filter(edge => edge.source === source)) {
-          if (!reachable.has(edge.target)) { reachable.add(edge.target); pending.push(edge.target); }
-        }
-      }
-      return { queue: executionOrder.filter(id => reachable.has(id)),
-        nodeEntries: schedule.nodeEntries.filter(([id]) => !reachable.has(id)),
-        executionTransition: undefined };
-    }).addEdge('receive_input', 'execute')
-      .addConditionalEdges(START, schedule => schedule.queue.length ? 'execute' : END)
-      .addConditionalEdges('execute', schedule => schedule.queue.length ? 'execute' : END)
-      .compile({ checkpointer: durable ? new ExecutionCheckpointer(durable.store, durable.lease, durable.afterCheckpoint, durable.checkpointNamespace) : undefined });
+    const checkpointer = durable
+      ? new ExecutionCheckpointer(durable.store, durable.lease, durable.afterCheckpoint, durable.checkpointNamespace)
+      : undefined;
+    const program = durable ? topology.durableProgram : topology.directProgram;
     const config = {
       ...durable?.config,
       configurable: { ...durable?.config?.configurable, ...(durable ? { thread_id: durable.lease.executionId } : {}) },
@@ -970,46 +1249,66 @@ export async function executeGraph(
     };
     const ownsInvocation = durable && (!durable.invocationId || durable.externalChild);
     if (durable?.resumeEventId) durable.store.event(durable.lease.executionId, durable.resumeEventId);
-    const previous = ownsInvocation && (durable.resume || durable.resumeEventId) ? await program.getState(config) : undefined;
-    // A queue receipt wakes an execution; its event may already have been read
-    // by this waiting node. The saved interrupt identifies the next event needed.
-    let finished = previous?.tasks.some(task => task.interrupts?.length)
-      ? previous.values as typeof Schedule.State
-      : await program.invoke(durable?.resume || durable?.resumeEventId ? null : {
-      queue: executionOrder, counts: {}, nodeEntries: [], modelFeedback: {}, contextSnapshot: durable ? graphContextSnapshot(contextData) : {},
-      startedAt: graphState.startTime, executionTransition: durable?.initialTransition,
-    }, config);
-    if (ownsInvocation) {
-      for (;;) {
-        const saved = await program.getState(config);
-        const pending = saved.tasks.flatMap(task => task.interrupts ?? []);
-        if (!pending.length) {
-          if (!saved.next.length && graph.scheduler.eventInputNodeId && durable.store.hasPendingInput(durable.lease.executionId)) {
-            finished = await program.invoke(new Command({ goto: 'receive_input' }), config);
-            continue;
+
+    const invocation: GraphInvocationContext = {
+      graph,
+      contextData,
+      eventHandler,
+      signal,
+      durable,
+      readExecution,
+      executionState,
+      graphState,
+      requestId,
+      topology,
+      checkpointer,
+    };
+
+    const { finished, savedWaiting } = await invocationStorage.run(invocation, async () => {
+      const previous = ownsInvocation && (durable.resume || durable.resumeEventId) ? await program.getState(config) : undefined;
+      // A queue receipt wakes an execution; its event may already have been read
+      // by this waiting node. The saved interrupt identifies the next event needed.
+      let resultState = previous?.tasks.some(task => task.interrupts?.length)
+        ? previous.values as typeof Schedule.State
+        : await program.invoke(durable?.resume || durable?.resumeEventId ? null : {
+        queue: executionOrder, counts: {}, nodeEntries: [], modelFeedback: {}, contextSnapshot: durable ? graphContextSnapshot(contextData) : {},
+        startedAt: graphState.startTime, executionTransition: durable?.initialTransition,
+      }, config);
+      if (ownsInvocation) {
+        for (;;) {
+          const saved = await program.getState(config);
+          const pending = saved.tasks.flatMap(task => task.interrupts ?? []);
+          if (!pending.length) {
+            if (!saved.next.length && graph.scheduler.eventInputNodeId && durable.store.hasPendingInput(durable.lease.executionId)) {
+              resultState = await program.invoke(new Command({ goto: 'receive_input' }), config);
+              continue;
+            }
+            break;
           }
-          break;
+          const wait = pending[0].value as { executionId: string; sequence: number };
+          if (wait.executionId !== durable.lease.executionId || !Number.isSafeInteger(wait.sequence) || wait.sequence < 1) {
+            throw new Error('Saved event wait does not identify this execution sequence');
+          }
+          const event = durable.store.events(wait.executionId, wait.sequence - 1)[0];
+          if (!event) break;
+          resultState = await program.invoke(new Command({ resume: event.eventId }), config);
         }
-        const wait = pending[0].value as { executionId: string; sequence: number };
-        if (wait.executionId !== durable.lease.executionId || !Number.isSafeInteger(wait.sequence) || wait.sequence < 1) {
-          throw new Error('Saved event wait does not identify this execution sequence');
-        }
-        const event = durable.store.events(wait.executionId, wait.sequence - 1)[0];
-        if (!event) break;
-        finished = await program.invoke(new Command({ resume: event.eventId }), config);
       }
-    }
+      signal?.throwIfAborted();
+      const finalSaved = ownsInvocation ? await program.getState(config) : undefined;
+      return { finished: resultState, savedWaiting: finalSaved };
+    });
+
     signal?.throwIfAborted();
     executionState.clear();
     finished.nodeEntries.forEach(([id, state]) => executionState.set(id, state));
     graphState.startTime = finished.startedAt;
-    if (ownsInvocation) {
-      const saved = await program.getState(config);
+    if (ownsInvocation && savedWaiting) {
       signal?.throwIfAborted();
-      graphState.checkpointId = saved.config.configurable?.checkpoint_id;
-      if (saved.next.length > 0 || saved.tasks.some(task => task.interrupts?.length)) {
+      graphState.checkpointId = savedWaiting.config.configurable?.checkpoint_id;
+      if (savedWaiting.next.length > 0 || savedWaiting.tasks.some(task => task.interrupts?.length)) {
         graphState.status = 'waiting';
-        graphState.pending = saved.tasks.flatMap(task => task.interrupts ?? []);
+        graphState.pending = savedWaiting.tasks.flatMap(task => task.interrupts ?? []);
         return graphState;
       }
     }
@@ -1097,15 +1396,6 @@ export async function executeGraph(
         data: { error: (error as Error).message, ...(interrupted ? { interrupted: true } : {}) },
         timestamp: Date.now(),
       });
-    }
-    if (!interrupted && contextData.username) {
-      try {
-        const { reportGraphDisplayFailure } = await import('./environment-interface/display-feedback.js');
-        await reportGraphDisplayFailure(contextData.username, graphState);
-      } catch (feedbackError) {
-        graphState.error = new AggregateError([error, feedbackError], 'Graph failed and its display feedback could not be admitted');
-        console.error('[GraphExecutor] Display failure feedback was not admitted:', feedbackError);
-      }
     }
     return graphState;
   } finally {

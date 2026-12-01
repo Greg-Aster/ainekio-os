@@ -143,11 +143,11 @@ for (const taskStream of [false, true]) {
 }
 
 function fileIO() {
-  const watchers: (EventEmitter & { close(): void; closed: boolean; notify(): void })[] = [];
+  const watchers: (EventEmitter & { close(): void; closed: boolean; notify(eventType?: string, filename?: string | null): void })[] = [];
   return { watchers, fs: {
     existsSync: () => true, mkdirSync() {}, writeFileSync() {},
-    watch(_target: string, options: unknown, listener?: () => void) {
-      const callback = listener ?? options as () => void;
+    watch(_target: string, options: unknown, listener?: (eventType?: string, filename?: string | null) => void) {
+      const callback = listener ?? options as (eventType?: string, filename?: string | null) => void;
       const watcher = Object.assign(new EventEmitter(), { closed: false,
         close() { this.closed = true; }, notify: callback });
       watchers.push(watcher); return watcher;
@@ -155,36 +155,122 @@ function fileIO() {
   } };
 }
 
-test('one buffer stream preserves mode, timestamp and speaker, exposes read errors, and closes every watcher', async () => {
+test('one buffer stream uses one directory watcher, preserves timestamps, checks session/lock on heartbeat, and cleans up even if watcher.close throws', async () => {
   const io = fileIO();
   let failInner = true;
-  const owner = load('./buffer-stream.ts', ['handleBufferStream', 'streamBufferUpdates', 'isBufferMode', 'sse'], {
-    fs: io.fs, path, streamResponse,
-    eventBus: { subscribe: () => () => {} },
+  let sessionValid = true;
+  let profileLocked = false;
+  let unsubscribed = 0;
+  let intervalCleared = 0;
+  let heartbeatFn: (() => void) | undefined;
+  const owner = load('./buffer-stream.ts', [
+    'BUFFER_STREAM_HEARTBEAT_MS',
+    'handleBufferStream',
+    'streamBufferUpdates',
+    'isBufferMode',
+    'sse',
+    'getProfileLockReason',
+  ], {
+    fs: io.fs,
+    path,
+    streamResponse,
+    badRequestResponse: (error: string) => ({ status: 400, error }),
+    unauthorizedResponse: (error: string) => ({ status: 401, error }),
+    forbiddenResponse: (error: string) => ({ status: 403, error }),
+    errorResponse: (error: string, status = 500) => ({ status, error }),
+    validateSession: () => (sessionValid ? { id: 'sess-1' } : null),
+    storageClient: {
+      status: () => (profileLocked ? { available: false, error: 'Profile is locked. Please unlock.' } : { available: true }),
+      resolveProfileRoot: () => ({ success: true, profileRoot: '/fixture/profile' }),
+    },
+    isProfileEncrypted: () => false,
+    isProfileUnlocked: () => true,
+    isProfileLockedError: (error: unknown) => error instanceof Error && /profile is locked|please unlock/i.test(error.message),
+    setInterval: (fn: () => void) => { heartbeatFn = fn; return { unref() {} }; },
+    clearInterval: () => { intervalCleared++; heartbeatFn = undefined; },
+    eventBus: { subscribe: () => () => { unsubscribed++; } },
     getBufferNotificationPath: (_user: string, mode: string) => `/fixture/${mode}`,
     loadBufferForUser: (_user: string, mode: string) => {
       if (mode === 'inner' && failInner) throw new Error('Fixture read failure');
-      return { messages: [{ role: 'assistant', content: mode, timestamp: 123, meta: { source: mode } }], lastUpdated: 456 };
+      return {
+        messages: [
+          { role: 'assistant', content: mode, timestamp: 123, meta: { source: mode } },
+          { role: 'user', content: `${mode}-undated`, meta: { source: mode } },
+        ],
+        lastUpdated: 456,
+      };
     },
   });
+
+  // Unauthenticated must return HTTP 401 (never 200 SSE)
+  const unauth = await owner.handleBufferStream({ user: { isAuthenticated: false }, query: { mode: 'conversation' } });
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.stream, undefined);
+
+  // Non-owner terminal mode and guest sessions return 403
+  assert.equal((await owner.handleBufferStream({
+    user: { isAuthenticated: true, role: 'standard', username: 'std' },
+    query: { mode: 'terminal' },
+  })).status, 403);
+  assert.equal((await owner.handleBufferStream({
+    user: { isAuthenticated: true, role: 'guest', username: 'guest' },
+    query: { mode: 'conversation' },
+  })).status, 403);
+
   const abort = new AbortController();
-  const response = await owner.handleBufferStream({ user, signal: abort.signal, query: { mode: 'conversation,inner,system,robot' } });
+  const response = await owner.handleBufferStream({
+    user: { ...user, sessionId: 'sess-1' },
+    signal: abort.signal,
+    query: { mode: 'conversation,inner,system,robot' },
+  });
   const iterator = response.stream[Symbol.asyncIterator]();
   const initial = [];
   for (let i = 0; i < 8; i++) initial.push(parse((await iterator.next()).value));
+  assert.equal(io.watchers.length, 1, 'all modes in one notification directory share a single directory watcher');
   assert.deepEqual(initial.filter(item => item.type === 'update').map(item => item.mode), ['conversation', 'system', 'robot']);
   assert.equal(initial.find(item => item.type === 'error').mode, 'inner');
-  assert.equal(initial.find(item => item.type === 'update').messages[0].timestamp, 123);
-  assert.equal(initial.find(item => item.type === 'update').messages[0].role, 'assistant');
+  const firstUpdate = initial.find(item => item.type === 'update');
+  assert.equal(firstUpdate.messages[0].timestamp, 123);
+  assert.equal(firstUpdate.messages[0].role, 'assistant');
+  assert.equal('timestamp' in firstUpdate.messages[1], false, 'undated messages must not have Date.now() fabricated');
+
   failInner = false;
   const recovered = iterator.next();
-  io.watchers[1].notify();
+  io.watchers[0].notify('rename', 'inner');
   assert.equal(parse((await recovered).value).messages[0].content, 'inner');
+
+  // Heartbeat emits keepalive frame while session and profile remain valid
+  const beatPromise = iterator.next();
+  assert.ok(heartbeatFn);
+  heartbeatFn!();
+  assert.equal((await beatPromise).value, ': keepalive\n\n');
+
+  // Make watcher.close throw; disconnect must still unsubscribe eventBus and clear heartbeat
+  io.watchers[0].close = function () { this.closed = true; throw new Error('watcher close error'); };
   const waiting = iterator.next();
   abort.abort();
   assert.equal((await waiting).done, true);
   assert.ok(io.watchers.every(watcher => watcher.closed));
+  assert.equal(unsubscribed, 1, 'eventBus subscription must be released even when watcher.close throws');
+  assert.equal(intervalCleared, 1, 'heartbeat timer must be cleared on disconnect');
   assert.equal(getEventListeners(abort.signal, 'abort').length, 0);
+
+  // Revoking session during an open stream closes it on the next heartbeat
+  const abort2 = new AbortController();
+  const res2 = await owner.handleBufferStream({
+    user: { ...user, sessionId: 'sess-1' },
+    signal: abort2.signal,
+    query: { mode: 'conversation' },
+  });
+  const iter2 = res2.stream[Symbol.asyncIterator]();
+  await iter2.next(); // connected
+  await iter2.next(); // update
+  sessionValid = false;
+  const revokedFrame = iter2.next();
+  heartbeatFn!();
+  assert.match(parse((await revokedFrame).value).error, /Session expired or revoked/);
+  assert.equal((await iter2.next()).done, true);
+  assert.equal(unsubscribed, 2);
 });
 
 test('monitor read and watcher failures are delivered, and disconnect releases subscriptions', async () => {

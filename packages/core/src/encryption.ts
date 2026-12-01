@@ -16,6 +16,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 
 // Encryption parameters
 const ALGORITHM = 'aes-256-gcm';
@@ -72,16 +73,81 @@ const keyCache = new Map<string, {
 
 /**
  * Derive encryption key from password using PBKDF2
- * This is the slow operation (~200-500ms) done once at unlock
+ * Honors persisted metadata parameters when provided.
  */
-export function deriveKey(password: string, salt: Buffer): Buffer {
+export function deriveKey(
+  password: string,
+  salt: Buffer,
+  iterations: number = PBKDF2_ITERATIONS,
+  digest: string = PBKDF2_DIGEST
+): Buffer {
   return crypto.pbkdf2Sync(
     password,
     salt,
-    PBKDF2_ITERATIONS,
+    iterations,
     KEY_LENGTH,
-    PBKDF2_DIGEST
+    digest
   );
+}
+
+function writeFileAtomically(filePath: string, data: Buffer | string, encoding?: BufferEncoding): void {
+  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    if (Buffer.isBuffer(data)) fs.writeFileSync(tempPath, data);
+    else fs.writeFileSync(tempPath, data, encoding ?? 'utf8');
+    fs.renameSync(tempPath, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(tempPath); } catch {}
+    throw error;
+  }
+}
+
+function findFirstEncryptedFile(dirPath: string): string | null {
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        const found = findFirstEncryptedFile(fullPath);
+        if (found) return found;
+      } else if (
+        entry.isFile() &&
+        fullPath.endsWith(ENCRYPTED_EXTENSION) &&
+        entry.name !== '.encryption-verify.enc'
+      ) {
+        return fullPath;
+      }
+    }
+  } catch {
+    // Ignore unreadable directories
+  }
+  return null;
+}
+
+function verifyKeyAgainstProfile(profilePath: string, key: Buffer): { verified: boolean; createdVerifyNeeded: boolean } {
+  const verifyPath = path.join(profilePath, '.encryption-verify.enc');
+  if (fs.existsSync(verifyPath)) {
+    try {
+      const encrypted = JSON.parse(fs.readFileSync(verifyPath, 'utf8')) as EncryptedData;
+      const decrypted = decryptToString(encrypted, key);
+      return { verified: decrypted === 'METAHUMAN_ENCRYPTION_VERIFY', createdVerifyNeeded: false };
+    } catch {
+      return { verified: false, createdVerifyNeeded: false };
+    }
+  }
+
+  // Legacy fallback: require decrypting at least one existing encrypted file rather than blindly trusting any password.
+  const sampleFile = findFirstEncryptedFile(profilePath);
+  if (!sampleFile) {
+    return { verified: false, createdVerifyNeeded: false };
+  }
+  try {
+    const encrypted = JSON.parse(fs.readFileSync(sampleFile, 'utf8')) as EncryptedData;
+    decrypt(encrypted, key);
+    return { verified: true, createdVerifyNeeded: true };
+  } catch {
+    return { verified: false, createdVerifyNeeded: false };
+  }
 }
 
 /**
@@ -176,12 +242,12 @@ export function getEncryptionMeta(profilePath: string): EncryptionMeta | null {
  */
 export function saveEncryptionMeta(profilePath: string, meta: EncryptionMeta): void {
   const metaPath = path.join(profilePath, ENCRYPTION_META_FILE);
-  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+  writeFileAtomically(metaPath, JSON.stringify(meta, null, 2), 'utf8');
 }
 
 /**
  * Initialize encryption for a profile
- * Creates metadata and returns the derived key
+ * Creates metadata, verification file, and caches the derived key
  */
 export function initializeEncryption(
   profilePath: string,
@@ -202,8 +268,10 @@ export function initializeEncryption(
   };
 
   saveEncryptionMeta(profilePath, meta);
+  createVerificationFile(profilePath, key);
 
-  // Cache the key
+  // Cache the key (zeroing any previous cached key for this path)
+  lockProfile(profilePath);
   keyCache.set(profilePath, {
     key,
     salt,
@@ -215,7 +283,7 @@ export function initializeEncryption(
 
 /**
  * Unlock an encrypted profile with password
- * Derives key and caches it for fast subsequent operations
+ * Verifies the password before caching the key for subsequent operations.
  */
 export function unlockProfile(profilePath: string, password: string): boolean {
   const meta = getEncryptionMeta(profilePath);
@@ -224,13 +292,26 @@ export function unlockProfile(profilePath: string, password: string): boolean {
   }
 
   const salt = Buffer.from(meta.salt, 'base64');
-  const key = deriveKey(password, salt);
+  const key = deriveKey(
+    password,
+    salt,
+    meta.pbkdf2Iterations || PBKDF2_ITERATIONS,
+    meta.pbkdf2Digest || PBKDF2_DIGEST
+  );
 
-  // Verify the key by trying to decrypt a test file or the meta checksum
-  // For now, we'll trust the key derivation succeeded
-  // A production implementation would store a verification hash
+  const check = verifyKeyAgainstProfile(profilePath, key);
+  if (!check.verified) {
+    key.fill(0);
+    salt.fill(0);
+    return false;
+  }
 
-  // Cache the key
+  if (check.createdVerifyNeeded) {
+    createVerificationFile(profilePath, key);
+  }
+
+  // Cache the verified key (zeroing any previously cached key for this path)
+  lockProfile(profilePath);
   keyCache.set(profilePath, {
     key,
     salt,
@@ -246,7 +327,7 @@ export function unlockProfile(profilePath: string, password: string): boolean {
 
 /**
  * Verify password without fully unlocking
- * Uses a stored verification hash
+ * Uses the stored verification file (or an existing encrypted file on legacy profiles).
  */
 export function verifyPassword(profilePath: string, password: string): boolean {
   const meta = getEncryptionMeta(profilePath);
@@ -254,22 +335,18 @@ export function verifyPassword(profilePath: string, password: string): boolean {
     return false;
   }
 
+  const salt = Buffer.from(meta.salt, 'base64');
+  const key = deriveKey(
+    password,
+    salt,
+    meta.pbkdf2Iterations || PBKDF2_ITERATIONS,
+    meta.pbkdf2Digest || PBKDF2_DIGEST
+  );
   try {
-    const salt = Buffer.from(meta.salt, 'base64');
-    const key = deriveKey(password, salt);
-
-    // Try to read and decrypt the verification file
-    const verifyPath = path.join(profilePath, '.encryption-verify.enc');
-    if (fs.existsSync(verifyPath)) {
-      const encrypted = JSON.parse(fs.readFileSync(verifyPath, 'utf8')) as EncryptedData;
-      const decrypted = decryptToString(encrypted, key);
-      return decrypted === 'METAHUMAN_ENCRYPTION_VERIFY';
-    }
-
-    // If no verify file, password is assumed correct (legacy support)
-    return true;
-  } catch {
-    return false;
+    return verifyKeyAgainstProfile(profilePath, key).verified;
+  } finally {
+    key.fill(0);
+    salt.fill(0);
   }
 }
 
@@ -279,7 +356,7 @@ export function verifyPassword(profilePath: string, password: string): boolean {
 export function createVerificationFile(profilePath: string, key: Buffer): void {
   const encrypted = encrypt('METAHUMAN_ENCRYPTION_VERIFY', key);
   const verifyPath = path.join(profilePath, '.encryption-verify.enc');
-  fs.writeFileSync(verifyPath, JSON.stringify(encrypted), 'utf8');
+  writeFileAtomically(verifyPath, JSON.stringify(encrypted), 'utf8');
 }
 
 /**
@@ -298,33 +375,53 @@ export function getCachedKey(profilePath: string): Buffer | null {
 }
 
 /**
- * Lock a profile (clear key from cache)
+ * Lock a profile (clear and zero key from cache)
  */
 export function lockProfile(profilePath: string): void {
-  keyCache.delete(profilePath);
+  const cached = keyCache.get(profilePath);
+  if (cached) {
+    cached.key.fill(0);
+    cached.salt.fill(0);
+    keyCache.delete(profilePath);
+  }
 }
 
 /**
- * Lock all profiles (clear all cached keys)
+ * Move a cached profile key when a profile directory is renamed.
+ */
+export function rekeyCachedProfile(oldProfilePath: string, newProfilePath: string): void {
+  const cached = keyCache.get(oldProfilePath);
+  if (cached) {
+    keyCache.delete(oldProfilePath);
+    keyCache.set(newProfilePath, cached);
+  }
+}
+
+/**
+ * Lock all profiles (clear and zero all cached keys)
  */
 export function lockAllProfiles(): void {
+  for (const cached of keyCache.values()) {
+    cached.key.fill(0);
+    cached.salt.fill(0);
+  }
   keyCache.clear();
 }
 
 /**
- * Encrypt a file in place
+ * Encrypt a file in place atomically
  */
 export function encryptFile(filePath: string, key: Buffer): void {
   const content = fs.readFileSync(filePath);
   const encrypted = encrypt(content, key);
   const encryptedPath = filePath + ENCRYPTED_EXTENSION;
 
-  fs.writeFileSync(encryptedPath, JSON.stringify(encrypted), 'utf8');
-  fs.unlinkSync(filePath); // Remove original
+  writeFileAtomically(encryptedPath, JSON.stringify(encrypted), 'utf8');
+  fs.unlinkSync(filePath); // Remove original after atomic write succeeds
 }
 
 /**
- * Decrypt a file in place
+ * Decrypt a file in place atomically
  */
 export function decryptFile(filePath: string, key: Buffer): void {
   if (!filePath.endsWith(ENCRYPTED_EXTENSION)) {
@@ -336,8 +433,8 @@ export function decryptFile(filePath: string, key: Buffer): void {
   const decrypted = decrypt(encrypted, key);
 
   const decryptedPath = filePath.slice(0, -ENCRYPTED_EXTENSION.length);
-  fs.writeFileSync(decryptedPath, decrypted);
-  fs.unlinkSync(filePath); // Remove encrypted version
+  writeFileAtomically(decryptedPath, decrypted);
+  fs.unlinkSync(filePath); // Remove encrypted version after atomic write succeeds
 }
 
 /**
@@ -409,11 +506,14 @@ export async function encryptDirectory(
 ): Promise<number> {
   const { skipPatterns = [], onProgress } = options;
 
-  // Default skip patterns - don't encrypt metadata or already encrypted files
+  // Default skip patterns - don't encrypt metadata, already encrypted files (including chunked),
+  // or row-encrypted SQLite vector indexes under memory/index/.
   const defaultSkips = [
     /\.encryption-meta\.json$/,
     /\.encryption-verify\.enc$/,
+    /\.enc\.chunked$/,
     /\.enc$/,
+    /(?:^|[\\/])memory[\\/]index[\\/][^\\/]+\.sqlite(?:-(?:wal|shm|journal))?$/i,
   ];
   const allSkips = [...defaultSkips, ...skipPatterns];
 
@@ -436,8 +536,9 @@ export async function encryptDirectory(
 
   collectFiles(dirPath);
 
-  // Encrypt each file
+  // Encrypt each file; surface any per-file failures instead of silently dropping them
   let encrypted = 0;
+  const failures: string[] = [];
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     try {
@@ -445,16 +546,22 @@ export async function encryptDirectory(
       encrypted++;
       onProgress?.(file, i + 1, files.length);
     } catch (error) {
-      console.error(`Failed to encrypt ${file}:`, error);
+      const msg = `${file}: ${(error as Error).message}`;
+      console.error(`Failed to encrypt ${msg}`);
+      failures.push(msg);
     }
+  }
+
+  if (failures.length > 0) {
+    throw new Error(`Failed to encrypt ${failures.length} file(s): ${failures.slice(0, 5).join('; ')}`);
   }
 
   return encrypted;
 }
 
 /**
- * Decrypt an entire directory recursively
- * Returns the number of files decrypted
+ * Decrypt an entire directory recursively (both .enc and .enc.chunked files)
+ * Throws if any file fails to decrypt so callers never strip encryption metadata prematurely.
  */
 export async function decryptDirectory(
   dirPath: string,
@@ -465,7 +572,7 @@ export async function decryptDirectory(
 ): Promise<number> {
   const { onProgress } = options;
 
-  // Collect all encrypted files
+  // Collect all encrypted files (both standard .enc and .enc.chunked), excluding verification marker
   const files: string[] = [];
   const collectFiles = (dir: string) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -473,7 +580,11 @@ export async function decryptDirectory(
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         collectFiles(fullPath);
-      } else if (entry.isFile() && fullPath.endsWith(ENCRYPTED_EXTENSION)) {
+      } else if (
+        entry.isFile() &&
+        entry.name !== '.encryption-verify.enc' &&
+        (fullPath.endsWith(ENCRYPTED_EXTENSION) || fullPath.endsWith(CHUNKED_EXTENSION))
+      ) {
         files.push(fullPath);
       }
     }
@@ -481,25 +592,76 @@ export async function decryptDirectory(
 
   collectFiles(dirPath);
 
-  // Decrypt each file
+  // Decrypt each file; surface any per-file failures instead of silently swallowing them
   let decrypted = 0;
+  const failures: string[] = [];
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     try {
-      decryptFile(file, key);
+      if (file.endsWith(CHUNKED_EXTENSION)) {
+        await decryptChunkedFileInPlace(file, key);
+      } else {
+        decryptFile(file, key);
+      }
       decrypted++;
       onProgress?.(file, i + 1, files.length);
     } catch (error) {
-      console.error(`Failed to decrypt ${file}:`, error);
+      const msg = `${file}: ${(error as Error).message}`;
+      console.error(`Failed to decrypt ${msg}`);
+      failures.push(msg);
     }
+  }
+
+  if (failures.length > 0) {
+    throw new Error(`Failed to decrypt ${failures.length} file(s): ${failures.slice(0, 5).join('; ')}`);
   }
 
   return decrypted;
 }
 
+async function reencryptChunkedFileToTemp(
+  sourcePath: string,
+  tempPath: string,
+  oldKey: Buffer,
+  newKey: Buffer
+): Promise<void> {
+  const rl = readline.createInterface({
+    input: fs.createReadStream(sourcePath, { encoding: 'utf8' }),
+    crlfDelay: Infinity,
+  });
+  const handle = await fs.promises.open(tempPath, 'w');
+  let lineIndex = 0;
+  try {
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (lineIndex === 0) {
+        const header = JSON.parse(trimmed) as ChunkedEncryptionHeader;
+        if (header.version !== 2 || header.format !== 'chunked') {
+          throw new Error(`Unsupported chunked file version: ${header.version}`);
+        }
+        await handle.write(JSON.stringify(header) + '\n', null, 'utf8');
+      } else {
+        const encryptedChunk = JSON.parse(trimmed) as EncryptedData;
+        const decryptedChunk = decrypt(encryptedChunk, oldKey);
+        const reEncryptedChunk = encrypt(decryptedChunk, newKey);
+        await handle.write(JSON.stringify(reEncryptedChunk) + '\n', null, 'utf8');
+      }
+      lineIndex++;
+    }
+    if (lineIndex < 2) {
+      throw new Error('Invalid chunked file format');
+    }
+  } finally {
+    rl.close();
+    await handle.close();
+  }
+}
+
 /**
- * Change the encryption password for a profile
- * Re-encrypts all files with the new key
+ * Change the encryption password for a profile using two-phase staged writes:
+ * all .enc and .enc.chunked files are re-encrypted to temp files first so any
+ * error aborts cleanly without stranding files under an unpersisted salt.
  */
 export async function changePassword(
   profilePath: string,
@@ -517,14 +679,19 @@ export async function changePassword(
     throw new Error('Current password is incorrect');
   }
 
-  // Derive old and new keys
+  // Derive old (using persisted PBKDF2 params) and new keys
   const oldSalt = Buffer.from(meta.salt, 'base64');
-  const oldKey = deriveKey(currentPassword, oldSalt);
+  const oldKey = deriveKey(
+    currentPassword,
+    oldSalt,
+    meta.pbkdf2Iterations || PBKDF2_ITERATIONS,
+    meta.pbkdf2Digest || PBKDF2_DIGEST
+  );
 
   const newSalt = generateSalt();
-  const newKey = deriveKey(newPassword, newSalt);
+  const newKey = deriveKey(newPassword, newSalt, PBKDF2_ITERATIONS, PBKDF2_DIGEST);
 
-  // Re-encrypt all files
+  // Collect all .enc and .enc.chunked files (excluding verification marker)
   const files: string[] = [];
   const collectFiles = (dir: string) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -532,7 +699,11 @@ export async function changePassword(
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         collectFiles(fullPath);
-      } else if (entry.isFile() && fullPath.endsWith(ENCRYPTED_EXTENSION)) {
+      } else if (
+        entry.isFile() &&
+        entry.name !== '.encryption-verify.enc' &&
+        (fullPath.endsWith(ENCRYPTED_EXTENSION) || fullPath.endsWith(CHUNKED_EXTENSION))
+      ) {
         files.push(fullPath);
       }
     }
@@ -540,41 +711,57 @@ export async function changePassword(
 
   collectFiles(profilePath);
 
-  // Re-encrypt each file
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    try {
-      // Decrypt with old key
-      const content = fs.readFileSync(file, 'utf8');
-      const encrypted = JSON.parse(content) as EncryptedData;
-      const decrypted = decrypt(encrypted, oldKey);
-
-      // Encrypt with new key
-      const reEncrypted = encrypt(decrypted, newKey);
-      fs.writeFileSync(file, JSON.stringify(reEncrypted), 'utf8');
-
+  const staged: Array<{ target: string; temp: string }> = [];
+  try {
+    // Phase 1: Stage re-encrypted copies without modifying any original file
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const temp = `${file}.rekey.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+      if (file.endsWith(CHUNKED_EXTENSION)) {
+        await reencryptChunkedFileToTemp(file, temp, oldKey, newKey);
+      } else {
+        const content = fs.readFileSync(file, 'utf8');
+        const encrypted = JSON.parse(content) as EncryptedData;
+        const decrypted = decrypt(encrypted, oldKey);
+        const reEncrypted = encrypt(decrypted, newKey);
+        fs.writeFileSync(temp, JSON.stringify(reEncrypted), 'utf8');
+      }
+      staged.push({ target: file, temp });
       onProgress?.(file, i + 1, files.length);
-    } catch (error) {
-      console.error(`Failed to re-encrypt ${file}:`, error);
-      throw new Error(`Password change failed at ${file}`);
     }
+
+    // Phase 2: Commit staged files, metadata, verification file, and RAM cache
+    for (const entry of staged) {
+      fs.renameSync(entry.temp, entry.target);
+    }
+
+    meta.salt = newSalt.toString('base64');
+    meta.pbkdf2Iterations = PBKDF2_ITERATIONS;
+    meta.pbkdf2Digest = PBKDF2_DIGEST;
+    saveEncryptionMeta(profilePath, meta);
+    createVerificationFile(profilePath, newKey);
+
+    lockProfile(profilePath);
+    keyCache.set(profilePath, {
+      key: newKey,
+      salt: newSalt,
+      unlockedAt: new Date(),
+    });
+
+    return true;
+  } catch (error) {
+    // Clean up any staged temp files; originals and old salt remain untouched
+    for (const entry of staged) {
+      try { fs.unlinkSync(entry.temp); } catch {}
+    }
+    newKey.fill(0);
+    newSalt.fill(0);
+    console.error('Failed to change encryption password:', error);
+    throw error;
+  } finally {
+    oldKey.fill(0);
+    oldSalt.fill(0);
   }
-
-  // Update metadata with new salt
-  meta.salt = newSalt.toString('base64');
-  saveEncryptionMeta(profilePath, meta);
-
-  // Update verification file
-  createVerificationFile(profilePath, newKey);
-
-  // Update cache
-  keyCache.set(profilePath, {
-    key: newKey,
-    salt: newSalt,
-    unlockedAt: new Date(),
-  });
-
-  return true;
 }
 
 /**
@@ -603,7 +790,11 @@ export function getEncryptionStats(profilePath: string): {
           const fullPath = path.join(dir, entry.name);
           if (entry.isDirectory()) {
             countFiles(fullPath);
-          } else if (entry.isFile() && fullPath.endsWith(ENCRYPTED_EXTENSION)) {
+          } else if (
+            entry.isFile() &&
+            entry.name !== '.encryption-verify.enc' &&
+            (fullPath.endsWith(ENCRYPTED_EXTENSION) || fullPath.endsWith(CHUNKED_EXTENSION))
+          ) {
             encryptedFiles++;
             totalSize += fs.statSync(fullPath).size;
           }
@@ -645,40 +836,48 @@ export function isChunkedEncryptedFile(filePath: string): boolean {
 }
 
 /**
- * Decrypt a chunked encrypted file (for large files)
- * Returns a readable stream for efficient memory usage
+ * Decrypt a chunked encrypted file (streaming line-by-line to avoid V8 string limits)
  */
 export async function decryptChunkedFile(filePath: string, key: Buffer): Promise<Buffer> {
   if (!filePath.endsWith(CHUNKED_EXTENSION)) {
     throw new Error('File is not a chunked encrypted file');
   }
 
-  const content = await fs.promises.readFile(filePath, 'utf8');
-  const lines = content.trim().split('\n');
+  const rl = readline.createInterface({
+    input: fs.createReadStream(filePath, { encoding: 'utf8' }),
+    crlfDelay: Infinity,
+  });
 
-  if (lines.length < 2) {
-    throw new Error('Invalid chunked file format');
-  }
-
-  // Parse header
-  const header = JSON.parse(lines[0]) as ChunkedEncryptionHeader;
-  if (header.version !== 2 || header.format !== 'chunked') {
-    throw new Error(`Unsupported chunked file version: ${header.version}`);
-  }
-
-  // Decrypt all chunks
   const chunks: Buffer[] = [];
-  for (let i = 1; i < lines.length; i++) {
-    const encryptedChunk = JSON.parse(lines[i]) as EncryptedData;
-    const decryptedChunk = decrypt(encryptedChunk, key);
-    chunks.push(decryptedChunk);
+  let lineIndex = 0;
+  try {
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (lineIndex === 0) {
+        const header = JSON.parse(trimmed) as ChunkedEncryptionHeader;
+        if (header.version !== 2 || header.format !== 'chunked') {
+          throw new Error(`Unsupported chunked file version: ${header.version}`);
+        }
+      } else {
+        const encryptedChunk = JSON.parse(trimmed) as EncryptedData;
+        chunks.push(decrypt(encryptedChunk, key));
+      }
+      lineIndex++;
+    }
+  } finally {
+    rl.close();
+  }
+
+  if (lineIndex < 2) {
+    throw new Error('Invalid chunked file format');
   }
 
   return Buffer.concat(chunks);
 }
 
 /**
- * Decrypt a chunked file to a destination file (streaming for memory efficiency)
+ * Decrypt a chunked file to a destination file (streaming line-by-line for >500MB files)
  */
 export async function decryptChunkedFileToFile(
   sourcePath: string,
@@ -693,34 +892,39 @@ export async function decryptChunkedFileToFile(
   // Ensure destination directory exists
   await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
 
-  // Read file content
-  const content = await fs.promises.readFile(sourcePath, 'utf8');
-  const lines = content.trim().split('\n');
-
-  if (lines.length < 2) {
-    throw new Error('Invalid chunked file format');
-  }
-
-  // Parse header
-  const header = JSON.parse(lines[0]) as ChunkedEncryptionHeader;
-  if (header.version !== 2 || header.format !== 'chunked') {
-    throw new Error(`Unsupported chunked file version: ${header.version}`);
-  }
-
-  // Open destination file for writing
+  const rl = readline.createInterface({
+    input: fs.createReadStream(sourcePath, { encoding: 'utf8' }),
+    crlfDelay: Infinity,
+  });
   const fileHandle = await fs.promises.open(destPath, 'w');
   let bytesWritten = 0;
+  let lineIndex = 0;
+  let totalBytes = 0;
 
   try {
-    // Decrypt and write each chunk
-    for (let i = 1; i < lines.length; i++) {
-      const encryptedChunk = JSON.parse(lines[i]) as EncryptedData;
-      const decryptedChunk = decrypt(encryptedChunk, key);
-      await fileHandle.write(decryptedChunk);
-      bytesWritten += decryptedChunk.length;
-      onProgress?.(bytesWritten, header.originalSize);
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (lineIndex === 0) {
+        const header = JSON.parse(trimmed) as ChunkedEncryptionHeader;
+        if (header.version !== 2 || header.format !== 'chunked') {
+          throw new Error(`Unsupported chunked file version: ${header.version}`);
+        }
+        totalBytes = header.originalSize;
+      } else {
+        const encryptedChunk = JSON.parse(trimmed) as EncryptedData;
+        const decryptedChunk = decrypt(encryptedChunk, key);
+        await fileHandle.write(decryptedChunk);
+        bytesWritten += decryptedChunk.length;
+        onProgress?.(bytesWritten, totalBytes);
+      }
+      lineIndex++;
+    }
+    if (lineIndex < 2) {
+      throw new Error('Invalid chunked file format');
     }
   } finally {
+    rl.close();
     await fileHandle.close();
   }
 }

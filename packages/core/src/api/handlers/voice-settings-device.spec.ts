@@ -3,7 +3,7 @@ import test from 'node:test'
 import { getVoiceServiceConfig } from '../../voice-service-manager.js'
 import { handleSaveVoiceSettings } from './voice-settings.js'
 
-const request = (role: 'owner' | 'standard', body: unknown) => ({
+const request = (role: 'owner' | 'standard' | 'guest', body: unknown) => ({
   path: '/api/voice-settings',
   method: 'POST' as const,
   body,
@@ -42,4 +42,16 @@ test('prevents a standard profile user from changing the shared Whisper device',
 
   assert.equal(response.status, 403)
   assert.equal(response.error, 'Only the installation owner can change voice service processing devices')
+})
+
+test('rejects guest mutations and direct customVoicepackPath injection before writing profile', async () => {
+  const guestRes = await handleSaveVoiceSettings(request('guest', {
+    provider: 'piper',
+  }))
+  assert.equal(guestRes.status, 403)
+
+  const pathInjectionRes = await handleSaveVoiceSettings(request('owner', {
+    kokoro: { customVoicepackPath: '/etc/passwd' },
+  }))
+  assert.equal(pathInjectionRes.status, 400)
 })

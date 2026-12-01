@@ -20,7 +20,8 @@
  * - Falls back to sudo if polkit not configured
  */
 
-import { execSync, spawn, spawnSync } from 'child_process';
+import { execFileSync, spawn, spawnSync } from 'child_process';
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { audit } from './audit.js';
@@ -30,6 +31,40 @@ import { getMountForDevice } from './external-storage.js';
  * Path to the polkit helper script
  */
 const LUKS_HELPER_PATH = '/usr/local/bin/metahuman-luks-helper';
+
+const MAPPER_NAME_REGEX = /^metahuman-[a-zA-Z0-9_-]+$/;
+const OWNER_UID_GID_REGEX = /^[0-9]+:[0-9]+$/;
+
+/**
+ * Validate LUKS mapper name to prevent argument or path injection.
+ */
+export function assertValidMapperName(mapperName: string): void {
+  if (typeof mapperName !== 'string' || !MAPPER_NAME_REGEX.test(mapperName)) {
+    throw new Error(`Invalid LUKS mapper name: ${String(mapperName)}`);
+  }
+}
+
+function assertValidVolumePath(volumePath: string): void {
+  if (
+    typeof volumePath !== 'string' ||
+    volumePath.length === 0 ||
+    volumePath.includes('\0') ||
+    volumePath.startsWith('-')
+  ) {
+    throw new Error(`Invalid LUKS volume path: ${String(volumePath)}`);
+  }
+}
+
+function assertValidPathArg(targetPath: string, label: string): void {
+  if (
+    typeof targetPath !== 'string' ||
+    targetPath.length === 0 ||
+    targetPath.includes('\0') ||
+    targetPath.startsWith('-')
+  ) {
+    throw new Error(`Invalid LUKS ${label}: ${String(targetPath)}`);
+  }
+}
 
 /**
  * Check if polkit helper is installed
@@ -48,6 +83,10 @@ async function runPrivileged(
   password?: string
 ): Promise<{ success: boolean; stdout: string; stderr: string }> {
   const usePolkit = isPolkitConfigured();
+  let sudoArgs: string[] | null = null;
+  if (!usePolkit) {
+    sudoArgs = getSudoArgsForAction(action, args);
+  }
 
   return new Promise((resolve) => {
     let proc;
@@ -59,8 +98,7 @@ async function runPrivileged(
       });
     } else {
       // Fall back to sudo with direct command
-      const sudoArgs = getSudoArgsForAction(action, args);
-      proc = spawn('sudo', sudoArgs, {
+      proc = spawn('sudo', sudoArgs!, {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     }
@@ -75,6 +113,9 @@ async function runPrivileged(
     proc.stderr.on('data', (data) => {
       stderr += data.toString();
     });
+
+    // Prevent uncaught EPIPE if child exits before stdin write finishes
+    proc.stdin.on('error', () => {});
 
     proc.on('close', (code) => {
       resolve({
@@ -93,7 +134,7 @@ async function runPrivileged(
     });
 
     // Send password to stdin if provided
-    if (password) {
+    if (password !== undefined) {
       proc.stdin.write(password + '\n');
     }
     proc.stdin.end();
@@ -143,14 +184,21 @@ function runPrivilegedSync(
 function getSudoArgsForAction(action: string, args: string[]): string[] {
   switch (action) {
     case 'open':
-      return ['cryptsetup', 'luksOpen', args[0], args[1]];
+      assertValidVolumePath(args[0]);
+      assertValidMapperName(args[1]);
+      return ['cryptsetup', 'luksOpen', '--', args[0], args[1]];
     case 'close':
-      return ['cryptsetup', 'luksClose', args[0]];
+      assertValidMapperName(args[0]);
+      return ['cryptsetup', 'luksClose', '--', args[0]];
     case 'mount':
-      return ['mount', `/dev/mapper/${args[0]}`, args[1]];
+      assertValidMapperName(args[0]);
+      assertValidPathArg(args[1], 'mount point');
+      return ['mount', '-o', 'nosuid,nodev', '--', `/dev/mapper/${args[0]}`, args[1]];
     case 'unmount':
-      return ['umount', args[0]];
+      assertValidPathArg(args[0], 'mount point');
+      return ['umount', '--', args[0]];
     case 'format':
+      assertValidVolumePath(args[0]);
       return [
         'cryptsetup', 'luksFormat',
         '--type', 'luks2',
@@ -159,16 +207,24 @@ function getSudoArgsForAction(action: string, args: string[]): string[] {
         '--hash', 'sha256',
         '--iter-time', '2000',
         '--batch-mode',
+        '--',
         args[0],
       ];
     case 'mkfs':
-      return ['mkfs.ext4', '-L', 'metahuman', `/dev/mapper/${args[0]}`];
+      assertValidMapperName(args[0]);
+      return ['mkfs.ext4', '-L', 'metahuman', '--', `/dev/mapper/${args[0]}`];
     case 'uuid':
-      return ['cryptsetup', 'luksUUID', args[0]];
+      assertValidVolumePath(args[0]);
+      return ['cryptsetup', 'luksUUID', '--', args[0]];
     case 'dump':
-      return ['cryptsetup', 'luksDump', args[0]];
+      assertValidVolumePath(args[0]);
+      return ['cryptsetup', 'luksDump', '--', args[0]];
     case 'chown':
-      return ['chown', args[1], args[0]];
+      assertValidPathArg(args[0], 'mount point');
+      if (typeof args[1] !== 'string' || !OWNER_UID_GID_REGEX.test(args[1])) {
+        throw new Error(`Invalid owner format: ${String(args[1])}`);
+      }
+      return ['chown', '-h', '--', args[1], args[0]];
     default:
       throw new Error(`Unknown action: ${action}`);
   }
@@ -196,11 +252,82 @@ export interface LuksVolumeInfo {
 }
 
 /**
+ * Parse cipher and key size from `cryptsetup luksDump` output (LUKS1 and LUKS2).
+ */
+export function parseLuksDump(output: string): { cipher?: string; keySize?: number } {
+  const luks1Cipher = output.match(/Cipher name:\s+(.+)/);
+  const luks2Cipher = output.match(/^\s*cipher:\s+(.+)$/im);
+  const cipher = (luks1Cipher?.[1] ?? luks2Cipher?.[1])?.trim();
+
+  const luks1KeySize = output.match(/MK bits:\s+(\d+)/);
+  const luks2KeySize = output.match(/^\s*Key:\s+(\d+)\s+bits\b/im);
+  const keySizeRaw = luks1KeySize?.[1] ?? luks2KeySize?.[1];
+  const keySize = keySizeRaw ? parseInt(keySizeRaw, 10) : undefined;
+
+  return { cipher, keySize };
+}
+
+/**
+ * Inspect sysfs to find the backing file for a loop-backed device-mapper LUKS target.
+ */
+function getMapperBackingFile(mapperName: string): string | null {
+  try {
+    const dmRealPath = fs.realpathSync(`/dev/mapper/${mapperName}`);
+    const dmName = path.basename(dmRealPath);
+    const slavesDir = `/sys/block/${dmName}/slaves`;
+    if (!fs.existsSync(slavesDir)) return null;
+    const slaves = fs.readdirSync(slavesDir);
+    for (const slave of slaves) {
+      const backingPath = `/sys/block/${slave}/loop/backing_file`;
+      if (fs.existsSync(backingPath)) {
+        const backing = fs.readFileSync(backingPath, 'utf-8').trim();
+        if (backing) return backing;
+      }
+    }
+  } catch {
+    // Non-loop device or restricted sysfs
+  }
+  return null;
+}
+
+/**
+ * Verify a LUKS passphrase against a volume without opening a new mapping.
+ */
+async function testLuksPassphrase(
+  volumePath: string,
+  password: string
+): Promise<{ success: boolean; stderr: string }> {
+  return new Promise((resolve) => {
+    const proc = spawn('cryptsetup', ['open', '--test-passphrase', '--', volumePath], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stderr = '';
+    proc.stdout.on('data', () => {});
+    proc.stderr.on('data', (data) => {
+      stderr += data.toString();
+    });
+    proc.stdin.on('error', () => {});
+
+    proc.on('close', (code) => {
+      resolve({ success: code === 0, stderr: stderr.trim() });
+    });
+
+    proc.on('error', (err) => {
+      resolve({ success: false, stderr: err.message });
+    });
+
+    proc.stdin.write(password + '\n');
+    proc.stdin.end();
+  });
+}
+
+/**
  * Check if LUKS tools (cryptsetup) are available
  */
 export function checkLuks(): LuksStatus {
   try {
-    const version = execSync('cryptsetup --version', { encoding: 'utf-8' }).trim();
+    const version = execFileSync('cryptsetup', ['--version'], { encoding: 'utf-8' }).trim();
     const match = version.match(/cryptsetup\s+(\d+\.\d+\.?\d*)/i);
     return {
       installed: true,
@@ -215,6 +342,7 @@ export function checkLuks(): LuksStatus {
  * Check if a LUKS volume is currently open (mapped)
  */
 export function isLuksOpen(mapperName: string): boolean {
+  assertValidMapperName(mapperName);
   const mapperPath = `/dev/mapper/${mapperName}`;
   return fs.existsSync(mapperPath);
 }
@@ -223,7 +351,7 @@ export function isLuksOpen(mapperName: string): boolean {
  * Check if a LUKS device is mounted
  */
 export function isLuksMounted(mapperName: string): boolean {
-  if (!/^metahuman-[a-zA-Z0-9_-]+$/.test(mapperName)) return false;
+  if (!MAPPER_NAME_REGEX.test(mapperName)) return false;
   return getMountForDevice(`/dev/mapper/${mapperName}`) !== null;
 }
 
@@ -231,7 +359,7 @@ export function isLuksMounted(mapperName: string): boolean {
  * Get mount point for a LUKS volume
  */
 export function getLuksMountPoint(mapperName: string): string | null {
-  if (!/^metahuman-[a-zA-Z0-9_-]+$/.test(mapperName)) return null;
+  if (!MAPPER_NAME_REGEX.test(mapperName)) return null;
   return getMountForDevice(`/dev/mapper/${mapperName}`)?.mountPoint || null;
 }
 
@@ -239,6 +367,7 @@ export function getLuksMountPoint(mapperName: string): string | null {
  * Get UUID of a LUKS container
  */
 export function getLuksUUID(volumePath: string): string | null {
+  assertValidVolumePath(volumePath);
   const result = runPrivilegedSync('uuid', [volumePath]);
   return result.success ? result.stdout || null : null;
 }
@@ -247,6 +376,8 @@ export function getLuksUUID(volumePath: string): string | null {
  * Get detailed info about a LUKS volume
  */
 export function getLuksInfo(volumePath: string, mapperName: string): LuksVolumeInfo {
+  assertValidVolumePath(volumePath);
+  assertValidMapperName(mapperName);
   const mounted = isLuksMounted(mapperName);
 
   let cipher: string | undefined;
@@ -254,12 +385,9 @@ export function getLuksInfo(volumePath: string, mapperName: string): LuksVolumeI
 
   const dumpResult = runPrivilegedSync('dump', [volumePath]);
   if (dumpResult.success) {
-    const output = dumpResult.stdout;
-    const cipherMatch = output.match(/Cipher name:\s+(.+)/);
-    const keySizeMatch = output.match(/MK bits:\s+(\d+)/);
-
-    cipher = cipherMatch?.[1]?.trim();
-    keySize = keySizeMatch ? parseInt(keySizeMatch[1], 10) : undefined;
+    const parsed = parseLuksDump(dumpResult.stdout);
+    cipher = parsed.cipher;
+    keySize = parsed.keySize;
   }
 
   return {
@@ -281,17 +409,62 @@ export async function openLuks(
   mapperName: string,
   password: string
 ): Promise<LuksResult> {
+  assertValidVolumePath(volumePath);
+  assertValidMapperName(mapperName);
+
   const status = checkLuks();
   if (!status.installed) {
     return { success: false, error: 'cryptsetup not installed. Install with: sudo apt install cryptsetup' };
   }
 
-  if (isLuksOpen(mapperName)) {
-    return { success: true }; // Already open
-  }
-
   if (!fs.existsSync(volumePath)) {
     return { success: false, error: `Volume not found: ${volumePath}` };
+  }
+
+  if (isLuksOpen(mapperName)) {
+    // If mapper is open but not mounted (orphaned mapping), close it and reopen with password verification
+    if (!isLuksMounted(mapperName)) {
+      const closeResult = await closeLuks(mapperName);
+      if (!closeResult.success) {
+        return {
+          success: false,
+          error: closeResult.error || 'Failed to close stale LUKS mapping before reopening',
+        };
+      }
+    } else {
+      // Mapper is already open and mounted: verify backing file (when inspectable) AND passphrase!
+      const backingFile = getMapperBackingFile(mapperName);
+      if (backingFile) {
+        let resolvedVolume = path.resolve(volumePath);
+        let resolvedBacking = path.resolve(backingFile);
+        try {
+          resolvedVolume = fs.realpathSync(volumePath);
+        } catch {
+          // Fall back to path.resolve
+        }
+        try {
+          resolvedBacking = fs.realpathSync(backingFile);
+        } catch {
+          // Fall back to path.resolve
+        }
+        if (resolvedBacking !== resolvedVolume) {
+          return {
+            success: false,
+            error: `LUKS mapper ${mapperName} is already mapped to a different volume`,
+          };
+        }
+      }
+
+      const verifyResult = await testLuksPassphrase(volumePath, password);
+      if (!verifyResult.success) {
+        const verifyErr = verifyResult.stderr;
+        if (verifyErr.includes('not a valid LUKS')) {
+          return { success: false, error: 'Not a valid LUKS volume' };
+        }
+        return { success: false, error: 'Incorrect password' };
+      }
+      return { success: true };
+    }
   }
 
   const result = await runPrivileged('open', [volumePath, mapperName], password);
@@ -323,6 +496,8 @@ export async function openLuks(
  * Close a LUKS volume (remove mapping)
  */
 export async function closeLuks(mapperName: string): Promise<LuksResult> {
+  assertValidMapperName(mapperName);
+
   if (!isLuksOpen(mapperName)) {
     return { success: true }; // Already closed
   }
@@ -359,6 +534,9 @@ export async function mountLuks(
   mapperName: string,
   mountPoint: string
 ): Promise<LuksResult> {
+  assertValidMapperName(mapperName);
+  assertValidPathArg(mountPoint, 'mount point');
+
   if (!isLuksOpen(mapperName)) {
     return { success: false, error: 'LUKS volume not opened. Call openLuks first.' };
   }
@@ -400,6 +578,8 @@ export async function mountLuks(
  * Unmount a LUKS volume
  */
 export async function unmountLuks(mapperName: string): Promise<LuksResult> {
+  assertValidMapperName(mapperName);
+
   if (!isLuksMounted(mapperName)) {
     return { success: true }; // Already unmounted
   }
@@ -482,6 +662,16 @@ export async function createLuksContainer(
   password: string,
   onProgress?: (message: string) => void
 ): Promise<LuksResult> {
+  if (!Number.isInteger(sizeMB) || sizeMB <= 0 || !Number.isSafeInteger(sizeMB * 1024 * 1024)) {
+    return { success: false, error: 'Container size must be a positive integer (in MB)' };
+  }
+
+  try {
+    assertValidVolumePath(filePath);
+  } catch (err) {
+    return { success: false, error: (err as Error).message };
+  }
+
   const status = checkLuks();
   if (!status.installed) {
     return { success: false, error: 'cryptsetup not installed' };
@@ -491,11 +681,18 @@ export async function createLuksContainer(
     return { success: false, error: 'File already exists' };
   }
 
+  let createdFile = false;
   try {
     onProgress?.('Creating sparse file...');
 
-    // Create sparse file for efficient storage
-    execSync(`dd if=/dev/zero of="${filePath}" bs=1M count=0 seek=${sizeMB} 2>/dev/null`, { stdio: 'pipe' });
+    // Create sparse file directly via Node fs APIs (no shell invocation)
+    const fh = await fs.promises.open(filePath, 'wx', 0o600);
+    createdFile = true;
+    try {
+      await fh.truncate(sizeMB * 1024 * 1024);
+    } finally {
+      await fh.close();
+    }
 
     onProgress?.('Formatting as LUKS2...');
 
@@ -508,9 +705,12 @@ export async function createLuksContainer(
     onProgress?.('Creating filesystem...');
 
     // Temporarily open to create filesystem
-    const tempMapper = `metahuman-setup-${Date.now()}`;
+    const tempMapper = `metahuman-setup-${crypto.randomBytes(6).toString('hex')}`;
 
-    await openLuks(filePath, tempMapper, password);
+    const openResult = await openLuks(filePath, tempMapper, password);
+    if (!openResult.success) {
+      throw new Error(openResult.error || 'Failed to open LUKS container');
+    }
 
     try {
       const mkfsResult = await runPrivileged('mkfs', [tempMapper]);
@@ -532,8 +732,8 @@ export async function createLuksContainer(
     onProgress?.('Container ready!');
     return { success: true };
   } catch (err) {
-    // Clean up on failure
-    if (fs.existsSync(filePath)) {
+    // Clean up on failure only if we created the file
+    if (createdFile && fs.existsSync(filePath)) {
       try {
         fs.unlinkSync(filePath);
       } catch {
@@ -570,9 +770,12 @@ export async function createMetaHumanLuksContainer(
     ? { onProgress: onProgressOrOptions }
     : onProgressOrOptions || {};
 
-  const containerPath = path.join(drivePath, `metahuman-${username}.luks`);
   const mapperName = `metahuman-${username}`;
+  assertValidMapperName(mapperName);
+
+  const containerPath = path.join(drivePath, `metahuman-${username}.luks`);
   const mountPoint = options.mountPoint || path.join('/media/metahuman', username);
+  assertValidPathArg(mountPoint, 'mount point');
 
   // Create the container
   const createResult = await createLuksContainer(containerPath, sizeMB, password, options.onProgress);
@@ -580,51 +783,79 @@ export async function createMetaHumanLuksContainer(
     throw new Error(createResult.error);
   }
 
-  options.onProgress?.('Opening container...');
+  let mounted = false;
+  try {
+    options.onProgress?.('Opening container...');
 
-  // Open and mount
-  const mountResult = await openAndMountLuks(containerPath, mapperName, mountPoint, password);
-  if (!mountResult.success) {
-    throw new Error(mountResult.error);
-  }
-
-  options.onProgress?.('Creating profile structure...');
-
-  // Create standard MetaHuman profile directories
-  const dirs = [
-    'persona',
-    'memory/episodic',
-    'memory/semantic',
-    'memory/tasks/active',
-    'memory/tasks/completed',
-    'memory/inbox',
-    'memory/index',
-    'logs/audit',
-    'etc',
-    'out',
-  ];
-
-  for (const dir of dirs) {
-    const fullPath = path.join(mountPoint, dir);
-    if (!fs.existsSync(fullPath)) {
-      fs.mkdirSync(fullPath, { recursive: true });
+    // Open and mount
+    const mountResult = await openAndMountLuks(containerPath, mapperName, mountPoint, password);
+    if (!mountResult.success) {
+      throw new Error(mountResult.error);
     }
+    mounted = true;
+
+    // Ensure the unprivileged Node user owns the new ext4 root before writing profile directories
+    if (typeof process.getuid === 'function' && typeof process.getgid === 'function') {
+      const chownResult = await runPrivileged('chown', [mountPoint, `${process.getuid()}:${process.getgid()}`]);
+      if (!chownResult.success) {
+        throw new Error(chownResult.stderr || 'Failed to set ownership on LUKS mount point');
+      }
+    }
+
+    options.onProgress?.('Creating profile structure...');
+
+    // Create standard MetaHuman profile directories
+    const dirs = [
+      'persona',
+      'memory/episodic',
+      'memory/semantic',
+      'memory/tasks/active',
+      'memory/tasks/completed',
+      'memory/inbox',
+      'memory/index',
+      'logs/audit',
+      'etc',
+      'out',
+    ];
+
+    for (const dir of dirs) {
+      const fullPath = path.join(mountPoint, dir);
+      if (!fs.existsSync(fullPath)) {
+        fs.mkdirSync(fullPath, { recursive: true });
+      }
+    }
+
+    // Create marker file
+    const markerPath = path.join(mountPoint, '.metahuman-profile');
+    fs.writeFileSync(markerPath, JSON.stringify({
+      version: 1,
+      username,
+      createdAt: new Date().toISOString(),
+      encryption: 'luks',
+      containerPath,
+      mapperName,
+    }, null, 2));
+
+    options.onProgress?.('Container ready!');
+
+    return { containerPath, mountPoint };
+  } catch (err) {
+    if (mounted) {
+      try {
+        await unmountAndCloseLuks(mapperName);
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    if (fs.existsSync(containerPath)) {
+      try {
+        fs.unlinkSync(containerPath);
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    throw err;
   }
-
-  // Create marker file
-  const markerPath = path.join(mountPoint, '.metahuman-profile');
-  fs.writeFileSync(markerPath, JSON.stringify({
-    version: 1,
-    username,
-    createdAt: new Date().toISOString(),
-    encryption: 'luks',
-    containerPath,
-    mapperName,
-  }, null, 2));
-
-  options.onProgress?.('Container ready!');
-
-  return { containerPath, mountPoint };
 }
 
 /**

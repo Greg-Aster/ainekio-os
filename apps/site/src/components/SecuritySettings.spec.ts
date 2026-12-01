@@ -15,10 +15,16 @@ function handlers(file: string, extra: Record<string, unknown> = {}) {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const state = vm.createContext({ Error, console: { error() {} }, loading: false, error: '', success: '',
+    disposed: false, mounted: true, userGeneration: 0, loadedUserSignature: '', profilesRefreshKey: 0, loadRequestSeq: 0,
+    recoveryRemainingCount: null, recoveryTotalCount: 10,
+    reads: { visibility: 0, recovery: 0, trust: 0, agentConfig: 0, coupling: 0 },
     currentUser: { id: 'fixture-id', username: 'fixture', role: 'owner', metadata: { displayName: 'Old', email: 'old@example.invalid' } },
     currentUserStore: { update(update: (user: unknown) => unknown) { state.sharedUser = update(state.currentUser); } }, statusRefreshTrigger: { update() {} },
     newDisplayName: '', newEmail: '', showChangeProfile: true, profileChanging: false, newUsername: 'renamed', usernamePassword: 'fixture-password',
-    showChangeUsername: true, usernameChanging: false, window: { location: { href: '', assign(value: string) { state.destination = value; } } },
+    showChangeUsername: true, usernameChanging: false,
+    removedKeys: [] as string[],
+    localStorage: { removeItem(key: string) { state.removedKeys = [...state.removedKeys, key]; } },
+    window: { location: { href: '', assign(value: string) { state.destination = value; } } },
     setTimeout() { assert.fail('Account receipts must not trigger unowned timers'); }, ...extra });
   vm.runInContext(code, state);
   return state;
@@ -45,7 +51,7 @@ test('profile update uses canonical PUT, clears explicit empty fields and keeps 
 test('username submits the password already required by Core and clears it only after acknowledgement/cancel', async () => {
   const requests: any[] = [];
   let fail = true;
-  const state = handlers('./SecuritySettings.svelte', { async apiFetch(url: string, options: RequestInit) {
+  const state = handlers('./SecuritySettings.svelte', { async apiFetch(_url: string, options: RequestInit) {
     requests.push(JSON.parse(String(options.body)));
     if (!requests.at(-1).password) return Response.json({ error: 'New username and password are required' }, { status: 400 });
     return Response.json(fail ? { error: 'Password is incorrect' } : { success: true, username: 'renamed' }, { status: fail ? 401 : 200 });
@@ -190,6 +196,7 @@ test('acknowledged standard self deletion navigates immediately without reloadin
   const state = handlers('./ProfileDangerZone.svelte', { currentUser: { username: 'fixture', role: 'standard' }, profiles: [profile('fixture')],
     async apiFetch(url: string) { calls.push(url); return Response.json({ success: true, details: { username: 'fixture', sessionsDeleted: 1 } }); } });
   state.openDeleteModal(profile('fixture')); state.confirmUsername = 'fixture'; await state.handleDelete();
+  assert.deepEqual(state.removedKeys, []);
   assert.equal(state.destination, '/'); assert.equal(state.profiles.length, 0); assert.deepEqual(calls, ['/api/profiles/delete']);
 });
 
@@ -227,7 +234,85 @@ test('compiled signed-out/settings-failure views follow the session owner withou
   assert.match(owner, /Regenerate All Codes/);
   assert.doesNotMatch(owner, /0 of 10 codes|No Recovery Codes Available|id="trustLevel"/);
   assert.match(owner, /Open Network settings/); assert.doesNotMatch(owner, /Enable Tunnel|Checking tunnel/);
+  assert.match(owner, /Owner and standard sessions remain active until explicit logout; guest sessions last 1 hour\./);
   assert.match(owner, /Clearing this browser’s cookies signs out this browser/);
+});
+
+test('compiled guest view shows read-only notice and hides all mutation controls', async () => {
+  const guestHtml = render('./SecuritySettings.svelte', {
+    currentUser: { id: 'guest-id', username: 'guest', role: 'guest' },
+  });
+  assert.match(guestHtml, /Guest Session \(Read-Only\)/);
+  assert.doesNotMatch(guestHtml, /Change Username|Change Password|Recovery Codes|Update Profile|Profile Visibility|Create Profile|Danger Zone/);
+  const calls: string[] = [];
+  const state = handlers('./SecuritySettings.svelte', {
+    currentUser: { id: 'guest-id', username: 'guest', role: 'guest' },
+    async apiFetch(url: string) { calls.push(url); return Response.json({}); },
+  });
+  await state.loadSettings();
+  assert.deepEqual(calls, []);
+});
+
+test('user switches and disposal discard stale recovery code responses and username change increments profilesRefreshKey', async () => {
+  const pending: Array<(response: Response) => void> = [];
+  const state = handlers('./SecuritySettings.svelte', {
+    currentUser: { id: 'u-alice', username: 'alice', role: 'standard' },
+    recoveryCodes: null,
+    showRecoveryCodes: true,
+    async apiFetch() {
+      return new Promise<Response>(resolve => pending.push(resolve));
+    },
+  });
+  const aliceRead = state.loadRecoveryCodes();
+  const aliceRegen = state.handleRegenerateCodes();
+  state.currentUser = { id: 'u-bob', username: 'bob', role: 'standard' };
+  state.handleUserChange(state.currentUser);
+  assert.equal(state.recoveryCodes, null);
+  assert.equal(state.showRecoveryCodes, false);
+  // Stale responses from Alice arrive after Bob is active
+  pending[0](Response.json({ success: true, codes: ['ALICE-CODE-1'] }));
+  pending[1](Response.json({ success: true, codes: ['ALICE-REGEN-1'] }));
+  await Promise.all([aliceRead, aliceRegen]);
+  assert.equal(state.recoveryCodes, null, 'stale recovery codes from prior user must never appear for new user');
+  assert.equal(state.showRecoveryCodes, false);
+  // Bob's own response commits cleanly
+  pending[2](Response.json({ success: true, visibility: 'private' }));
+  pending[3](Response.json({ success: true, codes: ['BOB-CODE-1'] }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(Array.from(state.recoveryCodes as unknown as string[]), ['BOB-CODE-1']);
+
+  // Username change bumps profilesRefreshKey
+  const renameState = handlers('./SecuritySettings.svelte', {
+    async apiFetch() { return Response.json({ success: true, username: 'renamed' }); },
+  });
+  assert.equal(renameState.profilesRefreshKey, 0);
+  await renameState.handleChangeUsername();
+  assert.equal(renameState.profilesRefreshKey, 1);
+});
+
+test('ProfileDangerZone discards stale profile list responses and stops updating after disposal', async () => {
+  const replies: Array<(response: Response) => void> = [];
+  const state = handlers('./ProfileDangerZone.svelte', {
+    currentUser: { username: 'owner', role: 'owner' },
+    profiles: [],
+    async apiFetch() {
+      return new Promise<Response>(resolve => replies.push(resolve));
+    },
+  });
+  const first = state.loadProfiles();
+  const second = state.loadProfiles();
+  replies[1](Response.json({ success: true, profiles: [profile('fresh')] }));
+  await second;
+  assert.deepEqual(Array.from(state.profiles, (p: any) => p.username), ['fresh']);
+  replies[0](Response.json({ success: true, profiles: [profile('stale')] }));
+  await first;
+  assert.deepEqual(Array.from(state.profiles, (p: any) => p.username), ['fresh']);
+
+  const afterDispose = state.loadProfiles();
+  state.disposed = true;
+  replies[2](Response.json({ success: true, profiles: [profile('after-unmount')] }));
+  await afterDispose;
+  assert.deepEqual(Array.from(state.profiles, (p: any) => p.username), ['fresh']);
 });
 
 test('compiled Danger view keeps committed deletion and refresh error visible together with retained profiles and retry', () => {

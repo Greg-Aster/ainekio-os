@@ -147,29 +147,62 @@ for (const fail of [false, true]) {
 }
 
 
-test('Environment acknowledges tool work before dispatch and preserves independently selected conversation context', async () => {
+test('Environment Mode delegates Big Brother tool work via delegate_operator and delivers reply cleanly', async () => {
   fullGraphRun = true
   failed = false
   calls = 0
   modelInputs.length = 0
   const username = 'tool-full-graph'
   createUser(username, 'fixture-password', 'standard')
-  const full = JSON.parse(fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/environment-mode.json'), 'utf8'))
-  const excluded = new Set(['input-events', 'continue-user-input', 'remaining-objective', 'review-remaining-objective', 'await-objective-input'])
-  const graph = validateSvelteFlowGraph({ ...full,
-    scheduler: { ...full.scheduler, eventInputNodeId: undefined },
-    nodes: full.nodes.filter((node: any) => !excluded.has(node.id)),
-    edges: full.edges.filter((edge: any) => !excluded.has(edge.source) && !excluded.has(edge.target)),
-  })
-  graph.nodes.find(node => node.id === 'tool-request')!.data.properties!.model = 'fixture-codex'
+  const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/environment-mode.json'), 'utf8')))
+  let plannerStep = 0
+  const modelOrig = nodeExecutors.get('model_router')!
+  const orchOrig = nodeExecutors.get('orchestrator_llm')!
   const replacements: Record<string, any> = {
-    user_input: async () => ({ message: 'Inspect the requested file.' }),
-    environment_bridge_input: async () => ({ observation: { sessionId: 'fixture', timestamp: new Date().toISOString(), capabilities: { actions: [] } } }),
-    observation_history: async () => ({ observations: [] }),
-    persona_loader: async () => ({ persona: {}, taskFormatted: '', conversationFormatted: 'conversation-only-persona' }),
+    environment_bridge_input: async () => ({ observation: { sessionId: 'fixture', timestamp: new Date().toISOString(), capabilities: { actions: [] } }, sessionId: 'fixture' }),
+    conversation_history: async () => ({ history: [] }),
     robot_status_out: async () => ({ persisted: true }),
-    environment_face_expression: async (input: any) => ({ control: input.control, success: true }),
-    environment_training_output: async () => ({}),
+    orchestrator_llm: async (inputs: any) => {
+      modelInputs.push({ role: 'orchestrator', message: inputs.message })
+      return {
+        route: 'multi_step_loop',
+        isSimpleChat: false,
+        isOneShotAction: false,
+        isMultiStepLoop: true,
+        needsMemory: false,
+        needsToolUse: true,
+        analysis: { route: 'multi_step_loop', needsMemory: false, needsToolUse: true },
+      }
+    },
+    model_router: async (_inputs: any, _ctx: any, props: any) => {
+      modelInputs.push({ role: props?.role ?? 'planner', step: plannerStep })
+      if (plannerStep === 0) {
+        plannerStep += 1
+        return {
+          response: '',
+          thinking: 'Delegate file inspection to Big Brother and let the user know.',
+          toolCalls: [
+            { id: 'tc_speak', type: 'function', function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'I will look into it.' }) } },
+            { id: 'tc_bb', type: 'function', function: { name: 'delegate_operator', arguments: JSON.stringify({ target: 'big_brother_tool', request: 'Inspect the requested file.' }) } },
+          ],
+          finishReason: 'tool_calls',
+        }
+      }
+      plannerStep += 1
+      return {
+        response: '',
+        thinking: 'Delegated.',
+        toolCalls: [{
+          id: 'tc_done',
+          type: 'function',
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: JSON.stringify({ status: 'completed', summary: 'Delegated to Big Brother.', speak_final: 'I have handed that off to Big Brother.' }),
+          },
+        }],
+        finishReason: 'tool_calls',
+      }
+    },
   }
   const originals = new Map(Object.keys(replacements).map(key => [key, nodeExecutors.get(key)!]))
   for (const [key, value] of Object.entries(replacements)) nodeExecutors.set(key, value)
@@ -177,36 +210,118 @@ test('Environment acknowledges tool work before dispatch and preserves independe
     await withUserContext({ username, userId: username, role: 'standard' }, async () => {
       const parent = manager.enqueue({ type: 'generic', username, input: {}, maxAttempts: 1 })
       manager.claim(parent.id)
-      const run = (executionId?: string) => withGraphWork(parent, id => manager.attachExecution(parent.id, id),
-        () => runDurableGraph({ graph, executionId, context: { username, userId: username, userMessage: 'Inspect the requested file.', recordPersonaMemory: false } }),
-        async input => manager.enqueue(input))
-      const initial = await run()
-      assert.equal(initial.status, 'waiting', initial.error?.stack)
-      assert.equal(modelInputs.length, 1, 'Only intent inference; local task inference is skipped')
-      assert.equal(manager.getAllTasks().some(task => task.username === username && task.handler === 'environment.tools'), false,
-        'Codex cannot begin before the acknowledgment is delivered')
-      const acknowledgment = manager.getAllTasks().find(task => task.username === username && task.handler === 'environment.conversation')!
-      manager.claim(acknowledgment.id)
-      await (engine as any).execute(acknowledgment)
-      assert.equal(manager.getTask(acknowledgment.id)?.state, 'completed', manager.getTask(acknowledgment.id)?.error?.message)
-      const resumed = await run(initial.executionId)
-      assert.equal(resumed.status, 'completed', resumed.error?.stack)
-      const work = manager.getAllTasks().find(task => task.username === username && task.handler === 'environment.tools')!
-      assert.ok(work, 'Tool work admitted after acknowledgment')
-      manager.claim(work.id)
-      await (engine as any).execute(work)
-      assert.equal(manager.getTask(work.id)?.state, 'completed', manager.getTask(work.id)?.error?.message)
-      assert.equal(calls, 1)
-      assert.deepEqual(modelInputs.map(input => input.role), ['orchestrator', 'persona', 'persona'])
-      assert.deepEqual(loadBufferForUser(username, 'conversation').messages.map(entry => entry.content),
-        ['I will look into it.', 'The file is /tmp/fixture.txt.'])
-      manager.complete(parent.id, true, {})
+      try {
+        const finished = await withGraphWork(parent, id => manager.attachExecution(parent.id, id),
+          () => runDurableGraph({ graph, context: { username, userId: username, userMessage: 'Inspect the requested file.', recordPersonaMemory: false } }),
+          async input => manager.enqueue(input))
+        assert.equal(finished.status, 'completed', finished.error?.stack)
+        const work = manager.getAllTasks().find(task => task.username === username && task.handler === 'environment.tools')!
+        assert.ok(work, 'Big Brother tool work admitted independently via delegate_operator')
+        assert.equal(work.durable?.scope, 'independent')
+        assert.equal(work.input.request, 'Inspect the requested file.')
+        const convMessages = loadBufferForUser(username, 'conversation').messages.map(entry => entry.content)
+        assert.equal(convMessages.includes('I will look into it.'), true)
+        assert.equal(convMessages.includes('I have handed that off to Big Brother.'), true)
+      } finally {
+        manager.complete(parent.id, true, {})
+      }
     })
   } finally {
+    nodeExecutors.set('model_router', modelOrig)
+    nodeExecutors.set('orchestrator_llm', orchOrig)
     for (const [key, value] of originals) nodeExecutors.set(key, value)
     fullGraphRun = false
   }
 })
+
+test('Environment Mode routes combined motion+speech via embodied_reply to Conversation TTS Output while keeping one_shot_action response-free', async () => {
+  const username = 'embodied-reply-speech';
+  const instruction = 'Acknowledge this request and raise your right paw.';
+  const response = 'I will lift my right paw.';
+  createUser(username, 'fixture-password', 'standard');
+  const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/environment-mode.json'), 'utf8')));
+  let routeMode: 'embodied_reply' | 'one_shot_action' = 'embodied_reply';
+  const replacements = {
+    tts: realTts,
+    environment_bridge_input: async () => ({
+      observation: { sessionId: 'fixture-body', timestamp: new Date().toISOString(), capabilities: { actions: ['requestMotion', 'sendText'] } },
+      sessionId: 'fixture-body',
+    }),
+    orchestrator_llm: async () => ({ route: routeMode, needsMemory: false, needsToolUse: false }),
+    model_router: async (inputs: Record<string, any>, _context: unknown, properties?: Record<string, any>) => {
+      if (routeMode === 'one_shot_action') {
+        assert.equal(properties?.role, 'environmentActionSelector');
+        assert.equal(inputs.jsonSchema.anyOf.some((branch: Record<string, any>) => branch.properties?.response), false);
+        assert.equal(JSON.stringify(inputs.jsonSchema).includes('"sendText"'), false);
+        return { response: JSON.stringify({
+          taskDecision: {
+            objective: 'Raise the right paw',
+            completionCriteria: 'The motion receives a completion result.',
+            outcome: 'act',
+            reason: 'User requested pure gesture.',
+            continuationPolicy: 'none',
+            requiredCompletionBasis: 'action_result',
+          },
+          program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'Raise the right paw' } }] },
+        }) };
+      }
+      assert.equal(inputs.role, 'persona');
+      assert.equal(inputs.enableThinking, false);
+      return {
+        response: '',
+        thinking: '',
+        toolCalls: [
+          {
+            id: 'tc_ack_speak',
+            type: 'function',
+            function: { name: 'speak_aloud', arguments: JSON.stringify({ text: response, mode: 'conversation' }) },
+          },
+          {
+            id: 'tc_ack_motion',
+            type: 'function',
+            function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ kind: 'freestyle_gesture', description: 'Raise the right paw' }) },
+          },
+        ],
+        finishReason: 'tool_calls',
+      };
+    },
+  };
+  const originals = new Map(Object.keys(replacements).map(key => [key, nodeExecutors.get(key)!]));
+  for (const [key, replacement] of Object.entries(replacements)) nodeExecutors.set(key, replacement);
+  try {
+    await withUserContext({ username, userId: username, role: 'standard' }, async () => {
+      const parent = manager.enqueue({ type: 'generic', username, input: {}, maxAttempts: 1 });
+      assert.ok(manager.claim(parent.id));
+      try {
+        const initial = await withGraphWork(parent, id => manager.attachExecution(parent.id, id),
+          () => runDurableGraph({ graph, context: { username, userId: username, userMessage: instruction, recordPersonaMemory: false } }),
+          async input => manager.enqueue(input));
+        assert.equal(initial.error, undefined);
+        assert.equal(initial.status, 'waiting');
+        const tasks = manager.getAllTasks().filter(task => task.username === username);
+        assert.deepEqual(tasks.filter(task => task.handler === 'tts.robot-speech').map(task => task.input.text), [response]);
+        assert.deepEqual(tasks.filter(task => task.handler === 'environment.command').map(task => task.input.type), ['requestMotion']);
+      } finally {
+        manager.complete(parent.id, true, {});
+      }
+
+      routeMode = 'one_shot_action';
+      const parentPure = manager.enqueue({ type: 'generic', username, input: {}, maxAttempts: 1 });
+      assert.ok(manager.claim(parentPure.id));
+      try {
+        const pureInitial = await withGraphWork(parentPure, id => manager.attachExecution(parentPure.id, id),
+          () => runDurableGraph({ graph, context: { username, userId: username, userMessage: 'Please raise your right paw.', recordPersonaMemory: false } }),
+          async input => manager.enqueue(input));
+        assert.equal(pureInitial.error, undefined);
+        assert.equal(pureInitial.status, 'waiting');
+      } finally {
+        manager.complete(parentPure.id, true, {});
+      }
+    });
+  } finally {
+    for (const [key, original] of originals) nodeExecutors.set(key, original);
+  }
+});
 
 for (const scenario of [
   { tools: false, speechOutcome: 'completed' },
@@ -218,110 +333,125 @@ for (const scenario of [
   test(`autonomous ${tools ? 'tool' : 'conversation'} intention preserves output and ${speechOutcome} speech without a human input or motion`, async () => {
     const username = `autonomy-output-${tools}-${speechOutcome}`
     createUser(username, 'fixture-password', 'standard')
-    autonomousScenario = { tools, instruction: tools ? 'Inspect the requested file.' : 'Share a thought about the quiet room.' }
+    const instruction = tools ? 'Inspect the requested file.' : 'Share a thought about the quiet room.'
     calls = 0
     modelInputs.length = 0
     const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/environment-mode.json'), 'utf8')))
     const now = new Date().toISOString()
-    const plannerDecision = { observed: 'A quiet room was reported.', instruction: autonomousScenario.instruction,
-      reason: 'The controller selected this intention.', decidedAt: now }
+    const plannerDecision = { observed: 'A quiet room was reported.', instruction, reason: 'Autonomy tick.', decidedAt: now }
     const cycleId = `autonomy-cycle-${tools}`
     const speechStub = nodeExecutors.get('tts')!
+    const modelOrig = nodeExecutors.get('model_router')!
+    const bridgeOrig = nodeExecutors.get('environment_bridge_input')!
+    const statusOrig = nodeExecutors.get('robot_status_out')!
     nodeExecutors.set('tts', realTts)
+    nodeExecutors.set('environment_bridge_input', async () => ({
+      observation: { environmentId: 'fixture', adapter: 'fixture', sessionId: 'fixture-body', timestamp: now,
+        capabilities: { actions: [], text: true, movement: false, visual: false }, state: {}, text: [], feedback: [] },
+      sessionId: 'fixture-body',
+    }))
+    nodeExecutors.set('robot_status_out', async () => ({ persisted: true }))
+    let step = 0
+    nodeExecutors.set('model_router', async (_inputs: any, _ctx: any, props: any) => {
+      modelInputs.push({ role: props?.role })
+      if (tools && step === 0) {
+        step += 1
+        return {
+          response: '',
+          thinking: 'Delegate to Big Brother.',
+          toolCalls: [{
+            id: 'tc_auto_bb',
+            type: 'function',
+            function: { name: 'delegate_operator', arguments: JSON.stringify({ target: 'big_brother_tool', request: instruction }) },
+          }],
+          finishReason: 'tool_calls',
+        }
+      }
+      step += 1
+      return {
+        response: '',
+        thinking: 'Speak final reflection.',
+        toolCalls: [{
+          id: 'tc_auto_done',
+          type: 'function',
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: JSON.stringify({
+              status: 'completed',
+              summary: 'Autonomy turn completed.',
+              speak_final: tools ? 'I will look into it.' : 'The room is quiet; I am enjoying your company.',
+            }),
+          },
+        }],
+        finishReason: 'tool_calls',
+      }
+    })
     try {
       await withUserContext({ username, userId: username, role: 'standard' }, async () => {
         const parent = manager.enqueue({ type: 'generic', username, input: {}, maxAttempts: 1 })
         assert.ok(manager.claim(parent.id))
-        const context = { username, userId: username, cognitiveMode: 'environment' as const, userMessage: '',
-          sessionId: 'fixture-body', allowMemoryWrites: false, recordPersonaMemory: false,
-          environmentObservation: { environmentId: 'fixture', adapter: 'fixture', sessionId: 'fixture-body', timestamp: now,
-            capabilities: { actions: [], text: true, movement: false, visual: false }, state: {}, text: [], feedback: [] },
-          robotOperatorContext: { plannerDecision, sessionId: 'fixture-body', sourceObservationAt: now,
-            robotObserver: { cycleId, step: 1, triggerSource: 'autonomy' as const,
-              graph: 'environment', requestedBy: 'robot-autonomy-controller' } } }
-        const run = (executionId?: string) => withGraphWork(parent, id => manager.attachExecution(parent.id, id),
-          () => runDurableGraph({ graph, executionId, context }), async input => manager.enqueue(input))
-        const initial = await run()
+        const context = {
+          username,
+          userId: username,
+          cognitiveMode: 'environment' as const,
+          origin: 'autonomy',
+          instruction,
+          userMessage: '',
+          sessionId: 'fixture-body',
+          allowMemoryWrites: false,
+          recordPersonaMemory: false,
+          robotOperatorContext: {
+            plannerDecision,
+            sessionId: 'fixture-body',
+            sourceObservationAt: now,
+            robotObserver: { cycleId, step: 1, triggerSource: 'autonomy' as const, graph: 'environment', requestedBy: 'robot-autonomy-controller' },
+          },
+        }
+        const initial = await withGraphWork(parent, id => manager.attachExecution(parent.id, id),
+          () => runDurableGraph({ graph, context }), async input => manager.enqueue(input))
         assert.equal(initial.error, undefined)
-        assert.equal(initial.status, 'waiting')
-        assert.deepEqual(modelInputs.map(input => input.role), ['orchestrator'])
-        const conversation = manager.getAllTasks().find(task => task.username === username && task.handler === 'environment.conversation')!
-        assert.ok(conversation, 'The internally authored intention admits ordinary conversation work')
-        manager.claim(conversation.id)
-        await (engine as any).execute(conversation)
-        assert.equal(manager.getTask(conversation.id)?.state, 'completed', manager.getTask(conversation.id)?.error?.message)
-        const resumed = await run(initial.executionId)
-        assert.equal(resumed.error, undefined)
         const firstReply = tools ? 'I will look into it.' : 'The room is quiet; I am enjoying your company.'
         const entries = loadBufferForUser(username, 'conversation').messages
         assert.deepEqual(entries.map(entry => entry.content), [firstReply])
         assert.equal(entries[0].role, 'assistant')
-        assert.equal(entries[0].meta?.source, 'autonomy')
-        assert.equal(entries[0].meta?.dialogueSource, 'robot-autonomy-controller')
-        assert.equal(entries[0].meta?.correlationId, cycleId)
-        const speech = manager.getAllTasks().filter(task => task.username === username && task.handler === 'tts.robot-speech')
-        assert.equal(speech.length, 1, 'The real TTS node admits speech without rendering or playing it in this fixture')
+        assert.equal(entries[0].meta?.origin, 'autonomy')
+        const allSpeech = manager.getAllTasks().filter(task => task.username === username && task.handler === 'tts.robot-speech')
+        const speech = allSpeech.filter(task => task.input?.mode === 'conversation')
+        const innerSpeech = allSpeech.filter(task => task.input?.mode === 'inner')
+        assert.equal(speech.length, 1, 'Visible tts-out node admits conversation speech once without child double-speak or inner TTS override')
+        assert.equal(innerSpeech.length, tools ? 1 : 0, 'Silent tool step admits dev inner TTS while final spoken step suppresses competing inner TTS')
         assert.equal(speech[0].input.text, firstReply)
+        const innerEntries = loadBufferForUser(username, 'inner').messages
+        assert.ok(innerEntries.some(entry => entry.role === 'reasoning' && entry.content === 'Speak final reflection.'), 'Inner Dialogue Buffer records internal reasoning')
         const toolWork = manager.getAllTasks().filter(task => task.username === username && task.handler === 'environment.tools')
         assert.equal(toolWork.length, tools ? 1 : 0)
-        if (tools) {
-          // Let the acknowledgment renderer report completion while the already
-          // admitted tool work remains independent. This is fixture sequencing,
-          // not a dependency between the two production work items.
-          assert.ok(manager.claim(speech[0].id))
-          manager.complete(speech[0].id, true, { rendered: true })
-          await deliverDurableWorkReceipt(manager.getTask(speech[0].id)!, manager)
-          assert.equal(toolWork[0].input.graphContext.robotOperatorContext.plannerDecision.instruction, plannerDecision.instruction)
-          manager.claim(toolWork[0].id)
-          await (engine as any).execute(toolWork[0])
-          assert.equal(manager.getTask(toolWork[0].id)?.state, 'completed', manager.getTask(toolWork[0].id)?.error?.message)
-          assert.deepEqual(loadBufferForUser(username, 'conversation').messages.map(entry => entry.content),
-            [firstReply, 'The file is /tmp/fixture.txt.'])
-        }
-        assert.equal(calls, tools ? 1 : 0)
-        assert.deepEqual(modelInputs.map(input => input.role), tools ? ['orchestrator', 'persona', 'persona'] : ['orchestrator', 'persona'])
-        assert.equal(manager.getAllTasks().some(task => task.username === username && task.handler === 'environment.command'), false,
-          'No physical command is selected or admitted')
+        assert.equal(manager.getAllTasks().some(task => task.username === username && task.handler === 'environment.command'), false)
         assert.equal(loadBufferForUser(username, 'conversation').messages.some(entry => entry.role === 'user'), false)
         manager.wait(parent.id, 'durable_execution')
-        const pendingSpeech = manager.getAllTasks().filter(task => task.username === username && task.handler === 'tts.robot-speech')
-        assert.equal(pendingSpeech.length, 1)
-        const inferenceCount = modelInputs.length
-        for (const rendering of pendingSpeech) {
-          const store = openExecutionStore(username)
-          const executionId = rendering.durable!.executionId
-          let saved
-          try {
-            saved = store.entry(executionId)
-            assert.equal(store.get(executionId).status, 'waiting', 'Speech remains owned after finite inference/tool work finishes')
-          } finally { store.close() }
-          // Simulate only the renderer's reported outcome. No speech or robot
-          // transport runs; the real Coordinator and execution owner retain it.
-          if (speechOutcome === 'cancelled') manager.cancel(rendering.id, 'Fixture renderer cancellation')
-          else {
-            assert.ok(manager.claim(rendering.id))
-            manager.complete(rendering.id, speechOutcome === 'completed', speechOutcome === 'completed'
-              ? { rendered: true } : { code: 'fixture_renderer_failure', message: 'Fixture renderer failure' })
-          }
-          const receipt = manager.getTask(rendering.id)!
-          await deliverDurableWorkReceipt(receipt, manager)
-          await deliverDurableWorkReceipt(receipt, manager)
-          const after = openExecutionStore(username)
-          try {
-            const results = after.events(executionId).filter(event => event.workItemId === rendering.id && event.kind === 'work_result')
-            assert.equal(results.length, 1, 'Repeated receipt delivery retains one attributed result')
-            assert.equal((results[0].payload as any).result.state, speechOutcome)
-            if (speechOutcome === 'failed') assert.equal((results[0].payload as any).result.error.message, 'Fixture renderer failure')
-          } finally { after.close() }
-          const replay = await runDurableGraph({ graph: saved.graph, context: saved.context, executionId })
-          assert.equal(replay.error, undefined)
+        const rendering = speech[0]!
+        const executionId = rendering.durable!.executionId
+        if (speechOutcome === 'cancelled') manager.cancel(rendering.id, 'Fixture renderer cancellation')
+        else {
+          assert.ok(manager.claim(rendering.id))
+          manager.complete(rendering.id, speechOutcome === 'completed', speechOutcome === 'completed'
+            ? { rendered: true } : { code: 'fixture_renderer_failure', message: 'Fixture renderer failure' })
         }
-        assert.equal(modelInputs.length, inferenceCount, 'Resuming output delivery does not regenerate conversation')
-        assert.equal(calls, tools ? 1 : 0, 'Resuming delivery never runs the delegated tool twice')
-        assert.equal(loadBufferForUser(username, 'conversation').messages.length, tools ? 2 : 1)
+        const receipt = manager.getTask(rendering.id)!
+        await deliverDurableWorkReceipt(receipt, manager)
+        await deliverDurableWorkReceipt(receipt, manager)
+        const afterStore = openExecutionStore(username)
+        try {
+          const results = afterStore.events(executionId).filter(event => event.workItemId === rendering.id && event.kind === 'work_result')
+          assert.equal(results.length, 1, 'Repeated receipt delivery retains one attributed result')
+          assert.equal((results[0].payload as any).result.state, speechOutcome)
+          if (speechOutcome === 'failed') assert.equal((results[0].payload as any).result.error.message, 'Fixture renderer failure')
+        } finally { afterStore.close() }
       })
     } finally {
       nodeExecutors.set('tts', speechStub)
+      nodeExecutors.set('model_router', modelOrig)
+      nodeExecutors.set('environment_bridge_input', bridgeOrig)
+      nodeExecutors.set('robot_status_out', statusOrig)
       autonomousScenario = undefined
     }
   })

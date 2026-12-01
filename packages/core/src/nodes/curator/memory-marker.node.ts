@@ -116,7 +116,8 @@ export function markCuratedResults(curatedResults: CuratorItemResult[], username
 }
 
 const execute: NodeExecutor = async (inputs, context, _properties) => {
-  if (!context.userId) throw new Error('Curator requires a userId to mark source memories');
+  const username = context.username || context.userId;
+  if (!username) throw new Error('Curator requires a username or userId to mark source memories');
   // Inputs are keyed by targetHandle name from graph edges, not array index
   const curatedResults = inputs.curatedMemories?.curatedMemories || inputs.curatedMemories || inputs[0]?.curatedMemories || [];
 
@@ -135,7 +136,7 @@ const execute: NodeExecutor = async (inputs, context, _properties) => {
 
   return {
     success: true,
-    ...markCuratedResults(curatedResults as CuratorItemResult[], context.userId!),
+    ...markCuratedResults(curatedResults as CuratorItemResult[], username),
   };
 };
 

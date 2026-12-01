@@ -52,11 +52,9 @@ export function buildConversationParams(input: ConversationParamsInput): URLSear
   const params = new URLSearchParams({
     message: input.message,
     mode: input.mode,
-    reason: String(input.reasoningDepth > 0),
     reasoningDepth: String(input.reasoningDepth),
     llm: JSON.stringify(input.llmOptions ?? {}),
     sessionId: input.sessionId,
-    graph: 'true',
     yolo: String(input.yoloMode),
   });
 
@@ -72,7 +70,7 @@ export function buildConversationParams(input: ConversationParamsInput): URLSear
   }
 
   if (input.replyTo?.content) {
-    params.set('replyToContent', input.replyTo.content.substring(0, 500));
+    params.set('replyToContent', input.replyTo.content);
   }
 
   return params;

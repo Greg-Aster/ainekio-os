@@ -246,7 +246,7 @@ export type NodeExecutor = (
  */
 export interface NodeDefinition {
   // ---- Identity ----
-  /** Unique identifier (e.g., 'user_input', 'persona_llm') */
+  /** Unique identifier (e.g., 'user_input', 'model_router') */
   id: string;
   /** Display name shown in visual editor */
   name: string;
@@ -377,7 +377,7 @@ export const categoryColors: Record<NodeCategory, { color: string; bgColor: stri
 /** Functional styling for shared nodes whose catalog category names a domain. */
 export function getNodeFunctionalCategory(node: { id: string; category: NodeCategory; execution?: { modelOutput?: string } }) {
   const functionalCategories: Record<string, NodeCategory> = {
-    environment_bridge_input: 'input', environment_image_input: 'input', environment_result_wait: 'input',
+    environment_bridge_input: 'input', environment_image_input: 'input', environment_event_request: 'input',
     robot_status: 'input', environment_conversation_result: 'input',
     persona_loader: 'input', body_event_context: 'context', environment_context_builder: 'context',
     environment_send_action: 'output', environment_send_text: 'output', environment_conversation_delivery: 'output',

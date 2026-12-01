@@ -17,6 +17,12 @@
     append: 'Add new data alongside existing without removing anything',
   };
 
+  function formatConfidencePercent(overall: unknown): number {
+    const value = typeof overall === 'number' && Number.isFinite(overall) ? overall : 0;
+    const normalized = value > 1 ? value : value * 100;
+    return Math.max(0, Math.min(100, Math.round(normalized)));
+  }
+
   function formatValue(value: any): string {
     if (value === undefined || value === null) {
       return '(empty)';
@@ -48,7 +54,7 @@
         </div>
         <div class="min-w-0 bg-gray-900 p-2 sm:p-4 rounded-md text-center">
           <span class="block text-[10px] sm:text-xs text-gray-400 mb-2 uppercase tracking-wide break-words">Confidence</span>
-          <span class="block text-2xl font-bold text-gray-50">{Math.round(reviewData.confidence.overall * 100)}%</span>
+          <span class="block text-2xl font-bold text-gray-50">{formatConfidencePercent(reviewData?.confidence?.overall)}%</span>
         </div>
       </div>
 

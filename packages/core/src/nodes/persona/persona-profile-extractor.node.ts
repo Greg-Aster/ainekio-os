@@ -124,14 +124,14 @@ function calculateConfidence(draft: PersonaDraft): PersonaDraft['confidence'] {
   }
   if (draft.traits) {
     const scores = Object.values(draft.traits).filter(value => value !== undefined)
-    categories.personality = Math.min(100, (scores.length / 5) * 100)
+    categories.personality = Math.min(1, scores.length / 5)
   }
-  if (draft.interests?.length) categories.personality = Math.max(categories.personality, 50)
-  if (draft.values?.length) categories.values = Math.min(100, (draft.values.length / 3) * 100)
+  if (draft.interests?.length) categories.personality = Math.max(categories.personality, 0.5)
+  if (draft.values?.length) categories.values = Math.min(1, draft.values.length / 3)
   if (draft.goals) {
     const sections = [draft.goals.shortTerm, draft.goals.midTerm, draft.goals.longTerm]
       .filter(section => section?.length)
-    categories.goals = Math.min(100, (sections.length / 3) * 100)
+    categories.goals = Math.min(1, sections.length / 3)
   }
   if (draft.communicationStyle) {
     const fields = [
@@ -143,16 +143,21 @@ function calculateConfidence(draft: PersonaDraft): PersonaDraft['confidence'] {
       draft.communicationStyle.preferredPronouns,
       draft.communicationStyle.humor,
     ].filter(field => field?.length)
-    categories.style = Math.min(100, (fields.length / 7) * 100)
+    categories.style = Math.min(1, fields.length / 7)
   }
-  if (draft.background || draft.currentFocus?.length) categories.background = 50
-  if (draft.background && draft.currentFocus?.length) categories.background = 100
+  if (draft.background || draft.currentFocus?.length) categories.background = 0.5
+  if (draft.background && draft.currentFocus?.length) categories.background = 1
+  const roundScore = (value: number) => Math.round(value * 100) / 100
+  const normalizedCategories = Object.fromEntries(
+    Object.entries(categories).map(([key, score]) => [key, roundScore(score)]),
+  )
+  const overall = roundScore(
+    Object.values(categories).reduce((sum, score) => sum + score, 0)
+    / Object.keys(categories).length,
+  )
   return {
-    overall: Math.round(
-      Object.values(categories).reduce((sum, score) => sum + score, 0)
-      / Object.keys(categories).length,
-    ),
-    categories,
+    overall,
+    categories: normalizedCategories,
   }
 }
 
@@ -279,10 +284,12 @@ export async function executePersonaProfileExtractor(
   throwIfAborted(context)
   const messages = validateMessages(inputs.messages)
   const conversationText = messages.map(message => `${message.role}: ${message.content}`).join('\n\n')
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
   const response = await dependencies.callModel({
     role: (properties?.role ?? 'psychotherapist') as ModelRole,
     userId: typeof context.userId === 'string' ? context.userId : context.username,
     cognitiveMode: typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+    signal,
     messages: [
       {
         role: 'system',
@@ -290,7 +297,7 @@ export async function executePersonaProfileExtractor(
       },
       { role: 'user', content: `Extract the supported persona information from this transcript:\n\n${conversationText}` },
     ],
-    options: { enableThinking: properties?.enableThinking === true, temperature: 0.3, max_tokens: 2_000 },
+    options: { enableThinking: properties?.enableThinking === true, temperature: 0.3, maxTokens: 2_000 },
   })
   throwIfAborted(context)
   const persona = parsePersonaDraft(response.content)

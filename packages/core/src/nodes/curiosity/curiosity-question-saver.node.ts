@@ -9,7 +9,7 @@ import { curiosityQuestionStore } from '../../curiosity-questions.js';
 const execute: NodeExecutor = async (inputs, context) => {
   const generatedQuestion = typeof inputs.question === 'string' ? inputs.question.trim() : '';
   const memories = Array.isArray(inputs.memories) ? inputs.memories : [];
-  const username = context.userId;
+  const username = context.username || context.userId;
   const stableQuestionId = typeof context.curiosityQuestionId === 'string'
     ? context.curiosityQuestionId.trim()
     : '';

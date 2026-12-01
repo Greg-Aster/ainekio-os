@@ -5,8 +5,9 @@ import { groupWorkflows, workflowGroupId } from './workflow-groups'
 test('groups desire and robot autonomy workflow families by stable filenames', () => {
   assert.equal(workflowGroupId('desire-planner'), 'desires-agency')
   assert.equal(workflowGroupId('robot-autonomy-controller-mode'), 'robot-autonomy')
-  assert.equal(workflowGroupId('robot-status-mode'), 'robot-autonomy')
-  assert.equal(workflowGroupId('body-event-trigger-mode'), 'robot-autonomy')
+  assert.equal(workflowGroupId('robot-wake-up-mode'), 'robot-autonomy')
+  assert.equal(workflowGroupId('fast-body-event-mode'), 'robot-autonomy')
+  assert.equal(workflowGroupId('big-brother-tool-mode'), 'system-utilities')
 })
 
 test('keeps unrecognized custom workflows reachable in the fallback group', () => {
@@ -16,9 +17,9 @@ test('keeps unrecognized custom workflows reachable in the fallback group', () =
 test('returns every workflow once in the intended display order', () => {
   const workflows = [
     { name: 'my-custom-workflow', title: 'My Custom Workflow' },
-    { name: 'desire-reviewer', title: 'Desire Reviewer' },
+    { name: 'desire-planner', title: 'Desire Planner' },
     { name: 'mood-review', title: 'Mood Review' },
-    { name: 'robot-status-mode', title: 'Robot Status' },
+    { name: 'robot-wake-up-mode', title: 'Robot Wake Up' },
   ]
 
   const groups = groupWorkflows(workflows)

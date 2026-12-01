@@ -16,7 +16,13 @@ import path from 'node:path';
 import { ROOT } from './path-builder.js';
 import type { ModelRole } from './model-roles.js';
 import { audit } from './audit.js';
-import { DEFAULT_LLAMA_CPP_CONFIG, getLlamaCppStatus, validateLlamaCppConfig, type LlamaCppConfig } from './providers/llama-cpp.js';
+import {
+  DEFAULT_LLAMA_CPP_CONFIG,
+  getLlamaCppStatus,
+  getLoadedLlamaCppContextSize,
+  validateLlamaCppConfig,
+  type LlamaCppConfig,
+} from './providers/llama-cpp.js';
 import { ollama, isRunning as isOllamaRunning, startOllamaService } from './ollama.js';
 import {
   listLocalModelArtifacts,
@@ -291,6 +297,18 @@ async function llamaCppBackendStatus(config: BackendConfig): Promise<BackendStat
     running: status.running, model: config.llamaCpp.model, endpoint: config.llamaCpp.endpoint,
     health: status.running ? 'healthy' : 'offline', reason: status.error,
   };
+}
+
+/**
+ * Read-only query for an already-loaded model's live context window (`n_ctx`).
+ * Returns `null` without waking unloaded router presets.
+ */
+export async function getLoadedModelContextSize(
+  endpoint: string,
+  model: string,
+  signal?: AbortSignal,
+): Promise<number | null> {
+  return getLoadedLlamaCppContextSize(endpoint, model, signal);
 }
 
 /**

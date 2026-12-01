@@ -86,3 +86,23 @@ test('standing goal context retains complete recorded identity, horizon and stat
   assert.equal(getNodeSchema('persona_formatter')?.properties?.goalContext, 'active');
   assert.deepEqual(getNodeSchema('persona_formatter')?.propertySchemas?.goalContext, PersonaFormatterNode.propertySchemas?.goalContext);
 });
+
+test('Persona Formatter handles non-array communicationStyle.tone without throwing', async () => {
+  const stringTonePersona = getDefaultPersonaCore();
+  stringTonePersona.personality.communicationStyle = {
+    tone: 'warm and direct' as unknown as string[],
+    verbosity: 'brief',
+    emphasis: 'clarity',
+  };
+  const stringResult = await PersonaFormatterNode.execute({ persona: stringTonePersona }, {}, {});
+  assert.match(stringResult.formatted, /- Tone: warm and direct/);
+
+  const invalidTonePersona = getDefaultPersonaCore();
+  invalidTonePersona.personality.communicationStyle = {
+    tone: { unexpected: true } as unknown as string[],
+    verbosity: 'brief',
+    emphasis: 'clarity',
+  };
+  const invalidResult = await PersonaFormatterNode.execute({ persona: invalidTonePersona }, {}, {});
+  assert.doesNotMatch(invalidResult.formatted, /- Tone:/);
+});

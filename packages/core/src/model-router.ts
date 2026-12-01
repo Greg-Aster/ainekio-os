@@ -9,6 +9,7 @@ import { resolveModel, resolveModelById, resolveModelForCognitiveMode, type Mode
 import { audit } from './audit.js';
 import { loadCognitiveMode } from './cognitive-mode.js';
 import { getUserContext } from './context.js';
+import { getUser } from './users.js';
 import { callProvider, type ProviderType, type ProviderProgressEvent } from './providers/bridge.js';
 import { ollama } from './ollama.js';
 import { embedWithLlamaCpp, getLlamaCppStatus } from './providers/llama-cpp.js';
@@ -18,15 +19,29 @@ import {
   providerMessagesContainImages,
   type ProviderMessageContent,
   type ProviderResponse,
+  type ProviderTimings,
+  type ProviderToolCall,
+  type ProviderToolChoice,
+  type ProviderToolDefinition,
 } from './providers/types.js';
 
-// Re-export ModelRole for convenience
+// Re-export ModelRole and native tool-calling types for convenience
 export type { ModelRole } from './model-resolver.js';
 export { normalizeModelRole } from './model-resolver.js';
+export type {
+  ProviderTimings,
+  ProviderToolCall,
+  ProviderToolChoice,
+  ProviderToolDefinition,
+} from './providers/types.js';
 
 export interface RouterMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: ProviderMessageContent;
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: ProviderMessageContent | null;
+  tool_call_id?: string;
+  name?: string;
+  reasoning_content?: string;
+  tool_calls?: ProviderToolCall[];
 }
 
 export interface RouterCallOptions {
@@ -46,6 +61,11 @@ export interface RouterCallOptions {
     topP?: number;
     repeatPenalty?: number;
     stream?: boolean;
+    tools?: ProviderToolDefinition[];
+    toolChoice?: ProviderToolChoice;
+    parallelToolCalls?: boolean;
+    cachePrompt?: boolean;
+    idSlot?: number;
     /**
      * Request Big Brother for this specific call (hybrid mode).
      * Explicit CLI delegation for callers that select tool execution.
@@ -89,12 +109,18 @@ export interface RouterResponse {
   };
   latencyMs?: number;
   cached?: boolean;
-  /** Extracted thinking/reasoning from <think> blocks (null if none) */
+  /** Extracted thinking/reasoning from <think> blocks or native reasoning_content (null if none) */
   thinking?: string | null;
+  /** Structured native tool calls emitted by the model, if any */
+  toolCalls?: ProviderToolCall[];
+  /** Provider stop/finish reason (e.g. "stop", "tool_calls", "length") */
+  finishReason?: string;
+  /** Provider prompt/cache/decode timing telemetry when reported */
+  timings?: ProviderTimings;
 }
 
 export function normalizeProviderReasoningResponse(
-  providerResponse: Pick<ProviderResponse, 'content' | 'thinking'>
+  providerResponse: Pick<ProviderResponse, 'content' | 'thinking' | 'toolCalls'>
 ): { thinking: string | null; stripped: string } {
   const parsed = parseThinkingBlocks(providerResponse.content || '')
   const nativeThinking = providerResponse.thinking?.trim() || null
@@ -103,10 +129,11 @@ export function normalizeProviderReasoningResponse(
   const thinking = thinkingParts.length > 0
     ? Array.from(new Set(thinkingParts)).join('\n\n')
     : null
+  const hasToolCalls = Array.isArray(providerResponse.toolCalls) && providerResponse.toolCalls.length > 0
 
   return {
     thinking,
-    stripped: parsed.stripped || (thinking
+    stripped: parsed.stripped || (!hasToolCalls && thinking
       ? '[Response incomplete - thinking exceeded token limit]'
       : ''),
   }
@@ -134,6 +161,13 @@ function getContextualCognitiveMode(explicitMode: string | undefined): string | 
 // NOTE: buildPersonaContext() removed (2025-11-26)
 // Persona injection now handled exclusively by persona_loader and persona_formatter graph nodes
 
+function resolveModelUsername(userId?: string): string | undefined {
+  const ctx = getUserContext();
+  if (ctx?.username) return ctx.username;
+  if (!userId) return undefined;
+  return getUser(userId)?.username ?? userId;
+}
+
 /**
  * Call an LLM using role-based routing
  */
@@ -144,9 +178,8 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
   const effectiveCognitiveMode = getContextualCognitiveMode(callOptions.cognitiveMode);
 
   // Get username from context for user-specific model config (profiles/{username}/etc/models.json)
-  // Fallback to callOptions.userId for node executors that pass context explicitly
-  const ctx = getUserContext();
-  const username = ctx?.username || callOptions.userId;
+  // Resolve UUID userId to username when AsyncLocalStorage context is absent
+  const username = resolveModelUsername(callOptions.userId);
 
   // Resolve the model for this role (using user-specific models.json if available)
   const resolved = callOptions.modelId
@@ -226,10 +259,14 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
         keepAlive: (callOptions.keepAlive ?? mergedOptions.keepAlive) as string | undefined,
         contextWindow: mergedOptions.contextWindow,
         enableThinking: mergedOptions.enableThinking,
-        maxImages: mergedOptions.maxImages,
         maxImageBytes: mergedOptions.maxImageBytes,
         allowedImageMimeTypes: mergedOptions.allowedImageMimeTypes,
         modelCapabilities: resolved.capabilities,
+        tools: mergedOptions.tools,
+        toolChoice: mergedOptions.toolChoice,
+        parallelToolCalls: mergedOptions.parallelToolCalls,
+        cachePrompt: mergedOptions.cachePrompt,
+        idSlot: mergedOptions.idSlot,
         endpointTier: typeof resolved.metadata?.endpointTier === 'string'
           ? resolved.metadata.endpointTier
           : undefined,
@@ -249,6 +286,7 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
     // Normalize both legacy inline <think> blocks and provider-native reasoning
     // fields without leaking reasoning into user-visible response content.
     const { thinking, stripped } = normalizeProviderReasoningResponse(providerResponse);
+    const cached = Boolean((providerResponse.timings?.cacheN ?? 0) > 0);
 
     // Convert to RouterResponse
     response = {
@@ -262,7 +300,11 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
         completion: providerResponse.usage.completionTokens,
         total: providerResponse.usage.totalTokens,
       } : undefined,
+      cached,
       thinking, // Include extracted thinking/reasoning
+      ...(providerResponse.toolCalls?.length ? { toolCalls: providerResponse.toolCalls } : {}),
+      ...(providerResponse.finishReason !== undefined ? { finishReason: providerResponse.finishReason } : {}),
+      ...(providerResponse.timings ? { timings: providerResponse.timings } : {}),
     };
 
     // Add metadata to response
@@ -286,6 +328,10 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
         latencyMs: response.latencyMs,
         tokens: response.tokens,
         cached: response.cached || false,
+        ...(providerResponse.timings?.cacheN !== undefined ? { cacheN: providerResponse.timings.cacheN } : {}),
+        ...(providerResponse.timings?.promptMs !== undefined ? { promptMs: providerResponse.timings.promptMs } : {}),
+        ...(providerResponse.toolCalls?.length ? { toolCallCount: providerResponse.toolCalls.length } : {}),
+        ...(providerResponse.finishReason !== undefined ? { finishReason: providerResponse.finishReason } : {}),
         hadThinking: !!thinking,
         thinkingLength: thinking?.length || 0,
         imageInput: hasImages,
@@ -375,9 +421,7 @@ export async function callLLMJSON<T = any>(
 export async function isModelAvailable(role: ModelRole, userId?: string): Promise<boolean> {
   try {
     // Get username from context for user-specific model config
-    // Fallback to userId parameter for explicit context passing
-    const ctx = getUserContext();
-    const username = ctx?.username || userId;
+    const username = resolveModelUsername(userId);
 
     const resolved = resolveModel(role, undefined, username);
 
@@ -434,8 +478,7 @@ export async function callEmbeddings(options: EmbeddingCallOptions): Promise<Emb
   const startTime = Date.now();
 
   // Get username from context for user-specific model config
-  const ctx = getUserContext();
-  const username = ctx?.username || options.userId;
+  const username = resolveModelUsername(options.userId);
 
   // Resolve the embedder model
   const cognitiveMode = getContextualCognitiveMode(options.cognitiveMode);
@@ -525,8 +568,7 @@ export async function callEmbeddings(options: EmbeddingCallOptions): Promise<Emb
  */
 export async function isEmbeddingServiceAvailable(userId?: string): Promise<boolean> {
   try {
-    const ctx = getUserContext();
-    const username = ctx?.username || userId;
+    const username = resolveModelUsername(userId);
 
     const resolved = resolveModel('embedder', undefined, username);
 

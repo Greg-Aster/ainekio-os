@@ -30,65 +30,99 @@ const decision = { objective: 'Perform a bow.', completionCriteria: 'Bow receipt
 const program = { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'bow' } }] }
 after(() => { eventBus.disconnect(); mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }) })
 
-async function simulate(options: { action: boolean; response: boolean; failure?: boolean; interrupted?: boolean; visionPlanner?: boolean; human?: boolean }) {
+async function simulate(options: { action: boolean; response: boolean; failure?: boolean; human?: boolean }) {
   const order: string[] = []
   const instruction = options.human ? 'Please bow for me now.' : plannerDecision.instruction
-  const source = options.human ? 'user' : 'autonomy'
-  let taskContext: any
-  let conversationContext: any
-  let responseMetadata: any
-  const receipt = { actionId: 'simulated-bow', type: options.failure ? 'failed' : 'completed', message: options.failure ? 'Motor reported failure' : 'Bow completed' }
+  const expectedOrigin = options.human ? 'human' : 'autonomy'
+  let loopMessages: any[] = []
+  let loopTools: any[] = []
+  let statusInput: any = null
+  const spoken: string[] = []
+  const delivered: any[] = []
+  let reasoningTurn = 0
   const overrides: Record<string, NodeExecutor> = {
     environment_bridge_input: async () => ({ observation, sessionId: observation.sessionId, isTriggeringObservation: true }),
     orchestrator_llm: async inputs => {
-      order.push('intent')
+      order.push('triage')
       assert.equal(inputs.message, instruction)
-      assert.equal(inputs.autonomy, !options.human)
-      assert.equal(inputs.conversationHistory, undefined)
-      const analysis = { needsAction: options.action, needsResponse: options.response,
-        taskContext: ['robotStatus', 'environment', 'executionContext'], conversationContext: ['conversationHistory'] }
-      return { ...selectedEnvironmentRoutes(analysis), analysis, useVisionPlanner: options.visionPlanner === true }
-    },
-    model_router: async (inputs, _context, properties) => {
-      assert.equal(properties?.role, options.visionPlanner ? 'environmentVision' : 'environmentActionSelector')
-      order.push('task')
-      const taskProperties = graph.nodes.find((node: any) => node.id === '3').data.properties
-      assert.ok(inputs.messages[0].content.includes(options.human ? taskProperties.systemPrompt : taskProperties.autonomySystemPrompt))
-      taskContext = parseContext(inputs.messages[1].content)
-      return { response: JSON.stringify({ taskDecision: options.action ? decision : null, program: options.action ? program : null }) }
+      return {
+        route: 'multi_step_loop',
+        isSimpleChat: false,
+        isOneShotAction: false,
+        isMultiStepLoop: true,
+        needsMemory: false,
+        needsToolUse: options.action,
+        analysis: { route: 'multi_step_loop', needsMemory: false, needsToolUse: options.action },
+      }
     },
     conversation_history: async () => ({ history: [
       { role: 'user', content: 'Earlier human words.', timestamp },
-      { role: 'system', content: 'A recorded dream.', timestamp, meta: { isInnerDialogue: true, originalRole: 'dream', dialogueSource: 'dreamer' } },
     ] }),
-    robot_status: async () => ({ context: { updatedAt: timestamp, lastAction: null } }),
+    model_router: async (inputs, _context, properties) => {
+      assert.equal(properties?.role, 'persona')
+      assert.equal(properties?.enableThinking, false)
+      assert.equal(inputs.role, options.human ? 'persona' : 'autonomy')
+      assert.equal(inputs.enableThinking, true)
+      order.push(`reasoning-${reasoningTurn}`)
+      loopMessages = inputs.messages
+      loopTools = inputs.tools ?? []
+      if (reasoningTurn === 0 && options.action) {
+        reasoningTurn += 1
+        return {
+          response: '',
+          thinking: 'Performing a bow posture now.',
+          toolCalls: [{
+            id: 'call_bow_1',
+            type: 'function',
+            function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ gesture: 'bow' }) },
+          }],
+          finishReason: 'tool_calls',
+        }
+      }
+      reasoningTurn += 1
+      return {
+        response: '',
+        thinking: 'Objective complete.',
+        toolCalls: [{
+          id: 'call_complete_1',
+          type: 'function',
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: JSON.stringify({
+              status: options.failure ? 'failed' : 'completed',
+              summary: options.failure ? 'Bow failed' : 'Bow completed.',
+              ...(options.response ? { speak_final: options.failure ? 'The bow failed.' : 'I took a bow!' } : {}),
+            }),
+          },
+        }],
+        finishReason: 'tool_calls',
+      }
+    },
+    inner_dialogue_buffer: async inputs => ({
+      saved: true,
+      savedCount: Array.isArray(inputs.entries) ? inputs.entries.length : 0,
+      text: inputs.entries?.[0]?.content ?? '',
+      entries: inputs.entries ?? [],
+    }),
+    tts: async (inputs, _context, properties) => {
+      if (properties?.defaultMode !== 'inner') {
+        order.push('tts')
+        spoken.push(String(inputs.conversation || ''))
+      }
+      return { queued: true, itemId: 'tts-1', delivery: { accepted: true, route: 'robot' } }
+    },
+    workflow_call: async (inputs, _context, properties) => {
+      if (properties?.graph === 'environment-conversation') {
+        order.push('deliver-reply')
+        delivered.push(inputs.context)
+      }
+      return { executed: true, summary: 'Delivered.' }
+    },
     robot_status_out: async inputs => {
-      if (inputs.instruction) assert.equal(inputs.inputSource, source)
+      order.push('status-out')
+      statusInput = inputs
       return { persisted: true }
     },
-    execution_context: async () => ({ context: { executionId: 'fixture', task: null, events: [] }, needsGoalReview: false, awaitContext: false }),
-    observation_history: async () => ({ observations: [] }),
-    environment_active_task: async inputs => {
-      order.push('action')
-      assert.equal(inputs.program.steps[0].action.type, 'requestMotion')
-      assert.equal(inputs.program.steps[0].action.description, 'bow')
-      return { finished: !options.interrupted,
-        result: { done: !options.interrupted, objectiveComplete: !options.failure, evidence: [receipt],
-          failure: options.failure ? receipt.message : undefined, stepIndex: 1 },
-        resultObservation: { ...observation, feedback: [receipt] } }
-    },
-    environment_conversation: async inputs => {
-      order.push('conversation')
-      const conversationProperties = graph.nodes.find((node: any) => node.id === 'conversation-context').data.properties
-      assert.equal(inputs.messages[0].content, options.human ? conversationProperties.systemPrompt.trim() : conversationProperties.autonomySystemPrompt.trim())
-      conversationContext = parseContext(inputs.messages[1].content)
-      responseMetadata = inputs.metadata
-      return { work: { effectId: 'simulated-conversation' } }
-    },
-    environment_conversation_delivery: async () => { order.push('delivery'); return { result: { done: true } } },
-    environment_expression_feedback: async inputs => ({ control: inputs.control, token: 'simulated-display', feedback: {} }),
-    environment_face_expression: async inputs => ({ control: inputs.control, status: 'simulated' }),
-    execution_event_wait: async () => ({ invocation: null }),
   }
   const originals = new Map<string, NodeExecutor>()
   for (const [id, execute] of Object.entries(overrides)) {
@@ -97,164 +131,143 @@ async function simulate(options: { action: boolean; response: boolean; failure?:
     nodeExecutors.set(id, execute)
   }
   try {
-    const state = await executeGraph(graph, { currentTime: timestamp, cognitiveMode: 'environment', username: 'fixture', userMessage: options.human ? instruction : '',
-      robotOperatorContext: { robotObserver, plannerDecision, memories: ['A delegated historical memory.'] } })
+    const state = await executeGraph(graph, {
+      currentTime: timestamp,
+      cognitiveMode: 'environment',
+      username: 'fixture',
+      userMessage: options.human ? instruction : '',
+      robotOperatorContext: options.human ? undefined : { robotObserver, plannerDecision },
+      ...(options.human ? {} : { origin: 'autonomy', instruction }),
+      graphExecution: {
+        executionId: 'sim-exec-1',
+        occurrenceId: 'sim-occ-1',
+        task: () => null,
+        events: () => [],
+        pendingEvents: () => [],
+        waitForEvent: () => ({
+          eventId: 'ev-bow',
+          kind: 'physical_result',
+          actionId: 'act-bow',
+          createdAt: Date.now(),
+          payload: {
+            feedback: {
+              actionId: 'act-bow',
+              type: options.failure ? 'failed' : 'completed',
+              message: options.failure ? 'Motor reported failure' : 'Bow completed',
+            },
+          },
+        }),
+        dispatch: (effect: any) => ({
+          effectId: `eff-${effect.kind}-${order.length}`,
+          actionId: 'act-bow',
+          ...effect,
+        }),
+      } as any,
+    })
     assert.equal(state.status, 'completed', state.error?.stack)
-    assert.equal(state.nodes.get(options.visionPlanner ? '4' : 'vision-planner')?.status, 'skipped')
-    if (options.action) {
-      assert.equal(taskContext.currentInstruction, instruction)
-      assert.equal(taskContext.inputSource, source)
-      if (options.human) {
-        assert.equal(taskContext.plannerDecision, undefined)
-        assert.equal(taskContext.delegatedMemories, undefined)
-      } else {
-        assert.deepEqual(taskContext.plannerDecision, plannerDecision)
-        assert.deepEqual(taskContext.delegatedMemories, ['A delegated historical memory.'])
-      }
-      assert.deepEqual(taskContext.currentEnvironment.capabilities.actions, ['requestMotion', 'faceExpression'])
-    } else assert.equal(taskContext, undefined, 'Conversation-only input must not invoke Task')
-    if (options.response && !options.interrupted) {
-      assert.equal(conversationContext.inputSource, source)
-      assert.deepEqual(conversationContext.plannerDecision, options.human ? undefined : plannerDecision)
-      assert.match(JSON.stringify(conversationContext), /A recorded dream/)
-      assert.match(JSON.stringify(conversationContext), /dreamer/)
-      assert.match(JSON.stringify(conversationContext), /2026-10-08T18:00:00/)
-      assert.equal(responseMetadata.correlationId, options.human ? undefined : robotObserver.cycleId)
-      if (options.action) {
-        assert.ok(order.indexOf('action') < order.indexOf('conversation'))
-        assert.deepEqual(conversationContext.taskResult.evidence, [receipt])
-        assert.equal(conversationContext.taskResult.failure, options.failure ? receipt.message : undefined)
-      }
-    } else assert.equal(conversationContext, undefined)
-    assert.equal(order.includes('action'), options.action)
-    assert.equal(order.includes('conversation'), options.response && !options.interrupted)
+    assert.equal(state.nodes.get('turn-input')?.outputs?.origin, expectedOrigin)
+    if (options.human) assert.ok(order.includes('triage'), 'Human turns run slim triage')
+    else assert.equal(order.includes('triage'), false, 'Autonomy turns bypass slim triage')
+    assert.equal(loopTools.length, 6, 'Unified native loop supplies the 6 compact embodied tools')
+    assert.equal(loopMessages[0].role, 'system')
+    assert.equal(statusInput?.inputSource, options.human ? 'user' : 'autonomy')
+    if (options.response) {
+      assert.equal(spoken.length, 1)
+      assert.equal(delivered.length, 1)
+      assert.equal(delivered[0].environmentConversationSpeak, false, 'Parent already spoke via visible tts-out; child must not double-speak')
+    } else {
+      assert.equal(spoken.length, 0)
+      assert.equal(delivered.length, 0)
+    }
     return order
   } finally {
     for (const [id, execute] of originals) { nodeRegistry.get(id)!.execute = execute; nodeExecutors.set(id, execute) }
   }
 }
 
-test('shared graph autonomy input routes a planner intention through task, simulated receipt and final conversation', async () => {
-  assert.deepEqual(await simulate({ action: true, response: true }), ['intent', 'task', 'action', 'conversation', 'delivery'])
+test('shared graph autonomy input routes directly into the native tool loop without triage', async () => {
+  assert.deepEqual(await simulate({ action: true, response: true }), ['reasoning-0', 'reasoning-1', 'tts', 'deliver-reply', 'status-out'])
   await simulate({ action: true, response: true, failure: true })
-  await simulate({ action: true, response: true, interrupted: true })
   await simulate({ action: false, response: true })
   await simulate({ action: true, response: false })
 })
 
-test('shared graph accepts a new human turn without inheriting autonomous authorship or speech provenance', async () => {
-  assert.deepEqual(await simulate({ action: true, response: true, human: true }), ['intent', 'task', 'action', 'conversation', 'delivery'])
+test('shared graph accepts a new human turn with triage and without inheriting autonomous authorship', async () => {
+  assert.deepEqual(await simulate({ action: true, response: true, human: true }), ['triage', 'reasoning-0', 'reasoning-1', 'tts', 'deliver-reply', 'status-out'])
 })
 
-test('activation workflow reads current evidence and dispatches an independent intention without waiting', async () => {
+test('Active Operator graph runs single-LLM activation assessment, dispatches selected work, logs inner dialogue, and speaks thinking aloud', async () => {
   const controller = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/robot-autonomy-controller-mode.json', import.meta.url), 'utf8'))
-  const { environmentImageInputNode } = await import('../environment/image-input.node.js')
-  const selectImage = environmentImageInputNode.execute
-  const frame = { id: 'controller-camera', timestamp, dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
-    metadata: { robotId: 'p4', gatewayInstance: 'gateway', epoch: 2, counter: 20 } }
-  fs.mkdirSync(path.join(root, 'logs/run'), { recursive: true })
-  fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), JSON.stringify({ enabled: true, feedback: [],
-    updatedAt: new Date().toISOString(), sessions: { [observation.sessionId]: { sessionId: observation.sessionId,
-      environmentId: 'fixture', adapter: 'ainekio', status: 'connected', firstSeenAt: new Date().toISOString(), lastSeenAt: new Date().toISOString(),
-      latestObservation: { ...observation, state: { body: { authenticated: true, robotId: 'p4' }, gateway: { robots: { p4: { connection_state: 'online' } } } } } } } }))
-  const intention = 'Visually track the ball while remaining stationary.'
-  const memories = Array.from({ length: 12 }, (_, index) => ({ id: `memory-${index}`,
-    content: index < 2 ? 'Identical words with different authors.' : 'Complete record. '.repeat(500),
-    role: index % 2 ? 'assistant' : 'user', source: 'conversation', timestamp, type: 'conversation' }))
+  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'model_router').length, 1,
+    'Active Operator must run one LLM activation assessment')
+  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'orchestrator_llm').length, 0,
+    'Active Operator must omit legacy 0.8B pre-router bloat')
+  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'workflow_call').length, 0)
+  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'robot_autonomy_controller_parser').length, 1)
+  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'active_operator_dispatch').length, 1)
+
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
-  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'full' }))
+  fs.mkdirSync(path.join(root, 'brain/agents/reflector'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'brain/agents/reflector/cli.ts'), 'export {}\n')
+  fs.mkdirSync(path.join(root, 'logs/run/queue'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'logs/run/queue/service-token'), 'fixture-service-token\n', { mode: 0o600 })
+  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'semi' }))
   fs.copyFileSync(new URL('../../../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
-  const { getDefaultPersonaCore } = await import('../../identity.js')
-  let standingPersona: ReturnType<typeof getDefaultPersonaCore> | null = getDefaultPersonaCore()
-  standingPersona.identity.name = 'Fixture standing persona'
-  standingPersona.background = 'Fixture standing background'
-  standingPersona.personality.narrativeStyle = 'Fixture personality for autonomous decisions'
-  const formatter = nodeRegistry.get('persona_formatter')!.execute
-  const formatProperties = controller.nodes.find((node: any) => node.id === 'persona-formatter').data.properties
-  const expectedPersona = (await formatter({ persona: standingPersona }, {}, formatProperties)).formatted
-  let personaReads = 0
-  let assessmentMode: 'semi' | 'full' = 'full'
-  let selectedSources = ['vision', 'memory'];
-  const sourceReads: string[] = [];
+  const { withUserContext } = await import('../../context.js')
+  const { runDurableGraph } = await import('../../durable-execution/runtime.js')
+  const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
+  const { getProfilePaths } = await import('../../path-builder.js')
   const order: string[] = []
-  const requests: any[] = []
-  const execution = { executionId: 'assessment-fixture', task: () => null,
-    dispatch: (effect: any) => { order.push('delegate'); requests.push(effect.payload); return { effectId: 'simulated-admission' } } } as any
-  const parse = nodeRegistry.get('robot_autonomy_controller_parser')!.execute
-  const dispatch = nodeRegistry.get('active_operator_dispatch')!.execute
+  const dispatched: any[] = []
+  let savedEntries: any[] = []
+  const spokenInner: string[] = []
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    assert.match(String(url), /unified-queue|work-coordinator\/enqueue/)
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    dispatched.push(body)
+    return new Response(JSON.stringify({ task: { id: `fixture-work-${dispatched.length}`, ...body } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
   const overrides: Record<string, NodeExecutor> = {
-    orchestrator_llm: async (inputs, _context, properties) => {
-      order.push('select');
-      assert.equal(properties?.role, 'autonomy');
-      assert.equal(properties?.outputContract, 'autonomy-context');
-      assert.doesNotMatch(inputs.message, /Complete record/);
-      const request = JSON.parse(inputs.message)
-      assert.equal(request.activePersona, standingPersona ? expectedPersona : null,
-        'Context selection must receive the standing persona before choosing optional evidence')
-      assert.equal(request.sourceAvailability.persona, standingPersona !== null)
-      const analysis = { contextSources: selectedSources, needsVision: selectedSources.includes('vision'),
-        needsMemory: selectedSources.includes('memory'), needsConversationHistory: selectedSources.includes('conversationHistory') };
-      return { ...analysis, analysis };
+    environment_bridge_input: async () => ({ observation, sessionId: observation.sessionId, isTriggeringObservation: false, bridgeSummary: null }),
+    active_desires: async () => { order.push('desires'); return { desires: [{ id: 'd-1', title: 'Explore bookshelf', status: 'active' }] } },
+    conversation_history: async (_inputs, _context, props) => ({ mode: props?.mode ?? 'conversation', history: [] }),
+    model_router: async (inputs, _context, props) => {
+      assert.equal(props?.role, 'autonomy')
+      assert.equal(props?.format, 'json')
+      assert.equal(props?.enableThinking, false)
+      assert.equal(inputs.enableThinking, false, 'Semi-Auto assessment must invoke llm with enableThinking === false')
+      order.push('assess-llm')
+      return {
+        response: JSON.stringify({
+          updates: [{
+            operationId: 'reflector',
+            delta: 100,
+            reason: 'Quiet moment fits companion reflection.',
+            instruction: 'Reflect warmly on recent experiences.',
+          }],
+        }),
+      }
     },
-    robot_autonomy_controller_parser: (inputs, context, properties) => parse(inputs, { ...context, graphExecution: execution }, properties),
-    active_operator_dispatch: (inputs, context, properties) => dispatch(inputs, { ...context, graphExecution: execution }, properties),
-    environment_bridge_input: async () => ({ observation, sessionId: observation.sessionId, isTriggeringObservation: false }),
-    environment_visual_read: async inputs => {
-      assert.equal(inputs.sessionId, observation.sessionId)
-      order.push('read')
-      return { work: { effectId: 'camera-read' } }
+    inner_dialogue_buffer: async inputs => {
+      order.push('inner-buffer')
+      const entry = inputs.entries?.[0]
+      assert.ok(entry?.content?.includes('Reflect warmly on recent experiences.'))
+      return { saved: true, savedCount: 1, text: entry.content, entries: [entry] }
     },
-    environment_image_input: async inputs => {
-      assert.equal(inputs.work?.effectId, 'camera-read', 'Controller must join its dispatched camera read')
-      order.push('join')
-      return selectImage({ visual: frame, observationCurrent: false }, {})
+    inner_dialogue_saver: async inputs => {
+      order.push('inner-saver')
+      savedEntries = inputs.entries
+      return { saved: true, savedCount: savedEntries.length }
     },
-    memory_router: async inputs => {
-      if (inputs.orchestratorHints?.needsMemory === false) return { memories: [], searchPerformed: false }
-      assert.equal(inputs.orchestratorHints.needsMemory, true)
-      return { memories, searchPerformed: true }
+    tts: async inputs => {
+      order.push('tts-thinking')
+      spokenInner.push(String(inputs.innerDialogue || ''))
+      return { queued: true, itemId: 'tts-inner-1' }
     },
-    robot_autonomy_task_catalog: async () => ({ memoryHints: { needsMemory: false }, activationState: { mode: assessmentMode, previous: null, assessedAt: timestamp, operations: [] }, tasks: [{ id: 'robot-autonomy-executor', name: 'Executor',
-      description: 'Existing executor.', kind: 'environment-executor', handler: 'environment.observation', taskType: 'generic', priority: 'normal', tags: [] }] }),
-    model_router: async inputs => {
-      order.push('decide')
-      const content = inputs.messages[1].content
-      const text = typeof content === 'string' ? content : content[0].text;
-      if (selectedSources.includes('vision')) {
-        assert.equal(content[1].image_url.url, frame.dataUrl)
-        assert.ok(text.includes(frame.id))
-        assert.ok(text.includes('gateway'))
-      } else assert.equal(typeof content, 'string', 'Unselected vision must not attach an image');
-      const envelope = parseContext(text.slice(text.indexOf('{')))
-      assert.equal(envelope.robotOperatorContext.activePersona, standingPersona ? expectedPersona : null,
-        'Activity selection must retain the standing persona even when no persona section is requested')
-      if (selectedSources.includes('memory')) assert.deepEqual(envelope.robotOperatorContext.sampledMemories.entries, memories)
-      else assert.doesNotMatch(text, /Complete record/);
-      if (assessmentMode === 'semi') return { response: JSON.stringify({ updates: [{ operationId: 'robot-autonomy-executor', delta: 100,
-        reason: 'Fixture selection.', instruction: intention }] }) }
-      return { response: JSON.stringify({ updates: [{ operationId: 'robot-autonomy-executor', activation: 46,
-        reason: 'Fixture selection.', instruction: intention, target: null }],
-        assessmentReason: 'Current camera evidence supports the selected intention.', memoryRequest: null }) }
-    },
-    inner_dialogue_buffer: async inputs => { assert.equal(inputs.entries.length, 1); return { entries: inputs.entries } },
-    inner_dialogue_saver: async inputs => { assert.equal(inputs.entries[0].meta.source, 'autonomy'); return { saved: true } },
-    conversation_history: async (_inputs, _context, properties) => {
-      sourceReads.push(properties?.mode ?? 'conversation');
-      assert.equal(properties?.includeInnerDialogue, false, 'Selected conversation must not also read private thoughts');
-      return { history: [] };
-    },
-    robot_status: async () => ({ context: {} }),
-    robot_status_out: async () => ({ persisted: true, status: {} }),
-    persona_loader: async () => { personaReads++; return { persona: standingPersona, inactive: standingPersona === null } },
-    active_desires: async () => ({ desires: [] }),
-    observation_history: async () => ({ observations: [] }),
-    save_visual_observation: async () => ({ observation: null }),
-    robot_autonomy_activity_history: async () => ({ history: [] }),
-    execution_context: async () => ({ context: { task: null }, needsGoalReview: false, awaitContext: false }),
-    execution_event_wait: async () => ({ invocation: null }),
-    conversation_buffer: async () => ({ entries: [] }),
-    memory_capture: async () => ({}),
-    tts: async () => ({}),
   }
   const originals = new Map<string, NodeExecutor>()
   for (const [id, execute] of Object.entries(overrides)) {
@@ -263,49 +276,36 @@ test('activation workflow reads current evidence and dispatches an independent i
     nodeExecutors.set(id, execute)
   }
   try {
-    const result = await executeGraph(controller, { username: 'fixture', currentTime: timestamp,
-      robotOperatorContext: { robotObserver }, graphExecution: { executionId: 'assessment-fixture', task: () => null,
-        dispatch: (effect: any) => { order.push('delegate'); requests.push(effect.payload); return { effectId: 'simulated-admission' } } } as any })
-    assert.equal(result.status, 'completed', result.error?.stack)
-    assert.deepEqual(order, ['select', 'read', 'join', 'decide', 'delegate'])
-    assert.equal(requests.length, 1)
-    assert.equal(requests[0].executionScope, 'independent')
-    assert.equal(requests[0].handler, 'environment.observation')
-    assert.equal(requests[0].input.robotOperatorContext.plannerDecision.instruction, intention)
-    assert.equal(requests[0].input.robotOperatorContext.currentVisualEvidence, true)
-    assert.deepEqual(requests[0].input.observation.visual, frame)
-    assert.equal(requests[0].input.observationCurrent, false)
-    assert.equal(controller.nodes.some((node: any) => ['workflow_call', 'work_result_wait', 'tts', 'conversation_buffer'].includes(node.data.nodeType)), false)
-    const runSelection = async (sources: string[]) => {
-      selectedSources = sources;
-      order.length = 0;
-      sourceReads.length = 0;
-      personaReads = 0;
-      const state = await executeGraph(controller, { username: 'fixture', currentTime: timestamp,
-        robotOperatorContext: { robotObserver } });
-      assert.equal(state.status, 'completed', state.error?.stack);
-      assert.deepEqual(order, ['select', 'decide', 'delegate']);
-      assert.equal(personaReads, 1, 'The existing loader reads standing persona once per assessment')
-      assert.equal(state.nodes.get('persona-loader')?.status, 'completed')
-      assert.equal(state.nodes.get('persona-formatter')?.status, standingPersona ? 'completed' : 'skipped')
-      if (standingPersona) assert.deepEqual(requests.at(-1).input.robotOperatorContext.selectedContext.sources.persona.value, standingPersona,
-        'The already-loaded canonical persona remains reusable by selected downstream work')
-      for (const id of ['robot-status', 'active-desires', 'observation-history', 'execution', 'activity-history', 'recent-memories', 'read-camera'])
-        assert.equal(state.nodes.get(id)?.status, 'skipped', `${id} must not read an unselected source`);
-      return state;
-    };
-    await runSelection([]);
-    assert.deepEqual(sourceReads, []);
-    await runSelection(['conversationHistory']);
-    assert.deepEqual(sourceReads, ['conversation']);
-    await runSelection(['persona.values']);
-    assessmentMode = 'semi';
-    fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'semi' }))
-    await runSelection([]);
-    standingPersona = null;
-    await runSelection([]);
-
+    await withUserContext({ userId: 'fixture', username: 'fixture', role: 'owner' }, async () => {
+      fs.mkdirSync(getProfilePaths('fixture').etc, { recursive: true })
+      const result = await runDurableGraph({
+        graph: validateSvelteFlowGraph(controller),
+        context: {
+          username: 'fixture',
+          userId: 'fixture',
+          cognitiveMode: 'environment',
+          environment: 'server',
+          currentTime: timestamp,
+          robotOperatorContext: { robotObserver },
+          requestId: 'assess-req-1',
+        },
+      })
+      assert.equal(result.status, 'completed', result.error?.stack)
+      assert.ok(order.includes('assess-llm'))
+      assert.ok(order.includes('inner-buffer'))
+      assert.ok(order.includes('inner-saver'))
+      assert.ok(order.includes('tts-thinking'))
+      assert.equal(dispatched.length, 1)
+      assert.equal(dispatched[0].input.agentId, 'reflector')
+      const assessment = result.nodes.get('parser')?.outputs?.assessment
+      assert.equal(assessment.updates[0].activation, 100)
+      assert.equal(assessment.levels.reflector.activation, 0, 'Triggered Semi operation resets to 0')
+      assert.equal(savedEntries.length, 1)
+      assert.equal(spokenInner.length, 1)
+      assert.ok(spokenInner[0].includes('Reflect warmly on recent experiences.'))
+    })
   } finally {
+    globalThis.fetch = previousFetch
     for (const [id, execute] of originals) { nodeRegistry.get(id)!.execute = execute; nodeExecutors.set(id, execute) }
   }
 })
@@ -333,7 +333,7 @@ test('autonomy response delivery retains origin without manufacturing a human me
 test('failed operator runtime remains visible and reports its cause', async () => {
   const { writeRobotOperatorRuntimeState, readRobotOperatorRuntimeState, loadRobotOperatorConfig, robotOperatorChildGraph } = await import('../../robot-operator.js')
   const config = loadRobotOperatorConfig()
-  const ids = ['robot-autonomy-controller', 'robot-status', 'robot-goal-review'] as const
+  const ids = ['robot-autonomy-controller'] as const
   const children = Object.fromEntries(ids.map(id => [id, { id, enabled: true, handler: `workflow.${id}`, graph: robotOperatorChildGraph(config, id) }])) as any
   writeRobotOperatorRuntimeState({ mode: 'full', lifecycle: 'failed', reason: 'Configured graph failed validation', children })
   assert.equal(readRobotOperatorRuntimeState()?.lifecycle, 'failed')
@@ -367,159 +367,73 @@ test('operator dashboard includes the controller and its correlated selected wor
   } finally { current.mock.restore(); history.mock.restore() }
 })
 
-for (const mode of ['reactive', 'semi', 'full']) {
-  for (const outcome of ['complete', 'wait', 'request_user', 'abandon']) {
-    test(`Goal Review confirms ${outcome} without generating another activity in ${mode} mode`, async () => {
-      fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
-      fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: mode }))
-      const review = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/robot-goal-review-mode.json', import.meta.url), 'utf8'))
-      const calls: string[] = []
-      const overrides: Record<string, NodeExecutor> = {
-        execution_event_wait: async () => { calls.push('wait'); return { invocation: null } },
-        environment_bridge_input: async () => ({ observation, sessionId: observation.sessionId }),
-        robot_status: async () => ({ context: {} }),
-        conversation_history: async () => ({ history: [] }),
-        persona_loader: async () => ({ persona: {} }),
-        persona_formatter: async () => ({ formatted: '' }),
-        active_desires: async () => ({ desires: [] }),
-        observation_history: async () => ({ observations: [] }),
-        save_visual_observation: async () => ({ observation: null }),
-        robot_autonomy_activity_history: async () => ({ history: [] }),
-        execution_context: async () => ({ context: { task: { objective: 'Original objective.' } }, needsGoalReview: false, awaitContext: false }),
-        robot_goal_review_context: async () => ({ messages: [], frames: [] }),
-        model_router: async () => ({ response: JSON.stringify({ outcome, objective: 'Reviewed objective.', completionCriteria: 'Recorded evidence establishes the outcome.',
-          reason: 'Recorded model selection.', observationSummary: 'Recorded result.', completionEvidence: 'Recorded receipt.',
-          requiredCompletionBasis: 'visual_observation' }) }),
-        robot_status_out: async inputs => { calls.push('status'); return { persisted: true, status: inputs.taskDecision } },
-        active_operator_dispatch: async () => { throw new Error('Review must not dispatch a new activity') },
-        workflow_call: async () => { throw new Error('Goal Review cannot start another workflow') },
-        conversation_buffer: async () => { throw new Error('Goal Review cannot publish conversation') },
-        memory_capture: async () => { throw new Error('Goal Review cannot publish response memory') },
-        tts: async () => { throw new Error('Goal Review cannot publish speech') },
-        environment_expression_feedback: async inputs => ({ control: inputs.control, token: 'simulated-display', feedback: {} }),
-        environment_face_expression: async inputs => ({ control: inputs.control, status: 'simulated' }),
-      }
-      const originals = new Map<string, NodeExecutor>()
-      for (const [id, execute] of Object.entries(overrides)) {
-        originals.set(id, nodeRegistry.get(id)!.execute)
-        nodeRegistry.get(id)!.execute = execute
-        nodeExecutors.set(id, execute)
-      }
-      try {
-        const state = await executeGraph(review, { username: 'fixture', operatorMode: mode })
-        assert.equal(state.status, 'completed', state.error?.stack)
-        assert.equal(state.nodes.get('parser')?.status, 'completed')
-        assert.deepEqual(calls, ['status'])
-        const outputs = state.nodes.get('parser')!.outputs!
-        assert.equal(outputs.assessment.outcome, outcome)
-        assert.equal('invocation' in outputs, false)
-        assert.equal('awaitContinuation' in outputs, false)
-        assert.equal('response' in outputs, false)
-      } finally {
-        for (const [id, execute] of originals) { nodeRegistry.get(id)!.execute = execute; nodeExecutors.set(id, execute) }
-      }
-    })
-  }
-}
-
-test('autonomous visual planning uses the selected vision role with the existing action and conversation owners', async () => {
-  await simulate({ action: true, response: true, visionPlanner: true })
-})
-
-test('Goal Review outcome continue emits next-step continuation in Semi/Full and suppresses it in Reactive', async () => {
-  const { robotGoalReviewParserNode } = await import('./goal-review-parser.node.js')
-  const execution = { task: { objective: 'Approach red drawer and inspect TAG-00' } }
-  const payload = {
-    outcome: 'continue',
-    objective: 'Approach red drawer and inspect TAG-00',
-    completionCriteria: 'Close view of TAG-00 acquired and remarked upon',
-    requiredCompletionBasis: 'visual_observation',
-    reason: 'Turned left and spotted the red drawer; still need to walk closer and speak.',
-    observationSummary: 'Red drawer visible ahead at medium range.',
-    completionEvidence: '',
-    nextStepInstruction: 'Walk closer to the red drawer, inspect TAG-00, and comment aloud on what you see.',
-  }
-  const fullOut = await robotGoalReviewParserNode.execute(
-    { response: JSON.stringify(payload), execution },
-    { operatorMode: 'full' } as any,
-    {},
-  )
-  assert.equal(fullOut.taskDecision.outcome, 'continue')
-  assert.equal(fullOut.taskDecision.objectiveComplete, false)
-  assert.equal(fullOut.continuation?.autonomy, true)
+test('Goal Review graph is retired; terminal objective status is owned by embodied_tool_wait', async () => {
   assert.equal(
-    fullOut.continuation?.robotOperatorContext?.plannerDecision?.instruction,
-    payload.nextStepInstruction,
+    fs.existsSync(new URL('../../../../../etc/cognitive-graphs/robot-goal-review-mode.json', import.meta.url)),
+    false,
+    'robot-goal-review-mode.json is retired under the unified native tool loop',
   )
-
-  const reactiveOut = await robotGoalReviewParserNode.execute(
-    { response: JSON.stringify(payload), execution },
-    { operatorMode: 'reactive' } as any,
-    {},
-  )
-  assert.equal(reactiveOut.continuation, null)
-
-  await assert.rejects(
-    () => robotGoalReviewParserNode.execute(
-      { response: JSON.stringify({ ...payload, nextStepInstruction: '' }), execution },
-      { operatorMode: 'full' } as any,
-      {},
-    ),
-    /non-empty nextStepInstruction/,
-  )
+  const { embodiedToolDispatchNode } = await import('../environment/embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('../environment/embodied-tool-wait.node.js')
+  for (const status of ['completed', 'parked', 'await_user', 'failed'] as const) {
+    const dispatched = await embodiedToolDispatchNode.execute({
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'Find the keys' }],
+      toolCalls: [{
+        id: `call_${status}`,
+        type: 'function',
+        function: {
+          name: 'complete_or_park_objective',
+          arguments: JSON.stringify({
+            status,
+            summary: `Outcome ${status}`,
+            ...(status === 'completed' ? { speak_final: 'Found them!' } : {}),
+          }),
+        },
+      }],
+      origin: 'human',
+      instruction: 'Find the keys',
+      sessionId: 'fixture-body',
+      observation,
+    }, { username: 'fixture' }, {})
+    const waited = await embodiedToolWaitNode.execute({ dispatchState: dispatched.dispatchState }, { username: 'fixture' }, {})
+    assert.equal(waited.done, true)
+    assert.equal(waited.hasMoreSteps, false)
+    assert.equal(waited.taskDecision.objectiveComplete, status === 'completed')
+  }
 })
 
-test('Controller camera capture replaces old trigger evidence through the actual handoff into both consumer contexts', async () => {
-  const { environmentBridgeInputNode } = await import('../environment/bridge-input.node.js')
-  const { environmentImageInputNode } = await import('../environment/image-input.node.js')
-  const { activeOperatorDispatchNode } = await import('./activation-dispatch.node.js')
-  const frame = { id: 'new-capture', timestamp: '2026-10-08T18:01:00.000Z', dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
-    metadata: { actionId: 'capture-1', robotId: 'p4', epoch: 2, counter: 22 } }
-  const freshObservation = { ...observation, timestamp: frame.timestamp, visual: frame,
-    feedback: [{ id: 'receipt', type: 'completed', actionId: 'capture-1', timestamp: frame.timestamp }] }
-  fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
-  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'full' }))
-  let dispatchedPayload: any
-  await activeOperatorDispatchNode.execute({
-    assessment: {
-      executionId: 'assessment-1',
-      assessedAt: frame.timestamp,
-      mode: 'full',
-      updates: [{ operationId: 'robot-autonomy-executor', activation: 90, reason: plannerDecision.reason, instruction: plannerDecision.instruction, target: null }],
-    },
-    availableTasks: [{ id: 'robot-autonomy-executor', name: 'Executor', kind: 'environment-executor', handler: 'environment.observation', taskType: 'generic', priority: 'normal', tags: [] }],
-    observation: freshObservation,
-    observationCurrent: true,
+test('Save Visual Observation does not emit hidden inner-dialogue buffer dispatches', async () => {
+  const { saveVisualObservationNode } = await import('../environment/save-visual-observation.node.js')
+  const frame = { id: 'frame-auto-1', timestamp: '2026-10-08T18:05:00.000Z', source: 'robot-camera' }
+  const dispatches: any[] = []
+  const makeExec = () => ({
+    executionId: 'exec-auto-1',
+    occurrenceId: 'occ-auto-1',
+    recordFrames: () => {},
+    recordObservation: () => {},
+    task: () => null,
+    dispatch: (intent: any) => { dispatches.push(intent); return { effectId: 'eff-1', ...intent } },
+  })
+  await saveVisualObservationNode.execute({
+    visualObservation: { summary: 'A bright green bar beside the red drawer unit', frameIds: ['frame-auto-1'], uncertainties: [] },
     frames: [frame],
-    currentVisualEvidence: true,
-    robotObserver,
-  }, { username: 'fixture', graphExecution: { dispatch: (effect: any) => { dispatchedPayload = effect.payload; return { effectId: 'eff-1' } } } as any }, {})
-  const handoff = {
-    environmentObservation: dispatchedPayload.input.observation,
-    environmentObservationCurrent: dispatchedPayload.input.observationCurrent,
-    robotOperatorContext: dispatchedPayload.input.robotOperatorContext,
-  }
-  assert.equal(handoff.environmentObservationCurrent, true)
-  assert.equal(handoff.robotOperatorContext.currentVisualEvidence, true)
-  assert.deepEqual(handoff.environmentObservation.visual, frame)
-  assert.equal(handoff.environmentObservation.timestamp, frame.timestamp)
-  const childObservation = await environmentBridgeInputNode.execute({}, handoff, {})
-  const childImages = await environmentImageInputNode.execute({ visual: childObservation.visual,
-    observationCurrent: childObservation.isTriggeringObservation }, {})
-  assert.equal(childImages.current, true)
-  for (const purpose of ['task', 'conversation']) {
-    const result = await environmentContextBuilderNode.execute({ observation: childObservation.observation,
-      sourceObservation: childObservation.observation, observationCurrent: childObservation.isTriggeringObservation,
-      plannerDecision: handoff.robotOperatorContext.plannerDecision, robotObserver,
-      images: childImages.images, frames: childImages.frames,
-      routingAnalysis: { needsAction: true, needsResponse: true, taskContext: ['vision'], conversationContext: ['vision'] },
-    }, { currentTime: frame.timestamp }, { purpose, systemPrompt: '' })
-    assert.equal(result.selectedContext.inputSource, 'autonomy')
-    assert.equal(result.selectedContext.evidenceAvailability.currentVision, true)
-    assert.equal(result.selectedContext.currentEnvironment.visualFrames[0].id, frame.id)
-    assert.equal(result.selectedContext.currentEnvironment.visualFrames[0].timestamp, frame.timestamp)
-    assert.equal(result.messages[1].content[1].image_url.url, frame.dataUrl)
-  }
+    observation,
+  }, {
+    username: 'fixture',
+    graphExecution: makeExec(),
+    robotOperatorContext: { robotObserver },
+  } as any)
+  assert.equal(dispatches.length, 0, 'Inner dialogue logging belongs to visible graph nodes, not save_visual_observation')
+
+  await saveVisualObservationNode.execute({
+    visualObservation: { summary: 'User requested look', frameIds: ['frame-auto-1'], uncertainties: [] },
+    frames: [frame],
+    observation,
+  }, {
+    username: 'fixture',
+    graphExecution: makeExec(),
+  } as any)
+  assert.equal(dispatches.length, 0)
 })
 
 test('input join preserves each source and producers replace inherited source-specific fields', async () => {
@@ -576,41 +490,40 @@ test('autonomy memory and inactivity ports are visible in the browser schema', a
 })
 
 test('supplied context avoids duplicate reads only for matching downstream selections', async () => {
-  const { environmentVisualReadNode, environmentImageInputNode } = await import('../environment/image-input.node.js');
-  const { environmentEventRequestNode } = await import('../environment/body-event.node.js');
-  let reads = 0;
-  const context: any = { username: 'fixture', graphExecution: { dispatch: () => { reads++; return { effectId: 'next-read' } } } };
-  const frame = { id: 'supplied-frame', timestamp, dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=' };
-  const memories = [{ id: 'remembered', content: 'The retained account.', role: 'user', source: 'conversation', timestamp, score: 0.9 }];
+  const { environmentVisualReadNode, environmentImageInputNode } = await import('../environment/image-input.node.js')
+  const { environmentEventRequestNode } = await import('../environment/body-event.node.js')
+  let reads = 0
+  const context: any = { username: 'fixture', graphExecution: { dispatch: () => { reads++; return { effectId: 'next-read' } } } }
+  const frame = { id: 'supplied-frame', timestamp, dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=' }
+  const memories = [{ id: 'remembered', content: 'The retained account.', role: 'user', source: 'conversation', timestamp, score: 0.9 }]
   const packet = { sources: {
     vision: { value: { frames: [frame], current: true }, scope: { sessionId: 'fixture-body' } },
     memory: { value: { memories, query: 'retained account', searchPerformed: true },
       scope: { query: 'retained account', searchTopK: 12 } },
     conversationHistory: { value: { history: [{ role: 'user', content: 'Original words.', timestamp }] },
       scope: { mode: 'conversation', limit: 8, includeInnerDialogue: false } },
-  } };
-  const joined = await environmentEventRequestNode.execute({ plannerDecision, selectedContext: packet }, {}, {});
-  assert.deepEqual(joined.selectedContext, packet);
-  const human = await environmentEventRequestNode.execute({ message: 'A new request.', plannerDecision, selectedContext: packet }, {}, {});
-  assert.equal(human.selectedContext, null);
-  assert.deepEqual(await environmentVisualReadNode.execute({ sessionId: 'fixture-body', selectedContext: packet }, context, {}), { work: null });
-  const image = await environmentImageInputNode.execute({ sessionId: 'fixture-body', selectedContext: packet, observationCurrent: false }, {});
-  assert.equal(image.frames[0].id, frame.id);
-  assert.equal(image.frames[0].timestamp, timestamp);
-  assert.equal(reads, 0);
-  await environmentVisualReadNode.execute({ sessionId: 'other-body', selectedContext: packet }, context, {});
-  assert.equal(reads, 1);
-  const router = nodeRegistry.get('memory_router')!;
-  const reused = await router.execute({ selectedContext: packet, orchestratorHints: { needsMemory: true, memoryQuery: 'retained account' } }, context, { dispatch: true, topK: 3 });
-  assert.deepEqual(reused.memories, memories);
-  assert.equal(reused.searchPerformed, false);
-  assert.equal(reads, 1);
-  await router.execute({ selectedContext: packet, orchestratorHints: { needsMemory: true, memoryQuery: 'a different account' } }, context, { dispatch: true, topK: 3 });
-  assert.equal(reads, 2);
-  const history = await nodeRegistry.get('conversation_history')!.execute({ selectedContext: packet }, context, { mode: 'conversation', limit: 8, includeInnerDialogue: false });
-  assert.deepEqual(history.history, packet.sources.conversationHistory.value.history);
-});
-
+  } }
+  const joined = await environmentEventRequestNode.execute({ plannerDecision, selectedContext: packet }, {}, {})
+  assert.deepEqual(joined.selectedContext, packet)
+  const human = await environmentEventRequestNode.execute({ message: 'A new request.', plannerDecision, selectedContext: packet }, {}, {})
+  assert.equal(human.selectedContext, null)
+  assert.deepEqual(await environmentVisualReadNode.execute({ sessionId: 'fixture-body', selectedContext: packet }, context, {}), { work: null })
+  const image = await environmentImageInputNode.execute({ sessionId: 'fixture-body', selectedContext: packet, observationCurrent: false }, {})
+  assert.equal(image.frames[0].id, frame.id)
+  assert.equal(image.frames[0].timestamp, timestamp)
+  assert.equal(reads, 0)
+  await environmentVisualReadNode.execute({ sessionId: 'other-body', selectedContext: packet }, context, {})
+  assert.equal(reads, 1)
+  const router = nodeRegistry.get('memory_router')!
+  const reused = await router.execute({ selectedContext: packet, orchestratorHints: { needsMemory: true, memoryQuery: 'retained account' } }, context, { dispatch: true, topK: 3 })
+  assert.deepEqual(reused.memories, memories)
+  assert.equal(reused.searchPerformed, false)
+  assert.equal(reads, 1)
+  await router.execute({ selectedContext: packet, orchestratorHints: { needsMemory: true, memoryQuery: 'a different account' } }, context, { dispatch: true, topK: 3 })
+  assert.equal(reads, 2)
+  const history = await nodeRegistry.get('conversation_history')!.execute({ selectedContext: packet }, context, { mode: 'conversation', limit: 8, includeInnerDialogue: false })
+  assert.deepEqual(history.history, packet.sources.conversationHistory.value.history)
+})
 
 test('selected inactive persona remains an attributed completed read in the handoff', async () => {
   const context = nodeRegistry.get('robot_autonomy_controller_context')!
@@ -619,88 +532,6 @@ test('selected inactive persona remains an attributed completed read in the hand
   }, {} as any, {})
   assert.equal(result.valid, true)
   assert.deepEqual(result.selectedContext.sources.persona, { value: null, scope: {} })
-})
-
-test('controller selection summarizes systemIssues compactly while assessment preserves all tickets without redundant history', async () => {
-  const context = nodeRegistry.get('robot_autonomy_controller_context')!
-  const largeIssues = Array.from({ length: 200 }, (_, index) => {
-    const createdAt = new Date(Date.UTC(2026, 10, 13, 12, 0, index)).toISOString()
-    const errorEvidence = {
-      source: 'system',
-      eventId: `evt-${index}`,
-      message: `Unhandled subsystem failure #${index}: ${'stack-frame '.repeat(40)}`,
-      stack: `Error: failure #${index}\n${'    at worker.ts:42:9\n'.repeat(12)}`,
-      occurredAt: createdAt,
-      taskId: `task-${index}`,
-    }
-    return {
-      id: `ticket-${index}`,
-      origin: 'system',
-      createdAt,
-      updatedAt: createdAt,
-      status: 'new',
-      feedbackTargetType: 'task',
-      feedbackTargetId: `task-${index}`,
-      category: 'system_error',
-      priority: index === 37 ? 'critical' : index % 5 === 0 ? 'high' : 'medium',
-      title: `Ticket ${index}`,
-      description: `Detailed issue description ${index}`,
-      errorEvidence,
-      history: [{
-        timestamp: createdAt,
-        action: 'system_error_recorded',
-        actor: 'system',
-        details: { evidence: errorEvidence },
-      }],
-    }
-  })
-  const activationState = {
-    mode: 'full',
-    assessedAt: timestamp,
-    localTime: '12:05:00',
-    timeZone: 'America/Los_Angeles',
-    bodyConnection: { connected: true, sessionId: observation.sessionId },
-    systemIssues: largeIssues,
-    operations: [],
-  }
-
-  const selection = await context.execute({ activationState, observation }, {} as any, { contextPurpose: 'selection' })
-  assert.ok(selection.request.length < 2_000, `Selection request must remain compact (got ${selection.request.length} chars)`)
-  const parsedSelection = JSON.parse(selection.request)
-  assert.deepEqual(parsedSelection.systemIssues, {
-    count: 200,
-    highestPriority: 'critical',
-    latestCreatedAt: largeIssues[199].createdAt,
-  })
-  assert.equal(selection.request.includes('ticket-0'), false)
-  assert.equal(selection.request.includes('system_error_recorded'), false)
-
-  const assessment = await context.execute({
-    instruction: 'Assess operations.',
-    fullInstruction: 'Assess Full Autonomy operations.',
-    observation,
-    activationState,
-  }, {} as any, { contextPurpose: 'assessment' })
-  assert.equal(assessment.valid, true)
-  const envelope = parseContext(assessment.messages[1].content)
-  assert.equal(envelope.activeOperator.systemIssues.length, 200)
-  for (let i = 0; i < 200; i++) {
-    const projected = envelope.activeOperator.systemIssues[i]
-    const source = largeIssues[i]
-    assert.equal(projected.id, source.id)
-    assert.equal(projected.origin, source.origin)
-    assert.equal(projected.createdAt, source.createdAt)
-    assert.equal(projected.updatedAt, source.updatedAt)
-    assert.equal(projected.status, source.status)
-    assert.equal(projected.feedbackTargetType, source.feedbackTargetType)
-    assert.equal(projected.feedbackTargetId, source.feedbackTargetId)
-    assert.equal(projected.category, source.category)
-    assert.equal(projected.priority, source.priority)
-    assert.equal(projected.title, source.title)
-    assert.equal(projected.description, source.description)
-    assert.deepEqual(projected.errorEvidence, source.errorEvidence)
-    assert.equal('history' in projected, false)
-  }
 })
 
 test('Active Operator preserves body capabilities when environment state is unselected and exposes factual activitySummary', async () => {
@@ -760,40 +591,285 @@ test('Active Operator preserves body capabilities when environment state is unse
   assert.equal(envelope.activeOperator.operations[0].activitySummary.consecutiveSelections, 2)
 })
 
-test('Save Visual Observation records inner experiential takeaway on autonomous runs only', async () => {
-  const { saveVisualObservationNode } = await import('../environment/save-visual-observation.node.js')
-  const frame = { id: 'frame-auto-1', timestamp: '2026-10-08T18:05:00.000Z', source: 'robot-camera' }
-  const dispatches: any[] = []
-  const makeExec = () => ({
-    executionId: 'exec-auto-1',
-    occurrenceId: 'occ-auto-1',
-    recordFrames: () => {},
-    recordObservation: () => {},
-    task: () => null,
-    dispatch: (intent: any) => { dispatches.push(intent); return { effectId: 'eff-1', ...intent } },
-  })
-  await saveVisualObservationNode.execute({
-    visualObservation: { summary: 'A bright green bar beside the red drawer unit', frameIds: ['frame-auto-1'], uncertainties: [] },
-    frames: [frame],
-    observation,
-  }, {
-    username: 'fixture',
-    graphExecution: makeExec(),
-    robotOperatorContext: { robotObserver },
-  } as any)
-  assert.equal(dispatches.length, 1)
-  assert.equal(dispatches[0].kind, 'buffer_entry')
-  assert.equal(dispatches[0].payload.mode, 'inner')
-  assert.match(dispatches[0].payload.message.content, /\[Observed\] A bright green bar/)
+test('Semi controller workflow ignores prior Full 88% assessment on mode entry, accumulates from 0%, and triggers only at 100%', async () => {
+  const controller = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/robot-autonomy-controller-mode.json', import.meta.url), 'utf8'))
+  fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'logs/run/queue'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'logs/run/queue/service-token'), 'fixture-service-token\n', { mode: 0o600 })
+  fs.copyFileSync(new URL('../../../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
+  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'full', semiAssessmentMinutes: 5 }))
 
-  dispatches.length = 0
-  await saveVisualObservationNode.execute({
-    visualObservation: { summary: 'User requested look', frameIds: ['frame-auto-1'], uncertainties: [] },
-    frames: [frame],
-    observation,
-  }, {
-    username: 'fixture',
-    graphExecution: makeExec(),
-  } as any)
-  assert.equal(dispatches.length, 0)
+  const { withUserContext } = await import('../../context.js')
+  const { runDurableGraph } = await import('../../durable-execution/runtime.js')
+  const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
+  const { getProfilePaths } = await import('../../path-builder.js')
+  const { openExecutionStore } = await import('../../durable-execution/storage.js')
+  const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js')
+  const { updateActiveOperatorConfig } = await import('../../active-operator/index.js')
+
+  const owner = 'semi-full-carryover-fixture'
+  fs.mkdirSync(getProfilePaths(owner).etc, { recursive: true })
+
+  // Seed a prior Full-Auto assessment with robot-autonomy-executor at 88%.
+  const store = openExecutionStore(owner)
+  try {
+    const def = {
+      graphId: 'Active Operator',
+      graphHash: 'prior-full',
+      runtimeVersion: 'fixture',
+      checkpointSchemaVersion: 1,
+      nodeVersions: { active_operator_dispatch: '1', robot_autonomy_controller_parser: '1' },
+    }
+    const priorRecord = store.enter(owner, def, 'prior-full-88', {
+      graph: { name: 'Active Operator' },
+      context: {
+        username: owner,
+        robotOperatorContext: { robotObserver },
+      },
+    })
+    const lease = store.claim(priorRecord.executionId, def)
+    const fullAt = new Date(Date.now() - 60_000).toISOString()
+    const fullEntry = {
+      operationId: 'robot-autonomy-executor',
+      activation: 88,
+      reason: 'Prior Full-Auto exploration',
+      instruction: 'Look around the room.',
+    }
+    await new ExecutionCheckpointer(store, lease).put(
+      { configurable: { thread_id: priorRecord.executionId } },
+      {
+        v: 4,
+        id: '0001-prior-full',
+        ts: fullAt,
+        channel_versions: {},
+        versions_seen: {},
+        channel_values: {
+          nodeEntries: [['parser', {
+            status: 'completed',
+            definition: { type: 'robot_autonomy_controller_parser' },
+            outputs: {
+              assessment: {
+                executionId: priorRecord.executionId,
+                assessedAt: fullAt,
+                mode: 'full',
+                updates: [fullEntry],
+                levels: { 'robot-autonomy-executor': { ...fullEntry, assessedAt: fullAt, mode: 'full' } },
+                selected: [fullEntry],
+              },
+            },
+          }]],
+        },
+      },
+      { source: 'loop', step: 0, parents: {} },
+    )
+    store.settle(lease, 'completed')
+    store.release(lease)
+  } finally {
+    store.close()
+  }
+
+  // Enter Semi mode cleanly.
+  const semiConfig = updateActiveOperatorConfig({ autonomyMode: 'semi' })
+  assert.ok(semiConfig.modeUpdatedAt)
+
+  const dispatched: any[] = []
+  let cycleDelta = 42
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    assert.match(String(url), /unified-queue|work-coordinator\/enqueue/)
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    dispatched.push(body)
+    return new Response(JSON.stringify({ task: { id: `semi-work-${dispatched.length}`, ...body } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  const overrides: Record<string, NodeExecutor> = {
+    environment_bridge_input: async () => ({ observation, sessionId: observation.sessionId, isTriggeringObservation: false, bridgeSummary: null }),
+    active_desires: async () => ({ desires: [] }),
+    conversation_history: async (_inputs, _context, props) => ({ mode: props?.mode ?? 'conversation', history: [] }),
+    model_router: async () => ({
+      response: JSON.stringify({
+        updates: [{
+          operationId: 'robot-autonomy-executor',
+          delta: cycleDelta,
+          reason: 'Gradual Semi curiosity build-up.',
+          instruction: 'Observe the room briefly.',
+        }],
+      }),
+    }),
+    inner_dialogue_buffer: async inputs => ({
+      saved: true,
+      savedCount: Array.isArray(inputs.entries) ? inputs.entries.length : 0,
+      text: inputs.entries?.[0]?.content ?? '',
+      entries: inputs.entries ?? [],
+    }),
+    inner_dialogue_saver: async inputs => ({ saved: true, savedCount: Array.isArray(inputs.entries) ? inputs.entries.length : 0 }),
+    tts: async () => ({ queued: true, itemId: 'tts-semi-1' }),
+  }
+  const originals = new Map<string, NodeExecutor>()
+  for (const [id, execute] of Object.entries(overrides)) {
+    originals.set(id, nodeRegistry.get(id)!.execute)
+    nodeRegistry.get(id)!.execute = execute
+    nodeExecutors.set(id, execute)
+  }
+  try {
+    await withUserContext({ userId: owner, username: owner, role: 'owner' }, async () => {
+      // Cycle 1: delta +42 must start from 0% -> 42% (not 88 + 42 = 100%) and dispatch nothing.
+      const cycle1 = await runDurableGraph({
+        graph: validateSvelteFlowGraph(controller),
+        context: {
+          username: owner,
+          userId: owner,
+          cognitiveMode: 'environment',
+          environment: 'server',
+          currentTime: new Date().toISOString(),
+          robotOperatorContext: { robotObserver },
+          requestId: 'semi-cycle-1',
+        },
+      })
+      assert.equal(cycle1.status, 'completed', cycle1.error?.stack)
+      const assessment1 = cycle1.nodes.get('parser')?.outputs?.assessment
+      assert.equal(assessment1.updates[0].activation, 42, 'Semi cycle 1 must accumulate from 0%, ignoring prior Full 88%')
+      assert.equal(assessment1.selected.length, 0)
+      assert.equal(assessment1.levels['robot-autonomy-executor'].activation, 42)
+      assert.equal(dispatched.length, 0)
+
+      // Cycle 2: delta +58 in the same Semi session reaches 42 + 58 = 100%, dispatches once, and resets to 0%.
+      cycleDelta = 58
+      const cycle2 = await runDurableGraph({
+        graph: validateSvelteFlowGraph(controller),
+        context: {
+          username: owner,
+          userId: owner,
+          cognitiveMode: 'environment',
+          environment: 'server',
+          currentTime: new Date().toISOString(),
+          robotOperatorContext: { robotObserver },
+          requestId: 'semi-cycle-2',
+        },
+      })
+      assert.equal(cycle2.status, 'completed', cycle2.error?.stack)
+      const assessment2 = cycle2.nodes.get('parser')?.outputs?.assessment
+      assert.equal(assessment2.updates[0].activation, 100)
+      assert.equal(assessment2.selected.length, 1)
+      assert.equal(assessment2.levels['robot-autonomy-executor'].activation, 0, 'Triggered Semi operation resets to 0% for the next cycle')
+      assert.equal(dispatched.length, 1)
+    })
+  } finally {
+    globalThis.fetch = previousFetch
+    for (const [id, execute] of originals) { nodeRegistry.get(id)!.execute = execute; nodeExecutors.set(id, execute) }
+  }
+})
+
+test('Active Operator controller invokes llm with enableThinking=false in Semi mode and enableThinking=true in Full mode', async () => {
+  const controller = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/robot-autonomy-controller-mode.json', import.meta.url), 'utf8'))
+  fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'logs/run/queue'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'logs/run/queue/service-token'), 'fixture-service-token\n', { mode: 0o600 })
+  fs.copyFileSync(new URL('../../../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
+
+  const { withUserContext } = await import('../../context.js')
+  const { runDurableGraph } = await import('../../durable-execution/runtime.js')
+  const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
+  const { getProfilePaths } = await import('../../path-builder.js')
+  const { updateActiveOperatorConfig } = await import('../../active-operator/index.js')
+
+  const owner = 'selective-thinking-controller-fixture'
+  fs.mkdirSync(getProfilePaths(owner).etc, { recursive: true })
+
+  const observedCalls: Array<{ mode: string; propEnableThinking: unknown; inputEnableThinking: unknown; effectiveEnableThinking: boolean }> = []
+  let activeMode: 'semi' | 'full' = 'semi'
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    assert.match(String(url), /unified-queue|work-coordinator\/enqueue/)
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    return new Response(JSON.stringify({ task: { id: `sel-work-${observedCalls.length}`, ...body } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  const overrides: Record<string, NodeExecutor> = {
+    environment_bridge_input: async () => ({ observation, sessionId: observation.sessionId, isTriggeringObservation: false, bridgeSummary: null }),
+    active_desires: async () => ({ desires: [] }),
+    conversation_history: async (_inputs, _context, props) => ({ mode: props?.mode ?? 'conversation', history: [] }),
+    model_router: async (inputs, _context, props) => {
+      const effective = typeof inputs.enableThinking === 'boolean'
+        ? inputs.enableThinking
+        : props?.enableThinking === true
+      observedCalls.push({
+        mode: activeMode,
+        propEnableThinking: props?.enableThinking,
+        inputEnableThinking: inputs.enableThinking,
+        effectiveEnableThinking: effective,
+      })
+      if (activeMode === 'semi') {
+        return {
+          response: JSON.stringify({
+            updates: [{
+              operationId: 'robot-autonomy-executor',
+              delta: 25,
+              reason: 'Gentle Semi curiosity check.',
+              instruction: 'Observe quietly.',
+            }],
+          }),
+        }
+      }
+      return {
+        response: JSON.stringify({
+          assessmentReason: 'Full Auto selects embodied exploration.',
+          memoryRequest: null,
+          updates: [{
+            operationId: 'robot-autonomy-executor',
+            activation: 85,
+            reason: 'Ready to explore the room.',
+            instruction: 'Look around the room and share what stands out.',
+            target: null,
+          }],
+        }),
+      }
+    },
+    inner_dialogue_buffer: async inputs => ({
+      saved: true,
+      savedCount: Array.isArray(inputs.entries) ? inputs.entries.length : 0,
+      text: inputs.entries?.[0]?.content ?? '',
+      entries: inputs.entries ?? [],
+    }),
+    inner_dialogue_saver: async inputs => ({ saved: true, savedCount: Array.isArray(inputs.entries) ? inputs.entries.length : 0 }),
+    tts: async () => ({ queued: true, itemId: 'tts-sel-mode-1' }),
+  }
+  const originals = new Map<string, NodeExecutor>()
+  for (const [id, execute] of Object.entries(overrides)) {
+    originals.set(id, nodeRegistry.get(id)!.execute)
+    nodeRegistry.get(id)!.execute = execute
+    nodeExecutors.set(id, execute)
+  }
+  try {
+    await withUserContext({ userId: owner, username: owner, role: 'owner' }, async () => {
+      for (const mode of ['semi', 'full'] as const) {
+        activeMode = mode
+        updateActiveOperatorConfig({ autonomyMode: mode })
+        const result = await runDurableGraph({
+          graph: validateSvelteFlowGraph(controller),
+          context: {
+            username: owner,
+            userId: owner,
+            cognitiveMode: 'environment',
+            environment: 'server',
+            currentTime: new Date().toISOString(),
+            robotOperatorContext: { robotObserver },
+            requestId: `controller-thinking-${mode}`,
+          },
+        })
+        assert.equal(result.status, 'completed', result.error?.stack)
+      }
+    })
+    assert.deepEqual(observedCalls, [
+      { mode: 'semi', propEnableThinking: false, inputEnableThinking: false, effectiveEnableThinking: false },
+      { mode: 'full', propEnableThinking: false, inputEnableThinking: true, effectiveEnableThinking: true },
+    ])
+  } finally {
+    globalThis.fetch = previousFetch
+    for (const [id, execute] of originals) { nodeRegistry.get(id)!.execute = execute; nodeExecutors.set(id, execute) }
+  }
 })

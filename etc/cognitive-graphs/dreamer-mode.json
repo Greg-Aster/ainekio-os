@@ -1,52 +1,85 @@
 {
   "version": "1.0",
   "format": "svelte-flow",
-  "scheduler": { "version": 1, "activation": "demand", "skippedState": "explicit", "sideEffectOrder": "serial-topological", "maxLoopIterations": 5 },
+  "scheduler": {
+    "version": 1,
+    "activation": "demand",
+    "skippedState": "explicit",
+    "sideEffectOrder": "serial-topological",
+    "maxLoopIterations": 5
+  },
   "name": "Dreamer Agent Workflow",
-  "description": "Generates and durably admits bounded surreal dreams from weighted lifetime memory sampling",
+  "description": "Unified parameterized dream and daydream workflow (mode: 'dream' | 'daydream') curating weighted episodic memories, generating and persisting dream sequences to episodic memory and inner dialogue",
   "cognitiveMode": "agent",
-  "last_modified": "2026-09-02",
+  "last_modified": "2026-11-27",
   "nodes": [
     {
       "id": "1",
       "type": "cognitiveNode",
-      "position": { "x": 100, "y": 100 },
+      "position": { "x": 80, "y": 140 },
       "data": {
         "label": "Curate Memories",
         "nodeType": "dreamer_memory_curator",
-        "properties": { "sampleSize": 15, "decayDays": 227 }
+        "properties": {
+          "sampleSize": 15,
+          "daydreamSampleSize": 5,
+          "decayDays": 227
+        }
       },
       "width": 220,
       "height": 100
     },
     {
-      "id": "2",
-      "type": "cognitiveNode",
-      "position": { "x": 400, "y": 100 },
+      "id": "8",
+      "type": "personaNode",
+      "position": { "x": 80, "y": -40 },
       "data": {
-        "label": "Generate Dream",
-        "nodeType": "dreamer_dream_generator",
-        "properties": { "temperature": 1, "role": "persona", "timeout": 300000 }
-      },
-      "width": 220,
-      "height": 120
-    },
-    {
-      "id": "12",
-      "type": "outputNode",
-      "position": { "x": 690, "y": 100 },
-      "data": {
-        "label": "Thinking Stripper",
-        "nodeType": "thinking_stripper",
+        "label": "Persona Loader",
+        "nodeType": "persona_loader",
         "properties": {}
       },
       "width": 180,
       "height": 60
     },
     {
+      "id": "9",
+      "type": "personaNode",
+      "position": { "x": 320, "y": -40 },
+      "data": {
+        "label": "Persona Formatter",
+        "nodeType": "persona_formatter",
+        "properties": {
+          "includePersonality": true,
+          "includeValues": false,
+          "includeGoals": false
+        }
+      },
+      "width": 200,
+      "height": 80
+    },
+    {
+      "id": "2",
+      "type": "cognitiveNode",
+      "position": { "x": 380, "y": 140 },
+      "data": {
+        "label": "Generate Dream or Daydream",
+        "nodeType": "dreamer_dream_generator",
+        "properties": {
+          "mode": "dream",
+          "temperature": 1,
+          "daydreamTemperature": 0.9,
+          "daydreamMaxTokens": 200,
+          "role": "persona",
+          "timeout": 300000
+        }
+      },
+      "width": 240,
+      "height": 120
+    },
+    {
       "id": "4",
       "type": "cognitiveNode",
-      "position": { "x": 900, "y": 100 },
+      "position": { "x": 680, "y": 40 },
       "data": {
         "label": "Continuation Dreams",
         "nodeType": "dreamer_continuation_generator",
@@ -64,11 +97,13 @@
     {
       "id": "3",
       "type": "cognitiveNode",
-      "position": { "x": 1180, "y": 100 },
+      "position": { "x": 960, "y": 140 },
       "data": {
         "label": "Persist Dream Sequence",
         "nodeType": "dreamer_dream_saver",
-        "properties": { "type": "dream" }
+        "properties": {
+          "type": "dream"
+        }
       },
       "width": 240,
       "height": 120
@@ -76,14 +111,14 @@
     {
       "id": "10",
       "type": "outputNode",
-      "position": { "x": 1480, "y": 100 },
+      "position": { "x": 1260, "y": 140 },
       "data": {
         "label": "Admit Inner Dialogue",
         "nodeType": "inner_dialogue_buffer",
         "properties": {
           "tags": ["dream", "subconscious", "inner"],
-          "displayColor": "#3b82f6",
-          "dialogueSource": "dreamer",
+          "displayColor": "",
+          "dialogueSource": "",
           "role": "dream"
         },
         "title": "Inner Dialogue"
@@ -92,55 +127,18 @@
       "height": 100
     },
     {
-      "id": "13",
-      "type": "cognitiveNode",
-      "position": { "x": 1780, "y": 250 },
-      "data": {
-        "label": "Save Dream Reasoning Memory",
-        "nodeType": "inner_dialogue_saver",
-        "properties": { "roles": ["reasoning"] }
-      },
-      "width": 240,
-      "height": 100
-    },
-    {
       "id": "11",
       "type": "outputNode",
-      "position": { "x": 1780, "y": 100 },
+      "position": { "x": 1560, "y": 140 },
       "data": {
         "label": "TTS Output",
         "nodeType": "tts",
-        "properties": { "source": "dreamer", "defaultMode": "inner" }
-      },
-      "width": 180,
-      "height": 80
-    },
-    {
-      "id": "8",
-      "type": "personaNode",
-      "position": { "x": 160, "y": -60 },
-      "data": {
-        "label": "Persona Loader",
-        "nodeType": "persona_loader",
-        "properties": {}
-      },
-      "width": 180,
-      "height": 60
-    },
-    {
-      "id": "9",
-      "type": "personaNode",
-      "position": { "x": 370, "y": -60 },
-      "data": {
-        "label": "Persona Formatter",
-        "nodeType": "persona_formatter",
         "properties": {
-          "includePersonality": true,
-          "includeValues": false,
-          "includeGoals": false
+          "source": "dreamer",
+          "defaultMode": "inner"
         }
       },
-      "width": 200,
+      "width": 180,
       "height": 80
     }
   ],
@@ -151,7 +149,7 @@
       "target": "2",
       "sourceHandle": "memories",
       "targetHandle": "memories",
-      "data": { "type": "array", "comment": "Curated memories -> Dream Generator" }
+      "data": { "type": "array", "comment": "Curated memories -> Dream/Daydream Generator" }
     },
     {
       "id": "e-8-persona-9-persona",
@@ -167,35 +165,27 @@
       "target": "2",
       "sourceHandle": "formatted",
       "targetHandle": "personaPrompt",
-      "data": { "type": "string", "comment": "Formatted persona -> Dream Generator" }
+      "data": { "type": "string", "comment": "Formatted persona -> Dream/Daydream Generator" }
     },
     {
-      "id": "e-2-dream-12-response",
+      "id": "e-2-dream-4-previousDream",
       "source": "2",
-      "target": "12",
-      "sourceHandle": "dream",
-      "targetHandle": "response",
-      "data": { "type": "string", "comment": "Generated dream -> Thinking Stripper" }
-    },
-    {
-      "id": "e-12-stripped-4-previousDream",
-      "source": "12",
       "target": "4",
-      "sourceHandle": "stripped",
+      "sourceHandle": "dream",
       "targetHandle": "previousDream",
-      "data": { "type": "string", "comment": "Initial dream -> Continuation Generator" }
+      "data": { "type": "string", "comment": "Initial dream -> Continuation Generator (no-op in daydream mode)" }
     },
     {
-      "id": "e-12-stripped-3-dreamData",
-      "source": "12",
+      "id": "e-2-dream-3-dreamData",
+      "source": "2",
       "target": "3",
-      "sourceHandle": "stripped",
+      "sourceHandle": "dream",
       "targetHandle": "dreamData",
-      "data": { "type": "string", "comment": "Initial dream -> Dream Sequence Saver" }
+      "data": { "type": "string", "comment": "Initial dream/daydream -> Dream Sequence Saver" }
     },
     {
-      "id": "e-12-thinking-3-thinkingData",
-      "source": "12",
+      "id": "e-2-thinking-3-thinkingData",
+      "source": "2",
       "target": "3",
       "sourceHandle": "thinking",
       "targetHandle": "thinkingData",
@@ -208,14 +198,6 @@
       "sourceHandle": "dreams",
       "targetHandle": "continuationsData",
       "data": { "type": "array", "comment": "Continuation sequence -> Dream Sequence Saver" }
-    },
-    {
-      "id": "e-1-memories-3-memoriesData",
-      "source": "1",
-      "target": "3",
-      "sourceHandle": "memories",
-      "targetHandle": "memoriesData",
-      "data": { "type": "array", "comment": "Source memories -> Dream Sequence Saver" }
     },
     {
       "id": "e-2-sourceIds-3-sourceIds",
@@ -231,7 +213,7 @@
       "target": "10",
       "sourceHandle": "bufferEntries",
       "targetHandle": "entries",
-      "data": { "type": "array", "comment": "Persisted dream sequence -> Inner Dialogue" }
+      "data": { "type": "array", "comment": "Persisted dream/daydream sequence -> Inner Dialogue" }
     },
     {
       "id": "e-3-dream-10-passthrough",
@@ -239,18 +221,7 @@
       "target": "10",
       "sourceHandle": "dream",
       "targetHandle": "passthrough",
-      "data": { "type": "string", "comment": "Initial persisted dream -> TTS passthrough" }
-    },
-    {
-      "id": "e-10-entries-13-entries",
-      "source": "10",
-      "target": "13",
-      "sourceHandle": "entries",
-      "targetHandle": "entries",
-      "data": {
-        "type": "array",
-        "comment": "Save reasoning entries not already owned by the specialized Dream Saver"
-      }
+      "data": { "type": "string", "comment": "Initial persisted dream/daydream -> TTS passthrough" }
     },
     {
       "id": "e-10-passthrough-11-innerDialogue",
@@ -258,7 +229,7 @@
       "target": "11",
       "sourceHandle": "passthrough",
       "targetHandle": "innerDialogue",
-      "data": { "type": "string", "comment": "Admitted initial dream -> TTS" }
+      "data": { "type": "string", "comment": "Admitted initial dream/daydream -> TTS" }
     }
   ]
 }

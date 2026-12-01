@@ -35,6 +35,8 @@ export interface StorageDevice {
   freeSpace?: number;
   /** Total space in bytes */
   totalSpace?: number;
+  /** Whether the mount is backed by external, removable, or network storage */
+  isExternal?: boolean;
 }
 
 /**
@@ -122,6 +124,32 @@ export function getMountForDevice(
 }
 
 /**
+ * Find the most specific mount containing a target path, enforcing a path-separator boundary
+ * so `/media/usb2` does not falsely match `/media/usb`.
+ */
+export function getMountForPath(
+  targetPath: string,
+  mounts: MountEntry[] = readProcMounts()
+): MountEntry | null {
+  const normalized = path.resolve(targetPath);
+  let bestMatch: MountEntry | null = null;
+  let bestMatchLen = 0;
+
+  for (const mount of mounts) {
+    const mountPoint = mount.mountPoint === '/' ? '/' : path.resolve(mount.mountPoint);
+    const matches = mountPoint === '/'
+      || normalized === mountPoint
+      || normalized.startsWith(mountPoint + '/');
+    if (matches && mountPoint.length > bestMatchLen) {
+      bestMatch = mount;
+      bestMatchLen = mountPoint.length;
+    }
+  }
+
+  return bestMatch;
+}
+
+/**
  * Whether a mount is explicitly available read/write.
  */
 export function isMountWritable(mount: MountEntry): boolean {
@@ -160,6 +188,9 @@ function getLsblkInfo(): Map<string, any> {
       }
       if (device.name) {
         deviceInfo.set(`/dev/${device.name}`, info);
+        if (device.type === 'crypt') {
+          deviceInfo.set(`/dev/mapper/${device.name}`, info);
+        }
       }
 
       // Process children (partitions)
@@ -180,6 +211,22 @@ function getLsblkInfo(): Map<string, any> {
   }
 
   return deviceInfo;
+}
+
+const EXTERNAL_MOUNT_PREFIXES = ['/media/', '/mnt/', '/run/media/'];
+
+function isMountExternal(
+  mount: MountEntry,
+  storageType: StorageDevice['type'],
+  deviceInfo?: { hotplug?: boolean }
+): boolean {
+  if (storageType === 'usb' || storageType === 'network') {
+    return true;
+  }
+  if (deviceInfo?.hotplug) {
+    return true;
+  }
+  return EXTERNAL_MOUNT_PREFIXES.some((prefix) => mount.mountPoint.startsWith(prefix));
 }
 
 /**
@@ -212,8 +259,7 @@ function determineStorageType(
   }
 
   // Check by mount point
-  const usbPaths = ['/media/', '/mnt/', '/run/media/'];
-  if (usbPaths.some((p) => mount.mountPoint.startsWith(p))) {
+  if (EXTERNAL_MOUNT_PREFIXES.some((p) => mount.mountPoint.startsWith(p))) {
     return 'usb';
   }
 
@@ -232,7 +278,7 @@ function determineStorageType(
 function parseSizeToBytes(sizeStr?: string): number | undefined {
   if (!sizeStr) return undefined;
 
-  const match = sizeStr.match(/^([\d.]+)([KMGTP]?)$/i);
+  const match = sizeStr.trim().match(/^([\d.]+)\s*([KMGTP]?)B?$/i);
   if (!match) return undefined;
 
   const value = parseFloat(match[1]);
@@ -300,6 +346,7 @@ export async function detectStorageDevices(): Promise<StorageDevice[]> {
       writable: isPathWritable(mount.mountPoint),
       freeSpace: parseSizeToBytes(deviceInfo?.fsAvail),
       totalSpace: parseSizeToBytes(deviceInfo?.size),
+      isExternal: isMountExternal(mount, storageType, deviceInfo),
     };
 
     devices.push(device);
@@ -324,28 +371,15 @@ export async function detectStorageDevices(): Promise<StorageDevice[]> {
  * @returns true if path is on external/removable storage
  */
 export function isExternalStorage(targetPath: string): boolean {
-  const normalized = path.resolve(targetPath);
   const mounts = readProcMounts();
   const lsblkInfo = getLsblkInfo();
-
-  // Find the mount that contains this path
-  let bestMatch: MountEntry | null = null;
-  let bestMatchLen = 0;
-
-  for (const mount of mounts) {
-    if (
-      normalized.startsWith(mount.mountPoint) &&
-      mount.mountPoint.length > bestMatchLen
-    ) {
-      bestMatch = mount;
-      bestMatchLen = mount.mountPoint.length;
-    }
-  }
+  const bestMatch = getMountForPath(targetPath, mounts);
 
   if (!bestMatch) return false;
 
+  const deviceInfo = lsblkInfo.get(bestMatch.mountPoint) || lsblkInfo.get(bestMatch.device);
   const storageType = determineStorageType(bestMatch, lsblkInfo);
-  return storageType === 'usb' || storageType === 'network';
+  return isMountExternal(bestMatch, storageType, deviceInfo);
 }
 
 /**
@@ -355,23 +389,9 @@ export function isExternalStorage(targetPath: string): boolean {
  * @returns Storage device info or null if not found
  */
 export function getStorageInfo(targetPath: string): StorageDevice | null {
-  const normalized = path.resolve(targetPath);
   const mounts = readProcMounts();
   const lsblkInfo = getLsblkInfo();
-
-  // Find the mount that contains this path
-  let bestMatch: MountEntry | null = null;
-  let bestMatchLen = 0;
-
-  for (const mount of mounts) {
-    if (
-      normalized.startsWith(mount.mountPoint) &&
-      mount.mountPoint.length > bestMatchLen
-    ) {
-      bestMatch = mount;
-      bestMatchLen = mount.mountPoint.length;
-    }
-  }
+  const bestMatch = getMountForPath(targetPath, mounts);
 
   if (!bestMatch) return null;
 
@@ -388,13 +408,14 @@ export function getStorageInfo(targetPath: string): StorageDevice | null {
     writable: isPathWritable(bestMatch.mountPoint),
     freeSpace: parseSizeToBytes(deviceInfo?.fsAvail),
     totalSpace: parseSizeToBytes(deviceInfo?.size),
+    isExternal: isMountExternal(bestMatch, storageType, deviceInfo),
   };
 }
 
 /**
  * Check if a storage device is currently mounted and accessible
  *
- * @param deviceId - Device UUID or path
+ * @param deviceId - Device UUID, device path, or mount point
  * @returns true if device is mounted and accessible
  */
 export function isDeviceMounted(deviceId: string): boolean {
@@ -412,9 +433,19 @@ export function isDeviceMounted(deviceId: string): boolean {
     }
   }
 
-  // Check by path
+  // Check against live mount table (device path or mount point) rather than bare fs.accessSync,
+  // which would falsely return true for unmounted directories or /dev/* nodes.
+  const mounts = readProcMounts();
+  const resolved = path.isAbsolute(deviceId) ? path.resolve(deviceId) : deviceId;
+  const matchedMount = getMountForDevice(deviceId, mounts)
+    || mounts.find(mount => path.resolve(mount.mountPoint) === resolved)
+    || null;
+  if (!matchedMount) {
+    return false;
+  }
+
   try {
-    fs.accessSync(deviceId, fs.constants.F_OK);
+    fs.accessSync(matchedMount.mountPoint, fs.constants.F_OK);
     return true;
   } catch {
     return false;

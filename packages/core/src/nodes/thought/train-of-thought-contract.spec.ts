@@ -76,26 +76,35 @@ test('Unified Curiosity graph owns outward, inner, and research cognition withou
     'inner_curiosity_state',
     'curiosity_weighted_sampler',
     'persona_loader',
-    'persona_formatter',
-    'curiosity_question_generator',
     'curiosity_question_saver',
     'inner_curiosity_question_generator',
-    'inner_curiosity_memory_search',
     'inner_curiosity_answer_generator',
     'inner_curiosity_prepare',
-    'inner_curiosity_entry',
-    'inner_curiosity_no_memories',
     'inner_dialogue_buffer',
     'inner_dialogue_saver',
     'agent_trigger',
     'inner_curiosity_complete',
-    'curiosity_research_input',
     'curiosity_research',
+    'tts',
   ]) {
     assert.equal(
       graph.nodes.filter(node => node.data.nodeType === nodeType).length,
       1,
       `curiosity-mode.json must contain exactly one ${nodeType}`,
+    )
+  }
+  for (const retiredInGraph of [
+    'persona_formatter',
+    'curiosity_question_generator',
+    'inner_curiosity_memory_search',
+    'inner_curiosity_entry',
+    'inner_curiosity_no_memories',
+    'curiosity_research_input',
+  ]) {
+    assert.equal(
+      graph.nodes.some(node => node.data.nodeType === retiredInGraph),
+      false,
+      `curiosity-mode.json must not retain redundant node ${retiredInGraph}`,
     )
   }
 

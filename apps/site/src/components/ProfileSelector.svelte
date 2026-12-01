@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { apiFetch } from '../lib/client/api-config';
 
   export let onCancel: () => void;
@@ -13,28 +13,42 @@
   let loading = true;
   let error = '';
   let selecting = false;
+  let disposed = false;
+  let fetchSeq = 0;
 
   onMount(() => {
     void fetchProfiles();
   });
 
+  onDestroy(() => {
+    disposed = true;
+  });
+
   async function fetchProfiles() {
+    if (disposed) return;
+    const seq = ++fetchSeq;
+    loading = true;
+    error = '';
     try {
       const res = await apiFetch('/api/profiles/list');
       const data = await res.json();
 
+      if (disposed || seq !== fetchSeq) return;
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load profiles');
       profiles = data.profiles;
     } catch (err) {
+      if (disposed || seq !== fetchSeq) return;
       console.error('[ProfileSelector] Error:', err);
       error = err instanceof Error ? err.message : 'Failed to load profiles';
     } finally {
-      loading = false;
+      if (!disposed && seq === fetchSeq) {
+        loading = false;
+      }
     }
   }
 
   async function selectProfile(username: string) {
-    if (selecting) return;
+    if (selecting || disposed) return;
     selecting = true;
     error = '';
 
@@ -47,9 +61,11 @@
 
       const data = await res.json();
 
+      if (disposed) return;
       if (!res.ok || !data.success) throw new Error(data.error || 'Failed to select profile');
       window.location.href = '/'; // Core acknowledged the selection; restore its session.
     } catch (err) {
+      if (disposed) return;
       console.error('[ProfileSelector] Select error:', err);
       error = err instanceof Error ? err.message : 'Failed to select profile';
       selecting = false;
@@ -84,7 +100,15 @@
           />
           <path d="M8 6v3M8 11v1" stroke="currentColor" stroke-width="2" />
         </svg>
-        <span>{error}</span>
+        <span class="flex-1">{error}</span>
+        <button
+          type="button"
+          class="px-3 py-1 bg-red-500/20 hover:enabled:bg-red-500/30 border border-red-500/40 rounded text-red-300 text-xs font-semibold cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          on:click={fetchProfiles}
+          disabled={loading || selecting}
+        >
+          Retry
+        </button>
       </div>
     {/if}
 

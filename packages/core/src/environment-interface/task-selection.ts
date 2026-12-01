@@ -5,8 +5,6 @@ import { recognitionImageAssociation, projectEnvironmentVisualFrame } from './pe
 import type { EnvironmentTaskProgram, EnvironmentTaskStep } from './active-task.js'
 import {
   ENVIRONMENT_MOTION_CLASSES,
-  normalizeEnvironmentVisualInspectionTarget,
-  normalizeEnvironmentVisualTarget,
   type EnvironmentAction,
   type EnvironmentActionType,
   type EnvironmentCapabilities,
@@ -25,8 +23,6 @@ const DIRECT_ACTION_TYPES = new Set<EnvironmentActionType>([
   'captureImage',
   'requestMotion',
   'faceExpression',
-  'inspect',
-  'visualApproach',
   'sendText',
 ]);
 export const ENVIRONMENT_TASK_OUTCOMES = [
@@ -325,12 +321,6 @@ function selectorCapabilityRules(capabilities: EnvironmentCapabilities, state: u
     actions.has('captureImage')
       ? 'captureImage: request one fresh frame when current visual evidence is absent.'
       : '',
-    actions.has('inspect')
-      ? 'inspect: use only for an advertised active-view target from the current frame.'
-      : '',
-    actions.has('visualApproach')
-      ? 'visualApproach: use only for an advertised target_relative route bound to the current frame.'
-      : '',
     actions.has('sendText')
       ? 'sendText: use only for text sent through the environment adapter.'
       : '',
@@ -363,9 +353,6 @@ export function buildEnvironmentSelectorEnvelope(
   const location = projectSelectorEvidence(observation?.location, { remaining: 6 });
   const map = projectSelectorEvidence(observation?.map, { remaining: 6 });
   return JSON.stringify({
-    currentTime: input.currentTime ?? now.toISOString(),
-    localTime: now.toString(),
-    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     currentInstruction: input.instruction,
     inputSource: input.inputSource ?? 'user',
     selectedRoutes: input.routing ?? {},
@@ -390,8 +377,6 @@ export function buildEnvironmentSelectorEnvelope(
         navigation: observation.capabilities.navigation === true,
         visual: observation.capabilities.visual === true,
         movement: observation.capabilities.movement === true,
-        activeView: Boolean(observation.capabilities.activeView),
-        visualApproach: Boolean(observation.capabilities.visualApproach),
       },
       feedback,
       visualFrames: frames,
@@ -419,6 +404,9 @@ export function buildEnvironmentSelectorEnvelope(
     })),
     innerDialogue: input.innerDialogue ?? [],
     memories: input.memories ?? [],
+    currentTime: input.currentTime ?? now.toISOString(),
+    localTime: now.toString(),
+    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
   });
 }
 
@@ -447,29 +435,6 @@ function normalizeAction(value: unknown, sessionId?: string): Partial<Environmen
     return null;
   }
   if (type === 'faceExpression' && (typeof record.expression !== 'string' || !record.expression.trim())) return null;
-
-  if (type === 'inspect' && (!record.inspectionTarget || typeof record.inspectionTarget !== 'object')) {
-    return null;
-  }
-  if (type === 'visualApproach' && (!record.visualTarget || typeof record.visualTarget !== 'object')) {
-    return null;
-  }
-  let inspectionTarget: EnvironmentAction['inspectionTarget'];
-  if (type === 'inspect') {
-    try {
-      inspectionTarget = normalizeEnvironmentVisualInspectionTarget(record.inspectionTarget);
-    } catch {
-      return null;
-    }
-  }
-  let visualTarget: EnvironmentAction['visualTarget'];
-  if (type === 'visualApproach') {
-    try {
-      visualTarget = normalizeEnvironmentVisualTarget(record.visualTarget);
-    } catch {
-      return null;
-    }
-  }
 
   let locomotionGoal: EnvironmentAction['locomotionGoal'];
   try { if (record.locomotionGoal !== undefined) locomotionGoal = normalizeLocomotionGoal(record.locomotionGoal); } catch { return null; }
@@ -539,8 +504,6 @@ function normalizeAction(value: unknown, sessionId?: string): Partial<Environmen
     turn: typeof record.turn === 'number' ? record.turn : undefined,
     lateral: typeof record.lateral === 'number' ? record.lateral : undefined,
     target: typeof record.target === 'string' ? record.target : undefined,
-    inspectionTarget,
-    visualTarget,
     vector,
     metadata: record.metadata && typeof record.metadata === 'object'
       ? record.metadata as Record<string, unknown>
@@ -725,8 +688,6 @@ const SELECTOR_SCHEMA_ACTION_PROPERTIES = {
   amount: { type: 'number' },
   durationMs: { type: 'number' },
   vector: { type: 'object' },
-  inspectionTarget: { type: 'object' },
-  visualTarget: { type: 'object' },
   metadata: { type: 'object' },
   gait: { type: 'string', enum: ['walk', 'crawl', 'run', 'crab'] },
   speed: { type: 'number' },
@@ -952,8 +913,6 @@ const SELECTOR_ACTION_FIELDS = new Set([
   'amount',
   'durationMs',
   'target',
-  'inspectionTarget',
-  'visualTarget',
   'vector',
   'locomotionGoal', 'metadata', 'continuous', 'speed', 'stride', 'rate', 'gait', 'forward', 'turn', 'lateral',
 ]);

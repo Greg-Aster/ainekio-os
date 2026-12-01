@@ -9,6 +9,7 @@ import { systemPaths } from './paths.js'
 import { safeWriteJSON } from './safe-file.js'
 import { acquireLock, assertProfileMemoryAvailable } from './locks.js'
 import { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL } from './model-defaults.js'
+import { loadS3ConfigFromEnv } from './s3-upload.js'
 import { isTrainingTarget, parseTrainingDataSettings, type CognitiveMode, type TrainingMessage, type TrainingTarget } from './training-schema.js'
 import { selectReviewedPersonalizationDataset, type ReviewedPersonalizationDataset } from './training-dataset.js'
 import {
@@ -39,7 +40,7 @@ export async function getTrainingCapabilities(username: string) {
   const info = { hasLocalGPU: false, gpuModel: null as string | null, vramGB: null as number | null,
     freeVramGB: null as number | null, hasUnsloth: false, trainingEnvironmentError: null as string | null,
     hasRunpodKey: false, hasPreviousModel: false,
-    hasS3Configured: Boolean(process.env.RUNPOD_S3_ACCESS_KEY && process.env.RUNPOD_S3_SECRET_KEY) }
+    hasS3Configured: Boolean(loadS3ConfigFromEnv()) }
   const { hasRunpodCredentials } = await import('./runpod-config.js')
   info.hasRunpodKey = hasRunpodCredentials(username)
   if (process.env.METAHUMAN_MOBILE === 'true') return info

@@ -83,12 +83,46 @@ export interface DeploymentConfig {
 // Environment Variable Resolution
 // ============================================================================
 
+const ALLOWED_DEPLOYMENT_ENV_EXACT = new Set([
+  'METAHUMAN_ROOT',
+  'DEPLOYMENT_MODE',
+  'API_SERVER_URL',
+  'AUTH_TOKEN',
+  'OLLAMA_ENDPOINT',
+  'HF_API_KEY',
+  'HF_ENDPOINT_URL',
+  'HUGGINGFACE_API_KEY',
+  'HUGGINGFACE_ENDPOINT_URL',
+]);
+
+const ALLOWED_DEPLOYMENT_ENV_PREFIXES = [
+  'RUNPOD_',
+  'AWS_',
+] as const;
+
+function isAllowedDeploymentEnvVar(varName: string): boolean {
+  if (!/^[A-Z0-9_]+$/.test(varName)) {
+    return false;
+  }
+  if (ALLOWED_DEPLOYMENT_ENV_EXACT.has(varName)) {
+    return true;
+  }
+  return ALLOWED_DEPLOYMENT_ENV_PREFIXES.some(prefix => varName.startsWith(prefix));
+}
+
+function isDeploymentMode(value: unknown): value is DeploymentMode {
+  return value === 'local' || value === 'server';
+}
+
 /**
- * Resolve environment variables in a string
- * Supports ${VAR_NAME} syntax
+ * Resolve allowlisted deployment environment variables in a string.
+ * Supports ${VAR_NAME} syntax only for explicit deployment variables.
  */
 function resolveEnvVars(value: string): string {
-  return value.replace(/\$\{([^}]+)\}/g, (_, varName) => {
+  return value.replace(/\$\{([^}]+)\}/g, (_, varName: string) => {
+    if (!isAllowedDeploymentEnvVar(varName)) {
+      return '';
+    }
     return process.env[varName] || '';
   });
 }
@@ -161,39 +195,54 @@ let deploymentConfigCache: DeploymentConfig | null = null;
  */
 export function loadDeploymentConfig(): DeploymentConfig {
   if (deploymentConfigCache) {
-    return deploymentConfigCache;
+    return structuredClone(deploymentConfigCache);
   }
 
   const configPath = path.join(ROOT, 'etc', 'deployment.json');
-  let config = getDefaultDeploymentConfig();
+  const defaults = getDefaultDeploymentConfig();
+  let config = defaults;
 
   try {
     if (fs.existsSync(configPath)) {
       const raw = fs.readFileSync(configPath, 'utf-8');
-      const parsed = JSON.parse(raw);
+      const parsed: unknown = JSON.parse(raw);
 
-      // Deep merge with defaults
-      config = {
-        ...config,
-        ...parsed,
-        local: { ...config.local, ...parsed.local },
-        server: {
-          ...config.server,
-          ...parsed.server,
-          runpod: {
-            ...config.server.runpod,
-            ...parsed.server?.runpod,
-            endpoints: {
-              ...config.server.runpod?.endpoints,
-              ...parsed.server?.runpod?.endpoints,
-            },
-            endpointTiers: {
-              ...config.server.runpod?.endpointTiers,
-              ...parsed.server?.runpod?.endpointTiers,
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, any>;
+        const parsedMode = isDeploymentMode(record.mode) ? record.mode : config.mode;
+        if (record.mode !== undefined && !isDeploymentMode(record.mode)) {
+          console.warn(`[deployment] Ignoring invalid deployment mode in ${configPath}: ${String(record.mode)}`);
+        }
+
+        // Deep merge with defaults
+        config = {
+          ...config,
+          ...record,
+          mode: parsedMode,
+          local: {
+            ...config.local,
+            ...(record.local && typeof record.local === 'object' ? record.local : {}),
+          },
+          server: {
+            ...config.server,
+            ...(record.server && typeof record.server === 'object' ? record.server : {}),
+            runpod: {
+              ...config.server.runpod!,
+              ...(record.server?.runpod && typeof record.server.runpod === 'object' ? record.server.runpod : {}),
+              endpoints: {
+                ...config.server.runpod?.endpoints,
+                ...(record.server?.runpod?.endpoints && typeof record.server.runpod.endpoints === 'object'
+                  ? record.server.runpod.endpoints : {}),
+              },
+              endpointTiers: {
+                ...config.server.runpod?.endpointTiers,
+                ...(record.server?.runpod?.endpointTiers && typeof record.server.runpod.endpointTiers === 'object'
+                  ? record.server.runpod.endpointTiers : {}),
+              },
             },
           },
-        },
-      };
+        };
+      }
 
       console.log(`[deployment] Loaded config from ${configPath}`);
     } else {
@@ -204,8 +253,8 @@ export function loadDeploymentConfig(): DeploymentConfig {
   }
 
   // Check for environment variable override
-  const envMode = process.env.DEPLOYMENT_MODE as DeploymentMode | undefined;
-  if (envMode && (envMode === 'local' || envMode === 'server')) {
+  const envMode = process.env.DEPLOYMENT_MODE;
+  if (isDeploymentMode(envMode)) {
     config.mode = envMode;
     console.log(`[deployment] Mode overridden by DEPLOYMENT_MODE env var: ${envMode}`);
   }
@@ -220,11 +269,19 @@ export function loadDeploymentConfig(): DeploymentConfig {
     console.log(`[deployment] Storage path overridden by METAHUMAN_ROOT: ${process.env.METAHUMAN_ROOT}`);
   }
 
-  // Resolve environment variables in config values
+  // Resolve allowlisted environment variables in config values
   config = resolveEnvVarsInObject(config);
 
+  // Fall back empty resolved storage paths (e.g. "${METAHUMAN_ROOT}" when unset)
+  if (!config.local.storagePath || !config.local.storagePath.trim()) {
+    config.local.storagePath = ROOT;
+  }
+  if (!config.server.storagePath || !config.server.storagePath.trim()) {
+    config.server.storagePath = defaults.server.storagePath;
+  }
+
   deploymentConfigCache = config;
-  return config;
+  return structuredClone(deploymentConfigCache);
 }
 
 /**

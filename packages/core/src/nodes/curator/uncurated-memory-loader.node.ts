@@ -12,26 +12,29 @@ import { curatedRecordFilename, sourceCurationStatus } from './curated-store.js'
 import { assembleCuratorSources } from './source-assembler.js';
 
 const execute: NodeExecutor = async (_inputs, context, properties) => {
-  const requestedLimit = Number(properties?.limit ?? 50);
+  const rawLimit = context.curatorLimit ?? properties?.limit ?? 50;
+  const requestedLimit = Number(rawLimit);
   if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 500) {
-    throw new Error(`Curator memory limit must be an integer between 1 and 500, received: ${properties?.limit}`);
+    throw new Error(`Curator memory limit must be an integer between 1 and 500, received: ${rawLimit}`);
   }
   const limit = requestedLimit;
-  const cutoff = properties?.cutoff ? Date.parse(String(properties.cutoff)) : Date.now();
+  const rawCutoff = context.curatorCutoff ?? properties?.cutoff;
+  const cutoff = rawCutoff ? Date.parse(String(rawCutoff)) : Date.now();
   if (!Number.isFinite(cutoff)) throw new Error('Curator cutoff must be a valid timestamp');
 
-  if (!context.userId) {
-    throw new Error('Curator requires a userId to load episodic memories');
+  const username = context.username || context.userId;
+  if (!username) {
+    throw new Error('Curator requires a username or userId to load episodic memories');
   }
-  const storage = getStorageStatus(context.userId);
+  const storage = getStorageStatus(username);
   if (!storage.available) throw new Error(storage.error || 'Profile storage is unavailable');
 
-  const resolved = resolvePath({ username: context.userId, category: 'memory', subcategory: 'episodic' });
+  const resolved = resolvePath({ username, category: 'memory', subcategory: 'episodic' });
   if (!resolved.success || !resolved.path) throw new Error(resolved.error || 'Cannot resolve episodic storage');
   const candidates: (EpisodicMemory & { path: string })[] = [];
   const errors: string[] = [];
   const sourceByPath = new Map<string, EpisodicMemory>();
-  for (const outcome of scanEpisodicMemoryRecords(context.userId)) {
+  for (const outcome of scanEpisodicMemoryRecords(username)) {
     if (outcome.status === 'failed') {
       errors.push(`${outcome.relativePath}: ${outcome.error}`);
       continue;
@@ -49,7 +52,7 @@ const execute: NodeExecutor = async (_inputs, context, properties) => {
   const pending = assembled.memories.filter(memory =>
     !(memory.sourcePaths ?? [memory.path]).every(sourcePath => {
       const source = sourceByPath.get(sourcePath);
-      return source && sourceCurationStatus(context.userId!, source, {
+      return source && sourceCurationStatus(username, source, {
         recordId: memory.id,
         recordFile: curatedRecordFilename({ id: memory.id, originalTimestamp: memory.timestamp }),
       }).current;

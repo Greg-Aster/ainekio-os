@@ -8,6 +8,7 @@ import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { callLLM, type RouterMessage } from '../../model-router.js';
 import { recordSystemActivity } from '../../system-activity.js';
+import { parseThinkingBlocks } from '../output/thinking-stripper.node.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
 interface Memory {
@@ -46,6 +47,29 @@ Start the dream directly, without any preamble. Let it be as long or short as it
 const DEFAULT_USER_PROMPT_TEMPLATE = `Memory Fragments:
 {{memoriesText}}`;
 
+const DEFAULT_DAYDREAM_SYSTEM_PROMPT = `You are generating a brief daydream - a fleeting inner musing or reverie.
+
+Your daydreams should be:
+- Short (2-4 sentences)
+- Whimsical or contemplative
+- First-person perspective
+- May blend memories in creative ways
+- Can be slightly surreal or metaphorical
+- Never include action items or to-dos
+- Pure inner musing, not meant for anyone else to read
+
+This is private inner dialogue - stream of consciousness thoughts that drift through the mind during idle moments.
+
+Start directly with the daydream content, no preamble.`;
+
+const DEFAULT_DAYDREAM_USER_PROMPT_TEMPLATE = `Based on these memory fragments, generate a brief daydream:
+
+{{memoriesText}}
+
+Autonomy task context, when supplied: {{taskBrief}}
+
+Generate a short, whimsical daydream (2-4 sentences) that weaves these memories together in a creative, contemplative way.`;
+
 export function buildDreamerMessages(
   systemPrompt: string,
   userPrompt: string,
@@ -69,54 +93,91 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   // inputs is an object keyed by handle name, not an array
   const memoriesInput = inputs.memories?.memories || inputs.memories || [];
   const memories = Array.isArray(memoriesInput) ? memoriesInput : [];
-  const temperature = numberProperty(
+  const mode = (context.mode === 'daydream' || properties?.mode === 'daydream') ? 'daydream' : 'dream';
+  const dreamTemperature = numberProperty(
     properties?.temperature,
     1.0,
     'Dreamer temperature',
     0,
     2,
   );
+  const daydreamTemperature = numberProperty(
+    properties?.daydreamTemperature,
+    0.9,
+    'Dreamer daydreamTemperature',
+    0,
+    2,
+  );
+  const temperature = mode === 'daydream' ? daydreamTemperature : dreamTemperature;
   const role = properties?.role ?? 'persona';
-  const username = context.userId || context.username;
+  const username = context.username || context.userId;
+  const signal = context.signal ?? context.abortSignal;
 
   if (memories.length < 3) {
     return {
       dream: null,
+      daydream: null,
       error: 'Not enough memories (need at least 3)',
       memoryCount: memories.length,
     };
   }
 
-  const memoriesText = memories
-    .map((m: Memory) => `- A fragment: ${(m.content || '').substring(0, 300)}`)
-    .join('\n');
+  const taskBrief = typeof inputs.taskBrief === 'string'
+    ? inputs.taskBrief
+    : typeof context.taskBrief === 'string'
+      ? context.taskBrief
+      : '';
+  const memoriesText = mode === 'daydream'
+    ? memories
+      .map((m: Memory, i: number) => `${i + 1}. ${(m.content || '').substring(0, 200)}`)
+      .join('\n')
+    : memories
+      .map((m: Memory) => `- A fragment: ${(m.content || '').substring(0, 300)}`)
+      .join('\n');
 
-  const promptValues = { memoriesText };
+  const promptValues = { memoriesText, taskBrief };
   const systemPrompt = renderPromptTemplate(
-    properties?.systemPrompt || DEFAULT_SYSTEM_PROMPT_TEMPLATE,
+    mode === 'daydream'
+      ? (properties?.daydreamSystemPrompt || DEFAULT_DAYDREAM_SYSTEM_PROMPT)
+      : (properties?.systemPrompt || DEFAULT_SYSTEM_PROMPT_TEMPLATE),
     promptValues,
   ).trim();
   const userPrompt = renderPromptTemplate(
-    properties?.userPromptTemplate || DEFAULT_USER_PROMPT_TEMPLATE,
+    mode === 'daydream'
+      ? (properties?.daydreamUserPromptTemplate || DEFAULT_DAYDREAM_USER_PROMPT_TEMPLATE)
+      : (properties?.userPromptTemplate || DEFAULT_USER_PROMPT_TEMPLATE),
     promptValues,
   ).trim();
 
-  throwIfAborted(context.signal);
+  throwIfAborted(signal);
   markBackgroundActivity();
 
+  const maxTokens = mode === 'daydream' ? (properties?.daydreamMaxTokens ?? 200) : properties?.maxTokens;
   const response = await callLLM({
     role,
     messages: buildDreamerMessages(systemPrompt, userPrompt, inputs.personaPrompt),
     userId: username,
-    options: { enableThinking: properties?.enableThinking === true, temperature },
+    options: {
+      enableThinking: properties?.enableThinking === true,
+      temperature,
+      ...(typeof maxTokens === 'number' ? { maxTokens } : {}),
+    },
   });
 
-  throwIfAborted(context.signal);
-  const dream = response.content.trim();
-  if (!dream) throw new Error('LLM returned empty dream');
+  throwIfAborted(signal);
+  const rawDream = response.content.trim();
+  const { stripped: dream, thinking } = parseThinkingBlocks(rawDream);
+  if (mode === 'daydream') {
+    if (!dream || dream.length < 20) throw new Error('LLM returned insufficient daydream content');
+  } else if (!dream) {
+    throw new Error('LLM returned empty dream');
+  }
 
   return {
     dream,
+    ...(mode === 'daydream' ? { daydream: dream } : {}),
+    ...(thinking ? { thinking } : {}),
+    mode,
     memoryCount: memories.length,
     sourceIds: memories.map((m: Memory) => m.id).filter(Boolean),
     username,
@@ -130,22 +191,38 @@ export const DreamerDreamGeneratorNode: NodeDefinition = defineNode({
   inputs: [
     { name: 'memories', type: 'array', description: 'Curated memories' },
     { name: 'personaPrompt', type: 'string', optional: true, description: 'Formatted persona' },
+    { name: 'taskBrief', type: 'string', optional: true, description: 'Delegated task context when supplied' },
   ],
   outputs: [
-    { name: 'dream', type: 'string', description: 'Generated dream text' },
+    { name: 'dream', type: 'string', description: 'Generated dream or daydream text' },
+    { name: 'daydream', type: 'string', optional: true, description: 'Generated daydream text when mode is daydream' },
+    { name: 'thinking', type: 'string', optional: true, description: 'Extracted reasoning block if present' },
+    { name: 'mode', type: 'string', optional: true },
     { name: 'memoryCount', type: 'number' },
     { name: 'sourceIds', type: 'array' },
   ],
   properties: {
     enableThinking: false,
+    mode: 'dream',
     temperature: 1.0,
+    daydreamTemperature: 0.9,
+    daydreamMaxTokens: 200,
     role: 'persona',
     timeout: 300000,
     systemPrompt: DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     userPromptTemplate: DEFAULT_USER_PROMPT_TEMPLATE,
+    daydreamSystemPrompt: DEFAULT_DAYDREAM_SYSTEM_PROMPT,
+    daydreamUserPromptTemplate: DEFAULT_DAYDREAM_USER_PROMPT_TEMPLATE,
   },
   propertySchemas: {
     enableThinking: reasoningProperty,
+    mode: {
+      type: 'select',
+      default: 'dream',
+      label: 'Default Mode',
+      options: ['dream', 'daydream'],
+      description: 'Overridden at runtime by context.mode ("daydream" | "dream").',
+    },
     temperature: {
       type: 'number',
       default: 1.0,
@@ -154,6 +231,21 @@ export const DreamerDreamGeneratorNode: NodeDefinition = defineNode({
       min: 0,
       max: 2,
       step: 0.1,
+    },
+    daydreamTemperature: {
+      type: 'number',
+      default: 0.9,
+      label: 'Daydream Temperature',
+      description: 'LLM temperature when context.mode === "daydream"',
+      min: 0,
+      max: 2,
+      step: 0.1,
+    },
+    daydreamMaxTokens: {
+      type: 'number',
+      default: 200,
+      label: 'Daydream Max Tokens',
+      description: 'Maximum tokens for short daydream output',
     },
     role: {
       type: 'select',
@@ -185,7 +277,21 @@ export const DreamerDreamGeneratorNode: NodeDefinition = defineNode({
       description: 'Supports {{memoriesText}}.',
       rows: 5,
     },
+    daydreamSystemPrompt: {
+      type: 'text_multiline',
+      default: DEFAULT_DAYDREAM_SYSTEM_PROMPT,
+      label: 'Daydream System Prompt',
+      description: 'Instructions used when context.mode === "daydream".',
+      rows: 10,
+    },
+    daydreamUserPromptTemplate: {
+      type: 'text_multiline',
+      default: DEFAULT_DAYDREAM_USER_PROMPT_TEMPLATE,
+      label: 'Daydream User Prompt Template',
+      description: 'Template variables: {{memoriesText}}, {{taskBrief}}.',
+      rows: 6,
+    },
   },
-  description: 'Generates a surreal dream narrative from memory fragments',
+  description: 'Generates a surreal sleep dream or brief waking daydream from memory fragments',
   execute,
 });

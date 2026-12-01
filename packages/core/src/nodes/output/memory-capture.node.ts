@@ -6,11 +6,26 @@
  * `memory_capture` so existing editable graphs keep their public node type.
  */
 
+import { getUserContext } from '../../context.js';
 import type { ConversationMessage } from '../../conversation-buffer.js';
 import { captureEventWithDetails, type CaptureResult } from '../../memory.js';
+import { getUser } from '../../users.js';
 import { defineNode, type NodeDefinition } from '../types.js';
 
 const CONVERSATION_ROLES = new Set<ConversationMessage['role']>(['user', 'assistant']);
+
+function resolveTargetUsername(context: Record<string, any>): string {
+  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
+  if (fromContext) return fromContext;
+  const fromAls = getUserContext()?.username?.trim() || '';
+  if (fromAls && fromAls !== 'anonymous') return fromAls;
+  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+  if (userId) {
+    const resolved = getUser(userId)?.username?.trim() || '';
+    if (resolved) return resolved;
+  }
+  return '';
+}
 
 function timestampForEntry(entry: ConversationMessage): string {
   const raw = entry.timestamp ?? entry.meta?.timestamp;
@@ -80,11 +95,7 @@ export const MemoryCaptureNode: NodeDefinition = defineNode({
       return { saved: false, savedCount: 0, eventIds: [], eventPaths: [], results: [], passthrough, reason: 'No admitted conversation entries' };
     }
 
-    const username = typeof context.username === 'string'
-      ? context.username.trim()
-      : typeof context.userId === 'string'
-        ? context.userId.trim()
-        : '';
+    const username = resolveTargetUsername(context);
     if (!username || username === 'anonymous') {
       throw new Error('Conversation memory saving requires an authenticated username');
     }
@@ -101,6 +112,7 @@ export const MemoryCaptureNode: NodeDefinition = defineNode({
         ? entry.meta.idempotencyKey.trim()
         : '';
       return captureEventWithDetails(entry.content, {
+        username,
         type: 'conversation',
         idempotencyKey: idempotencyKey || undefined,
         timestamp,

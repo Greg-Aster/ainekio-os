@@ -78,11 +78,11 @@ function sentenceUnits(
   return units;
 }
 
-function chunkParagraph(paragraph: string, policy: SpeechChunkPolicy): string[] {
+function chunkUnits(units: string[], policy: SpeechChunkPolicy): string[] {
   const chunks: string[] = [];
   let current = '';
 
-  for (const unit of sentenceUnits(paragraph, policy)) {
+  for (const unit of units) {
     const combined = current ? `${current} ${unit}` : unit;
     if (
       current
@@ -115,6 +115,10 @@ function chunkParagraph(paragraph: string, policy: SpeechChunkPolicy): string[] 
   return chunks;
 }
 
+function chunkParagraph(paragraph: string, policy: SpeechChunkPolicy): string[] {
+  return chunkUnits(sentenceUnits(paragraph, policy), policy);
+}
+
 /**
  * Split speakable text into ordered, low-latency phrases. Paragraph boundaries
  * are always respected and long unpunctuated text is bounded by word length.
@@ -133,8 +137,8 @@ export function splitSpeechText(
 
   const paragraphs = text
     .replace(/\r\n?/g, '\n')
-    .split(/\n\s*\n+/)
-    .map(paragraph => paragraph.replace(/\s*\n\s*/g, ' ').replace(/[ \t]+/g, ' ').trim())
+    .split(/\n[^\S\n]*\n+/)
+    .map(paragraph => paragraph.replace(/\s+/g, ' ').trim())
     .filter(Boolean);
 
   if (paragraphs.length === 0) return [];
@@ -151,15 +155,17 @@ export function splitSpeechText(
   }
   const openingUnits = sentenceUnits(paragraphs[0]!, policy, openingChars);
   let opening = openingUnits[0]!;
+  let consumedUnits = 1;
   const nextPhrase = openingUnits[1];
   const minOpeningChars = policy.openingChars !== undefined ? Math.min(48, policy.minTailChars) : 20;
   if (opening.length < minOpeningChars && nextPhrase && opening.length + 1 + nextPhrase.length <= policy.maxChars) {
     opening = `${opening} ${nextPhrase}`;
+    consumedUnits = 2;
   }
-  const remainder = paragraphs[0]!.slice(opening.length).trim();
+  const remainingUnits = openingUnits.slice(consumedUnits);
   return [
     opening,
-    ...(remainder ? chunkParagraph(remainder, policy) : []),
+    ...(remainingUnits.length > 0 ? chunkUnits(remainingUnits, policy) : []),
     ...paragraphs.slice(1).flatMap(paragraph => chunkParagraph(paragraph, policy)),
   ];
 }

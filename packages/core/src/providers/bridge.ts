@@ -41,6 +41,8 @@ import {
   type ProviderResponse,
   type ProviderProgressCallback,
   type ProviderConfig,
+  type ProviderTimings,
+  type ProviderToolCall,
   type ProviderType,
   ProviderInputError,
   inspectProviderMessages,
@@ -50,11 +52,50 @@ import {
 } from './types.js';
 
 function messageText(message: ProviderMessage): string {
+  if (message.content == null) return '';
   if (typeof message.content === 'string') return message.content;
   return message.content
     .filter(part => part.type === 'text')
     .map(part => part.text)
     .join('\n');
+}
+
+function normalizeRemoteToolCalls(raw: unknown): ProviderToolCall[] {
+  if (!Array.isArray(raw)) return [];
+  const normalized: ProviderToolCall[] = [];
+  for (let index = 0; index < raw.length; index++) {
+    const entry = raw[index] as Record<string, unknown> | null | undefined;
+    const fn = entry?.function as Record<string, unknown> | null | undefined;
+    const name = typeof fn?.name === 'string' ? fn.name.trim() : '';
+    if (!name) continue;
+    const id = typeof entry?.id === 'string' && entry.id.trim() ? entry.id : `call_${index}`;
+    const args = typeof fn?.arguments === 'string'
+      ? fn.arguments
+      : fn?.arguments !== undefined
+        ? JSON.stringify(fn.arguments)
+        : '{}';
+    normalized.push({ id, type: 'function', function: { name, arguments: args } });
+  }
+  return normalized;
+}
+
+function normalizeRemoteTimings(raw: unknown): ProviderTimings | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const source = raw as Record<string, unknown>;
+  const timings: ProviderTimings = {};
+  const readFinite = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  const cacheN = readFinite(source.cacheN ?? source.cache_n);
+  const promptN = readFinite(source.promptN ?? source.prompt_n);
+  const promptMs = readFinite(source.promptMs ?? source.prompt_ms);
+  const predictedN = readFinite(source.predictedN ?? source.predicted_n);
+  const predictedMs = readFinite(source.predictedMs ?? source.predicted_ms);
+  if (cacheN !== undefined) timings.cacheN = cacheN;
+  if (promptN !== undefined) timings.promptN = promptN;
+  if (promptMs !== undefined) timings.promptMs = promptMs;
+  if (predictedN !== undefined) timings.predictedN = predictedN;
+  if (predictedMs !== undefined) timings.predictedMs = predictedMs;
+  return Object.keys(timings).length > 0 ? timings : undefined;
 }
 
 export function assertAdapterPreservesImageInput(provider: string, imageCount: number): void {
@@ -205,7 +246,7 @@ export async function callProvider(
       throw new Error('This model backend does not provide the requested read-only terminal tool access');
     }
     const prompt = nativeMessages ? '' : messages.map(m =>
-      `[${m.role === 'system' ? 'System' : m.role === 'user' ? 'User' : 'Assistant'}]: ${messageText(m)}`
+      `[${m.role === 'system' ? 'System' : m.role === 'user' ? 'User' : m.role === 'tool' ? 'Tool' : 'Assistant'}]: ${messageText(m)}`
     ).join('\n\n') + (responseInstructions ? `\n\n[System]: ${responseInstructions}` : '');
 
     onProgress?.({ phase: 'running', message: `${backendName}: Processing...` });
@@ -369,6 +410,7 @@ async function callRemoteServerProvider(
     const response = await fetch(llmUrl, {
       signal: options.signal,
       method: 'POST',
+      redirect: 'error',
       headers,
       body: JSON.stringify({
         model,
@@ -384,9 +426,13 @@ async function callRemoteServerProvider(
           format: options.jsonSchema || options.format,
           num_ctx: options.contextWindow,
           think: options.enableThinking,
-          maxImages: options.maxImages,
           maxImageBytes: options.maxImageBytes,
           allowedImageMimeTypes: options.allowedImageMimeTypes,
+          ...(options.tools?.length ? { tools: options.tools } : {}),
+          ...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
+          ...(options.parallelToolCalls !== undefined ? { parallelToolCalls: options.parallelToolCalls } : {}),
+          ...(options.cachePrompt !== undefined ? { cachePrompt: options.cachePrompt } : {}),
+          ...(options.idSlot !== undefined ? { idSlot: options.idSlot } : {}),
         },
       }),
     });
@@ -401,12 +447,35 @@ async function callRemoteServerProvider(
     onProgress?.({ phase: 'completed', message: `Remote server response received` });
 
     // Handle response from /api/llm/chat endpoint
-    // Format: { message: { role, content }, model, done, provider, usage }
-    const content = data.message?.content || data.choices?.[0]?.message?.content || data.content;
-    if (typeof content !== 'string' || !content.trim()) throw new Error('Remote server returned no model content');
+    // Format: { message: { role, content, reasoning_content?, tool_calls? }, model, done, provider, usage, timings? }
+    const rawMessage = data.message ?? data.choices?.[0]?.message;
+    const toolCalls = normalizeRemoteToolCalls(rawMessage?.tool_calls ?? data.toolCalls ?? data.tool_calls);
+    const rawContent = rawMessage?.content ?? data.content;
+    const content = typeof rawContent === 'string' ? rawContent : '';
+    if (!content.trim() && toolCalls.length === 0) throw new Error('Remote server returned no model content');
+
+    const thinking = typeof data.thinking === 'string'
+      ? data.thinking
+      : typeof rawMessage?.reasoning_content === 'string'
+        ? rawMessage.reasoning_content
+        : typeof rawMessage?.thinking === 'string'
+          ? rawMessage.thinking
+          : undefined;
+    const finishReason = typeof data.finishReason === 'string'
+      ? data.finishReason
+      : typeof data.finish_reason === 'string'
+        ? data.finish_reason
+        : typeof data.choices?.[0]?.finish_reason === 'string'
+          ? data.choices[0].finish_reason
+          : undefined;
+    const timings = normalizeRemoteTimings(data.timings);
 
     return {
       content,
+      ...(thinking !== undefined ? { thinking } : {}),
+      ...(toolCalls.length > 0 ? { toolCalls } : {}),
+      ...(finishReason !== undefined ? { finishReason } : {}),
+      ...(timings ? { timings } : {}),
       model: data.model || model,
       provider: 'remote-server',
       usage: data.usage ? {

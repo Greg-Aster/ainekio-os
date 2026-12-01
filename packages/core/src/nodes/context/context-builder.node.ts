@@ -38,10 +38,13 @@ export const ContextBuilderNode: NodeDefinition = defineNode({
     { name: 'searchInterpretation', type: 'object', optional: true, description: 'Search interpreter result (unknownSignal, interpretation)' },
     { name: 'feedbackContext', type: 'object', optional: true, description: 'Feedback from previous iteration' },
     { name: 'persona', type: 'object', optional: true, description: 'Persona data (identity, personality, values, goals)' },
+    { name: 'personaText', type: 'string', optional: true, description: 'Formatted persona prompt text' },
     { name: 'analysis', type: 'object', optional: true, description: 'Orchestrator routing analysis' },
+    { name: 'toolWork', type: 'object', optional: true, description: 'Delegated tool-work admission receipt, when triggered' },
   ],
   outputs: [
     { name: 'context', type: 'context', description: 'Unified context package (includes persona)' },
+    { name: 'messages', type: 'array', description: 'Provider message array ready for Model Router' },
     { name: 'unknownSignal', type: 'boolean', description: 'Whether to respond "I don\'t know"' },
     { name: 'iteration', type: 'number', description: 'Current iteration number' },
     { name: 'persona', type: 'object', description: 'Passthrough persona for downstream nodes (Quality Scorer)' },
@@ -78,7 +81,9 @@ export const ContextBuilderNode: NodeDefinition = defineNode({
     const searchInterpretation = inputs.searchInterpretation || inputs[4] || null;
     const feedbackContext = inputs.feedbackContext || inputs[5] || null;
     const personaInput = inputs.persona || inputs[6] || null;
+    const personaTextInput = typeof inputs.personaText === 'string' ? inputs.personaText.trim() : '';
     const analysis = inputs.analysis || inputs[7] || null;
+    const toolWork = inputs.toolWork && typeof inputs.toolWork === 'object' ? inputs.toolWork : null;
 
     // Handle query - might be a string or object
     const query = typeof queryInput === 'string' ? queryInput : (queryInput?.message || context.userMessage || '');
@@ -159,9 +164,62 @@ export const ContextBuilderNode: NodeDefinition = defineNode({
     if (context.contextInfo) {
       contextPayload.contextText = context.contextInfo;
     }
+    if (toolWork) {
+      contextPayload.toolWork = toolWork;
+    }
+
+    const basePersonaSystemPrompt = personaTextInput
+      ? `${personaTextInput}\n\nRespond naturally as yourself, maintaining your personality and perspective.`
+      : 'Respond naturally and helpfully.';
+
+    const memoryLines = Array.isArray(memories) && memories.length > 0
+      ? memories
+          .map((mem: any, idx: number) => {
+            const content = mem?.content || mem?.text || mem?.message || '';
+            const timestamp = mem?.timestamp ? new Date(mem.timestamp).toLocaleDateString() : '';
+            return content ? `${idx + 1}. ${timestamp ? `[${timestamp}] ` : ''}${content}` : '';
+          })
+          .filter(Boolean)
+      : [];
+
+    const userSections: string[] = [];
+    if (memoryLines.length > 0) {
+      userSections.push(`Relevant memories:\n${memoryLines.join('\n')}`);
+    }
+    if (toolWork) {
+      const workState = typeof toolWork.state === 'string' ? toolWork.state : 'submitted';
+      const workId = typeof toolWork.effectId === 'string' ? toolWork.effectId : '';
+      userSections.push(`[Delegated tool work ${workState}${workId ? ` (${workId})` : ''}]`);
+    }
+    if (query.trim()) {
+      userSections.push(query);
+    }
+
+    const historyMessages = Array.isArray(conversationHistory)
+      ? conversationHistory
+          .slice(-20)
+          .filter((msg: any) => (
+            (msg?.role === 'user' || msg?.role === 'assistant')
+            && typeof (msg?.content ?? msg?.message) === 'string'
+            && String(msg?.content ?? msg?.message).trim().length > 0
+          ))
+          .map((msg: any) => ({
+            role: msg.role as 'user' | 'assistant',
+            content: String(msg.content ?? msg.message),
+          }))
+      : [];
+
+    const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+      { role: 'system', content: basePersonaSystemPrompt },
+      ...historyMessages,
+      ...(userSections.length > 0
+        ? [{ role: 'user' as const, content: userSections.join('\n\n') }]
+        : []),
+    ];
 
     return {
       context: contextPayload,
+      messages,
       unknownSignal,
       iteration: currentIteration,
       persona, // Passthrough for Quality Scorer

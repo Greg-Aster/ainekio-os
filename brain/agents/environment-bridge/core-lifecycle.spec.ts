@@ -26,6 +26,7 @@ let scenario = '';
 let sent = 0;
 let behaviorSettingsResults: Record<string, any>[] = [];
 let wireUpdates: Record<string, any>[] = [];
+let wireCancellations: Record<string, any>[] = [];
 let acknowledgements: Record<string, unknown>[] = [];
 let audioResults: Record<string, any>[] = [];
 let finishFixture = () => {};
@@ -86,10 +87,17 @@ class FakeWebSocket extends EventEmitter {
         if (scenario === 'update-late') this.emit('message', JSON.stringify({ ...receipt, status: 'acknowledged' }), false);
         if (scenario === 'update-duplicate') this.emit('message', JSON.stringify(receipt), false);
       });
+    } else if (message.type === 'environment.cancel') {
+      wireCancellations.push(message);
     } else if (message.type === 'environment.action') {
       sent++;
       if (scenario === 'send') throw new Error('Fixture action socket send failed');
-      if (scenario.startsWith('receipt')) {
+      if (scenario === 'shutdown-continuous-walk') {
+        queueMicrotask(() => this.emit('message', JSON.stringify({ type: 'environment.feedback', feedback: {
+          id: `accepted-${message.action.id}`, actionId: message.action.id, type: 'accepted',
+          timestamp: '2026-11-28T10:00:00.000Z', message: 'Adapter saved acceptance',
+        } }), false));
+      } else if (scenario.startsWith('receipt')) {
         queueMicrotask(() => this.emit('message', JSON.stringify({ type: 'environment.feedback', feedback: {
           id: `accepted-${message.action.id}`, actionId: message.action.id, type: 'accepted',
           timestamp: '2026-09-07T20:20:00.000Z', message: 'Adapter saved acceptance',
@@ -97,7 +105,7 @@ class FakeWebSocket extends EventEmitter {
       } else queueMicrotask(() => this.close());
     } else if (message.type === 'environment.feedback.ack') {
       acknowledgements.push(message);
-      if (scenario !== 'perception') queueMicrotask(finishFixture);
+      if (scenario !== 'perception' && scenario !== 'shutdown-continuous-walk') queueMicrotask(finishFixture);
     }
   }
   close() { if (this.readyState !== 3) { this.readyState = 3; this.emit('close'); } }
@@ -960,6 +968,97 @@ test('remote reconnect retains a live tunnel, replaces a failed tunnel, and stop
     controller.abort(); clearTimeout(timeout);
     globalThis.fetch = oldFetch; process.env.PATH = oldPath;
     fs.writeFileSync(servicesPath, oldServices);
+  }
+});
+
+test('graceful Environment Bridge shutdown sends environment.cancel for active continuous moves and skips completed or finite actions', async () => {
+  scenario = 'shutdown-continuous-walk';
+  wireCancellations = [];
+  acknowledgements = [];
+  sent = 0;
+  const originalFetch = globalThis.fetch;
+  const controller = new AbortController();
+  const activeWalk = {
+    id: 'continuous-walk-active',
+    type: 'move',
+    direction: 'forward',
+    continuous: true,
+    durationMs: 0,
+    sessionId: 'robot-session',
+    bodyLease: { bodyId: 'robot-session', executionId: 'exec-walk-1', generation: 3 },
+    locomotionGoal: { kind: 'distance', direction: 'forward', metres: 2 },
+  };
+  const completedWalk = {
+    id: 'continuous-walk-done',
+    type: 'move',
+    direction: 'left',
+    continuous: true,
+    durationMs: 0,
+    sessionId: 'robot-session',
+    bodyLease: { bodyId: 'robot-session', executionId: 'exec-walk-0', generation: 2 },
+    locomotionGoal: { kind: 'relativeTurn', degrees: 45 },
+  };
+  const finiteCapture = {
+    id: 'finite-photo-1',
+    type: 'captureImage',
+    sessionId: 'robot-session',
+    bodyLease: { bodyId: 'robot-session', executionId: 'exec-photo-1', generation: 3 },
+  };
+  globalThis.fetch = async (url, options) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === '/api/environment-bridge/stream') {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(stream) {
+          stream.enqueue(new TextEncoder().encode(
+            `event: actions\ndata: ${JSON.stringify({ actions: [completedWalk, finiteCapture, activeWalk] })}\n\n`,
+          ));
+          options?.signal?.addEventListener('abort', () => stream.close(), { once: true });
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (pathname === '/api/environment-bridge/action-result') {
+      const body = JSON.parse(String(options?.body));
+      return Response.json({ success: true, action: { id: body.actionId }, admitted: true });
+    }
+    return Response.json({ success: true });
+  };
+  const until = async (predicate: () => boolean) => {
+    const deadline = Date.now() + 2000;
+    while (!predicate()) {
+      assert.ok(Date.now() < deadline, 'Shutdown continuous walk test timed out');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+  const running = runEnvironmentBridgeAgent(controller.signal, config);
+  try {
+    await until(() => acknowledgements.length >= 3);
+    // Mark the first continuous walk as completed before shutdown so only the still-active one is cancelled.
+    fixtureSocket.emit('message', JSON.stringify({
+      type: 'environment.feedback',
+      feedback: {
+        id: 'completed-continuous-walk-done',
+        actionId: completedWalk.id,
+        type: 'completed',
+        timestamp: '2026-11-28T10:00:01.000Z',
+        message: 'Done',
+      },
+    }), false);
+    await until(() => acknowledgements.some(ack => ack.feedbackId === 'completed-continuous-walk-done'));
+
+    controller.abort();
+    await running;
+
+    assert.equal(wireCancellations.length, 1, 'Only active continuous move must be cancelled on shutdown');
+    assert.equal(wireCancellations[0].type, 'environment.cancel');
+    assert.equal(wireCancellations[0].version, 1);
+    assert.equal(wireCancellations[0].sessionId, 'robot-session');
+    assert.equal(wireCancellations[0].actionId, activeWalk.id);
+    assert.deepEqual(wireCancellations[0].bodyLease, activeWalk.bodyLease);
+    assert.equal(wireCancellations[0].reason, 'MetaHuman Environment Bridge shutting down');
+  } finally {
+    controller.abort();
+    await running;
+    globalThis.fetch = originalFetch;
   }
 });
 

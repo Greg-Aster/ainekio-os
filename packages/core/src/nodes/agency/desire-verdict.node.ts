@@ -20,6 +20,7 @@ import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js'
 import type { Desire, DesirePlan, DesireReview } from '../../agency/types.js';
 import { generateReviewId } from '../../agency/types.js';
 import { canAutoApprove, isRiskBlocked, loadConfig } from '../../agency/config.js';
+import { recordDesirePlanReview } from '../../agency/desire-plan-review-transition.js';
 import {
   highestPlanStepRisk,
   planRequiresManualApproval,
@@ -41,13 +42,14 @@ interface SafetyReviewInput {
   reasoning: string;
 }
 
-const execute: NodeExecutor = async (inputs, context, _properties) => {
+const execute: NodeExecutor = async (inputs, context, properties) => {
   const desire = inputs.desire as Desire | undefined;
-  const plan = inputs.plan as DesirePlan | undefined;
+  const plan = (inputs.plan as DesirePlan | undefined) ?? desire?.plan;
   const alignmentReview = inputs.alignmentReview as AlignmentReviewInput | undefined;
   const safetyReview = inputs.safetyReview as SafetyReviewInput | undefined;
   const trustLevel = typeof inputs.trustLevel === 'string' ? inputs.trustLevel.trim() : '';
   const username = typeof context.username === 'string' ? context.username.trim() : '';
+  const recordReview = properties?.recordReview === true;
 
   if (!desire || !plan || !alignmentReview || !safetyReview) {
     throw new Error('Desire Verdict requires desire, plan, alignment review, and safety review');
@@ -87,6 +89,20 @@ const execute: NodeExecutor = async (inputs, context, _properties) => {
       autoApprove: false,
       autoApproveReason: `Risk level "${plan.estimatedRisk}" is blocked by policy`,
     };
+
+    if (recordReview) {
+      const recorded = await recordDesirePlanReview(desire, review, false, username);
+      return {
+        verdict: 'reject',
+        review: recorded.review,
+        autoApprove: recorded.autoApprove,
+        autoApproveReason: review.autoApproveReason,
+        reasoning: recorded.reasoning,
+        success: true,
+        persisted: true,
+        reused: recorded.reused,
+      };
+    }
 
     return {
       verdict: 'reject',
@@ -171,6 +187,20 @@ const execute: NodeExecutor = async (inputs, context, _properties) => {
   review.autoApprove = autoApprove;
   review.autoApproveReason = autoApproveReason;
 
+  if (recordReview) {
+    const recorded = await recordDesirePlanReview(desire, review, autoApprove, username);
+    return {
+      verdict,
+      review: recorded.review,
+      autoApprove: recorded.autoApprove,
+      autoApproveReason,
+      reasoning: recorded.reasoning,
+      success: true,
+      persisted: true,
+      reused: recorded.reused,
+    };
+  }
+
   return {
     verdict,
     review,
@@ -184,10 +214,10 @@ export const DesireVerdictNode: NodeDefinition = defineNode({
   id: 'desire_verdict',
   name: 'Desire Verdict',
   category: 'agency',
-  description: 'Synthesizes final verdict from alignment and safety reviews',
+  description: 'Synthesizes final verdict from alignment and safety reviews and optionally persists the immutable review receipt',
   inputs: [
     { name: 'desire', type: 'object', description: 'Desire being reviewed' },
-    { name: 'plan', type: 'object', description: 'Plan being reviewed' },
+    { name: 'plan', type: 'object', optional: true, description: 'Plan being reviewed (defaults to desire.plan)' },
     { name: 'alignmentReview', type: 'object', description: 'Output from alignment reviewer' },
     { name: 'safetyReview', type: 'object', description: 'Output from safety reviewer' },
     { name: 'trustLevel', type: 'string', description: 'Trust level from the same loaded policy snapshot' },
@@ -198,7 +228,20 @@ export const DesireVerdictNode: NodeDefinition = defineNode({
     { name: 'autoApprove', type: 'boolean', description: 'Whether policy permits immediate manifest approval' },
     { name: 'autoApproveReason', type: 'string', optional: true, description: 'Reason for auto-approve decision' },
     { name: 'reasoning', type: 'string', description: 'Explanation of verdict' },
+    { name: 'success', type: 'boolean', optional: true, description: 'Whether the review receipt was persisted' },
+    { name: 'persisted', type: 'boolean', optional: true, description: 'Whether the review receipt is durable' },
+    { name: 'reused', type: 'boolean', optional: true, description: 'Whether an existing receipt was reused' },
   ],
-  properties: {},
+  properties: {
+    recordReview: false,
+  },
+  propertySchemas: {
+    recordReview: {
+      type: 'toggle',
+      default: false,
+      label: 'Persist Review Receipt',
+      description: 'Durably record the immutable plan-version review immediately before downstream reflection persistence.',
+    },
+  },
   execute,
 });

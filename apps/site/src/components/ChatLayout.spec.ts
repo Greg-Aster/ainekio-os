@@ -119,20 +119,23 @@ test('both page shells restore the saved theme, fall back to OS preference, and 
 
 const componentRequire = createRequire(import.meta.url);
 
-test('sidebar persists the current YOLO store value when trust resets it and preserves other preferences', async () => {
+test('sidebar persists the current YOLO store value when trust resets it and preserves other preferences', () => {
   const yolo = writable(true);
+  const status = writable<any>({ data: { identity: { trustLevel: 'observe' } }, error: null });
   const stored = new Map([['chatPrefs', JSON.stringify({ yoloMode: true, fontSize: 18 })]]);
-  const ui = editorFixture('LeftSidebar', async url => {
-    assert.equal(url, '/api/trust'); return Response.json({ level: 'observe', available: ['observe'] });
+  const ui = editorFixture('LeftSidebar', async () => {
+    throw new Error('Trust state must come from the shared status owner');
   }, {
-    MODEL_ROLE_OPTIONS: [], get, yoloModeStore: yolo, $isOwner: true, yoloMode: true,
+    MODEL_ROLE_OPTIONS: [], get, yoloModeStore: yolo, statusStore: status, yoloMode: true,
     localStorage: { getItem: (key: string) => stored.get(key), setItem: (key: string, value: string) => stored.set(key, value) },
   });
-  await ui.run('loadTrustOptions()');
+  const unsubscribe = ui.run('subscribeStatus()');
   assert.equal(get(yolo), false);
   assert.deepEqual(JSON.parse(stored.get('chatPrefs')!), { yoloMode: false, fontSize: 18 });
+  assert.equal(ui.requests.length, 0);
   yolo.set(true); ui.run('saveChatPrefs()');
   assert.equal(JSON.parse(stored.get('chatPrefs')!).yoloMode, true);
+  unsubscribe();
 });
 
 test('sidebar reports an unread shared status failure and releases its existing subscription', () => {
@@ -552,7 +555,34 @@ test('Sync Manager keeps selected Profile Sync arguments and displays the actual
   await ui.run('handleRemoteSync()');
   assert.deepEqual(admissions[0], ['--memories-only', '--skip-persona', '--skip-config', '--days=7']);
   ui.run('selectAll(); memoryDays = 0'); await ui.run('handleRemoteSync()');
-  assert.deepEqual(admissions[1], []);
+  assert.deepEqual(admissions[1], ['--full']);
+  ui.run("toggleOption('memories'); memoryDays = 7"); await ui.run('handleRemoteSync()');
+  assert.deepEqual(admissions[2], ['--profile-only']);
+  let slowReadFinish!: (config: unknown) => void;
+  let slowReadSignal: AbortSignal | undefined;
+  let stopSignal: AbortSignal | undefined;
+  const controlled = editorFixture('SyncManager', async () => { throw new Error('Unexpected alternate HTTP path'); }, {
+    getRemoteSyncConfig: (options?: { signal?: AbortSignal }) => {
+      slowReadSignal = options?.signal;
+      return new Promise(resolve => { slowReadFinish = resolve; });
+    },
+    clearRemoteSyncConfig: async () => {},
+    runProfileSyncAgent: (_args: string[], _progress: unknown, options?: { signal?: AbortSignal }) => {
+      stopSignal = options?.signal;
+      return new Promise(resolve => options?.signal?.addEventListener('abort', () => resolve({ success: false, error: 'Stopped waiting' })));
+    },
+  });
+  const slowRead = controlled.run('loadServerConfig()');
+  await controlled.run('handleClearConfig()');
+  assert.equal(slowReadSignal?.aborted, true);
+  slowReadFinish({ configured: true, serverUrl: 'https://stale.example' });
+  await slowRead;
+  assert.equal(controlled.run('isServerConfigured'), false);
+  const stalled = controlled.run('handleRemoteSync()');
+  controlled.run('handleStopWaiting()');
+  await stalled;
+  assert.equal(stopSignal?.aborted, true);
+  assert.equal(controlled.run('isSyncing'), false);
   const { render } = componentRequire('svelte/server');
   const screen = renderedComponent('./SyncManager.svelte', {
     '../lib/client/profile-sync': {}, '../lib/client/sync-settings': {},
@@ -562,6 +592,10 @@ test('Sync Manager keeps selected Profile Sync arguments and displays the actual
   assert.match(html, /fixture-sync-task/);
   assert.match(html, /Fixture config read failed/); assert.match(html, /Fixture preferences read failed/);
   assert.doesNotMatch(html, /Connection verified|Your local profile is now synchronized/);
+  const syncingScreen = renderedComponent('./SyncManager.svelte', {
+    '../lib/client/profile-sync': {}, '../lib/client/sync-settings': {},
+  }, {}, { isSyncing: true, remoteSyncMessage: 'Waiting on queue' });
+  assert.match(render(syncingScreen, { props: { isOpen: true } }).body, /Stop waiting/);
 });
 
 function editorFixture(name: string, fetcher: (url: string, options?: RequestInit) => Promise<Response>, dependencies: Record<string, unknown> = {}) {
@@ -1250,7 +1284,7 @@ test('application composition keeps the layout import behind the real authentica
   const gate = renderedComponent('./AuthGate.svelte', {
     './OnboardingWizard.svelte': { default: () => {} },
     './ProfileSelector.svelte': { default: () => {} },
-    '../lib/client/api-config': { isMobileApp: () => false, getApiBaseUrl: () => '', getSyncServerUrl: () => '' },
+    '../lib/client/api-config': { isMobileApp: () => false, getApiBaseUrl: () => '' },
     '../lib/client/server-health': { healthStatus: writable({ connected: true }) },
     '../lib/client/sync-settings': {},
     '../lib/client/profile-sync': {},
@@ -1413,24 +1447,27 @@ test('Voice Settings previews preserve draft options, failed saves and request o
   });
   vm.runInContext(transpile(source.statements.filter(s => !ts.isImportDeclaration(s)).map(s => s.getText(source)).join('\n')), state);
   vm.runInContext(`config = {provider: 'kokoro', outputTarget: 'local',
-    piper: {voices: [{id: 'draft', modelPath: '/draft.onnx'}], currentVoice: 'draft', speakingRate: 1.3},
+    piper: {voices: [{id: 'draft'}], currentVoice: 'draft', speakingRate: 1.3},
     kokoro: {voice: 'custom_import', langCode: 'a', speed: 1.2}}`, state);
   await state.testVoice();
-  assert.equal(spoken.length, 0, 'a failed custom voicepack save must not preview the old saved voice');
-  assert.equal(saved.at(-1)!.kokoro.useCustomVoicepack, true, 'selected imported voice derives custom mode at the API boundary');
-  assert.match(vm.runInContext('error', state), /Save failed/);
+  assert.equal(saved.length, 0, 'previewing a custom voicepack does not silently save unrelated unsaved drafts');
+  assert.deepEqual(JSON.parse(JSON.stringify(spoken.at(-1))), {
+    text: 'Hello! This is a test of the text to speech system.', options: {
+      streaming: true, provider: 'kokoro', requestId: 'voice-preview-1', voice: 'custom_import', langCode: 'a', speed: 1.2,
+    },
+  });
   assert.equal(vm.runInContext('testingVoice', state), false);
   await state.testVoice('piper');
   assert.deepEqual(JSON.parse(JSON.stringify(spoken.at(-1))), {
     text: 'Hello! This is a test of the text to speech system.', options: {
-      streaming: false, provider: 'piper', requestId: 'voice-preview-2', voice: '/draft.onnx', speed: 1.3,
+      streaming: false, provider: 'piper', requestId: 'voice-preview-2', voice: 'draft', speed: 1.3,
     },
   });
+  assert.equal(await state.saveSettings(), false);
+  assert.equal(saved.at(-1)!.kokoro.useCustomVoicepack, true, 'selected imported voice derives custom mode at the API boundary');
+  assert.match(vm.runInContext('error', state), /Save failed/);
   save = async () => Response.json({ success: true });
-  await state.testVoice('kokoro');
-  assert.deepEqual(JSON.parse(JSON.stringify(spoken.at(-1)!.options)), {
-    streaming: true, provider: 'kokoro', requestId: 'voice-preview-3', langCode: 'a', speed: 1.2,
-  });
+  assert.equal(await state.saveSettings(), true);
   assert.deepEqual(events, ['voice-settings-updated']);
   vm.runInContext("config.kokoro.voice = 'af_heart'; config.kokoro.useCustomVoicepack = true", state);
   await state.saveSettings();
@@ -1441,16 +1478,10 @@ test('Voice Settings previews preserve draft options, failed saves and request o
   playback = () => new Promise(resolve => { finishPlayback = resolve; });
   const activePreview = state.testVoice('piper');
   destroyed();
-  assert.deepEqual(stopped, ['voice-preview-4'], 'navigation interrupts only this component’s correlated preview');
+  assert.deepEqual(stopped, ['voice-preview-3'], 'navigation interrupts only this component’s correlated preview');
   finishPlayback('failed'); await activePreview;
   assert.equal(vm.runInContext('error', state), null, 'late preview failure cannot mutate a destroyed view');
 
-  let finishSave!: (value: Response) => void;
-  save = () => new Promise(resolve => { finishSave = resolve; });
-  const pendingPreview = state.testVoice('kokoro');
-  const previousCount = spoken.length;
-  destroyed(); finishSave(Response.json({ success: true })); await pendingPreview;
-  assert.equal(spoken.length, previousCount, 'navigation during custom-save preparation must not start later speech');
   save = async () => Response.json({ error: 'Authentication required' }, { status: 401 });
   assert.equal(await state.saveSettings(), false);
   assert.equal(vm.runInContext('error', state), 'Error: Authentication required', 'expired authentication is not relabeled as a guest role');
@@ -2339,6 +2370,14 @@ test('Server Status Local preset, dropdown isolation and speech output sync foll
   assert.equal(ui.run("resolveLocalPresetModelId('lightweight', 'environment')"), local08b.id);
   assert.equal(ui.run("resolveLocalPresetModelId('autonomy', 'environment')"), local9b.id);
   assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'dual')"), local9b.id);
+
+  const triageLora = { id: 'llama-cpp-lora.triage', provider: 'llama-cpp', model: 'environment-0.8b-base', adapters: ['/tmp/triage.gguf'], metadata: { specialist: 'triage', promptDistilled: true } };
+  const toolLoop9bLora = { id: 'llama-cpp-lora.toolloop9b', provider: 'llama-cpp', model: 'qwen3.5:9b', adapters: ['/tmp/tl9b.gguf'], capabilities: ['text', 'image'], metadata: { specialist: 'tool-loop', promptDistilled: true } };
+  ui.run(`availableModels = ${JSON.stringify([local9b, local08b, intentLora, triageLora, taskLora, toolLoop9bLora])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
+  assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'environment')"), triageLora.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('persona', 'environment')"), toolLoop9bLora.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('autonomy', 'environment')"), toolLoop9bLora.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('persona', 'dual')"), local9b.id);
 
   await ui.run('loadVoicePreferences()');
   assert.equal(ui.run('voiceOutputTarget'), 'body-control');

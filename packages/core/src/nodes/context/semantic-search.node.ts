@@ -49,22 +49,45 @@ export const SemanticSearchNode: NodeDefinition = defineNode({
       throw new Error('Semantic Search requires a non-empty query input');
     }
     const query = inputs.query.trim();
-    const topK = properties?.topK || properties?.limit || 8;
-    const threshold = properties?.threshold || 0.6;
+    const username = typeof context.username === 'string' ? context.username.trim() : '';
+    if (!username || username === 'anonymous') {
+      throw new Error('Semantic Search requires an authenticated profile username');
+    }
 
-    // Use cached context if available
-    if (context.contextPackage?.memories) {
+    const rawTopK = properties?.topK ?? properties?.limit ?? 8;
+    const topK = typeof rawTopK === 'number' && Number.isFinite(rawTopK) && rawTopK > 0
+      ? Math.floor(rawTopK)
+      : 8;
+    const rawThreshold = properties?.threshold ?? 0.6;
+    const threshold = typeof rawThreshold === 'number' && Number.isFinite(rawThreshold)
+      ? Math.max(0, Math.min(1, rawThreshold))
+      : 0.6;
+
+    // Reuse cached context only when authenticated scope and query match
+    const cachedPackage = context.contextPackage;
+    const cachedQuery = typeof cachedPackage?.query === 'string' ? cachedPackage.query.trim() : '';
+    const cachedUsername = typeof cachedPackage?.username === 'string' ? cachedPackage.username.trim() : '';
+    const cachedTopK = typeof cachedPackage?.topK === 'number' ? cachedPackage.topK : undefined;
+    const cachedThreshold = typeof cachedPackage?.threshold === 'number' ? cachedPackage.threshold : undefined;
+    const usernameMatches = !cachedUsername || cachedUsername === username;
+    const topKMatches = cachedTopK === undefined || cachedTopK >= topK;
+    const thresholdMatches = cachedThreshold === undefined || cachedThreshold <= threshold;
+    if (
+      Array.isArray(cachedPackage?.memories)
+      && cachedQuery === query
+      && usernameMatches
+      && topKMatches
+      && thresholdMatches
+    ) {
       return {
-        memories: context.contextPackage.memories,
+        memories: cachedPackage.memories
+          .filter((memory: any) => typeof memory?.score !== 'number' || memory.score >= threshold)
+          .slice(0, topK),
         query,
         fromCache: true,
       };
     }
 
-    const username = typeof context.username === 'string' ? context.username.trim() : '';
-    if (!username || username === 'anonymous') {
-      throw new Error('Semantic Search requires an authenticated profile username');
-    }
     const results = await queryIndexWithReconciliation(query, {
       topK,
       username,

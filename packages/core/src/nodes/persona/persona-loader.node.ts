@@ -9,8 +9,22 @@ import { PersonaFormatterNode } from '../cognitive/persona-formatter.node.js';
 
 const execute: NodeExecutor = async (inputs, context, properties) => {
   const source = inputs.selectedContext?.sources?.persona;
-  const persona = source && Object.prototype.hasOwnProperty.call(source, 'value') ? source.value : loadPersonaWithFacet();
-  const activeFacet = getActiveFacet();
+  const hasSuppliedPersona = Boolean(source && Object.prototype.hasOwnProperty.call(source, 'value'));
+  const username = typeof context.username === 'string' && context.username.trim()
+    ? context.username.trim()
+    : undefined;
+  const persona = hasSuppliedPersona ? source.value : loadPersonaWithFacet(username);
+  const suppliedActiveFacet = typeof source?.activeFacet === 'string' && source.activeFacet.trim()
+    ? source.activeFacet.trim()
+    : typeof source?.scope?.activeFacet === 'string' && source.scope.activeFacet.trim()
+      ? source.scope.activeFacet.trim()
+      : typeof (persona as Record<string, any> | null)?.activeFacet === 'string'
+        && ((persona as Record<string, any>).activeFacet as string).trim()
+        ? ((persona as Record<string, any>).activeFacet as string).trim()
+        : undefined;
+  const activeFacet = hasSuppliedPersona
+    ? (persona === null ? 'inactive' : suppliedActiveFacet ?? 'default')
+    : getActiveFacet(username);
 
   // Inactive persona is an explicit operating mode, not a load failure.
   if (persona === null) {

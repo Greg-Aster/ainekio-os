@@ -1,20 +1,34 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import type { CaptureResult } from '@metahuman/core'
+import {
+  acquireLock,
+  getProfileStorageConfig,
+  profileMemoryResetLockName,
+  registerProfileStorageConfigGetter,
+  setAuditEnabled,
+  storageClient,
+  systemPaths,
+  type CaptureResult,
+} from '@metahuman/core'
+import { initializeEncryption, lockProfile } from '@metahuman/core/encryption'
 import {
   MAX_CHUNKS_PER_FILE,
   MAX_FILE_BYTES,
   chunkText,
   parseIngestorOptions,
   processInbox,
+  run,
   runIngestor,
   type IngestorDependencies,
+  type IngestorInboxStorage,
 } from './core.js'
 
+setAuditEnabled(false)
 const NOW = new Date('2026-08-27T12:00:00.000Z')
 
 function temporaryInbox(): { root: string; inbox: string; archive: string } {
@@ -37,6 +51,42 @@ function captureResult(content: string, eventId: string, deduplicated = false): 
   }
 }
 
+function createDiskInboxStorage(
+  paths: { inbox: string; archive: string },
+  overrides: Partial<IngestorInboxStorage> = {},
+): IngestorInboxStorage {
+  return {
+    assertReady() {},
+    async listFiles() {
+      if (!fs.existsSync(paths.inbox)) return []
+      return fs.readdirSync(paths.inbox, { withFileTypes: true })
+        .filter(entry => entry.isFile())
+        .map(entry => entry.name)
+        .sort((left, right) => left.localeCompare(right))
+    },
+    async readFile(fileName) {
+      const target = path.join(paths.inbox, fileName)
+      const stat = fs.statSync(target)
+      if (!stat.isFile()) throw new Error(`${fileName} is not a regular file`)
+      if (stat.size > MAX_FILE_BYTES) {
+        throw new Error(`${fileName} exceeds the ${MAX_FILE_BYTES}-byte ingestion limit`)
+      }
+      return { data: fs.readFileSync(target), mtime: stat.mtime }
+    },
+    async archiveFile(fileName, archiveRelativePath, sourceHash) {
+      const source = path.join(paths.inbox, fileName)
+      const destination = path.join(paths.inbox, archiveRelativePath)
+      const current = fs.readFileSync(source)
+      if (createHash('sha256').update(current).digest('hex') !== sourceHash) {
+        throw new Error(`${fileName} changed while it was being ingested`)
+      }
+      fs.mkdirSync(path.dirname(destination), { recursive: true })
+      fs.renameSync(source, destination)
+    },
+    ...overrides,
+  }
+}
+
 function dependencies(
   paths: { inbox: string; archive: string },
   overrides: Partial<IngestorDependencies> = {},
@@ -44,8 +94,7 @@ function dependencies(
   let sequence = 0
   return {
     captureEvent: content => captureResult(content, `evt-${++sequence}`),
-    archiveFile: (source, destination) => fs.renameSync(source, destination),
-    resolveInboxPaths: () => paths,
+    inboxStorage: createDiskInboxStorage(paths),
     recordAction: () => {},
     now: () => NOW,
     ...overrides,
@@ -158,7 +207,9 @@ test('archive failure retries stable chunk identities without creating duplicate
 
   const first = await processInbox({ maxChars: 3 }, dependencies(paths, {
     captureEvent: capture,
-    archiveFile: () => { throw new Error('archive unavailable') },
+    inboxStorage: createDiskInboxStorage(paths, {
+      archiveFile: async () => { throw new Error('archive unavailable') },
+    }),
   }))
   assert.equal(first.success, false)
   assert.equal(first.chunksCreated, 2)
@@ -188,4 +239,123 @@ test('runIngestor rejects an unknown profile instead of fabricating owner identi
   assert.equal(result.success, false)
   assert.equal(result.filesProcessed, 0)
   assert.match(result.errors.join('\n'), /authenticated profile/)
+})
+
+test('processInbox stops before remaining files when aborted in the outer loop', async t => {
+  const paths = temporaryInbox()
+  t.after(() => fs.rmSync(paths.root, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(paths.inbox, 'a.txt'), 'first')
+  fs.writeFileSync(path.join(paths.inbox, 'b.txt'), 'second')
+  const controller = new AbortController()
+  const capturedFiles: string[] = []
+
+  const result = await processInbox({ signal: controller.signal }, dependencies(paths, {
+    captureEvent: (content, opts) => {
+      capturedFiles.push(String(opts?.metadata?.sourceFile))
+      controller.abort(new DOMException('Stopped after first file', 'AbortError'))
+      return captureResult(content, `evt-${capturedFiles.length}`)
+    },
+  }))
+
+  assert.deepEqual(capturedFiles, ['a.txt'])
+  assert.equal(fs.existsSync(path.join(paths.inbox, 'b.txt')), true)
+  assert.equal(result.outcomes.length, 1)
+})
+
+test('mobile run rejects empty username and runIngestor rejects guest profiles', async t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-ingestor-auth-'))
+  const prevUsersDb = systemPaths.usersDb
+  const usersDb = path.join(base, 'users.json')
+  fs.writeFileSync(usersDb, JSON.stringify({
+    version: 1,
+    users: [
+      { id: 'guest-id', username: 'guest', role: 'guest', createdAt: NOW.toISOString() },
+    ],
+  }))
+  systemPaths.usersDb = usersDb
+  t.after(() => {
+    systemPaths.usersDb = prevUsersDb
+    fs.rmSync(base, { recursive: true, force: true })
+  })
+
+  const emptyMobile = await run({ username: '', dataDir: base }, {})
+  assert.equal(emptyMobile.success, false)
+  assert.match(emptyMobile.error || '', /explicit non-empty authenticated username/i)
+
+  const guestResult = await runIngestor({ username: 'guest' })
+  assert.equal(guestResult.success, false)
+  assert.match(guestResult.errors.join('\n'), /Guest profiles cannot run inbox ingestion/i)
+})
+
+test('ingestor handles AES-256 encrypted inbox uploads, locked profiles, and memory reset locks via storageClient', async t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-ingestor-aes-'))
+  const profileRoot = path.join(base, 'alice')
+  fs.mkdirSync(profileRoot, { recursive: true })
+  const username = `ingestor-aes-${process.pid}-${Date.now()}`
+  const prevUsersDb = systemPaths.usersDb
+  const prevRun = systemPaths.run
+  const prevFetch = globalThis.fetch
+  const usersDb = path.join(base, 'users.json')
+  fs.writeFileSync(usersDb, JSON.stringify({
+    version: 1,
+    users: [
+      {
+        id: 'alice-id',
+        username,
+        role: 'owner',
+        createdAt: NOW.toISOString(),
+        metadata: { profileStorage: { path: profileRoot, type: 'encrypted', encryption: { type: 'aes256' } } },
+      },
+    ],
+  }))
+  systemPaths.usersDb = usersDb
+  systemPaths.run = path.join(base, 'run')
+  globalThis.fetch = async () => new Response(JSON.stringify({ task: { id: 'idx' } }), { status: 200 })
+  registerProfileStorageConfigGetter(getProfileStorageConfig)
+  initializeEncryption(profileRoot, 'ingestor-aes-pass')
+  t.after(() => {
+    lockProfile(profileRoot)
+    systemPaths.usersDb = prevUsersDb
+    systemPaths.run = prevRun
+    globalThis.fetch = prevFetch
+    fs.rmSync(base, { recursive: true, force: true })
+  })
+
+  const upload = await storageClient.write({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'secret-note.txt',
+    data: Buffer.from('Encrypted journal entry from onboarding.', 'utf8'),
+  })
+  assert.equal(upload.success, true)
+  assert.equal(fs.existsSync(path.join(profileRoot, 'memory', 'inbox', 'secret-note.txt.enc')), true)
+
+  // Memory-reset lock blocks ingestor before scanning/mutating
+  const resetLock = acquireLock(profileMemoryResetLockName(username), { exitOnSignal: false })
+  try {
+    const blockedByReset = await runIngestor({ username })
+    assert.equal(blockedByReset.success, false)
+    assert.match(blockedByReset.errors.join('\n'), /resetting its memory/i)
+    assert.equal(fs.existsSync(path.join(profileRoot, 'memory', 'inbox', 'secret-note.txt.enc')), true)
+  } finally {
+    resetLock.release()
+  }
+
+  // Unlocked AES-256 profile decrypts upload, captures encrypted memory, archives encrypted copy, deletes source
+  const ingested = await runIngestor({ username })
+  assert.equal(ingested.success, true, `Unexpected ingestor errors: ${ingested.errors.join('; ')}`)
+  assert.equal(ingested.filesProcessed, 1)
+  assert.equal(ingested.chunksCreated, 1)
+  assert.equal(fs.existsSync(path.join(profileRoot, 'memory', 'inbox', 'secret-note.txt.enc')), false)
+  const archiveRel = ingested.outcomes[0]?.archivePath
+  assert.ok(archiveRel)
+  assert.equal(fs.existsSync(path.join(profileRoot, 'memory', 'inbox', `${archiveRel}.enc`)), true)
+  assert.equal(fs.existsSync(path.join(profileRoot, 'memory', 'inbox', archiveRel)), false)
+
+  // Locked AES-256 profile fails before scanning
+  lockProfile(profileRoot)
+  const lockedResult = await runIngestor({ username })
+  assert.equal(lockedResult.success, false)
+  assert.match(lockedResult.errors.join('\n'), /locked/i)
 })

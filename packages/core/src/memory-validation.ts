@@ -30,6 +30,16 @@ const DEFAULT_LIMITS: ValidationLimits = {
   maxStringLength: 10000,         // 10k chars for general strings
 };
 
+const TRUNCATION_SUFFIX = '... [truncated]';
+
+function truncateStringToLimit(value: string, maxLength: number): string {
+  if (value.length <= maxLength) return value;
+  if (maxLength <= TRUNCATION_SUFFIX.length) {
+    return value.substring(0, Math.max(0, maxLength));
+  }
+  return value.substring(0, maxLength - TRUNCATION_SUFFIX.length) + TRUNCATION_SUFFIX;
+}
+
 /**
  * Validate and sanitize an episodic event before saving
  */
@@ -74,7 +84,7 @@ export function validateEvent(
     warnings.push(
       `Content too long (${sanitized.content.length} chars), truncating to ${actualLimits.maxContentLength}`
     );
-    sanitized.content = sanitized.content.substring(0, actualLimits.maxContentLength) + '... [truncated]';
+    sanitized.content = truncateStringToLimit(sanitized.content, actualLimits.maxContentLength);
   }
 
   // 3. Validate and truncate response
@@ -83,7 +93,7 @@ export function validateEvent(
       warnings.push(
         `Response too long (${sanitized.response.length} chars), truncating to ${actualLimits.maxResponseLength}`
       );
-      sanitized.response = sanitized.response.substring(0, actualLimits.maxResponseLength) + '... [truncated]';
+      sanitized.response = truncateStringToLimit(sanitized.response, actualLimits.maxResponseLength);
     }
   }
 
@@ -146,7 +156,10 @@ export function validateEvent(
   }
 
   // 7. Validate data types
-  if (sanitized.importance !== undefined && typeof sanitized.importance !== 'number') {
+  if (
+    sanitized.importance !== undefined &&
+    (typeof sanitized.importance !== 'number' || !Number.isFinite(sanitized.importance))
+  ) {
     warnings.push(`Invalid importance type (${typeof sanitized.importance}), defaulting to 0.5`);
     sanitized.importance = 0.5;
   }
@@ -167,14 +180,18 @@ export function validateEvent(
 }
 
 /**
- * Truncate metadata object to fit within size limit
+ * Truncate metadata object so JSON.stringify(result).length <= maxSize,
+ * reserving space for _truncated and _truncatedFields markers so repeated
+ * validation is strictly idempotent.
  */
-function truncateMetadata(metadata: any, maxSize: number): any {
-  const truncated: any = {};
-  let currentSize = 2; // "{}" baseline
+function truncateMetadata(metadata: Record<string, any>, maxSize: number): Record<string, any> {
+  const truncated: Record<string, any> = {};
 
   // Priority order for metadata fields
   const priorityFields = [
+    'idempotencyKeyHash',
+    'role',
+    'source',
     'cognitiveMode',
     'usedOperator',
     'conversationId',
@@ -184,32 +201,70 @@ function truncateMetadata(metadata: any, maxSize: number): any {
     'error',
   ];
 
-  const allKeys = Object.keys(metadata);
+  const sourceKeys = Object.keys(metadata).filter(
+    key => key !== '_truncated' && key !== '_truncatedFields',
+  );
   const orderedKeys = [
-    ...priorityFields.filter(k => allKeys.includes(k)),
-    ...allKeys.filter(k => !priorityFields.includes(k)),
+    ...priorityFields.filter(k => sourceKeys.includes(k)),
+    ...sourceKeys.filter(k => !priorityFields.includes(k)),
   ];
+
+  // Reserve exact worst-case JSON overhead for truncation markers so the final
+  // serialized metadata never exceeds maxSize (accounting for escaped characters).
+  const worstCaseMarkerJson = JSON.stringify({
+    _truncated: true,
+    _truncatedFields: Math.max(1, sourceKeys.length),
+  });
+  const markerExtraLength = worstCaseMarkerJson.length - 1; // leading comma + fields without braces
+
+  let currentSize = 2; // "{}" baseline
+  let keptCount = 0;
+  let omittedCount = 0;
 
   for (const key of orderedKeys) {
     const value = metadata[key];
-    let valueStr: string;
+    let valueStr: string | undefined;
 
     try {
       valueStr = JSON.stringify(value);
     } catch {
+      omittedCount += 1;
       continue; // Skip non-serializable values
     }
+    if (valueStr === undefined) {
+      continue; // JSON.stringify omits undefined properties
+    }
 
-    const fieldSize = key.length + valueStr.length + 4; // "key":"value",
+    const keyStr = JSON.stringify(key);
+    const entryDelta = (keptCount === 0 ? 0 : 1) + keyStr.length + 1 + valueStr.length;
 
-    if (currentSize + fieldSize > maxSize) {
-      truncated._truncated = true;
-      truncated._truncatedFields = allKeys.length - Object.keys(truncated).length;
-      break;
+    if (currentSize + entryDelta + markerExtraLength > maxSize) {
+      omittedCount += 1;
+      continue;
     }
 
     truncated[key] = value;
-    currentSize += fieldSize;
+    currentSize += entryDelta;
+    keptCount += 1;
+  }
+
+  if (omittedCount > 0 || JSON.stringify(truncated).length > maxSize) {
+    const withBoth = { ...truncated, _truncated: true, _truncatedFields: omittedCount };
+    if (JSON.stringify(withBoth).length <= maxSize) {
+      return withBoth;
+    }
+    const withFlag = { ...truncated, _truncated: true };
+    if (JSON.stringify(withFlag).length <= maxSize) {
+      return withFlag;
+    }
+    const markerOnly = { _truncated: true, _truncatedFields: omittedCount };
+    if (JSON.stringify(markerOnly).length <= maxSize) {
+      return markerOnly;
+    }
+    if (JSON.stringify({ _truncated: true }).length <= maxSize) {
+      return { _truncated: true };
+    }
+    return {};
   }
 
   return truncated;

@@ -5,15 +5,19 @@ import {
   audit,
   auditAction,
   captureEventWithDetails,
+  getUserByUsername,
+  getUserContext,
   importProfileSyncBundle,
   loadProfileSyncConfig,
   updateProfileSyncCheckpoint,
+  withUserContext,
   type CaptureEventOptions,
   type CaptureResult,
   type EpisodicEvent,
   type ProfileImportResult,
   type ProfileSyncBundle,
   type ProfileSyncConfig,
+  type SafeUser,
   type SyncableCredentials,
 } from '@metahuman/core'
 import type { AgentContext, AgentInput, AgentResult } from '@metahuman/agent-runtime'
@@ -86,6 +90,7 @@ interface MemoriesResult {
 }
 
 export interface ProfileSyncDependencies {
+  resolveUser?: (username: string) => SafeUser | null
   loadConfig: (username: string) => Promise<ProfileSyncConfig | null>
   authenticate: typeof authenticateWithServer
   fetchBundle: typeof fetchProfileBundle
@@ -99,6 +104,7 @@ export interface ProfileSyncDependencies {
 }
 
 const DEFAULT_DEPENDENCIES: ProfileSyncDependencies = {
+  resolveUser: getUserByUsername,
   loadConfig: loadProfileSyncConfig,
   authenticate: authenticateWithServer,
   fetchBundle: fetchProfileBundle,
@@ -132,7 +138,7 @@ async function fetchWithTimeout<T>(
   const abort = () => controller.abort(signal?.reason ?? abortError())
   signal?.addEventListener('abort', abort, { once: true })
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal })
+    const response = await fetch(url, { ...init, redirect: 'error', signal: controller.signal })
     return await consume(response)
   } finally {
     clearTimeout(timeout)
@@ -157,7 +163,7 @@ async function responseError(response: Response, operation: string): Promise<str
   return `${operation} failed (${response.status})${compact ? `: ${compact}` : ''}`
 }
 
-async function authenticateWithServer(
+export async function authenticateWithServer(
   serverUrl: string,
   username: string,
   password: string,
@@ -170,9 +176,18 @@ async function authenticateWithServer(
       body: JSON.stringify({ username, password }),
     }, async response => {
       if (!response.ok) return { success: false, error: await responseError(response, 'Authentication') }
-      const data = await response.json() as { success?: boolean; sessionId?: string; session?: string; error?: string }
+      const data = await response.json() as {
+        success?: boolean
+        sessionId?: string
+        session?: string
+        user?: { username?: unknown }
+        error?: string
+      }
       const sessionId = data.sessionId || data.session
       if (!data.success || !sessionId) return { success: false, error: data.error || 'Authentication returned no session' }
+      if (data.user?.username !== username) {
+        return { success: false, error: 'Remote login did not return the requested profile identity' }
+      }
       return { success: true, sessionId }
     }, signal)
   } catch (error) {
@@ -200,7 +215,7 @@ export async function fetchProfileBundle(
   }
 }
 
-async function fetchCredentials(
+export async function fetchCredentials(
   serverUrl: string,
   sessionId: string,
   signal?: AbortSignal,
@@ -335,17 +350,29 @@ function emptyResult(): SyncResult {
   }
 }
 
-export async function syncUserProfile(
+function resolveSyncUser(
   username: string,
-  options: SyncOptions = {},
-  onProgress?: (progress: SyncProgress) => void,
-  dependencies: ProfileSyncDependencies = DEFAULT_DEPENDENCIES,
-): Promise<SyncResult> {
-  if (!username.trim()) throw new Error('Profile sync requires a resolved username')
-  positiveInteger(options.days, 'days', MAX_PROFILE_SYNC_DAYS)
-  if (options.memoriesOnly && options.profileOnly) {
-    throw new Error('memoriesOnly and profileOnly are mutually exclusive')
+  resolveUser: (username: string) => SafeUser | null = getUserByUsername,
+): SafeUser {
+  const trimmed = username.trim()
+  if (!trimmed) throw new Error('Profile sync requires a resolved username')
+  const user = resolveUser(trimmed)
+  if (!user || user.username !== trimmed) {
+    throw new Error(`Profile sync user does not exist: ${trimmed}`)
   }
+  if (user.role === 'guest') {
+    throw new Error('Guest users cannot run Profile Sync')
+  }
+  return user
+}
+
+async function executeSyncForUser(
+  localUser: SafeUser,
+  options: SyncOptions,
+  onProgress: ((progress: SyncProgress) => void) | undefined,
+  dependencies: ProfileSyncDependencies,
+): Promise<SyncResult> {
+  const username = localUser.username
   const result = emptyResult()
   assertNotAborted(options.signal)
   const config = await dependencies.loadConfig(username)
@@ -356,13 +383,24 @@ export async function syncUserProfile(
     return result
   }
 
-  onProgress?.({ phase: 'authenticating', message: 'Authenticating with the remote profile server' })
-  const auth = await dependencies.authenticate(config.serverUrl, config.username, config.password, options.signal)
-  assertNotAborted(options.signal)
-  if (!auth.success || !auth.sessionId) {
-    result.errors.push(auth.error || 'Remote authentication failed')
-    onProgress?.({ phase: 'error', message: result.errors[0] })
-    return result
+  // Only establish a remote session when syncing owner credentials.
+  // /api/profile-sync/export-priority and /api/profile-sync/memories authenticate
+  // directly via POST body credentials without creating a persistent server session.
+  // We intentionally do not call /api/auth/logout because handleLogout locks
+  // encrypted profiles and clears active runtime selection for sibling sessions.
+  const shouldSyncCredentials = !options.memoriesOnly && !options.skipConfig && localUser.role === 'owner'
+  let sessionId: string | undefined
+
+  if (shouldSyncCredentials) {
+    onProgress?.({ phase: 'authenticating', message: 'Authenticating with the remote profile server' })
+    const auth = await dependencies.authenticate(config.serverUrl, config.username, config.password, options.signal)
+    assertNotAborted(options.signal)
+    if (!auth.success || !auth.sessionId) {
+      result.errors.push(auth.error || 'Remote authentication failed')
+      onProgress?.({ phase: 'error', message: result.errors[0] })
+      return result
+    }
+    sessionId = auth.sessionId
   }
 
   if (!options.memoriesOnly) {
@@ -387,17 +425,21 @@ export async function syncUserProfile(
     }
     assertNotAborted(options.signal)
 
-    if (!options.skipConfig) {
+    if (shouldSyncCredentials && sessionId) {
       onProgress?.({ phase: 'credentials', message: 'Synchronizing profile credentials' })
-      const remoteCredentials = await dependencies.fetchCredentials(config.serverUrl, auth.sessionId, options.signal)
+      const remoteCredentials = await dependencies.fetchCredentials(config.serverUrl, sessionId, options.signal)
       assertNotAborted(options.signal)
       if (remoteCredentials.status === 'failed') {
         result.errors.push(remoteCredentials.error || 'Credential download failed')
       } else if (remoteCredentials.status === 'available' && remoteCredentials.credentials) {
-        const applied = await dependencies.applyCredentials(username, remoteCredentials.credentials)
-        result.credentialKeys = applied.saved
-        result.credentialsSynced = applied.saved.length > 0
-        result.errors.push(...applied.errors)
+        try {
+          const applied = await dependencies.applyCredentials(username, remoteCredentials.credentials)
+          result.credentialKeys = applied.saved
+          result.credentialsSynced = applied.saved.length > 0
+          result.errors.push(...applied.errors)
+        } catch (error) {
+          result.errors.push((error as Error).message)
+        }
       }
     }
   }
@@ -472,49 +514,84 @@ export async function syncUserProfile(
   return result
 }
 
+export async function syncUserProfile(
+  username: string,
+  options: SyncOptions = {},
+  onProgress?: (progress: SyncProgress) => void,
+  dependencies: ProfileSyncDependencies = DEFAULT_DEPENDENCIES,
+): Promise<SyncResult> {
+  if (!username.trim()) throw new Error('Profile sync requires a resolved username')
+  positiveInteger(options.days, 'days', MAX_PROFILE_SYNC_DAYS)
+  if (options.memoriesOnly && options.profileOnly) {
+    throw new Error('memoriesOnly and profileOnly are mutually exclusive')
+  }
+  assertNotAborted(options.signal)
+  const localUser = resolveSyncUser(username, dependencies.resolveUser ?? getUserByUsername)
+  const currentContext = getUserContext()
+  const execute = () => executeSyncForUser(localUser, options, onProgress, dependencies)
+  if (
+    currentContext?.username === localUser.username
+    && currentContext.userId === localUser.id
+    && currentContext.role === localUser.role
+  ) {
+    return execute()
+  }
+  return withUserContext(
+    { userId: localUser.id, username: localUser.username, role: localUser.role },
+    execute,
+  )
+}
+
 export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentResult> {
   const startedAt = Date.now()
   try {
     const options = parseSyncOptions(input.args || [], input.options || {})
     options.signal = ctx.signal
-    audit({
-      level: 'info',
-      category: 'action',
-      event: 'agent_cycle_started',
-      actor: 'agent',
-      details: { agent: 'profile-sync', username: ctx.username, options },
-    })
-    const result = await syncUserProfile(ctx.username, options, progress => {
-      ctx.log?.(`[${progress.phase}] ${progress.message}`, progress.phase === 'error' ? 'error' : 'info')
-    })
-    audit({
-      level: result.success ? 'info' : 'error',
-      category: 'action',
-      event: result.success ? 'agent_cycle_completed' : 'agent_cycle_failed',
-      actor: 'agent',
-      details: {
-        agent: 'profile-sync',
-        username: ctx.username,
-        profileFiles: result.profileFiles,
-        memoriesImported: result.memoriesImported,
-        memoriesDeduplicated: result.memoriesDeduplicated,
-        errors: result.errors,
+    assertNotAborted(options.signal)
+    const localUser = resolveSyncUser(ctx.username)
+    return await withUserContext(
+      { userId: localUser.id, username: localUser.username, role: localUser.role },
+      async () => {
+        audit({
+          level: 'info',
+          category: 'action',
+          event: 'agent_cycle_started',
+          actor: 'agent',
+          details: { agent: 'profile-sync', username: localUser.username, options },
+        })
+        const result = await syncUserProfile(localUser.username, options, progress => {
+          ctx.log?.(`[${progress.phase}] ${progress.message}`, progress.phase === 'error' ? 'error' : 'info')
+        })
+        audit({
+          level: result.success ? 'info' : 'error',
+          category: 'action',
+          event: result.success ? 'agent_cycle_completed' : 'agent_cycle_failed',
+          actor: 'agent',
+          details: {
+            agent: 'profile-sync',
+            username: localUser.username,
+            profileFiles: result.profileFiles,
+            memoriesImported: result.memoriesImported,
+            memoriesDeduplicated: result.memoriesDeduplicated,
+            errors: result.errors,
+          },
+        })
+        auditAction({
+          skill: 'profile-sync',
+          inputs: options,
+          success: result.success,
+          output: result,
+          error: result.success ? undefined : result.errors.join('; '),
+        })
+        return {
+          success: result.success,
+          data: result,
+          error: result.success ? undefined : result.errors.join('; '),
+          duration: Date.now() - startedAt,
+          itemsProcessed: result.profileFiles + result.memoriesImported + result.memoriesDeduplicated,
+        }
       },
-    })
-    auditAction({
-      skill: 'profile-sync',
-      inputs: options,
-      success: result.success,
-      output: result,
-      error: result.success ? undefined : result.errors.join('; '),
-    })
-    return {
-      success: result.success,
-      data: result,
-      error: result.success ? undefined : result.errors.join('; '),
-      duration: Date.now() - startedAt,
-      itemsProcessed: result.profileFiles + result.memoriesImported + result.memoriesDeduplicated,
-    }
+    )
   } catch (error) {
     const message = (error as Error).message
     audit({

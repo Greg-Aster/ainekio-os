@@ -1,9 +1,9 @@
 /** Bounded, profile-scoped memory sampling shared by curiosity workflows. */
 
-import fs from 'node:fs/promises'
-import type { Dirent } from 'node:fs'
 import path from 'node:path'
 import { loadBufferForUser } from './conversation-buffer.js'
+import { ENCRYPTED_EXTENSION, isProfileEncrypted, isProfileUnlocked } from './encryption.js'
+import { scanEpisodicMemoryRecords } from './memory.js'
 import { storageClient } from './storage-client.js'
 
 export const DEFAULT_CURIOSITY_SAMPLE_SIZE = 5
@@ -88,30 +88,11 @@ function normalizeType(memory: Record<string, unknown>): string {
   return typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : 'observation'
 }
 
-async function collectNewestJsonFiles(directory: string, limit: number): Promise<string[]> {
-  const files: string[] = []
-
-  async function walk(current: string): Promise<void> {
-    if (files.length >= limit) return
-    let entries: Dirent[]
-    try {
-      entries = await fs.readdir(current, { withFileTypes: true })
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-      throw error
-    }
-
-    entries.sort((left, right) => right.name.localeCompare(left.name))
-    for (const entry of entries) {
-      if (files.length >= limit) break
-      const fullPath = path.join(current, entry.name)
-      if (entry.isDirectory()) await walk(fullPath)
-      else if (entry.isFile() && entry.name.endsWith('.json')) files.push(fullPath)
-    }
-  }
-
-  await walk(directory)
-  return files
+function fallbackMemoryId(relativePath: string): string {
+  const withoutEnc = relativePath.endsWith(ENCRYPTED_EXTENSION)
+    ? relativePath.slice(0, -ENCRYPTED_EXTENSION.length)
+    : relativePath
+  return path.basename(withoutEnc, '.json')
 }
 
 function weightedIndex(weights: number[], random: () => number): number {
@@ -159,8 +140,9 @@ export function selectCuriosityMemories(
 }
 
 /**
- * Read only the newest bounded candidate set, then select distinct memories by
- * recency weight. Unusable records are counted rather than silently accepted.
+ * Read only the newest bounded candidate set through the canonical profile-scoped,
+ * encryption-aware episodic scanner, then select distinct memories by recency weight.
+ * Locked or unavailable profiles fail closed; unreadable records are counted explicitly.
  */
 export async function sampleCuriosityMemories(
   options: CuriosityMemorySamplingOptions,
@@ -180,8 +162,18 @@ export async function sampleCuriosityMemories(
   const now = options.now ?? Date.now()
   if (!Number.isFinite(now) || now < 0) throw new Error('now must be a non-negative timestamp')
 
+  const status = storageClient.status(username)
+  if (!status.available) {
+    throw new Error(status.error || `Profile storage is unavailable or locked for ${username}`)
+  }
+
   const resolved = storageClient.resolvePath({ username, category: 'memory', subcategory: 'episodic' })
-  if (!resolved.success || !resolved.path) throw new Error(`Cannot resolve episodic memory for ${username}`)
+  if (!resolved.success || !resolved.path || !resolved.profileRoot) {
+    throw new Error(resolved.error || `Cannot resolve episodic memory for ${username}`)
+  }
+  if (isProfileEncrypted(resolved.profileRoot) && !isProfileUnlocked(resolved.profileRoot)) {
+    throw new Error('Profile is locked. Please unlock with your encryption password.')
+  }
 
   const diagnostics: CuriosityMemorySamplingDiagnostics = {
     filesConsidered: 0,
@@ -192,37 +184,32 @@ export async function sampleCuriosityMemories(
     skippedEmpty: 0,
   }
   const candidates: CuriosityMemoryEvidence[] = []
-  const files = await collectNewestJsonFiles(resolved.path, candidateLimit)
-  diagnostics.filesConsidered = files.length
 
-  for (const file of files) {
-    let stat
-    try {
-      stat = await fs.stat(file)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        diagnostics.skippedMalformed += 1
+  for (const outcome of scanEpisodicMemoryRecords(username, {
+    maxFiles: candidateLimit,
+    maxFileSizeBytes: maxFileBytes,
+    newestFirst: true,
+  })) {
+    diagnostics.filesConsidered += 1
+    if (outcome.status === 'failed') {
+      if (/locked/i.test(outcome.error)) {
+        throw new Error(outcome.error)
+      }
+      if (/exceeds \d+ bytes/i.test(outcome.error)) {
+        diagnostics.skippedOversize += 1
         continue
       }
-      throw error
-    }
-    if (!stat.isFile()) continue
-    if (stat.size > maxFileBytes) {
-      diagnostics.skippedOversize += 1
-      continue
-    }
-
-    let memory: Record<string, unknown>
-    try {
       diagnostics.filesRead += 1
-      const parsed = JSON.parse(await fs.readFile(file, 'utf8')) as unknown
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Memory must be an object')
-      memory = parsed as Record<string, unknown>
-    } catch {
-      diagnostics.skippedMalformed += 1
+      if (/Missing or invalid (content|timestamp) field/i.test(outcome.error)) {
+        diagnostics.skippedEmpty += 1
+      } else {
+        diagnostics.skippedMalformed += 1
+      }
       continue
     }
 
+    diagnostics.filesRead += 1
+    const memory = outcome.record.event as unknown as Record<string, unknown>
     const type = normalizeType(memory)
     if (GENERATED_INNER_TYPES.has(type)) {
       diagnostics.skippedGenerated += 1
@@ -236,7 +223,7 @@ export async function sampleCuriosityMemories(
     }
     const id = typeof memory.id === 'string' && memory.id.trim()
       ? memory.id.trim()
-      : path.basename(file, '.json')
+      : fallbackMemoryId(outcome.record.relativePath)
     const metadata = memory.metadata && typeof memory.metadata === 'object' && !Array.isArray(memory.metadata)
       ? memory.metadata as Record<string, unknown> : {}
     candidates.push({

@@ -4,7 +4,6 @@
  * Includes persona generator interview system
  */
 
-import fs from 'node:fs';
 import path from 'node:path';
 import {
   audit,
@@ -31,50 +30,96 @@ import {
 } from '@metahuman/core';
 import readline from 'node:readline';
 
-function requirePersonaContext() {
+const VALID_MERGE_STRATEGIES = new Set<MergeStrategy>(['replace', 'merge', 'append']);
+
+function requirePersonaContext(options: { mutating?: boolean } = {}) {
   const context = getUserContext();
   if (!context) {
     throw new Error('Persona commands require an explicit user. Run: mh --user <username> persona <command>');
   }
+  if (
+    options.mutating
+    && (context.role === 'guest' || context.username.trim().toLowerCase() === 'guest')
+  ) {
+    console.error('Error: Guest accounts cannot modify persona data or sessions');
+    process.exit(1);
+  }
   return {
     userId: context.userId,
     username: context.username,
+    role: context.role,
     paths: getProfilePaths(context.username),
   };
 }
 
-function personaStatus() {
-  const { paths } = requirePersonaContext();
-  console.log('Persona Status\n');
+function parseMaxAgeFlag(subArgs: string[]): number {
+  let rawValue: string | undefined;
+  let found = false;
 
-  // Check for active adapter (Tier-2)
-  const activeAdapter = getActiveAdapter();
-
-  if (activeAdapter) {
-    console.log('Active Adapter: ✓');
-    console.log(`  Model: ${activeAdapter.modelName}`);
-    console.log(`  Activated: ${activeAdapter.activatedAt}`);
-    if (activeAdapter.adapterPath) {
-      console.log(`  Path: ${activeAdapter.adapterPath}`);
+  for (let i = 0; i < subArgs.length; i++) {
+    const arg = subArgs[i];
+    if (arg === '--max-age') {
+      found = true;
+      rawValue = subArgs[i + 1];
+      break;
     }
-    if (activeAdapter.status) {
-      console.log(`  Status: ${activeAdapter.status}`);
+    if (arg.startsWith('--max-age=')) {
+      found = true;
+      rawValue = arg.slice('--max-age='.length);
+      break;
     }
-    if (activeAdapter.baseModel) {
-      console.log(`  Base Model: ${activeAdapter.baseModel}`);
-    }
-  } else {
-    console.log('Active Adapter: ❌ None (using base model)');
   }
 
-  console.log('');
+  if (!found) return 30;
 
-  // Check base persona
-  const personaCorePath = paths.personaCore;
-  if (fs.existsSync(personaCorePath)) {
-    const persona = JSON.parse(fs.readFileSync(personaCorePath, 'utf-8'));
+  if (!rawValue || !/^[1-9]\d*$/.test(rawValue)) {
+    console.error('Error: --max-age must be a positive integer (>= 1)');
+    process.exit(1);
+  }
+
+  const parsed = Number(rawValue);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    console.error('Error: --max-age must be a positive integer (>= 1)');
+    process.exit(1);
+  }
+
+  return parsed;
+}
+
+function personaStatus() {
+  const { username } = requirePersonaContext();
+  console.log('Persona Status\n');
+
+  try {
+    // Check for active adapter (Tier-2)
+    const activeAdapter = getActiveAdapter(username);
+
+    if (activeAdapter) {
+      console.log('Active Adapter: ✓');
+      console.log(`  Model: ${activeAdapter.modelName}`);
+      console.log(`  Activated: ${activeAdapter.activatedAt}`);
+      if (activeAdapter.adapterPath) {
+        console.log(`  Path: ${activeAdapter.adapterPath}`);
+      }
+      if (activeAdapter.status) {
+        console.log(`  Status: ${activeAdapter.status}`);
+      }
+      if (activeAdapter.baseModel) {
+        console.log(`  Base Model: ${activeAdapter.baseModel}`);
+      }
+    } else {
+      console.log('Active Adapter: ❌ None (using base model)');
+    }
+
+    console.log('');
+
+    // Check base persona via canonical encryption-aware owner
+    const persona = loadPersonaCore(username);
     console.log(`Base Persona: ${persona.identity?.name || 'Unknown'}`);
     console.log(`  Role: ${persona.identity?.role || 'N/A'}`);
+  } catch (error) {
+    console.error('Error loading persona status:', error);
+    process.exit(1);
   }
 }
 
@@ -82,7 +127,7 @@ function personaStatus() {
  * Persona Generator: Start interactive interview session
  */
 async function personaGenerate(options: { resume?: boolean } = {}) {
-  const { username, userId, paths } = requirePersonaContext();
+  const { username, userId, paths } = requirePersonaContext({ mutating: true });
 
   try {
     let session: Session;
@@ -133,71 +178,76 @@ async function personaGenerate(options: { resume?: boolean } = {}) {
       console.log('='.repeat(50) + '\n');
     };
 
-    // Interview loop
-    while (session.status === 'active') {
-      showProgress();
+    let paused = false;
+    try {
+      // Interview loop
+      while (session.status === 'active') {
+        showProgress();
 
-      // Get current unanswered question
-      const currentQuestion = session.questions[session.questions.length - 1];
+        // Get current unanswered question
+        const currentQuestion = session.questions[session.questions.length - 1];
 
-      if (session.answers.length >= session.questions.length) {
-        // All questions answered, check completion
-        const status = evaluatePersonaInterviewCompletion(session, interviewConfig);
+        if (session.answers.length >= session.questions.length) {
+          // All questions answered, check completion
+          const status = evaluatePersonaInterviewCompletion(session, interviewConfig);
 
-        if (status.isComplete) {
-          console.log('\n✓ Interview complete! All categories have sufficient coverage.\n');
-          session.status = 'completed';
-          await saveSession(username, session);
-          break;
+          if (status.isComplete) {
+            console.log('\n✓ Interview complete! All categories have sufficient coverage.\n');
+            session.status = 'completed';
+            await saveSession(username, session);
+            break;
+          }
+
+          // Generate next question
+          console.log('Generating next question...\n');
+          const result = await generateNextQuestion(session);
+
+          if (!result) {
+            console.log('\n✓ Interview complete!\n');
+            session.status = 'completed';
+            await saveSession(username, session);
+            break;
+          }
+
+          await addQuestion(username, session.sessionId, result.question);
+          const loadedSession = await loadSession(username, session.sessionId);
+          if (!loadedSession) throw new Error('Failed to reload session');
+          session = loadedSession;
+          continue;
         }
 
-        // Generate next question
-        console.log('Generating next question...\n');
-        const result = await generateNextQuestion(session);
+        // Display question
+        console.log(`\n[${currentQuestion.category.toUpperCase()}]`);
+        console.log(`Q: ${currentQuestion.prompt}\n`);
 
-        if (!result) {
-          console.log('\n✓ Interview complete!\n');
-          session.status = 'completed';
-          await saveSession(username, session);
-          break;
+        // Get answer
+        const answer = await askQuestion('Your answer: ');
+
+        if (answer.trim().toLowerCase() === 'quit' || answer.trim().toLowerCase() === 'exit') {
+          console.log(`\nPausing interview. Resume with: mh --user ${username} persona generate --resume`);
+          paused = true;
+          return;
         }
 
-        await addQuestion(username, session.sessionId, result.question);
+        if (!answer.trim()) {
+          console.log('Please provide an answer, or type "quit" to pause.\n');
+          continue;
+        }
+
+        // Record answer
+        await recordAnswer(username, session.sessionId, currentQuestion.id, answer, {
+          minLength: interviewConfig.sessionDefaults.minAnswerLength,
+          maxLength: interviewConfig.sessionDefaults.maxAnswerLength,
+        });
         const loadedSession = await loadSession(username, session.sessionId);
         if (!loadedSession) throw new Error('Failed to reload session');
         session = loadedSession;
-        continue;
       }
-
-      // Display question
-      console.log(`\n[${currentQuestion.category.toUpperCase()}]`);
-      console.log(`Q: ${currentQuestion.prompt}\n`);
-
-      // Get answer
-      const answer = await askQuestion('Your answer: ');
-
-      if (answer.trim().toLowerCase() === 'quit' || answer.trim().toLowerCase() === 'exit') {
-        console.log(`\nPausing interview. Resume with: mh --user ${username} persona generate --resume`);
-        rl.close();
-        return;
-      }
-
-      if (!answer.trim()) {
-        console.log('Please provide an answer, or type "quit" to pause.\n');
-        continue;
-      }
-
-      // Record answer
-      await recordAnswer(username, session.sessionId, currentQuestion.id, answer, {
-        minLength: interviewConfig.sessionDefaults.minAnswerLength,
-        maxLength: interviewConfig.sessionDefaults.maxAnswerLength,
-      });
-      const loadedSession = await loadSession(username, session.sessionId);
-      if (!loadedSession) throw new Error('Failed to reload session');
-      session = loadedSession;
+    } finally {
+      rl.close();
     }
 
-    rl.close();
+    if (paused) return;
 
     if (session.status === 'completed') {
       console.log('Finalizing session and extracting persona data...\n');
@@ -206,7 +256,7 @@ async function personaGenerate(options: { resume?: boolean } = {}) {
       const extracted = await extractPersonaFromSession(session);
 
       // Load existing persona
-      const currentPersona = loadPersonaCore();
+      const currentPersona = loadPersonaCore(username);
 
       // Generate diff
       const { diff } = mergePersonaDraft(currentPersona, extracted, 'merge');
@@ -221,18 +271,22 @@ async function personaGenerate(options: { resume?: boolean } = {}) {
         output: process.stdout,
       });
 
-      const applyAnswer = await new Promise<string>((resolve) => {
-        rlApply.question(
-          '\nApply changes to persona/core.json? (yes/no): ',
-          (answer) => {
-            rlApply.close();
-            resolve(answer);
-          }
-        );
-      });
+      let applyAnswer: string;
+      try {
+        applyAnswer = await new Promise<string>((resolve) => {
+          rlApply.question(
+            '\nApply changes to persona/core.json? (yes/no): ',
+            (answer) => {
+              resolve(answer);
+            }
+          );
+        });
+      } finally {
+        rlApply.close();
+      }
 
       if (applyAnswer.trim().toLowerCase() === 'yes' || applyAnswer.trim().toLowerCase() === 'y') {
-        const { diff: appliedDiff, archiveFilename } = applyPersonaDraft(extracted, 'merge');
+        const { diff: appliedDiff, archiveFilename } = applyPersonaDraft(extracted, 'merge', username);
         const backupPath = path.join(paths.persona, 'archives', archiveFilename);
 
         console.log(`\n✓ Persona updated successfully!`);
@@ -364,12 +418,17 @@ async function personaView(sessionId: string) {
  * Apply persona changes from a finalized session
  */
 async function personaApply(sessionId: string, strategy: MergeStrategy = 'merge') {
-  const { username, paths } = requirePersonaContext();
+  const { username, paths } = requirePersonaContext({ mutating: true });
 
   if (!sessionId) {
     console.error('Error: sessionId required');
     console.log('Usage: mh persona apply <sessionId> [strategy]');
     console.log('Strategies: replace, merge (default), append');
+    process.exit(1);
+  }
+
+  if (!VALID_MERGE_STRATEGIES.has(strategy)) {
+    console.error(`Error: Invalid strategy "${strategy}". Must be one of: replace, merge, append`);
     process.exit(1);
   }
 
@@ -387,7 +446,7 @@ async function personaApply(sessionId: string, strategy: MergeStrategy = 'merge'
     const extracted = await extractPersonaFromSession(session);
 
     // Load existing persona
-    const currentPersona = loadPersonaCore();
+    const currentPersona = loadPersonaCore(username);
 
     // Generate diff
     const { diff: previewDiff } = mergePersonaDraft(currentPersona, extracted, strategy);
@@ -396,7 +455,7 @@ async function personaApply(sessionId: string, strategy: MergeStrategy = 'merge'
     console.log(diffText);
     console.log('\n' + '='.repeat(50));
 
-    const { diff, archiveFilename } = applyPersonaDraft(extracted, strategy);
+    const { diff, archiveFilename } = applyPersonaDraft(extracted, strategy, username);
     const backupPath = path.join(paths.persona, 'archives', archiveFilename);
 
     console.log(`\n✓ Persona updated successfully using "${strategy}" strategy`);
@@ -431,7 +490,7 @@ async function personaApply(sessionId: string, strategy: MergeStrategy = 'merge'
  * Discard a persona interview session
  */
 async function personaDiscard(sessionId: string) {
-  const { username } = requirePersonaContext();
+  const { username } = requirePersonaContext({ mutating: true });
 
   if (!sessionId) {
     console.error('Error: sessionId required');
@@ -453,15 +512,19 @@ async function personaDiscard(sessionId: string) {
       output: process.stdout,
     });
 
-    const confirm = await new Promise<string>((resolve) => {
-      rl.question(
-        `Are you sure you want to discard session ${sessionId}? (yes/no): `,
-        (answer) => {
-          rl.close();
-          resolve(answer);
-        }
-      );
-    });
+    let confirm: string;
+    try {
+      confirm = await new Promise<string>((resolve) => {
+        rl.question(
+          `Are you sure you want to discard session ${sessionId}? (yes/no): `,
+          (answer) => {
+            resolve(answer);
+          }
+        );
+      });
+    } finally {
+      rl.close();
+    }
 
     if (confirm.trim().toLowerCase() !== 'yes' && confirm.trim().toLowerCase() !== 'y') {
       console.log('Cancelled.');
@@ -491,8 +554,12 @@ async function personaDiscard(sessionId: string) {
  * Clean up old persona interview sessions
  */
 async function personaCleanup(options: { dryRun?: boolean; maxAge?: number } = {}) {
-  const { username } = requirePersonaContext();
-  const maxAge = options.maxAge || 30;
+  const { username } = requirePersonaContext({ mutating: true });
+  const maxAge = options.maxAge ?? 30;
+  if (!Number.isSafeInteger(maxAge) || maxAge < 1) {
+    console.error('Error: --max-age must be a positive integer (>= 1)');
+    process.exit(1);
+  }
 
   try {
     console.log(`Cleaning up sessions older than ${maxAge} days...`);
@@ -569,7 +636,7 @@ export async function personaCommand(args: string[]): Promise<void> {
       await personaView(subArgs[0]);
       break;
     case 'apply':
-      await personaApply(subArgs[0], (subArgs[1] as MergeStrategy) || 'merge');
+      await personaApply(subArgs[0], subArgs[1] !== undefined ? (subArgs[1] as MergeStrategy) : 'merge');
       break;
     case 'discard':
       await personaDiscard(subArgs[0]);
@@ -577,9 +644,7 @@ export async function personaCommand(args: string[]): Promise<void> {
     case 'cleanup':
       await personaCleanup({
         dryRun: subArgs.includes('--dry-run'),
-        maxAge: subArgs.includes('--max-age')
-          ? parseInt(subArgs[subArgs.indexOf('--max-age') + 1], 10)
-          : 30,
+        maxAge: parseMaxAgeFlag(subArgs),
       });
       break;
     case undefined:

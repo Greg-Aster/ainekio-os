@@ -57,12 +57,25 @@ configure_exposure_mode() {
         const fs = require("node:fs")
         try {
           const config = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
-          const hostname = String(config.hostname || "").trim().toLowerCase()
-          if (
-            config.enabled === true
-            && config.autoStart === true
-            && /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]+)?$/.test(hostname)
-          ) process.stdout.write(hostname)
+          if (config.enabled === true && config.autoStart === true) {
+            const raw = String(config.hostname || "").trim()
+            if (raw && !/[\s\x00-\x1f\x7f]/.test(raw)) {
+              const url = new URL(raw.includes("://") ? raw : `https://${raw}`)
+              const host = url.host.toLowerCase()
+              const validHost = url.hostname.startsWith("[") && url.hostname.endsWith("]")
+                ? url.hostname.length > 2
+                : url.hostname.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
+              if (
+                url.protocol === "https:"
+                && validHost
+                && !url.username
+                && !url.password
+                && url.pathname === "/"
+                && !url.search
+                && !url.hash
+              ) process.stdout.write(host)
+            }
+          }
         } catch {}
       ' "$tunnel_config"
     )"
@@ -72,8 +85,22 @@ configure_exposure_mode() {
     export MH_EXPOSURE_MODE="shared"
     export MH_EXPOSURE_SOURCE="cloudflare-tunnel"
     export HOST="${HOST:-127.0.0.1}"
+    case ",${MH_ALLOWED_HOSTS:-}," in
+      *,"$tunnel_hostname",*) ;;
+      *)
+        export MH_TUNNEL_ADDED_HOSTS
+        MH_TUNNEL_ADDED_HOSTS="$(append_csv_setting "${MH_TUNNEL_ADDED_HOSTS:-}" "$tunnel_hostname")"
+        ;;
+    esac
     export MH_ALLOWED_HOSTS
     MH_ALLOWED_HOSTS="$(append_csv_setting "${MH_ALLOWED_HOSTS:-}" "$tunnel_hostname")"
+    case ",${MH_ALLOWED_ORIGINS:-}," in
+      *,"https://$tunnel_hostname",*) ;;
+      *)
+        export MH_TUNNEL_ADDED_ORIGINS
+        MH_TUNNEL_ADDED_ORIGINS="$(append_csv_setting "${MH_TUNNEL_ADDED_ORIGINS:-}" "https://$tunnel_hostname")"
+        ;;
+    esac
     export MH_ALLOWED_ORIGINS
     MH_ALLOWED_ORIGINS="$(append_csv_setting "${MH_ALLOWED_ORIGINS:-}" "https://$tunnel_hostname")"
     print_warning "Cloudflare tunnel enabled; shared request mode is active on the loopback listener"
@@ -229,7 +256,7 @@ cleanup() {
 }
 
 start_background_services() {
-  (exec 9>&-; exec "$REPO_ROOT/bin/start-services" --background) &
+  (exec 9>&-; exec "$REPO_ROOT/bin/start-services") &
   SERVICES_PID=$!
 }
 

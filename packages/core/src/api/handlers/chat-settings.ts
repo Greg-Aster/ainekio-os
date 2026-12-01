@@ -6,8 +6,15 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
 import {
+  badRequestResponse,
+  errorResponse,
+  forbiddenResponse,
+  successResponse,
+  unauthorizedResponse,
+} from '../types.js';
+import {
+  ChatSettingsValidationError,
   loadChatSettings,
   saveChatSettings,
   applyPreset,
@@ -15,24 +22,60 @@ import {
   getChatSettingsScope,
   type ChatSettings,
 } from '../../chat-settings.js';
+import { isProfileLockedError } from '../../profile-sync.js';
+
+function isLockedError(error: unknown): boolean {
+  return isProfileLockedError(error)
+    || (error instanceof Error && /encryption key is unavailable|while the profile is locked/i.test(error.message));
+}
+
+function sanitizeScope(
+  rawScope: { scope: 'global' | 'user'; hasUserOverride: boolean },
+  username: string,
+) {
+  return {
+    scope: rawScope.scope,
+    hasUserOverride: rawScope.hasUserOverride,
+    isUserSpecific: rawScope.scope === 'user',
+    username,
+  };
+}
+
+function mapChatSettingsError(error: unknown, fallbackMessage: string): UnifiedResponse {
+  if (error instanceof ChatSettingsValidationError) {
+    return badRequestResponse(error.message);
+  }
+  if (isLockedError(error)) {
+    return errorResponse((error as Error).message, 423);
+  }
+  if (error instanceof Error && /read-only fallback mode|write blocked|fallback/i.test(error.message)) {
+    return forbiddenResponse(error.message);
+  }
+  return errorResponse(error instanceof Error ? error.message : fallbackMessage, 500);
+}
 
 /**
  * GET /api/chat-settings - Get current settings and configuration
  */
-export async function handleGetChatSettings(_req: UnifiedRequest): Promise<UnifiedResponse> {
+export async function handleGetChatSettings(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (!req?.user?.isAuthenticated) {
+    return unauthorizedResponse('Authentication required');
+  }
+
+  const username = req.user.username;
   try {
-    const settings = loadChatSettings();
-    const config = getChatSettingsConfig();
-    const scope = getChatSettingsScope();
+    const settings = loadChatSettings(username);
+    const config = getChatSettingsConfig(username);
+    const rawScope = getChatSettingsScope(username);
 
     return successResponse({
       settings,
       config,
-      scope,
+      scope: sanitizeScope(rawScope, username),
     });
   } catch (error) {
     console.error('[chat-settings] GET error:', error);
-    return { status: 500, error: 'Failed to load chat settings' };
+    return mapChatSettingsError(error, 'Failed to load chat settings');
   }
 }
 
@@ -41,28 +84,37 @@ export async function handleGetChatSettings(_req: UnifiedRequest): Promise<Unifi
  */
 export async function handleUpdateChatSettings(req: UnifiedRequest): Promise<UnifiedResponse> {
   const { user, body } = req;
-  const actor = user.username || 'anonymous';
-
-  const updates = (body?.updates || body) as Partial<ChatSettings>;
-
-  if (!updates || typeof updates !== 'object') {
-    return { status: 400, error: 'Invalid updates object' };
+  if (!user?.isAuthenticated) {
+    return unauthorizedResponse('Authentication required');
+  }
+  if (user.role === 'guest') {
+    return forbiddenResponse('Guest sessions cannot modify chat settings');
   }
 
-  try {
-    saveChatSettings(updates, actor);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return badRequestResponse('Invalid updates object');
+  }
 
-    const newSettings = loadChatSettings();
-    const scope = getChatSettingsScope();
+  const updates = ('updates' in body ? (body as Record<string, unknown>).updates : body) as Partial<ChatSettings>;
+  if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+    return badRequestResponse('Invalid updates object');
+  }
+
+  const username = user.username;
+  try {
+    saveChatSettings(updates, username, username);
+
+    const newSettings = loadChatSettings(username);
+    const rawScope = getChatSettingsScope(username);
 
     return successResponse({
       success: true,
       settings: newSettings,
-      scope,
+      scope: sanitizeScope(rawScope, username),
     });
   } catch (error) {
     console.error('[chat-settings] PUT error:', error);
-    return { status: 500, error: 'Failed to update chat settings' };
+    return mapChatSettingsError(error, 'Failed to update chat settings');
   }
 }
 
@@ -71,27 +123,32 @@ export async function handleUpdateChatSettings(req: UnifiedRequest): Promise<Uni
  */
 export async function handleApplyChatPreset(req: UnifiedRequest): Promise<UnifiedResponse> {
   const { user, body } = req;
-  const actor = user.username || 'anonymous';
-
-  const { preset } = (body || {}) as { preset?: string };
-
-  if (!preset || typeof preset !== 'string') {
-    return { status: 400, error: 'Invalid preset name' };
+  if (!user?.isAuthenticated) {
+    return unauthorizedResponse('Authentication required');
+  }
+  if (user.role === 'guest') {
+    return forbiddenResponse('Guest sessions cannot modify chat settings');
   }
 
+  const { preset } = (body && typeof body === 'object' && !Array.isArray(body) ? body : {}) as { preset?: unknown };
+
+  if (typeof preset !== 'string' || !preset.trim()) {
+    return badRequestResponse('Invalid preset name');
+  }
+
+  const username = user.username;
   try {
-    const newSettings = applyPreset(preset, actor);
-    const scope = getChatSettingsScope();
+    const newSettings = applyPreset(preset, username, username);
+    const rawScope = getChatSettingsScope(username);
 
     return successResponse({
       success: true,
       settings: newSettings,
       preset,
-      scope,
+      scope: sanitizeScope(rawScope, username),
     });
   } catch (error) {
     console.error('[chat-settings] POST error:', error);
-    const message = error instanceof Error ? error.message : 'Failed to apply preset';
-    return { status: 500, error: message };
+    return mapChatSettingsError(error, 'Failed to apply preset');
   }
 }

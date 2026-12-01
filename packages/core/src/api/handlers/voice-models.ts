@@ -1,80 +1,88 @@
 /**
  * Voice Models API Handlers
  *
- * Returns voice model paths for TTS based on current session profile.
+ * Returns logical Piper voice IDs for TTS based on current session profile.
  * Works for both web (Astro) and mobile (nodejs-mobile).
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { systemPaths, ROOT } from '../../paths.js';
-import { getSession } from '../../sessions.js';
+import { systemPaths } from '../../paths.js';
+import { validateSession } from '../../sessions.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
-function getDefaultVoiceModel(): string {
+const DEFAULT_VOICE_ID = 'en_US-amy-medium';
+const VALID_LOGICAL_VOICE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
+function toLogicalVoiceId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const base = path.basename(trimmed, '.onnx');
+  if (!base || !VALID_LOGICAL_VOICE_ID.test(base) || base.includes('..')) {
+    return null;
+  }
+  return base;
+}
+
+function getDefaultVoiceModelId(): string {
   try {
     const voiceConfigPath = path.join(systemPaths.etc, 'voice.json');
     if (fs.existsSync(voiceConfigPath)) {
       const voiceConfig = JSON.parse(fs.readFileSync(voiceConfigPath, 'utf-8'));
-      return voiceConfig.tts?.piper?.model || path.join(ROOT, 'out', 'voices', 'en_US-amy-medium.onnx');
+      const configuredId = toLogicalVoiceId(voiceConfig?.tts?.piper?.voiceId ?? voiceConfig?.tts?.piper?.model);
+      if (configuredId) return configuredId;
     }
   } catch (error) {
     console.error('[voice-models] Failed to load default voice config:', error);
   }
-  // Fallback to amy voice
-  return path.join(ROOT, 'out', 'voices', 'en_US-amy-medium.onnx');
+  return DEFAULT_VOICE_ID;
 }
 
 /**
- * GET /api/voice-models - Get voice model paths for TTS
+ * GET /api/voice-models - Get logical voice model IDs for TTS
  */
 export async function handleGetVoiceModels(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (!req?.user?.isAuthenticated) {
+    return {
+      status: 401,
+      error: 'Authentication required',
+    };
+  }
+
   try {
-    // Get session from headers if available
-    const sessionId = req.headers?.['cookie']?.match(/mh_session=([^;]+)/)?.[1];
-
-    if (!sessionId) {
-      // No session - use default system voice
-      return successResponse({
-        models: [getDefaultVoiceModel()],
-        multiVoice: false,
-      });
-    }
-
-    const session = getSession(sessionId);
-
-    if (!session) {
-      // Invalid session - use default
-      return successResponse({
-        models: [getDefaultVoiceModel()],
-        multiVoice: false,
-      });
-    }
+    // Only active guest sessions can carry mutant-super-intelligence merged profile metadata
+    const sessionId = req.user.role === 'guest'
+      ? (req.sessionId || req.user.sessionId || req.metadata?.sessionToken)
+      : undefined;
+    const session = typeof sessionId === 'string' && sessionId
+      ? validateSession(sessionId)
+      : null;
+    const validGuestSession = session && session.userId === req.user.userId ? session : null;
 
     // Check if mutant-super-intelligence is active
-    const sourceProfile = session.metadata?.sourceProfile;
-    const mergedProfiles = session.metadata?.mergedProfiles;
+    const sourceProfile = validGuestSession?.metadata?.sourceProfile;
+    const mergedProfiles = validGuestSession?.metadata?.mergedProfiles;
 
     if (sourceProfile === 'mutant-super-intelligence' && Array.isArray(mergedProfiles) && mergedProfiles.length > 0) {
-      // For mutant mode, use Amy voice twice (will be pitch-shifted for dual-voice effect)
-      const voicesDir = path.join(ROOT, 'out', 'voices');
-      const amyVoice = path.join(voicesDir, 'en_US-amy-medium.onnx');
+      // For mutant mode, return logical Amy voice ID twice (pitch-shifted for dual-voice effect)
+      const voicesDir = systemPaths.voiceModels;
+      const amyVoice = path.join(voicesDir, `${DEFAULT_VOICE_ID}.onnx`);
 
       const voiceModels: string[] = [];
 
-      // Add Amy twice - same voice, will be pitch-shifted differently
       if (fs.existsSync(amyVoice)) {
-        voiceModels.push(amyVoice);
-        voiceModels.push(amyVoice); // Same voice, will apply pitch shift to second one
-      } else {
-        // Fallback to first available voice
-        if (fs.existsSync(voicesDir)) {
-          const allVoices = fs.readdirSync(voicesDir).filter(f => f.endsWith('.onnx'));
-          if (allVoices.length > 0) {
-            const fallbackVoice = path.join(voicesDir, allVoices[0]);
-            voiceModels.push(fallbackVoice);
-            voiceModels.push(fallbackVoice); // Duplicate
+        voiceModels.push(DEFAULT_VOICE_ID, DEFAULT_VOICE_ID);
+      } else if (fs.existsSync(voicesDir)) {
+        const allVoices = fs.readdirSync(voicesDir)
+          .filter(f => f.endsWith('.onnx'))
+          .sort();
+        for (const filename of allVoices) {
+          const fallbackId = toLogicalVoiceId(filename);
+          if (fallbackId) {
+            voiceModels.push(fallbackId, fallbackId);
+            break;
           }
         }
       }
@@ -86,16 +94,16 @@ export async function handleGetVoiceModels(req: UnifiedRequest): Promise<Unified
       });
     }
 
-    // Regular profile - return single voice model
+    // Regular profile - return single logical voice ID
     return successResponse({
-      models: [getDefaultVoiceModel()],
+      models: [getDefaultVoiceModelId()],
       multiVoice: false,
     });
   } catch (error) {
     console.error('[voice-models] GET error:', error);
     return {
       status: 500,
-      error: (error as Error).message,
+      error: 'Failed to load voice models',
     };
   }
 }

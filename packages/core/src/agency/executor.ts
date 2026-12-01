@@ -59,20 +59,10 @@ async function loadDesireExecutorGraph(): Promise<SvelteFlowGraph> {
 }
 
 /**
- * Load the Desire Outcome Reviewer cognitive graph.
+ * Load the unified Desire Executor & Evaluator cognitive graph for outcome review.
  */
 export async function loadDesireOutcomeReviewerGraph(): Promise<SvelteFlowGraph> {
-  const loaded = await loadGraphFile(cognitiveGraphPath('desire-outcome-reviewer.json'), {
-    cache: graphCache,
-    cacheKey: 'desire-outcome-reviewer',
-    logPrefix: LOG_PREFIX,
-  });
-
-  if (!loaded) {
-    throw new Error('Could not load Desire Outcome Reviewer graph');
-  }
-
-  return loaded.graph;
+  return loadDesireExecutorGraph();
 }
 
 // ============================================================================
@@ -104,6 +94,7 @@ export function buildDesireExecutionGraphContext(
     allowMemoryWrites: true,
     recordPersonaMemory: true,
     cognitiveMode: 'agent' as const,
+    desireStage: 'execute' as const,
     desire,
     onDesireProgress: onProgress,
     abortSignal: signal,
@@ -329,6 +320,7 @@ export async function reviewDesireOutcomeViaGraph(
       allowMemoryWrites: true,
       recordPersonaMemory: true,
       cognitiveMode: graph.cognitiveMode,
+      desireStage: 'outcome_review' as const,
       desire,
       idempotencyKey: [
         'desire-outcome-review',

@@ -228,9 +228,7 @@ export async function loadPsychoanalyzerConfig(username?: string): Promise<Psych
     if (!read.error?.startsWith('File not found:')) {
       throw new Error(read.error || 'Cannot read psychoanalyzer configuration')
     }
-    const initial = loadSystemPsychoanalyzerConfig()
-    await savePsychoanalyzerConfig(username, initial)
-    return initial
+    return loadSystemPsychoanalyzerConfig()
   }
   const serialized = typeof read.data === 'string' ? read.data : read.data?.toString('utf8')
   if (!serialized) throw new Error('Psychoanalyzer configuration is empty')
@@ -240,11 +238,7 @@ export async function loadPsychoanalyzerConfig(username?: string): Promise<Psych
   } catch (error) {
     throw new Error(`Cannot parse psychoanalyzer configuration: ${(error as Error).message}`)
   }
-  const validated = validatePsychoanalyzerConfig(raw)
-  if (JSON.stringify(raw) !== JSON.stringify(validated)) {
-    await savePsychoanalyzerConfig(username, validated)
-  }
-  return validated
+  return validatePsychoanalyzerConfig(raw)
 }
 
 export function mergePsychoanalyzerConfig(

@@ -1,7 +1,15 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { apiEventSource, apiFetch } from '../lib/client/api-config';
-  import { readAssistantSpeechEnabled } from '../lib/client/assistant-speech-preference';
+  import {
+    assistantSpeechPreference,
+    connectAssistantSpeechPreferenceSync,
+    createClientId,
+    ensureAssistantSpeechPreferenceLoaded,
+    readAssistantSpeechEnabled,
+    userKeyForSpeechPreference,
+  } from '../lib/client/assistant-speech-preference';
+  import { currentUserStore } from '../stores/navigation';
   import { useTTS, type PreparedSpeech } from '../lib/client/composables/useTTS';
 
   type TTSQueueItem = {
@@ -24,9 +32,26 @@
   let queueGeneration = 0;
   let activeDeliveryId = '';
   let unlockAttempt: Promise<boolean> | null = null;
+  let authBlocked = false;
+  let authProbeInFlight = false;
+  let releasePreferenceSync: (() => void) | null = null;
+  let unsubscribeSpeechPref: (() => void) | null = null;
+  let unsubscribeUser: (() => void) | null = null;
   const queueInterruptedDeliveries = new Set<string>();
 
   type DeliveryAction = 'complete' | 'renew' | 'retry' | 'suppress' | 'interrupt';
+
+  function stopQueueOnAuthFailure(): void {
+    authBlocked = true;
+    queueStream?.close();
+    queueStream = null;
+    removeAudioUnlockListeners();
+    cancelPreparations();
+    if (activeDeliveryId) {
+      queueInterruptedDeliveries.add(activeDeliveryId);
+      ttsApi.interruptPlaybackRequest(activeDeliveryId, 'interrupted');
+    }
+  }
 
   async function updateDelivery(item: TTSQueueItem, action: DeliveryAction): Promise<boolean> {
     if (!item.id || !item.leaseToken) return false;
@@ -40,6 +65,11 @@
           action,
         }),
       });
+      if (response.status === 401 || response.status === 403) {
+        console.warn(`[tts-queue] Session unauthenticated (${response.status}); stopping queue consumer`);
+        stopQueueOnAuthFailure();
+        return false;
+      }
       if (!response.ok) {
         console.warn(`[tts-queue] Delivery ${action} rejected for ${item.id} (${response.status})`);
         return false;
@@ -86,6 +116,11 @@
     if (!mounted || !text || !item.id || !item.leaseToken) {
       console.warn(`[tts-queue] Cannot play an invalid or unmounted delivery from ${source}`);
       return;
+    }
+
+    if (typeof ensureAssistantSpeechPreferenceLoaded === 'function') {
+      await ensureAssistantSpeechPreferenceLoaded();
+      if (!mounted) return;
     }
 
     if (!readAssistantSpeechEnabled()) {
@@ -143,9 +178,13 @@
             : 'retry';
       await updateDelivery(item, action);
     } catch (error) {
-      console.warn(`[tts-queue] Playback failed for ${source}:`, error);
-      if (mounted) await updateDelivery(item, 'retry');
+      const wasInterrupted = queueInterruptedDeliveries.delete(item.id);
+      if (!wasInterrupted) {
+        console.warn(`[tts-queue] Playback failed for ${source}:`, error);
+        if (mounted) await updateDelivery(item, 'retry');
+      }
     } finally {
+      queueInterruptedDeliveries.delete(item.id);
       if (activeDeliveryId === item.id) activeDeliveryId = '';
       preparations.get(item.id)?.cancel();
       preparations.delete(item.id);
@@ -160,7 +199,7 @@
   }
 
   function connectQueueStream(): void {
-    if (queueStream) return;
+    if (queueStream || (typeof authBlocked !== 'undefined' && authBlocked)) return;
 
     console.log('[tts-queue] Connecting app-level TTS queue stream');
     queueStream = apiEventSource(`/api/tts-queue-stream?consumerId=${encodeURIComponent(consumerId)}`);
@@ -199,6 +238,11 @@
           return;
         }
         if (data.type === 'error') {
+          if (data.status === 401 || data.status === 403) {
+            console.warn(`[tts-queue] Queue stream auth error (${data.status}); stopping retries`);
+            stopQueueOnAuthFailure();
+            return;
+          }
           console.error('[tts-queue] Queue reported an error:', data.error);
           return;
         }
@@ -211,6 +255,29 @@
     };
     queueStream.onerror = (error) => {
       console.warn('[tts-queue] Queue connection interrupted; waiting for reconnect', error);
+      if (typeof mounted === 'undefined' || !mounted || typeof apiFetch !== 'function') return;
+      if (authBlocked || authProbeInFlight) return;
+      const streamClosed = typeof EventSource !== 'undefined' && queueStream?.readyState === EventSource.CLOSED;
+      authProbeInFlight = true;
+      void apiFetch('/api/voice-settings', { cache: 'no-store' })
+        .then((response) => {
+          if (response.status === 401 || response.status === 403) {
+            console.warn(`[tts-queue] Session expired (${response.status}); closing queue stream`);
+            stopQueueOnAuthFailure();
+          } else if (streamClosed && queueStream) {
+            queueStream.close();
+            queueStream = null;
+          }
+        })
+        .catch(() => {
+          if (streamClosed && queueStream) {
+            queueStream.close();
+            queueStream = null;
+          }
+        })
+        .finally(() => {
+          authProbeInFlight = false;
+        });
     };
   }
 
@@ -227,16 +294,17 @@
   function pauseQueueUntilAudioUnlocked(): void {
     queueStream?.close();
     queueStream = null;
+    cancelPreparations();
     armAudioUnlockListeners();
   }
 
   async function enableQueuePlayback(): Promise<boolean> {
-    if (!mounted) return false;
+    if (!mounted || authBlocked) return false;
     if (unlockAttempt) return unlockAttempt;
 
     unlockAttempt = (async () => {
       const unlocked = await ttsApi.ensureAudioUnlocked();
-      if (!mounted || !unlocked) return false;
+      if (!mounted || authBlocked || !unlocked) return false;
       removeAudioUnlockListeners();
       connectQueueStream();
       return true;
@@ -253,9 +321,55 @@
     void enableQueuePlayback();
   }
 
+  function handleAuthFailure(): void {
+    stopQueueOnAuthFailure();
+  }
+
   onMount(() => {
     mounted = true;
-    consumerId = `tts-client-${crypto.randomUUID()}`;
+    authBlocked = false;
+    const id = typeof createClientId === 'function' ? createClientId() : crypto.randomUUID();
+    consumerId = `tts-client-${id}`;
+
+    if (typeof connectAssistantSpeechPreferenceSync === 'function') {
+      releasePreferenceSync = connectAssistantSpeechPreferenceSync();
+    }
+    if (typeof assistantSpeechPreference !== 'undefined' && assistantSpeechPreference?.subscribe) {
+      unsubscribeSpeechPref = assistantSpeechPreference.subscribe(() => {
+        if (!readAssistantSpeechEnabled()) {
+          cancelPreparations();
+        }
+      });
+    }
+    if (typeof currentUserStore !== 'undefined' && currentUserStore?.subscribe && typeof userKeyForSpeechPreference === 'function') {
+      let lastUserKey: string | null | undefined;
+      unsubscribeUser = currentUserStore.subscribe((user) => {
+        const nextUserKey = userKeyForSpeechPreference(user);
+        if (lastUserKey === undefined) {
+          lastUserKey = nextUserKey;
+          return;
+        }
+        if (nextUserKey === lastUserKey) return;
+        lastUserKey = nextUserKey;
+        if (nextUserKey === null) {
+          stopQueueOnAuthFailure();
+          return;
+        }
+        authBlocked = false;
+        queueGeneration = 0;
+        cancelPreparations();
+        queueStream?.close();
+        queueStream = null;
+        if (mounted) {
+          armAudioUnlockListeners();
+          void enableQueuePlayback();
+        }
+      });
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('mh:api-auth-failure', handleAuthFailure);
+    }
+
     armAudioUnlockListeners();
     // Browsers with autoplay permission connect immediately. Others retain
     // queued speech without leasing it until the first application gesture.
@@ -264,6 +378,15 @@
 
   onDestroy(() => {
     mounted = false;
+    releasePreferenceSync?.();
+    releasePreferenceSync = null;
+    unsubscribeSpeechPref?.();
+    unsubscribeSpeechPref = null;
+    unsubscribeUser?.();
+    unsubscribeUser = null;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('mh:api-auth-failure', handleAuthFailure);
+    }
     queueStream?.close();
     queueStream = null;
     removeAudioUnlockListeners();

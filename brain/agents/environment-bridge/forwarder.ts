@@ -5,6 +5,12 @@ import { parseEnv } from 'node:util';
 import { ROOT } from '@metahuman/core/paths';
 
 const MAX_FORWARDER_STDERR_BYTES = 4096;
+const MAX_ACCESS_ENV_BYTES = 64 * 1024;
+const STDERR_DRAIN_GRACE_MS = 50;
+const ALLOWED_ACCESS_ENV_KEYS = new Set([
+  'TUNNEL_SERVICE_TOKEN_ID',
+  'TUNNEL_SERVICE_TOKEN_SECRET',
+]);
 
 export interface RemoteForwarder {
   signal: AbortSignal;
@@ -14,25 +20,127 @@ export interface RemoteForwarder {
   stop: () => Promise<void>;
 }
 
+function parsePort(value: unknown, label: string): number {
+  if (
+    typeof value === 'boolean'
+    || value === null
+    || value === undefined
+    || (typeof value === 'string' && value.trim() === '')
+  ) {
+    throw new Error(`${label} must be an integer between 1 and 65535`);
+  }
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    throw new Error(`${label} must be an integer between 1 and 65535`);
+  }
+  return parsed;
+}
+
+function validateSshTarget(raw: unknown): string {
+  const target = String(raw ?? '').trim();
+  if (!target) {
+    throw new Error('Configure the Environment Bridge SSH destination (user@host or SSH host alias)');
+  }
+  if (target.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(target)) {
+    throw new Error('Invalid Environment Bridge SSH destination');
+  }
+  return target;
+}
+
+function validateCloudflareHostname(raw: unknown): string {
+  const hostname = String(raw ?? '').trim();
+  if (!hostname) {
+    throw new Error('Configure the Environment Bridge Cloudflare hostname');
+  }
+  if (
+    hostname.startsWith('-')
+    || /[\s\x00-\x1f\x7f]/.test(hostname)
+    || hostname.includes('..')
+    || !/^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(hostname)
+  ) {
+    throw new Error('Invalid Environment Bridge Cloudflare hostname');
+  }
+  return hostname;
+}
+
+function readAccessCredentials(filePath: string): Record<string, string> {
+  const lstat = fs.lstatSync(filePath);
+  const stats = lstat.isSymbolicLink() ? fs.statSync(filePath) : lstat;
+  if (!stats.isFile()) {
+    throw new Error(`Environment Bridge access env file must be a regular file: ${filePath}`);
+  }
+  if (stats.size > MAX_ACCESS_ENV_BYTES) {
+    throw new Error(`Environment Bridge access env file exceeds ${MAX_ACCESS_ENV_BYTES} bytes: ${filePath}`);
+  }
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  const fd = fs.openSync(filePath, openFlags);
+  try {
+    const fdStats = fs.fstatSync(fd);
+    if (!fdStats.isFile()) {
+      throw new Error(`Environment Bridge access env file must be a regular file: ${filePath}`);
+    }
+    if (fdStats.size > MAX_ACCESS_ENV_BYTES) {
+      throw new Error(`Environment Bridge access env file exceeds ${MAX_ACCESS_ENV_BYTES} bytes: ${filePath}`);
+    }
+
+    const buffer = Buffer.alloc(MAX_ACCESS_ENV_BYTES + 1);
+    let totalRead = 0;
+    while (totalRead <= MAX_ACCESS_ENV_BYTES) {
+      const bytesRead = fs.readSync(fd, buffer, totalRead, buffer.length - totalRead, totalRead);
+      if (bytesRead === 0) break;
+      totalRead += bytesRead;
+    }
+    if (totalRead > MAX_ACCESS_ENV_BYTES) {
+      throw new Error(`Environment Bridge access env file exceeds ${MAX_ACCESS_ENV_BYTES} bytes: ${filePath}`);
+    }
+
+    const parsed = parseEnv(buffer.subarray(0, totalRead).toString('utf8'));
+    const credentials: Record<string, string> = {};
+    for (const key of ALLOWED_ACCESS_ENV_KEYS) {
+      const value = parsed[key];
+      if (typeof value === 'string') {
+        credentials[key] = value;
+      }
+    }
+    return credentials;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** The bridge reconnect owner retains a live tunnel across WebSocket attempts. */
 export function startRemoteForwarder(
   adapterUrl: string,
   signal: AbortSignal,
 ): RemoteForwarder {
   const controller = new AbortController();
+  if (signal.aborted) {
+    controller.abort();
+    return {
+      signal: controller.signal,
+      failure: () => undefined,
+      detail: () => undefined,
+      clearDetail: () => {},
+      stop: async () => {},
+    };
+  }
+
   const services = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/services.json'), 'utf8'));
   const service = services.services?.['environment-bridge'] ?? {};
   const endpoint = new URL(adapterUrl);
   if (endpoint.protocol !== 'ws:' || !['127.0.0.1', 'localhost'].includes(endpoint.hostname) || !endpoint.port) {
     throw new Error('Remote Adapter URL must use ws://127.0.0.1:PORT/environment for remote forwarding');
   }
+  const localPort = parsePort(endpoint.port, 'Remote Adapter URL port');
   const transport = service.transport ?? 'cloudflare';
   let command: string;
   let args: string[];
-  let credentials: ReturnType<typeof parseEnv> = {};
+  let credentials: Record<string, string> = {};
   if (transport === 'ssh') {
-    const target = String(service.sshTarget ?? '').trim();
-    if (!target) throw new Error('Configure the Environment Bridge SSH destination (user@host or SSH host alias)');
+    const target = validateSshTarget(service.sshTarget);
+    const rawGatewayPort = service.sshGatewayPort === undefined ? 8790 : service.sshGatewayPort;
+    const gatewayPort = parsePort(rawGatewayPort, 'Environment Bridge SSH gateway port');
     command = 'ssh';
     args = [
       '-N', '-T',
@@ -41,22 +149,24 @@ export function startRemoteForwarder(
       '-o', 'ConnectTimeout=10',
       '-o', 'ServerAliveInterval=15',
       '-o', 'ServerAliveCountMax=3',
-      '-L', `127.0.0.1:${endpoint.port}:127.0.0.1:${service.sshGatewayPort ?? 8790}`,
+      '-L', `127.0.0.1:${localPort}:127.0.0.1:${gatewayPort}`,
       '--', target,
     ];
   } else if (transport === 'cloudflare') {
-    const hostname = String(service.cloudflareHostname ?? '').trim();
-    if (!hostname) throw new Error('Configure the Environment Bridge Cloudflare hostname');
+    const hostname = validateCloudflareHostname(service.cloudflareHostname);
     const accessEnvFile = String(service.accessEnvFile ?? '').trim();
-    credentials = accessEnvFile ? parseEnv(fs.readFileSync(accessEnvFile, 'utf8')) : {};
+    credentials = accessEnvFile ? readAccessCredentials(accessEnvFile) : {};
     command = path.join(ROOT, 'bin/connect-environment');
-    args = [hostname, endpoint.port];
+    args = [hostname, String(localPort)];
   } else {
     throw new Error(`Unknown remote bridge transport: ${transport}`);
   }
+
+  const useProcessGroup = process.platform !== 'win32';
   const child = spawn(command, args, {
     env: { ...process.env, ...credentials },
     stdio: ['ignore', 'pipe', 'pipe'],
+    detached: useProcessGroup,
   });
   child.stdout?.resume();
   let stderrTail = '';
@@ -71,31 +181,80 @@ export function startRemoteForwarder(
     .map(line => line.trim())
     .filter(Boolean)
     .at(-1);
+
+  const signalChild = (sig: NodeJS.Signals) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (useProcessGroup && child.pid) {
+      try {
+        process.kill(-child.pid, sig);
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      }
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      // Child may have already exited
+    }
+  };
+
+  const destroyStreams = () => {
+    try { child.stdout?.destroy(); } catch {}
+    try { child.stderr?.destroy(); } catch {}
+  };
+
   let forwarderError: Error | undefined;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
   const exited = new Promise<void>(resolve => {
     let settled = false;
+    let exitFinalized = false;
     const finish = () => {
       if (settled) return;
       settled = true;
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = undefined;
+      }
+      destroyStreams();
       resolve();
     };
-    child.once('error', error => { forwarderError = error; controller.abort(); finish(); });
-    child.once('close', (code, exitSignal) => {
-      if (!controller.signal.aborted) {
-        const reason = detail();
-        forwarderError = new Error(reason
-          ? `${transport} forwarder exited (${exitSignal ?? code}): ${reason}`
-          : `${transport} forwarder exited (${exitSignal ?? code})`);
-        controller.abort();
-      }
+    child.once('error', error => {
+      forwarderError = error;
+      controller.abort();
       finish();
     });
+    child.once('exit', (code, exitSignal) => {
+      const finalizeExit = () => {
+        if (exitFinalized) return;
+        exitFinalized = true;
+        if (!controller.signal.aborted) {
+          const reason = detail();
+          forwarderError = new Error(reason
+            ? `${transport} forwarder exited (${exitSignal ?? code}): ${reason}`
+            : `${transport} forwarder exited (${exitSignal ?? code})`);
+          controller.abort();
+        }
+        finish();
+      };
+
+      if (controller.signal.aborted || !child.stderr || child.stderr.readableEnded || child.stderr.destroyed) {
+        finalizeExit();
+        return;
+      }
+
+      child.stderr.once('end', finalizeExit);
+      child.stderr.once('close', finalizeExit);
+      drainTimer = setTimeout(finalizeExit, STDERR_DRAIN_GRACE_MS);
+      drainTimer.unref?.();
+    });
   });
-  const stop = () => child.kill('SIGTERM');
+
+  const stopChild = () => signalChild('SIGTERM');
   const abort = () => controller.abort();
   signal.addEventListener('abort', abort, { once: true });
-  controller.signal.addEventListener('abort', stop, { once: true });
-  if (signal.aborted) controller.abort();
+  controller.signal.addEventListener('abort', stopChild, { once: true });
+
   return {
     signal: controller.signal,
     failure: () => forwarderError,
@@ -104,10 +263,13 @@ export function startRemoteForwarder(
     async stop() {
       signal.removeEventListener('abort', abort);
       controller.abort();
-      stop();
+      stopChild();
+      if (child.exitCode !== null || child.signalCode !== null) {
+        destroyStreams();
+      }
       const killTimer = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) {
-          try { child.kill('SIGKILL'); } catch {}
+          signalChild('SIGKILL');
         }
       }, 3_000);
       killTimer.unref?.();
@@ -115,7 +277,8 @@ export function startRemoteForwarder(
         await exited;
       } finally {
         clearTimeout(killTimer);
-        controller.signal.removeEventListener('abort', stop);
+        destroyStreams();
+        controller.signal.removeEventListener('abort', stopChild);
       }
     },
   };

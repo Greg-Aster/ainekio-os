@@ -107,3 +107,27 @@ test('invalid chunk policies fail visibly', () => {
     /Invalid speech chunk policy/,
   );
 });
+
+test('non-ASCII horizontal whitespace normalizes cleanly without losing characters under tight policies', () => {
+  const text = 'Hello,\u00a0Greg!\u2003I\fcan\vsee\u00a0the\u00a0doorway,\u00a0and\u00a0I\u00a0am\u00a0ready\u00a0for\u00a0the\u00a0next\u00a0step.';
+  const chunks = splitSpeechText(text, {
+    openingChars: 24,
+    preferredChars: 28,
+    maxChars: 36,
+    minTailChars: 6,
+  });
+  assert.ok(chunks.length >= 2);
+  assert.equal(
+    chunks.join(' '),
+    'Hello, Greg! I can see the doorway, and I am ready for the next step.',
+  );
+  for (const chunk of chunks) {
+    assert.equal(/[\u00a0\f\v\u2003]/.test(chunk), false);
+    assert.ok(chunk.length <= 36);
+  }
+});
+
+test('paragraph boundaries containing non-ASCII horizontal spaces stay separated', () => {
+  const chunks = splitSpeechText('First\u00a0paragraph.\n\u00a0\u2003\nSecond\u00a0paragraph.');
+  assert.deepEqual(chunks, ['First paragraph.', 'Second paragraph.']);
+});

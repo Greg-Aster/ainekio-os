@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Main command dispatcher. The lightweight help-only launcher lives in entry.ts.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import readline from 'node:readline';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fg from 'fast-glob';
 import {
   systemPaths,
@@ -49,7 +50,7 @@ import {
   isPolkitConfigured,
   checkLuks,
 } from '@metahuman/core';
-import { verifyRecoveryCode, getRemainingCodes } from '@metahuman/core/recovery-codes';
+import { verifyRecoveryCode, getRemainingRecoveryCodesCount } from '@metahuman/core/recovery-codes';
 import {
   agentHandlerId,
   agentTaskType,
@@ -150,7 +151,6 @@ function init(): void {
     profilePaths.preferences,
     profilePaths.inbox,
     profilePaths.inboxArchive,
-    profilePaths.audioTranscripts,
     profilePaths.tasks + '/active',
     profilePaths.tasks + '/completed',
     profilePaths.tasks + '/projects',
@@ -181,7 +181,6 @@ function init(): void {
     { template: profilePaths.persona + '/routines.json.template', target: profilePaths.persona + '/routines.json' },
     { template: profilePaths.persona + '/decision-rules.json.template', target: profilePaths.persona + '/decision-rules.json' },
     // etc/ config templates (system-level)
-    { template: systemPaths.etc + '/audio.json.template', target: systemPaths.etc + '/audio.json' },
     { template: systemPaths.etc + '/sleep.json.template', target: systemPaths.etc + '/sleep.json' },
     { template: systemPaths.etc + '/voice.json.template', target: systemPaths.etc + '/voice.json' },
     { template: systemPaths.etc + '/autonomy.json.template', target: systemPaths.etc + '/autonomy.json' },
@@ -909,6 +908,40 @@ async function indexCmd(args: string[]): Promise<void> {
   }
 }
 
+function getCurrentOsUsername(): string {
+  const envUser = process.env.USER || process.env.USERNAME || '';
+  if (envUser) return envUser;
+  try {
+    return os.userInfo().username;
+  } catch {
+    return '';
+  }
+}
+
+function isUserInGroup(username: string, groupName: string): boolean {
+  const trimmed = username.trim();
+  if (!trimmed || trimmed.startsWith('-')) return false;
+  try {
+    const output = execFileSync('id', ['-Gn', trimmed], { encoding: 'utf-8' }).trim();
+    return output.split(/\s+/).includes(groupName);
+  } catch {
+    return false;
+  }
+}
+
+function isLuksHelperOutOfDate(): boolean {
+  const installedHelper = '/usr/local/bin/metahuman-luks-helper';
+  const repoHelper = path.join(systemPaths.root, 'scripts', 'polkit', 'metahuman-luks-helper');
+  try {
+    if (!fs.existsSync(installedHelper) || !fs.existsSync(repoHelper)) {
+      return false;
+    }
+    return !fs.readFileSync(installedHelper).equals(fs.readFileSync(repoHelper));
+  } catch {
+    return false;
+  }
+}
+
 async function setupCmd(args: string[]): Promise<void> {
   const subcommand = args[0];
 
@@ -920,12 +953,13 @@ Setup Commands — Configure MetaHuman OS
 Usage: mh setup <subcommand>
 
 Subcommands:
-  encryption          Configure passwordless encryption (LUKS)
-  status              Check setup status
+  encryption [--force|--upgrade]  Configure or update passwordless encryption (LUKS)
+  status                          Check setup status
 
 Examples:
   mh setup status
   mh setup encryption
+  mh setup encryption --upgrade
 `);
     return;
   }
@@ -941,16 +975,12 @@ Examples:
 
       // Check polkit configuration
       const polkitReady = isPolkitConfigured();
-      console.log(`Polkit (passwordless encryption): ${polkitReady ? '✓ Configured' : '✗ Not configured'}`);
+      const helperOutOfDate = polkitReady && isLuksHelperOutOfDate();
+      console.log(`Polkit (passwordless encryption): ${polkitReady ? (helperOutOfDate ? '⚠️  Configured (helper out of date)' : '✓ Configured') : '✗ Not configured'}`);
 
       // Check metahuman group membership
-      const username = process.env.USER || process.env.USERNAME || '';
-      let inGroup = false;
-      try {
-        const { execSync } = await import('child_process');
-        const groups = execSync(`groups ${username}`, { encoding: 'utf-8' });
-        inGroup = groups.includes('metahuman');
-      } catch {}
+      const username = getCurrentOsUsername();
+      const inGroup = isUserInGroup(username, 'metahuman');
       console.log(`User in 'metahuman' group: ${inGroup ? '✓ Yes' : '✗ No'}`);
 
       console.log('');
@@ -958,6 +988,9 @@ Examples:
       if (!polkitReady) {
         console.log('💡 To enable passwordless encryption, run:');
         console.log('   mh setup encryption');
+      } else if (helperOutOfDate) {
+        console.log('⚠️  Installed LUKS helper differs from this repository version.');
+        console.log('   Run: mh setup encryption --upgrade');
       } else if (!inGroup) {
         console.log('💡 You need to log out and back in for group membership to take effect.');
       } else {
@@ -970,18 +1003,16 @@ Examples:
       console.log('\nMetaHuman OS — Encryption Setup');
       console.log('================================\n');
 
-      // Check if already configured
-      if (isPolkitConfigured()) {
+      const forceSetup = args.includes('--force') || args.includes('--upgrade') || args.includes('-f');
+      const polkitReady = isPolkitConfigured();
+      const helperOutOfDate = polkitReady && isLuksHelperOutOfDate();
+
+      // Skip setup only if already configured, up to date, and not explicitly forced/upgraded
+      if (polkitReady && !forceSetup && !helperOutOfDate) {
         console.log('✓ Polkit is already configured for passwordless encryption.');
 
-        // Check group membership
-        const username = process.env.USER || process.env.USERNAME || '';
-        let inGroup = false;
-        try {
-          const { execSync } = await import('child_process');
-          const groups = execSync(`groups ${username}`, { encoding: 'utf-8' });
-          inGroup = groups.includes('metahuman');
-        } catch {}
+        const username = getCurrentOsUsername();
+        const inGroup = isUserInGroup(username, 'metahuman');
 
         if (inGroup) {
           console.log('✓ You are in the metahuman group.');
@@ -990,7 +1021,14 @@ Examples:
           console.log('⚠️  You are not in the metahuman group yet.');
           console.log('\n💡 Log out and back in for group membership to take effect.');
         }
+        console.log('\nTo reinstall or update the LUKS helper/policy, run: mh setup encryption --upgrade');
         return;
+      }
+
+      if (polkitReady && helperOutOfDate && !forceSetup) {
+        console.log('⚠️  Installed LUKS helper differs from this repository version; updating configuration...\n');
+      } else if (polkitReady && forceSetup) {
+        console.log('Reinstalling/updating polkit LUKS configuration...\n');
       }
 
       // Check if cryptsetup is available
@@ -1027,17 +1065,22 @@ Examples:
         output: process.stdout,
       });
 
-      rl.question('Continue? [Y/n] ', async (answer) => {
-        rl.close();
+      const answer = await new Promise<string>((resolve) => {
+        rl.question('Continue? [Y/n] ', (ans) => {
+          rl.close();
+          resolve(ans);
+        });
+      });
 
-        if (answer.toLowerCase() === 'n') {
-          console.log('Cancelled.');
-          return;
-        }
+      if (answer.toLowerCase() === 'n') {
+        console.log('Cancelled.');
+        return;
+      }
 
-        console.log('\nRunning setup script...\n');
+      console.log('\nRunning setup script...\n');
 
-        // Run the setup script with sudo
+      // Run the setup script with sudo
+      await new Promise<void>((resolve) => {
         const child = spawn('sudo', [setupScript], {
           stdio: 'inherit',
           cwd: systemPaths.root,
@@ -1054,9 +1097,10 @@ Examples:
               level: 'info',
               category: 'system',
               event: 'encryption_setup_completed',
-              details: {},
+              details: { upgraded: polkitReady },
               actor: 'human',
             });
+            resolve();
           } else {
             console.error(`\nSetup failed with exit code ${code}`);
             process.exit(1);
@@ -1231,9 +1275,9 @@ function userCmd(args: string[]): void {
             updatePassword(user.id, password);
             console.log(`✓ Password updated successfully for user: ${username}`);
 
-            const remaining = getRemainingCodes(username);
-            if (useRecoveryCode && remaining.length > 0) {
-              console.log(`\n🔑 You have ${remaining.length} recovery codes remaining`);
+            const remainingCount = getRemainingRecoveryCodesCount(username);
+            if (useRecoveryCode && remainingCount > 0) {
+              console.log(`\n🔑 You have ${remainingCount} recovery codes remaining`);
             }
 
             auditSecurity({
@@ -1307,8 +1351,8 @@ async function main() {
       role: user.role,
     };
 
-    // Show context info for clarity
-    console.log(`\x1b[36m→ Running as user: ${username}\x1b[0m\n`);
+    // Show context info on stderr so stdout remains clean for machine-readable commands
+    console.error(`\x1b[36m→ Running as user: ${username}\x1b[0m\n`);
   }
 
   // Execute command (wrap with context if provided)
@@ -1401,7 +1445,7 @@ async function main() {
         userCmd(args);
         break;
       case 'profile':
-        profileCommand(args);
+        await profileCommand(args, username ?? undefined);
         break;
       case 'setup':
         await setupCmd(args);
@@ -1422,8 +1466,10 @@ async function main() {
     }
   };
 
-  // Wrap with user context if provided
-  if (userContext) {
+  // Wrap with user context if provided.
+  // Skip eager withUserContext for 'profile' management commands so inspecting/resetting
+  // a locked LUKS/VeraCrypt profile does not fail before profileCommand handles lock state.
+  if (userContext && command !== 'profile') {
     await withUserContext(userContext, executeCommand);
   } else {
     await executeCommand();

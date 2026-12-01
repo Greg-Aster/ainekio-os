@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { apiFetch } from '../lib/client/api-config';
   import { readServerEvents } from '../lib/client/sse';
+  import { currentUserStore } from '../stores/navigation';
 
   interface StorageDevice {
     id: string;
@@ -131,19 +132,29 @@
 
   let migrationSuccess = false;
   let switchingLocation = false;
+  let resetting = false;
 
   let showChangeLocationModal = false;
   let changeLocationPath = '';
 
+  $: isGuest = $currentUserStore?.role === 'guest' || $currentUserStore?.role === 'anonymous';
+  $: effectiveEncryptionType = profileConfig?.encryptionType && profileConfig.encryptionType !== 'none'
+    ? profileConfig.encryptionType
+    : profileConfig?.isEncrypted
+      ? 'aes256'
+      : 'none';
+
+  $: migrationMinPasswordLength = ((encryptionType === 'aes256' || encryptionType === 'luks') && useMigrationLoginPassword) ? 6 : 8;
   $: passwordsMatch = encryptionPassword === encryptionPasswordConfirm;
-  $: passwordValid = encryptionPassword.length >= 8;
+  $: passwordValid = encryptionPassword.length >= migrationMinPasswordLength;
   $: encryptionReady = encryptionType === 'none' ||
     ((encryptionType === 'aes256' || encryptionType === 'luks') && useMigrationLoginPassword && passwordValid) ||
     (passwordValid && passwordsMatch &&
       (encryptionType === 'aes256' || encryptionType === 'luks' || (encryptionType === 'veracrypt' && veracryptStatus?.installed)));
 
+  $: encryptInPlaceMinPasswordLength = useLoginPassword ? 6 : 8;
   $: encryptInPlacePasswordsMatch = encryptInPlacePassword === encryptInPlacePasswordConfirm;
-  $: encryptInPlacePasswordValid = encryptInPlacePassword.length >= 8;
+  $: encryptInPlacePasswordValid = encryptInPlacePassword.length >= encryptInPlaceMinPasswordLength;
   $: encryptInPlaceReady = useLoginPassword
     ? encryptInPlacePasswordValid
     : (encryptInPlacePasswordValid && encryptInPlacePasswordsMatch);
@@ -155,7 +166,11 @@
   }
 
   onMount(() => {
-    void Promise.all([loadProfileConfig(), loadDevices(), checkVeraCryptStatus()]);
+    if ($currentUserStore?.role === 'guest' || $currentUserStore?.role === 'anonymous') {
+      loading = false;
+    } else {
+      void Promise.all([loadProfileConfig(), loadDevices(), checkVeraCryptStatus()]);
+    }
     return () => { disposed = true; };
   });
 
@@ -290,12 +305,27 @@
     progress?: MigrationProgress;
     result?: { success: boolean; filesProcessed: number; error?: string };
     error?: string;
+    details?: string[] | string;
+  }
+
+  function formatApiError(
+    data: { error?: string; details?: string[] | string } | null | undefined,
+    fallback: string,
+  ): string {
+    const detailsText = Array.isArray(data?.details)
+      ? data.details.filter(Boolean).join('; ')
+      : typeof data?.details === 'string' && data.details.trim()
+        ? data.details.trim()
+        : '';
+    if (data?.error && detailsText) return `${data.error}: ${detailsText}`;
+    if (detailsText) return detailsText;
+    return data?.error || fallback;
   }
 
   async function readOperation(response: Response, receive: (data: OperationData) => Promise<void> | void) {
     if (!response.ok) {
       const data = await response.json();
-      throw new Error(data.error || `Request failed (${response.status})`);
+      throw new Error(formatApiError(data, `Request failed (${response.status})`));
     }
     for await (const event of readServerEvents(response)) {
       let data: OperationData;
@@ -366,24 +396,30 @@
   }
 
   async function resetToDefault() {
+    if (resetting) return;
     if (!confirm('Reset profile location to default? This will only update the configuration, not move any files.')) {
       return;
     }
+    resetting = true;
+    error = '';
+    success = '';
     try {
       const response = await apiFetch('/api/profile-path', { method: 'DELETE' });
       const data = await response.json();
-      if (data.success) {
+      if (response.ok && data.success) {
         success = 'Profile location reset to default';
         await loadProfileConfig();
         showCustomPath = false;
         customPath = '';
         validation = null;
       } else {
-        error = data.error || 'Failed to reset profile location';
+        error = formatApiError(data, 'Failed to reset profile location');
       }
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to reset profile location';
       console.error(err);
+    } finally {
+      resetting = false;
     }
   }
 
@@ -484,14 +520,14 @@
         body: JSON.stringify({ path: targetPath, type: 'external' }),
       });
       const data = await response.json();
-      if (data.success) {
+      if (response.ok && data.success) {
         success = `Switched to ${targetPath}`;
         migrationSuccess = false;
         showMigrationModal = false;
         showChangeLocationModal = false;
         await loadProfileConfig();
       } else {
-        error = data.error || 'Failed to switch location';
+        error = formatApiError(data, 'Failed to switch location');
       }
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to switch location';
@@ -539,7 +575,14 @@
     <p class="text-gray-500 dark:text-gray-400">Configure where your profile data is stored</p>
   </div>
 
-  {#if loading}
+  {#if isGuest}
+    <div role="status" class="panel bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800">
+      <h2 class="text-xl font-semibold text-blue-900 dark:text-blue-200 mb-2">Guest Session (Read-Only)</h2>
+      <p class="text-sm text-blue-800 dark:text-blue-300 m-0">
+        Profile storage locations, host storage devices, migration, and encryption controls are unavailable for guest accounts.
+      </p>
+    </div>
+  {:else if loading}
     <div class="flex flex-col items-center justify-center py-16">
       <div class="spinner"></div>
       <p class="mt-4 text-gray-500 dark:text-gray-400 italic">Loading profile configuration...</p>
@@ -638,23 +681,31 @@
           <div class="mt-6 p-4 bg-gradient-to-br from-gray-50 to-gray-100 dark:from-gray-900 dark:to-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl">
             <h3 class="text-base font-semibold text-gray-900 dark:text-gray-100 mb-4">🔐 Encryption Status</h3>
             <div class="flex flex-col gap-3">
-              {#if profileConfig.isEncrypted}
+              {#if effectiveEncryptionType !== 'none'}
                 <div class="inline-flex items-center gap-2 px-4 py-2 rounded-full font-medium w-fit bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-300">
                   <span class="text-xl">🔒</span>
-                  <span class="text-sm">Encrypted ({profileConfig.encryptionType === 'veracrypt' ? 'VeraCrypt' : profileConfig.encryptionType === 'luks' ? 'LUKS' : 'AES-256'})</span>
+                  <span class="text-sm">
+                    {#if effectiveEncryptionType === 'veracrypt'}
+                      Volume Encrypted (VeraCrypt)
+                    {:else if effectiveEncryptionType === 'luks'}
+                      Volume Encrypted (LUKS)
+                    {:else}
+                      Encrypted (AES-256)
+                    {/if}
+                  </span>
                 </div>
                 <p class="text-sm text-gray-600 dark:text-gray-400">
                   Your profile data is protected with encryption.
-                  {#if profileConfig.encryptionType === 'aes256'}
+                  {#if effectiveEncryptionType === 'aes256'}
                     Individual files are encrypted with AES-256-GCM.
-                  {:else if profileConfig.encryptionType === 'luks'}
+                  {:else if effectiveEncryptionType === 'luks'}
                     Data is stored in an encrypted LUKS volume (Linux native).
                   {:else}
                     Data is stored in an encrypted VeraCrypt container.
                   {/if}
                 </p>
-                {#if profileConfig.encryptionType === 'aes256'}
-                  <button class="btn-secondary btn-sm w-fit" on:click={() => { decryptInPlaceProgress = []; showDecryptModal = true; }} disabled={decryptingInPlace}>
+                {#if effectiveEncryptionType === 'aes256'}
+                  <button class="btn-secondary btn-sm w-fit" on:click={() => { error = ''; decryptInPlaceProgress = []; showDecryptModal = true; }} disabled={decryptingInPlace}>
                     🔓 Decrypt Profile
                   </button>
                 {/if}
@@ -666,7 +717,7 @@
                 <p class="text-sm text-gray-600 dark:text-gray-400">
                   Your profile data is stored as plain files. Consider encrypting for better security, especially if using external storage.
                 </p>
-                <button class="btn-primary btn-sm w-fit" on:click={() => { encryptInPlaceProgress = []; showEncryptModal = true; }} disabled={encryptingInPlace}>
+                <button class="btn-primary btn-sm w-fit" on:click={() => { error = ''; encryptInPlaceProgress = []; showEncryptModal = true; }} disabled={encryptingInPlace}>
                   🔒 Encrypt Profile
                 </button>
               {/if}
@@ -674,12 +725,12 @@
           </div>
 
           <div class="flex gap-3 mt-4 flex-wrap">
-            <button class="btn-secondary" on:click={() => { showChangeLocationModal = true; changeLocationPath = ''; }}>
+            <button class="btn-secondary" on:click={() => { error = ''; showChangeLocationModal = true; changeLocationPath = ''; }}>
               📂 Change Location
             </button>
             {#if profileConfig.usingCustomPath}
-              <button class="btn-secondary" on:click={resetToDefault}>
-                Reset to Default Location
+              <button class="btn-secondary" on:click={resetToDefault} disabled={resetting || migrating || switchingLocation}>
+                {resetting ? 'Resetting...' : 'Reset to Default Location'}
               </button>
             {/if}
           </div>
@@ -742,7 +793,7 @@
                       placeholder={device.suggestedPath}
                     />
                     {#if devicePaths[device.id] !== device.suggestedPath}
-                      <button class="btn-ghost btn-sm" title="Reset to default" on:click={() => resetDevicePath(device)}>↺</button>
+                      <button type="button" class="btn-ghost btn-sm" title="Reset to default" on:mousedown|preventDefault on:click={() => resetDevicePath(device)}>↺</button>
                     {/if}
                   {:else}
                     <button
@@ -903,7 +954,7 @@
               {:else}
                 <input type="password" bind:value={encryptionPassword} placeholder="Enter your login password" class="input-field" />
                 {#if encryptionPassword && !passwordValid}
-                  <span class="text-xs text-red-500">Password must be at least 8 characters</span>
+                  <span class="text-xs text-red-500">Password must be at least 6 characters</span>
                 {/if}
               {/if}
 
@@ -986,6 +1037,13 @@
     <div class="modal-content max-w-[700px]">
       <h3 class="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4">📦 Migration in Progress</h3>
 
+      {#if error}
+        <div role="alert" class="banner banner-error mb-4">
+          <span>{error}</span>
+          <button type="button" class="ml-auto text-2xl opacity-60 hover:opacity-100" on:click={() => error = ''}>×</button>
+        </div>
+      {/if}
+
       <div class="flex items-center gap-2 p-3 bg-gray-100 dark:bg-gray-800 rounded-lg mb-4">
         <span class="text-sm text-gray-500 dark:text-gray-400">Target:</span>
         <code class="flex-1 text-sm text-violet-600 dark:text-violet-400 break-all">{migrationTarget}</code>
@@ -1037,6 +1095,13 @@
     <div class="modal-content max-w-[450px]" role="dialog" aria-modal="true" tabindex="-1">
       <h3 class="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4">🔒 Encrypt Profile Data</h3>
 
+      {#if error}
+        <div role="alert" class="banner banner-error mb-4">
+          <span>{error}</span>
+          <button type="button" class="ml-auto text-2xl opacity-60 hover:opacity-100" on:click={() => error = ''}>×</button>
+        </div>
+      {/if}
+
       {#if !encryptingInPlace && encryptInPlaceProgress.length === 0}
         <div class="space-y-4">
           <p class="text-sm text-gray-600 dark:text-gray-400">
@@ -1080,7 +1145,7 @@
                 <input id="encryptInPlacePassword" type="password" bind:value={encryptInPlacePassword} placeholder="Enter your login password" class="input-field" />
               </div>
               {#if encryptInPlacePassword && !encryptInPlacePasswordValid}
-                <span class="text-xs text-red-500">Password must be at least 8 characters</span>
+                <span class="text-xs text-red-500">Password must be at least 6 characters</span>
               {/if}
               <div class="p-3 bg-green-100 dark:bg-green-900/30 border border-green-300 dark:border-green-700 rounded-lg text-sm text-green-700 dark:text-green-300">
                 <strong>✓ Convenient:</strong> Your login password will be verified and used for encryption. If you change your login password later, you'll need to decrypt and re-encrypt your data.
@@ -1133,6 +1198,13 @@
   <div class="modal-overlay">
     <div class="modal-content max-w-[450px]" role="dialog" aria-modal="true" tabindex="-1">
       <h3 class="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4">🔓 Decrypt Profile Data</h3>
+
+      {#if error}
+        <div role="alert" class="banner banner-error mb-4">
+          <span>{error}</span>
+          <button type="button" class="ml-auto text-2xl opacity-60 hover:opacity-100" on:click={() => error = ''}>×</button>
+        </div>
+      {/if}
 
       {#if !decryptingInPlace && decryptInPlaceProgress.length === 0}
         <div class="space-y-4">
@@ -1208,6 +1280,13 @@
   <div class="modal-overlay">
     <div class="modal-content max-w-[550px]" role="dialog" aria-modal="true" tabindex="-1">
       <h3 class="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-4">📂 Change Profile Location</h3>
+
+      {#if error}
+        <div role="alert" class="banner banner-error mb-4">
+          <span>{error}</span>
+          <button type="button" class="ml-auto text-2xl opacity-60 hover:opacity-100" on:click={() => error = ''}>×</button>
+        </div>
+      {/if}
 
       <div class="space-y-4">
         <p class="text-sm text-gray-600 dark:text-gray-400">

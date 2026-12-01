@@ -5,11 +5,9 @@
  * Can be run manually or scheduled via cron.
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
 import { audit } from '../audit.js';
+import { getUserContext } from '../context.js';
 import {
-  getPersonaSessionStoragePaths,
   listSessions,
   loadSession,
   removeSessionRecord,
@@ -37,18 +35,44 @@ export interface CleanupResult {
   }>;
 }
 
+const DEFAULT_CLEANUP_STATUSES: SessionStatus[] = [
+  'aborted',
+  'completed',
+  'finalized',
+  'applied',
+];
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function isGuestUsername(username: string): boolean {
+  return username.trim().toLowerCase() === 'guest';
+}
+
 /**
  * Clean up old persona interview sessions
  */
 export async function cleanupSessions(
   username: string,
-  options: CleanupOptions = {
-    maxAgeInDays: 30,
-    statuses: ['aborted', 'completed', 'finalized', 'applied'],
-    dryRun: false,
-    archiveBeforeDelete: true,
-  }
+  options: Partial<CleanupOptions> = {},
 ): Promise<CleanupResult> {
+  if (!username || !username.trim()) {
+    throw new Error('Persona session cleanup requires a username');
+  }
+  const ctx = getUserContext();
+  if (isGuestUsername(username) || (ctx && (ctx.role === 'guest' || isGuestUsername(ctx.username)))) {
+    throw new Error('Guest users cannot clean up persona interview sessions');
+  }
+  if (ctx && ctx.username !== username) {
+    throw new Error('User context mismatch');
+  }
+
+  const maxAgeInDays = options.maxAgeInDays ?? 30;
+  if (typeof maxAgeInDays !== 'number' || !Number.isFinite(maxAgeInDays) || maxAgeInDays < 0) {
+    throw new Error('Cleanup maxAgeInDays must be a non-negative finite number');
+  }
+  const statuses = options.statuses ?? DEFAULT_CLEANUP_STATUSES;
+  const dryRun = options.dryRun ?? false;
+  const archiveBeforeDelete = options.archiveBeforeDelete ?? true;
+
   const result: CleanupResult = {
     cleaned: 0,
     archived: 0,
@@ -57,95 +81,94 @@ export async function cleanupSessions(
   };
 
   try {
-    // Use the same storage category and layout as Session Manager.
-    const interviewsDir = resolvePersonaInterviewsPath(username);
+    // Fail closed on locked or read-only fallback profiles before mutating.
+    if (!dryRun) {
+      resolvePersonaInterviewsPath(username);
+    }
 
     const sessions = await listSessions(username);
     const now = Date.now();
-    const maxAgeMs = options.maxAgeInDays * 24 * 60 * 60 * 1000;
+    const maxAgeMs = maxAgeInDays * MS_PER_DAY;
 
-    // Iterate through sessions
     for (const sessionMeta of sessions) {
-      const sessionPaths = getPersonaSessionStoragePaths(interviewsDir, sessionMeta.sessionId);
-      const artifactsPath = sessionPaths.artifacts;
+      let ageDays = 0;
+      let status: string = sessionMeta.status;
 
-      if (!await loadSession(username, sessionMeta.sessionId)) {
-        result.sessions.push({
-          sessionId: sessionMeta.sessionId,
-          status: sessionMeta.status,
-          age: 0,
-          action: 'error',
-          reason: 'Session file not found',
-        });
-        result.errors++;
-        continue;
-      }
-
-      // Calculate age
-      const sessionCreatedAt = new Date(sessionMeta.createdAt).getTime();
-      const ageMs = now - sessionCreatedAt;
-      const ageDays = Math.floor(ageMs / (24 * 60 * 60 * 1000));
-
-      // Check if session should be cleaned
-      const shouldClean =
-        ageMs > maxAgeMs &&
-        (!options.statuses || options.statuses.includes(sessionMeta.status));
-
-      if (!shouldClean) {
-        result.sessions.push({
-          sessionId: sessionMeta.sessionId,
-          status: sessionMeta.status,
-          age: ageDays,
-          action: 'skipped',
-          reason: `Age: ${ageDays}d, Status: ${sessionMeta.status}`,
-        });
-        continue;
-      }
-
-      // Dry run - just report
-      if (options.dryRun) {
-        result.sessions.push({
-          sessionId: sessionMeta.sessionId,
-          status: sessionMeta.status,
-          age: ageDays,
-          action: options.archiveBeforeDelete ? 'archived' : 'cleaned',
-          reason: `Would be ${options.archiveBeforeDelete ? 'archived' : 'deleted'}`,
-        });
-        if (options.archiveBeforeDelete) {
-          result.archived++;
-        } else {
-          result.cleaned++;
-        }
-        continue;
-      }
-
-      // Archive or delete
       try {
-        if (options.archiveBeforeDelete) {
-          // Create archive directory
-          const archivePath = path.join(interviewsDir, '_archive', sessionMeta.sessionId);
-          fs.mkdirSync(archivePath, { recursive: true });
-          if (fs.existsSync(artifactsPath)) {
-            fs.renameSync(artifactsPath, path.join(archivePath, 'artifacts'));
-          }
-          await removeSessionRecord(username, sessionMeta.sessionId, true);
+        const loaded = await loadSession(username, sessionMeta.sessionId);
+        const createdTimestamp = Date.parse(sessionMeta.createdAt);
+        const validTimestamp = Number.isFinite(createdTimestamp);
+        const ageMs = validTimestamp ? now - createdTimestamp : Number.NaN;
+        ageDays = validTimestamp ? Math.floor(ageMs / MS_PER_DAY) : 0;
 
+        if (!loaded) {
           result.sessions.push({
             sessionId: sessionMeta.sessionId,
-            status: sessionMeta.status,
+            status,
+            age: ageDays,
+            action: 'error',
+            reason: 'Session file not found',
+          });
+          result.errors++;
+          continue;
+        }
+
+        status = loaded.status;
+
+        if (!validTimestamp) {
+          result.sessions.push({
+            sessionId: sessionMeta.sessionId,
+            status,
+            age: 0,
+            action: 'error',
+            reason: 'Invalid session createdAt timestamp',
+          });
+          result.errors++;
+          continue;
+        }
+
+        const shouldClean = ageMs > maxAgeMs && statuses.includes(loaded.status);
+        if (!shouldClean) {
+          result.sessions.push({
+            sessionId: sessionMeta.sessionId,
+            status,
+            age: ageDays,
+            action: 'skipped',
+            reason: `Age: ${ageDays}d, Status: ${status}`,
+          });
+          continue;
+        }
+
+        if (dryRun) {
+          result.sessions.push({
+            sessionId: sessionMeta.sessionId,
+            status,
+            age: ageDays,
+            action: archiveBeforeDelete ? 'archived' : 'cleaned',
+            reason: `Would be ${archiveBeforeDelete ? 'archived' : 'deleted'}`,
+          });
+          if (archiveBeforeDelete) {
+            result.archived++;
+          } else {
+            result.cleaned++;
+          }
+          continue;
+        }
+
+        // Delegate record + artifact archival/deletion to session-manager's storageClient-backed owner.
+        await removeSessionRecord(username, sessionMeta.sessionId, archiveBeforeDelete);
+        if (archiveBeforeDelete) {
+          result.sessions.push({
+            sessionId: sessionMeta.sessionId,
+            status,
             age: ageDays,
             action: 'archived',
           });
           result.archived++;
         } else {
-          if (fs.existsSync(artifactsPath)) {
-            fs.rmSync(artifactsPath, { recursive: true, force: true });
-          }
-          await removeSessionRecord(username, sessionMeta.sessionId, false);
-
           result.sessions.push({
             sessionId: sessionMeta.sessionId,
-            status: sessionMeta.status,
+            status,
             age: ageDays,
             action: 'cleaned',
           });
@@ -154,8 +177,8 @@ export async function cleanupSessions(
       } catch (error) {
         result.sessions.push({
           sessionId: sessionMeta.sessionId,
-          status: sessionMeta.status,
-          age: ageDays,
+          status,
+          age: Number.isFinite(ageDays) ? ageDays : 0,
           action: 'error',
           reason: (error as Error).message,
         });
@@ -163,8 +186,7 @@ export async function cleanupSessions(
       }
     }
 
-    // Audit cleanup
-    if (!options.dryRun && (result.cleaned > 0 || result.archived > 0)) {
+    if (!dryRun && (result.cleaned > 0 || result.archived > 0)) {
       audit({
         level: 'info',
         category: 'action',
@@ -174,7 +196,7 @@ export async function cleanupSessions(
           cleaned: result.cleaned,
           archived: result.archived,
           errors: result.errors,
-          maxAgeDays: options.maxAgeInDays,
+          maxAgeDays: maxAgeInDays,
         },
         actor: 'system',
       });
@@ -185,19 +207,4 @@ export async function cleanupSessions(
     console.error('[cleanup] Error during cleanup:', error);
     throw error;
   }
-}
-
-/**
- * Get cleanup preview without actually cleaning
- */
-export async function previewCleanup(
-  username: string,
-  maxAgeInDays: number = 30
-): Promise<CleanupResult> {
-  return cleanupSessions(username, {
-    maxAgeInDays,
-    statuses: ['aborted', 'completed', 'finalized', 'applied'],
-    dryRun: true,
-    archiveBeforeDelete: true,
-  });
 }

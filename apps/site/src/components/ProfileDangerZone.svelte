@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { apiFetch } from '../lib/client/api-config';
 
   interface Profile {
@@ -16,6 +16,7 @@
 
   let profiles: Profile[] = [];
   export let currentUser: CurrentUser;
+  export let refreshKey = 0;
   let loading = true;
   let error = '';
   let success = '';
@@ -26,15 +27,37 @@
   let confirmUsername = '';
   let deleting = false;
 
-  onMount(() => { void loadProfiles(); });
+  let mounted = false;
+  let disposed = false;
+  let loadRequestSeq = 0;
+  let lastReloadSignature = '';
+
+  onMount(() => {
+    mounted = true;
+  });
+
+  onDestroy(() => {
+    disposed = true;
+  });
+
+  $: reloadSignature = `${currentUser?.username ?? ''}:${currentUser?.role ?? ''}:${refreshKey}`;
+  $: if (mounted && !disposed && reloadSignature !== lastReloadSignature) {
+    lastReloadSignature = reloadSignature;
+    void loadProfiles();
+  }
 
   async function loadProfiles() {
+    const requestSeq = ++loadRequestSeq;
+    const expectedUsername = currentUser?.username;
+    const expectedRole = currentUser?.role;
     loading = true;
     error = '';
 
     try {
       const response = await apiFetch('/api/profiles/list');
       const data = await response.json();
+
+      if (disposed || requestSeq !== loadRequestSeq) return;
 
       if (response.ok && data.success) {
         // Filter out special profiles (mutant-super-intelligence)
@@ -43,9 +66,9 @@
         );
 
         // Standard users should only ever see their own account
-        if (currentUser.role === 'standard' && currentUser.username) {
+        if (expectedRole === 'standard' && expectedUsername) {
           fetchedProfiles = fetchedProfiles.filter(
-            (p) => p.username === currentUser.username
+            (p) => p.username === expectedUsername
           );
         }
 
@@ -54,9 +77,12 @@
         error = data.error || 'Failed to load profiles';
       }
     } catch (err) {
+      if (disposed || requestSeq !== loadRequestSeq) return;
       error = err instanceof Error ? err.message : 'Failed to load profiles';
     } finally {
-      loading = false;
+      if (!disposed && requestSeq === loadRequestSeq) {
+        loading = false;
+      }
     }
   }
 

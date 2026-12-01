@@ -2,7 +2,7 @@ import { DEFAULT_GRAPH_SCHEDULER, type GraphExecutionState, type SvelteFlowGraph
 
 export const nodeIds = {
   dreamer_memory_curator: 'curator-arbitrary-id',
-  daydreamer_generator: 'generator-arbitrary-id',
+  dreamer_dream_generator: 'generator-arbitrary-id',
   dreamer_dream_saver: 'saver-arbitrary-id',
   inner_dialogue_buffer: 'buffer-arbitrary-id',
 } as const;
@@ -21,8 +21,8 @@ export const graph = {
   })),
   edges: [
     { id: 'curated-memories', source: nodeIds.dreamer_memory_curator, sourceHandle: 'memories',
-      target: nodeIds.daydreamer_generator, targetHandle: 'memories' },
-    { id: 'generated-daydream', source: nodeIds.daydreamer_generator, sourceHandle: 'daydream',
+      target: nodeIds.dreamer_dream_generator, targetHandle: 'memories' },
+    { id: 'generated-daydream', source: nodeIds.dreamer_dream_generator, sourceHandle: 'dream',
       target: nodeIds.dreamer_dream_saver, targetHandle: 'dreamData' },
     { id: 'saved-inner-thought', source: nodeIds.dreamer_dream_saver, sourceHandle: 'dream',
       target: nodeIds.inner_dialogue_buffer, targetHandle: 'text' },
@@ -31,7 +31,7 @@ export const graph = {
 
 export const successfulOutputs: Record<keyof typeof nodeIds, Record<string, any>> = {
   dreamer_memory_curator: { count: 5, avgAgeDays: 12, memories: [] },
-  daydreamer_generator: { daydream: 'A grounded test daydream with enough content.' },
+  dreamer_dream_generator: { dream: 'A grounded test daydream with enough content.', daydream: 'A grounded test daydream with enough content.' },
   dreamer_dream_saver: { saved: true, eventId: 'evt-daydream', dream: 'A grounded test daydream with enough content.' },
   inner_dialogue_buffer: { saved: true, persisted: true },
 };

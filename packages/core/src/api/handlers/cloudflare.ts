@@ -7,16 +7,29 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
+import { parseTunnelEndpoint } from '../../cloudflare-exposure.js';
 
 // Dynamic imports for optional cloudflare module
 let tunnelFunctions: {
   getTunnelStatus?: () => any;
-  startTunnel?: () => boolean;
+  startTunnel?: () => Promise<boolean> | boolean;
   stopTunnel?: () => Promise<boolean>;
   isCloudflaredInstalled?: () => boolean;
+  isValidTunnelName?: (name: unknown) => boolean;
+  loadCloudflareConfig?: () => { enabled: boolean; tunnelName: string; hostname: string; autoStart: boolean };
   saveCloudflareConfig?: (config: { enabled: boolean; autoStart: boolean }) => void;
-  syncTunnelExposure?: (enabled: boolean) => any;
+  syncTunnelExposure?: (enabled?: boolean) => any;
 } = {};
+
+function requireOwnerAccess(req: UnifiedRequest): UnifiedResponse | null {
+  if (!req.user?.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
+  if (req.user.role !== 'owner') {
+    return { status: 403, error: 'Owner permission required to manage Cloudflare tunnel' };
+  }
+  return null;
+}
 
 async function ensureCloudflareModule(): Promise<boolean> {
   if (Object.keys(tunnelFunctions).length > 0) return true;
@@ -27,6 +40,8 @@ async function ensureCloudflareModule(): Promise<boolean> {
       startTunnel: cloudflareModule.startTunnel,
       stopTunnel: cloudflareModule.stopTunnel,
       isCloudflaredInstalled: cloudflareModule.isCloudflaredInstalled,
+      isValidTunnelName: cloudflareModule.isValidTunnelName,
+      loadCloudflareConfig: cloudflareModule.loadCloudflareConfig,
       saveCloudflareConfig: cloudflareModule.saveCloudflareConfig,
       syncTunnelExposure: cloudflareModule.syncTunnelExposure,
     };
@@ -40,6 +55,9 @@ async function ensureCloudflareModule(): Promise<boolean> {
  * GET /api/cloudflare/status - Get Cloudflare tunnel status
  */
 export async function handleGetCloudflareStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
+  const denied = requireOwnerAccess(req);
+  if (denied) return denied;
+
   try {
     const available = await ensureCloudflareModule();
     if (!available || !tunnelFunctions.getTunnelStatus) {
@@ -59,6 +77,9 @@ export async function handleGetCloudflareStatus(req: UnifiedRequest): Promise<Un
  * POST /api/cloudflare/start - Start Cloudflare tunnel
  */
 export async function handleCloudflareStart(req: UnifiedRequest): Promise<UnifiedResponse> {
+  const denied = requireOwnerAccess(req);
+  if (denied) return denied;
+
   try {
     const available = await ensureCloudflareModule();
     if (!available) {
@@ -69,11 +90,26 @@ export async function handleCloudflareStart(req: UnifiedRequest): Promise<Unifie
       return { status: 400, error: 'cloudflared is not installed' };
     }
 
+    if (tunnelFunctions.loadCloudflareConfig) {
+      const config = tunnelFunctions.loadCloudflareConfig();
+      try {
+        parseTunnelEndpoint(config.hostname);
+      } catch (error) {
+        return {
+          status: 400,
+          error: error instanceof Error ? error.message : 'Invalid Cloudflare tunnel hostname',
+        };
+      }
+      if (tunnelFunctions.isValidTunnelName && !tunnelFunctions.isValidTunnelName(config.tunnelName)) {
+        return { status: 400, error: 'Invalid Cloudflare tunnel name' };
+      }
+    }
+
     if (!tunnelFunctions.startTunnel) {
       return { status: 501, error: 'startTunnel function not available' };
     }
 
-    const success = tunnelFunctions.startTunnel();
+    const success = await tunnelFunctions.startTunnel();
 
     if (success) {
       return successResponse({ success: true, message: 'Tunnel started successfully' });
@@ -90,6 +126,9 @@ export async function handleCloudflareStart(req: UnifiedRequest): Promise<Unifie
  * POST /api/cloudflare/stop - Stop Cloudflare tunnel
  */
 export async function handleCloudflareStop(req: UnifiedRequest): Promise<UnifiedResponse> {
+  const denied = requireOwnerAccess(req);
+  if (denied) return denied;
+
   try {
     const available = await ensureCloudflareModule();
     if (!available || !tunnelFunctions.stopTunnel) {
@@ -113,6 +152,9 @@ export async function handleCloudflareStop(req: UnifiedRequest): Promise<Unified
  * POST /api/cloudflare/toggle - Toggle tunnel auto-start config
  */
 export async function handleCloudflareToggle(req: UnifiedRequest): Promise<UnifiedResponse> {
+  const denied = requireOwnerAccess(req);
+  if (denied) return denied;
+
   try {
     const { body } = req;
     const enabled = body?.enabled;
@@ -124,6 +166,21 @@ export async function handleCloudflareToggle(req: UnifiedRequest): Promise<Unifi
     const available = await ensureCloudflareModule();
     if (!available || !tunnelFunctions.saveCloudflareConfig) {
       return { status: 501, error: 'Cloudflare tunnel module not available' };
+    }
+
+    if (enabled && tunnelFunctions.loadCloudflareConfig) {
+      const config = tunnelFunctions.loadCloudflareConfig();
+      try {
+        parseTunnelEndpoint(config.hostname);
+      } catch (error) {
+        return {
+          status: 400,
+          error: error instanceof Error ? error.message : 'Invalid Cloudflare tunnel hostname',
+        };
+      }
+      if (tunnelFunctions.isValidTunnelName && !tunnelFunctions.isValidTunnelName(config.tunnelName)) {
+        return { status: 400, error: 'Invalid Cloudflare tunnel name' };
+      }
     }
 
     tunnelFunctions.saveCloudflareConfig({ enabled, autoStart: enabled });

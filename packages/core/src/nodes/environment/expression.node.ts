@@ -1,5 +1,5 @@
 import { defineNode } from '../types.js'
-import { faceExpressionSchema, expressionFeedbackSchema } from './expression.schemas.js'
+import { faceExpressionSchema } from './expression.schemas.js'
 import { environmentSendActionNode } from './send-action.node.js'
 import { createHash } from 'node:crypto'
 import { robotSpeechDeliveryProgress } from '../../tts/robot-speech.js'
@@ -40,27 +40,5 @@ export const environmentFaceExpressionNode = defineNode({
         token, ifToken: token, operation: 'set', expression: feedback.errorExpression,
         timeoutMs: feedback.errorTimeoutMs, background: false, sessionId: result.targetSessionId,
       } } : {}) }
-  },
-})
-
-export const environmentExpressionFeedbackNode = defineNode({
-  ...expressionFeedbackSchema,
-  async execute(inputs, context, properties) {
-    const external = context.environmentDisplayFeedback
-    const token = inputs.token ?? external?.token ?? createHash('sha256')
-      .update(context.graphExecution!.occurrenceId).digest('hex').slice(0, 32)
-    const failed = external?.stage === 'error' || Boolean(inputs.actionResult?.failure)
-      || ['failed', 'expired'].includes(inputs.workResult?.result?.state)
-    const operation = failed ? 'set' : external?.operation ?? properties?.operation ?? 'set'
-    if (operation === 'release' && !inputs.token && !external?.token) throw new Error('Feedback release requires its original token')
-    return { control: inputs.control, token, feedback: {
-      expression: failed ? properties?.errorExpression : properties?.expression,
-      timeoutMs: failed ? properties?.errorTimeoutMs : properties?.timeoutMs,
-      background: failed ? false : properties?.background,
-      ...(operation === 'set' && !external && !failed ? {
-        errorExpression: properties?.errorExpression, errorTimeoutMs: properties?.errorTimeoutMs,
-      } : {}),
-      ...external, ...(failed ? { ifToken: token } : {}), operation, token,
-    } }
   },
 })

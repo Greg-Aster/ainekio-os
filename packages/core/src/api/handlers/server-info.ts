@@ -1,5 +1,5 @@
 import os from 'node:os';
-import type { UnifiedResponse } from '../types.js';
+import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 
 interface NetworkInterface {
   name: string;
@@ -44,7 +44,13 @@ function getPrimaryLocalIP(): string | null {
   return external[0]?.address || null;
 }
 
-export async function handleGetServerInfo(): Promise<UnifiedResponse> {
+export async function handleGetServerInfo(req?: UnifiedRequest): Promise<UnifiedResponse> {
+  if (!req?.user?.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
+  if (req.user.role !== 'owner') {
+    return { status: 403, error: 'Owner role required' };
+  }
   try {
     const port = process.env.PORT || 4321;
     const interfaces = getNetworkInterfaces();

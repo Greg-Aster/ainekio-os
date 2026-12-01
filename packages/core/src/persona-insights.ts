@@ -2,6 +2,7 @@ import { storageClient } from './storage-client.js'
 
 export const PERSONA_INSIGHTS_VERSION = '2.0.0'
 const MAX_PERSONA_INSIGHTS_BYTES = 2 * 1024 * 1024
+const MAX_PERSONA_INSIGHTS_ENTRIES = 1000
 
 export interface PersonaInsightEntry {
   timestamp: string
@@ -87,7 +88,7 @@ function migrateLegacyInsights(value: Record<string, unknown>): PersonaInsights 
   return {
     version: PERSONA_INSIGHTS_VERSION,
     lastUpdated: typeof value.lastUpdated === 'string' ? value.lastUpdated : null,
-    entries,
+    entries: entries.slice(0, MAX_PERSONA_INSIGHTS_ENTRIES),
   }
 }
 
@@ -99,7 +100,9 @@ export function validatePersonaInsights(value: unknown): PersonaInsights {
     throw new Error(`Persona insights must use version ${PERSONA_INSIGHTS_VERSION}`)
   }
   if (!Array.isArray(value.entries)) throw new Error('Persona insights entries must be an array')
-  if (value.entries.length > 1000) throw new Error('Persona insights cannot contain more than 1000 entries')
+  if (value.entries.length > MAX_PERSONA_INSIGHTS_ENTRIES) {
+    throw new Error(`Persona insights cannot contain more than ${MAX_PERSONA_INSIGHTS_ENTRIES} entries`)
+  }
   if (value.lastUpdated !== null && typeof value.lastUpdated !== 'string') {
     throw new Error('Persona insights lastUpdated must be a string or null')
   }
@@ -134,7 +137,8 @@ export async function writePersonaInsights(username: string, value: PersonaInsig
 }
 
 export async function readPersonaInsights(username: string): Promise<PersonaInsights> {
-  const read = await storageClient.read({ ...insightsRequest(username), encoding: 'utf8' })
+  const request = insightsRequest(username)
+  const read = await storageClient.read({ ...request, encoding: 'utf8' })
   if (!read.success) {
     if (read.error?.startsWith('File not found:')) {
       return { version: PERSONA_INSIGHTS_VERSION, lastUpdated: null, entries: [] }
@@ -153,7 +157,12 @@ export async function readPersonaInsights(username: string): Promise<PersonaInsi
     throw new Error(`Cannot parse persona insights: ${(error as Error).message}`)
   }
   const validated = validatePersonaInsights(raw)
-  if (isRecord(raw) && Array.isArray(raw.insights)) await writePersonaInsights(username, validated)
+  if (isRecord(raw) && raw.version === '1.0.0' && Array.isArray(raw.insights)) {
+    const resolved = storageClient.resolvePath(request)
+    if (resolved.success && !resolved.usingFallback) {
+      await writePersonaInsights(username, validated)
+    }
+  }
   return validated
 }
 
@@ -163,8 +172,8 @@ export async function appendPersonaInsights(
   maxEntries: number,
   updatedAt: string,
 ): Promise<void> {
-  if (!Number.isInteger(maxEntries) || maxEntries < 1 || maxEntries > 1000) {
-    throw new Error('Persona insights maximum entry count must be an integer between 1 and 1000')
+  if (!Number.isInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_PERSONA_INSIGHTS_ENTRIES) {
+    throw new Error(`Persona insights maximum entry count must be an integer between 1 and ${MAX_PERSONA_INSIGHTS_ENTRIES}`)
   }
   const current = await readPersonaInsights(username)
   const sessionIds = new Set(entries.map(entry => entry.sessionId))

@@ -68,13 +68,22 @@
     return `${days}d ago`;
   }
 
+  async function parseJsonResponse(response: Response): Promise<any> {
+    const contentType = response.headers?.get?.('content-type') || '';
+    if (contentType && !contentType.includes('application/json') && !contentType.includes('+json')) {
+      return null;
+    }
+    return response.json().catch(() => null);
+  }
+
   async function loadVoiceStatus() {
     voiceRead?.abort();
     const controller = voiceRead = new AbortController();
     try {
       const response = await apiFetch('/api/voice-status', { signal: controller.signal });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error);
+      const data = await parseJsonResponse(response);
+      if (!response.ok) throw new Error(data?.error || `Voice status request failed (${response.status})`);
+      if (!data || typeof data !== 'object') throw new Error('Invalid voice status response');
       if (controller.signal.aborted) return;
       voiceStatus = data;
       voiceCheckedAt = Date.now();

@@ -4,9 +4,15 @@ import type { UnifiedHandler, UnifiedRequest } from '../types.js';
 import {
   badRequestResponse,
   errorResponse,
+  forbiddenResponse,
   streamResponse,
   successResponse,
+  unauthorizedResponse,
 } from '../types.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { isProfileLockedError } from '../../profile-sync.js';
+import { validateSession } from '../../sessions.js';
+import { storageClient } from '../../storage-client.js';
 import {
   claimNextTTS,
   getTTSNotificationPath,
@@ -50,11 +56,48 @@ function data(type: string, payload: Record<string, unknown>): string {
   return `data: ${JSON.stringify({ type, ...payload })}\n\n`;
 }
 
+function getProfileLockReason(username: string): string | null {
+  const status = storageClient.status(username);
+  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
+    return status.error;
+  }
+  const resolved = storageClient.resolveProfileRoot(username);
+  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
+    return resolved.error;
+  }
+  if (resolved.success && resolved.profileRoot && isProfileEncrypted(resolved.profileRoot) && !isProfileUnlocked(resolved.profileRoot)) {
+    return 'Profile is locked. Please unlock with your encryption password.';
+  }
+  return null;
+}
+
+function validateQueueRequestAccess(req: UnifiedRequest) {
+  if (!req?.user?.isAuthenticated) {
+    return unauthorizedResponse('Authentication required');
+  }
+  if (req.user.role === 'guest') {
+    return forbiddenResponse('Guest sessions cannot access persistent TTS queue');
+  }
+  const sessionId = req.sessionId || req.user.sessionId;
+  if (sessionId && !validateSession(sessionId)) {
+    return unauthorizedResponse('Session expired or revoked');
+  }
+  const lockReason = getProfileLockReason(req.user.username);
+  if (lockReason) {
+    return errorResponse(lockReason, 423);
+  }
+  return null;
+}
+
 async function* ttsQueueEvents(
   req: UnifiedRequest,
   consumerId: string,
+  heartbeatIntervalMs = HEARTBEAT_MS,
 ): AsyncIterable<string> {
+  if (req.signal?.aborted) return;
+
   const username = req.user.username;
+  const sessionId = req.sessionId || req.user.sessionId;
   const notifyPath = getTTSNotificationPath(username);
   const notifyDir = path.dirname(notifyPath);
   const notifyFilename = path.basename(notifyPath);
@@ -68,7 +111,7 @@ async function* ttsQueueEvents(
   let closed = false;
   let registered = false;
   let unregister = (): void => {};
-  let observedInterruptionRevision = getTTSQueueState(username).interruptionRevision;
+  let observedInterruptionRevision = 0;
   let preparedItems = '';
 
   const push = (chunk: string): void => {
@@ -93,13 +136,34 @@ async function* ttsQueueEvents(
     if (closed) return;
     closed = true;
     clearTimers();
-    watcher?.close();
+    try {
+      watcher?.close();
+    } catch {
+      // Always finish stream teardown even if watcher close throws.
+    }
     watcher = null;
     unregister();
     if (wake) {
       wake();
       wake = null;
     }
+  };
+
+  const onAbort = (): void => {
+    chunks.length = 0;
+    close();
+  };
+
+  const closeWithError = (error: string): void => {
+    push(data('error', { error }));
+    close();
+  };
+
+  const checkStreamAccess = (): string | null => {
+    if (sessionId && !validateSession(sessionId)) {
+      return 'Session expired or revoked';
+    }
+    return getProfileLockReason(username);
   };
 
   const isActiveOwner = (): boolean => (
@@ -117,6 +181,11 @@ async function* ttsQueueEvents(
 
   checkQueue = (): void => {
     if (closed || !isActiveOwner()) return;
+    const denial = checkStreamAccess();
+    if (denial) {
+      closeWithError(denial);
+      return;
+    }
     try {
       const state = getTTSQueueState(username);
       if (state.interruptionRevision > observedInterruptionRevision) {
@@ -141,6 +210,10 @@ async function* ttsQueueEvents(
       }
       scheduleQueueCheck(claim.nextCheckAt);
     } catch (error) {
+      if (isProfileLockedError(error)) {
+        closeWithError((error as Error).message);
+        return;
+      }
       console.error('[tts-queue-stream] Failed to claim queued speech:', error);
       push(data('error', { error: 'Failed to claim queued speech' }));
       scheduleQueueCheck(Date.now() + 1_000);
@@ -148,17 +221,29 @@ async function* ttsQueueEvents(
   };
 
   const scheduleHeartbeat = (): void => {
-    if (closed) return;
+    if (closed || heartbeatIntervalMs <= 0) return;
     heartbeatTimer = setTimeout(() => {
+      if (closed) return;
+      const denial = checkStreamAccess();
+      if (denial) {
+        closeWithError(denial);
+        return;
+      }
       push(data('heartbeat', { timestamp: Date.now() }));
       scheduleHeartbeat();
-    }, HEARTBEAT_MS);
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref?.();
   };
 
   const connection: QueueStreamConnection = {
     key: streamKey,
     activate: () => {
       if (closed) return;
+      const denial = checkStreamAccess();
+      if (denial) {
+        closeWithError(denial);
+        return;
+      }
       push(data('owner', { consumerId }));
       checkQueue();
     },
@@ -178,60 +263,88 @@ async function* ttsQueueEvents(
     if (wasActiveOwner) remaining.at(-1)?.activate();
   };
 
-  req.signal?.addEventListener('abort', close, { once: true });
-  const connections = queueStreamConnections.get(username) ?? [];
-  connections.push(connection);
-  queueStreamConnections.set(username, connections);
-  registered = true;
-
+  req.signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    fs.mkdirSync(notifyDir, { recursive: true });
-    watcher = fs.watch(notifyDir, (_eventType, filename) => {
-      if (filename !== notifyFilename || !isActiveOwner()) return;
-      if (!debounceTimer) debounceTimer = setImmediate(() => {
-        debounceTimer = null;
-        checkQueue();
-      });
-    });
-    watcher.on('error', (error) => {
-      console.error('[tts-queue-stream] Watcher error:', error);
-      push(data('error', { error: 'TTS queue watcher failed' }));
-    });
+    if (req.signal?.aborted) return;
 
-    push(data('connected', {
-      username,
-      consumerId,
-      leaseDurationMs: TTS_DELIVERY_LEASE_MS,
-      active: isActiveOwner(),
-      generation: getTTSQueueState(username).generation,
-    }));
-    scheduleHeartbeat();
-    checkQueue();
+    const initialDenial = checkStreamAccess();
+    if (initialDenial) {
+      closeWithError(initialDenial);
+    } else {
+      observedInterruptionRevision = getTTSQueueState(username).interruptionRevision;
 
-    while (!closed) {
-      while (chunks.length > 0) yield chunks.shift()!;
-      if (closed) break;
-      await new Promise<void>((resolve) => {
-        wake = resolve;
+      const connections = queueStreamConnections.get(username) ?? [];
+      connections.push(connection);
+      queueStreamConnections.set(username, connections);
+      registered = true;
+
+      fs.mkdirSync(notifyDir, { recursive: true });
+      watcher = fs.watch(notifyDir, (_eventType, filename) => {
+        if (closed) return;
+        const changedName = filename === null || filename === undefined
+          ? null
+          : typeof filename === 'string'
+            ? filename
+            : String(filename);
+        if ((changedName !== null && changedName !== notifyFilename) || !isActiveOwner()) return;
+        if (!debounceTimer) debounceTimer = setImmediate(() => {
+          debounceTimer = null;
+          checkQueue();
+        });
       });
+      watcher.on('error', (error) => {
+        console.error('[tts-queue-stream] Watcher error:', error);
+        push(data('error', { error: 'TTS queue watcher failed' }));
+      });
+
+      push(data('connected', {
+        username,
+        consumerId,
+        leaseDurationMs: TTS_DELIVERY_LEASE_MS,
+        active: isActiveOwner(),
+        generation: getTTSQueueState(username).generation,
+      }));
+      scheduleHeartbeat();
+      checkQueue();
+    }
+
+    while (!closed || chunks.length > 0) {
+      while (chunks.length > 0) {
+        if (req.signal?.aborted) return;
+        yield chunks.shift()!;
+      }
+      if (!closed) {
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
     }
   } finally {
-    req.signal?.removeEventListener('abort', close);
+    req.signal?.removeEventListener('abort', onAbort);
     close();
   }
 }
 
 export const handleTtsQueueStream: UnifiedHandler = async (req) => {
-  if (!req.user.isAuthenticated) return errorResponse('Authentication required', 401);
+  const denial = validateQueueRequestAccess(req);
+  if (denial) return denial;
   const consumerId = req.query?.consumerId?.trim() ?? '';
   if (!VALID_CONSUMER_ID.test(consumerId)) {
     return badRequestResponse('A valid TTS queue consumerId is required');
   }
-  return streamResponse(ttsQueueEvents(req, consumerId));
+  const response = streamResponse(ttsQueueEvents(req, consumerId));
+  return {
+    ...response,
+    headers: {
+      ...response.headers,
+      'X-Accel-Buffering': 'no',
+    },
+  };
 };
 
 export const handleTtsQueueDelivery: UnifiedHandler = async (req) => {
-  if (!req.user.isAuthenticated) return errorResponse('Authentication required', 401);
+  const denial = validateQueueRequestAccess(req);
+  if (denial) return denial;
   const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId.trim() : '';
   const leaseToken = typeof req.body?.leaseToken === 'string' ? req.body.leaseToken.trim() : '';
   const action = req.body?.action as TTSDeliveryAction | undefined;
@@ -255,13 +368,17 @@ export const handleTtsQueueDelivery: UnifiedHandler = async (req) => {
 };
 
 export const handleTtsQueueInterrupt: UnifiedHandler = async (req) => {
-  if (!req.user.isAuthenticated) return errorResponse('Authentication required', 401);
+  const denial = validateQueueRequestAccess(req);
+  if (denial) return denial;
   const reason = req.body?.reason as TTSInterruptionReason | undefined;
   if (!reason || !INTERRUPTION_REASONS.has(reason)) {
     return badRequestResponse('A valid TTS interruption reason is required');
   }
 
-  const result = interruptTTSQueue(req.user.username, reason);
+  const advanceGeneration = reason === 'speech-disabled'
+    || reason === 'manual-stop'
+    || reason === 'barge-in';
+  const result = interruptTTSQueue(req.user.username, reason, { advanceGeneration });
   if (!result) return errorResponse('TTS interruption requires an authenticated profile', 400);
   return successResponse(result);
 };

@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { test } from 'node:test'
-import { createRobotBufferMessage } from './robot-buffer.node.js'
+import { setAuditEnabled } from '../../audit.js'
+import { loadBufferForUser } from '../../conversation-buffer.js'
+import { registerProfileStorageConfigGetter, systemPaths } from '../../path-builder.js'
+import { createRobotBufferMessage, RobotBufferNode } from './robot-buffer.node.js'
+
+setAuditEnabled(false)
 
 test('receipts identify display feedback separately from motion commands', () => {
   for (const [action, label] of [
@@ -21,4 +29,67 @@ test('receipts identify display feedback separately from motion commands', () =>
 test('unidentified receipts do not invent an action identity', () => {
   assert.equal(createRobotBufferMessage({ direction: 'inbound', status: 'completed', message: 'done' }).content,
     'Robot action completed: done')
+})
+
+test('RobotBufferNode rejects anonymous, propagates identity/timestamp, and returns admitted entries', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-robot-buffer-node-'))
+  const username = `robot-buf-${process.pid}-${Date.now()}`
+  const prevRun = systemPaths.run
+  systemPaths.run = path.join(root, 'run')
+  registerProfileStorageConfigGetter(candidate => candidate === username ? { path: root, type: 'internal' } : undefined)
+  t.after(() => {
+    systemPaths.run = prevRun
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const anon = await RobotBufferNode.execute(
+    { bridgeRecord: { direction: 'outbound', status: 'sent', message: 'ignored' } },
+    { username: 'anonymous' },
+    {},
+  )
+  assert.equal(anon.persisted, false)
+  assert.equal(anon.skipped, true)
+  assert.deepEqual(anon.entries, [])
+
+  const rawUuid = await RobotBufferNode.execute(
+    { bridgeRecord: { direction: 'outbound', status: 'sent', message: 'ignored' } },
+    { userId: '00000000-0000-4000-8000-000000000099' },
+    {},
+  )
+  assert.equal(rawUuid.persisted, false)
+  assert.equal(rawUuid.skipped, true)
+
+  const feedbackTimestamp = '2026-10-20T12:34:56.000Z'
+  const inbound = await RobotBufferNode.execute(
+    {
+      bridgeRecord: {
+        direction: 'inbound',
+        status: 'completed',
+        message: 'moved',
+        feedback: { id: 'fb-123', timestamp: feedbackTimestamp, type: 'completed' },
+      },
+    },
+    { username, idempotencyKey: 'fallback-key', memoryTimestamp: '2026-10-20T00:00:00.000Z' },
+    {},
+  )
+  assert.equal(inbound.persisted, true)
+  assert.equal(inbound.entries.length, 1)
+  assert.equal(inbound.entries[0].meta.idempotencyKey, 'environment-feedback:fb-123')
+  assert.equal(inbound.entries[0].timestamp, Date.parse(feedbackTimestamp))
+
+  const outboundTimestamp = '2026-10-21T01:02:03.000Z'
+  const outbound = await RobotBufferNode.execute(
+    { bridgeRecord: { direction: 'outbound', status: 'sent', message: 'wave' } },
+    { username, idempotencyKey: 'robot-ctx-key', memoryTimestamp: outboundTimestamp },
+    {},
+  )
+  assert.equal(outbound.persisted, true)
+  assert.equal(outbound.entries.length, 1)
+  assert.equal(outbound.entries[0].meta.idempotencyKey, 'robot-ctx-key')
+  assert.equal(outbound.entries[0].timestamp, Date.parse(outboundTimestamp))
+
+  const persisted = loadBufferForUser(username, 'robot').messages
+  assert.equal(persisted.length, 2)
+  assert.equal(persisted[0].meta.idempotencyKey, 'environment-feedback:fb-123')
+  assert.equal(persisted[1].meta.idempotencyKey, 'robot-ctx-key')
 })

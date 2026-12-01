@@ -4,12 +4,33 @@
  * Conversation Buffer admission, also reused by User Input save options.
  */
 
+import { getUserContext } from '../../context.js';
 import {
   getBufferPathForUser,
   admitBufferEntry,
+  resolveBufferUsername,
   type ConversationMessage,
 } from '../../conversation-buffer.js';
+import { getUser } from '../../users.js';
 import { defineNode, type NodeExecutor } from '../types.js';
+
+function resolveNodeBufferUsername(context: Record<string, any>): string {
+  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
+  if (fromContext) {
+    if (fromContext === 'anonymous') return 'anonymous';
+    return resolveBufferUsername(fromContext);
+  }
+  const fromAls = getUserContext()?.username?.trim() || '';
+  if (fromAls && fromAls !== 'anonymous') {
+    return resolveBufferUsername(fromAls);
+  }
+  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+  if (userId) {
+    const resolved = getUser(userId)?.username?.trim() || '';
+    if (resolved) return resolved;
+  }
+  return '';
+}
 
 function entryTimestamp(entry: Record<string, any>, context: Record<string, any>): number {
   const candidate = entry.timestamp ?? context.memoryTimestamp;
@@ -27,9 +48,18 @@ function normalizeEntryIdentity(
 ): ConversationMessage {
   const meta = entry.meta && typeof entry.meta === 'object' ? { ...entry.meta } : {};
   const explicitKey = typeof meta.idempotencyKey === 'string' ? meta.idempotencyKey.trim() : '';
-  const executionKey = context.graphExecution?.occurrenceId
-    || (typeof context.idempotencyKey === 'string' ? context.idempotencyKey.trim() : '');
-  const idempotencyKey = explicitKey || (executionKey ? `${executionKey}:${entry.role}` : '');
+  const callerKey = typeof context.idempotencyKey === 'string' ? context.idempotencyKey.trim() : '';
+  const executionKey = typeof context.graphExecution?.occurrenceId === 'string'
+    ? context.graphExecution.occurrenceId.trim()
+    : '';
+  const baseKey = callerKey || executionKey;
+  const turnIndex = typeof context._pendingTurnIndex === 'number' && Number.isInteger(context._pendingTurnIndex)
+    ? context._pendingTurnIndex
+    : undefined;
+  const idempotencyKey = explicitKey
+    || (baseKey
+      ? (turnIndex !== undefined ? `${baseKey}:${entry.role}:${turnIndex}` : `${baseKey}:${entry.role}`)
+      : '');
   return {
     ...entry,
     content: entry.content,
@@ -75,16 +105,20 @@ function taskLifecycleMetadata(value: unknown): Record<string, unknown> | null {
 export function prepareConversationEntries(inputs: Record<string, any>, context: Record<string, any>): ConversationMessage[] {
   const pending = context.pendingInstructionTurns as Array<Record<string, any>> | undefined;
   if (pending?.length && (inputs.userMessage || inputs.entry?.role === 'user')) {
-    return pending.flatMap(turn => prepareConversationEntries(
+    return pending.flatMap((turn, index) => prepareConversationEntries(
       { userMessage: turn.userMessage, entry: turn.userMessageEntry },
-      { ...context, ...turn, pendingInstructionTurns: undefined },
+      { ...context, ...turn, pendingInstructionTurns: undefined, _pendingTurnIndex: index },
     ));
   }
   const assistantResponse = assistantResponseText(inputs);
   const taskLifecycle = taskLifecycleMetadata(inputs.taskLifecycle);
   const assistantMetadata = taskLifecycleMetadata(inputs.metadata) ?? {};
   const explicitEntry = inputs.entry;
+  const userEntry = inputs.userEntry;
   const entries: ConversationMessage[] = [];
+  if (userEntry && typeof userEntry === 'object') {
+    entries.push(userEntry);
+  }
   if (explicitEntry && typeof explicitEntry === 'object') {
     entries.push({
       ...explicitEntry,
@@ -143,14 +177,12 @@ export function prepareConversationEntries(inputs: Record<string, any>, context:
 }
 
 const execute: NodeExecutor = async (inputs, context, properties) => {
-  const bufferMode = properties?.mode === 'terminal' ? 'terminal' : 'conversation';
+  const bufferMode = properties?.mode === 'terminal' || context.conversationBufferMode === 'terminal'
+    ? 'terminal'
+    : 'conversation';
   const passthrough = inputs.passthrough ?? null;
   const assistantResponse = assistantResponseText(inputs);
-  const username = typeof context.username === 'string'
-    ? context.username.trim()
-    : typeof context.userId === 'string'
-      ? context.userId.trim()
-      : '';
+  const username = resolveNodeBufferUsername(context);
 
   if (!username || username === 'anonymous') {
     return {
@@ -179,14 +211,38 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
 
   const pending = context.pendingInstructionTurns as Array<Record<string, any>> | undefined;
   if (pending?.length && (inputs.userMessage || inputs.entry?.role === 'user')) {
-    const results = [];
-    for (const turn of pending) results.push(await execute({ userMessage: turn.userMessage, entry: turn.userMessageEntry },
-      { ...context, ...turn, pendingInstructionTurns: undefined }, properties));
-    return { ...results.at(-1), entries: results.flatMap(result => result.entries), passthrough };
+    const results: Record<string, any>[] = [];
+    for (let index = 0; index < pending.length; index += 1) {
+      const turn = pending[index];
+      results.push(await execute(
+        { userMessage: turn.userMessage, entry: turn.userMessageEntry },
+        { ...context, ...turn, pendingInstructionTurns: undefined, _pendingTurnIndex: index },
+        properties,
+      ));
+    }
+    const allEntries = results.flatMap(result => Array.isArray(result.entries) ? result.entries : []);
+    return {
+      ...results.at(-1),
+      persisted: allEntries.length > 0,
+      skipped: allEntries.length === 0,
+      messageCount: allEntries.length,
+      entry: allEntries.at(-1),
+      entries: allEntries,
+      passthrough,
+    };
   }
   const admittedEntries: ConversationMessage[] = [];
-  for (const entry of prepareConversationEntries(inputs, context)) {
-    admittedEntries.push(await admitBufferEntry(username, bufferMode, entry, context.graphExecution));
+  const baseEntryIndex = typeof context._pendingTurnIndex === 'number' && Number.isInteger(context._pendingTurnIndex)
+    ? context._pendingTurnIndex
+    : 0;
+  for (const [offset, entry] of prepareConversationEntries(inputs, context).entries()) {
+    admittedEntries.push(await admitBufferEntry(
+      username,
+      bufferMode,
+      entry,
+      context.graphExecution,
+      baseEntryIndex + offset,
+    ));
   }
 
   return {
@@ -208,6 +264,7 @@ export const ConversationBufferNode = defineNode({
   category: 'output',
   inputs: [
     { name: 'entry', type: 'message', optional: true, description: 'One typed conversation entry' },
+    { name: 'userEntry', type: 'message', optional: true, description: 'Optional paired user entry persisted ahead of the assistant response' },
     { name: 'userMessage', type: 'string', optional: true, description: 'Voiced user message' },
     { name: 'response', type: 'any', optional: true, description: 'Assistant response' },
     { name: 'taskLifecycle', type: 'object', optional: true, description: 'Existing task owner lifecycle decision attached to an assistant result' },

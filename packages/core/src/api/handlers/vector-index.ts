@@ -5,26 +5,100 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse, errorResponse, unauthorizedResponse, badRequestResponse } from '../types.js';
-import { getIndexStatus } from '../../vector-index.js';
+import {
+  successResponse,
+  errorResponse,
+  unauthorizedResponse,
+  forbiddenResponse,
+  badRequestResponse,
+} from '../types.js';
+import { getIndexStatus, type MemoryIndexStatus } from '../../vector-index.js';
 import { submitMemoryIndexRefresh } from '../../queue/index.js';
 import { getSecurityPolicy } from '../../security-policy.js';
 import { audit } from '../../audit.js';
+import { storageClient } from '../../storage-client.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { assertProfileMemoryAvailable } from '../../locks.js';
+import { isProfileLockedError } from '../../profile-sync.js';
+
+function isLockedError(error: unknown): boolean {
+  return isProfileLockedError(error)
+    || (error instanceof Error && /encryption key is unavailable|while the profile is locked/i.test(error.message));
+}
+
+function isLockedMessage(message?: string): boolean {
+  return Boolean(message && isLockedError(new Error(message)));
+}
+
+function checkProfileIndexReadiness(
+  username: string,
+  options: { forWrite: boolean },
+): UnifiedResponse | null {
+  const profileRootResult = storageClient.resolveProfileRoot(username);
+  if (!profileRootResult.success || !profileRootResult.profileRoot) {
+    const msg = profileRootResult.error || 'Profile storage is unavailable';
+    return errorResponse(msg, isLockedMessage(msg) ? 423 : 500);
+  }
+
+  if (options.forWrite && profileRootResult.usingFallback) {
+    return errorResponse(
+      `Write blocked: profile is in read-only fallback mode (${profileRootResult.error || 'primary storage unavailable'})`,
+      409,
+    );
+  }
+
+  const storageStatus = storageClient.status(username);
+  if (!storageStatus.available && !profileRootResult.usingFallback) {
+    const msg = storageStatus.error || 'Profile is locked. Please unlock with your encryption password.';
+    return errorResponse(msg, isLockedMessage(msg) ? 423 : 500);
+  }
+
+  if (isProfileEncrypted(profileRootResult.profileRoot) && !isProfileUnlocked(profileRootResult.profileRoot)) {
+    return errorResponse('Profile is locked. Please unlock with your encryption password.', 423);
+  }
+
+  if (options.forWrite) {
+    try {
+      assertProfileMemoryAvailable(username);
+    } catch (error) {
+      return errorResponse((error as Error).message, 409);
+    }
+  }
+
+  return null;
+}
 
 /**
  * GET /api/index - Get index status
  */
 export async function handleGetIndex(req: UnifiedRequest): Promise<UnifiedResponse> {
-  // Require authentication to access index info
-  const policy = getSecurityPolicy({ username: req.user.username });
-  if (!policy.canReadMemory) {
+  if (!req.user.isAuthenticated) {
     return unauthorizedResponse('Authentication required to access index');
   }
 
+  if (req.user.role === 'guest') {
+    return forbiddenResponse('Guest sessions cannot access memory index');
+  }
+
   try {
-    const status = await getIndexStatus(undefined, req.user.username);
+    const readinessError = checkProfileIndexReadiness(req.user.username, { forWrite: false });
+    if (readinessError) return readinessError;
+
+    const policy = getSecurityPolicy({
+      username: req.user.username,
+      userId: req.user.userId,
+      role: req.user.role,
+    });
+    if (!policy.canReadMemory) {
+      return forbiddenResponse('Insufficient permissions to access index');
+    }
+
+    const status = getIndexStatus(undefined, req.user.username);
     return successResponse(status);
   } catch (error) {
+    if (isLockedError(error)) {
+      return errorResponse((error as Error).message, 423);
+    }
     console.error('[api/index] GET error:', error);
     return errorResponse((error as Error).message, 500);
   }
@@ -34,10 +108,12 @@ export async function handleGetIndex(req: UnifiedRequest): Promise<UnifiedRespon
  * POST /api/index - Build or rebuild index
  */
 export async function handleBuildIndex(req: UnifiedRequest): Promise<UnifiedResponse> {
-  // Require authentication to build index
-  const policy = getSecurityPolicy({ username: req.user.username });
-  if (!policy.canWriteMemory) {
+  if (!req.user.isAuthenticated) {
     return unauthorizedResponse('Authentication required to build index');
+  }
+
+  if (req.user.role === 'guest') {
+    return forbiddenResponse('Guest sessions cannot build memory index');
   }
 
   const { action } = req.body || {};
@@ -47,13 +123,31 @@ export async function handleBuildIndex(req: UnifiedRequest): Promise<UnifiedResp
   }
 
   try {
+    const readinessError = checkProfileIndexReadiness(req.user.username, { forWrite: true });
+    if (readinessError) return readinessError;
+
+    const policy = getSecurityPolicy({
+      username: req.user.username,
+      userId: req.user.userId,
+      role: req.user.role,
+    });
+    if (!policy.canWriteMemory) {
+      return forbiddenResponse('Insufficient permissions to build index');
+    }
+
     const task = await submitMemoryIndexRefresh({
       username: req.user.username,
       source: 'user',
       force: true,
       metadata: { producer: 'api-index-build' },
     });
-    const status = getIndexStatus(undefined, req.user.username);
+
+    let status: MemoryIndexStatus | null = null;
+    try {
+      status = getIndexStatus(undefined, req.user.username);
+    } catch (statusError) {
+      console.warn('[api/index] Post-enqueue getIndexStatus failed:', statusError);
+    }
 
     audit({
       level: 'info',
@@ -61,7 +155,7 @@ export async function handleBuildIndex(req: UnifiedRequest): Promise<UnifiedResp
       event: 'index_build_queued',
       details: {
         taskId: task.id,
-        currentItems: status.exists ? status.items : 0,
+        currentItems: status?.exists ? status.items : 0,
       },
       actor: req.user.username,
     });
@@ -74,6 +168,13 @@ export async function handleBuildIndex(req: UnifiedRequest): Promise<UnifiedResp
       status,
     }, 202);
   } catch (error) {
+    if (isLockedError(error)) {
+      return errorResponse((error as Error).message, 423);
+    }
+    if (error instanceof Error && /resetting its memory|read-only fallback mode/i.test(error.message)) {
+      return errorResponse(error.message, 409);
+    }
+
     console.error('[api/index] POST error:', error);
 
     audit({
@@ -86,6 +187,7 @@ export async function handleBuildIndex(req: UnifiedRequest): Promise<UnifiedResp
 
     return {
       status: 500,
+      error: (error as Error).message,
       data: {
         success: false,
         error: (error as Error).message,

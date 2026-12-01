@@ -295,3 +295,79 @@ test('acknowledged clear removes only the target projections; failed clear retai
     }
   }
 })
+
+test('durable multi-step search retains live thinkingTraceApi status across graph_waiting and clears on terminal activity', async () => {
+  const f = chatFixture()
+  const labels: string[] = []
+  let active = false
+  let stopped = 0
+  f.state.thinkingTraceApi = {
+    setActive: (v: boolean) => { active = v },
+    setStatusLabel: (label: string) => { labels.push(label) },
+    setTrace: () => {},
+    appendTrace: () => {},
+    stop: () => { active = false; stopped += 1 },
+  }
+  const bufferReader = f.streams.find(s => s.url.startsWith('/api/buffer-stream'))!
+  f.state.input = 'Can you help me find the yellow duck in the scene?'
+  await f.state.sendMessage()
+  const taskReader = f.streams.find(s => s.url.includes('/tasks/accepted-1/stream'))!
+
+  // Turn 1 suspends at waitForEvent: persona-chat emits graph_waiting with executionId, then task stream completes
+  taskReader.onmessage!({
+    data: JSON.stringify({
+      type: 'progress',
+      data: { step: 'graph_waiting', message: 'Execution saved and waiting after 1200ms', executionId: 'exec-duck-1' },
+    }),
+  })
+  taskReader.onmessage!({
+    data: JSON.stringify({ type: 'queued_task_completed', data: { taskId: 'accepted-1' } }),
+  })
+  assert.equal(stopped, 0, 'Closing Turn 1 HTTP task stream must not stop thinkingTraceApi while durable search is active')
+
+  // Unrelated session or autonomous execution must not overwrite status
+  bufferReader.onmessage!({
+    data: JSON.stringify({
+      type: 'activity',
+      activity: { executionId: 'exec-other-auto', origin: 'autonomy', active: true, message: 'Autonomous scan…' },
+    }),
+  })
+  assert.equal(labels.includes('Autonomous scan…'), false)
+
+  // Resumed durable steps update live status label and stop cleanly on completion
+  bufferReader.onmessage!({
+    data: JSON.stringify({
+      type: 'activity',
+      activity: {
+        executionId: 'exec-duck-1',
+        chatSessionId: 'original-session',
+        origin: 'human',
+        active: true,
+        message: 'Turning right 90° to scan…',
+      },
+    }),
+  })
+  bufferReader.onmessage!({
+    data: JSON.stringify({
+      type: 'activity',
+      activity: {
+        executionId: 'exec-duck-1',
+        chatSessionId: 'original-session',
+        origin: 'human',
+        active: true,
+        message: 'Processing camera image (step 2)…',
+      },
+    }),
+  })
+  assert.equal(active, true)
+  assert.deepEqual(labels.slice(-2), ['Turning right 90° to scan…', 'Processing camera image (step 2)…'])
+
+  bufferReader.onmessage!({
+    data: JSON.stringify({
+      type: 'activity',
+      activity: { executionId: 'exec-duck-1', origin: 'human', active: false, status: 'completed' },
+    }),
+  })
+  assert.equal(active, false)
+  assert.equal(stopped, 1, 'Terminal activity stops thinkingTraceApi once')
+})

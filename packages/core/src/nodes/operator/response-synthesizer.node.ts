@@ -144,8 +144,7 @@ const execute: NodeExecutor = async (inputs, context, properties = {}) => {
   // We can proceed with PRIMARY PATH even without persona - either use persona text, identity summary, or nothing (LoRA-only)
   const hasPersona = true; // Always allow PRIMARY PATH when we have context
 
-  // Check if goalInput has Claude Full Task output (Big Brother mode)
-  // In Big Brother graph, claude_full_task output goes to 'goal' input
+  // Check if goalInput has pre-synthesized Big Brother output
   if (goalInput && typeof goalInput === 'object') {
     if (goalInput.finalResponse) {
       console.log(`[ResponseSynthesizer] ✅ Found finalResponse in goal (Claude Full Task output)`);

@@ -29,7 +29,7 @@ const snapshot = manager.getSnapshot();
 assert.equal(snapshot.config.persistedRevision, snapshot.config.runtimeRevision);
 assert.deepEqual(snapshot.healthFindings, [], `trigger catalog health findings: ${snapshot.healthFindings.join(', ')}`);
 assert.equal(snapshot.triggers.some(trigger => trigger.lifecycle === 'service'), false);
-for (const child of ['robot-autonomy-controller', 'robot-status', 'robot-goal-review']) {
+for (const child of ['robot-autonomy-controller']) {
   assert.equal(
     snapshot.triggers.some(trigger => trigger.id === child),
     false,
@@ -37,14 +37,10 @@ for (const child of ['robot-autonomy-controller', 'robot-status', 'robot-goal-re
   );
   assert.equal(read.config.agents[child]?.runtimeOwner, 'robot-operator');
 }
-
-const audio = snapshot.triggers.find(trigger => trigger.id === 'audio-organizer');
-assert.ok(audio, 'Audio Organizer must remain explicitly user-runnable');
-assert.equal(audio?.type, 'manual');
-assert.equal(audio?.lifecycle, 'scheduled-work');
-assert.equal(audio?.startupPolicy, 'skip');
-assert.equal(audio?.handlerRegistered, true);
-assert.equal(audio?.sourceResolvable, true);
+for (const retired of ['robot-status', 'robot-goal-review', 'audio-organizer']) {
+  assert.equal(retired in read.config.agents, false, `${retired} is retired and must not remain in etc/agents.json`);
+  assert.equal(snapshot.triggers.some(trigger => trigger.id === retired), false);
+}
 
 const serviceConfig = JSON.parse(fs.readFileSync(path.join(systemPaths.etc, 'services.json'), 'utf8')) as {
   services: Record<string, { startOnSystemBoot?: boolean }>;

@@ -4,17 +4,22 @@
  * Handles profile path configuration
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { getDefaultProfilePath, getProfilePathsWithStatus } from '../../path-builder.js';
 import { getProfileStorageConfig, updateProfileStorage, verifyUserPassword } from '../../users.js';
 import { audit } from '../../audit.js';
 import { validateProfilePath } from '../../path-security.js';
 import { getStorageInfo } from '../../external-storage.js';
-import { estimateMigrationDuration, migrateProfile } from '../../profile-migration.js';
+import { estimateMigrationDuration, findOverlappingProfileOwner, migrateProfile } from '../../profile-migration.js';
 import { getEncryptionMeta, isProfileEncrypted } from '../../encryption.js';
 
 /** POST /api/profile-path — migrate the authenticated profile, streaming progress. */
 export async function handleMigrateProfilePath(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (!req.user.isAuthenticated) return { status: 401, error: 'Not authenticated' };
+  if (req.user.role === 'guest') return { status: 403, error: 'Guest accounts cannot migrate profile paths' };
+
   const { path: newPath, keepSource = true, overwrite = false, encryption } = req.body || {};
   if (!newPath) return { status: 400, error: 'Path is required' };
 
@@ -26,14 +31,47 @@ export async function handleMigrateProfilePath(req: UnifiedRequest): Promise<Uni
         attemptedPath: newPath, errors: validation.errors },
       actor: req.user.userId,
     });
-    return { status: 400, data: { error: 'Invalid path', details: validation.errors, warnings: validation.warnings } };
+    return { status: 400, error: 'Invalid path', data: { error: 'Invalid path', details: validation.errors, warnings: validation.warnings } };
+  }
+
+  const conflictingUser = findOverlappingProfileOwner(validation.resolvedPath, req.user.username);
+  if (conflictingUser) {
+    return { status: 403, error: 'Cannot migrate profile into storage owned by another account' };
   }
 
   const { paths } = getProfilePathsWithStatus(req.user.username);
-  if (paths.root === newPath) return { status: 400, error: 'New path is same as current path' };
+  const currentResolved = fs.existsSync(paths.root) ? fs.realpathSync(paths.root) : path.resolve(paths.root);
+  const targetResolved = path.resolve(validation.resolvedPath);
+  if (currentResolved === targetResolved) {
+    return { status: 400, error: 'New path is same as current path' };
+  }
+  if (
+    targetResolved.startsWith(currentResolved + path.sep) ||
+    currentResolved.startsWith(targetResolved + path.sep)
+  ) {
+    return { status: 400, error: 'New path cannot overlap with current profile path' };
+  }
+
+  if (
+    encryption?.containerSize !== undefined &&
+    (typeof encryption.containerSize !== 'number' ||
+      !Number.isInteger(encryption.containerSize) ||
+      encryption.containerSize <= 0)
+  ) {
+    return { status: 400, error: 'Container size must be a positive integer' };
+  }
+
   if (encryption?.useLoginPassword && ['aes256', 'luks'].includes(encryption.type)
     && !verifyUserPassword(req.user.username, encryption.password)) {
-    return { status: 401, error: 'Incorrect login password' };
+    return {
+      status: 401,
+      error: 'Incorrect login password',
+      headers: { 'X-Auth-Failure-Reason': 'invalid-password' },
+      data: {
+        code: 'INVALID_PASSWORD',
+        sessionExpired: false,
+      },
+    };
   }
 
   const options: Parameters<typeof migrateProfile>[3] = {
@@ -47,7 +85,7 @@ export async function handleMigrateProfilePath(req: UnifiedRequest): Promise<Uni
   };
   async function* progress(): AsyncIterable<string> {
     try {
-      for await (const update of migrateProfile(req.user.userId, req.user.username, newPath, options)) {
+      for await (const update of migrateProfile(req.user.userId, req.user.username, validation.resolvedPath, options)) {
         yield `data: ${JSON.stringify({ progress: update })}\n\n`;
       }
     } catch (error) {
@@ -74,6 +112,13 @@ export async function handleGetProfilePath(req: UnifiedRequest): Promise<Unified
     };
   }
 
+  if (req.user.role === 'guest') {
+    return {
+      status: 403,
+      error: 'Guest accounts cannot access profile path configuration',
+    };
+  }
+
   try {
     const { paths, resolution } = getProfilePathsWithStatus(req.user.username);
     const defaultPath = getDefaultProfilePath(req.user.username);
@@ -94,13 +139,15 @@ export async function handleGetProfilePath(req: UnifiedRequest): Promise<Unified
     const encryptionMeta = profileEncrypted ? getEncryptionMeta(paths.root) : null;
     const storageConfig = getProfileStorageConfig(req.user.username);
 
-    // Determine encryption type from metadata or storage config
-    let encryptionType: 'none' | 'aes256' | 'veracrypt' = 'none';
-    if (profileEncrypted) {
-      encryptionType = 'aes256'; // Currently only AES-256 is supported
-    } else if (storageConfig?.encryption?.type === 'veracrypt') {
-      encryptionType = 'veracrypt';
+    // Determine encryption type from storage config first, falling back to on-disk AES-256 metadata
+    let encryptionType: 'none' | 'aes256' | 'luks' | 'veracrypt' = 'none';
+    const configuredType = storageConfig?.encryption?.type;
+    if (configuredType === 'luks' || configuredType === 'veracrypt' || configuredType === 'aes256') {
+      encryptionType = configuredType;
+    } else if (profileEncrypted) {
+      encryptionType = 'aes256';
     }
+    const isEncrypted = encryptionType !== 'none';
 
     return {
       status: 200,
@@ -125,7 +172,7 @@ export async function handleGetProfilePath(req: UnifiedRequest): Promise<Unified
           : null,
         migrationEstimate,
         // Encryption status
-        isEncrypted: profileEncrypted,
+        isEncrypted,
         encryptionType,
         encryptionInfo: encryptionMeta
           ? {
@@ -158,6 +205,13 @@ export async function handleSwitchProfilePath(req: UnifiedRequest): Promise<Unif
     return {
       status: 401,
       error: 'Not authenticated',
+    };
+  }
+
+  if (req.user.role === 'guest') {
+    return {
+      status: 403,
+      error: 'Guest accounts cannot switch profile paths',
     };
   }
 
@@ -196,38 +250,59 @@ export async function handleSwitchProfilePath(req: UnifiedRequest): Promise<Unif
         status: 400,
         error: 'Invalid path',
         data: {
+          error: 'Invalid path',
           details: validation.errors,
           warnings: validation.warnings,
         },
       };
     }
 
+    const resolvedTarget = validation.resolvedPath;
+    const conflictingUser = findOverlappingProfileOwner(resolvedTarget, req.user.username);
+    if (conflictingUser) {
+      audit({
+        level: 'warn',
+        category: 'security',
+        event: 'profile_path_switch_blocked_other_user',
+        details: {
+          userId: req.user.userId,
+          username: req.user.username,
+          attemptedPath: resolvedTarget,
+          conflictingUser,
+        },
+        actor: req.user.userId,
+      });
+      return {
+        status: 403,
+        error: 'Cannot switch to a profile path owned by another account',
+      };
+    }
+
     // Check if profile data exists at the location
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const personaPath = path.join(newPath, 'persona');
-    const memoryPath = path.join(newPath, 'memory');
+    const personaPath = path.join(resolvedTarget, 'persona');
+    const memoryPath = path.join(resolvedTarget, 'memory');
 
     if (!fs.existsSync(personaPath) && !fs.existsSync(memoryPath)) {
       return {
         status: 400,
         error: 'No profile data found at this location',
         data: {
+          error: 'No profile data found at this location',
           details: ['The directory exists but does not contain profile data (persona/ or memory/ folders)'],
         },
       };
     }
 
     // Get storage info for the device
-    const storageInfo = getStorageInfo(newPath);
+    const storageInfo = getStorageInfo(resolvedTarget);
 
     // Update user's profile storage configuration
     // Check if profile is encrypted at new location
-    const profileEncrypted = isProfileEncrypted(newPath);
-    const encryptionMeta = profileEncrypted ? getEncryptionMeta(newPath) : null;
+    const profileEncrypted = isProfileEncrypted(resolvedTarget);
+    const encryptionMeta = profileEncrypted ? getEncryptionMeta(resolvedTarget) : null;
 
     const newConfig = {
-      path: newPath,
+      path: resolvedTarget,
       type: profileEncrypted ? 'encrypted' as const : type as 'internal' | 'external' | 'encrypted',
       deviceId: deviceId || storageInfo?.id,
       fallbackBehavior: fallbackBehavior as 'error' | 'readonly',
@@ -288,6 +363,13 @@ export async function handleResetProfilePath(req: UnifiedRequest): Promise<Unifi
     };
   }
 
+  if (req.user.role === 'guest') {
+    return {
+      status: 403,
+      error: 'Guest accounts cannot reset profile paths',
+    };
+  }
+
   try {
     const { resetProfileToDefault } = await import('../../profile-migration.js');
     await resetProfileToDefault(req.user.userId, req.user.username);
@@ -322,6 +404,13 @@ export async function handleValidateProfilePath(req: UnifiedRequest): Promise<Un
     };
   }
 
+  if (req.user.role === 'guest') {
+    return {
+      status: 403,
+      error: 'Guest accounts cannot validate profile paths',
+    };
+  }
+
   const { path: targetPath } = req.body as { path: string };
 
   if (!targetPath) {
@@ -333,13 +422,25 @@ export async function handleValidateProfilePath(req: UnifiedRequest): Promise<Un
 
   try {
     const validation = validateProfilePath(targetPath, { checkExists: false });
-    const storageInfo = getStorageInfo(targetPath);
+    const errors = [...validation.errors];
+    let valid = validation.valid;
+
+    if (path.isAbsolute(validation.resolvedPath)) {
+      const conflictingUser = findOverlappingProfileOwner(validation.resolvedPath, req.user.username);
+      if (conflictingUser) {
+        valid = false;
+        errors.push('Path overlaps with storage owned by another account');
+      }
+    }
+
+    const storageInfo = getStorageInfo(validation.resolvedPath);
 
     return {
       status: 200,
       data: {
-        valid: validation.valid,
-        errors: validation.errors,
+        valid,
+        resolvedPath: validation.resolvedPath,
+        errors,
         warnings: validation.warnings,
         storageInfo: storageInfo
           ? {

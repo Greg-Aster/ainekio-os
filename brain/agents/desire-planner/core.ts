@@ -1,14 +1,12 @@
 /**
  * Desire Planner Agent — Core Logic
  *
- * Generates execution plans for desires using cognitive graph workflow:
- * - Loads desires in 'planning' status
- * - Executes planning graph (LLM-based plan generation)
- * - Executes review graph (alignment + safety review)
+ * Generates and reviews execution plans for desires using one unified cognitive graph workflow:
+ * - Loads desires in 'planning' or resumable 'reviewing' status
+ * - Executes planning + combined alignment/safety review in etc/cognitive-graphs/desire-planner.json
  * - Updates desires based on review outcome
  *
  * Uses: etc/cognitive-graphs/desire-planner.json
- *       etc/cognitive-graphs/desire-reviewer.json
  *
  * MULTI-USER: Processes only logged-in users (active sessions) with isolated contexts.
  */
@@ -59,7 +57,6 @@ export interface PlannerConfig {
   enabled: boolean;
   graph: {
     planner: string;
-    reviewer: string;
   };
   processing: {
     batchSize: number;
@@ -112,8 +109,8 @@ export function parsePlannerConfig(value: unknown): PlannerConfig {
   if (typeof value.enabled !== 'boolean') {
     throw new Error('Desire Planner configuration requires boolean enabled');
   }
-  if (!isRecord(graph) || !isGraphFilename(graph.planner) || !isGraphFilename(graph.reviewer)) {
-    throw new Error('Desire Planner graph configuration requires local planner and reviewer JSON filenames');
+  if (!isRecord(graph) || !isGraphFilename(graph.planner)) {
+    throw new Error('Desire Planner graph configuration requires a local planner JSON filename');
   }
   if (!isRecord(processing)
     || !Number.isInteger(processing.batchSize) || (processing.batchSize as number) < 1) {
@@ -298,8 +295,13 @@ export interface DesireReviewGraphReceipt {
 }
 
 export function evaluateDesireReviewGraph(result: GraphExecutionState): DesireReviewGraphReceipt {
-  requireGraphNodeOutput(result, 'desire_verdict');
-  const recorder = requireGraphNodeOutput(result, 'desire_plan_review_recorder');
+  const verdict = requireGraphNodeOutput(result, 'desire_verdict');
+  const hasSeparateRecorder = [...result.nodes.values()].some(
+    node => node.definition?.type === 'desire_plan_review_recorder',
+  );
+  const recorder = hasSeparateRecorder
+    ? requireGraphNodeOutput(result, 'desire_plan_review_recorder')
+    : verdict;
   const buffer = requireGraphNodeOutput(result, 'inner_dialogue_buffer');
   const memory = requireGraphNodeOutput(result, 'inner_dialogue_saver');
   const transition = requireGraphNodeOutput(result, 'desire_plan_review_transition');
@@ -358,25 +360,11 @@ type DesireProcessingResult = {
   feasibilityResult?: DesireFeasibilityResult;
 };
 
-async function reviewPlannedDesire(
+async function handleReviewReceipt(
   desire: Desire,
-  reviewerGraph: SvelteFlowGraph,
+  reviewReceipt: DesireReviewGraphReceipt,
   username: string,
-  signal?: AbortSignal,
 ): Promise<DesireProcessingResult> {
-  const reviewContext = buildDesireReviewGraphContext(desire, username, signal);
-
-  console.log(`${LOG_PREFIX}     Executing reviewer graph...`);
-  const reviewResult = await runGraph({ graph: reviewerGraph, context: reviewContext, signal });
-
-  if (reviewResult.status !== 'completed') {
-    const error = `Reviewer graph ended with status: ${reviewResult.status}`;
-    console.error(`${LOG_PREFIX}     ${error}`);
-    return { success: false, outcome: 'failed', error };
-  }
-
-  const reviewReceipt = evaluateDesireReviewGraph(reviewResult);
-
   if (reviewReceipt.action === 'rejected') {
     console.log(`${LOG_PREFIX}     Plan rejected by review`);
     await submitSystemEvent(
@@ -403,7 +391,7 @@ async function reviewPlannedDesire(
       username,
       desireId: desire.id,
       source: 'autonomy',
-      idempotencyKey: `desire-execute:${desire.id}:plan:${desire.plan?.version || 0}`,
+      idempotencyKey: `desire-execute:${desire.id}:plan:${reviewReceipt.desire.plan?.version || desire.plan?.version || 0}`,
       metadata: { producer: 'desire-plan-auto-approval' },
     });
     return { success: true, outcome: 'approved' };
@@ -448,21 +436,41 @@ async function reviewPlannedDesire(
   return { success: true, outcome: 'needs_approval' };
 }
 
+async function reviewPlannedDesire(
+  desire: Desire,
+  plannerGraph: SvelteFlowGraph,
+  username: string,
+  signal?: AbortSignal,
+): Promise<DesireProcessingResult> {
+  const reviewContext = buildDesireReviewGraphContext(desire, username, signal);
+
+  console.log(`${LOG_PREFIX}     Executing unified plan-and-review graph (review resume)...`);
+  const reviewResult = await runGraph({ graph: plannerGraph, context: reviewContext, signal });
+
+  if (reviewResult.status !== 'completed') {
+    const error = `Reviewer graph ended with status: ${reviewResult.status}`;
+    console.error(`${LOG_PREFIX}     ${error}`);
+    return { success: false, outcome: 'failed', error };
+  }
+
+  const reviewReceipt = evaluateDesireReviewGraph(reviewResult);
+  return handleReviewReceipt(desire, reviewReceipt, username);
+}
+
 // ============================================================================
 // Desire Processing
 // ============================================================================
 
 /**
- * Process a single desire through planning and review graphs
+ * Process a single desire through the unified plan-and-review graph
  */
 async function processDesire(
   desire: Desire,
   plannerGraph: SvelteFlowGraph,
-  reviewerGraph: SvelteFlowGraph,
   username: string,
   signal?: AbortSignal,
 ): Promise<DesireProcessingResult> {
-  console.log(`${LOG_PREFIX}   Planning: ${desire.title}`);
+  console.log(`${LOG_PREFIX}   Planning & reviewing: ${desire.title}`);
 
   try {
     const agencyConfig = await loadAgencyConfig(username);
@@ -476,7 +484,7 @@ async function processDesire(
       agencyConfig.execution.feasibilityCheckEnabled,
     );
 
-    console.log(`${LOG_PREFIX}     Executing planner graph...`);
+    console.log(`${LOG_PREFIX}     Executing unified plan-and-review graph...`);
     const planResult = await runGraph({ graph: plannerGraph, context: planContext, signal });
 
     if (planResult.status !== 'completed') {
@@ -560,9 +568,10 @@ async function processDesire(
     const planReceipt = admission.receipt;
     const plan = planReceipt.plan;
 
-    console.log(`${LOG_PREFIX}     Plan generated: ${plan.steps?.length || 0} step(s)`);
+    console.log(`${LOG_PREFIX}     Plan generated and reviewed: ${plan.steps?.length || 0} step(s)`);
 
-    return await reviewPlannedDesire(planReceipt.desire, reviewerGraph, username, signal);
+    const reviewReceipt = evaluateDesireReviewGraph(planResult);
+    return await handleReviewReceipt(planReceipt.desire, reviewReceipt, username);
 
   } catch (error) {
     console.error(`${LOG_PREFIX}     Error:`, error);
@@ -701,12 +710,7 @@ export async function processPlanningDesires(
     return { planned: 0, approved: 0, needsApproval: 0, needsQuestions: 0, rejected: 0, failed: 0, errors: [] };
   }
 
-  // A resumed review does not load the planner graph or repeat feasibility and
-  // plan generation work.
-  const plannerGraph = candidateDesires.some(desire => desire.status === 'planning')
-    ? await loadGraph(plannerConfig.graph.planner)
-    : null;
-  const reviewerGraph = await loadGraph(plannerConfig.graph.reviewer);
+  const plannerGraph = await loadGraph(plannerConfig.graph.planner);
 
   let planned = 0;
   let approved = 0;
@@ -726,16 +730,14 @@ export async function processPlanningDesires(
     let result: DesireProcessingResult;
     if (isReviewResumeCandidate(desire)) {
       try {
-        result = await reviewPlannedDesire(desire, reviewerGraph, username, signal);
+        result = await reviewPlannedDesire(desire, plannerGraph, username, signal);
       } catch (error) {
         result = { success: false, outcome: 'failed', error: (error as Error).message };
       }
     } else {
-      if (!plannerGraph) throw new Error('Planner graph was not loaded for a planning desire');
       result = await processDesire(
         desire,
         plannerGraph,
-        reviewerGraph,
         username,
         signal,
       );

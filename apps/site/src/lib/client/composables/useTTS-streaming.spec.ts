@@ -14,6 +14,8 @@ let requested: (() => void) | undefined;
 let started: (() => void) | undefined;
 let pollTimers = 0;
 let contextTime = 0;
+let streamCancelCount = 0;
+let contextSuspendedAndStuck = false;
 
 class FakeSource {
   buffer: { duration: number } | null = null;
@@ -25,10 +27,12 @@ class FakeSource {
   stop() { this.stopped = true; this.onended?.(); }
 }
 class FakeContext {
-  state = 'running';
+  get state() { return contextSuspendedAndStuck ? 'suspended' : 'running'; }
   get currentTime() { return contextTime; }
   destination = {};
-  async resume() {}
+  resume() {
+    return contextSuspendedAndStuck ? new Promise<void>(() => {}) : Promise.resolve();
+  }
   async close() {}
   async decodeAudioData() { return { duration: 1 }; }
   createBufferSource() { return new FakeSource(); }
@@ -50,7 +54,7 @@ async function begin(id: string, provider = 'kokoro') {
 }
 const turn = () => new Promise<void>(resolve => setImmediate(resolve));
 
-globalThis.window = { AudioContext: FakeContext, dispatchEvent: () => true } as unknown as Window & typeof globalThis;
+globalThis.window = Object.assign(new EventTarget(), { AudioContext: FakeContext }) as unknown as Window & typeof globalThis;
 globalThis.setTimeout = ((callback: (...args: any[]) => void, delay?: number, ...args: any[]) => {
   if (delay === 50) pollTimers += 1;
   return originalSetTimeout(callback, delay, ...args);
@@ -64,6 +68,9 @@ globalThis.fetch = async (input, init) => {
         init?.signal?.addEventListener('abort', () => {
           try { value.error(new DOMException('Aborted', 'AbortError')); } catch {}
         }, { once: true });
+      },
+      cancel() {
+        streamCancelCount += 1;
       },
     });
     requested?.();
@@ -83,6 +90,7 @@ try {
   assert.equal(requests[0]?.voice, 'af_heart');
   assert.equal(requests[0]?.langCode, 'a');
   assert.equal(requests[0]?.speed, 0.9);
+  assert.equal('pitchShift' in requests[0]!, false, 'dead pitchShift field must not be sent');
 
   contextTime = 0.25;
   const secondScheduled = new Promise<void>(resolve => { started = resolve; });
@@ -122,14 +130,29 @@ try {
   controller.close();
   assert.equal(await newer.outcome, 'completed');
 
+  // Verify reader is cancelled/released on mid-stream error before EOF.
+  const cancelsBefore = streamCancelCount;
+  const midStreamError = await begin('preview-mid-error');
+  emit({ event: 'error', error: 'Early mid-stream error' });
+  assert.equal(await midStreamError.outcome, 'failed');
+  assert.ok(streamCancelCount > cancelsBefore, 'reader must be cancelled in finally on early throw');
+
   for (const failure of ['missing', 'out-of-order', 'provider-error', 'truncated']) {
     const failed = await begin(`preview-${failure}`);
     if (failure === 'missing') emit({ event: 'complete', total_chunks: 1 });
     else if (failure === 'out-of-order') audio(1);
     else if (failure === 'provider-error') emit({ event: 'error', error: 'Synthetic inference failure' });
-    controller.close();
+    try { controller.close(); } catch {}
     assert.equal(await failed.outcome, 'failed', `${failure} must fail visibly without hanging or acknowledging success`);
   }
+
+  // Verify suspended AudioContext settles via resumeAudioContextWithTimeout in streaming mode.
+  contextSuspendedAndStuck = true;
+  const blockedCtx = await begin('preview-blocked-ctx');
+  audio(0, 1);
+  assert.equal(await blockedCtx.outcome, 'failed', 'suspended AudioContext must settle instead of hanging streaming TTS');
+  contextSuspendedAndStuck = false;
+
   console.log('useTTS-streaming.spec.ts: first audio, buffering, event completion, cancellation, isolation and failures passed');
 } finally {
   tts.cleanup();

@@ -1,8 +1,30 @@
 <script lang="ts">
-  import { getApiBaseUrl } from '../lib/client/api-config';
-  import { healthStatus } from '../lib/client/server-health';
+  import { onMount } from 'svelte';
+  import { getApiBaseUrl, isReactNativeWebView } from '../lib/client/api-config';
+  import * as serverHealth from '../lib/client/server-health';
+  import { currentUserStore } from '../stores/navigation';
 
-  const current = getApiBaseUrl();
+  const { healthStatus } = serverHealth;
+  let current = getApiBaseUrl();
+
+  function syncBackendMonitor(): void {
+    current = getApiBaseUrl();
+    if (current || isReactNativeWebView?.()) {
+      serverHealth.startHealthMonitor?.();
+    } else {
+      serverHealth.stopHealthMonitor?.();
+    }
+  }
+
+  onMount(() => {
+    const unsubscribeUser = currentUserStore.subscribe(() => syncBackendMonitor());
+    window.addEventListener('storage', syncBackendMonitor);
+    return () => {
+      unsubscribeUser();
+      window.removeEventListener('storage', syncBackendMonitor);
+      serverHealth.stopHealthMonitor?.();
+    };
+  });
 </script>
 
 {#if current}

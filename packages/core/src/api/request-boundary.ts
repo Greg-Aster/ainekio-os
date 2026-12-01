@@ -32,13 +32,35 @@ export function isLoopbackHost(host: string | undefined | null): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
 }
 
-export function parseOriginHost(origin: string | undefined | null): string | undefined {
+function parseValidOrigin(origin: string | undefined | null): URL | undefined {
   if (!origin) return undefined;
+  const trimmed = origin.trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed === 'null') return undefined;
+
+  let parsed: URL;
   try {
-    return new URL(origin).host;
+    parsed = new URL(trimmed);
   } catch {
     return undefined;
   }
+
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    || !parsed.hostname
+    || parsed.username
+    || parsed.password
+    || parsed.pathname !== '/'
+    || parsed.search
+    || parsed.hash
+  ) {
+    return undefined;
+  }
+
+  return parsed;
+}
+
+export function parseOriginHost(origin: string | undefined | null): string | undefined {
+  return parseValidOrigin(origin)?.host;
 }
 
 export function configuredAllowedHosts(): Set<string> {
@@ -49,10 +71,12 @@ export function configuredAllowedHosts(): Set<string> {
 }
 
 export function configuredAllowedOrigins(): Set<string> {
-  return new Set((process.env.MH_ALLOWED_ORIGINS || '')
-    .split(',')
-    .map(origin => origin.trim().replace(/\/+$/, ''))
-    .filter(Boolean));
+  const allowed = new Set<string>();
+  for (const entry of (process.env.MH_ALLOWED_ORIGINS || '').split(',')) {
+    const parsed = parseValidOrigin(entry);
+    if (parsed) allowed.add(parsed.origin);
+  }
+  return allowed;
 }
 
 export function isHostAllowed(host: string | undefined | null, mode: ExposureMode = getExposureMode()): boolean {
@@ -68,30 +92,42 @@ export function isHostAllowed(host: string | undefined | null, mode: ExposureMod
 export function isOriginAllowed(
   origin: string | undefined | null,
   host: string | undefined | null,
-  method: string,
+  _method: string,
   mode: ExposureMode = getExposureMode(),
 ): boolean {
   if (!origin) return true;
 
-  const normalizedOrigin = origin.trim().replace(/\/+$/, '');
+  const parsedOrigin = parseValidOrigin(origin);
+  if (!parsedOrigin) return false;
+
+  const canonicalOrigin = parsedOrigin.origin;
+  const originHost = parsedOrigin.host.toLowerCase();
   const normalizedHost = (host || '').trim().toLowerCase();
-
-  if (normalizedOrigin === 'null') {
-    return mode === 'local'
-      && (!normalizedHost || isLoopbackHost(normalizedHost))
-      && !isMutatingMethod(method);
-  }
-
-  const originHost = parseOriginHost(normalizedOrigin)?.toLowerCase();
-  if (!originHost) return false;
-
-  if (normalizedHost && originHost === normalizedHost) {
-    return isHostAllowed(normalizedHost, mode);
-  }
 
   if (mode === 'local') {
     return isLoopbackHost(originHost) && (!normalizedHost || isLoopbackHost(normalizedHost));
   }
 
-  return configuredAllowedOrigins().has(normalizedOrigin);
+  if (normalizedHost && !isHostAllowed(normalizedHost, mode)) {
+    return false;
+  }
+
+  if (isLoopbackHost(originHost) && (!normalizedHost || isLoopbackHost(normalizedHost))) {
+    return true;
+  }
+
+  const allowedOrigins = configuredAllowedOrigins();
+  if (allowedOrigins.size > 0) {
+    return allowedOrigins.has(canonicalOrigin);
+  }
+
+  if (process.env.MH_EXPOSURE_SOURCE === 'cloudflare-tunnel' && parsedOrigin.protocol !== 'https:') {
+    return false;
+  }
+
+  if (normalizedHost && originHost === normalizedHost) {
+    return isHostAllowed(normalizedHost, mode);
+  }
+
+  return false;
 }

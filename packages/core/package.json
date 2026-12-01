@@ -6,7 +6,6 @@
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./auth": "./src/auth.ts",
     "./identity": "./src/identity.ts",
     "./memory": "./src/memory.ts",
     "./audit": "./src/audit.ts",
@@ -39,7 +38,6 @@
     "./users": "./src/users.ts",
     "./sessions": "./src/sessions.ts",
     "./profile": "./src/profile.ts",
-    "./path-resolver": "./src/path-resolver.ts",
     "./env-config": "./src/env-config.ts",
     "./cloudflare-tunnel": "./src/cloudflare-tunnel.ts",
     "./vector-index": "./src/vector-index.ts",

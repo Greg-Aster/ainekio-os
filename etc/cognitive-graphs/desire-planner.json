@@ -1,16 +1,22 @@
 {
   "version": "1.0",
   "format": "svelte-flow",
-  "scheduler": { "version": 1, "activation": "demand", "skippedState": "explicit", "sideEffectOrder": "serial-topological", "maxLoopIterations": 5 },
-  "name": "Desire Plan Generator",
-  "description": "Assesses, clarifies, generates, validates, and persists one desire plan through one conditional workflow",
+  "scheduler": {
+    "version": 1,
+    "activation": "demand",
+    "skippedState": "explicit",
+    "sideEffectOrder": "serial-topological",
+    "maxLoopIterations": 5
+  },
+  "name": "Desire Plan & Review",
+  "description": "Combined plan-and-review workflow: assesses feasibility, clarifies when needed, generates and validates a plan, runs one combined alignment+safety review, persists the reflection, and applies the lifecycle transition",
   "cognitiveMode": "agent",
-  "last_modified": "2026-09-03",
+  "last_modified": "2026-11-27",
   "nodes": [
     {
       "id": "1",
       "type": "genericNode",
-      "position": { "x": 80, "y": 220 },
+      "position": { "x": 60, "y": 220 },
       "data": { "label": "Load Desire", "nodeType": "desire_loader", "properties": {} },
       "width": 200,
       "height": 80
@@ -18,36 +24,63 @@
     {
       "id": "2",
       "type": "genericNode",
-      "position": { "x": 80, "y": 60 },
-      "data": { "label": "Build Tool Catalog", "nodeType": "tool_catalog_builder", "properties": {} },
+      "position": { "x": 60, "y": 60 },
+      "data": {
+        "label": "Build Tool Catalog",
+        "nodeType": "tool_catalog_builder",
+        "properties": {},
+        "activation": { "when": [{ "nodeId": "1", "output": "needsPlanning", "equals": true }] }
+      },
+      "width": 200,
+      "height": 80
+    },
+    {
+      "id": "3",
+      "type": "genericNode",
+      "position": { "x": 60, "y": 380 },
+      "data": {
+        "label": "Load Policies",
+        "nodeType": "policy_loader",
+        "properties": { "include": ["decision-rules", "hard-rules"] }
+      },
       "width": 200,
       "height": 80
     },
     {
       "id": "8",
       "type": "agencyNode",
-      "position": { "x": 340, "y": 130 },
-      "data": { "label": "Assess Feasibility", "nodeType": "desire_feasibility", "properties": {} },
+      "position": { "x": 320, "y": 110 },
+      "data": {
+        "label": "Assess Feasibility",
+        "nodeType": "desire_feasibility",
+        "properties": {},
+        "activation": { "when": [{ "nodeId": "1", "output": "needsPlanning", "equals": true }] }
+      },
       "width": 220,
-      "height": 120
+      "height": 110
     },
     {
       "id": "9",
       "type": "agencyNode",
-      "position": { "x": 620, "y": 40 },
+      "position": { "x": 600, "y": 40 },
       "data": {
         "label": "Generate Clarifying Questions",
         "nodeType": "desire_question_generator",
         "properties": {},
-        "activation": { "when": [{ "nodeId": "8", "output": "feasible", "equals": true }] }
+        "activation": {
+          "when": [
+            { "nodeId": "1", "output": "needsPlanning", "equals": true },
+            { "nodeId": "8", "output": "feasible", "equals": true }
+          ]
+        }
       },
       "width": 240,
-      "height": 140
+      "height": 120
     },
     {
       "id": "10",
       "type": "agencyNode",
-      "position": { "x": 920, "y": 20 },
+      "position": { "x": 900, "y": 20 },
       "data": {
         "label": "Persist Clarifying Questions",
         "nodeType": "desire_question_transition",
@@ -55,75 +88,135 @@
         "activation": { "when": [{ "nodeId": "9", "output": "needsQuestions", "equals": true }] }
       },
       "width": 230,
-      "height": 110
-    },
-    {
-      "id": "3",
-      "type": "genericNode",
-      "position": { "x": 620, "y": 230 },
-      "data": {
-        "label": "Load Policies",
-        "nodeType": "policy_loader",
-        "properties": { "include": ["decision-rules", "hard-rules"] },
-        "activation": {
-          "when": [
-            { "nodeId": "8", "output": "feasible", "equals": true },
-            { "nodeId": "9", "output": "needsQuestions", "equals": false }
-          ]
-        }
-      },
-      "width": 200,
-      "height": 80
+      "height": 100
     },
     {
       "id": "4",
       "type": "contextNode",
-      "position": { "x": 620, "y": 360 },
+      "position": { "x": 600, "y": 220 },
       "data": {
         "label": "Search Relevant Memories",
         "nodeType": "semantic_search",
         "properties": { "topK": 5 },
         "activation": {
           "when": [
+            { "nodeId": "1", "output": "needsPlanning", "equals": true },
             { "nodeId": "8", "output": "feasible", "equals": true },
             { "nodeId": "9", "output": "needsQuestions", "equals": false }
           ]
         }
       },
       "width": 200,
-      "height": 100
+      "height": 90
     },
     {
       "id": "5",
       "type": "genericNode",
-      "position": { "x": 920, "y": 250 },
+      "position": { "x": 900, "y": 200 },
       "data": {
         "label": "Generate Plan",
         "nodeType": "desire_plan_generator",
         "properties": { "temperature": 0.3 },
         "activation": {
           "when": [
+            { "nodeId": "1", "output": "needsPlanning", "equals": true },
             { "nodeId": "8", "output": "feasible", "equals": true },
             { "nodeId": "9", "output": "needsQuestions", "equals": false }
           ]
         }
       },
       "width": 220,
-      "height": 120
+      "height": 110
     },
     {
       "id": "6",
       "type": "genericNode",
-      "position": { "x": 1200, "y": 250 },
-      "data": { "label": "Validate Plan", "nodeType": "plan_validator", "properties": { "checkSkillAvailability": true, "checkTrustLevel": true } },
+      "position": { "x": 1180, "y": 200 },
+      "data": {
+        "label": "Validate Plan",
+        "nodeType": "plan_validator",
+        "properties": { "checkSkillAvailability": true, "checkTrustLevel": true }
+      },
       "width": 200,
       "height": 100
     },
     {
       "id": "7",
       "type": "agencyNode",
-      "position": { "x": 1460, "y": 250 },
-      "data": { "label": "Persist Validated Plan", "nodeType": "desire_updater", "properties": { "newStatus": "reviewing" } },
+      "position": { "x": 1440, "y": 200 },
+      "data": {
+        "label": "Persist Validated Plan",
+        "nodeType": "desire_updater",
+        "properties": { "newStatus": "reviewing" }
+      },
+      "width": 220,
+      "height": 100
+    },
+    {
+      "id": "review",
+      "type": "genericNode",
+      "position": { "x": 1720, "y": 260 },
+      "data": {
+        "label": "Combined Alignment & Safety Review",
+        "nodeType": "desire_alignment_reviewer",
+        "properties": { "temperature": 0.15, "combinedReview": true },
+        "activation": {
+          "mode": "required-inputs",
+          "requiredInputs": ["desire", "decisionRules"]
+        }
+      },
+      "width": 260,
+      "height": 120
+    },
+    {
+      "id": "verdict",
+      "type": "genericNode",
+      "position": { "x": 2040, "y": 260 },
+      "data": {
+        "label": "Synthesize & Record Verdict",
+        "nodeType": "desire_verdict",
+        "properties": { "recordReview": true }
+      },
+      "width": 230,
+      "height": 110
+    },
+    {
+      "id": "buffer",
+      "type": "outputNode",
+      "position": { "x": 2330, "y": 160 },
+      "data": {
+        "label": "Admit Review Reflection",
+        "nodeType": "inner_dialogue_buffer",
+        "properties": {
+          "tags": ["agency", "review", "inner"],
+          "dialogueSource": "desire-planner",
+          "role": "reflection"
+        }
+      },
+      "width": 220,
+      "height": 80
+    },
+    {
+      "id": "memory",
+      "type": "genericNode",
+      "position": { "x": 2600, "y": 160 },
+      "data": {
+        "label": "Save Review Reflection",
+        "nodeType": "inner_dialogue_saver",
+        "properties": { "tags": ["agency", "review", "inner"] }
+      },
+      "width": 210,
+      "height": 80
+    },
+    {
+      "id": "transition",
+      "type": "agencyNode",
+      "position": { "x": 2860, "y": 260 },
+      "data": {
+        "label": "Apply Plan Review",
+        "nodeType": "desire_plan_review_transition",
+        "properties": {}
+      },
       "width": 220,
       "height": 100
     }
@@ -150,6 +243,20 @@
     { "id": "e-6-goalType-7-goalType", "source": "6", "target": "7", "sourceHandle": "goalType", "targetHandle": "goalType" },
     { "id": "e-6-completionCriteria-7-completionCriteria", "source": "6", "target": "7", "sourceHandle": "completionCriteria", "targetHandle": "completionCriteria" },
     { "id": "e-6-milestones-7-milestones", "source": "6", "target": "7", "sourceHandle": "milestones", "targetHandle": "milestones" },
-    { "id": "e-6-goalProgress-7-goalProgress", "source": "6", "target": "7", "sourceHandle": "goalProgress", "targetHandle": "goalProgress" }
+    { "id": "e-6-goalProgress-7-goalProgress", "source": "6", "target": "7", "sourceHandle": "goalProgress", "targetHandle": "goalProgress" },
+    { "id": "e-1-desire-review-desire", "source": "1", "target": "review", "sourceHandle": "desire", "targetHandle": "desire", "data": { "when": { "output": "needsReviewOnly", "equals": true } } },
+    { "id": "e-7-desire-review-desire", "source": "7", "target": "review", "sourceHandle": "desire", "targetHandle": "desire", "data": { "when": { "output": "success", "equals": true } } },
+    { "id": "e-3-formatted-review-decisionRules", "source": "3", "target": "review", "sourceHandle": "formatted", "targetHandle": "decisionRules" },
+    { "id": "e-review-desire-verdict-desire", "source": "review", "target": "verdict", "sourceHandle": "desire", "targetHandle": "desire" },
+    { "id": "e-review-plan-verdict-plan", "source": "review", "target": "verdict", "sourceHandle": "plan", "targetHandle": "plan" },
+    { "id": "e-review-alignment-verdict-alignment", "source": "review", "target": "verdict", "sourceHandle": "alignmentReview", "targetHandle": "alignmentReview" },
+    { "id": "e-review-safety-verdict-safety", "source": "review", "target": "verdict", "sourceHandle": "safetyReview", "targetHandle": "safetyReview" },
+    { "id": "e-3-trustLevel-verdict-trustLevel", "source": "3", "target": "verdict", "sourceHandle": "trustLevel", "targetHandle": "trustLevel" },
+    { "id": "e-verdict-reasoning-buffer-text", "source": "verdict", "target": "buffer", "sourceHandle": "reasoning", "targetHandle": "text" },
+    { "id": "e-buffer-entries-memory-entries", "source": "buffer", "target": "memory", "sourceHandle": "entries", "targetHandle": "entries" },
+    { "id": "e-review-desire-transition-desire", "source": "review", "target": "transition", "sourceHandle": "desire", "targetHandle": "desire" },
+    { "id": "e-verdict-review-transition-review", "source": "verdict", "target": "transition", "sourceHandle": "review", "targetHandle": "review" },
+    { "id": "e-verdict-autoApprove-transition-autoApprove", "source": "verdict", "target": "transition", "sourceHandle": "autoApprove", "targetHandle": "autoApprove" },
+    { "id": "e-memory-savedCount-transition-memoryReceipt", "source": "memory", "target": "transition", "sourceHandle": "savedCount", "targetHandle": "memoryReceipt" }
   ]
 }

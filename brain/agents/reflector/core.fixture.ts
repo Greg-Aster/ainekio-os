@@ -4,9 +4,8 @@ export const nodeIds = {
   text_input: 'persona-context-editable-id',
   reflection_memory_sampler: 'memory-editable-id',
   reflection_prompt: 'prompt-editable-id',
-  reflector_llm: 'model-editable-id',
+  model_router: 'model-editable-id',
   reflection_buffer: 'reflection-buffer-editable-id',
-  reasoning_buffer: 'reasoning-buffer-editable-id',
   reflection_memory: 'reflection-memory-editable-id',
   tts: 'tts-editable-id',
 } as const
@@ -19,7 +18,7 @@ export const graph = {
   scheduler: { ...DEFAULT_GRAPH_SCHEDULER },
   nodes: [
     ...Object.entries(nodeIds)
-      .filter(([name]) => !['reflection_buffer', 'reasoning_buffer', 'reflection_memory'].includes(name))
+      .filter(([name]) => !['reflection_buffer', 'reflection_memory'].includes(name))
       .map(([nodeType, id]) => ({
         id,
         type: 'cognitiveNode',
@@ -37,23 +36,15 @@ export const graph = {
       position: { x: 0, y: 0 },
       data: { label: 'reflection', nodeType: 'inner_dialogue_buffer', properties: { role: 'reflection' } },
     },
-    {
-      id: nodeIds.reasoning_buffer,
-      type: 'cognitiveNode',
-      position: { x: 0, y: 0 },
-      data: { label: 'reasoning', nodeType: 'inner_dialogue_buffer', properties: { role: 'reasoning' } },
-    },
   ],
   edges: [
     { id: 'persona-context', source: nodeIds.text_input, sourceHandle: 'text',
       target: nodeIds.reflection_prompt, targetHandle: 'personaContext' },
     { id: 'sampled-memories', source: nodeIds.reflection_memory_sampler, sourceHandle: 'memories',
       target: nodeIds.reflection_prompt, targetHandle: 'memories' },
-    { id: 'system-prompt', source: nodeIds.reflection_prompt, sourceHandle: 'systemPrompt',
-      target: nodeIds.reflector_llm, targetHandle: 'systemPrompt' },
-    { id: 'user-prompt', source: nodeIds.reflection_prompt, sourceHandle: 'userPrompt',
-      target: nodeIds.reflector_llm, targetHandle: 'prompt' },
-    { id: 'generated-reflection', source: nodeIds.reflector_llm, sourceHandle: 'response',
+    { id: 'prompt-messages', source: nodeIds.reflection_prompt, sourceHandle: 'messages',
+      target: nodeIds.model_router, targetHandle: 'messages' },
+    { id: 'generated-reflection', source: nodeIds.model_router, sourceHandle: 'response',
       target: nodeIds.reflection_buffer, targetHandle: 'text' },
     { id: 'persisted-reflection', source: nodeIds.reflection_buffer, sourceHandle: 'entries',
       target: nodeIds.reflection_memory, targetHandle: 'entries' },
@@ -72,8 +63,9 @@ export const successfulOutputs: Record<string, Record<string, any>> = {
     memories: [],
   },
   [nodeIds.reflection_prompt]: { ready: true, personaApplied: true,
-    systemPrompt: 'Fixture instructions.', userPrompt: 'Fixture memories.' },
-  [nodeIds.reflector_llm]: { response: 'A new reflection.' },
+    systemPrompt: 'Fixture instructions.', userPrompt: 'Fixture memories.',
+    messages: [{ role: 'system', content: 'Fixture instructions.' }, { role: 'user', content: 'Fixture memories.' }] },
+  [nodeIds.model_router]: { response: 'A new reflection.' },
   [nodeIds.reflection_buffer]: {
     saved: true,
     persisted: true,
@@ -86,7 +78,6 @@ export const successfulOutputs: Record<string, Record<string, any>> = {
     eventPath: 'memory/episodic/reflection.json',
     text: 'A new reflection.',
   },
-  [nodeIds.reasoning_buffer]: { saved: true, persisted: true, text: 'Reasoning.' },
   [nodeIds.tts]: { queued: true, itemId: 'tts-item' },
 }
 

@@ -37,7 +37,7 @@ export const policyStore = writable<SecurityPolicy | null>(null);
 // Derived stores for common checks
 export const canWriteMemory = derived(
   policyStore,
-  ($policy) => $policy?.canWriteMemory ?? true
+  ($policy) => $policy?.canWriteMemory ?? false
 );
 
 export const isOwner = derived(
@@ -50,32 +50,75 @@ export const currentMode = derived(
   ($policy) => $policy?.mode ?? 'dual'
 );
 
+let policyEpoch = 0;
+let activeController: AbortController | null = null;
+let inFlightPolicyFetch: Promise<void> | null = null;
+
 export function clearSecurityPolicy(): void {
+  policyEpoch += 1;
+  activeController?.abort();
+  activeController = null;
+  inFlightPolicyFetch = null;
   policyStore.set(null);
 }
 
 /**
- * Fetch the current security policy from the API
+ * Fetch the current security policy from the API.
+ * A newer call supersedes any older in-flight fetch so post-mutation or
+ * post-login reads cannot be overwritten by stale responses.
  */
 export async function fetchSecurityPolicy(): Promise<void> {
+  policyEpoch += 1;
+  const epoch = policyEpoch;
+
+  activeController?.abort();
+  const controller = new AbortController();
+  activeController = controller;
+
+  const pending = (async () => {
+    try {
+      const res = await apiFetch('/api/security/policy', {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+
+      if (epoch !== policyEpoch || controller.signal.aborted) {
+        return;
+      }
+
+      if (!res.ok) {
+        throw new Error(`Failed to fetch policy (status ${res.status})`);
+      }
+
+      const data: SecurityPolicyResponse = await res.json();
+
+      if (epoch !== policyEpoch || controller.signal.aborted) {
+        return;
+      }
+
+      if (data.success && data.policy) {
+        policyStore.set(data.policy);
+      } else {
+        throw new Error('Invalid policy response');
+      }
+    } catch (error) {
+      if (epoch !== policyEpoch || controller.signal.aborted) {
+        return;
+      }
+      console.error('[security-policy] Failed to fetch policy:', error);
+      policyStore.set(null);
+    }
+  })();
+
+  inFlightPolicyFetch = pending;
   try {
-    const res = await apiFetch('/api/security/policy', {
-      cache: 'no-store',
-    });
-
-    if (!res.ok) {
-      throw new Error(`Failed to fetch policy (status ${res.status})`);
+    await pending;
+  } finally {
+    if (activeController === controller) {
+      activeController = null;
     }
-
-    const data: SecurityPolicyResponse = await res.json();
-
-    if (data.success && data.policy) {
-      policyStore.set(data.policy);
-    } else {
-      throw new Error('Invalid policy response');
+    if (inFlightPolicyFetch === pending) {
+      inFlightPolicyFetch = null;
     }
-  } catch (error) {
-    console.error('[security-policy] Failed to fetch policy:', error);
-    policyStore.set(null);
   }
 }

@@ -12,7 +12,7 @@ import { apiFetch, getApiBaseUrl, isHostedUi, isMobileApp, setBackendUrl } from 
 // starting an Ainekio OS runtime or accessing installation accounts and data.
 const component = readFileSync(new URL('./AuthGate.svelte', import.meta.url), 'utf8');
 const source = ts.createSourceFile('AuthGate.ts', component.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1], ts.ScriptTarget.Latest, true);
-const handlers = ['storeSession', 'selectLoginMachine', 'openAccountView', 'reloadApp', 'handleLogin', 'continueAsGuest'];
+const handlers = ['selectLoginMachine', 'openAccountView', 'reloadApp', 'handleLogin', 'continueAsGuest'];
 const statements = source.statements.filter(statement =>
   (ts.isFunctionDeclaration(statement) && handlers.includes(statement.name!.text))
   || (ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression)
@@ -134,7 +134,7 @@ test('session restoration publishes the verified user and clears it on expiry or
   const { get } = await import('svelte/store');
   const { currentUserStore, statusStore, userDisplayNameStore } = await import('../stores/navigation.js');
   const selected = source.statements.filter(statement => ts.isFunctionDeclaration(statement)
-    && ['clearSessionState', 'checkAuth', 'handleApiAuthFailure', 'clearStoredSession', 'clearServerSessionCookie'].includes(statement.name!.text));
+    && ['clearSessionState', 'checkAuth', 'handleApiAuthFailure', 'clearServerSessionCookie'].includes(statement.name!.text));
   const handlerCode = ts.transpileModule(selected.map(statement => statement.getText(source)).join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText;
@@ -197,7 +197,7 @@ test('session restoration publishes the verified user and clears it on expiry or
 test('optional login sync failure remains visible through the existing notice owner after verified app admission', async () => {
   let restored = true;
   const notices: { delay: number; authenticated: boolean }[] = [];
-  const state = authHandlers(['clearSessionState', 'checkAuth', 'storeSession', 'handleApiAction', 'handleLogin'], {
+  const state = authHandlers(['clearSessionState', 'checkAuth', 'handleApiAction', 'handleLogin'], {
     apiFetch: async (url: string) => url === '/api/auth/login'
       ? Response.json({ success: true, user: { username: 'fixture' } })
       : url === '/api/persona-core' ? Response.json({ persona: { identity: { name: 'Fixture' } } })
@@ -225,13 +225,13 @@ test('optional login sync failure remains visible through the existing notice ow
   assert.match(state.error, /Sync configuration unavailable/);
 });
 
-test('both reachable registration flows use Core and persist sessions only for mobile', async () => {
+test('both reachable registration flows use Core and keep session tokens in the server cookie on web and mobile', async () => {
   const requests: { url: string; body: Record<string, unknown> }[] = [];
   const stored: string[] = [];
   let mobile = false;
   let reject = false;
   let reloads = 0;
-  const state = authHandlers(['storeSession', 'reloadApp', 'createAccount', 'handleRegister', 'handleOfflineLogin'], {
+  const state = authHandlers(['reloadApp', 'createAccount', 'handleRegister', 'handleOfflineLogin'], {
     apiFetch: async (url: string, options: RequestInit) => {
       requests.push({ url, body: JSON.parse(String(options.body)) });
       return Response.json(reject ? { success: false, error: 'Username already exists' }
@@ -254,7 +254,7 @@ test('both reachable registration flows use Core and persist sessions only for m
   state.isAuthenticated = false;
   state.view = 'register';
   await state.handleRegister({ preventDefault() {} });
-  assert.equal(JSON.parse(stored[0]).sessionId, 'fixture-session', 'post-registration mobile onboarding needs the same session persistence');
+  assert.deepEqual(stored, [], 'mobile sessions also remain in the server cookie without copying sessionId to localStorage');
   state.view = 'sync-prompt';
   state.isAuthenticated = false;
   await state.handleOfflineLogin();
@@ -278,7 +278,7 @@ test('profile bootstrap retains its finite sync owner and cannot claim success b
   const calls: string[] = [];
   let complete = false;
   let reloads = 0;
-  const state = authHandlers(['storeSession', 'reloadApp', 'handleSyncFromServer'], {
+  const state = authHandlers(['reloadApp', 'handleSyncFromServer'], {
     apiFetch: async (url: string, options: RequestInit) => {
       calls.push(url);
       assert.equal(JSON.parse(String(options.body)).serverUrl, 'https://source.example.invalid');
@@ -326,14 +326,14 @@ test('password recovery preserves its validation and reports the Core result wit
   assert.equal(notices.length, 1);
 });
 
-test('expired authentication still clears Core and UI state when browser session storage is unavailable', async () => {
+test('expired authentication clears Core and UI state without relying on localStorage session copies', async () => {
   const requests: string[] = [];
   const cleared: string[] = [];
-  const state = authHandlers(['clearSessionState', 'clearStoredSession', 'clearServerSessionCookie', 'handleApiAuthFailure'], {
+  const state = authHandlers(['clearSessionState', 'clearServerSessionCookie', 'handleApiAuthFailure'], {
     currentUserStore: { set(value: unknown) { assert.equal(value, null); cleared.push('user'); } },
     statusStore: { set(value: unknown) { assert.equal(value, null); cleared.push('status'); } },
     clearSecurityPolicy() { cleared.push('policy'); },
-    localStorage: { removeItem() { throw new Error('Storage denied'); } },
+    localStorage: { removeItem() { throw new Error('localStorage must not be touched for server cookie sessions'); } },
     apiFetch: async (url: string) => { requests.push(url); return Response.json({ success: true }); },
     isAuthenticated: true, isCheckingAuth: false, handlingAuthFailure: false, error: '', view: 'login',
   });
@@ -342,7 +342,7 @@ test('expired authentication still clears Core and UI state when browser session
   assert.deepEqual(requests, ['/api/auth/logout']);
   assert.equal(state.isAuthenticated, false);
   assert.equal(state.handlingAuthFailure, false);
-  assert.match(state.error, /saved browser session could not be removed/);
+  assert.match(state.error, /Your session expired or became invalid/);
 });
 
 test('mount owns auth/action listeners and its feedback timer through repeated teardown', () => {
@@ -400,7 +400,7 @@ function renderProfileSelector(values: Record<string, unknown>): string {
   const componentRequire = createRequire(import.meta.url);
   const code = ts.transpileModule(compile(component, { filename: 'ProfileSelector.svelte', generate: 'server' }).js.code,
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-  const context = vm.createContext({ exports: {}, require: (id: string) => id === 'svelte' ? { onMount() {} }
+  const context = vm.createContext({ exports: {}, require: (id: string) => id === 'svelte' ? { onMount() {}, onDestroy() {} }
     : id === '../lib/client/api-config' ? { apiFetch() { assert.fail('Rendering must not issue requests'); } } : componentRequire(id) });
   vm.runInContext(code, context);
   return componentRequire('svelte/server').render(context.exports.default).body;
@@ -417,6 +417,7 @@ test('guest selection errors render alongside known choices, while failed listin
   assert.doesNotMatch(html, /No Public Profiles/);
   const failure = renderProfileSelector({ loading: false, error: 'Storage unavailable' });
   assert.match(failure, /Storage unavailable/);
+  assert.match(failure, />Retry</);
   assert.doesNotMatch(failure, /No Public Profiles/);
   assert.match(renderProfileSelector({ loading: false }), /No Public Profiles/);
 });
@@ -435,7 +436,7 @@ test('guest profile listing preserves Core data and reports HTTP and transport f
         assert.equal(url, '/api/profiles/list');
         if (result instanceof Error) throw result;
         return result;
-      }, profiles: [], loading: true, error: '',
+      }, profiles: [], loading: true, error: '', disposed: false, fetchSeq: 0,
     }, selectorSource);
     await state.fetchProfiles();
     assert.equal(state.loading, false);
@@ -456,7 +457,7 @@ test('guest selection retains its choices on failure and navigates only after on
       assert.equal(options.method, 'POST');
       calls.push(JSON.parse(String(options.body)).username);
       return new Promise<Response>(resolve => { finish = resolve; });
-    }, profiles, selecting: false, error: '', window: { location: { href: '/login' } },
+    }, profiles, selecting: false, error: '', disposed: false, window: { location: { href: '/login' } },
   }, selectorSource);
   const failed = state.selectProfile('public-fixture');
   await state.selectProfile('mutant-super-intelligence');
@@ -501,4 +502,44 @@ test('restoration releases the previous mounted session before awaiting and publ
   await pending;
   assert.deepEqual(get(currentUserStore), replacement);
   assert.equal(state.isAuthenticated, true);
+});
+
+test('cancelling guest profile selection logs out the guest session and clears local state', async () => {
+  const requests: Array<{ url: string; method?: string }> = [];
+  const cleared: string[] = [];
+  const removedKeys: string[] = [];
+  const state = authHandlers(['clearSessionState', 'clearServerSessionCookie', 'handleProfileCancel'], {
+    apiFetch: async (url: string, init?: RequestInit) => {
+      requests.push({ url, method: init?.method });
+      return Response.json({ success: true });
+    },
+    localStorage: { removeItem(key: string) { removedKeys.push(key); } },
+    currentUserStore: { set(v: unknown) { assert.equal(v, null); cleared.push('user'); } },
+    statusStore: { set(v: unknown) { assert.equal(v, null); cleared.push('status'); } },
+    clearSecurityPolicy() { cleared.push('policy'); },
+    showProfileSelector: true,
+    guestSessionError: 'previous error',
+  });
+  await state.handleProfileCancel();
+  assert.equal(state.showProfileSelector, false);
+  assert.equal(state.guestSessionError, '');
+  assert.deepEqual(removedKeys, [], 'server cookie sessions do not store or remove localStorage mh_session');
+  assert.deepEqual(cleared, ['user', 'status', 'policy']);
+  assert.deepEqual(requests, [{ url: '/api/auth/logout', method: 'POST' }]);
+});
+
+test('unmounting ProfileSelector prevents an in-flight selectProfile from navigating', async () => {
+  let finish!: (response: Response) => void;
+  const state = authHandlers(['selectProfile'], {
+    apiFetch: async () => new Promise<Response>(resolve => { finish = resolve; }),
+    selecting: false,
+    error: '',
+    disposed: false,
+    window: { location: { href: '/login' } },
+  }, selectorSource);
+  const pending = state.selectProfile('public-fixture');
+  state.disposed = true;
+  finish(Response.json({ success: true }));
+  await pending;
+  assert.equal(state.window.location.href, '/login', 'disposed selector must not navigate');
 });

@@ -1,64 +1,111 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
+import {
+  badRequestResponse,
+  errorResponse,
+  forbiddenResponse,
+  successResponse,
+  unauthorizedResponse,
+} from '../types.js';
+import { audit } from '../../audit.js';
 import { systemPaths } from '../../paths.js';
+import { safeWriteJSON } from '../../safe-file.js';
+
+type IndexContentMode = 'user' | 'all' | 'agent';
 
 interface EmbeddingsConfig {
   enabled?: boolean;
   model?: string;
   provider?: string;
   description?: string;
-  indexContentMode?: 'user' | 'all' | 'agent';
+  indexContentMode?: IndexContentMode;
   indexContentModeOptions?: Record<string, string>;
+  [key: string]: unknown;
 }
 
-const embeddingsConfigPath = path.join(systemPaths.root, 'etc', 'embeddings.json');
+const VALID_INDEX_CONTENT_MODES = new Set<IndexContentMode>(['user', 'all', 'agent']);
 
-function loadConfig(): EmbeddingsConfig {
-  try {
-    return JSON.parse(fs.readFileSync(embeddingsConfigPath, 'utf-8'));
-  } catch {
+function isValidIndexContentMode(value: unknown): value is IndexContentMode {
+  return typeof value === 'string' && VALID_INDEX_CONTENT_MODES.has(value as IndexContentMode);
+}
+
+function getEmbeddingsConfigPath(): string {
+  return path.join(systemPaths.root, 'etc', 'embeddings.json');
+}
+
+function readExistingConfigStrict(): EmbeddingsConfig {
+  const configPath = getEmbeddingsConfigPath();
+  if (!fs.existsSync(configPath)) {
     return { indexContentMode: 'user' };
   }
+
+  const raw = fs.readFileSync(configPath, 'utf-8');
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Embeddings configuration must be a JSON object');
+  }
+  return parsed as EmbeddingsConfig;
 }
 
-function saveConfig(config: EmbeddingsConfig): void {
-  fs.writeFileSync(embeddingsConfigPath, `${JSON.stringify(config, null, 2)}\n`);
-}
+export async function handleGetEmbeddingsConfig(req?: UnifiedRequest): Promise<UnifiedResponse> {
+  if (!req?.user?.isAuthenticated) {
+    return unauthorizedResponse('Authentication required');
+  }
+  if (req.user.role === 'guest') {
+    return forbiddenResponse('Guest sessions cannot access embeddings configuration');
+  }
 
-export async function handleGetEmbeddingsConfig(): Promise<UnifiedResponse> {
   try {
-    return { status: 200, data: loadConfig() };
+    return successResponse(readExistingConfigStrict());
   } catch (error) {
-    return {
-      status: 500,
-      data: { error: error instanceof Error ? error.message : 'Unknown error' },
-    };
+    return errorResponse(error instanceof Error ? error.message : 'Failed to load embeddings configuration', 500);
   }
 }
 
 export async function handleUpdateEmbeddingsConfig(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (!req.user.isAuthenticated) {
+    return unauthorizedResponse('Authentication required');
+  }
+  if (req.user.role !== 'owner') {
+    return forbiddenResponse('Owner role required to update embeddings configuration');
+  }
+
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return badRequestResponse('Request body must be a JSON object');
+  }
+
+  const requestedMode = (body as Record<string, unknown>).indexContentMode;
+  if (!isValidIndexContentMode(requestedMode)) {
+    return badRequestResponse('indexContentMode must be one of: user, all, agent');
+  }
+
   try {
-    const body = req.body || {};
-    const updatedConfig: EmbeddingsConfig = { ...loadConfig() };
+    // Fail closed on read/parse error instead of overwriting etc/embeddings.json with stripped defaults.
+    const existingConfig = readExistingConfigStrict();
+    const updatedConfig: EmbeddingsConfig = {
+      ...existingConfig,
+      indexContentMode: requestedMode,
+    };
 
-    if (typeof body.indexContentMode === 'string' && ['user', 'all', 'agent'].includes(body.indexContentMode)) {
-      updatedConfig.indexContentMode = body.indexContentMode;
-    }
+    safeWriteJSON(getEmbeddingsConfigPath(), updatedConfig);
 
-    saveConfig(updatedConfig);
-
-    return {
-      status: 200,
-      data: {
-        success: true,
-        config: updatedConfig,
+    audit({
+      level: 'info',
+      category: 'system',
+      event: 'embeddings_config_updated',
+      details: {
+        indexContentMode: updatedConfig.indexContentMode,
       },
-    };
+      actor: req.user.username,
+    });
+
+    return successResponse({
+      success: true,
+      config: updatedConfig,
+    });
   } catch (error) {
-    return {
-      status: 500,
-      data: { error: error instanceof Error ? error.message : 'Unknown error' },
-    };
+    return errorResponse(error instanceof Error ? error.message : 'Failed to update embeddings configuration', 500);
   }
 }

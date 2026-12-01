@@ -5,7 +5,7 @@
  * Lightweight event emission - doesn't affect execution performance.
  */
 
-import type { UnifiedHandler } from '../types.js';
+import type { UnifiedHandler, UnifiedUser } from '../types.js';
 import { streamResponse } from '../types.js';
 import type { ExecutionEvent } from '../../graph-executor.js';
 import {
@@ -40,13 +40,13 @@ async function executeGraphWithEvents(
   graph: any,
   sessionId: string,
   userMessage: string | undefined,
-  username: string,
+  user: Pick<UnifiedUser, 'userId' | 'username' | 'role'>,
   onEvent: (chunk: string) => void
 ): Promise<void> {
   const startTime = Date.now();
   try {
-    const ttsGeneration = username && userMessage?.trim()
-      ? beginTTSUserTurn(username, 'user-input')?.generation
+    const ttsGeneration = user.username && userMessage?.trim()
+      ? beginTTSUserTurn(user.username, 'user-input')?.generation
       : undefined;
 
     if (!graph || !graph.nodes || !graph.edges) {
@@ -57,7 +57,7 @@ async function executeGraphWithEvents(
     console.log('[execute-graph-stream] Starting streaming execution:', {
       nodeCount: graph.nodes.length,
       sessionId,
-      username,
+      username: user.username,
     });
 
     // Event handler that streams to client
@@ -119,12 +119,13 @@ async function executeGraphWithEvents(
       }
     };
 
-    // Execute the graph with streaming events - include username/userId for auth and memory access
+    // Execute the graph with streaming events - include authenticated userId, username, and role
     const graphState = await runGraph({ graph, context: {
       sessionId,
       userMessage,
-      username,
-      userId: username, // auth_check node expects userId
+      username: user.username,
+      userId: user.userId,
+      role: user.role,
       environment: 'server',
       ttsGeneration,
     }, eventHandler });
@@ -168,6 +169,12 @@ async function executeGraphWithEvents(
 
 /** Disconnect ends observation; the existing durable graph owner retains admitted work. */
 export const handleExecuteGraphStream: UnifiedHandler = async (req) => {
+  if (!req.user.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
+  if (req.user.role !== 'owner') {
+    return { status: 403, error: 'Owner role required' };
+  }
   const { graph, sessionId, userMessage } = req.body || {};
   async function* events(): AsyncGenerator<string> {
     const pending: string[] = [];
@@ -178,7 +185,7 @@ export const handleExecuteGraphStream: UnifiedHandler = async (req) => {
     req.signal?.addEventListener('abort', close, { once: true });
     try {
       if (req.signal?.aborted) return;
-      const execution = executeGraphWithEvents(graph, sessionId, userMessage, req.user.username, chunk => {
+      const execution = executeGraphWithEvents(graph, sessionId, userMessage, req.user, chunk => {
         if (closed) return;
         pending.push(chunk);
         wake?.();

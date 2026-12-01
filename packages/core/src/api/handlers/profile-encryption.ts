@@ -4,6 +4,7 @@ import type { UnifiedHandler } from '../types.js';
 import { streamResponse } from '../types.js';
 import { audit } from '../../audit.js';
 import { getProfilePaths } from '../../path-builder.js';
+import { isExternalStoragePath } from '../../path-security.js';
 import {
   createVerificationFile,
   decryptDirectory,
@@ -13,7 +14,9 @@ import {
   generateSalt,
   getEncryptionMeta,
   isProfileEncrypted,
+  lockProfile as lockAesProfile,
   saveEncryptionMeta,
+  unlockProfile as unlockAesProfile,
   verifyPassword,
   type EncryptionMeta,
 } from '../../encryption.js';
@@ -72,11 +75,21 @@ function createQueuedStream(run: (push: (payload: Record<string, unknown>) => vo
 }
 
 export const handleEncryptProfilePath: UnifiedHandler = async (req) => {
-  const profilePaths = getProfilePaths(req.user.username);
+  if (!req.user.isAuthenticated) {
+    return { status: 401, data: { error: 'Not authenticated' } };
+  }
+  if (req.user.role === 'guest') {
+    return { status: 403, data: { error: 'Guest accounts cannot encrypt profiles' } };
+  }
+
   const { password, type = 'aes256', useLoginPassword = false } = req.body ?? {};
 
-  if (!password || password.length < 8) {
-    return { status: 400, data: { error: 'Password must be at least 8 characters' } };
+  const minPasswordLength = useLoginPassword ? 6 : 8;
+  if (typeof password !== 'string' || password.length < minPasswordLength) {
+    return {
+      status: 400,
+      data: { error: `Password must be at least ${minPasswordLength} characters` },
+    };
   }
 
   if (type !== 'aes256') {
@@ -84,8 +97,29 @@ export const handleEncryptProfilePath: UnifiedHandler = async (req) => {
   }
 
   if (useLoginPassword && !verifyUserPassword(req.user.username, password)) {
-    return { status: 401, data: { error: 'Incorrect login password' } };
+    return {
+      status: 401,
+      error: 'Incorrect login password',
+      headers: { 'X-Auth-Failure-Reason': 'invalid-password' },
+      data: {
+        error: 'Incorrect login password',
+        code: 'INVALID_PASSWORD',
+        sessionExpired: false,
+      },
+    };
   }
+
+  const existingEncryptionType = getProfileStorageConfig(req.user.username)?.encryption?.type;
+  if (existingEncryptionType === 'luks' || existingEncryptionType === 'veracrypt') {
+    return {
+      status: 400,
+      data: {
+        error: `Profile is already encrypted with ${existingEncryptionType.toUpperCase()} volume encryption`,
+      },
+    };
+  }
+
+  const profilePaths = getProfilePaths(req.user.username);
 
   if (isProfileEncrypted(profilePaths.root)) {
     return { status: 400, data: { error: 'Profile is already encrypted' } };
@@ -111,15 +145,19 @@ export const handleEncryptProfilePath: UnifiedHandler = async (req) => {
       sendProgress({ step: 'init', status: 'running', message: 'Initializing encryption...' });
       const salt = generateSalt();
       const key = deriveKey(password, salt);
-      sendProgress({ step: 'init', status: 'completed', message: 'Encryption key derived' });
-      sendProgress({ step: 'encrypt', status: 'running', message: 'Encrypting profile data...', progress: 0 });
-
       let totalEncrypted = 0;
-      const dirsToEncrypt = ['memory', 'persona', 'etc'];
 
-      for (const dir of dirsToEncrypt) {
-        const dirPath = path.join(profilePaths.root, dir);
-        try {
+      try {
+        sendProgress({ step: 'init', status: 'completed', message: 'Encryption key derived' });
+        sendProgress({ step: 'encrypt', status: 'running', message: 'Encrypting profile data...', progress: 0 });
+
+        // Encrypt memory/ and persona/ data; keep etc/ plaintext because config loaders
+        // (model-resolver, sleep-config, voice-settings) read etc/*.json directly.
+        const dirsToEncrypt = ['memory', 'persona'];
+
+        for (const dir of dirsToEncrypt) {
+          const dirPath = path.join(profilePaths.root, dir);
+          if (!fs.existsSync(dirPath)) continue;
           const encrypted = await encryptDirectory(dirPath, key, {
             onProgress: (_file, current, total) => {
               const dirProgress = total > 0 ? (current / total) * 100 : 100;
@@ -132,37 +170,44 @@ export const handleEncryptProfilePath: UnifiedHandler = async (req) => {
             },
           });
           totalEncrypted += encrypted;
-        } catch (error) {
-          console.warn(`[encrypt] Skipping ${dir}:`, (error as Error).message);
         }
+
+        sendProgress({ step: 'encrypt', status: 'completed', message: `Encrypted ${totalEncrypted} files`, progress: 100 });
+        sendProgress({ step: 'finalize', status: 'running', message: 'Saving encryption metadata...' });
+
+        const meta: EncryptionMeta = {
+          version: 1,
+          algorithm: 'aes-256-gcm',
+          keyDerivation: 'pbkdf2',
+          pbkdf2Iterations: 100_000,
+          pbkdf2Digest: 'sha512',
+          salt: salt.toString('base64'),
+          createdAt: new Date().toISOString(),
+          encryptedFiles: totalEncrypted,
+          useLoginPassword,
+        };
+
+        saveEncryptionMeta(profilePaths.root, meta);
+        createVerificationFile(profilePaths.root, key);
+        // Keep the active session unlocked in RAM immediately after enabling AES-256
+        unlockAesProfile(profilePaths.root, password);
+      } finally {
+        key.fill(0);
+        salt.fill(0);
       }
-
-      sendProgress({ step: 'encrypt', status: 'completed', message: `Encrypted ${totalEncrypted} files`, progress: 100 });
-      sendProgress({ step: 'finalize', status: 'running', message: 'Saving encryption metadata...' });
-
-      const meta: EncryptionMeta = {
-        version: 1,
-        algorithm: 'aes-256-gcm',
-        keyDerivation: 'pbkdf2',
-        pbkdf2Iterations: 100_000,
-        pbkdf2Digest: 'sha512',
-        salt: salt.toString('base64'),
-        createdAt: new Date().toISOString(),
-        encryptedFiles: totalEncrypted,
-        useLoginPassword,
-      };
-
-      saveEncryptionMeta(profilePaths.root, meta);
-      createVerificationFile(profilePaths.root, key);
 
       const currentConfig = getProfileStorageConfig(req.user.username);
       updateProfileStorage(req.user.userId, {
+        ...currentConfig,
+        path: currentConfig?.path || profilePaths.root,
+        type: 'encrypted',
         encryption: {
           type: 'aes256',
+          unlocked: true,
           encryptedAt: new Date().toISOString(),
+          useLoginPassword,
         },
-        path: currentConfig?.path || profilePaths.root,
-      } as any);
+      });
 
       sendProgress({ step: 'finalize', status: 'completed', message: 'Encryption metadata saved' });
       sendProgress({ step: 'complete', status: 'completed', message: 'Profile encryption complete!' });
@@ -200,6 +245,13 @@ export const handleEncryptProfilePath: UnifiedHandler = async (req) => {
 };
 
 export const handleDecryptProfilePath: UnifiedHandler = async (req) => {
+  if (!req.user.isAuthenticated) {
+    return { status: 401, data: { error: 'Not authenticated' } };
+  }
+  if (req.user.role === 'guest') {
+    return { status: 403, data: { error: 'Guest accounts cannot decrypt profiles' } };
+  }
+
   const profilePaths = getProfilePaths(req.user.username);
   const { password } = req.body ?? {};
 
@@ -212,7 +264,16 @@ export const handleDecryptProfilePath: UnifiedHandler = async (req) => {
   }
 
   if (!verifyPassword(profilePaths.root, password)) {
-    return { status: 401, data: { error: 'Incorrect password' } };
+    return {
+      status: 401,
+      error: 'Incorrect password',
+      headers: { 'X-Auth-Failure-Reason': 'invalid-password' },
+      data: {
+        error: 'Incorrect password',
+        code: 'INVALID_PASSWORD',
+        sessionExpired: false,
+      },
+    };
   }
 
   return streamResponse(createQueuedStream(async (push) => {
@@ -238,15 +299,18 @@ export const handleDecryptProfilePath: UnifiedHandler = async (req) => {
       }
 
       const salt = Buffer.from(meta.salt, 'base64');
-      const key = deriveKey(password, salt);
+      const key = deriveKey(password, salt, meta.pbkdf2Iterations, meta.pbkdf2Digest);
       sendProgress({ step: 'init', status: 'completed', message: 'Decryption key derived' });
       sendProgress({ step: 'decrypt', status: 'running', message: 'Decrypting profile data...', progress: 0 });
 
       let totalDecrypted = 0;
+      // Include etc/ during decryption so any legacy profiles with encrypted etc/ still decrypt cleanly.
+      // Any per-file decryption error throws so metadata/salt is never deleted while files remain encrypted.
       const dirsToDecrypt = ['memory', 'persona', 'etc'];
-      for (const dir of dirsToDecrypt) {
-        const dirPath = path.join(profilePaths.root, dir);
-        try {
+      try {
+        for (const dir of dirsToDecrypt) {
+          const dirPath = path.join(profilePaths.root, dir);
+          if (!fs.existsSync(dirPath)) continue;
           const decrypted = await decryptDirectory(dirPath, key, {
             onProgress: (_file, current, total) => {
               const dirProgress = total > 0 ? (current / total) * 100 : 100;
@@ -259,9 +323,10 @@ export const handleDecryptProfilePath: UnifiedHandler = async (req) => {
             },
           });
           totalDecrypted += decrypted;
-        } catch (error) {
-          console.warn(`[decrypt] Skipping ${dir}:`, (error as Error).message);
         }
+      } finally {
+        key.fill(0);
+        salt.fill(0);
       }
 
       sendProgress({ step: 'decrypt', status: 'completed', message: `Decrypted ${totalDecrypted} files`, progress: 100 });
@@ -270,21 +335,23 @@ export const handleDecryptProfilePath: UnifiedHandler = async (req) => {
       const metaPath = path.join(profilePaths.root, ENCRYPTION_META_FILE);
       const verifyPath = path.join(profilePaths.root, '.encryption-verify.enc');
 
-      try {
-        if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
-        if (fs.existsSync(verifyPath)) fs.unlinkSync(verifyPath);
-      } catch (error) {
-        console.warn('[decrypt] Failed to remove metadata files:', error);
-      }
+      if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+      if (fs.existsSync(verifyPath)) fs.unlinkSync(verifyPath);
+
+      lockAesProfile(profilePaths.root);
 
       const currentConfig = getProfileStorageConfig(req.user.username);
+      const nextStorageType: 'internal' | 'external' = currentConfig?.type === 'external' || isExternalStoragePath(profilePaths.root)
+        ? 'external'
+        : 'internal';
       updateProfileStorage(req.user.userId, {
         ...currentConfig,
+        path: currentConfig?.path || profilePaths.root,
+        type: nextStorageType,
         encryption: {
           type: 'none',
         },
-        path: profilePaths.root,
-      } as any);
+      });
 
       sendProgress({ step: 'cleanup', status: 'completed', message: 'Encryption metadata removed' });
       sendProgress({ step: 'complete', status: 'completed', message: 'Profile decryption complete!' });

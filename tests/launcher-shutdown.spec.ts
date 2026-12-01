@@ -85,7 +85,7 @@ test('start-services skips disabled cloudflare and rejects unknown arguments', (
       fs.writeFileSync(path.join(fixture, 'bin', name), `#!/bin/sh\necho '${name}' >> "$FIXTURE_ROOT/calls"\n`, { mode: 0o755 })
     }
     const env = { ...process.env, FIXTURE_ROOT: fixture, PATH: `${fixture}/bin:${process.env.PATH}` }
-    const result = spawnSync('bash', [path.join(fixture, 'bin/start-services'), '--background'], { env, encoding: 'utf8', timeout: 5000 })
+    const result = spawnSync('bash', [path.join(fixture, 'bin/start-services')], { env, encoding: 'utf8', timeout: 5000 })
     assert.equal(result.status, 0, result.stderr)
     const calls = fs.readFileSync(path.join(fixture, 'calls'), 'utf8')
     assert.match(calls, /^start-event-bus$/m)
@@ -324,7 +324,7 @@ echo $$ > "$FIXTURE_ROOT/${name}.pid"
 sleep 60
 `, { mode: 0o755 })
   }
-  const child = spawn('bash', [path.join(fixture, 'bin/start-services'), '--background'], {
+  const child = spawn('bash', [path.join(fixture, 'bin/start-services')], {
     env: { ...process.env, FIXTURE_ROOT: fixture, PATH: `${fixture}/bin:${process.env.PATH}` }, stdio: 'ignore',
   })
   const exited = once(child, 'exit')

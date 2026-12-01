@@ -22,10 +22,10 @@ export function calculateVoiceVolume(
   analyser.getByteFrequencyData(data);
 
   // Human voice is concentrated in 80-3000 Hz range
-  const sampleRate = 48000; // Typical browser sample rate
+  const sampleRate = analyser.context?.sampleRate || 48000;
   const binSize = sampleRate / analyser.fftSize;
-  const voiceStartBin = Math.floor(80 / binSize);   // ~80 Hz
-  const voiceEndBin = Math.floor(3000 / binSize);   // ~3000 Hz
+  const voiceStartBin = Math.max(1, Math.floor(80 / binSize));   // ~80 Hz (exclude DC bin 0)
+  const voiceEndBin = Math.max(voiceStartBin, Math.floor(3000 / binSize));   // ~3000 Hz
 
   // Calculate average volume from voice frequency range only
   let sum = 0;

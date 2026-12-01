@@ -289,3 +289,71 @@ test('Organizer executes the real graph and Core persistence contract for unsupp
   assert.equal(durable.metadata.processed, true)
   assert.equal(durable.metadata.organizerStatus, 'no-content')
 })
+
+test('Organizer rejects guest profiles, prevents concurrent per-user runs, and audits cancellation', async t => {
+  await assert.rejects(
+    () => runOrganizer(
+      { username: 'guest' },
+      dependencies([], {
+        resolveUser: () => ({ id: 'guest-id', username: 'guest', role: 'guest', createdAt: '2026-01-01T00:00:00.000Z' }),
+      }),
+    ),
+    /Guest profiles cannot run memory organization/i,
+  )
+
+  // Per-user lock prevents concurrent Organizer execution and releases in finally
+  let releaseFirst!: () => void
+  const firstStarted = new Promise<void>(resolve => {
+    const firstRun = runOrganizer({ username: TEST_USERNAME }, dependencies([memory()], {
+      executeGraph: async params => {
+        resolve()
+        await new Promise<void>(done => { releaseFirst = done })
+        const selected = params.context.organizerMemory as { relativePath: string }
+        return completedState(selected.relativePath)
+      },
+    }))
+    t.after(() => firstRun.catch(() => {}))
+    void firstRun
+  })
+  await firstStarted
+  await assert.rejects(
+    () => runOrganizer({ username: TEST_USERNAME }, dependencies([memory()])),
+    /Lock already held/,
+  )
+  releaseFirst()
+  // Wait a microtask/tick for firstRun's finally to release the lock
+  await new Promise(resolve => setTimeout(resolve, 25))
+  const afterRelease = await runOrganizer({ username: TEST_USERNAME }, dependencies([]))
+  assert.equal(afterRelease.success, true)
+
+  // Cancellation emits a terminal audit event before rethrowing AbortError
+  const auditDir = path.join(profileRoot, 'audit-check')
+  const { systemPaths } = await import('@metahuman/core')
+  const prevLogs = systemPaths.logs
+  systemPaths.logs = auditDir
+  setAuditEnabled(true)
+  t.after(() => {
+    setAuditEnabled(false)
+    systemPaths.logs = prevLogs
+  })
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(
+    () => runOrganizer({ username: TEST_USERNAME, signal: controller.signal }, dependencies([memory()])),
+    error => error instanceof DOMException && error.name === 'AbortError',
+  )
+  const auditFiles = fs.existsSync(path.join(auditDir, 'audit'))
+    ? fs.readdirSync(path.join(auditDir, 'audit')).filter(f => f.endsWith('.ndjson'))
+    : []
+  const records = auditFiles.flatMap(file =>
+    fs.readFileSync(path.join(auditDir, 'audit', file), 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map(line => JSON.parse(line) as { event: string; details?: { agent?: string; cancelled?: boolean } }),
+  )
+  assert.ok(
+    records.some(record => record.event === 'agent_cycle_cancelled' && record.details?.agent === 'organizer' && record.details?.cancelled === true),
+    'Expected terminal agent_cycle_cancelled audit record before AbortError rethrow',
+  )
+})

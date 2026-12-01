@@ -14,26 +14,29 @@ import { DEFAULT_ONBOARDING_STATE } from './types/onboarding.js';
 export type { OnboardingState } from './types/onboarding.js';
 export { DEFAULT_ONBOARDING_STATE } from './types/onboarding.js';
 
-/**
- * Get onboarding state for a user
- */
-export function getOnboardingState(userId: string): OnboardingState | null {
-  try {
-    const user = getUser(userId);
-    if (!user) {
-      return null;
-    }
-
-    // Return onboarding state from metadata, or default state if not present
-    return user.metadata?.onboardingState || { ...DEFAULT_ONBOARDING_STATE };
-  } catch (error) {
-    console.error('[onboarding] Failed to get onboarding state:', error);
-    return null;
-  }
+function cloneDefaultOnboardingState(): OnboardingState {
+  return structuredClone(DEFAULT_ONBOARDING_STATE);
 }
 
 /**
- * Update onboarding state for a user
+ * Get onboarding state for a user.
+ * Returns null only when the user does not exist; DB/IO errors propagate.
+ */
+export function getOnboardingState(userId: string): OnboardingState | null {
+  const user = getUser(userId);
+  if (!user) {
+    return null;
+  }
+
+  // Return a fresh clone from metadata, or deep-cloned default state if not present
+  return user.metadata?.onboardingState
+    ? structuredClone(user.metadata.onboardingState)
+    : cloneDefaultOnboardingState();
+}
+
+/**
+ * Update onboarding state for a user.
+ * Returns false only when the user does not exist; DB/IO errors propagate after auditing.
  */
 export function updateOnboardingState(
   userId: string,
@@ -43,17 +46,26 @@ export function updateOnboardingState(
   try {
     const user = getUser(userId);
     if (!user) {
-      throw new Error(`User not found: ${userId}`);
+      return false;
     }
 
     // Merge updates with existing state
-    const currentState = user.metadata?.onboardingState || { ...DEFAULT_ONBOARDING_STATE };
+    const currentState = user.metadata?.onboardingState
+      ? structuredClone(user.metadata.onboardingState)
+      : cloneDefaultOnboardingState();
     const newState: OnboardingState = {
       ...currentState,
       ...updates,
       stepsCompleted: { ...currentState.stepsCompleted, ...updates.stepsCompleted },
       dataCollected: { ...currentState.dataCollected, ...updates.dataCollected },
     };
+
+    if ('completedAt' in updates && updates.completedAt === undefined) {
+      delete newState.completedAt;
+    }
+    if ('skipReason' in updates && updates.skipReason === undefined) {
+      delete newState.skipReason;
+    }
 
     // Persist onboarding state in user metadata
     updateUserMetadata(userId, {
@@ -83,7 +95,7 @@ export function updateOnboardingState(
       details: { userId, error: (error as Error).message },
       actor,
     });
-    return false;
+    throw error;
   }
 }
 
@@ -91,29 +103,24 @@ export function updateOnboardingState(
  * Mark onboarding as fully completed
  */
 export function completeOnboarding(userId: string, actor: string = 'system'): boolean {
-  try {
-    const updates: Partial<OnboardingState> = {
-      completed: true,
-      completedAt: new Date().toISOString(),
-    };
+  const updates: Partial<OnboardingState> = {
+    completed: true,
+    completedAt: new Date().toISOString(),
+  };
 
-    const success = updateOnboardingState(userId, updates, actor);
+  const success = updateOnboardingState(userId, updates, actor);
 
-    if (success) {
-      audit({
-        level: 'info',
-        category: 'action',
-        event: 'onboarding_completed',
-        details: { userId },
-        actor,
-      });
-    }
-
-    return success;
-  } catch (error) {
-    console.error('[onboarding] Failed to complete onboarding:', error);
-    return false;
+  if (success) {
+    audit({
+      level: 'info',
+      category: 'action',
+      event: 'onboarding_completed',
+      details: { userId },
+      actor,
+    });
   }
+
+  return success;
 }
 
 /**
@@ -124,30 +131,25 @@ export function skipOnboarding(
   reason?: string,
   actor: string = 'system'
 ): boolean {
-  try {
-    const updates: Partial<OnboardingState> = {
-      skipped: true,
-      skipReason: reason,
-      completedAt: new Date().toISOString(),
-    };
+  const updates: Partial<OnboardingState> = {
+    skipped: true,
+    skipReason: reason,
+    completedAt: new Date().toISOString(),
+  };
 
-    const success = updateOnboardingState(userId, updates, actor);
+  const success = updateOnboardingState(userId, updates, actor);
 
-    if (success) {
-      audit({
-        level: 'info',
-        category: 'action',
-        event: 'onboarding_skipped',
-        details: { userId, reason },
-        actor,
-      });
-    }
-
-    return success;
-  } catch (error) {
-    console.error('[onboarding] Failed to skip onboarding:', error);
-    return false;
+  if (success) {
+    audit({
+      level: 'info',
+      category: 'action',
+      event: 'onboarding_skipped',
+      details: { userId, reason },
+      actor,
+    });
   }
+
+  return success;
 }
 
 /**
@@ -159,24 +161,20 @@ export function incrementDataCounter(
   amount: number = 1,
   actor: string = 'system'
 ): boolean {
-  try {
-    const state = getOnboardingState(userId);
-    if (!state) {
-      return false;
-    }
-
-    const updates: Partial<OnboardingState> = {
-      dataCollected: {
-        ...state.dataCollected,
-        [counter]: state.dataCollected[counter] + amount,
-      },
-    };
-
-    return updateOnboardingState(userId, updates, actor);
-  } catch (error) {
-    console.error('[onboarding] Failed to increment data counter:', error);
+  const state = getOnboardingState(userId);
+  if (!state) {
     return false;
   }
+
+  const currentCount = state.dataCollected?.[counter] ?? 0;
+  const updates: Partial<OnboardingState> = {
+    dataCollected: {
+      ...state.dataCollected,
+      [counter]: currentCount + amount,
+    },
+  };
+
+  return updateOnboardingState(userId, updates, actor);
 }
 
 /**
@@ -194,26 +192,26 @@ export function needsOnboarding(userId: string): boolean {
  * Reset onboarding state (for testing or re-onboarding)
  */
 export function resetOnboarding(userId: string, actor: string = 'system'): boolean {
-  try {
-    const success = updateOnboardingState(
-      userId,
-      { ...DEFAULT_ONBOARDING_STATE, startedAt: new Date().toISOString() },
-      actor
-    );
+  const success = updateOnboardingState(
+    userId,
+    {
+      ...cloneDefaultOnboardingState(),
+      startedAt: new Date().toISOString(),
+      completedAt: undefined,
+      skipReason: undefined,
+    },
+    actor
+  );
 
-    if (success) {
-      audit({
-        level: 'info',
-        category: 'action',
-        event: 'onboarding_reset',
-        details: { userId },
-        actor,
-      });
-    }
-
-    return success;
-  } catch (error) {
-    console.error('[onboarding] Failed to reset onboarding:', error);
-    return false;
+  if (success) {
+    audit({
+      level: 'info',
+      category: 'action',
+      event: 'onboarding_reset',
+      details: { userId },
+      actor,
+    });
   }
+
+  return success;
 }

@@ -56,44 +56,43 @@ type NetworkType = 'wifi' | 'cellular' | 'none' | 'unknown';
 
 /**
  * Get current network connection type
- * Uses navigator.connection API where available
+ * Uses navigator.connection.type where available; never uses effectiveType
+ * because desktop Chromium Ethernet/WiFi report effectiveType === '4g'.
  */
 async function getNetworkType(): Promise<NetworkType> {
   if (typeof navigator === 'undefined') {
     return 'unknown';
   }
 
-  // Use navigator.connection if available
+  if (navigator.onLine === false) {
+    return 'none';
+  }
+
   const connection = (navigator as any).connection ||
                      (navigator as any).mozConnection ||
                      (navigator as any).webkitConnection;
 
-  if (connection) {
-    const type = connection.type || connection.effectiveType;
-    if (type === 'wifi' || type === 'ethernet') {
-      return 'wifi';
-    }
-    if (type === 'cellular' || type === '4g' || type === '3g' || type === '2g') {
-      return 'cellular';
-    }
+  const type = typeof connection?.type === 'string' ? connection.type.toLowerCase() : undefined;
+  if (type === 'none') {
+    return 'none';
   }
-
-  // Fallback: if online, assume wifi (desktop usually is)
-  if (navigator.onLine) {
+  if (type === 'wifi' || type === 'ethernet') {
     return 'wifi';
   }
-  return 'none';
+  if (type === 'cellular') {
+    return 'cellular';
+  }
+
+  return 'unknown';
 }
 
 /**
  * Check if sync is currently allowed based on settings and network
  */
-async function isSyncAllowed(): Promise<{
+async function isSyncAllowed(settings: SyncSettings): Promise<{
   allowed: boolean;
   reason?: string;
 }> {
-  const settings = await getSyncSettings();
-
   // Manual sync only - never auto-sync
   if (settings.manualSyncOnly) {
     return { allowed: false, reason: 'Manual sync only enabled' };
@@ -120,13 +119,15 @@ async function isSyncAllowed(): Promise<{
 /**
  * Check if sync on login is allowed
  */
-export async function canSyncOnLogin(): Promise<boolean> {
-  const settings = await getSyncSettings();
+export async function canSyncOnLogin(
+  loadSettings: () => Promise<SyncSettings> = getSyncSettings,
+): Promise<boolean> {
+  const settings = await loadSettings();
 
   if (!settings.syncOnLogin) {
     return false;
   }
 
-  const { allowed } = await isSyncAllowed();
+  const { allowed } = await isSyncAllowed(settings);
   return allowed;
 }

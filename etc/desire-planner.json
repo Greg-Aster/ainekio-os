@@ -1,10 +1,9 @@
 {
   "enabled": true,
-  "description": "Configuration for the desire planner agent",
+  "description": "Configuration for the unified desire planner and reviewer agent",
 
   "graph": {
-    "planner": "desire-planner.json",
-    "reviewer": "desire-reviewer.json"
+    "planner": "desire-planner.json"
   },
 
   "processing": {

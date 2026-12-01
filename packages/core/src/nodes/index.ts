@@ -17,7 +17,15 @@ import { extractSchema, isNodeDefinition } from './types.js';
 export * from './types.js';
 export { isPlanningDelegation } from '../environment-interface/task-selection.js';
 export { environmentActionParserNode } from './environment/action-parser.node.js';
-export { parseEnvironmentIntentRouting, ENVIRONMENT_REQUEST_INTENT_JSON_SCHEMA, parseAutonomyContext, AUTONOMY_CONTEXT_JSON_SCHEMA } from './llm/orchestrator-llm.node.js';
+export {
+  parseEnvironmentIntentRouting,
+  ENVIRONMENT_REQUEST_INTENT_JSON_SCHEMA,
+  parseAutonomyContext,
+  AUTONOMY_CONTEXT_JSON_SCHEMA,
+  parseSlimTriageOutput,
+  SLIM_TRIAGE_JSON_SCHEMA,
+  SLIM_TRIAGE_SYSTEM_HEADER,
+} from './llm/orchestrator-llm.node.js';
 export {
   parseDesireCandidates,
   parseReinforcementResponse,

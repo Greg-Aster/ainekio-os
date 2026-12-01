@@ -15,6 +15,7 @@ import { ExecutionCheckpointer } from '../../durable-execution/checkpointer.js'
 import { clearBufferForUser, type CanonicalBufferMode } from '../../conversation-buffer.js'
 import { clearIndexCache } from '../../vector-index.js'
 import { clearMemoryCaptureCache } from '../../memory.js'
+import { invalidateMetricsCache } from '../../memory-metrics-cache.js'
 import { getAgencyHistoryResetPaths } from '../../agency/storage.js'
 import { createTTSDeliveryQueueStore } from '../../tts/delivery-queue.js'
 
@@ -48,13 +49,13 @@ function directoryEntries(directory: string): string[] {
 function deletionScope(username: string): string[] {
   validateProfileDeletion(username, ['memory', 'state', 'logs', 'out/chat'])
   const profile = getProfilePaths(username)
-  const preserved = new Set(['tasks', 'projects', 'README.md', 'schema.json'])
+  const preserved = new Set(['tasks', 'projects', 'README.md', 'README.md.enc', 'schema.json', 'schema.json.enc'])
   return [
     ...getAgencyHistoryResetPaths(username),
     ...directoryEntries(profile.memory).filter(name => !preserved.has(name)).map(name => `memory/${name}`),
     ...directoryEntries(profile.state).filter(name => /^conversation-buffer(?:-|\.)/.test(name))
       .map(name => `state/${name}`),
-    'state/recent-tools', 'state/response-buffers', 'logs', 'out/chat',
+    'state/memory-metrics.json', 'state/recent-tools', 'state/response-buffers', 'logs', 'out/chat',
   ]
 }
 
@@ -132,6 +133,7 @@ export async function handleResetFactory(req: UnifiedRequest, deps = dependencie
       if (!await clearBufferForUser(username, mode)) throw new Error(`Failed to clear the ${mode} buffer`)
     }
     clearIndexCache()
+    await invalidateMetricsCache(getProfilePaths(username), username)
     audit({ level: 'warn', category: 'security', event: 'profile_memory_reset_completed', actor: username,
       details: { username, executionsDeleted } })
     return successResponse({ success: true, username, executionsDeleted })

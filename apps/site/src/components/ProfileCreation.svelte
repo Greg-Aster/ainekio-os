@@ -1,33 +1,40 @@
 <script lang="ts">
+  import { createEventDispatcher } from 'svelte';
   import { apiFetch } from '../lib/client/api-config';
+
+  const dispatch = createEventDispatcher<{ created: { username: string; role: 'standard' | 'guest' } }>();
 
   let username = '';
   let password = '';
   let confirmPassword = '';
   let displayName = '';
   let email = '';
-  let role: 'owner' | 'standard' | 'guest' = 'standard';
+  let role: 'standard' | 'guest' = 'standard';
   let creating = false;
   let error = '';
   let success = '';
+  let createdRecoveryCodes: string[] = [];
   let showForm = false;
 
   async function handleCreate() {
     error = '';
     success = '';
+    createdRecoveryCodes = [];
+
+    const trimmedUsername = username.trim();
 
     // Client-side validation
-    if (!username || username.trim() === '') {
+    if (!trimmedUsername) {
       error = 'Username is required';
       return;
     }
 
-    if (username.length < 3 || username.length > 50) {
+    if (trimmedUsername.length < 3 || trimmedUsername.length > 50) {
       error = 'Username must be 3-50 characters';
       return;
     }
 
-    if (!/^[a-zA-Z0-9_-]+$/.test(username)) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(trimmedUsername)) {
       error = 'Username can only contain letters, numbers, underscore, and hyphen';
       return;
     }
@@ -50,15 +57,16 @@
     creating = true;
 
     try {
+      const createdRole = role;
       const response = await apiFetch('/api/profiles/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: username.trim(),
+          username: trimmedUsername,
           password,
           displayName: displayName.trim() || undefined,
           email: email.trim() || undefined,
-          role,
+          role: createdRole,
         }),
       });
 
@@ -66,15 +74,19 @@
       if (!response.ok || !data.success) throw new Error(data.error || 'Failed to create profile');
 
       const roleMessage =
-        role === 'owner'
-          ? 'User can now log in with owner privileges.'
-          : role === 'standard'
+        createdRole === 'standard'
           ? 'User can now log in with full access to their own profile.'
           : 'User can now log in as a read-only guest.';
 
-      const message = `Profile '${username}' created successfully! ${roleMessage}`;
+      const returnedCodes = Array.isArray(data.recoveryCodes)
+        ? data.recoveryCodes.filter((code: unknown): code is string => typeof code === 'string' && code.length > 0)
+        : [];
+
+      const message = `Profile '${trimmedUsername}' created successfully! ${roleMessage}`;
       handleCancel();
       success = message;
+      createdRecoveryCodes = returnedCodes;
+      dispatch('created', { username: trimmedUsername, role: createdRole });
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to create profile';
       console.error(err);
@@ -93,6 +105,7 @@
     role = 'standard';
     error = '';
     success = '';
+    createdRecoveryCodes = [];
   }
 </script>
 
@@ -110,6 +123,28 @@
     <div role="status" class="banner banner-success mb-4">{success}</div>
   {/if}
 
+  {#if createdRecoveryCodes.length > 0}
+    <div class="mb-4 p-4 bg-white dark:bg-gray-900 border border-green-300 dark:border-green-700 rounded-lg">
+      <div class="flex justify-between items-center mb-2">
+        <strong class="text-sm text-green-800 dark:text-green-200">🔑 Recovery Codes for New Account</strong>
+        <button type="button" class="btn-secondary btn-sm" on:click={() => (createdRecoveryCodes = [])}>
+          Dismiss
+        </button>
+      </div>
+      <p class="m-0 mb-3 text-xs text-gray-600 dark:text-gray-400">
+        Save these recovery codes securely. Each code can only be used once to reset the password.
+      </p>
+      <div class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-2">
+        {#each createdRecoveryCodes as code, index}
+          <div class="flex items-center gap-2 p-2 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded">
+            <span class="text-xs font-semibold text-gray-500 dark:text-gray-400">{(index + 1).toString().padStart(2, '0')}.</span>
+            <code class="font-mono text-xs font-semibold text-violet-600 dark:text-violet-400 tracking-wider">{code}</code>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
   {#if !showForm}
     <button class="py-3 px-6 bg-green-500 text-white border-0 rounded-md text-sm font-semibold cursor-pointer hover:bg-green-600 transition-colors" on:click={() => (showForm = true)}>
       Create New Profile
@@ -117,11 +152,11 @@
   {:else}
     <form on:submit|preventDefault={handleCreate} class="flex flex-col gap-4">
       <div class="form-group">
-        <label for="username" class="font-semibold text-sm text-green-700 dark:text-green-200">
+        <label for="create-username" class="font-semibold text-sm text-green-700 dark:text-green-200">
           Username <span class="text-red-500">*</span>
         </label>
         <input
-          id="username"
+          id="create-username"
           type="text"
           bind:value={username}
           placeholder="john-doe"
@@ -133,11 +168,11 @@
       </div>
 
       <div class="form-group">
-        <label for="password" class="font-semibold text-sm text-green-700 dark:text-green-200">
+        <label for="create-password" class="font-semibold text-sm text-green-700 dark:text-green-200">
           Password <span class="text-red-500">*</span>
         </label>
         <input
-          id="password"
+          id="create-password"
           type="password"
           bind:value={password}
           placeholder="Minimum 6 characters"
@@ -148,11 +183,11 @@
       </div>
 
       <div class="form-group">
-        <label for="confirmPassword" class="font-semibold text-sm text-green-700 dark:text-green-200">
+        <label for="create-confirmPassword" class="font-semibold text-sm text-green-700 dark:text-green-200">
           Confirm Password <span class="text-red-500">*</span>
         </label>
         <input
-          id="confirmPassword"
+          id="create-confirmPassword"
           type="password"
           bind:value={confirmPassword}
           placeholder="Re-enter password"
@@ -163,11 +198,11 @@
       </div>
 
       <div class="form-group">
-        <label for="displayName" class="font-semibold text-sm text-green-700 dark:text-green-200">
+        <label for="create-displayName" class="font-semibold text-sm text-green-700 dark:text-green-200">
           Display Name <span class="font-normal text-gray-500">(optional)</span>
         </label>
         <input
-          id="displayName"
+          id="create-displayName"
           type="text"
           bind:value={displayName}
           placeholder="John Doe"
@@ -177,11 +212,11 @@
       </div>
 
       <div class="form-group">
-        <label for="email" class="font-semibold text-sm text-green-700 dark:text-green-200">
+        <label for="create-email" class="font-semibold text-sm text-green-700 dark:text-green-200">
           Email <span class="font-normal text-gray-500">(optional)</span>
         </label>
         <input
-          id="email"
+          id="create-email"
           type="email"
           bind:value={email}
           placeholder="john@example.com"
@@ -191,18 +226,15 @@
       </div>
 
       <div class="form-group">
-        <label for="role" class="font-semibold text-sm text-green-700 dark:text-green-200">
+        <label for="create-role" class="font-semibold text-sm text-green-700 dark:text-green-200">
           Role <span class="text-red-500">*</span>
         </label>
-        <select id="role" bind:value={role} disabled={creating} class="form-input">
+        <select id="create-role" bind:value={role} disabled={creating} class="form-input">
           <option value="standard">Standard User</option>
           <option value="guest">Guest</option>
-          <option value="owner">Owner</option>
         </select>
         <small class="text-xs text-gray-500 dark:text-gray-400">
-          {#if role === 'owner'}
-            <strong>Owner:</strong> Full system access, can create/delete profiles, change settings
-          {:else if role === 'standard'}
+          {#if role === 'standard'}
             <strong>Standard User:</strong> Full access to own profile, read-only docs, cannot access other profiles
           {:else}
             <strong>Guest:</strong> Read-only access to docs and shared content

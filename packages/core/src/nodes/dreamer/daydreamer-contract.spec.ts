@@ -5,12 +5,12 @@ import test from 'node:test';
 
 import { ROOT } from '../../path-builder.js';
 import { getNode } from '../index.js';
-import { buildDaydreamerMessages } from './daydreamer-generator.node.js';
+import { buildDreamerMessages } from './dreamer-dream-generator.node.js';
 import { resolveDreamSourceIds } from './dreamer-dream-saver.node.js';
 import { isGeneratedInnerMemory } from './dreamer-memory-curator.node.js';
 
 test('daydream generation explicitly includes formatted persona context', () => {
-  const messages = buildDaydreamerMessages(
+  const messages = buildDreamerMessages(
     'Generate a brief private daydream.',
     'Use these memories.',
     'Identity: A curious robot companion.',
@@ -48,9 +48,14 @@ test('generated inner memories are not sampled back into later dreams', () => {
   assert.equal(isGeneratedInnerMemory('observation'), false);
 });
 
-test('daydreamer graph orders persona, citations, persistence, buffer admission, and TTS', () => {
+test('unified dreamer graph orders persona, citations, persistence, buffer admission, and TTS for both modes', () => {
+  assert.equal(
+    fs.existsSync(path.join(ROOT, 'etc', 'cognitive-graphs', 'daydreamer-mode.json')),
+    false,
+    'daydreamer-mode.json is retired in favor of parameterized dreamer-mode.json',
+  );
   const graph = JSON.parse(fs.readFileSync(
-    path.join(ROOT, 'etc', 'cognitive-graphs', 'daydreamer-mode.json'),
+    path.join(ROOT, 'etc', 'cognitive-graphs', 'dreamer-mode.json'),
     'utf8',
   ));
   const nodeTypeById = new Map<string, string>(
@@ -77,9 +82,9 @@ test('daydreamer graph orders persona, citations, persistence, buffer admission,
     assert.ok(targetDefinition.inputs.some(input => input.name === edge.targetHandle), edge.id);
   }
 
-  assert.equal(sourceType(edgeTo('daydreamer_generator', 'personaPrompt')), 'persona_formatter');
-  assert.equal(sourceType(edgeTo('dreamer_dream_saver', 'dreamData')), 'daydreamer_generator');
-  assert.equal(sourceType(edgeTo('dreamer_dream_saver', 'sourceIds')), 'daydreamer_generator');
+  assert.equal(sourceType(edgeTo('dreamer_dream_generator', 'personaPrompt')), 'persona_formatter');
+  assert.equal(sourceType(edgeTo('dreamer_dream_saver', 'dreamData')), 'dreamer_dream_generator');
+  assert.equal(sourceType(edgeTo('dreamer_dream_saver', 'sourceIds')), 'dreamer_dream_generator');
   assert.equal(sourceType(edgeTo('inner_dialogue_buffer', 'entries')), 'dreamer_dream_saver');
   assert.equal(sourceType(edgeTo('tts', 'innerDialogue')), 'inner_dialogue_buffer');
   assert.equal(graph.nodes.some((node: any) => node.data.nodeType === 'audit_logger'), false);

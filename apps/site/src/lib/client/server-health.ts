@@ -6,8 +6,8 @@
  * Profile sync destinations remain independent.
  */
 
-import { writable, type Writable } from 'svelte/store';
-import { apiUrl, getApiBaseUrl, isHostedUi, isReactNativeWebView } from './api-config';
+import { get, writable, type Writable } from 'svelte/store';
+import { apiFetch, getApiBaseUrl, isReactNativeWebView } from './api-config';
 
 export interface HealthStatus {
   connected: boolean;
@@ -37,8 +37,20 @@ const healthStatus: Writable<HealthStatus> = writable({
   consecutiveFailures: 0,
 });
 
-// Health check interval reference
+// Health check interval reference and probe cancellation state
 let checkInterval: ReturnType<typeof setInterval> | null = null;
+let visibilityHandler: (() => void) | null = null;
+let monitorActive = false;
+let probeSeq = 0;
+let activeProbeController: AbortController | null = null;
+
+function cancelActiveProbe(): void {
+  probeSeq += 1;
+  if (activeProbeController) {
+    activeProbeController.abort();
+    activeProbeController = null;
+  }
+}
 
 /**
  * Calculate quality rating based on latency
@@ -51,53 +63,53 @@ function calculateQuality(latencyMs: number, connected: boolean): HealthStatus['
   return 'poor';
 }
 
-/**
- * Perform a single health check
- *
- * Check the current API server without reporting an unauthenticated health
- * response as a session failure.
- */
-export async function checkHealth(): Promise<HealthStatus> {
+async function runHealthProbe(monitorOwned: boolean): Promise<HealthStatus> {
+  if (monitorOwned && !monitorActive) {
+    return get(healthStatus);
+  }
+
+  activeProbeController?.abort();
+  const seq = ++probeSeq;
+  const controller = new AbortController();
+  activeProbeController = controller;
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+
   let status: HealthStatus;
   const start = Date.now();
 
-  // Determine health check URL based on platform
-  // Check the existing session endpoint; the full status report probes backends and memory.
-  const healthUrl = isReactNativeWebView()
-    ? 'http://127.0.0.1:4322/api/auth/me'
-    : apiUrl('/api/auth/me');
-
   // Check server health
   try {
-    const response = await fetch(healthUrl, {
-      method: 'GET',
-      credentials: getApiBaseUrl() ? 'include' : 'same-origin',
-      signal: AbortSignal.timeout(5000),
-    });
+    // Check the existing session endpoint; the full status report probes backends and memory.
+    // On React Native WebView, hit the local Node runtime directly so 401 never triggers
+    // browser session-invalidation events.
+    const response = isReactNativeWebView()
+      ? await fetch('http://127.0.0.1:4322/api/auth/me', {
+          method: 'GET',
+          credentials: getApiBaseUrl() ? 'include' : 'same-origin',
+          signal,
+        })
+      : await apiFetch('/api/auth/me', {
+          method: 'GET',
+          signal,
+        });
+
+    if (seq !== probeSeq || (monitorOwned && !monitorActive)) {
+      return get(healthStatus);
+    }
 
     const latencyMs = Date.now() - start;
 
     // 401/403 means server is reachable, just needs auth
     if (response.ok || response.status === 401 || response.status === 403) {
-      let version: string | undefined;
-      if (response.ok) {
-        try {
-          const data = await response.json();
-          version = data.version;
-        } catch { /* ignore */ }
-      }
-
       status = {
         connected: true,
         latencyMs,
         quality: calculateQuality(latencyMs, true),
         lastCheck: new Date(),
         consecutiveFailures: 0,
-        serverVersion: version,
       };
     } else {
-      let currentFailures = 0;
-      healthStatus.subscribe(s => { currentFailures = s.consecutiveFailures; })();
+      const currentFailures = get(healthStatus).consecutiveFailures;
 
       status = {
         connected: false,
@@ -109,8 +121,11 @@ export async function checkHealth(): Promise<HealthStatus> {
       };
     }
   } catch (err) {
-    let currentFailures = 0;
-    healthStatus.subscribe(s => { currentFailures = s.consecutiveFailures; })();
+    if (seq !== probeSeq || (monitorOwned && !monitorActive)) {
+      return get(healthStatus);
+    }
+
+    const currentFailures = get(healthStatus).consecutiveFailures;
 
     status = {
       connected: false,
@@ -120,6 +135,14 @@ export async function checkHealth(): Promise<HealthStatus> {
       consecutiveFailures: currentFailures + 1,
       error: err instanceof Error ? err.message : 'Health check failed',
     };
+  } finally {
+    if (activeProbeController === controller) {
+      activeProbeController = null;
+    }
+  }
+
+  if (seq !== probeSeq || (monitorOwned && !monitorActive)) {
+    return get(healthStatus);
   }
 
   healthStatus.set(status);
@@ -127,32 +150,66 @@ export async function checkHealth(): Promise<HealthStatus> {
 }
 
 /**
- * Start periodic health monitoring
+ * Perform a single health check
+ *
+ * Check the current API server without reporting an unauthenticated health
+ * response as a session failure.
  */
-function startHealthMonitor(): void {
-  if (isHostedUi() && !getApiBaseUrl()) return;
-  // Stop existing monitor if running
-  stopHealthMonitor();
-
-  // Perform initial check
-  checkHealth();
-
-  // Start periodic checks
-  checkInterval = setInterval(() => {
-    checkHealth();
-  }, CHECK_INTERVAL_MS);
-
-  console.log('[server-health] Monitor started with interval:', CHECK_INTERVAL_MS, 'ms');
+export async function checkHealth(): Promise<HealthStatus> {
+  return runHealthProbe(false);
 }
 
-/**
- * Stop health monitoring
- */
-function stopHealthMonitor(): void {
+function clearPollingInterval(): void {
   if (checkInterval) {
     clearInterval(checkInterval);
     checkInterval = null;
-    console.log('[server-health] Monitor stopped');
+  }
+}
+
+function schedulePolling(): void {
+  clearPollingInterval();
+  if (!monitorActive) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  if (!isReactNativeWebView() && !getApiBaseUrl()) return;
+
+  void runHealthProbe(true);
+  checkInterval = setInterval(() => {
+    void runHealthProbe(true);
+  }, CHECK_INTERVAL_MS);
+}
+
+/**
+ * Start periodic health monitoring (only when a remote backend or RN WebView is active).
+ */
+export function startHealthMonitor(): void {
+  if (typeof window === 'undefined') return;
+  if (!isReactNativeWebView() && !getApiBaseUrl()) return;
+
+  monitorActive = true;
+  if (!visibilityHandler && typeof document !== 'undefined') {
+    visibilityHandler = () => {
+      if (document.hidden) {
+        clearPollingInterval();
+        cancelActiveProbe();
+      } else {
+        schedulePolling();
+      }
+    };
+    document.addEventListener('visibilitychange', visibilityHandler);
+  }
+  schedulePolling();
+}
+
+/**
+ * Stop health monitoring and detach visibility listener.
+ */
+export function stopHealthMonitor(): void {
+  monitorActive = false;
+  cancelActiveProbe();
+  clearPollingInterval();
+  if (visibilityHandler && typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', visibilityHandler);
+    visibilityHandler = null;
   }
 }
 
@@ -165,20 +222,3 @@ export async function forceHealthCheck(): Promise<HealthStatus> {
 
 // Export stores
 export { healthStatus };
-
-// Auto-start monitor when in browser context
-if (typeof window !== 'undefined') {
-  // Start after a short delay to allow initial app load
-  setTimeout(() => {
-    startHealthMonitor();
-  }, 1000);
-
-  // Handle visibility changes - pause when tab is hidden
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      stopHealthMonitor();
-    } else {
-      startHealthMonitor();
-    }
-  });
-}

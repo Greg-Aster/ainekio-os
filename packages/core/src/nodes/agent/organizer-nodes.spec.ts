@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import type { RouterMessage, RouterResponse } from '../../model-router.js'
+import { setAuditEnabled } from '../../audit.js'
+import type { RouterCallOptions, RouterMessage, RouterResponse } from '../../model-router.js'
 import { MemoryLoaderNode } from './memory-loader.node.js'
+import { MemorySaverNode } from './memory-saver.node.js'
 import {
   enrichOrganizerMemory,
   parseOrganizerAnalysis,
 } from './llm-enricher.node.js'
+
+setAuditEnabled(false)
 
 test('Organizer analysis requires typed JSON and normalizes bounded values', () => {
   assert.deepEqual(
@@ -113,4 +117,56 @@ test('Organizer memory input rejects direct graph execution without agent contex
     organizerMemory: { id: 'evt-one', relativePath: 'memory.json' },
   }, {})
   assert.equal(output.memory.id, 'evt-one')
+})
+
+test('Organizer LLM enricher forwards abort signal to callLLM', async () => {
+  const controller = new AbortController()
+  let receivedSignal: AbortSignal | undefined
+  await enrichOrganizerMemory({
+    id: 'evt-signal',
+    content: 'Testing abort signal propagation',
+    type: 'observation',
+  }, {
+    username: 'profile-user',
+    abortSignal: controller.signal,
+  }, {}, (async (input: RouterCallOptions): Promise<RouterResponse> => {
+    receivedSignal = input.signal
+    return {
+      content: '{"tags":["signal"],"entities":[]}',
+      model: 'test-model',
+      modelId: 'test-model-id',
+      role: 'curator',
+      provider: 'test',
+    }
+  }) as Parameters<typeof enrichOrganizerMemory>[3])
+
+  assert.equal(receivedSignal, controller.signal)
+})
+
+test('retired audio-organizer mode and transcript payloads without organizerMemory are rejected', async () => {
+  await assert.rejects(
+    () => MemoryLoaderNode.execute({}, {
+      organizerMode: 'audio',
+      audioOrganizerTranscript: {
+        audioId: 'rec-2026-10-01',
+        content: 'Raw transcript',
+        metadataFile: 'rec-2026-10-01.meta.json',
+        relativePath: 'memory/audio/transcripts/rec-2026-10-01.txt',
+        captureTimestamp: '2026-10-01T10:00:00.000Z',
+      },
+    }, {}),
+    /requires a memory supplied by the Organizer agent/,
+  )
+
+  await assert.rejects(
+    () => MemorySaverNode.execute({
+      memory: {
+        id: 'rec-2026-10-01',
+        content: 'Raw transcript',
+        relativePath: 'memory/audio/transcripts/rec-2026-10-01.txt',
+        metadata: { source: 'audio-organizer' },
+      },
+    }, { username: 'profile-user', organizerMode: 'audio' }, {}),
+    /requires completed enrichment metadata/,
+  )
 })

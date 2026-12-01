@@ -5,33 +5,11 @@ import { withBufferLock } from './buffer-locks.js';
 import { assertProfileMemoryAvailable } from './locks.js';
 import { eventBus } from './infrastructure/event-bus/client.js';
 import { loadChatSettingsForUser } from './chat-settings.js';
+import { storageClient } from './storage-client.js';
+import { getUser, getUserByUsername } from './users.js';
 import type { GraphNodeExecution } from './durable-execution/graph-contract.js';
 
 export type CanonicalBufferMode = 'inner' | 'conversation' | 'system' | 'robot' | 'terminal';
-
-/**
- * Touch a notification file on LOCAL disk to signal buffer updates.
- * This allows fs.watch() to work reliably even when buffer is on LUKS/NFS/FUSE.
- * The notification file is tiny and just triggers re-reads of the actual buffer.
- */
-export function touchBufferNotification(username: string, mode: CanonicalBufferMode): void {
-  try {
-    const notifyDir = path.join(systemPaths.run, 'buffer-notifications');
-    fs.mkdirSync(notifyDir, { recursive: true });
-    const notifyFile = path.join(notifyDir, `${username}-${mode}.notify`);
-    const now = new Date().toISOString();
-    fs.writeFileSync(notifyFile, now);
-  } catch {
-    // Non-critical - buffer still works, just won't get instant SSE updates
-  }
-}
-
-/**
- * Get the path to the notification file for a user's buffer
- */
-export function getBufferNotificationPath(username: string, mode: CanonicalBufferMode): string {
-  return path.join(systemPaths.run, 'buffer-notifications', `${username}-${mode}.notify`);
-}
 
 export type ConversationMessage = {
   role: 'system' | 'user' | 'assistant' | 'robot' | 'thought' | 'reflection' | 'dream' | 'daydream' | 'reasoning';
@@ -47,6 +25,79 @@ export type ConversationBuffer = {
   /** Admission receipts outlive the visible window until every referencing execution retires. */
   executionAdmissions?: Record<string, { executionIds: string[] }>;
 };
+
+function bufferRelativePath(mode: CanonicalBufferMode): string {
+  return `conversation-buffer-${mode}.json`;
+}
+
+function bufferStorageRequest(username: string, mode: CanonicalBufferMode) {
+  return {
+    username,
+    category: 'state' as const,
+    relativePath: bufferRelativePath(mode),
+  };
+}
+
+function isNotFoundError(error?: string): boolean {
+  return typeof error === 'string' && error.startsWith('File not found:');
+}
+
+function resolveBufferIdentity(usernameOrId: string): { username: string; userId: string } {
+  const trimmed = typeof usernameOrId === 'string' ? usernameOrId.trim() : '';
+  if (!trimmed) {
+    return { username: '', userId: '' };
+  }
+  const byId = getUser(trimmed);
+  if (byId) {
+    return { username: byId.username, userId: byId.id };
+  }
+  const byName = getUserByUsername(trimmed);
+  if (byName) {
+    return { username: byName.username, userId: byName.id };
+  }
+  return { username: trimmed, userId: trimmed };
+}
+
+/**
+ * Canonical username resolver for buffer operations.
+ * Accepts either a user UUID or username and maps consistently to the profile username.
+ */
+export function resolveBufferUsername(usernameOrId: string): string {
+  return resolveBufferIdentity(usernameOrId).username;
+}
+
+function assertSafeNotificationSegment(segment: string): string {
+  if (!segment || segment.includes('\0') || segment === '.' || segment === '..' || segment.includes('/') || segment.includes('\\')) {
+    throw new Error(`Invalid buffer notification username: ${String(segment)}`);
+  }
+  return segment;
+}
+
+/**
+ * Touch a notification file on LOCAL disk to signal buffer updates.
+ * This allows fs.watch() to work reliably even when buffer is on LUKS/NFS/FUSE.
+ * The notification file is tiny and just triggers re-reads of the actual buffer.
+ */
+export function touchBufferNotification(username: string, mode: CanonicalBufferMode): void {
+  try {
+    const resolvedUsername = assertSafeNotificationSegment(resolveBufferUsername(username));
+    const notifyDir = path.join(systemPaths.run, 'buffer-notifications');
+    fs.mkdirSync(notifyDir, { recursive: true });
+    const notifyFile = path.join(notifyDir, `${resolvedUsername}-${mode}.notify`);
+    const now = new Date().toISOString();
+    fs.writeFileSync(notifyFile, now);
+  } catch {
+    // Non-critical - buffer still works, just won't get instant SSE updates
+  }
+}
+
+/**
+ * Get the path to the notification file for a user's buffer
+ */
+export function getBufferNotificationPath(username: string, mode: CanonicalBufferMode): string {
+  const resolvedUsername = assertSafeNotificationSegment(resolveBufferUsername(username));
+  return path.join(systemPaths.run, 'buffer-notifications', `${resolvedUsername}-${mode}.notify`);
+}
 
 function normalizeExecutionAdmissions(admissions: ConversationBuffer['executionAdmissions']): ConversationBuffer['executionAdmissions'] {
   if (!admissions) return admissions;
@@ -70,9 +121,101 @@ function createEmptyBuffer(): ConversationBuffer {
   };
 }
 
+function parseBufferDocument(raw: string): ConversationBuffer {
+  if (!raw.trim()) {
+    throw new SyntaxError('Empty buffer file');
+  }
+  const parsed = JSON.parse(raw) as Partial<ConversationBuffer> | null;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new SyntaxError('Buffer payload is not a JSON object');
+  }
+  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  return {
+    messages,
+    lastUpdated: typeof parsed.lastUpdated === 'string' ? parsed.lastUpdated : new Date().toISOString(),
+    userMessageCount: resolveUserMessageCount(parsed.userMessageCount, messages),
+    executionAdmissions: normalizeExecutionAdmissions(parsed.executionAdmissions),
+  };
+}
+
+function writeBufferAtomically(username: string, mode: CanonicalBufferMode, buffer: ConversationBuffer): void {
+  const writeResult = storageClient.writeSync({
+    ...bufferStorageRequest(username, mode),
+    data: JSON.stringify(buffer, null, 2),
+    encoding: 'utf8',
+  });
+  if (!writeResult.success) {
+    throw new Error(writeResult.error || `Failed to write ${mode} buffer for ${username}`);
+  }
+}
+
+/**
+ * Recover a confirmed-corrupted buffer while holding its buffer lock.
+ * Writes both the backup (when non-empty) and reset buffer through storageClient
+ * so AES-256 encryption, read-only fallback blocking, and atomic persistence apply.
+ */
+function recoverCorruptedBufferLocked(
+  username: string,
+  mode: CanonicalBufferMode,
+  rawCorruptContent: string,
+  error: Error,
+): ConversationBuffer {
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  if (rawCorruptContent.length > 0) {
+    const backupRelativePath = `${bufferRelativePath(mode)}.corrupted-${timestamp}`;
+    const backupResult = storageClient.writeSync({
+      username,
+      category: 'state',
+      relativePath: backupRelativePath,
+      data: rawCorruptContent,
+      encoding: 'utf8',
+    });
+    if (!backupResult.success) {
+      throw new Error(backupResult.error || `Failed to back up corrupted ${mode} buffer for ${username}`);
+    }
+    console.warn(`[conversation-buffer] ⚠️ Backed up corrupted ${mode} buffer for ${username} to: ${backupResult.path}`);
+  } else {
+    console.warn(`[conversation-buffer] ⚠️ ${mode} buffer for ${username} was empty (0 bytes) - resetting`);
+  }
+
+  const emptyBuffer = createEmptyBuffer();
+  writeBufferAtomically(username, mode, emptyBuffer);
+  console.warn(`[conversation-buffer] ✅ Recovered ${mode} buffer for ${username} - reset to empty state (${error.message})`);
+  touchBufferNotification(username, mode);
+  return emptyBuffer;
+}
+
+/**
+ * Read a buffer inside an active write lock.
+ * Propagates locked-profile and I/O errors; recovers ONLY confirmed JSON corruption.
+ */
+function readBufferForWriteLocked(username: string, mode: CanonicalBufferMode): ConversationBuffer {
+  const readResult = storageClient.readSync({
+    ...bufferStorageRequest(username, mode),
+    encoding: 'utf8',
+  });
+  if (!readResult.success) {
+    if (isNotFoundError(readResult.error)) {
+      return createEmptyBuffer();
+    }
+    throw new Error(readResult.error || `Failed to read ${mode} buffer for ${username}`);
+  }
+
+  const raw = String(readResult.data ?? '');
+  try {
+    return parseBufferDocument(raw);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return recoverCorruptedBufferLocked(username, mode, raw, error);
+    }
+    throw error;
+  }
+}
+
 /** One admission path for node outputs: commit intent before publishing the entry. */
 export async function admitBufferEntry(username: string, mode: CanonicalBufferMode, message: ConversationMessage,
   execution?: GraphNodeExecution, index = 0): Promise<ConversationMessage> {
+  const resolvedUsername = resolveBufferUsername(username);
   if (execution) {
     const entry = { ...message, timestamp: message.timestamp ?? Date.now(), meta: { ...message.meta,
       executionId: execution.executionId,
@@ -80,29 +223,34 @@ export async function admitBufferEntry(username: string, mode: CanonicalBufferMo
     execution.dispatch({ kind: 'buffer_entry', payload: { mode, message: entry } });
     return entry;
   }
-  if (!await writeBufferEntry(username, mode, message)) throw new Error('Buffer rejected the entry');
+  if (!await writeBufferEntry(resolvedUsername, mode, message)) throw new Error('Buffer rejected the entry');
   const key = message.meta?.idempotencyKey;
-  return key ? loadBufferForUser(username, mode).messages.find(entry => entry.meta?.idempotencyKey === key) ?? message : message;
+  return key ? loadBufferForUser(resolvedUsername, mode).messages.find(entry => entry.meta?.idempotencyKey === key) ?? message : message;
 }
 
 /** Called only after the canonical execution has been retired. */
 export async function retireBufferAdmissions(username: string, executionId: string | readonly string[]): Promise<void> {
+  const resolvedUsername = resolveBufferUsername(username);
   const retiredIds = new Set(typeof executionId === 'string' ? [executionId] : executionId);
   if (!retiredIds.size) return;
   for (const mode of ['conversation', 'inner', 'robot', 'system', 'terminal'] as const) {
-    await withBufferLock(username, mode, 'retire_execution', async () => {
-      const file = getBufferPathForUser(username, mode);
-      if (!fs.existsSync(file)) return;
-      const buffer = JSON.parse(fs.readFileSync(file, 'utf8')) as ConversationBuffer;
+    await withBufferLock(resolvedUsername, mode, 'retire_execution', async () => {
+      const readResult = storageClient.readSync({
+        ...bufferStorageRequest(resolvedUsername, mode),
+        encoding: 'utf8',
+      });
+      if (!readResult.success) {
+        if (isNotFoundError(readResult.error)) return;
+        throw new Error(readResult.error || `Failed to read ${mode} buffer for ${resolvedUsername}`);
+      }
+      const buffer = parseBufferDocument(String(readResult.data ?? ''));
       const admissions = normalizeExecutionAdmissions(buffer.executionAdmissions) ?? {};
       if (!Object.values(admissions).some(receipt => receipt.executionIds.some(id => retiredIds.has(id)))) return;
       buffer.executionAdmissions = Object.fromEntries(Object.entries(admissions).flatMap(([key, receipt]) => {
         const executionIds = receipt.executionIds.filter(id => !retiredIds.has(id));
         return executionIds.length ? [[key, { ...receipt, executionIds }]] : [];
       }));
-      const temporary = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(temporary, JSON.stringify(buffer, null, 2));
-      fs.renameSync(temporary, file);
+      writeBufferAtomically(resolvedUsername, mode, buffer);
     });
   }
 }
@@ -112,13 +260,6 @@ function resolveUserMessageCount(value: unknown, messages: ConversationMessage[]
     ? Number(value)
     : messages.filter(message => message.role === 'user').length;
 }
-
-// ============================================================================
-// Agent-friendly functions (don't require AsyncLocalStorage context)
-// ============================================================================
-
-import { getProfilePaths } from './paths.js';
-import { getUser, getUserByUsername } from './users.js';
 
 function getConversationBufferLimit(username: string, mode: CanonicalBufferMode): number {
   const settings = loadChatSettingsForUser(username);
@@ -136,97 +277,60 @@ function getConversationBufferLimit(username: string, mode: CanonicalBufferMode)
 }
 
 /**
- * Get buffer path for a specific user (by username)
- * Used by agents that run outside web request context
+ * Get canonical buffer path for a specific user without filesystem side effects.
  */
 export function getBufferPathForUser(username: string, mode: CanonicalBufferMode): string {
-  const profilePaths = getProfilePaths(username);
-  const bufferDir = profilePaths.state;
-  try {
-    fs.mkdirSync(bufferDir, { recursive: true });
-  } catch {
-    // Ignore mkdir race conditions
+  const resolvedUsername = resolveBufferUsername(username);
+  const resolved = storageClient.resolvePath(bufferStorageRequest(resolvedUsername, mode));
+  if (!resolved.success || !resolved.path) {
+    throw new Error(resolved.error || `Cannot resolve ${mode} buffer path for ${resolvedUsername}`);
   }
-  return path.join(bufferDir, `conversation-buffer-${mode}.json`);
+  return resolved.path;
 }
 
-/** Read one canonical per-profile buffer without requiring request context. */
+/**
+ * Read one canonical per-profile buffer through storageClient without mutating disk.
+ * Propagates locked-profile and I/O errors; returns empty only on ENOENT or corrupt JSON.
+ */
 export function loadBufferForUser(username: string, mode: CanonicalBufferMode): ConversationBuffer {
-  const bufferPath = getBufferPathForUser(username, mode);
-  if (!fs.existsSync(bufferPath)) return createEmptyBuffer();
-
-  try {
-    const raw = fs.readFileSync(bufferPath, 'utf8');
-    if (!raw.trim()) {
-      recoverCorruptedBufferForUser(bufferPath, username, mode, new Error('Empty file'));
+  const resolvedUsername = resolveBufferUsername(username);
+  const readResult = storageClient.readSync({
+    ...bufferStorageRequest(resolvedUsername, mode),
+    encoding: 'utf8',
+  });
+  if (!readResult.success) {
+    if (isNotFoundError(readResult.error)) {
       return createEmptyBuffer();
     }
-    const parsed = JSON.parse(raw) as Partial<ConversationBuffer>;
-    const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
-    return {
-      messages,
-      lastUpdated: typeof parsed.lastUpdated === 'string' ? parsed.lastUpdated : new Date().toISOString(),
-      userMessageCount: resolveUserMessageCount(parsed.userMessageCount, messages),
-      executionAdmissions: normalizeExecutionAdmissions(parsed.executionAdmissions),
-    };
+    throw new Error(readResult.error || `Failed to read ${mode} buffer for ${resolvedUsername}`);
+  }
+
+  try {
+    return parseBufferDocument(String(readResult.data ?? ''));
   } catch (error) {
-    recoverCorruptedBufferForUser(bufferPath, username, mode, error as Error);
-    return createEmptyBuffer();
+    if (error instanceof SyntaxError) {
+      console.warn(`[conversation-buffer] ⚠️ ${mode} buffer for ${resolvedUsername} has corrupt JSON (${error.message}); returning empty without mutating disk`);
+      return createEmptyBuffer();
+    }
+    throw error;
   }
 }
 
 /** Clear one canonical buffer through the storage owner and notify subscribers. */
 export async function clearBufferForUser(username: string, mode: CanonicalBufferMode): Promise<boolean> {
-  const result = await withBufferLock(username, mode, 'clear_buffer', async () => {
-    const bufferPath = getBufferPathForUser(username, mode);
+  const resolvedUsername = resolveBufferUsername(username);
+  const result = await withBufferLock(resolvedUsername, mode, 'clear_buffer', async () => {
     const emptyBuffer = createEmptyBuffer();
-    const current = loadBufferForUser(username, mode);
+    const current = readBufferForWriteLocked(resolvedUsername, mode);
     emptyBuffer.executionAdmissions = current.executionAdmissions;
     if (mode === 'conversation') {
       emptyBuffer.userMessageCount = resolveUserMessageCount(current.userMessageCount, current.messages);
     }
-    fs.writeFileSync(bufferPath, JSON.stringify(emptyBuffer, null, 2));
-    touchBufferNotification(username, mode);
+    writeBufferAtomically(resolvedUsername, mode, emptyBuffer);
+    touchBufferNotification(resolvedUsername, mode);
     return true;
   });
   return result === true;
-}
-
-/**
- * Attempt to recover a corrupted buffer file for agent context (no user context required)
- * @returns true if recovery was performed, false if no recovery needed
- */
-function recoverCorruptedBufferForUser(bufferPath: string, username: string, mode: CanonicalBufferMode, error: Error): boolean {
-  try {
-    // Create backup of corrupted file with timestamp
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupPath = `${bufferPath}.corrupted-${timestamp}`;
-
-    // Only backup if file exists and has content
-    if (fs.existsSync(bufferPath)) {
-      const stats = fs.statSync(bufferPath);
-      if (stats.size > 0) {
-        fs.copyFileSync(bufferPath, backupPath);
-        console.warn(`[conversation-buffer] ⚠️ Backed up corrupted ${mode} buffer for ${username} to: ${backupPath}`);
-      } else {
-        console.warn(`[conversation-buffer] ⚠️ ${mode} buffer for ${username} was empty (0 bytes) - likely disk write failure`);
-      }
-    }
-
-    // Write valid empty buffer
-    const emptyBuffer = createEmptyBuffer();
-    fs.writeFileSync(bufferPath, JSON.stringify(emptyBuffer, null, 2));
-    console.warn(`[conversation-buffer] ✅ Auto-recovered ${mode} buffer for ${username} - reset to empty state`);
-    console.warn(`[conversation-buffer] Original error was: ${error.message}`);
-
-    // Touch notification
-    touchBufferNotification(username, mode);
-
-    return true;
-  } catch (recoveryError) {
-    console.error(`[conversation-buffer] ❌ Failed to recover corrupted ${mode} buffer for ${username}:`, recoveryError);
-    return false;
-  }
 }
 
 /**
@@ -245,15 +349,7 @@ export async function writeBufferEntry(
   message: { role: string; content: string; meta?: Record<string, unknown>; timestamp?: number },
   windowId?: string
 ): Promise<boolean> {
-  // Resolve user - try UUID first, then username (agents often pass username)
-  let user = getUser(userIdOrUsername);
-  if (!user) {
-    user = getUserByUsername(userIdOrUsername);
-  }
-
-  // Determine the username to use for buffer path
-  // Fall back to the input if no user found (allows agents to write even if user not in users.json)
-  const usernameForBuffer = user?.username || userIdOrUsername;
+  const { username: usernameForBuffer, userId: resolvedUserId } = resolveBufferIdentity(userIdOrUsername);
   if (!usernameForBuffer || usernameForBuffer === 'anonymous') {
     console.warn(`[conversation-buffer] Cannot append: no valid username (got: ${userIdOrUsername})`);
     return false;
@@ -262,35 +358,9 @@ export async function writeBufferEntry(
   let appendedUserMessageCount: number | undefined;
   const result = await withBufferLock(usernameForBuffer, mode, 'append_message', async () => {
     assertProfileMemoryAvailable(usernameForBuffer);
-    const bufferPath = getBufferPathForUser(usernameForBuffer, mode);
 
     try {
-      // Load existing buffer with auto-recovery for corruption
-      let buffer: ConversationBuffer;
-      if (fs.existsSync(bufferPath)) {
-        const raw = fs.readFileSync(bufferPath, 'utf-8');
-
-        // Check for empty file (common disk write failure symptom)
-        if (!raw || raw.trim().length === 0) {
-          console.warn(`[conversation-buffer] ⚠️ ${mode} buffer for ${usernameForBuffer} is empty - auto-recovering`);
-          recoverCorruptedBufferForUser(bufferPath, usernameForBuffer, mode, new Error('Empty file'));
-          buffer = createEmptyBuffer();
-        } else {
-          try {
-            buffer = JSON.parse(raw);
-            if (!Array.isArray(buffer.messages)) {
-              buffer.messages = [];
-            }
-          } catch (parseError) {
-            // JSON parse error - corrupted file, auto-recover
-            console.warn(`[conversation-buffer] ⚠️ ${mode} buffer for ${usernameForBuffer} is corrupted - auto-recovering`);
-            recoverCorruptedBufferForUser(bufferPath, usernameForBuffer, mode, parseError as Error);
-            buffer = createEmptyBuffer();
-          }
-        }
-      } else {
-        buffer = createEmptyBuffer();
-      }
+      const buffer = readBufferForWriteLocked(usernameForBuffer, mode);
 
       const idempotencyKey = typeof message.meta?.idempotencyKey === 'string'
         ? message.meta.idempotencyKey.trim()
@@ -303,9 +373,7 @@ export async function writeBufferEntry(
         if (executionId && (!receipt || !receipt.executionIds.includes(executionId))) {
           buffer.executionAdmissions = { ...buffer.executionAdmissions,
             [idempotencyKey]: { executionIds: [...(receipt ? receipt.executionIds : []), executionId] } };
-          const temporary = `${bufferPath}.${process.pid}.tmp`;
-          fs.writeFileSync(temporary, JSON.stringify(buffer, null, 2));
-          fs.renameSync(temporary, bufferPath);
+          writeBufferAtomically(usernameForBuffer, mode, buffer);
         }
         console.log(`[conversation-buffer] Skipped duplicate ${mode} entry for ${usernameForBuffer}: ${idempotencyKey}`);
         return true;
@@ -341,11 +409,9 @@ export async function writeBufferEntry(
         buffer.messages = buffer.messages.slice(-maxMessages);
       }
 
-      // Save
+      // Save atomically via storageClient
       buffer.lastUpdated = new Date().toISOString();
-      const temporary = `${bufferPath}.${process.pid}.tmp`;
-      fs.writeFileSync(temporary, JSON.stringify(buffer, null, 2));
-      fs.renameSync(temporary, bufferPath);
+      writeBufferAtomically(usernameForBuffer, mode, buffer);
 
       // Touch notification file on local disk to trigger SSE updates
       touchBufferNotification(usernameForBuffer, mode);
@@ -363,9 +429,7 @@ export async function writeBufferEntry(
       username: usernameForBuffer,
       mode,
       userMessageCount: appendedUserMessageCount,
-    }, { userId: usernameForBuffer });
+    }, { userId: resolvedUserId });
   }
   return result !== null;
 }
-
-export const appendToBuffer = writeBufferEntry;

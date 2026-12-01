@@ -391,3 +391,103 @@ test('idle sensor frames avoid bridge file rewrites and execution store churn wh
     unsubscribe();
   }
 });
+
+test('locomotion telemetry throttles sub-threshold 10 Hz IMU jitter while waking immediately on real turns, displacement, obstacles, availability changes, or 400ms interval', async t => {
+  const { openExecutionStore } = await import('../durable-execution/storage.js');
+  const username = 'locomotion-throttle-owner';
+  const store = openExecutionStore(username);
+  const queue = getQueueManager();
+  const definition = { graphId: 'locomotion-throttle', graphHash: 'fixture', runtimeVersion: 'fixture', checkpointSchemaVersion: 1, nodeVersions: {} };
+  const waiting = store.create(username, definition);
+  const lease = store.claim(waiting.executionId, definition);
+  store.settle(lease, 'waiting', 'active_task:robot-session:perception:locomotion');
+  store.release(lease);
+
+  const baseNow = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: baseNow });
+  const wakes: any[] = [];
+  const enqueue = async (input: any) => { wakes.push(input); return queue.enqueue(input); };
+  const consumeLatest = () => {
+    const pending = store.events(waiting.executionId);
+    const unprocessed = pending.slice(-1);
+    if (unprocessed.length) {
+      store.db.transaction(() => store.commitTransition(waiting.executionId, `consumed-${pending.length}`, {
+        transitionId: `consumed-${pending.length}`, processedEventIds: unprocessed.map(e => e.eventId),
+      }))();
+    }
+  };
+  const mkLocomotion = (opts: { degrees?: number; xMetres?: number; centerMetres?: number; yawAvailable?: boolean } = {}) => ({
+    yaw: {
+      available: opts.yawAvailable ?? true,
+      robotId: 'robot',
+      sessionId: 'robot-session',
+      referenceId: 'boot-1',
+      observedAt: new Date(Date.now()).toISOString(),
+      source: 'body-imu',
+      degrees: opts.degrees ?? 0,
+      uncertaintyDegrees: null,
+    },
+    position: {
+      available: true,
+      robotId: 'robot',
+      sessionId: 'robot-session',
+      referenceId: 'plane-1',
+      observedAt: new Date(Date.now()).toISOString(),
+      source: 'moge2',
+      xMetres: opts.xMetres ?? 0,
+      yMetres: 0,
+      headingDegrees: opts.degrees ?? 0,
+      uncertaintyMetres: null,
+      depthSpatial: { centerMetres: opts.centerMetres ?? 1.5 },
+    },
+  });
+
+  try {
+    core.recordEnvironmentObservation(observation());
+    // 1. Initial measurement wakes immediately.
+    assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', mkLocomotion({ degrees: 10.0, xMetres: 0 }), enqueue, username), true);
+    assert.equal(wakes.length, 1);
+    consumeLatest();
+
+    // 2. 10 Hz sub-threshold jitter over 300ms (< 2.5 deg yaw, < 0.03m pos, >= 0.35m clearance) updates memory WITHOUT waking SQLite.
+    for (const [dtMs, deg, x] of [[100, 10.4, 0.005], [200, 11.2, 0.015], [300, 12.0, 0.025]] as const) {
+      t.mock.timers.setTime(baseNow + dtMs);
+      assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', mkLocomotion({ degrees: deg, xMetres: x }), enqueue, username), true);
+      assert.equal((core.getLatestEnvironmentObservation('robot-session')?.state?.locomotionMeasurement as any)?.yaw?.degrees, deg);
+    }
+    assert.equal(wakes.length, 1, 'Sub-threshold 10 Hz IMU jitter must not spam SQLite wakes');
+
+    // 3. Real turn (>= 2.5 deg from last wake at 10.0) wakes immediately at +350ms.
+    t.mock.timers.setTime(baseNow + 350);
+    assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', mkLocomotion({ degrees: 12.6, xMetres: 0.025 }), enqueue, username), true);
+    assert.equal(wakes.length, 2, 'Yaw delta >= 2.5 deg must wake immediately');
+    consumeLatest();
+
+    // 4. Real displacement (>= 0.03m from last wake at 0.025) wakes immediately at +450ms.
+    t.mock.timers.setTime(baseNow + 450);
+    assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', mkLocomotion({ degrees: 12.7, xMetres: 0.06 }), enqueue, username), true);
+    assert.equal(wakes.length, 3, 'Position delta >= 0.03m must wake immediately');
+    consumeLatest();
+
+    // 5. Obstacle proximity (< 0.35m) wakes immediately at +500ms.
+    t.mock.timers.setTime(baseNow + 500);
+    assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', mkLocomotion({ degrees: 12.7, xMetres: 0.06, centerMetres: 0.28 }), enqueue, username), true);
+    assert.equal(wakes.length, 4, 'Obstacle clearance < 0.35m must wake immediately');
+    consumeLatest();
+
+    // 6. Availability change wakes immediately at +550ms.
+    t.mock.timers.setTime(baseNow + 550);
+    assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', mkLocomotion({ degrees: 12.7, xMetres: 0.06, yawAvailable: false }), enqueue, username), true);
+    assert.equal(wakes.length, 5, 'Availability flip must wake immediately');
+    consumeLatest();
+
+    // 7. 400ms periodic heartbeat wakes even when stationary.
+    t.mock.timers.setTime(baseNow + 960);
+    assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', mkLocomotion({ degrees: 12.7, xMetres: 0.06, yawAvailable: false }), enqueue, username), true);
+    assert.equal(wakes.length, 6, 'Elapsed >= 400ms must emit bounded periodic wake');
+  } finally {
+    t.mock.timers.reset();
+    for (const task of queue.getAllTasks().filter(task => task.username === username)) queue.cancel(task.id, 'Fixture complete');
+    store.close();
+  }
+});

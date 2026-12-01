@@ -4,7 +4,10 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const tracked = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' })
+const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard'], {
+  cwd: root,
+  encoding: 'utf8',
+})
   .split('\n')
   .filter(Boolean)
 
@@ -15,22 +18,38 @@ for (const forbidden of ['etc/default-user.txt', 'etc/model-registry.json']) {
   }
 }
 
-const maintainedRuntime = tracked.filter(file =>
+function isDocTestOrFixture(file: string): boolean {
+  return (
+    file.endsWith('.md')
+    || /\.(?:spec|test|fixture)\.[cm]?[jt]sx?$/.test(file)
+    || /(?:^|\/)(?:__tests__|tests|fixtures)\//.test(file)
+  )
+}
+
+const maintainedRuntime = files.filter(file =>
   file !== 'scripts/check-user-agnostic.ts'
+  && !isDocTestOrFixture(file)
   && (
-    file.startsWith('packages/cli/src/')
-    || (file.startsWith('packages/core/src/') && !file.endsWith('.spec.ts'))
+    file === 'start.sh'
+    || file.startsWith('packages/cli/src/')
+    || file.startsWith('packages/core/src/')
+    || file.startsWith('packages/agent-runtime/src/')
+    || file.startsWith('apps/site/src/')
+    || file.startsWith('apps/react-native/src/')
+    || file.startsWith('apps/react-native/nodejs-assets/')
+    || file.startsWith('apps/react-native/scripts/')
+    || file.startsWith('brain/agents/')
     || file.startsWith('brain/services/')
     || file.startsWith('brain/training/')
     || (file.startsWith('scripts/') && !/^scripts\/test[-/]/.test(file))
-    || file.startsWith('apps/react-native/scripts/')
-    || /^bin\/(start|stop)/.test(file)
-    || /^etc\/[^/]+\.json$/.test(file)
+    || file.startsWith('bin/')
+    || (file.startsWith('etc/') && file.endsWith('.json') && !file.startsWith('etc/.backups/'))
   ),
 )
 
 const forbiddenPatterns: Array<[RegExp, string]> = [
-  [/\/(?:home|media)\/greggles(?:\/|\b)/, 'personal absolute filesystem path'],
+  [/\/(?:home|media|run\/media|Users)\/greggles(?:\/|\b)/, 'personal absolute filesystem path'],
+  [/\bgreggles@/, 'personal SSH or user target'],
   [/(?:\|\||\?\?)\s*['"]greggles['"]/, 'personal username fallback'],
   [/\buser(?:name|Name)?\s*=\s*['"]greggles['"]/, 'personal username default'],
   [/default-user\.txt/, 'host-wide default user dependency'],
@@ -38,7 +57,7 @@ const forbiddenPatterns: Array<[RegExp, string]> = [
 
 for (const file of maintainedRuntime) {
   const absolute = path.join(root, file)
-  if (!fs.existsSync(absolute)) continue
+  if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) continue
   const content = fs.readFileSync(absolute, 'utf8')
   for (const [pattern, label] of forbiddenPatterns) {
     if (pattern.test(content)) errors.push(`${file}: ${label}`)

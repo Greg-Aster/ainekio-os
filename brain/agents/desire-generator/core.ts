@@ -32,7 +32,6 @@ import {
   getTargetUser,
   withUserContext,
   submitInnerReflection,
-  deliverTTSOutput,
   loadPersonaCore,
   readDesireOperationalContext,
   getStandingPersonaGoals,
@@ -730,11 +729,12 @@ export async function gatherInputs(enabledSources: DesireSource[]): Promise<Desi
 }
 
 async function runDesireGenerationGraph(
-  operation: 'generate' | 'reinforce',
+  operation: 'generate' | 'reinforce' | 'cycle',
   inputs: DesireGeneratorInputs,
   existingDesires: Desire[] = [],
   signal?: AbortSignal,
   taskBrief?: string,
+  extraInput: Record<string, unknown> = {},
 ): Promise<Record<string, unknown>> {
   const target = getTargetUser()
   if (!target) throw new Error('Desire Generator graph requires an authenticated user context')
@@ -751,7 +751,7 @@ async function runDesireGenerationGraph(
       username: target.username,
       userId: target.userId,
       cognitiveMode: 'agent',
-      desireGeneratorInput: { operation, inputs, existingDesires },
+      desireGeneratorInput: { operation, inputs, existingDesires, ...extraInput },
       ...(taskBrief ? { taskBrief } : {}),
       abortSignal: signal,
     },
@@ -768,8 +768,9 @@ async function runDesireGenerationGraph(
 function readModelCallReport(
   output: Record<string, unknown>,
   operation: 'generate' | 'reinforce',
+  field: 'modelCall' | 'reinforcementModelCall' | 'generationModelCall' = 'modelCall',
 ): AgencyModelCallReport | null {
-  const report = output.modelCall
+  const report = output[field]
   if (report === undefined || report === null) return null
   if (!isRecord(report)
     || report.operation !== operation
@@ -825,22 +826,16 @@ export async function identifyDesires(
  * Use LLM to identify which existing desires are reinforced by current inputs.
  * Returns a map of desire ID -> reinforcement reasons.
  */
-async function identifyReinforcedDesires(
+function validateReinforcementsOutput(
+  rawReinforcements: unknown,
   existingDesires: Desire[],
-  inputs: DesireGeneratorInputs,
-  signal?: AbortSignal,
-  taskBrief?: string,
-): Promise<{
-  reinforcements: Map<string, DesireReinforcementDecision>;
-  modelCall: AgencyModelCallReport | null;
-}> {
-  const output = await runDesireGenerationGraph('reinforce', inputs, existingDesires, signal, taskBrief)
-  if (!Array.isArray(output.reinforcements)) {
+): Map<string, DesireReinforcementDecision> {
+  if (!Array.isArray(rawReinforcements)) {
     throw new Error('Desire Generator graph returned invalid reinforcements')
   }
   const validDesireIds = new Set(existingDesires.map(desire => desire.id))
   const result = new Map<string, DesireReinforcementDecision>()
-  for (const item of output.reinforcements) {
+  for (const item of rawReinforcements) {
     if (!item || typeof item !== 'object' || Array.isArray(item)
       || typeof item.id !== 'string' || !validDesireIds.has(item.id)
       || typeof item.targetStrength !== 'number' || !Number.isFinite(item.targetStrength) || item.targetStrength < 0 || item.targetStrength > 1
@@ -861,9 +856,55 @@ async function identifyReinforcedDesires(
     result.set(item.id, item as DesireReinforcementDecision)
   }
   if (result.size !== existingDesires.length) throw new Error('Desire relevance review omitted an open desire')
+  return result
+}
+
+async function runDesireGenerationCycle(
+  existingDesires: Desire[],
+  inputs: DesireGeneratorInputs,
+  options: {
+    shouldReinforce: boolean
+    hasGenerationInputs: boolean
+    cycleCapacity: {
+      currentActiveDesires: Desire[]
+      currentNascentDesires: Desire[]
+      maxOpenDesires: number
+      decayEnabled: boolean
+      decayRatePerDay: number
+      now: string
+    }
+    signal?: AbortSignal
+    taskBrief?: string
+  },
+): Promise<{
+  reinforcements: Map<string, DesireReinforcementDecision>
+  candidates: DesireCandidate[]
+  reinforcementModelCall: AgencyModelCallReport | null
+  generationModelCall: AgencyModelCallReport | null
+  canGenerate: boolean
+  projectedOpenCount: number
+}> {
+  const output = await runDesireGenerationGraph('cycle', inputs, existingDesires, options.signal, options.taskBrief, {
+    shouldReinforce: options.shouldReinforce,
+    hasGenerationInputs: options.hasGenerationInputs,
+    cycleCapacity: options.cycleCapacity,
+  })
+  const reinforcements = options.shouldReinforce && existingDesires.length > 0
+    ? validateReinforcementsOutput(output.reinforcements, existingDesires)
+    : new Map<string, DesireReinforcementDecision>()
+  if (!Array.isArray(output.candidates)) {
+    throw new Error('Desire Generator graph returned invalid candidates')
+  }
+  const projectedOpenCount = typeof output.projectedOpenCount === 'number'
+    ? output.projectedOpenCount
+    : options.cycleCapacity.currentActiveDesires.length + options.cycleCapacity.currentNascentDesires.length
   return {
-    reinforcements: result,
-    modelCall: readModelCallReport(output, 'reinforce'),
+    reinforcements,
+    candidates: output.candidates as DesireCandidate[],
+    reinforcementModelCall: readModelCallReport(output, 'reinforce', 'reinforcementModelCall'),
+    generationModelCall: readModelCallReport(output, 'generate', 'generationModelCall'),
+    canGenerate: output.canGenerate === true,
+    projectedOpenCount,
   }
 }
 
@@ -1257,20 +1298,41 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
   ])
   const hasFreshEvidence = fresh.tokens.length > 0
   const desiresToReinforce = nurturableDesires
-  const reinforcementDecision = desiresToReinforce.length > 0 && hasFreshEvidence
-    ? await identifyReinforcedDesires(desiresToReinforce, inputs, signal, taskBrief)
-    : { reinforcements: new Map<string, DesireReinforcementDecision>(), modelCall: null }
-  const reinforcements = reinforcementDecision.reinforcements
-
-  const currentNascentCount = nurturableDesires.filter(desire => desire.status === 'nascent').length
-  const projectedOpenCount = currentActiveDesires.length
-    + currentNascentCount
-    - projectedArchiveCount([...currentActiveDesires, ...nurturableDesires.filter(desire => desire.status === 'nascent')], reinforcements, config, cycleNow)
+  const currentNascentDesires = nurturableDesires.filter(desire => desire.status === 'nascent')
   const maxOpenDesires = config.limits.maxActiveDesires + config.limits.maxPendingDesires
-  const canGenerate = projectedOpenCount < maxOpenDesires
-  const generationDecision = hasGenerationInputs && canGenerate
-    ? await identifyDesires({ ...inputs, activeDesires: nurturableDesires.map(d => ({ id: d.id, title: d.title, source: d.source, status: d.status, strength: d.strength, outcomeKey: d.outcomeKey, completionCriteria: d.completionCriteria })), relevanceAssessments: [...reinforcements.values()] }, signal, taskBrief)
-    : { candidates: [] as DesireCandidate[], modelCall: null }
+  const shouldReinforce = desiresToReinforce.length > 0 && hasFreshEvidence
+  const baselineProjectedOpenCount = currentActiveDesires.length
+    + currentNascentDesires.length
+    - projectedArchiveCount([...currentActiveDesires, ...currentNascentDesires], new Map(), config, cycleNow)
+  const shouldRunCycleGraph = shouldReinforce || (hasGenerationInputs && baselineProjectedOpenCount < maxOpenDesires)
+  const cycleDecision = shouldRunCycleGraph
+    ? await runDesireGenerationCycle(desiresToReinforce, inputs, {
+      shouldReinforce,
+      hasGenerationInputs,
+      cycleCapacity: {
+        currentActiveDesires,
+        currentNascentDesires,
+        maxOpenDesires,
+        decayEnabled: config.thresholds.decay.enabled,
+        decayRatePerDay: config.thresholds.decay.ratePerDay,
+        now: cycleNow,
+      },
+      signal,
+      taskBrief,
+    })
+    : {
+      reinforcements: new Map<string, DesireReinforcementDecision>(),
+      candidates: [] as DesireCandidate[],
+      reinforcementModelCall: null,
+      generationModelCall: null,
+      canGenerate: baselineProjectedOpenCount < maxOpenDesires,
+      projectedOpenCount: baselineProjectedOpenCount,
+    }
+  const reinforcements = cycleDecision.reinforcements
+  const projectedOpenCount = cycleDecision.projectedOpenCount
+  const canGenerate = cycleDecision.canGenerate
+  const reinforcementDecision = { reinforcements, modelCall: cycleDecision.reinforcementModelCall }
+  const generationDecision = { candidates: cycleDecision.candidates, modelCall: cycleDecision.generationModelCall }
   const candidates = generationDecision.candidates
 
   // =========================================================================
@@ -1449,12 +1511,6 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
           tags: ['desire-thought', 'inner'],
           desireIds: selectedThoughts.map(item => item.desireId),
         });
-        await deliverTTSOutput({
-          username,
-          text: thoughtText,
-          mode: 'inner',
-          source: 'desire-generator',
-        }).catch(() => {});
       }
     }
   }

@@ -3,19 +3,18 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {
   activeRobotExecutions, acquireLock, getOperatorMode, getCurrentlyActiveUser,
-  getQueueStateDir, initGlobalLogger, isRobotOperatorChildEnabled, isSleepRuntimeActive,
+  initGlobalLogger, isRobotOperatorChildEnabled, isSleepRuntimeActive,
   readActiveQueueItems, loadRobotOperatorConfig, onAuthenticatedSessionChange, robotOperatorChildGraph,
   loadGraphForMode, SLEEP_RUNTIME_FILE, systemPaths, writeRobotOperatorRuntimeState,
   loadActiveOperatorConfig, readRobotOperatorBodyConnection,
-  extractEnvironmentalConditionSnapshot, detectEnvironmentalConditionTrigger, SEMI_ENVIRONMENTAL_DEBOUNCE_MS,
-  type EnvironmentalConditionSnapshot,
   type RobotOperatorChildRuntimeState, type RobotOperatorStimulusAgent,
 } from '@metahuman/core'
+import { eventBus } from '@metahuman/core/event-bus'
 import { submitCoordinatorWork } from '@metahuman/core/queue'
 
 const SERVICE_ID = 'robot-operator'
 const CONTROLLER = 'robot-autonomy-controller'
-const CHILDREN: RobotOperatorStimulusAgent[] = [CONTROLLER, 'robot-status', 'robot-goal-review']
+const CHILDREN: RobotOperatorStimulusAgent[] = [CONTROLLER]
 
 export async function run(): Promise<void> {
   const lock = acquireLock('agent-robot-operator', { exitOnSignal: false })
@@ -27,17 +26,11 @@ export async function run(): Promise<void> {
   let lastAdmittedAt: string | undefined
   let semiAssessmentSince = Date.now()
   let previousMode: ReturnType<typeof getOperatorMode> | undefined
+  let lastModeUpdatedAt: string | undefined
   let assessmentWasActive = false
   let assessmentTimer: ReturnType<typeof setTimeout> | undefined
   let lastPublishedKey: string | undefined
-  let lastEnvironmentalSnapshot: EnvironmentalConditionSnapshot | null = null
   let lastBodyConnected: boolean | undefined
-  let pendingEnvironmentalTriggerReason: string | null = null
-  const readBridgeStateFile = (): unknown => {
-    const file = path.join(systemPaths.run, 'environment-bridge-state.json')
-    if (!fs.existsSync(file)) return null
-    try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return null }
-  }
   const clearAssessmentTimer = () => {
     if (assessmentTimer) clearTimeout(assessmentTimer)
     assessmentTimer = undefined
@@ -58,7 +51,6 @@ export async function run(): Promise<void> {
   const waitForSemiAssessment = () => {
     const mode = getOperatorMode()
     if (mode !== 'semi') return false
-    if (pendingEnvironmentalTriggerReason) return false
     const minutes = loadActiveOperatorConfig().semiAssessmentMinutes
     const due = semiAssessmentSince + minutes * 60_000
     const remaining = due - Date.now()
@@ -75,14 +67,18 @@ export async function run(): Promise<void> {
     clearAssessmentTimer()
     try {
       const config = loadRobotOperatorConfig()
+      const activeOperatorConfig = loadActiveOperatorConfig()
       const mode = getOperatorMode()
-      if (mode !== previousMode) {
+      const modeUpdatedAt = activeOperatorConfig.modeUpdatedAt
+      if (mode !== previousMode || (modeUpdatedAt && modeUpdatedAt !== lastModeUpdatedAt)) {
         previousMode = mode
+        lastModeUpdatedAt = modeUpdatedAt
         semiAssessmentSince = Date.now()
       }
       if (!config.enabled || mode === 'reactive' || isSleepRuntimeActive() || !isRobotOperatorChildEnabled(CONTROLLER)) {
         semiAssessmentSince = Date.now()
         previousMode = mode
+        lastModeUpdatedAt = modeUpdatedAt
         publish('dormant', mode === 'reactive' ? 'Reactive mode' : 'Active Operator is inactive')
         return
       }
@@ -90,7 +86,6 @@ export async function run(): Promise<void> {
       if (!user || user.role !== 'owner') { semiAssessmentSince = Date.now(); publish('dormant', 'No active installation owner'); return }
       const connection = readRobotOperatorBodyConnection(config.sessionId)
       lastBodyConnected = connection.connected
-      lastEnvironmentalSnapshot = extractEnvironmentalConditionSnapshot(readBridgeStateFile(), config.sessionId)
       const queue = readActiveQueueItems()
       const inFlightAutonomyDelivery = mode === 'full' && queue.some(task => task.username === user.username
         && ['queued', 'leased'].includes(task.state)
@@ -111,19 +106,15 @@ export async function run(): Promise<void> {
       if (stopped || getOperatorMode() === 'reactive') return
       const currentConnection = readRobotOperatorBodyConnection(connection.sessionId ?? undefined)
       if (waitForSemiAssessment()) return
-      const triggerReason = pendingEnvironmentalTriggerReason
-      pendingEnvironmentalTriggerReason = null
       semiAssessmentSince = Date.now()
       const cycleId = randomUUID()
-      publish('admitting', triggerReason ? `Activation assessment (${triggerReason})` : 'Activation assessment')
+      publish('admitting', 'Activation assessment')
       const task = await submitCoordinatorWork({ type: 'generic', handler: `workflow.${CONTROLLER}`,
         resource: 'local-llm', source: 'autonomy', priority: 'background', username: user.username,
         cognitiveMode: 'environment', input: { agentId: CONTROLLER, triggeredBy: SERVICE_ID, cycleId,
-          sessionId: currentConnection.sessionId ?? undefined,
-          ...(triggerReason ? { environmentalCondition: triggerReason } : {}) }, correlationId: cycleId,
+          sessionId: currentConnection.sessionId ?? undefined }, correlationId: cycleId,
         idempotencyKey: `${SERVICE_ID}:assessment:${user.username}:${cycleId}`, maxAttempts: 1,
-        metadata: { producer: SERVICE_ID, childAgent: CONTROLLER, admission: 'activation-assessment',
-          ...(triggerReason ? { environmentalCondition: triggerReason } : {}) } })
+        metadata: { producer: SERVICE_ID, childAgent: CONTROLLER, admission: 'activation-assessment' } })
       lastTaskId = task.id
       lastAdmittedAt = new Date().toISOString()
       assessmentWasActive = true
@@ -182,39 +173,28 @@ export async function run(): Promise<void> {
     if (name?.toString() !== 'environment-bridge-state.json') return
     const config = loadRobotOperatorConfig()
     const mode = getOperatorMode()
-    if (!config.enabled || mode === 'reactive' || isSleepRuntimeActive() || !isRobotOperatorChildEnabled(CONTROLLER)) return
+    if (!config.enabled || mode !== 'full' || isSleepRuntimeActive() || !isRobotOperatorChildEnabled(CONTROLLER)) return
     const nextConnection = readRobotOperatorBodyConnection(config.sessionId)
     const connectionChanged = lastBodyConnected !== undefined && nextConnection.connected !== lastBodyConnected
     lastBodyConnected = nextConnection.connected
-    const nextSnapshot = extractEnvironmentalConditionSnapshot(readBridgeStateFile(), config.sessionId)
-    const lastAssessedMs = lastAdmittedAt ? Date.parse(lastAdmittedAt) : 0
-    const condition = detectEnvironmentalConditionTrigger(
-      lastEnvironmentalSnapshot,
-      nextSnapshot,
-      Date.now(),
-      Number.isFinite(lastAssessedMs) ? lastAssessedMs : 0,
-      SEMI_ENVIRONMENTAL_DEBOUNCE_MS,
-    )
-    lastEnvironmentalSnapshot = nextSnapshot
-    if (!condition && !connectionChanged) return
-    if (mode === 'semi') {
-      pendingEnvironmentalTriggerReason = condition ?? (nextConnection.connected ? 'body_reconnected' : 'body_disconnected')
-    }
+    if (!connectionChanged) return
     void assess()
   })
-  watchDirectory(bufferNotificationsDir, (_event, name) => {
-    const filename = name?.toString() ?? ''
-    if (getOperatorMode() === 'semi' && (filename.includes('conversation') || filename.includes('inner'))) {
-      const lastAssessedMs = lastAdmittedAt ? Date.parse(lastAdmittedAt) : 0
-      if (!Number.isFinite(lastAssessedMs) || Date.now() - lastAssessedMs >= SEMI_ENVIRONMENTAL_DEBOUNCE_MS) {
-        pendingEnvironmentalTriggerReason = `activity_update:${filename || 'buffer'}`
-      }
-    }
+  watchDirectory(bufferNotificationsDir, () => {
+    if (getOperatorMode() !== 'full') return
     void assess()
   })
   watchFilesInDir(path.dirname(SLEEP_RUNTIME_FILE), [path.basename(SLEEP_RUNTIME_FILE)])
   watchFilesInDir(systemPaths.etc, ['active-operator.json', 'services.json', 'agents.json'])
-  watchDirectory(getQueueStateDir(), () => void assess())
+  const domainCompletionEvents = new Set<string>([
+    'graph.execution.completed',
+    'agent.completed',
+    'autonomy.goal_settled',
+  ])
+  const unsubscribeEvents = eventBus.subscribe(event => {
+    if (stopped) return
+    if (domainCompletionEvents.has(event.event)) void assess()
+  })
   let customGraphsWatcher: fs.FSWatcher | undefined
   if (fs.existsSync(customGraphsDir)) {
     customGraphsWatcher = watchDirectory(customGraphsDir, handleGraphChange(customGraphsDir))
@@ -234,6 +214,7 @@ export async function run(): Promise<void> {
   void assess()
   try { await ended } finally {
     unsubscribe()
+    unsubscribeEvents()
     for (const watcher of watchers) {
       watcher.removeAllListeners()
       try { watcher.close() } catch {}

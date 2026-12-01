@@ -1,14 +1,19 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
 import { audit } from './audit.js'
-import { storageClient } from './storage-client.js'
+import { getUserContext } from './context.js'
+import { ENCRYPTED_EXTENSION, getCachedKey, isProfileUnlocked } from './encryption.js'
+import { assertProfileMemoryAvailable } from './locks.js'
+import { getDefaultProfilePath } from './path-builder.js'
+import { profileDataCodec, storageClient } from './storage-client.js'
 import { cosineSimilarity } from './embeddings.js'
 import { extractMemoryContent, type ContentMode } from './memory-content-filter.js'
 import { scanEpisodicMemoryRecords } from './memory.js'
 import { callEmbeddings, isEmbeddingServiceAvailable } from './model-router.js'
 import { ROOT } from './paths.js'
+import { getProfileStorageConfig } from './users.js'
 
 // ============================================================================
 // Index Content Mode Configuration
@@ -26,33 +31,93 @@ function loadIndexContentMode(): ContentMode {
     if (['user', 'all', 'agent'].includes(mode)) {
       return mode as ContentMode
     }
-  } catch (err) {
+  } catch {
     console.warn('[vector-index] Could not load indexContentMode, using default "user"')
   }
   return 'user'
 }
 
+interface ResolvedMemoryPaths {
+  username: string
+  profileRoot: string
+  usingFallback: boolean
+  fallbackReason?: string
+  episodic: string
+  tasks: string
+  semantic: string
+  indexDir: string
+  functions: string
+}
+
+function resolveIndexUsername(username?: string): string {
+  const explicit = typeof username === 'string' ? username.trim() : ''
+  if (explicit) return explicit
+  const ctx = getUserContext()
+  if (ctx?.username && ctx.username !== 'anonymous') {
+    return ctx.username
+  }
+  throw new Error('Cannot resolve memory paths via storage router')
+}
+
 /**
- * Resolve user-specific memory paths via storage router
+ * Resolve user-specific memory paths via storage router without creating directories.
  * @param username - Optional explicit username (use when context isn't available, e.g., CLI)
  */
-function resolveMemoryPaths(username?: string) {
-  const episodicResult = storageClient.resolvePath({ username, category: 'memory', subcategory: 'episodic' });
-  const tasksResult = storageClient.resolvePath({ username, category: 'memory', subcategory: 'tasks' });
-  const semanticResult = storageClient.resolvePath({ username, category: 'memory', subcategory: 'semantic' });
-  const indexResult = storageClient.resolvePath({ username, category: 'memory', subcategory: 'index' });
+function resolveMemoryPaths(username?: string): ResolvedMemoryPaths {
+  const resolvedUsername = resolveIndexUsername(username)
+  const episodicResult = storageClient.resolvePath({ username: resolvedUsername, category: 'memory', subcategory: 'episodic' })
+  const tasksResult = storageClient.resolvePath({ username: resolvedUsername, category: 'memory', subcategory: 'tasks' })
+  const semanticResult = storageClient.resolvePath({ username: resolvedUsername, category: 'memory', subcategory: 'semantic' })
+  const functionsResult = storageClient.resolvePath({ username: resolvedUsername, category: 'memory', subcategory: 'functions' })
+  const indexResult = storageClient.resolvePath({ username: resolvedUsername, category: 'memory', subcategory: 'index' })
 
-  if (!episodicResult.success || !tasksResult.success || !indexResult.success) {
-    throw new Error('Cannot resolve memory paths via storage router');
+  if (!episodicResult.success || !tasksResult.success || !indexResult.success || !indexResult.profileRoot) {
+    throw new Error(indexResult.error || episodicResult.error || 'Cannot resolve memory paths via storage router')
   }
 
   return {
+    username: resolvedUsername,
+    profileRoot: indexResult.profileRoot,
+    usingFallback: Boolean(indexResult.usingFallback),
+    fallbackReason: indexResult.error,
     episodic: episodicResult.path!,
     tasks: tasksResult.path!,
-    semantic: semanticResult.path || path.join(episodicResult.profileRoot || '', 'memory', 'semantic'),
+    semantic: semanticResult.path || path.join(indexResult.profileRoot, 'memory', 'semantic'),
     indexDir: indexResult.path!,
-    functions: path.join(episodicResult.profileRoot || '', 'memory', 'functions'),
-  };
+    functions: functionsResult.path || path.join(indexResult.profileRoot, 'memory', 'functions'),
+  }
+}
+
+/**
+ * Verify profile encryption readiness and return a key fingerprint for cache validation.
+ * Evicts any cached index immediately if the profile is locked.
+ */
+function verifyProfileIndexAccess(username: string, profileRoot: string): string {
+  const storageConfig = getProfileStorageConfig(username)
+  if (storageConfig?.encryption?.type !== 'aes256') {
+    return 'plaintext'
+  }
+  const aesRoot = storageConfig.path ? profileRoot : getDefaultProfilePath(username)
+  if (!isProfileUnlocked(aesRoot)) {
+    indexCache = null
+    throw new Error('Profile is locked. Please unlock with your encryption password.')
+  }
+  const key = getCachedKey(aesRoot)
+  if (!key) {
+    indexCache = null
+    throw new Error('Profile is locked. Please unlock first.')
+  }
+  return createHash('sha256').update(key).digest('hex')
+}
+
+function assertIndexWritable(paths: ResolvedMemoryPaths): string {
+  if (paths.usingFallback) {
+    throw new Error(
+      `Write blocked: profile is in read-only fallback mode (${paths.fallbackReason || 'primary storage unavailable'})`,
+    )
+  }
+  assertProfileMemoryAvailable(paths.username)
+  return verifyProfileIndexAccess(paths.username, paths.profileRoot)
 }
 
 /**
@@ -177,34 +242,65 @@ export interface MemoryIndexRefreshResult {
   status: MemoryIndexStatus
 }
 
-// Default model name for index filename - must match embeddings.ts DEFAULT_EMBEDDING_MODEL
+// Default model name for index filename
 const DEFAULT_INDEX_MODEL = 'qwen3-embedding-0.6b'
 
-export function indexFilePath(model?: string, username?: string): string {
-  const { indexDir } = resolveMemoryPaths(username);
-  fs.mkdirSync(indexDir, { recursive: true })
+function indexFilePathFromDir(indexDir: string, model?: string): string {
   const modelName = model || DEFAULT_INDEX_MODEL
   const safe = modelName.replace(/[^a-z0-9_.-]/gi, '_')
   return path.join(indexDir, `embeddings-${safe}.sqlite`)
 }
 
-function readJSON<T>(p: string): T | null {
-  try {
-    return JSON.parse(fs.readFileSync(p, 'utf8')) as T
-  } catch {
-    return null
-  }
+export function indexFilePath(model?: string, username?: string): string {
+  const { indexDir } = resolveMemoryPaths(username)
+  return indexFilePathFromDir(indexDir, model)
 }
 
-function listLegacyIndexes(model?: string, username?: string): LegacyMemoryIndex[] {
-  const canonicalPath = indexFilePath(model, username)
-  const indexDir = path.dirname(canonicalPath)
+function readStorageJSON<T>(
+  username: string,
+  subcategory: string,
+  relativePath: string,
+  required = true,
+): T | null {
+  const result = storageClient.readSync({
+    username,
+    category: 'memory',
+    subcategory,
+    relativePath,
+    encoding: 'utf8',
+  })
+  if (!result.success) {
+    if (!required && result.error?.startsWith('File not found:')) {
+      return null
+    }
+    throw new Error(result.error || `Failed to read memory/${subcategory}/${relativePath}`)
+  }
+  return JSON.parse(String(result.data)) as T
+}
+
+function listLegacyIndexes(paths: ResolvedMemoryPaths, model?: string): LegacyMemoryIndex[] {
+  const { indexDir, username } = paths
+  if (!fs.existsSync(indexDir)) return []
+
+  const canonicalPath = indexFilePathFromDir(indexDir, model)
   const canonicalName = path.basename(canonicalPath).replace(/\.sqlite$/, '.json')
   const legacyIndexes: LegacyMemoryIndex[] = []
+  const seen = new Set<string>()
 
-  for (const fileName of fs.readdirSync(indexDir).sort()) {
+  for (const rawName of fs.readdirSync(indexDir).sort()) {
+    const fileName = rawName.endsWith(ENCRYPTED_EXTENSION)
+      ? rawName.slice(0, -ENCRYPTED_EXTENSION.length)
+      : rawName
     if (!fileName.startsWith('embeddings-') || !fileName.endsWith('.json') || fileName === canonicalName) continue
-    const parsed = readJSON<VectorIndexFile>(path.join(indexDir, fileName))
+    if (seen.has(fileName)) continue
+    seen.add(fileName)
+
+    let parsed: VectorIndexFile | null = null
+    try {
+      parsed = readStorageJSON<VectorIndexFile>(username, 'index', fileName, false)
+    } catch {
+      parsed = null
+    }
     legacyIndexes.push({
       fileName,
       ...(parsed?.meta?.model ? { model: parsed.meta.model } : {}),
@@ -217,56 +313,194 @@ function listLegacyIndexes(model?: string, username?: string): LegacyMemoryIndex
   return legacyIndexes
 }
 
-function readRequiredJSON<T>(p: string): T {
-  return JSON.parse(fs.readFileSync(p, 'utf8')) as T
+type DataCodec = ReturnType<typeof profileDataCodec>
+
+function isCorruptionError(error: unknown): boolean {
+  if (error instanceof SyntaxError) return true
+  const code = (error as { code?: string } | null)?.code ?? ''
+  return code === 'SQLITE_CORRUPT' || code === 'SQLITE_NOTADB'
+}
+
+function decodeIndexMeta(codec: DataCodec, document: string): VectorIndexMeta {
+  const parsed = codec.decode(document) as Partial<VectorIndexMeta> | null
+  if (
+    !parsed
+    || typeof parsed !== 'object'
+    || Array.isArray(parsed)
+    || typeof parsed.model !== 'string'
+    || typeof parsed.provider !== 'string'
+  ) {
+    throw new SyntaxError('Corrupt vector index metadata')
+  }
+  return parsed as VectorIndexMeta
+}
+
+function decodeIndexItem(codec: DataCodec, document: string): VectorIndexItem {
+  const parsed = codec.decode(document) as Partial<VectorIndexItem> | null
+  if (
+    !parsed
+    || typeof parsed !== 'object'
+    || Array.isArray(parsed)
+    || typeof parsed.id !== 'string'
+    || !Array.isArray(parsed.vector)
+  ) {
+    throw new SyntaxError('Corrupt vector index item')
+  }
+  return parsed as VectorIndexItem
+}
+
+function validateIndexFile(parsed: unknown): VectorIndexFile {
+  const candidate = parsed as Partial<VectorIndexFile> | null
+  if (
+    !candidate
+    || typeof candidate !== 'object'
+    || !candidate.meta
+    || typeof candidate.meta !== 'object'
+    || typeof candidate.meta.model !== 'string'
+    || !Array.isArray(candidate.data)
+  ) {
+    throw new SyntaxError('Corrupt vector index file')
+  }
+  return candidate as VectorIndexFile
 }
 
 function openIndex(dest: string): Database.Database {
   const db = new Database(dest)
   try {
+    db.pragma('busy_timeout = 5000')
     db.pragma('journal_mode = WAL')
     db.pragma('synchronous = FULL')
     db.exec(`CREATE TABLE IF NOT EXISTS index_meta (id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, document TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS index_items (position INTEGER PRIMARY KEY, id TEXT NOT NULL, document TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS index_items (position INTEGER PRIMARY KEY, id TEXT NOT NULL, document TEXT NOT NULL, added_at INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS index_item_identity ON index_items(id);`)
+    const columns = db.prepare('PRAGMA table_info(index_items)').all() as Array<{ name: string }>
+    if (!columns.some(column => column.name === 'added_at')) {
+      db.exec('ALTER TABLE index_items ADD COLUMN added_at INTEGER NOT NULL DEFAULT 0')
+    }
     return db
   } catch (error) { db.close(); throw error }
 }
 
-function replaceIndex(db: Database.Database, index: VectorIndexFile): void {
+function replaceIndex(
+  db: Database.Database,
+  index: VectorIndexFile,
+  codec: DataCodec,
+  preserveAppendedSince?: number,
+): void {
   db.transaction(() => {
+    const mergedItems: Array<{ item: VectorIndexItem; addedAt: number }> = index.data.map(item => ({
+      item,
+      addedAt: 0,
+    }))
+
+    if (preserveAppendedSince !== undefined) {
+      const existingMetaRow = db.prepare('SELECT document FROM index_meta WHERE id=1').get() as { document: string } | undefined
+      if (existingMetaRow) {
+        let existingMeta: VectorIndexMeta | null = null
+        try {
+          existingMeta = decodeIndexMeta(codec, existingMetaRow.document)
+        } catch (error) {
+          if (!isCorruptionError(error)) throw error
+        }
+
+        const compatible = Boolean(
+          existingMeta
+          && existingMeta.model === index.meta.model
+          && existingMeta.provider === index.meta.provider
+          && (!existingMeta.dimensions || !index.meta.dimensions || existingMeta.dimensions === index.meta.dimensions),
+        )
+
+        if (compatible) {
+          const builtIds = new Set(index.data.map(item => item.id))
+          const concurrentRows = db.prepare(
+            'SELECT id, document, added_at FROM index_items WHERE added_at >= ? ORDER BY position',
+          ).all(preserveAppendedSince) as Array<{ id: string; document: string; added_at: number }>
+
+          for (const row of concurrentRows) {
+            if (builtIds.has(row.id)) continue
+            let decoded: VectorIndexItem
+            try {
+              decoded = decodeIndexItem(codec, row.document)
+            } catch (error) {
+              if (isCorruptionError(error)) continue
+              throw error
+            }
+            if (index.meta.dimensions && decoded.vector.length !== index.meta.dimensions) {
+              continue
+            }
+            builtIds.add(decoded.id)
+            mergedItems.push({ item: decoded, addedAt: row.added_at })
+          }
+        }
+      }
+    }
+
+    const mergedMeta: VectorIndexMeta = {
+      ...index.meta,
+      items: mergedItems.length,
+    }
+
     db.prepare('DELETE FROM index_items').run()
-    const put = db.prepare('INSERT INTO index_items VALUES (?, ?, ?)')
-    index.data.forEach((item, position) => put.run(position, item.id, JSON.stringify(item)))
-    db.prepare('INSERT OR REPLACE INTO index_meta VALUES (1, ?, ?)').run(randomUUID(), JSON.stringify(index.meta))
+    const put = db.prepare('INSERT INTO index_items (position, id, document, added_at) VALUES (?, ?, ?, ?)')
+    mergedItems.forEach(({ item, addedAt }, position) => {
+      put.run(position, item.id, codec.encode(item), addedAt)
+    })
+    db.prepare('INSERT OR REPLACE INTO index_meta VALUES (1, ?, ?)').run(randomUUID(), codec.encode(mergedMeta))
   }).immediate()
 }
 
 /** The same owner handles full rebuilds and incremental memory admission. */
-export function saveIndex(index: VectorIndexFile, model?: string, username?: string): void {
-  const dest = indexFilePath(model, username)
+export function saveIndex(
+  index: VectorIndexFile,
+  model?: string,
+  username?: string,
+  options: { preserveAppendedSince?: number } = {},
+): void {
+  const paths = resolveMemoryPaths(username)
+  assertIndexWritable(paths)
+  fs.mkdirSync(paths.indexDir, { recursive: true })
+  const dest = indexFilePathFromDir(paths.indexDir, model)
+  const codec = profileDataCodec(paths.username)
   const db = openIndex(dest)
-  try { replaceIndex(db, index) } finally { db.close() }
-  fs.rmSync(dest.replace(/\.sqlite$/, '.json'), { force: true })
+  try {
+    replaceIndex(db, index, codec, options.preserveAppendedSince)
+  } finally {
+    db.close()
+  }
+  const legacyPath = dest.replace(/\.sqlite$/, '.json')
+  fs.rmSync(legacyPath, { force: true })
+  fs.rmSync(legacyPath + ENCRYPTED_EXTENSION, { force: true })
   clearIndexCache()
 }
 
 /** Import the prior canonical file once, and retire it only after the database commit. */
-function existingIndex(dest: string): Database.Database | null {
-  const legacy = dest.replace(/\.sqlite$/, '.json')
-  if (!fs.existsSync(dest) && !fs.existsSync(legacy)) return null
+function existingIndex(dest: string, paths: ResolvedMemoryPaths, codec: DataCodec): Database.Database | null {
+  const legacyFileName = path.basename(dest).replace(/\.sqlite$/, '.json')
+  const legacy = path.join(paths.indexDir, legacyFileName)
+  const legacyEnc = legacy + ENCRYPTED_EXTENSION
+  const hasDb = fs.existsSync(dest)
+  const hasLegacy = fs.existsSync(legacy) || fs.existsSync(legacyEnc)
+  if (!hasDb && !hasLegacy) return null
+  if (!hasDb && hasLegacy) {
+    assertIndexWritable(paths)
+    fs.mkdirSync(paths.indexDir, { recursive: true })
+  }
   const db = openIndex(dest)
   try {
     if (!db.prepare('SELECT 1 FROM index_meta WHERE id=1').get()) {
       const present = db.transaction(() => {
         if (db.prepare('SELECT 1 FROM index_meta WHERE id=1').get()) return true
-        if (!fs.existsSync(legacy)) return false
-        replaceIndex(db, readRequiredJSON<VectorIndexFile>(legacy))
+        if (!fs.existsSync(legacy) && !fs.existsSync(legacyEnc)) return false
+        const legacyIndex = validateIndexFile(readStorageJSON<VectorIndexFile>(paths.username, 'index', legacyFileName, true))
+        replaceIndex(db, legacyIndex, codec)
         return true
       }).immediate()
       if (!present) { db.close(); return null }
     }
-    fs.rmSync(legacy, { force: true })
+    if (hasLegacy && !paths.usingFallback) {
+      fs.rmSync(legacy, { force: true })
+      fs.rmSync(legacyEnc, { force: true })
+    }
     return db
   } catch (error) { db.close(); throw error }
 }
@@ -276,7 +510,9 @@ function existingIndex(dest: string): Database.Database | null {
 // ============================================================================
 interface IndexCacheEntry {
   path: string
+  username: string
   revision: string
+  keyFingerprint: string
   index: VectorIndexFile
 }
 
@@ -290,17 +526,37 @@ export function clearIndexCache(): void {
   console.log('[vector-index] Index cache cleared')
 }
 
-function walkFiles(dir: string, filter: (p: string) => boolean): string[] {
+function walkLogicalJsonFiles(baseDir: string, suffix = '.json'): string[] {
+  const seen = new Set<string>()
   const out: string[] = []
-  const go = (d: string) => {
-    if (!fs.existsSync(d)) return
-    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      const p = path.join(d, e.name)
-      if (e.isDirectory()) go(p)
-      else if (e.isFile() && filter(p)) out.push(p)
+  const encSuffix = `${suffix}${ENCRYPTED_EXTENSION}`
+
+  const go = (dir: string) => {
+    if (!fs.existsSync(dir)) return
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.')) continue
+      const fullPath = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        go(fullPath)
+      } else if (entry.isFile()) {
+        let logicalFull: string | null = null
+        if (entry.name.endsWith(encSuffix)) {
+          logicalFull = fullPath.slice(0, -ENCRYPTED_EXTENSION.length)
+        } else if (entry.name.endsWith(suffix)) {
+          logicalFull = fullPath
+        }
+        if (logicalFull) {
+          const rel = path.relative(baseDir, logicalFull)
+          if (!seen.has(rel)) {
+            seen.add(rel)
+            out.push(rel)
+          }
+        }
+      }
     }
   }
-  go(dir)
+
+  go(baseDir)
   return out
 }
 
@@ -323,13 +579,15 @@ async function buildMemoryIndex(options: {
   const includeFunctions = options.include?.functions !== false
   const username = options.username
 
+  const memPaths = resolveMemoryPaths(username)
+  assertIndexWritable(memPaths)
+  const buildStartedAt = Date.now()
+
   const items: VectorIndexItem[] = []
   const indexingErrors: Array<{ path: string; message: string }> = []
   let dimensions = 0
   let embeddingModel: string | undefined
   let embeddingProvider: string | undefined
-
-  const memPaths = resolveMemoryPaths(username);
 
   // Load content mode from config - determines what content types to index
   const indexContentMode = loadIndexContentMode()
@@ -337,7 +595,7 @@ async function buildMemoryIndex(options: {
 
   // Helper to get embedding and track dimensions
   const getEmbedding = async (text: string): Promise<number[]> => {
-    const response = await callEmbeddings({ text: text, userId: username })
+    const response = await callEmbeddings({ text: text, userId: memPaths.username })
     if (!embeddingModel) {
       embeddingModel = response.model
       embeddingProvider = response.provider
@@ -433,25 +691,24 @@ async function buildMemoryIndex(options: {
   }
 
   if (includeTasks) {
-    const active = path.join(memPaths.tasks, 'active')
-    const completed = path.join(memPaths.tasks, 'completed')
-    const files = [
-      ...walkFiles(active, p => p.endsWith('.json')),
-      ...walkFiles(completed, p => p.endsWith('.json')),
+    const taskFiles = [
+      ...walkLogicalJsonFiles(path.join(memPaths.tasks, 'active')).map(rel => path.join('active', rel)),
+      ...walkLogicalJsonFiles(path.join(memPaths.tasks, 'completed')).map(rel => path.join('completed', rel)),
     ]
-    console.log(`[vector-index] Processing ${files.length} tasks...`)
+    console.log(`[vector-index] Processing ${taskFiles.length} tasks...`)
     let processed = 0
-    for (const f of files) {
+    for (const relPath of taskFiles) {
+      const fullPath = path.join(memPaths.tasks, relPath)
       try {
-        const obj = readRequiredJSON<any>(f)
+        const obj = readStorageJSON<any>(memPaths.username, 'tasks', relPath, true)
         if (!obj || !obj.id || !obj.title) continue
         const tags = Array.isArray(obj.tags) ? obj.tags.join(' ') : ''
         const text = [obj.title, obj.description || '', tags ? `Tags: ${tags}` : ''].join(' ').trim()
         const vector = await getEmbedding(text)
-        items.push({ id: obj.id, path: f, type: 'task', timestamp: obj.updated || obj.created, text, vector })
+        items.push({ id: obj.id, path: fullPath, type: 'task', timestamp: obj.updated || obj.created, text, vector })
         processed++
       } catch (error) {
-        indexingErrors.push({ path: f, message: (error as Error).message })
+        indexingErrors.push({ path: fullPath, message: (error as Error).message })
       }
     }
     console.log(`[vector-index] ✓ Indexed ${processed} tasks`)
@@ -459,17 +716,16 @@ async function buildMemoryIndex(options: {
 
   if (includeFunctions) {
     try {
-      const verified = path.join(memPaths.functions, 'verified')
-      const drafts = path.join(memPaths.functions, 'drafts')
-      const files = [
-        ...walkFiles(verified, p => p.endsWith('.json')),
-        ...walkFiles(drafts, p => p.endsWith('.json')),
+      const functionFiles = [
+        ...walkLogicalJsonFiles(path.join(memPaths.functions, 'verified')).map(rel => path.join('verified', rel)),
+        ...walkLogicalJsonFiles(path.join(memPaths.functions, 'drafts')).map(rel => path.join('drafts', rel)),
       ]
-      console.log(`[vector-index] Processing ${files.length} functions...`)
+      console.log(`[vector-index] Processing ${functionFiles.length} functions...`)
       let processed = 0
-      for (const f of files) {
+      for (const relPath of functionFiles) {
+        const fullPath = path.join(memPaths.functions, relPath)
         try {
-          const obj = readRequiredJSON<any>(f)
+          const obj = readStorageJSON<any>(memPaths.username, 'functions', relPath, true)
           if (!obj || !obj.id || !obj.title) continue
           const tags = Array.isArray(obj.tags) ? obj.tags.join(' ') : ''
           const skillsUsed = Array.isArray(obj.skillsUsed) ? obj.skillsUsed.join(' ') : ''
@@ -487,7 +743,7 @@ async function buildMemoryIndex(options: {
           const vector = await getEmbedding(text)
           items.push({
             id: obj.id,
-            path: f,
+            path: fullPath,
             type: 'function',
             timestamp: obj.metadata?.createdAt,
             text,
@@ -495,7 +751,7 @@ async function buildMemoryIndex(options: {
           })
           processed++
         } catch (error) {
-          indexingErrors.push({ path: f, message: (error as Error).message })
+          indexingErrors.push({ path: fullPath, message: (error as Error).message })
         }
       }
       console.log(`[vector-index] ✓ Indexed ${processed} functions`)
@@ -505,25 +761,26 @@ async function buildMemoryIndex(options: {
   }
 
   if (includeCurated) {
-    const curatedRoot = path.join(memPaths.semantic, 'curated')
-    const files = walkFiles(curatedRoot, p => p.endsWith('.meta.json'))
-    console.log(`[vector-index] Processing ${files.length} curated items...`)
+    const curatedFiles = walkLogicalJsonFiles(path.join(memPaths.semantic, 'curated'), '.meta.json')
+      .map(rel => path.join('curated', rel))
+    console.log(`[vector-index] Processing ${curatedFiles.length} curated items...`)
     let processed = 0
-    for (const f of files) {
+    for (const relPath of curatedFiles) {
+      const fullPath = path.join(memPaths.semantic, relPath)
       try {
-        const base = f.replace(/\.meta\.json$/, '')
-        const meta = readRequiredJSON<any>(f)
+        const baseRel = relPath.replace(/\.meta\.json$/, '')
+        const meta = readStorageJSON<any>(memPaths.username, 'semantic', relPath, true)
         if (!meta) continue
-        const highlights = readJSON<string[]>(`${base}.highlights.json`) || []
-        const title = meta.title || path.basename(base)
+        const highlights = readStorageJSON<string[]>(memPaths.username, 'semantic', `${baseRel}.highlights.json`, false) || []
+        const title = meta.title || path.basename(baseRel)
         const abstract = meta.abstract || ''
         const tags = Array.isArray(meta.tags) ? meta.tags.join(' ') : ''
         const text = [title, abstract, highlights.length ? `Highlights: ${highlights.join(' ')}` : '', tags ? `Tags: ${tags}` : ''].join(' ').trim()
         const vector = await getEmbedding(text)
-        items.push({ id: `cur-${path.basename(base)}`, path: f, type: 'episodic', timestamp: meta?.timestamp, text, vector })
+        items.push({ id: `cur-${path.basename(baseRel)}`, path: fullPath, type: 'episodic', timestamp: meta?.timestamp, text, vector })
         processed++
       } catch (error) {
-        indexingErrors.push({ path: f, message: (error as Error).message })
+        indexingErrors.push({ path: fullPath, message: (error as Error).message })
       }
     }
     console.log(`[vector-index] ✓ Indexed ${processed} curated items`)
@@ -553,11 +810,8 @@ async function buildMemoryIndex(options: {
 
   // The canonical index filename is a stable role slot. The actual configured
   // model and provider are recorded in metadata and may change between builds.
-  const dest = indexFilePath(undefined, username)
-  saveIndex(out, undefined, username)
-
-  // Clear cache so next query loads fresh index
-  clearIndexCache()
+  const dest = indexFilePath(undefined, memPaths.username)
+  saveIndex(out, undefined, memPaths.username, { preserveAppendedSince: buildStartedAt })
 
   console.log(`[vector-index] ✓ Index saved: ${items.length} items, ${dimensions} dimensions`)
 
@@ -565,25 +819,58 @@ async function buildMemoryIndex(options: {
 }
 
 export function loadIndex(model?: string, username?: string): VectorIndexFile | null {
-  const p = indexFilePath(model, username)
+  const paths = resolveMemoryPaths(username)
+  const keyFingerprint = verifyProfileIndexAccess(paths.username, paths.profileRoot)
+  const p = indexFilePathFromDir(paths.indexDir, model)
+  if (indexCache && indexCache.path === p && indexCache.keyFingerprint !== keyFingerprint) {
+    indexCache = null
+  }
+
+  const codec = profileDataCodec(paths.username)
+  const legacyFileName = path.basename(p).replace(/\.sqlite$/, '.json')
+  const legacyPath = path.join(paths.indexDir, legacyFileName)
+  const legacyEncPath = legacyPath + ENCRYPTED_EXTENSION
+  if (!fs.existsSync(p) && paths.usingFallback && (fs.existsSync(legacyPath) || fs.existsSync(legacyEncPath))) {
+    try {
+      return validateIndexFile(readStorageJSON<VectorIndexFile>(paths.username, 'index', legacyFileName, true))
+    } catch (error) {
+      if (isCorruptionError(error)) return null
+      throw error
+    }
+  }
+
   let db: Database.Database | null
-  try { db = existingIndex(p) }
-  catch (error) {
-    if (error instanceof SyntaxError || ['SQLITE_CORRUPT', 'SQLITE_NOTADB'].includes((error as { code?: string }).code ?? '')) return null
+  try {
+    db = existingIndex(p, paths, codec)
+  } catch (error) {
+    if (isCorruptionError(error)) return null
     throw error
   }
   if (!db) return null
   try {
     return db.transaction(() => {
-      const row = db.prepare('SELECT revision, document FROM index_meta WHERE id=1').get() as { revision: string; document: string }
-      if (indexCache?.path === p && indexCache.revision === row.revision) return indexCache.index
-      const index: VectorIndexFile = { meta: JSON.parse(row.document), data:
-        (db.prepare('SELECT document FROM index_items ORDER BY position').all() as Array<{ document: string }>)
-          .map(item => JSON.parse(item.document)) }
-      indexCache = { path: p, revision: row.revision, index }
+      const row = db.prepare('SELECT revision, document FROM index_meta WHERE id=1').get() as { revision: string; document: string } | undefined
+      if (!row) return null
+      if (
+        indexCache?.path === p
+        && indexCache.revision === row.revision
+        && indexCache.keyFingerprint === keyFingerprint
+      ) {
+        return indexCache.index
+      }
+      const meta = decodeIndexMeta(codec, row.document)
+      const data = (db.prepare('SELECT document FROM index_items ORDER BY position').all() as Array<{ document: string }>)
+        .map(item => decodeIndexItem(codec, item.document))
+      const index: VectorIndexFile = { meta, data }
+      indexCache = { path: p, username: paths.username, revision: row.revision, keyFingerprint, index }
       return index
     }).deferred()
-  } finally { db.close() }
+  } catch (error) {
+    if (isCorruptionError(error)) return null
+    throw error
+  } finally {
+    db.close()
+  }
 }
 
 /**
@@ -611,6 +898,15 @@ export async function queryIndex(
   // Hybrid weight: 0 = pure vector, 1 = pure keyword, 0.3 = 70% vector + 30% keyword
   const hybridWeight = options.hybridWeight ?? 0.3
 
+  const from = options.memoryTimeRange?.from === undefined ? undefined : Date.parse(options.memoryTimeRange.from)
+  if (from !== undefined && !Number.isFinite(from)) {
+    throw new Error(`Invalid memoryTimeRange.from date: ${String(options.memoryTimeRange?.from)}`)
+  }
+  const before = options.memoryTimeRange?.before === undefined ? undefined : Date.parse(options.memoryTimeRange.before)
+  if (before !== undefined && !Number.isFinite(before)) {
+    throw new Error(`Invalid memoryTimeRange.before date: ${String(options.memoryTimeRange?.before)}`)
+  }
+
   // Step 1: Load index (cached after first call)
   const loadStart = Date.now()
   const idx = loadIndex(options.model, options.username)
@@ -625,8 +921,6 @@ export async function queryIndex(
   const requestedMemoryTypes = new Set(
     (options.memoryTypes || []).map(type => type.trim().toLowerCase()).filter(Boolean)
   )
-  const from = options.memoryTimeRange?.from === undefined ? undefined : Date.parse(options.memoryTimeRange.from)
-  const before = options.memoryTimeRange?.before === undefined ? undefined : Date.parse(options.memoryTimeRange.before)
   const candidates = idx.data.filter(item => {
     if (options.currentMemoryId !== undefined && item.id === options.currentMemoryId) return false
     if (requestedMemoryTypes.size && (!item.memoryType || !requestedMemoryTypes.has(item.memoryType.toLowerCase()))) return false
@@ -676,13 +970,19 @@ export async function queryIndex(
 }
 
 export function getIndexStatus(model?: string, username?: string): MemoryIndexStatus {
-  const canonicalPath = indexFilePath(model, username)
-  const legacyIndexes = listLegacyIndexes(model, username)
-  const idx = loadIndex(model, username)
+  const paths = resolveMemoryPaths(username)
+  verifyProfileIndexAccess(paths.username, paths.profileRoot)
+  const canonicalPath = indexFilePathFromDir(paths.indexDir, model)
+  const canonicalLegacy = canonicalPath.replace(/\.sqlite$/, '.json')
+  const legacyIndexes = listLegacyIndexes(paths, model)
+  const idx = loadIndex(model, paths.username)
   if (!idx) {
+    const hasCanonicalFile = fs.existsSync(canonicalPath)
+      || fs.existsSync(canonicalLegacy)
+      || fs.existsSync(canonicalLegacy + ENCRYPTED_EXTENSION)
     return {
       exists: false,
-      reason: fs.existsSync(canonicalPath)
+      reason: hasCanonicalFile
         ? 'corrupt'
         : legacyIndexes.length > 0 ? 'legacy' : 'missing',
       ...(legacyIndexes.length > 0 ? { legacyIndexes } : {}),
@@ -780,6 +1080,9 @@ export async function refreshMemoryIndex(options: MemoryIndexRefreshOptions): Pr
     throw new Error('A valid username is required to refresh the memory index')
   }
 
+  const paths = resolveMemoryPaths(options.username)
+  assertIndexWritable(paths)
+
   const status = getIndexStatus(undefined, options.username)
   const decision = decideMemoryIndexRefresh(status, options)
   if (!decision.refresh) {
@@ -863,12 +1166,7 @@ export function buildRagContext(results: Array<{ item: VectorIndexItem; score: n
   return lines.join('\n\n')
 }
 
-/**
- * Append a single episodic event to an existing index (if present).
- * Uses the model router to generate embeddings.
- * Returns true if appended, false if index not present or failed.
- */
-export async function appendEventToIndex(event: {
+export interface IndexableEpisodicEvent {
   id: string
   timestamp: string
   content: string
@@ -877,20 +1175,10 @@ export async function appendEventToIndex(event: {
   entities?: string[]
   metadata?: Record<string, any>
   path?: string
-}, options: { model?: string; username?: string } = {}): Promise<boolean> {
-  const idx = loadIndex(options.model, options.username)
-  if (!idx) {
-    const status = getIndexStatus(options.model, options.username)
-    if (status.exists) throw new Error('Semantic memory index changed while it was being loaded; retry the append')
-    throw new MemoryIndexUnavailableError(status)
-  }
+}
 
-  if (idx.data.some(item => item.id === event.id)) return true
-
-  // Load content mode from config
+function buildEventIndexText(event: IndexableEpisodicEvent): string | null {
   const indexContentMode = loadIndexContentMode()
-
-  // Skip LLM-generated memory types when in 'user' mode
   const memType = event.type?.toLowerCase() || ''
   const llmGeneratedTypes = [
     'inner_dialogue',     // LLM internal thoughts
@@ -900,33 +1188,24 @@ export async function appendEventToIndex(event: {
   ]
   if (indexContentMode === 'user' && llmGeneratedTypes.includes(memType)) {
     console.log(`[vector-index] Skipping LLM-generated memory type: ${memType}`)
-    return false
+    return null
   }
 
-  // Extract content using configured mode (handles all formats)
   const extractedContent = extractMemoryContent(event, indexContentMode)
   if (!extractedContent) {
     console.log(`[vector-index] Skipping memory with no relevant content: ${event.id}`)
-    return false
+    return null
   }
 
   const tags = Array.isArray(event.tags) ? event.tags.join(' ') : ''
   const entities = Array.isArray(event.entities) ? event.entities.join(' ') : ''
-  const text = [extractedContent, tags ? `Tags: ${tags}` : '', entities ? ` Entities: ${entities}` : '']
+  return [extractedContent, tags ? `Tags: ${tags}` : '', entities ? ` Entities: ${entities}` : '']
     .filter(Boolean)
     .join(' ')
+}
 
-  // Use model router for embeddings
-  const embedding = await callEmbeddings({ text: text, userId: options.username })
-  if (
-    embedding.model !== idx.meta.model
-    || embedding.provider !== idx.meta.provider
-    || (idx.meta.dimensions && embedding.dimensions !== idx.meta.dimensions)
-  ) {
-    throw new MemoryIndexIncompatibleError()
-  }
-  const vector = embedding.embeddings
-  const item: VectorIndexItem = {
+function buildVectorItem(event: IndexableEpisodicEvent, text: string, vector: number[]): VectorIndexItem {
+  return {
     id: event.id,
     path: event.path || '',
     type: 'episodic',
@@ -938,30 +1217,250 @@ export async function appendEventToIndex(event: {
     text,
     vector,
   }
+}
 
-  const indexPath = indexFilePath(options.model, options.username)
-  const db = existingIndex(indexPath)
+/**
+ * Append a single episodic event to an existing index (if present).
+ * Uses the model router to generate embeddings.
+ * Returns true if appended (or already present), false if skipped by content policy.
+ */
+export async function appendEventToIndex(
+  event: IndexableEpisodicEvent,
+  options: { model?: string; username?: string } = {},
+): Promise<boolean> {
+  const paths = resolveMemoryPaths(options.username)
+  assertIndexWritable(paths)
+
+  const idx = loadIndex(options.model, paths.username)
+  if (!idx) {
+    const status = getIndexStatus(options.model, paths.username)
+    if (status.exists) throw new Error('Semantic memory index changed while it was being loaded; retry the append')
+    throw new MemoryIndexUnavailableError(status)
+  }
+
+  if (idx.data.some(item => item.id === event.id)) return true
+
+  const text = buildEventIndexText(event)
+  if (!text) return false
+
+  // Use model router for embeddings
+  const embedding = await callEmbeddings({ text: text, userId: paths.username })
+  if (
+    embedding.model !== idx.meta.model
+    || embedding.provider !== idx.meta.provider
+    || (idx.meta.dimensions && embedding.dimensions !== idx.meta.dimensions)
+  ) {
+    throw new MemoryIndexIncompatibleError()
+  }
+  const item = buildVectorItem(event, text, embedding.embeddings)
+
+  const keyFingerprint = assertIndexWritable(paths)
+  const codec = profileDataCodec(paths.username)
+  const indexPath = indexFilePathFromDir(paths.indexDir, options.model)
+  const db = existingIndex(indexPath, paths, codec)
   if (!db) throw new MemoryIndexUnavailableError({ exists: false, reason: 'missing' })
   try {
+    const addedAt = Date.now()
     const committed = db.transaction(() => {
       const current = db.prepare('SELECT revision, document FROM index_meta WHERE id=1').get() as { revision: string; document: string }
-      const meta: VectorIndexMeta = JSON.parse(current.document)
+      const meta = decodeIndexMeta(codec, current.document)
       if (embedding.model !== meta.model || embedding.provider !== meta.provider
         || (meta.dimensions && embedding.dimensions !== meta.dimensions)) throw new MemoryIndexIncompatibleError()
       if (db.prepare('SELECT 1 FROM index_items WHERE id=?').get(item.id)) return null
-      db.prepare('INSERT INTO index_items SELECT COALESCE(MAX(position), -1)+1, ?, ? FROM index_items')
-        .run(item.id, JSON.stringify(item))
+      db.prepare('INSERT INTO index_items (position, id, document, added_at) SELECT COALESCE(MAX(position), -1)+1, ?, ?, ? FROM index_items')
+        .run(item.id, codec.encode(item), addedAt)
       meta.items++
       const revision = randomUUID()
-      db.prepare('UPDATE index_meta SET revision=?, document=? WHERE id=1').run(revision, JSON.stringify(meta))
+      db.prepare('UPDATE index_meta SET revision=?, document=? WHERE id=1').run(revision, codec.encode(meta))
       return { priorRevision: current.revision, revision, meta }
     }).immediate()
-    if (committed && indexCache?.path === indexPath && indexCache.revision === committed.priorRevision) {
+    if (
+      committed
+      && indexCache?.path === indexPath
+      && indexCache.revision === committed.priorRevision
+      && indexCache.keyFingerprint === keyFingerprint
+    ) {
       indexCache.index.data.push(item)
       indexCache.index.meta = committed.meta
       indexCache.revision = committed.revision
+    } else if (committed && indexCache?.path === indexPath) {
+      indexCache = null
     }
   } finally { db.close() }
+
+  return true
+}
+
+function matchesItemPath(itemPath: string, targetPath: string): boolean {
+  if (!itemPath || !targetPath) return false
+  const normalizedItem = path.normalize(itemPath)
+  const normalizedTarget = path.normalize(targetPath)
+  if (normalizedItem === normalizedTarget) return true
+  const strippedTarget = normalizedTarget.replace(/^[\\/]+/, '')
+  return Boolean(strippedTarget) && normalizedItem.endsWith(path.sep + strippedTarget)
+}
+
+/**
+ * Remove a deleted memory event from an existing index by event ID (or path/relPath fallback).
+ * Returns true if at least one item was removed, false if the index or item was absent.
+ */
+export function removeEventFromIndex(
+  eventId: string,
+  username?: string,
+  options: { model?: string; path?: string } = {},
+): boolean {
+  const paths = resolveMemoryPaths(username)
+  const keyFingerprint = assertIndexWritable(paths)
+  const codec = profileDataCodec(paths.username)
+  const indexPath = indexFilePathFromDir(paths.indexDir, options.model)
+  const db = existingIndex(indexPath, paths, codec)
+  if (!db) return false
+
+  try {
+    const committed = db.transaction(() => {
+      const current = db.prepare('SELECT revision, document FROM index_meta WHERE id=1').get() as { revision: string; document: string } | undefined
+      if (!current) return null
+      const meta = decodeIndexMeta(codec, current.document)
+      const removedIds = new Set<string>()
+      const removedPositions = new Set<number>()
+
+      if (eventId) {
+        const result = db.prepare('DELETE FROM index_items WHERE id = ?').run(eventId)
+        if (result.changes > 0) {
+          removedIds.add(eventId)
+        }
+      }
+
+      if (removedIds.size === 0 && options.path) {
+        const rows = db.prepare('SELECT position, id, document FROM index_items ORDER BY position').all() as Array<{
+          position: number
+          id: string
+          document: string
+        }>
+        const delByPosition = db.prepare('DELETE FROM index_items WHERE position = ?')
+        for (const row of rows) {
+          const decoded = decodeIndexItem(codec, row.document)
+          if (matchesItemPath(decoded.path, options.path)) {
+            delByPosition.run(row.position)
+            removedPositions.add(row.position)
+            removedIds.add(row.id)
+          }
+        }
+      }
+
+      if (removedIds.size === 0 && removedPositions.size === 0) return null
+
+      const remaining = db.prepare('SELECT COUNT(*) AS count FROM index_items').get() as { count: number }
+      meta.items = remaining.count
+      const revision = randomUUID()
+      db.prepare('UPDATE index_meta SET revision=?, document=? WHERE id=1').run(revision, codec.encode(meta))
+      return { priorRevision: current.revision, revision, meta, removedIds }
+    }).immediate()
+
+    if (!committed) return false
+
+    if (
+      indexCache?.path === indexPath
+      && indexCache.revision === committed.priorRevision
+      && indexCache.keyFingerprint === keyFingerprint
+    ) {
+      indexCache.index.data = indexCache.index.data.filter(item => !committed.removedIds.has(item.id))
+      indexCache.index.meta = committed.meta
+      indexCache.revision = committed.revision
+    } else if (indexCache?.path === indexPath) {
+      indexCache = null
+    }
+
+    return true
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * Insert or update an episodic event in an existing index (e.g. after editing a memory).
+ * If the edited event is no longer indexable under the active content mode, any stale entry is removed.
+ */
+export async function upsertEventInIndex(
+  event: IndexableEpisodicEvent,
+  options: { model?: string; username?: string } = {},
+): Promise<boolean> {
+  const paths = resolveMemoryPaths(options.username)
+  assertIndexWritable(paths)
+
+  const idx = loadIndex(options.model, paths.username)
+  if (!idx) {
+    const status = getIndexStatus(options.model, paths.username)
+    if (status.exists) throw new Error('Semantic memory index changed while it was being loaded; retry the update')
+    throw new MemoryIndexUnavailableError(status)
+  }
+
+  const text = buildEventIndexText(event)
+  if (!text) {
+    removeEventFromIndex(event.id, paths.username, { model: options.model, path: event.path })
+    return false
+  }
+
+  const embedding = await callEmbeddings({ text, userId: paths.username })
+  if (
+    embedding.model !== idx.meta.model
+    || embedding.provider !== idx.meta.provider
+    || (idx.meta.dimensions && embedding.dimensions !== idx.meta.dimensions)
+  ) {
+    throw new MemoryIndexIncompatibleError()
+  }
+  const item = buildVectorItem(event, text, embedding.embeddings)
+
+  const keyFingerprint = assertIndexWritable(paths)
+  const codec = profileDataCodec(paths.username)
+  const indexPath = indexFilePathFromDir(paths.indexDir, options.model)
+  const db = existingIndex(indexPath, paths, codec)
+  if (!db) throw new MemoryIndexUnavailableError({ exists: false, reason: 'missing' })
+
+  try {
+    const addedAt = Date.now()
+    const committed = db.transaction(() => {
+      const current = db.prepare('SELECT revision, document FROM index_meta WHERE id=1').get() as { revision: string; document: string }
+      const meta = decodeIndexMeta(codec, current.document)
+      if (embedding.model !== meta.model || embedding.provider !== meta.provider
+        || (meta.dimensions && embedding.dimensions !== meta.dimensions)) throw new MemoryIndexIncompatibleError()
+
+      const existing = db.prepare('SELECT position FROM index_items WHERE id = ?').get(item.id) as { position: number } | undefined
+      if (existing) {
+        db.prepare('UPDATE index_items SET document = ?, added_at = ? WHERE id = ?')
+          .run(codec.encode(item), addedAt, item.id)
+      } else {
+        db.prepare('INSERT INTO index_items (position, id, document, added_at) SELECT COALESCE(MAX(position), -1)+1, ?, ?, ? FROM index_items')
+          .run(item.id, codec.encode(item), addedAt)
+      }
+
+      const countRow = db.prepare('SELECT COUNT(*) AS count FROM index_items').get() as { count: number }
+      meta.items = countRow.count
+      const revision = randomUUID()
+      db.prepare('UPDATE index_meta SET revision=?, document=? WHERE id=1').run(revision, codec.encode(meta))
+      return { priorRevision: current.revision, revision, meta, replaced: Boolean(existing) }
+    }).immediate()
+
+    if (
+      indexCache?.path === indexPath
+      && indexCache.revision === committed.priorRevision
+      && indexCache.keyFingerprint === keyFingerprint
+    ) {
+      if (committed.replaced) {
+        const idxInCache = indexCache.index.data.findIndex(existing => existing.id === item.id)
+        if (idxInCache >= 0) indexCache.index.data[idxInCache] = item
+        else indexCache.index.data.push(item)
+      } else {
+        indexCache.index.data.push(item)
+      }
+      indexCache.index.meta = committed.meta
+      indexCache.revision = committed.revision
+    } else if (indexCache?.path === indexPath) {
+      indexCache = null
+    }
+  } finally {
+    db.close()
+  }
 
   return true
 }

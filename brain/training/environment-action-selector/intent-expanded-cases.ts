@@ -18,6 +18,8 @@ function family(suite: string, texts: string[], task: string[], conversation: st
   const item = addCase('intent', suite, texts, [], output(task, conversation, response, action), {}, split)
   item.contextRequirements = requirements
   if (['request-visual-condition', 'request-goals'].includes(suite)) item.expected.needsGoalReview = true
+  if (suite === 'request-steer') item.targets = { ...item.targets, 2: { ...item.expected, needsGoalReview: true } }
+  if (suite === 'fresh-task-intervention') item.targets = { ...item.targets, 3: { ...item.expected, needsGoalReview: true } }
   if (suite === 'request-photo') item.expected.taskPlanner = 'vision'
   if (optionalResponseSuites.has(suite)) allowResponseChoice(item)
   return item

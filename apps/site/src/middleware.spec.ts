@@ -114,3 +114,114 @@ test('Astro config disables static checkOrigin so runtime middleware owns shared
   const astroConfig = readFileSync(new URL('../astro.config.mjs', import.meta.url), 'utf8');
   assert.match(astroConfig, /checkOrigin:\s*false/);
 });
+
+test('local mode rejects Origin: null on preflight and omits credentialed CORS headers on GET', async () => {
+  await withEnv({
+    MH_EXPOSURE_MODE: 'local',
+    MH_EXPOSURE_SOURCE: undefined,
+    MH_ALLOWED_ORIGINS: undefined,
+    MH_ALLOWED_HOSTS: undefined,
+  }, async () => {
+    const url = new URL('http://127.0.0.1:4321/api/status');
+    const preflightResponse: Response = await handler()({
+      url,
+      request: new Request(url, {
+        method: 'OPTIONS',
+        headers: {
+          Host: '127.0.0.1:4321',
+          Origin: 'null',
+          'Access-Control-Request-Method': 'GET',
+        },
+      }),
+    }, () => assert.fail('disallowed Origin: null preflight must not execute an API handler'));
+    assert.equal(preflightResponse.status, 403);
+    assert.equal(preflightResponse.headers.get('Access-Control-Allow-Origin'), null);
+    assert.equal(preflightResponse.headers.get('Access-Control-Allow-Credentials'), null);
+
+    const getResponse: Response = await handler()({
+      url,
+      request: new Request(url, {
+        method: 'GET',
+        headers: {
+          Host: '127.0.0.1:4321',
+          Origin: 'null',
+        },
+      }),
+      cookies: { get: () => undefined },
+      locals: {},
+    }, async () => new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    assert.equal(getResponse.status, 200);
+    assert.equal(getResponse.headers.get('Access-Control-Allow-Origin'), null);
+    assert.equal(getResponse.headers.get('Access-Control-Allow-Credentials'), null);
+  });
+});
+
+test('shared mode rejects HTTP scheme downgrade even when origin host matches Host header', async () => {
+  await withEnv({
+    MH_EXPOSURE_MODE: 'shared',
+    MH_EXPOSURE_SOURCE: 'cloudflare-tunnel',
+    MH_ALLOWED_HOSTS: 'mh.example.com',
+    MH_ALLOWED_ORIGINS: 'https://mh.example.com',
+  }, async () => {
+    const url = new URL('https://mh.example.com/api/tasks');
+    const downgraded: Response = await handler()({
+      url,
+      request: new Request(url, {
+        method: 'OPTIONS',
+        headers: {
+          Host: 'mh.example.com',
+          Origin: 'http://mh.example.com',
+          'Access-Control-Request-Method': 'POST',
+        },
+      }),
+    }, () => assert.fail('downgraded HTTP origin must not pass preflight'));
+    assert.equal(downgraded.status, 403);
+    assert.equal(downgraded.headers.get('Access-Control-Allow-Origin'), null);
+
+    const nonHttpScheme: Response = await handler()({
+      url,
+      request: new Request(url, {
+        method: 'OPTIONS',
+        headers: {
+          Host: 'mh.example.com',
+          Origin: 'ftp://mh.example.com',
+          'Access-Control-Request-Method': 'GET',
+        },
+      }),
+    }, () => assert.fail('non-HTTP(S) origin must not pass preflight'));
+    assert.equal(nonHttpScheme.status, 403);
+
+    const exactHttps: Response = await handler()({
+      url,
+      request: new Request(url, {
+        method: 'OPTIONS',
+        headers: {
+          Host: 'mh.example.com',
+          Origin: 'https://mh.example.com',
+          'Access-Control-Request-Method': 'POST',
+        },
+      }),
+    }, () => assert.fail('preflight must not execute an API handler'));
+    assert.equal(exactHttps.status, 204);
+    assert.equal(exactHttps.headers.get('Access-Control-Allow-Origin'), 'https://mh.example.com');
+
+    // Local loopback remains accessible alongside tunnel shared mode
+    const localUrl = new URL('http://localhost:4321/api/tasks');
+    const loopback: Response = await handler()({
+      url: localUrl,
+      request: new Request(localUrl, {
+        method: 'OPTIONS',
+        headers: {
+          Host: 'localhost:4321',
+          Origin: 'http://localhost:4321',
+          'Access-Control-Request-Method': 'POST',
+        },
+      }),
+    }, () => assert.fail('preflight must not execute an API handler'));
+    assert.equal(loopback.status, 204);
+    assert.equal(loopback.headers.get('Access-Control-Allow-Origin'), 'http://localhost:4321');
+  });
+});

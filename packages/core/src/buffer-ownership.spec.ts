@@ -86,15 +86,19 @@ assert.doesNotMatch(
 assert.match(bufferAdmissionSource, /inner-dialogue-buffer\.node/);
 assert.match(bufferAdmissionSource, /inner-dialogue-saver\.node/);
 
-const shortTermAdmissionGraphs: Record<string, string> = {
-  'system-event.json': 'system_buffer',
-  'robot-buffer-admission.json': 'robot_buffer',
-};
-for (const [fileName, nodeType] of Object.entries(shortTermAdmissionGraphs)) {
-  const graph = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/cognitive-graphs', fileName), 'utf8'));
-  assert.equal(graph.nodes.length, 1, `${fileName} must remain a one-node admission workflow`);
-  assert.equal(graph.nodes[0]?.data?.nodeType, nodeType, `${fileName} must own ${nodeType}`);
-}
+assert.doesNotMatch(
+  bufferAdmissionSource,
+  /system-event/,
+  'System event admission must use SystemBufferNode directly without a standalone graph',
+);
+assert.match(bufferAdmissionSource, /system-buffer\.node/);
+
+assert.doesNotMatch(
+  bufferAdmissionSource,
+  /robot-buffer-admission/,
+  'Robot bridge admission must use RobotBufferNode directly without a standalone graph',
+);
+assert.match(bufferAdmissionSource, /robot-buffer\.node/);
 
 const conversationBufferSource = fs.readFileSync(
   path.join(ROOT, 'packages/core/src/nodes/output/conversation-buffer.node.ts'),
@@ -122,6 +126,16 @@ assert.equal(
   fs.existsSync(path.join(graphDirectory, 'inner-buffer-admission.json')),
   false,
   'Inner Dialogue producers outside a graph must reuse the canonical nodes without a standalone admission graph',
+);
+assert.equal(
+  fs.existsSync(path.join(graphDirectory, 'system-event.json')),
+  false,
+  'System event admission must reuse SystemBufferNode directly without a 1-node LangGraph wrapper',
+);
+assert.equal(
+  fs.existsSync(path.join(graphDirectory, 'robot-buffer-admission.json')),
+  false,
+  'Robot bridge admission must reuse RobotBufferNode directly without a 1-node LangGraph wrapper',
 );
 const conversationGraphFiles: string[] = [];
 for (const fileName of fs.readdirSync(graphDirectory)) {
@@ -158,7 +172,7 @@ for (const fileName of fs.readdirSync(graphDirectory)) {
   const innerSavers = nodes.filter((node: any) => node.data?.nodeType === 'inner_dialogue_saver');
   const dreamSavers = nodes.filter((node: any) => node.data?.nodeType === 'dreamer_dream_saver');
 
-  const conversationTtsNodes = fileName === 'fast-body-event-mode.json'
+  const conversationTtsNodes = fileName === 'fast-body-event-mode.json' || fileName === 'environment-mode.json'
     ? []
     : nodes.filter((node: any) => (
       node.data?.nodeType === 'tts' && node.data?.properties?.defaultMode === 'conversation'
@@ -201,13 +215,10 @@ for (const fileName of fs.readdirSync(graphDirectory)) {
 }
 
 assert.deepEqual(conversationGraphFiles.sort(), [
-  'agent-mode.json',
   'big-brother-tool-mode.json',
   'curiosity-mode.json',
   'dual-mode.json',
-  'emulation-mode.json',
   'environment-conversation-mode.json',
-  'response-pipeline.json',
   'robot-wake-up-mode.json',
   'system-code-review-mode.json',
 ]);

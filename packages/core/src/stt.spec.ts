@@ -17,27 +17,36 @@ const sessions = await import('./sessions.js');
 let activeUser: { username: string } | null = { username: 'robot' };
 mock.module('./sessions.js', { namedExports: { ...sessions, getCurrentlyActiveUser: () => activeUser } });
 const { withUserContext } = await import('./context.js');
-const { getProfilePaths } = await import('./path-builder.js');
+const { getProfilePaths, registerProfileStorageConfigGetter, systemPaths } = await import('./path-builder.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('./encryption.js');
+const { getProfileStorageConfig } = await import('./users.js');
+const { storageClient } = await import('./storage-client.js');
 let spawnFixture = (..._args: any[]): any => { throw new Error('Unexpected subprocess in STT fixture'); };
 mock.module('node:child_process', { namedExports: {
   ...childProcess, spawn: (...args: any[]) => spawnFixture(...args),
 } });
 const voiceServices = await import('./voice-service-manager.js');
 let ensureFixture = async (..._args: any[]): Promise<any> => { throw new Error('Unexpected service startup in STT fixture'); };
+let whisperServiceConfigOverride: Record<string, unknown> | null = null;
 mock.module('./voice-service-manager.js', { namedExports: {
   ...voiceServices,
+  getVoiceServiceConfig: (id: any) => (
+    id === 'whisper' && whisperServiceConfigOverride
+      ? { ...voiceServices.getVoiceServiceConfig('whisper'), ...whisperServiceConfigOverride }
+      : voiceServices.getVoiceServiceConfig(id)
+  ),
   ensureVoiceServiceRunning: (...args: any[]) => ensureFixture(...args),
   getVoiceServiceStatus: async () => { throw new Error('Unexpected duplicate readiness polling'); },
 } });
-const { transcribeAudio } = await import('./stt.js');
+const { getSTTStatus, transcribeAudio } = await import('./stt.js');
 const { WhisperService } = await import('./stt/providers/whisper-service.js');
-const { MicInputNode } = await import('./nodes/input/mic-input.node.js');
-const { SpeechToTextNode } = await import('./nodes/input/speech-to-text.node.js');
 const originalFetch = globalThis.fetch;
 const requests: FormData[] = [];
+const requestUrls: string[] = [];
+const requestRedirects: Array<string | undefined> = [];
 fs.mkdirSync(path.join(root, 'etc'), { recursive: true });
 fs.writeFileSync(path.join(root, 'etc', 'voice.json'), JSON.stringify({ stt: { provider: 'whisper', whisper: {
-  model: 'base.en', device: 'cpu', computeType: 'int8', language: 'en',
+  language: 'en',
   server: { useServer: true, autoStart: false },
 } } }));
 
@@ -49,10 +58,15 @@ function name(username: string, value: string) {
 
 beforeEach(() => {
   activeUser = { username: 'robot' };
+  whisperServiceConfigOverride = null;
   name('robot', 'Ainekio');
   requests.length = 0;
+  requestUrls.length = 0;
+  requestRedirects.length = 0;
   globalThis.fetch = async (url, init) => {
+    requestRedirects.push(init?.redirect);
     if (String(url).endsWith('/health')) return Response.json({ status: 'ready' });
+    requestUrls.push(String(url));
     assert.equal(new URL(String(url)).pathname, '/transcribe');
     requests.push(init!.body as FormData);
     return Response.json({ text: 'And next year.', language: 'en', language_probability: 1 });
@@ -89,32 +103,92 @@ test('transcription without an active identity supplies no invented name', async
   assert.equal(requests[0].has('hotwords'), false);
 });
 
-test('speech node transcribes wired microphone bytes before context audio', async () => {
-  const audio = Buffer.from('current wired microphone');
-  const microphone = await MicInputNode.execute({}, { audioBuffer: audio }, {});
-  for (const context of [{}, { audioBuffer: Buffer.from('stale context audio') }]) {
-    const result = await SpeechToTextNode.execute({ audioBuffer: microphone.audioBuffer }, context, { audioFormat: 'webm' });
-    assert.equal(result.transcribed, true);
-    assert.equal(result.text, 'And next year.');
-    assert.equal(result.audioFormat, 'webm');
-    const file = requests.at(-1)!.get('file') as File;
-    assert.equal(file.name, 'audio.webm');
-    assert.deepEqual(Buffer.from(await file.arrayBuffer()), audio);
-  }
+test('guest, anonymous, and missing persona core omit hotwords instead of throwing or leaking background owner', async () => {
+  assert.equal(await transcribeAudio(Buffer.from('audio'), 'wav', { username: 'guest' }), 'And next year.');
+  assert.equal(requests[0].has('hotwords'), false);
+
+  assert.equal(await transcribeAudio(Buffer.from('audio'), 'wav', { username: 'anonymous' }), 'And next year.');
+  assert.equal(requests[1].has('hotwords'), false);
+
+  assert.equal(await transcribeAudio(Buffer.from('audio'), 'wav', { username: 'no-persona-user' }), 'And next year.');
+  assert.equal(requests[2].has('hotwords'), false);
 });
 
-test('speech node retains context input and reports missing audio and provider failures', async () => {
-  const audio = Buffer.from('context microphone');
-  assert.equal((await SpeechToTextNode.execute({}, { audioBuffer: audio, audioFormat: 'mp3' }, {})).transcribed, true);
-  assert.equal((requests.at(-1)!.get('file') as File).name, 'audio.mp3');
-  const count = requests.length;
-  assert.equal((await SpeechToTextNode.execute({}, {}, {})).transcribed, false);
-  assert.equal(requests.length, count);
-  globalThis.fetch = async url => String(url).endsWith('/health')
-    ? Response.json({ status: 'ready' }) : new Response('Recognizer unavailable', { status: 500 });
-  const failed = await SpeechToTextNode.execute({ audioBuffer: audio }, {}, {});
-  assert.equal(failed.transcribed, false);
-  assert.match(failed.error, /Recognizer unavailable/);
+test('profile voice.json overrides global language freshly per request and AES-256 profiles fail closed when locked', async t => {
+  const profileFile = getProfilePaths('lang-user').voiceConfig;
+  fs.mkdirSync(path.dirname(profileFile), { recursive: true });
+  fs.writeFileSync(profileFile, JSON.stringify({ stt: { whisper: { language: 'fr&inject=1' } } }));
+  await transcribeAudio(Buffer.from('audio'), 'wav', { username: 'lang-user' });
+  assert.match(requestUrls[0], /\?language=fr%26inject%3D1$/);
+  assert.ok(requestRedirects.length > 0 && requestRedirects.every(r => r === 'error'));
+
+  // Edit profile language and verify immediate refresh without process restart
+  fs.writeFileSync(profileFile, JSON.stringify({ stt: { whisper: { language: 'de' } } }));
+  await transcribeAudio(Buffer.from('audio'), 'wav', { username: 'lang-user' });
+  assert.match(requestUrls[1], /\?language=de$/);
+
+  // Encrypted AES-256 profile reads voice.json.enc when unlocked and fails closed when locked
+  const aesRoot = path.join(root, 'profiles', 'stt-aes-alice');
+  fs.mkdirSync(aesRoot, { recursive: true });
+  const aesUser = `stt-aes-${process.pid}-${Date.now()}`;
+  const prevUsersDb = systemPaths.usersDb;
+  const usersDb = path.join(root, 'stt-users.json');
+  fs.writeFileSync(usersDb, JSON.stringify({
+    version: 1,
+    users: [{
+      id: 'stt-alice-id',
+      username: aesUser,
+      role: 'owner',
+      metadata: { profileStorage: { path: aesRoot, type: 'encrypted', encryption: { type: 'aes256' } } },
+    }],
+  }));
+  systemPaths.usersDb = usersDb;
+  registerProfileStorageConfigGetter(getProfileStorageConfig);
+  initializeEncryption(aesRoot, 'stt-secret-pass');
+  t.after(() => {
+    lockProfile(aesRoot);
+    systemPaths.usersDb = prevUsersDb;
+  });
+
+  const saved = storageClient.writeSync({
+    username: aesUser,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'voice.json',
+    data: JSON.stringify({ stt: { whisper: { language: 'ja' } } }),
+    encoding: 'utf8',
+  });
+  assert.equal(saved.success, true);
+
+  await transcribeAudio(Buffer.from('audio'), 'wav', { username: aesUser });
+  assert.match(requestUrls[2], /\?language=ja$/);
+
+  lockProfile(aesRoot);
+  await assert.rejects(
+    () => transcribeAudio(Buffer.from('audio'), 'wav', { username: aesUser }),
+    /locked/i,
+  );
+  unlockProfile(aesRoot, 'stt-secret-pass');
+});
+
+test('machine-level Whisper config comes from voice-service-manager and omitted server defaults to server+autoStart', async () => {
+  whisperServiceConfigOverride = { model: 'small.en', device: 'cuda', computeType: 'float16' };
+  const status = await getSTTStatus('robot');
+  assert.equal(status.model, 'small.en');
+  assert.equal(status.device, 'cuda');
+  assert.equal(status.computeType, 'float16');
+
+  // Omitted server object on WhisperService must default to useServer: true, autoStart: true
+  const service = new WhisperService({ model: 'small.en', device: 'cpu', computeType: 'int8', language: 'en' });
+  assert.equal(await service.transcribe(Buffer.from('audio')), 'And next year.');
+});
+
+test('WhisperService enforces runtime audioFormat allowlist to block path traversal', async () => {
+  const service = cliService();
+  await assert.rejects(
+    () => service.transcribe(Buffer.from('audio'), '../escape.wav' as any),
+    /Unsupported audio format/,
+  );
 });
 
 function cliService() {
@@ -123,11 +197,17 @@ function cliService() {
   // Exists for production configuration checks, but cannot execute a model.
   fs.writeFileSync(python, 'non-executable CLI fixture', { mode: 0o600 });
   return new WhisperService({ model: 'fixture', device: 'cpu', computeType: 'int8', language: 'en',
-    server: { useServer: false, autoStart: false, url: 'http://fixture.invalid', port: 0 } });
+    server: { useServer: false, autoStart: false } });
 }
 
 function cliChild() {
-  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+  const killed: string[] = [];
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    killedSignals: killed,
+    kill: (sig?: string) => { killed.push(sig ?? 'SIGTERM'); return true; },
+  });
   return child;
 }
 
@@ -184,7 +264,7 @@ test('CLI write failure removes its partial audio without launching transcriptio
   const failure = new Error('Fixture storage write failed');
   let partial = '';
   context.mock.method(fs, 'writeFileSync', (file: any, data: any, options: any) => {
-    if (String(file).includes('/voice-cache/stt_')) {
+    if (String(file).includes('stt_')) {
       partial = String(file); write(file, Buffer.from('partial')); throw failure;
     }
     return write(file, data, options);
@@ -196,6 +276,7 @@ test('CLI write failure removes its partial audio without launching transcriptio
     assert.ok(partial);
     assert.equal(spawned, false);
     assert.equal(fs.existsSync(partial), false, 'A failed write must not retain partial private audio');
+    assert.equal(fs.existsSync(path.dirname(partial)), false, 'Temp directory must also be removed');
   } finally {
     if (partial && fs.existsSync(partial)) fs.unlinkSync(partial);
     spawnFixture = () => { throw new Error('Unexpected subprocess in STT fixture'); };
@@ -209,7 +290,7 @@ test('CLI configuration remains data when model paths and language contain Pytho
   const language = "en'); raise RuntimeError('config must remain data";
   const hotwords = "Ainekio's name\nquoted \"speech\"";
   const service = new WhisperService({ model, device: 'cuda', computeType: 'int8', language,
-    server: { useServer: false, autoStart: false, url: 'http://fixture.invalid', port: 0 } });
+    server: { useServer: false, autoStart: false } });
   let file = '';
   spawnFixture = (_python, args) => {
     assert.equal(args[0], '-c');
@@ -217,6 +298,8 @@ test('CLI configuration remains data when model paths and language contain Pytho
     assert.equal(args[1].includes(language), false, 'Language configuration must not become executable source');
     assert.deepEqual(args.slice(2, 5), [model, 'cuda', 'float16']);
     file = args[5];
+    assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
     assert.equal(fs.readFileSync(file, 'utf8'), 'own audio');
     assert.deepEqual(args.slice(6), [language, hotwords]);
     const child = cliChild();
@@ -229,6 +312,28 @@ test('CLI configuration remains data when model paths and language contain Pytho
   try {
     assert.equal(await service.transcribe(Buffer.from('own audio'), 'wav', hotwords), 'complete transcript');
     assert.equal(fs.existsSync(file), false);
+  } finally {
+    spawnFixture = () => { throw new Error('Unexpected subprocess in STT fixture'); };
+  }
+});
+
+test('CLI transcription kills child process and cleans temp dir when AbortSignal aborts', async () => {
+  const service = cliService();
+  const controller = new AbortController();
+  let childRef: ReturnType<typeof cliChild> | undefined;
+  let tempFile = '';
+  spawnFixture = (_python, args) => {
+    tempFile = args[5];
+    childRef = cliChild();
+    return childRef;
+  };
+  try {
+    const promise = service.transcribe(Buffer.from('abort me'), 'wav', undefined, { signal: controller.signal });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    controller.abort();
+    await assert.rejects(promise, { name: 'AbortError' });
+    assert.deepEqual(childRef?.killedSignals, ['SIGTERM']);
+    assert.equal(fs.existsSync(tempFile), false);
   } finally {
     spawnFixture = () => { throw new Error('Unexpected subprocess in STT fixture'); };
   }
@@ -247,7 +352,7 @@ test('health deadline covers the response body and releases a stalled probe', as
     }) } as Response;
   };
   const service = new WhisperService({ model: 'fixture', device: 'cpu', computeType: 'int8', language: 'en',
-    server: { useServer: true, autoStart: false, url: 'http://fixture.invalid', port: 0 } });
+    server: { useServer: true, autoStart: false } });
   const status = service.getStatus();
   await new Promise<void>(resolve => setImmediate(resolve));
   try {
@@ -269,16 +374,18 @@ test('failed health probes release their deadline timer', async context => {
     throw new Error('Fixture connection refused');
   };
   const service = new WhisperService({ model: 'fixture', device: 'cpu', computeType: 'int8', language: 'en',
-    server: { useServer: true, autoStart: false, url: 'http://fixture.invalid', port: 0 } });
+    server: { useServer: true, autoStart: false } });
   assert.equal((await service.getStatus()).serverAvailable, false);
   context.mock.timers.tick(2000);
   assert.equal(signal!.aborted, false, 'A completed failed probe must not retain a timer');
 });
 
 
-test('auto-start uses the readiness result from the service owner without a second polling loop', async () => {
+test('auto-start uses the readiness result from the service owner and forwards AbortSignal', async () => {
   let healthChecks = 0;
   let starts = 0;
+  let forwardedSignal: AbortSignal | undefined;
+  const controller = new AbortController();
   globalThis.fetch = async url => {
     if (String(url).endsWith('/health')) {
       healthChecks++;
@@ -287,16 +394,22 @@ test('auto-start uses the readiness result from the service owner without a seco
     assert.equal(new URL(String(url)).pathname, '/transcribe');
     return Response.json({ text: 'Ready through the service owner.', language: 'en', language_probability: 1 });
   };
-  ensureFixture = async id => {
-    assert.equal(id, 'whisper'); starts++;
+  ensureFixture = async (id, options) => {
+    assert.equal(id, 'whisper');
+    forwardedSignal = options?.signal;
+    starts++;
     return { healthy: true, readiness: 'ready', health: { status: 'ready' } };
   };
   try {
     const service = new WhisperService({ model: 'fixture', device: 'cpu', computeType: 'int8', language: 'en',
-      server: { useServer: true, autoStart: true, url: 'http://fixture.invalid', port: 0 } });
-    assert.equal(await service.transcribe(Buffer.from('fixture')), 'Ready through the service owner.');
+      server: { useServer: true, autoStart: true } });
+    assert.equal(
+      await service.transcribe(Buffer.from('fixture'), 'wav', undefined, { signal: controller.signal }),
+      'Ready through the service owner.',
+    );
     assert.equal(starts, 1);
     assert.equal(healthChecks, 1);
+    assert.equal(forwardedSignal, controller.signal);
   } finally {
     ensureFixture = async () => { throw new Error('Unexpected service startup in STT fixture'); };
   }

@@ -9,7 +9,13 @@
   import ApprovalPrompt from './ApprovalPrompt.svelte';
   import { currentMode, isOwner } from '../stores/security-policy';
   import { yoloModeStore } from '../stores/navigation';
-  import { nextSpeechOutputState, speechOutputState, speechOutputSettings, type SpeechOutputState } from '../lib/client/assistant-speech-preference';
+  import {
+    applyAssistantSpeechPreference,
+    nextSpeechOutputState,
+    speechOutputState,
+    speechOutputSettings,
+    type SpeechOutputState,
+  } from '../lib/client/assistant-speech-preference';
   import { useTTS } from '../lib/client/composables/useTTS';
   import { useMicrophone } from '../lib/client/composables/useMicrophone';
   import { useThinkingTrace } from '../lib/client/composables/useThinkingTrace';
@@ -24,7 +30,7 @@
   } from '../lib/client/conversation-transport';
   import { autonomyModeDefinition, nextAutonomyMode, type AutonomyMode } from '../lib/client/active-operator-modes';
   import { setActiveOperatorMode, triggerManagerSnapshot, useTriggerManager } from '../lib/stores/trigger-manager';
-  import { projectBufferFeed, receiveLiveConversation, replaceBufferSlice, type BufferView } from '../lib/client/buffer-feed';
+  import { projectBufferFeed, receiveLiveConversation, reconcileLivePresentations, replaceBufferSlice, type BufferView } from '../lib/client/buffer-feed';
 
   export let terminalSelected = false;
   let terminalChat: TerminalChat;
@@ -43,7 +49,7 @@
   // Live workflow replies are local view state, never a conversation buffer or cache.
   let liveConversationMessages: ChatMessage[] = [];
   // One selection owns all persistent feeds, including Terminal.
-  let selectedViews = new Set<BufferView>(['conversation']);
+  let selectedViews = new Set<BufferView>(['conversation']), activeDurableExecutionId: string | null = null;
   $: if (terminalSelected) toggleView('terminal', true);
 
   const composeOptions = [
@@ -210,21 +216,41 @@
 
   // Component lifecycle flag for cleanup
   let isComponentMounted = true;
+  let ignoringSelfVoiceUpdate = false;
+  let speechPrefRead: AbortController | null = null;
+  let speechPrefSeq = 0;
 
 
   async function loadSpeechPreference(): Promise<void> {
+    speechPrefRead?.abort();
+    const controller = new AbortController();
+    speechPrefRead = controller;
+    const seq = ++speechPrefSeq;
     speechPreferenceLoading = true;
     try {
-      const response = await apiFetch('/api/voice-settings');
+      const response = await apiFetch('/api/voice-settings', { signal: controller.signal });
       if (!response.ok) throw new Error(`Unable to load speech settings (${response.status})`);
-      speechOutput = speechOutputState(await response.json());
+      const settings = await response.json().catch(() => null);
+      if (seq !== speechPrefSeq || controller.signal.aborted || !isComponentMounted) return;
+      if (!settings || typeof settings !== 'object') {
+        throw new Error('Unable to parse speech settings response');
+      }
+      speechOutput = speechOutputState(settings);
       ttsEnabled = speechOutput !== 'off';
       speechPreferenceError = '';
       saveChatPrefs();
+      if (typeof applyAssistantSpeechPreference === 'function') {
+        applyAssistantSpeechPreference(settings);
+      }
+      void mic.loadVADSettings(settings);
+      if (ttsEnabled) ttsApi.prefetchVoiceResources(settings);
+      else ttsApi.refreshVoiceSettings(settings);
     } catch (error) {
+      if (seq !== speechPrefSeq || controller.signal.aborted || !isComponentMounted) return;
       speechPreferenceError = (error as Error).message;
     } finally {
-      speechPreferenceLoading = false;
+      if (speechPrefRead === controller) speechPrefRead = null;
+      if (seq === speechPrefSeq) speechPreferenceLoading = false;
     }
   }
 
@@ -267,9 +293,14 @@
   }
 
   async function toggleAssistantSpeech(): Promise<void> {
-    const next = nextSpeechOutputState(speechOutput);
+    const previous = speechOutput;
+    const next = nextSpeechOutputState(previous);
+    speechPrefSeq += 1;
+    speechPrefRead?.abort();
+    speechPrefRead = null;
     speechPreferenceLoading = true;
     try {
+      const payload = speechOutputSettings(next);
       const response = await apiFetch('/api/voice-settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -280,9 +311,26 @@
       ttsEnabled = next !== 'off';
       speechPreferenceError = '';
       saveChatPrefs();
-      if (ttsEnabled) ttsApi.prefetchVoiceResources();
-      else await interruptAssistantSpeech('speech-disabled');
-      window.dispatchEvent(new CustomEvent('voice-settings-updated'));
+      if (typeof applyAssistantSpeechPreference === 'function') {
+        applyAssistantSpeechPreference(payload);
+      }
+      if (next === 'off') {
+        await interruptAssistantSpeech('speech-disabled');
+      } else if (previous === 'browser' && next === 'body-control') {
+        await interruptAssistantSpeech('speech-disabled');
+        ttsApi.prefetchVoiceResources();
+      } else if (previous === 'body-control' && next === 'browser') {
+        await interruptAssistantSpeech('manual-stop');
+        ttsApi.prefetchVoiceResources();
+      } else {
+        ttsApi.prefetchVoiceResources();
+      }
+      ignoringSelfVoiceUpdate = true;
+      try {
+        window.dispatchEvent(new CustomEvent('voice-settings-updated', { detail: payload }));
+      } finally {
+        ignoringSelfVoiceUpdate = false;
+      }
     } catch (error) {
       speechPreferenceError = (error as Error).message;
     } finally {
@@ -315,8 +363,6 @@
     loadChatPrefs();
     void loadSpeechPreference();
     releaseTriggerManager = useTriggerManager();
-    mic.loadVADSettings(); // Load VAD settings from voice config
-
 
     // Enable hardware button capture only if user opted in via Voice Settings
     // This creates a background audio session for earbud/headphone button support
@@ -324,10 +370,6 @@
     if (hardwareButtonsEnabled) {
       console.log('[chat] Hardware button capture enabled by user preference');
       mic.setupMediaSession();
-    }
-
-    if (ttsEnabled) {
-      ttsApi.prefetchVoiceResources();
     }
 
 
@@ -407,10 +449,9 @@
 
   // Event handler stored at module level for proper cleanup
   function handleVoiceSettingsUpdate() {
+    if (ignoringSelfVoiceUpdate) return;
     console.log('[chat-mic] Voice settings updated, reloading...');
-    mic.loadVADSettings();
     void loadSpeechPreference();
-    ttsApi.refreshVoiceSettings();
   }
 
   function disconnectAllBufferStreams() {
@@ -421,6 +462,8 @@
   onDestroy(() => {
     // Mark component as unmounted to stop animation loops
     isComponentMounted = false;
+    speechPrefRead?.abort();
+    speechPrefRead = null;
 
     // Clean up event listeners and streams
     visibilityCleanup?.();
@@ -493,7 +536,9 @@
       if (activeChatTaskId === taskId) {
         activeChatTaskId = [...queuedChatStreams.keys()].at(-1) ?? null;
         reasoningStages = [];
-        thinkingTraceApi.stop();
+        if (!activeDurableExecutionId) {
+          thinkingTraceApi.stop();
+        }
       }
     };
 
@@ -517,9 +562,13 @@
         } else if (type === 'queued' && activeChatTaskId === taskId) {
           thinkingTraceApi.setStatusLabel(`Queued behind ${Math.max(0, Number(data.position || 1) - 1)} task(s)`);
         } else if (type === 'progress' && data?.message && activeChatTaskId === taskId) {
-          thinkingTraceApi.setActive(true);
-          thinkingTraceApi.setStatusLabel(String(data.message));
-          thinkingTraceApi.appendTrace(String(data.message), 15);
+          if (data.step === 'graph_waiting' && typeof data.executionId === 'string' && data.executionId) {
+            activeDurableExecutionId = data.executionId;
+          } else {
+            thinkingTraceApi.setActive(true);
+            thinkingTraceApi.setStatusLabel(String(data.message));
+            thinkingTraceApi.appendTrace(String(data.message), 15);
+          }
         } else if (type === 'reasoning' && activeChatTaskId === taskId) {
           thinkingTraceApi.stop();
           const stage: ReasoningStage = {
@@ -547,9 +596,11 @@
         } else if (type === 'system_message' && data.content) {
           messagesApi.pushMessage('system', data.content);
         } else if (type === 'cancelled') {
+          activeDurableExecutionId = null;
           messagesApi.pushMessage('system', data.message || 'Request cancelled');
           close();
         } else if (type === 'error') {
+          activeDurableExecutionId = null;
           const message = data?.message || 'Queued message failed';
           const details = [message, data?.failedNode ? `Failed at node: ${data.failedNode}` : '', data?.suggestion].filter(Boolean);
           showChatError(details.join('\n\n'), `work-failure:${taskId}`, false);
@@ -727,9 +778,36 @@
         if (data.type === 'error') {
           showChatError(`Buffer update failed (${data.mode || 'connection'}): ${data.error}`);
         } else if (data.type === 'update' && Array.isArray(data.messages)) {
-          messages.update(msgs => replaceBufferSlice(msgs, data.mode, data.messages));
+          let nextMessages: ChatMessage[] = [];
+          messages.update(msgs => {
+            nextMessages = replaceBufferSlice(msgs, data.mode, data.messages);
+            return nextMessages;
+          });
+          if (typeof reconcileLivePresentations === 'function') {
+            liveConversationMessages = reconcileLivePresentations(liveConversationMessages, nextMessages, data.mode);
+          }
         } else if (data.type === 'conversation' && data.message) {
           liveConversationMessages = receiveLiveConversation(liveConversationMessages, data.message);
+        } else if (data.type === 'activity' && data.activity) {
+          const act = data.activity;
+          const matchesActive = Boolean(activeDurableExecutionId && act.executionId === activeDurableExecutionId);
+          const matchesHumanSession = !activeDurableExecutionId
+            && act.origin === 'human'
+            && (!act.chatSessionId || act.chatSessionId === $conversationSessionId);
+          if (act.active && (matchesActive || matchesHumanSession)) {
+            activeDurableExecutionId = act.executionId;
+            if (act.message) {
+              thinkingTraceApi.setActive(true);
+              thinkingTraceApi.setStatusLabel(String(act.message));
+              thinkingTraceApi.appendTrace(String(act.message), 15);
+            }
+          } else if (!act.active && matchesActive) {
+            activeDurableExecutionId = null;
+            if (!queuedChatStreams.size) {
+              reasoningStages = [];
+              thinkingTraceApi.stop();
+            }
+          }
         }
       } catch (error) {
         showChatError(error);
@@ -771,6 +849,7 @@
   }
 
   async function clearChat() {
+    activeDurableExecutionId = null;
     reasoningStages = [];
     thinkingTraceApi.stop();
 
@@ -942,10 +1021,18 @@
             on:deleteMessage={(e) => handleDelete(e.detail.relPath)}
             on:validateMessage={(e) => handleValidate(e.detail.relPath, e.detail.status)}
             on:speakMessage={async (e) => {
-              if (ttsEnabled) {
-                await interruptAssistantSpeech('manual-stop');
-                void ttsApi.speak(e.detail.content);
+              if (!ttsEnabled || speechOutput === 'off') return;
+              if (speechOutput === 'body-control') {
+                showTransientSystemMessage('Speech output is routed to Body Control. Switch Speech to Browser to replay in this tab.');
+                return;
               }
+              const unlocked = await ttsApi.ensureAudioUnlocked();
+              if (!unlocked) {
+                showTransientSystemMessage('Browser audio could not start. Click Speak again.');
+                return;
+              }
+              await interruptAssistantSpeech('manual-stop');
+              void ttsApi.speak(e.detail.content);
             }}
           />
         {/if}
@@ -1010,7 +1097,7 @@
       on:micLongPress={() => {
         // Long-press: toggle conversation mode on ALL devices
         console.log('[chat-mic] Long press detected, toggling conversation mode');
-        if (!$micIsConversationMode) {
+        if (!$micIsConversationMode && !$micIsContinuousMode) {
           messagesApi.pushMessage('system', '🎤 Conversation listening mode enabled. Speak when ready.');
         }
         mic.toggleConversationMode();
@@ -1018,7 +1105,7 @@
       on:micContextMenu={() => {
         // Right-click: toggle conversation mode on ALL devices
         console.log('[chat-mic] Right-click detected, toggling conversation mode');
-        if (!$micIsConversationMode) {
+        if (!$micIsConversationMode && !$micIsContinuousMode) {
           messagesApi.pushMessage('system', '🎤 Conversation listening mode enabled. Speak when ready.');
         }
         mic.toggleConversationMode();
@@ -1030,9 +1117,9 @@
         // Tap-to-interrupt: Stop TTS and start listening (ChatGPT/Google style)
         console.log('[chat-mic] Tap-to-interrupt: stopping TTS and starting to listen');
         void interruptAssistantSpeech('barge-in');
-        // If in conversation mode, VAD will auto-restart
-        // If not, enter conversation mode
-        if (!$micIsConversationMode) {
+        // If in conversation or continuous mode, VAD will auto-restart
+        // If not, enter conversation/continuous mode
+        if (!$micIsConversationMode && !$micIsContinuousMode) {
           mic.toggleConversationMode();
         }
       }}

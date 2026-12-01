@@ -11,10 +11,11 @@ const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
 const router = await import('../../model-router.js');
 const calls: Parameters<typeof router.callLLM>[0][] = [];
+let nextCallResult: Record<string, any> = { content: '{"ok":true}' };
 mock.module(new URL('../../model-router.ts', import.meta.url).href, { namedExports: { ...router,
   callLLM: async (request: Parameters<typeof router.callLLM>[0]) => {
     calls.push(request);
-    return { content: '{"ok":true}' };
+    return nextCallResult;
   },
 } });
 const { ModelRouterNode } = await import('./model-router.node.js');
@@ -47,5 +48,60 @@ for (const { name, input, property, expected } of [
   assert.deepEqual(calls.at(-1), { role: 'autonomy', messages, userId: 'fixture', cognitiveMode: 'environment',
     options: { enableThinking: expected, maxTokens: -1, repeatPenalty: 1.1, temperature: 0.7, format: 'json', jsonSchema },
     onProgress: emitProgress, signal: controller.signal });
-  assert.deepEqual(result, { response: '{"ok":true}' });
+  assert.deepEqual(result, { response: '{"ok":true}', thinking: null, toolCalls: [], finishReason: null, timings: null });
+});
+
+test('Model Router forwards native tool-calling inputs and exposes thinking, toolCalls, finishReason, and timings', async () => {
+  const schema = getNodeSchema('model_router');
+  for (const inputName of ['tools', 'toolChoice', 'parallelToolCalls', 'cachePrompt']) {
+    assert.ok(ModelRouterNode.inputs.some(input => input.name === inputName), `Missing runtime input ${inputName}`);
+    assert.ok(schema?.inputs.some(input => input.name === inputName), `Missing schema input ${inputName}`);
+  }
+  for (const outputName of ['response', 'thinking', 'toolCalls', 'finishReason', 'timings']) {
+    assert.ok(ModelRouterNode.outputs.some(output => output.name === outputName), `Missing runtime output ${outputName}`);
+    assert.ok(schema?.outputs.some(output => output.name === outputName), `Missing schema output ${outputName}`);
+  }
+
+  const tools = [{
+    type: 'function' as const,
+    function: { name: 'speak_aloud', parameters: { type: 'object', properties: { text: { type: 'string' } } } },
+  }];
+  const expectedToolCalls = [{
+    id: 'call_1',
+    type: 'function' as const,
+    function: { name: 'speak_aloud', arguments: '{"text":"Checking desk"}' },
+  }];
+  const expectedTimings = { cacheN: 980, promptN: 42, promptMs: 85, predictedN: 24, predictedMs: 310 };
+  const previous = nextCallResult;
+  nextCallResult = {
+    content: '',
+    thinking: 'Let the user know before approaching.',
+    toolCalls: expectedToolCalls,
+    finishReason: 'tool_calls',
+    timings: expectedTimings,
+  };
+  try {
+    const messages = [{ role: 'user', content: 'Find my keys' }];
+    const result = await ModelRouterNode.execute(
+      { messages, tools, toolChoice: 'required', parallelToolCalls: false, cachePrompt: true, enableThinking: true },
+      { username: 'fixture', cognitiveMode: 'environment' },
+      { role: 'planner', format: 'json', maxTokens: -1, temperature: 0.2, repeatPenalty: 1.05 },
+    );
+    const forwarded = calls.at(-1)!;
+    assert.deepEqual(forwarded.options?.tools, tools);
+    assert.equal(forwarded.options?.toolChoice, 'required');
+    assert.equal(forwarded.options?.parallelToolCalls, false);
+    assert.equal(forwarded.options?.cachePrompt, true);
+    assert.equal(forwarded.options?.format, undefined, 'JSON format must not conflict with native tools');
+    assert.equal(forwarded.options?.jsonSchema, undefined, 'jsonSchema must not conflict with native tools');
+    assert.deepEqual(result, {
+      response: '',
+      thinking: 'Let the user know before approaching.',
+      toolCalls: expectedToolCalls,
+      finishReason: 'tool_calls',
+      timings: expectedTimings,
+    });
+  } finally {
+    nextCallResult = previous;
+  }
 });

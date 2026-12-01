@@ -57,7 +57,7 @@ The Memory controls show whether the active profile's index is **Ready**, **Miss
 ./bin/mh --user USERNAME index build
 ```
 
-The command queues work; it does not wait for the rebuild to finish. Check Queue for the terminal result, then refresh the Memory index status. The configured embeddings backend and profile storage must be available while the job runs. Encrypted profiles are read through the existing profile and encryption owners rather than through a plaintext side path.
+The command queues work; it does not wait for the rebuild to finish. Check Queue for the terminal result, then refresh the Memory index status. The configured embeddings backend and profile storage must be available while the job runs. Encrypted profiles store semantic index documents with row-level encryption inside the profile SQLite index, fail closed when locked, preserve concurrent appends during rebuilds, and synchronize episodic deletes and edits automatically rather than using a plaintext side path.
 
 ## Import Text Files
 

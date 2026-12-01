@@ -120,3 +120,43 @@ test('rejects audio whose metadata duration does not match the WAV payload', () 
     /duration does not match/,
   );
 });
+
+test('transcribeAudioUtterance forwards AbortSignal and stops immediately when aborted', async () => {
+  const parsed = parseAudioUtteranceMessage(audioMessage());
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  let invoked = false;
+  await assert.rejects(
+    () => transcribeAudioUtterance(
+      parsed,
+      observation,
+      async () => {
+        invoked = true;
+        return 'should not run';
+      },
+      () => new Date('2026-07-17T12:00:01.000Z'),
+      preAborted.signal,
+    ),
+    { name: 'AbortError' },
+  );
+  assert.equal(invoked, false);
+
+  const liveController = new AbortController();
+  let receivedSignal: AbortSignal | undefined;
+  await assert.rejects(
+    () => transcribeAudioUtterance(
+      parsed,
+      observation,
+      async (_audio, _format, options) => {
+        receivedSignal = options?.signal;
+        liveController.abort();
+        return 'late transcript';
+      },
+      () => new Date('2026-07-17T12:00:01.000Z'),
+      liveController.signal,
+    ),
+    { name: 'AbortError' },
+  );
+  assert.equal(receivedSignal, liveController.signal);
+});

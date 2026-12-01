@@ -16,15 +16,72 @@ import type { UnifiedRequest, UnifiedResponse } from '../types.js'
 import { successResponse } from '../types.js'
 
 const execFileAsync = promisify(execFile)
-const COMMAND_BUFFER_LIMIT = 10 * 1024 * 1024
+const GIT_BUFFER_LIMIT = 2 * 1024 * 1024
+const STREAM_TAIL_LIMIT_BYTES = 32 * 1024
+const MAX_ERROR_OUTPUT_BYTES = 4096
+const COMMIT_HASH_PATTERN = /^[0-9a-f]{40}$/
+const KILL_GRACE_MS = 2000
 
 let audit: typeof import('../../audit.js').audit | null = null
 let updateInProgress = false
+let restartInProgress = false
+let restartCooldownTimer: ReturnType<typeof setTimeout> | null = null
+let lastVerifyFailed = false
+let pendingInstallRetry = false
 
 async function ensureAudit(): Promise<void> {
   if (!audit) {
     const module = await import('../../audit.js')
     audit = module.audit
+  }
+}
+
+export function sanitizeCommandOutput(text: string, maxBytes = MAX_ERROR_OUTPUT_BYTES): string {
+  const redacted = text.replace(/:\/\/[^/@\s]+@/g, '://***@').trim()
+  if (maxBytes <= 0) return ''
+  const buf = Buffer.from(redacted, 'utf8')
+  if (buf.byteLength <= maxBytes) return redacted
+  const prefix = '...[truncated]\n'
+  const prefixBytes = Buffer.byteLength(prefix, 'utf8')
+  if (maxBytes <= prefixBytes) {
+    return buf.subarray(buf.byteLength - maxBytes).toString('utf8').replace(/^\uFFFD+/, '')
+  }
+  const tail = buf.subarray(buf.byteLength - (maxBytes - prefixBytes)).toString('utf8')
+  return prefix + tail.replace(/^\uFFFD+/, '')
+}
+
+class RollingTailBuffer {
+  private chunks: Buffer[] = []
+  private totalBytes = 0
+
+  constructor(private readonly maxBytes: number) {}
+
+  append(chunk: Buffer): void {
+    if (chunk.byteLength === 0) return
+    if (chunk.byteLength >= this.maxBytes) {
+      this.chunks = [Buffer.from(chunk.subarray(chunk.byteLength - this.maxBytes))]
+      this.totalBytes = this.maxBytes
+      return
+    }
+    this.chunks.push(Buffer.from(chunk))
+    this.totalBytes += chunk.byteLength
+    while (this.totalBytes > this.maxBytes && this.chunks.length > 0) {
+      const excess = this.totalBytes - this.maxBytes
+      const head = this.chunks[0]!
+      if (head.byteLength <= excess) {
+        this.chunks.shift()
+        this.totalBytes -= head.byteLength
+      } else {
+        this.chunks[0] = head.subarray(excess)
+        this.totalBytes -= excess
+        break
+      }
+    }
+  }
+
+  toString(): string {
+    if (this.chunks.length === 0) return ''
+    return Buffer.concat(this.chunks, this.totalBytes).toString('utf8').replace(/^\uFFFD+/, '')
   }
 }
 
@@ -35,19 +92,116 @@ export interface ServerUpdateDependencies {
   runPnpm(args: string[], timeoutMs: number): Promise<string>
 }
 
-async function runCommand(command: string, args: string[], timeoutMs: number): Promise<string> {
+export interface ServerRestartDependencies {
+  launcherPidExists(): boolean
+  startScriptExists(): boolean
+  requestAppRestart(): Promise<string>
+  restartCooldownMs?: number
+}
+
+async function runGitCommand(args: string[], timeoutMs: number): Promise<string> {
   try {
-    const { stdout } = await execFileAsync(command, args, {
+    const { stdout } = await execFileAsync('git', args, {
       cwd: systemPaths.root,
       encoding: 'utf8',
-      maxBuffer: COMMAND_BUFFER_LIMIT,
+      maxBuffer: GIT_BUFFER_LIMIT,
       timeout: timeoutMs,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     })
     return String(stdout).trim()
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    throw new Error(`${command} ${args.join(' ')} failed: ${detail}`)
+    const execErr = error as Error & { stderr?: string; stdout?: string }
+    const detail = [execErr.stderr, execErr.message].filter(Boolean).join('\n') || String(error)
+    throw new Error(sanitizeCommandOutput(`git ${args.join(' ')} failed: ${detail}`, MAX_ERROR_OUTPUT_BYTES))
   }
+}
+
+function runStreamingCommand(command: string, args: string[], timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const detached = process.platform !== 'win32'
+    const child = spawn(command, args, {
+      cwd: systemPaths.root,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: process.env,
+      detached,
+    })
+
+    const stdoutTail = new RollingTailBuffer(STREAM_TAIL_LIMIT_BYTES)
+    const combinedTail = new RollingTailBuffer(STREAM_TAIL_LIMIT_BYTES)
+    let timedOut = false
+    let settled = false
+    let killTimer: ReturnType<typeof setTimeout> | null = null
+
+    const signalTree = (sig: NodeJS.Signals) => {
+      if (!child.pid) return
+      try {
+        process.kill(detached ? -child.pid : child.pid, sig)
+      } catch {
+        try {
+          process.kill(child.pid, sig)
+        } catch {
+          // Process may already have exited
+        }
+      }
+    }
+
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true
+      signalTree('SIGTERM')
+      killTimer = setTimeout(() => {
+        signalTree('SIGKILL')
+      }, KILL_GRACE_MS)
+      killTimer.unref()
+    }, timeoutMs)
+    timeoutHandle.unref()
+
+    const clearTimers = () => {
+      clearTimeout(timeoutHandle)
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = null
+      }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutTail.append(chunk)
+      combinedTail.append(chunk)
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      combinedTail.append(chunk)
+    })
+
+    child.once('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimers()
+      reject(new Error(sanitizeCommandOutput(`${command} ${args.join(' ')} failed: ${error.message}`, MAX_ERROR_OUTPUT_BYTES)))
+    })
+
+    child.once('close', (code, signal) => {
+      if (settled) return
+      settled = true
+      clearTimers()
+      if (timedOut) {
+        const output = combinedTail.toString()
+        const detail = output
+          ? `${command} ${args.join(' ')} timed out after ${timeoutMs}ms:\n${output}`
+          : `${command} ${args.join(' ')} timed out after ${timeoutMs}ms`
+        reject(new Error(sanitizeCommandOutput(detail, MAX_ERROR_OUTPUT_BYTES)))
+        return
+      }
+      if (code !== 0) {
+        const reason = signal ? `signal ${signal}` : `exit code ${code}`
+        const output = combinedTail.toString()
+        const detail = output
+          ? `${command} ${args.join(' ')} failed (${reason}):\n${output}`
+          : `${command} ${args.join(' ')} failed (${reason})`
+        reject(new Error(sanitizeCommandOutput(detail, MAX_ERROR_OUTPUT_BYTES)))
+        return
+      }
+      resolve(sanitizeCommandOutput(stdoutTail.toString(), MAX_ERROR_OUTPUT_BYTES))
+    })
+  })
 }
 
 function readPackageVersion(): string {
@@ -62,8 +216,33 @@ function readPackageVersion(): string {
 const DEFAULT_DEPENDENCIES: ServerUpdateDependencies = {
   gitDirectoryExists: () => existsSync(path.join(systemPaths.root, '.git')),
   getPackageVersion: readPackageVersion,
-  runGit: args => runCommand('git', args, 30_000),
-  runPnpm: (args, timeoutMs) => runCommand('pnpm', args, timeoutMs),
+  runGit: args => runGitCommand(args, 30_000),
+  runPnpm: (args, timeoutMs) => runStreamingCommand('pnpm', args, timeoutMs),
+}
+
+const DEFAULT_RESTART_DEPENDENCIES: ServerRestartDependencies = {
+  launcherPidExists: () => existsSync(path.join(systemPaths.root, 'logs', 'run', 'web-launcher.pid')),
+  startScriptExists: () => existsSync(path.join(systemPaths.root, 'start.sh')),
+  requestAppRestart: async () => {
+    try {
+      const { stdout } = await execFileAsync(
+        path.join(systemPaths.root, 'start.sh'),
+        ['--restart-app'],
+        {
+          cwd: systemPaths.root,
+          encoding: 'utf8',
+          maxBuffer: 1024 * 1024,
+          timeout: 10_000,
+        },
+      )
+      return String(stdout).trim()
+    } catch (error) {
+      const execErr = error as Error & { stderr?: string; stdout?: string }
+      const detail = [execErr.stderr, execErr.stdout, execErr.message].filter(Boolean).join('\n') || String(error)
+      throw new Error(sanitizeCommandOutput(detail, MAX_ERROR_OUTPUT_BYTES))
+    }
+  },
+  restartCooldownMs: 15_000,
 }
 
 interface GitStatus {
@@ -78,8 +257,10 @@ interface GitStatus {
 
 interface UpdateInfo {
   updateAvailable: boolean
+  updateInProgress?: boolean
+  lastVerifyFailed?: boolean
   currentVersion: string
-  latestVersion: string
+  latestVersion: string | null
   commitsAhead: number
   commitsBehind: number
   changesSummary: string[]
@@ -96,22 +277,30 @@ function parseAheadBehind(raw: string): { ahead: number; behind: number } {
 }
 
 async function getGitStatus(dependencies: ServerUpdateDependencies): Promise<GitStatus> {
-  const currentCommit = await dependencies.runGit(['rev-parse', 'HEAD'])
-  const currentBranch = await dependencies.runGit(['rev-parse', '--abbrev-ref', 'HEAD'])
+  const currentCommit = (await dependencies.runGit(['rev-parse', 'HEAD'])).trim()
+  if (!COMMIT_HASH_PATTERN.test(currentCommit)) {
+    throw new Error('Git returned an invalid local commit hash')
+  }
+
+  const currentBranch = (await dependencies.runGit(['rev-parse', '--abbrev-ref', 'HEAD'])).trim()
   if (currentBranch === 'HEAD') {
     throw new Error('Server updates require a checked-out branch, not detached HEAD')
   }
 
-  const upstream = await dependencies.runGit([
+  const upstream = (await dependencies.runGit([
     'rev-parse',
     '--abbrev-ref',
     '--symbolic-full-name',
     '@{upstream}',
-  ])
+  ])).trim()
   const hasChanges = (await dependencies.runGit(['status', '--porcelain'])).length > 0
 
   await dependencies.runGit(['fetch', '--quiet'])
-  const remoteCommit = await dependencies.runGit(['rev-parse', upstream])
+  const remoteCommit = (await dependencies.runGit(['rev-parse', upstream])).trim()
+  if (!COMMIT_HASH_PATTERN.test(remoteCommit)) {
+    throw new Error('Git returned an invalid upstream commit hash')
+  }
+
   const { ahead, behind } = parseAheadBehind(
     await dependencies.runGit(['rev-list', '--left-right', '--count', `HEAD...${upstream}`]),
   )
@@ -156,6 +345,22 @@ export async function handleGetServerUpdate(
   await ensureAudit()
 
   try {
+    if (updateInProgress) {
+      const busyResponse: UpdateInfo = {
+        updateAvailable: false,
+        updateInProgress: true,
+        lastVerifyFailed,
+        currentVersion: dependencies.getPackageVersion(),
+        latestVersion: null,
+        commitsAhead: 0,
+        commitsBehind: 0,
+        changesSummary: [],
+        canUpdate: false,
+        reason: 'A server update is currently in progress',
+      }
+      return successResponse(busyResponse)
+    }
+
     if (!dependencies.gitDirectoryExists()) {
       return successResponse({
         updateAvailable: false,
@@ -171,18 +376,23 @@ export async function handleGetServerUpdate(
 
     const gitStatus = await getGitStatus(dependencies)
     const hasDiverged = gitStatus.ahead > 0 && gitStatus.behind > 0
+    const retryVerifyAvailable = lastVerifyFailed && !gitStatus.hasChanges && gitStatus.behind === 0 && gitStatus.ahead === 0
+
     const response: UpdateInfo = {
-      updateAvailable: gitStatus.behind > 0,
+      updateAvailable: gitStatus.behind > 0 || retryVerifyAvailable,
+      lastVerifyFailed,
       currentVersion: `${dependencies.getPackageVersion()} (${gitStatus.currentCommit.slice(0, 7)})`,
       latestVersion: gitStatus.remoteCommit.slice(0, 7),
       commitsAhead: gitStatus.ahead,
       commitsBehind: gitStatus.behind,
       changesSummary: await getChangesSummary(dependencies, gitStatus),
-      canUpdate: !gitStatus.hasChanges && gitStatus.behind > 0 && gitStatus.ahead === 0,
+      canUpdate: (!gitStatus.hasChanges && gitStatus.behind > 0 && gitStatus.ahead === 0) || retryVerifyAvailable,
       reason: gitStatus.hasChanges
         ? 'Local changes detected - commit or stash before updating'
         : hasDiverged
           ? 'Local branch has diverged from its upstream - resolve the branch before updating'
+        : retryVerifyAvailable
+          ? 'Previous update pulled new commits, but verification failed - retry update to complete verification'
         : gitStatus.behind === 0
           ? gitStatus.ahead > 0
             ? 'Local branch is ahead of its upstream'
@@ -198,13 +408,15 @@ export async function handleGetServerUpdate(
       details: {
         updateAvailable: response.updateAvailable,
         commitsBehind: response.commitsBehind,
+        lastVerifyFailed,
       },
     })
 
     return successResponse(response)
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Failed to check for updates'
-    console.error('[server-update] Check failed:', error)
+    const rawMessage = error instanceof Error ? error.message : 'Failed to check for updates'
+    const message = sanitizeCommandOutput(rawMessage, MAX_ERROR_OUTPUT_BYTES) || 'Failed to check for updates'
+    console.error('[server-update] Check failed:', message)
     audit?.({
       event: 'server_update_check_failed',
       category: 'system',
@@ -221,6 +433,8 @@ async function performServerUpdate(
   dependencies: ServerUpdateDependencies,
 ): Promise<UnifiedResponse> {
   let repositoryUpdated = false
+  let installRequired = pendingInstallRetry
+  let installSucceeded = false
 
   try {
     if (!dependencies.gitDirectoryExists()) {
@@ -234,13 +448,22 @@ async function performServerUpdate(
     if (gitStatus.ahead > 0 && gitStatus.behind > 0) {
       return { status: 409, error: 'Local branch has diverged from its upstream - resolve the branch before updating' }
     }
-    if (gitStatus.behind === 0) {
+
+    const retryingVerification = gitStatus.behind === 0 && lastVerifyFailed
+    if (gitStatus.behind === 0 && !retryingVerification) {
       return successResponse({
         success: true,
         message: 'Already up to date',
         restarting: false,
         restartRequired: false,
       })
+    }
+    if (retryingVerification && gitStatus.ahead > 0) {
+      return { status: 409, error: 'Local branch is ahead of its upstream - resolve the branch before retrying verification' }
+    }
+
+    if (!COMMIT_HASH_PATTERN.test(gitStatus.remoteCommit)) {
+      throw new Error('Upstream commit hash failed validation')
     }
 
     audit?.({
@@ -250,26 +473,44 @@ async function performServerUpdate(
       actor: actorFor(req),
       details: {
         fromCommit: gitStatus.currentCommit.slice(0, 7),
+        toCommit: gitStatus.remoteCommit.slice(0, 7),
         commitsBehind: gitStatus.behind,
+        retryingVerification,
       },
     })
 
-    const pullOutput = await dependencies.runGit(['pull', '--ff-only'])
-    repositoryUpdated = true
+    let pullOutput = ''
+    if (gitStatus.behind > 0) {
+      pullOutput = sanitizeCommandOutput(
+        await dependencies.runGit(['merge', '--ff-only', gitStatus.remoteCommit]),
+        MAX_ERROR_OUTPUT_BYTES,
+      )
+      repositoryUpdated = true
 
-    const changedFiles = (await dependencies.runGit([
-      'diff',
-      '--name-only',
-      `${gitStatus.currentCommit}..HEAD`,
-    ])).split('\n').map(file => file.trim()).filter(Boolean)
-    const needsPnpmInstall = containsDependencyChanges(changedFiles)
-
-    if (needsPnpmInstall) {
-      await dependencies.runPnpm(['install'], 120_000)
+      const changedFiles = (await dependencies.runGit([
+        'diff',
+        '--name-only',
+        `${gitStatus.currentCommit}..HEAD`,
+      ])).split('\n').map(file => file.trim()).filter(Boolean)
+      installRequired = installRequired || containsDependencyChanges(changedFiles)
+    } else {
+      repositoryUpdated = true
     }
-    await dependencies.runPnpm(['verify'], 15 * 60_000)
 
-    const newCommit = await dependencies.runGit(['rev-parse', 'HEAD'])
+    if (installRequired) {
+      pendingInstallRetry = true
+      lastVerifyFailed = true
+      await dependencies.runPnpm(['install', '--frozen-lockfile'], 120_000)
+      installSucceeded = true
+      pendingInstallRetry = false
+    }
+
+    lastVerifyFailed = true
+    await dependencies.runPnpm(['verify'], 15 * 60_000)
+    lastVerifyFailed = false
+    pendingInstallRetry = false
+
+    const newCommit = (await dependencies.runGit(['rev-parse', 'HEAD'])).trim()
     audit?.({
       event: 'server_update_completed',
       category: 'system',
@@ -278,7 +519,8 @@ async function performServerUpdate(
       details: {
         fromCommit: gitStatus.currentCommit.slice(0, 7),
         toCommit: newCommit.slice(0, 7),
-        needsPnpmInstall,
+        needsPnpmInstall: installRequired,
+        retryingVerification,
       },
     })
 
@@ -288,14 +530,21 @@ async function performServerUpdate(
       previousCommit: gitStatus.currentCommit.slice(0, 7),
       newCommit: newCommit.slice(0, 7),
       pullOutput,
-      needsPnpmInstall,
+      needsPnpmInstall: installRequired,
       restarting: false,
       restartRequired: true,
       restartMessage: 'Restart the server to activate the validated build',
     })
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Update failed'
-    console.error('[server-update] Update failed:', error)
+    if (repositoryUpdated) {
+      lastVerifyFailed = true
+      if (installRequired && !installSucceeded) {
+        pendingInstallRetry = true
+      }
+    }
+    const rawMessage = error instanceof Error ? error.message : 'Update failed'
+    const message = sanitizeCommandOutput(rawMessage, MAX_ERROR_OUTPUT_BYTES) || 'Update failed'
+    console.error('[server-update] Update failed:', message)
     audit?.({
       event: 'server_update_failed',
       category: 'system',
@@ -319,6 +568,9 @@ export async function handlePostServerUpdate(
   if (updateInProgress) {
     return { status: 409, error: 'A server update is already in progress' }
   }
+  if (restartInProgress) {
+    return { status: 409, error: 'A server restart is already in progress' }
+  }
 
   updateInProgress = true
   try {
@@ -329,12 +581,32 @@ export async function handlePostServerUpdate(
 }
 
 /**
- * Restart through the canonical repository launcher after the current process
- * has exited and released its startup lock.
+ * Restart through the canonical repository launcher (`./start.sh --restart-app`),
+ * signaling the active launcher without calling raw process.exit() or racing start.lock.
  */
-export async function handleRestartServer(req: UnifiedRequest): Promise<UnifiedResponse> {
+export async function handleRestartServer(
+  req: UnifiedRequest,
+  dependencies: ServerRestartDependencies = DEFAULT_RESTART_DEPENDENCIES,
+): Promise<UnifiedResponse> {
   await ensureAudit()
 
+  if (process.env.METAHUMAN_MOBILE === 'true') {
+    return { status: 501, error: 'Server restart is not available on mobile' }
+  }
+  if (updateInProgress) {
+    return { status: 409, error: 'Cannot restart while a server update is in progress' }
+  }
+  if (restartInProgress) {
+    return { status: 409, error: 'A server restart is already in progress' }
+  }
+  if (!dependencies.launcherPidExists() || !dependencies.startScriptExists()) {
+    return {
+      status: 409,
+      error: 'Server was not started by ./start.sh (missing logs/run/web-launcher.pid). Restart the server manually.',
+    }
+  }
+
+  restartInProgress = true
   audit?.({
     event: 'server_restart_requested',
     category: 'system',
@@ -344,29 +616,37 @@ export async function handleRestartServer(req: UnifiedRequest): Promise<UnifiedR
   })
 
   try {
-    const child = spawn('bash', ['-c', 'sleep 2; exec ./start.sh'], {
-      cwd: systemPaths.root,
-      detached: true,
-      stdio: 'ignore',
-    })
-    child.unref()
+    await dependencies.requestAppRestart()
 
-    const response = successResponse({
+    const cooldownMs = dependencies.restartCooldownMs ?? 15_000
+    if (restartCooldownTimer) {
+      clearTimeout(restartCooldownTimer)
+    }
+    restartCooldownTimer = setTimeout(() => {
+      restartInProgress = false
+      restartCooldownTimer = null
+    }, cooldownMs)
+    restartCooldownTimer.unref()
+
+    return successResponse({
       success: true,
-      message: 'Server will restart in 2 seconds',
+      message: 'Server restart initiated via launcher',
     })
-
-    setTimeout(() => {
-      console.log('[server-update] Exiting for restart...')
-      process.exit(0)
-    }, 500)
-
-    return response
   } catch (error) {
-    console.error('[server-update] Restart failed:', error)
+    restartInProgress = false
+    const rawMessage = error instanceof Error ? error.message : 'Failed to initiate restart'
+    const message = sanitizeCommandOutput(rawMessage, MAX_ERROR_OUTPUT_BYTES) || 'Failed to initiate restart'
+    console.error('[server-update] Restart failed:', message)
+    audit?.({
+      event: 'server_restart_failed',
+      category: 'system',
+      level: 'error',
+      actor: actorFor(req),
+      details: { error: message },
+    })
     return {
       status: 500,
-      error: error instanceof Error ? error.message : 'Failed to initiate restart',
+      error: message,
     }
   }
 }

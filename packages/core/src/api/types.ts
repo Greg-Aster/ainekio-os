@@ -99,6 +99,9 @@ export interface UnifiedResponse {
   /** Binary data (for file responses like images) */
   binary?: Buffer;
 
+  /** Binary stream (for large file downloads without buffering in memory) */
+  binaryStream?: NodeJS.ReadableStream | ReadableStream<Uint8Array>;
+
   /** Content type for binary responses */
   contentType?: string;
 }

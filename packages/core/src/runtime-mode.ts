@@ -4,8 +4,9 @@
  * running agents.
  */
 
-import fs from 'fs';
-import path from 'path';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
 import { systemPaths } from './path-builder.js';
 import { audit } from './audit.js';
 
@@ -22,22 +23,42 @@ export interface RuntimeState {
   claimedBy: string | null;
 }
 
-/**
- * Load runtime mode configuration
- */
-export function getRuntimeMode(): RuntimeState {
-  const defaultState: RuntimeState = {
+function defaultRuntimeState(): RuntimeState {
+  return {
     headless: false,
     lastChangedBy: 'local',
     changedAt: new Date().toISOString(),
     claimedBy: null,
   };
+}
+
+function readExistingRuntimeConfigStrict(): Record<string, unknown> {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(RUNTIME_CONFIG_PATH, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return {};
+    }
+    throw error;
+  }
+
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Runtime config file must contain a JSON object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/**
+ * Load runtime mode configuration
+ */
+export function getRuntimeMode(): RuntimeState {
+  const defaultState = defaultRuntimeState();
 
   try {
-    if (fs.existsSync(RUNTIME_CONFIG_PATH)) {
-      const data = fs.readFileSync(RUNTIME_CONFIG_PATH, 'utf8');
-      return { ...defaultState, ...JSON.parse(data) };
-    }
+    const existing = readExistingRuntimeConfigStrict();
+    return { ...defaultState, ...existing } as RuntimeState;
   } catch (error) {
     console.error('[runtime-mode] Failed to load config:', error);
   }
@@ -46,14 +67,18 @@ export function getRuntimeMode(): RuntimeState {
 }
 
 /**
- * Save runtime mode configuration
+ * Save runtime mode configuration atomically. Fails closed when existing
+ * runtime.json is corrupt so preserved keys (e.g. cognitive) are never clobbered.
  */
 export function setRuntimeMode(
   partial: Partial<RuntimeState>,
   actor?: string
 ): void {
+  let tmpPath: string | null = null;
   try {
-    const current = getRuntimeMode();
+    const defaultState = defaultRuntimeState();
+    const existing = readExistingRuntimeConfigStrict();
+    const current = { ...defaultState, ...existing } as RuntimeState;
     const updated: RuntimeState = {
       ...current,
       ...partial,
@@ -61,15 +86,13 @@ export function setRuntimeMode(
     };
 
     // Ensure etc/ directory exists
-    const etcDir = systemPaths.etc;
-    if (!fs.existsSync(etcDir)) {
-      fs.mkdirSync(etcDir, { recursive: true });
-    }
+    fs.mkdirSync(path.dirname(RUNTIME_CONFIG_PATH), { recursive: true });
 
-    // Atomic write with backup
-    const tmpPath = RUNTIME_CONFIG_PATH + '.tmp';
-    fs.writeFileSync(tmpPath, JSON.stringify(updated, null, 2));
+    // Atomic write using a unique temporary file
+    tmpPath = `${RUNTIME_CONFIG_PATH}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, 'utf8');
     fs.renameSync(tmpPath, RUNTIME_CONFIG_PATH);
+    tmpPath = null;
 
     // Audit the state change
     audit({
@@ -85,6 +108,9 @@ export function setRuntimeMode(
       },
     });
   } catch (error) {
+    if (tmpPath) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+    }
     console.error('[runtime-mode] Failed to save config:', error);
     throw error;
   }

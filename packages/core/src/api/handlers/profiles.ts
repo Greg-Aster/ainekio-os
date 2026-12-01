@@ -40,6 +40,10 @@ export async function handleSetProfileVisibility(req: UnifiedRequest): Promise<U
     return { status: 401, error: 'Authentication required' };
   }
 
+  if (user.role === 'guest') {
+    return { status: 403, error: 'Guest accounts cannot change profile visibility' };
+  }
+
   const { visibility } = (body || {}) as { visibility?: string };
 
   if (!visibility || !['private', 'public'].includes(visibility)) {
@@ -66,6 +70,10 @@ export async function handleSetProfileVisibility(req: UnifiedRequest): Promise<U
 export async function handleListProfiles(req: UnifiedRequest): Promise<UnifiedResponse> {
   const { user } = req;
 
+  if (!user.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
+
   try {
     // Determine if user can see all profiles (owner only)
     const canSeeAll = user.role === 'owner';
@@ -73,8 +81,8 @@ export async function handleListProfiles(req: UnifiedRequest): Promise<UnifiedRe
     // Get appropriate profile list
     let users = canSeeAll ? listUsers() : listVisibleProfiles();
 
-    // Standard users can see their own profile in the list
-    if (user.isAuthenticated && user.role !== 'owner') {
+    // Standard users can see their own profile in the list (never guests)
+    if (user.isAuthenticated && user.role === 'standard') {
       const allUsers = listUsers();
       const ownProfile = allUsers.find(u => u.username === user.username);
       if (ownProfile && !users.find(u => u.username === ownProfile.username)) {

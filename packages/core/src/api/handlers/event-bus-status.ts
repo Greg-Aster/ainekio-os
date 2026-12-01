@@ -1,7 +1,10 @@
 import type { UnifiedHandler } from '../types.js';
 import { getEventBusStatus, startEventBusProcess, stopEventBusProcess } from '../../infrastructure/event-bus/server.js';
 
-export const handleGetEventBusStatus: UnifiedHandler = async () => {
+export const handleGetEventBusStatus: UnifiedHandler = async (req) => {
+  if (req?.user && !req.user.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
   try { return { status: 200, data: await getEventBusStatus() }; }
   catch (error) { return { status: 500, error: (error as Error).message }; }
 };

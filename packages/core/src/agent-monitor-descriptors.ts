@@ -21,7 +21,6 @@ import { AGENT_CATALOG_DEFINITIONS, getAgentCatalogDefinition, type AgentCatalog
 function monitorKind(definition: AgentCatalogDefinition): AgentKind {
   if (definition.id === 'environment-bridge') return 'connection';
   if (definition.lifecycle === 'service') return 'service';
-  if (definition.id === 'audio-organizer') return 'one-shot';
   if (definition.defaultTrigger?.type === 'manual') return 'manual';
   return 'scheduled';
 }
@@ -38,9 +37,7 @@ export const DESCRIPTORS: Record<string, Omit<AgentDescriptor, 'variables'>> = O
     bootEligible: definition.lifecycle === 'service',
     dependencyNotes: (definition.id === 'environment-bridge')
       ? ['Requires internal and adapter tokens plus a WebSocket adapter URL.']
-      : definition.id === 'audio-organizer'
-        ? ['Finite audio processing runs through the Work Coordinator only when explicitly requested.']
-        : [],
+      : [],
     }]),
 );
 
@@ -62,9 +59,7 @@ export const SERVICE_LIFECYCLE_FIELDS = new Set([
   'graph',
   'environmentGraph',
   'jitterMs',
-  'robotStatusGraph',
   'robotAutonomyControllerGraph',
-  'robotGoalReviewGraph',
   'boredomObserverGraph',
   'boredomMovementGraph',
   'boredomReflectionGraph',
@@ -324,14 +319,6 @@ function serviceLifecycleVariables(config: AgentCatalogEntry | undefined, id: st
   if (id === 'robot-operator') {
     variables.push(
       {
-        key: 'robotStatusGraph',
-        label: 'Robot Status Graph',
-        type: 'text',
-        value: typeof effective.robotStatusGraph === 'string' ? effective.robotStatusGraph : 'robot-status',
-        applyMode: 'restart',
-        writable: true,
-      },
-      {
         key: 'robotAutonomyControllerGraph',
         label: 'Robot Autonomy Controller Graph',
         type: 'text',
@@ -340,15 +327,7 @@ function serviceLifecycleVariables(config: AgentCatalogEntry | undefined, id: st
           : 'robot-autonomy-controller',
         applyMode: 'restart',
         writable: true,
-        description: 'Editable activation assessment graph for Semi and Full modes.',
-      },
-      {
-        key: 'robotGoalReviewGraph',
-        label: 'Robot Goal Review Graph',
-        type: 'text',
-        value: typeof effective.robotGoalReviewGraph === 'string' ? effective.robotGoalReviewGraph : 'robot-goal-review',
-        applyMode: 'restart',
-        writable: true,
+        description: 'Editable single-LLM activation assessment graph for Semi and Full modes.',
       },
       {
         key: 'environmentGraph',

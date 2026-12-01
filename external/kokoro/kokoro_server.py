@@ -4,11 +4,16 @@ Kokoro TTS FastAPI Server for MetaHuman OS
 Provides HTTP endpoints for text-to-speech synthesis
 """
 import argparse
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import gc
 import io
+import math
 import os
 import shutil
+import stat
 import subprocess
+import time
 from pathlib import Path
 from threading import Lock
 from typing import Optional
@@ -16,19 +21,29 @@ from typing import Optional
 import soundfile as sf
 import numpy as np
 import onnxruntime as ort
-import torch
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from kokoro import KPipeline
 from kokoro_onnx import Kokoro
-from server_defaults import SynthesisDefaults, load_synthesis_defaults
 
-app = FastAPI(title="Kokoro TTS Server")
+
+VALID_LANG_CODES = frozenset({"a", "b", "e", "f", "h", "i", "j", "p", "z"})
+CUDA_CONTENTION_CACHE_TTL_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    port: int = 9882
+    lang: str = "a"
+    voices_dir: Optional[Path] = None
+    device: str = "cpu"
+
 
 # KPipeline is used only for pronunciation; ONNX owns all model inference.
-pipeline: Optional[KPipeline] = None
+frontends_by_lang: dict[str, KPipeline] = {}
+default_lang_code: str = "a"
 model: Optional[Kokoro] = None
 cuda_model: Optional[Kokoro] = None
 cpu_model: Optional[Kokoro] = None
@@ -36,10 +51,55 @@ cuda_permanently_disabled = False
 MODEL_DIR = Path(__file__).resolve().parent / "models"
 synthesis_lock = Lock()
 voices_dir: Optional[Path] = None
-synthesis_defaults = SynthesisDefaults()
 processing_device = "cpu"
 requested_device = "cpu"
 fallback_reason: Optional[str] = None
+server_config = ServerConfig()
+_contention_cache: Optional[tuple[float, bool, Optional[str]]] = None
+
+
+def parse_args(argv: Optional[list[str]] = None) -> ServerConfig:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lang", default="a", choices=sorted(VALID_LANG_CODES), help="Default language code")
+    parser.add_argument("--voices-dir", type=Path, default=None, help="Additional allowed custom voicepacks directory")
+    parser.add_argument("--port", type=int, default=9882)
+    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda", "auto"])
+    args = parser.parse_args(argv)
+    return ServerConfig(
+        port=args.port,
+        lang=args.lang,
+        voices_dir=args.voices_dir,
+        device=args.device,
+    )
+
+
+def _get_metahuman_root() -> Path:
+    env_root = os.environ.get("METAHUMAN_ROOT", "").strip()
+    if env_root:
+        return Path(os.path.realpath(env_root))
+    return Path(os.path.realpath(Path(__file__).resolve().parents[2]))
+
+
+def _is_allowed_voicepack_path(real_path: Path) -> bool:
+    if real_path.suffix.lower() != ".pt":
+        return False
+
+    if voices_dir is not None:
+        real_voices_dir = Path(os.path.realpath(voices_dir))
+        if real_path != real_voices_dir and real_path.is_relative_to(real_voices_dir):
+            return True
+
+    real_profiles_dir = Path(os.path.realpath(_get_metahuman_root() / "profiles"))
+    if real_path.is_relative_to(real_profiles_dir):
+        rel_parts = real_path.relative_to(real_profiles_dir).parts
+        if (
+            len(rel_parts) >= 5
+            and rel_parts[0] not in ("", ".", "..")
+            and rel_parts[1:4] == ("out", "voices", "kokoro-voicepacks")
+        ):
+            return True
+
+    return False
 
 
 def load_model(device: str) -> Kokoro:
@@ -183,6 +243,23 @@ def detect_cuda_contention(*, cuda_already_loaded: bool = False) -> Optional[str
     return None
 
 
+def _probe_cuda_contention_cached(*, cuda_already_loaded: bool) -> Optional[str]:
+    """Memoize GPU contention checks briefly across rapid consecutive speech chunks."""
+    global _contention_cache
+    now = time.monotonic()
+    if (
+        _contention_cache is not None
+        and CUDA_CONTENTION_CACHE_TTL_SECONDS > 0
+        and _contention_cache[1] == cuda_already_loaded
+        and (now - _contention_cache[0]) < CUDA_CONTENTION_CACHE_TTL_SECONDS
+    ):
+        return _contention_cache[2]
+
+    result = detect_cuda_contention(cuda_already_loaded=cuda_already_loaded)
+    _contention_cache = (now, cuda_already_loaded, result)
+    return result
+
+
 def load_selected_model(device: str) -> tuple[Kokoro, str, Optional[str]]:
     if device != "auto":
         return load_model(device), device, None
@@ -196,8 +273,8 @@ def load_selected_model(device: str) -> tuple[Kokoro, str, Optional[str]]:
         return load_model("cuda"), "cuda", None
     except Exception as error:
         print(f"[Kokoro Server] CUDA unavailable; using CPU: {error}")
-        cpu_model = load_model("cpu")
-        return cpu_model, "cpu", "cuda_initialization_failed"
+        fallback_cpu = load_model("cpu")
+        return fallback_cpu, "cpu", "cuda_initialization_failed"
 
 
 def is_cuda_runtime_failure(error: Exception) -> bool:
@@ -206,11 +283,42 @@ def is_cuda_runtime_failure(error: Exception) -> bool:
 
 
 def load_frontend(lang_code: str) -> KPipeline:
+    if lang_code not in VALID_LANG_CODES:
+        raise ValueError(f"Unsupported lang_code: {lang_code}")
     return KPipeline(lang_code=lang_code, model=False, repo_id="hexgrad/Kokoro-82M")
 
 
 def load_custom_voicepack(filename: str) -> np.ndarray:
-    pack = torch.load(filename, map_location="cpu", weights_only=True)
+    if not isinstance(filename, str) or not filename.strip() or "\x00" in filename:
+        raise ValueError("Invalid custom voicepack path")
+
+    real_path = Path(os.path.realpath(filename.strip()))
+    if not _is_allowed_voicepack_path(real_path):
+        raise ValueError("Custom voicepack path is not allowed")
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(real_path, open_flags)
+    except FileNotFoundError:
+        raise ValueError("Custom voicepack not found") from None
+    except OSError:
+        raise ValueError("Custom voicepack must be a readable regular .pt file") from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Custom voicepack must be a regular .pt file")
+    except Exception:
+        os.close(fd)
+        raise
+
+    import torch
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            pack = torch.load(stream, map_location="cpu", weights_only=True)
+    except Exception:
+        raise ValueError("Failed to load custom Kokoro voicepack") from None
+
     if not isinstance(pack, torch.Tensor):
         raise ValueError("Custom Kokoro voicepack must contain a tensor")
     style = pack.detach().cpu().numpy().astype(np.float32)
@@ -227,23 +335,58 @@ class SynthesizeRequest(BaseModel):
     custom_voicepack: Optional[str] = None
     normalize: bool = False
 
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("text must be a non-empty string")
+        return stripped
 
-@app.on_event("startup")
-async def startup():
-    """Initialize one ONNX model and a pronunciation-only frontend."""
-    global pipeline, model, cuda_model, cpu_model, cuda_permanently_disabled
-    global voices_dir, synthesis_defaults, processing_device, requested_device, fallback_reason
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--lang", help="Default language code override")
-    parser.add_argument("--voices-dir", type=Path, help="Custom voices directory")
-    parser.add_argument("--port", type=int, default=9882)
-    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda", "auto"])
-    args, _ = parser.parse_known_args()
+    @field_validator("lang_code")
+    @classmethod
+    def validate_lang_code(cls, value: str) -> str:
+        if value not in VALID_LANG_CODES:
+            raise ValueError(f"lang_code must be one of {sorted(VALID_LANG_CODES)}")
+        return value
 
-    voices_dir = args.voices_dir
-    synthesis_defaults = load_synthesis_defaults()
-    requested_device = args.device
-    lang_code = args.lang or synthesis_defaults.lang_code
+    @field_validator("voice")
+    @classmethod
+    def validate_voice(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("voice must be a non-empty string")
+        return stripped
+
+    @field_validator("speed", mode="before")
+    @classmethod
+    def reject_bool_speed(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("speed must be a finite positive number")
+        return value
+
+    @field_validator("speed")
+    @classmethod
+    def validate_speed(cls, value: float) -> float:
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("speed must be a finite positive number")
+        return value
+
+
+def initialize_server(config: ServerConfig) -> None:
+    """Initialize one ONNX model and the initial pronunciation-only frontend."""
+    global frontends_by_lang, default_lang_code, model, cuda_model, cpu_model
+    global cuda_permanently_disabled, voices_dir, processing_device, requested_device
+    global fallback_reason, _contention_cache
+
+    if config.lang not in VALID_LANG_CODES:
+        raise ValueError(f"Unsupported lang_code: {config.lang}")
+
+    voices_dir = config.voices_dir
+    requested_device = config.device
+    default_lang_code = config.lang
+    _contention_cache = None
+
     model, processing_device, fallback_reason = load_selected_model(requested_device)
     cuda_model = model if processing_device == "cuda" else None
     cpu_model = model if processing_device == "cpu" else None
@@ -251,19 +394,23 @@ async def startup():
         requested_device == "auto"
         and fallback_reason in {"cuda_initialization_failed", "cuda_memory_pressure"}
     )
-    pipeline = load_frontend(lang_code)
-    print(f"✓ Kokoro ONNX initialized (lang_code={lang_code}, device={processing_device})")
-    print(
-        "✓ Kokoro server defaults loaded "
-        f"(voice={synthesis_defaults.voice}, speed={synthesis_defaults.speed}, "
-        f"custom_voicepack={synthesis_defaults.custom_voicepack is not None})"
-    )
+    frontends_by_lang = {default_lang_code: load_frontend(default_lang_code)}
+    print(f"✓ Kokoro ONNX initialized (lang_code={default_lang_code}, device={processing_device})")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    initialize_server(server_config)
+    yield
+
+
+app = FastAPI(title="Kokoro TTS Server", lifespan=lifespan)
 
 
 @app.get("/health")
 async def health():
     """Health check endpoint"""
-    if pipeline is None or model is None:
+    if not frontends_by_lang or model is None:
         raise HTTPException(status_code=503, detail="Pipeline not initialized")
 
     return {
@@ -272,14 +419,9 @@ async def health():
         "device": processing_device,
         "requested_device": requested_device,
         "fallback_reason": fallback_reason,
-        "lang": pipeline.lang_code if hasattr(pipeline, 'lang_code') else "unknown",
+        "lang": default_lang_code,
+        "loaded_langs": sorted(frontends_by_lang.keys()),
         "voices_dir": str(voices_dir) if voices_dir else None,
-        "defaults": {
-            "voice": synthesis_defaults.voice,
-            "speed": synthesis_defaults.speed,
-            "custom_voicepack": synthesis_defaults.custom_voicepack is not None,
-            "normalize": synthesis_defaults.normalize,
-        },
     }
 
 
@@ -328,38 +470,57 @@ def render_speech(
     custom_voicepack: Optional[str],
     normalize: bool,
 ) -> bytes:
-    global pipeline, model, cuda_model, cpu_model, cuda_permanently_disabled, processing_device, fallback_reason
-    if pipeline is None or model is None:
+    global frontends_by_lang, model, cuda_model, cpu_model
+    global cuda_permanently_disabled, processing_device, fallback_reason, _contention_cache
+
+    if not frontends_by_lang or model is None:
         raise HTTPException(status_code=503, detail="Pipeline not initialized")
 
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(status_code=400, detail="text must be a non-empty string")
+    if lang_code not in VALID_LANG_CODES:
+        raise HTTPException(status_code=400, detail=f"Unsupported lang_code: {lang_code}")
+    if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not math.isfinite(speed) or speed <= 0:
+        raise HTTPException(status_code=400, detail="speed must be a finite positive number")
+
     print("[Kokoro Server] Synthesize request:")
-    print(f"  text: {text[:50]}...")
+    print(f"  text_len: {len(text)}")
     print(f"  voice: {voice}")
     print(f"  custom_voicepack: {custom_voicepack is not None}")
     print(f"  lang_code: {lang_code}")
     print(f"  speed: {speed}")
     print(f"  normalize: {normalize}")
 
-    probe_auto_device = (
-        requested_device == "auto"
-        and not cuda_permanently_disabled
-        and (processing_device == "cuda" or fallback_reason == "cuda_training_active")
-    )
-    contention = (
-        detect_cuda_contention(cuda_already_loaded=(cuda_model is not None or processing_device == "cuda"))
-        if probe_auto_device
-        else None
-    )
+    # Validate and load custom voicepack outside synthesis_lock so invalid files
+    # cannot block or deadlock concurrent inference and always return HTTP 400.
+    if custom_voicepack:
+        try:
+            voice_to_use: object = load_custom_voicepack(custom_voicepack)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+    else:
+        voice_to_use = voice
 
-    # Keep pronunciation and inference serialized while health stays responsive.
+    # Keep contention probing, device selection, pronunciation, and inference serialized
+    # while /health stays responsive.
     with synthesis_lock:
-        if probe_auto_device and not cuda_permanently_disabled:
+        if (
+            requested_device == "auto"
+            and not cuda_permanently_disabled
+            and (processing_device == "cuda" or fallback_reason == "cuda_training_active")
+        ):
+            contention = _probe_cuda_contention_cached(
+                cuda_already_loaded=(cuda_model is not None or processing_device == "cuda")
+            )
             _apply_auto_device_selection(contention)
-        if pipeline.lang_code != lang_code:
-            pipeline = load_frontend(lang_code)
-        voice_to_use = load_custom_voicepack(custom_voicepack) if custom_voicepack else voice
+
+        frontend = frontends_by_lang.get(lang_code)
+        if frontend is None:
+            frontend = load_frontend(lang_code)
+            frontends_by_lang[lang_code] = frontend
+
         audio_chunks = []
-        for result in pipeline(text, split_pattern=None):
+        for result in frontend(text, split_pattern=None):
             try:
                 audio, sample_rate = model.create(
                     result.phonemes, voice=voice_to_use, speed=speed,
@@ -371,6 +532,7 @@ def render_speech(
                 print(f"[Kokoro Server] CUDA inference failed; using CPU until restart: {error}")
                 cuda_permanently_disabled = True
                 cuda_model = None
+                _contention_cache = None
                 if cpu_model is None:
                     cpu_model = load_model("cpu")
                 model = cpu_model
@@ -397,7 +559,7 @@ def render_speech(
             print(f"[Kokoro Server] Applied normalization: gain={gain:.3f}x")
 
     buffer = io.BytesIO()
-    sf.write(buffer, audio, 24000, format='WAV')
+    sf.write(buffer, audio, 24000, format="WAV")
     buffer.seek(0)
     print(f"[Kokoro Server] Successfully generated {len(audio)} samples")
     return buffer.read()
@@ -417,6 +579,8 @@ def synthesize(request: SynthesizeRequest):
         )
         return Response(content=audio, media_type="audio/wav")
 
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         print(f"[Kokoro Server] ERROR: {e}")
@@ -424,43 +588,13 @@ def synthesize(request: SynthesizeRequest):
         raise HTTPException(status_code=500, detail=f"Synthesis failed: {str(e)}")
 
 
-class DefaultSynthesizeRequest(BaseModel):
-    text: str
-
-
-@app.post("/synthesize-default")
-def synthesize_default(request: DefaultSynthesizeRequest):
-    """Synthesize speech using the voice preset loaded when the server started."""
-    try:
-        audio = render_speech(
-            request.text,
-            lang_code=synthesis_defaults.lang_code,
-            voice=synthesis_defaults.voice,
-            speed=synthesis_defaults.speed,
-            custom_voicepack=synthesis_defaults.custom_voicepack,
-            normalize=synthesis_defaults.normalize,
-        )
-        return Response(content=audio, media_type="audio/wav")
-    except Exception as e:
-        import traceback
-        print(f"[Kokoro Server] DEFAULT SYNTHESIS ERROR: {e}")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Synthesis failed: {str(e)}")
-
-
 if __name__ == "__main__":
     import uvicorn
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=9882)
-    parser.add_argument("--lang")
-    parser.add_argument("--voices-dir", type=Path)
-    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda", "auto"])
-    args = parser.parse_args()
-
+    server_config = parse_args()
     uvicorn.run(
         app,
         host="127.0.0.1",
-        port=args.port,
-        log_level="info"
+        port=server_config.port,
+        log_level="info",
     )

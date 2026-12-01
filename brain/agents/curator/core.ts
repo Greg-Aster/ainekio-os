@@ -13,6 +13,7 @@ import {
   audit,
   getTargetUser,
   listFailedNodes,
+  requireGraphNodeOutput,
   runGraph,
   submitInnerReflection,
   systemPaths,
@@ -160,25 +161,24 @@ export function parseCuratorArgs(args: string[], environmentUsername?: string): 
   return normalizeCuratorOptions(parsed);
 }
 
-export async function loadCuratorGraph(
-  options: Pick<CuratorOptions, 'limit' | 'temperature' | 'cutoff'> = {},
-): Promise<SvelteFlowGraph> {
+export async function loadCuratorGraph(): Promise<SvelteFlowGraph> {
   const graphPath = path.join(systemPaths.etc, 'cognitive-graphs', 'curator-mode.json');
-  const graph = validateSvelteFlowGraph(JSON.parse(await fs.readFile(graphPath, 'utf-8')));
+  return validateSvelteFlowGraph(JSON.parse(await fs.readFile(graphPath, 'utf-8')));
+}
 
-  for (const node of graph.nodes) {
-    if (node.data.nodeType === 'uncurated_memory_loader' && options.limit !== undefined) {
-      node.data.properties = { ...node.data.properties, limit: options.limit };
-    }
-    if (node.data.nodeType === 'uncurated_memory_loader' && options.cutoff !== undefined) {
-      node.data.properties = { ...node.data.properties, cutoff: options.cutoff };
-    }
-    if (node.data.nodeType === 'curator_llm' && options.temperature !== undefined) {
-      node.data.properties = { ...node.data.properties, temperature: options.temperature };
-    }
-  }
-
-  return graph;
+export function buildCuratorGraphContext(
+  username: string,
+  options: Pick<CuratorOptions, 'limit' | 'temperature' | 'cutoff'> = {},
+): Record<string, unknown> {
+  return {
+    userId: username,
+    username,
+    allowMemoryWrites: true,
+    cognitiveMode: 'dual' as const,
+    ...(options.limit !== undefined ? { curatorLimit: options.limit } : {}),
+    ...(options.cutoff !== undefined ? { curatorCutoff: options.cutoff } : {}),
+    ...(options.temperature !== undefined ? { curatorTemperature: options.temperature } : {}),
+  };
 }
 
 function numericOutput(value: unknown, label: string): number {
@@ -225,14 +225,10 @@ export async function runCuratorForUser(
     async () => {
       registerAgent('curator', process.pid);
       try {
-        const graph = await loadCuratorGraph(options);
+        const graph = await loadCuratorGraph();
         const graphResult = await runGraph({
           graph,
-          context: {
-            userId: username,
-            allowMemoryWrites: true,
-            cognitiveMode: 'dual' as const,
-          },
+          context: buildCuratorGraphContext(username, options),
         });
 
         if (graphResult.status !== 'completed') {
@@ -241,11 +237,10 @@ export async function runCuratorForUser(
           throw new Error(`Curator graph failed${detail ? ` (${detail})` : ''}`);
         }
 
-        const loader = graphResult.nodes.get('1')?.outputs;
-        const llm = graphResult.nodes.get('4')?.outputs;
-        const saver = graphResult.nodes.get('5')?.outputs;
-        const marker = graphResult.nodes.get('8')?.outputs;
-        if (!loader || !llm || !saver || !marker) throw new Error('Curator graph did not complete its canonical output path');
+        const loader = requireGraphNodeOutput(graphResult, 'uncurated_memory_loader');
+        const llm = requireGraphNodeOutput(graphResult, 'curator_llm');
+        const saver = requireGraphNodeOutput(graphResult, 'curated_memory_saver');
+        const marker = requireGraphNodeOutput(graphResult, 'memory_marker');
         if (Array.isArray(loader.errors) && loader.errors.length > 0) {
           console.warn(`[curator] Excluded ${loader.errors.length} invalid source records from this batch:`, loader.errors);
         }

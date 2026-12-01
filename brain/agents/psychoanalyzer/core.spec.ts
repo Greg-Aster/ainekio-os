@@ -3,16 +3,17 @@ import test from 'node:test'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { registerProfileStorageConfigGetter } from '@metahuman/core/path-builder'
 
 import { applyPersonaLearningProposal, type PersonaCore } from '@metahuman/core'
 
 import {
+  computePsychoanalyzerInputDigest,
   executePsychoanalysis,
   selectMemories,
   parsePsychoanalyzerArgs,
   type PsychoanalyzerExecutionDependencies,
-  type PsychoanalyzerExecutionState,
   type PsychoanalyzerMemory,
   type PsychoanalyzerTarget,
   type PsychoanalyzerConfig,
@@ -23,6 +24,13 @@ test('psychoanalyzer accepts only an explicit username option', () => {
   assert.deepEqual(parsePsychoanalyzerArgs(['--username', 'profile-a']), { username: 'profile-a' })
   assert.throws(() => parsePsychoanalyzerArgs(['--username']), /requires a value/)
   assert.throws(() => parsePsychoanalyzerArgs(['--single-user']), /Unknown psychoanalyzer option/)
+})
+
+test('psychoanalyzer retires the duplicate executions.json ledger in favor of canonical state', () => {
+  const coreSource = fs.readFileSync(fileURLToPath(new URL('./core.ts', import.meta.url)), 'utf8')
+  assert.doesNotMatch(coreSource, /executions\.json/)
+  assert.match(coreSource, /isDurableExecutionCompleted/)
+  assert.match(coreSource, /readPersonaInsights/)
 })
 
 function config(insightsEnabled = true): PsychoanalyzerConfig {
@@ -110,13 +118,13 @@ function createHarness(options: {
   insightsEnabled?: boolean
   archiveFailures?: number
   insightsFailures?: number
-  stateFailures?: number
 } = {}) {
   const runtime = {
     persona: persona(),
-    state: { version: '1.0.0', receipts: [] } as PsychoanalyzerExecutionState,
+    completedDigests: new Set<string>(),
+    sessionIds: [] as string[],
+    executionIds: [] as string[],
     contexts: [] as PsychoanalyzerTarget[],
-    savedStates: [] as PsychoanalyzerExecutionState[],
     analyzeCalls: 0,
     archiveCalls: 0,
     personaSaveCalls: 0,
@@ -124,7 +132,6 @@ function createHarness(options: {
     lockReleases: 0,
     archiveFailures: options.archiveFailures ?? 0,
     insightsFailures: options.insightsFailures ?? 0,
-    stateFailures: options.stateFailures ?? 0,
   }
   const psychoConfig = config(options.insightsEnabled ?? true)
   const dependencies: PsychoanalyzerExecutionDependencies = {
@@ -138,14 +145,14 @@ function createHarness(options: {
     loadConfig: async () => psychoConfig,
     selectMemories: async () => memories,
     loadPersona: () => structuredClone(runtime.persona),
-    loadExecutionState: async () => structuredClone(runtime.state),
-    saveExecutionState: async (_username, state) => {
-      if (runtime.stateFailures-- > 0) throw new Error('state write failed')
-      runtime.state = structuredClone(state)
-      runtime.savedStates.push(structuredClone(state))
+    hasCompletedReview: async (_username, digest) => {
+      const short = digest.slice(0, 24)
+      return runtime.completedDigests.has(short)
+        || runtime.sessionIds.some(id => id.includes(short))
     },
-    analyze: async () => {
+    analyze: async (_memories, _persona, _config, _signal, executionId) => {
       runtime.analyzeCalls++
+      if (executionId) runtime.executionIds.push(executionId)
       return {
         summary: 'Durable music interest',
         confidence: 0.9,
@@ -174,10 +181,14 @@ function createHarness(options: {
       updated.lastUpdated = updatedAt.toISOString()
       runtime.persona = structuredClone(updated)
     },
-    persistInsights: async (_username, receipt) => {
-      if (!receipt.config.insights.enabled) return
+    persistInsights: async (_username, context) => {
+      if (!context.config.insights.enabled) {
+        runtime.completedDigests.add(computePsychoanalyzerInputDigest(memories, runtime.persona, psychoConfig).slice(0, 24))
+        return
+      }
       runtime.insightCalls++
       if (runtime.insightsFailures-- > 0) throw new Error('insights failed')
+      runtime.sessionIds.push(context.sessionId)
     },
   }
   return { runtime, dependencies }
@@ -189,7 +200,6 @@ test('Agent Catalog is the sole enable switch for new Psychoanalyzer work', asyn
   assert.equal(result.skipped, true)
   assert.equal(result.skipReason, 'Disabled in Agent Catalog')
   assert.equal(runtime.analyzeCalls, 0)
-  assert.equal(runtime.savedStates.length, 0)
 })
 
 test('canonical execution uses the resolved identity and records explicit outcomes', async () => {
@@ -202,9 +212,9 @@ test('canonical execution uses the resolved identity and records explicit outcom
   assert.equal(runtime.personaSaveCalls, 1)
   assert.equal(runtime.insightCalls, 1)
   assert.equal(runtime.lockReleases, 1)
+  assert.equal(runtime.executionIds.length, 1)
+  assert.match(runtime.executionIds[0]!, /^psych-[a-f0-9]{24}$/)
   assert.deepEqual((runtime.persona.personality as any).interests, ['music'])
-  assert.equal(runtime.savedStates[0]?.receipts[0]?.status, 'prepared')
-  assert.equal(runtime.state.receipts[0]?.status, 'completed')
   assert.deepEqual(result, {
     memoriesAnalyzed: 1,
     confidence: 0.9,
@@ -224,57 +234,26 @@ test('repeated invocation skips the completed input without another model call',
   assert.match(repeated.skipReason ?? '', /No new evidence/)
 })
 
-test('a failed insights write leaves a prepared receipt and resumes after persona persistence', async () => {
-  const { runtime, dependencies } = createHarness({ insightsFailures: 1 })
-  await assert.rejects(
-    executePsychoanalysis(target, {}, dependencies),
-    /insights failed/,
-  )
-  assert.equal(runtime.state.receipts[0]?.status, 'prepared')
-  assert.deepEqual((runtime.persona.personality as any).interests, ['music'])
-
-  const resumed = await executePsychoanalysis(target, {}, dependencies)
-  assert.equal(runtime.analyzeCalls, 1)
-  assert.equal(runtime.archiveCalls, 1)
-  assert.equal(runtime.personaSaveCalls, 1)
-  assert.equal(runtime.insightCalls, 2)
-  assert.equal(runtime.state.receipts[0]?.status, 'completed')
-  assert.equal(resumed.resumed, true)
-})
-
-test('an archive failure prevents persona mutation and retries the same prepared run', async () => {
+test('an archive failure prevents persona mutation before retry', async () => {
   const { runtime, dependencies } = createHarness({ archiveFailures: 1 })
   await assert.rejects(
     executePsychoanalysis(target, {}, dependencies),
     /archive failed/,
   )
   assert.equal(runtime.personaSaveCalls, 0)
-  assert.equal(runtime.state.receipts[0]?.status, 'prepared')
 
-  const resumed = await executePsychoanalysis(target, {}, dependencies)
-  assert.equal(runtime.analyzeCalls, 1)
+  const retried = await executePsychoanalysis(target, {}, dependencies)
   assert.equal(runtime.archiveCalls, 2)
   assert.equal(runtime.personaSaveCalls, 1)
-  assert.equal(resumed.resumed, true)
+  assert.equal(retried.changesApplied, 1)
 })
 
-test('a prepared receipt is durable even when optional insights are disabled', async () => {
+test('persona changes still persist when optional insights are disabled', async () => {
   const { runtime, dependencies } = createHarness({ insightsEnabled: false })
   const result = await executePsychoanalysis(target, {}, dependencies)
   assert.equal(result.changesApplied, 1)
   assert.equal(runtime.insightCalls, 0)
-  assert.equal(runtime.state.receipts[0]?.status, 'completed')
-})
-
-test('a receipt write failure occurs before archive or persona mutation', async () => {
-  const { runtime, dependencies } = createHarness({ stateFailures: 1 })
-  await assert.rejects(
-    executePsychoanalysis(target, {}, dependencies),
-    /state write failed/,
-  )
-  assert.equal(runtime.archiveCalls, 0)
-  assert.equal(runtime.personaSaveCalls, 0)
-  assert.deepEqual((runtime.persona.personality as any).interests, [])
+  assert.equal(runtime.personaSaveCalls, 1)
 })
 
 test('selection failure and cancellation fail before persona mutation', async () => {
@@ -304,10 +283,8 @@ test('selection failure and cancellation fail before persona mutation', async ()
     executePsychoanalysis(target, { signal: controller.signal }, cancellation.dependencies),
     /cancelled by test/,
   )
-  assert.equal(cancellation.runtime.savedStates.length, 0)
   assert.equal(cancellation.runtime.personaSaveCalls, 0)
 })
-
 
 test('persona evidence selection respects canonical speakers and preserves legacy extraction', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'psychoanalyzer-speakers-'))
@@ -344,15 +321,14 @@ test('persona evidence selection respects canonical speakers and preserves legac
   assert.equal(assistant.content, records[1]!.content)
 })
 
-
 test('a changed subject identity invalidates the completed review input', async () => {
   const { runtime, dependencies } = createHarness()
   await executePsychoanalysis(target, {}, dependencies)
-  const firstDigest = runtime.state.receipts[0]!.sourceInputDigest
+  const firstExecutionId = runtime.executionIds[0]!
   runtime.persona.identity = { ...runtime.persona.identity, name: 'Companion', role: 'robot companion' }
   await executePsychoanalysis(target, {}, dependencies)
   assert.equal(runtime.analyzeCalls, 2)
-  assert.notEqual(runtime.state.receipts[0]!.sourceInputDigest, firstDigest)
+  assert.notEqual(runtime.executionIds[1], firstExecutionId)
   const repeated = await executePsychoanalysis(target, {}, dependencies)
   assert.equal(repeated.skipped, true)
   assert.equal(runtime.analyzeCalls, 2)

@@ -42,7 +42,10 @@ test('environment evidence cannot inject an unselected Robot Status or execution
 
 test('explicit Robot Status and execution selections retain their supplied evidence', async () => {
   const context = await build(['environment', 'robotStatus', 'executionContext'])
-  assert.deepEqual(context.robotStatus.live, live)
+  assert.deepEqual(context.robotStatus.live, {
+    ...live,
+    movement: { commanded: { name: 'stand' } },
+  })
   assert.equal(context.execution.task.objective, 'Stand up')
 })
 

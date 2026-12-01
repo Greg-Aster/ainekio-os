@@ -5,8 +5,8 @@ import { agentTaskType } from '../../queue/agent-work-catalog.js'
 import { openExecutionStore } from '../../durable-execution/storage.js'
 import { autonomyActivityLimitSchema, autonomyActivityHistoryLimit, readRobotAutonomyActivity, type RobotAutonomyActivityRecord } from './autonomy-activity-history.node.js'
 import { readActivationAssessmentsFromStore } from '../../active-operator/activation-history.js'
-import type { ActivationAssessment } from '../../active-operator/activation.js'
-import { getOperatorMode } from '../../active-operator/mode-controller.js'
+import { resolveActivationBaseline, type ActivationAssessment } from '../../active-operator/activation.js'
+import { loadConfig as loadActiveOperatorConfig } from '../../active-operator/state-persister.js'
 import { loadBufferForUser } from '../../conversation-buffer.js'
 import { getLatestEnvironmentObservation } from '../../environment-interface/store.js'
 import type { EnvironmentObservation } from '../../environment-interface/types.js'
@@ -259,7 +259,10 @@ export const robotAutonomyTaskCatalogNode = defineNode({
   id: 'robot_autonomy_task_catalog',
   name: 'Available Autonomy Tasks',
   category: 'operator',
-  inputs: [],
+  inputs: [
+    { name: 'robotObserver', type: 'object', optional: true, description: 'Validated Robot Operator cycle metadata for downstream embodied execution' },
+    { name: 'activeDesires', type: 'array', optional: true, description: 'Current active desires forwarded into the embodied autonomy loop context' },
+  ],
   outputs: [
     { name: 'activationState', type: 'object' },
     { name: 'memoryHints', type: 'object', description: 'Memory selection recorded by the previous assessment.' },
@@ -267,6 +270,7 @@ export const robotAutonomyTaskCatalogNode = defineNode({
     { name: 'taskIds', type: 'array', description: 'Identifiers of the currently available tasks' },
     { name: 'unavailableTaskIds', type: 'array', description: 'Configured tasks that are missing, disabled, or not executable' },
     { name: 'count', type: 'number', description: 'Number of tasks currently available to the controller' },
+    { name: 'loopContext', type: 'object', description: 'Explicit autonomy trigger context handed to workflow_call(environment-mode)' },
   ],
   properties: {
     taskIds: [...DEFAULT_ROBOT_AUTONOMY_TASK_IDS],
@@ -285,9 +289,10 @@ export const robotAutonomyTaskCatalogNode = defineNode({
     },
   },
   description: 'Loads the configured Active Operator operations from the canonical Agent Catalog. It advertises capabilities to the LLM but does not choose or start a task.',
-  async execute(_inputs, context, properties) {
+  async execute(inputs, context, properties) {
     const { tasks, unavailableTaskIds } = resolveAvailableAutonomyTasks(properties?.taskIds)
-    const mode = getOperatorMode()
+    const activeOperatorConfig = loadActiveOperatorConfig()
+    const mode = activeOperatorConfig.autonomyMode
     const bodyConnection = readRobotOperatorBodyConnection(context.robotOperatorContext?.sessionId)
     const observation = getLatestEnvironmentObservation(bodyConnection.sessionId ?? undefined)
     const secondsSinceHumanInteraction = measureSecondsSinceHumanInteraction(context.username, observation)
@@ -300,7 +305,8 @@ export const robotAutonomyTaskCatalogNode = defineNode({
     if (context.username) {
       const store = openExecutionStore(context.username)
       try {
-        previous = (await readActivationAssessmentsFromStore(store, context.username, 1))[0] ?? null
+        const latestAssessment = (await readActivationAssessmentsFromStore(store, context.username, 1))[0] ?? null
+        previous = resolveActivationBaseline(latestAssessment, mode, activeOperatorConfig.modeUpdatedAt)
         if (properties?.includeActivityHistory !== false) {
           const manager = getQueueManager()
           const taskIdSet = new Set(tasks.map(task => task.id))
@@ -323,6 +329,17 @@ export const robotAutonomyTaskCatalogNode = defineNode({
         ? collectSystemReviewIssues(context.username, { persist: Boolean(context.graphExecution) }) : [],
       operations: buildAutonomyOperations(tasks, previous, activity),
     }
+    const activeDesires = Array.isArray(inputs?.activeDesires) ? inputs.activeDesires : []
+    const loopContext = {
+      origin: 'autonomy',
+      autonomy: true,
+      autonomyMode: mode,
+      autonomyTasks: tasks,
+      activationState,
+      activeDesires,
+      ...(inputs?.robotObserver ? { robotObserver: inputs.robotObserver } : {}),
+      ...(bodyConnection.sessionId ? { sessionId: bodyConnection.sessionId } : {}),
+    }
     return {
       activationState,
       memoryHints: mode === 'full' && previous?.memoryRequest ? { needsMemory: true, ...previous.memoryRequest } : { needsMemory: false },
@@ -330,6 +347,7 @@ export const robotAutonomyTaskCatalogNode = defineNode({
       taskIds: tasks.map(task => task.id),
       unavailableTaskIds,
       count: tasks.length,
+      loopContext,
     }
   },
 })

@@ -91,8 +91,9 @@ export function useMessages(options: UseMessagesOptions) {
         method: 'DELETE',
       });
 
-      if (!response.ok) {
-        console.error('[useMessages] Failed to clear server buffer');
+      const data = await response.json().catch(() => null);
+      if (!response.ok || data?.cleared !== true) {
+        console.error('[useMessages] Failed to clear server buffer', data?.error || response.status);
         return false;
       }
 
@@ -114,13 +115,16 @@ export function useMessages(options: UseMessagesOptions) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ relPath }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Failed to delete');
       }
 
-      // Remove from local messages
+      // Remove from local messages and clear selection if it referenced the deleted message
       messages.update(msgs => msgs.filter(m => m.relPath !== relPath));
+      if (get(selectedMessage)?.relPath === relPath) {
+        clearSelection();
+      }
       return true;
     } catch (e) {
       console.error('[useMessages] Failed to delete message:', e);

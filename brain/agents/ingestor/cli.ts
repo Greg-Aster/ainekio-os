@@ -15,21 +15,30 @@
 import { initGlobalLogger } from '@metahuman/core'
 import { parseIngestorOptions, runIngestor } from './core.js'
 
-async function main() {
+async function main(): Promise<void> {
   initGlobalLogger('ingestor')
+  const controller = new AbortController()
+  const onSignal = (signal: NodeJS.Signals) => {
+    controller.abort(new DOMException(`Ingestor interrupted by ${signal}`, 'AbortError'))
+  }
+  process.on('SIGINT', onSignal)
+  process.on('SIGTERM', onSignal)
 
   try {
     const options = parseIngestorOptions(process.argv.slice(2))
-    const result = await runIngestor(options)
+    const result = await runIngestor({ ...options, signal: controller.signal })
     console.log(
       `[ingestor] ${result.success ? 'Completed' : 'Failed'}: ${result.filesProcessed} processed, ${result.filesFailed} failed, ${result.chunksDeduplicated} deduplicated`,
     )
     if (result.errors.length > 0) console.error('[ingestor] Errors:', result.errors)
-    process.exit(result.success ? 0 : 1)
+    if (!result.success) process.exitCode = 1
   } catch (error) {
     console.error('[ingestor] Fatal error:', error)
-    process.exit(1)
+    process.exitCode = 1
+  } finally {
+    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSignal)
   }
 }
 
-main()
+void main()

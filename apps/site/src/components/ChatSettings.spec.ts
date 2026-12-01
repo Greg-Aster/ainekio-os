@@ -7,6 +7,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { compile, parse } from 'svelte/compiler';
+import { writable } from 'svelte/store';
 
 const source = fs.readFileSync(new URL('./ChatSettings.svelte', import.meta.url), 'utf8');
 const scriptText = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
@@ -38,7 +39,10 @@ function fixture(respond: (call: Call) => Promise<Response> | Response = () => j
     snapshot: (expression: string) => JSON.parse(vm.runInContext(`JSON.stringify(${expression})`, context)) };
 }
 
-function renderState(values: Record<string, unknown>): string {
+function renderState(
+  values: Record<string, unknown>,
+  stores: { policy?: Record<string, unknown> | null; currentUser?: Record<string, unknown> | null } = {},
+): string {
   let component = source;
   const offset = source.indexOf(scriptText);
   const declarations = script.statements.filter(ts.isVariableStatement).flatMap(node => [...node.declarationList.declarations]);
@@ -51,7 +55,10 @@ function renderState(values: Record<string, unknown>): string {
   const code = ts.transpileModule(compile(component, { filename: 'ChatSettings.svelte', generate: 'server' }).js.code,
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
   const context = vm.createContext({ exports: {}, require: (id: string) => id === 'svelte' ? { onMount() {} }
-    : id === '../lib/client/api-config' ? { apiFetch() { throw new Error('Rendering must not fetch'); } } : componentRequire(id) });
+    : id === '../lib/client/api-config' ? { apiFetch() { throw new Error('Rendering must not fetch'); } }
+    : id === '../stores/security-policy' ? { policyStore: writable(stores.policy ?? null) }
+    : id === '../stores/navigation' ? { currentUserStore: writable(stores.currentUser ?? null) }
+    : componentRequire(id) });
   vm.runInContext(code, context);
   return componentRequire('svelte/server').render(context.exports.default).body;
 }
@@ -186,4 +193,85 @@ test('the rendered settings screen exposes only controls with current execution 
   assert.equal((html.match(/type="checkbox"/g) ?? []).length, 1);
   for (const label of ['Conversation Buffer Messages', 'Inner Buffer Messages', 'System Buffer Messages', 'Robot Buffer Messages', 'Unified Consciousness']) assert.match(html, new RegExp(label));
   for (const label of ['Context Influence', 'History Influence', 'Facet Influence', 'Temperature:', 'Memory Relevance', 'Max Context Size', 'Prioritize User Input']) assert.doesNotMatch(html, new RegExp(label));
+});
+
+test('overlapping saves keep saving active until all complete and ignore stale replies', async () => {
+  const replies: Array<(response: Response) => void> = [];
+  const userScope = { scope: 'user', hasUserOverride: true };
+  const f = fixture(call => call.method === 'GET' ? json({ settings: defaults, scope: globalScope })
+    : new Promise(resolve => replies.push(resolve)));
+  await f.mount();
+
+  f.run('settings.conversationBufferLimit = 45');
+  const first = f.run("saveSettings('conversationBufferLimit')");
+  f.run('settings.innerBufferLimit = 120');
+  const second = f.run("saveSettings('innerBufferLimit')");
+  assert.equal(f.snapshot('saving'), true);
+
+  // Newer save settles first with userScope
+  replies[1](json({ settings: { ...defaults, innerBufferLimit: 120 }, scope: userScope }));
+  await second;
+  assert.equal(f.snapshot('saving'), true, 'saving remains true while the earlier PUT is still in flight');
+  assert.deepEqual(f.snapshot('scope'), userScope);
+  assert.equal(f.snapshot('error'), '');
+
+  // Older stale PUT fails after newer save succeeded — must not overwrite scope or error
+  replies[0](new Response('<html>Bad Gateway</html>', { status: 502 }));
+  await first;
+  assert.equal(f.snapshot('saving'), false);
+  assert.deepEqual(f.snapshot('scope'), userScope, 'stale reply cannot overwrite newer scope');
+  assert.equal(f.snapshot('error'), '', 'stale failure cannot overwrite newer successful save');
+});
+
+test('preset race re-submits fields saved during in-flight POST so server and UI converge', async () => {
+  let finishPreset!: (response: Response) => void;
+  const f = fixture(call => call.method === 'POST'
+    ? new Promise(resolve => { finishPreset = resolve; })
+    : json({ settings: defaults, scope: globalScope }));
+  await f.mount();
+
+  const preset = f.run("applyPreset('immersive')");
+  f.run('settings.conversationBufferLimit = 45');
+  await f.run("saveSettings('conversationBufferLimit')");
+  finishPreset(json({
+    settings: { ...defaults, conversationBufferLimit: 200, innerBufferLimit: 150 },
+    scope: globalScope,
+  }));
+  await preset;
+
+  assert.equal(f.snapshot('settings.conversationBufferLimit'), 45);
+  assert.equal(f.snapshot('settings.innerBufferLimit'), 150);
+  // Final PUT re-submits conversationBufferLimit: 45 AFTER the POST settled
+  const lastCall = f.calls.at(-1);
+  assert.equal(lastCall?.method, 'PUT');
+  assert.deepEqual(lastCall?.body, { updates: { conversationBufferLimit: 45 } });
+});
+
+test('non-JSON HTTP errors produce status-based error messages instead of SyntaxError', async () => {
+  const f = fixture(call => call.method === 'GET'
+    ? json({ settings: defaults, scope: globalScope })
+    : new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+  await f.mount();
+  await f.run("saveSettings('conversationBufferLimit')");
+  assert.match(f.snapshot('error'), /Failed to save settings \(502\)/);
+  await f.run("applyPreset('focused')");
+  assert.match(f.snapshot('error'), /Failed to apply preset \(502\)/);
+});
+
+test('guest role renders read-only notice, disables controls, and blocks mutations', async () => {
+  const html = renderState(
+    { loading: false, settings: defaults, scope: globalScope },
+    { policy: { role: 'guest' } },
+  );
+  assert.match(html, /Guest sessions are read-only/);
+  assert.equal((html.match(/type="range"[^>]*disabled/g) ?? []).length, 4);
+  assert.match(html, /type="checkbox"[^>]*disabled/);
+  assert.equal((html.match(/class="preset-btn\b[^"]*"[^>]*disabled/g) ?? []).length, 4);
+
+  const f = fixture();
+  await f.mount();
+  f.run('isReadOnly = true');
+  await f.run("saveSettings('conversationBufferLimit')");
+  await f.run("applyPreset('focused')");
+  assert.deepEqual(f.calls.map(c => c.method), ['GET'], 'read-only guest cannot issue PUT/POST mutations');
 });

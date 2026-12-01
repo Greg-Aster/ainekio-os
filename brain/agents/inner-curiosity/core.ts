@@ -193,8 +193,9 @@ function completedNodeOutput(
   nodeType: string,
 ): Record<string, unknown> | null {
   const matches = [...graphState.nodes.values()].filter(node => node.definition?.type === nodeType)
+  if (matches.length === 0) return null
   if (matches.length !== 1) {
-    throw new Error(`Inner Curiosity graph requires exactly one ${nodeType} node; found ${matches.length}`)
+    throw new Error(`Inner Curiosity graph requires at most one ${nodeType} node; found ${matches.length}`)
   }
   const [match] = matches
   if (match.status === 'skipped') return null
@@ -258,6 +259,7 @@ export async function executeInnerCuriosityForUser(
       userId,
       username: resolvedUsername,
       curiosityMode: 'inner',
+      ttsSource: 'inner-curiosity',
       cognitiveMode: 'agent',
       recordPersonaMemory: true,
       allowMemoryWrites: true,

@@ -100,7 +100,13 @@ function validateRegistry(): void {
 
   const schemas = getAllSchemas();
   assert(schemas.length === nodes.length, `Expected one schema per node (${nodes.length}), got ${schemas.length}`);
-  assert(getNodeSchema('cot_stripper')?.id === 'thinking_stripper', 'cot_stripper alias did not resolve to thinking_stripper');
+  assert(getNodeSchema('thinking_stripper')?.id === 'thinking_stripper', 'thinking_stripper schema missing');
+  assert(getNodeSchema('cot_stripper') === undefined, 'retired cot_stripper alias must remain absent');
+  for (const node of nodes) {
+    for (const alias of node.aliases || []) {
+      assert(getNodeSchema(alias)?.id === node.id, `${alias} alias did not resolve to ${node.id}`);
+    }
+  }
   const strictDocs = process.argv.includes('--strict-docs');
   if (documentationIssues.length > 0) {
     if (strictDocs) throw new Error(`Node schema documentation gaps:\n${documentationIssues.join('\n')}`);

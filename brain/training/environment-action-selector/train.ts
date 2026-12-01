@@ -25,7 +25,10 @@ import {
 } from './generate-training-data.js'
 import { DEVELOPMENT_CASES, EVALUATION_CASES } from './generate-training-data.js'
 import type { Specialist } from './development-cases.js'
+import { buildTriageRecords, validateTriageRecords, type TriageTrainingRecord } from './triage-contract.js'
 import { runRemoteTraining } from '../personalization/lora-trainer.js'
+
+type TrainingSpecialist = Specialist | 'triage'
 
 const CONFIG_PATH = resolve(ACTION_SELECTOR_DIRECTORY, 'training-qwen3.5-0.8b.json')
 const TRAINER_PATH = resolve(REPOSITORY_ROOT, 'docker/runpod-trainer/train_unsloth.py')
@@ -35,7 +38,7 @@ const OUTPUT_ROOT = resolve(REPOSITORY_ROOT, 'out/environment-action-selector/tr
 interface TrainingOptions {
   outputPath: string
   baseModel?: string
-  specialist: Specialist
+  specialist: TrainingSpecialist
   folds: number[]
   finalFromPath?: string
   selectionReportPath?: string
@@ -46,6 +49,12 @@ interface TrainingOptions {
   remoteProfile?: string
   remoteMaxHourly?: number
   remoteMaxTotal?: number
+  epochsOverride?: number
+  loraRankOverride?: number
+  loraAlphaOverride?: number
+  learningRateOverride?: number
+  batchSizeOverride?: number
+  gradAccumOverride?: number
 }
 
 interface TrainingConfig {
@@ -97,7 +106,7 @@ function parseOptions(arguments_: string[]): TrainingOptions {
     const argument = arguments_[index]
     const value = arguments_[index + 1]
     if (argument === '--') continue
-    if (argument === '--specialist' && (value === 'intent' || value === 'task')) {
+    if (argument === '--specialist' && (value === 'intent' || value === 'task' || value === 'triage')) {
       options.specialist = value
       index += 1
     } else if (argument === '--base-model' && ['unsloth/Qwen3.5-0.8B', 'unsloth/Qwen3.5-2B', 'unsloth/Qwen3.5-9B'].includes(value)) {
@@ -107,6 +116,24 @@ function parseOptions(arguments_: string[]): TrainingOptions {
       options.dryRun = true
     } else if (argument === '--prompt-distill') {
       options.promptDistill = true
+    } else if (argument === '--epochs' && value) {
+      options.epochsOverride = Number.parseInt(value, 10)
+      index += 1
+    } else if (argument === '--lora-rank' && value) {
+      options.loraRankOverride = Number.parseInt(value, 10)
+      index += 1
+    } else if (argument === '--lora-alpha' && value) {
+      options.loraAlphaOverride = Number.parseInt(value, 10)
+      index += 1
+    } else if (argument === '--learning-rate' && value) {
+      options.learningRateOverride = Number(value)
+      index += 1
+    } else if (argument === '--batch-size' && value) {
+      options.batchSizeOverride = Number.parseInt(value, 10)
+      index += 1
+    } else if (argument === '--grad-accum' && value) {
+      options.gradAccumOverride = Number.parseInt(value, 10)
+      index += 1
     } else if (argument === '--output' && value) {
       options.outputPath = resolve(value)
       index += 1
@@ -443,7 +470,7 @@ async function trainFinalAdapter(
 async function trainWithSelectedSettings(
   options: TrainingOptions,
   config: TrainingConfig,
-  records: ActionSelectorTrainingRecord[],
+  records: Array<ActionSelectorTrainingRecord | TriageTrainingRecord>,
   priorHeldOutDigest: string,
 ): Promise<void> {
   const sourceRoot = options.reuseSettingsFromPath!
@@ -453,7 +480,7 @@ async function trainWithSelectedSettings(
   const [previousConfig, provenance] = await Promise.all([
     readJson<TrainingConfig>(resolve(sourceRoot, 'training-config.json')),
     readJson<{
-      owner: string; mode: string; specialist: Specialist; baseModel: string;
+      owner: string; mode: string; specialist: TrainingSpecialist; baseModel: string;
       epochs: number; archivedDatasetDigest?: string; developmentDatasetDigest?: string; priorHeldOutUsed: boolean;
       selectionEvidence?: { path: string; digest: string; checkpointPolicy?: DevelopmentSelectionReport['checkpointPolicy']; [key: string]: unknown };
       settingsSource?: { path: string; baseModel: string; configDigest: string; provenanceDigest: string; datasetDigest: string;
@@ -463,17 +490,19 @@ async function trainWithSelectedSettings(
   const isFinal = provenance.mode === 'final-development-training'
   const isReused = provenance.mode === 'reused-development-settings-training'
   const selectionEvidence = isFinal ? provenance.selectionEvidence : provenance.settingsSource?.selectionEvidence
+  const compatibleSpecialist = provenance.specialist === options.specialist
+    || (options.specialist === 'triage' && provenance.specialist === 'intent')
   if (provenance.owner !== config.owner || (!isFinal && !isReused) || !selectionEvidence?.digest
-    || provenance.specialist !== options.specialist || !['unsloth/Qwen3.5-0.8B', 'unsloth/Qwen3.5-2B', 'unsloth/Qwen3.5-9B'].includes(provenance.baseModel)
+    || !compatibleSpecialist || !['unsloth/Qwen3.5-0.8B', 'unsloth/Qwen3.5-2B', 'unsloth/Qwen3.5-9B'].includes(provenance.baseModel)
     || provenance.priorHeldOutUsed !== false || previousConfig.base_model !== provenance.baseModel
-    || previousConfig.specialist !== options.specialist || previousConfig.require_exact_messages !== true
+    || previousConfig.specialist !== provenance.specialist || previousConfig.require_exact_messages !== true
     || previousConfig.train_on_responses_only !== true || previousConfig.num_train_epochs !== provenance.epochs) {
     throw new Error('Selected settings require a matching development-selected final training run')
   }
   if (isFinal) {
     const report = await readJson<DevelopmentSelectionReport>(resolve(REPOSITORY_ROOT, selectionEvidence.path))
     if (sha256(report) !== selectionEvidence.digest || report.owner !== config.owner
-      || report.specialist !== options.specialist || report.split !== 'development-cross-validation'
+      || report.specialist !== provenance.specialist || report.split !== 'development-cross-validation'
       || report.priorHeldOutUsed !== false || selectedEpochCount(report.checkpointPolicy) !== provenance.epochs) {
       throw new Error('Archived settings selection evidence does not match its development report')
     }
@@ -482,11 +511,24 @@ async function trainWithSelectedSettings(
   }
   const sourceDatasetDigest = provenance.archivedDatasetDigest ?? provenance.developmentDatasetDigest
   // Sequence capacity belongs to the current complete messages, never to an earlier run.
-  const recipe: TrainingConfig = { ...previousConfig, base_model: config.base_model }
+  const epochs = options.epochsOverride ?? provenance.epochs
+  const recipe: TrainingConfig = {
+    ...previousConfig,
+    base_model: config.base_model,
+    specialist: options.specialist,
+    generation_max_new_tokens: config.generation_max_new_tokens,
+    num_train_epochs: epochs,
+    save_total_limit: Math.min(epochs, 2),
+    ...(options.loraRankOverride ? { lora_rank: options.loraRankOverride } : {}),
+    ...(options.loraAlphaOverride ? { lora_alpha: options.loraAlphaOverride } : {}),
+    ...(options.learningRateOverride ? { learning_rate: options.learningRateOverride } : {}),
+    ...(options.batchSizeOverride ? { per_device_train_batch_size: options.batchSizeOverride } : {}),
+    ...(options.gradAccumOverride ? { gradient_accumulation_steps: options.gradAccumOverride } : {}),
+  }
   delete recipe.max_seq_length
   if (previousConfig.base_model !== config.base_model) delete recipe.base_model_revision
   const finalRoot = resolve(options.outputPath, 'final')
-  console.log(`Reused settings: ${sourceRoot}; ${provenance.epochs} epochs on ${records.length} current development records`)
+  console.log(`Reused settings: ${sourceRoot}; ${epochs} epochs on ${records.length} current development records`)
   console.log(`Recipe source base: ${provenance.baseModel}; fit target base: ${config.base_model}. Source selection evidence does not qualify a different target base.`)
   console.log(`Settings-selection dataset: ${sourceDatasetDigest}; current dataset: ${sha256(records)}`)
   if (options.dryRun) return
@@ -498,7 +540,7 @@ async function trainWithSelectedSettings(
     writeFile(configPath, `${JSON.stringify(recipe, null, 2)}\n`),
     writeFile(resolve(finalRoot, 'run-provenance.json'), `${JSON.stringify({
       version: 1, owner: config.owner, mode: 'reused-development-settings-training',
-      specialist: options.specialist, baseModel: config.base_model, epochs: provenance.epochs,
+      specialist: options.specialist, baseModel: config.base_model, epochs,
       trainingRecords: records.length, validationRecords: 0,
       developmentDatasetDigest: sha256(records), priorHeldOutDigest, priorHeldOutUsed: false,
       settingsSource: provenance.settingsSource ?? { path: sourceRoot, baseModel: provenance.baseModel, configDigest: sha256(previousConfig), provenanceDigest: sha256(provenance),
@@ -515,7 +557,7 @@ export async function main(arguments_: string[] = process.argv.slice(2)): Promis
   }
   await Promise.all([access(PYTHON_PATH), access(TRAINER_PATH), access(CONFIG_PATH)])
   const config = { ...await readJson<TrainingConfig>(CONFIG_PATH), ...(options.baseModel ? { base_model: options.baseModel } : {}), specialist: options.specialist,
-    generation_max_new_tokens: options.specialist === 'task' ? 768 : 384,
+    generation_max_new_tokens: options.specialist === 'task' ? 768 : options.specialist === 'triage' ? 128 : 384,
   } as TrainingConfig
   if (
     config.owner !== 'environment-action-selector'
@@ -535,11 +577,28 @@ export async function main(arguments_: string[] = process.argv.slice(2)): Promis
   }
 
   const { lock: priorLock, receipt: priorReceipt } = await loadPriorEvaluationEvidence()
-  let allRecords: ActionSelectorTrainingRecord[]
-  if (options.promptDistill) {
-    allRecords = await buildDevelopmentRecords(DEVELOPMENT_CASES, { promptDistill: true })
-    const errors = validateDevelopmentRecords(allRecords, undefined, priorLock.caseIds)
+  let allRecords: Array<ActionSelectorTrainingRecord | TriageTrainingRecord>
+  if (options.specialist === 'triage') {
+    const triageRecords = await buildTriageRecords(DEVELOPMENT_CASES, { promptDistill: options.promptDistill })
+    const errors = validateTriageRecords(triageRecords, DEVELOPMENT_CASES, priorLock.caseIds)
+    if (errors.length > 0) throw new Error(`Triage development records are invalid:\n- ${errors.join('\n- ')}`)
+    allRecords = triageRecords
+    if (!options.dryRun) {
+      await mkdir(options.outputPath, { recursive: true })
+      const [evalRecords, regRecords] = await Promise.all([
+        buildTriageRecords(EVALUATION_CASES, { promptDistill: options.promptDistill }),
+        buildTriageRecords(REGRESSION_CASES, { promptDistill: options.promptDistill }),
+      ])
+      await Promise.all([
+        writeFile(resolve(options.outputPath, 'distilled-evaluation.jsonl'), `${evalRecords.map(r => JSON.stringify(r)).join('\n')}\n`),
+        writeFile(resolve(options.outputPath, 'distilled-regression.jsonl'), `${regRecords.map(r => JSON.stringify(r)).join('\n')}\n`),
+      ])
+    }
+  } else if (options.promptDistill) {
+    const devRecords = await buildDevelopmentRecords(DEVELOPMENT_CASES, { promptDistill: true })
+    const errors = validateDevelopmentRecords(devRecords, undefined, priorLock.caseIds)
     if (errors.length > 0) throw new Error(`Prompt-distilled development records are invalid:\n- ${errors.join('\n- ')}`)
+    allRecords = devRecords
     if (!options.dryRun) {
       await mkdir(options.outputPath, { recursive: true })
       const [evalRecords, regRecords] = await Promise.all([
@@ -553,17 +612,17 @@ export async function main(arguments_: string[] = process.argv.slice(2)): Promis
     }
   } else {
     const expectedRecords = await buildDevelopmentRecords()
-    allRecords = (await readFile(DEVELOPMENT_RECORDS_PATH, 'utf8'))
+    const devRecords = (await readFile(DEVELOPMENT_RECORDS_PATH, 'utf8'))
       .trim()
       .split('\n')
       .map(line => JSON.parse(line)) as ActionSelectorTrainingRecord[]
-    const errors = validateDevelopmentRecords(allRecords, undefined, priorLock.caseIds)
+    const errors = validateDevelopmentRecords(devRecords, undefined, priorLock.caseIds)
     if (errors.length > 0) throw new Error(`Development records are invalid:\n- ${errors.join('\n- ')}`)
-    if (sha256(allRecords) !== sha256(expectedRecords)) {
+    if (sha256(devRecords) !== sha256(expectedRecords)) {
       throw new Error('Development records drifted from the reviewed source cases or Core prompt builder')
     }
     const manifest = await readJson<Record<string, unknown>>(DEVELOPMENT_MANIFEST_PATH)
-    const expectedManifest = await buildDevelopmentManifest(allRecords)
+    const expectedManifest = await buildDevelopmentManifest(devRecords)
     if (sha256(manifest) !== sha256(expectedManifest)) {
       throw new Error('Development manifest drifted; regenerate before training')
     }
@@ -574,6 +633,7 @@ export async function main(arguments_: string[] = process.argv.slice(2)): Promis
     ) {
       throw new Error('Retired one-shot evaluation provenance is invalid')
     }
+    allRecords = devRecords
   }
 
   const checkedInRecords = allRecords.filter(record => record.metadata.specialist === options.specialist)

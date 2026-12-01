@@ -238,8 +238,11 @@ function mutateSessions<T>(mutate: (store: SessionStore) => T): T {
     const before = JSON.stringify(store);
     const selectedBefore = store.runtime?.sessionId;
     const result = mutate(store);
-    if (store.runtime?.sessionId && !store.sessions.some(session => session.id === store.runtime!.sessionId
-      && isSessionActive(session))) {
+    const nowMs = Date.now();
+    // Opportunistically prune expired guest sessions on write so abandoned guest cookies
+    // do not accumulate indefinitely in the single-document session store.
+    store.sessions = store.sessions.filter(session => isSessionActive(session, nowMs));
+    if (store.runtime?.sessionId && !store.sessions.some(session => session.id === store.runtime!.sessionId)) {
       delete store.runtime.sessionId;
       store.runtime.selectionRevision = (store.runtime.selectionRevision ?? 0) + 1;
     }
@@ -453,15 +456,36 @@ export function deleteUserSessions(userId: string): number {
 }
 
 /**
- * Update session (save changes to metadata, etc.)
+ * Update session (merges metadata while honoring explicitly supplied fields)
  */
 export function updateSession(session: Session): void {
   mutateSessions(store => {
     const index = store.sessions.findIndex((s) => s.id === session.id);
 
     if (index !== -1) {
-      store.sessions[index] = session;
+      const current = store.sessions[index];
+      store.sessions[index] = {
+        ...current,
+        ...session,
+        metadata: { ...current.metadata, ...session.metadata },
+      };
     }
+  });
+}
+
+/**
+ * Atomically merge metadata fields into an existing session inside a write transaction.
+ */
+export function updateSessionMetadata(
+  sessionId: string,
+  patch: Record<string, unknown>
+): boolean {
+  if (!sessionId || typeof sessionId !== 'string') return false;
+  return mutateSessions(store => {
+    const session = store.sessions.find((s) => s.id === sessionId);
+    if (!session) return false;
+    session.metadata = { ...session.metadata, ...patch };
+    return true;
   });
 }
 

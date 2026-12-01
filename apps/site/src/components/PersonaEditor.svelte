@@ -1,6 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { readable, type Readable } from 'svelte/store';
   import { apiFetch } from '../lib/client/api-config';
+  import { policyStore } from '../stores/security-policy';
+  import { currentUserStore } from '../stores/navigation';
+
+  type PersonaProject = { name: string; status: string; summary?: string };
 
   type PersonaCore = {
     $schema?: string;
@@ -59,7 +64,7 @@
     };
     context?: {
       domains: string[];
-      projects: Array<{ name: string; status: string; summary?: string }>;
+      projects: PersonaProject[];
       currentFocus: string[];
     };
     notes?: string;
@@ -84,6 +89,20 @@
     facets: Record<string, Facet>;
   };
 
+  function optionalStore<T>(store: Readable<T> | undefined): Readable<T | null> {
+    return store ?? (typeof readable === 'function' ? readable(null) : { subscribe: () => () => {} });
+  }
+
+  const safePolicyStore = optionalStore(typeof policyStore !== 'undefined' ? policyStore : undefined);
+  const safeCurrentUserStore = optionalStore(typeof currentUserStore !== 'undefined' ? currentUserStore : undefined);
+
+  let isReadOnly = false;
+  $: {
+    const role = (typeof $safePolicyStore !== 'undefined' ? $safePolicyStore?.role : undefined)
+      ?? (typeof $safeCurrentUserStore !== 'undefined' ? $safeCurrentUserStore?.role : undefined);
+    isReadOnly = role === 'guest' || role === 'anonymous';
+  }
+
   let editorTab: 'core' | 'facets' | 'insights' | 'archives' = 'core';
   let coreTab: 'identity' | 'personality' | 'values' | 'goals' | 'context' | 'advanced' = 'identity';
 
@@ -91,9 +110,24 @@
   let facetsConfig: FacetsConfig | null = null;
 
   let loading = false;
+  let reloadingFacets = false;
+  let loadingArchiveView = false;
   let saving = false;
   let error: string | null = null;
   let success: string | null = null;
+  let mounted = true;
+
+  let coreRead: AbortController | undefined;
+  let coreReadSeq = 0;
+  let facetsRead: AbortController | undefined;
+  let facetsReadSeq = 0;
+  let insightsRead: AbortController | undefined;
+  let insightsReadSeq = 0;
+  let archivesRead: AbortController | undefined;
+  let archivesReadSeq = 0;
+  let archiveViewRead: AbortController | undefined;
+  let archiveViewSeq = 0;
+  let successTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Archive management state
   type Archive = {
@@ -135,32 +169,192 @@
     update: { icon: '↻', background: 'bg-amber-500', text: 'text-amber-500' },
   };
 
+  function normalizeProjectEntry(project: unknown): PersonaProject {
+    if (typeof project === 'string') {
+      return { name: project, status: 'active', summary: '' };
+    }
+    if (project && typeof project === 'object') {
+      const entry = project as Record<string, any>;
+      return {
+        ...entry,
+        name: typeof entry.name === 'string' ? entry.name : '',
+        status: typeof entry.status === 'string' ? entry.status : 'active',
+        summary: typeof entry.summary === 'string' ? entry.summary : '',
+      };
+    }
+    return { name: '', status: 'active', summary: '' };
+  }
+
+  function normalizePersonaCore(raw: any): PersonaCore {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const identity = source.identity && typeof source.identity === 'object' ? source.identity : {};
+    const personality = source.personality && typeof source.personality === 'object' ? source.personality : {};
+    const communicationStyle = personality.communicationStyle && typeof personality.communicationStyle === 'object'
+      ? personality.communicationStyle
+      : {};
+    const values = source.values && typeof source.values === 'object' ? source.values : {};
+    const context = source.context && typeof source.context === 'object'
+      ? {
+          ...source.context,
+          domains: Array.isArray(source.context.domains) ? source.context.domains : [],
+          projects: Array.isArray(source.context.projects)
+            ? source.context.projects.map(normalizeProjectEntry)
+            : [],
+          currentFocus: Array.isArray(source.context.currentFocus) ? source.context.currentFocus : [],
+        }
+      : source.context;
+
+    return {
+      ...source,
+      identity: {
+        name: '',
+        role: '',
+        purpose: '',
+        humanName: '',
+        email: '',
+        icon: '',
+        ...identity,
+        aliases: Array.isArray(identity.aliases) ? identity.aliases : [],
+      },
+      personality: {
+        narrativeStyle: '',
+        ...personality,
+        communicationStyle: {
+          humor: '',
+          formality: '',
+          verbosity: '',
+          vocabularyLevel: '',
+          preferredPronouns: '',
+          ...communicationStyle,
+          tone: Array.isArray(communicationStyle.tone) ? communicationStyle.tone : [],
+        },
+      },
+      values: {
+        ...values,
+        boundaries: Array.isArray(values.boundaries) ? values.boundaries : [],
+      },
+      ...(context !== undefined ? { context } : {}),
+    };
+  }
+
+  function normalizeFacetsConfig(raw: any): FacetsConfig {
+    const source = raw && typeof raw === 'object' ? raw : { activeFacet: 'default', description: '', facets: {} };
+    const rawFacets = source.facets && typeof source.facets === 'object' ? source.facets : {};
+    const facets: Record<string, Facet> = {};
+    for (const [id, value] of Object.entries(rawFacets)) {
+      const facet = value && typeof value === 'object' ? (value as Record<string, any>) : {};
+      facets[id] = {
+        name: '',
+        description: '',
+        color: 'blue',
+        enabled: true,
+        ...facet,
+        personaFile: id === 'inactive'
+          ? null
+          : (typeof facet.personaFile === 'string' ? facet.personaFile : null),
+        usageHints: Array.isArray(facet.usageHints) ? facet.usageHints : [],
+      };
+    }
+    return {
+      ...source,
+      activeFacet: typeof source.activeFacet === 'string' ? source.activeFacet : 'default',
+      description: typeof source.description === 'string' ? source.description : '',
+      facets,
+    };
+  }
+
+  function clearSuccessTimer() {
+    if (successTimer !== null) {
+      clearTimeout(successTimer);
+      successTimer = null;
+    }
+  }
+
+  function showSuccessMessage(message: string, durationMs = 3000) {
+    clearSuccessTimer();
+    success = message;
+    successTimer = setTimeout(() => {
+      successTimer = null;
+      if (mounted) success = null;
+    }, durationMs);
+  }
+
+  function cleanup() {
+    mounted = false;
+    coreRead?.abort();
+    coreRead = undefined;
+    facetsRead?.abort();
+    facetsRead = undefined;
+    insightsRead?.abort();
+    insightsRead = undefined;
+    archivesRead?.abort();
+    archivesRead = undefined;
+    archiveViewRead?.abort();
+    archiveViewRead = undefined;
+    clearSuccessTimer();
+  }
+
   onMount(() => {
-    loadPersonaData();
+    mounted = true;
+    void loadPersonaData();
+    return cleanup;
   });
 
+  if (typeof onDestroy === 'function') {
+    onDestroy(cleanup);
+  }
+
+  $: if (personaCore && (
+    !personaCore.identity
+    || !Array.isArray(personaCore.identity.aliases)
+    || !personaCore.personality?.communicationStyle
+    || !Array.isArray(personaCore.personality.communicationStyle.tone)
+    || !personaCore.values
+    || !Array.isArray(personaCore.values.boundaries)
+    || personaCore.context?.projects?.some((project: unknown) => typeof project === 'string')
+  )) {
+    personaCore = normalizePersonaCore(personaCore);
+  }
+
+  async function readJson(res: Response): Promise<Record<string, any>> {
+    try {
+      const parsed = await res.json();
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
   async function loadPersonaData() {
+    coreRead?.abort();
+    const current = new AbortController();
+    coreRead = current;
+    const seq = ++coreReadSeq;
     loading = true;
     error = null;
     try {
-      const coreRes = await apiFetch('/api/persona-core-manage');
-      const coreData = await coreRes.json();
-      if (!coreRes.ok || !coreData.success) throw new Error(coreData.error || 'Failed to load persona core');
-      personaCore = coreData.persona;
+      const coreRes = await apiFetch('/api/persona-core-manage', { signal: current.signal });
+      const coreData = await readJson(coreRes);
+      if (!mounted || current.signal.aborted || seq !== coreReadSeq) return;
+      if (!coreRes.ok || !coreData.success) throw new Error(coreData.error || `Failed to load persona core (${coreRes.status})`);
+      personaCore = normalizePersonaCore(coreData.persona);
 
-      if (!facetsConfig) await reloadFacets();
+      if (!facetsConfig && mounted && seq === coreReadSeq) await reloadFacets();
     } catch (e) {
+      if (!mounted || current.signal.aborted || seq !== coreReadSeq) return;
       console.error('Failed to load persona data:', e);
       error = (e as Error).message;
     } finally {
-      loading = false;
+      if (coreRead === current) coreRead = undefined;
+      if (mounted && seq === coreReadSeq) loading = false;
     }
   }
 
   async function savePersonaCore() {
-    if (!personaCore) return;
+    if (!personaCore || isReadOnly || saving || !mounted) return;
     saving = true;
     error = null;
+    clearSuccessTimer();
     success = null;
     try {
       const res = await apiFetch('/api/persona-core-manage', {
@@ -168,113 +362,130 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ persona: personaCore }),
       });
-      const data = await res.json();
-      if (!data.success) throw new Error(data.error || 'Failed to save persona core');
-      success = 'Persona core saved successfully!';
-      setTimeout(() => { success = null; }, 3000);
+      const data = await readJson(res);
+      if (!mounted) return;
+      if (!res.ok || !data.success) throw new Error(data.error || `Failed to save persona core (${res.status})`);
+      showSuccessMessage('Persona core saved successfully!', 3000);
     } catch (e) {
+      if (!mounted) return;
       console.error('Failed to save persona core:', e);
       error = (e as Error).message;
     } finally {
-      saving = false;
+      if (mounted) saving = false;
     }
   }
 
   async function reloadFacets() {
-    loading = true;
+    facetsRead?.abort();
+    const current = new AbortController();
+    facetsRead = current;
+    const seq = ++facetsReadSeq;
+    reloadingFacets = true;
     error = null;
     try {
-      const facetsRes = await apiFetch('/api/persona-facets-manage');
-      const facetsData = await facetsRes.json();
-      if (!facetsRes.ok || !facetsData.success) throw new Error(facetsData.error || 'Failed to load facets');
-      facetsConfig = facetsData.facets;
+      const facetsRes = await apiFetch('/api/persona-facets-manage', { signal: current.signal });
+      const facetsData = await readJson(facetsRes);
+      if (!mounted || current.signal.aborted || seq !== facetsReadSeq) return;
+      if (!facetsRes.ok || !facetsData.success) throw new Error(facetsData.error || `Failed to load facets (${facetsRes.status})`);
+      facetsConfig = normalizeFacetsConfig(facetsData.facets);
     } catch (e) {
+      if (!mounted || current.signal.aborted || seq !== facetsReadSeq) return;
       console.error('Failed to reload persona facets:', e);
       error = (e as Error).message;
     } finally {
-      loading = false;
+      if (facetsRead === current) facetsRead = undefined;
+      if (mounted && seq === facetsReadSeq) reloadingFacets = false;
     }
   }
 
   async function saveFacets() {
-    if (!facetsConfig) return;
+    if (!facetsConfig || isReadOnly || saving || !mounted) return;
     saving = true;
     error = null;
+    clearSuccessTimer();
     success = null;
+    const sanitizedFacets = normalizeFacetsConfig(facetsConfig);
+    facetsConfig = sanitizedFacets;
     try {
       const res = await apiFetch('/api/persona-facets-manage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ facets: facetsConfig }),
+        body: JSON.stringify({ facets: sanitizedFacets }),
       });
-      const data = await res.json();
-      if (!data.success) throw new Error(data.error || 'Failed to save facets');
-      success = 'Facets saved successfully!';
-      setTimeout(() => { success = null; }, 3000);
+      const data = await readJson(res);
+      if (!mounted) return;
+      if (!res.ok || !data.success) throw new Error(data.error || `Failed to save facets (${res.status})`);
+      showSuccessMessage('Facets saved successfully!', 3000);
     } catch (e) {
+      if (!mounted) return;
       console.error('Failed to save facets:', e);
       error = (e as Error).message;
     } finally {
-      saving = false;
+      if (mounted) saving = false;
     }
   }
 
   function addCoreValue() {
-    if (!personaCore) return;
+    if (!personaCore || isReadOnly) return;
+    if (!personaCore.values) personaCore.values = { core: [], boundaries: [] };
     if (!personaCore.values.core) personaCore.values.core = [];
     personaCore.values.core.push({ value: '', description: '', priority: personaCore.values.core.length + 1 });
     personaCore = personaCore;
   }
 
   function removeCoreValue(index: number) {
-    if (!personaCore || !personaCore.values.core) return;
+    if (!personaCore || !personaCore.values?.core || isReadOnly) return;
     personaCore.values.core.splice(index, 1);
     personaCore = personaCore;
   }
 
   function addDecisionHeuristic() {
-    if (!personaCore) return;
+    if (!personaCore || isReadOnly) return;
     if (!personaCore.decisionHeuristics) personaCore.decisionHeuristics = [];
     personaCore.decisionHeuristics.push({ signal: '', response: '', evidence: '' });
     personaCore = personaCore;
   }
 
   function removeDecisionHeuristic(index: number) {
-    if (!personaCore || !personaCore.decisionHeuristics) return;
+    if (!personaCore || !personaCore.decisionHeuristics || isReadOnly) return;
     personaCore.decisionHeuristics.splice(index, 1);
     personaCore = personaCore;
   }
 
   function addGoal(type: 'shortTerm' | 'midTerm' | 'longTerm') {
-    if (!personaCore) return;
+    if (!personaCore || isReadOnly) return;
     if (!personaCore.goals) {
       personaCore.goals = { shortTerm: [], midTerm: [], longTerm: [] };
+    }
+    if (!Array.isArray(personaCore.goals[type])) {
+      personaCore.goals[type] = [];
     }
     personaCore.goals[type].push({ goal: '', status: 'pending', notes: '' });
     personaCore = personaCore;
   }
 
   function removeGoal(type: 'shortTerm' | 'midTerm' | 'longTerm', index: number) {
-    if (!personaCore || !personaCore.goals) return;
+    if (!personaCore || !personaCore.goals?.[type] || isReadOnly) return;
     personaCore.goals[type].splice(index, 1);
     personaCore = personaCore;
   }
 
   function addProject() {
-    if (!personaCore) return;
+    if (!personaCore || isReadOnly) return;
     if (!personaCore.context) personaCore.context = { domains: [], projects: [], currentFocus: [] };
+    if (!Array.isArray(personaCore.context.projects)) personaCore.context.projects = [];
     personaCore.context.projects.push({ name: '', status: 'active', summary: '' });
     personaCore = personaCore;
   }
 
   function removeProject(index: number) {
-    if (!personaCore || !personaCore.context) return;
+    if (!personaCore || !personaCore.context?.projects || isReadOnly) return;
     personaCore.context.projects.splice(index, 1);
     personaCore = personaCore;
   }
 
   function addFacet() {
-    if (!facetsConfig) return;
+    if (!facetsConfig || isReadOnly) return;
     const facetId = `facet_${Date.now()}`;
     facetsConfig.facets[facetId] = {
       name: 'New Facet',
@@ -288,7 +499,7 @@
   }
 
   function removeFacet(facetId: string) {
-    if (!facetsConfig) return;
+    if (!facetsConfig || isReadOnly) return;
     if (facetId === 'default') {
       alert('Cannot remove the default facet');
       return;
@@ -301,23 +512,35 @@
   }
 
   async function loadInsights() {
+    insightsRead?.abort();
+    const current = new AbortController();
+    insightsRead = current;
+    const seq = ++insightsReadSeq;
     loadingInsights = true;
     error = null;
     try {
-      const res = await apiFetch('/api/persona-insights');
+      const res = await apiFetch('/api/persona-insights', { signal: current.signal });
+      const text = await res.text();
+      if (!mounted || current.signal.aborted || seq !== insightsReadSeq) return;
       if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`HTTP ${res.status}: ${text}`);
+        let message = `HTTP ${res.status}: ${text}`;
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed?.error) message = parsed.error;
+        } catch {}
+        throw new Error(message);
       }
-      const data = await res.json();
+      const data = text ? JSON.parse(text) : { version: '2.0.0', lastUpdated: null, entries: [] };
       insights = data;
       insightsLoaded = true;
     } catch (e) {
+      if (!mounted || current.signal.aborted || seq !== insightsReadSeq) return;
       console.error('[PersonaEditor] Failed to load insights:', e);
       error = (e as Error).message;
       insightsLoaded = true;
     } finally {
-      loadingInsights = false;
+      if (insightsRead === current) insightsRead = undefined;
+      if (mounted && seq === insightsReadSeq) loadingInsights = false;
     }
   }
 
@@ -333,54 +556,76 @@
   }
 
   async function loadArchives() {
+    archivesRead?.abort();
+    const current = new AbortController();
+    archivesRead = current;
+    const seq = ++archivesReadSeq;
     loadingArchives = true;
     error = null;
     try {
-      const res = await apiFetch('/api/persona-archives');
+      const res = await apiFetch('/api/persona-archives', { signal: current.signal });
+      const text = await res.text();
+      if (!mounted || current.signal.aborted || seq !== archivesReadSeq) return;
       if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`HTTP ${res.status}: ${text}`);
+        let message = `HTTP ${res.status}: ${text}`;
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed?.error) message = parsed.error;
+        } catch {}
+        throw new Error(message);
       }
-      const data = await res.json();
+      const data = text ? JSON.parse(text) : {};
       if (!data.success) throw new Error(data.error || 'Failed to load archives');
-      archives = data.archives;
+      archives = Array.isArray(data.archives) ? data.archives : [];
       archivesLoaded = true;
     } catch (e) {
+      if (!mounted || current.signal.aborted || seq !== archivesReadSeq) return;
       console.error('[PersonaEditor] Failed to load archives:', e);
       error = (e as Error).message;
       archivesLoaded = true;
     } finally {
-      loadingArchives = false;
+      if (archivesRead === current) archivesRead = undefined;
+      if (mounted && seq === archivesReadSeq) loadingArchives = false;
     }
   }
 
   async function viewArchive(filename: string) {
-    loading = true;
+    archiveViewRead?.abort();
+    const current = new AbortController();
+    archiveViewRead = current;
+    const seq = ++archiveViewSeq;
+    loadingArchiveView = true;
     error = null;
     try {
       const res = await apiFetch('/api/persona-archives', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'view', filename }),
+        signal: current.signal,
       });
-      const data = await res.json();
-      if (!data.success) throw new Error(data.error || 'Failed to view archive');
+      const data = await readJson(res);
+      if (!mounted || current.signal.aborted || seq !== archiveViewSeq) return;
+      if (!res.ok || !data.success) throw new Error(data.error || `Failed to view archive (${res.status})`);
       selectedArchive = data.persona;
     } catch (e) {
+      if (!mounted || current.signal.aborted || seq !== archiveViewSeq) return;
       console.error('Failed to view archive:', e);
       error = (e as Error).message;
     } finally {
-      loading = false;
+      if (archiveViewRead === current) archiveViewRead = undefined;
+      if (mounted && seq === archiveViewSeq) loadingArchiveView = false;
     }
   }
 
   async function restoreArchive(filename: string) {
+    if (isReadOnly || saving || !mounted) return;
     if (!confirm(`Are you sure you want to restore this archive? Your current persona will be backed up first.`)) {
       return;
     }
 
     saving = true;
     error = null;
+    clearSuccessTimer();
     success = null;
     try {
       const res = await apiFetch('/api/persona-archives', {
@@ -388,27 +633,35 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'restore', filename }),
       });
-      const data = await res.json();
-      if (!data.success) throw new Error(data.error || 'Failed to restore archive');
-      success = `Persona restored successfully! Current version backed up as ${data.backupFile}`;
+      const data = await readJson(res);
+      if (!mounted) return;
+      if (!res.ok || !data.success) throw new Error(data.error || `Failed to restore archive (${res.status})`);
+      showSuccessMessage(
+        data.backupFile
+          ? `Persona restored successfully! Current version backed up as ${data.backupFile}`
+          : 'Persona restored successfully!',
+        5000,
+      );
       await loadPersonaData();
-      await loadArchives();
-      setTimeout(() => { success = null; }, 5000);
+      if (mounted) await loadArchives();
     } catch (e) {
+      if (!mounted) return;
       console.error('Failed to restore archive:', e);
       error = (e as Error).message;
     } finally {
-      saving = false;
+      if (mounted) saving = false;
     }
   }
 
   async function deleteArchive(filename: string) {
+    if (isReadOnly || saving || !mounted) return;
     if (!confirm(`Are you sure you want to delete this archive? This cannot be undone.`)) {
       return;
     }
 
     saving = true;
     error = null;
+    clearSuccessTimer();
     success = null;
     try {
       const res = await apiFetch('/api/persona-archives', {
@@ -416,16 +669,17 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'delete', filename }),
       });
-      const data = await res.json();
-      if (!data.success) throw new Error(data.error || 'Failed to delete archive');
-      success = 'Archive deleted successfully!';
+      const data = await readJson(res);
+      if (!mounted) return;
+      if (!res.ok || !data.success) throw new Error(data.error || `Failed to delete archive (${res.status})`);
+      showSuccessMessage('Archive deleted successfully!', 3000);
       await loadArchives();
-      setTimeout(() => { success = null; }, 3000);
     } catch (e) {
+      if (!mounted) return;
       console.error('Failed to delete archive:', e);
       error = (e as Error).message;
     } finally {
-      saving = false;
+      if (mounted) saving = false;
     }
   }
 
@@ -491,6 +745,11 @@
         </button>
       </div>
 
+      {#if isReadOnly}
+        <div class="mb-2 p-3 bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 rounded-lg text-sm" role="status">
+          Guest sessions are read-only. Persona settings cannot be modified.
+        </div>
+      {/if}
       {#if success}
         <div class="p-3 bg-green-100 dark:bg-green-900 text-green-800 dark:text-green-300 rounded-lg font-medium">{success}</div>
       {/if}
@@ -514,6 +773,7 @@
         </div>
 
         <div class="max-w-4xl">
+          <fieldset disabled={isReadOnly} class="border-0 m-0 p-0 min-w-0">
           {#if coreTab === 'identity'}
             <section class="mb-8 p-6 bg-gray-50 dark:bg-gray-800 rounded-lg">
               <h3 class="m-0 mb-4 text-lg font-semibold">Identity</h3>
@@ -545,7 +805,8 @@
               </label>
               <label class="flex flex-col gap-1.5 mt-4">
                 <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Aliases (one per line)</span>
-                <textarea rows="3" value={personaCore.identity.aliases.join('\n')} on:input={(e) => {
+                <textarea rows="3" value={(personaCore.identity?.aliases ?? []).join('\n')} on:input={(e) => {
+                  if (!core.identity) core.identity = { name: '', role: '', purpose: '', humanName: '', email: '', icon: '', aliases: [] };
                   core.identity.aliases = e.currentTarget.value.split('\n').map(s => s.trim()).filter(Boolean);
                   personaCore = core;
                 }} class="input-field"></textarea>
@@ -558,7 +819,9 @@
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <label class="flex flex-col gap-1.5">
                   <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Tone (one per line)</span>
-                  <textarea rows="3" value={personaCore.personality.communicationStyle.tone.join('\n')} on:input={(e) => {
+                  <textarea rows="3" value={(personaCore.personality?.communicationStyle?.tone ?? []).join('\n')} on:input={(e) => {
+                    if (!core.personality) core.personality = { narrativeStyle: '', communicationStyle: { tone: [], humor: '', formality: '', verbosity: '', vocabularyLevel: '', preferredPronouns: '' } };
+                    if (!core.personality.communicationStyle) core.personality.communicationStyle = { tone: [], humor: '', formality: '', verbosity: '', vocabularyLevel: '', preferredPronouns: '' };
                     core.personality.communicationStyle.tone = e.currentTarget.value.split('\n').map(s => s.trim()).filter(Boolean);
                     personaCore = core;
                   }} class="input-field"></textarea>
@@ -590,7 +853,7 @@
               </label>
             </section>
 
-            {#if personaCore.personality.traits}
+            {#if personaCore.personality?.traits}
               <section class="mb-8 p-6 bg-gray-50 dark:bg-gray-800 rounded-lg">
                 <h3 class="m-0 mb-4 text-lg font-semibold">Personality Traits (Big Five)</h3>
                 <div class="flex flex-col gap-4">
@@ -618,21 +881,24 @@
               <h3 class="m-0 mb-4 text-lg font-semibold">Other Personality Traits</h3>
               <label class="flex flex-col gap-1.5">
                 <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Archetypes (one per line)</span>
-                <textarea rows="3" value={personaCore.personality.archetypes?.join('\n') || ''} on:input={(e) => {
+                <textarea rows="3" value={(personaCore.personality?.archetypes ?? []).join('\n')} on:input={(e) => {
+                  if (!core.personality) core.personality = { narrativeStyle: '', communicationStyle: { tone: [], humor: '', formality: '', verbosity: '', vocabularyLevel: '', preferredPronouns: '' } };
                   core.personality.archetypes = e.currentTarget.value.split('\n').map(s => s.trim()).filter(Boolean);
                   personaCore = core;
                 }} class="input-field"></textarea>
               </label>
               <label class="flex flex-col gap-1.5 mt-4">
                 <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Aesthetic (one per line)</span>
-                <textarea rows="3" value={personaCore.personality.aesthetic?.join('\n') || ''} on:input={(e) => {
+                <textarea rows="3" value={(personaCore.personality?.aesthetic ?? []).join('\n')} on:input={(e) => {
+                  if (!core.personality) core.personality = { narrativeStyle: '', communicationStyle: { tone: [], humor: '', formality: '', verbosity: '', vocabularyLevel: '', preferredPronouns: '' } };
                   core.personality.aesthetic = e.currentTarget.value.split('\n').map(s => s.trim()).filter(Boolean);
                   personaCore = core;
                 }} class="input-field"></textarea>
               </label>
               <label class="flex flex-col gap-1.5 mt-4">
                 <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Interests (one per line)</span>
-                <textarea rows="3" value={personaCore.personality.interests?.join('\n') || ''} on:input={(e) => {
+                <textarea rows="3" value={(personaCore.personality?.interests ?? []).join('\n')} on:input={(e) => {
+                  if (!core.personality) core.personality = { narrativeStyle: '', communicationStyle: { tone: [], humor: '', formality: '', verbosity: '', vocabularyLevel: '', preferredPronouns: '' } };
                   core.personality.interests = e.currentTarget.value.split('\n').map(s => s.trim()).filter(Boolean);
                   personaCore = core;
                 }} class="input-field"></textarea>
@@ -642,12 +908,14 @@
           {:else if coreTab === 'values'}
             <section class="mb-8 p-6 bg-gray-50 dark:bg-gray-800 rounded-lg">
               <h3 class="m-0 mb-4 text-lg font-semibold">Core Values</h3>
-              {#if personaCore.values.core}
+              {#if personaCore.values?.core}
                 {#each personaCore.values.core as coreValue, i}
                   <div class="p-4 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-lg mb-4">
                     <div class="flex justify-between items-center mb-3">
                       <span class="font-semibold text-purple-600">#{coreValue.priority}</span>
-                      <button class="btn-danger btn-sm" on:click={() => removeCoreValue(i)}>Remove</button>
+                      {#if !isReadOnly}
+                        <button class="btn-danger btn-sm" on:click={() => removeCoreValue(i)}>Remove</button>
+                      {/if}
                     </div>
                     <label class="flex flex-col gap-1.5">
                       <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Value</span>
@@ -664,14 +932,17 @@
                   </div>
                 {/each}
               {/if}
-              <button class="btn-primary" on:click={addCoreValue}>+ Add Core Value</button>
+              {#if !isReadOnly}
+                <button class="btn-primary" on:click={addCoreValue}>+ Add Core Value</button>
+              {/if}
             </section>
 
             <section class="mb-8 p-6 bg-gray-50 dark:bg-gray-800 rounded-lg">
               <h3 class="m-0 mb-4 text-lg font-semibold">Boundaries</h3>
               <label class="flex flex-col gap-1.5">
                 <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Boundaries (one per line)</span>
-                <textarea rows="5" value={personaCore.values.boundaries.join('\n')} on:input={(e) => {
+                <textarea rows="5" value={(personaCore.values?.boundaries ?? []).join('\n')} on:input={(e) => {
+                  if (!core.values) core.values = { boundaries: [] };
                   core.values.boundaries = e.currentTarget.value.split('\n').map(s => s.trim()).filter(Boolean);
                   personaCore = core;
                 }} class="input-field"></textarea>
@@ -689,7 +960,9 @@
                 {#if personaCore.goals?.[goalType.key]}
                   {#each personaCore.goals[goalType.key] as goal, i}
                     <div class="p-4 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-lg mb-4">
-                      <button class="btn-danger btn-sm float-right" on:click={() => removeGoal(goalType.key, i)}>Remove</button>
+                      {#if !isReadOnly}
+                        <button class="btn-danger btn-sm float-right" on:click={() => removeGoal(goalType.key, i)}>Remove</button>
+                      {/if}
                       <label class="flex flex-col gap-1.5">
                         <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Goal</span>
                         <input type="text" bind:value={goal.goal} class="input-field" />
@@ -709,7 +982,9 @@
                     </div>
                   {/each}
                 {/if}
-                <button class="btn-primary" on:click={() => addGoal(goalType.key)}>+ Add {goalType.label.replace(' Goals', '')} Goal</button>
+                {#if !isReadOnly}
+                  <button class="btn-primary" on:click={() => addGoal(goalType.key)}>+ Add {goalType.label.replace(' Goals', '')} Goal</button>
+                {/if}
               </section>
             {/each}
 
@@ -718,7 +993,7 @@
               <h3 class="m-0 mb-4 text-lg font-semibold">Domains</h3>
               <label class="flex flex-col gap-1.5">
                 <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Domains of Expertise (one per line)</span>
-                <textarea rows="4" value={personaCore.context?.domains?.join('\n') || ''} on:input={(e) => {
+                <textarea rows="4" value={(personaCore.context?.domains ?? []).join('\n')} on:input={(e) => {
                   if (!core.context) core.context = { domains: [], projects: [], currentFocus: [] };
                   core.context.domains = e.currentTarget.value.split('\n').map(s => s.trim()).filter(Boolean);
                   personaCore = core;
@@ -731,7 +1006,9 @@
               {#if personaCore.context?.projects}
                 {#each personaCore.context.projects as project, i}
                   <div class="p-4 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-lg mb-4">
-                    <button class="btn-danger btn-sm float-right" on:click={() => removeProject(i)}>Remove</button>
+                    {#if !isReadOnly}
+                      <button class="btn-danger btn-sm float-right" on:click={() => removeProject(i)}>Remove</button>
+                    {/if}
                     <label class="flex flex-col gap-1.5">
                       <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Project Name</span>
                       <input type="text" bind:value={project.name} class="input-field" />
@@ -752,14 +1029,16 @@
                   </div>
                 {/each}
               {/if}
-              <button class="btn-primary" on:click={addProject}>+ Add Project</button>
+              {#if !isReadOnly}
+                <button class="btn-primary" on:click={addProject}>+ Add Project</button>
+              {/if}
             </section>
 
             <section class="mb-8 p-6 bg-gray-50 dark:bg-gray-800 rounded-lg">
               <h3 class="m-0 mb-4 text-lg font-semibold">Current Focus</h3>
               <label class="flex flex-col gap-1.5">
                 <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Current Focus Areas (one per line)</span>
-                <textarea rows="4" value={personaCore.context?.currentFocus?.join('\n') || ''} on:input={(e) => {
+                <textarea rows="4" value={(personaCore.context?.currentFocus ?? []).join('\n')} on:input={(e) => {
                   if (!core.context) core.context = { domains: [], projects: [], currentFocus: [] };
                   core.context.currentFocus = e.currentTarget.value.split('\n').map(s => s.trim()).filter(Boolean);
                   personaCore = core;
@@ -773,7 +1052,9 @@
               {#if personaCore.decisionHeuristics}
                 {#each personaCore.decisionHeuristics as heuristic, i}
                   <div class="p-4 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-lg mb-4">
-                    <button class="btn-danger btn-sm float-right" on:click={() => removeDecisionHeuristic(i)}>Remove</button>
+                    {#if !isReadOnly}
+                      <button class="btn-danger btn-sm float-right" on:click={() => removeDecisionHeuristic(i)}>Remove</button>
+                    {/if}
                     <label class="flex flex-col gap-1.5">
                       <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Signal</span>
                       <input type="text" bind:value={heuristic.signal} class="input-field" />
@@ -789,7 +1070,9 @@
                   </div>
                 {/each}
               {/if}
-              <button class="btn-primary" on:click={addDecisionHeuristic}>+ Add Decision Heuristic</button>
+              {#if !isReadOnly}
+                <button class="btn-primary" on:click={addDecisionHeuristic}>+ Add Decision Heuristic</button>
+              {/if}
             </section>
 
             <section class="mb-8 p-6 bg-gray-50 dark:bg-gray-800 rounded-lg">
@@ -801,7 +1084,7 @@
                 </label>
                 <label class="flex flex-col gap-1.5 mt-4">
                   <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Motifs (one per line)</span>
-                  <textarea rows="3" value={personaCore.writingStyle.motifs?.join('\n') || ''} on:input={(e) => {
+                  <textarea rows="3" value={(personaCore.writingStyle.motifs ?? []).join('\n')} on:input={(e) => {
                     if (!core.writingStyle) core.writingStyle = { structure: '', motifs: [], defaultMantra: '' };
                     core.writingStyle.motifs = e.currentTarget.value.split('\n').map(s => s.trim()).filter(Boolean);
                     personaCore = core;
@@ -826,12 +1109,15 @@
               </label>
             </section>
           {/if}
+          </fieldset>
 
-          <div class="mt-8 flex justify-end">
-            <button class="btn-primary px-6 py-3" on:click={savePersonaCore} disabled={saving}>
-              {saving ? 'Saving...' : 'Save Core Identity'}
-            </button>
-          </div>
+          {#if !isReadOnly}
+            <div class="mt-8 flex justify-end">
+              <button class="btn-primary px-6 py-3" on:click={savePersonaCore} disabled={saving}>
+                {saving ? 'Saving...' : 'Save Core Identity'}
+              </button>
+            </div>
+          {/if}
         </div>
       </div>
 
@@ -840,8 +1126,12 @@
         <div class="flex justify-between items-center mb-6">
           <h3 class="m-0 text-xl font-semibold">Persona Facets</h3>
           <div class="flex gap-2">
-            <button class="btn-secondary" on:click={reloadFacets} disabled={loading}>Refresh</button>
-            <button class="btn-primary" on:click={addFacet}>+ Add Facet</button>
+            <button class="btn-secondary" on:click={reloadFacets} disabled={reloadingFacets}>
+              {reloadingFacets ? 'Loading...' : 'Refresh'}
+            </button>
+            {#if !isReadOnly}
+              <button class="btn-primary" on:click={addFacet}>+ Add Facet</button>
+            {/if}
           </div>
         </div>
 
@@ -850,12 +1140,13 @@
             No persona facets were returned. Persona loading is blocked until the configuration is repaired.
           </div>
         {:else}
+          <fieldset disabled={isReadOnly} class="border-0 m-0 p-0 min-w-0">
           <div class="flex flex-col gap-4 mb-8">
             {#each Object.entries(facetsConfig.facets) as [facetId, facet]}
             <div class="p-6 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg">
               <div class="flex justify-between items-center mb-4">
                 <h4 class="m-0 text-lg font-semibold">{facet.name}</h4>
-                {#if facetId !== 'default'}
+                {#if facetId !== 'default' && !isReadOnly}
                   <button class="btn-danger btn-sm" on:click={() => removeFacet(facetId)}>Remove</button>
                 {/if}
               </div>
@@ -871,7 +1162,11 @@
                 <div class="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
                   <label class="flex flex-col gap-1.5">
                     <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Persona File</span>
-                    <input type="text" bind:value={facet.personaFile} class="input-field" />
+                    {#if facetId === 'inactive'}
+                      <input type="text" value="(none — Persona Off)" disabled class="input-field opacity-60 cursor-not-allowed" />
+                    {:else}
+                      <input type="text" bind:value={facet.personaFile} class="input-field" />
+                    {/if}
                   </label>
                   <label class="flex flex-col gap-1.5">
                     <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Color</span>
@@ -884,7 +1179,7 @@
                 </div>
                 <label class="flex flex-col gap-1.5">
                   <span class="font-medium text-sm text-gray-700 dark:text-gray-300">Usage Hints (one per line)</span>
-                  <textarea rows="2" value={facet.usageHints?.join('\n') || ''} on:input={(e) => {
+                  <textarea rows="2" value={(facet.usageHints ?? []).join('\n')} on:input={(e) => {
                     facet.usageHints = e.currentTarget.value.split('\n').map(s => s.trim()).filter(Boolean);
                   }} class="input-field"></textarea>
                 </label>
@@ -892,22 +1187,25 @@
             </div>
             {/each}
           </div>
+          </fieldset>
         {/if}
 
-        <div class="flex justify-end">
-          <button class="btn-primary px-6 py-3" on:click={saveFacets} disabled={saving}>
-            {saving ? 'Saving...' : 'Save Facets'}
-          </button>
-        </div>
+        {#if !isReadOnly}
+          <div class="flex justify-end">
+            <button class="btn-primary px-6 py-3" on:click={saveFacets} disabled={saving}>
+              {saving ? 'Saving...' : 'Save Facets'}
+            </button>
+          </div>
+        {/if}
       </div>
 
     {:else if editorTab === 'facets'}
       <div class="flex-1 overflow-y-auto p-6">
         <div class="p-6 rounded-lg border border-red-300 bg-red-50 text-red-800 dark:border-red-700 dark:bg-red-900/30 dark:text-red-300">
           <h3 class="m-0 mb-2 text-lg font-semibold">Persona facets unavailable</h3>
-          <p class="m-0 mb-4">{loading ? 'Loading persona facets...' : (error || 'No persona facet configuration was returned.')}</p>
-          <button class="btn-danger" on:click={reloadFacets} disabled={loading}>
-            {loading ? 'Loading...' : 'Retry'}
+          <p class="m-0 mb-4">{reloadingFacets ? 'Loading persona facets...' : (error || 'No persona facet configuration was returned.')}</p>
+          <button class="btn-danger" on:click={reloadFacets} disabled={reloadingFacets}>
+            {reloadingFacets ? 'Loading...' : 'Retry'}
           </button>
         </div>
       </div>
@@ -1002,17 +1300,19 @@
               <div class="p-5 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg transition-all hover:border-purple-500 dark:hover:border-purple-400">
                 <div class="flex justify-between items-start mb-3">
                   <div>
-                    <h4 class="m-0 mb-1 text-lg font-semibold">{archive.identity.name}</h4>
+                    <h4 class="m-0 mb-1 text-lg font-semibold">{archive.identity?.name ?? archive.filename}</h4>
                     <span class="text-sm text-gray-500 dark:text-gray-400 font-mono">{formatDate(archive.createdAt)}</span>
                   </div>
                   <div class="flex gap-2">
-                    <button class="btn-secondary btn-sm" on:click={() => viewArchive(archive.filename)}>View</button>
-                    <button class="btn-primary btn-sm" on:click={() => restoreArchive(archive.filename)} disabled={saving}>Restore</button>
-                    <button class="btn-danger btn-sm" on:click={() => deleteArchive(archive.filename)} disabled={saving}>Delete</button>
+                    <button class="btn-secondary btn-sm" on:click={() => viewArchive(archive.filename)} disabled={loadingArchiveView}>View</button>
+                    {#if !isReadOnly}
+                      <button class="btn-primary btn-sm" on:click={() => restoreArchive(archive.filename)} disabled={saving}>Restore</button>
+                      <button class="btn-danger btn-sm" on:click={() => deleteArchive(archive.filename)} disabled={saving}>Delete</button>
+                    {/if}
                   </div>
                 </div>
                 <div class="flex gap-6 text-sm text-gray-500 dark:text-gray-400">
-                  <span>Role: {archive.identity.role}</span>
+                  <span>Role: {archive.identity?.role ?? ''}</span>
                   <span>Version: {archive.version}</span>
                   <span>Size: {formatFileSize(archive.size)}</span>
                 </div>

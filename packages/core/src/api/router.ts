@@ -49,7 +49,6 @@ import {
   handleSetProfileVisibility,
   handleListProfiles,
 } from './handlers/profiles.js';
-import { handleGetVoiceSample } from './handlers/voice-samples.js';
 import { handleGetProfilePath, handleMigrateProfilePath, handleSwitchProfilePath, handleResetProfilePath, handleValidateProfilePath } from './handlers/profile-path.js';
 import { handleListStorageDevices } from './handlers/storage-devices.js';
 import {
@@ -108,7 +107,6 @@ import {
 } from './handlers/agent-catalog.js';
 import { handleGetMoodSettings, handleUpdateMoodSettings } from './handlers/mood-settings.js';
 import { handleGetBigBrotherConfig, handleSetBigBrotherConfig } from './handlers/big-brother-config.js';
-import { handleGetPersonaToggle, handleSetPersonaToggle } from './handlers/persona-toggle.js';
 import { handleGetStorageStatus } from './handlers/storage-status.js';
 import { handleGetAgencyConfig, handleSetAgencyConfig } from './handlers/agency-config.js';
 import { handleActivityPing } from './handlers/activity-ping.js';
@@ -171,7 +169,7 @@ import { handleGetCredentialsSync, handleSaveCredentialsSync } from './handlers/
 import { handleStt } from './handlers/stt.js';
 import { handleAgentsControl, handleRunAgent } from './handlers/agent.js';
 import { handleEnvironmentBridgeActionResult, handleEnvironmentBridgeVisualResult, handleEnvironmentBridgeDiagnosticAudio, handleEnvironmentBridgeDiagnosticMedia, handleEnvironmentBridgeObservation, handleEnvironmentBridgeStatus, handleEnvironmentBridgeBehaviorSettings, handleEnvironmentBridgeStream, handleEnvironmentBridgeTelemetry } from './handlers/environment-bridge.js';
-import { handleTtsGenerate, handleTtsStatus } from './handlers/tts.js';
+import { handleTtsGenerate } from './handlers/tts.js';
 import { handleGetAllMemories } from './handlers/memories-all.js';
 import { handleGetEnvironmentTraining, handleReviewEnvironmentTraining } from './handlers/environment-training.js';
 import { handleGetIndex, handleBuildIndex } from './handlers/vector-index.js';
@@ -206,8 +204,7 @@ import {
   handleBigBrotherStatus,
 } from './handlers/big-brother-terminal.js';
 import { handleDecryptProfilePath, handleEncryptProfilePath } from './handlers/profile-encryption.js';
-import { handleKokoroServer } from './handlers/tts-service-routes.js';
-import { handleWhisperServer } from './handlers/whisper-server.js';
+import { handleKokoroServer, handleWhisperServer } from './handlers/tts-service-routes.js';
 import { handleBufferStream } from './handlers/buffer-stream.js';
 import { handleMonitorStream } from './handlers/monitor-stream.js';
 import { handleTtsStream } from './handlers/tts-stream.js';
@@ -245,17 +242,18 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/architecture/live', handler: handleGetArchitectureLive, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/architecture/diff', handler: handleGetArchitectureDiff, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/app-info', handler: handleAppInfo },
-  { method: 'GET', pattern: '/api/server-info', handler: handleGetServerInfo },
-  { method: 'GET', pattern: '/api/event-bus-status', handler: handleGetEventBusStatus },
+  { method: 'GET', pattern: '/api/server-info', handler: handleGetServerInfo, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: '/api/event-bus-status', handler: handleGetEventBusStatus, requiresAuth: true },
   { method: 'POST', pattern: '/api/event-bus-status', handler: handlePostEventBusStatus, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/big-brother-status', handler: handleBigBrotherStatus, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/big-brother-status', handler: handleBigBrotherControl, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/profile-path/encrypt', handler: handleEncryptProfilePath, requiresAuth: true },
   { method: 'POST', pattern: '/api/profile-path/decrypt', handler: handleDecryptProfilePath, requiresAuth: true },
-  { method: 'GET', pattern: '/api/kokoro-server', handler: handleKokoroServer },
-  { method: 'POST', pattern: '/api/kokoro-server', handler: handleKokoroServer, requiresAuth: true },
-  { method: ['GET', 'POST'], pattern: '/api/whisper-server', handler: handleWhisperServer, requiresAuth: true },
-  { method: 'GET', pattern: '/api/buffer-stream', handler: handleBufferStream },
+  { method: 'GET', pattern: '/api/kokoro-server', handler: handleKokoroServer, requiresAuth: true },
+  { method: 'POST', pattern: '/api/kokoro-server', handler: handleKokoroServer, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: '/api/whisper-server', handler: handleWhisperServer, requiresAuth: true },
+  { method: 'POST', pattern: '/api/whisper-server', handler: handleWhisperServer, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: '/api/buffer-stream', handler: handleBufferStream, requiresAuth: true },
   { method: 'GET', pattern: '/api/monitor/stream', handler: handleMonitorStream, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/tts-stream', handler: handleTtsStream, requiresAuth: true },
 
@@ -336,7 +334,7 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/cognitive-mode', handler: handleSetCognitiveMode, requiresAuth: true, guard: 'owner' },
 
   // Conversation Buffer
-  { method: 'GET', pattern: '/api/conversation-buffer', handler: handleGetBuffer },
+  { method: 'GET', pattern: '/api/conversation-buffer', handler: handleGetBuffer, requiresAuth: true },
   { method: 'DELETE', pattern: '/api/conversation-buffer', handler: handleClearBuffer, requiresAuth: true },
 
   // Persona Chat (full cognitive graph pipeline - SAME for web and mobile)
@@ -348,7 +346,7 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/system-error', handler: handleSystemError, requiresAuth: true },
 
   // Embeddings
-  { method: 'GET', pattern: '/api/embeddings', handler: handleGetEmbeddingsConfig },
+  { method: 'GET', pattern: '/api/embeddings', handler: handleGetEmbeddingsConfig, requiresAuth: true },
   { method: 'POST', pattern: '/api/embeddings', handler: handleUpdateEmbeddingsConfig, requiresAuth: true, guard: 'owner' },
 
   // Agency - Desires
@@ -368,14 +366,14 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/execute$/, handler: handleExecuteDesire, requiresAuth: true },
   { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/feedback$/, handler: handleDesireFeedback, requiresAuth: true },
   { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/generate-plan-stream$/, handler: handleGenerateDesirePlanStream, requiresAuth: true },
-  { method: 'GET', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/outcome-review-stream$/, handler: handleOutcomeReviewStream },
+  { method: ['GET', 'POST'], pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/outcome-review-stream$/, handler: handleOutcomeReviewStream, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/ready-to-plan$/, handler: handleReadyToPlanDesire, requiresAuth: true },
   { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/request-revision$/, handler: handleRequestDesireRevision, requiresAuth: true },
   { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/revise$/, handler: handleReviseDesire, requiresAuth: true },
   { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/run-stream$/, handler: handleRunDesireStream, requiresAuth: true },
 
   // Addons
-  { method: 'GET', pattern: '/api/addons', handler: handleGetAddons },
+  { method: 'GET', pattern: '/api/addons', handler: handleGetAddons, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/addons/install-stream', handler: handleInstallAddonStream, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/addons/uninstall', handler: handleUninstallAddon, requiresAuth: true, guard: 'owner' },
 
@@ -402,7 +400,7 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/onboarding/extract-persona', handler: handleExtractOnboardingPersona, requiresAuth: true },
 
   // Chat Settings
-  { method: 'GET', pattern: '/api/chat-settings', handler: handleGetChatSettings },
+  { method: 'GET', pattern: '/api/chat-settings', handler: handleGetChatSettings, requiresAuth: true },
   { method: 'PUT', pattern: '/api/chat-settings', handler: handleUpdateChatSettings, requiresAuth: true },
   { method: 'POST', pattern: '/api/chat-settings', handler: handleApplyChatPreset, requiresAuth: true },
 
@@ -419,34 +417,34 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/audit-control', handler: handleSetAuditControl, requiresAuth: true, guard: 'owner' },
 
   // System Status
-  { method: 'GET', pattern: '/api/system-status', handler: handleGetSystemStatus },
+  { method: 'GET', pattern: '/api/system-status', handler: handleGetSystemStatus, requiresAuth: true },
 
   // Trust Coupling
   { method: 'GET', pattern: '/api/trust-coupling', handler: handleGetTrustCoupling, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/trust-coupling', handler: handleSetTrustCoupling, requiresAuth: true, guard: 'owner' },
 
   // Logging Config
-  { method: 'GET', pattern: '/api/logging-config', handler: handleGetLoggingConfig },
+  { method: 'GET', pattern: '/api/logging-config', handler: handleGetLoggingConfig, requiresAuth: true },
   { method: 'POST', pattern: '/api/logging-config', handler: handleSetLoggingConfig, requiresAuth: true, guard: 'owner' },
 
   // Audit
   { method: 'GET', pattern: '/api/audit', handler: handleGetAudit, requiresAuth: true, guard: 'owner' },
 
   // Sleep Status
-  { method: 'GET', pattern: '/api/sleep-status', handler: handleGetSleepStatus },
+  { method: 'GET', pattern: '/api/sleep-status', handler: handleGetSleepStatus, requiresAuth: true },
 
   // Model Info
   { method: 'GET', pattern: '/api/model-info', handler: handleGetModelInfo },
 
   // GPU Status
-  { method: 'GET', pattern: '/api/gpu-status', handler: handleGetGpuStatus },
+  { method: 'GET', pattern: '/api/gpu-status', handler: handleGetGpuStatus, requiresAuth: true },
 
   // Monitor
   { method: 'GET', pattern: '/api/monitor', handler: handleGetMonitor, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/monitor/agent-variable', handler: handleSetMonitorAgentVariable, requiresAuth: true, guard: 'owner' },
 
   // Voice Status
-  { method: 'GET', pattern: '/api/voice-status', handler: handleGetVoiceStatus },
+  { method: 'GET', pattern: '/api/voice-status', handler: handleGetVoiceStatus, requiresAuth: true },
 
   // Approvals
 
@@ -489,10 +487,6 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/big-brother-config', handler: handleGetBigBrotherConfig, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/big-brother-config', handler: handleSetBigBrotherConfig, requiresAuth: true, guard: 'owner' },
 
-  // Persona Toggle
-  { method: 'GET', pattern: '/api/persona-toggle', handler: handleGetPersonaToggle, requiresAuth: true },
-  { method: 'POST', pattern: '/api/persona-toggle', handler: handleSetPersonaToggle, requiresAuth: true },
-
   // Storage Status
   { method: 'GET', pattern: '/api/storage-status', handler: handleGetStorageStatus, requiresAuth: true },
 
@@ -510,7 +504,7 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/unified-queue/control', handler: handleQueueControl, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/unified-queue/clear', handler: handleClearQueueTasks, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: /^\/api\/unified-queue\/trigger\/(?<agentId>[^\/]+)$/, handler: handleTriggerAgent, requiresAuth: true },
-  { method: 'GET', pattern: /^\/api\/unified-queue\/tasks\/(?<id>[^\/]+)\/stream$/, handler: handleQueueTaskStream },
+  { method: 'GET', pattern: /^\/api\/unified-queue\/tasks\/(?<id>[^\/]+)\/stream$/, handler: handleQueueTaskStream, requiresAuth: true },
   { method: 'GET', pattern: /^\/api\/unified-queue\/tasks\/(?<id>[^\/]+)$/, handler: handleGetQueueTask, requiresAuth: true },
   { method: 'DELETE', pattern: /^\/api\/unified-queue\/tasks\/(?<id>[^\/]+)$/, handler: handleDeleteQueueTask, requiresAuth: true },
   { method: 'DELETE', pattern: /^\/api\/unified-queue\/executions\/(?<id>[^\/]+)$/, handler: handleCancelQueueExecution, requiresAuth: true },
@@ -525,7 +519,7 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/training-models', handler: handleGetTrainingModels },
 
   // Voice Models
-  { method: 'GET', pattern: '/api/voice-models', handler: handleGetVoiceModels },
+  { method: 'GET', pattern: '/api/voice-models', handler: handleGetVoiceModels, requiresAuth: true },
 
   // Training History
   { method: 'GET', pattern: '/api/training/history', handler: handleGetTrainingHistory, requiresAuth: true, guard: 'owner' },
@@ -540,11 +534,11 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/persona-archives', handler: handlePersonaArchiveAction, requiresAuth: true },
 
   // Psychoanalyzer Config
-  { method: 'GET', pattern: '/api/psychoanalyzer-config', handler: handleGetPsychoanalyzerConfig, requiresAuth: true },
+  { method: 'GET', pattern: '/api/psychoanalyzer-config', handler: handleGetPsychoanalyzerConfig, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/psychoanalyzer-config', handler: handleSetPsychoanalyzerConfig, requiresAuth: true, guard: 'owner' },
 
   // Persona Facet
-  { method: 'GET', pattern: '/api/persona-facet', handler: handleGetPersonaFacet },
+  { method: 'GET', pattern: '/api/persona-facet', handler: handleGetPersonaFacet, requiresAuth: true },
   { method: 'POST', pattern: '/api/persona-facet', handler: handleSetPersonaFacet, requiresAuth: true },
 
   // Agency Metrics
@@ -565,24 +559,24 @@ const routes: RouteDefinition[] = [
 
   // Graph Execution
   { method: 'GET', pattern: '/api/graph-traces', handler: handleGetGraphTraces, requiresAuth: true, guard: 'owner' },
-  { method: 'POST', pattern: '/api/execute-graph-stream', handler: handleExecuteGraphStream },
+  { method: 'POST', pattern: '/api/execute-graph-stream', handler: handleExecuteGraphStream, requiresAuth: true, guard: 'owner' },
 
   // Node Schemas
-  { method: 'GET', pattern: '/api/node-schemas', handler: handleGetNodeSchemas },
+  { method: 'GET', pattern: '/api/node-schemas', handler: handleGetNodeSchemas, requiresAuth: true },
 
   // Persona Core Manage
-  { method: 'GET', pattern: '/api/persona-core-manage', handler: handleGetPersonaCoreManage },
+  { method: 'GET', pattern: '/api/persona-core-manage', handler: handleGetPersonaCoreManage, requiresAuth: true },
   { method: 'POST', pattern: '/api/persona-core-manage', handler: handleUpdatePersonaCoreManage, requiresAuth: true },
 
   // Persona Facets Manage
-  { method: 'GET', pattern: '/api/persona-facets-manage', handler: handleGetPersonaFacetsManage },
+  { method: 'GET', pattern: '/api/persona-facets-manage', handler: handleGetPersonaFacetsManage, requiresAuth: true },
   { method: 'POST', pattern: '/api/persona-facets-manage', handler: handleUpdatePersonaFacetsManage, requiresAuth: true },
   { method: 'GET', pattern: '/api/persona-insights', handler: handleGetPersonaInsights, requiresAuth: true },
 
   // LLM Backend
   { method: 'GET', pattern: '/api/llm-backend/config', handler: handleGetLlmBackendConfig, requiresAuth: true, guard: 'owner' },
   { method: 'PUT', pattern: '/api/llm-backend/config', handler: handleSetLlmBackendConfig, requiresAuth: true, guard: 'owner' },
-  { method: 'GET', pattern: '/api/llm-backend/status', handler: handleGetLlmBackendStatus },
+  { method: 'GET', pattern: '/api/llm-backend/status', handler: handleGetLlmBackendStatus, requiresAuth: true },
   { method: 'POST', pattern: '/api/llm-backend/ollama', handler: handleOllamaControl, requiresAuth: true, guard: 'owner' },
 
   // Ollama packages supported LoRAs as normal derived models.
@@ -614,11 +608,11 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/training/logs', handler: handleGetTrainingLogs, requiresAuth: true, guard: 'owner' },
 
   // VeraCrypt
-  { method: 'GET', pattern: '/api/veracrypt/status', handler: handleGetVeracryptStatus },
+  { method: 'GET', pattern: '/api/veracrypt/status', handler: handleGetVeracryptStatus, requiresAuth: true },
 
   // Training Log File
   { method: 'GET', pattern: '/api/training/log-file', handler: handleGetTrainingLogFile, requiresAuth: true, guard: 'owner' },
-  { method: 'GET', pattern: /^\/api\/training\/(?<id>[^\/]+)$/, handler: handleGetTrainingOperation },
+  { method: 'GET', pattern: /^\/api\/training\/(?<id>[^\/]+)$/, handler: handleGetTrainingOperation, requiresAuth: true, guard: 'owner' },
 
   // System GPU Info
   { method: 'GET', pattern: '/api/system/gpu-info', handler: handleGetGpuInfo },
@@ -631,7 +625,7 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/reset-factory', handler: handleResetFactoryGet },
 
   // Persona Icon (binary image response)
-  { method: 'GET', pattern: '/api/persona-icon', handler: handleGetPersonaIcon },
+  { method: 'GET', pattern: '/api/persona-icon', handler: handleGetPersonaIcon, requiresAuth: true },
 
   // Mobile Download (binary APK response)
   { method: 'GET', pattern: '/api/mobile/download', handler: handleGetMobileDownload },
@@ -650,15 +644,14 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/persona/generator/apply', handler: handlePersonaGeneratorApply, requiresAuth: true },
   { method: 'POST', pattern: '/api/persona/generator/discard', handler: handlePersonaGeneratorDiscard, requiresAuth: true },
   { method: 'POST', pattern: '/api/persona/generator/add-notes', handler: handlePersonaGeneratorAddNotes, requiresAuth: true },
-  { method: 'POST', pattern: '/api/persona/generator/reset-persona', handler: handlePersonaGeneratorResetPersona, requiresAuth: true },
-  { method: 'POST', pattern: '/api/persona/generator/purge-sessions', handler: handlePersonaGeneratorPurgeSessions, requiresAuth: true },
+  { method: 'POST', pattern: '/api/persona/generator/reset-persona', handler: handlePersonaGeneratorResetPersona, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/persona/generator/purge-sessions', handler: handlePersonaGeneratorPurgeSessions, requiresAuth: true, guard: 'owner' },
 
   // STT (Speech-to-Text)
   { method: 'POST', pattern: '/api/stt', handler: handleStt, requiresAuth: true },
 
   // TTS (Text-to-Speech)
   { method: 'POST', pattern: '/api/tts', handler: handleTtsGenerate, requiresAuth: true },
-  { method: 'GET', pattern: '/api/tts', handler: handleTtsStatus },
 
   // Response Pipeline
   { method: 'POST', pattern: '/api/response-pipeline', handler: handleResponsePipelineApi, requiresAuth: true },
@@ -672,9 +665,6 @@ const routes: RouteDefinition[] = [
   // Vector Index
   { method: 'GET', pattern: '/api/index', handler: handleGetIndex, requiresAuth: true },
   { method: 'POST', pattern: '/api/index', handler: handleBuildIndex, requiresAuth: true },
-
-  // Voice Samples
-  { method: 'GET', pattern: /^\/api\/voice-samples\/(?<sampleId>[^\/]+)$/, handler: handleGetVoiceSample },
 
   // Profile Path
   { method: 'GET', pattern: '/api/profile-path', handler: handleGetProfilePath, requiresAuth: true },
@@ -690,10 +680,10 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/server-update/restart', handler: handleRestartServer, requiresAuth: true, guard: 'owner' },
 
   // Remote Server (connect to desktop LLM from mobile/laptop)
-  { method: 'GET', pattern: '/api/remote-server/health', handler: handleRemoteServerHealth },
-  { method: 'POST', pattern: '/api/remote-server/test', handler: handleRemoteServerTest, requiresAuth: true },
-  { method: 'POST', pattern: '/api/remote-server/connect', handler: handleRemoteServerConnect, requiresAuth: true },
-  { method: 'DELETE', pattern: '/api/remote-server/disconnect', handler: handleRemoteServerDisconnect, requiresAuth: true },
+  { method: 'GET', pattern: '/api/remote-server/health', handler: handleRemoteServerHealth, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/remote-server/test', handler: handleRemoteServerTest, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/remote-server/connect', handler: handleRemoteServerConnect, requiresAuth: true, guard: 'owner' },
+  { method: 'DELETE', pattern: '/api/remote-server/disconnect', handler: handleRemoteServerDisconnect, requiresAuth: true, guard: 'owner' },
 
   // User Guide (unified for web and mobile)
   { method: 'GET', pattern: '/api/user-guide', handler: handleListUserGuide },
@@ -722,13 +712,21 @@ function matchRoute(method: string, path: string): RouteDefinition | null {
     ?? null;
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 /**
  * Extract path parameters from a path (e.g., /api/tasks/task-123 -> { id: 'task-123' })
  */
 function extractPathParams(path: string, pattern: string | RegExp): Record<string, string> {
   const normalizedPath = path.split('?')[0].replace(/\/$/, '') || '/';
   const groups = pattern instanceof RegExp ? pattern.exec(normalizedPath)?.groups : undefined;
-  return Object.fromEntries(Object.entries(groups ?? {}).map(([name, value]) => [name, decodeURIComponent(value)]));
+  return Object.fromEntries(Object.entries(groups ?? {}).map(([name, value]) => [name, safeDecodeURIComponent(value)]));
 }
 
 /**
@@ -742,7 +740,7 @@ function parseQuery(path: string): Record<string, string> {
   for (const param of queryString.split('&')) {
     const [key, value] = param.split('=');
     if (key) {
-      params[decodeURIComponent(key)] = value ? decodeURIComponent(value) : '';
+      params[safeDecodeURIComponent(key)] = value ? safeDecodeURIComponent(value) : '';
     }
   }
   return params;
@@ -767,8 +765,15 @@ function checkGuard(guard: string | undefined, user: UnifiedRequest['user']): bo
 }
 
 function getHeader(req: UnifiedRequest, name: string): string | undefined {
-  const headers = req.headers || {};
-  return headers[name] || headers[name.toLowerCase()] || headers[name.toUpperCase()];
+  const headers = req.headers;
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target && typeof value === 'string' && value.length > 0) {
+      return value;
+    }
+  }
+  return undefined;
 }
 
 function requestExposureMode(): 'local' | 'shared' {

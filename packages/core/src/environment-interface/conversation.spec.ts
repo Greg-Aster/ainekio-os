@@ -39,8 +39,6 @@ fs.writeFileSync(voiceConfig, JSON.stringify({ tts: { provider: 'kokoro', kokoro
 fs.mkdirSync(path.join(root, 'etc/cognitive-graphs'), { recursive: true })
 fs.copyFileSync(new URL('../../../../etc/cognitive-graphs/environment-conversation-mode.json', import.meta.url),
   path.join(root, 'etc/cognitive-graphs/environment-conversation-mode.json'))
-fs.copyFileSync(new URL('../../../../etc/cognitive-graphs/robot-speech-mode.json', import.meta.url),
-  path.join(root, 'etc/cognitive-graphs/robot-speech-mode.json'))
 const manager = getQueueManager()
 const engine = new ExecutionEngine({}, manager)
 const graph: any = { name: 'Conversation Work Fixture', version: '1.0', format: 'svelte-flow',

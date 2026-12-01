@@ -1,0 +1,57 @@
+{
+  "version": 3,
+  "owner": "environment-action-selector",
+  "specialist": "tool-loop",
+  "systemHeader": "Role: embodied_tool_loop_specialist",
+  "tools": [
+    "sense_environment",
+    "move_body",
+    "control_posture_or_expression",
+    "speak_aloud",
+    "delegate_operator",
+    "complete_or_park_objective"
+  ],
+  "developmentCount": 1360,
+  "developmentAssistantTurns": 5099,
+  "developmentThinkingSplit": {
+    "thinkingEnabled": 900,
+    "thinkingDisabled": 460
+  },
+  "evaluationCount": 186,
+  "evaluationAssistantTurns": 671,
+  "evaluationThinkingSplit": {
+    "thinkingEnabled": 118,
+    "thinkingDisabled": 68
+  },
+  "developmentByScenario": {
+    "visual_search_multi_step": 320,
+    "visual_search_immediate": 90,
+    "visual_search_not_found": 90,
+    "obstacle_stall_recovery": 120,
+    "live_user_steering": 120,
+    "one_shot_physical": 80,
+    "embodied_simultaneous_speech_motion": 140,
+    "embodied_ordered_motion_speech": 140,
+    "full_auto_exploration": 70,
+    "full_auto_delegation": 50,
+    "operator_delegation": 40,
+    "simple_chat_no_tool": 100
+  },
+  "evaluationByScenario": {
+    "visual_search_multi_step": 40,
+    "visual_search_immediate": 12,
+    "visual_search_not_found": 12,
+    "obstacle_stall_recovery": 14,
+    "live_user_steering": 14,
+    "one_shot_physical": 12,
+    "embodied_simultaneous_speech_motion": 20,
+    "embodied_ordered_motion_speech": 20,
+    "full_auto_exploration": 10,
+    "full_auto_delegation": 8,
+    "operator_delegation": 8,
+    "simple_chat_no_tool": 16
+  },
+  "developmentDigest": "825a0def65c172c71673d19c0ddf5dfe816d1d179079f06a88c6c9ac6d40b1f6",
+  "evaluationDigest": "b52a9e9067d1ecdfb14dba8bf68a1cb6586b12a38797ebf83b735ca81862c7e6",
+  "profileDataUsed": false
+}

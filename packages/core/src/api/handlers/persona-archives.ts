@@ -15,9 +15,15 @@ import {
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 
+function isProfileLockedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /profile is locked|please unlock/i.test(message);
+}
+
 function archiveError(error: unknown): UnifiedResponse {
   const message = error instanceof Error ? error.message : String(error);
   if (message === 'Invalid persona archive filename') return { status: 400, error: message };
+  if (isProfileLockedError(error)) return { status: 423, error: message };
   if (message.startsWith('File not found:')) return { status: 404, error: 'Archive not found' };
   console.error('[persona-archives] Storage error:', error);
   return { status: 500, error: message || 'Unknown error' };
@@ -25,6 +31,7 @@ function archiveError(error: unknown): UnifiedResponse {
 
 export async function handleListPersonaArchives(req: UnifiedRequest): Promise<UnifiedResponse> {
   if (!req.user.isAuthenticated) return { status: 401, error: 'Authentication required' };
+  if (req.user.role === 'guest') return { status: 403, error: 'Guest accounts cannot access persona archives' };
   try {
     return successResponse({
       success: true,
@@ -38,9 +45,14 @@ export async function handleListPersonaArchives(req: UnifiedRequest): Promise<Un
 export async function handlePersonaArchiveAction(req: UnifiedRequest): Promise<UnifiedResponse> {
   const { user, body } = req;
   if (!user.isAuthenticated) return { status: 401, error: 'Authentication required' };
+  if (user.role === 'guest') return { status: 403, error: 'Guest accounts cannot access persona archives' };
 
-  const action = body?.action;
-  const filename = body?.filename;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { status: 400, error: 'action and filename are required' };
+  }
+
+  const action = body.action;
+  const filename = body.filename;
   if (typeof action !== 'string' || typeof filename !== 'string') {
     return { status: 400, error: 'action and filename are required' };
   }

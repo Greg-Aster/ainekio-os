@@ -1,59 +1,12 @@
 /**
  * Browser Settings Storage
  *
- * IndexedDB settings used by sync preferences. The existing database schema
- * and migrations remain intact to preserve previously stored browser data.
+ * IndexedDB settings used by sync preferences.
  */
 
 import { openDB, unwrap, type DBSchema, type IDBPDatabase } from 'idb';
 
-// Version 5 schema, including legacy stores retained for existing browser data.
 interface LocalMemoryDB extends DBSchema {
-  memories: {
-    key: string;  // UUID
-    value: {
-      id: string;
-      type: string;
-      content: string;
-      timestamp: string;
-      metadata: Record<string, any>;
-      synced: boolean;
-      syncedAt?: string;
-      localModifiedAt: string;
-      serverModifiedAt?: string;
-      deleted?: boolean;
-    };
-    indexes: {
-      'by-timestamp': string;
-      'by-type': string;
-    };
-  };
-  persona: {
-    key: string;
-    value: {
-      key: string;  // 'core', 'relationships', 'routines', 'decision-rules'
-      data: Record<string, any>;
-      syncedAt?: string;
-      localModifiedAt: string;
-    };
-  };
-  tasks: {
-    key: string;
-    value: {
-      id: string;
-      title: string;
-      status: 'pending' | 'active' | 'completed' | 'cancelled';
-      priority: number;
-      tags: string[];
-      createdAt: string;
-      updatedAt: string;
-      synced: boolean;
-      deleted?: boolean;
-    };
-    indexes: {
-      'by-status': string;
-    };
-  };
   settings: {
     key: string;
     value: {
@@ -62,116 +15,79 @@ interface LocalMemoryDB extends DBSchema {
       updatedAt: string;
     };
   };
-  syncMeta: {
-    key: string;
-    value: {
-      key: string;  // 'lastSync', 'serverUrl', etc.
-      value: string;
-      updatedAt: string;
-    };
-  };
-  // Local user accounts for offline authentication
-  users: {
-    key: string;  // username
-    value: {
-      username: string;
-      displayName: string;
-      passwordHash: string;  // SHA-256 hash for local validation
-      profileType: 'local' | 'server';  // Where profile data lives
-      profilePath?: string;  // Filesystem path for local profiles
-      encrypted: boolean;
-      encryptionType?: 'none' | 'aes256';
-      serverUrl?: string;  // Which server this user syncs with
-      createdAt: string;
-      lastLoginAt?: string;
-      syncedAt?: string;  // Last sync with server
-      pendingVerification?: boolean;  // True if credentials haven't been verified with server
-      verificationFailed?: boolean;   // True if server rejected the credentials
-    };
-    indexes: {
-      'by-profileType': string;
-    };
-  };
 }
 
 const DB_NAME = 'metahuman-local';
-const DB_VERSION = 5;  // Removes invalid boolean-key indexes and obsolete dialogue buffers.
+const DB_VERSION = 6; // Drops retired unused object stores, retaining only settings.
 
-let dbInstance: IDBPDatabase<LocalMemoryDB> | null = null;
+const RETIRED_STORES = [
+  'memories',
+  'persona',
+  'tasks',
+  'syncMeta',
+  'users',
+  'conversationBuffers',
+] as const;
+
+let dbPromise: Promise<IDBPDatabase<LocalMemoryDB>> | null = null;
 
 /**
- * Initialize and get the database instance
+ * Initialize and get the database instance.
+ * Caches the in-flight promise so concurrent initial callers share one openDB()
+ * call, and resets on open failure or connection termination/versionchange.
  */
 async function getDB(): Promise<IDBPDatabase<LocalMemoryDB>> {
-  if (dbInstance) return dbInstance;
+  if (dbPromise) return dbPromise;
 
-  dbInstance = await openDB<LocalMemoryDB>(DB_NAME, DB_VERSION, {
-    upgrade(db, oldVersion, _newVersion, transaction) {
-      // Memories store
-      if (!db.objectStoreNames.contains('memories')) {
-        const memoryStore = db.createObjectStore('memories', { keyPath: 'id' });
-        memoryStore.createIndex('by-timestamp', 'timestamp');
-        memoryStore.createIndex('by-type', 'type');
-      }
+  let resolvedDb: IDBPDatabase<LocalMemoryDB> | null = null;
+  let pending!: Promise<IDBPDatabase<LocalMemoryDB>>;
 
-      // Persona store
-      if (!db.objectStoreNames.contains('persona')) {
-        db.createObjectStore('persona', { keyPath: 'key' });
-      }
+  const resetCachedHandle = (closeTarget?: { close?: () => void } | null) => {
+    if (dbPromise === pending) {
+      dbPromise = null;
+    }
+    const target = resolvedDb ?? closeTarget;
+    resolvedDb = null;
+    target?.close?.();
+  };
 
-      // Tasks store
-      if (!db.objectStoreNames.contains('tasks')) {
-        const taskStore = db.createObjectStore('tasks', { keyPath: 'id' });
-        taskStore.createIndex('by-status', 'status');
-      }
-
-      // Settings store
+  pending = openDB<LocalMemoryDB>(DB_NAME, DB_VERSION, {
+    upgrade(db) {
       if (!db.objectStoreNames.contains('settings')) {
         db.createObjectStore('settings', { keyPath: 'key' });
       }
 
-      // Sync metadata store
-      if (!db.objectStoreNames.contains('syncMeta')) {
-        db.createObjectStore('syncMeta', { keyPath: 'key' });
-      }
-
-      // Users store for local authentication
-      if (!db.objectStoreNames.contains('users')) {
-        const userStore = db.createObjectStore('users', { keyPath: 'username' });
-        userStore.createIndex('by-profileType', 'profileType');
-      }
-
-      // Dialogue history is owned by the four server-side graph buffers. Drop
-      // the old IndexedDB copy so it cannot resurface as a competing authority.
       const nativeDb = unwrap(db);
-      if (nativeDb.objectStoreNames.contains('conversationBuffers')) {
-        nativeDb.deleteObjectStore('conversationBuffers');
-      }
-
-      // IndexedDB keys cannot be booleans. Version 5 removes the old boolean
-      // indexes and uses the canonical boolean fields through bounded scans.
-      if (oldVersion < 5) {
-        const nativeTransaction = unwrap(transaction);
-        if (nativeDb.objectStoreNames.contains('memories')) {
-          const memoryStore = nativeTransaction.objectStore('memories');
-          if (memoryStore.indexNames.contains('by-synced')) {
-            memoryStore.deleteIndex('by-synced');
-          }
-          if (memoryStore.indexNames.contains('by-deleted')) {
-            memoryStore.deleteIndex('by-deleted');
-          }
-        }
-        if (nativeDb.objectStoreNames.contains('tasks')) {
-          const taskStore = nativeTransaction.objectStore('tasks');
-          if (taskStore.indexNames.contains('by-synced')) {
-            taskStore.deleteIndex('by-synced');
-          }
+      for (const storeName of RETIRED_STORES) {
+        if (nativeDb.objectStoreNames.contains(storeName)) {
+          nativeDb.deleteObjectStore(storeName);
         }
       }
     },
+    blocking(_currentVersion, _blockedVersion, event) {
+      resetCachedHandle(event?.target as IDBDatabase | null);
+    },
+    terminated() {
+      if (dbPromise === pending) {
+        dbPromise = null;
+      }
+      resolvedDb = null;
+    },
+  }).then((db) => {
+    if (dbPromise === pending) {
+      resolvedDb = db;
+    }
+    return db;
+  }).catch((error) => {
+    if (dbPromise === pending) {
+      dbPromise = null;
+    }
+    resolvedDb = null;
+    throw error;
   });
 
-  return dbInstance;
+  dbPromise = pending;
+  return pending;
 }
 
 // ============ Settings Operations ============

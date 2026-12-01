@@ -488,8 +488,8 @@ test('Environment returned camera captures receive the declared program result t
   const graph = JSON.parse(readFileSync(new URL('../../../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8'))
   validateSvelteFlowGraph(graph)
   assert.equal(graph.edges.filter((edge: { source: string; sourceHandle: string; target: string; targetHandle: string }) =>
-    edge.source === 'active-task' && edge.sourceHandle === 'result'
-      && edge.target === 'conversation-result-images' && edge.targetHandle === 'taskResult').length, 1)
+    edge.source === 'tool-dispatch' && edge.sourceHandle === 'dispatchState'
+      && edge.target === 'tool-wait' && edge.targetHandle === 'dispatchState').length, 1)
 })
 
 test('Environment returned camera captures retain every image and timestamp through conversation', async () => {
@@ -711,28 +711,23 @@ test('selected body status retains complete reported samples without inventing s
   assert.equal(envelope().currentEnvironment.state.gateway.selectedRobot, null)
 })
 
-test('locomotion capability context presents the exact executable goal schemas and placement', async () => {
+test('locomotion capability schema stays in planningSchema without duplicating 13 KB programSteps into prompt text', async () => {
   const current = observation()
   current.capabilities.actions = ['move', 'requestMotion', 'captureImage']
   current.capabilities.locomotion = { commands: ['walk'], goalKinds: ['distance', 'relativeTurn', 'approach', 'follow', 'visual'] }
   const result = await environmentContextBuilderNode.execute({ userInstruction: 'Execute the selected locomotion goal.', observation: current,
     routingAnalysis: { needsAction: true, taskContext: ['environment'], conversationContext: [] } }, {}, { purpose: 'task' })
-  const readable = JSON.parse(result.message).currentEnvironment.capabilities.locomotion.programSteps
+  assert.equal(JSON.parse(result.message).currentEnvironment.capabilities.locomotion.programSteps, undefined,
+    'Gate 1: do not dump 13 KB locomotion.programSteps AST into prompt JSON')
   const branch = result.planningSchema.anyOf.find((entry: any) => entry.properties.program.type === 'object')
   const executable = branch.properties.program.properties.steps.items.anyOf
   const behavior = executable.find((step: any) => step.properties.kind.const === 'behavior')
-  assert.deepEqual(readable.find((step: any) => step.properties.kind.const === 'behavior'), behavior)
   const action = executable.find((step: any) => step.properties.kind.const === 'action').properties.action
   const expectedMoves = (action.anyOf ?? [action]).filter((choice: any) => choice.properties.type.enum.includes('move'))
-  assert.deepEqual(readable.find((step: any) => step.properties.kind.const === 'action').properties.action.anyOf, expectedMoves)
   for (const move of [...expectedMoves, ...behavior.properties.motion.anyOf.filter((choice: any) => choice.type === 'object')]) {
     const keys = Object.keys(move.properties)
     assert.equal(keys[0], 'type', 'Constrained decoding selects the action type before its goal')
     assert.equal(keys.at(-1), 'locomotionGoal', 'Goal parameters follow the ordinary gait controls')
-  }
-  for (const field of ['metres', 'tolerance', 'degrees', 'groundContact', 'endingCondition', 'locomotionGoal']) {
-    assert.ok(result.planningMessages[1].content.includes(field))
-    assert.ok(result.messages[1].content.includes(field))
   }
 })
 
@@ -1083,8 +1078,8 @@ test('conversation context compacts locomotion telemetry and unrequested sensor 
   assert.equal(specialistPayload.currentEnvironment.state.locomotionMeasurement.position.depthSpatial, undefined)
   assert.equal(specialistPayload.currentEnvironment.capabilities.locomotion.programSteps, undefined,
     'Specialist receives schema constraints via response_format rather than duplicating 8 KB of programSteps AST')
-  assert.ok(Array.isArray(planningPayload.currentEnvironment.capabilities.locomotion.programSteps),
-    'Delegated larger-model planningMessages retain inline programSteps schema')
+  assert.equal(planningPayload.currentEnvironment.capabilities.locomotion.programSteps, undefined,
+    'Gate 1: planningMessages omit inline 13 KB programSteps AST dump')
   assert.deepEqual(specialistPayload.currentEnvironment.capabilities.expressionLibrary, [
     { name: 'happy', label: 'Warm smile' },
     { name: 'surprised', label: 'Wide-eyed surprise' },
@@ -1124,5 +1119,103 @@ test('prompt-distilled specialist mode strips static prompt and capabilityRules 
   assert.match(result.planningMessages[0].content as string, /LONG STATIC SYSTEM PROMPT/)
   const fullPlanningPayload = parseContext(result.planningMessages[1].content as string)
   assert.ok(fullPlanningPayload.capabilityRules !== undefined)
-  assert.ok(Array.isArray(fullPlanningPayload.currentEnvironment.capabilities.locomotion.programSteps))
+  assert.equal(fullPlanningPayload.currentEnvironment.capabilities.locomotion.programSteps, undefined)
+})
+
+test('tool_loop purpose builds immutable timestamp-free messages[0], 6 compact tools, factual quiet hours, and omits programSteps', async () => {
+  const v2Obs = {
+    adapter: 'ainekio-gateway',
+    environmentId: 'studio',
+    sessionId: 'ainekio-v2',
+    timestamp: '2026-11-27T21:00:00Z',
+    capabilities: {
+      actions: ['move', 'stop', 'requestMotion', 'captureImage', 'faceExpression'],
+      locomotion: {
+        gaits: ['walk', 'trot'],
+        directions: ['fwd', 'back', 'left', 'right', 'stop'],
+        programSteps: Array.from({ length: 20 }, (_, i) => ({ kind: `step_${i}`, detail: 'x'.repeat(200) })),
+      },
+      expressionLibrary: [{ name: 'happy', label: 'Warm smile' }],
+    },
+    state: {
+      body: { authenticated: true, robotId: 'v2' },
+      spatialCuriosity: { currentSector: 3, headingDeg: 135, sectors: [{ sector: 3, visits: 2, objects: ['mug'] }] },
+    },
+  } as unknown as EnvironmentObservation
+
+  const t1 = await environmentContextBuilderNode.execute(
+    {
+      origin: 'human',
+      instruction: 'Find my keys',
+      triageRoute: 'multi_step_loop',
+      observation: v2Obs,
+      conversationHistory: [
+        ...Array.from({ length: 8 }, (_, i) => ({
+          role: 'system',
+          content: `[Inner thought - reasoning]: thought-${i}`,
+          timestamp: `2026-11-27T20:5${i}:00Z`,
+          meta: { isInnerDialogue: true, originalRole: 'reasoning', dialogueSource: 'environment-mode' },
+        })),
+        ...Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `turn-${i}` })),
+      ],
+    },
+    { currentTime: '2026-11-27T21:00:01Z' },
+    { purpose: 'tool_loop' },
+  )
+  const t2 = await environmentContextBuilderNode.execute(
+    {
+      origin: 'human',
+      instruction: 'Find my keys',
+      triageRoute: 'multi_step_loop',
+      observation: v2Obs,
+      conversationHistory: [],
+    },
+    { currentTime: '2026-11-27T23:59:59Z' },
+    { purpose: 'tool_loop' },
+  )
+
+  assert.equal(t1.modelRole, 'persona', 'Human tool-loop turns resolve to persona role for dynamic 9B Persona LoRA')
+  assert.equal(t1.messages[0].role, 'system')
+  assert.equal(t1.messages[0].content, t2.messages[0].content, 'messages[0] must be byte-identical across timestamps for KV prefix caching')
+  assert.equal(String(t1.messages[0].content).includes('2026-11-27'), false, 'messages[0] must contain zero timestamps')
+  assert.equal(String(t1.messages[0].content).includes('programSteps'), false)
+  assert.equal(String(t1.messages[1].content).includes('programSteps'), false)
+
+  assert.equal(t1.tools.length, 6)
+  assert.deepEqual(
+    t1.tools.map((t: any) => t.function.name),
+    [
+      'sense_environment',
+      'move_body',
+      'control_posture_or_expression',
+      'speak_aloud',
+      'delegate_operator',
+      'complete_or_park_objective',
+    ],
+  )
+  const moveParams = t1.tools.find((t: any) => t.function.name === 'move_body').function.parameters
+  assert.equal(moveParams.properties.mode.enum.includes('head_pan_tilt'), false, 'V2 without look capability omits head_pan_tilt')
+
+  const userPayload = JSON.parse(String(t1.messages[1].content))
+  assert.equal(userPayload.origin, 'human')
+  assert.equal(userPayload.recent_dialogue.length, 6, 'Tool loop bounds baseline dialogue to <= 6 turns')
+  assert.equal(userPayload.recent_inner_dialogue.length, 6, 'Tool loop bounds recent inner dialogue to <= 6 thoughts')
+  assert.equal(userPayload.recent_inner_dialogue[0].content, '[Inner thought - reasoning]: thought-2')
+  assert.equal(userPayload.recent_inner_dialogue[5].content, '[Inner thought - reasoning]: thought-7')
+  assert.equal(Object.keys(userPayload).at(-1), 'timestamp', 'Mutable timestamp stays at the tail of messages[1]')
+  assert.equal(typeof userPayload.quiet_hours?.active, 'boolean', 'Quiet hours is exposed factually without silent suppression')
+
+  const autoTurn = await environmentContextBuilderNode.execute(
+    { origin: 'autonomy', instruction: 'Explore the room', observation: v2Obs },
+    { currentTime: '2026-11-27T21:00:01Z' },
+    { purpose: 'tool_loop' },
+  )
+  assert.equal(autoTurn.modelRole, 'autonomy', 'Autonomous tool-loop turns resolve to autonomy role')
+
+  const distilled = await environmentContextBuilderNode.execute(
+    { origin: 'human', instruction: 'Find my keys', triageRoute: 'multi_step_loop', observation: v2Obs },
+    { currentTime: '2026-11-27T21:00:01Z', promptDistilledToolLoop: true } as any,
+    { purpose: 'tool_loop' },
+  )
+  assert.equal(distilled.messages[0].content, 'Role: embodied_tool_loop_specialist')
 })

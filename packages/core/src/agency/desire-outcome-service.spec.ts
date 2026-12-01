@@ -142,14 +142,25 @@ test('outcome review has one Core handler and one canonical graph transition', (
   const queue = new UnifiedQueueManager()
   assert.equal(queue.enqueue({ ...admitted, maxAttempts: 9 }).maxAttempts, 1)
 
+  assert.equal(
+    fs.existsSync(`${ROOT}/etc/cognitive-graphs/desire-outcome-reviewer.json`),
+    false,
+    'desire-outcome-reviewer.json is merged into desire-executor.json',
+  )
+  assert.equal(
+    fs.existsSync(`${ROOT}/etc/cognitive-graphs/desire-checkin.json`),
+    false,
+    'desire-checkin.json is merged into desire-executor.json',
+  )
   const graph = JSON.parse(fs.readFileSync(
-    `${ROOT}/etc/cognitive-graphs/desire-outcome-reviewer.json`,
+    `${ROOT}/etc/cognitive-graphs/desire-executor.json`,
     'utf8',
   ))
-  assert.equal(graph.name, 'Desire Outcome Reviewer')
+  assert.equal(graph.name, 'Desire Executor & Evaluator')
   assert.equal(graph.cognitiveMode, 'agent')
   const nodeTypes = graph.nodes.map((node: any) => node.data.nodeType)
   assert.equal(nodeTypes.filter((type: string) => type === 'desire_outcome_reviewer').length, 1)
+  assert.equal(nodeTypes.filter((type: string) => type === 'desire_checkin_evaluator').length, 1)
   assert.equal(nodeTypes.includes('outcome_reviewer'), false)
   assert.equal(nodeTypes.filter((type: string) => type === 'desire_updater').length, 1)
   assert.equal(nodeTypes.includes('verdict_router'), false)

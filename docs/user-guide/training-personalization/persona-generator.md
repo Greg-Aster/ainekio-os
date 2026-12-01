@@ -4,7 +4,7 @@ The Persona Generator conducts a profile-scoped interview and proposes structure
 
 ## Open the Generator
 
-Select **Persona** in the left sidebar, then **Generator**. During first-run onboarding, the same interview flow is available as the full-interview personality option.
+Select **Persona** in the left sidebar, then **Generator**. During first-run onboarding, the same interview flow is available as the full-interview personality option. Read-only guest sessions cannot open or run the Persona Generator.
 
 The generator requires a configured, available language-model backend for adaptive questions and extraction.
 
@@ -45,7 +45,7 @@ The diff previews the merge result. Review the actual field changes and the sele
 - **Append** adds new information alongside existing data without intentionally removing it.
 - **Replace** replaces the existing persona with the extracted result. Use it only when that destructive scope is intended.
 
-Applying a session updates the active profile through the shared persona merger, creates a timestamped archive, and records the session as applied. The applied result stays visible until you choose **Continue** in onboarding or **Back to Generator** in the Persona view.
+Applying a session updates the active profile through the shared persona merger, reconciles manual-edit provenance so applied values are not overwritten by Psychoanalyzer when manual-edit protection is enabled, creates a timestamped archive, and records the session as applied. The applied result stays visible until you choose **Continue** in onboarding or **Back to Generator** in the Persona view.
 
 ## CLI Interview Workflow
 
@@ -81,7 +81,7 @@ Run the cleanup dry run first. Cleanup targets old aborted, completed, finalized
 
 ## Owner Actions in the Web UI
 
-The generator exposes destructive owner actions for purging all interview sessions and resetting the persona file. These actions cannot be inferred from ordinary editing permission. Read the confirmation dialog and use them only when permanent removal or reset is the intended result.
+For `owner` accounts only, the generator exposes destructive owner actions for purging all interview sessions and resetting the persona file (which archives the existing persona to `persona/archives/` and resets `core.json` to the canonical default schema). Standard and guest accounts cannot invoke these actions. Read the confirmation dialog and use them only when permanent removal or reset is the intended result.
 
 ## What the Generator Does Not Do
 

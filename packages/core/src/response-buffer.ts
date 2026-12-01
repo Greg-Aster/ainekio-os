@@ -2,25 +2,18 @@
  * Response Buffer System
  *
  * Manages multi-turn conversations for card responses.
- * When a user selects a card in the chat interface and sends multiple messages,
- * this buffer maintains the rolling context for that specific card interaction.
- *
- * Key differences from conversation-buffer.ts:
- * - One buffer per card interaction (not per mode)
- * - Includes card metadata and desire snapshot
- * - Auto-cleanup of resolved/old buffers
- * - Separate storage location: state/response-buffers/
+ * Storage routes strictly through `storageClient` under `state/response-buffers/`
+ * so AES-256 encryption, lock enforcement, read-only fallback blocking, and
+ * atomic persistence apply uniformly.
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { getProfilePaths } from './paths.js';
-import { systemPaths } from './path-builder.js';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Desire } from './agency/types.js';
-import { assertProfileMemoryAvailable } from './locks.js';
+import { acquireLock, assertProfileMemoryAvailable } from './locks.js';
+import { storageClient } from './storage-client.js';
 
 const LOG_PREFIX = '[response-buffer]';
+const VALID_BUFFER_ID = /^[a-zA-Z0-9_-]{1,128}$/;
 
 // ============================================================================
 // Types
@@ -47,63 +40,98 @@ export interface ResponseBuffer {
 }
 
 // ============================================================================
-// Path Helpers
+// Validation & Storage Helpers
 // ============================================================================
 
-/**
- * Get the directory for response buffers for a user
- */
-function getResponseBufferDir(username: string): string {
-  const profilePaths = getProfilePaths(username);
-  return path.join(profilePaths.state, 'response-buffers');
-}
-
-/**
- * Ensure response buffer directory exists
- */
-function ensureResponseBufferDir(username: string): string {
-  const dir = getResponseBufferDir(username);
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-  } catch {
-    // Ignore mkdir race conditions
+function validateBufferId(bufferId: string): string {
+  if (typeof bufferId !== 'string' || !VALID_BUFFER_ID.test(bufferId)) {
+    throw new Error('Invalid response buffer ID');
   }
-  return dir;
+  return bufferId;
 }
 
-/**
- * Get the path to a specific response buffer file
- */
-function getResponseBufferPath(username: string, bufferId: string): string {
-  const dir = ensureResponseBufferDir(username);
-  return path.join(dir, `${bufferId}.json`);
+function responseBufferRequest(username: string, bufferId: string) {
+  return {
+    username,
+    category: 'state' as const,
+    subcategory: 'response-buffers',
+    relativePath: `${bufferId}.json`,
+  };
 }
 
-// ============================================================================
-// Notification System
-// ============================================================================
+function isNotFoundError(error?: string): boolean {
+  return typeof error === 'string' && error.startsWith('File not found:');
+}
 
-/**
- * Touch a notification file to signal response buffer updates.
- * Allows SSE-based real-time updates in the UI.
- */
-export function touchResponseBufferNotification(username: string, bufferId: string): void {
+function responseBufferLockName(username: string, bufferId: string): string {
+  const digest = createHash('sha256').update(`${username}\0${bufferId}`).digest('hex');
+  return `response-buffer-${digest}`;
+}
+
+function withResponseBufferLock<T>(username: string, bufferId: string, fn: () => T): T {
+  const lockName = responseBufferLockName(username, bufferId);
+  let handle: ReturnType<typeof acquireLock>;
   try {
-    const notifyDir = path.join(systemPaths.run, 'buffer-notifications');
-    fs.mkdirSync(notifyDir, { recursive: true });
-    const notifyFile = path.join(notifyDir, `${username}-response-${bufferId}.notify`);
-    const now = new Date().toISOString();
-    fs.writeFileSync(notifyFile, now);
-  } catch {
-    // Non-critical - buffer still works, just won't get instant SSE updates
+    handle = acquireLock(lockName, { exitOnSignal: false });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(`Response buffer ${bufferId} is currently locked by another operation`);
+    }
+    throw error;
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      handle.release();
+    } catch (releaseError) {
+      console.error(`${LOG_PREFIX} Failed to release lock for buffer ${bufferId}:`, releaseError);
+    }
   }
 }
 
-/**
- * Get the path to the notification file for a response buffer
- */
-export function getResponseBufferNotificationPath(username: string, bufferId: string): string {
-  return path.join(systemPaths.run, 'buffer-notifications', `${username}-response-${bufferId}.notify`);
+function readResponseBufferFromStorage(username: string, validBufferId: string): ResponseBuffer | null {
+  const readResult = storageClient.readSync({
+    ...responseBufferRequest(username, validBufferId),
+    encoding: 'utf8',
+  });
+  if (!readResult.success) {
+    if (isNotFoundError(readResult.error)) {
+      console.log(`${LOG_PREFIX} Buffer not found: ${validBufferId}`);
+      return null;
+    }
+    throw new Error(readResult.error || `Failed to read response buffer ${validBufferId}`);
+  }
+
+  const raw = String(readResult.data ?? '');
+  if (!raw.trim()) {
+    console.warn(`${LOG_PREFIX} Buffer ${validBufferId} is empty`);
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as ResponseBuffer;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.exchanges)) {
+      console.warn(`${LOG_PREFIX} Buffer ${validBufferId} has invalid structure`);
+      return null;
+    }
+    return parsed;
+  } catch (error) {
+    console.error(`${LOG_PREFIX} Failed to parse buffer ${validBufferId}:`, error);
+    return null;
+  }
+}
+
+function writeResponseBufferToStorage(username: string, buffer: ResponseBuffer): void {
+  const writeResult = storageClient.writeSync({
+    ...responseBufferRequest(username, buffer.id),
+    data: JSON.stringify(buffer, null, 2),
+    encoding: 'utf8',
+  });
+  if (!writeResult.success) {
+    throw new Error(writeResult.error || `Failed to save response buffer ${buffer.id}`);
+  }
 }
 
 // ============================================================================
@@ -111,7 +139,7 @@ export function getResponseBufferNotificationPath(username: string, bufferId: st
 // ============================================================================
 
 /**
- * Create a new response buffer for a card interaction
+ * Create a new response buffer for a card interaction.
  */
 export function createResponseBuffer(
   username: string,
@@ -122,9 +150,10 @@ export function createResponseBuffer(
   metadata?: Record<string, unknown>
 ): ResponseBuffer {
   assertProfileMemoryAvailable(username);
+  const id = validateBufferId(randomUUID());
   const now = new Date().toISOString();
   const buffer: ResponseBuffer = {
-    id: randomUUID(),
+    id,
     cardType,
     cardId,
     cardContent,
@@ -136,88 +165,28 @@ export function createResponseBuffer(
     metadata,
   };
 
-  const bufferPath = getResponseBufferPath(username, buffer.id);
-  fs.writeFileSync(bufferPath, JSON.stringify(buffer, null, 2));
+  withResponseBufferLock(username, id, () => {
+    writeResponseBufferToStorage(username, buffer);
+  });
 
   console.log(`${LOG_PREFIX} Created buffer ${buffer.id} for ${cardType}:${cardId}`);
-  touchResponseBufferNotification(username, buffer.id);
-
   return buffer;
 }
 
 /**
- * Load an existing response buffer
- * Returns null if buffer doesn't exist or is corrupted
+ * Load an existing response buffer without creating directories.
+ * Returns null if buffer doesn't exist or has corrupt JSON; propagates lock/storage errors.
  */
 export function loadResponseBuffer(
   username: string,
   bufferId: string
 ): ResponseBuffer | null {
-  const bufferPath = getResponseBufferPath(username, bufferId);
-
-  if (!fs.existsSync(bufferPath)) {
-    console.log(`${LOG_PREFIX} Buffer not found: ${bufferId}`);
-    return null;
-  }
-
-  try {
-    const raw = fs.readFileSync(bufferPath, 'utf-8');
-    if (!raw || raw.trim().length === 0) {
-      console.warn(`${LOG_PREFIX} Buffer ${bufferId} is empty`);
-      return null;
-    }
-
-    const buffer: ResponseBuffer = JSON.parse(raw);
-    return buffer;
-  } catch (error) {
-    console.error(`${LOG_PREFIX} Failed to load buffer ${bufferId}:`, error);
-    return null;
-  }
+  const validId = validateBufferId(bufferId);
+  return readResponseBufferFromStorage(username, validId);
 }
 
 /**
- * Append an exchange to a response buffer
- */
-export function appendToResponseBuffer(
-  username: string,
-  bufferId: string,
-  role: 'user' | 'assistant',
-  content: string,
-  action?: string
-): ResponseBuffer | null {
-  assertProfileMemoryAvailable(username);
-  const buffer = loadResponseBuffer(username, bufferId);
-  if (!buffer) {
-    console.error(`${LOG_PREFIX} Cannot append: buffer ${bufferId} not found`);
-    return null;
-  }
-
-  if (buffer.resolved) {
-    console.warn(`${LOG_PREFIX} Buffer ${bufferId} is already resolved`);
-    // Still allow appending to resolved buffers for now
-  }
-
-  const exchange: ResponseBufferExchange = {
-    role,
-    content,
-    timestamp: new Date().toISOString(),
-    action,
-  };
-
-  buffer.exchanges.push(exchange);
-  buffer.updatedAt = new Date().toISOString();
-
-  const bufferPath = getResponseBufferPath(username, bufferId);
-  fs.writeFileSync(bufferPath, JSON.stringify(buffer, null, 2));
-
-  console.log(`${LOG_PREFIX} Appended ${role} to buffer ${bufferId} (${buffer.exchanges.length} exchanges)`);
-  touchResponseBufferNotification(username, bufferId);
-
-  return buffer;
-}
-
-/**
- * Append one complete user/assistant exchange with a single durable write.
+ * Append one complete user/assistant exchange with a single locked durable write.
  * Card-response graphs use this owner contract so a failed second write cannot
  * leave half of an exchange behind while the graph reports success.
  */
@@ -228,12 +197,8 @@ export function appendExchangeToResponseBuffer(
   assistantContent: string,
   action: string
 ): ResponseBuffer | null {
+  const validId = validateBufferId(bufferId);
   assertProfileMemoryAvailable(username);
-  const buffer = loadResponseBuffer(username, bufferId);
-  if (!buffer) {
-    console.error(`${LOG_PREFIX} Cannot append exchange: buffer ${bufferId} not found`);
-    return null;
-  }
 
   const userMessage = userContent.trim();
   const assistantMessage = assistantContent.trim();
@@ -242,210 +207,24 @@ export function appendExchangeToResponseBuffer(
     throw new Error('Response buffer exchange requires user text, assistant text, and an action receipt');
   }
 
-  const timestamp = new Date().toISOString();
-  buffer.exchanges.push(
-    { role: 'user', content: userMessage, timestamp },
-    { role: 'assistant', content: assistantMessage, timestamp, action: actionTaken },
-  );
-  buffer.updatedAt = timestamp;
-
-  const bufferPath = getResponseBufferPath(username, bufferId);
-  fs.writeFileSync(bufferPath, JSON.stringify(buffer, null, 2));
-
-  console.log(`${LOG_PREFIX} Appended complete exchange to buffer ${bufferId} (${buffer.exchanges.length} entries)`);
-  touchResponseBufferNotification(username, bufferId);
-  return buffer;
-}
-
-/**
- * Mark a response buffer as resolved
- * Resolved buffers are candidates for cleanup
- */
-export function resolveResponseBuffer(
-  username: string,
-  bufferId: string
-): ResponseBuffer | null {
-  const buffer = loadResponseBuffer(username, bufferId);
-  if (!buffer) {
-    console.error(`${LOG_PREFIX} Cannot resolve: buffer ${bufferId} not found`);
-    return null;
-  }
-
-  buffer.resolved = true;
-  buffer.updatedAt = new Date().toISOString();
-
-  const bufferPath = getResponseBufferPath(username, bufferId);
-  fs.writeFileSync(bufferPath, JSON.stringify(buffer, null, 2));
-
-  console.log(`${LOG_PREFIX} Resolved buffer ${bufferId}`);
-  touchResponseBufferNotification(username, bufferId);
-
-  return buffer;
-}
-
-/**
- * List all response buffers for a user
- */
-export function listResponseBuffers(username: string): ResponseBuffer[] {
-  const dir = getResponseBufferDir(username);
-
-  if (!fs.existsSync(dir)) {
-    return [];
-  }
-
-  const buffers: ResponseBuffer[] = [];
-
-  try {
-    const files = fs.readdirSync(dir);
-    for (const file of files) {
-      if (!file.endsWith('.json')) continue;
-
-      const bufferId = file.replace('.json', '');
-      const buffer = loadResponseBuffer(username, bufferId);
-      if (buffer) {
-        buffers.push(buffer);
-      }
+  return withResponseBufferLock(username, validId, () => {
+    const buffer = readResponseBufferFromStorage(username, validId);
+    if (!buffer) {
+      console.error(`${LOG_PREFIX} Cannot append exchange: buffer ${validId} not found`);
+      return null;
     }
-  } catch (error) {
-    console.error(`${LOG_PREFIX} Failed to list buffers:`, error);
-  }
 
-  // Sort by most recent first
-  buffers.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+    const timestamp = new Date().toISOString();
+    buffer.exchanges.push(
+      { role: 'user', content: userMessage, timestamp },
+      { role: 'assistant', content: assistantMessage, timestamp, action: actionTaken },
+    );
+    buffer.updatedAt = timestamp;
 
-  return buffers;
-}
-
-/**
- * Find active (unresolved) buffer for a specific card
- * Returns the most recent unresolved buffer for the given cardType and cardId
- */
-export function findActiveBufferForCard(
-  username: string,
-  cardType: string,
-  cardId: string
-): ResponseBuffer | null {
-  const buffers = listResponseBuffers(username);
-
-  for (const buffer of buffers) {
-    if (
-      buffer.cardType === cardType &&
-      buffer.cardId === cardId &&
-      !buffer.resolved
-    ) {
-      return buffer;
-    }
-  }
-
-  return null;
-}
-
-/**
- * Delete a response buffer
- */
-export function deleteResponseBuffer(
-  username: string,
-  bufferId: string
-): boolean {
-  const bufferPath = getResponseBufferPath(username, bufferId);
-
-  if (!fs.existsSync(bufferPath)) {
-    return false;
-  }
-
-  try {
-    fs.unlinkSync(bufferPath);
-    console.log(`${LOG_PREFIX} Deleted buffer ${bufferId}`);
-    return true;
-  } catch (error) {
-    console.error(`${LOG_PREFIX} Failed to delete buffer ${bufferId}:`, error);
-    return false;
-  }
-}
-
-// ============================================================================
-// Cleanup Operations
-// ============================================================================
-
-/**
- * Clean up old resolved response buffers
- * @param username - User to clean up buffers for
- * @param maxAgeDays - Maximum age in days for resolved buffers (default: 7)
- * @returns Number of buffers cleaned up
- */
-export function cleanupOldBuffers(
-  username: string,
-  maxAgeDays: number = 7
-): number {
-  const buffers = listResponseBuffers(username);
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - maxAgeDays);
-
-  let cleaned = 0;
-
-  for (const buffer of buffers) {
-    // Only clean up resolved buffers
-    if (!buffer.resolved) continue;
-
-    const updatedAt = new Date(buffer.updatedAt);
-    if (updatedAt < cutoffDate) {
-      if (deleteResponseBuffer(username, buffer.id)) {
-        cleaned++;
-      }
-    }
-  }
-
-  if (cleaned > 0) {
-    console.log(`${LOG_PREFIX} Cleaned up ${cleaned} old buffers for ${username}`);
-  }
-
-  return cleaned;
-}
-
-/**
- * Archive resolved buffers (move to archive directory instead of deleting)
- * Useful for keeping training data
- */
-export function archiveOldBuffers(
-  username: string,
-  maxAgeDays: number = 7
-): number {
-  const buffers = listResponseBuffers(username);
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - maxAgeDays);
-
-  const archiveDir = path.join(getResponseBufferDir(username), 'archive');
-  try {
-    fs.mkdirSync(archiveDir, { recursive: true });
-  } catch {
-    // Ignore mkdir race conditions
-  }
-
-  let archived = 0;
-
-  for (const buffer of buffers) {
-    // Only archive resolved buffers
-    if (!buffer.resolved) continue;
-
-    const updatedAt = new Date(buffer.updatedAt);
-    if (updatedAt < cutoffDate) {
-      const sourcePath = getResponseBufferPath(username, buffer.id);
-      const archivePath = path.join(archiveDir, `${buffer.id}.json`);
-
-      try {
-        fs.renameSync(sourcePath, archivePath);
-        archived++;
-      } catch (error) {
-        console.error(`${LOG_PREFIX} Failed to archive buffer ${buffer.id}:`, error);
-      }
-    }
-  }
-
-  if (archived > 0) {
-    console.log(`${LOG_PREFIX} Archived ${archived} old buffers for ${username}`);
-  }
-
-  return archived;
+    writeResponseBufferToStorage(username, buffer);
+    console.log(`${LOG_PREFIX} Appended complete exchange to buffer ${validId} (${buffer.exchanges.length} entries)`);
+    return buffer;
+  });
 }
 
 // ============================================================================
@@ -453,8 +232,8 @@ export function archiveOldBuffers(
 // ============================================================================
 
 /**
- * Build LLM context from response buffer history
- * Returns a formatted string of previous exchanges for the LLM
+ * Build LLM context from response buffer history.
+ * Returns a formatted string of previous exchanges for the LLM.
  */
 export function buildContextFromBuffer(buffer: ResponseBuffer): string {
   if (buffer.exchanges.length === 0) {
@@ -473,35 +252,4 @@ export function buildContextFromBuffer(buffer: ResponseBuffer): string {
   }
 
   return lines.join('\n');
-}
-
-/**
- * Get buffer statistics for a user
- */
-export function getBufferStats(username: string): {
-  total: number;
-  active: number;
-  resolved: number;
-  byCardType: Record<string, number>;
-} {
-  const buffers = listResponseBuffers(username);
-
-  const stats = {
-    total: buffers.length,
-    active: 0,
-    resolved: 0,
-    byCardType: {} as Record<string, number>,
-  };
-
-  for (const buffer of buffers) {
-    if (buffer.resolved) {
-      stats.resolved++;
-    } else {
-      stats.active++;
-    }
-
-    stats.byCardType[buffer.cardType] = (stats.byCardType[buffer.cardType] || 0) + 1;
-  }
-
-  return stats;
 }

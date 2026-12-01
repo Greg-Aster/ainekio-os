@@ -1,7 +1,7 @@
 {
   "schema": "ainekio-os-third-party-inventory-v1",
   "repository": "Greg-Aster/ainekio-os",
-  "updated": "2026-11-19",
+  "updated": "2026-11-29",
   "owner_copyright": "Copyright (c) 2025-2026 Gregory Aster",
   "components": [
     {
@@ -12,16 +12,6 @@
       "copyright": "Georgi Gerganov and contributors",
       "spdx_license": "MIT",
       "license_file": "vendor/llama.cpp/LICENSE",
-      "commercial_use": "permitted_with_notice"
-    },
-    {
-      "id": "whisper-cpp",
-      "name": "whisper.cpp Speech-to-Text Engine",
-      "path": "vendor/whisper.cpp",
-      "upstream_url": "https://github.com/ggml-org/whisper.cpp",
-      "copyright": "Georgi Gerganov and contributors",
-      "spdx_license": "MIT",
-      "license_file": "vendor/whisper.cpp/LICENSE",
       "commercial_use": "permitted_with_notice"
     },
     {

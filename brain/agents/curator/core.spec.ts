@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { loadCuratorGraph, normalizeCuratorOptions, parseCuratorArgs } from './core.js'
+import { buildCuratorGraphContext, loadCuratorGraph, normalizeCuratorOptions, parseCuratorArgs } from './core.js'
 
 test('Curator CLI options are strict and expose bounded batch controls', () => {
   assert.deepEqual(
@@ -22,11 +22,22 @@ test('Curator CLI options are strict and expose bounded batch controls', () => {
   assert.throws(() => normalizeCuratorOptions({ username: '../escape' }), /Invalid username format/)
 })
 
-test('Curator runtime options override only canonical graph node properties', async () => {
-  const graph = await loadCuratorGraph({ limit: 7, temperature: 0.1 })
+test('Curator passes runtime options via context without mutating canonical graph nodes', async () => {
+  const graph = await loadCuratorGraph()
   const loader = graph.nodes.find(node => node.data.nodeType === 'uncurated_memory_loader')
   const llm = graph.nodes.find(node => node.data.nodeType === 'curator_llm')
-  assert.equal(loader?.data.properties.limit, 7)
-  assert.equal(llm?.data.properties.temperature, 0.1)
+  assert.equal(loader?.data.properties.limit, 20)
+  assert.equal(llm?.data.properties.temperature, 0.3)
   assert.equal(graph.nodes.some(node => node.data.nodeType === 'training_pair_appender'), false)
+
+  const context = buildCuratorGraphContext('test-user', {
+    limit: 7,
+    temperature: 0.1,
+    cutoff: '2026-11-27T00:00:00.000Z',
+  })
+  assert.equal(context.userId, 'test-user')
+  assert.equal(context.username, 'test-user')
+  assert.equal(context.curatorLimit, 7)
+  assert.equal(context.curatorTemperature, 0.1)
+  assert.equal(context.curatorCutoff, '2026-11-27T00:00:00.000Z')
 })

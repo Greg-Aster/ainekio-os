@@ -228,6 +228,13 @@ function additionFor(
       proposedReason: change.reason,
     }
   }
+  if (path === 'context.projects') {
+    return {
+      name: value,
+      status: 'active',
+      summary: change.reason,
+    }
+  }
   return value
 }
 
@@ -356,13 +363,16 @@ export function applyPersonaLearningProposal(
 
     if (change.path === 'personality.traits') {
       const update = change.value as { trait: string; score: number }
-      const traits = (next.personality.traits ??= {
-        openness: 0.5,
-        conscientiousness: 0.5,
-        extraversion: 0.5,
-        agreeableness: 0.5,
-        neuroticism: 0.5,
-      }) as Record<string, number>
+      if (!isRecord(next.personality)) next.personality = {}
+      const traits = (isRecord(next.personality.traits)
+        ? next.personality.traits
+        : (next.personality.traits = {
+          openness: 0.5,
+          conscientiousness: 0.5,
+          extraversion: 0.5,
+          agreeableness: 0.5,
+          neuroticism: 0.5,
+        })) as Record<string, number>
       const previousValue = traits[update.trait]
       if (previousValue === update.score) {
         rejected.push({ index, reason: 'trait already has the proposed value' })

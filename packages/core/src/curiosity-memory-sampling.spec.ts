@@ -4,7 +4,9 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { registerProfileStorageConfigGetter } from './path-builder.js'
+import { encrypt, initializeEncryption, lockProfile } from './encryption.js'
+import { registerProfileStorageConfigGetter, systemPaths } from './path-builder.js'
+import { getProfileStorageConfig } from './users.js'
 import {
   sampleCuriosityMemories,
   selectCuriosityMemories,
@@ -125,4 +127,69 @@ test('curiosity sampling retains complete selected content including original wh
   const sampled = await sampleCuriosityMemories({ username, sampleSize: 1, now: NOW, random: () => 0 })
   assert.equal(sampled.memories[0].content, content)
   assert.equal(Object.hasOwn(sampled.diagnostics, 'truncatedContent'), false)
+})
+
+test('curiosity sampling decrypts AES-256 .json.enc memories, fails closed when locked, and does not starve 2026/ behind tool-invocations/', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'curiosity-encrypted-'))
+  const username = `curiosity-enc-${process.pid}`
+  const origUsersDb = systemPaths.usersDb
+  systemPaths.usersDb = path.join(root, 'users.json')
+  fs.writeFileSync(systemPaths.usersDb, JSON.stringify({
+    version: 1,
+    users: [{
+      id: 'curiosity-owner',
+      username,
+      role: 'owner',
+      metadata: { profileStorage: { path: root, type: 'encrypted', encryption: { type: 'aes256' } } },
+    }],
+  }))
+  registerProfileStorageConfigGetter(getProfileStorageConfig)
+  const { key } = initializeEncryption(root, 'curiosity-secret')
+  t.after(() => {
+    lockProfile(root)
+    systemPaths.usersDb = origUsersDb
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const writeEnc = (rel: string, payload: Record<string, unknown>) => {
+    const full = path.join(root, 'memory', 'episodic', rel)
+    fs.mkdirSync(path.dirname(full), { recursive: true })
+    fs.writeFileSync(full, JSON.stringify(encrypt(JSON.stringify(payload), key)))
+  }
+
+  // Flood tool-invocations/ (alphabetically > "2026")
+  for (let i = 1; i <= 10; i++) {
+    writeEnc(`tool-invocations/2026/08/28/evt-tool-${String(i).padStart(2, '0')}.json.enc`, {
+      id: `evt-tool-${i}`,
+      timestamp: `2026-08-28T08:${String(i).padStart(2, '0')}:00.000Z`,
+      type: 'tool_invocation',
+      content: `Tool execution ${i}`,
+    })
+  }
+  writeEnc('2026/08/28/evt-conv-1.json.enc', {
+    id: 'evt-conv-1',
+    timestamp: '2026-08-28T10:00:00.000Z',
+    type: 'conversation',
+    content: 'We talked about building a greenhouse in the backyard.',
+    metadata: { role: 'user', source: 'conversation' },
+  })
+
+  // While unlocked: decrypts .json.enc and visits 2026/08/28 ahead of tool-invocations/
+  const unlocked = await sampleCuriosityMemories({
+    username,
+    sampleSize: 1,
+    candidateLimit: 3,
+    now: NOW,
+    random: () => 0,
+  })
+  assert.equal(unlocked.memories.length, 1)
+  assert.equal(unlocked.memories[0].id, 'evt-conv-1')
+  assert.match(unlocked.memories[0].content, /greenhouse/)
+
+  // While locked: fails closed instead of reading or returning empty
+  lockProfile(root)
+  await assert.rejects(
+    () => sampleCuriosityMemories({ username, sampleSize: 1, candidateLimit: 3, now: NOW, random: () => 0 }),
+    /locked/i,
+  )
 })

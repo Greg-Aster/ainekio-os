@@ -5,12 +5,17 @@ import fs from 'node:fs';
 import test from 'node:test';
 import { responsePipelineCardTypeForReply } from '../apps/site/src/lib/client/conversation-transport.js';
 import { ModelRouterNode } from '../packages/core/src/nodes/llm/model-router.node.js';
-import { ENVIRONMENT_REQUEST_INTENT_JSON_SCHEMA, parseEnvironmentIntentRouting } from '../packages/core/src/nodes/llm/orchestrator-llm.node.js';
+import {
+  SLIM_TRIAGE_JSON_SCHEMA,
+  parseSlimTriageOutput,
+  parseEnvironmentIntentRouting,
+} from '../packages/core/src/nodes/llm/orchestrator-llm.node.js';
 
 const graph = JSON.parse(fs.readFileSync(
   new URL('../etc/cognitive-graphs/environment-mode.json', import.meta.url),
   'utf8',
 )) as {
+  scheduler?: { maxLoopIterations?: number };
   nodes: Array<{
     id: string;
     data: {
@@ -21,7 +26,13 @@ const graph = JSON.parse(fs.readFileSync(
       activation?: { when?: Array<{ nodeId: string; output: string; truthy?: boolean }> };
     };
   }>;
-  edges: Array<{ source: string; target: string; sourceHandle: string; targetHandle: string; data?: { kind?: string; when?: { output: string; truthy?: boolean; notEquals?: unknown } } }>;
+  edges: Array<{
+    source: string;
+    target: string;
+    sourceHandle: string;
+    targetHandle: string;
+    data?: { kind?: string; loop?: boolean; when?: { output: string; truthy?: boolean; notEquals?: unknown; equals?: unknown } };
+  }>;
 };
 
 function hasEdge(source: string, sourceHandle: string, target: string, targetHandle: string): boolean {
@@ -33,210 +44,145 @@ function hasEdge(source: string, sourceHandle: string, target: string, targetHan
   ));
 }
 
-test('Environment Mode sends all physical phases to one active executor', () => {
-  const active = graph.nodes.filter(node => node.data.nodeType === 'environment_active_task');
-  const parser = graph.nodes.find(node => node.data.nodeType === 'environment_task_planner')!;
-  assert.equal(active.length, 1);
-  assert.equal(hasEdge(parser.id, 'program', active[0]!.id, 'program'), true);
-  assert.equal(hasEdge(parser.id, 'taskDecision', active[0]!.id, 'taskDecision'), true);
-  assert.deepEqual(active[0]!.data.activation?.when, [{ nodeId: parser.id, output: 'program', truthy: true }]);
-  for (const retired of ['movement_generator', 'environment_send_action', 'environment_result_wait']) {
-    assert.equal(graph.nodes.some(node => node.data.nodeType === retired), false);
+test('Environment Mode runs the unified 2-speed native tool loop with visible TTS and single Robot Status writer', () => {
+  assert.equal(graph.scheduler?.maxLoopIterations, 0, 'Gate 3 forbidden: environment-mode loop stays unbounded');
+  const ttsThinkingOut = graph.nodes.find(node => node.id === 'tts-thinking-out');
+  assert.equal(graph.nodes.length, ttsThinkingOut ? 16 : 15);
+
+  const turnInput = graph.nodes.find(node => node.id === 'turn-input')!;
+  const history = graph.nodes.find(node => node.id === 'conversation-history')!;
+  const triage = graph.nodes.find(node => node.id === 'fast-triage')!;
+  const memoryRouter = graph.nodes.find(node => node.id === 'memory-search')!;
+  const contextBuilder = graph.nodes.find(node => node.id === 'loop-context-init')!;
+  const fastOneShot = graph.nodes.find(node => node.id === 'fast-one-shot')!;
+  const reasoningModel = graph.nodes.find(node => node.id === 'reasoning-model')!;
+  const toolDispatch = graph.nodes.find(node => node.id === 'tool-dispatch')!;
+  const innerDialogueOut = graph.nodes.find(node => node.id === 'inner-dialogue-out')!;
+  const innerDialogueSaver = graph.nodes.find(node => node.id === 'inner-dialogue-saver')!;
+  const ttsOut = graph.nodes.find(node => node.id === 'tts-out')!;
+  const toolWait = graph.nodes.find(node => node.id === 'tool-wait')!;
+  const deliverReply = graph.nodes.find(node => node.id === 'deliver-reply')!;
+  const statusOut = graph.nodes.find(node => node.id === 'robot-status-out')!;
+
+  assert.equal(turnInput.data.nodeType, 'environment_event_request');
+  assert.equal(turnInput.data.properties?.saveToBuffer, true);
+  assert.equal(turnInput.data.properties?.saveToLongTermMemory, true);
+  assert.equal(history.data.properties?.includeInnerDialogue, true);
+  assert.equal(triage.data.nodeType, 'orchestrator_llm');
+  assert.equal(triage.data.properties?.role, 'orchestrator');
+  assert.equal(triage.data.properties?.outputContract, 'slim_triage');
+  assert.equal(triage.data.properties?.modelId, undefined);
+  assert.equal(fastOneShot.data.properties?.role, 'environmentActionSelector');
+  assert.equal(reasoningModel.data.properties?.role, 'persona');
+  assert.equal(reasoningModel.data.properties?.enableThinking, false);
+  assert.equal(contextBuilder.data.properties?.purpose, 'tool_loop');
+  assert.equal(toolDispatch.data.nodeType, 'embodied_tool_dispatch');
+  assert.equal(innerDialogueOut.data.nodeType, 'inner_dialogue_buffer');
+  assert.equal(innerDialogueSaver.data.nodeType, 'inner_dialogue_saver');
+  assert.deepEqual(innerDialogueSaver.data.activation?.when, [{ nodeId: 'tool-dispatch', output: 'hasInnerThoughts', truthy: true }]);
+  if (ttsThinkingOut) {
+    assert.equal(ttsThinkingOut.data.nodeType, 'tts');
+    assert.equal(ttsThinkingOut.data.properties?.defaultMode, 'inner');
+  }
+  assert.equal(toolWait.data.nodeType, 'embodied_tool_wait');
+  assert.equal(ttsOut.data.nodeType, 'tts');
+  assert.equal(ttsOut.data.properties?.defaultMode, 'conversation');
+  assert.equal(deliverReply.data.nodeType, 'workflow_call');
+  assert.equal(deliverReply.data.properties?.graph, 'environment-conversation');
+  assert.equal(statusOut.data.nodeType, 'robot_status_out');
+  assert.equal(graph.nodes.filter(n => n.data.nodeType === 'tts').length, ttsThinkingOut ? 2 : 1);
+  assert.equal(graph.nodes.filter(n => n.data.nodeType === 'inner_dialogue_buffer').length, 1);
+  assert.equal(graph.nodes.filter(n => n.data.nodeType === 'inner_dialogue_saver').length, 1);
+  assert.equal(graph.nodes.filter(n => n.data.nodeType === 'robot_status_out').length, 1);
+
+  const nodeIds = graph.nodes.map(node => node.id);
+  assert.ok(nodeIds.indexOf('inner-dialogue-out') < nodeIds.indexOf('inner-dialogue-saver'));
+  assert.ok(nodeIds.indexOf('inner-dialogue-saver') < nodeIds.indexOf('tool-wait'));
+
+  assert.equal(hasEdge('turn-input', 'message', 'fast-triage', 'message'), true);
+  assert.equal(hasEdge('fast-triage', 'analysis', 'memory-search', 'orchestratorHints'), true);
+  assert.equal(hasEdge('loop-context-init', 'tools', 'reasoning-model', 'tools'), true);
+  assert.equal(hasEdge('loop-context-init', 'modelRole', 'reasoning-model', 'role'), true);
+  assert.equal(hasEdge('loop-context-init', 'enableThinking', 'reasoning-model', 'enableThinking'), true);
+  assert.equal(hasEdge('loop-context-init', 'enableThinking', 'tool-dispatch', 'enableThinking'), true);
+  assert.equal(hasEdge('tool-dispatch', 'innerEntries', 'inner-dialogue-out', 'entries'), true);
+  assert.equal(hasEdge('tool-dispatch', 'innerSpeechText', 'inner-dialogue-out', 'passthrough'), true);
+  assert.equal(hasEdge('inner-dialogue-out', 'entries', 'inner-dialogue-saver', 'entries'), true);
+  if (ttsThinkingOut) {
+    assert.equal(hasEdge('inner-dialogue-out', 'passthrough', 'tts-thinking-out', 'innerDialogue'), true);
+  }
+  assert.equal(hasEdge('tool-dispatch', 'speechText', 'tts-out', 'conversation'), true);
+  assert.equal(hasEdge('tool-dispatch', 'dispatchState', 'tool-wait', 'dispatchState'), true);
+  assert.equal(hasEdge('tool-wait', 'messages', 'reasoning-model', 'messages'), true);
+  assert.equal(hasEdge('tool-wait', 'enableThinking', 'reasoning-model', 'enableThinking'), true);
+  assert.equal(hasEdge('tool-wait', 'loopState', 'tool-dispatch', 'loopState'), true);
+  assert.equal(hasEdge('tool-wait', 'deliveryContext', 'deliver-reply', 'context'), true);
+  assert.equal(hasEdge('tool-wait', 'taskDecision', 'robot-status-out', 'taskDecision'), true);
+  assert.deepEqual(memoryRouter.data.activation?.when, [{ nodeId: 'fast-triage', output: 'needsMemory', truthy: true }]);
+
+  const delivery = JSON.parse(fs.readFileSync(new URL('../etc/cognitive-graphs/environment-conversation-mode.json', import.meta.url), 'utf8'));
+  assert.ok(delivery.edges.some((edge: any) => edge.source === 'response' && edge.target === 'conversation-buffer'));
+
+  for (const retired of [
+    'movement_generator',
+    'environment_send_action',
+    'environment_result_wait',
+    'environment_task_planner',
+    'environment_expression_feedback',
+    'environment_action_context_input',
+    'environment_feedback',
+    'environment_map_input',
+    'smart_router',
+    'search_interpreter',
+    'thinking_stripper',
+    'debug_output_viewer',
+    'environment_chat',
+  ]) {
+    assert.equal(graph.nodes.some(node => node.data.nodeType === retired), false, `${retired} must remain retired`);
   }
   assert.equal(graph.nodes.some(node => node.data.properties?.graph === 'robot-action-result'), false);
 });
 
-test('Environment Mode uses one route-only orchestrator before selected context and separate task and conversation calls', () => {
-  const orchestrator = graph.nodes.find(node => node.data.nodeType === 'orchestrator_llm')!;
-  const memoryRouter = graph.nodes.find(node => node.data.nodeType === 'memory_router')!;
-  const contextBuilder = graph.nodes.find(node => node.data.nodeType === 'environment_context_builder')!;
-  const actionParser = graph.nodes.find(node => node.data.nodeType === 'environment_task_planner')!;
-  const userInput = graph.nodes.find(node => node.data.nodeType === 'user_input')!;
-  const bridgeInput = graph.nodes.find(node => node.data.nodeType === 'environment_bridge_input')!;
-  const history = graph.nodes.find(node => node.data.nodeType === 'conversation_history')!;
-  const imageInput = graph.nodes.find(node => node.data.nodeType === 'environment_image_input')!;
-  const statusInput = graph.nodes.find(node => node.data.nodeType === 'robot_status')!;
-  const statusOut = graph.nodes.find(node => node.data.nodeType === 'robot_status_out')!;
-  const active = graph.nodes.find(node => node.data.nodeType === 'environment_active_task')!;
-  const environmentLlm = graph.nodes.find(node => node.data.nodeType === 'model_router')!;
-
-  assert.ok(memoryRouter);
-  assert.ok(imageInput);
-  assert.equal(hasEdge(bridgeInput.id, 'sessionId', imageInput.id, 'sessionId'), true,
-    'Selected vision reads the session camera evidence independently of the triggering transcript');
-  assert.deepEqual(imageInput.data.activation?.when, [{ nodeId: orchestrator.id, output: 'needsVision', truthy: true }]);
-  assert.ok(orchestrator);
-  assert.ok(statusInput);
-  assert.ok(statusOut);
-  assert.deepEqual(graph.nodes.filter(node => node.data.nodeType === 'model_router').map(node => node.data.properties?.role).sort(), ['environmentActionSelector', 'environmentVision']);
-  assert.equal(environmentLlm.data.properties?.role, 'environmentActionSelector');
-  assert.equal(orchestrator.data.properties?.role, 'orchestrator');
-  assert.equal(orchestrator.data.properties?.modelId, undefined);
-  assert.equal(environmentLlm.data.properties?.modelId, undefined);
-  const conversation = graph.nodes.find(node => node.id === 'conversation-model')!;
-  assert.equal(conversation.data.properties?.role, 'persona');
-  assert.equal(conversation.data.properties?.modelId, undefined);
-  assert.equal(conversation.data.properties?.format, 'text');
-  assert.equal(ModelRouterNode.outputs.find(output => output.name === 'response')?.type, 'string');
-  assert.equal(actionParser.data.properties?.role, 'planner');
-  assert.equal(actionParser.data.properties?.format, 'json');
-  assert.equal(hasEdge(contextBuilder.id, 'precomputedResponse', environmentLlm.id, 'precomputedResponse'), true);
-  assert.equal(hasEdge('conversation-context', 'messages', 'response-thinking', 'control'), true);
-  assert.equal(hasEdge('response-thinking', 'control', 'response-thinking-out', 'control'), true);
-  assert.equal(hasEdge('response-thinking-out', 'control', conversation.id, 'messages'), true);
-  assert.equal(conversation.data.nodeType, 'environment_conversation');
-  const delivery = JSON.parse(fs.readFileSync(new URL('../etc/cognitive-graphs/environment-conversation-mode.json', import.meta.url), 'utf8'));
-  assert.ok(delivery.edges.some((edge: any) => edge.source === 'response' && edge.target === 'conversation-buffer'));
-  assert.equal(graph.edges.some(edge => edge.source === conversation.id && edge.target === statusOut.id), false);
-  assert.equal(hasEdge(contextBuilder.id, 'planningMessages', actionParser.id, 'planningMessages'), true);
-  assert.equal(hasEdge(contextBuilder.id, 'planningSchema', actionParser.id, 'planningSchema'), true);
-  assert.equal(hasEdge(actionParser.id, 'response', 'conversation-buffer', 'response'), false);
-  assert.equal(orchestrator.data.properties?.outputContract, 'environment-request');
-  assert.equal(orchestrator.data.properties?.maxTokens, -1);
-  const intentPrompt = String(orchestrator.data.properties?.systemPrompt);
-  assert.match(intentPrompt, /needsResponse for user-visible expression/i);
-  assert.match(intentPrompt, /robotStatus for reported body condition, task state/i);
-  assert.match(intentPrompt, /Select each consumer’s context independently/i);
-  assert.match(intentPrompt, /Read the incoming request/i);
-  const selection = { needsResponse: true, needsAction: true, needsGoalReview: false, needsToolUse: false, taskPlanner: 'specialist', taskContext: ['robotStatus', 'environment'], conversationContext: [] };
-  assert.deepEqual(parseEnvironmentIntentRouting(JSON.stringify(selection)), selection);
-  assert.throws(
-    () => parseEnvironmentIntentRouting('{"needsResponse":true}'),
-    /requires boolean needsAction/,
-  );
-  assert.equal('recentHistoryLimit' in (contextBuilder.data.properties ?? {}), false,
-    'The connected Buffer History node owns the conversation window');
-  assert.match(String(contextBuilder.data.properties?.systemPrompt), /complete.*program/i);
-  assert.match(String(contextBuilder.data.properties?.systemPrompt), /requestMotion/i);
-  assert.match(String(contextBuilder.data.properties?.systemPrompt), /completion/i);
-  assert.equal(hasEdge('11', 'frames', contextBuilder.id, 'frames'), true, 'Image Input owns the matching frame metadata');
-
-  assert.equal(graph.nodes.some(node => node.data.nodeType === 'instruction_resolver'), false);
-  assert.equal(graph.nodes.filter(node => node.data.nodeType === 'robot_operator_input').length, 1);
-  assert.equal(userInput.data.properties?.saveToBuffer, true);
-  assert.equal(userInput.data.properties?.saveToLongTermMemory, true);
-  assert.equal(graph.nodes.some(node => ['input-conversation-buffer', 'input-memory-capture'].includes(node.id)), false);
-  assert.equal(hasEdge(userInput.id, 'message', 'event-request', 'message'), true);
-  assert.equal(hasEdge('robot-operator-input', 'plannerDecision', 'event-request', 'plannerDecision'), true);
-  assert.equal(hasEdge('event-request', 'message', 'thinking-on', 'control'), true);
-  assert.equal(hasEdge('thinking-on', 'control', 'thinking-out', 'control'), true);
-  assert.equal(hasEdge('thinking-out', 'control', orchestrator.id, 'message'), true);
-  const inputHandoff = graph.nodes.find(node => node.data.nodeType === 'execution_event_out')!;
-  assert.equal(hasEdge(userInput.id, 'entry', inputHandoff.id, 'entry'), true);
-  assert.equal(hasEdge(history.id, 'history', orchestrator.id, 'conversationHistory'), false);
-  assert.deepEqual(graph.edges.filter(edge => edge.target === orchestrator.id).map(edge => edge.targetHandle).sort(), ['autonomy', 'message', 'selectedContext']);
-  assert.deepEqual(history.data.activation?.when, [{ nodeId: orchestrator.id, output: 'needsConversationHistory', truthy: true }]);
-  assert.equal(hasEdge(actionParser.id, 'executionSelection', inputHandoff.id, 'selection'), true);
-  assert.equal(hasEdge(orchestrator.id, 'analysis', contextBuilder.id, 'routingAnalysis'), true);
-  assert.equal(hasEdge(orchestrator.id, 'analysis', memoryRouter.id, 'orchestratorHints'), true);
-  assert.equal(hasEdge(bridgeInput.id, 'isTriggeringObservation', imageInput.id, 'observationCurrent'), true);
-  assert.deepEqual(memoryRouter.data.activation?.when, [
-    { nodeId: orchestrator.id, output: 'needsMemory', truthy: true },
-  ]);
-  assert.deepEqual(statusInput.data.activation?.when, [
-    { nodeId: orchestrator.id, output: 'needsRobotStatus', truthy: true },
-  ]);
-  assert.deepEqual(imageInput.data.activation?.when, [
-    { nodeId: orchestrator.id, output: 'needsVision', truthy: true },
-  ]);
-  assert.equal(hasEdge(userInput.id, 'message', contextBuilder.id, 'instruction'), true);
-  assert.equal(hasEdge(userInput.id, 'message', contextBuilder.id, 'userInstruction'), true);
-  assert.equal(hasEdge('event-request', 'message', memoryRouter.id, 'userMessage'), true);
-  assert.equal(hasEdge(memoryRouter.id, 'memories', contextBuilder.id, 'memories'), true);
-  assert.equal(hasEdge(history.id, 'history', contextBuilder.id, 'conversationHistory'), true);
-  assert.equal(hasEdge(statusInput.id, 'context', contextBuilder.id, 'robotStatus'), true);
-  assert.equal(graph.nodes.some(node => node.data.nodeType === 'thinking_stripper'), false);
-  assert.equal(hasEdge(environmentLlm.id, 'response', actionParser.id, 'response'), true);
-  assert.equal(hasEdge(actionParser.id, 'program', active.id, 'program'), true);
-  assert.equal(hasEdge(actionParser.id, 'taskDecision', statusOut.id, 'taskDecision'), true);
-  for (const retired of [
-    'smart_router',
-    'search_interpreter',
-    'environment_task_refiner',
-    'environment_selection_gate',
-    'environment_observation',
-    'environment_instruction_interpreter',
-    'environment_prompt',
-    'environment_task_input',
-    'environment_task_preparation',
-    'environment_task_reducer',
-    'environment_action_context_input',
-    'environment_feedback',
-    'environment_map_input',
-    'debug_output_viewer',
-    'environment_chat',
-  ]) {
-    assert.equal(graph.nodes.some(node => node.data.nodeType === retired), false);
-  }
-});
-
-test('Environment Action Selector documents its role and exposes every consumed setting', () => {
-  const environmentLlm = graph.nodes.find(node => node.data.nodeType === 'model_router')!;
-  assert.match(String(environmentLlm.data.comment), /executes the chosen routes/i);
-  assert.match(String(environmentLlm.data.comment), /does not compose speech or decide which context branches run/i);
-
+test('ModelRouterNode exposes every consumed setting and Slim Triage / legacy intent parsers validate strictly', () => {
   const defaults = Object.keys(ModelRouterNode.properties ?? {}).sort();
   const editable = Object.keys(ModelRouterNode.propertySchemas ?? {}).sort();
   assert.deepEqual(editable, defaults);
   assert.equal(ModelRouterNode.properties?.repeatPenalty, 1.15);
   assert.equal(ModelRouterNode.propertySchemas?.repeatPenalty?.advanced, true);
   for (const key of editable) {
-    assert.ok(
-      ModelRouterNode.propertySchemas?.[key]?.description,
-      `${key} has right-panel help text`,
-    );
+    assert.ok(ModelRouterNode.propertySchemas?.[key]?.description, `${key} has right-panel help text`);
   }
+  assert.equal(ModelRouterNode.outputs.find(output => output.name === 'response')?.type, 'string');
+
+  const slim = parseSlimTriageOutput(JSON.stringify({ route: 'multi_step_loop', needsMemory: true, needsToolUse: false, memoryQuery: 'keys' }));
+  assert.equal(slim.route, 'multi_step_loop');
+  assert.equal(slim.needsMemory, true);
+  assert.ok(SLIM_TRIAGE_JSON_SCHEMA.properties.memoryOrder);
+  assert.ok(SLIM_TRIAGE_JSON_SCHEMA.properties.memoryTimeRange);
+  assert.ok(SLIM_TRIAGE_JSON_SCHEMA.properties.memorySleepCycle);
+
+  const selection = { needsResponse: true, needsAction: true, needsGoalReview: false, needsToolUse: false, taskPlanner: 'specialist', taskContext: ['robotStatus', 'environment'], conversationContext: [] };
+  assert.deepEqual(parseEnvironmentIntentRouting(JSON.stringify(selection)), selection);
+  assert.throws(() => parseEnvironmentIntentRouting('{"needsResponse":true}'), /requires boolean needsAction/);
 });
 
 test('ordinary selected-message replies remain on Environment Mode while dedicated cards retain their pipeline', () => {
-  assert.equal(responsePipelineCardTypeForReply({
-    cognitiveMode: 'environment',
-    cardType: 'selected_card',
-  }), null);
-  assert.equal(responsePipelineCardTypeForReply({
-    cognitiveMode: 'environment',
-    cardType: 'assistant_message',
-  }), null);
-  assert.equal(responsePipelineCardTypeForReply({
-    cognitiveMode: 'environment',
-    cardType: 'curiosity',
-    questionId: 'question-one',
-  }), 'curiosity_response');
+  assert.equal(responsePipelineCardTypeForReply({ cognitiveMode: 'environment', cardType: 'selected_card' }), null);
+  assert.equal(responsePipelineCardTypeForReply({ cognitiveMode: 'environment', cardType: 'assistant_message' }), null);
+  assert.equal(responsePipelineCardTypeForReply({ cognitiveMode: 'environment', cardType: 'curiosity', questionId: 'question-one' }), 'curiosity_response');
   assert.equal(responsePipelineCardTypeForReply({
     cognitiveMode: 'environment',
     cardType: 'clarifying_questions',
     desireId: 'desire-one',
     dialogueSource: 'agency-system',
   }), 'clarifying_questions');
-  assert.equal(responsePipelineCardTypeForReply({
-    cognitiveMode: 'dual',
-    cardType: 'selected_card',
-  }), null);
+  assert.equal(responsePipelineCardTypeForReply({ cognitiveMode: 'dual', cardType: 'selected_card' }), null);
 });
 
 test('intent orchestrator opens its actual prompt ahead of routing settings', () => {
-  const orchestrator = getNodeSchema('orchestrator_llm')!
-  const groups = groupCanvasProperties(orchestrator.propertySchemas)
-  assert.equal(orchestrator.presentation?.defaultExpanded, true)
-  assert.deepEqual(groups.primary.map(([key]) => key), ['systemPrompt', 'userPromptTemplate', 'autonomySystemPrompt', 'autonomyUserPromptTemplate'])
-  assert.ok(groups.settings.some(([key]) => key === 'outputContract'))
-})
-
-
-test('Environment Intent prompts visibly describe the temporal memory contract in the canonical graph', () => {
-  const schema = ENVIRONMENT_REQUEST_INTENT_JSON_SCHEMA.properties;
-  const definitions = [
-    `memoryOrder (optional: relevance | newest): ${schema.memoryOrder.description}`,
-    `memoryTimeRange (optional: { from?: string, before?: string }): ${schema.memoryTimeRange.description}`,
-    `memorySleepCycle (optional: latest): ${schema.memorySleepCycle.description}`,
-  ].join('\n');
-  for (const promptKey of ['systemPrompt', 'autonomySystemPrompt']) {
-    const saved = JSON.parse(fs.readFileSync(new URL('../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8'));
-    const intent = saved.nodes.find((node: any) => node.id === 'intent-orchestrator');
-    assert.equal(intent.data.properties.outputContract, 'environment-request');
-    const prompt = intent.data.properties[promptKey] as string;
-    assert.equal(prompt.split(definitions).length, 2, 'Each approved definition appears once as readable prompt text');
-    assert.ok(saved.edges.some((edge: any) => edge.source === intent.id && edge.target === 'memory-router'),
-      'The described interface remains connected to the existing memory owner');
-  }
+  const orchestrator = getNodeSchema('orchestrator_llm')!;
+  const groups = groupCanvasProperties(orchestrator.propertySchemas);
+  assert.equal(orchestrator.presentation?.defaultExpanded, true);
+  assert.deepEqual(groups.primary.map(([key]) => key), ['systemPrompt', 'userPromptTemplate', 'autonomySystemPrompt', 'autonomyUserPromptTemplate']);
+  assert.ok(groups.settings.some(([key]) => key === 'outputContract'));
 });

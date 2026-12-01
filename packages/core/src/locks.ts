@@ -26,46 +26,182 @@ export function assertProfileMemoryAvailable(username: string): void {
   }
 }
 
+const MAX_ACQUIRE_ATTEMPTS = 5
+const CORRUPT_LOCK_GRACE_MS = 1000
+
+interface ProcInfo {
+  state: string
+  startTime: string
+}
+
+type LockInspection =
+  | { status: 'missing' }
+  | { status: 'live'; pid?: number; stat: fs.Stats }
+  | { status: 'stale'; stat: fs.Stats }
+
+function validateLockName(name: string): string {
+  if (typeof name !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(name) || name.includes('..') || name === '.') {
+    throw new Error('Invalid lock name')
+  }
+  return name
+}
+
+function createLockHeldError(name: string): NodeJS.ErrnoException {
+  const error = new Error(`Lock already held: ${name}`) as NodeJS.ErrnoException
+  error.code = 'EEXIST'
+  return error
+}
+
+function readLinuxProcInfo(pid: number): ProcInfo | null {
+  if (process.platform !== 'linux') return null
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const closeParen = stat.lastIndexOf(')')
+    if (closeParen === -1) return null
+    const fields = stat.slice(closeParen + 2).trim().split(/\s+/)
+    // /proc/<pid>/stat fields after ') ': [0]=field 3 (state), [19]=field 22 (starttime)
+    if (fields.length < 20) return null
+    return { state: fields[0], startTime: fields[19] }
+  } catch {
+    return null
+  }
+}
+
+function isLockOwnerAlive(pid: unknown, recordedStartTime?: unknown): boolean {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
+    return false
+  }
+  try {
+    process.kill(pid, 0)
+  } catch (error: any) {
+    if (error?.code === 'ESRCH') return false
+    if (error?.code !== 'EPERM') return false
+  }
+  const procInfo = readLinuxProcInfo(pid)
+  if (procInfo) {
+    if (procInfo.state === 'Z' || procInfo.state === 'X' || procInfo.state === 'x') {
+      return false
+    }
+    if (typeof recordedStartTime === 'string' && recordedStartTime.length > 0 && procInfo.startTime !== recordedStartTime) {
+      return false
+    }
+  }
+  return true
+}
+
+function inspectLockFile(lockPath: string): LockInspection {
+  let fd: number | undefined
+  let stat: fs.Stats
+  let content: string
+  try {
+    fd = fs.openSync(lockPath, 'r')
+    stat = fs.fstatSync(fd)
+    content = fs.readFileSync(fd, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' }
+    throw error
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch {}
+    }
+  }
+
+  let parsed: { pid?: unknown; procStartTime?: unknown }
+  try {
+    const raw = JSON.parse(content)
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('Invalid lock payload')
+    }
+    parsed = raw as { pid?: unknown; procStartTime?: unknown }
+  } catch {
+    // Only reclaim corrupt or 0-byte lock files once past the write-in-flight grace window.
+    const ageMs = Date.now() - stat.mtimeMs
+    if (ageMs > CORRUPT_LOCK_GRACE_MS) {
+      return { status: 'stale', stat }
+    }
+    return { status: 'live', stat }
+  }
+
+  if (!isLockOwnerAlive(parsed.pid, parsed.procStartTime)) {
+    return { status: 'stale', stat }
+  }
+
+  return { status: 'live', pid: parsed.pid as number, stat }
+}
+
+function unlinkIfSameInode(lockPath: string, expected: fs.Stats): boolean {
+  try {
+    const current = fs.lstatSync(lockPath)
+    if (current.dev !== expected.dev || current.ino !== expected.ino) {
+      return false
+    }
+    fs.unlinkSync(lockPath)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
 /**
  * Acquire a simple file lock. Returns a handle or throws if already locked.
  */
 export function acquireLock(name: string, options: AcquireLockOptions = {}): LockHandle {
-  if (!/^[A-Za-z0-9_.-]+$/.test(name) || name.includes('..')) throw new Error('Invalid lock name')
+  validateLockName(name)
   const dir = path.join(systemPaths.run, 'locks')
   fs.mkdirSync(dir, { recursive: true })
   const lockPath = path.join(dir, `${name}.lock`)
 
-  let identity: fs.Stats
-  try {
-    const fd = fs.openSync(lockPath, 'wx', 0o600)
-    identity = fs.fstatSync(fd)
-    const payload = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), name })
-    fs.writeFileSync(fd, payload)
-    fs.closeSync(fd)
-  } catch (e: any) {
-    if (e && e.code === 'EEXIST') {
-      // Lock file exists, check if the locking process is still running.
-      try {
-        const content = fs.readFileSync(lockPath, 'utf8');
-        const { pid } = JSON.parse(content);
-        process.kill(pid, 0); // throws if process doesn't exist
-        // If we're here, the process is running.
-        throw new Error(`Lock already held: ${name}`);
-      } catch (checkError: any) {
-        if (checkError.code === 'ESRCH') {
-          // Process doesn't exist or lock file is corrupt, lock is stale.
-          fs.unlinkSync(lockPath);
-          return acquireLock(name, options);
+  let identity: fs.Stats | undefined
+  for (let attempt = 0; attempt < MAX_ACQUIRE_ATTEMPTS; attempt++) {
+    let fd: number | undefined
+    let createdIdentity: fs.Stats | undefined
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600)
+      createdIdentity = fs.fstatSync(fd)
+      const procStartTime = readLinuxProcInfo(process.pid)?.startTime
+      const payload = JSON.stringify({
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        name,
+        ...(procStartTime ? { procStartTime } : {}),
+      })
+      fs.writeFileSync(fd, payload)
+      fs.closeSync(fd)
+      fd = undefined
+      identity = createdIdentity
+      break
+    } catch (e: any) {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd) } catch {}
+        fd = undefined
+        if (createdIdentity) {
+          try { unlinkIfSameInode(lockPath, createdIdentity) } catch {}
         } else {
-          // Another error occurred (e.g. reading file, permissions).
-          // We can't be sure, so we'll throw the original error.
-          throw e;
+          try { fs.unlinkSync(lockPath) } catch {}
         }
       }
+
+      if (e && e.code === 'EEXIST') {
+        const inspection = inspectLockFile(lockPath)
+        if (inspection.status === 'missing') {
+          continue
+        }
+        if (inspection.status === 'stale') {
+          unlinkIfSameInode(lockPath, inspection.stat)
+          continue
+        }
+        throw createLockHeldError(name)
+      }
+      throw e
     }
-    throw e
   }
 
+  if (!identity) {
+    throw createLockHeldError(name)
+  }
+
+  const lockIdentity = identity
   let released = false
   const onSignal = () => { release(); process.exit(1) }
   const release = () => {
@@ -74,12 +210,7 @@ export function acquireLock(name: string, options: AcquireLockOptions = {}): Loc
     process.removeListener('exit', release)
     process.removeListener('SIGINT', onSignal)
     process.removeListener('SIGTERM', onSignal)
-    try {
-      const current = fs.statSync(lockPath)
-      if (current.dev === identity.dev && current.ino === identity.ino) fs.unlinkSync(lockPath)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
+    unlinkIfSameInode(lockPath, lockIdentity)
   }
 
   process.once('exit', release)
@@ -92,32 +223,22 @@ export function acquireLock(name: string, options: AcquireLockOptions = {}): Loc
 }
 
 export function isLocked(name: string): boolean {
+  validateLockName(name)
   const lockPath = path.join(systemPaths.run, 'locks', `${name}.lock`)
 
-  if (!fs.existsSync(lockPath)) {
-    return false
-  }
-
-  // Lock file exists, check if the process is still running
   try {
-    const content = fs.readFileSync(lockPath, 'utf8')
-    const { pid } = JSON.parse(content)
-
-    // Check if process exists (throws ESRCH if not)
-    process.kill(pid, 0)
-
-    // Process is running, lock is valid
-    return true
-  } catch (error: any) {
-    if (error.code === 'ESRCH') {
-      // Only a confirmed dead owner can be reclaimed. An incomplete write is held.
-      // Clean it up automatically
+    const inspection = inspectLockFile(lockPath)
+    if (inspection.status === 'missing') {
+      return false
+    }
+    if (inspection.status === 'stale') {
       try {
-        fs.unlinkSync(lockPath)
+        unlinkIfSameInode(lockPath, inspection.stat)
       } catch {}
       return false
     }
-
+    return true
+  } catch {
     // Other error (permissions, etc.) - assume locked to be safe
     return true
   }
@@ -125,11 +246,17 @@ export function isLocked(name: string): boolean {
 
 /** Return the live process recorded by a lock, if one exists. */
 export function getLockOwnerPid(name: string): number | undefined {
-  if (!isLocked(name)) return undefined
+  validateLockName(name)
+  const lockPath = path.join(systemPaths.run, 'locks', `${name}.lock`)
   try {
-    const lockPath = path.join(systemPaths.run, 'locks', `${name}.lock`)
-    const { pid } = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: unknown }
-    return Number.isInteger(pid) && Number(pid) > 0 ? Number(pid) : undefined
+    const inspection = inspectLockFile(lockPath)
+    if (inspection.status === 'stale') {
+      try {
+        unlinkIfSameInode(lockPath, inspection.stat)
+      } catch {}
+      return undefined
+    }
+    return inspection.status === 'live' ? inspection.pid : undefined
   } catch {
     return undefined
   }
@@ -153,22 +280,12 @@ export function cleanupStaleLocks(): number {
     const lockPath = path.join(lockDir, file)
 
     try {
-      const content = fs.readFileSync(lockPath, 'utf8')
-      const { pid } = JSON.parse(content)
-
-      // Check if process exists
-      try {
-        process.kill(pid, 0)
-        // Process exists, lock is valid
-      } catch (killError: any) {
-        if (killError.code === 'ESRCH') {
-          // Process doesn't exist - remove stale lock
-          fs.unlinkSync(lockPath)
-          cleaned++
-        }
+      const inspection = inspectLockFile(lockPath)
+      if (inspection.status === 'stale' && unlinkIfSameInode(lockPath, inspection.stat)) {
+        cleaned++
       }
     } catch {
-      // A partial write or unreadable owner is not evidence of a stale lock.
+      // Unreadable lock is not evidence of a stale lock.
     }
   }
 

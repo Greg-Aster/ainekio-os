@@ -9,7 +9,7 @@ import {
   sanitizeEnvironmentBridgeObservation,
 } from './store.js'
 
-test('image acquisition has a longer dispatch window without weakening control expiry', () => {
+test('image acquisition and motion use distinct resources without artificial dispatch deadlines', () => {
   const manager = getQueueManager()
   const originalState = manager.exportState()
   try {
@@ -20,8 +20,9 @@ test('image acquisition has a longer dispatch window without weakening control e
       sessionId: 'robot-1',
       createdAt: queuedAt,
     })
-    const imageDeadline = Date.parse(manager.getTask(imageRequest.id)?.deadline ?? '')
-    assert.equal(imageDeadline - Date.parse(queuedAt), 10_000)
+    const imageTask = manager.findTask(task => task.input?.id === imageRequest.id)
+    assert.equal(imageTask?.resource, 'environment-camera:robot-1')
+    assert.equal(imageTask?.deadline, undefined)
 
     manager.clear()
     const controlQueuedAt = new Date().toISOString()
@@ -31,8 +32,9 @@ test('image acquisition has a longer dispatch window without weakening control e
       sessionId: 'robot-1',
       createdAt: controlQueuedAt,
     })
-    const controlDeadline = Date.parse(manager.getTask(controlRequest.id)?.deadline ?? '')
-    assert.equal(controlDeadline - Date.parse(controlQueuedAt), 2_000)
+    const controlTask = manager.findTask(task => task.input?.id === controlRequest.id)
+    assert.equal(controlTask?.resource, 'environment:robot-1')
+    assert.equal(controlTask?.deadline, undefined)
   } finally {
     manager.importState(originalState)
   }
@@ -73,7 +75,7 @@ test('completed robot actions do not synthesize a workflow-specific recapture', 
   }
 })
 
-test('a failed Boredom Movement stimulus capture returns to its autonomy graph for revision', () => {
+test('a failed autonomous observation capture returns to its autonomy graph for revision', () => {
   const manager = getQueueManager()
   const originalState = manager.exportState()
   try {
@@ -83,18 +85,18 @@ test('a failed Boredom Movement stimulus capture returns to its autonomy graph f
       sessionId: 'robot-1',
       metadata: {
         robotObserver: {
-          cycleId: 'boredom-failed-capture',
+          cycleId: 'autonomy-failed-capture',
           step: 1,
           triggerSource: 'autonomy',
           requestedBy: 'robot-autonomy-controller',
           graph: 'environment',
-          instruction: 'Choose a contextually relevant boredom response.',
+          instruction: 'Observe the environment and choose the next autonomous action.',
         },
       },
     }, {
       username: 'owner',
       source: 'autonomy',
-      correlationId: 'boredom-failed-capture',
+      correlationId: 'autonomy-failed-capture',
     })
     const observation = sanitizeEnvironmentBridgeObservation({
       environmentId: 'ainekio',

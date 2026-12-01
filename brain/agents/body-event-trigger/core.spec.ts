@@ -39,10 +39,10 @@ test('manual body event invocation uses the same typed routing and preserves com
   }
 })
 
-test('an explicit manual request preserves the original Body Event Trigger workflow', async () => {
+test('an explicit manual request routes directly into unified Environment Mode', async () => {
   const request = 'Review my request about tipping and rapid movement.'
   await runEventTrigger('fixture', undefined, request)
-  assert.equal(path.basename(loaded.at(-1)!), 'body-event-trigger-mode.json')
+  assert.equal(path.basename(loaded.at(-1)!), 'environment-mode.json')
   assert.equal(runs.at(-1).context.environmentObservation.state.bodyEvent.data.request, request)
   assert.equal(runs.at(-1).context.environmentObservation.state.bodyEvent.data.kind, 'request')
 })

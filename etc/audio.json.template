@@ -1,7 +1,0 @@
-{
-  "processing": {
-    "autoOrganize": true,
-    "extractEntities": true,
-    "generateSummary": true
-  }
-}

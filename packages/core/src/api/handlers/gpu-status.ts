@@ -34,13 +34,22 @@ interface GPUProcess {
 /**
  * GET /api/gpu-status - Get measured GPU status
  */
-export async function handleGetGpuStatus(_req: UnifiedRequest): Promise<UnifiedResponse> {
+export async function handleGetGpuStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
+  if (req?.user) {
+    if (!req.user.isAuthenticated) {
+      return { status: 401, error: 'Authentication required' };
+    }
+    if (req.user.role === 'guest') {
+      return { status: 403, error: 'Guest accounts cannot inspect host GPU status' };
+    }
+  }
+
   try {
     // Get GPU information
     const gpuQuery = execFileSync('nvidia-smi', [
       '--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory',
       '--format=csv,noheader,nounits',
-    ], { encoding: 'utf8' });
+    ], { encoding: 'utf8', timeout: 5000 });
 
     const lines = gpuQuery.trim().split('\n');
     const gpus: GPUInfo[] = lines.map(line => {
@@ -72,7 +81,7 @@ export async function handleGetGpuStatus(_req: UnifiedRequest): Promise<UnifiedR
     const processOutput = execFileSync('nvidia-smi', [
       '--query-compute-apps=pid,process_name,used_memory',
       '--format=csv,noheader',
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
     const processes: GPUProcess[] = processOutput
       .trim()
       .split('\n')

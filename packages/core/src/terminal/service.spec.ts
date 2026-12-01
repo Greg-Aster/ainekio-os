@@ -15,7 +15,7 @@ process.env.METAHUMAN_ROOT = root
 fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
 fs.copyFileSync(path.join(repo, 'agents_big_brother'), path.join(root, 'agents_big_brother'))
 fs.mkdirSync(path.join(root, 'etc/cognitive-graphs'), { recursive: true })
-fs.copyFileSync(path.join(repo, 'etc/cognitive-graphs/big-brother-response-mode.json'), path.join(root, 'etc/cognitive-graphs/big-brother-response-mode.json'))
+fs.copyFileSync(path.join(repo, 'etc/cognitive-graphs/environment-conversation-mode.json'), path.join(root, 'etc/cognitive-graphs/environment-conversation-mode.json'))
 const responseAdmissions: any[] = []
 const coordinator = http.createServer(async (req, res) => {
   let body = ''

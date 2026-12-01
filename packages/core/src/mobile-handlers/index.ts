@@ -11,10 +11,6 @@
  * and routed through the unified router.
  */
 
-// Re-export the unified API mobile adapter
-export { handleMobileRequest } from '../api/adapters/mobile.js';
-export type { MobileRequest, MobileResponse } from '../api/adapters/mobile.js';
-
 // Re-export route listing for debugging
 export { listRoutes } from '../api/router.js';
 
