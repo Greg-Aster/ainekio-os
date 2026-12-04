@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { audit } from '../audit.js'
 import { getOperatorMode } from '../active-operator/mode-controller.js'
+import { canWriteMemory } from '../cognitive-mode.js'
 import { withUserContext } from '../context.js'
 import {
   isRobotOperatorChildEnabled,
@@ -12,13 +13,15 @@ import {
 } from '../robot-operator.js'
 import type { QueuedTask } from './types.js'
 import type { WorkHandlerContext } from './execution-engine.js'
+import { ExecutionConflictError } from '../durable-execution/types.js'
 import { getUserByUsername } from '../users.js'
 
 function requestedSessionId(task: QueuedTask, configuredSessionId?: string): string | undefined {
   if (typeof task.input.sessionId === 'string' && task.input.sessionId.trim()) return task.input.sessionId.trim()
   const args = Array.isArray(task.input.args) ? task.input.args : []
   const sessionArg = args.find((value: unknown) => typeof value === 'string' && value.startsWith('--session='))
-  return typeof sessionArg === 'string' ? sessionArg.slice('--session='.length).trim() : configuredSessionId
+  const parsed = typeof sessionArg === 'string' ? sessionArg.slice('--session='.length).trim() : ''
+  return parsed || configuredSessionId
 }
 
 function stimulusAgent(task: QueuedTask): RobotOperatorStimulusAgent {
@@ -38,7 +41,7 @@ async function executeRobotAutonomyControllerGraph(
   sessionId: string | undefined,
   signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  const [{ loadGraphForMode }, { collectNodeOutputs, listFailedNodes, runGraph }] = await Promise.all([
+  const [{ GraphConfigurationError, loadGraphForMode }, { collectNodeOutputs, listFailedNodes, runGraph }] = await Promise.all([
     import('../graph-streaming.js'),
     import('../graph-runtime.js'),
   ])
@@ -50,8 +53,25 @@ async function executeRobotAutonomyControllerGraph(
     : task.correlationId?.trim()
       ? task.correlationId.trim()
       : randomUUID()
-  const operatorContext = robotAutonomyControllerContext(cycleId, graphName, sessionId)
-  const robotObserver = operatorContext.robotObserver
+  const baseOperatorContext = robotAutonomyControllerContext(cycleId, graphName, sessionId)
+  const salienceProposal = (
+    task.metadata?.salienceProposal && typeof task.metadata.salienceProposal === 'object'
+      ? task.metadata.salienceProposal
+      : task.input?.salienceProposal && typeof task.input.salienceProposal === 'object'
+        ? task.input.salienceProposal
+        : undefined
+  )
+  const semiTrigger = (
+    task.input?.semiTrigger && typeof task.input.semiTrigger === 'object'
+      ? task.input.semiTrigger
+      : undefined
+  )
+  const operatorContext = {
+    ...baseOperatorContext,
+    ...(salienceProposal ? { salienceProposal } : {}),
+    ...(semiTrigger ? { semiTrigger } : {}),
+  }
+  const robotObserver = baseOperatorContext.robotObserver
   const graphState = await withUserContext(
     { userId: user.id, username: user.username, role: user.role },
     () => runGraph({
@@ -63,7 +83,7 @@ async function executeRobotAutonomyControllerGraph(
         cognitiveMode: 'environment',
         mode: 'system',
         dialogueType: 'system',
-        allowMemoryWrites: false,
+        allowMemoryWrites: canWriteMemory('environment'),
         environment: 'server',
         robotOperatorContext: operatorContext,
         robotOperatorEnvironmentGraph: environmentGraph,
@@ -73,6 +93,9 @@ async function executeRobotAutonomyControllerGraph(
   )
   const failures = listFailedNodes(graphState)
   if (graphState.status === 'failed' || graphState.error || failures.length > 0) {
+    if (graphState.error instanceof ExecutionConflictError || graphState.error instanceof GraphConfigurationError) {
+      throw graphState.error
+    }
     throw new Error(`Robot Autonomy Controller graph failed: ${graphState.error?.message || failures[0]?.error || graphState.status}`, { cause: graphState.error })
   }
   // A durable graph can yield before the controller has made a decision.

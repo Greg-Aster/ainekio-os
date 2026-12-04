@@ -28,28 +28,8 @@ function framesFromInputs(visual: unknown, visuals: unknown): EnvironmentVisualF
 }
 
 function cleanText(value: unknown): string {
-  return typeof value === 'string' ? value.trim().slice(0, 200) : '';
+  return typeof value === 'string' ? value.trim() : '';
 }
-
-export const environmentVisualReadNode = defineNode({
-  id: 'environment_visual_read', name: 'Read Latest Camera Evidence', category: 'environment',
-  inputs: [{ name: 'selectedContext', type: 'object', optional: true, description: 'Attributed context already selected and read for the originating assessment.' }, { name: 'sessionId', type: 'string', optional: true, description: 'Selected Bridge session' }],
-  outputs: [{ name: 'work', type: 'object', optional: true, description: 'Coordinator camera read identity' }],
-  properties: {},
-  description: 'Reads the selected body camera stream cache through the existing Bridge without capturing a new photo.',
-  async execute(inputs, context) {
-    const sessionId = cleanText(inputs.sessionId);
-    if (!sessionId) return { work: null };
-    const vision = inputs.selectedContext?.sources?.vision;
-    if (vision?.scope?.sessionId === sessionId && vision.value?.current === true
-      && vision.value.frames?.some((frame: EnvironmentVisualFrame) => validEnvironmentJpegDataUrl(frame.dataUrl))) return { work: null };
-    const work = context.graphExecution!.dispatch({ kind: 'coordinator_work', payload: {
-      type: 'generic', handler: 'environment.visual-read', resource: `environment-visual-read:${sessionId}`,
-      source: 'environment', username: context.username, maxAttempts: 1, input: { sessionId },
-    } });
-    return { work: { effectId: work.effectId } };
-  },
-});
 
 export const environmentImageInputNode = defineNode({
   id: 'environment_image_input',

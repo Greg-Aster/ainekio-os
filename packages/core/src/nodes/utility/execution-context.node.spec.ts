@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ExecutionEvent } from '../../durable-execution/types.js'
-import { executionContextNode, executionEventContext } from './execution-context.node.js'
-import { executionEventWaitNode } from './execution-event-wait.node.js'
+import { executionEventContext, filterExecutionLoopChurn } from '../../durable-execution/execution-context-helpers.js'
 import { environmentImageInputNode } from '../environment/image-input.node.js'
 import { environmentContextBuilderNode } from '../environment/context-builder.node.js'
 
@@ -12,81 +11,6 @@ const frame = {
   source: 'robot-camera', width: 640, height: 480,
   metadata: { robotId: 'selected-body', gatewayInstance: 'gateway', epoch: 3, counter: 51 },
 }
-
-test('input drain does not invent a workflow and preserves newly received human input', async () => {
-  const pending: any[] = []
-  const graphExecution = { pendingEvents: () => pending, waitForEvent: () => pending.shift() }
-  const context = { graphExecution, _graphExecutorIteration: 1 } as any
-  const properties = { drain: true, userGraph: 'environment', autonomyGraph: 'robot-autonomy-controller' }
-  assert.deepEqual(await executionEventWaitNode.execute({}, context, properties), { invocation: null })
-  assert.deepEqual(await executionEventWaitNode.execute({}, { ...context, _graphExecutorIteration: 2 }, properties), { invocation: null })
-  const received = { userMessage: 'Actually, leave it there.', timestamp: 1234, speechGeneration: 9 }
-  pending.push({ kind: 'user_steering', payload: received })
-  const next = await executionEventWaitNode.execute({}, context, properties)
-  assert.equal(next.invocation.graph, 'environment')
-  assert.equal(next.invocation.context.userMessage, received.userMessage)
-  assert.equal(next.invocation.context.timestamp, 1234)
-  assert.equal(next.invocation.context.speechGeneration, 9)
-  assert.equal(next.invocation.context.environmentTaskEvidence, undefined)
-})
-
-test('finite body-event input drain ends without parking and preserves admitted human takeover', async () => {
-  const pending: any[] = []
-  const waits: string[] = []
-  const graphExecution = { pendingEvents: () => pending, waitForEvent: (reason: string) => {
-    waits.push(reason)
-    if (!pending.length) throw new Error('waiting for ' + reason)
-    return pending.shift()
-  } }
-  const context = { graphExecution, _graphExecutorIteration: 1, userMessage: '',
-    bodyEventDecision: { instruction: 'Assess the body event.', sourceObservationAt: '2026-10-19T19:37:00Z' } } as any
-  const properties = { drain: false, userGraph: 'environment', autonomyGraph: 'robot-autonomy-controller' }
-  assert.deepEqual(await executionEventWaitNode.execute({}, context, properties), { invocation: null })
-  assert.deepEqual(waits, [], 'An unresolved objective does not park a finite event invocation')
-  const received = { userMessage: 'Wait for my next instruction.', userMessageEntry: {
-    role: 'user', content: 'Wait for my next instruction.', timestamp: 1234,
-    meta: { idempotencyKey: 'actual-human-input' },
-  } }
-  pending.push({ kind: 'user_steering', payload: received })
-  const next = await executionEventWaitNode.execute({}, context, properties)
-  assert.equal(next.invocation.graph, 'environment')
-  assert.deepEqual(next.invocation.context.userMessageEntry, received.userMessageEntry)
-  assert.equal(next.invocation.context.userMessage, received.userMessage)
-  assert.deepEqual(waits, ['pending_input'])
-  await assert.rejects(executionEventWaitNode.execute({}, { ...context, ...received }, properties),
-    /waiting for user_or_autonomy/, 'A genuine human turn retains the conversational wait')
-  await assert.rejects(executionEventWaitNode.execute({}, { ...context, userMessageEntry: received.userMessageEntry }, properties),
-    /waiting for user_or_autonomy/, 'Recorded human admission remains authoritative across an internal handoff')
-})
-
-test('unfinished program handoffs do not start Goal Review before task results return', async () => {
-  const graphExecution = { executionId: 'execution', task: () => ({
-    objective: 'Inspect the target', decision: { outcome: 'continue', requiredCompletionBasis: 'visual_observation' },
-  }), events: () => [], activeExecutions: () => [] }
-  for (const done of [false, true]) {
-    const result = await executionContextNode.execute({ taskResult: { done }, routingAnalysis: { needsGoalReview: true } }, { graphExecution } as any, {})
-    assert.equal(result.needsGoalReview, done)
-  }
-})
-
-test('Goal Review receives the current Intent routes without treating a selected reply as delivered', async () => {
-  const graphExecution = { executionId: 'execution', task: () => ({
-    objective: 'Inspect the target', decision: { outcome: 'continue', requiredCompletionBasis: 'visual_observation' },
-  }), events: () => [], activeExecutions: () => [] }
-  for (const needsResponse of [false, true]) {
-    const routingAnalysis = { needsGoalReview: true, needsResponse, needsAction: true, taskContext: ['environment'], conversationContext: [] }
-    const parent = await executionContextNode.execute({ routingAnalysis }, { graphExecution } as any, {})
-    const child = await executionContextNode.execute({}, { ...parent.reviewContext, graphExecution } as any, {})
-    assert.deepEqual(child.context.routingAnalysis, routingAnalysis)
-    assert.equal(child.context.responseEntry, undefined)
-    assert.equal(child.needsGoalReview, true, 'Reply selection does not decide goal completion')
-    const nextTurn = { ...routingAnalysis, needsResponse: !needsResponse }
-    const replaced = await executionContextNode.execute({ routingAnalysis: nextTurn }, { ...parent.reviewContext, graphExecution } as any, {})
-    assert.deepEqual(replaced.context.routingAnalysis, nextTurn, 'A new turn replaces the inherited routing decision')
-  }
-  const withoutRoute = await executionContextNode.execute({}, { graphExecution } as any, {})
-  assert.equal(withoutRoute.context.routingAnalysis, undefined, 'Standalone review does not invent a route')
-})
 
 test('final context carries assessment and returned evidence', async () => {
   const receipt = { actionId: 'capture', type: 'completed', timestamp: '2026-10-15T12:00:00Z' }
@@ -101,7 +25,7 @@ test('final context carries assessment and returned evidence', async () => {
   assert.deepEqual(JSON.parse(result.message).execution, inputs.execution)
 })
 
-test('later display and delivery events do not evict action receipts or user corrections from continuation evidence', async () => {
+test('later display and delivery events do not evict action receipts or user corrections from continuation evidence', () => {
   const events: ExecutionEvent[] = [
     { eventId: 'stretch-rejected', executionId: 'execution', sequence: 1, createdAt: 1,
       kind: 'physical_result', actionId: 'stretch', payload: { feedback: {
@@ -118,13 +42,10 @@ test('later display and delivery events do not evict action receipts or user cor
     })),
   ]
   const original = structuredClone(events)
-  const responseEntry = { role: 'assistant', content: 'The stretch was rejected.', timestamp: 27 }
-  const task = { objective: 'React to the event', decision: { outcome: 'continue' } }
-  const graphExecution = { executionId: 'execution', task: () => task, events: () => events, activeExecutions: () => [] }
-  const result = await executionContextNode.execute({ responseEntry }, { graphExecution } as any, executionContextNode.properties)
-  assert.deepEqual(result.context.events, events)
-  assert.equal(result.context.latestEventSequence, 26)
-  assert.deepEqual(result.context.responseEntry, responseEntry)
+  const projected = executionEventContext(filterExecutionLoopChurn(events))
+  assert.equal(projected.length, events.length)
+  assert.equal(projected[0].eventId, 'stretch-rejected')
+  assert.equal(projected[1].eventId, 'correction')
   assert.deepEqual(events, original)
 })
 function receipt(visual: typeof frame | null): ExecutionEvent {
@@ -190,25 +111,6 @@ test('execution context never embeds image bytes in text and selected vision sti
 })
 
 
-test('Intent alone selects review eligibility; replies and actions do not select it', async () => {
-  let task: any = { objective: 'Find the wallet', decision: { outcome: 'act', requiredCompletionBasis: 'visual_observation' } }
-  const graphExecution = { executionId: 'intent-goal', task: () => task, events: () => [], activeExecutions: () => [] }
-  for (const needsGoalReview of [undefined, false, true]) {
-    const routingAnalysis = { needsResponse: true, needsAction: true, needsGoalReview }
-    const result = await executionContextNode.execute({ routingAnalysis, taskResult: { done: true } }, { graphExecution } as any, {})
-    assert.equal(result.needsGoalReview, needsGoalReview === true)
-    assert.equal(result.hasActiveTask, true)
-  }
-  task = null
-  const absent = await executionContextNode.execute({ routingAnalysis: { needsGoalReview: true } }, { graphExecution } as any, {})
-  assert.equal(absent.needsGoalReview, false, 'Selecting review does not invent a goal')
-
-  task = { objective: 'Answer a question', decision: { outcome: 'report', continuationPolicy: 'none', requiredCompletionBasis: 'user_input', objectiveComplete: false } }
-  const reportOnly = await executionContextNode.execute({ routingAnalysis: { needsResponse: true, needsGoalReview: false } }, { graphExecution } as any, {})
-  assert.equal(reportOnly.hasActiveTask, false, 'A completed one-off report does not remain an active goal')
-  assert.equal(reportOnly.awaitContext, false, 'A completed one-off report does not park waiting for user input')
-})
-
 test('executionEventContext strips raw telemetry grids and diffs repeated perception measurements without dropping events', () => {
   const makeMeasurement = (xMetres: number, degrees: number) => ({
     position: {
@@ -262,7 +164,7 @@ test('executionEventContext strips raw telemetry grids and diffs repeated percep
   assert.deepEqual(events, original, 'durable input events are not mutated')
 })
 
-test('executionContextNode filters cancelled resume_result churn, superseded locomotion resumes, and active-task-deadline ticks', async () => {
+test('filterExecutionLoopChurn strips cancelled resume_result churn, superseded locomotion resumes, and active-task-deadline ticks', () => {
   const churnEvents: any[] = [
     {
       eventId: 'ev-accept', executionId: 'exec-long-walk', sequence: 1, createdAt: 1, kind: 'action_accepted',
@@ -286,6 +188,14 @@ test('executionContextNode filters cancelled resume_result churn, superseded loc
       },
     })),
     {
+      eventId: 'ev-deadline-handler-cancelled', executionId: 'exec-long-walk', sequence: 399, createdAt: 399, kind: 'work_result',
+      payload: {
+        effectId: 'exec-long-walk:occ:effect:0',
+        handler: 'environment.active-task-deadline',
+        result: { state: 'cancelled', result: null, error: null },
+      },
+    },
+    {
       eventId: 'ev-dup-commit', executionId: 'exec-long-walk', sequence: 400, createdAt: 400, kind: 'resume_result',
       payload: { effectId: 'exec-long-walk:step:0:resume:dup', result: { state: 'completed', result: { alreadyCommitted: true } } },
     },
@@ -294,24 +204,23 @@ test('executionContextNode filters cancelled resume_result churn, superseded loc
       payload: { effectId: 'eff-vision', result: { state: 'completed', result: { vision: { operation: 'depthDemand', enabled: true } } } },
     },
     {
-      eventId: 'ev-phys-done', executionId: 'exec-long-walk', sequence: 402, createdAt: 402, kind: 'physical_result',
+      eventId: 'ev-cancelled-autonomy-work', executionId: 'exec-long-walk', sequence: 402, createdAt: 402, kind: 'work_result',
+      payload: { effectId: 'eff-tot-1', handler: 'agent.train-of-thought', result: { state: 'cancelled', result: null, error: null } },
+    },
+    {
+      eventId: 'ev-cancelled-legacy-work', executionId: 'exec-long-walk', sequence: 403, createdAt: 403, kind: 'work_result',
+      payload: { effectId: 'exec-long-walk:occ:effect:2', result: { state: 'cancelled', result: null, error: null } },
+    },
+    {
+      eventId: 'ev-phys-done', executionId: 'exec-long-walk', sequence: 404, createdAt: 404, kind: 'physical_result',
       actionId: 'act-walk-1', payload: { feedback: { type: 'completed', actionId: 'act-walk-1', movedMetres: 1.8 } },
     },
   ]
-  const res = await executionContextNode.execute({}, {
-    graphExecution: {
-      executionId: 'exec-long-walk',
-      task: () => null,
-      events: () => churnEvents,
-      activeExecutions: () => [],
-    },
-  } as any, {})
-
-  assert.equal(res.context.latestEventSequence, 402, 'cursor retains true durable latest sequence')
+  const filtered = filterExecutionLoopChurn(churnEvents)
   assert.deepEqual(
-    res.context.events.map((event: any) => event.eventId),
-    ['ev-accept', 'ev-loco-14', 'ev-real-work', 'ev-phys-done'],
-    'internal scheduler wakeup and deadline churn is stripped while preserving real action, latest locomotion resume, work, and physical receipts',
+    filtered.map((event: any) => event.eventId),
+    ['ev-accept', 'ev-loco-14', 'ev-real-work', 'ev-cancelled-autonomy-work', 'ev-cancelled-legacy-work', 'ev-phys-done'],
+    'internal scheduler wakeup and deadline churn is stripped while preserving real action, latest locomotion resume, cancelled specialist work, and physical receipts',
   )
 })
 
@@ -393,47 +302,6 @@ test('executionEventContext diffs same-length object arrays by element and strip
   assert.deepEqual((projectedServo[1].payload as any).feedback.data.observation, { epoch: 1 })
 })
 
-test('one-shot autonomous invocations with continuationPolicy none drain without parking while bounded and human goals still wait', async () => {
-  const pending: any[] = []
-  let task: any = {
-    source: 'autonomy',
-    decision: { outcome: 'request_user', objectiveComplete: false, continuationPolicy: 'none', requiredCompletionBasis: 'action_result' },
-  }
-  const waits: string[] = []
-  const graphExecution = {
-    task: () => task,
-    pendingEvents: () => pending,
-    waitForEvent: (reason: string) => {
-      waits.push(reason)
-      if (!pending.length) throw new Error('waiting for ' + reason)
-      return pending.shift()
-    },
-  }
-  const properties = { drain: false, userGraph: 'environment', autonomyGraph: 'robot-autonomy-controller' }
-  const autonomousCtx = { graphExecution, _graphExecutorIteration: 1, robotObserver: { triggerSource: 'autonomy' } } as any
-
-  assert.deepEqual(await executionEventWaitNode.execute({}, autonomousCtx, properties), { invocation: null })
-  assert.deepEqual(waits, [], 'One-shot autonomous step with continuationPolicy=none finishes instead of parking on user_or_autonomy')
-
-  const takeover = { userMessage: 'Actually come here.', userMessageEntry: { role: 'user', content: 'Actually come here.', timestamp: 1 } }
-  pending.push({ kind: 'user_steering', payload: takeover })
-  const handedOff = await executionEventWaitNode.execute({}, autonomousCtx, properties)
-  assert.equal(handedOff.invocation.graph, 'environment')
-  assert.equal(handedOff.invocation.context.userMessage, 'Actually come here.')
-  assert.deepEqual(waits, ['pending_input'])
-
-  for (const continuationPolicy of ['bounded', undefined]) {
-    waits.length = 0
-    task = { source: 'autonomy', decision: { outcome: 'wait', objectiveComplete: false, continuationPolicy } }
-    await assert.rejects(executionEventWaitNode.execute({}, autonomousCtx, properties), /waiting for user_or_autonomy/)
-  }
-
-  waits.length = 0
-  task = { source: 'user', decision: { outcome: 'request_user', objectiveComplete: false, continuationPolicy: 'none', requiredCompletionBasis: 'user_input' } }
-  await assert.rejects(executionEventWaitNode.execute({}, { ...autonomousCtx, userMessage: 'Keep talking with me.' }, properties),
-    /waiting for user_or_autonomy/, 'Human conversational objectives with continuationPolicy=none still wait for user replies')
-})
-
 test('executionEventContext strips image_url data URIs and autonomy_trigger selectedContext caches from model text', () => {
   const triggerEvent: ExecutionEvent = {
     eventId: 'auto-1',
@@ -459,54 +327,4 @@ test('executionEventContext strips image_url data URIs and autonomy_trigger sele
   assert.equal('selectedContext' in (projected[0].payload as any).robotOperatorContext, false, 'Internal selectedContext cache must be omitted from execution.events')
   assert.equal((projected[0].payload as any).robotOperatorContext.plannerDecision.instruction, 'Walk closer to the potted plant')
   assert.equal((projected[0].payload as any).robotOperatorContext.frames[0].id, frame.id)
-})
-
-
-test('executionContextNode stays read-only and never silently mutates task completion via recordTask', async () => {
-  let recordCalls = 0
-  const recordedTask: any = {
-    objectiveId: 'obj-desire-move',
-    executionId: 'exec-desire-move',
-    desireId: 'desire-123',
-    desirePlanId: 'plan-1',
-    desirePlanVersion: 1,
-    desireStepOrder: 1,
-    objective: 'Walk forward 0.5m to the sunny patch.',
-    completionCriteria: 'Walk completes with correlated physical receipt.',
-    instruction: 'Walk forward 0.5m to the sunny patch.',
-    source: 'desire',
-    selectedAction: { type: 'move', direction: 'forward' },
-    actionId: 'act-move-1',
-    actionStatus: 'completed',
-    feedback: {
-      type: 'completed',
-      actionId: 'act-move-1',
-      message: 'Locomotion endpoint and gait termination recorded',
-      observedAt: '2026-11-26T22:00:00.000Z',
-    },
-    decision: {
-      outcome: 'act',
-      reason: 'Execute approved physical move.',
-      objectiveComplete: false,
-      continuationPolicy: 'none',
-      requiredCompletionBasis: 'action_result',
-    },
-    baselineFrame: null,
-    updatedAt: '2026-11-26T22:00:00.000Z',
-  }
-  const graphExecution = {
-    executionId: 'exec-desire-move',
-    task: () => recordedTask,
-    recordTask: () => { recordCalls += 1 },
-    events: () => [],
-    activeExecutions: () => [],
-  }
-  const read = await executionContextNode.execute(
-    { taskResult: { done: true } },
-    { graphExecution, autonomy: true } as any,
-    {},
-  )
-  assert.equal(recordCalls, 0, 'executionContextNode must never silently mutate task state during read')
-  assert.equal(read.task.decision.objectiveComplete, false)
-  assert.equal(read.hasActiveTask, true)
 })

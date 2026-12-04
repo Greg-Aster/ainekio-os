@@ -85,7 +85,12 @@ test('Agent Trigger rejects invalid policy and identity instead of fabricating d
       { agentName: 'train-of-thought', sourceAgent: 'reflector', probability: 1 },
       { random: () => 0, submit: neverSubmit },
     ),
-    { admitted: false, skipped: true, reason: 'empty-seed' },
+    {
+      admitted: false,
+      skipped: true,
+      reason: 'empty-seed',
+      followOn: { admitted: false, skipped: true, reason: 'empty-seed' },
+    },
   )
 })
 

@@ -7,10 +7,11 @@
 
 import { resolveModel, resolveModelById, resolveModelForCognitiveMode, type ModelRole, type ResolvedModel } from './model-resolver.js';
 import { audit } from './audit.js';
-import { loadCognitiveMode } from './cognitive-mode.js';
+import type { CognitiveModeId } from './cognitive-mode.js';
 import { getUserContext } from './context.js';
 import { getUser } from './users.js';
-import { callProvider, type ProviderType, type ProviderProgressEvent } from './providers/bridge.js';
+import { storageClient } from './storage-client.js';
+import { callProvider, type ProviderOptions, type ProviderType, type ProviderProgressEvent } from './providers/bridge.js';
 import { ollama } from './ollama.js';
 import { embedWithLlamaCpp, getLlamaCppStatus } from './providers/llama-cpp.js';
 import { loadBackendConfig } from './llm-backend.js';
@@ -59,8 +60,11 @@ export interface RouterCallOptions {
     temperature?: number;
     maxTokens?: number;
     topP?: number;
+    minP?: number;
     repeatPenalty?: number;
     stream?: boolean;
+    toolAccess?: 'read-only';
+    reasoningEffort?: string;
     tools?: ProviderToolDefinition[];
     toolChoice?: ProviderToolChoice;
     parallelToolCalls?: boolean;
@@ -139,34 +143,129 @@ export function normalizeProviderReasoningResponse(
   }
 }
 
-function getContextualCognitiveMode(explicitMode: string | undefined): string | null {
+const VALID_COGNITIVE_MODES = new Set<CognitiveModeId>(['dual', 'agent', 'emulation', 'environment']);
+
+/**
+ * Resolve the effective username for model routing.
+ *
+ * Explicit `userId` always takes precedence over ambient AsyncLocalStorage context so
+ * cross-user calls never inherit another user's model registry or credentials.
+ */
+export function resolveModelUsername(userId?: string): string | undefined {
+  const trimmed = typeof userId === 'string' ? userId.trim() : '';
+  if (trimmed) {
+    if (trimmed === 'anonymous') return undefined;
+    return getUser(trimmed)?.username ?? trimmed;
+  }
+
+  const ctx = getUserContext();
+  if (!ctx?.username || ctx.username === 'anonymous') {
+    return undefined;
+  }
+
+  // Non-owner guest contexts may target the shared 'guest' profile,
+  // but must never inherit another user's private profile via activeProfile.
+  if (ctx.role === 'guest' && ctx.activeProfile === 'guest') {
+    return 'guest';
+  }
+  return ctx.username;
+}
+
+/**
+ * Resolve the effective cognitive mode for a target user without writing on read.
+ */
+export function getContextualCognitiveMode(
+  explicitMode: string | undefined,
+  username?: string,
+): string | null {
   if (explicitMode !== undefined) {
     return explicitMode;
   }
 
-  const ctx = getUserContext();
-  if (!ctx) {
+  const targetUser = username ?? resolveModelUsername();
+  if (!targetUser) {
     return null;
   }
 
   try {
-    const modeConfig = loadCognitiveMode();
-    return modeConfig.currentMode ?? null;
+    const readResult = storageClient.readSync({
+      username: targetUser,
+      category: 'config',
+      subcategory: 'persona',
+      relativePath: 'cognitive-mode.json',
+      encoding: 'utf8',
+    });
+    if (readResult.success && typeof readResult.data === 'string') {
+      const parsed = JSON.parse(readResult.data) as { currentMode?: unknown };
+      if (typeof parsed.currentMode === 'string' && VALID_COGNITIVE_MODES.has(parsed.currentMode as CognitiveModeId)) {
+        return parsed.currentMode;
+      }
+      return null;
+    }
+    if (readResult.error && !readResult.error.startsWith('File not found:')) {
+      throw new Error(readResult.error);
+    }
+    return null;
   } catch (error) {
-    console.warn('[model-router] Failed to load cognitive mode from user context:', error);
+    if (error instanceof Error && /locked|fallback|unavailable/i.test(error.message)) {
+      throw error;
+    }
+    console.warn('[model-router] Failed to load cognitive mode for user:', error);
     return null;
   }
 }
 
+function applyResolvedOverrides(
+  resolved: ResolvedModel,
+  overrides?: Partial<ResolvedModel>,
+): ResolvedModel {
+  if (!overrides) return resolved;
+  const clonedOverrides = structuredClone(overrides);
+  return {
+    ...resolved,
+    ...clonedOverrides,
+    adapters: clonedOverrides.adapters ? [...clonedOverrides.adapters] : [...resolved.adapters],
+    roles: clonedOverrides.roles ? [...clonedOverrides.roles] : [...resolved.roles],
+    capabilities: clonedOverrides.capabilities ? [...clonedOverrides.capabilities] : [...resolved.capabilities],
+    options: clonedOverrides.options
+      ? { ...resolved.options, ...clonedOverrides.options }
+      : { ...resolved.options },
+    metadata: clonedOverrides.metadata
+      ? { ...resolved.metadata, ...clonedOverrides.metadata }
+      : { ...resolved.metadata },
+  };
+}
+
+function normalizeLoraOptions(rawLora: unknown): ProviderOptions['lora'] {
+  if (rawLora === undefined) return undefined;
+  if (!Array.isArray(rawLora)) {
+    throw new Error('Invalid lora option: expected an array of adapter descriptors');
+  }
+  return rawLora.map((entry, index) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`Invalid lora[${index}] entry: expected an object`);
+    }
+    const record = entry as { id?: unknown; path?: unknown; scale?: unknown };
+    const scale = record.scale === undefined ? 1 : record.scale;
+    if (typeof scale !== 'number' || !Number.isFinite(scale)) {
+      throw new Error(`Invalid lora[${index}].scale: expected a finite number`);
+    }
+    if (record.id !== undefined && (typeof record.id !== 'number' || !Number.isInteger(record.id) || record.id < 0)) {
+      throw new Error(`Invalid lora[${index}].id: expected a non-negative integer`);
+    }
+    if (record.path !== undefined && (typeof record.path !== 'string' || !record.path.trim())) {
+      throw new Error(`Invalid lora[${index}].path: expected a non-empty string`);
+    }
+    return {
+      ...(record.id !== undefined ? { id: record.id } : {}),
+      ...(record.path !== undefined ? { path: record.path } : {}),
+      scale,
+    };
+  });
+}
+
 // NOTE: buildPersonaContext() removed (2025-11-26)
 // Persona injection now handled exclusively by persona_loader and persona_formatter graph nodes
-
-function resolveModelUsername(userId?: string): string | undefined {
-  const ctx = getUserContext();
-  if (ctx?.username) return ctx.username;
-  if (!userId) return undefined;
-  return getUser(userId)?.username ?? userId;
-}
 
 /**
  * Call an LLM using role-based routing
@@ -175,18 +274,17 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
   callOptions.signal?.throwIfAborted();
   const startTime = Date.now();
 
-  const effectiveCognitiveMode = getContextualCognitiveMode(callOptions.cognitiveMode);
-
-  // Get username from context for user-specific model config (profiles/{username}/etc/models.json)
-  // Resolve UUID userId to username when AsyncLocalStorage context is absent
+  // Resolve target user first so cognitive mode, model registry, and provider credentials all use the same identity.
   const username = resolveModelUsername(callOptions.userId);
+  const effectiveCognitiveMode = getContextualCognitiveMode(callOptions.cognitiveMode, username);
 
-  // Resolve the model for this role (using user-specific models.json if available)
-  const resolved = callOptions.modelId
+  // Resolve the model for this role, then apply overrides uniformly regardless of resolution path.
+  const baseResolved = callOptions.modelId
     ? resolveModelById(callOptions.modelId, username)
     : effectiveCognitiveMode
     ? resolveModelForCognitiveMode(effectiveCognitiveMode, callOptions.role, username)
-    : resolveModel(callOptions.role, callOptions.overrides, username);
+    : resolveModel(callOptions.role, undefined, username);
+  const resolved = applyResolvedOverrides(baseResolved, callOptions.overrides);
 
   // NOTE: Legacy persona injection removed (2025-11-26)
   // Persona is now explicitly injected via persona_loader and persona_formatter nodes
@@ -224,11 +322,10 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
         }
       : undefined;
 
+    const rawMaxTokens = (mergedOptions as Record<string, unknown>).max_tokens;
     const normalizedMaxTokens = mergedOptions.maxTokens
-      || mergedOptions.num_predict
-      || (typeof (mergedOptions as Record<string, unknown>).max_tokens === 'number'
-        ? (mergedOptions as Record<string, unknown>).max_tokens as number
-        : undefined);
+      ?? mergedOptions.num_predict
+      ?? (typeof rawMaxTokens === 'number' ? rawMaxTokens : undefined);
     const rawRespFmt = (mergedOptions as Record<string, unknown>).responseFormat;
     const normalizedFormat = mergedOptions.format
       || ((mergedOptions as Record<string, unknown>).json === true
@@ -236,50 +333,75 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
         || (rawRespFmt && typeof rawRespFmt === 'object' && (rawRespFmt as Record<string, unknown>).type === 'json_object')
         ? 'json'
         : undefined);
+    if (mergedOptions.toolAccess !== undefined && mergedOptions.toolAccess !== 'read-only') {
+      throw new Error(`Unsupported toolAccess mode: ${String(mergedOptions.toolAccess)}`);
+    }
+    const hasNativeTools = Array.isArray(mergedOptions.tools) && mergedOptions.tools.length > 0;
+    const rawNormalizedLora = normalizeLoraOptions(mergedOptions.lora);
+    // A `tool-loop` specialist LoRA is trained exclusively for native tool-calling
+    // turns (`EMBODIED_NATIVE_TOOLS`). When the same shared base deployment serves a
+    // non-tool call (e.g., Active Operator JSON-schema assessment, wake-up greeting,
+    // Big Brother result prose, or active-task target identification), zero its scale
+    // per-request so the resident base model answers without out-of-distribution LoRA bleed.
+    const normalizedLora = (
+      resolved.metadata?.specialist === 'tool-loop'
+      && !hasNativeTools
+      && !callOptions.options?.lora
+      && rawNormalizedLora
+    )
+      ? rawNormalizedLora.map(entry => ({ ...entry, scale: 0 }))
+      : rawNormalizedLora;
+    const rawReasoningEffort = mergedOptions.reasoningEffort ?? resolved.metadata?.reasoningEffort;
+    const reasoningEffort = typeof rawReasoningEffort === 'string' && rawReasoningEffort.trim()
+      ? rawReasoningEffort
+      : undefined;
+
+    const providerOptions: ProviderOptions = {
+      username,
+      model: resolved.model,
+      endpoint: typeof mergedOptions.endpoint === 'string' ? mergedOptions.endpoint : undefined,
+      lora: normalizedLora,
+      toolAccess: mergedOptions.toolAccess,
+      executionTarget: callOptions.executionTarget,
+      signal: callOptions.signal,
+      temperature: mergedOptions.temperature,
+      maxTokens: normalizedMaxTokens,
+      topP: mergedOptions.topP ?? mergedOptions.top_p,
+      topK: mergedOptions.topK,
+      minP: mergedOptions.minP ?? mergedOptions.min_p,
+      seed: mergedOptions.seed,
+      repeatPenalty: mergedOptions.repeatPenalty ?? mergedOptions.repeat_penalty,
+      format: normalizedFormat,
+      jsonSchema: mergedOptions.jsonSchema,
+      jsonSchemaMode: mergedOptions.jsonSchemaMode,
+      keepAlive: (callOptions.keepAlive ?? mergedOptions.keepAlive) as string | undefined,
+      contextWindow: mergedOptions.contextWindow,
+      enableThinking: mergedOptions.enableThinking,
+      maxImageBytes: mergedOptions.maxImageBytes,
+      allowedImageMimeTypes: mergedOptions.allowedImageMimeTypes,
+      modelCapabilities: resolved.capabilities,
+      tools: mergedOptions.tools,
+      toolChoice: mergedOptions.toolChoice,
+      parallelToolCalls: mergedOptions.parallelToolCalls,
+      cachePrompt: mergedOptions.cachePrompt,
+      idSlot: mergedOptions.idSlot,
+      endpointTier: typeof resolved.metadata?.endpointTier === 'string'
+        ? resolved.metadata.endpointTier
+        : undefined,
+      useBigBrother: mergedOptions.useBigBrother,
+      cliProvider: (resolved.metadata?.cliProvider === 'claude-code'
+        || resolved.metadata?.cliProvider === 'codex'
+        || resolved.metadata?.cliProvider === 'gemini')
+        ? resolved.metadata.cliProvider
+        : undefined,
+      reasoningEffort,
+    };
 
     // Call unified provider bridge
     const providerResponse = await callProvider(
       resolved.provider as ProviderType,
       messages,
-      {
-        model: resolved.model,
-        endpoint: typeof mergedOptions.endpoint === 'string' ? mergedOptions.endpoint : undefined,
-        lora: mergedOptions.lora,
-        executionTarget: callOptions.executionTarget,
-        signal: callOptions.signal,
-        temperature: mergedOptions.temperature,
-        maxTokens: normalizedMaxTokens,
-        topP: mergedOptions.topP || mergedOptions.top_p,
-        topK: mergedOptions.topK,
-        seed: mergedOptions.seed,
-        repeatPenalty: mergedOptions.repeatPenalty || mergedOptions.repeat_penalty,
-        format: normalizedFormat,
-        jsonSchema: mergedOptions.jsonSchema,
-        jsonSchemaMode: mergedOptions.jsonSchemaMode,
-        keepAlive: (callOptions.keepAlive ?? mergedOptions.keepAlive) as string | undefined,
-        contextWindow: mergedOptions.contextWindow,
-        enableThinking: mergedOptions.enableThinking,
-        maxImageBytes: mergedOptions.maxImageBytes,
-        allowedImageMimeTypes: mergedOptions.allowedImageMimeTypes,
-        modelCapabilities: resolved.capabilities,
-        tools: mergedOptions.tools,
-        toolChoice: mergedOptions.toolChoice,
-        parallelToolCalls: mergedOptions.parallelToolCalls,
-        cachePrompt: mergedOptions.cachePrompt,
-        idSlot: mergedOptions.idSlot,
-        endpointTier: typeof resolved.metadata?.endpointTier === 'string'
-          ? resolved.metadata.endpointTier
-          : undefined,
-        useBigBrother: mergedOptions.useBigBrother,
-        cliProvider: (resolved.metadata?.cliProvider === 'claude-code'
-          || resolved.metadata?.cliProvider === 'codex'
-          || resolved.metadata?.cliProvider === 'gemini')
-          ? resolved.metadata.cliProvider
-          : undefined,
-        reasoningEffort: typeof resolved.metadata?.reasoningEffort === 'string'
-          ? resolved.metadata.reasoningEffort
-          : undefined,
-      },
+      providerOptions,
       bridgeProgress
     );
 
@@ -389,55 +511,6 @@ export async function callLLMPrompt(
   return response.content;
 }
 
-/**
- * Helper: Call LLM and return parsed JSON response
- * Uses Ollama's JSON mode to ensure structured output
- */
-export async function callLLMJSON<T = any>(
-  role: ModelRole,
-  messages: RouterMessage[],
-  options?: RouterCallOptions['options']
-): Promise<T> {
-  const response = await callLLM({
-    role,
-    messages,
-    options: {
-      ...options,
-      format: 'json' // Enable Ollama JSON mode
-    }
-  });
-
-  try {
-    return JSON.parse(response.content) as T;
-  } catch (error) {
-    console.error('[callLLMJSON] Failed to parse JSON response:', response.content);
-    throw new Error(`LLM returned invalid JSON: ${(error as Error).message}`);
-  }
-}
-
-/**
- * Helper: Check if a model is available for a role
- */
-export async function isModelAvailable(role: ModelRole, userId?: string): Promise<boolean> {
-  try {
-    // Get username from context for user-specific model config
-    const username = resolveModelUsername(userId);
-
-    const resolved = resolveModel(role, undefined, username);
-
-    // For Ollama, check if the model is loaded
-    if (resolved.provider === 'ollama') {
-      const models = await ollama.listModels();
-      return models.some(m => m.name === resolved.model || m.name.startsWith(resolved.model + ':'));
-    }
-
-    // For other providers, assume available if resolved
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 // ============================================================================
 // Embedding Support
 // ============================================================================
@@ -451,6 +524,8 @@ export interface EmbeddingCallOptions {
   userId?: string;
   /** Override model options */
   overrides?: Partial<ResolvedModel>;
+  /** Cancellation signal forwarded to the embedding provider */
+  signal?: AbortSignal;
 }
 
 export interface EmbeddingResponse {
@@ -475,20 +550,19 @@ export interface EmbeddingResponse {
  * Embedding CPU/GPU placement belongs to its native model preset.
  */
 export async function callEmbeddings(options: EmbeddingCallOptions): Promise<EmbeddingResponse> {
+  options.signal?.throwIfAborted();
   const startTime = Date.now();
 
-  // Get username from context for user-specific model config
+  // Resolve target user first, then cognitive mode, then apply overrides uniformly.
   const username = resolveModelUsername(options.userId);
-
-  // Resolve the embedder model
-  const cognitiveMode = getContextualCognitiveMode(options.cognitiveMode);
-  const resolved = cognitiveMode && !options.overrides
+  const cognitiveMode = getContextualCognitiveMode(options.cognitiveMode, username);
+  const baseResolved = cognitiveMode
     ? resolveModelForCognitiveMode(cognitiveMode, 'embedder', username)
-    : resolveModel('embedder', options.overrides, username);
+    : resolveModel('embedder', undefined, username);
+  const resolved = applyResolvedOverrides(baseResolved, options.overrides);
 
   try {
     let embeddings: number[];
-    let dimensions: number;
 
     if (resolved.provider === 'llama-cpp') {
       // The selected deployment retains its configured host.
@@ -500,20 +574,34 @@ export async function callEmbeddings(options: EmbeddingCallOptions): Promise<Emb
       embeddings = await embedWithLlamaCpp(options.text, {
         model: resolved.model,
         endpoint,
-      });
-
-      dimensions = typeof resolved.options?.dimensions === 'number'
-        ? resolved.options.dimensions
-        : embeddings.length;
+      }, options.signal);
     } else if (resolved.provider === 'ollama') {
       // Fallback to Ollama embeddings if configured
-      const result = await ollama.embeddings(resolved.model, options.text);
+      const result = await ollama.embeddings(
+        resolved.model,
+        options.text,
+        options.signal ? { signal: options.signal } : undefined,
+      );
       embeddings = result.embedding;
-      dimensions = embeddings.length;
     } else {
       throw new Error(`Unsupported embedding provider: ${resolved.provider}`);
     }
 
+    if (!Array.isArray(embeddings) || embeddings.length === 0 || !embeddings.every(Number.isFinite)) {
+      throw new Error(`Invalid embedding vector returned by ${resolved.provider} (${resolved.model}): expected a non-empty finite numeric array`);
+    }
+
+    const configuredDimensions = resolved.options?.dimensions;
+    if (configuredDimensions !== undefined) {
+      if (typeof configuredDimensions !== 'number' || !Number.isInteger(configuredDimensions) || configuredDimensions <= 0) {
+        throw new Error(`Invalid configured embedding dimensions for ${resolved.id}: ${String(configuredDimensions)}`);
+      }
+      if (embeddings.length !== configuredDimensions) {
+        throw new Error(`Embedding dimension mismatch for ${resolved.id}: configured ${configuredDimensions}, got ${embeddings.length}`);
+      }
+    }
+
+    const dimensions = embeddings.length;
     const latencyMs = Date.now() - startTime;
 
     // Audit the embedding call
@@ -566,11 +654,16 @@ export async function callEmbeddings(options: EmbeddingCallOptions): Promise<Emb
 /**
  * Check if the embedding service is available
  */
-export async function isEmbeddingServiceAvailable(userId?: string): Promise<boolean> {
+export async function isEmbeddingServiceAvailable(
+  userId?: string,
+  cognitiveMode?: CognitiveModeId | string,
+): Promise<boolean> {
   try {
     const username = resolveModelUsername(userId);
-
-    const resolved = resolveModel('embedder', undefined, username);
+    const effectiveCognitiveMode = getContextualCognitiveMode(cognitiveMode, username);
+    const resolved = effectiveCognitiveMode
+      ? resolveModelForCognitiveMode(effectiveCognitiveMode, 'embedder', username)
+      : resolveModel('embedder', undefined, username);
 
     if (resolved.provider === 'llama-cpp') {
       const backendConfig = loadBackendConfig();

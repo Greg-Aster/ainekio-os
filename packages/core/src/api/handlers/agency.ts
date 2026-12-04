@@ -1,21 +1,90 @@
 /**
  * Agency API Handlers
  *
- * Unified handlers for the agency system (desires, plans, etc.)
+ * Owner-only unified handlers for the agency system (desires lifecycle).
  * Works for both web (Astro) and mobile (nodejs-mobile).
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
-import { listDesiresByStatus, listAllDesires, loadDesire, saveDesire, deleteDesire, moveDesire, saveDesireManifest, addScratchpadEntryToFolder, loadExecutionAttempts, loadExecutionAttempt, generateDesireId, initializeDesireMetrics, initializeScratchpadSummary, initializeStageIterations, loadConfig, statusToStage, allowedOwnerAdvanceTargets, canOwnerAdvanceDesire, allowedOwnerResetTargets, canOwnerResetDesireTo, validateDesireForUserApproval, statusesForDesireGroup, isDesireStatus, isActiveDesire, isOpenDesire, approveDesireForExecution, archiveCurrentDesireCycle, applyDesireOutcomeReview, generateOutcomeReviewId, type Desire, type DesireOutcomeReview, type DesireStatus, type DesireGoalType, type DesireStage, type ClarifyingAnswer, type DesireStatusGroup } from '../../agency/index.js';
-import { audit } from '../../audit.js';
 import {
-  submitInnerDialogue,
-  submitInnerReflection,
-  submitSystemEvent,
-} from '../../buffer-admission.js';
+  listDesiresByStatus,
+  listAllDesires,
+  loadDesire,
+  saveDesire,
+  deleteDesire,
+  moveDesire,
+  saveDesireManifest,
+  addScratchpadEntryToFolder,
+  loadExecutionAttempts,
+  loadExecutionAttempt,
+  generateDesireId,
+  initializeDesireMetrics,
+  initializeScratchpadSummary,
+  initializeStageIterations,
+  loadConfig,
+  statusToStage,
+  allowedOwnerAdvanceTargets,
+  canOwnerAdvanceDesire,
+  allowedOwnerResetTargets,
+  canOwnerResetDesireTo,
+  validateDesireForUserApproval,
+  statusesForDesireGroup,
+  isDesireStatus,
+  isActiveDesire,
+  isOpenDesire,
+  approveDesireForExecution,
+  archiveCurrentDesireCycle,
+  DESIRE_SOURCE_WEIGHTS,
+  type Desire,
+  type DesireStatus,
+  type DesireGoalType,
+  type DesireStage,
+  type ClarifyingAnswer,
+  type DesireStatusGroup,
+  type DesireSource,
+} from '../../agency/index.js';
+import { audit } from '../../audit.js';
 import { submitDesireAgent } from '../../queue/index.js';
-import { assertDesireExecutable } from '../../agency/desire-execution-service.js';
+import {
+  agencyFailure,
+  agencySuccess,
+  isPlainObject,
+  isValidDesireId,
+  mapAgencyHandlerError,
+  parseBoundedIntegerQuery,
+  rejectUnknownKeys,
+  requireOwnerAgencyAccess,
+  validatePlainObjectBody,
+} from './agency-access.js';
+
+const MAX_DESIRE_TITLE_LENGTH = 500;
+const MAX_DESIRE_TEXT_LENGTH = 16_384;
+const MAX_DESIRE_TAGS = 20;
+const MAX_DESIRE_TAG_LENGTH = 100;
+const MAX_CLARIFYING_ANSWERS = 50;
+const MAX_QUESTION_ID_LENGTH = 256;
+const MAX_STATUS_FILTER_PARTS = 25;
+
+const CREATE_DESIRE_KEYS = new Set([
+  'title',
+  'description',
+  'reason',
+  'risk',
+  'source',
+  'goalType',
+  'strength',
+  'status',
+  'decayRate',
+  'completionCriteria',
+  'tags',
+]);
+const REJECT_DESIRE_KEYS = new Set(['reason']);
+const ADVANCE_DESIRE_KEYS = new Set(['newStatus', 'reason']);
+const ANSWER_BODY_KEYS = new Set(['answers']);
+const ANSWER_ITEM_KEYS = new Set(['questionId', 'answer']);
+const CHECKIN_BODY_KEYS = new Set(['force']);
+const REVISE_BODY_KEYS = new Set(['critique']);
+const EMPTY_BODY_KEYS = new Set<string>();
 
 // Legacy/invalid statuses that might exist in old data - map them to valid statuses
 const LEGACY_STATUS_MAP: Record<string, DesireStatus> = {
@@ -30,7 +99,6 @@ const LEGACY_STATUS_MAP: Record<string, DesireStatus> = {
 function normalizeDesireStatus(desire: Desire): Desire {
   const currentStatus = desire.status as string;
 
-  // Check if this is a legacy status that needs fixing
   if (LEGACY_STATUS_MAP[currentStatus]) {
     const newStatus = LEGACY_STATUS_MAP[currentStatus];
     return { ...desire, status: newStatus, currentStage: statusToStage(newStatus) };
@@ -40,235 +108,210 @@ function normalizeDesireStatus(desire: Desire): Desire {
 }
 
 /**
- * GET /api/agency/desires - List desires
+ * GET /api/agency/desires - List desires (owner only)
  *
  * Query params:
  *   - status: filter by status ('all', 'active', 'pending', or comma-separated list)
  */
 export async function handleListDesires(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, query } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to view desires',
+    forbiddenMessage: 'Owner role required to view desires.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return {
-      status: 401,
-      error: 'Authentication required to view desires',
-    };
-  }
+  const username = req.user.username.trim();
+  const { query } = req;
 
   try {
-    const statusParam = query?.status || 'all';
+    const statusParam = (query?.status || 'all').trim();
     let desires: Desire[];
 
     const semanticGroups = new Set<DesireStatusGroup>([
       'all', 'open', 'active', 'waiting', 'needs_action', 'completed', 'archived',
     ]);
     if (semanticGroups.has(statusParam as DesireStatusGroup)) {
-      // Use listAllDesires which includes desires from both folder-based storage
-      // AND legacy status directories (handles desires with invalid/old statuses)
-      desires = await listAllDesires(user.username);
+      desires = await listAllDesires(username);
       if (statusParam !== 'all') {
         const accepted = statusesForDesireGroup(statusParam as DesireStatusGroup);
         desires = desires.filter(desire => accepted.includes(desire.status));
       }
     } else if (statusParam.includes(',')) {
-      // Comma-separated list of statuses
-      const statuses = statusParam.split(',').map(s => s.trim()) as DesireStatus[];
-      desires = [];
-      for (const s of statuses) {
-        if (isDesireStatus(s)) {
-          const d = await listDesiresByStatus(s, user.username);
-          desires.push(...d);
+      const parts = statusParam.split(',').map(s => s.trim()).filter(Boolean);
+      if (parts.length === 0 || parts.length > MAX_STATUS_FILTER_PARTS) {
+        return agencyFailure('Invalid desire status filter.', 400);
+      }
+      const uniqueStatuses = [...new Set(parts)];
+      for (const s of uniqueStatuses) {
+        if (!isDesireStatus(s)) {
+          return agencyFailure(`Unknown desire status filter: ${s}`, 400);
         }
       }
+      desires = [];
+      for (const s of uniqueStatuses as DesireStatus[]) {
+        const d = await listDesiresByStatus(s, username);
+        desires.push(...d);
+      }
     } else if (isDesireStatus(statusParam)) {
-      desires = await listDesiresByStatus(statusParam, user.username);
+      desires = await listDesiresByStatus(statusParam, username);
     } else {
-      return { status: 400, error: `Unknown desire status filter: ${statusParam}` };
+      return agencyFailure(`Unknown desire status filter: ${statusParam}`, 400);
     }
 
-    // Normalize any desires with legacy statuses
     desires = desires.map(normalizeDesireStatus);
-
-    // Sort by createdAt descending
     desires.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-    return successResponse({
+    return agencySuccess({
       desires,
       count: desires.length,
     });
   } catch (error) {
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
+    return mapAgencyHandlerError(error, 'Failed to list desires', {
+      logPrefix: '[agency/desires] GET',
+    });
   }
 }
 
 /**
- * GET /api/agency/desires/:id - Get a single desire
- */
-export async function handleGetDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params } = req;
-
-  if (!user.isAuthenticated) {
-    return {
-      status: 401,
-      error: 'Authentication required to view desire',
-    };
-  }
-
-  const id = params?.id;
-  if (!id) {
-    return {
-      status: 400,
-      error: 'Desire ID is required',
-    };
-  }
-
-  try {
-    const desire = await loadDesire(id, user.username);
-    if (!desire) {
-      return {
-        status: 404,
-        error: 'Desire not found',
-      };
-    }
-
-    return successResponse({ desire });
-  } catch (error) {
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
-  }
-}
-
-/**
- * POST /api/agency/desires - Create a new desire
+ * POST /api/agency/desires - Create a new desire (owner only)
  *
- * Body: { title, description, reason?, risk?, source? }
+ * Body: { title, description, reason?, risk?, source?, goalType?, strength?, status?, decayRate?, completionCriteria?, tags? }
  */
 export async function handleCreateDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, body } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to create desires',
+    forbiddenMessage: 'Owner role required to create desires.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return {
-      status: 401,
-      error: 'Authentication required to create desires',
-    };
-  }
+  const parsedBody = validatePlainObjectBody(req.body, 'Desire payload');
+  if (!parsedBody.ok) return parsedBody.response;
 
+  const unknownKey = rejectUnknownKeys(parsedBody.value, CREATE_DESIRE_KEYS, 'desire field');
+  if (unknownKey) return unknownKey;
+
+  const username = req.user.username.trim();
   const {
     title,
     description,
     reason,
     risk = 'low',
     source = 'user_request',
-    // Advanced options
     goalType = 'one_time',
     strength: initialStrength = 0.8,
     status: initialStatus = 'pending',
     decayRate: customDecayRate,
     completionCriteria,
     tags = [],
-  } = (body || {}) as {
-    title?: string;
-    description?: string;
-    reason?: string;
-    risk?: Desire['risk'];
-    source?: Desire['source'];
-    // Advanced options
-    goalType?: DesireGoalType;
-    strength?: number;
-    status?: 'nascent' | 'pending';
-    decayRate?: number;
-    completionCriteria?: string;
-    tags?: string[];
+  } = parsedBody.value as {
+    title?: unknown;
+    description?: unknown;
+    reason?: unknown;
+    risk?: unknown;
+    source?: unknown;
+    goalType?: unknown;
+    strength?: unknown;
+    status?: unknown;
+    decayRate?: unknown;
+    completionCriteria?: unknown;
+    tags?: unknown;
   };
 
   if (typeof title !== 'string' || !title.trim()
     || typeof description !== 'string' || !description.trim()) {
-    return {
-      status: 400,
-      error: 'Missing required fields: title, description',
-    };
+    return agencyFailure('Missing required fields: title, description', 400);
   }
-  if (reason !== undefined && typeof reason !== 'string') {
-    return { status: 400, error: 'reason must be a string.' };
+  if (title.trim().length > MAX_DESIRE_TITLE_LENGTH) {
+    return agencyFailure(`title must be at most ${MAX_DESIRE_TITLE_LENGTH} characters.`, 400);
   }
-  if (!['none', 'low', 'medium', 'high', 'critical'].includes(risk)) {
-    return { status: 400, error: 'risk is invalid.' };
+  if (description.trim().length > MAX_DESIRE_TEXT_LENGTH) {
+    return agencyFailure(`description must be at most ${MAX_DESIRE_TEXT_LENGTH} characters.`, 400);
   }
-  if (typeof source !== 'string') {
-    return { status: 400, error: 'source must be a string.' };
+  if (reason !== undefined && (typeof reason !== 'string' || reason.length > MAX_DESIRE_TEXT_LENGTH)) {
+    return agencyFailure(`reason must be a string of at most ${MAX_DESIRE_TEXT_LENGTH} characters.`, 400);
   }
-  if (!['one_time', 'recurring', 'long_running'].includes(goalType)) {
-    return { status: 400, error: 'goalType must be one_time, recurring, or long_running.' };
+  if (typeof risk !== 'string' || !['none', 'low', 'medium', 'high', 'critical'].includes(risk)) {
+    return agencyFailure('risk is invalid.', 400);
+  }
+  if (typeof source !== 'string' || !Object.prototype.hasOwnProperty.call(DESIRE_SOURCE_WEIGHTS, source)) {
+    return agencyFailure('source is invalid.', 400);
+  }
+  if (typeof goalType !== 'string' || !['one_time', 'recurring', 'long_running'].includes(goalType)) {
+    return agencyFailure('goalType must be one_time, recurring, or long_running.', 400);
   }
   if (typeof initialStrength !== 'number' || !Number.isFinite(initialStrength)) {
-    return { status: 400, error: 'strength must be a finite number.' };
+    return agencyFailure('strength must be a finite number.', 400);
   }
-  if (!['nascent', 'pending'].includes(initialStatus)) {
-    return { status: 400, error: 'status must be nascent or pending.' };
+  if (typeof initialStatus !== 'string' || !['nascent', 'pending'].includes(initialStatus)) {
+    return agencyFailure('status must be nascent or pending.', 400);
   }
   if (customDecayRate !== undefined
     && (typeof customDecayRate !== 'number' || !Number.isFinite(customDecayRate)
       || customDecayRate < 0 || customDecayRate > 1)) {
-    return { status: 400, error: 'decayRate must be between 0 and 1.' };
+    return agencyFailure('decayRate must be between 0 and 1.', 400);
   }
-  if (completionCriteria !== undefined && typeof completionCriteria !== 'string') {
-    return { status: 400, error: 'completionCriteria must be a string.' };
+  if (completionCriteria !== undefined
+    && (typeof completionCriteria !== 'string' || completionCriteria.length > MAX_DESIRE_TEXT_LENGTH)) {
+    return agencyFailure(`completionCriteria must be a string of at most ${MAX_DESIRE_TEXT_LENGTH} characters.`, 400);
   }
-  if (!Array.isArray(tags) || tags.some(tag => typeof tag !== 'string')) {
-    return { status: 400, error: 'tags must be an array of strings.' };
+  if (!Array.isArray(tags)
+    || tags.length > MAX_DESIRE_TAGS
+    || tags.some(tag => typeof tag !== 'string' || tag.length > MAX_DESIRE_TAG_LENGTH)) {
+    return agencyFailure(`tags must be an array of at most ${MAX_DESIRE_TAGS} strings (max ${MAX_DESIRE_TAG_LENGTH} characters each).`, 400);
   }
 
-  // Validate and clamp strength to valid range
+  const validRisk = risk as Desire['risk'];
+  const validSource = source as DesireSource;
+  const validGoalType = goalType as DesireGoalType;
   const strength = Math.max(0, Math.min(1, initialStrength));
-
-  // Validate status - only allow nascent or pending for new desires
   const status: DesireStatus = initialStatus === 'nascent' ? 'nascent' : 'pending';
-
-  // Map status to stage
   const currentStage: DesireStage = status === 'nascent' ? 'nascent' : 'strengthening';
 
   try {
     const now = new Date().toISOString();
-    const config = await loadConfig(user.username);
-    const sourceConfig = config.sources[source];
+    const config = await loadConfig(username);
+    const sourceConfig = config.sources[validSource];
     if (!sourceConfig?.enabled) {
-      return { status: 400, error: `Desire source '${source}' is not enabled.` };
+      return agencyFailure(`Desire source '${validSource}' is not enabled.`, 400);
     }
     if (status === 'pending' && strength < config.thresholds.activation) {
-      return {
-        status: 400,
-        error: `A pending desire must meet the configured activation strength (${config.thresholds.activation}). Create it as nascent or increase its strength.`,
-      };
+      return agencyFailure(
+        `A pending desire must meet the configured activation strength (${config.thresholds.activation}). Create it as nascent or increase its strength.`,
+        400,
+      );
     }
-    const existingDesires = await listAllDesires(user.username);
+    const existingDesires = await listAllDesires(username);
     const openCount = existingDesires.filter(desire =>
       isOpenDesire(desire) && desire.status !== 'paused').length;
     if (openCount >= config.limits.maxActiveDesires + config.limits.maxPendingDesires) {
-      return { status: 409, error: 'Agency desire capacity is full. Archive an open desire or increase the configured limits.' };
+      return agencyFailure(
+        'Agency desire capacity is full. Archive an open desire or increase the configured limits.',
+        409,
+      );
     }
     if (status === 'pending'
       && existingDesires.filter(isActiveDesire).length >= config.limits.maxActiveDesires) {
-      return { status: 409, error: 'Agency operational capacity is full. Create this desire as nascent or increase Maximum operational desires.' };
+      return agencyFailure(
+        'Agency operational capacity is full. Create this desire as nascent or increase Maximum operational desires.',
+        409,
+      );
     }
     const desireId = generateDesireId();
+    const trimmedTitle = title.trim();
+    const trimmedReason = typeof reason === 'string' ? reason.trim() : '';
     const desire: Desire = {
       id: desireId,
-      title: title.trim(),
+      title: trimmedTitle,
       description: description.trim(),
-      reason: reason?.trim() || 'User-created desire',
-      source,
+      reason: trimmedReason || 'User-created desire',
+      source: validSource,
       sourceId: `manual-${desireId}`,
       evidence: [{
         id: `manual:${desireId}`,
         kind: 'origin',
-        source,
+        source: validSource,
         sourceId: `manual-${desireId}`,
-        summary: reason?.trim() || 'User-created desire',
+        summary: trimmedReason || 'User-created desire',
         observedAt: now,
       }],
       status,
@@ -282,10 +325,10 @@ export async function handleCreateDesire(req: UnifiedRequest): Promise<UnifiedRe
       lastDecayAt: now,
       reinforcements: 0,
       runCount: status === 'nascent' ? 0 : 1,
-      risk,
-      requiredTrustLevel: risk === 'none' || risk === 'low'
+      risk: validRisk,
+      requiredTrustLevel: validRisk === 'none' || validRisk === 'low'
         ? 'suggest'
-        : risk === 'medium' ? 'supervised_auto' : 'bounded_auto',
+        : validRisk === 'medium' ? 'supervised_auto' : 'bounded_auto',
       metrics: {
         ...initializeDesireMetrics(),
         peakStrength: strength,
@@ -294,40 +337,37 @@ export async function handleCreateDesire(req: UnifiedRequest): Promise<UnifiedRe
       scratchpad: initializeScratchpadSummary(),
       createdAt: now,
       updatedAt: now,
-      // Advanced options
-      goalType,
-      completionCriteria: completionCriteria || (goalType === 'recurring'
+      goalType: validGoalType,
+      completionCriteria: completionCriteria || (validGoalType === 'recurring'
         ? 'This is a recurring desire - it cycles continuously and is never fully complete.'
         : undefined),
-      tags: tags.length > 0 ? [...new Set(tags.map(tag => tag.trim()).filter(Boolean))].slice(0, 20) : undefined,
-      userId: user.username,
+      tags: tags.length > 0 ? [...new Set(tags.map(tag => tag.trim()).filter(Boolean))].slice(0, MAX_DESIRE_TAGS) : undefined,
+      userId: username,
     };
 
-    // The folder manifest is the one canonical desire record.
-    await saveDesire(desire, user.username);
+    await saveDesire(desire, username);
 
-    // Add initial scratchpad entry
     await addScratchpadEntryToFolder(desire.id, {
       timestamp: now,
       type: 'origin',
-      description: `Desire "${title}" created manually by ${user.username}`,
+      description: `Desire "${trimmedTitle}" created manually by ${username}`,
       actor: 'user',
       data: {
-        source,
-        risk,
+        source: validSource,
+        risk: validRisk,
         initialStrength: desire.strength,
         initialStatus: desire.status,
         goalType: desire.goalType,
         decayRate: desire.decayRate,
-        username: user.username,
+        username,
       },
-    }, user.username);
+    }, username);
 
     audit({
       category: 'agent',
       level: 'info',
       event: 'desire_created_manually',
-      actor: user.username,
+      actor: username,
       details: {
         desireId: desire.id,
         title: desire.title,
@@ -339,7 +379,7 @@ export async function handleCreateDesire(req: UnifiedRequest): Promise<UnifiedRe
     const planningTask = desire.status === 'pending'
       ? await submitDesireAgent({
           operation: 'plan',
-          username: user.username,
+          username,
           desireId: desire.id,
           source: 'user',
           idempotencyKey: `desire-plan:${desire.id}:manual-create`,
@@ -347,169 +387,44 @@ export async function handleCreateDesire(req: UnifiedRequest): Promise<UnifiedRe
         })
       : undefined;
 
-    return {
-      status: 201,
-      data: { desire, taskId: planningTask?.id, success: true },
-    };
+    return agencySuccess({ desire, taskId: planningTask?.id, success: true }, 201);
   } catch (error) {
-    console.error('[agency-handler] Error creating desire:', error);
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
-  }
-}
-
-/**
- * PUT /api/agency/desires/:id - Update a desire
- *
- * Body: Partial desire fields
- */
-export async function handleUpdateDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params, body } = req;
-
-  if (!user.isAuthenticated) {
-    return {
-      status: 401,
-      error: 'Authentication required to update desire',
-    };
-  }
-  if (user.role !== 'owner') {
-    return { status: 403, error: 'Owner role required to update desires.' };
-  }
-
-  const id = params?.id;
-  if (!id) {
-    return {
-      status: 400,
-      error: 'Desire ID is required',
-    };
-  }
-
-  try {
-    const desire = await loadDesire(id, user.username);
-    if (!desire) {
-      return {
-        status: 404,
-        error: 'Desire not found',
-      };
-    }
-
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return { status: 400, error: 'A desire update object is required.' };
-    }
-    const editableFields = new Set([
-      'title', 'description', 'reason', 'goalType', 'completionCriteria', 'tags', 'decayRate',
-    ]);
-    const unsupported = Object.keys(body).filter(key => !editableFields.has(key));
-    if (unsupported.length > 0) {
-      return { status: 400, error: `Lifecycle and execution fields cannot be edited here: ${unsupported.join(', ')}` };
-    }
-    const updates = body as Partial<Pick<Desire,
-      'title' | 'description' | 'reason' | 'goalType' | 'completionCriteria' | 'tags' | 'decayRate'>>;
-    if (updates.title !== undefined && (typeof updates.title !== 'string' || !updates.title.trim())) {
-      return { status: 400, error: 'title must be a non-empty string.' };
-    }
-    if (updates.description !== undefined && (typeof updates.description !== 'string' || !updates.description.trim())) {
-      return { status: 400, error: 'description must be a non-empty string.' };
-    }
-    if (updates.reason !== undefined && (typeof updates.reason !== 'string' || !updates.reason.trim())) {
-      return { status: 400, error: 'reason must be a non-empty string.' };
-    }
-    if (updates.goalType !== undefined && !['one_time', 'recurring', 'long_running'].includes(updates.goalType)) {
-      return { status: 400, error: 'goalType must be one_time, recurring, or long_running.' };
-    }
-    if (updates.completionCriteria !== undefined && typeof updates.completionCriteria !== 'string') {
-      return { status: 400, error: 'completionCriteria must be a string.' };
-    }
-    if (updates.tags !== undefined
-      && (!Array.isArray(updates.tags) || updates.tags.some(tag => typeof tag !== 'string'))) {
-      return { status: 400, error: 'tags must be an array of strings.' };
-    }
-    if (updates.decayRate !== undefined
-      && (typeof updates.decayRate !== 'number' || !Number.isFinite(updates.decayRate)
-        || updates.decayRate < 0 || updates.decayRate > 1)) {
-      return { status: 400, error: 'decayRate must be between 0 and 1.' };
-    }
-    const now = new Date().toISOString();
-
-    const updatedDesire: Desire = {
-      ...desire,
-      ...updates,
-      title: updates.title?.trim() || desire.title,
-      description: updates.description?.trim() || desire.description,
-      reason: updates.reason?.trim() || desire.reason,
-      updatedAt: now,
-      metrics: {
-        ...(desire.metrics || initializeDesireMetrics()),
-        lastActivityAt: now,
-      },
-    };
-
-    await saveDesire(updatedDesire, user.username);
-
-    audit({
-      category: 'agent',
-      level: 'info',
-      event: 'desire_updated',
-      actor: user.username,
-      details: {
-        desireId: id,
-        updates: Object.keys(updates),
-      },
+    return mapAgencyHandlerError(error, 'Failed to create desire', {
+      logPrefix: '[agency/desires] POST',
     });
-
-    return successResponse({ desire: updatedDesire, success: true });
-  } catch (error) {
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
   }
 }
 
 /**
- * DELETE /api/agency/desires/:id - Delete a desire
- *
- * Only allowed for certain statuses
+ * DELETE /api/agency/desires/:id - Delete a desire (owner only)
  */
 export async function handleDeleteDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to delete desire',
+    forbiddenMessage: 'Owner role required to delete desires.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return {
-      status: 401,
-      error: 'Authentication required to delete desire',
-    };
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
   }
 
-  const id = params?.id;
-  if (!id) {
-    return {
-      status: 400,
-      error: 'Desire ID is required',
-    };
-  }
+  const username = req.user.username.trim();
 
   try {
-    const desire = await loadDesire(id, user.username);
+    const desire = await loadDesire(id, username);
     if (!desire) {
-      return {
-        status: 404,
-        error: 'Desire not found',
-      };
+      return agencyFailure('Desire not found', 404);
     }
 
-    // All desires can be deleted at any stage - user has full control
-    // (Previously restricted to certain statuses but user requested all deletable)
-
-    await deleteDesire(desire, user.username);
+    await deleteDesire(desire, username);
 
     audit({
       category: 'agent',
       level: 'info',
       event: 'desire_deleted',
-      actor: user.username,
+      actor: username,
       details: {
         desireId: id,
         title: desire.title,
@@ -517,72 +432,61 @@ export async function handleDeleteDesire(req: UnifiedRequest): Promise<UnifiedRe
       },
     });
 
-    return successResponse({ success: true });
+    return agencySuccess({ success: true });
   } catch (error) {
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
+    return mapAgencyHandlerError(error, 'Failed to delete desire', {
+      logPrefix: '[agency/desires] DELETE',
+    });
   }
 }
 
 /**
- * POST /api/agency/desires/:id/approve - Approve a desire for execution
+ * POST /api/agency/desires/:id/approve - Approve a desire for execution (owner only)
  */
 export async function handleApproveDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to approve desires.',
+    forbiddenMessage: 'Owner role required to approve desires.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return {
-      status: 401,
-      error: 'Authentication required to approve desires.',
-    };
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
   }
 
-  if (user.role !== 'owner') {
-    return {
-      status: 403,
-      error: 'Owner role required to approve desires.',
-    };
+  if (req.body !== undefined) {
+    const parsedBody = validatePlainObjectBody(req.body, 'Approve payload');
+    if (!parsedBody.ok) return parsedBody.response;
+    const unknownKey = rejectUnknownKeys(parsedBody.value, EMPTY_BODY_KEYS, 'approve field');
+    if (unknownKey) return unknownKey;
   }
 
-  const id = params?.id;
-  if (!id) {
-    return {
-      status: 400,
-      error: 'Desire ID is required',
-    };
-  }
+  const username = req.user.username.trim();
 
   try {
-    const desire = await loadDesire(id, user.username);
+    const desire = await loadDesire(id, username);
     if (!desire) {
-      return {
-        status: 404,
-        error: 'Desire not found',
-      };
+      return agencyFailure('Desire not found', 404);
     }
 
     const approvalError = validateDesireForUserApproval(desire);
     if (approvalError) {
-      return {
-        status: 400,
-        error: approvalError,
-      };
+      return agencyFailure(approvalError, 400);
     }
 
     const oldStatus = desire.status;
-    const updatedDesire = await approveDesireForExecution(desire, user.username);
+    const updatedDesire = await approveDesireForExecution(desire, username);
 
     audit({
       category: 'agent',
       level: 'info',
       event: 'desire_approved',
-      actor: user.username,
+      actor: username,
       details: {
         desireId: id,
         title: desire.title,
-        approvedBy: user.username,
+        approvedBy: username,
         hadPlan: !!desire.plan,
         fromStatus: oldStatus,
       },
@@ -592,7 +496,7 @@ export async function handleApproveDesire(req: UnifiedRequest): Promise<UnifiedR
     if (desire.plan?.steps?.length) {
       const task = await submitDesireAgent({
         operation: 'execute',
-        username: user.username,
+        username,
         desireId: id,
         source: 'user',
         metadata: { producer: 'agency-approval' },
@@ -602,7 +506,7 @@ export async function handleApproveDesire(req: UnifiedRequest): Promise<UnifiedR
         category: 'agent',
         level: 'info',
         event: 'desire_execution_queued',
-        actor: user.username,
+        actor: username,
         details: {
           desireId: id,
           title: desire.title,
@@ -612,7 +516,7 @@ export async function handleApproveDesire(req: UnifiedRequest): Promise<UnifiedR
       });
     }
 
-    return successResponse({
+    return agencySuccess({
       desire: updatedDesire,
       success: true,
       executionQueued: Boolean(executionTaskId),
@@ -622,51 +526,52 @@ export async function handleApproveDesire(req: UnifiedRequest): Promise<UnifiedR
         : `Approved "${desire.title}". Click Execute to run when ready.`,
     });
   } catch (error) {
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
+    return mapAgencyHandlerError(error, 'Failed to approve desire', {
+      logPrefix: '[agency/desires/approve] POST',
+    });
   }
 }
 
 /**
- * POST /api/agency/desires/:id/reject - Reject a desire
+ * POST /api/agency/desires/:id/reject - Reject a desire (owner only)
  */
 export async function handleRejectDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params, body } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to reject desires.',
+    forbiddenMessage: 'Owner role required to reject desires.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return {
-      status: 401,
-      error: 'Authentication required to reject desires.',
-    };
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
   }
 
-  if (user.role !== 'owner') {
-    return {
-      status: 403,
-      error: 'Owner role required to reject desires.',
-    };
+  let bodyReason: unknown;
+  if (req.body !== undefined) {
+    const parsedBody = validatePlainObjectBody(req.body, 'Reject payload');
+    if (!parsedBody.ok) return parsedBody.response;
+    const unknownKey = rejectUnknownKeys(parsedBody.value, REJECT_DESIRE_KEYS, 'reject field');
+    if (unknownKey) return unknownKey;
+    bodyReason = parsedBody.value.reason;
   }
 
-  const id = params?.id;
-  if (!id) {
-    return {
-      status: 400,
-      error: 'Desire ID is required',
-    };
+  if (bodyReason !== undefined && typeof bodyReason !== 'string') {
+    return agencyFailure('reason must be a string.', 400);
+  }
+  if (typeof bodyReason === 'string' && bodyReason.length > MAX_DESIRE_TEXT_LENGTH) {
+    return agencyFailure(`reason must be at most ${MAX_DESIRE_TEXT_LENGTH} characters.`, 400);
   }
 
-  const { reason: bodyReason } = (body || {}) as { reason?: string };
-  const reason = bodyReason || 'User rejected';
+  const reason = typeof bodyReason === 'string' && bodyReason.trim()
+    ? bodyReason.trim()
+    : 'User rejected';
+  const username = req.user.username.trim();
 
   try {
-    const desire = await loadDesire(id, user.username);
+    const desire = await loadDesire(id, username);
     if (!desire) {
-      return {
-        status: 404,
-        error: 'Desire not found',
-      };
+      return agencyFailure('Desire not found', 404);
     }
 
     const rejectableStatuses: DesireStatus[] = [
@@ -682,10 +587,7 @@ export async function handleRejectDesire(req: UnifiedRequest): Promise<UnifiedRe
       'paused',
     ];
     if (!rejectableStatuses.includes(desire.status)) {
-      return {
-        status: 400,
-        error: `Cannot reject desire in '${desire.status}' status.`,
-      };
+      return agencyFailure(`Cannot reject desire in '${desire.status}' status.`, 400);
     }
 
     const now = new Date().toISOString();
@@ -708,81 +610,66 @@ export async function handleRejectDesire(req: UnifiedRequest): Promise<UnifiedRe
       ],
     };
 
-    await moveDesire(updatedDesire, oldStatus, 'archived', user.username);
+    await moveDesire(updatedDesire, oldStatus, 'archived', username);
 
     audit({
       category: 'agent',
       level: 'info',
       event: 'desire_archived_after_owner_denial',
-      actor: user.username,
+      actor: username,
       details: {
         desireId: id,
         title: desire.title,
-        rejectedBy: user.username,
+        rejectedBy: username,
         reason,
       },
     });
 
-    return successResponse({ desire: updatedDesire, success: true });
+    return agencySuccess({ desire: updatedDesire, success: true });
   } catch (error) {
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
+    return mapAgencyHandlerError(error, 'Failed to reject desire', {
+      logPrefix: '[agency/desires/reject] POST',
+    });
   }
 }
 
 /**
- * POST /api/agency/desires/:id/reset - Reset a desire back to pending
+ * POST /api/agency/desires/:id/reset - Reset a desire back to planning/pending (owner only)
  */
 export async function handleResetDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params, query } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to reset desires.',
+    forbiddenMessage: 'Owner role required to reset desires.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return {
-      status: 401,
-      error: 'Authentication required to reset desires.',
-    };
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
   }
 
-  if (user.role !== 'owner') {
-    return {
-      status: 403,
-      error: 'Owner role required to reset desires.',
-    };
-  }
-
-  const id = params?.id;
-  if (!id) {
-    return {
-      status: 400,
-      error: 'Desire ID is required',
-    };
-  }
-
-  const targetStatus = (query?.target || 'planning') as DesireStatus;
+  const targetStatus = (req.query?.target || 'planning') as DesireStatus;
   const validTargets = allowedOwnerResetTargets();
   if (!canOwnerResetDesireTo(targetStatus)) {
-    return {
-      status: 400,
-      error: `Invalid target status: ${targetStatus}. Valid options: ${validTargets.join(', ')}`,
-    };
+    return agencyFailure(
+      `Invalid target status: ${targetStatus}. Valid options: ${validTargets.join(', ')}`,
+      400,
+    );
   }
 
+  const username = req.user.username.trim();
+
   try {
-    const desire = await loadDesire(id, user.username);
+    const desire = await loadDesire(id, username);
     if (!desire) {
-      return {
-        status: 404,
-        error: 'Desire not found',
-      };
+      return agencyFailure('Desire not found', 404);
     }
 
     if (desire.status === 'executing') {
-      return {
-        status: 409,
-        error: 'Cannot reset a desire while its Work Coordinator execution is active. Cancel that task first, then reset after the desire reaches outcome review.',
-      };
+      return agencyFailure(
+        'Cannot reset a desire while its Work Coordinator execution is active. Cancel that task first, then reset after the desire reaches outcome review.',
+        409,
+      );
     }
 
     const now = new Date().toISOString();
@@ -797,11 +684,11 @@ export async function handleResetDesire(req: UnifiedRequest): Promise<UnifiedRes
       clarifyingQuestions: targetStatus === 'planning' ? undefined : desire.clarifyingQuestions,
     };
 
-    await moveDesire(updatedDesire, oldStatus, targetStatus, user.username);
+    await moveDesire(updatedDesire, oldStatus, targetStatus, username);
     const planningTask = targetStatus === 'planning' || targetStatus === 'pending'
       ? await submitDesireAgent({
           operation: 'plan',
-          username: user.username,
+          username,
           desireId: id,
           source: 'user',
           idempotencyKey: `desire-plan:${id}:owner-reset:${now}`,
@@ -813,7 +700,7 @@ export async function handleResetDesire(req: UnifiedRequest): Promise<UnifiedRes
       category: 'agent',
       level: 'warn',
       event: 'desire_reset',
-      actor: user.username,
+      actor: username,
       details: {
         desireId: id,
         title: desire.title,
@@ -825,131 +712,126 @@ export async function handleResetDesire(req: UnifiedRequest): Promise<UnifiedRes
 
     const message = `Reset "${desire.title}" from ${oldStatus} to ${targetStatus}.`;
 
-    return successResponse({
+    return agencySuccess({
       success: true,
       desire: updatedDesire,
       message,
       taskId: planningTask?.id,
     });
   } catch (error) {
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
+    return mapAgencyHandlerError(error, 'Failed to reset desire', {
+      logPrefix: '[agency/desires/reset] POST',
+    });
   }
 }
 
 /**
- * GET /api/agency/desires/:id/executions - Get execution attempts for a desire.
+ * GET /api/agency/desires/:id/executions - Get execution attempts for a desire (owner only)
  *
  * Query params:
  *   - attempt: specific attempt number (optional)
  */
 export async function handleGetDesireExecutions(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params, query } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required.',
+    forbiddenMessage: 'Owner role required to view desire executions.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return {
-      status: 401,
-      error: 'Authentication required.',
-    };
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
   }
 
-  const id = params?.id;
-  if (!id) {
-    return {
-      status: 400,
-      error: 'Desire ID is required',
-    };
+  const attemptParam = req.query?.attempt;
+  let attemptNumber: number | null = null;
+  if (attemptParam !== undefined && attemptParam !== '') {
+    attemptNumber = parseBoundedIntegerQuery(attemptParam, 0, 1, Number.MAX_SAFE_INTEGER);
+    if (attemptNumber === null) {
+      return agencyFailure('Invalid attempt number', 400);
+    }
   }
+
+  const username = req.user.username.trim();
 
   try {
-    const desire = await loadDesire(id, user.username);
+    const desire = await loadDesire(id, username);
     if (!desire) {
-      return {
-        status: 404,
-        error: 'Desire not found',
-      };
+      return agencyFailure('Desire not found', 404);
     }
 
-    const attemptParam = query?.attempt;
-    if (attemptParam) {
-      const attemptNumber = parseInt(attemptParam, 10);
-      if (Number.isNaN(attemptNumber) || attemptNumber < 1) {
-        return {
-          status: 400,
-          error: 'Invalid attempt number',
-        };
-      }
-
-      const attempt = await loadExecutionAttempt(id, attemptNumber, user.username);
+    if (attemptNumber !== null) {
+      const attempt = await loadExecutionAttempt(id, attemptNumber, username);
       if (!attempt) {
-        return {
-          status: 404,
-          error: 'Execution attempt not found',
-        };
+        return agencyFailure('Execution attempt not found', 404);
       }
 
-      return successResponse({
+      return agencySuccess({
         desireId: id,
         attempt: attemptNumber,
         execution: attempt,
       });
     }
 
-    const executions = await loadExecutionAttempts(id, user.username);
-    return successResponse({
+    const executions = await loadExecutionAttempts(id, username);
+    return agencySuccess({
       desireId: id,
       total: executions.length,
       executions,
     });
   } catch (error) {
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
+    return mapAgencyHandlerError(error, 'Failed to load desire executions', {
+      logPrefix: '[agency/desires/executions] GET',
+    });
   }
 }
 
 /**
- * POST /api/agency/desires/:id/advance - Advance a desire to a requested status.
+ * POST /api/agency/desires/:id/advance - Advance a desire to a requested status (owner only)
  */
 export async function handleAdvanceDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params, body } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to advance desires.',
+    forbiddenMessage: 'Owner role required to advance desires.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required to advance desires.' };
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
   }
 
-  if (user.role !== 'owner') {
-    return { status: 403, error: 'Owner role required to advance desires.' };
+  const parsedBody = validatePlainObjectBody(req.body, 'Advance payload');
+  if (!parsedBody.ok) return parsedBody.response;
+
+  const unknownKey = rejectUnknownKeys(parsedBody.value, ADVANCE_DESIRE_KEYS, 'advance field');
+  if (unknownKey) return unknownKey;
+
+  const { newStatus, reason } = parsedBody.value;
+  if (typeof newStatus !== 'string' || !newStatus.trim()) {
+    return agencyFailure('newStatus is required', 400);
+  }
+  if (!isDesireStatus(newStatus)) {
+    return agencyFailure(`Unknown desire status '${newStatus}'.`, 400);
+  }
+  if (reason !== undefined && (typeof reason !== 'string' || reason.length > MAX_DESIRE_TEXT_LENGTH)) {
+    return agencyFailure(`reason must be a string of at most ${MAX_DESIRE_TEXT_LENGTH} characters.`, 400);
   }
 
-  const id = params?.id;
-  if (!id) {
-    return { status: 400, error: 'Desire ID is required' };
-  }
-
-  const { newStatus, reason } = body || {};
-  if (!newStatus) {
-    return { status: 400, error: 'newStatus is required' };
-  }
+  const username = req.user.username.trim();
 
   try {
-    const desire = await loadDesire(id, user.username);
+    const desire = await loadDesire(id, username);
     if (!desire) {
-      return { status: 404, error: 'Desire not found' };
+      return agencyFailure('Desire not found', 404);
     }
 
-    if (typeof newStatus !== 'string' || !isDesireStatus(newStatus)) {
-      return { status: 400, error: `Unknown desire status '${String(newStatus)}'.` };
-    }
     const allowedTransitions = allowedOwnerAdvanceTargets(desire.status);
     if (!canOwnerAdvanceDesire(desire.status, newStatus)) {
-      return {
-        status: 400,
-        error: `Cannot transition from '${desire.status}' to '${newStatus}'. Allowed: ${allowedTransitions.join(', ') || 'none'}`,
-      };
+      return agencyFailure(
+        `Cannot transition from '${desire.status}' to '${newStatus}'. Allowed: ${allowedTransitions.join(', ') || 'none'}`,
+        400,
+      );
     }
 
     const now = new Date().toISOString();
@@ -967,11 +849,11 @@ export async function handleAdvanceDesire(req: UnifiedRequest): Promise<UnifiedR
         : undefined,
     };
 
-    await moveDesire(updatedDesire, oldStatus, newStatus, user.username);
+    await moveDesire(updatedDesire, oldStatus, newStatus, username);
     const planningTask = newStatus === 'planning' || newStatus === 'pending'
       ? await submitDesireAgent({
           operation: 'plan',
-          username: user.username,
+          username,
           desireId: id,
           source: 'user',
           idempotencyKey: `desire-plan:${id}:owner-advance:${now}`,
@@ -983,7 +865,7 @@ export async function handleAdvanceDesire(req: UnifiedRequest): Promise<UnifiedR
       category: 'agent',
       level: 'info',
       event: 'desire_advanced',
-      actor: user.username,
+      actor: username,
       details: {
         desireId: id,
         title: desire.title,
@@ -993,65 +875,84 @@ export async function handleAdvanceDesire(req: UnifiedRequest): Promise<UnifiedR
       },
     });
 
-    return successResponse({ desire: updatedDesire, taskId: planningTask?.id, success: true });
+    return agencySuccess({ desire: updatedDesire, taskId: planningTask?.id, success: true });
   } catch (error) {
-    return { status: 500, error: (error as Error).message };
+    return mapAgencyHandlerError(error, 'Failed to advance desire', {
+      logPrefix: '[agency/desires/advance] POST',
+    });
   }
 }
 
 /**
- * POST /api/agency/desires/:id/answer - Submit clarifying question answers.
+ * POST /api/agency/desires/:id/answer - Submit clarifying question answers (owner only)
  */
 export async function handleAnswerDesireQuestions(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params, body } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to answer questions.',
+    forbiddenMessage: 'Owner role required to answer desire questions.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required to answer questions.' };
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
   }
 
-  const id = params?.id;
-  if (!id) {
-    return { status: 400, error: 'Desire ID is required' };
+  const parsedBody = validatePlainObjectBody(req.body, 'Answer payload');
+  if (!parsedBody.ok) return parsedBody.response;
+
+  const unknownKey = rejectUnknownKeys(parsedBody.value, ANSWER_BODY_KEYS, 'answer field');
+  if (unknownKey) return unknownKey;
+
+  const { answers } = parsedBody.value;
+  if (!Array.isArray(answers) || answers.length > MAX_CLARIFYING_ANSWERS) {
+    return agencyFailure(`answers must be an array of at most ${MAX_CLARIFYING_ANSWERS} items`, 400);
   }
 
-  if (!body) {
-    return { status: 400, error: 'Invalid JSON body' };
+  const normalizedAnswers: Array<{ questionId: string; answer: string }> = [];
+  for (const item of answers) {
+    if (!isPlainObject(item)) {
+      return agencyFailure('Each answer must be an object with questionId and answer strings.', 400);
+    }
+    const itemUnknown = rejectUnknownKeys(item, ANSWER_ITEM_KEYS, 'answer item field');
+    if (itemUnknown) return itemUnknown;
+    if (typeof item.questionId !== 'string' || !item.questionId.trim() || item.questionId.length > MAX_QUESTION_ID_LENGTH) {
+      return agencyFailure(`Each answer requires a questionId string (max ${MAX_QUESTION_ID_LENGTH} characters).`, 400);
+    }
+    if (typeof item.answer !== 'string' || item.answer.length > MAX_DESIRE_TEXT_LENGTH) {
+      return agencyFailure(`Each answer requires an answer string (max ${MAX_DESIRE_TEXT_LENGTH} characters).`, 400);
+    }
+    normalizedAnswers.push({ questionId: item.questionId, answer: item.answer });
   }
 
-  const { answers } = body as { answers?: Array<{ questionId: string; answer: string }> };
-  if (!answers || !Array.isArray(answers)) {
-    return { status: 400, error: 'answers array is required' };
-  }
+  const username = req.user.username.trim();
 
   try {
-    const desire = await loadDesire(id, user.username);
+    const desire = await loadDesire(id, username);
     if (!desire) {
-      return { status: 404, error: 'Desire not found' };
+      return agencyFailure('Desire not found', 404);
     }
 
     if (desire.status !== 'questioning') {
-      return {
-        status: 400,
-        error: `Cannot answer questions for desire in '${desire.status}' status. Expected 'questioning'.`,
-      };
+      return agencyFailure(
+        `Cannot answer questions for desire in '${desire.status}' status. Expected 'questioning'.`,
+        400,
+      );
     }
 
     if (!desire.clarifyingQuestions?.questions?.length) {
-      return { status: 400, error: 'No clarifying questions found for this desire.' };
+      return agencyFailure('No clarifying questions found for this desire.', 400);
     }
 
     const now = new Date().toISOString();
     const declaredQuestionIds = new Set(desire.clarifyingQuestions.questions.map(question => question.id));
     const incomingIds = new Set<string>();
-    for (const answer of answers) {
-      if (!answer || typeof answer.questionId !== 'string' || typeof answer.answer !== 'string') {
-        return { status: 400, error: 'Each answer requires a questionId and answer string.' };
-      }
+    for (const answer of normalizedAnswers) {
       if (!declaredQuestionIds.has(answer.questionId)) {
-        return { status: 400, error: `Unknown clarifying question '${answer.questionId}'.` };
+        return agencyFailure(`Unknown clarifying question '${answer.questionId}'.`, 400);
       }
       if (incomingIds.has(answer.questionId)) {
-        return { status: 400, error: `Duplicate answer for clarifying question '${answer.questionId}'.` };
+        return agencyFailure(`Duplicate answer for clarifying question '${answer.questionId}'.`, 400);
       }
       incomingIds.add(answer.questionId);
     }
@@ -1060,7 +961,7 @@ export async function handleAnswerDesireQuestions(req: UnifiedRequest): Promise<
         .filter(answer => declaredQuestionIds.has(answer.questionId))
         .map(answer => [answer.questionId, answer] as const),
     );
-    for (const answer of answers) {
+    for (const answer of normalizedAnswers) {
       const value = answer.answer.trim();
       if (value) {
         answerMap.set(answer.questionId, { questionId: answer.questionId, answer: value, answeredAt: now });
@@ -1079,13 +980,9 @@ export async function handleAnswerDesireQuestions(req: UnifiedRequest): Promise<
     const missingRequired = requiredQuestionIds.filter((questionId) => !answeredQuestionIds.has(questionId));
 
     if (missingRequired.length > 0) {
-      return {
-        status: 400,
-        error: 'Missing required answers',
-        data: {
-          missingQuestionIds: missingRequired,
-        },
-      };
+      return agencyFailure('Missing required answers', 400, {
+        missingQuestionIds: missingRequired,
+      });
     }
 
     const updatedDesire: Desire = {
@@ -1105,7 +1002,7 @@ export async function handleAnswerDesireQuestions(req: UnifiedRequest): Promise<
       },
     };
 
-    await saveDesireManifest(updatedDesire, user.username);
+    await saveDesireManifest(updatedDesire, username);
     await addScratchpadEntryToFolder(id, {
       timestamp: now,
       type: 'questions_answered',
@@ -1115,10 +1012,10 @@ export async function handleAnswerDesireQuestions(req: UnifiedRequest): Promise<
         questionIds: formattedAnswers.map(answer => answer.questionId),
         idempotencyKey: `desire-questions:${id}:${desire.clarifyingQuestions.askedAt || 'unknown'}`,
       },
-    }, user.username);
+    }, username);
     const planningTask = await submitDesireAgent({
       operation: 'plan',
-      username: user.username,
+      username,
       desireId: id,
       source: 'user',
       idempotencyKey: `desire-plan:${id}:${now}`,
@@ -1129,7 +1026,7 @@ export async function handleAnswerDesireQuestions(req: UnifiedRequest): Promise<
       category: 'agent',
       level: 'info',
       event: 'desire_questions_answered',
-      actor: user.username,
+      actor: username,
       details: {
         desireId: id,
         title: desire.title,
@@ -1138,42 +1035,56 @@ export async function handleAnswerDesireQuestions(req: UnifiedRequest): Promise<
       },
     });
 
-    return successResponse({
+    return agencySuccess({
       success: true,
       desire: updatedDesire,
       taskId: planningTask.id,
       message: `Answers submitted. Generating plan for "${desire.title}"...`,
     });
   } catch (error) {
-    return { status: 500, error: (error as Error).message };
+    return mapAgencyHandlerError(error, 'Failed to submit clarifying answers', {
+      logPrefix: '[agency/desires/answer] POST',
+    });
   }
 }
 
 /**
- * POST /api/agency/desires/:id/checkin - Request a long-running desire check-in.
+ * POST /api/agency/desires/:id/checkin - Request a long-running desire check-in (owner only)
  */
 export async function handleCheckinDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params, body } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required.',
+    forbiddenMessage: 'Owner role required to request desire check-ins.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required.' };
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
   }
 
-  const id = params?.id;
-  if (!id) {
-    return { status: 400, error: 'Desire ID is required' };
+  let force = false;
+  if (req.body !== undefined) {
+    const parsedBody = validatePlainObjectBody(req.body, 'Check-in payload');
+    if (!parsedBody.ok) return parsedBody.response;
+    const unknownKey = rejectUnknownKeys(parsedBody.value, CHECKIN_BODY_KEYS, 'check-in field');
+    if (unknownKey) return unknownKey;
+    if (parsedBody.value.force !== undefined && typeof parsedBody.value.force !== 'boolean') {
+      return agencyFailure('force must be a boolean.', 400);
+    }
+    force = parsedBody.value.force === true;
   }
 
-  const force = !!(body as { force?: boolean } | undefined)?.force;
+  const username = req.user.username.trim();
 
   try {
-    const desire = await loadDesire(id, user.username);
+    const desire = await loadDesire(id, username);
     if (!desire) {
-      return { status: 404, error: 'Desire not found' };
+      return agencyFailure('Desire not found', 404);
     }
 
     if (desire.goalType !== 'long_running') {
-      return { status: 400, error: 'Check-ins are only available for long-running goals.' };
+      return agencyFailure('Check-ins are only available for long-running goals.', 400);
     }
 
     const task = await submitDesireAgent({
@@ -1182,7 +1093,7 @@ export async function handleCheckinDesire(req: UnifiedRequest): Promise<UnifiedR
       priority: 'high',
       desireId: id,
       force,
-      username: user.username,
+      username,
       idempotencyKey: `desire-checkin:${id}:${force ? 'force' : 'manual'}:${desire.goalProgress?.lastCheckinAt || 'initial'}`,
       metadata: { producer: 'agency-api', desireId: id },
     });
@@ -1191,7 +1102,7 @@ export async function handleCheckinDesire(req: UnifiedRequest): Promise<UnifiedR
       category: 'agent',
       level: 'info',
       event: 'desire_checkin_requested',
-      actor: user.username,
+      actor: username,
       details: {
         desireId: id,
         title: desire.title,
@@ -1203,7 +1114,7 @@ export async function handleCheckinDesire(req: UnifiedRequest): Promise<UnifiedR
       },
     });
 
-    return successResponse({
+    return agencySuccess({
       success: true,
       desireId: id,
       title: desire.title,
@@ -1217,592 +1128,56 @@ export async function handleCheckinDesire(req: UnifiedRequest): Promise<UnifiedR
       },
     });
   } catch (error) {
-    return { status: 500, error: (error as Error).message };
+    return mapAgencyHandlerError(error, 'Failed to request desire check-in', {
+      logPrefix: '[agency/desires/checkin] POST',
+    });
   }
 }
 
 /**
- * POST /api/agency/desires/:id/confirm-complete - Confirm outcome completion.
- */
-export async function handleConfirmCompleteDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params } = req;
-
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required to confirm completion.' };
-  }
-
-  if (user.role !== 'owner') {
-    return { status: 403, error: 'Owner role required to confirm completion.' };
-  }
-
-  const id = params?.id;
-  if (!id) {
-    return { status: 400, error: 'Desire ID is required' };
-  }
-
-  try {
-    const desire = await loadDesire(id, user.username);
-    if (!desire) {
-      return { status: 404, error: 'Desire not found' };
-    }
-
-    const confirmableStatuses: DesireStatus[] = ['awaiting_review'];
-    if (!confirmableStatuses.includes(desire.status)) {
-      return {
-        status: 400,
-        error: `Cannot confirm completion for desire in '${desire.status}' status. Must be in: ${confirmableStatuses.join(', ')}`,
-      };
-    }
-
-    const now = new Date().toISOString();
-    const review: DesireOutcomeReview = {
-      ...(desire.outcomeReview || {} as DesireOutcomeReview),
-      id: desire.outcomeReview?.id || generateOutcomeReviewId(desire.id),
-      verdict: 'completed',
-      reasoning: 'Installation owner explicitly confirmed that the outcome is satisfactory.',
-      successScore: 1,
-      failureCategory: 'none',
-      isFixableBug: false,
-      lessonsLearned: desire.outcomeReview?.lessonsLearned || [],
-      reviewedAt: now,
-      notifyUser: false,
-      completionCriteriaMet: true,
-      userConfirmed: true,
-      userConfirmedAt: now,
-    };
-    const applied = await applyDesireOutcomeReview(desire, review, user.username);
-    const updatedDesire = applied.desire;
-
-    audit({
-      category: 'agent',
-      level: 'info',
-      event: 'desire_user_confirmed_complete',
-      actor: user.username,
-      details: {
-        desireId: id,
-        title: desire.title,
-        fromStatus: desire.status,
-        action: applied.action,
-      },
-    });
-
-    await submitInnerReflection(user.username, `My desire "${desire.title}" has been confirmed complete by the user!`, {
-      type: 'desire_completion_confirmed',
-      tags: ['agency', 'outcome', 'confirmed', 'inner'],
-      source: 'user-confirmation',
-      desireId: id,
-    });
-
-    return successResponse({
-      success: true,
-      desire: updatedDesire,
-      message: applied.summary,
-    });
-  } catch (error) {
-    return { status: 500, error: (error as Error).message };
-  }
-}
-
-/**
- * POST /api/agency/desires/:id/execute - Start graph execution.
- */
-export async function handleExecuteDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params } = req;
-
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required to execute desires.' };
-  }
-
-  if (user.role !== 'owner') {
-    return { status: 403, error: 'Owner role required to execute desires.' };
-  }
-
-  const id = params?.id;
-  if (!id) {
-    return { status: 400, error: 'Desire ID is required' };
-  }
-
-  try {
-    const desire = await loadDesire(id, user.username);
-    if (!desire) {
-      return { status: 404, error: 'Desire not found' };
-    }
-
-    try {
-      assertDesireExecutable(desire);
-    } catch (error) {
-      return {
-        status: 400,
-        error: (error as Error).message,
-      };
-    }
-
-    const task = await submitDesireAgent({
-      operation: 'execute',
-      username: user.username,
-      desireId: id,
-      source: 'user',
-      metadata: { producer: 'agency-execute-api' },
-    });
-
-    audit({
-      category: 'agent',
-      level: 'info',
-      event: 'desire_execution_queued',
-      actor: user.username,
-      details: {
-        desireId: id,
-        title: desire.title,
-        manual: true,
-        planSteps: desire.plan?.steps?.length || 0,
-        taskId: task.id,
-      },
-    });
-
-    return successResponse({
-      desire,
-      success: true,
-      executionQueued: true,
-      taskId: task.id,
-      message: `Execution queued for "${desire.title}" (${desire.plan?.steps?.length || 0} steps).`,
-    }, 202);
-  } catch (error) {
-    return { status: 500, error: (error as Error).message };
-  }
-}
-
-/**
- * POST /api/agency/desires/:id/feedback - Submit feedback at any desire stage.
- */
-export async function handleDesireFeedback(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params, body } = req;
-
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required.' };
-  }
-
-  const id = params?.id;
-  if (!id) {
-    return { status: 400, error: 'Desire ID is required' };
-  }
-
-  if (!body) {
-    return { status: 400, error: 'Invalid JSON body' };
-  }
-
-  const { message, action = 'revise' } = body as {
-    message?: string;
-    action?: 'revise' | 'continue' | 'question';
-  };
-
-  if (!message || typeof message !== 'string' || message.trim().length === 0) {
-    return { status: 400, error: 'Message is required' };
-  }
-  if (!['revise', 'continue', 'question'].includes(action)) {
-    return { status: 400, error: 'action must be revise, continue, or question.' };
-  }
-
-  try {
-    const desire = await loadDesire(id, user.username);
-    if (!desire) {
-      return { status: 404, error: 'Desire not found' };
-    }
-    if (desire.status === 'executing') {
-      return {
-        status: 409,
-        error: 'Cannot revise feedback while the Work Coordinator execution is active. Cancel that task first and wait for outcome review.',
-      };
-    }
-
-    const now = new Date().toISOString();
-    const trimmedMessage = message.trim();
-    let nextStatus: DesireStatus = desire.status;
-    let responseMessage = '';
-    let shouldTriggerPipeline = false;
-
-    const existingCritique = desire.userCritique || '';
-    const newCritique = existingCritique
-      ? `${existingCritique}\n\n---\n[${now}] User feedback:\n${trimmedMessage}`
-      : `[${now}] User feedback:\n${trimmedMessage}`;
-
-    switch (desire.status) {
-      case 'planning':
-      case 'reviewing':
-        nextStatus = 'planning';
-        responseMessage = 'Feedback added. Regenerating plan with your input.';
-        shouldTriggerPipeline = true;
-        break;
-      case 'awaiting_approval':
-        nextStatus = 'planning';
-        responseMessage = 'Got it. Going back to planning to address your concerns.';
-        shouldTriggerPipeline = true;
-        break;
-      case 'approved':
-      case 'awaiting_review':
-        nextStatus = 'planning';
-        responseMessage = 'Feedback received. Revising the plan based on your input.';
-        shouldTriggerPipeline = true;
-        break;
-      case 'completed':
-        nextStatus = 'planning';
-        responseMessage = 'Starting a new iteration based on your feedback.';
-        shouldTriggerPipeline = true;
-        break;
-      case 'questioning':
-        nextStatus = 'questioning';
-        responseMessage = 'Added your input to the context. You can continue answering questions or submit answers.';
-        shouldTriggerPipeline = false;
-        break;
-      default:
-        nextStatus = 'planning';
-        responseMessage = 'Feedback received. Processing...';
-        shouldTriggerPipeline = true;
-    }
-
-    const updatedDesire = {
-      ...(nextStatus === 'planning' ? archiveCurrentDesireCycle(desire) : desire),
-      status: nextStatus,
-      currentStage: statusToStage(nextStatus),
-      userCritique: newCritique,
-      critiqueAt: now,
-      updatedAt: now,
-      metrics: desire.metrics ? {
-        ...desire.metrics,
-        userInputCount: desire.metrics.userInputCount + 1,
-        userCritiqueCount: desire.metrics.userCritiqueCount + (nextStatus === 'planning' ? 1 : 0),
-      } : desire.metrics,
-    } as Desire;
-
-    await saveDesireManifest(updatedDesire, user.username);
-
-    await addScratchpadEntryToFolder(id, {
-      timestamp: now,
-      type: 'user_critique',
-      description: `User feedback: ${trimmedMessage.substring(0, 100)}${trimmedMessage.length > 100 ? '...' : ''}`,
-      actor: 'user',
-      data: {
-        username: user.username,
-        message: trimmedMessage,
-        action,
-        fromStatus: desire.status,
-        toStatus: nextStatus,
-        triggerPipeline: shouldTriggerPipeline,
-      },
-    }, user.username);
-
-    audit({
-      category: 'agent',
-      level: 'info',
-      event: 'desire_user_feedback',
-      actor: user.username,
-      details: {
-        desireId: id,
-        title: desire.title,
-        action,
-        fromStatus: desire.status,
-        toStatus: nextStatus,
-        messagePreview: trimmedMessage.substring(0, 100),
-      },
-    });
-
-    await submitInnerDialogue(user.username, {
-      role: 'thought',
-      content: `User provided feedback on "${desire.title}": "${trimmedMessage}"`,
-      meta: {
-        type: 'agency_feedback',
-        tags: ['agency', 'feedback', 'user-input', 'inner'],
-        source: 'user',
-        dialogueSource: 'user-feedback',
-        desireId: id,
-        action,
-      },
-    });
-
-    await submitSystemEvent(
-      user.username,
-      `📝 **Feedback Received:** "${desire.title}"\n\n` +
-      `Your input: "${trimmedMessage.length > 200 ? trimmedMessage.substring(0, 200) + '...' : trimmedMessage}"\n\n` +
-      `${responseMessage}`,
-      {
-        dialogueSource: 'agency-system',
-        source: 'agency',
-        displayColor: '#8b5cf6',
-        type: 'desire_feedback_received',
-        desireId: id,
-        desireTitle: desire.title,
-        action,
-        fromStatus: desire.status,
-        toStatus: nextStatus,
-      }
-    );
-
-    const planningTask = shouldTriggerPipeline
-      ? await submitDesireAgent({
-          operation: 'plan',
-          username: user.username,
-          desireId: id,
-          source: 'user',
-          idempotencyKey: `desire-plan:${id}:feedback:${now}`,
-          metadata: { producer: 'desire-feedback' },
-        })
-      : undefined;
-
-    return successResponse({
-      success: true,
-      desire: updatedDesire,
-      message: responseMessage,
-      previousStatus: desire.status,
-      newStatus: nextStatus,
-      pipelineTriggered: shouldTriggerPipeline,
-      taskId: planningTask?.id,
-    });
-  } catch (error) {
-    return { status: 500, error: (error as Error).message };
-  }
-}
-
-/**
- * POST /api/agency/desires/:id/ready-to-plan - Continue from questioning to planning.
- */
-export async function handleReadyToPlanDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params } = req;
-
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required.' };
-  }
-
-  const id = params?.id;
-  if (!id) {
-    return { status: 400, error: 'Desire ID is required' };
-  }
-
-  try {
-    const desire = await loadDesire(id, user.username);
-    if (!desire) {
-      return { status: 404, error: 'Desire not found' };
-    }
-
-    if (desire.status !== 'questioning') {
-      return {
-        status: 400,
-        error: `Cannot proceed from '${desire.status}' status. Expected 'questioning'.`,
-      };
-    }
-
-    const requiredQuestions = desire.clarifyingQuestions?.questions
-      .filter(question => question.required) || [];
-    const answeredQuestionIds = new Set(
-      (desire.clarifyingQuestions?.answers || [])
-        .filter(answer => answer.answer.trim())
-        .map(answer => answer.questionId),
-    );
-    const missingRequired = requiredQuestions
-      .map(question => question.id)
-      .filter(questionId => !answeredQuestionIds.has(questionId));
-    if (missingRequired.length > 0) {
-      return {
-        status: 400,
-        error: 'Required clarifying questions must be answered first',
-        data: { missingQuestionIds: missingRequired },
-      };
-    }
-
-    const now = new Date().toISOString();
-    const updatedDesire: Desire = {
-      ...desire,
-      clarifyingQuestions: desire.clarifyingQuestions ? {
-        ...desire.clarifyingQuestions,
-        completedAt: now,
-      } : undefined,
-      status: 'planning',
-      currentStage: 'planning',
-      updatedAt: now,
-    };
-
-    await saveDesireManifest(updatedDesire, user.username);
-    const planningTask = await submitDesireAgent({
-      operation: 'plan',
-      username: user.username,
-      desireId: id,
-      source: 'user',
-      idempotencyKey: `desire-plan:${id}:${now}`,
-      metadata: { producer: 'desire-ready-to-plan' },
-    });
-
-    audit({
-      category: 'agent',
-      level: 'info',
-      event: 'desire_ready_to_plan',
-      actor: user.username,
-      details: {
-        desireId: id,
-        title: desire.title,
-        hadQuestions: !!desire.clarifyingQuestions?.questions?.length,
-      },
-    });
-
-    return successResponse({
-      success: true,
-      desire: updatedDesire,
-      taskId: planningTask.id,
-      message: `Ready for planning. Generating plan for "${desire.title}"...`,
-    });
-  } catch (error) {
-    return { status: 500, error: (error as Error).message };
-  }
-}
-
-/**
- * POST /api/agency/desires/:id/request-revision - Request outcome revision.
- */
-export async function handleRequestDesireRevision(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params, body } = req;
-
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required to request revision.' };
-  }
-
-  if (user.role !== 'owner') {
-    return { status: 403, error: 'Owner role required to request revision.' };
-  }
-
-  const id = params?.id;
-  if (!id) {
-    return { status: 400, error: 'Desire ID is required' };
-  }
-
-  const { feedback } = body || {};
-  if (!feedback || typeof feedback !== 'string' || feedback.trim().length === 0) {
-    return { status: 400, error: 'Feedback text is required' };
-  }
-
-  try {
-    const desire = await loadDesire(id, user.username);
-    if (!desire) {
-      return { status: 404, error: 'Desire not found' };
-    }
-
-    const revisableStatuses: DesireStatus[] = ['awaiting_review', 'needs_attention', 'completed'];
-    if (!revisableStatuses.includes(desire.status)) {
-      return {
-        status: 400,
-        error: `Cannot request revision for desire in '${desire.status}' status. Must be in: ${revisableStatuses.join(', ')}`,
-      };
-    }
-
-    const now = new Date().toISOString();
-    const oldStatus = desire.status;
-    const trimmedFeedback = feedback.trim();
-    const archivedDesire = archiveCurrentDesireCycle(desire);
-
-    const updatedDesire = {
-      ...archivedDesire,
-      status: 'planning' as DesireStatus,
-      currentStage: 'planning',
-      updatedAt: now,
-      userCritique: trimmedFeedback,
-      critiqueAt: now,
-      metrics: desire.metrics ? {
-        ...desire.metrics,
-        userCritiqueCount: desire.metrics.userCritiqueCount + 1,
-        lastActivityAt: now,
-      } : undefined,
-    } as Desire;
-
-    await moveDesire(updatedDesire, oldStatus, 'planning', user.username);
-    const planningTask = await submitDesireAgent({
-      operation: 'plan',
-      username: user.username,
-      desireId: id,
-      source: 'user',
-      idempotencyKey: `desire-plan:${id}:owner-outcome-revision:${now}`,
-      metadata: { producer: 'desire-owner-outcome-revision' },
-    });
-
-    await addScratchpadEntryToFolder(id, {
-      timestamp: now,
-      type: 'user_input',
-      description: `User requested revision: ${trimmedFeedback.substring(0, 100)}${trimmedFeedback.length > 100 ? '...' : ''}`,
-      actor: 'user',
-      data: {
-        fromStatus: oldStatus,
-        feedback: trimmedFeedback,
-        planVersion: desire.plan?.version || 1,
-        executionAttempt: archivedDesire.executionHistory?.length || 0,
-      },
-    }, user.username);
-
-    audit({
-      category: 'agent',
-      level: 'info',
-      event: 'desire_revision_requested',
-      actor: user.username,
-      details: {
-        desireId: id,
-        title: desire.title,
-        fromStatus: oldStatus,
-        feedback: feedback.substring(0, 200),
-        planVersion: desire.plan?.version || 1,
-        executionAttemptCount: archivedDesire.executionHistory?.length || 0,
-      },
-    });
-
-    await submitInnerReflection(user.username, `The user wants me to revise "${desire.title}". Their feedback: "${trimmedFeedback}"`, {
-      type: 'desire_revision_requested',
-      tags: ['agency', 'revision', 'feedback', 'inner'],
-      source: 'user-revision-request',
-      desireId: id,
-      feedback: trimmedFeedback,
-    });
-
-    return successResponse({
-      success: true,
-      desire: updatedDesire,
-      message: `Revision requested for "${desire.title}". A new plan will be generated incorporating your feedback.`,
-      nextStep: 'The planner will automatically create a new plan. You can also manually trigger plan generation.',
-      taskId: planningTask.id,
-    });
-  } catch (error) {
-    return { status: 500, error: (error as Error).message };
-  }
-}
-
-/**
- * POST /api/agency/desires/:id/revise - Request plan revision with critique.
+ * POST /api/agency/desires/:id/revise - Request plan revision with critique (owner only)
  */
 export async function handleReviseDesire(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, params, body } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to revise desires.',
+    forbiddenMessage: 'Owner role required to revise desires.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required to revise desires.' };
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
   }
 
-  if (user.role !== 'owner') {
-    return { status: 403, error: 'Owner role required to revise desires.' };
+  const parsedBody = validatePlainObjectBody(req.body, 'Revision payload');
+  if (!parsedBody.ok) return parsedBody.response;
+
+  const unknownKey = rejectUnknownKeys(parsedBody.value, REVISE_BODY_KEYS, 'revision field');
+  if (unknownKey) return unknownKey;
+
+  const { critique } = parsedBody.value;
+  if (typeof critique !== 'string' || !critique.trim()) {
+    return agencyFailure('Critique text is required', 400);
+  }
+  if (critique.length > MAX_DESIRE_TEXT_LENGTH) {
+    return agencyFailure(`Critique text must be at most ${MAX_DESIRE_TEXT_LENGTH} characters.`, 400);
   }
 
-  const id = params?.id;
-  if (!id) {
-    return { status: 400, error: 'Desire ID is required' };
-  }
-
-  const { critique } = body || {};
-  if (!critique || typeof critique !== 'string' || critique.trim().length === 0) {
-    return { status: 400, error: 'Critique text is required' };
-  }
+  const username = req.user.username.trim();
+  const trimmedCritique = critique.trim();
 
   try {
-    const desire = await loadDesire(id, user.username);
+    const desire = await loadDesire(id, username);
     if (!desire) {
-      return { status: 404, error: 'Desire not found' };
+      return agencyFailure('Desire not found', 404);
     }
 
     const revisableStatuses = ['nascent', 'pending', 'planning', 'reviewing', 'approved', 'awaiting_approval'];
     if (!revisableStatuses.includes(desire.status)) {
-      return {
-        status: 400,
-        error: `Cannot add instructions to a desire in '${desire.status}' status. Must be in: ${revisableStatuses.join(', ')}`,
-      };
+      return agencyFailure(
+        `Cannot add instructions to a desire in '${desire.status}' status. Must be in: ${revisableStatuses.join(', ')}`,
+        400,
+      );
     }
 
     const now = new Date().toISOString();
@@ -1818,7 +1193,7 @@ export async function handleReviseDesire(req: UnifiedRequest): Promise<UnifiedRe
       status: targetStatus,
       currentStage: statusToStage(targetStatus),
       updatedAt: now,
-      userCritique: critique.trim(),
+      userCritique: trimmedCritique,
       critiqueAt: now,
       metrics: {
         ...(desire.metrics || initializeDesireMetrics()),
@@ -1828,14 +1203,14 @@ export async function handleReviseDesire(req: UnifiedRequest): Promise<UnifiedRe
     };
 
     if (oldStatus !== targetStatus) {
-      await moveDesire(updatedDesire, oldStatus, targetStatus, user.username);
+      await moveDesire(updatedDesire, oldStatus, targetStatus, username);
     } else {
-      await saveDesire(updatedDesire, user.username);
+      await saveDesire(updatedDesire, username);
     }
     const planningTask = targetStatus === 'planning' || targetStatus === 'pending'
       ? await submitDesireAgent({
           operation: 'plan',
-          username: user.username,
+          username,
           desireId: id,
           source: 'user',
           idempotencyKey: `desire-plan:${id}:owner-critique:${now}`,
@@ -1847,13 +1222,13 @@ export async function handleReviseDesire(req: UnifiedRequest): Promise<UnifiedRe
       category: 'agent',
       level: 'info',
       event: hasPlan ? 'desire_revision_requested' : 'desire_instructions_added',
-      actor: user.username,
+      actor: username,
       details: {
         desireId: id,
         title: desire.title,
         fromStatus: oldStatus,
         toStatus: targetStatus,
-        critique: critique.substring(0, 200),
+        critique: trimmedCritique.substring(0, 200),
         hadPlan: hasPlan,
         planVersion: hasPlan ? (desire.plan?.version || 1) : 0,
         historyCount: updatedDesire.planHistory?.length || 0,
@@ -1866,7 +1241,7 @@ export async function handleReviseDesire(req: UnifiedRequest): Promise<UnifiedRe
         ? 'Instructions saved and planning queued.'
         : 'Instructions saved.';
 
-    return successResponse({
+    return agencySuccess({
       success: true,
       desire: updatedDesire,
       message,
@@ -1874,6 +1249,8 @@ export async function handleReviseDesire(req: UnifiedRequest): Promise<UnifiedRe
       taskId: planningTask?.id,
     });
   } catch (error) {
-    return { status: 500, error: (error as Error).message };
+    return mapAgencyHandlerError(error, 'Failed to revise desire', {
+      logPrefix: '[agency/desires/revise] POST',
+    });
   }
 }

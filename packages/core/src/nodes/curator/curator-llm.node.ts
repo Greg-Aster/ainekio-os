@@ -1,5 +1,5 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { isModelRole, MODEL_ROLE_OPTIONS } from '../../model-roles.js';
 /**
  * Curator LLM Node
  * Generates conversational exchanges from raw memories
@@ -11,6 +11,9 @@ import { episodicSourceHash } from '../../memory.js';
 import { callLLM } from '../../model-router.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import { CURATOR_POLICY_VERSION, type CuratedMemory, type CuratorItemResult, type EpisodicMemory } from './contracts.js';
+
+const DISALLOWED_CURATOR_ROLES = new Set(['environmentActionSelector', 'embedder']);
+const CURATOR_ROLE_OPTIONS = MODEL_ROLE_OPTIONS.filter(option => !DISALLOWED_CURATOR_ROLES.has(option.value));
 
 const DEFAULT_SYSTEM_PROMPT_TEMPLATE = `You review source memories for a personal model's training dataset.
 
@@ -196,9 +199,18 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     throw new Error(`Curator temperature must be between 0 and 1, received: ${rawTemperature}`);
   }
   const role = properties?.role ?? 'curator';
+  if (!isModelRole(role) || DISALLOWED_CURATOR_ROLES.has(role)) {
+    throw new Error(`Invalid Curator LLM role: ${String(role)}`);
+  }
   const systemPromptTemplate = properties?.systemPromptTemplate ?? DEFAULT_SYSTEM_PROMPT_TEMPLATE;
   const userPromptTemplate = properties?.userPromptTemplate ?? DEFAULT_USER_PROMPT_TEMPLATE;
-  const username = context.username || context.userId;
+  const rawUsername = context.username || context.userId;
+  const username = typeof rawUsername === 'string' ? rawUsername.trim() : '';
+  if (!username || username === 'anonymous' || username === 'guest') {
+    throw new Error('Curator LLM requires an authenticated user');
+  }
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
+  signal?.throwIfAborted();
 
   if (!memories || memories.length === 0) {
     return {
@@ -216,6 +228,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   const sourceCount = memories.reduce((count, memory) => count + memoryPaths(memory).length, 0);
 
   for (const memory of memories) {
+    signal?.throwIfAborted();
     if (!memory || typeof memory.content !== 'string' || !memory.content.trim()) {
       const originalMemoryPaths = memory ? memoryPaths(memory) : [];
       curatedResults.push({
@@ -231,14 +244,24 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     // Retain a durable rejection so feedback remains visible and does not recur
     // as pending work. Negative examples are not positive SFT demonstrations.
     if (memory.metadata?.reinforcementSignal === -1 || memory.tags?.includes('feedback')) {
-      const curated = parseCuratorResponse(JSON.stringify({
-        suitableForTraining: false, conversationalEssence: 'Feedback excluded from positive demonstrations',
-        rejectionReason: 'Feedback records and negatively rated outputs are excluded from positive SFT examples.',
-        flags: ['feedback'],
-      }), memory);
       const originalMemoryPaths = memoryPaths(memory);
-      curatedResults.push({ success: true, disposition: 'rejected', curated,
-        originalMemoryPath: originalMemoryPaths[0]!, originalMemoryPaths, memoryId: memory.id });
+      try {
+        const curated = parseCuratorResponse(JSON.stringify({
+          suitableForTraining: false, conversationalEssence: 'Feedback excluded from positive demonstrations',
+          rejectionReason: 'Feedback records and negatively rated outputs are excluded from positive SFT examples.',
+          flags: ['feedback'],
+        }), memory);
+        curatedResults.push({ success: true, disposition: 'rejected', curated,
+          originalMemoryPath: originalMemoryPaths[0] || memory.path, originalMemoryPaths, memoryId: memory.id });
+      } catch (error) {
+        curatedResults.push({
+          success: false,
+          originalMemoryPath: originalMemoryPaths[0] || memory.path,
+          originalMemoryPaths,
+          memoryId: memory.id,
+          error: (error as Error).message,
+        });
+      }
       continue;
     }
 
@@ -278,14 +301,17 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     ];
 
     try {
+      signal?.throwIfAborted();
       const response = await callLLM({
         role,
         messages,
         userId: username,
-        cognitiveMode: context.cognitiveMode || 'dual',
+        cognitiveMode: context.cognitiveMode,
+        signal,
         options: { enableThinking: properties?.enableThinking === true, temperature, format: 'json' },
         keepAlive: 0, // Unload model immediately - background agent shouldn't hog VRAM
       });
+      signal?.throwIfAborted();
 
       const curated = parseCuratorResponse(response.content, memory);
       curated.provenance!.promptHash = createHash('sha256').update(systemPrompt + '\n' + userPrompt).digest('hex');
@@ -306,6 +332,10 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
         memoryId: memory.id,
       });
     } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw error;
+      }
       const originalMemoryPaths = memoryPaths(memory);
       curatedResults.push({
         success: false,
@@ -351,7 +381,6 @@ export const CuratorLLMNode: NodeDefinition = defineNode({
   properties: {
     enableThinking: false,
     temperature: 0.3,
-    timeout: 300000,
     role: 'curator',
     systemPromptTemplate: DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     userPromptTemplate: DEFAULT_USER_PROMPT_TEMPLATE,
@@ -366,19 +395,11 @@ export const CuratorLLMNode: NodeDefinition = defineNode({
       max: 1,
       step: 0.1,
     },
-    timeout: {
-      type: 'number',
-      default: 300000,
-      label: 'Execution Timeout (ms)',
-      min: 1000,
-      max: 900000,
-      step: 1000,
-    },
     role: {
       type: 'select',
       default: 'curator',
       label: 'LLM Role',
-      options: [...MODEL_ROLE_OPTIONS],
+      options: [...CURATOR_ROLE_OPTIONS],
     },
     systemPromptTemplate: {
       type: 'text_multiline',

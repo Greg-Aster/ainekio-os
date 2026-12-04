@@ -18,28 +18,66 @@ fs.writeFileSync(agyFixture, `#!/usr/bin/env node
 const fs = require('fs');
 const readline = require('readline');
 const record = value => fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ pid: process.pid, ...value }) + '\\n');
-record({ boot: true, args: process.argv.slice(2), home: process.env.HOME });
+record({
+  boot: true,
+  args: process.argv.slice(2),
+  home: process.env.HOME,
+  xdgConfigHome: process.env.XDG_CONFIG_HOME,
+  envCheck: {
+    hasViewerToken: Boolean(process.env.MH_TERMINAL_VIEWER_TOKEN),
+    hasOpenAiKey: Boolean(process.env.OPENAI_API_KEY),
+    hasAnthropicKey: Boolean(process.env.ANTHROPIC_API_KEY),
+    hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+  },
+});
 let sessionCounter = 0;
 const closeErrorSessions = new Set();
 const chunkFlushTimers = new Map();
+const pendingPermPrompts = new Map();
 const send = value => console.log(JSON.stringify(value));
 readline.createInterface({ input: process.stdin }).on('line', line => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   record({ message: msg });
+  if (msg.id && !msg.method && pendingPermPrompts.has(msg.id)) {
+    const { promptId, sid } = pendingPermPrompts.get(msg.id);
+    pendingPermPrompts.delete(msg.id);
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'perm-replied:' + (msg.error && msg.error.code) } },
+      },
+    });
+    send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+    return;
+  }
   if (msg.method === 'initialize') {
     send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } } });
   } else if (msg.method === 'session/new') {
-    const sid = 'acp-sess-' + (++sessionCounter);
-    const agyHome = require('path').join(process.env.HOME || '', '.gemini', 'antigravity-cli');
-    fs.mkdirSync(require('path').join(agyHome, 'conversations'), { recursive: true });
-    fs.mkdirSync(require('path').join(agyHome, 'brain', sid), { recursive: true });
-    fs.mkdirSync(require('path').join(agyHome, 'annotations'), { recursive: true });
-    fs.writeFileSync(require('path').join(agyHome, 'conversations', sid + '.db'), 'db');
-    fs.writeFileSync(require('path').join(agyHome, 'conversations', sid + '.db-wal'), 'wal');
-    fs.writeFileSync(require('path').join(agyHome, 'brain', sid, 'state.json'), '{}');
-    fs.writeFileSync(require('path').join(agyHome, 'annotations', sid + '.pbtxt'), 'note: 1');
-    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } });
+    const appendText = msg.params && msg.params._meta && msg.params._meta.antigravity && msg.params._meta.antigravity.systemPrompt && msg.params._meta.antigravity.systemPrompt.append || '';
+    if (appendText.includes('fail-session-new')) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32001, message: 'session/new rejected by fixture' } });
+      return;
+    }
+    const finishNew = () => {
+      const sid = 'acp-sess-' + (++sessionCounter);
+      const agyHome = require('path').join(process.env.HOME || '', '.gemini', 'antigravity-cli');
+      fs.mkdirSync(require('path').join(agyHome, 'conversations'), { recursive: true });
+      fs.mkdirSync(require('path').join(agyHome, 'brain', sid), { recursive: true });
+      fs.mkdirSync(require('path').join(agyHome, 'annotations'), { recursive: true });
+      fs.writeFileSync(require('path').join(agyHome, 'conversations', sid + '.db'), 'db');
+      fs.writeFileSync(require('path').join(agyHome, 'conversations', sid + '.db-wal'), 'wal');
+      fs.writeFileSync(require('path').join(agyHome, 'brain', sid, 'state.json'), '{}');
+      fs.writeFileSync(require('path').join(agyHome, 'annotations', sid + '.pbtxt'), 'note: 1');
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } });
+    };
+    if (appendText.includes('delay-session-new')) {
+      setTimeout(finishNew, 70);
+    } else {
+      finishNew();
+    }
   } else if (msg.method === 'session/close') {
     const flushTimer = chunkFlushTimers.get(msg.params.sessionId);
     if (flushTimer) {
@@ -53,13 +91,55 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     } else {
       send({ jsonrpc: '2.0', id: msg.id, result: {} });
     }
-  } else if (msg.method === 'session/set_model' || msg.method === 'session/set_mode') {
+  } else if (msg.method === 'session/set_model') {
+    if (msg.params && msg.params.modelId === 'bad-set-model') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: 'unsupported fixture model' } });
+    } else {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    }
+  } else if (msg.method === 'session/set_mode') {
     send({ jsonrpc: '2.0', id: msg.id, result: {} });
   } else if (msg.method === 'session/prompt') {
     const sid = msg.params.sessionId;
     const text = (msg.params.prompt || []).filter(p => p.type === 'text').map(p => p.text).join(' ');
     if (text.includes('crash-daemon')) {
       process.exit(2);
+      return;
+    }
+    if (text.includes('null-rpc-result')) {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+      return;
+    }
+    if (text.includes('request-permission')) {
+      const reqId = 'perm-req-' + sid;
+      pendingPermPrompts.set(reqId, { promptId: msg.id, sid });
+      send({ jsonrpc: '2.0', id: reqId, method: 'session/request_permission', params: { sessionId: sid, tool: 'shell' } });
+      return;
+    }
+    if (text.includes('with-thought')) {
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Inspecting ' } } },
+        });
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'state.' } } },
+        });
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All ' } } },
+        });
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'good.' } } },
+        });
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      }, 10);
       return;
     }
     if (text.includes('hold-until-cancel')) {
@@ -182,6 +262,9 @@ fs.writeFileSync(path.join(root, 'etc', 'tool-executor.json'), JSON.stringify({
     gemini: {
       enabled: true,
       command: agyFixture,
+      modelId: 'gemini-4-hydrogen-low',
+      effortVariantPrefixes: ['gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.8-flash', 'gemini-4-argon'],
+      xhighVariantPrefixes: ['gemini-4-hydrogen', 'gemini-4-carbon'],
       args: ['--model', 'gemini-4-hydrogen-low'],
       dangerouslySkipPermissions: true,
       reasoningEffort: 'low',
@@ -238,8 +321,15 @@ test('GeminiAcpServer keeps one warm ACP daemon across concurrent and repeated t
     assert.equal(events1.some(e => e.threadId?.startsWith('acp-sess-')), true)
 
     const initialRecords = readRecords()
-    const bootPids = initialRecords.filter(r => r.boot).map(r => r.pid)
-    assert.equal(bootPids.length, 1, 'Only one warm agy acp process should boot for concurrent turns')
+    const boots = initialRecords.filter(r => r.boot)
+    assert.equal(boots.length, 2, 'Read-only and pure turns must boot separate trust-boundary ACP daemons')
+    for (const boot of boots) {
+      assert.equal(boot.args.includes('--dangerously-skip-permissions'), false, 'Pure and read-only ACP daemons must never pass --dangerously-skip-permissions')
+      assert.deepEqual(
+        JSON.parse(fs.readFileSync(path.join(boot.home, '.gemini', 'antigravity-cli', 'settings.json'), 'utf8')),
+        { allowNonWorkspaceAccess: false },
+      )
+    }
 
     const newSessions = initialRecords.filter(r => r.message?.method === 'session/new')
     const toolSession = newSessions.find(r => r.message.params._meta?.antigravity?.systemPrompt)
@@ -249,7 +339,7 @@ test('GeminiAcpServer keeps one warm ACP daemon across concurrent and repeated t
     assert.match(toolSession.message.params._meta.antigravity.systemPrompt.append, /Return JSON only/)
 
     const warmPureSessions = newSessions.filter(r => r.message.params._meta?.antigravity?.disableBuiltInTools === true)
-    assert.ok(warmPureSessions.length >= 2, 'Daemon must pre-allocate warm pure-inference sessions with disableBuiltInTools')
+    assert.ok(warmPureSessions.length >= 2, 'Pure daemon must pre-allocate warm pure-inference sessions with disableBuiltInTools')
 
     const prompts = initialRecords.filter(r => r.message?.method === 'session/prompt')
     const imagePrompt = prompts.find(r => r.message.params.prompt.some((p: any) => p.type === 'image'))
@@ -259,13 +349,14 @@ test('GeminiAcpServer keeps one warm ACP daemon across concurrent and repeated t
       { type: 'image', mimeType: 'image/jpeg', data: '/9j/2Q==' },
     )
 
-    // Allow background replenishment to settle, then verify the next pure turn without system blocks
-    // sends session/prompt on an ALREADY-created and model-configured session (zero session/new or session/set_model on critical path)
+    // Allow background replenishment to settle, then verify concurrent/repeated pure turns share the SAME pure daemon
+    // and dispatch session/prompt on an ALREADY-created and model-configured session (zero session/new or session/set_model on critical path)
     await new Promise(resolve => setTimeout(resolve, 25))
     const preTurnCount = readRecords().length
 
     const turn3 = await server.executeTurn({
       model: 'gemini-4-hydrogen-low',
+      enableThinking: true,
       modelRequest: {
         messages: [
           { role: 'user', content: 'Instant prewarmed turn' },
@@ -277,6 +368,7 @@ test('GeminiAcpServer keeps one warm ACP daemon across concurrent and repeated t
     assert.equal(turn3.output, 'Warm reply: Instant prewarmed turn')
 
     const turn3Records = readRecords().slice(preTurnCount)
+    assert.equal(turn3Records.filter(r => r.boot).length, 0, 'Repeated pure turn must reuse existing warm pure daemon')
     const promptIdx = turn3Records.findIndex(r =>
       r.message?.method === 'session/prompt'
       && r.message.params.sessionId === turn3.metadata?.threadId
@@ -304,7 +396,7 @@ test('GeminiAcpServer keeps one warm ACP daemon across concurrent and repeated t
     }, cancelController.signal, async () => {}, () => {})
     assert.equal(cancelled.success, false)
     assert.match(cancelled.error || '', /User interrupted/)
-    assert.equal(readRecords().filter(r => r.boot).length, 1, 'Cancellation must not kill the warm ACP server')
+    assert.equal(readRecords().filter(r => r.boot).length, 2, 'Cancellation must not kill the warm ACP server')
     assert.equal(readRecords().some(r => r.message?.method === 'session/cancel'), true)
 
     // Crash recovery spawns a replacement daemon on the following turn
@@ -320,7 +412,7 @@ test('GeminiAcpServer keeps one warm ACP daemon across concurrent and repeated t
     }, new AbortController().signal, async () => {}, () => {})
     assert.equal(recovered.success, true)
     assert.equal(recovered.output, 'Warm reply: After crash')
-    assert.equal(readRecords().filter(r => r.boot).length, 2)
+    assert.equal(readRecords().filter(r => r.boot).length, 3)
   } finally {
     await server.stop()
   }
@@ -566,6 +658,8 @@ test('GeminiAcpServer.warmup and TerminalRuntime.warmupConfiguredProviders pre-w
   }
 
   // TerminalRuntime.warmupConfiguredProviders() warms GeminiAcpServer on terminal daemon startup when enabled
+  const { createUser } = await import('../../users.js')
+  createUser('warmup-operator', 'warmup-pass-123', 'owner')
   saveUserConfig('operator.json', {
     bigBrotherMode: {
       enabled: true,
@@ -673,7 +767,7 @@ test('GeminiAcpServer survives post-close ENOTEMPTY chunk flushes and recovers c
     )
 
     // 3. Destroyed parent stdin stream before next turn is detected and replaced cleanly without write-after-destroy errors
-    const activeDaemon = (server as any).daemon
+    const activeDaemon = [...(server as any).daemons.values()][0]
     assert.ok(activeDaemon)
     activeDaemon.child.stdin.destroy()
 
@@ -745,7 +839,7 @@ test('GeminiAcpServer attaches native _meta.antigravity.systemPrompt.append with
     assert.equal(schemaOnlyTurn.output, 'Warm reply: Large user context payload')
 
     const structuredRecords = readRecords().slice(preStructuredCount)
-    const daemonTempRoot = (server as any).daemon?.tempRoot
+    const daemonTempRoot = [...(server as any).daemons.values()][0]?.tempRoot
     assert.ok(daemonTempRoot)
 
     const systemAndSchemaNew = structuredRecords.find(r =>
@@ -805,4 +899,290 @@ test('GeminiAcpServer attaches native _meta.antigravity.systemPrompt.append with
   } finally {
     await server.stop()
   }
+})
+
+test('GeminiAcpServer scopes daemons by user and trust boundary, keeps workingDirectory pure without toolAccess, and sanitizes child env/XDG', async () => {
+  const prevViewer = process.env.MH_TERMINAL_VIEWER_TOKEN
+  const prevOpenAi = process.env.OPENAI_API_KEY
+  const prevAnthropic = process.env.ANTHROPIC_API_KEY
+  const prevGemini = process.env.GEMINI_API_KEY
+  process.env.MH_TERMINAL_VIEWER_TOKEN = 'viewer-secret'
+  process.env.OPENAI_API_KEY = 'openai-secret'
+  process.env.ANTHROPIC_API_KEY = 'anthropic-secret'
+  process.env.GEMINI_API_KEY = 'gemini-ok'
+
+  const preCount = readRecords().length
+  const server = new GeminiAcpServer(receipts)
+  try {
+    // 1. Different users never share a warm daemon or isolatedHome
+    const [aliceTurn, bobTurn] = await Promise.all([
+      server.executeTurn({
+        username: 'alice',
+        model: 'gemini-4-hydrogen-low',
+        modelRequest: { messages: [{ role: 'user', content: 'Alice turn' }] },
+      }, new AbortController().signal, async () => {}, () => {}),
+      server.executeTurn({
+        username: 'bob',
+        model: 'gemini-4-hydrogen-low',
+        modelRequest: { messages: [{ role: 'user', content: 'Bob turn' }] },
+      }, new AbortController().signal, async () => {}, () => {}),
+    ])
+    assert.equal(aliceTurn.success, true)
+    assert.equal(bobTurn.success, true)
+
+    const userBoots = readRecords().slice(preCount).filter(r => r.boot)
+    assert.equal(userBoots.length, 2, 'Different users must boot isolated ACP daemons')
+    assert.notEqual(userBoots[0].home, userBoots[1].home)
+    for (const boot of userBoots) {
+      assert.equal(boot.args.includes('--dangerously-skip-permissions'), false)
+      assert.equal(boot.xdgConfigHome, path.join(boot.home, '.config'))
+      assert.deepEqual(boot.envCheck, {
+        hasViewerToken: false,
+        hasOpenAiKey: false,
+        hasAnthropicKey: false,
+        hasGeminiKey: true,
+      })
+    }
+
+    // 2. Supplying workingDirectory WITHOUT toolAccess MUST remain pure (disableBuiltInTools: true, same pure daemon)
+    const preWdCount = readRecords().length
+    const wdPureTurn = await server.executeTurn({
+      username: 'alice',
+      workingDirectory: root,
+      model: 'gemini-4-hydrogen-low',
+      modelRequest: {
+        messages: [
+          { role: 'system', content: 'Pure with workingDirectory' },
+          { role: 'user', content: 'Keep tools disabled' },
+        ],
+      },
+    }, new AbortController().signal, async () => {}, () => {})
+    assert.equal(wdPureTurn.success, true)
+    const wdRecords = readRecords().slice(preWdCount)
+    assert.equal(wdRecords.filter(r => r.boot).length, 0, 'workingDirectory without toolAccess must stay on alice pure daemon')
+    const wdNew = wdRecords.find(r => r.message?.method === 'session/new' && r.message.params?._meta?.antigravity?.systemPrompt)
+    assert.equal(wdNew?.message.params._meta.antigravity.disableBuiltInTools, true, 'workingDirectory alone must never enable built-in tools')
+
+    // 3. Invalid image data URL fails BEFORE allocating turnDir
+    const preLeakJobs = fs.readdirSync(terminalJobs).filter(n => n.startsWith('metahuman-gemini-turn-')).length
+    await assert.rejects(
+      server.executeTurn({
+        toolAccess: 'read-only',
+        model: 'gemini-4-hydrogen-low',
+        modelRequest: {
+          messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'file:///etc/passwd' } }] }],
+        },
+      }, new AbortController().signal, async () => {}, () => {}),
+      /data URL/,
+    )
+    const postLeakJobs = fs.readdirSync(terminalJobs).filter(n => n.startsWith('metahuman-gemini-turn-')).length
+    assert.equal(postLeakJobs, preLeakJobs, 'Invalid image validation must not leak turnDir')
+  } finally {
+    if (prevViewer === undefined) delete process.env.MH_TERMINAL_VIEWER_TOKEN; else process.env.MH_TERMINAL_VIEWER_TOKEN = prevViewer
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevOpenAi
+    if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = prevAnthropic
+    if (prevGemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevGemini
+    await server.stop()
+  }
+})
+
+test('GeminiAcpServer survives single-turn abort/errors before session/new, isolates listener failures & slow displays, replies -32601 to server requests, and validates paths/RPC results', async () => {
+  // 1. purgeClosedSessionArtifacts rejects path traversal and leaves outside files intact
+  const purgeRoot = fs.mkdtempSync(path.join(root, 'purge-guard-'))
+  const isolatedAgy = path.join(purgeRoot, 'isolated')
+  fs.mkdirSync(path.join(isolatedAgy, 'brain'), { recursive: true })
+  const outsideFile = path.join(purgeRoot, 'do-not-delete.txt')
+  fs.writeFileSync(outsideFile, 'safe')
+  try {
+    for (const badId of ['.', '..', '../do-not-delete.txt', '../../etc/passwd', 'a/b', 'id with space', '']) {
+      assert.throws(() => purgeClosedSessionArtifacts(isolatedAgy, badId), /Invalid Gemini ACP sessionId/)
+    }
+    assert.equal(fs.existsSync(outsideFile), true)
+  } finally {
+    fs.rmSync(purgeRoot, { recursive: true, force: true })
+  }
+
+  const preCount = readRecords().length
+  const server = new GeminiAcpServer(receipts)
+  try {
+    await server.warmup({ model: 'gemini-4-hydrogen-low' })
+    assert.equal(readRecords().slice(preCount).filter(r => r.boot).length, 1)
+
+    // 2. Aborting while session/new is in flight does NOT tear down daemon and asynchronously closes/purges the orphaned session
+    const abortEarly = new AbortController()
+    setTimeout(() => abortEarly.abort(new Error('Aborted during session/new')), 15)
+    const earlyAbortTurn = await server.executeTurn({
+      model: 'gemini-4-hydrogen-low',
+      modelRequest: {
+        messages: [
+          { role: 'system', content: 'delay-session-new' },
+          { role: 'user', content: 'Will abort before session/new returns' },
+        ],
+      },
+    }, abortEarly.signal, async () => {}, () => {})
+    assert.equal(earlyAbortTurn.success, false)
+    assert.match(earlyAbortTurn.error || '', /Aborted during session\/new/)
+    // Wait for delayed session/new response + async orphan close/purge
+    await new Promise(resolve => setTimeout(resolve, 120))
+    assert.equal(readRecords().slice(preCount).filter(r => r.boot).length, 1, 'Abort before session/new must not tear down warm daemon')
+    const orphanCloses = readRecords().slice(preCount).filter(r => r.message?.method === 'session/close')
+    assert.ok(orphanCloses.length >= 1, 'Orphaned session from aborted session/new must be closed asynchronously')
+
+    // 3. Application-level session/new RPC error does NOT tear down warm daemon
+    const rpcErrTurn = await server.executeTurn({
+      model: 'gemini-4-hydrogen-low',
+      modelRequest: {
+        messages: [
+          { role: 'system', content: 'fail-session-new' },
+          { role: 'user', content: 'Trigger session/new error' },
+        ],
+      },
+    }, new AbortController().signal, async () => {}, () => {})
+    assert.equal(rpcErrTurn.success, false)
+    assert.match(rpcErrTurn.error || '', /session\/new rejected/)
+    assert.equal(readRecords().slice(preCount).filter(r => r.boot).length, 1, 'Application RPC error must not tear down warm daemon')
+
+    // 4. Listener/display failure on Turn A fails ONLY Turn A; slow display on Turn A does NOT block Turn B
+    let releaseSlowDisplay!: () => void
+    const slowDisplayBlocked = new Promise<void>(resolve => { releaseSlowDisplay = resolve })
+    let turnBCompletedWhileSlowHeld = false
+    const turnASlow = server.executeTurn({
+      model: 'gemini-4-hydrogen-low',
+      modelRequest: { messages: [{ role: 'user', content: 'Slow display turn' }] },
+    }, new AbortController().signal, async chunk => {
+      if (chunk.includes('Warm reply:')) await slowDisplayBlocked
+    }, () => {})
+    const turnBFast = server.executeTurn({
+      model: 'gemini-4-hydrogen-low',
+      modelRequest: { messages: [{ role: 'user', content: 'Fast sibling turn' }] },
+    }, new AbortController().signal, async () => {}, () => {})
+    const bRes = await turnBFast
+    turnBCompletedWhileSlowHeld = true
+    releaseSlowDisplay()
+    const aRes = await turnASlow
+    assert.equal(turnBCompletedWhileSlowHeld, true)
+    assert.equal(bRes.success, true)
+    assert.equal(aRes.success, true)
+
+    const [throwTurn, healthyTurn] = await Promise.all([
+      server.executeTurn({
+        model: 'gemini-4-hydrogen-low',
+        modelRequest: { messages: [{ role: 'user', content: 'Throw in display' }] },
+      }, new AbortController().signal, async chunk => {
+        if (chunk.includes('Warm reply:')) throw new Error('display sink failed')
+      }, () => {}),
+      server.executeTurn({
+        model: 'gemini-4-hydrogen-low',
+        modelRequest: { messages: [{ role: 'user', content: 'Healthy concurrent sibling' }] },
+      }, new AbortController().signal, async () => {}, () => {}),
+    ])
+    assert.equal(throwTurn.success, false)
+    assert.match(throwTurn.error || '', /display sink failed/)
+    assert.equal(healthyTurn.success, true)
+    assert.equal(healthyTurn.output, 'Warm reply: Healthy concurrent sibling')
+    assert.equal(readRecords().slice(preCount).filter(r => r.boot).length, 1, 'Single-turn display failure must keep warm daemon alive')
+
+    // 5. Server-to-client JSON-RPC request receives -32601 reply instead of hanging
+    const permTurn = await server.executeTurn({
+      model: 'gemini-4-hydrogen-low',
+      modelRequest: { messages: [{ role: 'user', content: 'request-permission' }] },
+    }, new AbortController().signal, async () => {}, () => {})
+    assert.equal(permTurn.success, true, permTurn.error)
+    assert.equal(permTurn.output, 'perm-replied:-32601')
+
+    // 6. Thoughts are prefixed with '💭 ', render under Reasoning (not Gemini), and stream without repeated headers
+    const thoughtChunks: string[] = []
+    const thoughtEvents: ParsedBigBrotherEvent[] = []
+    const thoughtTurn = await server.executeTurn({
+      model: 'gemini-4-hydrogen-low',
+      modelRequest: { messages: [{ role: 'user', content: 'with-thought' }] },
+    }, new AbortController().signal, async chunk => { thoughtChunks.push(chunk) }, ev => thoughtEvents.push(ev))
+    assert.equal(thoughtTurn.success, true)
+    assert.equal(thoughtTurn.output, 'All good.')
+    assert.ok(thoughtEvents.some(e => e.displayLines.includes('💭 Inspecting ')))
+    const renderedThought = thoughtChunks.join('')
+    assert.equal(renderedThought.split('\x1b[1;35mReasoning\x1b[0m').length - 1, 1, 'Streaming thought header emitted once')
+    assert.equal(renderedThought.split('\x1b[1;36mGemini\x1b[0m').length - 1, 1, 'Streaming message header emitted once')
+    assert.ok(renderedThought.includes('Inspecting state.'))
+    assert.ok(renderedThought.includes('All good.'))
+
+    // 7. Tool role attribution maps to [Tool (...)]: (never [User]:) and serializes tool_calls
+    const preToolCount = readRecords().length
+    const toolTurn = await server.executeTurn({
+      model: 'gemini-4-hydrogen-low',
+      modelRequest: {
+        messages: [
+          { role: 'user', content: 'Lookup item' },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'tc_9', type: 'function', function: { name: 'lookup', arguments: '{"id":9}' } }],
+          },
+          { role: 'tool', tool_call_id: 'tc_9', name: 'lookup', content: '{"found":true}' },
+        ],
+      },
+    }, new AbortController().signal, async () => {}, () => {})
+    assert.equal(toolTurn.success, true)
+    const toolPrompt = readRecords().slice(preToolCount).find(r => r.message?.method === 'session/prompt')
+    const joinedPrompt = (toolPrompt.message.params.prompt || []).map((b: any) => b.text || '').join('\n')
+    assert.match(joinedPrompt, /\[Assistant\]: \[Tool Call: lookup \(id=tc_9\)\]/)
+    assert.match(joinedPrompt, /\[Tool \(lookup id=tc_9\)\]: \{"found":true\}/)
+    assert.doesNotMatch(joinedPrompt, /\[User\]: \{"found":true\}/)
+
+    // 8. Failed session/set_model on warm session closes & purges it instead of leaking
+    const preBadModelCount = readRecords().length
+    const badModelTurn = await server.executeTurn({
+      model: 'bad-set-model',
+      modelRequest: { messages: [{ role: 'user', content: 'Bad model' }] },
+    }, new AbortController().signal, async () => {}, () => {})
+    assert.equal(badModelTurn.success, false)
+    assert.match(badModelTurn.error || '', /unsupported fixture model/)
+    const closedAfterBadModel = readRecords().slice(preBadModelCount).filter(r => r.message?.method === 'session/close')
+    assert.ok(closedAfterBadModel.length >= 1, 'Warm session whose session/set_model failed must be closed & purged')
+
+    // 9. Non-object RPC result (null) rejects cleanly instead of throwing TypeError
+    const nullResultTurn = await server.executeTurn({
+      model: 'gemini-4-hydrogen-low',
+      modelRequest: { messages: [{ role: 'user', content: 'null-rpc-result' }] },
+    }, new AbortController().signal, async () => {}, () => {})
+    assert.equal(nullResultTurn.success, false)
+    assert.match(nullResultTurn.error || '', /non-object RPC result/)
+  } finally {
+    await server.stop()
+  }
+  assert.deepEqual(fs.readdirSync(receipts), [])
+})
+
+test('GeminiAcpServer.stop terminates hanging boot immediately instead of waiting 30s and blocks post-stop spawns', async () => {
+  const toolConfigPath = path.join(root, 'etc', 'tool-executor.json')
+  const originalConfig = fs.readFileSync(toolConfigPath, 'utf8')
+  const hangFixture = path.join(root, 'agy-hang.cjs')
+  fs.writeFileSync(hangFixture, '#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n', { mode: 0o700 })
+
+  const server = new GeminiAcpServer(receipts)
+  try {
+    const parsed = JSON.parse(originalConfig)
+    parsed.backends.gemini.command = hangFixture
+    fs.writeFileSync(toolConfigPath, JSON.stringify(parsed))
+
+    const startedAt = Date.now()
+    const pendingWarmup = server.warmup({ model: 'gemini-4-hydrogen-low' })
+    await new Promise(resolve => setTimeout(resolve, 40))
+    await server.stop()
+    await assert.rejects(pendingWarmup, /stopped|closed/)
+    assert.ok(Date.now() - startedAt < 5000, 'stop() must terminate booting child immediately instead of waiting 30s')
+
+    // Concurrent/post-stop calls must be rejected without spawning
+    await assert.rejects(server.warmup({ model: 'gemini-4-hydrogen-low' }), /stopped/)
+    await assert.rejects(
+      server.executeTurn({
+        model: 'gemini-4-hydrogen-low',
+        modelRequest: { messages: [{ role: 'user', content: 'After stop' }] },
+      }, new AbortController().signal, async () => {}, () => {}),
+      /stopped/,
+    )
+  } finally {
+    fs.writeFileSync(toolConfigPath, originalConfig)
+  }
+  assert.deepEqual(fs.readdirSync(receipts), [])
 })

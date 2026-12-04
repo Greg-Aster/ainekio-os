@@ -42,7 +42,7 @@ insufficient evidence. See [Ainekio's model boundaries](https://github.com/Greg-
 ## Mandatory agent brief
 
 Read this section before editing cognitive graphs, autonomy, model roles/LoRAs,
-TTS/inner dialogue, or body capabilities. These five architectural contracts are
+TTS/inner dialogue, or body capabilities. These six architectural contracts are
 owner-confirmed and non-negotiable:
 
 1. **Companion first — unrestricted intentional self-direction:** Ainekio is a
@@ -89,22 +89,61 @@ owner-confirmed and non-negotiable:
      simulated robot speech state via `set_external_speech`).
 5. **Three distinct autonomy modes (`Reactive`, `Semi-Auto`, `Full Auto`):**
    - **`Reactive`:** Human input and immediate physical events (`wake`, `tipped`,
-     `rapid_movement`, `servo_stall`) only. Never initiates autonomous loops.
+     `rapid_movement`, `servo_stall`) only. Never initiates self-directed loops.
      Switching into `Reactive` cancels active autonomous executions and stops
      their in-flight autonomous movement.
-   - **`Semi-Auto`:** Reactive interaction plus periodic LLM activation
-     assessments (`semiAssessmentMinutes`, default `5` minutes) in
-     [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json).
-     Operations start at `0%` on boot — connecting the body never bypasses the
-     assessment interval or triggers immediate movement — adjust via model-chosen
-     signed `delta`s in `[0, 100]`, and run **only** when reaching `100%`
-     (`selectActivatedOperations`).
-   - **`Full Auto`:** Continuous LLM assessment in
-     [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
-     selecting the highest positive operation (`selectActivatedOperations`) across
-     background agents (`reflector`, `curiosity`, `dreamer`, `train-of-thought`,
-     `desire-agent`, `mood`, `sleep`) and embodied companion intentions
-     ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)).
+   - **`Semi-Auto`:** Reactive interaction plus continuous neural salience
+     integration (scaled by `semiAssessmentMinutes`, default `5` minutes) routed
+     through [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json).
+     Operations start at `0%` on boot — connecting the body never launches
+     immediate movement — accumulate and decay continuously in `[0, 100]` from
+     live sensor, conversational, and internal state, trigger **only** when
+     reaching `100%` (`selectActivatedOperations`), and reset the triggered bar
+     to `0%`.
+   - **`Full Auto`:** Continuous subconscious neural governance across live body
+     perception, conversation, persona/mood, goals, desires, inner life
+     (`reflector`, `curiosity`, `dreamer`, `train-of-thought`, `desire-agent`,
+     `mood`, `sleep`), and embodied action
+     ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)),
+     coordinating parallel reflexive/social responses alongside ongoing
+     deliberative objectives without pegging the GPU.
+6. **Golden rule of autonomy — continuous subconscious neural governance (never scalar timers, single-track locks, or hardcoded scripts):**
+   - **What qualifies as robot autonomy:** Just as the 50 Hz `NeuralPose` policy
+     maintains closed-loop sensorimotor plasticity (recovering from trips, floor
+     friction, and disturbances in real time without stopping to re-prompt an LLM),
+     Ainekio's behavioral autonomy must be driven by a **continuous, stateful
+     subconscious neural governor** that ingests *all* available live streams —
+     Body Control person/object tracks and identities (`RT-DETRv2 + OWLv2 + SFace`),
+     depth and proprioception (`MoGe-2`, IMU, joint feedback, battery), user voice
+     and text, persona and mood facets, standing persona goals, active and dormant
+     desires, recent conversation, inner dialogue/dreams/reflections, agent
+     outputs, and compute/queue load — continuously upgrading, downgrading, and
+     modulating priorities and actions in near real time.
+   - **Parallel responsiveness and live goal modulation during active work:**
+     Pursuing an objective (for example, walking through a room searching for keys)
+     must **never** blind the companion to new sensory or social evidence or force
+     an all-or-nothing choice between ignoring the world and aborting the task.
+     When live Body Control telemetry reports a recognized person (`Greg`), a
+     relevant object, or a situational change mid-action, the subconscious governor
+     must be able to emit **concurrent non-blocking adjustments** — acknowledging
+     and greeting the person, shifting face expression or gaze, activating a
+     cue-matched desire, or steering/parking-and-resuming the active objective —
+     without requiring an unprompted heavy VLM image-capture cycle first.
+   - **Closed causal through-line across mind and body:** Perceptions, human
+     exchanges, daydreams, overnight dreams, waking reflections, associative
+     trains of thought, mood shifts, desire formation, cue-triggered desire
+     recall (e.g., seeing dishes and recalling an unfinished desire to clean them),
+     and physical actions must form one connected causal loop through shared
+     working and persistent memory — never isolated fire-and-forget batch scripts.
+   - **Explicit non-qualification guard for all agents:** A scalar-only gate
+     blind to semantic identities/goals (such as the transitional 44-float
+     `salience_gru_v2` scaffold), a single-track `continue` hold that ignores
+     new cues while moving, hardcoded reaction rules, fixed task rotations, or
+     prompt-stripped tool wrappers that hide Ainekio's persona and goals **do not
+     qualify as companion autonomy**. Future work on autonomy must advance this
+     continuous neural governor architecture rather than layering patches, timers,
+     or scripted heuristics onto narrow triggers. See the
+     [autonomy architecture overhaul plan](../investigations/salience-governor-overhaul-scratchpad.md).
 
 ## Robot functions
 
@@ -131,12 +170,17 @@ function has been demonstrated on the current installation.
 - Speech, sensing, movement and independent work can overlap where the body and
   providers support it. Requested ordering and actual data dependencies remain
   meaningful; a reply about an action needs that action's evidence.
-- **Full Auto continuously chooses and carries out meaningful self-directed
-  activity while enabled.** It can muse, reason, pursue tasks, trigger agents,
-  move, or run the Sleep workflow. Doing nothing, returning no operation,
-  repeatedly assessing without activity, and waiting for an external event to
-  resume are not valid Full Auto behavior. The model chooses the activity;
-  selected work progresses independently of subsequent assessments. See the
+- **Full Auto continuously governs, modulates, and carries out meaningful
+  self-directed activity while enabled.** Driven by the continuous subconscious
+  neural governor alongside deliberative Persona/Planner workflows, it perceives
+  live Body Control streams, acknowledges people and environmental cues in parallel
+  with ongoing motion or search, muses, reflects on dreams and experiences, forms
+  and recalls desires from situational cues, shifts mood when warranted, delegates
+  agents, moves, or runs the Sleep workflow. Doing nothing after a single task,
+  going blind to live social/sensor cues while an action is running, returning no
+  operation, repeatedly assessing without activity, or waiting for an external
+  event to resume are not valid Full Auto behavior; substituting hardcoded task
+  rotations or scripted triggers is equally invalid. See the
   [Full Auto contract](COMPANION_BEHAVIOR.md#full-auto-continuity--owner-contract).
 - Conversation can be valuable without creating a physical task or a durable goal.
 - Persona, recent buffers, persistent memories and learned parameters have distinct
@@ -197,14 +241,14 @@ alongside Body Control episodes:
 - **Live bridge and robot status state:** `logs/run/environment-bridge-state.json`,
   `logs/run/robot-operator-state.json`, and profile `state/robot-status.json`
   (written exclusively by the single `robot-status-out` writer in the unified
-  16-node [`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json),
+  17-node [`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json),
   projecting authenticated body link, observation summary, and active robot executions).
 - **Autonomy & Environment execution entrypoints:** Human turns, non-fast body
   events (`origin: "body_event"`), and embodied autonomous intentions selected by
-  the LLM-assessed 14-node [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
-  (`origin: "autonomy"`) all enter `environment-mode.json` through `Turn Input`.
+  the 11-node Salience Governor [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
+  (`origin: "autonomy"`, `usesLLM: false`) all enter `environment-mode.json` through `Turn Input`.
 - **Environment Training rollouts:** profile `memory/training/environment/`
-  (slim triage, 1-shot task, and tool-loop rollouts recorded by `environment_training_output`).
+  (slim triage, 1-shot task, and tool-loop decision banks projected from durable executions by `packages/core/src/environment-training-bank.ts`).
 - **Agency desires and rolling buffers:** profile `state/agency/` (desires, plans,
   reviews, metrics and analyzed generator input tokens) and
   `state/conversation-buffer-{conversation,inner,robot}.json` (dialogue, inner

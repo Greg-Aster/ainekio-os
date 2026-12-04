@@ -1,1 +1,1 @@
-export { run } from './core.js'
+export { run } from './core.js';

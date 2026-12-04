@@ -4,7 +4,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { compareEnvironmentSpecialistReports } from '@metahuman/core'
-import { replaceStartupAdapter, withTrainingGpuCapacity } from './serve-promotion.js'
+import {
+  activateReviewedLora,
+  replacePresetAdapter,
+  replaceStartupAdapter,
+  validateAdapterPath,
+  validateLoopbackEndpoint,
+  withTrainingGpuCapacity,
+} from './serve-promotion.js'
 
 function report() {
   return {
@@ -27,7 +34,12 @@ test('promotion requires a measured improvement without validity or physical-act
   improved.aggregate.missedPhysicalActions = 1
   improved.aggregate.acceptableRouting.count = 15
   improved.aggregate.p95LatencyMs = 90
-  assert.equal(compareEnvironmentSpecialistReports(current, improved).promote, true)
+  assert.equal(compareEnvironmentSpecialistReports(current, improved).promote, false,
+    'Transformers proxy latency alone must not trigger promotion')
+  const servingCurrent = { ...current, providers: ['llama-cpp'] }
+  const servingImproved = { ...improved, providers: ['llama-cpp'] }
+  assert.equal(compareEnvironmentSpecialistReports(servingCurrent, servingImproved).promote, true,
+    'Measured llama.cpp serving latency improvement qualifies when there is no regression')
   improved.devices = ['cpu']
   assert.throws(() => compareEnvironmentSpecialistReports(current, improved), /not comparable/)
 })
@@ -42,14 +54,84 @@ test('promotion reports the actual serving measurement without changing its comp
   assert.equal(proxy.latencyMeasurement, 'Transformers batch-duration-per-item proxy; not llama.cpp serving latency')
 })
 
-test('service rewrite changes only one LoRA while preserving the other adapter and server options', () => {
+test('service and preset rewrites change only one LoRA while preserving paired adapters and rejecting unsafe paths', () => {
   const unit = '[Service]\nExecStart=/repo/llama-server --model /base.gguf --lora-scaled /old-intent.gguf:0,/task.gguf:0 --port 8081\n'
   assert.equal(replaceStartupAdapter(unit, '/old-intent.gguf', '/new-intent.gguf'),
     '[Service]\nExecStart=/repo/llama-server --model /base.gguf --lora-scaled /new-intent.gguf:0,/task.gguf:0 --port 8081\n')
   assert.throws(() => replaceStartupAdapter(unit, '/missing.gguf', '/new.gguf'), /zero or multiple/)
+
+  const preset = 'version = 1\n\n[environment-0.8b-base]\nmodel = /base.gguf\nlora-scaled = /old-intent.gguf:0,/task.gguf:0\n'
+  assert.equal(replacePresetAdapter(preset, '/old-intent.gguf', '/new-intent.gguf'),
+    'version = 1\n\n[environment-0.8b-base]\nmodel = /base.gguf\nlora-scaled = /new-intent.gguf:0,/task.gguf:0\n')
+  assert.throws(() => replacePresetAdapter(preset, '/missing.gguf', '/new.gguf'), /zero or multiple/)
+
+  for (const badPath of [
+    'relative/path.gguf',
+    '/tmp/has space.gguf',
+    '/tmp/line\nExecStartPre=/bin/evil',
+    '/tmp/nul\x00.gguf',
+    '/tmp/comma,injected.gguf',
+    '/tmp/colon:1.gguf',
+    '/tmp/%h/specifier.gguf',
+    '/tmp/../escape.gguf',
+  ]) {
+    assert.throws(() => validateAdapterPath(badPath), /absolute|traversal|forbidden/)
+    assert.throws(() => replaceStartupAdapter(unit, '/old-intent.gguf', badPath), /absolute|traversal|forbidden/)
+    assert.throws(() => replacePresetAdapter(preset, '/old-intent.gguf', badPath), /absolute|traversal|forbidden/)
+  }
 })
 
-test('manual GPU training restores the prior service activity after a failed fit', async () => {
+test('validateLoopbackEndpoint and activateReviewedLora block SSRF endpoints and bad paths before touching files or network', async () => {
+  assert.equal(validateLoopbackEndpoint('http://127.0.0.1:8080'), 'http://127.0.0.1:8080')
+  assert.equal(validateLoopbackEndpoint('http://localhost:8080/'), 'http://localhost:8080')
+  assert.equal(validateLoopbackEndpoint('http://[::1]:8080'), 'http://[::1]:8080')
+
+  for (const badEndpoint of [
+    'http://169.254.169.254/latest/meta-data',
+    'http://169.254.169.254',
+    'http://evil.example:8080',
+    'http://fixture:8086',
+    'https://127.0.0.1:8080',
+    'file:///etc/passwd',
+    'http://user:pass@127.0.0.1:8080',
+    'http://127.0.0.1:8080/v1',
+    'http://127.0.0.1:8080?x=1',
+    'http://127.0.0.1:8080#frag',
+  ]) {
+    assert.throws(() => validateLoopbackEndpoint(badEndpoint))
+  }
+
+  let fetched = false
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => { fetched = true; return Response.json({}) }
+  try {
+    await assert.rejects(
+      activateReviewedLora({
+        baseModel: 'unsloth/Qwen3.5-0.8B',
+        previousPath: '/old.gguf',
+        nextPath: '/new.gguf',
+        endpoint: 'http://169.254.169.254',
+        commit: async () => 'should-not-run',
+      }),
+      /loopback/,
+    )
+    await assert.rejects(
+      activateReviewedLora({
+        baseModel: 'unsloth/Qwen3.5-0.8B',
+        previousPath: '/old.gguf',
+        nextPath: '/tmp/evil\nExecStartPre=/bin/sh',
+        endpoint: 'http://127.0.0.1:8080',
+        commit: async () => 'should-not-run',
+      }),
+      /forbidden/,
+    )
+    assert.equal(fetched, false, 'invalid endpoint or path must reject before any fetch')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('manual GPU training stops and restores only consolidated llama-cpp.service', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-training-services-'))
   const oldPath = process.env.PATH
   const oldLog = process.env.TRAINING_TEST_LOG
@@ -57,7 +139,7 @@ test('manual GPU training restores the prior service activity after a failed fit
   fs.writeFileSync(path.join(directory, 'systemctl'), [
     '#!/bin/sh',
     'if [ "$2" = "is-active" ]; then',
-    '  if [ "$3" = "llama-cpp-environment-2b.service" ] && [ -f "$TRAINING_TEST_LOG.inactive" ]; then echo inactive; exit 3; fi',
+    '  if [ -f "$TRAINING_TEST_LOG.inactive" ]; then echo inactive; exit 3; fi',
     '  echo active; exit 0;',
     'fi',
     'shift; echo "$*" >> "$TRAINING_TEST_LOG"',
@@ -70,18 +152,16 @@ test('manual GPU training restores the prior service activity after a failed fit
       throw new Error('fit failed')
     }), /fit failed/)
     assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), [
-      'stop llama-cpp.service llama-cpp-environment-intent.service llama-cpp-environment-2b.service',
+      'stop llama-cpp.service',
       'fit attempted',
-      'start llama-cpp.service llama-cpp-environment-intent.service llama-cpp-environment-2b.service',
+      'start llama-cpp.service',
     ])
     fs.writeFileSync(`${log}.inactive`, '')
     fs.writeFileSync(log, '')
     await withTrainingGpuCapacity(async () => { fs.appendFileSync(log, 'fit completed\n') })
     assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), [
-      'stop llama-cpp.service llama-cpp-environment-intent.service',
       'fit completed',
-      'start llama-cpp.service llama-cpp-environment-intent.service',
-    ], 'an inactive optional 2B service must not be started after training')
+    ], 'an inactive llama-cpp.service must not be started after training')
   } finally {
     process.env.PATH = oldPath
     if (oldLog === undefined) delete process.env.TRAINING_TEST_LOG
@@ -90,32 +170,39 @@ test('manual GPU training restores the prior service activity after a failed fit
   }
 })
 
-test('2B activation and rollback touch only its existing service and preserve the paired adapter', async () => {
-  const { activateReviewedLora } = await import('./serve-promotion.js')
+test('activation and rollback update consolidated llama-cpp.service models.ini preset and preserve paired adapters', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'specialist-promotion-'))
   const originalPath = process.env.PATH
   const originalConfig = process.env.XDG_CONFIG_HOME
   const originalFetch = globalThis.fetch
   const log = path.join(directory, 'calls')
-  const unitPath = path.join(directory, 'systemd/user/llama-cpp-environment-2b.service')
-  const unit = '[Service]\nExecStart=server --lora-scaled /old.gguf:0,/paired.gguf:0 --port 8086\n'
+  const presetPath = path.join(directory, 'llama.cpp/models.ini')
+  const unitPath = path.join(directory, 'systemd/user/llama-cpp.service')
+  const preset = 'version = 1\n\n[environment-0.8b-base]\nmodel = /base.gguf\nlora-scaled = /old.gguf:0,/paired.gguf:0\n'
+  const unit = `[Service]\nExecStart="/bin/llama-server" "--models-preset" "${presetPath}" "--host" "127.0.0.1" "--port" "8080"\n`
+  fs.mkdirSync(path.dirname(presetPath), { recursive: true })
   fs.mkdirSync(path.dirname(unitPath), { recursive: true })
+  fs.writeFileSync(presetPath, preset)
   fs.writeFileSync(unitPath, unit)
   fs.writeFileSync(path.join(directory, 'systemctl'), `#!/bin/sh\necho "$*" >> '${log}'\n`, { mode: 0o755 })
   process.env.PATH = `${directory}:${originalPath}`
   process.env.XDG_CONFIG_HOME = directory
   globalThis.fetch = async (url) => {
-    if (new URL(String(url)).pathname === '/v1/models') return Response.json({ data: [{ id: 'fixture-base' }] })
-    assert.equal(new URL(String(url)).searchParams.get('model'), 'fixture-base')
-    return Response.json([{ path: fs.readFileSync(unitPath, 'utf8').includes('/new.gguf') ? '/new.gguf' : '/old.gguf' }])
+    if (new URL(String(url)).pathname === '/v1/models') return Response.json({ data: [{ id: 'environment-0.8b-base' }] })
+    assert.equal(new URL(String(url)).searchParams.get('model'), 'environment-0.8b-base')
+    return Response.json([{ path: fs.readFileSync(presetPath, 'utf8').includes('/new.gguf') ? '/new.gguf' : '/old.gguf' }])
   }
   try {
-    const input = { baseModel: 'unsloth/Qwen3.5-2B', previousPath: '/old.gguf', nextPath: '/new.gguf', endpoint: 'http://fixture:8086' }
+    const input = { baseModel: 'unsloth/Qwen3.5-0.8B', previousPath: '/old.gguf', nextPath: '/new.gguf', endpoint: 'http://127.0.0.1:8080' }
     await assert.rejects(activateReviewedLora({ ...input, commit: async () => { throw new Error('commit failed') } }), /commit failed/)
-    assert.equal(fs.readFileSync(unitPath, 'utf8'), unit)
+    assert.equal(fs.readFileSync(presetPath, 'utf8'), preset)
     assert.equal(await activateReviewedLora({ ...input, commit: async () => 'committed' }), 'committed')
-    assert.equal(fs.readFileSync(unitPath, 'utf8'), unit.replace('/old.gguf', '/new.gguf'))
-    assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), Array.from({ length: 3 }, () => ['--user daemon-reload', '--user restart llama-cpp-environment-2b.service']).flat())
+    assert.equal(fs.readFileSync(presetPath, 'utf8'), preset.replace('/old.gguf', '/new.gguf'))
+    assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), [
+      '--user restart llama-cpp.service',
+      '--user restart llama-cpp.service',
+      '--user restart llama-cpp.service',
+    ])
   } finally {
     globalThis.fetch = originalFetch
     process.env.PATH = originalPath

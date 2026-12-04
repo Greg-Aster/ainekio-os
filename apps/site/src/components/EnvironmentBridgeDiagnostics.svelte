@@ -8,6 +8,10 @@
   export let diagnostics: EnvironmentBridgeDiagnosticsSnapshot;
 
   let selectedSessionId = '';
+  let imageError = false;
+  let audioError = false;
+  let lastImageKey = '';
+  let lastAudioKey = '';
 
   $: sessions = diagnostics?.sessions ?? [];
   $: if (!selectedSessionId || !sessions.some(item => item.sessionId === selectedSessionId)) {
@@ -15,14 +19,70 @@
   }
   $: session = sessions.find(item => item.sessionId === selectedSessionId);
 
-  function formatBytes(value: number): string {
-    if (value < 1024) return `${value} B`;
-    if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
-    return `${(value / (1024 * 1024)).toFixed(2)} MiB`;
+  $: imageKey = session?.latestImage?.available
+    ? `${session.sessionId}:${session.latestImage.id}`
+    : '';
+  $: if (lastImageKey && imageKey !== lastImageKey) {
+    imageError = false;
+  }
+  $: lastImageKey = imageKey;
+
+  $: audioKey = session?.latestAudio?.available
+    ? `${session.sessionId}:${session.latestAudio.utteranceId}`
+    : '';
+  $: if (lastAudioKey && audioKey !== lastAudioKey) {
+    audioError = false;
+  }
+  $: lastAudioKey = audioKey;
+
+  $: micPercent = session
+    ? clampPercent(
+        typeof session.microphoneLevel === 'number' && Number.isFinite(session.microphoneLevel)
+          ? session.microphoneLevel * 100
+          : 0,
+      )
+    : 0;
+  $: audioDuration = formatDurationSeconds(session?.latestAudio?.durationMs);
+  $: movementDuration = formatDurationSeconds(session?.movementPlan?.durationMs);
+  $: movementFrameCount = session?.movementPlan
+    && typeof session.movementPlan.frameCount === 'number'
+    && Number.isFinite(session.movementPlan.frameCount)
+    && session.movementPlan.frameCount > 0
+    ? Math.round(session.movementPlan.frameCount)
+    : 0;
+  $: movementActiveFrame = session?.movementPlan
+    ? Math.round(safeFiniteNonNegative(session.movementPlan.activeFrame))
+    : 0;
+  $: movementClampedActiveFrame = movementFrameCount > 0
+    ? Math.min(movementFrameCount, movementActiveFrame)
+    : movementActiveFrame;
+  $: movementProgressPercent = movementFrameCount > 0
+    ? clampPercent((movementActiveFrame / movementFrameCount) * 100)
+    : 0;
+
+  function safeFiniteNonNegative(value: unknown, fallback = 0): number {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
   }
 
-  function formatRate(value: number): string {
+  function clampPercent(value: unknown): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+    return Math.max(0, Math.min(100, Math.round(value)));
+  }
+
+  function formatBytes(value: unknown): string {
+    const safe = safeFiniteNonNegative(value);
+    if (safe < 1024) return `${Math.round(safe)} B`;
+    if (safe < 1024 * 1024) return `${(safe / 1024).toFixed(1)} KiB`;
+    return `${(safe / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+
+  function formatRate(value: unknown): string {
     return `${formatBytes(value)}/s`;
+  }
+
+  function formatDurationSeconds(durationMs: unknown): string | null {
+    if (typeof durationMs !== 'number' || !Number.isFinite(durationMs)) return null;
+    return `${(Math.max(0, durationMs) / 1000).toFixed(1)} s`;
   }
 
   function formatTimestamp(value?: string): string {
@@ -31,10 +91,20 @@
     return Number.isFinite(date.getTime()) ? date.toLocaleTimeString() : value;
   }
 
-  function statusValue(value: unknown): string {
-    if (typeof value === 'boolean') return value ? 'yes' : 'no';
-    if (value === undefined || value === null || value === '') return '—';
-    return String(value);
+  function formatRobotField(value: unknown, suffix = '', numeric = false): string {
+    if (value === undefined || value === null) return '—';
+    if (typeof value === 'boolean') return numeric ? '—' : value ? 'yes' : 'no';
+    if (typeof value === 'number') return Number.isFinite(value) ? `${value}${suffix}` : '—';
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) return '—';
+      if (numeric) {
+        const parsed = Number(trimmed);
+        return Number.isFinite(parsed) ? `${parsed}${suffix}` : '—';
+      }
+      return `${trimmed}${suffix}`;
+    }
+    return '—';
   }
 
   function mediaUrl(
@@ -45,18 +115,18 @@
     return apiUrl(`/api/environment-bridge/diagnostics/media?sessionId=${encodeURIComponent(item.sessionId)}&kind=${kind}&v=${encodeURIComponent(version)}`);
   }
 
-  const robotFields: Array<{ key: string; label: string; suffix?: string }> = [
+  const robotFields: Array<{ key: string; label: string; suffix?: string; numeric?: boolean }> = [
     { key: 'state', label: 'Body state' },
-    { key: 'vbat', label: 'Battery', suffix: ' V' },
-    { key: 'rssi', label: 'Wi-Fi RSSI', suffix: ' dBm' },
-    { key: 'heap', label: 'Free heap', suffix: ' B' },
-    { key: 'uptime', label: 'Uptime', suffix: ' s' },
+    { key: 'vbat', label: 'Battery', suffix: ' V', numeric: true },
+    { key: 'rssi', label: 'Wi-Fi RSSI', suffix: ' dBm', numeric: true },
+    { key: 'heap', label: 'Free heap', suffix: ' B', numeric: true },
+    { key: 'uptime', label: 'Uptime', suffix: ' s', numeric: true },
     { key: 'sd', label: 'SD card' },
     { key: 'wake_ready', label: 'Wake ready' },
     { key: 'wake_enabled', label: 'Wake enabled' },
-    { key: 'cam_drops', label: 'Camera drops' },
-    { key: 'mic_drops', label: 'Mic drops' },
-    { key: 'spk_underruns', label: 'Speaker underruns' },
+    { key: 'cam_drops', label: 'Camera drops', numeric: true },
+    { key: 'mic_drops', label: 'Mic drops', numeric: true },
+    { key: 'spk_underruns', label: 'Speaker underruns', numeric: true },
   ];
 </script>
 
@@ -72,7 +142,7 @@
         class="max-w-44 rounded border border-cyan-300 bg-white px-2 py-1 text-xs dark:border-cyan-800 dark:bg-gray-950"
         aria-label="Diagnostic robot session"
       >
-        {#each sessions as item}
+        {#each sessions as item (item.sessionId)}
           <option value={item.sessionId}>{item.robotId || item.sessionId}</option>
         {/each}
       </select>
@@ -94,37 +164,37 @@
       <div class="rounded bg-white p-2 dark:bg-gray-950">
         <div class="text-[0.62rem] uppercase text-gray-500">Inbound</div>
         <div class="mt-0.5 font-mono font-semibold">{formatRate(session.transport.inboundBytesPerSecond)}</div>
-        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.transport.inboundBytes)} / {session.transport.inboundMessages} messages</div>
+        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.transport.inboundBytes)} / {Math.round(safeFiniteNonNegative(session.transport.inboundMessages))} messages</div>
       </div>
       <div class="rounded bg-white p-2 dark:bg-gray-950">
         <div class="text-[0.62rem] uppercase text-gray-500">Outbound</div>
         <div class="mt-0.5 font-mono font-semibold">{formatRate(session.transport.outboundBytesPerSecond)}</div>
-        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.transport.outboundBytes)} / {session.transport.outboundMessages} messages</div>
+        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.transport.outboundBytes)} / {Math.round(safeFiniteNonNegative(session.transport.outboundMessages))} messages</div>
       </div>
       <div class="rounded bg-white p-2 dark:bg-gray-950">
         <div class="text-[0.62rem] uppercase text-gray-500">Camera</div>
-        <div class="mt-0.5 font-mono font-semibold">{session.media.imageFrames} frames</div>
+        <div class="mt-0.5 font-mono font-semibold">{Math.round(safeFiniteNonNegative(session.media.imageFrames))} frames</div>
         <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.media.imageBytes)}</div>
       </div>
       <div class="rounded bg-white p-2 dark:bg-gray-950">
         <div class="text-[0.62rem] uppercase text-gray-500">Microphone</div>
-        <div class="mt-0.5 font-mono font-semibold">{session.media.audioUtterances} utterances</div>
-        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.media.audioBytes)} / queue {session.pendingAudioUtterances}</div>
+        <div class="mt-0.5 font-mono font-semibold">{Math.round(safeFiniteNonNegative(session.media.audioUtterances))} utterances</div>
+        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.media.audioBytes)} / queue {Math.round(safeFiniteNonNegative(session.pendingAudioUtterances))}</div>
       </div>
     </div>
 
     <section class="space-y-2">
       <div class="flex items-center justify-between text-[0.68rem] font-semibold uppercase text-gray-500">
         <span>Microphone monitor</span>
-        <span>{Math.round(session.microphoneLevel * 100)}%</span>
+        <span>{micPercent}%</span>
       </div>
-      <div class="h-3 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-800" role="meter" aria-label="Robot microphone level" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(session.microphoneLevel * 100)}>
-        <div class="h-full rounded-full bg-cyan-500 transition-[width] duration-100" style={`width:${Math.round(session.microphoneLevel * 100)}%`}></div>
+      <div class="h-3 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-800" role="meter" aria-label="Robot microphone level" aria-valuemin="0" aria-valuemax="100" aria-valuenow={micPercent}>
+        <div class="h-full rounded-full bg-cyan-500 transition-[width] duration-100" style={`width:${micPercent}%`}></div>
       </div>
       <div class="flex flex-wrap gap-2 text-[0.68rem] text-gray-600 dark:text-gray-400">
         <span>STT: {session.lastTranscriptionStatus || 'idle'}</span>
-        {#if session.latestAudio?.durationMs !== undefined}
-          <span>{(session.latestAudio.durationMs / 1000).toFixed(1)} s</span>
+        {#if audioDuration}
+          <span>{audioDuration}</span>
         {/if}
         {#if session.latestAudio?.wakeTriggered}<span>wake-triggered</span>{/if}
         {#if session.latestAudio?.truncated}<span class="text-amber-700 dark:text-amber-300">truncated</span>{/if}
@@ -136,10 +206,17 @@
             controls
             preload="none"
             src={mediaUrl(session, 'audio', session.latestAudio.utteranceId)}
+            on:loadedmetadata={() => { audioError = false; }}
+            on:error={() => { audioError = true; }}
           >
             <track kind="captions" />
           </audio>
         {/key}
+        {#if audioError}
+          <div class="rounded border border-amber-300 bg-amber-50 px-2 py-1.5 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200" role="status">
+            Latest diagnostic audio could not be loaded (media unavailable or session locked).
+          </div>
+        {/if}
         <div class="text-[0.62rem] text-gray-500">Playback is manual and contains only the latest VAD-bounded utterance held in memory.</div>
       {:else}
         <div class="rounded bg-white px-2 py-2 text-xs text-gray-500 dark:bg-gray-950 dark:text-gray-400">No microphone utterance has reached the bridge yet.</div>
@@ -175,13 +252,13 @@
             <span class="rounded bg-cyan-100 px-1.5 py-0.5 font-mono text-cyan-900 dark:bg-cyan-950 dark:text-cyan-200">{session.movementPlan.status}</span>
           </div>
           <div class="mt-2 grid grid-cols-3 gap-2 text-[0.68rem] text-gray-600 dark:text-gray-400">
-            <span>frame {session.movementPlan.activeFrame ?? 0}/{session.movementPlan.frameCount ?? 0}</span>
-            <span>{session.movementPlan.durationMs !== undefined ? `${(session.movementPlan.durationMs / 1000).toFixed(1)} s` : 'duration —'}</span>
-            <span>{session.movementPlan.sequence !== undefined ? `seq ${session.movementPlan.sequence}` : 'seq —'}</span>
+            <span>frame {movementActiveFrame}/{movementFrameCount}</span>
+            <span>{movementDuration ?? 'duration —'}</span>
+            <span>{typeof session.movementPlan.sequence === 'number' && Number.isFinite(session.movementPlan.sequence) ? `seq ${Math.round(safeFiniteNonNegative(session.movementPlan.sequence))}` : 'seq —'}</span>
           </div>
-          {#if session.movementPlan.frameCount}
-            <div class="mt-2 h-2 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-800" role="progressbar" aria-label="Generated movement frame progress" aria-valuemin="0" aria-valuemax={session.movementPlan.frameCount} aria-valuenow={session.movementPlan.activeFrame ?? 0}>
-              <div class="h-full rounded-full bg-violet-500 transition-[width] duration-150" style={`width:${Math.min(100, Math.round(((session.movementPlan.activeFrame ?? 0) / session.movementPlan.frameCount) * 100))}%`}></div>
+          {#if movementFrameCount > 0}
+            <div class="mt-2 h-2 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-800" role="progressbar" aria-label="Generated movement frame progress" aria-valuemin="0" aria-valuemax={movementFrameCount} aria-valuenow={movementClampedActiveFrame}>
+              <div class="h-full rounded-full bg-violet-500 transition-[width] duration-150" style={`width:${movementProgressPercent}%`}></div>
             </div>
           {/if}
           {#if session.movementPlan.message}<div class="mt-1 text-[0.68rem] text-gray-500">{session.movementPlan.message}</div>{/if}
@@ -198,13 +275,28 @@
         <span>{session.latestImage ? formatBytes(session.latestImage.bytes) : 'No frame'}</span>
       </div>
       {#if session.latestImage?.available}
-        {#key session.latestImage.id}
-          <img
-            class="max-h-64 w-full rounded border border-gray-200 bg-black object-contain dark:border-gray-800"
-            src={mediaUrl(session, 'image', session.latestImage.id)}
-            alt={`Latest diagnostic frame from ${session.robotId || session.sessionId}`}
-          />
-        {/key}
+        {#if imageError}
+          <div class="rounded border border-amber-300 bg-amber-50 px-2 py-3 text-center text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200" role="status">
+            <div>Latest diagnostic frame could not be loaded (media unavailable or session locked).</div>
+            <button
+              type="button"
+              class="mt-2 rounded border border-amber-400 px-2 py-0.5 text-[0.68rem] font-semibold hover:bg-amber-100 dark:border-amber-700 dark:hover:bg-amber-900/40"
+              on:click={() => { imageError = false; }}
+            >
+              Retry frame
+            </button>
+          </div>
+        {:else}
+          {#key session.latestImage.id}
+            <img
+              class="max-h-64 w-full rounded border border-gray-200 bg-black object-contain dark:border-gray-800"
+              src={mediaUrl(session, 'image', session.latestImage.id)}
+              alt={`Latest diagnostic frame from ${session.robotId || session.sessionId}`}
+              on:load={() => { imageError = false; }}
+              on:error={() => { imageError = true; }}
+            />
+          {/key}
+        {/if}
         <div class="flex justify-between gap-2 text-[0.62rem] text-gray-500">
           <span>{session.latestImage.mimeType}</span>
           <span>{formatTimestamp(session.latestImage.timestamp)}</span>
@@ -219,10 +311,10 @@
       <section>
         <div class="mb-2 text-[0.68rem] font-semibold uppercase text-gray-500">Robot status</div>
         <div class="grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
-          {#each robotFields as field}
+          {#each robotFields as field (field.key)}
             <div class="flex items-center justify-between gap-2 border-b border-gray-200 py-1 dark:border-gray-800">
               <span class="text-gray-500">{field.label}</span>
-              <span class="truncate font-mono">{statusValue(session.robotStatus[field.key])}{session.robotStatus[field.key] !== undefined ? field.suffix || '' : ''}</span>
+              <span class="truncate font-mono">{formatRobotField(session.robotStatus[field.key], field.suffix, field.numeric)}</span>
             </div>
           {/each}
         </div>
@@ -242,7 +334,7 @@
             <div class="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-2 border-b border-gray-200 py-1.5 text-[0.65rem] last:border-0 dark:border-gray-800">
               <span class="text-gray-500">{formatTimestamp(event.timestamp)}</span>
               <span class="min-w-0 truncate"><span class="font-mono">{event.kind}</span>{event.status ? ` · ${event.status}` : ''}{event.message ? ` · ${event.message}` : ''}</span>
-              <span class="text-gray-500">{event.bytes ? formatBytes(event.bytes) : ''}</span>
+              <span class="text-gray-500">{typeof event.bytes === 'number' && Number.isFinite(event.bytes) && event.bytes > 0 ? formatBytes(event.bytes) : ''}</span>
             </div>
           {/each}
         </div>

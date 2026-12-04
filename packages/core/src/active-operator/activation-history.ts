@@ -71,10 +71,14 @@ function reviveAssessmentValue(value: unknown): unknown {
   return out
 }
 
+function isAssessmentProducerNodeType(type: unknown): boolean {
+  return type === 'salience_governor' || type === 'robot_autonomy_controller_parser'
+}
+
 async function readActivationAssessmentViaTuple(reader: ExecutionCheckpointer, executionId: string): Promise<ActivationAssessment | null> {
   const saved = await reader.getTuple({ configurable: { thread_id: executionId } })
   const nodes = (saved?.checkpoint.channel_values.nodeEntries ?? []) as Array<[string, NodeExecutionState]>
-  return nodes.find(([, node]) => node.definition?.type === 'robot_autonomy_controller_parser'
+  return nodes.find(([, node]) => isAssessmentProducerNodeType(node.definition?.type)
     && node.status === 'completed')?.[1].outputs?.assessment as ActivationAssessment | undefined ?? null
 }
 
@@ -138,7 +142,7 @@ export async function readActivationAssessment(
       const count = store.decodeDocument(encoded, [...entries, 'length']) ?? 0
       for (let index = 0; index < count; index++) {
         const nodePath = [...entries, index, 1]
-        if (store.decodeDocument(encoded, [...nodePath, 'definition', 'type']) !== 'robot_autonomy_controller_parser') continue
+        if (!isAssessmentProducerNodeType(store.decodeDocument(encoded, [...nodePath, 'definition', 'type']))) continue
         if (store.decodeDocument(encoded, [...nodePath, 'status']) !== 'completed') continue
         const rawAssessment = store.decodeDocument(encoded, [...nodePath, 'outputs', 'assessment'])
         if (!rawAssessment) return null

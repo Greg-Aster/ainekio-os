@@ -1,4 +1,4 @@
-import type { AutonomyMode, TaskType } from './queue/types.js';
+import type { AutonomyMode, TaskType, WorkResource } from './queue/types.js';
 
 export type AgentCatalogLifecycle = 'scheduled-work' | 'workflow' | 'service';
 export type AgentCatalogRisk = 'standard' | 'privileged' | 'destructive';
@@ -35,6 +35,7 @@ export interface AgentCatalogDefinition {
   sourceId?: string;
   servicePath?: string;
   handler?: string;
+  resource?: WorkResource;
   taskType?: TaskType;
   usesLLM: boolean;
   priority: 'low' | 'normal' | 'high';
@@ -58,7 +59,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
   'system-code-review': {
     id: 'system-code-review', displayName: 'System Code Review',
     description: 'Reviews unresolved technical errors from chat and system execution, investigates their causes through an editable node workflow and Codex, and records findings and repair outcomes. Source repairs depend on the current trust authorization.',
-    lifecycle: 'scheduled-work', usesLLM: true, priority: 'normal', risk: 'privileged',
+    lifecycle: 'scheduled-work', resource: 'system-code-review', usesLLM: true, priority: 'normal', risk: 'privileged',
     defaultTrigger: { type: 'manual', maxRetries: 0 }, tags: ['system', 'code', 'review'],
   },
   curator: {
@@ -100,7 +101,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
     id: 'curiosity',
     sourceId: 'curiosity-service',
     displayName: 'Curiosity',
-    description: 'Generates user-facing curiosity questions after conversation inactivity.',
+    description: 'Generates one text-only conversational question for the user from saved memories after conversation inactivity. Has no robot body, camera, or movement capability; use robot-autonomy-executor for physical turns, movement, or spatialCuriosity exploration.',
     lifecycle: 'scheduled-work',
     handler: 'agent.curiosity-service',
     taskType: 'curiosity',
@@ -156,7 +157,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
     usesLLM: true,
     priority: 'normal',
     risk: 'standard',
-    defaultTrigger: { type: 'manual' },
+    defaultTrigger: { type: 'manual', allowedModes: ['semi', 'full'] },
     parentIds: ['sleep-workflow'],
     tags: ['agency', 'sleep', 'workflow-child', 'controller'],
   },
@@ -187,11 +188,11 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
   'robot-autonomy-controller': {
     id: 'robot-autonomy-controller',
     displayName: 'Robot Autonomy Controller',
-    description: 'Single-LLM Active Operator activation assessment graph for Semi and Full modes. Semi applies signed delta updates in [0, 100] and triggers at 100%; Full selects the highest positive activation.',
+    description: '1 Hz CPU Recurrent Salience Governor workflow (`usesLLM: false`) for Semi and Full modes. Semi accumulates salience in [0, 100] and triggers at 100%; Full gates between continue, stay_available, and propose_switch.',
     lifecycle: 'workflow',
     handler: 'workflow.robot-autonomy-controller',
     taskType: 'generic',
-    usesLLM: true,
+    usesLLM: false,
     priority: 'low',
     risk: 'standard',
     defaultTrigger: { type: 'manual', allowedModes: ['semi', 'full'] },
@@ -250,7 +251,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
   'maintenance-service': {
     id: 'maintenance-service',
     displayName: 'Maintenance Service',
-    description: 'Performs stale-lock health checks, audit-log cleanup, and embedding preload.',
+    description: 'Performs stale-lock health checks and audit-log cleanup.',
     lifecycle: 'service',
     executionContext: 'system',
     servicePath: 'services/maintenance-service.ts',
@@ -258,12 +259,6 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
     priority: 'normal',
     risk: 'standard',
     tags: ['maintenance'],
-  },
-  'body-event-trigger': {
-    id: 'body-event-trigger', displayName: 'Body Event Trigger',
-    description: 'Analyze the supplied body event, its measurements, Robot Status, and current task.',
-    lifecycle: 'scheduled-work', usesLLM: true, priority: 'high', risk: 'standard',
-    defaultTrigger: { type: 'manual' }, tags: ['robot', 'environment', 'graph'],
   },
   mood: {
     id: 'mood',
@@ -324,7 +319,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
   reflector: {
     id: 'reflector',
     displayName: 'Mind Wandering',
-    description: 'Generates reflections after conversation inactivity.',
+    description: 'Generates reflections after conversation inactivity. Writes private inner dialogue only and cannot speak or reply in Conversation chat; use robot-autonomy-executor for outward companion replies.',
     lifecycle: 'scheduled-work',
     taskType: 'reflect',
     usesLLM: true,
@@ -349,7 +344,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
   'train-of-thought': {
     id: 'train-of-thought',
     displayName: 'Train of Thought',
-    description: 'Pursues an associative chain of private inner thoughts from the supplied intention or a recent observation/memory, connecting ideas and recording a new insight in inner dialogue.',
+    description: 'Pursues an associative chain of private inner thoughts from the supplied intention or a recent observation/memory, connecting ideas and recording a new insight in inner dialogue. Writes private inner dialogue only and cannot speak or reply in Conversation chat; use robot-autonomy-executor for outward companion replies.',
     lifecycle: 'scheduled-work',
     usesLLM: true,
     priority: 'low',
@@ -361,7 +356,9 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
 };
 
 export function getAgentCatalogDefinition(agentId: string): AgentCatalogDefinition | undefined {
-  return AGENT_CATALOG_DEFINITIONS[agentId];
+  return Object.hasOwn(AGENT_CATALOG_DEFINITIONS, agentId)
+    ? AGENT_CATALOG_DEFINITIONS[agentId]
+    : undefined;
 }
 
 export function canonicalAgentIdForSource(sourceId: string): string {

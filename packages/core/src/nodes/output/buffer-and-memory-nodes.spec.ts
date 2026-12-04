@@ -12,12 +12,13 @@ import { eventBus } from '../../infrastructure/event-bus/client.js'
 import { getProfilePaths, registerProfileStorageConfigGetter, systemPaths } from '../../path-builder.js'
 import { getProfileStorageConfig } from '../../users.js'
 import { SemanticSearchNode } from '../context/semantic-search.node.js'
+import { InnerDialogueSaverNode } from '../cognitive/inner-dialogue-saver.node.js'
 import { MemoryRouterNode } from '../memory/memory-router.node.js'
 import { ConversationBufferNode, prepareConversationEntries } from './conversation-buffer.node.js'
-import { DisplayBufferNode } from './display-buffer.node.js'
 import { InnerDialogueBufferNode } from './inner-dialogue-buffer.node.js'
 import { MemoryCaptureNode } from './memory-capture.node.js'
 import { SystemBufferNode } from './system-buffer.node.js'
+import { TTSNode } from './tts.node.js'
 
 setAuditEnabled(false)
 eventBus.disconnect()
@@ -186,49 +187,85 @@ test('InnerDialogueBufferNode and SystemBufferNode resolve usernames cleanly and
   assert.equal(loadBufferForUser(alice, 'system').messages[0].meta.idempotencyKey, 'sys-event-1')
 })
 
-test('DisplayBufferNode handles circular triggers, falls back to buffer on signal-only objects, and propagates locked-profile errors', async t => {
-  const { base, alice, aliceRoot } = setupTwoProfiles(t)
-  // Seed assistant response in Alice's conversation buffer
-  await ConversationBufferNode.execute(
-    { response: 'Latest assistant reply from buffer.' },
+test('C1: InnerDialogueBufferNode sanitizes unsafe displayColor across properties, metadata, and explicit entry.meta', async t => {
+  const { alice } = setupTwoProfiles(t)
+
+  const safeOut = await InnerDialogueBufferNode.execute(
+    { text: 'Safe color thought', metadata: { displayColor: '#3b82f6' } },
     { username: alice },
     {},
   )
+  assert.equal(safeOut.persisted, true)
+  assert.equal(safeOut.entries[0].meta.displayColor, '#3b82f6')
 
-  // Circular reference must not throw
-  const circular: Record<string, unknown> = { label: 'loop' }
-  circular.self = circular
-  const circularOut = await DisplayBufferNode.execute({ trigger: circular }, { username: alice }, {})
-  assert.equal(circularOut.triggered, true)
-  assert.match(circularOut.display, /\[Circular\]/)
+  const unsafeProp = await InnerDialogueBufferNode.execute(
+    { text: 'Injected prop color' },
+    { username: alice },
+    { displayColor: 'red; background: url(https://evil.invalid/x)' },
+  )
+  assert.equal(unsafeProp.persisted, true)
+  assert.equal(unsafeProp.entries[0].meta.displayColor, undefined)
 
-  // Empty and signal-only objects trigger buffer fallback instead of stringifying "{}" / '{"completed": true}'
-  for (const signalObj of [{}, { completed: true }, { persisted: true, skipped: false }]) {
-    const fallbackOut = await DisplayBufferNode.execute({ trigger: signalObj }, { username: alice }, {})
-    assert.equal(fallbackOut.display, 'Latest assistant reply from buffer.')
-  }
+  const unsafeMeta = await InnerDialogueBufferNode.execute(
+    { text: 'Injected metadata color', metadata: { displayColor: 'expression(alert(1))', source: 'reflection' } },
+    { username: alice },
+    {},
+  )
+  assert.equal(unsafeMeta.entries[0].meta.displayColor, undefined)
+  assert.equal(unsafeMeta.entries[0].meta.source, 'reflection')
 
-  // Locked AES-256 profile error must propagate from loadBufferForUser
-  const lockedRoot = path.join(base, 'locked-user')
-  fs.mkdirSync(lockedRoot, { recursive: true })
-  const lockedUser = `locked-${process.pid}-${Date.now()}`
-  const users = JSON.parse(fs.readFileSync(systemPaths.usersDb, 'utf8'))
-  users.users.push({
-    id: 'locked-id',
-    username: lockedUser,
-    role: 'standard',
-    createdAt: '2026-01-01T00:00:00.000Z',
-    metadata: { profileStorage: { path: lockedRoot, type: 'encrypted', encryption: { type: 'aes256' } } },
-  })
-  fs.writeFileSync(systemPaths.usersDb, JSON.stringify(users))
-  initializeEncryption(lockedRoot, 'locked-pass')
-  lockProfile(lockedRoot)
+  const unsafeEntry = await InnerDialogueBufferNode.execute(
+    { entry: { content: 'Injected explicit entry color', meta: { displayColor: '#fff; color: red', origin: 'autonomy' } } },
+    { username: alice },
+    {},
+  )
+  assert.equal(unsafeEntry.entries[0].meta.displayColor, undefined)
+  assert.equal(unsafeEntry.entries[0].meta.origin, 'autonomy')
+})
+
+test('C3: InnerDialogueSaverNode propagates explicit/resolved username and rejects raw unknown UUID', async t => {
+  const { alice, bob, aliceId, bobId } = setupTwoProfiles(t)
 
   await assert.rejects(
-    () => DisplayBufferNode.execute({ trigger: { completed: true } }, { username: lockedUser }, {}),
-    /locked/i,
+    () => InnerDialogueSaverNode.execute(
+      { entries: [{ role: 'reasoning', content: 'Must not create UUID profile' }] },
+      { userId: '99999999-9999-4999-8999-999999999999', recordPersonaMemory: true },
+      {},
+    ),
+    /authenticated username/i,
   )
-  assert.ok(aliceRoot)
+
+  // Under Bob's ALS, explicit context.username = alice must write to Alice's episodic dir, not Bob's
+  await withUserContext({ userId: bobId, username: bob, role: 'standard' }, async () => {
+    const saved = await InnerDialogueSaverNode.execute(
+      { entries: [{ role: 'reasoning', content: 'Private thought for Alice', timestamp: Date.parse('2026-10-06T12:00:00.000Z') }] },
+      { username: alice, userId: aliceId, recordPersonaMemory: true },
+      {},
+    )
+    assert.equal(saved.saved, true)
+    assert.equal(saved.savedCount, 1)
+  })
+  assert.equal(jsonFiles(getProfilePaths(alice).episodic).length, 1)
+  assert.equal(jsonFiles(getProfilePaths(bob).episodic).length, 0)
+
+  // Registered userId without username resolves via getUser(userId)
+  const resolved = await InnerDialogueSaverNode.execute(
+    { entries: [{ role: 'reflection', content: 'Resolved via userId', timestamp: Date.parse('2026-10-06T12:01:00.000Z') }] },
+    { userId: aliceId, recordPersonaMemory: true },
+    {},
+  )
+  assert.equal(resolved.saved, true)
+  assert.equal(jsonFiles(getProfilePaths(alice).episodic).length, 2)
+})
+
+test('M4: TTSNode does not treat a raw unknown UUID userId as a username', async () => {
+  const res = await TTSNode.execute(
+    { text: 'Hello' },
+    { userId: '99999999-9999-4999-8999-999999999999' },
+    {},
+  )
+  assert.equal(res.queued, false)
+  assert.match(res.reason, /No authenticated user/i)
 })
 
 test('SemanticSearchNode honors threshold 0, validates username before cache, and checks cached query scope', async () => {
@@ -284,6 +321,24 @@ test('SemanticSearchNode honors threshold 0, validates username before cache, an
   assert.equal(defaultThreshold.fromCache, true)
   assert.equal(defaultThreshold.memories.length, 1)
   assert.equal(defaultThreshold.memories[0].content, 'High score match')
+
+  // M6: Cache entry without matching username must NOT be reused across profiles
+  const controller = new AbortController()
+  controller.abort(new DOMException('Abort uncached search', 'AbortError'))
+  for (const badPackage of [
+    { query: 'gardening', topK: 10, threshold: 0, memories: [{ content: 'Leaked', score: 0.99 }] },
+    { username: 'bob', query: 'gardening', topK: 10, threshold: 0, memories: [{ content: 'Bob private', score: 0.99 }] },
+  ]) {
+    await assert.rejects(
+      () => SemanticSearchNode.execute(
+        { query: 'gardening' },
+        { username: 'alice', abortSignal: controller.signal, contextPackage: badPackage },
+        {},
+      ),
+      /AbortError|Abort uncached search/,
+      'Cache hit must require exact cached username match before bypassing live search',
+    )
+  }
 })
 
 test('MemoryRouterNode guards missing graphExecution, trims whitespace queries, and aligns topK default with schema', async () => {

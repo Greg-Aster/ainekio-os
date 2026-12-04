@@ -32,11 +32,12 @@ function desire(): Desire {
   }
 }
 
-test('check-in evaluator consumes graph inputs and returns a typed decision', async () => {
+test('check-in evaluator consumes graph inputs, forwards AbortSignal, and omits hardcoded token caps', async () => {
   let request: RouterCallOptions | undefined
+  const controller = new AbortController()
   const output = await executeDesireCheckinEvaluator(
     { desire: desire(), memories: [{ content: 'Field test passed.' }] },
-    { username: 'profile-a', userId: 'account-a' },
+    { username: 'profile-a', userId: 'account-a', abortSignal: controller.signal },
     {},
     {
       callModel: async input => {
@@ -56,6 +57,8 @@ test('check-in evaluator consumes graph inputs and returns a typed decision', as
   assert.equal(output.recommendation, 'advance_milestone')
   assert.equal((output.evaluation as { currentMilestoneComplete: boolean }).currentMilestoneComplete, true)
   assert.equal(request?.userId, 'account-a')
+  assert.equal(request?.signal, controller.signal)
+  assert.equal(request?.options?.maxTokens, undefined)
   assert.match(String(request?.messages[1]?.content), /Field test passed/)
 })
 

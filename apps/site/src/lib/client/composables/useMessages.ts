@@ -5,7 +5,10 @@
 
 import { writable, get } from 'svelte/store';
 import type { ResponseEntryReference } from '@metahuman/core/cognitive-graph-contract';
-import { apiFetch } from '../api-config';
+import { apiFetch, readJsonSafe } from '../api-config';
+import { appendBufferMessage, removeBufferMessages } from '../buffer-feed';
+import { policyStore } from '../../../stores/security-policy';
+import { currentUserStore } from '../../../stores/navigation';
 
 // Types
 export type MessageRole = 'user' | 'assistant' | 'system' | 'robot' | 'thought' | 'reflection' | 'dream' | 'daydream' | 'reasoning';
@@ -25,6 +28,31 @@ export interface ReasoningStage {
   stage: string;
   content: string;
   timestamp: number;
+}
+
+/**
+ * Compute a stable identity key for selecting/highlighting a chat message
+ * independent of its volatile index in a projected/filtered array.
+ */
+export function getMessageSelectionKey(message: ChatMessage | null | undefined): string | null {
+  if (!message) return null;
+  if (message.responseEntry?.mode && message.responseEntry?.id) {
+    return `entry:${message.responseEntry.mode}:${message.responseEntry.id}`;
+  }
+  const source = message.meta?.bufferSource || (message.meta?.liveConversation ? 'conversation' : undefined);
+  if (source && message.meta?.idempotencyKey) {
+    return `entry:${source}:${message.meta.idempotencyKey}`;
+  }
+  if (message.relPath) {
+    return `path:${message.relPath}`;
+  }
+  if (message.meta?.responseBufferId) {
+    return `buffer:${message.meta.responseBufferId}`;
+  }
+  if (message.taskId) {
+    return `task:${message.taskId}:${message.role}`;
+  }
+  return `msg:${source ?? ''}:${message.role}:${message.timestamp}:${message.content}`;
 }
 
 interface UseMessagesOptions {
@@ -47,7 +75,7 @@ export function useMessages(options: UseMessagesOptions) {
   // State
   const messages = writable<ChatMessage[]>([]);
   const selectedMessage = writable<ChatMessage | null>(null);
-  const selectedMessageIndex = writable<number | null>(null);
+  const selectedMessageKey = writable<string | null>(null);
   const conversationSessionId = writable<string>('');
 
   /**
@@ -78,20 +106,20 @@ export function useMessages(options: UseMessagesOptions) {
       meta,
     };
 
-    messages.update(msgs => [...msgs, newMessage]);
+    messages.update(msgs => appendBufferMessage(msgs, newMessage));
   }
 
   /**
    * Clear server conversation buffer
    */
-  async function clearServerBuffer(): Promise<boolean> {
-    const mode = getMode();
+  async function clearServerBuffer(targetMode?: 'conversation' | 'inner' | 'terminal'): Promise<boolean> {
+    const mode = targetMode ?? getMode();
     try {
       const response = await apiFetch(`/api/conversation-buffer?mode=${mode}`, {
         method: 'DELETE',
       });
 
-      const data = await response.json().catch(() => null);
+      const data = await readJsonSafe<{ cleared?: boolean; error?: string }>(response);
       if (!response.ok || data?.cleared !== true) {
         console.error('[useMessages] Failed to clear server buffer', data?.error || response.status);
         return false;
@@ -115,14 +143,21 @@ export function useMessages(options: UseMessagesOptions) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ relPath }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to delete');
+      const data = await readJsonSafe<{ success?: boolean; error?: string }>(res);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || 'Failed to delete');
       }
 
-      // Remove from local messages and clear selection if it referenced the deleted message
-      messages.update(msgs => msgs.filter(m => m.relPath !== relPath));
-      if (get(selectedMessage)?.relPath === relPath) {
+      const currentSelectedKey = get(selectedMessageKey);
+      let deletedSelected = get(selectedMessage)?.relPath === relPath;
+      messages.update(msgs => removeBufferMessages(msgs, m => {
+        const match = m.relPath === relPath;
+        if (match && currentSelectedKey && getMessageSelectionKey(m) === currentSelectedKey) {
+          deletedSelected = true;
+        }
+        return match;
+      }));
+      if (deletedSelected) {
         clearSelection();
       }
       return true;
@@ -133,20 +168,11 @@ export function useMessages(options: UseMessagesOptions) {
   }
 
   /**
-   * Clear all messages
+   * Set selected message for reply-to functionality using its stable identity key
    */
-  function clearMessages(): void {
-    messages.set([]);
-    selectedMessage.set(null);
-    selectedMessageIndex.set(null);
-  }
-
-  /**
-   * Set selected message for reply-to functionality
-   */
-  function selectMessage(message: ChatMessage | null, index: number | null): void {
+  function selectMessage(message: ChatMessage | null): void {
     selectedMessage.set(message);
-    selectedMessageIndex.set(index);
+    selectedMessageKey.set(getMessageSelectionKey(message));
   }
 
   /**
@@ -190,7 +216,7 @@ export function useMessages(options: UseMessagesOptions) {
    */
   function clearSelection(): void {
     selectedMessage.set(null);
-    selectedMessageIndex.set(null);
+    selectedMessageKey.set(null);
   }
 
   /**
@@ -206,14 +232,13 @@ export function useMessages(options: UseMessagesOptions) {
     // Stores
     messages,
     selectedMessage,
-    selectedMessageIndex,
+    selectedMessageKey,
     conversationSessionId,
 
     // Methods
     pushMessage,
     clearServerBuffer,
     deleteMessage,
-    clearMessages,
     selectMessage,
     getReplyToMetadata,
     clearSelection,
@@ -221,42 +246,74 @@ export function useMessages(options: UseMessagesOptions) {
   };
 }
 
+interface UseActivityTrackingOptions {
+  /** Optional predicate to gate activity pings (defaults to authenticated non-guest sessions). */
+  shouldPing?: () => boolean;
+}
+
 /**
  * Activity Tracking Composable
- * Handles user activity signaling for boredom service
+ * Handles user activity signaling for sleep/idle tracking
  */
-export function useActivityTracking() {
-  let activityTimeout: number | null = null;
+export function useActivityTracking(options: UseActivityTrackingOptions = {}) {
+  const { shouldPing } = options;
+  let activityTimeout: ReturnType<typeof setTimeout> | null = null;
+  let activeController: AbortController | null = null;
+
+  function canPing(): boolean {
+    if (shouldPing) return shouldPing();
+    const role = get(policyStore)?.role ?? get(currentUserStore)?.role;
+    return Boolean(role && role !== 'guest' && role !== 'anonymous');
+  }
 
   /**
    * Signal user activity with debouncing
    */
   function signalActivity(): void {
+    if (!canPing()) return;
+
     // Clear existing timeout
-    if (activityTimeout) {
+    if (activityTimeout !== null) {
       clearTimeout(activityTimeout);
+      activityTimeout = null;
     }
 
     // Set a new timeout - signal activity after 3 seconds of no further input
-    activityTimeout = window.setTimeout(() => {
-      apiFetch('/api/activity-ping', { method: 'POST' })
+    activityTimeout = setTimeout(() => {
+      activityTimeout = null;
+      if (!canPing()) return;
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      apiFetch('/api/activity-ping', { method: 'POST', signal: controller.signal })
         .then(response => {
-          if (!response.ok) {
+          if (!controller.signal.aborted && !response.ok) {
             console.error('[activity] Failed to signal activity');
           }
         })
-        .catch(error => console.error('[activity] Error signaling activity:', error));
+        .catch(error => {
+          if (!controller.signal.aborted) {
+            console.error('[activity] Error signaling activity:', error);
+          }
+        })
+        .finally(() => {
+          if (activeController === controller) {
+            activeController = null;
+          }
+        });
     }, 3000); // 3000ms = 3 seconds debounce
   }
 
   /**
-   * Clear activity timeout
+   * Clear activity timeout and abort any in-flight ping
    */
   function clearActivity(): void {
-    if (activityTimeout) {
+    if (activityTimeout !== null) {
       clearTimeout(activityTimeout);
       activityTimeout = null;
     }
+    activeController?.abort();
+    activeController = null;
   }
 
   return {

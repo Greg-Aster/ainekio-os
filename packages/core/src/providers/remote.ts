@@ -2,11 +2,13 @@
  * Direct remote inference transports.
  *
  * RunPod delegates to the canonical cloud provider implementation. The other
- * transports cover user-supplied Anthropic, OpenRouter, and OpenAI credentials.
+ * transports cover user-supplied Anthropic, OpenRouter, OpenAI, and Gemini credentials.
  */
 
+import { assertResolvedRemoteHostSafe } from '../network-url-guard.js'
 import { RunPodServerlessProvider } from './runpod.js'
 import {
+  ProviderInputError,
   parseProviderImageDataUrl,
   providerImagePolicyFromOptions,
   type ProviderMessage,
@@ -43,15 +45,38 @@ function numberValue(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }
 
+function assertNoUnsupportedTools(messages: ProviderMessage[], options: ProviderOptions, provider: string): void {
+  if (Array.isArray(options.tools) && options.tools.length > 0) {
+    throw new ProviderInputError(`${provider} adapter does not support native OpenAI tool definitions`)
+  }
+  if (messages.some(message => message.role === 'tool' || (Array.isArray(message.tool_calls) && message.tool_calls.length > 0))) {
+    throw new ProviderInputError(`${provider} adapter does not support tool role messages or tool calls`)
+  }
+}
+
 function requireTextMessages(messages: ProviderMessage[], provider: string): Array<{
-  role: ProviderMessage['role']
+  role: 'system' | 'user' | 'assistant'
   content: string
 }> {
   return messages.map(message => {
-    if (typeof message.content !== 'string') {
-      throw new Error(`${provider} does not support image content through this adapter`)
+    if (message.role === 'tool' || (Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) {
+      throw new ProviderInputError(`${provider} adapter does not support tool role messages or tool calls`)
     }
-    return { role: message.role, content: message.content }
+    if (typeof message.content === 'string') {
+      return { role: message.role, content: message.content }
+    }
+    if (Array.isArray(message.content)) {
+      const textParts: string[] = []
+      for (const part of message.content) {
+        if (part.type === 'text') {
+          textParts.push(part.text)
+        } else {
+          throw new ProviderInputError(`${provider} does not support image content through this adapter`)
+        }
+      }
+      return { role: message.role, content: textParts.join('\n') }
+    }
+    throw new ProviderInputError(`${provider} requires text message content`)
   })
 }
 
@@ -71,30 +96,20 @@ async function requestJson(
   provider: string,
   url: string,
   init: RequestInit,
-  timeoutMs = 120_000,
 ): Promise<unknown> {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), timeoutMs)
-
+  init.signal?.throwIfAborted()
+  const response = await fetch(url, {
+    ...init,
+    redirect: 'error',
+  })
+  const body = await response.text()
+  if (!response.ok) {
+    throw new Error(`${provider} request failed (${response.status}): ${body || response.statusText}`)
+  }
   try {
-    const response = await fetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal })
-    const body = await response.text()
-    if (!response.ok) {
-      throw new Error(`${provider} request failed (${response.status}): ${body || response.statusText}`)
-    }
-    try {
-      return JSON.parse(body) as unknown
-    } catch {
-      throw new Error(`${provider} returned invalid JSON`)
-    }
-  } catch (error) {
-    init.signal?.throwIfAborted()
-    if (error instanceof Error && error.name === 'AbortError') {
-      throw new Error(`${provider} request timed out after ${timeoutMs}ms`)
-    }
-    throw error
-  } finally {
-    clearTimeout(timeout)
+    return JSON.parse(body) as unknown
+  } catch {
+    throw new Error(`${provider} returned invalid JSON`)
   }
 }
 
@@ -104,9 +119,18 @@ async function callClaude(
   options: ProviderOptions,
 ): Promise<ProviderResponse> {
   const textMessages = requireTextMessages(messages, 'Anthropic')
-  const system = textMessages.find(message => message.role === 'system')?.content
+  const systemParts = textMessages
+    .filter(message => message.role === 'system')
+    .map(message => message.content)
+    .filter(text => text.length > 0)
+  const system = systemParts.length > 0 ? systemParts.join('\n\n') : undefined
   const conversation = textMessages.filter(message => message.role !== 'system')
   const model = options.model || credentials.model || 'claude-3-5-sonnet-20241022'
+  const maxTokens = options.maxTokens === undefined
+    ? 4096
+    : options.maxTokens > 0
+      ? options.maxTokens
+      : undefined
   const data = asRecord(await requestJson('Anthropic', 'https://api.anthropic.com/v1/messages', {
     signal: options.signal,
     method: 'POST',
@@ -117,7 +141,7 @@ async function callClaude(
     },
     body: JSON.stringify({
       model,
-      max_tokens: options.maxTokens ?? 4096,
+      ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
       messages: conversation,
       ...(system ? { system } : {}),
       ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
@@ -144,14 +168,21 @@ async function callOpenAICompatible(
   options: ProviderOptions,
 ): Promise<ProviderResponse> {
   const isOpenRouter = provider === 'openrouter'
+  const label = isOpenRouter ? 'OpenRouter' : 'OpenAI'
   const model = options.model || credentials.model || (isOpenRouter
     ? 'anthropic/claude-3.5-sonnet'
     : 'gpt-4o')
+  const targetUrl = isOpenRouter
+    ? 'https://openrouter.ai/api/v1/chat/completions'
+    : credentials.endpoint
+      ? await assertResolvedRemoteHostSafe(credentials.endpoint, undefined, { allowPath: true, label: 'Provider endpoint' })
+      : 'https://api.openai.com/v1/chat/completions'
+  const maxTokens = options.maxTokens !== undefined && options.maxTokens > 0
+    ? options.maxTokens
+    : undefined
   const data = asRecord(await requestJson(
-    isOpenRouter ? 'OpenRouter' : 'OpenAI',
-    isOpenRouter
-      ? 'https://openrouter.ai/api/v1/chat/completions'
-      : credentials.endpoint || 'https://api.openai.com/v1/chat/completions',
+    label,
+    targetUrl,
     {
       signal: options.signal,
       method: 'POST',
@@ -165,8 +196,8 @@ async function callOpenAICompatible(
       },
       body: JSON.stringify({
         model,
-        messages: requireTextMessages(messages, isOpenRouter ? 'OpenRouter' : 'OpenAI'),
-        max_tokens: options.maxTokens ?? 4096,
+        messages: requireTextMessages(messages, label),
+        ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
         temperature: options.temperature ?? 0.7,
         top_p: options.topP ?? 0.9,
       }),
@@ -175,7 +206,7 @@ async function callOpenAICompatible(
   const choice = asRecord(asArray(data?.choices)[0])
   const message = asRecord(choice?.message)
   const content = stringValue(message?.content)
-  if (!content) throw new Error(`${isOpenRouter ? 'OpenRouter' : 'OpenAI'} response did not contain text`)
+  if (!content) throw new Error(`${label} response did not contain text`)
   return {
     content,
     model: stringValue(data?.model) || model,
@@ -250,9 +281,13 @@ async function callGemini(
     if (parts.length > 0) contents.push({ role, parts })
   }
 
+  const maxOutputTokens = options.maxTokens !== undefined && options.maxTokens > 0
+    ? options.maxTokens
+    : undefined
+
   const generationConfig: JsonRecord = {
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
-    ...(options.maxTokens !== undefined ? { maxOutputTokens: options.maxTokens } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...(options.topP !== undefined ? { topP: options.topP } : {}),
     ...(options.topK !== undefined ? { topK: options.topK } : {}),
     ...(options.seed !== undefined ? { seed: options.seed } : {}),
@@ -277,13 +312,18 @@ async function callGemini(
     }
   }
 
-  const baseUrl = (credentials.endpoint || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '')
-  const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(credentials.apiKey)}`
+  const baseUrl = credentials.endpoint
+    ? await assertResolvedRemoteHostSafe(credentials.endpoint, undefined, { allowPath: true, label: 'Provider endpoint' })
+    : 'https://generativelanguage.googleapis.com/v1beta'
+  const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`
 
   const data = asRecord(await requestJson('Gemini', url, {
     signal: options.signal,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': credentials.apiKey,
+    },
     body: JSON.stringify({
       ...(systemParts.length > 0 ? { systemInstruction: { parts: systemParts } } : {}),
       contents,
@@ -324,6 +364,7 @@ export async function callRemoteProvider(
   options: ProviderOptions = {},
 ): Promise<ProviderResponse> {
   if (!credentials.apiKey?.trim()) throw new TypeError(`${credentials.provider} API key is required`)
+  assertNoUnsupportedTools(messages, options, credentials.provider)
 
   switch (credentials.provider) {
     case 'runpod': {
@@ -340,23 +381,5 @@ export async function callRemoteProvider(
     case 'openrouter':
     case 'openai':
       return callOpenAICompatible(credentials.provider, messages, credentials, options)
-  }
-}
-
-export async function testRemoteProvider(credentials: RemoteProviderCredentials): Promise<{
-  success: boolean
-  error?: string
-  latencyMs: number
-}> {
-  const startedAt = Date.now()
-  try {
-    await callRemoteProvider(credentials, [{ role: 'user', content: 'Hi' }], { maxTokens: 10 })
-    return { success: true, latencyMs: Date.now() - startedAt }
-  } catch (error) {
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-      latencyMs: Date.now() - startedAt,
-    }
   }
 }

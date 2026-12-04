@@ -35,8 +35,8 @@
 
   function operator(): 'none' | 'equals' | 'notEquals' | 'truthy' {
     if (!condition) return 'none'
-    if ('equals' in condition) return 'equals'
-    if ('notEquals' in condition) return 'notEquals'
+    if (Object.hasOwn(condition, 'equals')) return 'equals'
+    if (Object.hasOwn(condition, 'notEquals')) return 'notEquals'
     return 'truthy'
   }
 

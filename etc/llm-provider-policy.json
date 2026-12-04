@@ -1,7 +1,8 @@
 {
-  "allowSystemFallback": true,
+  "allowSystemFallback": false,
   "providerPriority": [
     "runpod",
+    "gemini",
     "claude",
     "openrouter",
     "openai"

@@ -1,5 +1,6 @@
 <script lang="ts">
   import BaseMessageCard from './BaseMessageCard.svelte';
+  import CameraObservationViewer, { type CameraObservationItem } from './CameraObservationViewer.svelte';
   import Thinking from '../../Thinking.svelte';
   import type { ChatMessage } from '../../../lib/client/composables/useMessages';
   import { parseThinkBlocks } from '../message-discriminator';
@@ -11,6 +12,9 @@
   // Parse thinking blocks from content
   $: parsed = parseThinkBlocks(message.content);
   $: hasThinking = parsed.thinking.length > 0;
+  $: cameraObservations = (Array.isArray(message.meta?.cameraObservations)
+    ? message.meta.cameraObservations
+    : []) as CameraObservationItem[];
 </script>
 
 <BaseMessageCard
@@ -32,6 +36,9 @@
       </div>
     {/if}
     <p class="card-text">{parsed.response}</p>
+    {#if cameraObservations.length > 0}
+      <CameraObservationViewer observations={cameraObservations} />
+    {/if}
   </svelte:fragment>
 </BaseMessageCard>
 

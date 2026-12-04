@@ -1,1 +1,1 @@
-export { runTraining as run } from './core.js'
+export { runTraining as run } from './core.js';

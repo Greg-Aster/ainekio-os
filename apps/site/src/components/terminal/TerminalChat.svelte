@@ -3,48 +3,94 @@
   import type { TerminalEvent, TerminalSession } from '@metahuman/core/terminal/types';
   import { TerminalController } from './controller';
 
-  let controller: TerminalController;
+  let controller: TerminalController | undefined;
   let session: TerminalSession | undefined;
   let transcript = '';
   let error = '';
+  let inFlightActions = 0;
   let busy = false;
   let mounted = false;
   export let running = false;
   $: running = session?.phase === 'running';
 
   function receive(event: TerminalEvent) {
-    if (event.type === 'error') error = event.error;
-    else if (event.type === 'state') session = event.state.sessions.find(item => item.id === controller.selected);
-    else if (event.id === controller.selected && event.text !== undefined) {
+    const active = controller;
+    if (!mounted || !active) return;
+    if (event.type === 'error') {
+      error = event.error;
+      if (!active.selected) session = undefined;
+    } else if (event.type === 'state') {
+      const nextSession = event.state.status === 'running' && active.selected
+        ? event.state.sessions.find(item => item.id === active.selected)
+        : undefined;
+      if (!nextSession || (session && session.id !== nextSession.id)) {
+        transcript = '';
+      }
+      session = nextSession;
+      if (nextSession && error === 'Terminal connection interrupted. Reconnecting…') {
+        error = '';
+      }
+    } else if (event.id === active.selected && event.text !== undefined) {
       transcript = event.text;
       error = '';
     }
   }
   async function action(work: () => Promise<void>) {
-    busy = true; error = '';
+    inFlightActions += 1;
+    busy = inFlightActions > 0;
+    error = '';
     try { await work(); }
     catch (cause) { if (mounted && (cause as Error).name !== 'AbortError') error = (cause as Error).message; throw cause; }
-    finally { busy = false; }
+    finally {
+      inFlightActions = Math.max(0, inFlightActions - 1);
+      busy = inFlightActions > 0;
+    }
+  }
+  async function refresh(): Promise<void> {
+    const active = controller;
+    if (!mounted || !active) return;
+    await action(() => active.refresh());
   }
   export async function send(message: string): Promise<void> {
-    if (!controller) throw new Error('Terminal chat is still loading.');
-    await action(() => controller.send(message));
+    const active = controller;
+    if (!mounted || !active) throw new Error('Terminal chat is still loading.');
+    await action(() => active.send(message));
   }
   export async function close(): Promise<void> {
-    await action(() => controller.close());
+    const active = controller;
+    if (!mounted || !active) return;
+    await action(async () => {
+      try {
+        await active.close();
+      } finally {
+        if (mounted && !active.selected) {
+          session = undefined;
+          transcript = '';
+        }
+      }
+    });
   }
   onMount(() => {
     mounted = true;
-    controller = new TerminalController(receive, message => { error = message; });
-    void action(() => controller.refresh()).catch(() => {});
-    return () => { mounted = false; controller.dispose(); };
+    const active = new TerminalController(receive, message => {
+      if (!mounted) return;
+      error = message;
+      if (!active.selected) session = undefined;
+    });
+    controller = active;
+    void action(() => active.refresh()).catch(() => {});
+    return () => {
+      mounted = false;
+      active.dispose();
+      if (controller === active) controller = undefined;
+    };
   });
 </script>
 
 <section aria-label="Terminal conversation" class="terminal-chat">
   <div class="terminal-actions">
     <span>Codex · {session ? `${session.phase === 'completed' ? 'ready' : session.phase} · ${session.diagnostic?.pending || 0} queued` : 'starts with your first message'}</span>
-    <button disabled={busy} on:click={() => action(() => controller.refresh()).catch(() => {})}>Reconnect</button>
+    <button disabled={busy} on:click={() => refresh().catch(() => {})}>Reconnect</button>
     {#if session}<button disabled={busy} on:click={() => close().catch(() => {})}>Close session</button>{/if}
   </div>
   {#if error || session?.error}<p role="alert">{error || session?.error}</p>{/if}

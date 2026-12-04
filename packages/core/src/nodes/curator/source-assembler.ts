@@ -6,6 +6,7 @@ import type { EpisodicMemory } from './contracts.js'
 export interface CuratorSourceAssembly {
   memories: Array<EpisodicMemory & { path: string }>
   deferredPaths: string[]
+  errors: string[]
 }
 
 function cleanRolePrefix(value: string, role: 'user' | 'assistant'): string {
@@ -24,19 +25,17 @@ function sourceIds(memory: EpisodicMemory): string[] {
 }
 
 function conversationKey(memory: EpisodicMemory, explicitReplies: Set<string>): string | undefined {
-  const replyTo = memory.metadata?.inReplyTo
-  if (memory.metadata?.role === 'assistant' && typeof replyTo === 'string' && replyTo.trim()) {
+  const replyTo = typeof memory.metadata?.inReplyTo === 'string' ? memory.metadata.inReplyTo.trim() : ''
+  if (memory.metadata?.role === 'assistant' && replyTo) {
     return `reply:${replyTo}`
   }
-  const idempotencyKey = memory.metadata?.idempotencyKey
-  if (typeof idempotencyKey === 'string' && idempotencyKey.trim()) {
+  const idempotencyKey = typeof memory.metadata?.idempotencyKey === 'string' ? memory.metadata.idempotencyKey.trim() : ''
+  if (idempotencyKey) {
     if (memory.metadata?.role === 'user' && explicitReplies.has(idempotencyKey)) return `reply:${idempotencyKey}`
-    return `turn:${idempotencyKey.trim().replace(/:(?:user|assistant)$/i, '')}`
+    return `turn:${idempotencyKey.replace(/:(?:user|assistant)$/i, '')}`
   }
-  const sessionId = memory.metadata?.sessionId
-  return typeof sessionId === 'string' && sessionId.trim()
-    ? `session:${sessionId.trim()}`
-    : undefined
+  const sessionId = typeof memory.metadata?.sessionId === 'string' ? memory.metadata.sessionId.trim() : ''
+  return sessionId ? `session:${sessionId}` : undefined
 }
 
 function normalizeLegacyConversation(
@@ -116,10 +115,22 @@ export function assembleCuratorSources(
 ): CuratorSourceAssembly {
   const memories: Array<EpisodicMemory & { path: string }> = []
   const deferredPaths: string[] = []
+  const errors: string[] = []
+  const tryPairConversation = (
+    user: EpisodicMemory & { path: string },
+    assistant: EpisodicMemory & { path: string },
+  ) => {
+    try {
+      memories.push(pairConversation(user, assistant))
+    } catch (error) {
+      errors.push((error as Error).message)
+      deferredPaths.push(...sourcePaths(user), ...sourcePaths(assistant))
+    }
+  }
   const explicitReplies = new Set(sources.flatMap(source =>
     source.type === 'conversation' && source.metadata?.role === 'assistant'
       && typeof source.metadata.inReplyTo === 'string' && source.metadata.inReplyTo.trim()
-      ? [source.metadata.inReplyTo] : []))
+      ? [source.metadata.inReplyTo.trim()] : []))
   const conversations = new Map<string, Array<EpisodicMemory & { path: string }>>()
   const ordered = [...sources].sort((left, right) => {
     const time = Date.parse(left.timestamp) - Date.parse(right.timestamp)
@@ -154,7 +165,7 @@ export function assembleCuratorSources(
       }
       for (const assistant of assistants) {
         if (Date.parse(users[0]!.timestamp) <= Date.parse(assistant.timestamp)) {
-          memories.push(pairConversation(users[0]!, assistant))
+          tryPairConversation(users[0]!, assistant)
         } else deferredPaths.push(...sourcePaths(assistant))
       }
       continue
@@ -164,7 +175,7 @@ export function assembleCuratorSources(
       const assistants = group.filter(source => source.metadata?.role === 'assistant')
       if (users.length === 1 && assistants.length === 1
           && Date.parse(users[0]!.timestamp) <= Date.parse(assistants[0]!.timestamp)) {
-        memories.push(pairConversation(users[0]!, assistants[0]!))
+        tryPairConversation(users[0]!, assistants[0]!)
       } else deferredPaths.push(...group.flatMap(sourcePaths))
       continue
     }
@@ -174,7 +185,7 @@ export function assembleCuratorSources(
         if (pending) deferredPaths.push(...sourcePaths(pending))
         pending = source
       } else if (pending && Date.parse(pending.timestamp) < Date.parse(source.timestamp)) {
-        memories.push(pairConversation(pending, source))
+        tryPairConversation(pending, source)
         pending = undefined
       } else deferredPaths.push(...sourcePaths(source))
     }
@@ -184,5 +195,5 @@ export function assembleCuratorSources(
     const time = Date.parse(left.timestamp) - Date.parse(right.timestamp)
     return time || left.path.localeCompare(right.path)
   })
-  return { memories, deferredPaths: [...new Set(deferredPaths)] }
+  return { memories, deferredPaths: [...new Set(deferredPaths)], errors }
 }

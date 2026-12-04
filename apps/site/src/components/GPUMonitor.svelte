@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import { apiFetch } from '../lib/client/api-config';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
 
   interface GPUMemory {
     total: number;
@@ -33,15 +33,21 @@
     processes?: Process[];
   }
 
+  let mounted = true;
   let status: GPUStatus | null = null;
   let loading = true;
   let error: string | null = null;
   let statusRead: AbortController | null = null;
 
   onMount(() => { void loadGPUStatus(); });
-  onDestroy(() => { statusRead?.abort(); });
+  onDestroy(() => { mounted = false; statusRead?.abort(); });
+
+  function clampPercent(value: unknown): number {
+    return Math.min(100, Math.max(0, Number(value) || 0));
+  }
 
   async function loadGPUStatus() {
+    if (!mounted) return;
     statusRead?.abort();
     const controller = new AbortController();
     statusRead = controller;
@@ -49,14 +55,17 @@
     error = null;
     try {
       const res = await apiFetch('/api/gpu-status', { signal: controller.signal });
-      const data: GPUStatus = await res.json();
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      const data = await readJsonSafe<GPUStatus>(res);
+      if (!res.ok || !data) throw new Error(data?.error || `HTTP ${res.status}`);
       controller.signal.throwIfAborted();
+      if (!mounted) return;
       status = data;
     } catch (cause) {
-      if (!controller.signal.aborted) error = String(cause);
+      if (!controller.signal.aborted && mounted) {
+        error = cause instanceof Error ? cause.message : String(cause);
+      }
     } finally {
-      if (statusRead === controller) loading = false;
+      if (statusRead === controller && mounted) loading = false;
     }
   }
 </script>
@@ -72,8 +81,9 @@
       <span class="text-xl">⚠</span>
       <span>Error loading GPU status: {error}</span>
     </div>
-  {:else if status && status.available && status.gpus}
+  {:else if status && status.available && status.gpus && status.gpus.length > 0}
     {#each status.gpus as gpu}
+      {@const usedPercent = clampPercent(gpu.memory.usedPercent)}
       <div class="panel">
         <div class="flex items-center gap-3 mb-4">
           <span class="text-2xl">🎮</span>
@@ -88,7 +98,7 @@
             </div>
             <div class="flex flex-col gap-1">
               <span class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Used</span>
-              <span class="text-sm font-semibold text-amber-500 dark:text-amber-400">{gpu.memory.used} MB ({gpu.memory.usedPercent}%)</span>
+              <span class="text-sm font-semibold text-amber-500 dark:text-amber-400">{gpu.memory.used} MB ({usedPercent}%)</span>
             </div>
             <div class="flex flex-col gap-1">
               <span class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Free</span>
@@ -102,7 +112,7 @@
 
           <div class="flex flex-col gap-1">
             <div class="h-6 bg-gray-200 dark:bg-gray-700 rounded-md overflow-hidden">
-              <div class="h-full bg-gradient-to-r from-amber-500 to-red-500 transition-all duration-300" style="width: {gpu.memory.usedPercent}%"></div>
+              <div class="h-full bg-gradient-to-r from-amber-500 to-red-500 transition-all duration-300" style="width: {usedPercent}%"></div>
             </div>
             <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400">
               <span>0%</span>
@@ -127,5 +137,9 @@
         </div>
       </div>
     {/if}
+  {:else}
+    <div class="p-4 rounded-lg flex items-center gap-3 bg-gray-500/10 dark:bg-gray-400/10 text-gray-600 dark:text-gray-400 text-sm">
+      <span>{status?.error || 'No compatible GPU detected or GPU telemetry is unavailable.'}</span>
+    </div>
   {/if}
 </div>

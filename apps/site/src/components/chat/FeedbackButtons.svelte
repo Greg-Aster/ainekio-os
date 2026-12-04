@@ -7,7 +7,7 @@
    * Clicking either button opens an optional comment input.
    */
   import { onDestroy } from 'svelte';
-  import { apiFetch } from '../../lib/client/api-config';
+  import { apiFetch, readJsonSafe } from '../../lib/client/api-config';
 
   // State
   let currentRating: number = 0; // -1, 0, or 1
@@ -20,13 +20,14 @@
   let successTimeout: ReturnType<typeof setTimeout> | null = null;
 
   function handleRatingClick(rating: number) {
+    if (submitting) return;
     error = '';
     showInput = currentRating === rating ? !showInput : true;
     currentRating = rating;
   }
 
   async function submitFeedback() {
-    if (currentRating === 0) return;
+    if (submitting || currentRating === 0) return;
 
     const submittedRating = currentRating;
     const submittedComment = comment;
@@ -44,8 +45,8 @@
       });
 
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || `Could not submit feedback (${res.status})`);
+        const data = await readJsonSafe<{ error?: string }>(res);
+        throw new Error(data?.error || `Could not submit feedback (${res.status})`);
       }
       if (destroyed) return;
       showSuccess = true;

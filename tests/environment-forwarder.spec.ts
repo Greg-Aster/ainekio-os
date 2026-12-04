@@ -31,12 +31,20 @@ test('desktop forwarder passes hostname and loopback port to cloudflared', () =>
   }
 });
 
-test('usage does not launch a connector and missing arguments report failure', () => {
+test('usage does not launch a connector and invalid or missing arguments report failure', () => {
   const help = spawnSync('bash', [launcher, '--help'], { encoding: 'utf8' });
   assert.equal(help.status, 0);
   assert.match(help.stdout, /Usage:/);
   const missing = spawnSync('bash', [launcher], { encoding: 'utf8' });
   assert.equal(missing.status, 2);
+  for (const badHost of ['-oEvil', '--url=evil', 'bad..host', 'host;id', 'https://bridge.ainek.io']) {
+    const rejected = spawnSync('bash', [launcher, badHost], { encoding: 'utf8' });
+    assert.equal(rejected.status, 2, `Expected hostname rejection for ${badHost}`);
+  }
+  for (const badPort of ['0', '65536', '-1', 'abc', '018790']) {
+    const rejected = spawnSync('bash', [launcher, 'bridge.ainek.io', badPort], { encoding: 'utf8' });
+    assert.equal(rejected.status, 2, `Expected port rejection for ${badPort}`);
+  }
 });
 
 const forwarderModuleUrl = new URL('../brain/agents/environment-bridge/forwarder.ts', import.meta.url).href;
@@ -79,6 +87,9 @@ fs.writeFileSync(${JSON.stringify(capturedPath)}, JSON.stringify({
   bashEnv: process.env.BASH_ENV ?? null,
   ldPreload: process.env.LD_PRELOAD ?? null,
   arbitrary: process.env.ARBITRARY_SECRET ?? null,
+  bridgeToken: process.env.MH_ENVIRONMENT_BRIDGE_TOKEN ?? null,
+  adapterToken: process.env.MH_ENVIRONMENT_ADAPTER_TOKEN ?? null,
+  apiKey: process.env.OPENAI_API_KEY ?? null,
   path: process.env.PATH ?? null,
 }));
 setInterval(() => {}, 1000);
@@ -108,7 +119,11 @@ setInterval(() => {}, 1000);
       } finally {
         await fwd.stop();
       }
-    `);
+    `, {
+      MH_ENVIRONMENT_BRIDGE_TOKEN: 'parent-bridge-secret',
+      MH_ENVIRONMENT_ADAPTER_TOKEN: 'parent-adapter-secret',
+      OPENAI_API_KEY: 'parent-openai-secret',
+    });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.existsSync(markerFile), false, 'BASH_ENV injection must never execute');
     const captured = JSON.parse(fs.readFileSync(capturedPath, 'utf8'));
@@ -117,6 +132,9 @@ setInterval(() => {}, 1000);
     assert.equal(captured.bashEnv, null);
     assert.equal(captured.ldPreload, null);
     assert.equal(captured.arbitrary, null);
+    assert.equal(captured.bridgeToken, null, 'Parent MH_ENVIRONMENT_BRIDGE_TOKEN must not leak to child');
+    assert.equal(captured.adapterToken, null, 'Parent MH_ENVIRONMENT_ADAPTER_TOKEN must not leak to child');
+    assert.equal(captured.apiKey, null, 'Parent provider API keys must not leak to child');
     assert.notEqual(captured.path, '/nonexistent/hijacked');
   } finally {
     fs.rmSync(fixture, { recursive: true, force: true });
@@ -138,11 +156,22 @@ test('forwarder rejects non-regular, FIFO, and oversized accessEnvFile without h
     const dirPath = path.join(fixture, 'env-dir');
     fs.mkdirSync(dirPath);
 
+    const realEnv = path.join(fixture, 'real.env');
+    fs.writeFileSync(realEnv, 'TUNNEL_SERVICE_TOKEN_ID=x\n', { mode: 0o600 });
+    const symlinkPath = path.join(fixture, 'symlink.env');
+    fs.symlinkSync(realEnv, symlinkPath);
+
+    const worldReadablePath = path.join(fixture, 'loose.env');
+    fs.writeFileSync(worldReadablePath, 'TUNNEL_SERVICE_TOKEN_ID=x\n', { mode: 0o644 });
+    fs.chmodSync(worldReadablePath, 0o644);
+
     const cases = [
       { file: fifoPath, pattern: /regular file/ },
       { file: '/dev/zero', pattern: /regular file/ },
       { file: dirPath, pattern: /regular file/ },
       { file: oversizedPath, pattern: /exceeds/ },
+      { file: symlinkPath, pattern: /symbolic link/ },
+      ...(process.platform !== 'win32' ? [{ file: worldReadablePath, pattern: /mode 0600/ }] : []),
     ];
 
     for (const { file, pattern } of cases) {
@@ -311,7 +340,15 @@ test('forwarder and agent-monitor strictly validate sshGatewayPort, sshTarget, a
         );
       }
 
-      for (const badTarget of ['-oProxyCommand=id', 'user@host extra', 'user@host\\nfoo']) {
+      for (const badTarget of [
+        '-oProxyCommand=id',
+        'user@host extra',
+        'user@host\\nfoo',
+        'ssh://user@evil:2222',
+        'user@host;id',
+        'user@$(id)',
+        'user@-oProxyCommand=id',
+      ]) {
         writeBridge({ transport: 'ssh', sshTarget: badTarget, sshGatewayPort: 8790 });
         assert.throws(
           () => startRemoteForwarder('ws://127.0.0.1:18790/environment', new AbortController().signal),

@@ -28,7 +28,7 @@ import {
 import { handleGetPersonaCore, handleUpdatePersonaCore } from './handlers/persona.js';
 import { handleGetCognitiveMode, handleSetCognitiveMode } from './handlers/cognitive-mode.js';
 import { handleGetBuffer, handleClearBuffer } from './handlers/conversation.js';
-import { handleListDesires, handleGetDesire, handleCreateDesire, handleUpdateDesire, handleDeleteDesire, handleApproveDesire, handleRejectDesire, handleResetDesire, handleGetDesireExecutions, handleAdvanceDesire, handleAnswerDesireQuestions, handleCheckinDesire, handleConfirmCompleteDesire, handleExecuteDesire, handleDesireFeedback, handleReadyToPlanDesire, handleRequestDesireRevision, handleReviseDesire } from './handlers/agency.js';
+import { handleListDesires, handleCreateDesire, handleDeleteDesire, handleApproveDesire, handleRejectDesire, handleResetDesire, handleGetDesireExecutions, handleAdvanceDesire, handleAnswerDesireQuestions, handleCheckinDesire, handleReviseDesire } from './handlers/agency.js';
 import { handleGenerateDesirePlanStream, handleOutcomeReviewStream, handleRunDesireStream } from './handlers/agency-workflows.js';
 import {
   handleGetAddons,
@@ -40,10 +40,10 @@ import {
   handleUpdateTrainingConfig,
   handleGetTrainingData,
   handleUpdateTrainingData,
-  handleGetTrainingOperation,
   handleLaunchTraining,
   handleCancelTraining,
 } from './handlers/training.js';
+import { handleTrainingStream } from './handlers/training-stream.js';
 import {
   handleGetProfileVisibility,
   handleSetProfileVisibility,
@@ -86,7 +86,6 @@ import {
 } from './handlers/logging-config.js';
 import { handleGetAudit } from './handlers/audit.js';
 import { handleGetSleepStatus } from './handlers/sleep-status.js';
-import { handleGetModelInfo } from './handlers/model-info.js';
 import { handleGetGpuStatus } from './handlers/gpu-status.js';
 import { handleGetMonitor, handleSetMonitorAgentVariable } from './handlers/monitor.js';
 import { handleGetVoiceStatus } from './handlers/voice-status.js';
@@ -103,7 +102,6 @@ import {
 } from './handlers/trigger-manager.js';
 import {
   handleAgentCatalogControl,
-  handleGetAgentCatalog,
 } from './handlers/agent-catalog.js';
 import { handleGetMoodSettings, handleUpdateMoodSettings } from './handlers/mood-settings.js';
 import { handleGetBigBrotherConfig, handleSetBigBrotherConfig } from './handlers/big-brother-config.js';
@@ -117,8 +115,6 @@ import {
   handleConfirmQueueCandidate,
   handleEnqueueTask,
   handleSubmitCoordinatorWork,
-  handleGetQueueStatus,
-  handleGetQueueTask,
   handleQueueStream,
   handleQueueTaskStream,
   handleQueueControl,
@@ -134,9 +130,9 @@ import { handleListPersonaArchives, handlePersonaArchiveAction } from './handler
 import { handleGetPsychoanalyzerConfig, handleSetPsychoanalyzerConfig } from './handlers/psychoanalyzer-config.js';
 import { handleGetPersonaFacet, handleSetPersonaFacet } from './handlers/persona-facet.js';
 import { handleGetAgencyMetrics } from './handlers/agency-metrics.js';
-import { handleGetAgencyPlans, handleUpdateAgencyPlan } from './handlers/agency-plans.js';
+import { handleGetAgencyPlans } from './handlers/agency-plans.js';
 import { handleGetAgencyScratchpad } from './handlers/agency-scratchpad.js';
-import { handleGetCognitiveGraph, handleCreateCognitiveGraph, handleDeleteCognitiveGraph } from './handlers/cognitive-graph.js';
+import { handleGetCognitiveGraph, handleCreateCognitiveGraph } from './handlers/cognitive-graph.js';
 import { handleListCognitiveGraphs } from './handlers/cognitive-graphs.js';
 import { handleGetGraphTraces } from './handlers/graph-traces.js';
 import { handleExecuteGraphStream } from './handlers/execute-graph-stream.js';
@@ -146,7 +142,6 @@ import { handleGetPersonaFacetsManage, handleUpdatePersonaFacetsManage } from '.
 import { handleGetLlmBackendConfig, handleSetLlmBackendConfig } from './handlers/llm-backend-config.js';
 import { handleGetLlmBackendStatus } from './handlers/llm-backend-status.js';
 import { handleOllamaControl } from './handlers/llm-backend-ollama.js';
-import { handleGetOllamaLoras, handleCreateOllamaLora } from './handlers/ollama-loras.js';
 import { handleLlmChat } from './handlers/llm-proxy.js';
 import { handleGetCloudflareStatus, handleCloudflareStart, handleCloudflareStop, handleCloudflareToggle } from './handlers/cloudflare.js';
 import { handleGetTrainingStatus } from './handlers/training-status.js';
@@ -159,7 +154,6 @@ import {
 } from './handlers/training-automation.js';
 import { handleGetTrainingLogs } from './handlers/training-logs.js';
 import { handleGetVeracryptStatus } from './handlers/veracrypt-status.js';
-import { handleGetTrainingLogFile } from './handlers/training-log-file.js';
 import { handleGetGpuInfo } from './handlers/gpu-info.js';
 import { handleGetMobileVersion } from './handlers/mobile-version.js';
 import { handleResetFactory, handleResetFactoryGet } from './handlers/reset-factory.js';
@@ -168,13 +162,12 @@ import { handleGetMobileDownload } from './handlers/mobile-download.js';
 import { handleGetCredentialsSync, handleSaveCredentialsSync } from './handlers/credentials-sync.js';
 import { handleStt } from './handlers/stt.js';
 import { handleAgentsControl, handleRunAgent } from './handlers/agent.js';
-import { handleEnvironmentBridgeActionResult, handleEnvironmentBridgeVisualResult, handleEnvironmentBridgeDiagnosticAudio, handleEnvironmentBridgeDiagnosticMedia, handleEnvironmentBridgeObservation, handleEnvironmentBridgeStatus, handleEnvironmentBridgeBehaviorSettings, handleEnvironmentBridgeStream, handleEnvironmentBridgeTelemetry } from './handlers/environment-bridge.js';
+import { handleEnvironmentBridgeActionResult, handleEnvironmentBridgeVisualResult, handleEnvironmentBridgeDiagnosticAudio, handleEnvironmentBridgeDiagnosticMedia, handleEnvironmentBridgeObservation, handleEnvironmentBridgeStatus, handleEnvironmentBridgeBehaviorSettings, handleEnvironmentBridgeStream, handleEnvironmentBridgeTelemetry, handleGetExecutionFrame } from './handlers/environment-bridge.js';
 import { handleTtsGenerate } from './handlers/tts.js';
 import { handleGetAllMemories } from './handlers/memories-all.js';
 import { handleGetEnvironmentTraining, handleReviewEnvironmentTraining } from './handlers/environment-training.js';
 import { handleGetIndex, handleBuildIndex } from './handlers/vector-index.js';
 import { handleGetModelRegistry, handleAssignModelRole, handleUpdateModelSettings } from './handlers/model-registry.js';
-import { handleClearPersonaChat, handleCancelChatAlias } from './handlers/persona-chat.js';
 import { handleGetServerUpdate, handlePostServerUpdate, handleRestartServer } from './handlers/server-update.js';
 import { handleRemoteServerHealth, handleRemoteServerTest, handleRemoteServerConnect, handleRemoteServerDisconnect } from './handlers/remote-server.js';
 import {
@@ -191,8 +184,10 @@ import { handleGetEventBusStatus, handlePostEventBusStatus } from './handlers/ev
 import {
   getExposureMode,
   isHostAllowed,
+  isLoopbackHost,
   isMutatingMethod,
   isOriginAllowed,
+  parseOriginHost,
 } from './request-boundary.js';
 import {
   handleTtsQueueDelivery,
@@ -213,7 +208,6 @@ import {
   handleGetVoiceSettings,
   handleSaveVoiceSettings,
 } from './handlers/voice-settings.js';
-import { handleResponsePipelineApi } from './handlers/response-pipeline.js';
 import { handleSkipCuriosityQuestion } from './handlers/curiosity-questions.js';
 import {
   handlePersonaGeneratorStart,
@@ -228,7 +222,7 @@ import {
   handlePersonaGeneratorPurgeSessions,
 } from './handlers/persona-generator.js';
 import { handleTerminalState, handleTerminalSession, handleTerminalEvents, handleTerminalMessage } from './handlers/terminal.js';
-import { handleGetActiveOperatorStatus, handleGetActiveOperatorConfig, handleUpdateActiveOperatorConfig, handleActiveOperatorControl } from './handlers/active-operator.js';
+import { handleUpdateActiveOperatorConfig, handleActiveOperatorControl } from './handlers/active-operator.js';
 import { handleGetServerInfo } from './handlers/server-info.js';
 import { handleGetArchitectureDiff, handleGetArchitectureLive } from './handlers/architecture-live.js';
 
@@ -243,7 +237,7 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/architecture/diff', handler: handleGetArchitectureDiff, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/app-info', handler: handleAppInfo },
   { method: 'GET', pattern: '/api/server-info', handler: handleGetServerInfo, requiresAuth: true, guard: 'owner' },
-  { method: 'GET', pattern: '/api/event-bus-status', handler: handleGetEventBusStatus, requiresAuth: true },
+  { method: 'GET', pattern: '/api/event-bus-status', handler: handleGetEventBusStatus, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/event-bus-status', handler: handlePostEventBusStatus, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/big-brother-status', handler: handleBigBrotherStatus, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/big-brother-status', handler: handleBigBrotherControl, requiresAuth: true, guard: 'owner' },
@@ -305,8 +299,6 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/terminal/events', handler: handleTerminalEvents, requiresAuth: true, guard: 'owner' },
 
   // Active Operator
-  { method: 'GET', pattern: '/api/active-operator/status', handler: handleGetActiveOperatorStatus, requiresAuth: true },
-  { method: 'GET', pattern: '/api/active-operator/config', handler: handleGetActiveOperatorConfig, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/active-operator/config', handler: handleUpdateActiveOperatorConfig, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/active-operator/control', handler: handleActiveOperatorControl, requiresAuth: true, guard: 'owner' },
 
@@ -316,8 +308,9 @@ const routes: RouteDefinition[] = [
 
   // Environment bridge
   { method: 'POST', pattern: '/api/environment-bridge/behavior-settings', handler: handleEnvironmentBridgeBehaviorSettings, public: true, publicReason: 'service-token authenticated robot control for the active owner' },
-  { method: 'GET', pattern: '/api/environment-bridge/status', handler: handleEnvironmentBridgeStatus, requiresAuth: true },
+  { method: 'GET', pattern: '/api/environment-bridge/status', handler: handleEnvironmentBridgeStatus, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/environment-bridge/diagnostics/media', handler: handleEnvironmentBridgeDiagnosticMedia, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: /^\/api\/executions\/(?<executionId>[^\/]+)\/frames\/(?<frameId>[^\/]+)$/, handler: handleGetExecutionFrame, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/environment-bridge/diagnostics/audio', handler: handleEnvironmentBridgeDiagnosticAudio, public: true, publicReason: 'service-token authenticated bounded diagnostic audio ingestion' },
   { method: 'POST', pattern: '/api/environment-bridge/telemetry', handler: handleEnvironmentBridgeTelemetry, public: true, publicReason: 'service-token authenticated bounded diagnostic telemetry ingestion' },
   { method: 'POST', pattern: '/api/environment-bridge/observation', handler: handleEnvironmentBridgeObservation, public: true, publicReason: 'service-token authenticated environment observation ingestion' },
@@ -330,16 +323,12 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/persona-core', handler: handleUpdatePersonaCore, requiresAuth: true },
 
   // Cognitive Mode
-  { method: 'GET', pattern: '/api/cognitive-mode', handler: handleGetCognitiveMode },
+  { method: 'GET', pattern: '/api/cognitive-mode', handler: handleGetCognitiveMode, requiresAuth: true },
   { method: 'POST', pattern: '/api/cognitive-mode', handler: handleSetCognitiveMode, requiresAuth: true, guard: 'owner' },
 
   // Conversation Buffer
   { method: 'GET', pattern: '/api/conversation-buffer', handler: handleGetBuffer, requiresAuth: true },
   { method: 'DELETE', pattern: '/api/conversation-buffer', handler: handleClearBuffer, requiresAuth: true },
-
-  // Persona Chat (full cognitive graph pipeline - SAME for web and mobile)
-  { method: 'DELETE', pattern: '/api/persona_chat', handler: handleClearPersonaChat, requiresAuth: true },
-  { method: 'POST', pattern: '/api/cancel-chat', handler: handleCancelChatAlias, requiresAuth: true },
 
   // Feedback
   { method: 'POST', pattern: '/api/feedback', handler: handleSubmitFeedback, requiresAuth: true },
@@ -349,28 +338,21 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/embeddings', handler: handleGetEmbeddingsConfig, requiresAuth: true },
   { method: 'POST', pattern: '/api/embeddings', handler: handleUpdateEmbeddingsConfig, requiresAuth: true, guard: 'owner' },
 
-  // Agency - Desires
-  { method: 'GET', pattern: '/api/agency/desires', handler: handleListDesires, requiresAuth: true },
-  { method: 'POST', pattern: '/api/agency/desires', handler: handleCreateDesire, requiresAuth: true },
-  { method: 'GET', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)$/, handler: handleGetDesire, requiresAuth: true },
-  { method: 'PUT', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)$/, handler: handleUpdateDesire, requiresAuth: true },
-  { method: 'DELETE', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)$/, handler: handleDeleteDesire, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/approve$/, handler: handleApproveDesire, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/reject$/, handler: handleRejectDesire, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/reset$/, handler: handleResetDesire, requiresAuth: true },
-  { method: 'GET', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/executions$/, handler: handleGetDesireExecutions, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/advance$/, handler: handleAdvanceDesire, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/answer$/, handler: handleAnswerDesireQuestions, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/checkin$/, handler: handleCheckinDesire, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/confirm-complete$/, handler: handleConfirmCompleteDesire, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/execute$/, handler: handleExecuteDesire, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/feedback$/, handler: handleDesireFeedback, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/generate-plan-stream$/, handler: handleGenerateDesirePlanStream, requiresAuth: true },
-  { method: ['GET', 'POST'], pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/outcome-review-stream$/, handler: handleOutcomeReviewStream, requiresAuth: true, guard: 'owner' },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/ready-to-plan$/, handler: handleReadyToPlanDesire, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/request-revision$/, handler: handleRequestDesireRevision, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/revise$/, handler: handleReviseDesire, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/run-stream$/, handler: handleRunDesireStream, requiresAuth: true },
+  // Agency - Desires (all owner-only)
+  { method: 'GET', pattern: '/api/agency/desires', handler: handleListDesires, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/agency/desires', handler: handleCreateDesire, requiresAuth: true, guard: 'owner' },
+  { method: 'DELETE', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)$/, handler: handleDeleteDesire, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/approve$/, handler: handleApproveDesire, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/reject$/, handler: handleRejectDesire, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/reset$/, handler: handleResetDesire, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/executions$/, handler: handleGetDesireExecutions, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/advance$/, handler: handleAdvanceDesire, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/answer$/, handler: handleAnswerDesireQuestions, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/checkin$/, handler: handleCheckinDesire, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/generate-plan-stream$/, handler: handleGenerateDesirePlanStream, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/outcome-review-stream$/, handler: handleOutcomeReviewStream, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/revise$/, handler: handleReviseDesire, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: /^\/api\/agency\/desires\/(?<id>[^\/]+)\/run-stream$/, handler: handleRunDesireStream, requiresAuth: true, guard: 'owner' },
 
   // Addons
   { method: 'GET', pattern: '/api/addons', handler: handleGetAddons, requiresAuth: true, guard: 'owner' },
@@ -380,7 +362,7 @@ const routes: RouteDefinition[] = [
   // Training
   { method: 'GET', pattern: '/api/training-config', handler: handleGetTrainingConfig, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/training-config', handler: handleUpdateTrainingConfig, requiresAuth: true, guard: 'owner' },
-  { method: 'GET', pattern: '/api/training-data', handler: handleGetTrainingData, requiresAuth: true },
+  { method: 'GET', pattern: '/api/training-data', handler: handleGetTrainingData, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/training-data', handler: handleUpdateTrainingData, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/tts-queue-stream', handler: handleTtsQueueStream, requiresAuth: true },
   { method: 'POST', pattern: '/api/tts-queue-delivery', handler: handleTtsQueueDelivery, requiresAuth: true },
@@ -424,7 +406,7 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/trust-coupling', handler: handleSetTrustCoupling, requiresAuth: true, guard: 'owner' },
 
   // Logging Config
-  { method: 'GET', pattern: '/api/logging-config', handler: handleGetLoggingConfig, requiresAuth: true },
+  { method: 'GET', pattern: '/api/logging-config', handler: handleGetLoggingConfig, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/logging-config', handler: handleSetLoggingConfig, requiresAuth: true, guard: 'owner' },
 
   // Audit
@@ -433,11 +415,8 @@ const routes: RouteDefinition[] = [
   // Sleep Status
   { method: 'GET', pattern: '/api/sleep-status', handler: handleGetSleepStatus, requiresAuth: true },
 
-  // Model Info
-  { method: 'GET', pattern: '/api/model-info', handler: handleGetModelInfo },
-
   // GPU Status
-  { method: 'GET', pattern: '/api/gpu-status', handler: handleGetGpuStatus, requiresAuth: true },
+  { method: 'GET', pattern: '/api/gpu-status', handler: handleGetGpuStatus, requiresAuth: true, guard: 'owner' },
 
   // Monitor
   { method: 'GET', pattern: '/api/monitor', handler: handleGetMonitor, requiresAuth: true, guard: 'owner' },
@@ -476,7 +455,6 @@ const routes: RouteDefinition[] = [
   { method: 'PATCH', pattern: '/api/trigger-manager/config', handler: handlePatchTriggerManagerConfig, requiresAuth: true, guard: 'owner' },
 
   // Agent Catalog
-  { method: 'GET', pattern: '/api/agent-catalog', handler: handleGetAgentCatalog, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/agent-catalog/control', handler: handleAgentCatalogControl, requiresAuth: true, guard: 'owner' },
 
   // Mood Agent
@@ -491,24 +469,22 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/storage-status', handler: handleGetStorageStatus, requiresAuth: true },
 
   // Agency Config
-  { method: 'GET', pattern: '/api/agency/config', handler: handleGetAgencyConfig, requiresAuth: true },
+  { method: 'GET', pattern: '/api/agency/config', handler: handleGetAgencyConfig, requiresAuth: true, guard: 'owner' },
   { method: 'PUT', pattern: '/api/agency/config', handler: handleSetAgencyConfig, requiresAuth: true, guard: 'owner' },
 
   // Activity Ping
   { method: 'POST', pattern: '/api/activity-ping', handler: handleActivityPing, requiresAuth: true },
 
   // Unified Queue
-  { method: 'GET', pattern: '/api/unified-queue', handler: handleGetQueueStatus, requiresAuth: true },
   { method: 'POST', pattern: '/api/unified-queue', handler: handleEnqueueTask, requiresAuth: true },
   { method: 'POST', pattern: '/api/internal/work-coordinator/enqueue', handler: handleSubmitCoordinatorWork, public: true, publicReason: 'runtime service-token authenticated coordinator handoff' },
   { method: 'POST', pattern: '/api/unified-queue/control', handler: handleQueueControl, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/unified-queue/clear', handler: handleClearQueueTasks, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: /^\/api\/unified-queue\/trigger\/(?<agentId>[^\/]+)$/, handler: handleTriggerAgent, requiresAuth: true },
   { method: 'GET', pattern: /^\/api\/unified-queue\/tasks\/(?<id>[^\/]+)\/stream$/, handler: handleQueueTaskStream, requiresAuth: true },
-  { method: 'GET', pattern: /^\/api\/unified-queue\/tasks\/(?<id>[^\/]+)$/, handler: handleGetQueueTask, requiresAuth: true },
   { method: 'DELETE', pattern: /^\/api\/unified-queue\/tasks\/(?<id>[^\/]+)$/, handler: handleDeleteQueueTask, requiresAuth: true },
   { method: 'DELETE', pattern: /^\/api\/unified-queue\/executions\/(?<id>[^\/]+)$/, handler: handleCancelQueueExecution, requiresAuth: true },
-  { method: 'POST', pattern: /^\/api\/unified-queue\/executions\/(?<id>[^\/]+)$/, handler: handleConfirmQueueCandidate, requiresAuth: true },
+  { method: 'POST', pattern: /^\/api\/unified-queue\/executions\/(?<id>[^\/]+)$/, handler: handleConfirmQueueCandidate, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/queue-stream', handler: handleQueueStream, requiresAuth: true },
 
   // RunPod
@@ -516,7 +492,7 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/runpod/validate', handler: handleValidateRunpodKey, requiresAuth: true, guard: 'owner' },
 
   // Training Models
-  { method: 'GET', pattern: '/api/training-models', handler: handleGetTrainingModels },
+  { method: 'GET', pattern: '/api/training-models', handler: handleGetTrainingModels, requiresAuth: true, guard: 'owner' },
 
   // Voice Models
   { method: 'GET', pattern: '/api/voice-models', handler: handleGetVoiceModels, requiresAuth: true },
@@ -542,20 +518,18 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/persona-facet', handler: handleSetPersonaFacet, requiresAuth: true },
 
   // Agency Metrics
-  { method: 'GET', pattern: '/api/agency/metrics', handler: handleGetAgencyMetrics, requiresAuth: true },
+  { method: 'GET', pattern: '/api/agency/metrics', handler: handleGetAgencyMetrics, requiresAuth: true, guard: 'owner' },
 
   // Agency Plans
-  { method: 'GET', pattern: '/api/agency/plans', handler: handleGetAgencyPlans, requiresAuth: true },
-  { method: 'PUT', pattern: '/api/agency/plans', handler: handleUpdateAgencyPlan, requiresAuth: true },
+  { method: 'GET', pattern: '/api/agency/plans', handler: handleGetAgencyPlans, requiresAuth: true, guard: 'owner' },
 
   // Agency Scratchpad
-  { method: 'GET', pattern: '/api/agency/scratchpad', handler: handleGetAgencyScratchpad, requiresAuth: true },
+  { method: 'GET', pattern: '/api/agency/scratchpad', handler: handleGetAgencyScratchpad, requiresAuth: true, guard: 'owner' },
 
   // Cognitive Graphs
-  { method: 'GET', pattern: '/api/cognitive-graphs', handler: handleListCognitiveGraphs, requiresAuth: true },
-  { method: 'GET', pattern: '/api/cognitive-graph', handler: handleGetCognitiveGraph, requiresAuth: true },
-  { method: 'POST', pattern: '/api/cognitive-graph', handler: handleCreateCognitiveGraph, requiresAuth: true },
-  { method: 'DELETE', pattern: '/api/cognitive-graph', handler: handleDeleteCognitiveGraph, requiresAuth: true },
+  { method: 'GET', pattern: '/api/cognitive-graphs', handler: handleListCognitiveGraphs, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: '/api/cognitive-graph', handler: handleGetCognitiveGraph, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/cognitive-graph', handler: handleCreateCognitiveGraph, requiresAuth: true, guard: 'owner' },
 
   // Graph Execution
   { method: 'GET', pattern: '/api/graph-traces', handler: handleGetGraphTraces, requiresAuth: true, guard: 'owner' },
@@ -579,12 +553,8 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/llm-backend/status', handler: handleGetLlmBackendStatus, requiresAuth: true },
   { method: 'POST', pattern: '/api/llm-backend/ollama', handler: handleOllamaControl, requiresAuth: true, guard: 'owner' },
 
-  // Ollama packages supported LoRAs as normal derived models.
-  { method: 'GET', pattern: '/api/ollama/loras', handler: handleGetOllamaLoras, requiresAuth: true },
-  { method: 'PUT', pattern: '/api/ollama/loras', handler: handleCreateOllamaLora, requiresAuth: true, guard: 'owner' },
-
   // LLM Proxy - allows remote clients to use this server's LLM (Ollama or llama.cpp)
-  { method: 'POST', pattern: '/api/llm/chat', handler: handleLlmChat, requiresAuth: true },
+  { method: 'POST', pattern: '/api/llm/chat', handler: handleLlmChat, requiresAuth: true, guard: 'owner' },
   // Model Registry - authenticated users can manage their own model preferences
   { method: 'GET', pattern: '/api/model-registry', handler: handleGetModelRegistry, requiresAuth: true },
   { method: 'POST', pattern: '/api/model-registry', handler: handleAssignModelRole, requiresAuth: true },
@@ -602,20 +572,17 @@ const routes: RouteDefinition[] = [
   { method: 'POST', pattern: '/api/training/cancel', handler: handleCancelTraining, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/training/console-logs', handler: handleGetTrainingConsoleLogs, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/training/running', handler: handleGetTrainingRunning, requiresAuth: true, guard: 'owner' },
-  { method: 'GET', pattern: '/api/training/dataset-stats', handler: handleGetTrainingDatasetStats, requiresAuth: true },
+  { method: 'GET', pattern: '/api/training/dataset-stats', handler: handleGetTrainingDatasetStats, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/training/automatic', handler: handleGetAutomaticTraining, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/training/automatic', handler: handleUpdateAutomaticTraining, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/training/logs', handler: handleGetTrainingLogs, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: '/api/training/stream', handler: handleTrainingStream, requiresAuth: true, guard: 'owner' },
 
   // VeraCrypt
   { method: 'GET', pattern: '/api/veracrypt/status', handler: handleGetVeracryptStatus, requiresAuth: true },
 
-  // Training Log File
-  { method: 'GET', pattern: '/api/training/log-file', handler: handleGetTrainingLogFile, requiresAuth: true, guard: 'owner' },
-  { method: 'GET', pattern: /^\/api\/training\/(?<id>[^\/]+)$/, handler: handleGetTrainingOperation, requiresAuth: true, guard: 'owner' },
-
   // System GPU Info
-  { method: 'GET', pattern: '/api/system/gpu-info', handler: handleGetGpuInfo },
+  { method: 'GET', pattern: '/api/system/gpu-info', handler: handleGetGpuInfo, requiresAuth: true, guard: 'owner' },
 
   // Mobile Version
   { method: 'GET', pattern: '/api/mobile/version', handler: handleGetMobileVersion },
@@ -653,14 +620,13 @@ const routes: RouteDefinition[] = [
   // TTS (Text-to-Speech)
   { method: 'POST', pattern: '/api/tts', handler: handleTtsGenerate, requiresAuth: true },
 
-  // Response Pipeline
-  { method: 'POST', pattern: '/api/response-pipeline', handler: handleResponsePipelineApi, requiresAuth: true },
+  // Curiosity Questions
   { method: 'POST', pattern: '/api/curiosity/questions/skip', handler: handleSkipCuriosityQuestion, requiresAuth: true },
 
   // Memories All (memory browser)
   { method: 'GET', pattern: '/api/memories_all', handler: handleGetAllMemories, requiresAuth: true },
-  { method: 'GET', pattern: '/api/environment-training', handler: handleGetEnvironmentTraining, requiresAuth: true },
-  { method: 'POST', pattern: '/api/environment-training/review', handler: handleReviewEnvironmentTraining, requiresAuth: true },
+  { method: 'GET', pattern: '/api/environment-training', handler: handleGetEnvironmentTraining, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/environment-training/review', handler: handleReviewEnvironmentTraining, requiresAuth: true, guard: 'owner' },
 
   // Vector Index
   { method: 'GET', pattern: '/api/index', handler: handleGetIndex, requiresAuth: true },
@@ -780,9 +746,70 @@ function requestExposureMode(): 'local' | 'shared' {
   return getExposureMode();
 }
 
+const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+function isLoopbackIp(raw: string): boolean {
+  const normalized = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (LOOPBACK_IPS.has(normalized)) return true;
+  if (normalized.startsWith('127.')) {
+    const octets = normalized.split('.');
+    return octets.length === 4 && octets.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+  }
+  return false;
+}
+
+function isInternalLoopbackRequest(req: UnifiedRequest): boolean {
+  const host = getHeader(req, 'host');
+  if (host && !isLoopbackHost(host)) return false;
+
+  const origin = getHeader(req, 'origin');
+  if (origin && !isLoopbackHost(parseOriginHost(origin))) return false;
+
+  if (
+    getHeader(req, 'cf-connecting-ip')
+    || getHeader(req, 'cf-ray')
+    || getHeader(req, 'true-client-ip')
+    || getHeader(req, 'forwarded')
+  ) {
+    return false;
+  }
+
+  const forwardedHost = getHeader(req, 'x-forwarded-host');
+  if (forwardedHost && forwardedHost.split(',').some(hop => !isLoopbackHost(hop))) return false;
+
+  const forwardedFor = getHeader(req, 'x-forwarded-for');
+  if (forwardedFor && forwardedFor.split(',').some(hop => !isLoopbackIp(hop))) return false;
+
+  const realIp = getHeader(req, 'x-real-ip');
+  if (realIp && !isLoopbackIp(realIp)) return false;
+
+  const remoteAddress = req.metadata?.remoteAddress;
+  if (typeof remoteAddress === 'string' && remoteAddress.trim() && !isLoopbackIp(remoteAddress)) {
+    return false;
+  }
+
+  return true;
+}
+
 function checkRequestBoundary(req: UnifiedRequest, route: RouteDefinition): UnifiedResponse | null {
   const host = getHeader(req, 'host');
   const mode = requestExposureMode();
+
+  if (route.pattern === '/api/internal/work-coordinator/enqueue' && !isInternalLoopbackRequest(req)) {
+    return forbiddenResponse('Internal coordinator endpoint only accepts loopback requests');
+  }
+
+  if (
+    route.public
+    && typeof route.pattern === 'string'
+    && route.pattern.startsWith('/api/environment-bridge/')
+    && !isInternalLoopbackRequest(req)
+  ) {
+    return {
+      ...forbiddenResponse('Environment bridge service endpoint only accepts loopback requests'),
+      headers: { 'Cache-Control': 'no-store' },
+    };
+  }
 
   if (!isHostAllowed(host, mode)) {
     return forbiddenResponse(
@@ -872,7 +899,8 @@ export async function routeRequest(req: UnifiedRequest): Promise<UnifiedResponse
     console.error(`[router] Handler error for ${req.method} ${req.path}:`, error);
     return {
       status: 500,
-      error: (error as Error).message || 'Internal server error',
+      error: 'Internal server error',
+      headers: { 'Cache-Control': 'no-store' },
     };
   }
 }

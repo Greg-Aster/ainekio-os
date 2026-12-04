@@ -6,6 +6,7 @@
  * that the system can plan, review, and execute within trust boundaries.
  */
 
+import { randomUUID } from 'node:crypto';
 import type { TrustLevel } from '../skills.js';
 
 // ============================================================================
@@ -173,21 +174,6 @@ export function initializeGoalProgress(totalMilestones: number): DesireGoalProgr
     totalMilestones,
     completedMilestones: 0,
     progressPercent: 0,
-  };
-}
-
-/**
- * Update goal progress after milestone completion.
- */
-export function advanceGoalProgress(progress: DesireGoalProgress): DesireGoalProgress {
-  const newCompleted = progress.completedMilestones + 1;
-  const newCurrent = Math.min(progress.currentMilestone + 1, progress.totalMilestones - 1);
-  return {
-    ...progress,
-    currentMilestone: newCurrent,
-    completedMilestones: newCompleted,
-    progressPercent: Math.round((newCompleted / progress.totalMilestones) * 100),
-    lastCheckinAt: new Date().toISOString(),
   };
 }
 
@@ -408,6 +394,35 @@ export type DesireScratchpadEntryType =
   | 'strength_adjusted'   // Strength manually or automatically adjusted
   | 'user_input'          // User provided direct input
   | 'note';               // General note/observation
+
+const SCRATCHPAD_ENTRY_TYPES = new Set<DesireScratchpadEntryType>([
+  'origin',
+  'reinforcement',
+  'decay',
+  'threshold_crossed',
+  'status_change',
+  'plan_generated',
+  'plan_revised',
+  'user_critique',
+  'questions_asked',
+  'questions_answered',
+  'review_started',
+  'review_completed',
+  'approval_requested',
+  'approved',
+  'rejected',
+  'execution_started',
+  'execution_step',
+  'execution_completed',
+  'execution_failed',
+  'outcome_review',
+  'retry_scheduled',
+  'completed',
+  'recurring_reset',
+  'strength_adjusted',
+  'user_input',
+  'note',
+]);
 
 /**
  * Scratchpad summary - lightweight stats stored in manifest.
@@ -888,10 +903,6 @@ export interface DesireDecayConfig {
   enabled: boolean;
   /** Strength lost per elapsed day (small value, e.g., 0.03) */
   ratePerDay: number;
-  /** Minimum strength before automatic archival */
-  minStrength: number;
-  /** Strength boost when inputs reinforce an existing desire */
-  reinforcementBoost: number;
   /** Initial strength for newly created desires (start small, grow through reinforcement) */
   initialStrength: number;
 }
@@ -953,8 +964,6 @@ export interface AgencyRiskPolicyConfig {
 export interface AgencyLoggingConfig {
   /** Verbose terminal output */
   verbose: boolean;
-  /** Log to terminal */
-  logToTerminal: boolean;
   /** Log to inner dialogue */
   logToInnerDialogue: boolean;
 }
@@ -1228,8 +1237,8 @@ export interface AgencyMetrics {
  */
 export function generateDesireId(): string {
   const timestamp = Date.now();
-  const random = Math.random().toString(36).substring(2, 8);
-  return `desire-${timestamp}-${random}`;
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 12);
+  return `desire-${timestamp}-${suffix}`;
 }
 
 /**
@@ -1252,7 +1261,7 @@ export function generateReviewId(desireId: string, planVersion?: number): string
  * Get the default weight for a desire source.
  */
 export function getSourceWeight(source: DesireSource): number {
-  return DESIRE_SOURCE_WEIGHTS[source] ?? 0.5;
+  return Object.hasOwn(DESIRE_SOURCE_WEIGHTS, source) ? DESIRE_SOURCE_WEIGHTS[source] : 0.5;
 }
 
 /**
@@ -1272,17 +1281,6 @@ export function isAboveThreshold(desire: Desire): boolean {
   return effectiveStrength >= desire.threshold;
 }
 
-/**
- * Apply an already-calculated decay reduction to a desire's strength.
- */
-export function applyDecay(
-  currentStrength: number,
-  decayRate: number,
-  minStrength: number
-): number {
-  return Math.max(minStrength, currentStrength - decayRate);
-}
-
 /** Calculate elapsed-time decay without allowing repeated runs to compound it. */
 export function calculateElapsedDecay(
   lastDecayAt: string | undefined,
@@ -1294,16 +1292,6 @@ export function calculateElapsedDecay(
   if (!Number.isFinite(previous) || !Number.isFinite(current) || current <= previous) return 0;
   const elapsedDays = (current - previous) / 86_400_000;
   return Math.max(0, ratePerDay) * elapsedDays;
-}
-
-/**
- * Apply reinforcement to a desire's strength.
- */
-export function applyReinforcement(
-  currentStrength: number,
-  reinforcementBoost: number
-): number {
-  return Math.min(1.0, currentStrength + reinforcementBoost);
 }
 
 /**
@@ -1358,6 +1346,12 @@ export function updateScratchpadSummary(
  * Format: NNNN-type.json (e.g., 0001-origin.json)
  */
 export function getScratchpadEntryFilename(entryNumber: number, type: DesireScratchpadEntryType): string {
+  if (!Number.isInteger(entryNumber) || entryNumber < 1) {
+    throw new Error('Invalid scratchpad entry number');
+  }
+  if (typeof type !== 'string' || !SCRATCHPAD_ENTRY_TYPES.has(type)) {
+    throw new Error(`Invalid scratchpad entry type: ${String(type)}`);
+  }
   const paddedNum = String(entryNumber).padStart(4, '0');
   return `${paddedNum}-${type}.json`;
 }
@@ -1367,5 +1361,6 @@ export function getScratchpadEntryFilename(entryNumber: number, type: DesireScra
  */
 export function generateOutcomeReviewId(desireId: string): string {
   const timestamp = Date.now();
-  return `outcome-review-${desireId}-${timestamp}`;
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 8);
+  return `outcome-review-${desireId}-${timestamp}-${suffix}`;
 }

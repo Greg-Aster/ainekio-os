@@ -15,11 +15,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-import type { AgentContext, AgentInput, AgentResult } from '@metahuman/agent-runtime';
 import {
   ROOT,
   audit,
   acquireLock,
+  assertAgencyOwner,
   getTargetUser,
   getUserContext,
   withUserContext,
@@ -38,7 +38,7 @@ import {
   listDesiresByStatus,
   listPendingDesires,
   loadDesire,
-  moveDesire,
+  saveDesireProgress,
   isAgencyEnabled,
   submitSystemEvent,
   submitInnerReflection,
@@ -48,6 +48,8 @@ import {
 const LOCK_NAME = 'desire-planner';
 const LOG_PREFIX = '[AGENCY:planner]';
 const CONFIG_PATH = path.join(ROOT, 'etc', 'desire-planner.json');
+const USERNAME_RE = /^[a-zA-Z0-9_-]{1,50}$/;
+const DESIRE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
 // ============================================================================
 // Types
@@ -163,6 +165,7 @@ export function buildDesirePlannerGraphContext(
   if (activeUser.username !== username && activeUser.activeProfile !== username) {
     throw new Error(`Desire planning context does not own profile ${username}`);
   }
+  assertAgencyOwner(username, 'Desire planning');
   return {
     userId: activeUser.userId,
     username,
@@ -186,6 +189,7 @@ export function buildDesireReviewGraphContext(
   if (activeUser.username !== username && activeUser.activeProfile !== username) {
     throw new Error(`Desire review context does not own profile ${username}`);
   }
+  assertAgencyOwner(username, 'Desire review');
   if (desire.status !== 'reviewing' || !desire.plan) {
     throw new Error(`Desire review requires a persisted reviewing plan for ${desire.id}`);
   }
@@ -290,23 +294,17 @@ export function evaluateDesirePlanGraph(result: GraphExecutionState): DesirePlan
 export interface DesireReviewGraphReceipt {
   desire: Desire;
   review: DesireReview;
-  action: 'rejected' | 'auto_approved' | 'revision_required' | 'awaiting_approval';
+  action: 'rejected' | 'auto_approved' | 'revision_required' | 'awaiting_approval' | 'archived';
   reasoning: string;
 }
 
 export function evaluateDesireReviewGraph(result: GraphExecutionState): DesireReviewGraphReceipt {
   const verdict = requireGraphNodeOutput(result, 'desire_verdict');
-  const hasSeparateRecorder = [...result.nodes.values()].some(
-    node => node.definition?.type === 'desire_plan_review_recorder',
-  );
-  const recorder = hasSeparateRecorder
-    ? requireGraphNodeOutput(result, 'desire_plan_review_recorder')
-    : verdict;
   const buffer = requireGraphNodeOutput(result, 'inner_dialogue_buffer');
   const memory = requireGraphNodeOutput(result, 'inner_dialogue_saver');
   const transition = requireGraphNodeOutput(result, 'desire_plan_review_transition');
-  const review = recorder.review as DesireReview | undefined;
-  const reasoning = recorder.reasoning;
+  const review = verdict.review as DesireReview | undefined;
+  const reasoning = verdict.reasoning;
   const admittedCount = Number(buffer.savedCount);
   const savedCount = Number(memory.savedCount);
   const updatedDesire = transition.desire as Desire | undefined;
@@ -314,9 +312,9 @@ export function evaluateDesireReviewGraph(result: GraphExecutionState): DesireRe
 
   if (!review
     || !['approve', 'reject', 'revise'].includes(review.verdict)
-    || recorder.success !== true
-    || recorder.persisted !== true
-    || typeof recorder.autoApprove !== 'boolean'
+    || verdict.success !== true
+    || verdict.persisted !== true
+    || typeof verdict.autoApprove !== 'boolean'
     || typeof reasoning !== 'string'
     || !reasoning.trim()) {
     throw new Error('Plan reviewer did not produce a typed verdict');
@@ -332,15 +330,17 @@ export function evaluateDesireReviewGraph(result: GraphExecutionState): DesireRe
   }
   if (transition.success !== true
     || !updatedDesire
-    || updatedDesire.review?.id !== review.id
-    || !['rejected', 'auto_approved', 'revision_required', 'awaiting_approval'].includes(action)) {
+    || (action !== 'archived' && updatedDesire.review?.id !== review.id)
+    || !['rejected', 'auto_approved', 'revision_required', 'awaiting_approval', 'archived'].includes(action)) {
     throw new Error(`Plan review transition failed: ${transition.error || 'durable transition not confirmed'}`);
   }
 
-  const expectedStatus = action === 'rejected'
-    ? 'rejected'
-    : action === 'auto_approved' ? 'approved'
-      : action === 'revision_required' ? 'planning' : 'awaiting_approval';
+  const expectedStatus = action === 'archived'
+    ? 'archived'
+    : action === 'rejected'
+      ? 'rejected'
+      : action === 'auto_approved' ? 'approved'
+        : action === 'revision_required' ? 'planning' : 'awaiting_approval';
   if (updatedDesire.status !== expectedStatus) {
     throw new Error(`Plan review transition reported ${action} but persisted '${updatedDesire.status}'`);
   }
@@ -355,7 +355,7 @@ export function evaluateDesireReviewGraph(result: GraphExecutionState): DesireRe
 
 type DesireProcessingResult = {
   success: boolean;
-  outcome: 'planned' | 'approved' | 'needs_revision' | 'needs_approval' | 'rejected' | 'failed' | 'needs_questions';
+  outcome: 'planned' | 'approved' | 'needs_revision' | 'needs_approval' | 'rejected' | 'failed' | 'needs_questions' | 'archived';
   error?: string;
   feasibilityResult?: DesireFeasibilityResult;
 };
@@ -365,6 +365,11 @@ async function handleReviewReceipt(
   reviewReceipt: DesireReviewGraphReceipt,
   username: string,
 ): Promise<DesireProcessingResult> {
+  if (reviewReceipt.action === 'archived' || reviewReceipt.desire.status === 'archived') {
+    console.log(`${LOG_PREFIX}     Desire archived during review; refusing to reopen or enqueue work`);
+    return { success: true, outcome: 'archived' };
+  }
+
   if (reviewReceipt.action === 'rejected') {
     console.log(`${LOG_PREFIX}     Plan rejected by review`);
     await submitSystemEvent(
@@ -385,6 +390,11 @@ async function handleReviewReceipt(
   }
 
   if (reviewReceipt.action === 'auto_approved') {
+    const latest = await loadDesire(desire.id, username);
+    if (latest?.status === 'archived') {
+      console.log(`${LOG_PREFIX}     Desire archived before execution admission; skipping enqueue`);
+      return { success: true, outcome: 'archived' };
+    }
     console.log(`${LOG_PREFIX}     Plan auto-approved (high alignment + safety)`);
     await submitDesireAgent({
       operation: 'execute',
@@ -398,6 +408,11 @@ async function handleReviewReceipt(
   }
 
   if (reviewReceipt.action === 'revision_required') {
+    const latest = await loadDesire(desire.id, username);
+    if (latest?.status === 'archived') {
+      console.log(`${LOG_PREFIX}     Desire archived before revision admission; skipping enqueue`);
+      return { success: true, outcome: 'archived' };
+    }
     console.log(`${LOG_PREFIX}     Plan returned to planning for revision`);
     await submitSystemEvent(
       username,
@@ -498,9 +513,14 @@ async function processDesire(
 
     const admission = evaluateDesirePlanningAdmission(planResult);
     if (admission.status === 'infeasible') {
+      const latest = await loadDesire(desire.id, username);
+      if (latest?.status === 'archived') {
+        console.log(`${LOG_PREFIX}     Desire archived during feasibility check; preserving archived status`);
+        return { success: true, outcome: 'archived' };
+      }
       const feasibility = admission.feasibility;
       const rejectedAt = new Date().toISOString();
-      await moveDesire({
+      const rejectedDesire: Desire = {
         ...desire,
         status: 'rejected',
         completedAt: rejectedAt,
@@ -509,7 +529,11 @@ async function processDesire(
           ...(desire.rejectionHistory || []),
           { rejectedAt, rejectedBy: 'system', reason: feasibility.reasoning, canRetry: true },
         ],
-      }, desire.status, 'rejected', username);
+      };
+      await saveDesireProgress(rejectedDesire, username);
+      if (rejectedDesire.status === 'archived') {
+        return { success: true, outcome: 'archived' };
+      }
       await submitInnerReflection(
         username,
         `I assessed "${desire.title}" and determined it's not feasible: ${feasibility.reasoning}${feasibility.blockers?.length ? ` Blockers: ${feasibility.blockers.join(', ')}` : ''}`,
@@ -622,7 +646,8 @@ async function promotePendingDesires(
     };
 
     try {
-      await moveDesire(updatedDesire, 'pending', 'planning', username);
+      await saveDesireProgress(updatedDesire, username);
+      if (updatedDesire.status === 'archived') continue;
       promoted++;
 
       audit({
@@ -762,6 +787,8 @@ export async function processPlanningDesires(
       case 'rejected':
         rejected++;
         break;
+      case 'archived':
+        break;
       case 'failed':
         failed++;
         if (result.error) {
@@ -840,7 +867,10 @@ async function prepareTargetDesire(username: string, desireId: string): Promise<
     completedAt: undefined,
     updatedAt: now,
   };
-  await moveDesire(planningDesire, desire.status, 'planning', username);
+  await saveDesireProgress(planningDesire, username);
+  if (planningDesire.status === 'archived') {
+    throw new Error(`Cannot plan archived desire ${desireId}`);
+  }
   return planningDesire;
 }
 
@@ -898,14 +928,37 @@ export async function runCycle(options: DesirePlannerOptions = {}): Promise<Desi
       console.log(`${LOG_PREFIX} Using model router (backend auto-selected)`);
     }
 
+    const lockedUsername = process.env.MH_TRIGGER_USERNAME?.trim() || undefined;
+    if (lockedUsername && !USERNAME_RE.test(lockedUsername)) {
+      throw new Error(`Invalid MH_TRIGGER_USERNAME format: ${lockedUsername}`);
+    }
+    const requestedUsername = options.username?.trim() || undefined;
+    if (requestedUsername && !USERNAME_RE.test(requestedUsername)) {
+      throw new Error(`Invalid username format: ${requestedUsername}`);
+    }
+    if (requestedUsername && lockedUsername && requestedUsername !== lockedUsername) {
+      throw new Error('--username cannot override the Work Coordinator user');
+    }
+    if (options.desireId !== undefined && !DESIRE_ID_RE.test(options.desireId)) {
+      throw new Error(`Invalid desire ID format: ${options.desireId}`);
+    }
+
+    const effectiveUsername = lockedUsername ?? requestedUsername;
     // Resolve only a real active or explicitly selected profile.
-    const user = getTargetUser({ username: options.username });
+    const user = getTargetUser(effectiveUsername ? { username: effectiveUsername } : {});
 
     if (!user) {
       result.success = false;
       result.errors.push('Desire planning requires an active or explicit profile');
       return result;
     }
+    if (lockedUsername && user.username !== lockedUsername) {
+      throw new Error('--username cannot override the Work Coordinator user');
+    }
+    if (user.role !== 'owner') {
+      throw new Error(`Desire planning requires owner role (user '${user.username}' has role '${user.role}')`);
+    }
+    assertAgencyOwner(user.username, 'Desire planning');
 
     console.log(`${LOG_PREFIX} Processing user: ${user.username}`);
 
@@ -991,32 +1044,10 @@ export async function runCycle(options: DesirePlannerOptions = {}): Promise<Desi
   }
 }
 
-/**
- * Agent runtime entry point - used by mobile and Trigger Manager
- */
-export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentResult> {
-  const startTime = Date.now();
-  const args = input.args || [];
-  const opts = input.options || {};
-
-  const parsed = parseDesirePlannerArgs(args);
-  const options: DesirePlannerOptions = {
-    username: typeof opts.username === 'string' ? opts.username : parsed.username || ctx.username,
-    desireId: typeof opts.desireId === 'string' ? opts.desireId : parsed.desireId,
-    signal: ctx.signal,
-  };
-
-  const result = await runCycle(options);
-
-  return {
-    success: result.success,
-    data: result.stats,
-    errors: result.errors.length > 0 ? result.errors : undefined,
-    durationMs: Date.now() - startTime,
-  };
-}
-
-export function parseDesirePlannerArgs(args: string[]): DesirePlannerOptions {
+export function parseDesirePlannerArgs(
+  args: string[],
+  environment: NodeJS.ProcessEnv = process.env,
+): DesirePlannerOptions {
   const result: DesirePlannerOptions = {};
   const supported = new Set(['--username', '--desire-id']);
   for (let index = 0; index < args.length; index += 2) {
@@ -1026,11 +1057,23 @@ export function parseDesirePlannerArgs(args: string[]): DesirePlannerOptions {
     if (!value || value.startsWith('--')) throw new Error(`${argument} requires a value`);
     if (argument === '--username') {
       if (result.username) throw new Error('Desire Planner received duplicate --username');
+      if (!USERNAME_RE.test(value)) throw new Error(`Invalid username format: ${value}`);
       result.username = value;
     } else {
       if (result.desireId) throw new Error('Desire Planner received duplicate --desire-id');
+      if (!DESIRE_ID_RE.test(value)) throw new Error(`Invalid desire ID format: ${value}`);
       result.desireId = value;
     }
+  }
+  const lockedUsername = environment.MH_TRIGGER_USERNAME?.trim() || undefined;
+  if (lockedUsername && !USERNAME_RE.test(lockedUsername)) {
+    throw new Error(`Invalid MH_TRIGGER_USERNAME format: ${lockedUsername}`);
+  }
+  if (result.username && lockedUsername && result.username !== lockedUsername) {
+    throw new Error('--username cannot override the Work Coordinator user');
+  }
+  if (!result.username && lockedUsername) {
+    result.username = lockedUsername;
   }
   return result;
 }

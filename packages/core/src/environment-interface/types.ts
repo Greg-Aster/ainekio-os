@@ -359,16 +359,6 @@ export interface EnvironmentActionContext {
   actionTiming?: EnvironmentActionTiming;
 }
 
-/** Robot Operator handoff kept separate from the adapter observation. */
-export interface RobotOperatorContext {
-  robotObserver: Record<string, unknown>;
-  plannerDecision?: Record<string, unknown>;
-  memories?: string[];
-  stimulusAgent?: string;
-  sourceObservationAt?: string;
-  currentVisualEvidence?: boolean;
-}
-
 export interface EnvironmentSessionState {
   sessionId: string;
   environmentId: string;
@@ -389,7 +379,6 @@ export interface EnvironmentSessionState {
   connectionRevision?: number;
   /** Latest received camera evidence; retains its capture time across text/status updates. */
   latestVisual?: EnvironmentVisualFrame;
-  processedTextEventIds?: string[];
   /** Outbound workflow text outputs queued for live delivery to Body Control. */
   pendingTextStream?: EnvironmentBridgeTextStreamItem[];
   deliveredTextStreamIds?: string[];

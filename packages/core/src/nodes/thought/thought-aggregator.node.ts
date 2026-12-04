@@ -68,6 +68,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     { role: 'user' as const, content: userPrompt },
   ];
 
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
   const response = await callLLM({
     role,
     messages,
@@ -78,6 +79,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       maxTokens,
       temperature,
     },
+    signal,
     onProgress: context.emitProgress,
   });
 
@@ -135,7 +137,6 @@ export const ThoughtAggregatorNode: NodeDefinition = defineNode({
     maxTokens: 800,
     temperature: 0.6,
     role: 'persona',
-    timeout: 300000,
     systemPromptTemplate: DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     userPromptTemplate: DEFAULT_USER_PROMPT_TEMPLATE,
   },
@@ -169,16 +170,6 @@ export const ThoughtAggregatorNode: NodeDefinition = defineNode({
       default: 'persona',
       label: 'LLM Role',
       options: [...MODEL_ROLE_OPTIONS],
-    },
-    timeout: {
-      type: 'number',
-      default: 300000,
-      label: 'Execution Timeout (ms)',
-      description: 'Maximum time allowed for this model node.',
-      min: 1000,
-      max: 900000,
-      step: 1000,
-      advanced: true,
     },
     systemPromptTemplate: {
       type: 'text_multiline',

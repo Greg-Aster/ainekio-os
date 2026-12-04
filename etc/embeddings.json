@@ -1,12 +1,3 @@
 {
-  "enabled": true,
-  "model": "qwen3-embedding-0.6b",
-  "provider": "llama-cpp",
-  "description": "Semantic memory embeddings through the shared native llama.cpp service",
-  "indexContentMode": "all",
-  "indexContentModeOptions": {
-    "user": "User only - indexes only user inputs (recommended, prevents LLM hallucinations in search)",
-    "all": "All content - indexes both user messages and AI responses",
-    "agent": "Agent only - indexes AI responses, dreams, and system outputs"
-  }
+  "indexContentMode": "all"
 }

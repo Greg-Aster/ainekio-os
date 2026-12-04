@@ -10,6 +10,7 @@ import {
 import {
   evaluateTrainOfThoughtGraph,
   parseTrainOfThoughtArgs,
+  run,
   runTrainOfThought,
   type TrainOfThoughtDependencies,
 } from './core.js'
@@ -227,4 +228,27 @@ test('Train of Thought CLI parsing consumes coordinator identity and seeded payl
     seed: 'Ponder why the proving lab has a rubber duck under a starry sky.',
     sourceAgent: 'robot-autonomy-controller',
   })
+
+  assert.throws(
+    () => parseTrainOfThoughtArgs(['--username', 'victim'], { MH_TRIGGER_USERNAME: 'alice' }),
+    /conflicts with the triggering user/i,
+  )
+  assert.throws(
+    () => parseTrainOfThoughtArgs(['--username=a', '--username=a'], {}),
+    /Duplicate train-of-thought option/i,
+  )
+  assert.throws(
+    () => parseTrainOfThoughtArgs(['--username', '../escape'], {}),
+    /Invalid username format/i,
+  )
+})
+
+test('C2: Train of Thought runtime rejects cross-user options and args', async () => {
+  const conflictOpt = await run({ username: 'alice', dataDir: '/tmp' }, { options: { username: 'bob' } })
+  assert.equal(conflictOpt.success, false)
+  assert.match(conflictOpt.error || '', /conflicts with the triggering user/i)
+
+  const conflictArg = await run({ username: 'alice', dataDir: '/tmp' }, { args: ['--username=bob'] })
+  assert.equal(conflictArg.success, false)
+  assert.match(conflictArg.error || '', /conflicts with the triggering user/i)
 })

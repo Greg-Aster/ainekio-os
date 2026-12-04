@@ -48,6 +48,28 @@ function adapterIdentity(model: ModelInventoryEntry): string {
   return JSON.stringify([model.model, model.adapters || [], model.options?.lora || []]);
 }
 
+const BASE_SERVING_OPTION_KEYS = [
+  'endpoint',
+  'contextWindow',
+  'enableThinking',
+  'temperature',
+  'topP',
+  'repeatPenalty',
+  'maxImageBytes',
+  'allowedImageMimeTypes',
+] as const;
+
+function baseServingOptions(options?: Record<string, any>): Record<string, any> {
+  const next: Record<string, any> = { lora: [] };
+  if (!options) return next;
+  for (const key of BASE_SERVING_OPTION_KEYS) {
+    if (options[key] !== undefined) {
+      next[key] = Array.isArray(options[key]) ? [...options[key]] : options[key];
+    }
+  }
+  return next;
+}
+
 /** The existing assignment IDs remain authoritative; grouping is display only. */
 export function buildBaseModelChoices(models: ModelInventoryEntry[]): BaseModelChoice[] {
   const choices = new Map<string, BaseModelChoice>();
@@ -66,7 +88,7 @@ export function buildBaseModelChoices(models: ModelInventoryEntry[]): BaseModelC
         base: hasAdapter(model) ? {
           id: `${model.provider}.${name}`, provider: model.provider, model: name,
           roles: [], capabilities: model.capabilities || [], adapters: [],
-          description: name, options: { ...model.options, lora: [] },
+          description: name, options: baseServingOptions(model.options),
         } : model,
         registeredBase: !hasAdapter(model), adapters: [], members: [],
       };

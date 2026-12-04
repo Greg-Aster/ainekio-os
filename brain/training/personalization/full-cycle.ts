@@ -3,13 +3,14 @@
  * Core's training launcher admits every CLI/UI job; this worker orchestrates its
  * frozen dataset, trainer and candidate verification without activating a model.
  */
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import {
   systemPaths, getProfilePaths, readProfileTrainingConfig, trainingLaunchConfigForProfile,
-  launchTrainingJob, loadRunpodConfig, verifyTrainingCandidate, safeWriteJSON,
+  launchTrainingJob, loadRunpodConfig, verifyTrainingCandidate,
   finalizeTrainingProcess, type TrainingProcessName,
   readSleepRuntimeState,
   type TrainingLaunchConfig, type TrainingMethod,
@@ -17,39 +18,126 @@ import {
 import { parseTrainingDataSettings, type CognitiveMode } from '@metahuman/core/training-schema'
 import { withUserContext } from '@metahuman/core/context'
 import { requireUserInfo } from '@metahuman/core/user-resolver'
-import { preparePersonalizationDataset, parsePositiveInteger, parseCognitiveMode } from './dataset-pipeline.js'
+import {
+  preparePersonalizationDataset,
+  parsePositiveInteger,
+  parseCognitiveMode,
+  readPersonalizationArtifact,
+  sanitizeSubprocessEnv,
+  withMaterializedPersonalizationDataset,
+} from './dataset-pipeline.js'
 import { runRemoteTraining } from './lora-trainer.js'
+
+const USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,50}$/
+const RUN_LABEL_PATTERN = /^\d{4}-\d{2}-\d{2}T[0-9TZ-]+$/
+
+function writePrivateJsonAtomically(filePath: string, value: unknown): void {
+  const dir = path.dirname(filePath)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  fs.chmodSync(dir, 0o700)
+  const tempPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`
+  try {
+    fs.writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    fs.chmodSync(tempPath, 0o600)
+    fs.renameSync(tempPath, filePath)
+  } catch (error) {
+    try { fs.unlinkSync(tempPath) } catch {}
+    throw error
+  }
+}
+
+/** Validate METAHUMAN_TRAINING_CONFIG_PATH lexical and realpath containment BEFORE reading it. */
+export function resolveAdmittedTrainingConfigPath(
+  username: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { runLabel: string; date: string; workDirectory: string; configPath: string } {
+  if (!USERNAME_PATTERN.test(username)) {
+    throw new Error(`Invalid training username: ${username}`)
+  }
+  const runLabel = env.METAHUMAN_TRAINING_RUN_LABEL
+  const rawConfigPath = env.METAHUMAN_TRAINING_CONFIG_PATH
+  if (!runLabel || !RUN_LABEL_PATTERN.test(runLabel) || !rawConfigPath) {
+    throw new Error('This worker requires a job admitted by the Core training launcher')
+  }
+  const date = runLabel.slice(0, 10)
+  const runsRoot = path.join(systemPaths.root, 'metahuman-runs')
+  const workDirectory = path.join(runsRoot, username, date, runLabel)
+  const expectedConfigPath = path.join(workDirectory, 'config.json')
+  if (path.resolve(rawConfigPath) !== expectedConfigPath) {
+    throw new Error('Training configuration is outside the admitted run')
+  }
+  const realRunsRoot = fs.realpathSync(runsRoot)
+  const realWorkDir = fs.realpathSync(workDirectory)
+  const realConfigPath = fs.realpathSync(expectedConfigPath)
+  if (!realWorkDir.startsWith(realRunsRoot + path.sep) || realConfigPath !== path.join(realWorkDir, 'config.json')) {
+    throw new Error('Training configuration resolves outside the admitted run')
+  }
+  if (!fs.statSync(realConfigPath).isFile()) {
+    throw new Error('Training configuration is not a regular file')
+  }
+  return { runLabel, date, workDirectory: realWorkDir, configPath: realConfigPath }
+}
+
+/** Preserve saved profile mode_filter unless explicitly overridden on the CLI. */
+export function buildCliTrainingConfig(
+  profileConfig: TrainingLaunchConfig,
+  modeFilter?: CognitiveMode,
+): TrainingLaunchConfig {
+  return {
+    ...profileConfig,
+    ...(modeFilter !== undefined ? { mode_filter: modeFilter } : {}),
+  }
+}
 
 export async function runLocalTraining(options: {
   workDirectory: string; outputDirectory: string; trainingPath: string; evaluationPath: string
   configPath: string; manifestPath: string
   signal?: AbortSignal
 }): Promise<void> {
+  options.signal?.throwIfAborted()
   const python = path.join(systemPaths.root, 'venv/bin/python3')
   if (!fs.existsSync(python)) throw new Error('Local training environment is missing; run ./bin/setup-local-training')
   const child = spawn(python, [
     path.join(systemPaths.root, 'docker/runpod-trainer/train_unsloth.py'),
     '--data', options.trainingPath, '--eval-data', options.evaluationPath,
     '--manifest', options.manifestPath, '--config', options.configPath, '--output', options.outputDirectory,
-  ], { cwd: options.workDirectory, stdio: 'inherit', signal: options.signal, env: { ...process.env, PYTHONUNBUFFERED: '1', UNSLOTH_SKIP_SYSTEM_INSTALL: '1' } })
-  await new Promise<void>((resolve, reject) => {
-    let failure: Error | undefined
-    child.once('error', error => { failure = error })
-    child.once('close', (code, signal) => code === 0 && !signal
-      ? resolve() : reject(failure ?? new Error('Local trainer failed: ' + (signal ?? 'exit ' + code))))
+  ], {
+    cwd: options.workDirectory,
+    stdio: 'inherit',
+    env: { ...sanitizeSubprocessEnv(process.env), PYTHONUNBUFFERED: '1', UNSLOTH_SKIP_SYSTEM_INSTALL: '1' },
   })
+  let abortReason: unknown
+  const onAbort = () => {
+    if (abortReason === undefined) abortReason = options.signal?.reason ?? new Error('Local trainer aborted')
+    try { child.kill('SIGTERM') } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ESRCH') throw error
+    }
+  }
+  if (options.signal) {
+    if (options.signal.aborted) onAbort()
+    else options.signal.addEventListener('abort', onAbort, { once: true })
+  }
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let failure: Error | undefined
+      child.once('error', error => { failure = error; reject(error) })
+      child.once('close', (code, signal) => {
+        if (abortReason !== undefined) {
+          reject(abortReason instanceof Error ? abortReason : new Error(String(abortReason)))
+          return
+        }
+        if (code === 0 && !signal) resolve()
+        else reject(failure ?? new Error('Local trainer failed: ' + (signal ?? 'exit ' + code)))
+      })
+    })
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort)
+  }
 }
 
 export async function runPersonalizationCycle(username: string, method: TrainingMethod, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted()
-  const runLabel = process.env.METAHUMAN_TRAINING_RUN_LABEL
-  const configPath = process.env.METAHUMAN_TRAINING_CONFIG_PATH
-  if (!runLabel || !/^\d{4}-\d{2}-\d{2}T[0-9TZ-]+$/.test(runLabel) || !configPath) {
-    throw new Error('This worker requires a job admitted by the Core training launcher')
-  }
-  const date = runLabel.slice(0, 10)
-  const workDirectory = path.join(systemPaths.root, 'metahuman-runs', username, date, runLabel)
-  if (path.resolve(configPath) !== path.join(workDirectory, 'config.json')) throw new Error('Training configuration is outside the admitted run')
+  const { runLabel, date, workDirectory, configPath } = resolveAdmittedTrainingConfigPath(username)
   const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'))
   if (cfg.training_mode !== (method === 'fine-tune' ? 'full_finetune' : 'lora')) throw new Error('Worker method differs from its admitted configuration')
   const settings = parseTrainingDataSettings(cfg.data)
@@ -57,18 +145,20 @@ export async function runPersonalizationCycle(username: string, method: Training
   const outputRoot = path.join(profile.out, 'adapters', date, runLabel)
   const candidateDirectory = path.join(outputRoot, method === 'fine-tune' ? 'model' : 'adapter')
   fs.mkdirSync(outputRoot, { recursive: true, mode: 0o700 })
+  fs.chmodSync(outputRoot, 0o700)
   const summaryPath = path.join(outputRoot, 'run.json')
   if (fs.existsSync(summaryPath)) throw new Error('This training run already has an execution receipt')
   const summary: Record<string, unknown> = {
     version: 2, runLabel, username, method, trainingTarget: cfg.trainingTarget, baseModel: cfg.base_model, startedAt: new Date().toISOString(),
     status: 'preparing', candidateDirectory, workDirectory, activation: 'not-activated',
   }
-  safeWriteJSON(summaryPath, summary)
+  writePrivateJsonAtomically(summaryPath, summary)
   console.log('[full-cycle] Starting ' + method + ' for user: ' + username)
   console.log('[full-cycle] Training base model: ' + cfg.base_model)
   try {
     const frozenConfigCopy = path.join(outputRoot, 'config.json')
     fs.copyFileSync(configPath, frozenConfigCopy, fs.constants.COPYFILE_EXCL)
+    fs.chmodSync(frozenConfigCopy, 0o600)
     const dataset = await preparePersonalizationDataset({
       actor: username, baseModel: cfg.base_model, datasetPaths: [path.join(outputRoot, 'train.jsonl')],
       logPrefix: 'full-cycle', maxSamples: cfg.max_samples, outputRoot,
@@ -79,27 +169,29 @@ export async function runPersonalizationCycle(username: string, method: Training
       cutoff: cfg.datasetCutoff, username, signal,
       reviewedDataset: cfg.reviewedDataset,
     }, { settings })
-    const manifest = JSON.parse(fs.readFileSync(dataset.manifestPath, 'utf8'))
+    const manifest = JSON.parse(readPersonalizationArtifact(username, dataset.manifestPath))
     Object.assign(summary, { status: 'training', datasetId: dataset.datasetId, trainingSamples: dataset.sampleCount,
       evaluationSamples: dataset.evaluationCount, cutoff: manifest.cutoff })
-    safeWriteJSON(summaryPath, summary)
+    writePrivateJsonAtomically(summaryPath, summary)
     signal?.throwIfAborted()
-    if (method === 'local-lora') {
-      await runLocalTraining({
-        workDirectory, outputDirectory: candidateDirectory, trainingPath: dataset.datasetPaths[0],
-        evaluationPath: dataset.evaluationPaths[0], configPath, manifestPath: dataset.manifestPath, signal,
-      })
-    } else {
-      const remote = await runRemoteTraining({
-        DATE_STR: date, RUN_LABEL: runLabel, run_id: runLabel, WORK_LOCAL: workDirectory, OUT_ROOT: outputRoot,
-        FINAL_ADAPTER_DIR: candidateDirectory, RAW_DATA_FILE: dataset.datasetPaths[0], CLEAN_DATA_FILE: dataset.datasetPaths[0],
-        EVAL_DATA_FILE: dataset.evaluationPaths[0], DATASET_MANIFEST_FILE: dataset.manifestPath,
-        CONFIG_FILE: configPath, SUMMARY_FILE: path.join(workDirectory, 'run-summary.json'),
-        samples_used: dataset.sampleCount, username, signal,
-      })
-      Object.assign(summary, { podId: remote.pod_id, podTerminated: remote.terminated })
-      if (!remote.training_success) throw new Error(remote.error ?? 'Remote training failed')
-    }
+    await withMaterializedPersonalizationDataset(username, dataset, async ({ trainingPath, evaluationPath, manifestPath }) => {
+      if (method === 'local-lora') {
+        await runLocalTraining({
+          workDirectory, outputDirectory: candidateDirectory, trainingPath,
+          evaluationPath, configPath, manifestPath, signal,
+        })
+      } else {
+        const remote = await runRemoteTraining({
+          DATE_STR: date, RUN_LABEL: runLabel, run_id: runLabel, WORK_LOCAL: workDirectory, OUT_ROOT: outputRoot,
+          FINAL_ADAPTER_DIR: candidateDirectory, RAW_DATA_FILE: trainingPath, CLEAN_DATA_FILE: trainingPath,
+          EVAL_DATA_FILE: evaluationPath, DATASET_MANIFEST_FILE: manifestPath,
+          CONFIG_FILE: configPath, SUMMARY_FILE: path.join(workDirectory, 'run-summary.json'),
+          samples_used: dataset.sampleCount, username, signal,
+        })
+        Object.assign(summary, { podId: remote.pod_id, podTerminated: remote.terminated })
+        if (!remote.training_success) throw new Error(remote.error ?? 'Remote training failed')
+      }
+    })
     const candidate = await verifyTrainingCandidate(candidateDirectory, {
       datasetId: dataset.datasetId, baseModel: cfg.base_model, configPath: frozenConfigCopy,
       evaluationSha256: manifest.evaluation.sha256, requireGguf: cfg.gguf_conversion.enabled,
@@ -109,12 +201,12 @@ export async function runPersonalizationCycle(username: string, method: Training
       status: candidate.qualityGate === 'passed' ? 'candidate' : 'rejected', qualityGate: candidate.qualityGate,
       baselineLoss: candidate.baselineLoss, candidateLoss: candidate.candidateLoss, finishedAt: new Date().toISOString(),
     })
-    safeWriteJSON(summaryPath, summary)
+    writePrivateJsonAtomically(summaryPath, summary)
     console.log('[full-cycle] Candidate saved for review: ' + candidateDirectory)
     console.log('[full-cycle] Quality gate: ' + candidate.qualityGate + '; serving validation and activation review required')
   } catch (error) {
     Object.assign(summary, { status: signal?.aborted ? 'cancelled' : 'failed', error: (error as Error).message, finishedAt: new Date().toISOString() })
-    safeWriteJSON(summaryPath, summary)
+    writePrivateJsonAtomically(summaryPath, summary)
     throw error
   }
 }
@@ -159,6 +251,7 @@ export async function runTrainingEntryPoint(method: TrainingMethod, args = proce
   const user = requireUserInfo(options.username)
   await withUserContext(user, async () => {
     if (process.env.METAHUMAN_TRAINING_CONFIG_PATH) {
+      const { configPath: admittedConfigPath } = resolveAdmittedTrainingConfigPath(options.username)
       const name: TrainingProcessName = method === 'local-lora' ? 'full-cycle-local' : method === 'fine-tune' ? 'fine-tune-cycle' : 'full-cycle'
       const controller = new AbortController()
       const onCancel = () => {
@@ -171,7 +264,7 @@ export async function runTrainingEntryPoint(method: TrainingMethod, args = proce
       }
       process.on('SIGTERM', onCancel)
       process.on('SIGINT', onCancel)
-      const admittedConfig = JSON.parse(fs.readFileSync(process.env.METAHUMAN_TRAINING_CONFIG_PATH, 'utf8'))
+      const admittedConfig = JSON.parse(fs.readFileSync(admittedConfigPath, 'utf8'))
       const automatic = admittedConfig.automaticAdmission
       const checkAdmission = () => {
         if (!automatic) return
@@ -207,7 +300,7 @@ export async function runTrainingEntryPoint(method: TrainingMethod, args = proce
     if (trainingTarget !== 'llama-cpp' && trainingTarget !== 'ollama') throw new Error('Unsupported training target: ' + String(trainingTarget))
     const launch = launchTrainingJob(options.username, {
       method, trainingTarget,
-      trainingConfig: { ...trainingLaunchConfigForProfile(options.username, options.overrides), mode_filter: options.modeFilter },
+      trainingConfig: buildCliTrainingConfig(trainingLaunchConfigForProfile(options.username, options.overrides), options.modeFilter),
       runpodConfig: runpod ? { apiKey: runpod.apiKey ?? '', templateId: runpod.templateId ?? '', gpuType: runpod.gpuType ?? '' } : undefined,
       advancedSettings: { enableS3Upload: false, enablePreprocessing: true },
     })

@@ -118,9 +118,47 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def canonical_sha256(value: Any) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def verify_split_and_manifest(
+    rows: list[dict[str, Any]],
+    expected_split: str,
+    manifest_path: Path,
+) -> dict[str, Any]:
+    if not rows:
+        raise ValueError(f"Trajectory dataset for split '{expected_split}' is empty")
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or row.get("split") != expected_split:
+            raise ValueError(
+                f"Row {index + 1} (id={row.get('id') if isinstance(row, dict) else 'invalid'}): "
+                f"expected split '{expected_split}', got '{row.get('split') if isinstance(row, dict) else None}'"
+            )
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing tool-loop manifest: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("owner") != "environment-action-selector" or manifest.get("specialist") != "tool-loop":
+        raise ValueError(f"Invalid tool-loop manifest provenance: {manifest_path}")
+    count_key = f"{expected_split}Count"
+    digest_key = f"{expected_split}Digest"
+    if manifest.get(count_key) != len(rows):
+        raise ValueError(
+            f"Tool-loop manifest {count_key} ({manifest.get(count_key)}) does not match dataset row count ({len(rows)})"
+        )
+    actual_digest = canonical_sha256(rows)
+    if manifest.get(digest_key) != actual_digest:
+        raise ValueError(
+            f"Tool-loop manifest {digest_key} mismatch: expected {manifest.get(digest_key)}, got {actual_digest}"
+        )
+    return manifest
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", required=True, help="Development trajectory JSONL")
+    parser.add_argument("--manifest", default=None, help="Optional tool-loop.manifest.json path (defaults next to --data)")
     parser.add_argument("--output", required=True, help="Output directory (adapter dir)")
     parser.add_argument("--base-model", default="unsloth/Qwen3.5-0.8B")
     parser.add_argument("--lora-rank", type=int, default=32)
@@ -138,10 +176,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     data_path = Path(args.data).resolve()
+    manifest_path = Path(args.manifest).resolve() if args.manifest else (data_path.parent / "tool-loop.manifest.json")
     output_dir = Path(args.output).resolve()
     rows = [json.loads(line) for line in data_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    if not rows:
-        raise ValueError("Trajectory dataset is empty")
+    verify_split_and_manifest(rows, "development", manifest_path)
 
     offline = os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}
     import unsloth  # noqa: F401
@@ -198,6 +236,7 @@ def main() -> None:
         full_finetuning=False,
         use_gradient_checkpointing="unsloth",
         text_only=True,
+        local_files_only=offline,
     )
     model = FastModel.get_peft_model(
         model,

@@ -47,6 +47,7 @@ test('canvas connect, reconnect and deletion publish once and preserve pre-chang
   const state = vm.createContext({
     nodes: ['a', 'b', 'c'].map(id => ({ id, data: { schema: { inputs: [{ name: 'in' }], outputs: [{ name: 'out' }] } }, position: { x: 0, y: 0 } })),
     edges: [], history: emptyGraphHistory(), viewport: { x: 0, y: 0, zoom: 1 },
+    graphVersion: '1.0', graphCognitiveMode: undefined, hasLoadedGraph: false,
     graphName: 'Fixture', graphDescription: '', scheduler: {}, cognitiveMode: undefined,
     clipboard: null, lastHistoryKey: '', lastHistoryAt: 0,
     onHistoryChange() {}, onGraphChange: (graph: unknown) => published.push(structuredClone(graph)),

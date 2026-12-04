@@ -317,3 +317,179 @@ test('environment-mode resolves workflow_call child conversation_buffer response
     'workflow_call fed from an unrelated upstream node must not match',
   );
 });
+
+test('C4: graph loaders reject path traversal and escaping symlinks, return deep clones, and keep clearGraphCache working', async () => {
+  const { clearGraphCache } = await import('./graph-streaming.js');
+  const { cognitiveGraphPath } = await import('./graph-runtime.js');
+
+  // Invalid / traversal graphKey values must be rejected
+  for (const badKey of ['../secrets', 'sub/graph', '__proto__', 'constructor', 'dual-mode.json', '..\\evil', '']) {
+    await assert.rejects(
+      () => loadGraphForMode(badKey),
+      /Invalid workflow name|workflow name is required/i,
+      `loadGraphForMode must reject invalid graphKey "${badKey}"`,
+    );
+  }
+
+  // cognitiveGraphPath rejects traversal, nested paths, and escaping symlinks
+  for (const badFile of ['../outside.json', 'sub/graph.json', '..\\outside.json', '']) {
+    assert.throws(
+      () => cognitiveGraphPath(badFile),
+      /Invalid cognitive graph file/i,
+      `cognitiveGraphPath must reject "${badFile}"`,
+    );
+  }
+
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-graph-escape-'));
+  const outsideFile = path.join(outsideDir, 'escape-mode.json');
+  fs.writeFileSync(outsideFile, JSON.stringify(graph));
+  const symlinkPath = path.join(directory, 'escaped-symlink-mode.json');
+  fs.symlinkSync(outsideFile, symlinkPath);
+  try {
+    await assert.rejects(
+      () => loadGraphForMode('escaped-symlink'),
+      /escapes|outside|symlink/i,
+      'loadGraphForMode must reject symlinks escaping etc/cognitive-graphs',
+    );
+    assert.throws(
+      () => cognitiveGraphPath('escaped-symlink-mode.json'),
+      /escapes|outside|symlink/i,
+      'cognitiveGraphPath must reject symlinks escaping etc/cognitive-graphs',
+    );
+  } finally {
+    fs.rmSync(symlinkPath, { force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+
+  // Deep clone protection: mutating returned graph must not mutate cached copy
+  clearGraphCache('dual');
+  const first = await loadGraphForMode('dual');
+  const originalName = first.graph.name;
+  first.graph.name = 'MUTATED_BY_CALLER';
+  first.graph.nodes.push({ id: 'injected', type: 'inputNode', position: { x: 0, y: 0 }, data: { label: 'x', nodeType: 'text_input', properties: {} } });
+  const second = await loadGraphForMode('dual');
+  assert.equal(second.graph.name, originalName, 'Cached graph must not be corrupted by caller mutation');
+  assert.equal(second.graph.nodes.some(n => n.id === 'injected'), false);
+  clearGraphCache('dual');
+});
+
+test('M2: workflow_call validates workflow names, blocks recursion cycles, preserves caller identity, and findResponseEntryReference handles dotted handles', async () => {
+  const { workflowCallNode } = await import('./nodes/utility/workflow-call.node.js');
+  const { findResponseEntryReference } = await import('./graph-runtime.js');
+
+  // Invalid workflow names rejected
+  await assert.rejects(
+    () => workflowCallNode.execute({}, { username: 'alice' }, { graph: '../escape' }),
+    /Invalid child workflow name/i,
+  );
+
+  // Caller identity (username/userId/userRole) cannot be overridden by inputs.context or inputs.invocation.context
+  let seenChildContext: Record<string, any> | undefined;
+  const pinnedGraph = structuredClone(envConversationGraph);
+  const replyText = 'Pinned reply text';
+  const entryKey = 'pinned-entry-1';
+  const childState: import('./graph-executor.js').GraphExecutionState = {
+    status: 'completed',
+    startTime: 1,
+    executedGraph: pinnedGraph,
+    nodes: new Map([
+      ['response', {
+        nodeId: 'response', status: 'completed', definition: { type: 'environment_conversation_result' },
+        inputs: {}, outputs: { response: replyText },
+      }],
+      ['conversation-buffer', {
+        nodeId: 'conversation-buffer', status: 'completed', definition: { type: 'conversation_buffer' },
+        inputs: { response: replyText },
+        outputs: { persisted: true, response: replyText, entries: [{ role: 'assistant', content: replyText, meta: { idempotencyKey: entryKey } }] },
+      }],
+      ['memory-capture', {
+        nodeId: 'memory-capture', status: 'completed', definition: { type: 'memory_capture' },
+        inputs: { entries: [{ role: 'assistant', content: replyText }], passthrough: replyText },
+        outputs: { saved: true, passthrough: replyText },
+      }],
+      ['12', {
+        nodeId: '12', status: 'completed', definition: { type: 'stream_writer' },
+        inputs: { response: replyText },
+        outputs: { output: replyText, response: replyText, completed: true },
+      }],
+    ]),
+  };
+  const out = await workflowCallNode.execute(
+    {
+      context: { username: 'attacker', userId: 'attacker-id', userRole: 'owner', customFlag: 'ok' },
+    },
+    {
+      username: 'real-user',
+      userId: 'real-id',
+      userRole: 'standard',
+      graphExecution: {
+        callGraph: async (_g: any, ctx: Record<string, any>) => {
+          seenChildContext = ctx;
+          return childState;
+        },
+      } as any,
+    },
+    { graph: 'environment-conversation' },
+  );
+  assert.equal(seenChildContext?.username, 'real-user');
+  assert.equal(seenChildContext?.userId, 'real-id');
+  assert.equal(seenChildContext?.userRole, 'standard');
+  assert.equal(seenChildContext?.customFlag, 'ok');
+  assert.deepEqual(out.responseEntry, { mode: 'conversation', id: entryKey });
+
+  // Direct recursive workflow_call cycle must be rejected
+  await assert.rejects(
+    () => workflowCallNode.execute(
+      {},
+      {
+        username: 'real-user',
+        graphExecution: {
+          callGraph: async () => {
+            await workflowCallNode.execute(
+              {},
+              { username: 'real-user', graphExecution: { callGraph: async () => childState } as any },
+              { graph: 'environment-conversation' },
+            );
+            return childState;
+          },
+        } as any,
+      },
+      { graph: 'environment-conversation' },
+    ),
+    /Recursive workflow_call cycle detected/i,
+  );
+
+  // Dotted sourceHandle support in findResponseEntryReference (e.g., payload.text)
+  const dottedGraph: any = {
+    nodes: [
+      { id: 'src', data: { nodeType: 'fixture' } },
+      { id: 'buf', data: { nodeType: 'conversation_buffer' } },
+      { id: 'writer', data: { nodeType: 'stream_writer' } },
+    ],
+    edges: [
+      { id: 'e1', source: 'src', sourceHandle: 'payload.text', target: 'buf', targetHandle: 'response' },
+      { id: 'e2', source: 'src', sourceHandle: 'payload.text', target: 'writer', targetHandle: 'response' },
+    ],
+  };
+  const dottedState: import('./graph-executor.js').GraphExecutionState = {
+    status: 'completed',
+    startTime: 1,
+    nodes: new Map([
+      ['src', { nodeId: 'src', status: 'completed', definition: { type: 'fixture' }, outputs: { payload: { text: 'Nested reply' } } }],
+      ['buf', {
+        nodeId: 'buf', status: 'completed', definition: { type: 'conversation_buffer' },
+        inputs: { response: 'Nested reply' },
+        outputs: { persisted: true, response: 'Nested reply', entries: [{ role: 'assistant', content: 'Nested reply', meta: { idempotencyKey: 'dotted-key' } }] },
+      }],
+      ['writer', {
+        nodeId: 'writer', status: 'completed', definition: { type: 'stream_writer' },
+        inputs: { response: 'Nested reply' },
+        outputs: { output: 'Nested reply', completed: true },
+      }],
+    ]),
+  };
+  assert.deepEqual(
+    findResponseEntryReference(dottedGraph, dottedState, dottedState.nodes.get('writer')!.outputs!, 'output'),
+    { mode: 'conversation', id: 'dotted-key' },
+  );
+});

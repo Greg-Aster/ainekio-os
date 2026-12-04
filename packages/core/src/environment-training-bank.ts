@@ -6,7 +6,7 @@ import { executionDefinition } from './durable-execution/graph-contract.js'
 import type { ExecutionStore } from './durable-execution/store.js'
 import { openExecutionStore } from './durable-execution/storage.js'
 import type { NodeExecutionState } from './graph-executor.js'
-import { getProfilePaths } from './path-builder.js'
+import { acquireLock, assertProfileMemoryAvailable } from './locks.js'
 import { renderPromptTemplate } from './nodes/prompt-template.js'
 import {
   parseEnvironmentIntentRouting,
@@ -15,8 +15,14 @@ import {
   SLIM_TRIAGE_USER_PROMPT_TEMPLATE,
 } from './nodes/llm/orchestrator-llm.node.js'
 import { isPlanningDelegation, validateEnvironmentSelectorOutput } from './environment-interface/task-selection.js'
-import { EXECUTION_OBSERVATION_ENCODING, executionEventContext, executionPayloadContext } from './nodes/utility/execution-context.node.js'
-import { readFileSync as readProfileFile, resolvePath, writeFileSync as writeProfileFile } from './storage-client.js'
+import { EXECUTION_OBSERVATION_ENCODING, executionEventContext, executionPayloadContext } from './durable-execution/execution-context-helpers.js'
+import {
+  readFileSync as readProfileFile,
+  resolvePath,
+  resolveProfileRoot,
+  storageClient,
+  writeFileSync as writeProfileFile,
+} from './storage-client.js'
 
 export type EnvironmentTrainingSpecialist = 'intent' | 'task'
 
@@ -58,7 +64,51 @@ export interface EnvironmentTrainingProposal {
 const BANK_FILE = 'environment-action-selector/rolling-bank.json'
 const REVIEWS_FILE = 'environment-action-selector/reviews.json'
 const CANDIDATE_DIRECTORY = 'environment-action-selector/candidates'
+
+function isWithinRoot(target: string, root: string): boolean {
+  return target === root || target.startsWith(root + path.sep)
+}
+
+function bankLockName(username: string): string {
+  return `env-training-bank-${createHash('sha256').update(username).digest('hex')}`
+}
+
+function assertEnvironmentTrainingStorageAvailable(username: string): string {
+  const trimmed = typeof username === 'string' ? username.trim() : ''
+  if (!trimmed) throw new Error('Training storage requires a profile')
+  assertProfileMemoryAvailable(trimmed)
+  const status = storageClient.status(trimmed)
+  if (!status.available) {
+    throw new Error(status.error || 'Training storage is unavailable')
+  }
+  const root = resolveProfileRoot(trimmed)
+  if (!root.success || !root.profileRoot || root.usingFallback) {
+    throw new Error(root.error || 'Training storage is unavailable or in read-only fallback mode')
+  }
+  return root.profileRoot
+}
+
+function assertContainedPathIfExists(targetPath: string, profileRoot: string, expectedType: 'file' | 'dir', label: string): string | null {
+  let lstat: fs.Stats
+  try {
+    lstat = fs.lstatSync(targetPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+  if (lstat.isSymbolicLink() || (expectedType === 'file' ? !lstat.isFile() : !lstat.isDirectory())) {
+    throw new Error(`${label} escapes its profile directory`)
+  }
+  const realRoot = fs.realpathSync(profileRoot)
+  const realTarget = fs.realpathSync(targetPath)
+  if (!isWithinRoot(realTarget, realRoot) || realTarget === realRoot) {
+    throw new Error(`${label} escapes its profile directory`)
+  }
+  return realTarget
+}
+
 function proposalFile(bank: 'decision', candidateId: string): string {
+  if (bank !== 'decision') throw new Error('Invalid training decision bank')
   if (!/^[a-f0-9]{32}$/.test(candidateId)) throw new Error('Invalid training decision identity')
   return `environment-action-selector/proposals/${candidateId}.json`
 }
@@ -69,13 +119,20 @@ export function readEnvironmentTrainingProposal(username: string, bank: 'decisio
 
 export function saveEnvironmentTrainingProposal(username: string, bank: 'decision',
   proposal: Omit<EnvironmentTrainingProposal, 'createdAt'>): EnvironmentTrainingProposal {
-  const candidate = readEnvironmentTrainingBank(username).candidates.find(value => value.id === proposal.candidateId)
-  if (!candidate || candidate.sourceDigest !== proposal.sourceDigest) throw new Error('Training proposal source changed')
-  if (!proposal.reason.trim()) throw new Error('Training proposal requires a reason')
-  if (proposal.verdict === 'incorrect' && !proposal.correctedOutput?.trim()) throw new Error('Incorrect training proposal needs a corrected output')
-  const saved = { ...proposal, createdAt: new Date().toISOString() }
-  writeStored(username, proposalFile(bank, proposal.candidateId), saved)
-  return saved
+  assertEnvironmentTrainingStorageAvailable(username)
+  const file = proposalFile(bank, proposal.candidateId)
+  const lock = acquireLock(bankLockName(username), { exitOnSignal: false })
+  try {
+    const candidate = readEnvironmentTrainingBank(username).candidates.find(value => value.id === proposal.candidateId)
+    if (!candidate || candidate.sourceDigest !== proposal.sourceDigest) throw new Error('Training proposal source changed')
+    if (!proposal.reason.trim()) throw new Error('Training proposal requires a reason')
+    if (proposal.verdict === 'incorrect' && !proposal.correctedOutput?.trim()) throw new Error('Incorrect training proposal needs a corrected output')
+    const saved = { ...proposal, createdAt: new Date().toISOString() }
+    writeStored(username, file, saved)
+    return saved
+  } finally {
+    lock.release()
+  }
 }
 
 /** Evidence stays attached to its recorded execution and action identity. */
@@ -131,6 +188,7 @@ export function readEnvironmentTrainingEvidence(store: ExecutionStore, execution
 
 export function readEnvironmentTrainingEvidenceForProfile(username: string, executionId: string,
   candidates: EnvironmentTrainingCandidate[] = []) {
+  assertEnvironmentTrainingStorageAvailable(username)
   const store = openExecutionStore(username)
   try {
     if (store.get(executionId).username !== username) throw new Error('Execution belongs to another profile')
@@ -147,61 +205,69 @@ function trainingFile(username: string, relativePath: string) {
 }
 
 function readStored<T>(username: string, relativePath: string, empty: T): T {
+  const profileRoot = assertEnvironmentTrainingStorageAvailable(username)
   const request = trainingFile(username, relativePath)
   const resolved = resolvePath(request)
-  if (!resolved.success || !resolved.path) throw new Error(resolved.error || 'Training storage is unavailable')
-  if (!fs.existsSync(resolved.path) && !fs.existsSync(`${resolved.path}.enc`)) return empty
+  if (!resolved.success || !resolved.path || resolved.usingFallback) {
+    throw new Error(resolved.error || 'Training storage is unavailable')
+  }
+  assertContainedPathIfExists(resolved.path, profileRoot, 'file', `Training file ${relativePath}`)
+  assertContainedPathIfExists(`${resolved.path}.enc`, profileRoot, 'file', `Training file ${relativePath}`)
   const result = readProfileFile({ ...request, encoding: 'utf8' })
-  if (!result.success || typeof result.data !== 'string') throw new Error(result.error || 'Cannot read training data')
+  if (!result.success) {
+    if (result.error?.startsWith('File not found:')) return empty
+    throw new Error(result.error || 'Cannot read training data')
+  }
+  if (typeof result.data !== 'string') throw new Error('Cannot read training data')
   return JSON.parse(result.data) as T
 }
 
 function writeStored(username: string, relativePath: string, value: unknown): void {
-  const result = writeProfileFile({ ...trainingFile(username, relativePath), data: JSON.stringify(value) })
+  const profileRoot = assertEnvironmentTrainingStorageAvailable(username)
+  const request = trainingFile(username, relativePath)
+  const resolved = resolvePath(request)
+  if (!resolved.success || !resolved.path || resolved.usingFallback) {
+    throw new Error(resolved.error || 'Training storage is unavailable')
+  }
+  assertContainedPathIfExists(resolved.path, profileRoot, 'file', `Training file ${relativePath}`)
+  assertContainedPathIfExists(`${resolved.path}.enc`, profileRoot, 'file', `Training file ${relativePath}`)
+  const result = writeProfileFile({
+    ...request,
+    data: JSON.stringify(value),
+    encoding: 'utf8',
+    mode: 0o600,
+  })
   if (!result.success) throw new Error(result.error || 'Cannot save training data')
 }
 
 export function readEnvironmentTrainingBank(username: string): CandidateBank {
+  const profileRoot = assertEnvironmentTrainingStorageAvailable(username)
   const bank = readStored<CandidateBank>(username, BANK_FILE, { version: 1, candidates: [] })
   if (bank.version !== 1 || !Array.isArray(bank.candidates)) throw new Error('Invalid environment training bank')
   const directory = resolvePath(trainingFile(username, CANDIDATE_DIRECTORY))
-  if (!directory.success || !directory.path) throw new Error(directory.error || 'Training storage is unavailable')
+  if (!directory.success || !directory.path || directory.usingFallback) {
+    throw new Error(directory.error || 'Training storage is unavailable')
+  }
   const candidates = new Map(bank.candidates.map(candidate => [candidate.id, candidate]))
-  if (fs.existsSync(directory.path)) {
-    for (const filename of fs.readdirSync(directory.path)) {
-      if (!/^[a-f0-9]{32}\.json(?:\.enc)?$/.test(filename)) continue
-      const id = filename.slice(0, 32)
+  const realDirectory = assertContainedPathIfExists(directory.path, profileRoot, 'dir', 'Training candidate directory')
+  if (realDirectory) {
+    for (const entry of fs.readdirSync(realDirectory, { withFileTypes: true })) {
+      if (!/^[a-f0-9]{32}\.json(?:\.enc)?$/.test(entry.name)) continue
+      if (entry.isSymbolicLink() || !entry.isFile()) {
+        throw new Error(`Training candidate ${entry.name} escapes its profile directory`)
+      }
+      const entryPath = path.join(realDirectory, entry.name)
+      const realEntry = fs.realpathSync(entryPath)
+      if (path.dirname(realEntry) !== realDirectory) {
+        throw new Error(`Training candidate ${entry.name} escapes its profile directory`)
+      }
+      const id = entry.name.slice(0, 32)
       const candidate = readStored<EnvironmentTrainingCandidate | null>(username, `${CANDIDATE_DIRECTORY}/${id}.json`, null)
       if (!candidate || candidate.id !== id) throw new Error(`Invalid saved training decision ${id}`)
       candidates.set(id, candidate)
     }
   }
   return { version: 1, candidates: [...candidates.values()].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt) || a.id.localeCompare(b.id)) }
-}
-
-/** A graph save node persists one exact LLM output and the messages used to produce it. */
-export function recordEnvironmentTrainingOutput(input: {
-  username: string; executionId: string; occurrenceId: string; nodeId: string;
-  graphHash: string; specialist: EnvironmentTrainingSpecialist;
-  messages: unknown; observedOutput: string;
-}): EnvironmentTrainingCandidate {
-  const messages = textMessages(input.messages)
-  if (!messages || !input.observedOutput.trim()) throw new Error('Training output needs exact model messages and response')
-  const sourceDigest = digest([input.graphHash, messages, input.observedOutput])
-  const id = digest([input.username, input.executionId, input.occurrenceId, input.nodeId, sourceDigest]).slice(0, 32)
-  const relativePath = `${CANDIDATE_DIRECTORY}/${id}.json`
-  const existing = readStored<EnvironmentTrainingCandidate | null>(input.username, relativePath, null)
-  if (existing) {
-    if (existing.sourceDigest !== sourceDigest) throw new Error('Saved training decision identity changed')
-    return existing
-  }
-  const candidate: EnvironmentTrainingCandidate = {
-    id, sourceDigest, specialist: input.specialist, executionId: input.executionId,
-    checkpointNamespace: input.occurrenceId, nodeId: input.nodeId, graphHash: input.graphHash,
-    recordedAt: new Date().toISOString(), ...messages, observedOutput: input.observedOutput,
-  }
-  writeStored(input.username, relativePath, candidate)
-  return candidate
 }
 
 export function readEnvironmentTrainingReviews(username: string): ReviewBank {
@@ -228,26 +294,30 @@ function candidateFromNode(
   if (node.data.nodeType === 'orchestrator_llm'
     && (node.data.properties?.outputContract === 'environment-request' || node.data.properties?.outputContract === 'slim_triage')) {
     specialist = 'intent'
-    const message = state.inputs.message
     observedOutput = state.outputs.raw
-    if (typeof message !== 'string' || typeof observedOutput !== 'string') return null
-    const properties = node.data.properties
-    const systemPrompt = typeof properties.systemPrompt === 'string' && properties.systemPrompt.trim()
-      ? properties.systemPrompt
-      : (properties.outputContract === 'slim_triage' ? SLIM_TRIAGE_SYSTEM_HEADER : '')
-    const userPromptTemplate = typeof properties.userPromptTemplate === 'string' && properties.userPromptTemplate.trim()
-      ? properties.userPromptTemplate
-      : (properties.outputContract === 'slim_triage' ? SLIM_TRIAGE_USER_PROMPT_TEMPLATE : '')
-    if (!systemPrompt || !userPromptTemplate) return null
-    const values = { userMessage: message, executionSection: '', feedbackSection: '', recentMessages: '', recentConversationSection: '' }
-    messages = {
-      system: renderPromptTemplate(systemPrompt, values),
-      user: renderPromptTemplate(userPromptTemplate, values),
+    if (typeof observedOutput !== 'string') return null
+    messages = textMessages(state.outputs.modelMessages)
+    if (!messages) {
+      const message = state.inputs.message
+      if (typeof message !== 'string') return null
+      const properties = node.data.properties
+      const systemPrompt = typeof properties.systemPrompt === 'string' && properties.systemPrompt.trim()
+        ? properties.systemPrompt
+        : (properties.outputContract === 'slim_triage' ? SLIM_TRIAGE_SYSTEM_HEADER : '')
+      const userPromptTemplate = typeof properties.userPromptTemplate === 'string' && properties.userPromptTemplate.trim()
+        ? properties.userPromptTemplate
+        : (properties.outputContract === 'slim_triage' ? SLIM_TRIAGE_USER_PROMPT_TEMPLATE : '')
+      if (!systemPrompt || !userPromptTemplate) return null
+      const values = { userMessage: message, executionSection: '', feedbackSection: '', recentMessages: '', recentConversationSection: '' }
+      messages = {
+        system: renderPromptTemplate(systemPrompt, values),
+        user: renderPromptTemplate(userPromptTemplate, values),
+      }
     }
   } else if (node.data.nodeType === 'model_router' && node.data.properties?.role === 'environmentActionSelector') {
     specialist = 'task'
     if (state.outputs.precomputed === true) return null
-    messages = textMessages(state.inputs.messages)
+    messages = textMessages(state.outputs.modelMessages) ?? textMessages(state.inputs.messages)
     observedOutput = state.outputs.response
     if (!messages || typeof observedOutput !== 'string') return null
   } else return null
@@ -317,39 +387,52 @@ export async function collectEnvironmentTrainingCandidates(
 }
 
 export async function refreshEnvironmentTrainingBank(store: ExecutionStore, username: string, graph: SvelteFlowGraph) {
+  assertEnvironmentTrainingStorageAvailable(username)
   const found = await collectEnvironmentTrainingCandidates(store, username, graph)
-  const existing = readEnvironmentTrainingBank(username)
-  const reviewed = new Set(readEnvironmentTrainingReviews(username).reviews.map(review => review.candidateId))
-  const key = (candidate: EnvironmentTrainingCandidate) => JSON.stringify([
-    candidate.executionId, candidate.nodeId, candidate.sourceDigest,
-  ])
-  const merged = new Map<string, EnvironmentTrainingCandidate>()
-  for (const candidate of existing.candidates) {
-    const prior = merged.get(key(candidate))
-    if (!prior || reviewed.has(candidate.id) && !reviewed.has(prior.id)) merged.set(key(candidate), candidate)
+  const lock = acquireLock(bankLockName(username), { exitOnSignal: false })
+  try {
+    const existing = readEnvironmentTrainingBank(username)
+    const reviewed = new Set(readEnvironmentTrainingReviews(username).reviews.map(review => review.candidateId))
+    const key = (candidate: EnvironmentTrainingCandidate) => JSON.stringify([
+      candidate.executionId, candidate.checkpointNamespace, candidate.nodeId, candidate.sourceDigest,
+    ])
+    const merged = new Map<string, EnvironmentTrainingCandidate>()
+    for (const candidate of existing.candidates) {
+      const prior = merged.get(key(candidate))
+      if (!prior || reviewed.has(candidate.id) && !reviewed.has(prior.id)) merged.set(key(candidate), candidate)
+    }
+    const previousCount = merged.size
+    for (const candidate of found.candidates) {
+      if (!merged.has(key(candidate))) merged.set(key(candidate), candidate)
+    }
+    const candidates = [...merged.values()].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt) || a.id.localeCompare(b.id))
+    writeStored(username, BANK_FILE, { version: 1, candidates })
+    return { total: candidates.length, added: candidates.length - previousCount,
+      matchingExecutions: found.matchingExecutions, skippedVersions: found.skippedVersions }
+  } finally {
+    lock.release()
   }
-  const previousCount = merged.size
-  for (const candidate of found.candidates) {
-    if (!merged.has(key(candidate))) merged.set(key(candidate), candidate)
-  }
-  const candidates = [...merged.values()].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt) || a.id.localeCompare(b.id))
-  writeStored(username, BANK_FILE, { version: 1, candidates })
-  return { total: candidates.length, added: candidates.length - previousCount,
-    matchingExecutions: found.matchingExecutions, skippedVersions: found.skippedVersions }
 }
 
 export function reviewEnvironmentTrainingCandidate(username: string, review: Omit<EnvironmentTrainingReview, 'sourceDigest' | 'reviewedAt'>) {
-  const candidate = readEnvironmentTrainingBank(username).candidates.find(value => value.id === review.candidateId)
-  if (!candidate) throw new Error('Training candidate does not exist')
-  if (!review.reason.trim()) throw new Error('Training review requires a reason')
-  if (review.decision === 'correct' && !review.correctedOutput?.trim()) throw new Error('Corrected training output is required')
-  const reviews = readEnvironmentTrainingReviews(username).reviews.filter(value => value.candidateId !== candidate.id)
-  reviews.push({ ...review, sourceDigest: candidate.sourceDigest, reviewedAt: new Date().toISOString() })
-  writeStored(username, REVIEWS_FILE, { version: 1, reviews })
+  assertEnvironmentTrainingStorageAvailable(username)
+  const lock = acquireLock(bankLockName(username), { exitOnSignal: false })
+  try {
+    const candidate = readEnvironmentTrainingBank(username).candidates.find(value => value.id === review.candidateId)
+    if (!candidate) throw new Error('Training candidate does not exist')
+    if (!review.reason.trim()) throw new Error('Training review requires a reason')
+    if (review.decision === 'correct' && !review.correctedOutput?.trim()) throw new Error('Corrected training output is required')
+    const reviews = readEnvironmentTrainingReviews(username).reviews.filter(value => value.candidateId !== candidate.id)
+    reviews.push({ ...review, sourceDigest: candidate.sourceDigest, reviewedAt: new Date().toISOString() })
+    writeStored(username, REVIEWS_FILE, { version: 1, reviews })
+  } finally {
+    lock.release()
+  }
 }
 
 /** Freeze only owner-reviewed targets. Existing synthetic evaluation remains independent. */
 export function exportReviewedEnvironmentTraining(username: string): { directory: string; counts: Record<EnvironmentTrainingSpecialist, number> } {
+  const profileRoot = assertEnvironmentTrainingStorageAvailable(username)
   const candidates = readEnvironmentTrainingBank(username).candidates
   const reviews = new Map(readEnvironmentTrainingReviews(username).reviews.map(review => [review.candidateId, review]))
   const records: Record<EnvironmentTrainingSpecialist, string[]> = { intent: [], task: [] }
@@ -379,13 +462,34 @@ export function exportReviewedEnvironmentTraining(username: string): { directory
         reviewedAt: review.reviewedAt, reviewDecision: review.decision },
     }))
   }
-  const directory = path.join(getProfilePaths(username).out, 'environment-action-selector', 'reviewed')
+  const resolved = resolvePath({
+    username,
+    category: 'output',
+    subcategory: 'environment-action-selector/reviewed',
+  })
+  if (!resolved.success || !resolved.path || resolved.usingFallback) {
+    throw new Error(resolved.error || 'Training export storage is unavailable')
+  }
+  const directory = resolved.path
+  assertContainedPathIfExists(directory, profileRoot, 'dir', 'Training export directory')
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
+  fs.chmodSync(directory, 0o700)
+  const realDirectory = assertContainedPathIfExists(directory, profileRoot, 'dir', 'Training export directory')!
   for (const specialist of ['intent', 'task'] as const) {
-    const target = path.join(directory, `${specialist}.jsonl`)
-    const temporary = `${target}.tmp.${process.pid}`
-    fs.writeFileSync(temporary, records[specialist].join('\n') + (records[specialist].length ? '\n' : ''), { mode: 0o600 })
-    fs.renameSync(temporary, target)
+    assertContainedPathIfExists(path.join(realDirectory, `${specialist}.jsonl`), profileRoot, 'file', `Reviewed ${specialist} export`)
+    assertContainedPathIfExists(path.join(realDirectory, `${specialist}.jsonl.enc`), profileRoot, 'file', `Reviewed ${specialist} export`)
+    const writeResult = writeProfileFile({
+      username,
+      category: 'output',
+      subcategory: 'environment-action-selector/reviewed',
+      relativePath: `${specialist}.jsonl`,
+      data: records[specialist].join('\n') + (records[specialist].length ? '\n' : ''),
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+    if (!writeResult.success) {
+      throw new Error(writeResult.error || `Cannot export reviewed ${specialist} training data`)
+    }
   }
   return { directory, counts: { intent: records.intent.length, task: records.task.length } }
 }

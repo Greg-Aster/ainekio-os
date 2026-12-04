@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { get } from 'svelte/store';
+  import { get, readable, type Readable } from 'svelte/store';
   import {
     activeView,
     statusStore,
@@ -10,9 +10,29 @@
     rightSidebarOpen,
     rightSidebarTab,
   } from '../stores/navigation';
-  import { currentMode, isOwner } from '../stores/security-policy';
-  import { apiFetch } from '../lib/client/api-config';
+  import { canWriteMemory, currentMode, isOwner } from '../stores/security-policy';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
   import SyncStatus from './SyncStatus.svelte';
+
+  function optionalStore<T>(store: Readable<T> | undefined, fallback: T): Readable<T> {
+    return store ?? (typeof readable === 'function' ? readable(fallback) : { subscribe: (run) => { run(fallback); return () => {}; } });
+  }
+
+  const safeCanWriteMemory = optionalStore(typeof canWriteMemory !== 'undefined' ? canWriteMemory : undefined, false);
+
+  function canModifyPersona(): boolean {
+    if (typeof $safeCanWriteMemory !== 'undefined') return Boolean($safeCanWriteMemory);
+    if (typeof canWriteMemory !== 'undefined' && canWriteMemory && typeof canWriteMemory.subscribe === 'function') {
+      return Boolean(get(canWriteMemory));
+    }
+    return true;
+  }
+
+  function readJson<T = any>(response: Response): Promise<T | null> {
+    return typeof readJsonSafe === 'function'
+      ? readJsonSafe<T>(response)
+      : response.json().catch(() => null);
+  }
 
   function selectView(viewId: string) {
     activeView.set(viewId);
@@ -37,6 +57,7 @@
   let personaFacetTooltip = '';
   let personaFacetError: string | null = null;
   let personaFacetWriteError = '';
+  let cyclingFacet = false;
 
   $: personaFacetTooltip = (() => {
     if (personaFacetError) {
@@ -49,7 +70,7 @@
         : info?.name || activeFacet || 'default';
 
     const lines = [
-      'Click to cycle persona facet',
+      $safeCanWriteMemory ? 'Click to cycle persona facet' : 'Persona facet (read-only)',
       '',
       `Current: ${currentLabel}`,
     ];
@@ -99,8 +120,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ level }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to set trust level');
+      const data = await readJson<{ ok?: boolean; error?: string }>(res);
+      if (!res.ok || !data?.ok) throw new Error(data?.error || `Failed to set trust level (${res.status})`);
       statusRefreshTrigger.update(n => n + 1);
     } catch (e) {
       alert((e as Error).message);
@@ -108,6 +129,7 @@
   }
 
   async function cycleTrustLevel() {
+    if (!$isOwner) return;
     if ($currentMode === 'emulation') {
       alert('Trust level is locked to "observe" in emulation mode for safety.');
       return;
@@ -160,10 +182,10 @@
     const current = facetRead = new AbortController();
     try {
       const response = await apiFetch('/api/persona-facet', { signal: current.signal });
-      const data = await response.json();
+      const data = await readJson<{ activeFacet?: string; facets?: Record<string, any>; error?: string }>(response);
       if (current.signal.aborted) return;
-      if (!response.ok || data.error) {
-        throw new Error(data.error || `Failed to load persona facets (HTTP ${response.status})`);
+      if (!response.ok || !data || data.error) {
+        throw new Error(data?.error || `Failed to load persona facets (HTTP ${response.status})`);
       }
       if (typeof data.activeFacet !== 'string' || !data.facets || typeof data.facets !== 'object') {
         throw new Error('Persona facet response is incomplete');
@@ -181,7 +203,7 @@
   }
 
   async function cyclePersonaFacet() {
-    if (personaFacetError || !activeFacet) return;
+    if (!canModifyPersona() || cyclingFacet || personaFacetError || !activeFacet) return;
     const availableFacets = Object.keys(facets).filter(
       key => facets[key]?.enabled !== false
     );
@@ -195,6 +217,7 @@
     const nextIndex = (currentIndex + 1) % availableFacets.length;
     const nextFacet = availableFacets[nextIndex];
     personaFacetWriteError = '';
+    cyclingFacet = true;
     try {
       const response = await apiFetch('/api/persona-facet', {
         method: 'POST',
@@ -202,13 +225,17 @@
         body: JSON.stringify({ facet: nextFacet }),
       });
 
-      const result = await response.json();
+      const result = await readJson<{ success?: boolean; activeFacet?: string; error?: string }>(response);
 
-      if (!response.ok || !result.success) throw new Error(result.error || 'Failed to switch facet');
+      if (!response.ok || !result?.success || typeof result.activeFacet !== 'string') {
+        throw new Error(result?.error || `Failed to switch facet (${response.status})`);
+      }
       activeFacet = result.activeFacet;
       statusRefreshTrigger.update(n => n + 1);
     } catch (error) {
       personaFacetWriteError = (error as Error).message;
+    } finally {
+      cyclingFacet = false;
     }
   }
 
@@ -228,7 +255,7 @@
 <div class="flex flex-col h-full p-4 gap-4">
   <!-- Menu Items -->
   <nav class="menu">
-    {#each navigationItems.filter(item => item.id !== 'terminal' || $isOwner) as item}
+    {#each navigationItems.filter(item => (item.id !== 'terminal' && item.id !== 'training' && item.id !== 'agency') || $isOwner) as item}
       <button
         class="menu-item"
         class:active={$activeView === item.id}
@@ -266,8 +293,11 @@
           <span class="status-label">Trust:</span>
           <span class="status-value">
             <button
-              class="trust-badge clickable trust-level-{yoloMode ? 'yolo' : (identity.trustLevel || 'observe')}"
-              title="Click to cycle trust level: {identity.trustLevel || 'observe'}{yoloMode ? ' + YOLO' : ''}\nProgression: observe → suggest → supervised_auto → bounded_auto → adaptive_auto → YOLO"
+              class="trust-badge {$isOwner ? 'clickable' : ''} trust-level-{yoloMode ? 'yolo' : (identity.trustLevel || 'observe')}"
+              title={$isOwner
+                ? `Click to cycle trust level: ${identity.trustLevel || 'observe'}${yoloMode ? ' + YOLO' : ''}\nProgression: observe → suggest → supervised_auto → bounded_auto → adaptive_auto → YOLO`
+                : `Trust level: ${identity.trustLevel || 'observe'} (owner-only)`}
+              disabled={!$isOwner}
               on:click={cycleTrustLevel}
             >
               {#if yoloMode}
@@ -282,10 +312,10 @@
           <span class="status-label">Persona:</span>
           <span class="status-value">
             <button
-              class="persona-badge persona-facet-{activeFacet || 'error'} clickable"
+              class="persona-badge persona-facet-{activeFacet || 'error'} {$safeCanWriteMemory && !personaFacetError && activeFacet ? 'clickable' : ''}"
               title={personaFacetTooltip}
               on:click={cyclePersonaFacet}
-              disabled={Boolean(personaFacetError) || !activeFacet}
+              disabled={!$safeCanWriteMemory || cyclingFacet || Boolean(personaFacetError) || !activeFacet}
             >
               {personaFacetError
                 ? '⚠ error'

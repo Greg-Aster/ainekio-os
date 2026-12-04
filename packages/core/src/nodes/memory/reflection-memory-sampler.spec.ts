@@ -142,3 +142,36 @@ test('Reflection sampler fails immediately on locked encrypted records even with
   assert.equal(uuidOnly.ready, false)
   assert.match(uuidOnly.error, /No authenticated username/)
 })
+
+test('M7: Reflection sampler preserves full memory content without silent maxMemoryChars truncation', async t => {
+  const { username, episodic } = profile(t)
+  const tailMarker = 'TAIL_EVIDENCE_MUST_NOT_BE_TRUNCATED_987654321'
+  const longContent = `${'Long episodic reflection evidence. '.repeat(60)}${tailMarker}`
+  assert.ok(longContent.length > 2000)
+  fs.writeFileSync(path.join(episodic, '2026-08-29-b.json'), JSON.stringify(memory(
+    'evt-long-1',
+    longContent,
+    '2026-08-29T12:00:00.000Z',
+  )))
+  fs.writeFileSync(path.join(episodic, '2026-08-29-a.json'), JSON.stringify(memory(
+    'evt-long-2',
+    `Second full memory. ${tailMarker}`,
+    '2026-08-29T11:00:00.000Z',
+  )))
+
+  const sampled = await ReflectionMemorySamplerNode.execute({}, { username }, {
+    contentMode: 'user',
+    memoryCount: 2,
+    maxCandidateFiles: 10,
+    maxFileSizeBytes: 50_000,
+    recencyHalfLifeDays: 14,
+    associationBoost: 1.5,
+    maxMemoryChars: 200,
+  })
+  assert.equal(sampled.ready, true)
+  assert.equal(sampled.count, 2)
+  const longSampled = sampled.memories.find((m: { id: string }) => m.id === 'evt-long-1')
+  assert.ok(longSampled)
+  assert.ok(longSampled.text.includes(tailMarker), 'Sampled memories must retain full content without silent truncation')
+  assert.equal(longSampled.text, longContent, 'Exact long memory content must be preserved')
+})

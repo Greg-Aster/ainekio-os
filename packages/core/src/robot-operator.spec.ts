@@ -257,6 +257,7 @@ test('shared environment workflow retains autonomous intention routing while mid
 test('Robot Operator owns scheduling while Controller owns finite trigger work and retired workflows stay unregistered', () => {
   assert.equal(AGENT_CATALOG_DEFINITIONS['robot-autonomy-controller'].lifecycle, 'workflow')
   assert.equal(AGENT_CATALOG_DEFINITIONS['robot-autonomy-controller'].handler, 'workflow.robot-autonomy-controller')
+  assert.equal(AGENT_CATALOG_DEFINITIONS['robot-autonomy-controller'].usesLLM, false)
   for (const retired of ['robot-status', 'robot-goal-review', 'boredom-observer', 'boredom-movement', 'boredom-reflection']) {
     assert.equal(retired in AGENT_CATALOG_DEFINITIONS, false)
   }
@@ -286,7 +287,7 @@ test('Robot Operator owns scheduling while Controller owns finite trigger work a
       ['--manual-check'],
     )
     assert.equal(task.handler, `workflow.${child}`)
-    assert.equal(task.resource, 'local-llm')
+    assert.equal(task.resource, 'system')
     assert.equal(task.source, 'user')
     assert.equal(task.username, 'owner')
     assert.equal(task.cognitiveMode, 'environment')

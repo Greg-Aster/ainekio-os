@@ -6,12 +6,11 @@
  * gets stuck or needs expert help.
  *
  * Supported backends:
- * - claude-code: Anthropic's Claude Code CLI
- * - aider: Aider AI pair programming
- * - gemini-cli: Google Gemini CLI
- * - qwen-code: Qwen Code CLI
+ * - claude-code: Anthropic Claude Code CLI
+ * - codex: OpenAI Codex CLI
+ * - gemini: Google Gemini CLI
  *
- * Users can configure their preferred backend in tool-executor.json
+ * Users can configure their preferred backend in tool-executor.json / operator.json.
  */
 
 import { audit } from './audit.js';
@@ -108,7 +107,7 @@ export interface EscalationBackend {
    * Check if the backend is ready to execute
    * (e.g., session started, server running)
    */
-  isReady(): boolean;
+  isReady(): boolean | Promise<boolean>;
 
   /**
    * Start/initialize the backend
@@ -135,14 +134,6 @@ export interface EscalationBackend {
    * Whether this backend supports streaming output
    */
   readonly supportsStreaming: boolean;
-
-  /**
-   * Execute with streaming output (if supported)
-   */
-  executeStreaming?(
-    prompt: string,
-    options?: EscalationOptions
-  ): AsyncGenerator<string, EscalationResult, unknown>;
 }
 
 // ============================================================================
@@ -179,7 +170,7 @@ export function getBackend(id: string): EscalationBackend | undefined {
  * Get the active backend based on user configuration
  */
 export function getActiveBackend(username?: string): EscalationBackend | undefined {
-  const config = loadToolExecutorConfig(username);
+  const config = loadToolExecutorConfig();
 
   // Check escalation config first (new schema)
   const escalationConfig = config.escalation;
@@ -201,31 +192,6 @@ export function getActiveBackend(username?: string): EscalationBackend | undefin
  */
 export function listBackends(): EscalationBackend[] {
   return Array.from(backendRegistry.values());
-}
-
-/**
- * Get status of all backends
- */
-export async function getBackendStatuses(): Promise<
-  Array<{
-    id: string;
-    name: string;
-    available: boolean;
-    ready: boolean;
-    supportsStreaming: boolean;
-  }>
-> {
-  const statuses = [];
-  for (const backend of backendRegistry.values()) {
-    statuses.push({
-      id: backend.id,
-      name: backend.name,
-      available: await backend.isAvailable(),
-      ready: backend.isReady(),
-      supportsStreaming: backend.supportsStreaming,
-    });
-  }
-  return statuses;
 }
 
 // ============================================================================
@@ -275,7 +241,7 @@ export async function escalate(
   }
 
   // Start if not ready
-  if (!backend.isReady()) {
+  if (!(await backend.isReady())) {
     audit({
       level: 'info',
       category: 'action',
@@ -302,7 +268,6 @@ export async function escalate(
     details: {
       backendId: backend.id,
       promptLength: prompt.length,
-      promptPreview: prompt.substring(0, 100),
       sessionId: execOptions.sessionId,
     },
     actor: 'escalation-backend',
@@ -342,10 +307,11 @@ export async function warmEscalationBackend(
   await initializeBackends();
   const backend = getBackend(backendId);
   if (!backend) return false;
-  if (backend.isReady() && !backend.warmup) return true;
+  const ready = await backend.isReady();
+  if (ready && !backend.warmup) return true;
   const available = await backend.isAvailable();
   if (!available) return false;
-  if (!backend.isReady()) {
+  if (!ready) {
     audit({
       level: 'info',
       category: 'action',
@@ -369,24 +335,6 @@ export async function warmEscalationBackend(
   return true;
 }
 
-/**
- * Check if any escalation backend is available
- */
-export async function isEscalationAvailable(username?: string): Promise<boolean> {
-  const backend = getActiveBackend(username);
-  if (!backend) return false;
-  return backend.isAvailable();
-}
-
-/**
- * Check if the active escalation backend is ready
- */
-export function isEscalationReady(username?: string): boolean {
-  const backend = getActiveBackend(username);
-  if (!backend) return false;
-  return backend.isReady();
-}
-
 // ============================================================================
 // Re-export Backend IDs (from separate file to avoid circular deps)
 // ============================================================================
@@ -403,10 +351,17 @@ let backendsInitialization: Promise<void> | undefined;
 
 function initializeBackends(): Promise<void> {
   // Every caller waits for the complete registry, including concurrent requests.
-  return backendsInitialization ??= (async () => {
-    await import('./backends/claude-code-backend.js');
-    await import('./backends/codex-backend.js');
-  })();
+  // Clear cached promise on rejection so a transient load failure can recover.
+  if (!backendsInitialization) {
+    backendsInitialization = (async () => {
+      await import('./backends/claude-code-backend.js');
+      await import('./backends/codex-backend.js');
+    })().catch(error => {
+      backendsInitialization = undefined;
+      throw error;
+    });
+  }
+  return backendsInitialization;
 }
 
 // Immediately trigger initialization (fire-and-forget)

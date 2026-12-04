@@ -106,8 +106,7 @@ function shouldReportAction(path: string, method: string): boolean {
   if (!isMutatingMethod(method)) return false;
   return ![
     '/api/auth/',
-    '/api/persona_chat',
-    '/api/llm-proxy',
+    '/api/llm/chat',
     '/api/profile-sync/import',
     '/api/addons/install-stream',
   ].some(prefix => path.startsWith(prefix));
@@ -229,6 +228,19 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
       });
     }
     throw error;
+  }
+}
+
+/**
+ * Safely parse a JSON response body, returning null for empty bodies,
+ * invalid JSON, or non-JSON proxy error pages.
+ */
+export async function readJsonSafe<T = any>(response: Response): Promise<T | null> {
+  try {
+    const parsed = await response.json();
+    return parsed === undefined ? null : (parsed as T);
+  } catch {
+    return null;
   }
 }
 

@@ -25,6 +25,19 @@ const { loadBufferForUser } = await import('../../conversation-buffer.js')
 const { runDurableGraph } = await import('../../durable-execution/runtime.js')
 const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
 const { getProfilePaths } = await import('../../path-builder.js')
+const { defineNode, nodeExecutors, nodeRegistry } = await import('../index.js')
+
+const testAutonomyJsonParser = defineNode({
+  id: 'test_autonomy_json_parser',
+  name: 'Test JSON Parser',
+  category: 'utility',
+  description: 'Test-only JSON parser for autonomy intention fixtures',
+  inputs: [{ name: 'text', type: 'string' }],
+  outputs: [{ name: 'data', type: 'any' }],
+  async execute(inputs) { return { data: JSON.parse(String(inputs.text)) } },
+})
+nodeRegistry.set(testAutonomyJsonParser.id, testAutonomyJsonParser)
+nodeExecutors.set(testAutonomyJsonParser.id, testAutonomyJsonParser.execute)
 
 const observedAt = '2026-10-15T17:22:00.000Z'
 const decision = {
@@ -70,7 +83,7 @@ function controllerDispatchGraph(selected: boolean) {
   })) {
     graph.nodes.push(
       { id: field, type: 'genericNode', position: { x: 0, y: 0 }, data: { nodeType: 'text_input', properties: { message: JSON.stringify(value) } } },
-      { id: `${field}-json`, type: 'genericNode', position: { x: 0, y: 0 }, data: { nodeType: 'json_parser', properties: {} } },
+      { id: `${field}-json`, type: 'genericNode', position: { x: 0, y: 0 }, data: { nodeType: 'test_autonomy_json_parser', properties: {} } },
     )
     graph.edges.push(
       { id: `${field}-parse`, source: field, sourceHandle: 'text', target: `${field}-json`, targetHandle: 'text' },
@@ -81,6 +94,8 @@ function controllerDispatchGraph(selected: boolean) {
 }
 
 after(() => {
+  nodeRegistry.delete(testAutonomyJsonParser.id)
+  nodeExecutors.delete(testAutonomyJsonParser.id)
   eventBus.disconnect()
   fs.rmSync(root, { recursive: true, force: true })
 })
@@ -157,4 +172,126 @@ test('an empty controller dispatch produces neither an inner entry nor a memory'
     assert.equal(result.nodes.get('autonomy-intention-memory')?.outputs?.savedCount ?? 0, 0)
     assert.equal(loadBufferForUser(username, 'inner').messages.length, 0)
   })
+})
+
+test('live controller and autonomous environment.observation coordinator handlers enable Persona Memory writes without player text', async () => {
+  const { createUser } = await import('../../users.js')
+  const { UnifiedQueueManager } = await import('../../queue/unified-queue-manager.js')
+  const { ExecutionEngine } = await import('../../queue/execution-engine.js')
+
+  const user = createUser('autonomy-mem-owner', 'fixture-pass', 'owner')
+  fs.mkdirSync(path.join(root, 'etc/cognitive-graphs'), { recursive: true })
+  fs.copyFileSync(path.join(repo, 'etc/agents.json'), path.join(root, 'etc/agents.json'))
+  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'full' }))
+  fs.writeFileSync(path.join(root, 'etc/robot-operator.json'), JSON.stringify({
+    enabled: true,
+    environmentGraph: 'fixture-env-mem',
+  }))
+  fs.writeFileSync(
+    path.join(root, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'),
+    JSON.stringify(controllerDispatchGraph(true)),
+  )
+
+  const envSource = JSON.parse(fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/environment-conversation-mode.json'), 'utf8'))
+  const envKeep = new Set(['conversation-buffer', 'memory-capture'])
+  const envMemGraph = validateSvelteFlowGraph({
+    ...envSource,
+    name: 'Fixture Autonomous Environment Memory',
+    nodes: [
+      {
+        id: 'reply-text',
+        type: 'genericNode',
+        position: { x: 0, y: 0 },
+        data: {
+          nodeType: 'text_input',
+          properties: { message: 'I explored every direction around me and noticed the workbench!' },
+        },
+      },
+      ...envSource.nodes.filter((node: any) => envKeep.has(node.id)),
+    ],
+    edges: [
+      { id: 'e-reply', source: 'reply-text', sourceHandle: 'text', target: 'conversation-buffer', targetHandle: 'response' },
+      ...envSource.edges.filter((edge: any) => envKeep.has(edge.source) && envKeep.has(edge.target)),
+    ],
+  })
+  fs.writeFileSync(
+    path.join(root, 'etc/cognitive-graphs/fixture-env-mem-mode.json'),
+    JSON.stringify(envMemGraph),
+  )
+
+  const manager = new UnifiedQueueManager()
+  const engine = new ExecutionEngine({}, manager)
+  try {
+    // 1. `workflow.robot-autonomy-controller` persists controller intention to Persona Memory (`allowMemoryWrites: true`)
+    const ctrlWork = manager.enqueue({
+      type: 'generic',
+      handler: 'workflow.robot-autonomy-controller',
+      source: 'autonomy',
+      username: user.username,
+      input: { agentId: 'robot-autonomy-controller', cycleId: 'cyc-live-mem-1' },
+      maxAttempts: 1,
+    })
+
+    // 2. `environment.observation` with empty player text (`conversationInput === ''`) + `robotObserver`
+    //    persists autonomous spoken/final observations to Persona Memory (`allowMemoryWrites: true`)
+    const envTask = manager.enqueue({
+      type: 'environment_observation',
+      handler: 'environment.observation',
+      source: 'autonomy',
+      username: user.username,
+      input: {
+        graph: 'fixture-env-mem',
+        observation: { ...observation, text: [] },
+        observationCurrent: true,
+        robotOperatorContext: {
+          robotObserver: {
+            cycleId: 'cyc-live-mem-1:0',
+            step: 1,
+            triggerSource: 'autonomy',
+            graph: 'fixture-env-mem',
+            requestedBy: 'robot-autonomy-controller',
+          },
+        },
+      },
+      maxAttempts: 1,
+    })
+    engine.start()
+    const deadline = Date.now() + 8_000
+    while (Date.now() < deadline) {
+      const cState = manager.getTask(ctrlWork.id)?.state
+      const eState = manager.getTask(envTask.id)?.state
+      if (
+        (cState === 'completed' || cState === 'failed')
+        && (eState === 'completed' || eState === 'failed')
+      ) {
+        break
+      }
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    await engine.stop()
+
+    const settledCtrl = manager.getTask(ctrlWork.id)
+    assert.equal(settledCtrl?.state, 'completed', JSON.stringify(settledCtrl?.error))
+    const settledEnv = manager.getTask(envTask.id)
+    assert.equal(settledEnv?.state, 'completed', JSON.stringify(settledEnv?.error))
+
+    // Both the controller intention (`inner_dialogue`) and the autonomous observation (`conversation`) must exist on disk!
+    const episodicDir = getProfilePaths(user.username).episodic
+    const savedFiles: string[] = []
+    const walk = (dir: string) => {
+      if (!fs.existsSync(dir)) return
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.name.endsWith('.json')) savedFiles.push(full)
+      }
+    }
+    walk(episodicDir)
+    const savedTypes = savedFiles.map(file => JSON.parse(fs.readFileSync(file, 'utf8')).type)
+    assert.ok(savedTypes.includes('inner_dialogue'), `expected controller intention memory on disk, got ${JSON.stringify(savedTypes)}`)
+    assert.ok(savedTypes.includes('conversation'), `expected autonomous observation memory on disk, got ${JSON.stringify(savedTypes)}`)
+  } finally {
+    await engine.stop()
+    engine.dispose()
+  }
 })

@@ -37,6 +37,36 @@ import type { CheckpointTransition, DispatchIntent } from './durable-execution/t
 
 const log = createLogger('graph-pipeline');
 
+const TRACE_MAX_BYTES = 2 * 1024 * 1024;
+
+function formatThrownError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function normalizeThrownError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error), { cause: error });
+}
+
+function sanitizeTraceError(error: unknown): string | undefined {
+  if (error === undefined || error === null) return undefined;
+  const name = error instanceof Error && error.name ? error.name : '';
+  const code = typeof (error as { code?: unknown })?.code === 'string'
+    ? String((error as { code: string }).code)
+    : '';
+  const rawMessage = formatThrownError(error).replace(/[\r\n]+/g, ' ').trim();
+  // Redact absolute filesystem/profile paths so user-private paths and payloads do not leak into global traces.
+  const redacted = rawMessage
+    .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, '[redacted-path]')
+    .replace(/[A-Za-z]:\\(?:[^\\\s"']+[\\/]?)+/g, '[redacted-path]')
+    .replace(/\{[\s\S]*\}/g, '[redacted-object]')
+    .trim();
+  const prefix = [name && name !== 'Error' ? name : '', code ? `[${code}]` : ''].filter(Boolean).join(' ');
+  const combined = prefix && !redacted.startsWith(prefix)
+    ? `${prefix}: ${redacted || 'Execution failed'}`
+    : (redacted || prefix || 'Execution failed');
+  return combined.length > 240 ? `${combined.slice(0, 237)}...` : combined;
+}
+
 /**
  * Write a graph execution trace to the NDJSON trace file.
  * This populates the trace file that graph-traces.ts reads from.
@@ -50,12 +80,54 @@ function writeGraphTrace(trace: {
   status: 'started' | 'completed' | 'failed';
   durationMs?: number;
   eventCount?: number;
-  error?: string;
+  error?: unknown;
 }): void {
   try {
     const traceFile = path.join(systemPaths.logs, 'graph-traces.ndjson');
-    fs.mkdirSync(path.dirname(traceFile), { recursive: true });
-    fs.appendFileSync(traceFile, JSON.stringify(trace) + '\n');
+    const traceDir = path.dirname(traceFile);
+    fs.mkdirSync(traceDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(traceDir, 0o700); } catch {}
+
+    const sanitizedTrace = {
+      ...trace,
+      ...(trace.error !== undefined ? { error: sanitizeTraceError(trace.error) } : {}),
+    };
+    const line = JSON.stringify(sanitizedTrace) + '\n';
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+
+    let needsRotate = false;
+    try {
+      const existing = fs.statSync(traceFile);
+      if (existing.isFile() && existing.size + lineBytes > TRACE_MAX_BYTES) {
+        needsRotate = true;
+      }
+    } catch (statError) {
+      if ((statError as NodeJS.ErrnoException)?.code !== 'ENOENT') throw statError;
+    }
+
+    if (needsRotate) {
+      const raw = fs.readFileSync(traceFile, 'utf8');
+      const lines = raw.split('\n').filter(Boolean);
+      const keepBudget = Math.max(0, Math.floor(TRACE_MAX_BYTES / 2) - lineBytes);
+      const kept: string[] = [];
+      let usedBytes = 0;
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const candidate = `${lines[i]}\n`;
+        const candidateBytes = Buffer.byteLength(candidate, 'utf8');
+        if (usedBytes + candidateBytes > keepBudget) break;
+        kept.push(candidate);
+        usedBytes += candidateBytes;
+      }
+      kept.reverse();
+      kept.push(line);
+      const tmpFile = `${traceFile}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmpFile, kept.join(''), { encoding: 'utf8', mode: 0o600 });
+      try { fs.chmodSync(tmpFile, 0o600); } catch {}
+      fs.renameSync(tmpFile, traceFile);
+    } else {
+      fs.appendFileSync(traceFile, line, { encoding: 'utf8', mode: 0o600 });
+      try { fs.chmodSync(traceFile, 0o600); } catch {}
+    }
   } catch (error) {
     console.error('[graph-executor] Failed to write trace:', error);
   }
@@ -90,6 +162,8 @@ export interface GraphExecutionState {
   checkpointId?: string;
   pending?: unknown[];
   error?: Error;
+  /** Exact graph snapshot that actually executed (including pinned durable child snapshots). */
+  executedGraph?: SvelteFlowGraph;
 }
 
 export interface ExecutionEvent {
@@ -189,7 +263,7 @@ function topologicalSort(graph: SvelteFlowGraph): string[] {
 /**
  * Read a dotted output path while preserving false, zero, and empty strings.
  */
-function readOutputPath(outputs: Record<string, any>, outputPath: string): { found: boolean; value?: any } {
+export function readOutputPath(outputs: Record<string, any>, outputPath: string): { found: boolean; value?: any } {
   const parts = outputPath.split('.');
   let current: any = outputs;
   for (const part of parts) {
@@ -392,22 +466,23 @@ async function executeNode(
     }
   } catch (error) {
     if (isGraphInterrupt(error)) throw error;
+    const normalizedError = normalizeThrownError(error);
     state.status = 'failed';
-    state.error = error as Error;
+    state.error = normalizedError;
     state.endTime = Date.now();
 
     if (eventHandler) {
       eventHandler({
         type: 'node_error',
         nodeId,
-        data: { error: (error as Error).message, durationMs: state.endTime - state.startTime!,
+        data: { error: formatThrownError(error), durationMs: state.endTime - state.startTime!,
           ...(error instanceof NodeInputValidationError ? { validationInput: error.input } : {}),
-          ...((error as Error)?.name === 'AbortError' ? { interrupted: true } : {}) },
+          ...(normalizedError.name === 'AbortError' ? { interrupted: true } : {}) },
         timestamp: Date.now(),
       });
     }
 
-    throw error;
+    throw normalizedError;
   }
 }
 
@@ -504,12 +579,15 @@ export async function executeNodeByType(
       } } : {}),
     };
 
+    signal.throwIfAborted();
     let onAbort: () => void = () => {};
     const cancelled = new Promise<never>((_, reject) => {
       onAbort = () => reject(signal.reason ?? new DOMException('Node execution cancelled', 'AbortError'));
       signal.addEventListener('abort', onAbort, { once: true });
       if (signal.aborted) onAbort();
     });
+    // Prevent unhandled rejection if executor throws synchronously before Promise.race attaches.
+    cancelled.catch(() => {});
     let result: unknown;
     try {
       signal.throwIfAborted();
@@ -528,10 +606,52 @@ export async function executeNodeByType(
   throw new Error(`No executor registered for node type ${nodeType}`);
 }
 
+function isPerIterationEdge(edge: SvelteFlowEdge): boolean {
+  return edge.data?.perIteration === true;
+}
+
+function getActivationDependents(graph: SvelteFlowGraph): Map<string, string[]> {
+  const dependents = new Map<string, string[]>();
+  for (const node of graph.nodes) {
+    for (const condition of node.data.activation?.when || []) {
+      const list = dependents.get(condition.nodeId) ?? [];
+      if (!list.includes(node.id)) list.push(node.id);
+      dependents.set(condition.nodeId, list);
+    }
+  }
+  return dependents;
+}
+
+function getDirectPerIterationOnlyTargets(
+  loopSourceId: string,
+  graph: SvelteFlowGraph,
+  backEdges: Set<string>,
+): Set<string> {
+  const perIterTargets = new Set<string>();
+  const normalTargets = new Set<string>();
+  for (const edge of graph.edges) {
+    if (edge.source !== loopSourceId || backEdges.has(getEdgeKey(edge))) continue;
+    if (isPerIterationEdge(edge)) perIterTargets.add(edge.target);
+    else normalTargets.add(edge.target);
+  }
+  for (const target of normalTargets) {
+    perIterTargets.delete(target);
+  }
+  return perIterTargets;
+}
+
 /**
- * Get nodes reachable from a loop source's explicit re-entry edge.
+ * Get nodes reachable from a loop source's explicit re-entry edge (including
+ * `activation.when` dependents inside the loop body), excluding post-loop
+ * output path sinks and direct per-iteration-only leaves of the loop source.
  */
-function getLoopNodes(loopSourceId: string, graph: SvelteFlowGraph, backEdges: Set<string>): string[] {
+function getLoopNodes(
+  loopSourceId: string,
+  graph: SvelteFlowGraph,
+  backEdges: Set<string>,
+  outputPathNodes: readonly string[] = [],
+  activationDependents: Map<string, string[]> = getActivationDependents(graph),
+): string[] {
   const loopTargets: string[] = [];
 
   // Find all re-entry edges from this source.
@@ -546,41 +666,56 @@ function getLoopNodes(loopSourceId: string, graph: SvelteFlowGraph, backEdges: S
 
   if (loopTargets.length === 0) return [];
 
-  // Find all nodes between the loop target and source (the loop body).
+  const excluded = new Set<string>([
+    loopSourceId,
+    ...outputPathNodes,
+    ...getDirectPerIterationOnlyTargets(loopSourceId, graph, backEdges),
+  ]);
+
+  // Find all nodes between the loop target and source (the loop body),
+  // excluding post-loop output sinks that happen to share an upstream edge.
   const loopBody = new Set<string>();
   const visited = new Set<string>();
   const queue = [...loopTargets];
 
   while (queue.length > 0) {
     const nodeId = queue.shift()!;
-    if (visited.has(nodeId) || nodeId === loopSourceId) continue;
+    if (visited.has(nodeId) || excluded.has(nodeId)) continue;
 
     visited.add(nodeId);
     loopBody.add(nodeId);
 
-    // Find downstream nodes
+    // Find downstream nodes via non-back edges and activation.when dependencies
     graph.edges.forEach(edge => {
-      if (edge.source === nodeId && edge.target !== loopSourceId) {
+      if (edge.source === nodeId && !excluded.has(edge.target)) {
         const edgeKey = getEdgeKey(edge);
         if (!backEdges.has(edgeKey)) {
           queue.push(edge.target);
         }
       }
     });
+    for (const dependentId of activationDependents.get(nodeId) ?? []) {
+      if (!excluded.has(dependentId)) {
+        queue.push(dependentId);
+      }
+    }
   }
 
   return Array.from(loopBody);
 }
 
-function isPerIterationEdge(edge: SvelteFlowEdge): boolean {
-  return (edge.data as { perIteration?: boolean } | undefined)?.perIteration === true;
-}
-
 /**
- * Get nodes downstream of a loop source via non-loop, non-perIteration edges (the output path).
+ * Get nodes downstream of a loop source via non-loop, non-perIteration edges
+ * and `activation.when` dependencies (the post-loop output path).
  * These nodes receive data when the loop exits.
  */
-function getOutputPathNodes(loopSourceId: string, graph: SvelteFlowGraph, backEdges: Set<string>): string[] {
+function getOutputPathNodes(
+  loopSourceId: string,
+  graph: SvelteFlowGraph,
+  backEdges: Set<string>,
+  activationDependents: Map<string, string[]> = getActivationDependents(graph),
+): string[] {
+  const perIterOnlyTargets = getDirectPerIterationOnlyTargets(loopSourceId, graph, backEdges);
   const outputTargets: string[] = [];
 
   // Find all non-loop, non-perIteration edges from this source (these are post-loop output paths).
@@ -593,9 +728,17 @@ function getOutputPathNodes(loopSourceId: string, graph: SvelteFlowGraph, backEd
     }
   });
 
+  // Include nodes gated via activation.when on this loop source unless they are
+  // attached solely via a perIteration edge (e.g., mid-loop perIteration sinks).
+  for (const dependentId of activationDependents.get(loopSourceId) ?? []) {
+    if (!perIterOnlyTargets.has(dependentId)) {
+      outputTargets.push(dependentId);
+    }
+  }
+
   if (outputTargets.length === 0) return [];
 
-  // Find all downstream nodes from output targets
+  // Find all downstream nodes from output targets (following edges and activation.when)
   const outputPath = new Set<string>();
   const visited = new Set<string>();
   const queue = [...outputTargets];
@@ -616,6 +759,9 @@ function getOutputPathNodes(loopSourceId: string, graph: SvelteFlowGraph, backEd
         }
       }
     });
+    for (const dependentId of activationDependents.get(nodeId) ?? []) {
+      queue.push(dependentId);
+    }
   }
 
   return Array.from(outputPath);
@@ -631,6 +777,7 @@ function getPerIterationNodes(
   backEdges: Set<string>,
   loopNodes: readonly string[],
   outputPathNodes: readonly string[],
+  activationDependents: Map<string, string[]> = getActivationDependents(graph),
 ): string[] {
   const perIterTargets: string[] = [];
   graph.edges.forEach(edge => {
@@ -661,6 +808,9 @@ function getPerIterationNodes(
           queue.push(edge.target);
         }
       });
+      for (const dependentId of activationDependents.get(nodeId) ?? []) {
+        queue.push(dependentId);
+      }
     }
     if (!touchesForbidden) {
       subgraph.forEach(id => perIterSet.add(id));
@@ -747,6 +897,7 @@ interface GraphInvocationContext {
   topology: CachedGraphTopology;
   checkpointer?: ExecutionCheckpointer;
   correctionError?: NodeInputValidationError;
+  callStack: ReadonlySet<string>;
 }
 
 const invocationStorage = new AsyncLocalStorage<GraphInvocationContext>();
@@ -840,6 +991,19 @@ function buildScheduleGraph() {
         eventHandler,
       );
       upsertedIds.add(node.id);
+      // If a loop source is skipped after an earlier iteration deferred its post-loop output path,
+      // re-enqueue those deferred output nodes so they are explicitly evaluated (and marked skipped
+      // when inactive) instead of disappearing silently without an explicit state.
+      if (outgoingLoopEdgesByNode.has(node.id)) {
+        const deferredOutputPath = outputPathNodesBySource.get(node.id) ?? [];
+        const missingDeferred = executionOrder.filter(id =>
+          deferredOutputPath.includes(id)
+          && !executionQueue.includes(id)
+          && !executionState.has(id));
+        if (missingDeferred.length > 0) {
+          executionQueue.push(...missingDeferred);
+        }
+      }
     }
     const buildDelta = (): NodeEntriesDelta => ({
       __mhNodeEntriesDelta: true,
@@ -937,7 +1101,7 @@ function buildScheduleGraph() {
       },
     } : undefined;
 
-    // Inject iteration count into context for feedback_router and other loop-aware nodes
+    // Inject iteration count into context for loop-aware nodes
     // Also add emitEvent for nodes to emit arbitrary events (e.g., Claude CLI streaming)
     const nodeContext = {
       ...(durable ? schedule.contextSnapshot : contextData),
@@ -1036,12 +1200,16 @@ function buildScheduleGraph() {
     if (!durable || !receiver) throw new Error('Graph has no declared event input node');
     // Only the declared input tail runs again. The earlier decisions, effects
     // and result interpretation retain their immutable checkpointed outputs.
+    const activationDependents = getActivationDependents(graph);
     const reachable = new Set<string>([receiver]);
     const pending = [receiver];
     while (pending.length) {
       const source = pending.pop()!;
       for (const edge of graph.edges.filter(edge => edge.source === source)) {
         if (!reachable.has(edge.target)) { reachable.add(edge.target); pending.push(edge.target); }
+      }
+      for (const dependentId of activationDependents.get(source) ?? []) {
+        if (!reachable.has(dependentId)) { reachable.add(dependentId); pending.push(dependentId); }
       }
     }
     return {
@@ -1125,12 +1293,13 @@ function getCompiledGraphTopology(graph: SvelteFlowGraph): CachedGraphTopology {
     outgoingLoopEdgesByNode.set(edge.source, list);
   }
 
+  const activationDependents = getActivationDependents(graph);
   for (const loopSourceId of outgoingLoopEdgesByNode.keys()) {
-    const loopNodes = getLoopNodes(loopSourceId, graph, backEdges);
+    const outputPathNodes = getOutputPathNodes(loopSourceId, graph, backEdges, activationDependents);
+    const loopNodes = getLoopNodes(loopSourceId, graph, backEdges, outputPathNodes, activationDependents);
     const loopNodeSet = new Set(loopNodes);
     const sortedLoopNodes = executionOrder.filter(id => loopNodeSet.has(id));
-    const outputPathNodes = getOutputPathNodes(loopSourceId, graph, backEdges);
-    const perIterationNodes = getPerIterationNodes(loopSourceId, graph, backEdges, sortedLoopNodes, outputPathNodes);
+    const perIterationNodes = getPerIterationNodes(loopSourceId, graph, backEdges, sortedLoopNodes, outputPathNodes, activationDependents);
     const perIterationSet = new Set(perIterationNodes);
     const sortedPerIterationNodes = executionOrder.filter(id => perIterationSet.has(id));
     loopNodesBySource.set(loopSourceId, sortedLoopNodes);
@@ -1188,6 +1357,7 @@ export async function executeGraph(
     startTime: Date.now(),
     status: 'running',
     executionId: durable?.lease.executionId,
+    executedGraph: graph,
   };
 
   log.info(`Starting execution: ${graph.name} v${graph.version}`);
@@ -1230,6 +1400,12 @@ export async function executeGraph(
     }
     signal?.throwIfAborted();
     const topology = getCompiledGraphTopology(graph);
+    const parentInvocation = invocationStorage.getStore();
+    if (parentInvocation?.callStack.has(topology.topologyHash)) {
+      throw new Error(`Recursive workflow_call cycle detected for graph "${graph.name}"`);
+    }
+    const callStack = new Set<string>(parentInvocation?.callStack ?? []);
+    callStack.add(topology.topologyHash);
     const { backEdges, executionOrder } = topology;
     if (backEdges.size > 0) log.debug(`   Detected ${backEdges.size} explicit loop edge(s)`);
     log.debug(`   Execution Order: ${executionOrder.length} nodes`);
@@ -1262,6 +1438,7 @@ export async function executeGraph(
       requestId,
       topology,
       checkpointer,
+      callStack,
     };
 
     const { finished, savedWaiting } = await invocationStorage.run(invocation, async () => {
@@ -1361,11 +1538,13 @@ export async function executeGraph(
 
   } catch (error) {
     if (isGraphInterrupt(error)) throw error;
-    graphState.error = error as Error;
+    const normalizedError = normalizeThrownError(error);
+    const errorMessage = formatThrownError(error);
+    graphState.error = normalizedError;
     graphState.status = 'failed';
     graphState.endTime = Date.now();
     const duration = graphState.endTime - graphState.startTime;
-    const interrupted = (error as Error)?.name === 'AbortError';
+    const interrupted = normalizedError.name === 'AbortError';
     // Child failures retain their original error through the call chain. Only
     // the invoked root reports it to the terminal, and preemption is not a fault.
     if ((!durable?.invocationId || durable.externalChild) && !interrupted) {
@@ -1381,19 +1560,19 @@ export async function executeGraph(
       requestId,
       status: 'failed',
       durationMs: duration,
-      error: (error as Error).message,
+      error,
     });
 
     eventBus.emit('graph', EventTypes.GRAPH_NODE_ERROR, {
       graphName: graph.name,
-      error: (error as Error).message,
+      error: errorMessage,
       durationMs: duration,
     }, { requestId, sessionId, userId, level: interrupted ? 'info' : 'error' });
 
     if (eventHandler) {
       eventHandler({
         type: 'graph_error',
-        data: { error: (error as Error).message, ...(interrupted ? { interrupted: true } : {}) },
+        data: { error: errorMessage, ...(interrupted ? { interrupted: true } : {}) },
         timestamp: Date.now(),
       });
     }

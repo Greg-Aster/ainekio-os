@@ -1,6 +1,5 @@
 {
-  "version": "1.0.0",
-  "activeBackend": "claude-code",
+  "activeBackend": "codex",
   "backends": {
     "claude-code": {
       "description": "Claude Code CLI",
@@ -9,12 +8,16 @@
       "args": [
         "--print"
       ],
-      "timeout": 60000
+      "timeout": 0
     },
     "codex": {
       "description": "OpenAI Codex CLI",
       "enabled": true,
       "command": "codex",
+      "modelId": "gpt-6.1-sol",
+      "minReasoningEffortByModel": {
+        "gpt-6.1-sol": "low"
+      },
       "args": [
         "exec",
         "--color",
@@ -26,13 +29,24 @@
         "features.fast_mode=true"
       ],
       "reasoningEffort": "low",
-      "timeout": 120000,
+      "timeout": 0,
       "dangerouslySkipPermissions": true
     },
     "gemini": {
       "description": "Google Antigravity Gemini CLI",
       "enabled": true,
       "command": "agy",
+      "modelId": "gemini-4-hydrogen-low",
+      "effortVariantPrefixes": [
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+        "gemini-3.8-flash",
+        "gemini-4-argon"
+      ],
+      "xhighVariantPrefixes": [
+        "gemini-4-hydrogen",
+        "gemini-4-carbon"
+      ],
       "args": [
         "--input-format",
         "stream-json",
@@ -41,15 +55,11 @@
         "--disable-slash-commands"
       ],
       "reasoningEffort": "low",
-      "timeout": 120000,
+      "timeout": 0,
       "dangerouslySkipPermissions": true
     }
   },
   "escalation": {
-    "enabled": true,
-    "defaultBackend": "claude-code",
-    "escalateOnStuck": true,
-    "escalateOnRepeatedFailures": true,
-    "maxRetries": 2
+    "defaultBackend": "codex"
   }
 }

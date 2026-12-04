@@ -15,9 +15,10 @@
  *   - error?: string
  */
 
-import { assertDesireExecutable } from '../../agency/desire-execution-service.js'
+import { randomUUID } from 'node:crypto';
+import { assertDesireExecutable } from '../../agency/plan-policy.js'
 import { defineNode, type NodeDefinition } from '../types.js';
-import type { Desire, DesireExecution, DesirePlan, PlanStep } from '../../agency/types.js';
+import type { AgencyConfig, AgencyExecutionConfig, Desire, DesireExecution, DesirePlan, PlanStep } from '../../agency/types.js';
 import { initializeStageIterations } from '../../agency/types.js';
 import type { DesireProgressCallback } from '../../agency/executor.js';
 import {
@@ -26,18 +27,17 @@ import {
   loadDesire,
 } from '../../agency/storage.js';
 import {
-  escalate,
   getActiveBackend,
   getBackend,
   ensureBackendsInitialized,
 } from '../../escalation-backend.js';
-import { loadFreshOperatorConfig } from '../../config.js';
-import { loadConfig as loadAgencyConfig } from '../../agency/config.js';
-import type { AgencyExecutionConfig } from '../../agency/types.js';
+import { executeBigBrotherTool } from '../../terminal/client.js';
+import type { TerminalAccess, TerminalProvider } from '../../terminal/types.js';
+import { resolveBigBrotherDelegationModel } from '../../model-resolver.js';
+import { callLLM } from '../../model-router.js';
+import { assertAgencyOwner, loadConfig as loadAgencyConfig } from '../../agency/config.js';
+import { loadTrustLevel, type TrustLevel } from '../../skills.js';
 import { renderPromptTemplate } from '../prompt-template.js';
-
-// Default timeout: 10 minutes
-const DEFAULT_EXECUTION_TIMEOUT = 600000;
 
 const DEFAULT_TASK_PROMPT_TEMPLATE = `You are executing a task for MetaHuman OS Agency system.
 
@@ -81,16 +81,7 @@ function buildTaskPrompt(step: PlanStep, desire: Desire, taskPromptTemplate = DE
   });
 }
 
-/**
- * Load the canonical agency execution config.
- */
-async function getAgencyExecutionConfig(username?: string): Promise<AgencyExecutionConfig> {
-  const agencyConfig = await loadAgencyConfig(username);
-  if (!agencyConfig.execution) {
-    throw new Error('Agency execution configuration is missing');
-  }
-  return agencyConfig.execution;
-}
+const TERMINAL_PROVIDERS = new Set<TerminalProvider>(['claude-code', 'codex', 'gemini']);
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (!signal?.aborted) return;
@@ -99,11 +90,60 @@ function throwIfAborted(signal?: AbortSignal): void {
     : new DOMException('Desire execution cancelled', 'AbortError');
 }
 
+function isTerminalProvider(value: unknown): value is TerminalProvider {
+  return typeof value === 'string' && TERMINAL_PROVIDERS.has(value as TerminalProvider);
+}
+
 /**
- * Execute a step using the configured escalation backend
- * Uses the unified backend abstraction to route to the user's preferred backend
+ * Determine Big Brother tool access for a digital Desire plan step.
+ * Enforces read-only sandboxing by default; write/repair access requires a
+ * non-'none' risk step plus explicit owner approval, adaptive_auto trust,
+ * or explicit Agency YOLO policy.
  */
-async function executeStep(
+export function resolveDesireStepToolAccess(
+  step: PlanStep,
+  desire: Desire,
+  policy: { trustLevel: TrustLevel; agencyMode: AgencyConfig['mode'] },
+): TerminalAccess {
+  if (step.risk === 'none') {
+    return 'read-only';
+  }
+  const explicitlyOwnerApproved = desire.review?.autoApprove === false;
+  if (explicitlyOwnerApproved || policy.trustLevel === 'adaptive_auto' || policy.agencyMode === 'yolo') {
+    return 'repair';
+  }
+  return 'read-only';
+}
+
+export interface DesireStepExecutionDependencies {
+  assertOwner: (username: string | undefined, action?: string) => string;
+  resolveDelegatedModel: typeof resolveBigBrotherDelegationModel;
+  callModel: typeof callLLM;
+  ensureBackends: typeof ensureBackendsInitialized;
+  getBackend: typeof getBackend;
+  getActiveBackend: typeof getActiveBackend;
+  loadAgencyConfig: typeof loadAgencyConfig;
+  loadTrust: typeof loadTrustLevel;
+  executeTool: typeof executeBigBrotherTool;
+}
+
+const DEFAULT_STEP_DEPENDENCIES: DesireStepExecutionDependencies = {
+  assertOwner: assertAgencyOwner,
+  resolveDelegatedModel: resolveBigBrotherDelegationModel,
+  callModel: callLLM,
+  ensureBackends: ensureBackendsInitialized,
+  getBackend,
+  getActiveBackend,
+  loadAgencyConfig,
+  loadTrust: loadTrustLevel,
+  executeTool: executeBigBrotherTool,
+};
+
+/**
+ * Execute a digital step using either the local Model Router (when Big Brother
+ * delegation is disabled) or the sandboxed Big Brother Tool owner (`/tool`).
+ */
+export async function executeStep(
   step: PlanStep,
   desire: Desire,
   username?: string,
@@ -111,23 +151,83 @@ async function executeStep(
   taskPromptTemplate?: string,
   signal?: AbortSignal,
   onAttemptStart?: () => Promise<void>,
+  executionId?: string,
+  dependencies: Partial<DesireStepExecutionDependencies> = {},
 ): Promise<{ success: boolean; result?: unknown; error?: string; outcomeUnknown?: boolean }> {
+  const deps: DesireStepExecutionDependencies = {
+    ...DEFAULT_STEP_DEPENDENCIES,
+    ...dependencies,
+  };
   throwIfAborted(signal);
+  const ownerUsername = deps.assertOwner(username, 'Desire step execution');
   const prompt = buildTaskPrompt(step, desire, taskPromptTemplate);
 
-  // Ensure backends are loaded before checking
-  await ensureBackendsInitialized();
+  // Follow the profile's backend model selector first: if Big Brother is not
+  // selected for this profile (Local mode), execute digital reasoning steps
+  // through the configured Model Router (`coder` role) instead of legacy CLI.
+  const delegatedModel = deps.resolveDelegatedModel(ownerUsername, 'agent');
+  if (!delegatedModel) {
+    let attemptedLocal = false;
+    try {
+      onProgress?.({
+        type: 'claude_working',
+        stepNumber: step.order,
+        totalSteps: desire.plan?.steps?.length || 0,
+        action: step.action,
+        message: `Executing step via local Model Router (coder): ${step.action}`,
+        timestamp: Date.now(),
+      });
+      await onAttemptStart?.();
+      attemptedLocal = true;
+      const startedMs = Date.now();
+      const response = await deps.callModel({
+        role: 'coder',
+        cognitiveMode: 'agent',
+        userId: ownerUsername,
+        messages: [{ role: 'user', content: prompt }],
+        signal,
+      });
+      throwIfAborted(signal);
+      return {
+        success: true,
+        result: {
+          response: response.content,
+          executedVia: response.modelId || response.provider || 'model-router',
+          executionTime: Date.now() - startedMs,
+          timestamp: new Date().toISOString(),
+        },
+      };
+    } catch (error) {
+      if ((error as Error).name === 'AbortError' || signal?.aborted) throw error;
+      if (!attemptedLocal) throw error;
+      return {
+        success: false,
+        outcomeUnknown: true,
+        error: `Execution failed: ${(error as Error).message}`,
+      };
+    }
+  }
 
-  // Load agency execution config to get preferred backend
-  const execConfig = await getAgencyExecutionConfig(username);
-  const preferredBackendId = execConfig.preferredBackend;
+  // Ensure backends are loaded before checking
+  await deps.ensureBackends();
+
+  // Load agency config and preferred backend, preferring the model selector's CLI provider when present
+  const agencyConfig = await deps.loadAgencyConfig(ownerUsername);
+  if (!agencyConfig.execution) {
+    throw new Error('Agency execution configuration is missing');
+  }
+  const execConfig: AgencyExecutionConfig = agencyConfig.execution;
+  const modelSelectorProvider = isTerminalProvider(delegatedModel?.metadata?.cliProvider)
+    ? delegatedModel.metadata.cliProvider
+    : undefined;
+  const preferredBackendId = modelSelectorProvider || execConfig.preferredBackend;
 
   // Resolve one backend before execution begins. A configured fallback may replace
   // an unavailable primary, but an attempted external action is never replayed.
   let selectedBackendId = preferredBackendId;
-  let backend = preferredBackendId ?
-    getBackend(preferredBackendId) :
-    getActiveBackend(username);
+  let backend = preferredBackendId
+    ? deps.getBackend(preferredBackendId)
+    : deps.getActiveBackend(ownerUsername);
 
   if (!backend || !await backend.isAvailable()) {
     const primaryError = backend
@@ -137,7 +237,7 @@ async function executeStep(
         : 'No execution backend is configured';
     const fallbackBackend = execConfig.fallbackBackend
       && execConfig.fallbackBackend !== preferredBackendId
-      ? getBackend(execConfig.fallbackBackend)
+      ? deps.getBackend(execConfig.fallbackBackend)
       : undefined;
     if (!fallbackBackend || !await fallbackBackend.isAvailable()) {
       return {
@@ -150,7 +250,21 @@ async function executeStep(
     console.log(`[desire-executor] ⚠️ ${primaryError}; using configured fallback ${fallbackBackend.name}`);
   }
 
-  console.log(`[desire-executor] 🤖 Using ${backend.name}...`);
+  if (!isTerminalProvider(selectedBackendId)) {
+    return {
+      success: false,
+      error: `Selected backend '${selectedBackendId}' is not a supported Big Brother tool provider`,
+    };
+  }
+
+  const trustLevel = deps.loadTrust({ username: ownerUsername });
+  const access = resolveDesireStepToolAccess(step, desire, {
+    trustLevel,
+    agencyMode: agencyConfig.mode,
+  });
+  const toolTaskId = `desire:${desire.id}:v${desire.plan?.version ?? 0}:step:${step.order}:${executionId || randomUUID()}`;
+
+  console.log(`[desire-executor] 🤖 Using ${backend.name} (tool mode, access=${access})...`);
   console.log(`[desire-executor]    Action: ${step.action}`);
   console.log(`[desire-executor]    Expected: ${step.expectedOutcome}`);
 
@@ -168,22 +282,34 @@ async function executeStep(
 
   let attempted = false;
   try {
-    // Get configurable timeout from operator config
-    const timeout = username
-      ? loadFreshOperatorConfig(username).bigBrotherMode?.executionTimeout || DEFAULT_EXECUTION_TIMEOUT
-      : DEFAULT_EXECUTION_TIMEOUT;
-
-    // Execute exactly once through the backend selected before the external action.
-    const timeoutMins = Math.round(timeout / 60000);
-    console.log(`[desire-executor] ⏳ Waiting for response (${timeoutMins} min timeout)...`);
+    // Execute exactly once through the sandboxed Big Brother tool runtime;
+    // cancellation is controlled solely by context.abortSignal (no artificial cutoff).
     await onAttemptStart?.();
     attempted = true;
-    const result = await escalate(prompt, {
-      timeout,
-      username,
-      preferredBackend: selectedBackendId,
-      signal,
-    });
+    const result = await deps.executeTool({
+      prompt,
+      provider: selectedBackendId,
+      reasoning: false,
+      username: ownerUsername,
+      toolTaskId,
+      access,
+      data: {
+        desireId: desire.id,
+        title: desire.title,
+        planId: desire.plan?.id,
+        planVersion: desire.plan?.version,
+        stepOrder: step.order,
+        action: step.action,
+        expectedOutcome: step.expectedOutcome,
+        risk: step.risk,
+      },
+      source: {
+        taskId: toolTaskId,
+        desireId: desire.id,
+        executionId,
+        stepOrder: step.order,
+      },
+    }, signal);
     throwIfAborted(signal);
 
     if (!result.success) {
@@ -200,6 +326,8 @@ async function executeStep(
       result: {
         response: result.output,
         executedVia: backend.id,
+        access,
+        toolTaskId,
         executionTime: result.executionTime,
         timestamp: new Date().toISOString(),
       },
@@ -248,6 +376,7 @@ export const DesireStepPrepareNode = defineNode({
   async execute(inputs, context) {
     const desire = inputs.desire as Desire
     if (!context.graphExecution || !context.username) throw new Error('Desire steps require an authenticated durable execution')
+    assertAgencyOwner(context.username, 'Desire step preparation')
     if (desire.status !== 'executing' || !desire.execution) throw new Error('Desire step requires a claimed execution')
     const current = await loadReviewedExecution(desire, context.username, context.graphExecution.executionId)
     const cursor = desire.execution.stepResults?.length ?? 0
@@ -282,10 +411,21 @@ export const DesireStepPrepareNode = defineNode({
       desire: prepared, needsRobotAction: true,
       invocation: { graph: 'environment', context: {
         userMessage: '', autonomy: true,
-        robotOperatorContext: { desireStepReview: true, plannerDecision: {
-          instruction: step.action, reason: `Satisfy approved plan step ${step.order}: ${step.expectedOutcome}`,
-          observed: 'Agency admitted the reviewed plan; use current Bridge evidence before acting.',
-        } },
+        robotOperatorContext: {
+          desireStepReview: true,
+          desireStep: {
+            desireId: desire.id,
+            stepOrder: step.order,
+            action: step.action,
+            expectedOutcome: step.expectedOutcome,
+            requiresEvidenceFrameId: true,
+          },
+          plannerDecision: {
+            instruction: step.action,
+            reason: `Satisfy approved plan step ${step.order}: ${step.expectedOutcome}`,
+            observed: 'Agency admitted the reviewed plan; use current Bridge evidence before acting.',
+          },
+        },
       } },
     }
   },
@@ -314,6 +454,7 @@ export const DesireExecutorNode: NodeDefinition = defineNode({
     const runtime = context.graphExecution
     const input = inputs.desire as Desire
     if (!username || !runtime || !input?.plan || !input.execution) throw new Error('Desire step lacks its execution owner')
+    assertAgencyOwner(username, 'Desire execution')
     const current = await loadReviewedExecution(input, username, runtime.executionId)
     const plan = current.plan
     const cursor = input.execution.stepResults?.length ?? 0
@@ -346,7 +487,8 @@ export const DesireExecutorNode: NodeDefinition = defineNode({
       } else {
         result = await executeStep(step, desire, username, context.onDesireProgress,
           properties?.taskPromptTemplate, context.abortSignal,
-          () => saveDesireProgress({ ...current, execution: { ...attempt, currentStep: step.order } }, username, true))
+          () => saveDesireProgress({ ...current, execution: { ...attempt, currentStep: step.order } }, username, true),
+          runtime.executionId)
       }
     }
     const now = retained?.completedAt ?? new Date().toISOString()

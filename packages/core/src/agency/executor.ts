@@ -8,6 +8,7 @@
 import type { Desire, DesireExecution, DesireOutcomeReview, OutcomeVerdict } from './types.js';
 import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
 import { getUserContext } from '../context.js';
+import { assertAgencyOwner } from './config.js';
 import type { ExecutionEventHandler, GraphExecutionState } from '../graph-executor.js';
 import {
   cognitiveGraphPath,
@@ -61,7 +62,7 @@ async function loadDesireExecutorGraph(): Promise<SvelteFlowGraph> {
 /**
  * Load the unified Desire Executor & Evaluator cognitive graph for outcome review.
  */
-export async function loadDesireOutcomeReviewerGraph(): Promise<SvelteFlowGraph> {
+async function loadDesireOutcomeReviewerGraph(): Promise<SvelteFlowGraph> {
   return loadDesireExecutorGraph();
 }
 
@@ -88,6 +89,7 @@ export function buildDesireExecutionGraphContext(
   if (activeUser.username !== username && activeUser.activeProfile !== username) {
     throw new Error(`Desire execution context does not own profile ${username}`);
   }
+  assertAgencyOwner(username, 'Desire execution');
   return {
     userId: activeUser.userId,
     username,
@@ -313,6 +315,7 @@ export async function reviewDesireOutcomeViaGraph(
     if (activeUser.username !== username && activeUser.activeProfile !== username) {
       throw new Error(`Desire outcome review context does not own profile ${username}`);
     }
+    assertAgencyOwner(username, 'Desire outcome review');
 
     const graphContext = {
       userId: activeUser.userId,

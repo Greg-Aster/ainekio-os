@@ -44,7 +44,7 @@ function iso(value: unknown): string | undefined {
   return new Date(value).toISOString();
 }
 
-export function normalizeEnvironmentActionTiming(value: unknown): EnvironmentActionTiming {
+function normalizeEnvironmentActionTiming(value: unknown): EnvironmentActionTiming {
   const source = record(value);
   const timing: EnvironmentActionTiming = { version: 1 };
   if (!source) return timing;

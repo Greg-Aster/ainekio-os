@@ -2,13 +2,12 @@
  * Provider Bridge (Core)
  *
  * Unified entry point for ALL LLM providers.
- * - Local providers (ollama, mock) are handled here
- * - Cloud providers (RunPod, HuggingFace) are owned by the Core provider layer
+ * - Local providers (llama-cpp, ollama, mock) are handled here
+ * - Cloud providers (RunPod) are owned by the Core provider layer
  *
  * model-router.ts calls this ONE function - it knows nothing about specific providers.
  *
  * Explicit assignments retain their provider; only the generic local slot uses backend selection.
- * AUTO-START: Automatically starts the configured backend if not running
  *
  * Web and mobile use the same provider implementations.
  */
@@ -20,18 +19,20 @@ import {
   normalizeOllamaChatResponse,
   resolveOllamaThinkingMode,
 } from '../ollama.js';
-import { callLlamaCpp, getLlamaCppStatus } from './llama-cpp.js';
+import { callLlamaCpp } from './llama-cpp.js';
 import { loadBackendConfig, getBackendStatus } from '../llm-backend.js';
 import { loadDeploymentConfig } from '../deployment.js';
-import { callCloudProvider, isCloudProviderAvailable } from './cloud.js';
+import { callCloudProvider } from './cloud.js';
 import {
   callRemoteProvider as callDirectRemoteProvider,
   type RemoteProviderCredentials,
   type RemoteProviderName,
 } from './remote.js';
 import { getUserContext } from '../context.js';
-import { resolveCredentials } from '../llm-config.js';
+import { loadProviderPolicy, resolveProviderCredentials } from '../llm-config.js';
 import { loadFreshOperatorConfig } from '../config.js';
+import { assertResolvedRemoteHostSafe, isValidRemoteSessionId } from '../network-url-guard.js';
+import { getUserByUsername } from '../users.js';
 
 // Track if we've already logged the active backend
 let backendLoggedOnce = false;
@@ -107,14 +108,49 @@ export function assertAdapterPreservesImageInput(provider: string, imageCount: n
 // Re-export types for convenience
 export * from './types.js';
 
+function isAuthorizedForDeploymentFallback(username: string | undefined): boolean {
+  if (!loadProviderPolicy().allowSystemFallback) return false;
+  if (!username || !username.trim()) return false;
+  const trimmed = username.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === 'guest' || lower === 'anonymous') return false;
+  const ctx = getUserContext();
+  if (ctx && ctx.username === trimmed && ctx.role === 'guest') return false;
+  const user = getUserByUsername(trimmed);
+  if (user && user.role === 'guest') return false;
+  return true;
+}
+
+function loadCloudProviderConfig(username: string | undefined): ProviderConfig {
+  const deploymentConfig = loadDeploymentConfig();
+  const userCreds = resolveProviderCredentials(username, 'runpod');
+  if (userCreds?.apiKey) {
+    return {
+      runpod: {
+        apiKey: userCreds.apiKey,
+        endpoints: {
+          ...(deploymentConfig.server?.runpod?.endpoints ?? {}),
+          ...(userCreds.endpoint ? { default: userCreds.endpoint } : {}),
+        },
+        endpointTiers: deploymentConfig.server?.runpod?.endpointTiers,
+      },
+    };
+  }
+  return {
+    runpod: isAuthorizedForDeploymentFallback(username)
+      ? deploymentConfig.server?.runpod
+      : undefined,
+  };
+}
+
 /**
  * Call an LLM provider
  *
  * This is the ONLY function model-router needs to call.
  * Routes to local or cloud provider based on provider type.
  *
- * For local providers (ollama), automatically routes to the active backend
- * (Ollama or llama.cpp) based on etc/llm-backend.json configuration.
+ * For generic 'local' calls, routes to the active backend
+ * (Ollama, llama.cpp, or remote) based on etc/llm-backend.json configuration.
  */
 export async function callProvider(
   providerName: ProviderType,
@@ -135,51 +171,24 @@ export async function callProvider(
     throw new ProviderInputError(`The selected model ${options.model || 'unknown'} is not configured for image input.`)
   }
 
-  // Get config
-  const deploymentConfig = loadDeploymentConfig();
-
-  // Get credentials from user profile (same pattern as model-router.ts)
-  const ctx = getUserContext();
-  const username = ctx?.username;
-  const userCreds = username ? resolveCredentials(username, 'runpod') : null;
-
-  // Build config with user credentials taking priority over deployment config
-  const config: ProviderConfig = {
-    ollama: {
-      endpoint: deploymentConfig.local.ollamaEndpoint,
-    },
-    // User profile credentials override deployment config
-    runpod: userCreds?.provider === 'runpod' && userCreds.apiKey
-      ? {
-          apiKey: userCreds.apiKey,
-          endpoints: { default: userCreds.endpoint || '' },
-        }
-      : deploymentConfig.server?.runpod,
-    huggingface: deploymentConfig.server?.huggingface,
-  };
+  const username = options?.username ?? getUserContext()?.username;
 
   // Explicit remote placement and remote role assignments must not probe,
   // start, or depend on a local model (including local Big Brother execution).
   if (isRemoteServerProvider(providerName)) {
-    return callRemoteServerProvider(messages, options, onProgress);
+    return callRemoteServerProvider(messages, options, username, onProgress);
   }
   if (providerName === 'gemini' || providerName === 'openai' || providerName === 'openrouter' || providerName === 'claude') {
     if (providerName !== 'gemini') {
       assertAdapterPreservesImageInput(providerName, contentInspection.imageCount);
     }
-    const resolved = username ? resolveCredentials(username, providerName) : null;
-    const envKey = providerName === 'gemini'
-      ? (process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || '')
-      : providerName === 'claude'
-        ? (process.env.ANTHROPIC_API_KEY || '')
-        : (process.env[`${providerName.toUpperCase()}_API_KEY`] || '');
-    const apiKey = resolved?.apiKey || envKey;
-    if (!apiKey) {
-      throw new Error(`No API key found for ${providerName}. Configure credentials in profiles/${username || '<user>'}/etc/llm-credentials.json or environment.`);
+    const resolved = resolveProviderCredentials(username, providerName);
+    if (!resolved?.apiKey) {
+      throw new Error(`No API key found for ${providerName}. Configure credentials in profiles/${username || '<user>'}/etc/llm-credentials.json or enable system fallback policy.`);
     }
     onProgress?.({ phase: 'running', message: `Calling ${providerName} (${options.model || 'default'})...` });
     const response = await callDirectRemoteProvider(
-      { provider: providerName, apiKey, endpoint: resolved?.endpoint || options.endpoint, model: options.model },
+      { provider: providerName, apiKey: resolved.apiKey, endpoint: resolved.endpoint || options.endpoint, model: options.model },
       messages,
       options,
     );
@@ -189,20 +198,20 @@ export async function callProvider(
   if (options.executionTarget === 'remote') {
     if (isCloudProvider(providerName)) {
       assertAdapterPreservesImageInput(providerName, contentInspection.imageCount)
-      return callCloudProvider(providerName, messages, options, config, onProgress);
+      return callCloudProvider(providerName, messages, options, loadCloudProviderConfig(username), onProgress);
     }
     const backend = loadBackendConfig();
-    return callRemoteProvider(messages, { ...options, model: backend.remote?.model || 'default' }, backend, onProgress);
+    return callRemoteProvider(messages, { ...options, model: backend.remote?.model || 'default' }, backend, username, onProgress);
   }
 
   // =========================================================================
   // BACKEND AVAILABILITY CHECK: Fail fast if no LLM backend is available
   // NO FALLBACKS - if the configured backend isn't working, STOP and notify user
   // =========================================================================
-  const operatorConfig = username ? loadFreshOperatorConfig(username) : null;
   const shouldUseBigBrother = providerName === 'big-brother' || options.useBigBrother === true;
 
   if (shouldUseBigBrother) {
+    const operatorConfig = username ? loadFreshOperatorConfig(username) : null;
     // Use the provider-agnostic escalation system
     const {
       ensureBackendsInitialized,
@@ -283,24 +292,24 @@ export async function callProvider(
   // A registered llama.cpp role retains its serving endpoint and request adapters.
   // Role assignment retains its selected provider.
   if (providerName === 'llama-cpp') {
-    return callLlamaCppProvider(messages, options, onProgress);
+    return callLlamaCppProvider(messages, options, username, onProgress);
   }
   if (isCloudProvider(providerName)) {
     assertAdapterPreservesImageInput(providerName, contentInspection.imageCount);
-    return callCloudProvider(providerName, messages, options, config, onProgress);
+    return callCloudProvider(providerName, messages, options, loadCloudProviderConfig(username), onProgress);
   }
 
   switch (providerName) {
     case 'ollama':
-      return callOllamaProvider(messages, options, onProgress);
+      return callOllamaProvider(messages, options, username, onProgress);
     case 'local': {
       // Only the explicitly selected generic local slot follows deployment settings.
       const backend = loadBackendConfig();
       const status = await getBackendStatus();
       switch (status.resolvedBackend) {
-        case 'llama-cpp': return callLlamaCppProvider(messages, options, onProgress);
-        case 'ollama': return callOllamaProvider(messages, options, onProgress);
-        case 'remote': return callRemoteProvider(messages, options, backend, onProgress);
+        case 'llama-cpp': return callLlamaCppProvider(messages, options, username, onProgress);
+        case 'ollama': return callOllamaProvider(messages, options, username, onProgress);
+        case 'remote': return callRemoteProvider(messages, options, backend, username, onProgress);
         default: throw new Error(`No local backend available: ${status.reason || status.health}`);
       }
     }
@@ -315,16 +324,17 @@ export async function callProvider(
 }
 
 /**
- * Call a remote provider (Claude, RunPod, OpenRouter, OpenAI)
+ * Call a remote provider (Claude, RunPod, OpenRouter, OpenAI, Gemini)
  */
 async function callRemoteProvider(
   messages: ProviderMessage[],
   options: ProviderOptions,
   backendConfig: any,
+  username: string | undefined,
   onProgress?: ProviderProgressCallback
 ): Promise<ProviderResponse> {
   if (backendConfig.remote?.provider === 'server') {
-    return callRemoteServerProvider(messages, options, onProgress);
+    return callRemoteServerProvider(messages, options, username, onProgress);
   }
   const remoteConfig = backendConfig.remote;
   if (!remoteConfig?.provider) {
@@ -337,32 +347,23 @@ async function callRemoteProvider(
 
   onProgress?.({ phase: 'running', message: `Using remote provider: ${remoteConfig.provider}` });
 
-  // Get credentials from user profile (same pattern as model-router.ts)
-  const ctx = getUserContext();
-  const username = ctx?.username;
-
-  // Resolve credentials: user profile → system config → env vars
-  const resolved = username ? resolveCredentials(username, remoteConfig.provider) : null;
-
-  const supportedProviders: RemoteProviderName[] = ['runpod', 'claude', 'openrouter', 'openai', 'gemini']
+  const supportedProviders: RemoteProviderName[] = ['runpod', 'claude', 'openrouter', 'openai', 'gemini'];
   if (!supportedProviders.includes(remoteConfig.provider as RemoteProviderName)) {
-    throw new Error(`Unsupported remote provider: ${remoteConfig.provider}`)
+    throw new Error(`Unsupported remote provider: ${remoteConfig.provider}`);
   }
 
-  const fallbackEnvKey = remoteConfig.provider === 'gemini'
-    ? (process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || '')
-    : (process.env[`${remoteConfig.provider.toUpperCase()}_API_KEY`] || '')
+  const provider = remoteConfig.provider as RemoteProviderName;
+  const resolved = resolveProviderCredentials(username, provider);
+  if (!resolved?.apiKey) {
+    throw new Error(`No API key found for ${provider}. Configure credentials in profiles/${username || '<user>'}/etc/llm-credentials.json or enable system fallback policy.`);
+  }
 
   const credentials: RemoteProviderCredentials = {
-    provider: remoteConfig.provider as RemoteProviderName,
-    apiKey: resolved?.apiKey || fallbackEnvKey,
-    endpoint: resolved?.endpoint || remoteConfig.serverUrl,
+    provider,
+    apiKey: resolved.apiKey,
+    endpoint: resolved.endpoint || options.endpoint,
     model: remoteConfig.model || options.model,
   };
-
-  if (!credentials.apiKey) {
-    throw new Error(`No API key found for ${remoteConfig.provider}. Configure credentials in Settings or set ${remoteConfig.provider.toUpperCase()}_API_KEY environment variable.`);
-  }
 
   const response = await callDirectRemoteProvider(credentials, messages, {
     ...options,
@@ -381,12 +382,19 @@ async function callRemoteProvider(
 async function callRemoteServerProvider(
   messages: ProviderMessage[],
   options: ProviderOptions,
+  username: string | undefined,
   onProgress?: ProviderProgressCallback
 ): Promise<ProviderResponse> {
-  const username = getUserContext()?.username;
-  const credentials = username ? resolveCredentials(username, 'server') : null;
-  if (!credentials?.endpoint || !credentials.apiKey) throw new Error('Remote server login is unavailable. Connect in Settings → Backend → Remote Server.');
-  const serverUrl = credentials.endpoint.replace(/\/$/, '');
+  const credentials = resolveProviderCredentials(username, 'server');
+  if (!credentials?.endpoint || !credentials.apiKey) {
+    throw new Error('Remote server login is unavailable. Connect in Settings → Backend → Remote Server.');
+  }
+  if (!isValidRemoteSessionId(credentials.apiKey)) {
+    throw new Error('Remote server session ID is invalid. Reconnect in Settings → Backend → Remote Server.');
+  }
+  const serverUrl = await assertResolvedRemoteHostSafe(credentials.endpoint, undefined, {
+    label: 'Remote server URL',
+  });
   const model = options.model || 'default';
 
   onProgress?.({ phase: 'loading', message: `Connecting to remote server...` });
@@ -490,23 +498,12 @@ async function callRemoteServerProvider(
   }
 }
 
-// Models that can coexist in VRAM with chat models (small utility models)
-const COEXIST_MODELS = ['nomic-embed-text', 'all-minilm', 'mxbai-embed', 'snowflake-arctic-embed'];
-const EXCLUSIVE_MODELS = ['qwen3-coder:30b', 'qwen3:30b', 'llama3:70b', 'mixtral', 'deepseek-coder:33b'];
-
-function canCoexistWithChatModel(modelName: string): boolean {
-  const lowerName = modelName.toLowerCase();
-  return COEXIST_MODELS.some(m => lowerName.includes(m));
-}
-
-function requiresExclusiveGPU(modelName: string): boolean {
-  const lowerName = modelName.toLowerCase();
-  return EXCLUSIVE_MODELS.some(m => lowerName.includes(m)) ||
-    lowerName.includes(':30b') || lowerName.includes(':33b') ||
-    lowerName.includes(':70b') || lowerName.includes(':72b');
-}
-
-async function callLlamaCppProvider(messages: ProviderMessage[], options: ProviderOptions, onProgress?: ProviderProgressCallback): Promise<ProviderResponse> {
+async function callLlamaCppProvider(
+  messages: ProviderMessage[],
+  options: ProviderOptions,
+  username: string | undefined,
+  onProgress?: ProviderProgressCallback
+): Promise<ProviderResponse> {
   const backend = loadBackendConfig();
   const config = { ...backend.llamaCpp,
     endpoint: options.endpoint ?? backend.llamaCpp.endpoint,
@@ -515,20 +512,28 @@ async function callLlamaCppProvider(messages: ProviderMessage[], options: Provid
     capabilities: (options.modelCapabilities?.length ? options.modelCapabilities : backend.llamaCpp.capabilities) as Array<'text' | 'image'>,
   };
   const { assertTrainingModelApproved } = await import('../adapters.js');
-  await assertTrainingModelApproved(getUserContext()?.username, 'llama-cpp', config.model, { ...options, endpoint: config.endpoint });
+  await assertTrainingModelApproved(username, 'llama-cpp', config.model, { ...options, endpoint: config.endpoint });
   return callLlamaCpp(config, messages, options, onProgress);
 }
 
-/** Ollama provider implementation with GPU contention handling. */
+/** Ollama provider implementation. */
 async function callOllamaProvider(
   messages: ProviderMessage[],
   options: ProviderOptions,
+  username: string | undefined,
   onProgress?: ProviderProgressCallback
 ): Promise<ProviderResponse> {
+  if (Array.isArray(options.tools) && options.tools.length > 0) {
+    throw new ProviderInputError('Ollama adapter does not support native OpenAI tool definitions.');
+  }
+  if (messages.some(message => message.role === 'tool' || (Array.isArray(message.tool_calls) && message.tool_calls.length > 0))) {
+    throw new ProviderInputError('Ollama adapter does not support tool role messages or tool calls.');
+  }
+  options.signal?.throwIfAborted();
+
   const backendConfig = loadBackendConfig();
   const ollamaConfig = backendConfig.ollama;
   const model = options.model || ollamaConfig.defaultModel;
-  const username = getUserContext()?.username;
   const { assertTrainingModelApproved } = await import('../adapters.js');
   await assertTrainingModelApproved(username, 'ollama', model);
   ollama.setEndpoint(ollamaConfig.endpoint);
@@ -542,7 +547,7 @@ async function callOllamaProvider(
   }
 
   // Check if Ollama is running
-  const running = await isOllamaRunning();
+  const running = await isOllamaRunning(options.signal);
   if (!running) {
     onProgress?.({
       phase: 'failed',
@@ -554,8 +559,9 @@ async function callOllamaProvider(
   if (contentInspection.imageCount > 0) {
     let details: { capabilities?: string[] }
     try {
-      details = await ollama.showModel(model) as { capabilities?: string[] }
-    } catch {
+      details = await ollama.showModel(model, options.signal) as { capabilities?: string[] }
+    } catch (error) {
+      options.signal?.throwIfAborted();
       throw new ProviderInputError(`The selected Ollama model ${model} is not installed or could not be inspected.`)
     }
     const capabilities = Array.isArray(details.capabilities)
@@ -566,48 +572,8 @@ async function callOllamaProvider(
     }
   }
 
-  // Check if model is already loaded or if we need to wait
-  const isLoaded = await ollama.isModelLoaded(model);
-
+  const isLoaded = await ollama.isModelLoaded(model, options.signal);
   if (!isLoaded) {
-    // Check what other models are currently loaded
-    const runningModels = await ollama.getRunningModels().catch(() => ({ models: [] }));
-
-    if (runningModels.models.length > 0) {
-      const currentModel = runningModels.models[0]?.name || 'unknown';
-
-      // Only wait if the currently loaded model requires exclusive GPU access
-      const needsToWait = !canCoexistWithChatModel(currentModel) &&
-        (requiresExclusiveGPU(currentModel) || requiresExclusiveGPU(model));
-
-      if (needsToWait) {
-        onProgress?.({
-          phase: 'queued',
-          message: `Waiting for GPU... (${currentModel} is loaded)`,
-        });
-
-        // Wait for model availability (up to 60 seconds)
-        const waitResult = await ollama.waitForModelAvailability(model, {
-          timeoutMs: 60000,
-          pollIntervalMs: 2000,
-          onWaiting: (loadedModel: string, elapsed: number) => {
-            onProgress?.({
-              phase: 'queued',
-              message: `Waiting for GPU (${Math.round(elapsed / 1000)}s)... ${loadedModel} still loaded`,
-              elapsedMs: elapsed,
-            });
-          },
-        });
-
-        if (!waitResult.ready) {
-          throw new Error(
-            `GPU busy: ${waitResult.currentModel || 'another model'} is using the GPU. ` +
-            `Waited ${Math.round((waitResult.waitedMs || 0) / 1000)}s.`
-          );
-        }
-      }
-    }
-
     onProgress?.({
       phase: 'loading',
       message: `Loading ${model}...`,
@@ -630,7 +596,6 @@ async function callOllamaProvider(
     message: `Generating with ${model}...`,
   });
 
-  // Call Ollama with OOM error detection
   let response;
   try {
     const ollamaMessages = buildOllamaChatMessages(messages, imagePolicy)
@@ -643,18 +608,10 @@ async function callOllamaProvider(
       keep_alive: options.keepAlive ?? ollamaConfig.keepAlive,
     });
   } catch (error) {
-    const errorMsg = (error as Error).message || '';
-    const isOOMError = errorMsg.includes('EOF') || errorMsg.includes('ECONNREFUSED') ||
-      errorMsg.includes('CUDA out of memory') || errorMsg.includes('out of memory') ||
-      errorMsg.includes('failed to load model') || errorMsg.includes('GGML_ASSERT');
-
-    if (isOOMError) {
-      onProgress?.({
-        phase: 'failed',
-        message: `Model ${model} failed to load - GPU memory may be full`,
-      });
-      throw new Error(`GPU memory exhausted: Unable to load ${model}. Please wait and try again.`);
-    }
+    onProgress?.({
+      phase: 'failed',
+      message: `Ollama request for ${model} failed: ${(error as Error).message}`,
+    });
     throw error;
   }
 
@@ -691,37 +648,4 @@ async function callMockProvider(
     model: options.model || 'mock',
     provider: 'mock',
   };
-}
-
-/**
- * Check if a provider is available
- */
-export async function isProviderAvailable(providerName: ProviderType): Promise<boolean> {
-  switch (providerName) {
-    case 'big-brother': {
-      const { ensureBackendsInitialized, getBackend } = await import('../escalation-backend.js');
-      await ensureBackendsInitialized();
-      const username = getUserContext()?.username;
-      const provider = (username ? loadFreshOperatorConfig(username).bigBrotherMode?.provider : undefined) || 'claude-code';
-      return await getBackend(provider)?.isAvailable() ?? false;
-    }
-    case 'llama-cpp':
-      return (await getLlamaCppStatus(loadBackendConfig().llamaCpp)).running;
-    case 'ollama':
-      return ollama.isRunning();
-
-    case 'mock':
-      return true;
-
-    case 'runpod_serverless':
-    case 'huggingface':
-      const deploymentConfig = loadDeploymentConfig();
-      return isCloudProviderAvailable(providerName, {
-        runpod: deploymentConfig.server?.runpod,
-        huggingface: deploymentConfig.server?.huggingface,
-      });
-
-    default:
-      return false;
-  }
 }

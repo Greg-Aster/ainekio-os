@@ -7,6 +7,7 @@
  */
 
 import fs from 'node:fs'
+import path from 'node:path'
 import { safeReadJSON, safeWriteJSON } from './safe-file.js'
 import { storageClient } from './storage-client.js'
 import { systemPaths } from './path-builder.js'
@@ -28,7 +29,7 @@ export interface SleepConfig {
   }
 }
 
-export const DEFAULT_SLEEP_CONFIG: Readonly<SleepConfig> = Object.freeze({
+const DEFAULT_SLEEP_CONFIG: Readonly<SleepConfig> = Object.freeze({
   enabled: true,
   window: Object.freeze({ start: '23:00', end: '06:30' }),
   minIdleMins: 15,
@@ -116,6 +117,72 @@ function sameConfig(left: unknown, right: SleepConfig): boolean {
   return JSON.stringify(left) === JSON.stringify(right)
 }
 
+function readConfiguredTimezone(): string {
+  try {
+    const agentsPath = path.join(systemPaths.etc, 'agents.json')
+    if (fs.existsSync(agentsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(agentsPath, 'utf8'))
+      const tz = parsed?.globalSettings?.timezone
+      if (typeof tz === 'string' && tz.trim()) {
+        new Intl.DateTimeFormat('en-US', { timeZone: tz }).format(new Date())
+        return tz
+      }
+    }
+  } catch {
+    // Fall back to host runtime timezone if agents.json is missing or invalid.
+  }
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+}
+
+/**
+ * Evaluate whether a timestamp falls inside a 24-hour HH:MM window using
+ * the explicitly supplied or configured installation timezone.
+ */
+export function isWithinSleepWindow(
+  window: { start: string; end: string },
+  timezone?: string,
+  now = new Date(),
+): boolean {
+  const resolvedTz = timezone?.trim() || readConfiguredTimezone()
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: resolvedTz,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now)
+  const rawHour = Number(parts.find(part => part.type === 'hour')?.value ?? 0)
+  const hour = rawHour === 24 ? 0 : rawHour
+  const minute = Number(parts.find(part => part.type === 'minute')?.value ?? 0)
+  const current = hour * 60 + minute
+  const [startHour, startMinute] = window.start.split(':').map(Number)
+  const [endHour, endMinute] = window.end.split(':').map(Number)
+  if (
+    !Number.isInteger(startHour)
+    || !Number.isInteger(startMinute)
+    || !Number.isInteger(endHour)
+    || !Number.isInteger(endMinute)
+  ) {
+    return false
+  }
+  const start = startHour * 60 + startMinute
+  const end = endHour * 60 + endMinute
+  return start > end ? current >= start || current < end : current >= start && current < end
+}
+
+export const isWithinWindow = isWithinSleepWindow
+
+function readSystemSleepConfigReadOnly(): SleepConfig {
+  const systemConfigPath = path.join(systemPaths.etc, 'sleep.json')
+  if (fs.existsSync(systemConfigPath)) {
+    return normalizeSleepConfig(safeReadJSON(systemConfigPath))
+  }
+  const templatePath = path.join(systemPaths.etc, 'sleep.json.template')
+  if (fs.existsSync(templatePath)) {
+    return normalizeSleepConfig(safeReadJSON(templatePath))
+  }
+  return createDefaultSleepConfig()
+}
+
 /** Load and, when needed, atomically migrate one sleep.json file in place. */
 export function loadSleepConfigFile(configPath: string): SleepConfig {
   let raw: unknown
@@ -132,40 +199,73 @@ export function loadSleepConfigFile(configPath: string): SleepConfig {
   return config
 }
 
-/** Resolve a profile-aware sleep config, falling back to the system template owner. */
+/**
+ * Resolve a profile-aware sleep config through storageClient (respecting
+ * AES-256 .enc files, lock state, and read-only fallback). Never mutates
+ * etc/sleep.json on read and propagates profile-locked errors fail-closed.
+ */
 export function loadSleepConfig(username?: string): SleepConfig {
   if (username && username !== 'system') {
-    const resolved = storageClient.resolvePath({
+    const readResult = storageClient.readSync({
       username,
       category: 'config',
       subcategory: 'etc',
       relativePath: 'sleep.json',
+      encoding: 'utf8',
     })
-    if (resolved.success && resolved.path && fs.existsSync(resolved.path)) {
-      return loadSleepConfigFile(resolved.path)
+    if (readResult.success && typeof readResult.data === 'string') {
+      const raw = JSON.parse(readResult.data)
+      const config = normalizeSleepConfig(raw)
+      if (!sameConfig(raw, config)) {
+        const pathInfo = storageClient.resolvePath({
+          username,
+          category: 'config',
+          subcategory: 'etc',
+          relativePath: 'sleep.json',
+        })
+        if (pathInfo.success && !pathInfo.usingFallback) {
+          storageClient.writeSync({
+            username,
+            category: 'config',
+            subcategory: 'etc',
+            relativePath: 'sleep.json',
+            data: `${JSON.stringify(config, null, 2)}\n`,
+            encoding: 'utf8',
+            mode: 0o600,
+          })
+        }
+      }
+      return config
+    }
+
+    const errorMessage = readResult.error || 'Failed to read sleep config'
+    if (!errorMessage.startsWith('File not found:')) {
+      throw new Error(errorMessage)
     }
   }
 
-  return loadSleepConfigFile(`${systemPaths.etc}/sleep.json`)
+  return readSystemSleepConfigReadOnly()
 }
 
-/** Persist a canonical profile sleep config without falling back across users. */
+/** Persist a canonical profile sleep config through storageClient without falling back across users. */
 export function saveSleepConfig(config: SleepConfig, username?: string): SleepConfig {
   const normalized = normalizeSleepConfig(config)
   if (username && username !== 'system') {
-    const resolved = storageClient.resolvePath({
+    const writeResult = storageClient.writeSync({
       username,
       category: 'config',
       subcategory: 'etc',
       relativePath: 'sleep.json',
+      data: `${JSON.stringify(normalized, null, 2)}\n`,
+      encoding: 'utf8',
+      mode: 0o600,
     })
-    if (!resolved.success || !resolved.path) {
-      throw new Error(`Cannot resolve sleep config for ${username}: ${resolved.error || 'unknown error'}`)
+    if (!writeResult.success) {
+      throw new Error(`Cannot save sleep config for ${username}: ${writeResult.error || 'unknown error'}`)
     }
-    safeWriteJSON(resolved.path, normalized)
     return normalized
   }
 
-  safeWriteJSON(`${systemPaths.etc}/sleep.json`, normalized)
+  safeWriteJSON(path.join(systemPaths.etc, 'sleep.json'), normalized)
   return normalized
 }

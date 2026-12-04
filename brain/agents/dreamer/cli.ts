@@ -18,11 +18,10 @@ import { parseDreamerArgs, runCycle } from './core.js';
 async function main() {
   initGlobalLogger('dreamer');
 
-  const options = parseDreamerArgs(process.argv.slice(2));
-
-  console.log('[dreamer] Starting with options:', options);
-
   try {
+    const options = parseDreamerArgs(process.argv.slice(2));
+    console.log('[dreamer] Starting with options:', options);
+
     const result = await runCycle(options);
 
     console.log(`[dreamer] Completed: ${result.dreamsGenerated} dreams, ${result.memoriesCurated} memories curated`);

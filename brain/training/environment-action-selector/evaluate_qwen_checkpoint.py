@@ -20,7 +20,7 @@ import torch
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", required=True)
-    parser.add_argument("--adapter", required=True)
+    parser.add_argument("--adapter", default=None)
     parser.add_argument("--config", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--fold", type=int, default=-1)
@@ -71,7 +71,9 @@ def validate_records(records: list[dict[str, Any]], fold: int, split: str, speci
 def main() -> None:
     args = parse_args()
     data_path = Path(args.data).resolve()
-    adapter_path = Path(args.adapter).resolve()
+    if not args.base and not args.adapter:
+        raise ValueError("--adapter is required unless --base is specified")
+    adapter_path = Path(args.adapter).resolve() if args.adapter else None
     config_path = Path(args.config).resolve()
     output_path = Path(args.output).resolve()
     config = read_json(config_path)
@@ -82,7 +84,7 @@ def main() -> None:
         raise ValueError("config owner must be environment-action-selector")
     if config.get("base_model") not in {"unsloth/Qwen3.5-0.8B", "unsloth/Qwen3.5-2B", "unsloth/Qwen3.5-9B"}:
         raise ValueError("evaluator requires a recorded supported Qwen3.5 base")
-    if not args.base and (not adapter_path.is_dir() or not (adapter_path / "adapter_config.json").is_file()):
+    if not args.base and (adapter_path is None or not adapter_path.is_dir() or not (adapter_path / "adapter_config.json").is_file()):
         raise ValueError(f"adapter checkpoint is incomplete: {adapter_path}")
 
     dtype = torch.bfloat16 if config.get("dtype") == "bfloat16" else torch.float16
@@ -102,6 +104,7 @@ def main() -> None:
         full_finetuning=False,
         dtype=dtype,
         attn_implementation="sdpa",
+        local_files_only=offline,
     )
     # The text-only loader drops the parent multimodal architecture name.
     # Unsloth generation reads this metadata; describe the actual loaded class.

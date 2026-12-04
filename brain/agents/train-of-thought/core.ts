@@ -17,6 +17,7 @@ import {
 
 const MAX_EXECUTION_ID_CHARS = 400
 const AGENT_ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const SAFE_USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,50}$/
 
 export interface TrainOfThoughtOptions {
   username?: string
@@ -314,8 +315,9 @@ export function parseTrainOfThoughtArgs(
     : null
   const plannerSeed = typeof plannerDecision?.instruction === 'string' ? plannerDecision.instruction : undefined
   const triggeredBy = typeof payload.triggeredBy === 'string' ? payload.triggeredBy : undefined
+  const triggeredUsername = environment.MH_TRIGGER_USERNAME?.trim() || undefined
   const options: TrainOfThoughtOptions = {
-    username: environment.MH_TRIGGER_USERNAME?.trim() || undefined,
+    username: triggeredUsername,
     executionId: typeof payload.executionId === 'string' && payload.executionId.trim()
       ? payload.executionId.trim()
       : environment.MH_TASK_ID?.trim() || undefined,
@@ -324,18 +326,41 @@ export function parseTrainOfThoughtArgs(
     sourceAgent: typeof payload.sourceAgent === 'string' ? payload.sourceAgent : triggeredBy,
   }
 
+  let cliUsername: string | undefined
+  const seenFlags = new Set<string>()
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]
-    const readValue = (label: string): string => {
+    if (argument === '--') continue
+    const readValue = (label: string, rejectFlagValue = false): string => {
+      if (seenFlags.has(label)) throw new Error(`Duplicate train-of-thought option: ${label}`)
+      seenFlags.add(label)
       const value = args[index + 1]?.trim()
-      if (!value) throw new Error(`${label} requires a value`)
+      if (!value || (rejectFlagValue && value.startsWith('--'))) throw new Error(`${label} requires a value`)
       index += 1
       return value
     }
-    if (argument === '--username') options.username = readValue('--username')
+    const readInline = (label: string, rejectFlagValue = false): string => {
+      if (seenFlags.has(label)) throw new Error(`Duplicate train-of-thought option: ${label}`)
+      seenFlags.add(label)
+      const value = argument.slice(`${label}=`.length).trim()
+      if (!value || (rejectFlagValue && value.startsWith('--'))) throw new Error(`${label} requires a value`)
+      return value
+    }
+    if (argument === '--username') cliUsername = readValue('--username', true)
+    else if (argument.startsWith('--username=')) cliUsername = readInline('--username', true)
     else if (argument === '--seed') options.seed = readValue('--seed')
-    else if (argument === '--source-agent') options.sourceAgent = readValue('--source-agent')
+    else if (argument.startsWith('--seed=')) options.seed = readInline('--seed')
+    else if (argument === '--source-agent') options.sourceAgent = readValue('--source-agent', true)
+    else if (argument.startsWith('--source-agent=')) options.sourceAgent = readInline('--source-agent', true)
     else throw new Error(`Unknown train-of-thought option: ${argument}`)
+  }
+
+  if (triggeredUsername && cliUsername && triggeredUsername !== cliUsername) {
+    throw new Error('Train of Thought username conflicts with the triggering user')
+  }
+  options.username = triggeredUsername ?? cliUsername
+  if (options.username && !SAFE_USERNAME_PATTERN.test(options.username)) {
+    throw new Error(`Invalid username format: ${options.username}`)
   }
   options.seed = validateSeed(options.seed)
   options.sourceAgent = validateSourceAgent(options.sourceAgent)
@@ -346,16 +371,31 @@ export function parseTrainOfThoughtArgs(
 export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentResult> {
   const startedAt = Date.now()
   try {
-    const parsed = parseTrainOfThoughtArgs(input.args || [], {})
     const allowedOptions = new Set(['username', 'seed', 'sourceAgent', 'executionId', 'executionTimestamp'])
     const unknownOption = Object.keys(input.options || {}).find(key => !allowedOptions.has(key))
     if (unknownOption) throw new Error(`Unknown train-of-thought option: ${unknownOption}`)
     const structured = input.options || {}
+    if (structured.username !== undefined && typeof structured.username !== 'string') {
+      throw new Error('Train of Thought username option must be a string')
+    }
+    const structuredUsername = typeof structured.username === 'string'
+      ? structured.username.trim()
+      : undefined
+    if (structured.username !== undefined && !structuredUsername) {
+      throw new Error('Train of Thought username option must not be empty')
+    }
+    const contextUsername = ctx.username?.trim() || undefined
+    if (contextUsername && structuredUsername && structuredUsername !== contextUsername) {
+      throw new Error('Train of Thought structured username conflicts with the triggering user')
+    }
+    const authoritativeUsername = contextUsername ?? structuredUsername
+    const parsed = parseTrainOfThoughtArgs(
+      input.args || [],
+      authoritativeUsername ? { MH_TRIGGER_USERNAME: authoritativeUsername } : {},
+    )
     const outcome = await runTrainOfThought({
       ...parsed,
-      username: typeof structured.username === 'string'
-        ? structured.username
-        : parsed.username || ctx.username,
+      username: parsed.username,
       seed: typeof structured.seed === 'string' ? structured.seed : parsed.seed,
       sourceAgent: typeof structured.sourceAgent === 'string'
         ? structured.sourceAgent

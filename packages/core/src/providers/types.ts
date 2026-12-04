@@ -228,6 +228,8 @@ export function inspectProviderMessages(
 }
 
 export interface ProviderOptions {
+  /** Explicit username for credential/policy resolution (takes precedence over AsyncLocalStorage context). */
+  username?: string;
   toolAccess?: 'read-only';
   signal?: AbortSignal;
   executionTarget?: 'remote';
@@ -305,19 +307,11 @@ export type ProviderProgressCallback = (event: ProviderProgressEvent) => void;
  * Provider configuration passed to the bridge
  */
 export interface ProviderConfig {
-  // Local config
-  ollama?: {
-    endpoint: string;
-  };
   // Cloud config
   runpod?: {
     apiKey: string;
     endpoints: Record<string, string | undefined>;
     endpointTiers?: Record<string, any>;
-  };
-  huggingface?: {
-    apiKey: string;
-    endpointUrl: string;
   };
 }
 
@@ -325,17 +319,17 @@ export interface ProviderConfig {
  * Provider type - determines where requests are routed
  *
  * Local providers: llama-cpp, ollama, mock (handled by core bridge)
- * Cloud providers: runpod_serverless, huggingface
+ * Cloud providers: runpod_serverless
  */
-export type ProviderType = 'big-brother' | 'llama-cpp' | 'ollama' | 'mock' | 'runpod_serverless' | 'huggingface' | 'openai' | 'openrouter' | 'claude' | 'gemini' | 'local' | 'remote-server';
+export type ProviderType = 'big-brother' | 'llama-cpp' | 'ollama' | 'mock' | 'runpod_serverless' | 'openai' | 'openrouter' | 'claude' | 'gemini' | 'local' | 'remote-server';
 
 /**
  * Check if a provider is a cloud provider.
  */
 export function isCloudProvider(
   provider: ProviderType,
-): provider is Extract<ProviderType, 'runpod_serverless' | 'huggingface'> {
-  return provider === 'runpod_serverless' || provider === 'huggingface';
+): provider is Extract<ProviderType, 'runpod_serverless'> {
+  return provider === 'runpod_serverless';
 }
 
 /**
@@ -343,11 +337,4 @@ export function isCloudProvider(
  */
 export function isRemoteServerProvider(provider: ProviderType): boolean {
   return provider === 'remote-server';
-}
-
-/**
- * Check if a provider is a local provider (handled by core)
- */
-export function isLocalProvider(provider: ProviderType): boolean {
-  return provider === 'llama-cpp' || provider === 'ollama' || provider === 'mock';
 }

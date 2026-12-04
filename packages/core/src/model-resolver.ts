@@ -6,11 +6,12 @@
  */
 
 import fs from 'node:fs';
-import path from 'node:path';
-import { getProfilePaths } from './path-builder.js';
-import { safeWriteJSON } from './safe-file.js';
 import { getUserContext } from './context.js';
-import { loadFreshOperatorConfig } from './config.js';
+import type { OperatorConfig } from './config.js';
+import { ENCRYPTED_EXTENSION } from './encryption.js';
+import { storageClient } from './storage-client.js';
+import { loadToolExecutorConfig, type CLIBackendConfig } from './tool-executor-config.js';
+import { getUserByUsername } from './users.js';
 import { MODEL_ROLES, type ModelRole } from './model-roles.js';
 export { MODEL_ROLES, isModelRole, normalizeModelRole, type ModelRole } from './model-roles.js';
 import {
@@ -22,7 +23,20 @@ import {
 
 const LOG_PREFIX = '[model-resolver]';
 
-export type ModelProvider = 'big-brother' | 'llama-cpp' | 'ollama' | 'openai' | 'openrouter' | 'claude' | 'gemini' | 'local' | 'runpod_serverless' | 'huggingface' | 'remote-server';
+export const VALID_MODEL_PROVIDERS = [
+  'big-brother',
+  'llama-cpp',
+  'ollama',
+  'openai',
+  'openrouter',
+  'claude',
+  'gemini',
+  'local',
+  'runpod_serverless',
+  'remote-server',
+] as const;
+
+export type ModelProvider = (typeof VALID_MODEL_PROVIDERS)[number];
 export type ModelCapability = 'text' | 'image';
 
 export interface ModelDefinition {
@@ -84,26 +98,84 @@ export function isBigBrotherModelId(modelId: string): boolean {
   return (BIG_BROTHER_MODEL_IDS as readonly string[]).includes(modelId);
 }
 
+function readBigBrotherModeConfig(username?: string): OperatorConfig['bigBrotherMode'] | undefined {
+  const owner = username ?? getUserContext()?.username;
+  if (!owner || owner === 'anonymous') return undefined;
+  const readResult = storageClient.readSync({
+    username: owner,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'operator.json',
+    encoding: 'utf8',
+  });
+  if (!readResult.success || typeof readResult.data !== 'string') {
+    if (readResult.error && !readResult.error.startsWith('File not found:')) {
+      throw new Error(readResult.error);
+    }
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(readResult.data) as Partial<OperatorConfig>;
+    return parsed?.bigBrotherMode;
+  } catch {
+    return undefined;
+  }
+}
+
+function readToolExecutorBackend(
+  provider: 'claude-code' | 'codex' | 'gemini',
+  username?: string,
+): CLIBackendConfig | undefined {
+  try {
+    return loadToolExecutorConfig().backends?.[provider];
+  } catch {
+    return undefined;
+  }
+}
+
 export function configuredBigBrotherModel(username?: string): ModelDefinition {
   const owner = username ?? getUserContext()?.username;
-  const config = owner ? loadFreshOperatorConfig(owner).bigBrotherMode : undefined;
-  const provider = config?.provider || 'claude-code';
+  const config = readBigBrotherModeConfig(owner);
+  let toolConfig: ReturnType<typeof loadToolExecutorConfig> | undefined;
+  try {
+    toolConfig = loadToolExecutorConfig();
+  } catch {
+    toolConfig = undefined;
+  }
+  const provider: 'claude-code' | 'codex' | 'gemini' = config?.provider
+    || toolConfig?.escalation?.defaultBackend
+    || (toolConfig?.activeBackend === 'claude-code' || toolConfig?.activeBackend === 'codex' || toolConfig?.activeBackend === 'gemini'
+      ? toolConfig.activeBackend
+      : 'codex');
+  const backend = toolConfig?.backends?.[provider];
+  const model = config?.model?.trim() || backend?.modelId?.trim() || '';
+  const reasoningEffort = config?.reasoningEffort || backend?.reasoningEffort;
   return {
-    provider: 'big-brother', model: config?.model || provider, adapters: [], roles: [],
+    provider: 'big-brother',
+    model,
+    adapters: [],
+    roles: [],
     capabilities: (provider === 'codex' || provider === 'gemini') ? ['text', 'image'] : ['text'],
-    description: `Big Brother (${provider})`, options: {}, metadata: { cliProvider: provider },
+    description: model ? `Big Brother (${provider}: ${model})` : `Big Brother (${provider})`,
+    options: {},
+    metadata: {
+      cliProvider: provider,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    },
   };
 }
 
 export function bigBrotherModelDefinition(modelId: string, username?: string): ModelDefinition {
   const owner = username ?? getUserContext()?.username;
-  const config = owner ? loadFreshOperatorConfig(owner).bigBrotherMode : undefined;
+  const config = readBigBrotherModeConfig(owner);
   if (modelId === BIG_BROTHER_CODEX_MODEL_ID) {
-    const model = (config?.provider === 'codex' && config?.model) ? config.model : 'gpt-6.1-sol';
-    const configuredEffort = config?.provider === 'codex' ? config?.reasoningEffort : undefined;
-    const reasoningEffort = (configuredEffort && !(model === 'gpt-6.1-sol' && configuredEffort === 'none'))
-      ? configuredEffort
-      : 'low';
+    const backend = readToolExecutorBackend('codex', owner);
+    const model = (config?.provider === 'codex' && config?.model?.trim())
+      ? config.model.trim()
+      : (backend?.modelId?.trim() || '');
+    const reasoningEffort = (config?.provider === 'codex' && config?.reasoningEffort)
+      ? config.reasoningEffort
+      : (backend?.reasoningEffort || 'low');
     return {
       provider: 'big-brother',
       model,
@@ -111,14 +183,21 @@ export function bigBrotherModelDefinition(modelId: string, username?: string): M
       adapters: [],
       roles: [],
       capabilities: ['text', 'image'],
-      description: `BB-Codex (${model}, fast, reasoning ${reasoningEffort})`,
+      description: model
+        ? `BB-Codex (${model}, reasoning ${reasoningEffort})`
+        : `BB-Codex (configured default, reasoning ${reasoningEffort})`,
       options: {},
       metadata: { cliProvider: 'codex', reasoningEffort, preset: 'bb-codex' },
     };
   }
   if (modelId === BIG_BROTHER_GEMINI_MODEL_ID) {
-    const model = (config?.provider === 'gemini' && config?.model) ? config.model : 'gemini-4-hydrogen-low';
-    const reasoningEffort = (config?.provider === 'gemini' && config?.reasoningEffort) ? config.reasoningEffort : 'low';
+    const backend = readToolExecutorBackend('gemini', owner);
+    const model = (config?.provider === 'gemini' && config?.model?.trim())
+      ? config.model.trim()
+      : (backend?.modelId?.trim() || '');
+    const reasoningEffort = (config?.provider === 'gemini' && config?.reasoningEffort)
+      ? config.reasoningEffort
+      : (backend?.reasoningEffort || 'low');
     return {
       provider: 'big-brother',
       model,
@@ -126,7 +205,9 @@ export function bigBrotherModelDefinition(modelId: string, username?: string): M
       adapters: [],
       roles: [],
       capabilities: ['text', 'image'],
-      description: `BB-Gemini (${model}, effort ${reasoningEffort})`,
+      description: model
+        ? `BB-Gemini (${model}, effort ${reasoningEffort})`
+        : `BB-Gemini (configured default, effort ${reasoningEffort})`,
       options: {},
       metadata: { cliProvider: 'gemini', reasoningEffort, preset: 'bb-gemini' },
     };
@@ -297,12 +378,44 @@ export function migrateModelRegistry(
   };
 }
 
-function persistMigratedRegistry(registryPath: string, registry: ModelRegistry): void {
-  const temporaryPath = `${registryPath}.migration-${process.pid}`;
-  fs.writeFileSync(temporaryPath, `${JSON.stringify(registry, null, 2)}\n`, 'utf8');
-  fs.renameSync(temporaryPath, registryPath);
+function assertRegistryUsername(username?: string): string {
+  // Username is REQUIRED - no fallback to system config
+  if (!username) {
+    throw new Error('Username is required to load model registry. System fallback is disabled.');
+  }
+
+  // Validate username to prevent path traversal attacks
+  if (typeof username !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(username) || username.length > 50) {
+    throw new Error('Invalid username: must be alphanumeric with underscores/hyphens, max 50 chars');
+  }
+
+  return username;
 }
 
+function canPersistRegistryMigration(username: string, usingFallback: boolean): boolean {
+  if (usingFallback || username === 'guest') return false;
+  const ctx = getUserContext();
+  if (ctx?.role === 'guest') return false;
+  const targetUser = getUserByUsername(username);
+  if (targetUser?.role === 'guest') return false;
+  const status = storageClient.status(username);
+  return status.available;
+}
+
+function persistMigratedRegistry(username: string, registry: ModelRegistry): string | undefined {
+  const writeResult = storageClient.writeSync({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'models.json',
+    data: `${JSON.stringify(registry, null, 2)}\n`,
+    encoding: 'utf8',
+  });
+  if (!writeResult.success) {
+    throw new Error(writeResult.error || `Failed to persist migrated model registry for '${username}'`);
+  }
+  return writeResult.path;
+}
 
 /**
  * Invalidate the model registry cache
@@ -314,85 +427,174 @@ export function invalidateModelCache(): void {
 
 /** All persona controls update the same profile registry; model selection belongs to role assignments. */
 export function updateModelGlobalSettings(username: string, settings: unknown): NonNullable<ModelRegistry['globalSettings']> {
+  const validUsername = assertRegistryUsername(username);
   if (!isRecord(settings) || Object.keys(settings).some(key => key !== 'includePersonaSummary')
       || typeof settings.includePersonaSummary !== 'boolean') {
     throw new Error('Supply includePersonaSummary as a boolean. Select trained models through Model Settings role assignments.');
   }
-  const registry = loadModelRegistry(true, username);
+  const registry = loadModelRegistry(true, validUsername);
   registry.globalSettings = { includePersonaSummary: settings.includePersonaSummary };
-  safeWriteJSON(resolveRegistryPath(username), registry);
+  const writeResult = storageClient.writeSync({
+    username: validUsername,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'models.json',
+    data: `${JSON.stringify(registry, null, 2)}\n`,
+    encoding: 'utf8',
+  });
+  if (!writeResult.success) {
+    throw new Error(writeResult.error || `Failed to save model global settings for '${validUsername}'`);
+  }
   invalidateModelCache();
-  return registry.globalSettings;
+  return { ...registry.globalSettings };
 }
 
 /**
- * Load and parse the model registry from etc/models.json
+ * Load and parse the model registry from the user's profile etc/models.json via storageClient.
  *
- * NOTE: Uses context-aware paths.etc which resolves to:
- * - profiles/{username}/etc/models.json when user context is set
- * - etc/models.json at root when no context is set
- *
- * This allows each user to have their own base models and preferences!
+ * Enforces AES-256 decryption, fail-closed locked-profile checks, and never writes
+ * migrations for read-only/guest/locked/fallback contexts.
  *
  * @param forceFresh - If true, bypass cache and reload from disk
- * @param username - Optional username to explicitly resolve user's profile path
+ * @param username - Explicit username for the profile registry
  */
 export function loadModelRegistry(forceFresh = false, username?: string): ModelRegistry {
-  const registryPath = resolveRegistryPath(username);
-  if (!fs.existsSync(registryPath)) {
-    throw new Error(`Model registry not found at ${registryPath}`);
+  const validUsername = assertRegistryUsername(username);
+  const storageReq = {
+    username: validUsername,
+    category: 'config' as const,
+    subcategory: 'etc',
+    relativePath: 'models.json',
+  };
+  const pathInfo = storageClient.resolvePath(storageReq);
+  if (!pathInfo.success || !pathInfo.path) {
+    throw new Error(pathInfo.error || `Failed to resolve user models.json path for '${validUsername}'`);
   }
 
-  try {
-    const revision = registryRevision(registryPath);
-    const cached = registryCache.get(registryPath);
-    if (!forceFresh && cached?.revision === revision) return cached.registry;
+  const usingFallback = Boolean(pathInfo.usingFallback);
+  if (!usingFallback) {
+    const status = storageClient.status(validUsername);
+    if (!status.available) {
+      throw new Error(status.error || `Profile storage for '${validUsername}' is locked or unavailable`);
+    }
+  }
 
-    const content = fs.readFileSync(registryPath, 'utf-8');
-    const parsedRegistry = parseModelRegistry(JSON.parse(content));
+  const encryptedPath = `${pathInfo.path}${ENCRYPTED_EXTENSION}`;
+  const statPath = fs.existsSync(encryptedPath) ? encryptedPath : pathInfo.path;
+  const cacheKey = `${validUsername}\0${statPath}`;
+
+  if (!forceFresh && !usingFallback && fs.existsSync(statPath)) {
+    try {
+      const revision = registryRevision(statPath);
+      const cached = registryCache.get(cacheKey);
+      if (cached?.revision === revision) {
+        return structuredClone(cached.registry);
+      }
+    } catch {
+      // Fall through to authoritative read via storageClient
+    }
+  }
+
+  const readResult = storageClient.readSync({
+    ...storageReq,
+    encoding: 'utf8',
+  });
+  if (!readResult.success || typeof readResult.data !== 'string') {
+    if (readResult.error?.startsWith('File not found:')) {
+      throw new Error(`User models.json not found at ${pathInfo.path}`);
+    }
+    throw new Error(readResult.error || `Failed to read model registry at ${pathInfo.path}`);
+  }
+
+  const effectivePath = readResult.path ?? statPath;
+  try {
+    const parsedRegistry = parseModelRegistry(JSON.parse(readResult.data));
     const migration = migrateModelRegistry(parsedRegistry);
     const registry = migration.registry;
-    if (migration.changed) persistMigratedRegistry(registryPath, registry);
 
-    registryCache.set(registryPath, { registry,
-      revision: migration.changed ? registryRevision(registryPath) : revision });
+    let cachedPath = effectivePath;
+    if (migration.changed && canPersistRegistryMigration(validUsername, usingFallback)) {
+      cachedPath = persistMigratedRegistry(validUsername, registry) ?? effectivePath;
+    }
 
-    return registry;
+    if (!usingFallback && fs.existsSync(cachedPath)) {
+      registryCache.set(`${validUsername}\0${cachedPath}`, {
+        registry: structuredClone(registry),
+        revision: registryRevision(cachedPath),
+      });
+    }
+
+    return structuredClone(registry);
   } catch (error) {
-    console.error(`${LOG_PREFIX} Failed to load model registry from ${registryPath}:`, error);
+    console.error(`${LOG_PREFIX} Failed to load model registry from ${effectivePath}:`, error);
     throw new Error(`Failed to load model registry: ${(error as Error).message}`);
   }
 }
 
-function resolveRegistryPath(username?: string): string {
-  // Username is REQUIRED - no fallback to system config
-  if (!username) {
-    throw new Error(`Username is required to load model registry. System fallback is disabled.`);
+function resolveModelDefinition(
+  modelId: string,
+  savedModel: ModelDefinition | undefined,
+  username?: string,
+): ModelDefinition | undefined {
+  if (!isBigBrotherModelId(modelId) && savedModel?.provider !== 'big-brother') {
+    return savedModel;
   }
-
-  // Validate username to prevent path traversal attacks
-  if (typeof username !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(username) || username.length > 50) {
-    throw new Error(`Invalid username: must be alphanumeric with underscores/hyphens, max 50 chars`);
+  const base = bigBrotherModelDefinition(modelId, username);
+  if (!savedModel) {
+    return base;
   }
+  const baseMetadata = base.metadata ?? {};
+  const savedMetadata = savedModel.metadata ?? {};
+  const mergedMetadata = modelId === BIG_BROTHER_MODEL_ID
+    ? { ...savedMetadata, ...baseMetadata }
+    : isBigBrotherModelId(modelId)
+      ? { ...baseMetadata, ...savedMetadata, ...(baseMetadata.cliProvider ? { cliProvider: baseMetadata.cliProvider } : {}) }
+      : { ...baseMetadata, ...savedMetadata };
+  return {
+    ...base,
+    model: base.model || savedModel.model || '',
+    roles: Array.isArray(savedModel.roles) ? [...savedModel.roles] : [...base.roles],
+    adapters: Array.isArray(savedModel.adapters) ? [...savedModel.adapters] : [...base.adapters],
+    capabilities: Array.isArray(savedModel.capabilities) && savedModel.capabilities.length > 0
+      ? [...savedModel.capabilities]
+      : [...(base.capabilities ?? [])],
+    options: {
+      ...base.options,
+      ...(savedModel.options ?? {}),
+    },
+    metadata: mergedMetadata,
+  };
+}
 
-  // Use getProfilePaths which correctly handles mobile vs desktop paths
-  try {
-    const profilePaths = getProfilePaths(username);
-    const modelsPath = path.join(profilePaths.etc, 'models.json');
+function buildResolvedModel(
+  modelId: string,
+  modelDef: ModelDefinition,
+  overrides?: Partial<ResolvedModel>,
+): ResolvedModel {
+  const resolved: ResolvedModel = {
+    id: modelId,
+    provider: modelDef.provider,
+    model: modelDef.model,
+    adapters: [...(modelDef.adapters || [])],
+    baseModel: modelDef.baseModel,
+    roles: [...(modelDef.roles || [])],
+    capabilities: [...(modelDef.capabilities || [])],
+    options: structuredClone(modelDef.options || {}),
+    metadata: structuredClone(modelDef.metadata || {}),
+  };
 
-    if (fs.existsSync(modelsPath)) {
-      return modelsPath;
-    } else {
-      throw new Error(`User models.json not found at ${modelsPath}`);
+  if (overrides) {
+    const clonedOverrides = structuredClone(overrides);
+    Object.assign(resolved, clonedOverrides);
+    if (clonedOverrides.options) {
+      resolved.options = { ...structuredClone(modelDef.options || {}), ...clonedOverrides.options };
     }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('models.json not found')) {
-      console.error(`${LOG_PREFIX} User models.json not found for ${username}:`, err);
-      throw err;
+    if (clonedOverrides.metadata) {
+      resolved.metadata = { ...structuredClone(modelDef.metadata || {}), ...clonedOverrides.metadata };
     }
-    console.error(`${LOG_PREFIX} Failed to resolve user models.json path for '${username}':`, err);
-    throw new Error(`Failed to resolve user models.json path for '${username}': ${err}`);
   }
+
+  return resolved;
 }
 
 /**
@@ -403,8 +605,6 @@ export function resolveModel(
   overrides?: Partial<ResolvedModel>,
   username?: string
 ): ResolvedModel {
-
-
   // Input validation
   if (!role || typeof role !== 'string') {
     throw new Error(`Invalid role parameter: ${role}`);
@@ -422,39 +622,13 @@ export function resolveModel(
   }
 
   // Look up the model definition
-  const savedModel = registry.models[defaultModelId];
-  const modelDef = isBigBrotherModelId(defaultModelId) || savedModel?.provider === 'big-brother'
-    ? { ...bigBrotherModelDefinition(defaultModelId, username), roles: savedModel?.roles || [] } : savedModel;
+  const modelDef = resolveModelDefinition(defaultModelId, registry.models[defaultModelId], username);
   if (!modelDef) {
     throw new Error(`Model definition not found for ID: ${defaultModelId}`);
   }
 
-  // Build resolved model
-  const resolved: ResolvedModel = {
-    id: defaultModelId,
-    provider: modelDef.provider,
-    model: modelDef.model,
-    adapters: modelDef.adapters || [],
-    baseModel: modelDef.baseModel,
-    roles: modelDef.roles,
-    capabilities: modelDef.capabilities || [],
-    options: { ...modelDef.options },
-    metadata: { ...modelDef.metadata },
-  };
-
-  // Apply overrides if provided
-  if (overrides) {
-    Object.assign(resolved, overrides);
-    if (overrides.options) {
-      resolved.options = { ...resolved.options, ...overrides.options };
-    }
-    if (overrides.metadata) {
-      resolved.metadata = { ...resolved.metadata, ...overrides.metadata };
-    }
-  }
-
   // Preserve the saved deployment; only explicit dynamic slots follow backend settings.
-  return resolved;
+  return buildResolvedModel(defaultModelId, modelDef, overrides);
 }
 
 /**
@@ -471,40 +645,23 @@ export function resolveModelById(modelId: string, username?: string): ResolvedMo
 
   const registry = loadModelRegistry(false, username);
 
-  const savedModel = registry.models[modelId];
-  const modelDef = isBigBrotherModelId(modelId) || savedModel?.provider === 'big-brother'
-    ? { ...bigBrotherModelDefinition(modelId, username), roles: savedModel?.roles || [] } : savedModel;
+  const modelDef = resolveModelDefinition(modelId, registry.models[modelId], username);
   if (!modelDef) {
     throw new Error(`Model definition not found for ID: ${modelId}`);
   }
 
-  const resolved: ResolvedModel = {
-    id: modelId,
-    provider: modelDef.provider,
-    model: modelDef.model,
-    adapters: modelDef.adapters || [],
-    baseModel: modelDef.baseModel,
-    roles: modelDef.roles,
-    capabilities: modelDef.capabilities || [],
-    options: { ...modelDef.options },
-    metadata: { ...modelDef.metadata || {} },
-  };
-
   // Preserve the saved deployment; only explicit dynamic slots follow backend settings.
-  return resolved;
+  return buildResolvedModel(modelId, modelDef);
 }
 
 /**
  * Resolve model based on cognitive mode
- *
  */
 export function resolveModelForCognitiveMode(
   cognitiveMode: string,
   role: ModelRole,
   username?: string
 ): ResolvedModel {
-
-
   // Input validation
   if (!cognitiveMode || typeof cognitiveMode !== 'string') {
     throw new Error(`Invalid cognitiveMode parameter: ${cognitiveMode}`);
@@ -540,59 +697,37 @@ export function resolveModelForCognitiveMode(
 }
 
 /**
- * List all available roles
+ * Validate a model registry object or a user's persisted profile registry for correctness.
  */
-export function listAvailableRoles(username?: string): ModelRole[] {
-  const registry = loadModelRegistry(false, username);
-  return Object.keys(registry.defaults) as ModelRole[];
-}
-
-/**
- * List all available model IDs
- */
-export function listAvailableModels(username?: string): string[] {
-  const registry = loadModelRegistry(false, username);
-  return Object.keys(registry.models);
-}
-
-/**
- * Get all models that can fulfill a specific role
- */
-export function getModelsForRole(role: ModelRole, username?: string): string[] {
-  const registry = loadModelRegistry(false, username);
-
-  // Check role hierarchy first
-  if (registry.roleHierarchy && registry.roleHierarchy[role]) {
-    return registry.roleHierarchy[role];
-  }
-
-  // Otherwise, find all models that declare this role
-  return Object.entries(registry.models)
-    .filter(([_, def]) => def.roles.includes(role))
-    .map(([id, _]) => id);
-}
-
-/**
- * Validate the model registry for correctness
- */
-export function validateRegistry(username?: string): { valid: boolean; errors: string[] } {
+export function validateRegistry(
+  usernameOrRegistry?: string | ModelRegistry,
+): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
 
   try {
-    const registry = loadModelRegistry(true, username); // Force fresh load
+    const registry = typeof usernameOrRegistry === 'object' && usernameOrRegistry !== null
+      ? parseModelRegistry(usernameOrRegistry)
+      : loadModelRegistry(true, usernameOrRegistry);
 
-    // Check that all default roles point to existing models
+    const hasModelRef = (modelId: string): boolean =>
+      Boolean(registry.models[modelId]) || isBigBrotherModelId(modelId);
+
+    // Check that all default roles point to existing models (or built-in Big Brother slots)
     for (const [role, modelId] of Object.entries(registry.defaults)) {
-      if (!registry.models[modelId]) {
-        errors.push(`Default role '${role}' references non-existent model: ${modelId}`);
+      if (typeof modelId !== 'string' || !hasModelRef(modelId)) {
+        errors.push(`Default role '${role}' references non-existent model: ${String(modelId)}`);
       }
     }
 
     // Check that all role hierarchy references exist
     if (registry.roleHierarchy) {
       for (const [role, modelIds] of Object.entries(registry.roleHierarchy)) {
+        if (!Array.isArray(modelIds)) {
+          errors.push(`Role hierarchy '${role}' must be an array of model IDs`);
+          continue;
+        }
         for (const modelId of modelIds) {
-          if (!registry.models[modelId]) {
+          if (!hasModelRef(modelId)) {
             errors.push(`Role hierarchy '${role}' references non-existent model: ${modelId}`);
           }
         }
@@ -604,26 +739,27 @@ export function validateRegistry(username?: string): { valid: boolean; errors: s
       for (const [mode, mapping] of Object.entries(registry.cognitiveModeMappings)) {
         for (const [role, modelId] of Object.entries(mapping)) {
           if (role === 'description') continue; // Skip description field
-          if (modelId !== null && typeof modelId === 'string' && !registry.models[modelId]) {
+          if (modelId !== null && typeof modelId === 'string' && !hasModelRef(modelId)) {
             errors.push(`Cognitive mode '${mode}' role '${role}' references non-existent model: ${modelId}`);
           }
         }
       }
     }
 
-    // Check that all models have required fields
+    // Check that all models have required fields and valid providers
     for (const [modelId, def] of Object.entries(registry.models)) {
       if (!def.provider) {
         errors.push(`Model '${modelId}' missing required field: provider`);
+      } else if (!(VALID_MODEL_PROVIDERS as readonly string[]).includes(def.provider)) {
+        errors.push(`Model '${modelId}' uses unsupported provider: ${def.provider}`);
       }
-      if (!def.model) {
+      if (!def.model && def.provider !== 'big-brother') {
         errors.push(`Model '${modelId}' missing required field: model`);
       }
-      if (!def.roles || def.roles.length === 0) {
-        errors.push(`Model '${modelId}' missing or empty roles array`);
+      if (!Array.isArray(def.roles)) {
+        errors.push(`Model '${modelId}' missing roles array`);
       }
     }
-
   } catch (error) {
     errors.push(`Failed to load registry: ${(error as Error).message}`);
   }
@@ -634,28 +770,6 @@ export function validateRegistry(username?: string): { valid: boolean; errors: s
   };
 }
 
-/**
- * Get provider configuration
- */
-export function getProviderConfig(provider: ModelProvider, username?: string): {
-  baseUrl: string;
-  timeout: number;
-  retries: number;
-} {
-  const registry = loadModelRegistry(false, username);
-
-  if (registry.providers && registry.providers[provider]) {
-    return registry.providers[provider];
-  }
-
-  // Return defaults if not configured
-  return {
-    baseUrl: provider === 'ollama' ? 'http://localhost:11434' : 'https://api.openai.com/v1',
-    timeout: 120000,
-    retries: 2,
-  };
-}
-
 /** Effective Status-widget assignments only; inventory and legacy fallback entries are not startup requests. */
 export function resolveAssignedModels(username: string, cognitiveMode?: string, roles: readonly ModelRole[] = MODEL_ROLES): ResolvedModel[] {
   const registry = loadModelRegistry(false, username);
@@ -663,4 +777,73 @@ export function resolveAssignedModels(username: string, cognitiveMode?: string, 
   return roles.filter(role => mapping?.[role] !== null && Boolean(mapping?.[role] || registry.defaults[role])).map(role => cognitiveMode
     ? resolveModelForCognitiveMode(cognitiveMode, role, username)
     : resolveModel(role, undefined, username));
+}
+
+const DELEGATION_CANDIDATE_ROLES: readonly ModelRole[] = [
+  'coder',
+  'planner',
+  'orchestrator',
+  'persona',
+  'autonomy',
+  'curator',
+];
+
+function toResolvedBigBrotherModel(def: ModelDefinition): ResolvedModel {
+  return {
+    id: BIG_BROTHER_MODEL_ID,
+    provider: def.provider,
+    model: def.model,
+    adapters: [...def.adapters],
+    ...(def.baseModel ? { baseModel: def.baseModel } : {}),
+    roles: [...def.roles],
+    capabilities: [...(def.capabilities ?? ['text'])],
+    options: { ...def.options },
+    metadata: { ...(def.metadata ?? {}) },
+  };
+}
+
+/**
+ * Resolves the active Big Brother CLI model for delegated tool/research/operator
+ * execution from the profile's backend model selector (`models.json` role
+ * assignments, falling back to `operator.json` `bigBrotherMode.enabled`).
+ * Returns `null` when the profile is configured for Local / non-Big-Brother
+ * inference so background workflows never invoke external CLI terminals unprompted.
+ */
+export function resolveBigBrotherDelegationModel(
+  username?: string,
+  cognitiveMode?: string,
+): ResolvedModel | null {
+  const owner = (username ?? getUserContext()?.username ?? '').trim();
+  if (!owner || owner === 'anonymous' || owner === 'guest') return null;
+
+  try {
+    loadModelRegistry(false, owner);
+    for (const role of DELEGATION_CANDIDATE_ROLES) {
+      try {
+        const resolved = cognitiveMode
+          ? resolveModelForCognitiveMode(cognitiveMode, role, owner)
+          : resolveModel(role, undefined, owner);
+        if (resolved.provider === 'big-brother') {
+          return resolved;
+        }
+      } catch {
+        // Role disabled or unassigned in this mode; check remaining candidate roles.
+      }
+    }
+    const bbConfig = readBigBrotherModeConfig(owner);
+    if (bbConfig?.enabled === true) {
+      return toResolvedBigBrotherModel(configuredBigBrotherModel(owner));
+    }
+    return null;
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (!msg.includes('models.json not found')) {
+      return null;
+    }
+    const bbConfig = readBigBrotherModeConfig(owner);
+    if (bbConfig !== undefined && bbConfig.enabled !== true) {
+      return null;
+    }
+    return toResolvedBigBrotherModel(configuredBigBrotherModel(owner));
+  }
 }

@@ -8,8 +8,29 @@ const root = await mkdtemp(resolve(tmpdir(), 'selected-specialist-'))
 process.env.METAHUMAN_ROOT = root
 const { setAuditEnabled } = await import('@metahuman/core/audit')
 setAuditEnabled(false)
-const { readSelectedTrainingSource } = await import('./core.js')
+const { createUser } = await import('@metahuman/core')
+const { readSelectedTrainingSource, runTraining } = await import('./core.js')
 after(() => rm(root, { recursive: true, force: true }))
+
+test('environment-training-trainer enforces owner-only authorization and fails closed for non-owners or missing users', async () => {
+  createUser('trainer-owner', 'fixture-password', 'owner')
+  createUser('trainer-standard', 'fixture-password', 'standard')
+  createUser('trainer-guest', 'fixture-password', 'guest')
+
+  await assert.rejects(runTraining({ username: 'trainer-standard', specialist: 'intent' }), /requires an owner account/)
+  await assert.rejects(runTraining({ username: 'trainer-guest', specialist: 'intent' }), /requires an owner account/)
+  await assert.rejects(runTraining({ username: 'nonexistent-profile', specialist: 'intent' }), /authenticated profile|owner account/)
+  await assert.rejects(runTraining({ username: '../escape', specialist: 'intent' }), /Invalid username format/)
+
+  const previous = process.env.MH_TRIGGER_USERNAME
+  process.env.MH_TRIGGER_USERNAME = 'trainer-standard'
+  try {
+    await assert.rejects(runTraining({ username: 'trainer-owner', specialist: 'intent' }), /cannot override/)
+  } finally {
+    if (previous === undefined) delete process.env.MH_TRIGGER_USERNAME
+    else process.env.MH_TRIGGER_USERNAME = previous
+  }
+})
 
 test('native comparison follows exact selected final, nested and successive reviewed exports', async () => {
   for (const [layout, baseModel] of [

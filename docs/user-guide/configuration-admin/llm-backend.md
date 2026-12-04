@@ -19,7 +19,7 @@ Important fields include:
 - `remote.serverUrl` and remote model identity;
 - `preferredLocalBackend` for automatic local routing.
 
-Do not store credentials in this tracked seed file. Use the credential owner exposed by the application.
+Do not store credentials in this tracked seed file. Per-user provider credentials and remote-server sessions are stored through the profile storage owner (`storageClient`, `0o600`, encrypted at rest when AES-256 profile encryption is enabled) and never fall through to another provider's API key. Modifying host backend configuration, Ollama/GPU controls, RunPod settings, Big Brother configuration, or calling `/api/llm/chat` requires the **owner** role.
 
 ## Inspect and switch backends
 
@@ -27,10 +27,11 @@ Do not store credentials in this tracked seed file. Use the credential owner exp
 ./bin/mh backend status
 ./bin/mh backend detect
 ./bin/mh backend start
+./bin/mh backend start --assigned
 ./bin/mh backend switch ollama
 ```
 
-The switch command updates the canonical configuration. Do not run parallel router implementations or edit call sites to bypass it.
+The switch command updates the canonical configuration (`llama-cpp`, `ollama`, `remote`, or `auto`). Do not run parallel router implementations or edit call sites to bypass it.
 
 ## Image-capable requests
 

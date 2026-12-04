@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setAuditEnabled } from '@metahuman/core'
-import { evaluateReflectorGraph, parseReflectorArgs, runReflector, type ReflectorDependencies } from './core.js'
+import { evaluateReflectorGraph, parseReflectorArgs, run, runReflector, type ReflectorDependencies } from './core.js'
 import agent, { meta } from './index.js'
 import { graph, graphState, nodeIds } from './core.fixture.js'
 
@@ -209,4 +209,26 @@ test('Reflector exposes one strict adapter contract', () => {
     executionTimestamp: undefined,
   })
   assert.throws(() => parseReflectorArgs(['--single-user'], {}), /Unknown reflector option/)
+  assert.throws(
+    () => parseReflectorArgs(['--username', 'victim'], { MH_TRIGGER_USERNAME: 'alice' }),
+    /conflicts with the triggering user/i,
+  )
+  assert.throws(
+    () => parseReflectorArgs(['--username=a', '--username=a'], {}),
+    /Duplicate reflector option/i,
+  )
+  assert.throws(
+    () => parseReflectorArgs(['--username', '../escape'], {}),
+    /Invalid username format/i,
+  )
+})
+
+test('C2: Reflector runtime rejects cross-user options and args', async () => {
+  const conflictOpt = await run({ username: 'alice', dataDir: '/tmp' }, { options: { username: 'bob' } })
+  assert.equal(conflictOpt.success, false)
+  assert.match(conflictOpt.error || '', /conflicts with the triggering user/i)
+
+  const conflictArg = await run({ username: 'alice', dataDir: '/tmp' }, { args: ['--username=bob'] })
+  assert.equal(conflictArg.success, false)
+  assert.match(conflictArg.error || '', /conflicts with the triggering user/i)
 })

@@ -5,14 +5,15 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import type { RouterCallOptions, RouterMessage } from '../../model-router.js';
-import { registerProfileStorageConfigGetter } from '../../path-builder.js';
+import { registerProfileStorageConfigGetter, systemPaths } from '../../path-builder.js';
+import { initializeEncryption, lockProfile } from '../../encryption.js';
+import { getProfileStorageConfig } from '../../users.js';
 
 import {
   executeInnerCuriosityAnswerGenerator,
 } from './inner-curiosity-answer-generator.node.js';
 import {
   executeInnerCuriosityComplete,
-  executeInnerCuriosityEntry,
   executeInnerCuriosityNoMemories,
   executeInnerCuriosityPrepare,
   executeInnerCuriosityState,
@@ -267,7 +268,7 @@ test('checkpoint, entry, and completion require both durable persistence effects
   });
   assert.equal(saved[0].status, 'prepared');
 
-  const entryResult = await executeInnerCuriosityEntry({ prepared: preparedResult.prepared }, CONTEXT);
+  const entryResult = await executeInnerCuriosityPrepare({ prepared: preparedResult.prepared }, CONTEXT);
   assert.equal((entryResult.entry as any).role, 'reflection');
   assert.equal((entryResult.entry as any).meta.idempotencyKey, CONTEXT.idempotencyKey);
 
@@ -387,4 +388,299 @@ test('invalid limits and model results fail rather than degrade silently', async
     }, CONTEXT, {}, { callModel: (async () => ({ content: '' })) as any }),
     /returned empty content/,
   );
+});
+
+test('external curiosity research passes a unique toolTaskId and explicit read-only access', async () => {
+  const { executeCuriosityResearch, runExternalCuriosityResearch } = await import('./curiosity-research.node.js');
+  const requests: Array<Record<string, unknown>> = [];
+  const fakeExecuteTool = (async (request: any) => {
+    requests.push(request);
+    return {
+      success: true,
+      output: 'Factual reference summary from read-only research.',
+      executionTime: 10,
+      metadata: {},
+    };
+  }) as any;
+
+  const first = await runExternalCuriosityResearch('How do rotary encoders track angle?', 'test-user', undefined, fakeExecuteTool);
+  const second = await runExternalCuriosityResearch('How do IMU filters reduce drift?', 'test-user', undefined, fakeExecuteTool);
+  assert.equal(first, 'Factual reference summary from read-only research.');
+  assert.equal(second, 'Factual reference summary from read-only research.');
+  assert.equal(requests.length, 2);
+
+  for (const request of requests) {
+    assert.equal(typeof request.toolTaskId, 'string');
+    assert.match(String(request.toolTaskId), /^curiosity-[0-9a-f-]{36}$/i);
+    assert.equal(request.access, 'read-only');
+    assert.equal(request.username, 'test-user');
+    assert.equal(request.reasoning, true);
+    assert.equal(
+      request.prompt,
+      'Research the supplied curiosity question using read-only web/search or local reference knowledge. Make no file modifications. Return a concise, factual 3-5 sentence summary with key facts and sources.',
+    );
+  }
+  assert.notEqual(requests[0].toolTaskId, requests[1].toolTaskId, 'each curiosity tool call needs its own unique toolTaskId');
+
+  // Also verify executeCuriosityResearch routes web mode through runExternalCuriosityResearch
+  const summaryMessages: RouterMessage[][] = [];
+  const researched = await executeCuriosityResearch(
+    { question: { id: 'q-web-1', question: 'What is a Kalman filter?' } },
+    CONTEXT,
+    {},
+    {
+      callModel: (async (request: RouterCallOptions) => {
+        summaryMessages.push(request.messages);
+        return { content: summaryMessages.length === 1 ? 'kalman filter, state estimation' : 'Kalman filters combine noisy observations.' };
+      }) as any,
+      search: (async () => []) as any,
+      loadConfig: () => ({
+        maxOpenQuestions: 3,
+        researchMode: 'web',
+        innerQuestionMode: 'off',
+        minTrustLevel: 'observe',
+      }),
+      isOwner: () => true,
+      loadTrust: () => 'observe',
+      executeTool: fakeExecuteTool,
+    },
+  );
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].access, 'read-only');
+  assert.match(String(requests[2].toolTaskId), /^curiosity-[0-9a-f-]{36}$/i);
+  assert.notEqual(requests[2].toolTaskId, requests[0].toolTaskId);
+  assert.notEqual(requests[2].toolTaskId, requests[1].toolTaskId);
+  assert.match(String(summaryMessages[1][1].content), /externalResearchEvidence/);
+  assert.equal((researched.finding as any).summary, 'Kalman filters combine noisy observations.');
+});
+
+test('outward curiosity state enforces max-open inside curiosity-mode graph and web research skips Big Brother in Local mode', async () => {
+  const { executeCuriosityResearch } = await import('./curiosity-research.node.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'curiosity-local-gate-'));
+  try {
+    const localUser = 'local-curiosity-user';
+    const etcDir = path.join(tmpDir, 'profiles', localUser, 'etc');
+    fs.mkdirSync(etcDir, { recursive: true });
+    registerProfileStorageConfigGetter(username => ({
+      path: path.join(tmpDir, 'profiles', username),
+      type: 'internal',
+    }));
+    fs.writeFileSync(path.join(etcDir, 'models.json'), JSON.stringify({
+      version: '1',
+      description: 'Local-only profile',
+      defaults: { coder: 'local-9b', persona: 'local-9b', orchestrator: 'local-9b' },
+      models: {
+        'local-9b': {
+          provider: 'llama-cpp',
+          model: 'qwen3.5:9b',
+          roles: ['coder', 'persona', 'orchestrator'],
+          description: 'Local',
+          adapters: [],
+          options: { endpoint: 'http://127.0.0.1:8080' },
+        },
+      },
+      cognitiveModeMappings: {
+        agent: { coder: 'local-9b', persona: 'local-9b', orchestrator: 'local-9b' },
+      },
+    }));
+    fs.writeFileSync(path.join(etcDir, 'operator.json'), JSON.stringify({
+      bigBrotherMode: { enabled: false, provider: 'gemini' },
+    }));
+
+    // 1. Outward state blocks max-open inside the graph node
+    const outwardBlocked = await executeInnerCuriosityState(
+      {},
+      { username: localUser, userId: localUser, curiosityMode: 'outward' },
+      {},
+      {
+        loadConfig: () => ({ maxOpenQuestions: 5, researchMode: 'web', innerQuestionMode: 'local', minTrustLevel: 'observe' }),
+        loadReceipt: () => null,
+        countPendingQuestions: async () => 5,
+        getQuestion: async () => null,
+        loadTrust: () => 'observe',
+      },
+    );
+    assert.equal(outwardBlocked.status, 'skipped');
+    assert.equal(outwardBlocked.reason, 'max-open');
+    assert.equal(outwardBlocked.shouldSample, false);
+    assert.equal(outwardBlocked.shouldGenerateOutward, false);
+    assert.deepEqual(outwardBlocked.outcome, {
+      status: 'skipped',
+      reason: 'max-open',
+      openQuestionsBefore: 5,
+    });
+
+    // 2. Web research mode skips external CLI execution when profile is in Local mode
+    const summaryPayloads: string[] = [];
+    const localResearch = await executeCuriosityResearch(
+      { question: { id: 'q-local-only', question: 'How do quadruped gaits balance?' } },
+      { username: localUser, userId: localUser, cognitiveMode: 'agent' },
+      {},
+      {
+        callModel: (async (req: RouterCallOptions) => {
+          summaryPayloads.push(String(req.messages[1]?.content ?? ''));
+          return { content: summaryPayloads.length === 1 ? 'quadruped gait, balance' : 'Local memory finding only.' };
+        }) as any,
+        search: (async () => []) as any,
+        loadConfig: () => ({ maxOpenQuestions: 5, researchMode: 'web', innerQuestionMode: 'local', minTrustLevel: 'observe' }),
+      },
+    );
+    assert.equal((localResearch.finding as any).summary, 'Local memory finding only.');
+    assert.equal(
+      summaryPayloads[1]?.includes('externalResearchEvidence'),
+      false,
+      'Local-mode profile must not invoke external Big Brother CLI during curiosity research',
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('C1: inner-curiosity receipts encrypt via storageClient (0o600, .enc, no .backups) and fail closed when locked', async t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'inner-curiosity-aes-'));
+  const profileRoot = path.join(base, 'vault');
+  fs.mkdirSync(profileRoot, { recursive: true });
+  const username = `inner-cur-aes-${process.pid}-${Date.now()}`;
+  const prevUsersDb = systemPaths.usersDb;
+  const prevRun = systemPaths.run;
+  systemPaths.usersDb = path.join(base, 'users.json');
+  systemPaths.run = path.join(base, 'run');
+  fs.writeFileSync(systemPaths.usersDb, JSON.stringify({
+    version: 1,
+    users: [{
+      id: 'uid-inner-cur-aes',
+      username,
+      role: 'owner',
+      metadata: { profileStorage: { path: profileRoot, type: 'encrypted', encryption: { type: 'aes256' } } },
+    }],
+  }));
+  registerProfileStorageConfigGetter(getProfileStorageConfig);
+  initializeEncryption(profileRoot, 'inner-curiosity-pass');
+  t.after(() => {
+    lockProfile(profileRoot);
+    systemPaths.usersDb = prevUsersDb;
+    systemPaths.run = prevRun;
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+
+  const ctx = {
+    username,
+    userId: username,
+    cognitiveMode: 'agent' as const,
+    executionId: 'exec-enc-1',
+    executionTimestamp: NOW,
+    requestedExecutionTimestamp: NOW,
+    idempotencyKey: `inner-curiosity:${username}:exec-enc-1`,
+  };
+  const secretQuestion = 'SECRET_INNER_QUESTION_TOKEN_991';
+  const prepared = await executeInnerCuriosityPrepare({
+    execution: {
+      username,
+      executionId: 'exec-enc-1',
+      idempotencyKey: ctx.idempotencyKey,
+      timestamp: NOW,
+    },
+    question: secretQuestion,
+    answer: 'SECRET_INNER_ANSWER_TOKEN_991',
+    memories: MEMORIES,
+    searchResults: SEARCH_RESULTS,
+    sampling: DIAGNOSTICS,
+  }, ctx);
+  assert.ok(prepared.prepared);
+
+  const stateDir = path.join(profileRoot, 'state', 'inner-curiosity');
+  const digest = createHash('sha256').update(ctx.idempotencyKey).digest('hex');
+  const encPath = path.join(stateDir, `${digest}.json.enc`);
+  const plainPath = path.join(stateDir, `${digest}.json`);
+  assert.equal(fs.existsSync(encPath), true);
+  assert.equal(fs.existsSync(plainPath), false);
+  assert.equal(fs.existsSync(path.join(stateDir, '.backups')), false);
+  assert.equal(fs.statSync(encPath).mode & 0o777, 0o600);
+  assert.doesNotMatch(fs.readFileSync(encPath, 'utf8'), new RegExp(secretQuestion));
+
+  const stateRetry = await executeInnerCuriosityState({}, ctx);
+  assert.equal(stateRetry.status, 'prepared');
+  assert.equal((stateRetry.prepared as InnerCuriosityReceipt).question, secretQuestion);
+
+  lockProfile(profileRoot);
+  await assert.rejects(() => executeInnerCuriosityState({}, ctx), /locked/i);
+});
+
+test('H2 & M1 & M2: curiosity research blocks non-owner/low-trust before tool execution, forwards AbortSignal, and outward curiosity preserves attribution', async () => {
+  const { executeCuriosityResearch } = await import('./curiosity-research.node.js');
+  let toolInvoked = 0;
+  const controller = new AbortController();
+  const seenSignals: Array<AbortSignal | undefined> = [];
+
+  // Non-owner blocked before tool execution
+  await executeCuriosityResearch(
+    { question: { id: 'q-non-owner', question: 'Check sensors?' } },
+    { ...CONTEXT, abortSignal: controller.signal },
+    {},
+    {
+      callModel: (async (req: RouterCallOptions) => {
+        seenSignals.push(req.signal);
+        return { content: seenSignals.length === 1 ? 'sensors, hardware' : 'Local summary.' };
+      }) as any,
+      search: (async () => []) as any,
+      loadConfig: () => ({ maxOpenQuestions: 3, researchMode: 'web', innerQuestionMode: 'off', minTrustLevel: 'observe' }),
+      isOwner: () => false,
+      loadTrust: () => 'adaptive_auto',
+      executeTool: (async () => { toolInvoked += 1; return { success: true, output: 'nope', executionTime: 1, metadata: {} }; }) as any,
+    },
+  );
+  assert.equal(toolInvoked, 0, 'Non-owner must not invoke Big Brother tool');
+  assert.deepEqual(seenSignals, [controller.signal, controller.signal]);
+
+  // Low-trust owner blocked before tool execution
+  await executeCuriosityResearch(
+    { question: { id: 'q-low-trust', question: 'Check sensors?' } },
+    { ...CONTEXT, abortSignal: controller.signal },
+    {},
+    {
+      callModel: (async (req: RouterCallOptions) => {
+        const promptText = typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+        return { content: promptText.includes('Extract') ? 'sensors, hardware' : 'Local summary.' };
+      }) as any,
+      search: (async () => []) as any,
+      loadConfig: () => ({ maxOpenQuestions: 3, researchMode: 'web', innerQuestionMode: 'off', minTrustLevel: 'supervised_auto' }),
+      isOwner: () => true,
+      loadTrust: () => 'observe',
+      executeTool: (async () => { toolInvoked += 1; return { success: true, output: 'nope', executionTime: 1, metadata: {} }; }) as any,
+    },
+  );
+  assert.equal(toolInvoked, 0, 'Low-trust user must not invoke Big Brother tool');
+
+  // Outward curiosity preserves id, timestamp, type, role, source, cognitiveMode and forwards signal
+  let outwardReq: RouterCallOptions | undefined;
+  await executeInnerCuriosityQuestionGenerator(
+    {
+      memories: [{
+        id: 'mem-out-1',
+        timestamp: NOW,
+        type: 'conversation',
+        role: 'user',
+        source: 'chat',
+        cognitiveMode: 'environment',
+        content: 'We tested the servo arm.',
+      }],
+      personaPrompt: 'Persona voice',
+    },
+    { ...CONTEXT, curiosityMode: 'outward', abortSignal: controller.signal },
+    {},
+    {
+      callModel: (async (req: RouterCallOptions) => {
+        outwardReq = req;
+        return { content: 'How did the servo arm test hold up?' };
+      }) as any,
+    },
+  );
+  assert.equal(outwardReq?.signal, controller.signal);
+  const outwardUserMsg = typeof outwardReq?.messages[1]?.content === 'string'
+    ? outwardReq.messages[1].content
+    : '';
+  assert.match(outwardUserMsg, /"id":"mem-out-1"/);
+  assert.match(outwardUserMsg, /"role":"user"/);
+  assert.match(outwardUserMsg, /"source":"chat"/);
+  assert.match(outwardUserMsg, /"cognitiveMode":"environment"/);
 });

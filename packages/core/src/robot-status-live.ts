@@ -6,6 +6,12 @@ import { getQueueManager } from './queue/index.js'
 import { openExecutionStore } from './durable-execution/storage.js'
 import { ExecutionCheckpointer } from './durable-execution/checkpointer.js'
 
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const isSafeObjectKey = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && !FORBIDDEN_OBJECT_KEYS.has(value)
+const parseJsonOrNull = (value: unknown): unknown => {
+  if (typeof value !== 'string' || !value.trim()) return null
+  try { return JSON.parse(value) } catch { return null }
+}
 const record = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value : {}
 const number = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null
 const age = (value: unknown, now: number): number | null => {
@@ -30,7 +36,10 @@ export async function readRobotStatusLive(username: string, requestedSessionId?:
   const observation = session?.latestObservation
   const state = record(observation?.state)
   const body = record(state.body)
-  const robot = record(record(record(state.gateway).robots)[body.robotId])
+  const gatewayRobots = record(record(state.gateway).robots)
+  const robot = isSafeObjectKey(body.robotId) && Object.hasOwn(gatewayRobots, body.robotId)
+    ? record(gatewayRobots[body.robotId])
+    : {}
   const imu = record(record(robot.status).imu)
   const imuAgeMs = number(imu.age_us) === null || age(imu.received_at, now) === null ? null
     : imu.age_us / 1000 + age(imu.received_at, now)!
@@ -99,6 +108,8 @@ export async function readRobotStatusLive(username: string, requestedSessionId?:
     const executions = []
     for (const id of ids) {
       if (!id) continue
+      const rec = store.find(id)
+      if (!rec) continue
       const task = store.task(id)
       const reader = new ExecutionCheckpointer(store, { executionId: id, owner: 'status-read', generation: 0 })
       const saved = session ? await reader.activeBehaviorSnapshot(session.sessionId) : null
@@ -126,7 +137,6 @@ export async function readRobotStatusLive(username: string, requestedSessionId?:
       const step = saved?.program.steps[active?.stepIndex ?? 0]
       const loss = active?.personLoss
       const candidateFresh = loss?.candidateFrame && loss.lastExpiresAt && loss.lastExpiresAt > now && loss.expiresAt > now
-      const rec = store.get(id)
       executions.push({ executionId: id, status: rec.status, objective: task?.objective ?? null,
         completionCriteria: task?.completionCriteria ?? null,
         behavior: active ? { stepIndex: active.stepIndex, kind: step?.kind ?? null,
@@ -136,8 +146,8 @@ export async function readRobotStatusLive(username: string, requestedSessionId?:
             : now >= loss.expiresAt ? 'observation_window_expired' : 'lost'
             : perception ? 'observing' : 'feedback_unavailable',
           candidate: candidateFresh ? { frame: loss!.candidateFrame, identityContinuity: 'unverified' } : null,
-          commanded: controls(active.action), pendingSteering: active.pendingControls?.controls ? JSON.parse(active.pendingControls.controls) : null,
-          acknowledgedSteering: active.acknowledgedControls ? JSON.parse(active.acknowledgedControls) : null,
+          commanded: controls(active.action), pendingSteering: parseJsonOrNull(active.pendingControls?.controls),
+          acknowledgedSteering: parseJsonOrNull(active.acknowledgedControls),
           finishRequestedAt: active.finishRequestedAt ?? null, cancellationRequestedAt: active.cancellationRequestedAt ?? null } : null,
         commands, unresolvedActionIds: commands.filter(command => !['terminal_receipt', 'session_ended'].includes(command.termination)).map(command => command.actionId),
         ownership: owned.filter(item => item.bodyLease).map(item => ({ actionId: item.input.id,

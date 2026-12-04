@@ -142,18 +142,84 @@ export function replaceBufferSlice<T extends FeedMessage>(
   return next;
 }
 
+/** Preserve authoritative feed eviction/clear tracking across local array updates. */
+export function transferBufferFeedState<T extends FeedMessage>(
+  previous: readonly FeedMessage[],
+  next: T[],
+): T[] {
+  const previousState = feedStates.get(previous);
+  if (previousState) {
+    feedStates.set(next, cloneFeedState(previousState));
+  }
+  return next;
+}
+
+/** Append a local message while preserving authoritative eviction/clear tracking. */
+export function appendBufferMessage<T extends FeedMessage>(
+  current: T[],
+  message: T,
+): T[] {
+  return transferBufferFeedState(current, [...current, message]);
+}
+
+/**
+ * Remove matching messages while preserving eviction/clear tracking and recording
+ * deleted canonical identities so stale live presentations cannot resurrect them.
+ */
+export function removeBufferMessages<T extends FeedMessage>(
+  current: T[],
+  predicate: (message: T) => boolean,
+): T[] {
+  const previousState = feedStates.get(current);
+  const next: T[] = [];
+  const removed: T[] = [];
+  for (const message of current) {
+    if (predicate(message)) {
+      removed.push(message);
+    } else {
+      next.push(message);
+    }
+  }
+  let nextState = previousState ? cloneFeedState(previousState) : undefined;
+  for (const message of removed) {
+    const source = presentationSource(message);
+    const id = deliveryIdentity(message);
+    if (source && id) {
+      if (!nextState) nextState = cloneFeedState();
+      recordSeenCanonicalId(nextState.seenCanonicalIds, source, id);
+    }
+  }
+  if (nextState) {
+    feedStates.set(next, nextState);
+  }
+  return next;
+}
+
 /** Project replayed delivery identities once, while retaining distinct equal-text reactions. */
 export function receiveLiveConversation<T extends FeedMessage>(
   current: T[],
   message: T,
   maxEntries = MAX_LIVE_CONVERSATION_MESSAGES,
 ): T[] {
-  presentationEpochs.set(message, ++feedEpoch);
   const id = deliveryIdentity(message);
+  const existing = current.find(entry => (message.taskId && entry.taskId === message.taskId)
+    || Boolean(id && deliveryIdentity(entry) === id));
+  const merged: T = existing
+    ? {
+        ...existing,
+        ...message,
+        ...(((message as Record<string, any>).content || (existing as Record<string, any>).content)
+          ? { content: (message as Record<string, any>).content || (existing as Record<string, any>).content }
+          : {}),
+        timestamp: existing.timestamp ?? message.timestamp,
+        meta: { ...(existing.meta || {}), ...(message.meta || {}) },
+      }
+    : message;
+  presentationEpochs.set(merged, ++feedEpoch);
   const next = [
     ...current.filter(entry => !(message.taskId && entry.taskId === message.taskId)
       && (!id || deliveryIdentity(entry) !== id)),
-    message,
+    merged,
   ];
   const limit = Math.max(1, Math.floor(maxEntries));
   return next.length > limit ? next.slice(next.length - limit) : next;
@@ -216,10 +282,22 @@ export function projectBufferFeed<T extends FeedMessage>(
     const index = id ? positions.get(id) : undefined;
     if (index !== undefined) {
       const saved = projected[index];
-      projected[index] = { ...saved, ...presentation,
+      const savedContent = (saved as Record<string, any>).content;
+      const liveContent = (presentation as Record<string, any>).content;
+      projected[index] = {
+        ...saved,
+        ...presentation,
+        ...((liveContent || savedContent) ? { content: liveContent || savedContent } : {}),
         timestamp: saved.timestamp ?? presentation.timestamp,
-        meta: { ...saved.meta, ...presentation.meta } };
+        meta: { ...saved.meta, ...presentation.meta },
+      };
     } else {
+      if (typeof (presentation as Record<string, any>).content === 'string' && !(presentation as Record<string, any>).content.trim()) {
+        continue;
+      }
+      if (!('content' in (presentation as Record<string, any>))) {
+        continue;
+      }
       if (id) positions.set(id, projected.length);
       projected.push(presentation);
     }

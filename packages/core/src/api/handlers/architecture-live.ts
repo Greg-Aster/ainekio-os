@@ -836,11 +836,22 @@ export function buildLiveArchitectureSnapshot(options?: {
   const servicesJson = readJsonSafe<{
     services?: Record<string, { startOnSystemBoot?: boolean; autoRestart?: boolean; maxRestarts?: number }>;
   }>(path.join(rootDir, 'etc/services.json'))?.services ?? {};
-  const activeOpJson = readJsonSafe<{
+  const templateActiveOpJson = readJsonSafe<{
     autonomyMode?: string;
+    semiAssessmentMinutes?: number;
     enabled?: boolean;
     loopIntervalMs?: number;
   }>(path.join(rootDir, 'etc/active-operator.json'));
+  const runtimeActiveOpJson = readJsonSafe<{
+    autonomyMode?: string;
+    semiAssessmentMinutes?: number;
+    modeUpdatedAt?: string;
+    enabled?: boolean;
+    loopIntervalMs?: number;
+  }>(path.join(rootDir, 'logs/run/active-operator-config.json'));
+  const activeOpJson = templateActiveOpJson || runtimeActiveOpJson
+    ? { ...templateActiveOpJson, ...runtimeActiveOpJson }
+    : null;
 
   const catalogEntries = Object.values(AGENT_CATALOG_DEFINITIONS);
   const triggerEntries = Object.entries(agentsJson);
@@ -885,11 +896,12 @@ export function buildLiveArchitectureSnapshot(options?: {
       summaryBadges: [
         `mode=${activeOpJson.autonomyMode ?? 'unknown'}`,
         activeOpJson.enabled === false ? 'disabled' : 'enabled',
+        ...(activeOpJson.semiAssessmentMinutes ? [`semi=${activeOpJson.semiAssessmentMinutes}m`] : []),
         ...(activeOpJson.loopIntervalMs ? [`loop=${Math.round(activeOpJson.loopIntervalMs / 1000)}s`] : []),
       ],
       items: [
         {
-          label: 'etc/active-operator.json',
+          label: runtimeActiveOpJson ? 'logs/run/active-operator-config.json' : 'etc/active-operator.json',
           meta: `autonomyMode=${activeOpJson.autonomyMode ?? 'unknown'} · enabled=${activeOpJson.enabled !== false}`,
           status: 'ok',
         },

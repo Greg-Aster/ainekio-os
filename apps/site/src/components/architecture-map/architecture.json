@@ -356,10 +356,8 @@
         "packages/core/src/graph-runtime.ts",
         "packages/core/src/graph-executor.ts",
         "packages/core/src/graph-streaming.ts",
-        "packages/core/src/reasoning/",
         "packages/core/src/nodes/input/",
         "packages/core/src/nodes/response/",
-        "packages/core/src/nodes/routing/",
         "packages/core/src/nodes/utility/",
         "packages/core/src/nodes/cognitive/",
         "packages/core/src/nodes/memory/",
@@ -536,8 +534,6 @@
         "The terminal code starts sessions, accepts input and returns output and exit information. The Terminal service manages those sessions."
       ],
       "sourcePaths": [
-        "packages/core/src/nodes/operator/",
-        "packages/core/src/operator/",
         "packages/core/src/backends/",
         "packages/core/src/escalation-backend.ts",
         "packages/core/src/terminal/"
@@ -806,15 +802,14 @@
     {
       "id": "UTILITYAGENTS",
       "title": "Profile and body-event agents",
-      "description": "Copies profile data between hosts and interprets incoming body events.",
+      "description": "Copies profile data between hosts and investigates unresolved system issues.",
       "details": [
         "Profile Sync synchronizes profile settings, credentials and memories with the configured remote server.",
-        "Body Event Trigger passes a supplied body event, its measurements, Robot Status and the current task through its analysis graph.",
+        "System Code Review investigates unresolved technical errors through its editable node workflow.",
         "These are two separate jobs grouped here for space."
       ],
       "sourcePaths": [
         "brain/agents/profile-sync/",
-        "brain/agents/body-event-trigger/",
         "brain/agents/system-code-review/"
       ],
       "sourceLabels": [],
@@ -878,7 +873,9 @@
       "sourcePaths": [
         "brain/agents/active-operator/",
         "packages/core/src/active-operator/",
-        "packages/core/src/nodes/active-operator/"
+        "packages/core/src/subconscious-governor/",
+        "packages/core/src/nodes/active-operator/",
+        "packages/core/src/nodes/robot-operator/"
       ],
       "sourceLabels": [
         "brain/agents/active-operator/"

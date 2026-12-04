@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
@@ -7,7 +8,16 @@ import {
   parseReinforcementResponse,
   validateCandidateSources,
 } from '@metahuman/core'
-import { formatAgencyReview, parseDesireGeneratorArgs, selectRecentUserRequests, selectUniqueDesireCandidates } from './core.js'
+import { encrypt, initializeEncryption, lockProfile } from '@metahuman/core/encryption'
+import { registerProfileStorageConfigGetter } from '@metahuman/core/path-builder'
+import { getProfileStorageConfig } from '@metahuman/core/users'
+import {
+  formatAgencyReview,
+  gatherInputs,
+  parseDesireGeneratorArgs,
+  selectRecentUserRequests,
+  selectUniqueDesireCandidates,
+} from './core.js'
 
 const ROOT = path.resolve(import.meta.dirname, '../../..')
 
@@ -58,9 +68,25 @@ test('reinforcement decisions must use exact desire and evidence identifiers', (
   )
 })
 
-test('generator accepts only an explicit profile selector', () => {
-  assert.deepEqual(parseDesireGeneratorArgs(['--username', 'profile-a']), { username: 'profile-a' })
-  assert.throws(() => parseDesireGeneratorArgs(['--single-user']), /accepts only/)
+test('generator accepts only an explicit profile selector and rejects trigger overrides (C2)', () => {
+  assert.deepEqual(parseDesireGeneratorArgs(['--username', 'profile-a'], {}), { username: 'profile-a' })
+  assert.deepEqual(
+    parseDesireGeneratorArgs([], { MH_TRIGGER_USERNAME: 'profile-a' }),
+    { username: 'profile-a' },
+  )
+  assert.throws(
+    () => parseDesireGeneratorArgs(['--username', 'profile-b'], { MH_TRIGGER_USERNAME: 'profile-a' }),
+    /cannot override/,
+  )
+  assert.throws(
+    () => parseDesireGeneratorArgs(['--username', 'profile-a', '--username', 'profile-a'], {}),
+    /duplicate/,
+  )
+  assert.throws(
+    () => parseDesireGeneratorArgs(['--username', '../victim'], {}),
+    /Invalid username/,
+  )
+  assert.throws(() => parseDesireGeneratorArgs(['--single-user'], {}), /accepts only/)
 })
 
 test('equivalent outcomes deduplicate across active records and within one generated batch', () => {
@@ -98,14 +124,79 @@ test('generator rejects model candidates whose claimed source was not present', 
   assert.equal(validateCandidateSources(candidate, inputs).length, 1)
 })
 
-test('generator has one episodic inventory owner and no fabricated profile path', () => {
+test('generator scans episodic memories once via encryption-aware owner with explicit username (H1/C2)', () => {
   const source = fs.readFileSync(path.join(ROOT, 'brain/agents/desire-generator/core.ts'), 'utf8')
-  assert.match(source, /listEpisodicFiles\(\)/)
-  assert.equal(source.match(/async function loadEpisodicDocuments/g)?.length, 1)
+  const indexSource = fs.readFileSync(path.join(ROOT, 'brain/agents/desire-generator/index.ts'), 'utf8')
+  assert.match(source, /scanEpisodicMemoryRecords\(username\)/)
+  assert.equal(source.match(/function loadEpisodicDocuments\(username: string\)/g)?.length, 1)
+  assert.doesNotMatch(source, /listEpisodicFiles\(/)
+  assert.doesNotMatch(source, /fs\.readFile/)
+  assert.doesNotMatch(source, /\bgetTargetUser\(\)/)
+  assert.doesNotMatch(source, /\bidentifyDesires\b/)
+  assert.doesNotMatch(indexSource, /\bidentifyDesires\b/)
   assert.doesNotMatch(source, /storageClient\.resolvePath/)
   assert.doesNotMatch(source, /username: 'default'/)
   assert.doesNotMatch(source, /singleUser/)
   assert.match(source, /submitDesireAgent\(\{/)
+})
+
+test('gatherInputs decrypts AES-256 episodic memories, reflections, and dreams in one pass and fails closed when locked (H1)', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-desire-gen-enc-'))
+  const username = `desire_gen_enc_${process.pid}_${Date.now()}`
+  const episodicDir = path.join(root, 'memory', 'episodic', '2026')
+  fs.mkdirSync(episodicDir, { recursive: true })
+  registerProfileStorageConfigGetter(candidate => candidate === username
+    ? { path: root, type: 'encrypted', encryption: { type: 'aes256' } }
+    : getProfileStorageConfig(candidate))
+  const { key } = initializeEncryption(root, 'test-passphrase')
+  t.after(() => {
+    lockProfile(root)
+    registerProfileStorageConfigGetter(getProfileStorageConfig)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const nowIso = new Date().toISOString()
+  const writeEncrypted = (filename: string, payload: Record<string, unknown>) => {
+    fs.writeFileSync(
+      path.join(episodicDir, `${filename}.json.enc`),
+      JSON.stringify(encrypt(JSON.stringify(payload), key)),
+    )
+  }
+  writeEncrypted('evt-obs', {
+    id: 'evt-obs-1',
+    type: 'observation',
+    content: 'Encrypted memory about solar sensors',
+    timestamp: nowIso,
+    tags: ['hardware', 'sensors'],
+  })
+  writeEncrypted('evt-ref', {
+    id: 'evt-ref-1',
+    type: 'inner_dialogue',
+    content: 'Encrypted reflection about battery telemetry',
+    timestamp: nowIso,
+    tags: ['idle-thought', 'hardware'],
+  })
+  writeEncrypted('evt-dream', {
+    id: 'evt-dream-1',
+    type: 'dream',
+    content: 'Encrypted dream about autonomous navigation',
+    timestamp: nowIso,
+    tags: ['dream', 'navigation'],
+  })
+
+  const inputs = await gatherInputs(username, ['memory_pattern', 'reflection', 'dream'])
+  assert.equal(inputs.recentMemories.length, 1)
+  assert.equal(inputs.recentMemories[0].content, 'Encrypted memory about solar sensors')
+  assert.equal(inputs.recentReflections.length, 1)
+  assert.equal(inputs.recentReflections[0].content, 'Encrypted reflection about battery telemetry')
+  assert.equal(inputs.recentDreams.length, 1)
+  assert.equal(inputs.recentDreams[0].content, 'Encrypted dream about autonomous navigation')
+
+  lockProfile(root)
+  await assert.rejects(
+    gatherInputs(username, ['memory_pattern', 'reflection', 'dream']),
+    /locked/i,
+  )
 })
 
 test('Desire Agent validates the complete model decision before committing storage changes', () => {

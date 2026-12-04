@@ -375,6 +375,7 @@ export function saveChatSettings(
     ...userSettingsRequest(targetUsername),
     data: JSON.stringify(config, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!writeResult.success) {
     throw new Error(writeResult.error || `Failed to save chat settings for ${targetUsername}`);
@@ -437,6 +438,7 @@ export function applyPreset(
     ...userSettingsRequest(targetUsername),
     data: JSON.stringify(config, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!writeResult.success) {
     throw new Error(writeResult.error || `Failed to apply chat preset for ${targetUsername}`);
@@ -518,11 +520,4 @@ export function getChatSettingsScope(username?: string): {
   }
 
   return { scope: 'global', path: getGlobalSettingsPath(), hasUserOverride: false };
-}
-
-/**
- * Reset to default preset
- */
-export function resetToDefaults(actor = 'system', username?: string): ChatSettings {
-  return applyPreset('balanced', actor, username);
 }

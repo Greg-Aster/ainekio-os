@@ -10,7 +10,9 @@ import {
   parseConversationStreamEvent,
   responsePipelineCardTypeForReply,
 } from './conversation-transport.js';
-import { useMessages } from './composables/useMessages.js';
+import { getMessageSelectionKey, useActivityTracking, useMessages } from './composables/useMessages.js';
+import { policyStore, type SecurityPolicy } from '../../stores/security-policy.js';
+import { currentUserStore } from '../../stores/navigation.js';
 
 test('response pipeline routing is limited to stateful card interactions', () => {
   assert.equal(responsePipelineCardTypeForReply({
@@ -53,7 +55,9 @@ test('all chat task observers retain answers through reconnect and end on actual
       const stream = { closed: false, readyState: 0, close() { this.closed = true; },
         onopen() {}, onerror() {}, onmessage(_event: { data: string }) {} };
       const state: any = { isComponentMounted: true, loading: false, activeChatTaskId: null,
-        queuedChatStreams: new Map(), reasoningStages: [], EventSource: { CLOSED: 2 },
+        activeDurableExecutionId: null,
+        clearEpochs: { conversation: 0, inner: 0, terminal: 0 },
+        queuedChatStreams: new Map(), queuedChatStreamTargets: new Map(), reasoningStages: [], EventSource: { CLOSED: 2 },
         parseConversationStreamEvent, apiEventSource: () => stream,
         pushGeneratedResponse: (...args: any[]) => answers.push(args),
         messagesApi: { pushMessage: (_role: string, message: string) => errors.push(message) },
@@ -181,16 +185,120 @@ test('useMessages clearServerBuffer requires cleared: true and deleteMessage cle
     const first = { role: 'assistant' as const, content: 'First', timestamp: 1, relPath: 'profile:memory/1.json' };
     const second = { role: 'assistant' as const, content: 'Second', timestamp: 2, relPath: 'profile:memory/2.json' };
     api.messages.set([first, second]);
-    api.selectMessage(first, 0);
+    api.selectMessage(first);
+    assert.equal(get(api.selectedMessageKey), getMessageSelectionKey(first));
 
     globalThis.fetch = async () => new Response(JSON.stringify({ success: true }), { status: 200 });
     assert.equal(await api.deleteMessage(second.relPath), true);
     assert.equal(get(api.selectedMessage)?.relPath, first.relPath, 'deleting another message preserves selection');
+    assert.equal(get(api.selectedMessageKey), getMessageSelectionKey(first));
 
     assert.equal(await api.deleteMessage(first.relPath), true);
     assert.equal(get(api.selectedMessage), null, 'deleting selected message clears reply-to selection');
-    assert.equal(get(api.selectedMessageIndex), null);
+    assert.equal(get(api.selectedMessageKey), null);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('stable message selection key tracks canonical identity across projection shifts and live-to-saved merges', () => {
+  const api = useMessages({ getMode: () => 'conversation' });
+  const liveReply = {
+    role: 'assistant' as const,
+    content: '<think>reasoning</think>Reply text',
+    timestamp: 100,
+    taskId: 'task-42',
+    responseEntry: { mode: 'conversation' as const, id: 'conv-42' },
+    meta: { bufferSource: 'conversation' },
+  };
+  const savedMergedReply = {
+    role: 'assistant' as const,
+    content: 'Reply text',
+    timestamp: 95,
+    relPath: 'profile:memory/conv-42.json',
+    meta: { bufferSource: 'conversation', idempotencyKey: 'conv-42' },
+  };
+  const earlierInner = {
+    role: 'reflection' as const,
+    content: 'Earlier inner thought inserted at index 0',
+    timestamp: 10,
+    relPath: 'profile:memory/inner-1.json',
+    meta: { bufferSource: 'inner' },
+  };
+
+  api.selectMessage(liveReply);
+  const selectedKey = get(api.selectedMessageKey);
+  assert.equal(selectedKey, 'entry:conversation:conv-42');
+  assert.equal(
+    getMessageSelectionKey(savedMergedReply),
+    selectedKey,
+    'live presentation and merged canonical record share the same stable selection key',
+  );
+  assert.notEqual(
+    getMessageSelectionKey(earlierInner),
+    selectedKey,
+    'inserting an earlier message at index 0 never shifts the selection target',
+  );
+  assert.equal('clearMessages' in api, false, 'dead clearMessages helper must stay removed');
+});
+
+test('useActivityTracking skips guest/unauthenticated sessions, clears timeout handle, and aborts in-flight ping on cleanup', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const originalPolicy = get(policyStore);
+  const originalUser = get(currentUserStore);
+  const timers = new Map<number, () => void>();
+  let nextTimerId = 0;
+  const requests: Array<{ url: string; signal?: AbortSignal | null }> = [];
+  let finishPing!: (response: Response) => void;
+
+  try {
+    globalThis.setTimeout = ((cb: () => void) => {
+      const id = ++nextTimerId;
+      timers.set(id, cb);
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+      timers.delete(Number(id));
+    }) as typeof clearTimeout;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({ url: String(input), signal: init?.signal });
+      return new Promise<Response>(resolve => { finishPing = resolve; });
+    }) as typeof fetch;
+
+    const tracking = useActivityTracking();
+
+    // Unauthenticated & guest sessions never schedule /api/activity-ping.
+    policyStore.set(null);
+    currentUserStore.set(null);
+    tracking.signalActivity();
+    assert.equal(timers.size, 0, 'unhydrated/unauthenticated sessions must not schedule activity pings');
+
+    policyStore.set({ role: 'guest' } as SecurityPolicy);
+    tracking.signalActivity();
+    assert.equal(timers.size, 0, 'guest sessions must not schedule /api/activity-ping');
+
+    // Authenticated owner schedules ping, clears timeout handle on fire, and aborts in-flight fetch on clearActivity().
+    policyStore.set({ role: 'owner' } as SecurityPolicy);
+    tracking.signalActivity();
+    assert.equal(timers.size, 1);
+    const [timerId, fire] = [...timers.entries()][0]!;
+    timers.delete(timerId);
+    fire();
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]!.url, '/api/activity-ping');
+    assert.equal(requests[0]!.signal?.aborted, false);
+
+    tracking.clearActivity();
+    assert.equal(requests[0]!.signal?.aborted, true, 'clearActivity must abort in-flight /api/activity-ping on unmount');
+    finishPing(new Response('{}', { status: 200 }));
+    await new Promise(resolve => setImmediate(resolve));
+  } finally {
+    policyStore.set(originalPolicy);
+    currentUserStore.set(originalUser);
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
   }
 });

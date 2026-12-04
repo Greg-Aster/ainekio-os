@@ -1,14 +1,22 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import ActiveOperatorSettings from './ActiveOperatorSettings.svelte';
+  import { isOwner } from '../stores/security-policy';
   import { coordinatorSnapshot, coordinatorConnection, coordinatorError, useWorkCoordinator } from '../lib/stores/work-coordinator';
 
   $: status = $coordinatorSnapshot?.activeOperator;
+  $: liveSalience = status?.mode !== 'reactive' ? (status?.salience ?? status?.robotOperator?.runtime?.salience ?? null) : null;
   $: error = $coordinatorSnapshot?.activeOperatorError || $coordinatorError;
 
   const childLabels: Record<string, string> = {
     'robot-autonomy-controller': 'Autonomy Controller',
   };
+
+  function clampPercent(value: unknown): number {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return 0;
+    return Math.max(0, Math.min(100, numeric));
+  }
 
   function localTime(value?: string): string {
     if (!value) return '—';
@@ -18,13 +26,38 @@
 
   function activationPoints(id: string): string {
     const samples = [...(status?.assessments ?? [])].reverse();
-    return samples.map((sample, index) => `${samples.length > 1 ? index * 240 / (samples.length - 1) : 0},${60 - (sample.levels[id]?.activation ?? 0) * 0.6}`).join(' ');
+    return samples.map((sample, index) => `${samples.length > 1 ? index * 240 / (samples.length - 1) : 0},${60 - clampPercent(sample.levels[id]?.activation) * 0.6}`).join(' ');
   }
 
-  onMount(useWorkCoordinator);
+  onMount(() => {
+    if (typeof isOwner !== 'undefined' && typeof isOwner?.subscribe === 'function') {
+      let release: (() => void) | undefined;
+      const unsubscribe = isOwner.subscribe(owner => {
+        if (owner) {
+          if (!release) release = useWorkCoordinator();
+        } else {
+          release?.();
+          release = undefined;
+        }
+      });
+      return () => {
+        unsubscribe();
+        release?.();
+        release = undefined;
+      };
+    }
+    if (!$isOwner) return () => {};
+    return useWorkCoordinator();
+  });
 </script>
 
 <div class="h-full overflow-y-auto p-4 text-sm">
+  {#if !$isOwner}
+    <div class="rounded border border-gray-200 p-6 text-center dark:border-gray-800">
+      <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">Active Operator Access Restricted</h2>
+      <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">Log in as the owner to manage Active Operator.</p>
+    </div>
+  {:else}
   <div class="mb-4">
     <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">Active Operator</h2>
     <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">Context-driven activation for self-directed activities.</p>
@@ -58,7 +91,15 @@
       </div>
       <div class="rounded border border-gray-200 p-3 dark:border-gray-800">
         <div class="text-xs text-gray-500 dark:text-gray-400">Scheduling</div>
-        <div class="mt-1 font-semibold text-gray-900 dark:text-gray-100">Activation levels</div>
+        <div class="mt-1 font-semibold text-gray-900 dark:text-gray-100">
+          {#if status.mode === 'reactive'}
+            Disconnected
+          {:else if liveSalience}
+            1 Hz Salience ({liveSalience.policyId})
+          {:else}
+            Salience Governor
+          {/if}
+        </div>
       </div>
     </div>
 
@@ -68,9 +109,9 @@
 
     <section class="mb-4 rounded border border-gray-200 dark:border-gray-800">
       <div class="border-b border-gray-200 p-3 dark:border-gray-800">
-        <div class="font-semibold text-gray-900 dark:text-gray-100">Active Operator</div>
+        <div class="font-semibold text-gray-900 dark:text-gray-100">Salience Governor &amp; Operations</div>
         <div class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-          Semi Auto requests operations updated to 100%. Full Auto requests the highest positive returned activation, even below 100%. Reactive is dormant. Levels are selected by the model; requested work and completed results are recorded separately.
+          Reactive disconnects autonomous scheduling. Semi Auto integrates 1 Hz CPU salience into 0–100% bars and fires at 100%. Full Auto gates at 1 Hz between Continue, Stay Available, and Propose Switch without invoking an LLM until an operation is delegated.
         </div>
       </div>
       {#if !status.robotOperator.runtime}
@@ -79,6 +120,22 @@
         <div class="border-b border-gray-200 p-3 text-xs text-gray-500 dark:border-gray-800 dark:text-gray-400">
           <span class="font-medium text-gray-800 dark:text-gray-200">{status.robotOperator.runtime.lifecycle}</span>
           · {status.robotOperator.runtime.reason}
+        </div>
+      {/if}
+      {#if liveSalience}
+        <div class="border-b border-gray-200 p-3 dark:border-gray-800">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span class="font-medium text-gray-800 dark:text-gray-200">
+              Gate: <span class="uppercase">{liveSalience.action.replace(/_/g, ' ')}</span>
+              {#if liveSalience.selectedOperationId}
+                → {liveSalience.selectedOperationId}
+              {/if}
+            </span>
+            <span class="font-mono text-gray-500 dark:text-gray-400">
+              Continue {clampPercent(liveSalience.continueScore)}% · Stay Available {clampPercent(liveSalience.stayAvailableScore)}%
+            </span>
+          </div>
+          <p class="mt-1 text-xs text-gray-600 dark:text-gray-300">{liveSalience.reason}</p>
         </div>
       {/if}
       {#if status.assessments[0]?.assessmentReason}
@@ -91,14 +148,15 @@
       {/if}
       <div class="grid gap-3 p-3 md:grid-cols-2">
         {#each status.operations as operation (operation.id)}
+          {@const clampedActivation = clampPercent(operation.activation)}
           <article class="rounded-lg border border-gray-200 p-4 dark:border-gray-700">
             <div class="flex justify-between gap-3">
               <h3 class="font-semibold">{operation.name}</h3>
               <span class="font-mono text-lg">{operation.activation}%</span>
             </div>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{operation.description}</p>
-            <div class="my-3 h-2 overflow-hidden rounded bg-gray-200 dark:bg-gray-800" role="meter" aria-label={`${operation.name} activation`} aria-valuemin="0" aria-valuemax="100" aria-valuenow={operation.activation}>
-              <div class="h-full bg-violet-500" style={`width: ${operation.activation}%`}></div>
+            <div class="my-3 h-2 overflow-hidden rounded bg-gray-200 dark:bg-gray-800" role="meter" aria-label={`${operation.name} activation`} aria-valuemin="0" aria-valuemax="100" aria-valuenow={clampedActivation}>
+              <div class="h-full bg-violet-500" style={`width: ${clampedActivation}%`}></div>
             </div>
             {#if status.assessments.length}
               <svg viewBox="0 0 240 64" class="h-16 w-full" role="img" aria-label={`${operation.name} recent activation`}>
@@ -165,5 +223,6 @@
         </div>
       {/if}
     </section>
+  {/if}
   {/if}
 </div>

@@ -8,13 +8,46 @@ import json
 import math
 import os
 from pathlib import Path
+import re
+import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import time
 import traceback
 
 QUANTIZATIONS = {"q4_k_m", "q5_k_m", "q6_k", "q8_0", "f16", "bf16", "f32"}
+ALLOWED_OPTIMIZERS = {"adamw_torch", "adamw_torch_fused", "adamw_8bit", "paged_adamw_8bit", "paged_adamw_32bit", "sgd"}
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+REVISION_RE = re.compile(r"^[A-Za-z0-9._/@-]{1,128}$")
+_ACTIVE_CHILD = None
+
+
+def is_offline():
+    return str(os.environ.get("HF_HUB_OFFLINE", "")).strip().lower() in ("1", "true", "yes")
+
+
+def run_checked_subprocess(command):
+    global _ACTIVE_CHILD
+    process = subprocess.Popen(command)
+    _ACTIVE_CHILD = process
+    try:
+        returncode = process.wait()
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        raise
+    finally:
+        if _ACTIVE_CHILD is process:
+            _ACTIVE_CHILD = None
+    if returncode != 0:
+        raise subprocess.CalledProcessError(returncode, command)
 
 
 def digest(path):
@@ -33,23 +66,73 @@ def read_json(path):
 
 def write_json(path, value):
     path = Path(path)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        os.chmod(temporary, 0o600)
-        json.dump(value, handle, ensure_ascii=False, allow_nan=False, indent=2)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write through symlink: {path.name}")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(temporary, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.chmod(temporary, 0o600)
+            json.dump(value, handle, ensure_ascii=False, allow_nan=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def log(stage, message):
     print(f"[train_unsloth] {stage}: {message}", flush=True)
 
 
+def validate_generation_evaluation(evaluation):
+    if not isinstance(evaluation, dict):
+        raise ValueError("generationEvaluation must be an object")
+    cases = evaluation.get("cases")
+    if not isinstance(cases, list) or not cases or len(cases) > 64:
+        raise ValueError("generationEvaluation.cases must be a non-empty list of at most 64 cases")
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict) or not isinstance(case.get("id"), str) or not case["id"].strip():
+            raise ValueError(f"generationEvaluation.cases[{index}].id must be a non-empty string")
+        messages = case.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise ValueError(f"generationEvaluation.cases[{index}].messages must be a non-empty list")
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") not in ("system", "user", "assistant"):
+                raise ValueError(f"generationEvaluation.cases[{index}] contains an invalid message role")
+            if not isinstance(msg.get("content"), str) or not msg["content"].strip():
+                raise ValueError(f"generationEvaluation.cases[{index}] contains empty message content")
+    if type(evaluation.get("maxNewTokens")) is not int or not 1 <= evaluation["maxNewTokens"] <= 8192:
+        raise ValueError("generationEvaluation.maxNewTokens must be an integer from 1 through 8192")
+    temp = evaluation.get("temperature")
+    if type(temp) not in (int, float) or not math.isfinite(temp) or not 0 <= temp <= 2:
+        raise ValueError("generationEvaluation.temperature must be finite between 0 and 2")
+    top_p = evaluation.get("topP")
+    if type(top_p) not in (int, float) or not math.isfinite(top_p) or not 0 < top_p <= 1:
+        raise ValueError("generationEvaluation.topP must be finite between 0 and 1")
+    if type(evaluation.get("topK")) is not int or not 0 <= evaluation["topK"] <= 1000:
+        raise ValueError("generationEvaluation.topK must be an integer from 0 through 1000")
+    rep = evaluation.get("repeatPenalty")
+    if type(rep) not in (int, float) or not math.isfinite(rep) or not 0.5 <= rep <= 2.5:
+        raise ValueError("generationEvaluation.repeatPenalty must be finite between 0.5 and 2.5")
+
+
 def validate_config(cfg):
     if not isinstance(cfg, dict) or not isinstance(cfg.get("base_model"), str) or not cfg["base_model"].strip():
         raise ValueError("config.base_model is required")
+    base_model = cfg["base_model"].strip()
+    if len(base_model) > 300 or base_model.startswith("-") or CONTROL_CHARS_RE.search(base_model) or ".." in Path(base_model).parts:
+        raise ValueError("config.base_model contains unsafe characters or path traversal")
+    revision = cfg.get("base_model_revision")
+    if revision is not None:
+        if not isinstance(revision, str) or revision.startswith("-") or not REVISION_RE.match(revision) or ".." in revision:
+            raise ValueError("config.base_model_revision must be a safe revision identifier")
     mode = cfg.get("training_mode", "lora")
     if mode not in ("lora", "full", "full_finetune"):
         raise ValueError("training_mode must be lora or full_finetune")
@@ -61,6 +144,18 @@ def validate_config(cfg):
             continue  # Measured from complete specialist examples before loading weights.
         if type(cfg.get(name)) is not int or not minimum <= cfg[name] <= maximum:
             raise ValueError(f"{name} must be an integer from {minimum} through {maximum}")
+    if "per_device_eval_batch_size" in cfg and (
+        type(cfg["per_device_eval_batch_size"]) is not int or not 1 <= cfg["per_device_eval_batch_size"] <= 128
+    ):
+        raise ValueError("per_device_eval_batch_size must be an integer from 1 through 128")
+    if "save_total_limit" in cfg and (
+        type(cfg["save_total_limit"]) is not int or not 1 <= cfg["save_total_limit"] <= 100
+    ):
+        raise ValueError("save_total_limit must be an integer from 1 through 100")
+    if "seed" in cfg and (type(cfg["seed"]) is not int or not 0 <= cfg["seed"] <= 2**31 - 1):
+        raise ValueError("seed must be a non-negative 32-bit integer")
+    if "optimizer" in cfg and cfg["optimizer"] not in ALLOWED_OPTIMIZERS:
+        raise ValueError("Unsupported optimizer")
     rate = cfg.get("learning_rate")
     if type(rate) not in (int, float) or not math.isfinite(rate) or not 0 < rate <= 1:
         raise ValueError("learning_rate must be finite and greater than zero, at most one")
@@ -68,6 +163,10 @@ def validate_config(cfg):
         for name in ("lora_rank", "lora_alpha"):
             if type(cfg.get(name)) is not int or not 1 <= cfg[name] <= 4096:
                 raise ValueError(f"{name} must be a positive integer no greater than 4096")
+        if "lora_dropout" in cfg:
+            dropout = cfg["lora_dropout"]
+            if type(dropout) not in (int, float) or not math.isfinite(dropout) or not 0 <= dropout < 1:
+                raise ValueError("lora_dropout must be finite in [0, 1)")
     for name in ("load_in_4bit", "load_in_16bit"):
         if type(cfg.get(name)) is not bool:
             raise ValueError(f"{name} must be explicitly configured")
@@ -94,6 +193,8 @@ def validate_config(cfg):
         raise ValueError("Adapter GGUF export requires LoRA training")
     if cfg.get("require_exact_messages") and cfg.get("owner") != "environment-action-selector":
         raise ValueError("Exact system/user/output records belong to the Action Selector's development pipeline")
+    if cfg.get("generationEvaluation") is not None:
+        validate_generation_evaluation(cfg["generationEvaluation"])
     return cfg
 
 
@@ -262,7 +363,10 @@ def artifact_files(output):
 
 
 def gguf_artifact(directory, quantization):
-    files = [file for file in Path(directory).rglob("*.gguf") if quantization.lower() in file.name.lower()]
+    files = [
+        file for file in Path(directory).rglob("*.gguf")
+        if quantization.lower() in file.name.lower() and file.is_file() and not file.is_symlink()
+    ]
     if len(files) != 1:
         raise ValueError(f"Expected exactly one fresh {quantization} GGUF artifact; found {len(files)}")
     with files[0].open("rb") as handle:
@@ -275,30 +379,33 @@ def export_gguf(model, tokenizer, cfg, output):
     conversion = cfg["gguf_conversion"]
     conversion_dir = Path(output) / "gguf-conversion"
     conversion_dir.mkdir(mode=0o700)
-    if conversion.get("artifact", "model") == "adapter":
-        from huggingface_hub import snapshot_download
-        from unsloth_zoo.llama_cpp import LLAMA_CPP_DEFAULT_DIR, install_llama_cpp
+    try:
+        if conversion.get("artifact", "model") == "adapter":
+            from huggingface_hub import snapshot_download
+            from unsloth_zoo.llama_cpp import LLAMA_CPP_DEFAULT_DIR, install_llama_cpp
 
-        base = Path(cfg["base_model"])
-        if not base.is_dir():
-            base = Path(snapshot_download(cfg["base_model"], revision=cfg.get("base_model_revision"), local_files_only=True))
-        source = Path(LLAMA_CPP_DEFAULT_DIR).with_name("llama.cpp-source")
-        converter = source / "convert_lora_to_gguf.py"
-        if not converter.is_file():
-            install_llama_cpp(llama_cpp_folder=str(source), just_clone_repo=True)
-        subprocess.run([sys.executable, str(converter), str(output), "--base", str(base),
-                        "--outtype", "f16", "--outfile", str(conversion_dir / "adapter.F16.gguf")], check=True)
-        converted = gguf_artifact(conversion_dir, "f16")
-        destination = Path(output) / "adapter.gguf"
-    else:
-        quantization = conversion["quantization_type"].lower()
-        model.save_pretrained_gguf(str(conversion_dir), tokenizer, quantization_method=quantization)
-        converted = gguf_artifact(conversion_dir, quantization)
-        destination = Path(output) / "model.gguf"
-    shutil.move(str(converted), destination)
-    # Conversion intermediates belong only to this newly created run.
-    shutil.rmtree(conversion_dir)
-    return destination
+            base = Path(cfg["base_model"])
+            if not base.is_dir():
+                base = Path(snapshot_download(cfg["base_model"], revision=cfg.get("base_model_revision"), local_files_only=True))
+            source = Path(LLAMA_CPP_DEFAULT_DIR).with_name("llama.cpp-source")
+            converter = source / "convert_lora_to_gguf.py"
+            if not converter.is_file():
+                install_llama_cpp(llama_cpp_folder=str(source), just_clone_repo=True)
+            subprocess.run([sys.executable, str(converter), str(output), "--base", str(base),
+                            "--outtype", "f16", "--outfile", str(conversion_dir / "adapter.F16.gguf")], check=True)
+            converted = gguf_artifact(conversion_dir, "f16")
+            destination = Path(output) / "adapter.gguf"
+        else:
+            quantization = conversion["quantization_type"].lower()
+            model.save_pretrained_gguf(str(conversion_dir), tokenizer, quantization_method=quantization)
+            converted = gguf_artifact(conversion_dir, quantization)
+            destination = Path(output) / "model.gguf"
+        shutil.move(str(converted), destination)
+        os.chmod(destination, 0o600)
+        return destination
+    finally:
+        # Conversion intermediates belong only to this newly created run.
+        shutil.rmtree(conversion_dir, ignore_errors=True)
 
 
 def load_runtime(cfg, model_path=None, training=False):
@@ -318,6 +425,7 @@ def load_runtime(cfg, model_path=None, training=False):
         load_in_4bit=cfg["load_in_4bit"], load_in_16bit=cfg["load_in_16bit"],
         full_finetuning=training and cfg.get("training_mode", "lora") != "lora",
         use_gradient_checkpointing="unsloth", text_only=True,
+        **({"local_files_only": True} if is_offline() else {}),
     )
     if adapter_path:
         # Unsloth's adapter-path loader drops the base revision. Load the exact
@@ -413,6 +521,10 @@ def generate_evaluation(model, tokenizer, torch, cfg, output, name):
 def pinned_base_artifacts(cfg):
     from huggingface_hub import try_to_load_from_cache
     config_file = try_to_load_from_cache(cfg["base_model"], "config.json", revision=cfg["base_model_revision"])
+    if not isinstance(config_file, str) or not Path(config_file).is_file():
+        raise ValueError(
+            f"Pinned base model {cfg['base_model']}@{cfg['base_model_revision']} config.json is not present in the local cache"
+        )
     snapshot = Path(config_file).parent
     index = snapshot / "model.safetensors.index.json"
     weights = set(read_json(index)["weight_map"].values()) if index.is_file() else {"model.safetensors"}
@@ -438,6 +550,7 @@ def evaluate_artifact(args, cfg):
 def run_training(args, cfg, manifest):
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(output, 0o700)
     if any(output.iterdir()):
         raise ValueError("The candidate output directory must be empty; use a new run")
     started = time.time()
@@ -457,7 +570,11 @@ def run_training(args, cfg, manifest):
             # Import Unsloth before Transformers. Tokenization does not allocate model weights.
             import unsloth
             from transformers import AutoTokenizer
-            native_tokenizer = AutoTokenizer.from_pretrained(cfg["base_model"])
+            native_tokenizer = AutoTokenizer.from_pretrained(
+                cfg["base_model"],
+                revision=cfg.get("base_model_revision"),
+                local_files_only=is_offline(),
+            )
             cfg, training, evaluation = prepare_sequences(native_tokenizer, rows, eval_rows, cfg)
             effective_config = output / "effective-training-config.json"
             write_json(effective_config, cfg)
@@ -504,11 +621,11 @@ def run_training(args, cfg, manifest):
         torch.cuda.empty_cache()
         candidate = None
         if eval_rows:
-            subprocess.run([
+            run_checked_subprocess([
                 sys.executable, str(Path(__file__).resolve()),
                 "--config", str(effective_config), "--output", str(output),
                 "--eval-data", str(Path(args.eval_data).resolve()), "--evaluate-artifact",
-            ], check=True)
+            ])
             report = read_json(output / "artifact-evaluation.json")
             if report["evaluationSha256"] != digest(args.eval_data) or report["artifacts"] != artifact_files(output):
                 raise ValueError("Reload evaluation does not describe these exact candidate files")
@@ -535,10 +652,17 @@ def check_environment():
     """The same pinned import/CUDA preflight is used locally and before remote data upload."""
     from importlib.metadata import version
     requirements = Path(__file__).with_name("requirements.txt")
-    for line in requirements.read_text().splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
+    if not requirements.is_file():
+        legacy_requirements = Path(__file__).with_name("trainer-requirements.txt")
+        if legacy_requirements.is_file():
+            requirements = legacy_requirements
+    for raw_line in requirements.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
             continue
-        package, expected = line.strip().split("==")
+        if "==" not in line:
+            raise ValueError(f"Unpinned requirement in {requirements.name}: {line}")
+        package, expected = (part.strip() for part in line.split("==", 1))
         installed = version(package).split("+")[0]
         if installed != expected:
             raise ValueError(f"{package}: expected {expected}, found {installed}; rebuild the training environment")
@@ -581,7 +705,11 @@ def main():
         manifest = verify_manifest(args.manifest, args.data, args.eval_data, cfg)
     if args.validate_only:
         from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(cfg["base_model"])
+        tokenizer = AutoTokenizer.from_pretrained(
+            cfg["base_model"],
+            revision=cfg.get("base_model_revision"),
+            local_files_only=is_offline(),
+        )
         cfg, rows, evaluation = prepare_sequences(tokenizer,
             read_rows(args.data, cfg.get("require_exact_messages", False)),
             read_rows(args.eval_data, cfg.get("require_exact_messages", False)) if args.eval_data else [], cfg)
@@ -592,9 +720,16 @@ def main():
     run_training(args, cfg, manifest)
 
 
+def _handle_termination(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _handle_termination)
     try:
         main()
+    except SystemExit:
+        raise
     except Exception:
         traceback.print_exc()
         sys.exit(1)

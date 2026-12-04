@@ -48,7 +48,7 @@ const graph: any = { name: 'Conversation Work Fixture', version: '1.0', format: 
     { id: 'context', type: 'environmentNode', position: { x: 1, y: 0 }, data: { nodeType: 'environment_context_builder', properties: {} } },
     { id: 'conversation', type: 'environmentNode', position: { x: 2, y: 0 }, data: { nodeType: 'environment_conversation', properties: { role: 'persona', format: 'text' } } },
     { id: 'result', type: 'utilityNode', position: { x: 3, y: 0 }, data: { nodeType: 'environment_conversation_delivery', properties: {} } },
-    { id: 'after-response', type: 'utilityNode', position: { x: 4, y: 0 }, data: { nodeType: 'execution_context', properties: {} } },
+    { id: 'after-response', type: 'inputNode', position: { x: 4, y: 0 }, data: { nodeType: 'text_input', properties: { message: 'after-response' } } },
   ], edges: [
     { id: 'input-context', source: 'input', sourceHandle: 'text', target: 'context', targetHandle: 'instruction' },
     { id: 'context-conversation', source: 'context', sourceHandle: 'messages', target: 'conversation', targetHandle: 'messages' },
@@ -83,7 +83,11 @@ async function resume(executionId: string, expectedStatus = 'completed') {
     context: { username, userId: username }, executionId }), async input => manager.enqueue(input))
   manager.complete(work.id, result.status !== 'failed', {})
   assert.equal(result.status, expectedStatus, result.error?.stack)
-  assert.equal(result.nodes.get('after-response')?.status, 'completed')
+  if (expectedStatus === 'failed') {
+    assert.equal(result.nodes.get('after-response'), undefined, 'Downstream nodes must not run after failed conversation delivery')
+  } else {
+    assert.equal(result.nodes.get('after-response')?.status, 'completed')
+  }
   return result
 }
 
@@ -176,11 +180,14 @@ test('failed generation is a failed finite work receipt and never fabricates a r
     assert.equal(manager.getTask(run.conversation.id)!.state, 'failed')
     assert.match(manager.getTask(run.conversation.id)!.error!.message, /Simulated backend failure/)
     assert.equal(loadBufferForUser(username, 'conversation').messages.length, count)
-    const joined = await resume(run.state.executionId!)
-    assert.equal(joined.nodes.get('result')?.outputs?.result.result.state, 'failed', 'Failure releases the same join without inventing a response')
+    const joined = await resume(run.state.executionId!, 'failed')
+    assert.match(joined.error?.message ?? '', /Simulated backend failure/)
+    assert.equal(loadBufferForUser(username, 'conversation').messages.length, count)
     const store = openExecutionStore(username)
     try {
-      assert.notEqual(store.get(run.state.executionId!)!.status, 'failed', 'Speech failure does not fail the active objective')
+      const record = store.get(run.state.executionId!)!
+      assert.equal(record.status, 'waiting', 'First failed attempt retains waiting retry state instead of completing')
+      assert.equal(record.waitingReason, 'attempt_failed')
       assert.ok(store.events(run.state.executionId!).some(event => event.kind === 'work_result' && (event.payload as any).result.state === 'failed'))
     } finally { store.close() }
   })
@@ -217,7 +224,10 @@ test('delivery returns persisted response evidence without deciding objective co
     } }
     const run = () => environmentConversationDeliveryNode.execute({ work: { effectId: 'inference' } }, context, {})
     if (scenario === 'delivery-failed') await assert.rejects(run, /Simulated buffer failure/)
-    else {
+    else if (scenario === 'generation-failed') {
+      await assert.rejects(run, /Environment conversation failed/)
+      assert.deepEqual(task, before)
+    } else {
       const result = await run()
       assert.deepEqual(result.responseEntry, delivered ? entry : undefined, scenario)
       assert.deepEqual(task, before, 'Delivery evidence does not replace the completion assessment or physical receipts')
@@ -229,15 +239,20 @@ test('delivery returns persisted response evidence without deciding objective co
   }
 })
 
-test('blocked audio rendering releases conversation, admits another reply and commits playback once', async () => {
+test('blocked audio rendering releases conversation, admits another reply, interrupts replaced speech, and commits playback once', async () => {
   const { KokoroService } = await import('../tts/providers/kokoro-service.js')
   let release!: () => void
   let entered!: () => void
+  let blockNext = true
   const rendering = new Promise<void>(resolve => { entered = resolve })
   const blocked = new Promise<void>(resolve => { release = resolve })
   let rendered = 0
   const synthesis = mock.method(KokoroService.prototype, 'synthesizeStream', async function* () {
-    rendered++; entered(); await blocked
+    rendered++; entered()
+    if (blockNext) {
+      blockNext = false
+      await blocked
+    }
     const audio = Buffer.alloc(44 + 4800)
     audio.write('RIFF'); audio.writeUInt32LE(audio.length - 8, 4); audio.write('WAVEfmt ', 8)
     audio.writeUInt32LE(16, 16); audio.writeUInt16LE(1, 20); audio.writeUInt16LE(1, 22)
@@ -271,7 +286,8 @@ test('blocked audio rendering releases conversation, admits another reply and co
         } finally { store.close() }
         assert.ok(loadBufferForUser(username, 'conversation').messages.some(message => message.content === 'First independently delivered response.'))
         // A second turn can finish its inference and text delivery while the
-        // first audio renderer is deliberately held indefinitely.
+        // first audio renderer is deliberately held indefinitely, and its newer
+        // outward robot speech interrupts the superseded first speech.
         generate = async () => 'Second independently delivered response.'
         const second = await start('Second request during rendering')
         assert.ok(manager.claim(second.conversation.id))
@@ -279,15 +295,25 @@ test('blocked audio rendering releases conversation, admits another reply and co
         await resume(second.state.executionId!, 'waiting')
         assert.equal(manager.getTask(second.conversation.id)?.state, 'completed')
         assert.ok(loadBufferForUser(username, 'conversation').messages.some(message => message.content === 'Second independently delivered response.'))
+        const secondSpeech = manager.getAllTasks().find(task => task.handler === 'tts.robot-speech'
+          && task.durable?.executionId === second.state.executionId)!
+        assert.ok(secondSpeech)
         const movement = manager.enqueue({ type: 'environment_command', handler: 'environment.command', username,
           resource: 'environment:speech-fixture-body', source: 'user',
           input: { id: 'concurrent-motion', sessionId: 'speech-fixture-body', type: 'requestMotion', description: 'bow' } })
         assert.ok(manager.claim(movement.id), 'Speech preparation does not own the body')
         release()
         await pendingSpeech
-        assert.equal(manager.getTask(speech.id)?.state, 'completed', JSON.stringify(manager.getTask(speech.id)?.error))
+        assert.equal(manager.getTask(speech.id)?.state, 'cancelled', 'Newer outward speech on the same speaker must interrupt blocked prior synthesis')
+        assert.equal(manager.getAllTasks().some(task => task.type === 'environment_command'
+          && task.input.type === 'speak' && task.durable?.executionId === first.state.executionId), false,
+        'Interrupted synthesis must not admit stale playback audio')
+
+        assert.ok(manager.claim(secondSpeech.id))
+        await execute(secondSpeech)
+        assert.equal(manager.getTask(secondSpeech.id)?.state, 'completed', JSON.stringify(manager.getTask(secondSpeech.id)?.error))
         const playback = manager.getAllTasks().find(task => task.type === 'environment_command'
-          && task.input.type === 'speak' && task.durable?.executionId === first.state.executionId)!
+          && task.input.type === 'speak' && task.durable?.executionId === second.state.executionId)!
         assert.ok(playback)
         assert.equal(playback.resource, 'environment-speech:speech-fixture-body')
         assert.ok(manager.claim(playback.id), 'Playback and movement may both be in flight')
@@ -298,11 +324,12 @@ test('blocked audio rendering releases conversation, admits another reply and co
           timestamp: new Date().toISOString(), type: 'completed', message: 'Simulated speaker completed' })
         assert.equal(manager.getTask(playback.id)?.state, 'completed')
         assert.equal(manager.getTask(movement.id)?.state, 'leased', 'Speech completion cannot settle movement')
-        await execute(manager.getTask(speech.id)!)
-        assert.equal(rendered, 1, 'Replaying a committed work receipt cannot regenerate speech')
+        const renderedBeforeReplay = rendered
+        await execute(manager.getTask(secondSpeech.id)!)
+        assert.equal(rendered, renderedBeforeReplay, 'Replaying a committed work receipt cannot regenerate speech')
         const saved = openExecutionStore(username)
         try {
-          assert.equal(saved.dispatches(first.state.executionId!).filter(effect => effect.kind === 'coordinator_work'
+          assert.equal(saved.dispatches(second.state.executionId!).filter(effect => effect.kind === 'coordinator_work'
             && (effect.payload as any).input?.type === 'speak').length, 1)
         } finally { saved.close() }
         manager.complete(movement.id, true)

@@ -1,7 +1,6 @@
 import { projectRobotStatusContext } from '../../robot-status.js';
 import { serializeContext } from '../../context-serialization.js';
 import { projectDesireAwareness } from '../../agency/lifecycle-policy.js'
-import { withVisualObservationSchema } from '../../visual-observation.js';
 import { recognitionImageAssociation, projectEnvironmentVisualFrame } from '../../environment-interface/perception.js';
 import type {
   EnvironmentObservation,
@@ -17,53 +16,7 @@ import {
   projectSpatialAffordances,
 } from '../../environment-interface/task-selection.js';
 import type { NodeSlot } from '../types.js';
-import { buildRobotAutonomyControllerJsonSchema } from './autonomy-controller-parser.node.js';
-
-const GOAL_REVIEW_OUTCOMES = ['complete', 'continue', 'wait', 'request_user', 'abandon'] as const;
-const GOAL_REVIEW_COMPLETION_BASES = ['action_result', 'visual_observation', 'environment_state', 'user_input'] as const;
-const GOAL_REVIEW_FIELDS = ['outcome', 'reason', 'objective', 'completionCriteria', 'requiredCompletionBasis', 'observationSummary', 'completionEvidence'] as const;
-
-function buildRobotGoalReviewJsonSchema() {
-  const baseProps = {
-    reason: { type: 'string', minLength: 1, maxLength: 500 },
-    objective: { type: 'string', minLength: 1, maxLength: 1_000 },
-    completionCriteria: { type: 'string', minLength: 1, maxLength: 2_000 },
-    requiredCompletionBasis: { type: 'string', enum: [...GOAL_REVIEW_COMPLETION_BASES] },
-    observationSummary: { type: 'string', minLength: 1, maxLength: 500 },
-  };
-  const nextStepDesc = 'High-level intention for the next step of this objective; required to be non-empty only when outcome is continue, otherwise empty string.';
-  return {
-    anyOf: [
-      {
-        type: 'object', additionalProperties: false, required: [...GOAL_REVIEW_FIELDS, 'nextStepInstruction'],
-        properties: {
-          ...baseProps,
-          outcome: { type: 'string', enum: ['complete'] as string[], description: 'Internal objective-lifecycle decision.' },
-          completionEvidence: { type: 'string', minLength: 1, maxLength: 1_000, description: 'Concrete supplied evidence establishing completion; required to be non-empty only for outcome complete.' },
-          nextStepInstruction: { type: 'string', maxLength: 1_000, description: nextStepDesc },
-        },
-      },
-      {
-        type: 'object', additionalProperties: false, required: [...GOAL_REVIEW_FIELDS, 'nextStepInstruction'],
-        properties: {
-          ...baseProps,
-          outcome: { type: 'string', enum: ['continue'] as string[], description: 'Internal objective-lifecycle decision.' },
-          completionEvidence: { type: 'string', maxLength: 1_000 },
-          nextStepInstruction: { type: 'string', minLength: 1, maxLength: 1_000, description: nextStepDesc },
-        },
-      },
-      {
-        type: 'object', additionalProperties: false, required: [...GOAL_REVIEW_FIELDS, 'nextStepInstruction'],
-        properties: {
-          ...baseProps,
-          outcome: { type: 'string', enum: GOAL_REVIEW_OUTCOMES.filter(o => o !== 'complete' && o !== 'continue') as string[], description: 'Internal objective-lifecycle decision.' },
-          completionEvidence: { type: 'string', maxLength: 1_000 },
-          nextStepInstruction: { type: 'string', maxLength: 1_000, description: nextStepDesc },
-        },
-      },
-    ],
-  };
-}
+import { buildRobotAutonomyControllerJsonSchema } from './assessment-schema.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -327,6 +280,10 @@ function compactControllerRecordedActivity(value: unknown): unknown {
     if (!rawExecutions || rawExecutions.length === 0) {
       if (isRecord(res.workReceipt)) {
         const wr = res.workReceipt;
+        const wrRes = isRecord(wr.result) ? wr.result : null;
+        const structuredOutcome = wrRes
+          ? Object.fromEntries(Object.entries(wrRes).filter(([k]) => k !== 'stdout' && k !== 'stderr'))
+          : null;
         return {
           ...item,
           result: {
@@ -334,6 +291,9 @@ function compactControllerRecordedActivity(value: unknown): unknown {
             workReceipt: {
               ...(wr.state !== undefined ? { state: wr.state } : {}),
               ...(wr.error !== undefined ? { error: wr.error } : {}),
+              ...(structuredOutcome && Object.keys(structuredOutcome).length > 0
+                ? { result: structuredOutcome }
+                : {}),
             },
           },
         };
@@ -492,8 +452,6 @@ function verifiedActionHistory(value: unknown): Array<Record<string, unknown>> {
   return [...actions.values()].filter(entry => entry.requested);
 }
 
-type RobotOperatorContextContract = 'goal_review' | 'autonomy_controller';
-
 const CONTEXT_OUTPUTS: NodeSlot[] = [
   { name: 'frames', type: 'array', description: 'Exact source frames attached to this model call' },
   { name: 'messages', type: 'array', description: 'Multimodal messages for this workflow LLM' },
@@ -543,9 +501,8 @@ function contextInputs(...names: string[]): NodeSlot[] {
   return ['execution', 'observationHistory', ...names].map(name => COMMON_CONTEXT_INPUTS[name]);
 }
 
-async function buildRobotOperatorContext(
+async function buildRobotAutonomyControllerContext(
   inputs: Record<string, any>,
-  outputContract: RobotOperatorContextContract,
 ) {
     const selected = Array.isArray(inputs.contextSelection?.contextSources)
       ? new Set<string>(inputs.contextSelection.contextSources) : null;
@@ -557,7 +514,6 @@ async function buildRobotOperatorContext(
         executionContext: ['execution', 'activeExecutions'], activityHistory: ['autonomyActivityHistory'],
         observationHistory: ['observationHistory'], desires: ['activeDesires'], vision: ['images', 'frames', 'currentVisualEvidence'],
       })) if (!selected.has(source)) for (const field of fields) delete inputs[field];
-      if (outputContract !== 'autonomy_controller' && ![...selected].some(source => source.startsWith('persona.'))) delete inputs.personaText;
       if (!selected.has('environment')) {
         const observation = inputs.observation;
         inputs.observation = observation ? {
@@ -573,7 +529,7 @@ async function buildRobotOperatorContext(
       ? inputs.observation as unknown as EnvironmentObservation
       : null;
     const baseInstruction = cleanText(inputs.instruction);
-    const instruction = outputContract === 'autonomy_controller' && inputs.activationState?.mode === 'full'
+    const instruction = inputs.activationState?.mode === 'full'
       ? (cleanText(inputs.fullInstruction) || baseInstruction)
       : baseInstruction;
     const robotObserver = parseRobotObserverCycle(inputs.robotObserver);
@@ -588,9 +544,6 @@ async function buildRobotOperatorContext(
     if (!instruction) return invalid('Robot Operator context requires instructions from a connected text input node.');
 
     const observation = suppliedObservation;
-    if (outputContract !== 'autonomy_controller' && !observation?.sessionId) {
-      return invalid('Robot Operator context requires a robot observation with a session ID for the selected route.');
-    }
 
     const innerContext = consolidatedInnerHistory(inputs.innerHistory);
     const innerEntryKeys = new Set(innerContext.map(entry => (
@@ -617,7 +570,7 @@ async function buildRobotOperatorContext(
       : [];
     // The connected memory owner selects records. Preserve complete content and attribution,
     // including separate records with identical text from different speakers or times.
-    const selectedMemories = outputContract === 'autonomy_controller' && inputs.activationState?.mode === 'full'
+    const selectedMemories = inputs.activationState?.mode === 'full'
       && Array.isArray(inputs.selectedMemoryContext) ? inputs.selectedMemoryContext : [];
     const memoryContext = [...suppliedMemories, ...delegatedMemories, ...selectedMemories];
     const selectedEvidence = inputs.currentVisualEvidence === true
@@ -670,25 +623,20 @@ async function buildRobotOperatorContext(
       };
     }
     const robotStatus = projectedRobotStatus
-      && (outputContract === 'autonomy_controller' || outputContract === 'goal_review')
       ? Object.fromEntries(Object.entries(projectedRobotStatus).filter(([key]) => key !== 'agency'))
       : projectedRobotStatus;
-    const bridgeSummary = outputContract === 'autonomy_controller'
-      ? compactBridgeSummary(inputs.bridgeSummary, cleanText(observation?.sessionId))
-      : null;
-    const activeDesires = (outputContract === 'autonomy_controller' || outputContract === 'goal_review')
-      && Array.isArray(inputs.activeDesires)
+    const bridgeSummary = compactBridgeSummary(inputs.bridgeSummary, cleanText(observation?.sessionId));
+    const activeDesires = Array.isArray(inputs.activeDesires)
       ? projectDesireAwareness(inputs.activeDesires, 5, {
-          includeNascent: outputContract === 'autonomy_controller',
-          includeStrength: outputContract === 'autonomy_controller',
-          includeRecommendedOperation: outputContract === 'autonomy_controller',
+          includeNascent: true,
+          includeStrength: true,
+          includeRecommendedOperation: true,
         })
       : [];
-    const availableTasks = outputContract === 'autonomy_controller' && Array.isArray(inputs.availableTasks)
+    const availableTasks = Array.isArray(inputs.availableTasks)
       ? inputs.availableTasks.filter(isRecord).map(({ id, name, description, kind }) => ({ id, name, description, kind }))
       : [];
-    const autonomyActivityHistory = (outputContract === 'autonomy_controller' || outputContract === 'goal_review')
-      && Array.isArray(inputs.autonomyActivityHistory)
+    const autonomyActivityHistory = Array.isArray(inputs.autonomyActivityHistory)
       ? inputs.autonomyActivityHistory.filter(isRecord)
       : [];
     // Several finite activities can share one durable execution. Send its
@@ -729,15 +677,11 @@ async function buildRobotOperatorContext(
         ? {
             observedAt: observation.timestamp,
             stateObservedAt: cleanText(inputs.sourceObservationAt) || observation.timestamp,
-            state: (outputContract === 'autonomy_controller'
-              ? compactControllerState(projectedState)
-              : projectedState) ?? null,
+            state: compactControllerState(projectedState) ?? null,
             ...(spatialAffordances ? { spatialAffordances } : {}),
             location: observation.location ?? null,
             map: observation.map ?? null,
-            capabilities: outputContract === 'autonomy_controller'
-              ? compactControllerCapabilities(baseCapabilities)
-              : { ...baseCapabilities },
+            capabilities: compactControllerCapabilities(baseCapabilities),
             text: (observation.text ?? []).slice(-8).map(event => ({
               source: event.source,
               sender: event.senderName ?? event.senderId ?? null,
@@ -761,6 +705,17 @@ async function buildRobotOperatorContext(
         localTime: inputs.activationState.localTime, timeZone: inputs.activationState.timeZone,
         bodyConnection: inputs.activationState.bodyConnection,
         ...(inputs.activationState.inactivity !== undefined ? { inactivity: inputs.activationState.inactivity } : {}),
+        ...(isRecord(inputs.activationState.governor) && isRecord(inputs.activationState.governor.salience)
+          ? {
+              salienceAdvisory: {
+                policyId: inputs.activationState.governor.salience.policyId,
+                recommendedAction: inputs.activationState.governor.salience.action,
+                recommendedOperationId: inputs.activationState.governor.salience.selectedOperationId ?? null,
+                operationScores: inputs.activationState.governor.salience.operationScores ?? {},
+                gatedOperations: inputs.activationState.governor.gatedOperations ?? {},
+              },
+            }
+          : {}),
         systemIssues: Array.isArray(inputs.activationState.systemIssues)
           ? inputs.activationState.systemIssues.map((item: unknown) => {
               if (!isRecord(item)) return item;
@@ -784,14 +739,8 @@ async function buildRobotOperatorContext(
           },
         } : {}),
       } } : {}),
-      ...(outputContract === 'goal_review' ? {
-        originatingInstruction: {
-          content: inputs.execution?.task?.instruction ?? null,
-          source: inputs.execution?.task?.source ?? null,
-        },
-      } : {}),
       execution: inputs.execution ?? null,
-      ...(outputContract === 'autonomy_controller' ? { activeExecutions: inputs.activeExecutions ?? [] } : {}),
+      activeExecutions: inputs.activeExecutions ?? [],
       ...(Array.isArray(inputs.observationHistory) && inputs.observationHistory.length
         ? { observationHistory: inputs.observationHistory } : {}),
       ...(availableTasks.length && !inputs.activationState ? { availableTasks } : {}),
@@ -837,7 +786,7 @@ async function buildRobotOperatorContext(
           provenance: 'canonical_robot_buffer',
           entries: actionHistory,
         },
-        ...(activeDesires.length > 0 || (outputContract === 'autonomy_controller' && Array.isArray(inputs.activeDesires))
+        ...(activeDesires.length > 0 || Array.isArray(inputs.activeDesires)
           ? {
               activeDesires: {
                 provenance: 'canonical_agency_storage',
@@ -877,7 +826,7 @@ async function buildRobotOperatorContext(
           }
         : {}),
     };
-    const envelopeText = serializeContext(contextEnvelope, outputContract === 'autonomy_controller');
+    const envelopeText = serializeContext(contextEnvelope, true);
     const userContent = images.length > 0
       ? [{ type: 'text', text: `Attached robot-camera evidence is described by robotStimulus.visualEvidence.\n${envelopeText}` }, ...images]
       : envelopeText;
@@ -889,13 +838,10 @@ async function buildRobotOperatorContext(
       ],
       selectedContext: { sources: { ...(inputs.sourceContext?.sources ?? {}), ...(inputs.conversationSelection?.sources ?? {}), ...(inputs.innerSelection?.sources ?? {}), ...(inputs.memorySelection?.sources ?? {}),
         ...(selected?.has('vision') ? { vision: { value: { frames: selectedFrames, current: inputs.currentVisualEvidence === true }, scope: { sessionId: suppliedObservation?.sessionId } } } : {}),
-        ...(Object.prototype.hasOwnProperty.call(inputs, 'persona') && (outputContract === 'autonomy_controller'
-          || [...(selected ?? [])].some(source => source.startsWith('persona.'))) ? { persona: { value: inputs.persona, scope: {} } } : {}),
+        ...(Object.prototype.hasOwnProperty.call(inputs, 'persona') ? { persona: { value: inputs.persona, scope: {} } } : {}),
       } },
       frames: selectedFrames,
-      jsonSchema: outputContract === 'autonomy_controller'
-        ? buildRobotAutonomyControllerJsonSchema(inputs.availableTasks ?? [], inputs.activationState?.mode, inputs.activationState?.previous?.levels, inputs.activeExecutions ?? [])
-        : withVisualObservationSchema(buildRobotGoalReviewJsonSchema(), selectedFrames),
+      jsonSchema: buildRobotAutonomyControllerJsonSchema(inputs.availableTasks ?? [], inputs.activationState?.mode, inputs.activationState?.previous?.levels, inputs.activeExecutions ?? []),
       context: {
         instruction,
         stimulus,
@@ -924,75 +870,54 @@ async function buildRobotOperatorContext(
     };
 }
 
-function fixedContextNode(
-  id: string,
-  name: string,
-  description: string,
-  inputs: NodeSlot[],
-  outputContract: RobotOperatorContextContract,
-) {
-  return defineNode({
-    id,
-    name,
-    category: 'operator',
-    inputs: outputContract === 'autonomy_controller' ? inputs.map(input => input.name === 'instruction' ? { ...input, optional: true } : input) : inputs,
-    outputs: outputContract === 'autonomy_controller'
-      ? [...CONTEXT_OUTPUTS, { name: 'request', type: 'string', description: 'Compact trigger and source availability for context selection.' },
-        { name: 'selectedContext', type: 'object', description: 'Attributed context already selected and read for the originating assessment.' }, { name: 'fullMode', type: 'boolean', description: 'Whether this assessment uses Full Autonomy mode.' }]
-      : CONTEXT_OUTPUTS,
-    properties: outputContract === 'autonomy_controller' ? { contextPurpose: 'assessment' } : {},
-    propertySchemas: outputContract === 'autonomy_controller' ? { contextPurpose: { type: 'select', label: 'Context Purpose', default: 'assessment',
-      description: 'Build the assessment context or the request that selects its sources.', options: ['assessment', 'selection'] } } : {},
-    description,
-    async execute(nodeInputs, _context, properties) {
-      if (outputContract === 'autonomy_controller' && properties?.contextPurpose === 'selection') {
-        return { request: JSON.stringify({ trigger: nodeInputs.robotObserver ?? null,
-          sourceObservationAt: nodeInputs.sourceObservationAt ?? null,
-          previousMemoryRequest: nodeInputs.activationState?.previous?.memoryRequest ?? null,
-          mode: nodeInputs.activationState?.mode, localTime: nodeInputs.activationState?.localTime,
-          timeZone: nodeInputs.activationState?.timeZone,
-          bodyConnection: nodeInputs.activationState?.bodyConnection,
-          ...(nodeInputs.activationState?.inactivity !== undefined ? { inactivity: nodeInputs.activationState.inactivity } : {}),
-          systemIssues: summarizeSystemIssues(nodeInputs.activationState?.systemIssues),
-          activePersona: typeof nodeInputs.personaText === 'string' ? nodeInputs.personaText.trim() || null : null,
-          operations: nodeInputs.activationState?.operations?.map((operation: any) => ({ id: operation.id, name: operation.name,
-            activation: operation.activation, assessedAt: operation.lastAssessment?.assessedAt,
-            ...(operation.activitySummary ? { activitySummary: operation.activitySummary } : {}) })),
-          sourceAvailability: { persona: Boolean(nodeInputs.personaText?.trim()), conversationHistory: true, innerDialogue: true, robotActions: true,
-            memory: true, robotStatus: true, environment: Boolean(nodeInputs.observation),
-            vision: nodeInputs.observation?.state?.camera?.ready ?? nodeInputs.observation?.capabilities?.actions?.includes('captureImage') ?? false,
-            executionContext: true, activityHistory: true, observationHistory: true, desires: true },
-        }) };
-      }
-      const result = await buildRobotOperatorContext(nodeInputs, outputContract);
-      return outputContract === 'autonomy_controller'
-        ? { ...result, fullMode: nodeInputs.activationState?.mode === 'full' }
-        : result;
-    },
-  });
-}
-
-export const robotGoalReviewContextNode = fixedContextNode(
-  'robot_goal_review_context',
-  'Robot Goal Review Context',
-  'Builds current objective, outcome, narrative, persona, desire, and evidence context for one goal review.',
-  contextInputs(
-    'instruction', 'observation', 'images', 'frames', 'conversationHistory', 'innerHistory',
-    'actionHistory', 'personaText', 'robotStatus', 'activeDesires', 'robotObserver',
-    'sourceObservationAt', 'currentVisualEvidence', 'availableTasks', 'autonomyActivityHistory',
-  ),
-  'goal_review',
-);
-
-export const robotAutonomyControllerContextNode = fixedContextNode(
-  'robot_autonomy_controller_context',
-  'Robot Autonomy Controller Context',
-  'Builds one activation assessment package from current status, bridge facts, selected histories, persona, desires, task meanings, and prior task receipts.',
-  contextInputs(
+export const robotAutonomyControllerContextNode = defineNode({
+  id: 'robot_autonomy_controller_context',
+  name: 'Robot Autonomy Controller Context',
+  category: 'operator',
+  inputs: contextInputs(
     'instruction', 'observation', 'bridgeSummary', 'images', 'frames', 'conversationHistory',
     'innerHistory', 'actionHistory', 'personaText', 'memoryContext', 'robotStatus', 'activeDesires',
     'availableTasks', 'activationState', 'contextSelection', 'persona', 'sourceContext', 'conversationSelection', 'innerSelection', 'memorySelection', 'fullInstruction', 'autonomyActivityHistory', 'activeExecutions', 'selectedMemoryContext', 'robotObserver', 'sourceObservationAt',
     'currentVisualEvidence',
-  ),
-  'autonomy_controller',
-);
+  ).map(input => input.name === 'instruction' ? { ...input, optional: true } : input),
+  outputs: [
+    ...CONTEXT_OUTPUTS,
+    { name: 'request', type: 'string', description: 'Compact trigger and source availability for context selection.' },
+    { name: 'selectedContext', type: 'object', description: 'Attributed context already selected and read for the originating assessment.' },
+    { name: 'fullMode', type: 'boolean', description: 'Whether this assessment uses Full Autonomy mode.' },
+  ],
+  properties: { contextPurpose: 'assessment' },
+  propertySchemas: {
+    contextPurpose: {
+      type: 'select',
+      label: 'Context Purpose',
+      default: 'assessment',
+      description: 'Build the assessment context or the request that selects its sources.',
+      options: ['assessment', 'selection'],
+    },
+  },
+  description: 'Builds one activation assessment package from current status, bridge facts, selected histories, persona, desires, task meanings, and prior task receipts.',
+  async execute(nodeInputs, _context, properties) {
+    if (properties?.contextPurpose === 'selection') {
+      return { request: JSON.stringify({ trigger: nodeInputs.robotObserver ?? null,
+        sourceObservationAt: nodeInputs.sourceObservationAt ?? null,
+        previousMemoryRequest: nodeInputs.activationState?.previous?.memoryRequest ?? null,
+        mode: nodeInputs.activationState?.mode, localTime: nodeInputs.activationState?.localTime,
+        timeZone: nodeInputs.activationState?.timeZone,
+        bodyConnection: nodeInputs.activationState?.bodyConnection,
+        ...(nodeInputs.activationState?.inactivity !== undefined ? { inactivity: nodeInputs.activationState.inactivity } : {}),
+        systemIssues: summarizeSystemIssues(nodeInputs.activationState?.systemIssues),
+        activePersona: typeof nodeInputs.personaText === 'string' ? nodeInputs.personaText.trim() || null : null,
+        operations: nodeInputs.activationState?.operations?.map((operation: any) => ({ id: operation.id, name: operation.name,
+          activation: operation.activation, assessedAt: operation.lastAssessment?.assessedAt,
+          ...(operation.activitySummary ? { activitySummary: operation.activitySummary } : {}) })),
+        sourceAvailability: { persona: Boolean(nodeInputs.personaText?.trim()), conversationHistory: true, innerDialogue: true, robotActions: true,
+          memory: true, robotStatus: true, environment: Boolean(nodeInputs.observation),
+          vision: nodeInputs.observation?.state?.camera?.ready ?? nodeInputs.observation?.capabilities?.actions?.includes('captureImage') ?? false,
+          executionContext: true, activityHistory: true, observationHistory: true, desires: true },
+      }) };
+    }
+    const result = await buildRobotAutonomyControllerContext(nodeInputs);
+    return { ...result, fullMode: nodeInputs.activationState?.mode === 'full' };
+  },
+});

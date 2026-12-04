@@ -9,11 +9,9 @@ import {
 } from '@metahuman/core';
 import {
   applyRobotStatusToEnvironmentObservation,
-  attachEnvironmentObservationTiming,
-  environmentActionStageDurations,
+  environmentActionHasEnded,
   mergeEnvironmentActionTiming,
   normalizeEnvironmentPerception,
-  type EnvironmentActionTiming,
   type EnvironmentFeedback,
   type EnvironmentObservation,
 } from '@metahuman/core/environment-interface';
@@ -37,9 +35,37 @@ const PROTOCOL_VERSION = 1;
 const MAX_PENDING_AUDIO_UTTERANCES = 2;
 const DIAGNOSTIC_TELEMETRY_INTERVAL_MS = 1_000;
 const MAX_DIAGNOSTIC_EVENTS_PER_WINDOW = 20;
-const MAX_ACTION_TIMINGS = 256;
+const CONTROL_SOCKET_MAX_PAYLOAD = 16 * 1024 * 1024;
+const MAX_ACTION_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_PENDING_FEEDBACK = 64;
+const MAX_MOVEMENT_UPDATES = 128;
 const MOVEMENT_UPDATE_RECEIPT_TIMEOUT_MS = 5_000;
+const MOVEMENT_UPDATE_UNKNOWN_TTL_MS = 60_000;
+const SHUTDOWN_CANCEL_FLUSH_TIMEOUT_MS = 250;
 const AUDIO_UTTERANCE_MAGIC = Buffer.from('AIKAUD01', 'ascii');
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
+
+function isLoopbackHost(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
+function validateBridgeUrl(
+  raw: string,
+  protocols: readonly [string, string],
+  label: string,
+): URL {
+  const parsed = new URL(raw);
+  if (!protocols.includes(parsed.protocol)) {
+    throw new Error(`${label} must use ${protocols[0]}// or ${protocols[1]}//`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not embed credentials`);
+  }
+  if (parsed.protocol === protocols[0] && !isLoopbackHost(parsed.hostname)) {
+    throw new Error(`${label} must use ${protocols[1]}// for non-loopback hosts`);
+  }
+  return parsed;
+}
 
 interface DiagnosticEvent {
   timestamp: string;
@@ -120,10 +146,12 @@ export function readConfig(): BridgeConfig {
     || 'http://127.0.0.1:4321';
 
   if (!adapterUrl) throw new Error('Environment adapter URL is not configured');
-  const parsed = new URL(adapterUrl);
-  if (!['ws:', 'wss:'].includes(parsed.protocol)) {
-    throw new Error('Environment adapter URL must use ws:// or wss://');
-  }
+  const parsed = validateBridgeUrl(adapterUrl, ['ws:', 'wss:'], 'Environment adapter URL');
+  const rawRemoteAdapterUrl = configValue(service, 'remoteAdapterUrl');
+  const remoteAdapterUrl = rawRemoteAdapterUrl
+    ? validateBridgeUrl(rawRemoteAdapterUrl, ['ws:', 'wss:'], 'Environment remote adapter URL').toString()
+    : undefined;
+  const parsedCoreUrl = validateBridgeUrl(coreUrl, ['http:', 'https:'], 'Environment core URL');
   if (!adapterToken) throw new Error('MH_ENVIRONMENT_ADAPTER_TOKEN is not configured');
   if (!serviceToken) throw new Error('MH_ENVIRONMENT_BRIDGE_TOKEN is not configured');
   if (!/^[a-zA-Z0-9_-]{1,80}$/.test(graph)) {
@@ -134,9 +162,9 @@ export function readConfig(): BridgeConfig {
     adapterUrl: parsed.toString(),
     followRobot: service.followRobot === true,
     transport: (configValue(service, 'transport') || 'local') as BridgeConfig['transport'],
-    remoteAdapterUrl: configValue(service, 'remoteAdapterUrl') || undefined,
+    remoteAdapterUrl,
     adapterToken,
-    coreUrl: new URL(coreUrl).toString().replace(/\/$/, ''),
+    coreUrl: parsedCoreUrl.toString().replace(/\/$/, ''),
     serviceToken,
     graph,
   };
@@ -195,6 +223,7 @@ async function postJson(
 ): Promise<Record<string, unknown> | undefined> {
   const response = await fetch(`${config.coreUrl}${route}`, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${config.serviceToken}`,
       'Content-Type': 'application/json',
@@ -219,6 +248,7 @@ async function postDiagnosticAudio(
 ): Promise<void> {
   const response = await fetch(`${config.coreUrl}/api/environment-bridge/diagnostics/audio`, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${config.serviceToken}`,
       'Content-Type': 'audio/wav',
@@ -251,6 +281,7 @@ export async function consumeActionStream(
   url.searchParams.set('sessionId', sessionId);
   url.searchParams.set('limit', '32');
   const response = await fetch(url, {
+    redirect: 'error',
     headers: {
       Accept: 'text/event-stream',
       Authorization: `Bearer ${config.serviceToken}`,
@@ -271,14 +302,22 @@ export async function consumeActionStream(
       if (signal.aborted) return;
       throw new Error('Environment action stream ended unexpectedly');
     }
-    buffer += decoder.decode(value, { stream: true });
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
     let boundary = buffer.indexOf('\n\n');
     while (boundary >= 0) {
       const block = buffer.slice(0, boundary);
       buffer = buffer.slice(boundary + 2);
       boundary = buffer.indexOf('\n\n');
-      const event = block.match(/^event:\s*(.+)$/m)?.[1]?.trim();
-      const rawData = block.match(/^data:\s*(.+)$/m)?.[1];
+      let event: string | undefined;
+      const dataLines: string[] = [];
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) {
+          event = line.slice('event:'.length).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice('data:'.length).replace(/^ /, ''));
+        }
+      }
+      const rawData = dataLines.length > 0 ? dataLines.join('\n') : undefined;
       if (!rawData) continue;
       if (event === 'cancellations') {
         const data = JSON.parse(rawData) as { cancellations: Record<string, unknown>[] };
@@ -307,6 +346,9 @@ export async function consumeActionStream(
         await sendAction(action as Record<string, unknown>);
       }
     }
+    if (buffer.length > MAX_ACTION_STREAM_BUFFER_BYTES) {
+      throw new Error('Environment action stream frame exceeded maximum buffer size');
+    }
   }
 }
 
@@ -318,19 +360,28 @@ async function connectOnce(
 ): Promise<void> {
   if (signal.aborted) return;
   const websocket = new WebSocket(config.adapterUrl, {
-    maxPayload: 0,
+    maxPayload: CONTROL_SOCKET_MAX_PAYLOAD,
     perMessageDeflate: false,
+    followRedirects: false,
   });
   const localAbort = new AbortController();
   let diagnosticTimer: NodeJS.Timeout | undefined;
-  let cancelActiveContinuousMovesOnShutdown: (() => void) | undefined;
+  let cancelActiveContinuousMovesOnShutdown: (() => Promise<void>) | undefined;
+  let shutdownFlushPromise: Promise<void> | undefined;
   const abort = () => {
-    if (shutdownSignal.aborted && websocket.readyState === WebSocket.OPEN) {
-      try { cancelActiveContinuousMovesOnShutdown?.(); } catch {}
-    }
     localAbort.abort();
+    if (shutdownSignal.aborted && websocket.readyState === WebSocket.OPEN && cancelActiveContinuousMovesOnShutdown) {
+      shutdownFlushPromise = cancelActiveContinuousMovesOnShutdown()
+        .catch(() => undefined)
+        .finally(() => {
+          if (websocket.readyState === WebSocket.OPEN) {
+            websocket.close(1000, 'environment bridge stopping');
+          }
+        });
+      return;
+    }
     if (websocket.readyState === WebSocket.CONNECTING) websocket.terminate();
-    else websocket.close(1000, 'environment bridge stopping');
+    else if (websocket.readyState === WebSocket.OPEN) websocket.close(1000, 'environment bridge stopping');
   };
   signal.addEventListener('abort', abort, { once: true });
 
@@ -349,7 +400,7 @@ async function connectOnce(
       websocket.once('close', closed);
     });
     let actionStream: Promise<void> | undefined;
-    let pendingFeedback: EnvironmentFeedback | undefined;
+    const pendingFeedbackByAction = new Map<string, EnvironmentFeedback>();
     let latestObservation: EnvironmentObservation | undefined;
     let pendingAudioUtterances = 0;
     let audioQueue = Promise.resolve();
@@ -357,19 +408,6 @@ async function connectOnce(
     let observedTelemetryFlush: Promise<void> | undefined;
     const awaitingAdapterAcceptance = new Set<string>();
     const activeContinuousMoves = new Map<string, { actionId: string; sessionId: string; bodyLease?: unknown }>();
-    const actionTimings = new Map<string, EnvironmentActionTiming>();
-    const terminalActionsAwaitingObservation = new Set<string>();
-    const rememberActionTiming = (actionId: string, timing: EnvironmentActionTiming) => {
-      if (!actionId) return;
-      actionTimings.delete(actionId);
-      actionTimings.set(actionId, timing);
-      while (actionTimings.size > MAX_ACTION_TIMINGS) {
-        const oldestActionId = actionTimings.keys().next().value;
-        if (typeof oldestActionId !== 'string') break;
-        actionTimings.delete(oldestActionId);
-        terminalActionsAwaitingObservation.delete(oldestActionId);
-      }
-    };
     const mediaUploads = new Set<Promise<void>>();
     let pendingSensorState: Record<string, unknown> | undefined;
     let observedSensorFlush: Promise<void> | undefined;
@@ -403,8 +441,13 @@ async function connectOnce(
       }
     };
 
-    const sendMessage = (message: Record<string, unknown>) => {
-      if (websocket.readyState !== WebSocket.OPEN) return;
+    const sendMessage = (message: Record<string, unknown>, requireOpen = false) => {
+      if (websocket.readyState !== WebSocket.OPEN) {
+        if (requireOpen) {
+          throw new Error('Environment adapter socket is not open');
+        }
+        return;
+      }
       const encoded = JSON.stringify(message);
       diagnostics.outboundBytes += Buffer.byteLength(encoded);
       diagnostics.outboundMessages += 1;
@@ -422,11 +465,13 @@ async function connectOnce(
       websocket.send(encoded);
     };
 
-    cancelActiveContinuousMovesOnShutdown = () => {
+    cancelActiveContinuousMovesOnShutdown = async () => {
       if (websocket.readyState !== WebSocket.OPEN || activeContinuousMoves.size === 0) return;
       const now = Date.now();
-      for (const move of activeContinuousMoves.values()) {
-        sendMessage({
+      const moves = [...activeContinuousMoves.values()];
+      activeContinuousMoves.clear();
+      const sends = moves.map(move => {
+        const payload = {
           type: 'environment.cancel',
           version: PROTOCOL_VERSION,
           sessionId: move.sessionId || diagnosticSessionId,
@@ -434,9 +479,30 @@ async function connectOnce(
           cancellationId: `${move.actionId}:bridge-shutdown:${now}`,
           ...(move.bodyLease !== undefined ? { bodyLease: move.bodyLease } : {}),
           reason: 'MetaHuman Environment Bridge shutting down',
+        };
+        const encoded = JSON.stringify(payload);
+        diagnostics.outboundBytes += Buffer.byteLength(encoded);
+        diagnostics.outboundMessages += 1;
+        return new Promise<void>(resolve => {
+          try {
+            websocket.send(encoded, () => resolve());
+          } catch {
+            resolve();
+          }
         });
+      });
+      let flushTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.all(sends),
+          new Promise<void>(resolve => {
+            flushTimer = setTimeout(resolve, SHUTDOWN_CANCEL_FLUSH_TIMEOUT_MS);
+            flushTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (flushTimer) clearTimeout(flushTimer);
       }
-      activeContinuousMoves.clear();
     };
 
     const reportActionDelivery = async (actionId: string, message: string, stage: 'prepare' | 'send' | 'acceptance') => {
@@ -449,14 +515,39 @@ async function connectOnce(
         data: { producer: 'environment-bridge', delivery: {
           stage, outcome: stage === 'prepare' ? 'not_sent' : 'unknown',
         } },
-      }, AbortSignal.any([signal, AbortSignal.timeout(4_000)]));
+      }, AbortSignal.any([shutdownSignal, AbortSignal.timeout(4_000)]));
     };
 
-    const movementUpdates = new Map<string, { requestId: string; sessionId: unknown; timer?: ReturnType<typeof setTimeout>; unknown: boolean }>();
-    const uncertainUpdate = async (pending: { requestId: string; timer?: ReturnType<typeof setTimeout>; unknown: boolean }, reason: string) => {
+    interface PendingMovementUpdate {
+      key: string;
+      requestId: string;
+      sessionId: unknown;
+      timer?: ReturnType<typeof setTimeout>;
+      evictTimer?: ReturnType<typeof setTimeout>;
+      unknown: boolean;
+    }
+    const movementUpdates = new Map<string, PendingMovementUpdate>();
+    const deleteMovementUpdate = (key: string) => {
+      const existing = movementUpdates.get(key);
+      if (!existing) return;
+      clearTimeout(existing.timer);
+      clearTimeout(existing.evictTimer);
+      movementUpdates.delete(key);
+    };
+    const scheduleUnknownUpdateEviction = (pending: PendingMovementUpdate) => {
+      clearTimeout(pending.evictTimer);
+      pending.evictTimer = setTimeout(() => {
+        if (movementUpdates.get(pending.key) === pending) {
+          movementUpdates.delete(pending.key);
+        }
+      }, MOVEMENT_UPDATE_UNKNOWN_TTL_MS);
+      pending.evictTimer.unref?.();
+    };
+    const uncertainUpdate = async (pending: PendingMovementUpdate, reason: string) => {
       clearTimeout(pending.timer);
       if (pending.unknown) return;
       pending.unknown = true;
+      scheduleUnknownUpdateEviction(pending);
       await reportActionDelivery(pending.requestId, reason, 'acceptance');
     };
     const sendAction = async (action: Record<string, unknown>) => {
@@ -466,13 +557,18 @@ async function connectOnce(
         const state = latestObservation?.state;
         const owner = state?.activeMovementUpdates as Record<string, unknown> | undefined;
         const key = `${update.actionId}:${update.revision}`;
-        const pending = { requestId: actionId, sessionId: action.sessionId, unknown: false,
-          timer: undefined as ReturnType<typeof setTimeout> | undefined };
+        const pending: PendingMovementUpdate = { key, requestId: actionId, sessionId: action.sessionId, unknown: false };
         if (owner?.version !== 1 || owner.available !== true) {
           await reportActionDelivery(actionId, 'Active steering v1 is unsupported or unavailable on this body session', 'prepare');
           return;
         }
+        deleteMovementUpdate(key);
         movementUpdates.set(key, pending);
+        while (movementUpdates.size > MAX_MOVEMENT_UPDATES) {
+          const oldestKey = movementUpdates.keys().next().value;
+          if (typeof oldestKey !== 'string') break;
+          deleteMovementUpdate(oldestKey);
+        }
         pending.timer = setTimeout(() => {
           void uncertainUpdate(pending, 'Steering acknowledgement timed out; reconcile delivery before another update').catch(error => {
             connectionFailure = error;
@@ -483,10 +579,9 @@ async function connectOnce(
           sendMessage({ type: 'environment.action.update', version: 1, sessionId: action.sessionId,
             gatewayInstance: owner?.gatewayInstance, robotId: owner?.robotId, epoch: owner?.epoch,
             actionId: update.actionId, bodyLease: action.bodyLease, revision: update.revision,
-            validForMs: owner?.maxValidityMs, controls: update.controls });
+            validForMs: owner?.maxValidityMs, controls: update.controls }, true);
         } catch (error) {
-          clearTimeout(pending.timer);
-          movementUpdates.delete(key);
+          deleteMovementUpdate(key);
           await reportActionDelivery(actionId, (error as Error).message, 'send');
         }
         return;
@@ -496,7 +591,6 @@ async function connectOnce(
         { bridgeActionSentAt: new Date().toISOString() },
       );
       const timedAction = { ...action, timing: actionTiming };
-      rememberActionTiming(actionId, actionTiming);
       if (actionId) awaitingAdapterAcceptance.add(actionId);
       if (action.type !== 'speak') {
         const isContinuousMove = action.type === 'move'
@@ -515,12 +609,14 @@ async function connectOnce(
             type: 'environment.action',
             version: PROTOCOL_VERSION,
             action: timedAction,
-          });
+          }, true);
+          if (action.type === 'stop') {
+            activeContinuousMoves.clear();
+          }
         } catch (error) {
           if (actionId) {
             activeContinuousMoves.delete(actionId);
             awaitingAdapterAcceptance.delete(actionId);
-            actionTimings.delete(actionId);
             await reportActionDelivery(actionId, (error as Error).message, 'send');
           }
         }
@@ -537,7 +633,6 @@ async function connectOnce(
       if (!actionId || !artifact) {
         if (actionId) {
           awaitingAdapterAcceptance.delete(actionId);
-          actionTimings.delete(actionId);
           await reportActionDelivery(actionId, 'robot speech artifact is unavailable', 'prepare');
         }
         return;
@@ -573,17 +668,18 @@ async function connectOnce(
         });
       } catch (error) {
         awaitingAdapterAcceptance.delete(actionId);
-        actionTimings.delete(actionId);
         await reportActionDelivery(actionId, (error as Error).message, sending ? 'send' : 'prepare');
       }
     };
 
     let lastTelemetryError: string | undefined;
+    let lastFlushedTelemetryState: string | undefined;
+    let lastFlushedHadTraffic = false;
     const flushTelemetry = createCoalescedTaskRunner(async () => {
-      if (!diagnosticSessionId || signal.aborted) return;
+      if (!diagnosticSessionId || shutdownSignal.aborted) return;
       const now = Date.now();
       const intervalMs = Math.max(1, now - diagnostics.startedAt);
-      const eventCount = diagnostics.events.length;
+      const eventsToSend = diagnostics.events.slice();
       const counters = {
         inboundBytes: diagnostics.inboundBytes,
         outboundBytes: diagnostics.outboundBytes,
@@ -594,6 +690,27 @@ async function connectOnce(
         audioUtterances: diagnostics.audioUtterances,
         audioBytes: diagnostics.audioBytes,
       };
+      const hasCounterActivity = Object.values(counters).some(count => count > 0);
+      const mutableStateFingerprint = JSON.stringify({
+        sessionId: diagnosticSessionId,
+        robotId: diagnostics.robotId,
+        microphoneLevel: diagnostics.microphoneLevel,
+        pendingAudioUtterances,
+        transcriptionStatus: diagnostics.transcriptionStatus,
+        transcript: diagnostics.transcript,
+        robotStatus: diagnostics.robotStatus,
+        freestyleMovement: diagnostics.freestyleMovement,
+        movementPlan: diagnostics.movementPlan,
+      });
+      if (
+        !hasCounterActivity
+        && eventsToSend.length === 0
+        && !lastFlushedHadTraffic
+        && mutableStateFingerprint === lastFlushedTelemetryState
+      ) {
+        diagnostics.startedAt = now;
+        return;
+      }
       await postJson(config, '/api/environment-bridge/telemetry', {
         sessionId: diagnosticSessionId,
         timestamp: new Date(now).toISOString(),
@@ -607,9 +724,11 @@ async function connectOnce(
         robotStatus: diagnostics.robotStatus,
         freestyleMovement: diagnostics.freestyleMovement,
         movementPlan: diagnostics.movementPlan,
-        events: diagnostics.events.slice(0, eventCount),
-      }, AbortSignal.any([signal, AbortSignal.timeout(4_000)]));
+        events: eventsToSend,
+      }, AbortSignal.any([shutdownSignal, AbortSignal.timeout(4_000)]));
       lastTelemetryError = undefined;
+      lastFlushedTelemetryState = mutableStateFingerprint;
+      lastFlushedHadTraffic = hasCounterActivity;
       diagnostics.startedAt = now;
       diagnostics.inboundBytes -= counters.inboundBytes;
       diagnostics.outboundBytes -= counters.outboundBytes;
@@ -619,7 +738,10 @@ async function connectOnce(
       diagnostics.imageBytes -= counters.imageBytes;
       diagnostics.audioUtterances -= counters.audioUtterances;
       diagnostics.audioBytes -= counters.audioBytes;
-      diagnostics.events.splice(0, eventCount);
+      if (eventsToSend.length > 0) {
+        const sentEvents = new Set(eventsToSend);
+        diagnostics.events = diagnostics.events.filter(event => !sentEvents.has(event));
+      }
     });
 
     const recordVisual = (observation: EnvironmentObservation) => {
@@ -711,6 +833,11 @@ async function connectOnce(
       }
       const sourceObservation = latestObservation;
       diagnosticSessionId = sourceObservation.sessionId;
+      if (pendingAudioUtterances >= MAX_PENDING_AUDIO_UTTERANCES) {
+        sendAudioResult(utterance.metadata, 'failed', 'Transcription queue is full');
+        return;
+      }
+      pendingAudioUtterances += 1;
       const displayEnabled = sourceObservation.capabilities.expressionFeedback === true;
       const displayUpdate = async (stage: 'processing' | 'ignored' | 'failed') => {
         if (!displayEnabled) return;
@@ -750,11 +877,6 @@ async function connectOnce(
       });
       mediaUploads.add(mediaUpload);
       void mediaUpload.finally(() => mediaUploads.delete(mediaUpload));
-      if (pendingAudioUtterances >= MAX_PENDING_AUDIO_UTTERANCES) {
-        finishAudio('failed', 'Transcription queue is full');
-        return;
-      }
-      pendingAudioUtterances += 1;
       const processUtterance = async () => {
         try {
           if (localAbort.signal.aborted) return;
@@ -867,7 +989,15 @@ async function connectOnce(
           const feedback = message.type === 'environment.feedback'
             && message.feedback && typeof message.feedback === 'object'
             ? message.feedback as unknown as EnvironmentFeedback : undefined;
-          if (feedback) pendingFeedback = structuredClone(feedback);
+          if (feedback?.actionId) {
+            pendingFeedbackByAction.delete(feedback.actionId);
+            pendingFeedbackByAction.set(feedback.actionId, structuredClone(feedback));
+            while (pendingFeedbackByAction.size > MAX_PENDING_FEEDBACK) {
+              const oldestKey = pendingFeedbackByAction.keys().next().value;
+              if (oldestKey === undefined) break;
+              pendingFeedbackByAction.delete(oldestKey);
+            }
+          }
           const receiptActionId = feedback?.actionId
             ?? (message.type === 'environment.action.update.result' ? message.actionId : undefined);
           orderingKey = typeof receiptActionId === 'string'
@@ -876,10 +1006,17 @@ async function connectOnce(
               ? 'behavior.settings'
               : undefined;
           const observation = message.type === 'environment.observation' ? environmentObservation(message.observation) : undefined;
-          correlatedObservation = observation && pendingFeedback
-            ? attachCorrelatedFeedback(observation, pendingFeedback) : observation;
-          if (pendingFeedback && correlatedObservation?.feedback?.some(item => item.id === pendingFeedback?.id)) {
-            pendingFeedback = undefined;
+          const rawObservationActionId = typeof observation?.metadata?.actionId === 'string'
+            ? observation.metadata.actionId
+            : '';
+          const matchedPending = rawObservationActionId
+            ? pendingFeedbackByAction.get(rawObservationActionId)
+            : undefined;
+          correlatedObservation = observation && matchedPending
+            ? attachCorrelatedFeedback(observation, matchedPending)
+            : observation;
+          if (matchedPending && correlatedObservation?.feedback?.some(item => item.id === matchedPending.id)) {
+            pendingFeedbackByAction.delete(rawObservationActionId);
           }
           const observationActionId = correlatedObservation?.metadata?.actionId ?? correlatedObservation?.visual?.metadata?.actionId
             ?? correlatedObservation?.feedback?.find(item => item.actionId)?.actionId;
@@ -950,28 +1087,9 @@ async function connectOnce(
           if (message.type === 'environment.observation') {
             const receivedObservation = correlatedObservation;
             if (receivedObservation) {
-              const bridgeFrameReceivedAt = new Date().toISOString();
-              const observationActionId = typeof receivedObservation.metadata?.actionId === 'string'
-                ? receivedObservation.metadata.actionId
-                : typeof receivedObservation.visual?.metadata?.actionId === 'string'
-                  ? receivedObservation.visual.metadata.actionId
-                  : '';
-              const timedObservation = attachEnvironmentObservationTiming(
-                receivedObservation,
-                mergeEnvironmentActionTiming(
-                  observationActionId ? actionTimings.get(observationActionId) : null,
-                  { bridgeFrameReceivedAt },
-                ),
-              );
-              if (
-                observationActionId
-                && terminalActionsAwaitingObservation.delete(observationActionId)
-              ) {
-                actionTimings.delete(observationActionId);
-              }
               diagnosticSessionId = receivedObservation.sessionId;
-              recordVisual(timedObservation);
-              recordFreestyleMovement(timedObservation);
+              recordVisual(receivedObservation);
+              recordFreestyleMovement(receivedObservation);
               const enriched = { ...receivedObservation };
               latestObservation = enriched;
               await postJson(
@@ -990,8 +1108,12 @@ async function connectOnce(
             if (pending && message.version === 1 && message.sessionId === pending.sessionId && typeof message.status === 'string'
               && ['acknowledged', 'rejected', 'outcome_unknown'].includes(message.status)) {
               clearTimeout(pending.timer);
-              if (message.status === 'outcome_unknown') pending.unknown = true;
-              else movementUpdates.delete(key);
+              if (message.status === 'outcome_unknown') {
+                pending.unknown = true;
+                scheduleUnknownUpdateEviction(pending);
+              } else {
+                deleteMovementUpdate(key);
+              }
               await postJson(config, '/api/environment-bridge/action-result', {
                 id: `update:${pending.requestId}:${message.status}`, timestamp: message.timestamp,
                 type: message.status === 'acknowledged' ? 'completed' : message.status === 'outcome_unknown' ? 'outcome_unknown' : 'rejected',
@@ -1065,29 +1187,11 @@ async function connectOnce(
           if (message.type === 'environment.feedback') {
             const feedback = message.feedback;
             if (feedback && typeof feedback === 'object') {
-              const receivedFeedback = structuredClone(feedback) as unknown as EnvironmentFeedback;
-              const bridgeFeedbackReceivedAt = new Date().toISOString();
-              const actionTiming = mergeEnvironmentActionTiming(
-                receivedFeedback.actionId ? actionTimings.get(receivedFeedback.actionId) : null,
-                receivedFeedback.data?.actionTiming,
-                {
-                  adapterFeedbackSentAt: receivedFeedback.timestamp,
-                  bridgeFeedbackReceivedAt,
-                },
-              );
-              receivedFeedback.data = {
-                ...(receivedFeedback.data ?? {}),
-                actionTiming,
-                actionStageDurations: environmentActionStageDurations(actionTiming),
-              };
+              const receivedFeedback = feedback as unknown as EnvironmentFeedback;
               if (receivedFeedback.actionId) {
-                rememberActionTiming(receivedFeedback.actionId, actionTiming);
-                if (['completed', 'rejected', 'cancelled', 'expired', 'failed'].includes(receivedFeedback.type)) {
-                  terminalActionsAwaitingObservation.add(receivedFeedback.actionId);
+                if (environmentActionHasEnded(receivedFeedback)) {
                   activeContinuousMoves.delete(receivedFeedback.actionId);
                 }
-              }
-              if (receivedFeedback.actionId) {
                 awaitingAdapterAcceptance.delete(receivedFeedback.actionId);
               }
               diagnosticEvent({
@@ -1120,26 +1224,35 @@ async function connectOnce(
     }).catch(error => {
       connectionFailure = error;
     });
+    await shutdownFlushPromise;
     localAbort.abort();
     pendingSensorState = undefined;
     await observedSensorFlush?.catch(() => undefined); // Aborted delivery is drained before reconnecting.
-    if (!signal.aborted) await inboundMessages?.drain();
+    if (!shutdownSignal.aborted) await inboundMessages?.drain();
     await Promise.allSettled([...awaitingAdapterAcceptance].map(actionId => (
       reportActionDelivery(actionId, 'environment adapter disconnected before acceptance was confirmed', 'acceptance')
     )));
     awaitingAdapterAcceptance.clear();
-    await Promise.all([...movementUpdates.values()].map(pending => uncertainUpdate(pending,
-      'Environment adapter disconnected before steering acknowledgement; reconcile delivery before another update')));
+    const pendingUpdates = [...movementUpdates.values()];
+    for (const pending of pendingUpdates) {
+      clearTimeout(pending.timer);
+      clearTimeout(pending.evictTimer);
+    }
     movementUpdates.clear();
+    await Promise.allSettled(pendingUpdates.map(pending => uncertainUpdate(pending,
+      'Environment adapter disconnected before steering acknowledgement; reconcile delivery before another update')));
+    for (const pending of pendingUpdates) {
+      clearTimeout(pending.evictTimer);
+    }
     if (diagnosticTimer) clearInterval(diagnosticTimer);
     await audioQueue;
     await Promise.allSettled(mediaUploads);
-    if (!signal.aborted) {
+    if (!shutdownSignal.aborted) {
       const finalTelemetryFlush = flushTelemetry();
       const finalTelemetryAlreadyObserved = finalTelemetryFlush === observedTelemetryFlush;
       await finalTelemetryFlush.catch(error => {
         const message = (error as Error).message;
-        if (!finalTelemetryAlreadyObserved && !signal.aborted && message !== lastTelemetryError) {
+        if (!finalTelemetryAlreadyObserved && !shutdownSignal.aborted && message !== lastTelemetryError) {
           lastTelemetryError = message;
           console.error(`${LOG_PREFIX} final diagnostic telemetry failed: ${message}`);
         }
@@ -1151,6 +1264,7 @@ async function connectOnce(
     if (diagnosticTimer) clearInterval(diagnosticTimer);
     signal.removeEventListener('abort', abort);
     localAbort.abort();
+    await shutdownFlushPromise;
     websocket.removeAllListeners();
     if (websocket.readyState === WebSocket.OPEN) websocket.close();
   }

@@ -1,11 +1,15 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import type { PropertySchema } from '@metahuman/core/nodes/types'
   import { validatePropertyValue } from '@metahuman/core/nodes/types'
   import {
     CANVAS_TEXTAREA_MAX_HEIGHT,
     getCanvasTextareaHeight,
   } from '../../lib/client/flow-editor/node-property-layout'
+  import {
+    isSixDigitHexColor,
+    validateSafeCssColor,
+  } from '../../lib/client/flow-editor/node-property-state'
   import {
     loadPropertySuggestions,
     type PropertySuggestion,
@@ -53,32 +57,79 @@
   let suggestions = $state<PropertySuggestion[]>([])
   let suggestionsLoading = $state(false)
   let suggestionsError = $state('')
+  let suggestionsRead: AbortController | null = null
+  let suggestionsToken = 0
+  let destroyed = false
   let jsonDraft = $state('')
   let jsonError = $state('')
   let lastJsonValue = $state<unknown>(Symbol('uninitialized'))
+  let colorDraft = $state('')
+  let colorError = $state('')
+  let lastColorValue = $state<unknown>(Symbol('uninitialized'))
 
   $effect(() => {
     if (schema.type !== 'json' || Object.is(value, lastJsonValue)) return
-    jsonDraft = stringifyJson(currentValue)
-    jsonError = ''
+    const nextValue = value ?? schema.default
+    jsonDraft = stringifyJson(nextValue)
+    if (typeof nextValue === 'string') {
+      try {
+        JSON.parse(nextValue)
+        jsonError = ''
+      } catch {
+        jsonError = 'Enter valid JSON before saving or executing the graph.'
+      }
+    } else {
+      jsonError = ''
+    }
     lastJsonValue = value
   })
 
+  $effect(() => {
+    if (schema.type !== 'color' || Object.is(value, lastColorValue)) return
+    const nextValue = value ?? schema.default
+    const nextColor = nextValue === undefined || nextValue === null ? '' : String(nextValue)
+    colorDraft = nextColor
+    colorError = validateSafeCssColor(nextColor) ?? ''
+    lastColorValue = value
+  })
+
   async function refreshSuggestions(): Promise<void> {
-    if (!schema.suggestions || suggestionsLoading) return
+    const source = schema.suggestions
+    if (!source || destroyed) return
+    suggestionsRead?.abort()
+    const controller = new AbortController()
+    suggestionsRead = controller
+    const token = ++suggestionsToken
     suggestionsLoading = true
     suggestionsError = ''
     try {
-      suggestions = await loadPropertySuggestions(schema.suggestions)
+      const next = await loadPropertySuggestions(source, controller.signal)
+      if (destroyed || controller.signal.aborted || token !== suggestionsToken) return
+      suggestions = next
     } catch (error) {
+      if (destroyed || controller.signal.aborted || token !== suggestionsToken) return
       suggestionsError = error instanceof Error ? error.message : String(error)
     } finally {
-      suggestionsLoading = false
+      if (token === suggestionsToken) {
+        if (suggestionsRead === controller) suggestionsRead = null
+        suggestionsLoading = false
+      }
     }
   }
 
   onMount(() => {
     if (schema.suggestions) void refreshSuggestions()
+    return () => {
+      destroyed = true
+      suggestionsRead?.abort()
+      suggestionsRead = null
+    }
+  })
+
+  onDestroy(() => {
+    destroyed = true
+    suggestionsRead?.abort()
+    suggestionsRead = null
   })
 
   function optionValue(option: string | { value: string; label: string }): string {
@@ -89,6 +140,19 @@
     return typeof option === 'string' ? option : option.label
   }
 
+  function updateColor(nextValue: string): void {
+    colorDraft = nextValue
+    const trimmed = nextValue.trim()
+    const problem = validateSafeCssColor(trimmed)
+    if (problem) {
+      colorError = problem
+      return
+    }
+    colorError = ''
+    lastColorValue = trimmed
+    onValueChange(trimmed)
+  }
+
   function updateJson(nextValue: string): void {
     jsonDraft = nextValue
     try {
@@ -97,6 +161,7 @@
       lastJsonValue = parsed
       onValueChange(parsed)
     } catch {
+      lastJsonValue = nextValue
       jsonError = 'Enter valid JSON before saving or executing the graph.'
       // Keep the invalid draft in graph authoring state so shared validation
       // can block Save and Execute until the field becomes valid again.
@@ -204,7 +269,7 @@
 <div
   class="property-field"
   class:canvas-density={density === 'canvas'}
-  class:invalid-field={Boolean(jsonError || validationError)}
+  class:invalid-field={Boolean(jsonError || colorError || validationError)}
 >
   <div class="property-heading">
     <label for={controlId} title={schema.description}>{schema.label || propertyKey}</label>
@@ -354,17 +419,18 @@
         id={controlId}
         type="color"
         class="property-color nodrag nopan nowheel"
-        value={String(currentValue ?? '#808080')}
+        value={isSixDigitHexColor(currentValue) ? currentValue.trim() : '#808080'}
         disabled={overridden}
-        oninput={(event) => onValueChange((event.target as HTMLInputElement).value)}
+        oninput={(event) => updateColor((event.target as HTMLInputElement).value)}
       />
       <input
         type="text"
         class="property-input nodrag nopan nowheel"
-        value={String(currentValue ?? '')}
+        value={colorDraft}
         placeholder="#000000"
         disabled={overridden}
-        oninput={(event) => onValueChange((event.target as HTMLInputElement).value)}
+        aria-invalid={Boolean(colorError || validationError)}
+        oninput={(event) => updateColor((event.target as HTMLInputElement).value)}
       />
     </div>
   {:else if schema.type === 'boolean' || schema.type === 'toggle'}
@@ -405,8 +471,8 @@
   {#if overridden}
     <p class="override-note">The connected {propertyKey} input is the effective runtime value.</p>
   {/if}
-  {#if jsonError || validationError}
-    <p class="validation-error" role="alert">{jsonError || validationError}</p>
+  {#if jsonError || colorError || validationError}
+    <p class="validation-error" role="alert">{jsonError || colorError || validationError}</p>
   {/if}
 </div>
 

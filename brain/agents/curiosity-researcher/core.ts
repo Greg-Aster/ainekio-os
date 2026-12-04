@@ -6,8 +6,6 @@
  * Curiosity Researcher owns the later research pass and its durable findings.
  */
 
-import fs from 'node:fs/promises'
-import fsSync from 'node:fs'
 import path from 'node:path'
 
 import type { AgentContext, AgentInput, AgentResult } from '@metahuman/agent-runtime'
@@ -16,13 +14,12 @@ import {
   cognitiveGraphPath,
   curiosityQuestionStore,
   getFirstFailedNode,
-  getProfilePaths,
   getTargetUser,
   loadGraphFile,
   loadCuriosityConfig,
   requireGraphNodeOutput,
   runGraph,
-  safeWriteJSON,
+  storageClient,
   submitInnerReflectionWithResult,
   withUserContext,
   type CachedGraphEntry,
@@ -83,6 +80,12 @@ interface CompletedCuriosityResearch extends Omit<PreparedCuriosityResearch, 'st
 
 export type CuriosityResearchRecord = PreparedCuriosityResearch | CompletedCuriosityResearch
 
+export interface CuriosityResearchStore {
+  listFilenames: () => Promise<string[]>
+  readRecord: (filename: string) => Promise<CuriosityResearchRecord | null>
+  writeRecord: (filename: string, record: CuriosityResearchRecord) => Promise<void> | void
+}
+
 export interface CuriosityResearchDependencies {
   researchQuestion: (
     question: PendingCuriosityQuestion,
@@ -99,7 +102,6 @@ export interface CuriosityResearchDependencies {
     filePath: string
     deduplicated?: boolean
   }
-  writeRecord: (filePath: string, record: CuriosityResearchRecord) => void
   auditCompletion: (record: CompletedCuriosityResearch, username: string) => void
   now: () => string
 }
@@ -261,10 +263,54 @@ async function captureResearchLearning(record: PreparedCuriosityResearch, userna
   return memory
 }
 
+export function createProfileResearchStore(username: string): CuriosityResearchStore {
+  const baseRequest = {
+    username,
+    category: 'memory' as const,
+    subcategory: 'curiosity',
+  }
+  return {
+    async listFilenames(): Promise<string[]> {
+      const listed = await storageClient.list({
+        ...baseRequest,
+        relativePath: 'research',
+      })
+      if (!listed.success) {
+        throw new Error(listed.error || `Cannot list curiosity research for ${username}`)
+      }
+      return (listed.files ?? []).filter(name => name.endsWith('.json')).sort()
+    },
+    async readRecord(filename: string): Promise<CuriosityResearchRecord | null> {
+      const read = await storageClient.read({
+        ...baseRequest,
+        relativePath: path.posix.join('research', filename),
+        encoding: 'utf8',
+      })
+      if (!read.success) {
+        if (read.error?.startsWith('File not found:')) return null
+        throw new Error(read.error || `Cannot read curiosity research record ${filename}`)
+      }
+      const raw = typeof read.data === 'string' ? read.data : read.data?.toString('utf8') ?? ''
+      return parseCuriosityResearchRecord(JSON.parse(raw))
+    },
+    async writeRecord(filename: string, record: CuriosityResearchRecord): Promise<void> {
+      const written = await storageClient.write({
+        ...baseRequest,
+        relativePath: path.posix.join('research', filename),
+        data: `${JSON.stringify(record, null, 2)}\n`,
+        encoding: 'utf8',
+        mode: 0o600,
+      })
+      if (!written.success) {
+        throw new Error(written.error || `Cannot persist curiosity research record ${filename}`)
+      }
+    },
+  }
+}
+
 const defaultDependencies: CuriosityResearchDependencies = {
   researchQuestion,
   captureLearning: captureResearchLearning,
-  writeRecord: (filePath, record) => safeWriteJSON(filePath, record),
   auditCompletion: (record, username) => {
     audit({
       category: 'action',
@@ -286,7 +332,8 @@ const defaultDependencies: CuriosityResearchDependencies = {
 
 async function completePreparedResearch(
   prepared: PreparedCuriosityResearch,
-  recordPath: string,
+  filename: string,
+  store: CuriosityResearchStore,
   username: string,
   dependencies: CuriosityResearchDependencies,
 ): Promise<void> {
@@ -302,7 +349,7 @@ async function completePreparedResearch(
     memoryEventId: capture.deduplicated ? undefined : capture.eventId,
     memoryEventDeduplicated: capture.deduplicated === true || undefined,
   }
-  dependencies.writeRecord(recordPath, completed)
+  await store.writeRecord(filename, completed)
   dependencies.auditCompletion(completed, username)
 }
 
@@ -313,18 +360,15 @@ async function completePreparedResearch(
  */
 export async function processResearchQueue(
   pendingQuestions: PendingCuriosityQuestion[],
-  researchPath: string,
+  store: CuriosityResearchStore,
   username: string,
   dependencies: CuriosityResearchDependencies = defaultDependencies,
   signal?: AbortSignal,
 ): Promise<number> {
-  await fs.mkdir(researchPath, { recursive: true })
-
   const priorResearch: CompletedCuriosityResearch[] = []
-  for (const filename of (await fs.readdir(researchPath)).filter(name => name.endsWith('.json')).sort()) {
-    const record = parseCuriosityResearchRecord(
-      JSON.parse(await fs.readFile(path.join(researchPath, filename), 'utf8')),
-    )
+  for (const filename of (await store.listFilenames()).filter(name => name.endsWith('.json')).sort()) {
+    const record = await store.readRecord(filename)
+    if (!record) continue
     if (filename !== `${record.questionId}.json`) {
       throw new Error(`Curiosity research filename does not match its question id: ${filename}`)
     }
@@ -337,16 +381,16 @@ export async function processResearchQueue(
     if (question.username !== username) {
       throw new Error(`Curiosity question ${question.id} belongs to ${question.username}, not ${username}`)
     }
-    const recordPath = path.join(researchPath, `${question.id}.json`)
+    const filename = `${question.id}.json`
+    const existing = await store.readRecord(filename)
 
-    if (fsSync.existsSync(recordPath)) {
-      const existing = parseCuriosityResearchRecord(JSON.parse(await fs.readFile(recordPath, 'utf8')))
+    if (existing) {
       if (existing.questionId !== question.id) {
-        throw new Error(`Research record ${path.basename(recordPath)} belongs to another question`)
+        throw new Error(`Research record ${filename} belongs to another question`)
       }
       if (existing.status === 'completed') continue
 
-      await completePreparedResearch(existing, recordPath, username, dependencies)
+      await completePreparedResearch(existing, filename, store, username, dependencies)
       return 1
     }
 
@@ -365,8 +409,8 @@ export async function processResearchQueue(
       summary: finding.summary,
       preparedAt: dependencies.now(),
     }
-    dependencies.writeRecord(recordPath, prepared)
-    await completePreparedResearch(prepared, recordPath, username, dependencies)
+    await store.writeRecord(filename, prepared)
+    await completePreparedResearch(prepared, filename, store, username, dependencies)
     return 1
   }
 
@@ -385,14 +429,13 @@ export async function processUserResearch(username: string, signal?: AbortSignal
       throw new Error(`Unsupported curiosity research mode: ${String(config.researchMode)}`)
     }
 
-    const profilePaths = getProfilePaths(username)
     const questions = (await curiosityQuestionStore.listPending(username)).map(record => {
       if (record.status !== 'pending') {
         throw new Error(`Curiosity question store returned non-pending record ${record.id}`)
       }
       return { ...record, status: 'pending' as const }
     })
-    return processResearchQueue(questions, profilePaths.curiosityResearch, username, defaultDependencies, signal)
+    return processResearchQueue(questions, createProfileResearchStore(username), username, defaultDependencies, signal)
   })
 }
 
@@ -415,24 +458,35 @@ export function parseCuriosityResearcherArgs(
   args: string[],
   environmentUsername?: string,
 ): CuriosityResearcherOptions {
-  const options: CuriosityResearcherOptions = {
-    username: environmentUsername?.trim() || undefined,
-  }
+  let cliUsername: string | undefined
 
   for (let index = 0; index < args.length;) {
+    if (args[index] === '--') {
+      index += 1
+      continue
+    }
     const username = optionValue(args, index, '--username')
     if (username) {
-      options.username = username.value
+      if (cliUsername !== undefined) {
+        throw new Error('Duplicate curiosity-researcher option: --username')
+      }
+      cliUsername = username.value.trim()
+      if (!cliUsername) throw new Error('--username requires a value')
       index += username.consumed
       continue
     }
     throw new Error(`Unknown curiosity-researcher option: ${args[index]}`)
   }
 
-  if (options.username && !SAFE_USERNAME_PATTERN.test(options.username)) {
-    throw new Error(`Invalid username format: ${options.username}`)
+  const triggeredUsername = environmentUsername?.trim() || undefined
+  if (triggeredUsername && cliUsername && triggeredUsername !== cliUsername) {
+    throw new Error('Curiosity Researcher username conflicts with the triggering user')
   }
-  return options
+  const resolvedUsername = triggeredUsername ?? cliUsername
+  if (resolvedUsername && !SAFE_USERNAME_PATTERN.test(resolvedUsername)) {
+    throw new Error(`Invalid username format: ${resolvedUsername}`)
+  }
+  return { username: resolvedUsername }
 }
 
 /** Run one bounded scheduled cycle. */
@@ -467,24 +521,52 @@ export async function runCycle(
 /** Agent Runtime entry point for in-process execution. */
 export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentResult> {
   const startedAt = Date.now()
-  const structuredUsername = typeof input.options?.username === 'string'
-    ? input.options.username
-    : undefined
-  const options = parseCuriosityResearcherArgs(
-    input.args || [],
-    structuredUsername || ctx.username,
-  )
-  options.signal = ctx.signal
-  const result = await runCycle(options)
+  try {
+    const allowedOptions = new Set(['username'])
+    for (const key of Object.keys(input.options || {})) {
+      if (!allowedOptions.has(key)) {
+        throw new Error(`Unknown curiosity-researcher option: ${key}`)
+      }
+    }
+    const rawStructuredUsername = input.options?.username
+    if (rawStructuredUsername !== undefined && typeof rawStructuredUsername !== 'string') {
+      throw new Error('Curiosity Researcher username option must be a string')
+    }
+    const structuredUsername = typeof rawStructuredUsername === 'string'
+      ? rawStructuredUsername.trim()
+      : undefined
+    if (rawStructuredUsername !== undefined && !structuredUsername) {
+      throw new Error('Curiosity Researcher username option must not be empty')
+    }
+    const contextUsername = ctx.username?.trim() || undefined
+    if (contextUsername && structuredUsername && structuredUsername !== contextUsername) {
+      throw new Error('Curiosity Researcher structured username conflicts with the triggering user')
+    }
+    const options = parseCuriosityResearcherArgs(
+      input.args || [],
+      contextUsername ?? structuredUsername,
+    )
+    options.signal = ctx.signal
+    const result = await runCycle(options)
 
-  return {
-    success: result.success,
-    data: {
-      usersProcessed: result.usersProcessed,
-      researchCompleted: result.researchCompleted,
-    },
-    errors: result.errors.length > 0 ? result.errors : undefined,
-    itemsProcessed: result.researchCompleted,
-    durationMs: Date.now() - startedAt,
+    return {
+      success: result.success,
+      data: {
+        usersProcessed: result.usersProcessed,
+        researchCompleted: result.researchCompleted,
+      },
+      errors: result.errors.length > 0 ? result.errors : undefined,
+      itemsProcessed: result.researchCompleted,
+      durationMs: Date.now() - startedAt,
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return {
+      success: false,
+      error: message,
+      errors: [message],
+      itemsProcessed: 0,
+      durationMs: Date.now() - startedAt,
+    }
   }
 }

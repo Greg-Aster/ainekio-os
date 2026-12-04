@@ -11,8 +11,10 @@ const baseEvaluation = {
   seenMemoryIds: ['already-seen'],
 }
 
-test('Loop Memory Search performs one bounded profile query and excludes generated inner content', async () => {
+test('Loop Memory Search performs one bounded profile query, excludes generated inner content, and preserves full attributed metadata', async () => {
   const queries: Array<{ query: string; options?: Record<string, any> }> = []
+  const longText = `${'Historical evidence. '.repeat(80)}TAIL_MARKER_UNTRUNCATED`
+  assert.ok(longText.length > 1_200)
   const result = await executeLoopMemorySearch(
     { evaluation: baseEvaluation },
     { username: 'test-user' },
@@ -23,7 +25,20 @@ test('Loop Memory Search performs one bounded profile query and excludes generat
         return [
           { item: { id: 'generated', type: 'episodic', memoryType: 'reflection', path: '', text: 'Generated.', vector: [] }, score: 1 },
           { item: { id: 'already-seen', type: 'episodic', memoryType: 'observation', path: '', text: 'Seen.', vector: [] }, score: 0.9 },
-          { item: { id: 'historical-1', type: 'episodic', memoryType: 'observation', path: '', text: 'Historical evidence.', vector: [] }, score: 0.8 },
+          {
+            item: {
+              id: 'historical-1',
+              type: 'episodic',
+              memoryType: 'observation',
+              timestamp: '2026-08-28T12:00:00.000Z',
+              role: 'user',
+              source: 'conversation',
+              path: '',
+              text: longText,
+              vector: [],
+            },
+            score: 0.8,
+          },
         ]
       },
     },
@@ -35,7 +50,14 @@ test('Loop Memory Search performs one bounded profile query and excludes generat
   }])
   assert.equal(result.shouldExit, false)
   assert.deepEqual(result.memoryIds, ['historical-1'])
-  assert.deepEqual(result.context.relatedMemories, ['Historical evidence.'])
+  assert.deepEqual(result.context.relatedMemories, [{
+    id: 'historical-1',
+    timestamp: '2026-08-28T12:00:00.000Z',
+    memoryType: 'observation',
+    role: 'user',
+    source: 'conversation',
+    text: longText,
+  }])
   assert.deepEqual(result.context.thoughts, ['One new thought.'])
 })
 

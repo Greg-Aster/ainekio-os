@@ -100,7 +100,7 @@ test('outward conversation speech still interrupts active inner and conversation
   assert.ok(outward.cancellationRequestedAt);
 });
 
-test('same-execution sequential speech and dev inner thoughts queue FIFO without self-aborting or dropping utterances', () => {
+test('same-execution outward speech queues FIFO while newer dev inner thoughts supersede unstarted stale inner thoughts without aborting active speech', () => {
   const { manager } = fixture();
   const renderMode = (
     requestId: string,
@@ -141,22 +141,44 @@ test('same-execution sequential speech and dev inner thoughts queue FIFO without
   assert.equal(step1Speak.cancellationRequestedAt, undefined, 'Step 2 of the same execution must queue FIFO behind Step 1');
   assert.equal(step2Render.state, 'queued');
 
-  // Dev inner thoughts also queue FIFO without aborting active speech or dropping prior inner thoughts:
+  // Dev inner thoughts never abort active outward or inner playback, and multi-chunk active inner playback stays intact,
+  // while completely unstarted stale inner requests are superseded by the latest thought instead of piling up unboundedly:
   assert.ok(manager.claim(step2Render.id));
-  const inner1 = renderMode('inner-1', 'inner', 'robot', 'exec-1');
-  const inner2 = renderMode('inner-2', 'inner', 'robot', 'exec-1');
-  assert.equal(step1Speak.cancellationRequestedAt, undefined);
-  assert.equal(step2Render.cancellationRequestedAt, undefined);
-  assert.equal(inner1.state, 'queued');
-  assert.equal(inner2.state, 'queued');
+  const innerActive0 = speakChunk('inner-active', 0, 'inner', 'robot', 'exec-1');
+  // Simulate step1Speak completing so innerActive0 starts playing with a second chunk queued behind it:
+  manager.complete(step1Speak.id, true);
+  assert.ok(manager.claim(innerActive0.id));
+  const innerActive1 = speakChunk('inner-active', 1, 'inner', 'robot', 'exec-1');
+
+  const innerStaleRender = renderMode('inner-stale-1', 'inner', 'robot', 'exec-1');
+  const innerStaleSpeak = speakChunk('inner-stale-2', 0, 'inner', 'robot', 'exec-1');
+  const innerLatest = speakChunk('inner-latest', 0, 'inner', 'robot', 'exec-1');
+
+  assert.equal(step2Render.cancellationRequestedAt, undefined, 'Inner thoughts never abort outward speech');
+  assert.equal(innerActive0.cancellationRequestedAt, undefined, 'Actively playing inner utterance is not chopped mid-sentence');
+  assert.equal(innerActive1.state, 'queued', 'Remaining chunk of an already-playing inner utterance stays intact');
+  assert.equal(innerStaleRender.state, 'cancelled', 'Unstarted stale inner render is superseded');
+  assert.equal(innerStaleRender.cancellationReason, 'Superseded by newer inner thought');
+  assert.equal(innerStaleSpeak.state, 'cancelled', 'Unstarted stale inner speak command is superseded');
+  assert.equal(innerStaleSpeak.cancellationReason, 'Superseded by newer inner thought');
+  assert.equal(innerLatest.state, 'queued', 'Latest unstarted inner thought remains queued to play next');
+
+  // Even under 25 rapid inner thoughts while innerActive0 is still playing, at most 1 unstarted inner request stays queued:
+  let lastQueuedInner = innerLatest;
+  for (let i = 0; i < 25; i++) {
+    const nextInner = speakChunk(`inner-burst-${i}`, 0, 'inner', 'robot', 'exec-1');
+    assert.equal(lastQueuedInner.state, 'cancelled');
+    assert.equal(nextInner.state, 'queued');
+    lastQueuedInner = nextInner;
+  }
 
   // A new execution ('exec-2') outward turn DOES preempt prior execution speech immediately:
   const newTurnRender = renderMode('turn-2', 'conversation', 'robot', 'exec-2');
   assert.equal(newTurnRender.state, 'queued');
-  assert.ok(step1Speak.cancellationRequestedAt, 'A new outward execution turn preempts prior execution playback');
+  assert.ok(innerActive0.cancellationRequestedAt, 'A new outward execution turn preempts prior execution playback');
   assert.ok(step2Render.cancellationRequestedAt, 'A new outward execution turn preempts prior execution synthesis');
-  assert.equal(inner1.state, 'cancelled');
-  assert.equal(inner2.state, 'cancelled');
+  assert.equal(innerActive1.state, 'cancelled');
+  assert.equal(lastQueuedInner.state, 'cancelled');
 });
 
 test('cancelling unstarted speak tasks or admitting cancelled late speak chunks discards their spooled PCM artifacts', () => {

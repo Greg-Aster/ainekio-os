@@ -102,15 +102,25 @@ test('tracked Desire Planner configuration satisfies the strict owner contract',
   );
 });
 
-test('planner accepts explicit profile and targeted desire selectors', () => {
+test('planner accepts explicit profile and targeted desire selectors and rejects trigger overrides (C2)', () => {
   assert.deepEqual(
-    parseDesirePlannerArgs(['--desire-id', 'desire-1', '--username', 'profile-a']),
+    parseDesirePlannerArgs(['--desire-id', 'desire-1', '--username', 'profile-a'], {}),
     { desireId: 'desire-1', username: 'profile-a' },
   );
-  assert.throws(() => parseDesirePlannerArgs(['--single-user']), /Unknown/);
-  assert.throws(() => parseDesirePlannerArgs(['--username']), /requires a value/);
+  assert.deepEqual(
+    parseDesirePlannerArgs(['--desire-id', 'desire-1'], { MH_TRIGGER_USERNAME: 'profile-a' }),
+    { desireId: 'desire-1', username: 'profile-a' },
+  );
   assert.throws(
-    () => parseDesirePlannerArgs(['--desire-id', 'desire-1', '--desire-id', 'desire-2']),
+    () => parseDesirePlannerArgs(['--username', 'profile-b'], { MH_TRIGGER_USERNAME: 'profile-a' }),
+    /cannot override/,
+  );
+  assert.throws(() => parseDesirePlannerArgs(['--username', '../escape'], {}), /Invalid username/);
+  assert.throws(() => parseDesirePlannerArgs(['--desire-id', '../escape'], {}), /Invalid desire ID/);
+  assert.throws(() => parseDesirePlannerArgs(['--single-user'], {}), /Unknown/);
+  assert.throws(() => parseDesirePlannerArgs(['--username'], {}), /requires a value/);
+  assert.throws(
+    () => parseDesirePlannerArgs(['--desire-id', 'desire-1', '--desire-id', 'desire-2'], {}),
     /duplicate/,
   );
 });
@@ -193,12 +203,12 @@ test('manual controls cannot bypass the plan reviewer or approval owner', () => 
     'utf8',
   );
   assert.doesNotMatch(handlerSource, /VALID_ADVANCE_TRANSITIONS/);
-  assert.match(handlerSource, /approveDesireForExecution\(desire, user\.username\)/);
+  assert.match(handlerSource, /approveDesireForExecution\(desire,\s*(?:user\.)?username\)/);
   assert.doesNotMatch(dashboardSource, /Fast Approve|Skip to approved status/);
   assert.doesNotMatch(dashboardSource, /handleAdvanceStage\(desire\.id, 'reviewing'\)/);
 });
 
-test('graph context preserves account identity separately from profile identity', async () => {
+test('graph context preserves account identity separately from profile identity and enforces owner RBAC (C1)', async () => {
   await withUserContext(
     { userId: 'account-1', username: 'profile-a', role: 'owner' },
     async () => {
@@ -215,6 +225,23 @@ test('graph context preserves account identity separately from profile identity'
       assert.equal(reviewContext.memoryTimestamp, '2026-09-02T00:00:00.000Z');
       assert.equal('desire' in reviewContext, false);
     },
+  );
+  await withUserContext(
+    { userId: 'std-1', username: 'profile-a', role: 'standard' },
+    async () => {
+      assert.throws(
+        () => buildDesirePlannerGraphContext(desire('planning'), 'profile-a'),
+        /requires owner role/i,
+      );
+      assert.throws(
+        () => buildDesireReviewGraphContext(desire('reviewing'), 'profile-a'),
+        /requires owner role/i,
+      );
+    },
+  );
+  assert.throws(
+    () => buildDesirePlannerGraphContext(desire('planning'), 'profile-a'),
+    /requires (?:owner role|an authenticated)/i,
   );
 });
 
@@ -273,11 +300,20 @@ test('planning admission consumes graph-owned feasibility and clarification tran
   }
 });
 
-test('review graph evaluation requires reflection persistence and one durable transition', () => {
+test('review graph evaluation requires reflection persistence, uses verdict owner directly, and preserves archived status (H2)', () => {
+  assert.equal(
+    fs.existsSync(path.join(ROOT, 'packages/core/src/nodes/agency/desire-plan-review-recorder.node.ts')),
+    false,
+    'retired desire-plan-review-recorder node must stay deleted',
+  );
+  assert.equal(
+    fs.readFileSync(path.join(ROOT, 'brain/agents/desire-planner/index.ts'), 'utf8').trim(),
+    "export * from './core.js';",
+  );
+
   const reviewed = { ...desire('approved'), review: review() };
   assert.equal(evaluateDesireReviewGraph(graphState({
-    desire_verdict: { review: review(), autoApprove: true, reasoning: 'Aligned and safe.' },
-    desire_plan_review_recorder: {
+    desire_verdict: {
       success: true,
       persisted: true,
       review: review(),
@@ -289,9 +325,22 @@ test('review graph evaluation requires reflection persistence and one durable tr
     desire_plan_review_transition: { success: true, desire: reviewed, action: 'auto_approved' },
   })).action, 'auto_approved');
 
+  const archived = { ...desire('archived'), strength: 0, review: review() };
+  assert.equal(evaluateDesireReviewGraph(graphState({
+    desire_verdict: {
+      success: true,
+      persisted: true,
+      review: review(),
+      autoApprove: true,
+      reasoning: 'Aligned and safe.',
+    },
+    inner_dialogue_buffer: { saved: true, persisted: true, savedCount: 1, text: 'Aligned and safe.' },
+    inner_dialogue_saver: { success: true, saved: true, savedCount: 1 },
+    desire_plan_review_transition: { success: true, desire: archived, action: 'archived' },
+  })).action, 'archived');
+
   assert.throws(() => evaluateDesireReviewGraph(graphState({
-    desire_verdict: { review: review(), autoApprove: false, reasoning: 'Needs approval.' },
-    desire_plan_review_recorder: {
+    desire_verdict: {
       success: true,
       persisted: true,
       review: { ...review(), autoApprove: false },

@@ -11,10 +11,12 @@ try {
   fs.mkdirSync(manifestDir, { recursive: true })
   fs.mkdirSync(blobsDir, { recursive: true })
 
-  const modelDigest = 'sha256:model'
-  const configDigest = 'sha256:config'
-  fs.writeFileSync(path.join(blobsDir, 'sha256-model'), Buffer.from('GGUFtest'))
-  fs.writeFileSync(path.join(blobsDir, 'sha256-config'), JSON.stringify({
+  const modelHex = 'a'.repeat(64)
+  const configHex = 'b'.repeat(64)
+  const modelDigest = `sha256:${modelHex}`
+  const configDigest = `sha256:${configHex}`
+  fs.writeFileSync(path.join(blobsDir, `sha256-${modelHex}`), Buffer.from('GGUFtest'))
+  fs.writeFileSync(path.join(blobsDir, `sha256-${configHex}`), JSON.stringify({
     model_family: 'example_arch',
     model_type: '9B',
     file_type: 'Q4_K_M',

@@ -106,10 +106,17 @@ ${toolCatalog}
 
 Return JSON only:
 {"feasible":true,"confidence":0.0,"reasoning":"brief explanation","suggestedApproach":"optional approach","blockers":["specific blocker"]}`
-  const response = await dependencies.callModel({ options: { enableThinking: properties?.enableThinking === true },
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
+  const userId = (typeof context.userId === 'string' && context.userId.trim())
+    ? context.userId.trim()
+    : (typeof context.username === 'string' && context.username.trim() ? context.username.trim() : undefined)
+  const response = await dependencies.callModel({
+    options: { enableThinking: properties?.enableThinking === true },
     role: (properties?.role ?? 'psychotherapist') as ModelRole,
     messages: [{ role: 'user', content: prompt }],
-    userId: typeof context.userId === 'string' ? context.userId : context.username,
+    userId,
+    cognitiveMode: typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+    signal,
   })
   throwIfAborted(context)
   const result = parseFeasibilityResponse(response)

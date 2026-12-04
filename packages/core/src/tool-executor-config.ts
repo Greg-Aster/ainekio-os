@@ -9,6 +9,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { ROOT } from './path-builder.js';
+import type { TerminalProvider } from './terminal/types.js';
 
 // ============================================================================
 // Types
@@ -22,29 +23,23 @@ export interface CLIBackendConfig {
   modelId?: string;
   timeout: number;
   dangerouslySkipPermissions?: boolean;
-  gitEnabled?: boolean;
-  /** Codex reasoning effort override. Defaults to low for latency-sensitive escalation. */
+  /** Default reasoning effort override for latency-sensitive escalation. */
   reasoningEffort?: string;
+  /** Minimum supported reasoning effort per concrete model ID. */
+  minReasoningEffortByModel?: Record<string, string>;
+  /** Model ID prefixes that use `-<effort>` suffix variants. */
+  effortVariantPrefixes?: string[];
+  /** Model ID prefixes that also support the `-xhigh` effort variant. */
+  xhighVariantPrefixes?: string[];
 }
 
 export interface EscalationConfig {
-  enabled: boolean;
-  defaultBackend: 'claude-code' | 'codex' | 'gemini';
-  escalateOnStuck: boolean;
-  escalateOnRepeatedFailures: boolean;
-  maxRetries: number;
-  includeFullScratchpad?: boolean;
+  defaultBackend: TerminalProvider;
 }
 
 export interface ToolExecutorConfig {
-  version: string;
   activeBackend: string;
-  backends: {
-    'claude-code': CLIBackendConfig;
-    'codex': CLIBackendConfig;
-    'gemini': CLIBackendConfig;
-    [key: string]: any;
-  };
+  backends: Record<TerminalProvider, CLIBackendConfig>;
   escalation: EscalationConfig;
 }
 
@@ -52,26 +47,24 @@ export interface ToolExecutorConfig {
 // Configuration Loading
 // ============================================================================
 
-/**
- * Load configuration from etc/tool-executor.json
- */
+const TERMINAL_PROVIDERS: readonly TerminalProvider[] = ['claude-code', 'codex', 'gemini'];
+
 const defaultConfig: ToolExecutorConfig = {
-  version: '1.0.0',
-  activeBackend: 'claude-code',
+  activeBackend: 'codex',
   backends: {
     'claude-code': {
       description: 'Claude Code CLI',
       enabled: true,
       command: 'claude',
       args: ['--print'],
-      timeout: 60000,
+      timeout: 0,
     },
     'codex': {
       description: 'OpenAI Codex CLI',
-      enabled: false,
+      enabled: true,
       command: 'codex',
       args: ['exec', '--color', 'always', '--json'],
-      timeout: 120000,
+      timeout: 0,
       reasoningEffort: 'low',
     },
     'gemini': {
@@ -79,40 +72,165 @@ const defaultConfig: ToolExecutorConfig = {
       enabled: true,
       command: 'agy',
       args: ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands'],
-      timeout: 120000,
+      timeout: 0,
       reasoningEffort: 'low',
       dangerouslySkipPermissions: true,
     },
   },
   escalation: {
-    enabled: true,
-    defaultBackend: 'claude-code',
-    escalateOnStuck: true,
-    escalateOnRepeatedFailures: true,
-    maxRetries: 2,
+    defaultBackend: 'codex',
   },
 };
 
-export function loadToolExecutorConfig(_username?: string): ToolExecutorConfig {
-  // Try to load from etc/tool-executor.json
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function cloneBackendConfig(backend: CLIBackendConfig): CLIBackendConfig {
+  return {
+    ...backend,
+    args: [...backend.args],
+    ...(backend.minReasoningEffortByModel
+      ? { minReasoningEffortByModel: { ...backend.minReasoningEffortByModel } }
+      : {}),
+    ...(backend.effortVariantPrefixes
+      ? { effortVariantPrefixes: [...backend.effortVariantPrefixes] }
+      : {}),
+    ...(backend.xhighVariantPrefixes
+      ? { xhighVariantPrefixes: [...backend.xhighVariantPrefixes] }
+      : {}),
+  };
+}
+
+function cloneDefaultConfig(): ToolExecutorConfig {
+  return {
+    activeBackend: defaultConfig.activeBackend,
+    backends: {
+      'claude-code': cloneBackendConfig(defaultConfig.backends['claude-code']),
+      codex: cloneBackendConfig(defaultConfig.backends.codex),
+      gemini: cloneBackendConfig(defaultConfig.backends.gemini),
+    },
+    escalation: { ...defaultConfig.escalation },
+  };
+}
+
+function mergeBackendConfig(
+  provider: TerminalProvider,
+  base: CLIBackendConfig,
+  rawOverride: unknown,
+): CLIBackendConfig {
+  if (rawOverride === undefined) return cloneBackendConfig(base);
+  if (!isPlainObject(rawOverride)) {
+    throw new Error(`Invalid tool-executor.json: backend "${provider}" must be an object`);
+  }
+
+  const merged = cloneBackendConfig(base);
+  const override = rawOverride as Partial<CLIBackendConfig>;
+
+  if (override.description !== undefined) merged.description = override.description;
+  if (override.enabled !== undefined) merged.enabled = override.enabled;
+  if (override.command !== undefined) merged.command = override.command;
+  if (override.modelId !== undefined) merged.modelId = override.modelId;
+  if (override.timeout !== undefined) merged.timeout = override.timeout;
+  if (override.dangerouslySkipPermissions !== undefined) {
+    merged.dangerouslySkipPermissions = override.dangerouslySkipPermissions;
+  }
+  if (override.reasoningEffort !== undefined) merged.reasoningEffort = override.reasoningEffort;
+
+  if (override.args !== undefined) {
+    if (!Array.isArray(override.args) || override.args.some(arg => typeof arg !== 'string')) {
+      throw new Error(`Invalid tool-executor.json: backend "${provider}" args must be an array of strings`);
+    }
+    merged.args = [...override.args];
+  }
+
+  if (override.minReasoningEffortByModel !== undefined) {
+    if (!isPlainObject(override.minReasoningEffortByModel)) {
+      throw new Error(`Invalid tool-executor.json: backend "${provider}" minReasoningEffortByModel must be an object`);
+    }
+    const copy: Record<string, string> = {};
+    for (const [modelKey, minEffort] of Object.entries(override.minReasoningEffortByModel)) {
+      if (typeof minEffort !== 'string') {
+        throw new Error(`Invalid tool-executor.json: backend "${provider}" minReasoningEffortByModel["${modelKey}"] must be a string`);
+      }
+      copy[modelKey] = minEffort;
+    }
+    merged.minReasoningEffortByModel = copy;
+  }
+
+  if (override.effortVariantPrefixes !== undefined) {
+    if (!Array.isArray(override.effortVariantPrefixes) || override.effortVariantPrefixes.some(p => typeof p !== 'string')) {
+      throw new Error(`Invalid tool-executor.json: backend "${provider}" effortVariantPrefixes must be an array of strings`);
+    }
+    merged.effortVariantPrefixes = [...override.effortVariantPrefixes];
+  }
+
+  if (override.xhighVariantPrefixes !== undefined) {
+    if (!Array.isArray(override.xhighVariantPrefixes) || override.xhighVariantPrefixes.some(p => typeof p !== 'string')) {
+      throw new Error(`Invalid tool-executor.json: backend "${provider}" xhighVariantPrefixes must be an array of strings`);
+    }
+    merged.xhighVariantPrefixes = [...override.xhighVariantPrefixes];
+  }
+
+  return merged;
+}
+
+/**
+ * Load configuration from etc/tool-executor.json
+ */
+export function loadToolExecutorConfig(): ToolExecutorConfig {
+  const configPath = path.join(ROOT, 'etc', 'tool-executor.json');
+  let raw: string;
   try {
-    const configPath = path.join(ROOT, 'etc', 'tool-executor.json');
-    const raw = fs.readFileSync(configPath, 'utf8');
-    const parsed = JSON.parse(raw) as ToolExecutorConfig;
-    return {
-      ...defaultConfig,
-      ...parsed,
-      backends: {
-        ...defaultConfig.backends,
-        ...parsed.backends,
-      },
-      escalation: {
-        ...defaultConfig.escalation,
-        ...parsed.escalation,
-      },
-    };
+    raw = fs.readFileSync(configPath, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return defaultConfig;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return cloneDefaultConfig();
     throw error;
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`Invalid tool-executor.json: malformed JSON (${error instanceof Error ? error.message : String(error)})`);
+  }
+
+  if (!isPlainObject(parsed)) {
+    throw new Error('Invalid tool-executor.json: expected a top-level JSON object');
+  }
+
+  const base = cloneDefaultConfig();
+
+  if (parsed.activeBackend !== undefined) {
+    if (typeof parsed.activeBackend !== 'string') {
+      throw new Error('Invalid tool-executor.json: "activeBackend" must be a string');
+    }
+    base.activeBackend = parsed.activeBackend;
+  }
+
+  if (parsed.backends !== undefined) {
+    if (!isPlainObject(parsed.backends)) {
+      throw new Error('Invalid tool-executor.json: "backends" must be an object');
+    }
+    for (const provider of TERMINAL_PROVIDERS) {
+      base.backends[provider] = mergeBackendConfig(
+        provider,
+        base.backends[provider],
+        parsed.backends[provider],
+      );
+    }
+  }
+
+  if (parsed.escalation !== undefined) {
+    if (!isPlainObject(parsed.escalation)) {
+      throw new Error('Invalid tool-executor.json: "escalation" must be an object');
+    }
+    if ('defaultBackend' in parsed.escalation) {
+      base.escalation = {
+        defaultBackend: parsed.escalation.defaultBackend as TerminalProvider,
+      };
+    }
+  }
+
+  return base;
 }

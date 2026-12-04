@@ -3,6 +3,7 @@ import test, { after } from 'node:test'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-training-curator-'))
 process.env.METAHUMAN_ROOT = root
@@ -12,36 +13,81 @@ eventBus.disconnect()
 const { setAuditEnabled } = await import('../../audit.js')
 setAuditEnabled(false)
 const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
+const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js')
 const { executionDefinition } = await import('../../durable-execution/graph-contract.js')
 const { openExecutionStore } = await import('../../durable-execution/storage.js')
-const { recordEnvironmentTrainingOutput, readEnvironmentTrainingProposal } = await import('../../environment-training-bank.js')
+const {
+  readEnvironmentTrainingBank,
+  readEnvironmentTrainingProposal,
+  refreshEnvironmentTrainingBank,
+} = await import('../../environment-training-bank.js')
 const { executeGraph } = await import('../../graph-executor.js')
 const { nodeExecutors } = await import('../index.js')
-const { EXECUTION_OBSERVATION_ENCODING } = await import('../utility/execution-context.node.js')
+const { environmentTrainingReviewSaveNode } = await import('./training-review.node.js')
+const { EXECUTION_OBSERVATION_ENCODING } = await import('../../durable-execution/execution-context-helpers.js')
 after(() => { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }) })
 
 test('curator LLM call runs through graph and saves a proposal from original input and evidence', async () => {
-  const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(
+  const curatorGraph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(
     path.resolve(import.meta.dirname, '../../../../../etc/cognitive-graphs/environment-training-curator-mode.json'), 'utf8')))
+  const envGraph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(
+    path.resolve(import.meta.dirname, '../../../../../etc/cognitive-graphs/environment-mode.json'), 'utf8')))
+  const envDefinition = executionDefinition(envGraph)
   const username = 'curator-fixture'
   const store = openExecutionStore(username)
   const originalMessage = 'Please wave.'
-  const source = store.enter(username, executionDefinition(graph), 'original-request', {
-    graph, context: { userMessage: originalMessage,
+  const source = store.enter(username, envDefinition, 'original-request', {
+    graph: envGraph, context: { userMessage: originalMessage,
       userMessageEntry: { role: 'user', content: originalMessage, timestamp: '2026-10-25T12:00:00Z' },
       providerConfiguration: { privateToken: 'never-send-to-curator' } },
   })
-  const candidate = recordEnvironmentTrainingOutput({ username, executionId: source.executionId,
-    occurrenceId: 'test', nodeId: 'intent-orchestrator', graphHash: 'test-graph', specialist: 'intent',
-    messages: [{ role: 'system', content: 'Original routing instructions' },
-      { role: 'user', content: 'Current user message: Please wave.' }],
-    observedOutput: '{"needsResponse":false,"needsAction":true,"taskContext":[],"conversationContext":[]}',
-  })
-  const repeated = recordEnvironmentTrainingOutput({ username, executionId: source.executionId,
-    occurrenceId: 'repeated', nodeId: 'intent-orchestrator', graphHash: 'test-graph', specialist: 'intent',
-    messages: [{ role: 'system', content: candidate.system }, { role: 'user', content: candidate.user }],
-    observedOutput: candidate.observedOutput,
-  })
+  const lease = store.claim(source.executionId, envDefinition)
+  const saver = new ExecutionCheckpointer(store, lease)
+  const now = Date.parse('2026-10-25T12:00:00Z')
+  const triageEntries = [
+    ['fast-triage', {
+      nodeId: 'fast-triage', status: 'completed', startTime: now, endTime: now + 1,
+      inputs: { message: originalMessage },
+      outputs: {
+        raw: '{"route":"one_shot_action","needsMemory":false,"needsToolUse":false}',
+        modelMessages: [
+          { role: 'system', content: 'Original routing instructions' },
+          { role: 'user', content: 'Current user message: Please wave.' },
+        ],
+      },
+    }],
+  ]
+  const firstConfig = await saver.put({ configurable: { thread_id: source.executionId, checkpoint_ns: '' } }, {
+    v: 4, id: randomUUID(), ts: new Date(now).toISOString(),
+    channel_values: { nodeEntries: triageEntries }, channel_versions: {}, versions_seen: {},
+  }, { source: 'loop', step: 0, parents: {} })
+  await saver.putWrites(firstConfig, [['nodeEntries', triageEntries], ['counts', { 'fast-triage': 1 }]], 'first')
+
+  const taskEntries = [
+    ['fast-one-shot', {
+      nodeId: 'fast-one-shot', status: 'completed', startTime: now + 2, endTime: now + 3,
+      inputs: {
+        messages: [
+          { role: 'system', content: 'Original task instructions' },
+          { role: 'user', content: '{"currentInstruction":"Please wave."}' },
+        ],
+      },
+      outputs: { response: '{"delegatePlanning":true}' },
+    }],
+  ]
+  const secondConfig = await saver.put(firstConfig, {
+    v: 4, id: randomUUID(), ts: new Date(now + 3).toISOString(),
+    channel_values: { nodeEntries: taskEntries }, channel_versions: {}, versions_seen: {},
+  }, { source: 'loop', step: 1, parents: {} })
+  await saver.putWrites(secondConfig, [['nodeEntries', taskEntries], ['counts', { 'fast-triage': 1, 'fast-one-shot': 1 }]], 'second')
+
+  await refreshEnvironmentTrainingBank(store, username, envGraph)
+  const savedCandidates = readEnvironmentTrainingBank(username).candidates
+  const candidate = savedCandidates.find(item => item.specialist === 'intent')!
+  const taskCandidate = savedCandidates.find(item => item.specialist === 'task')!
+  assert.ok(candidate)
+  assert.ok(taskCandidate)
+
   store.db.transaction(() => store.commitTransition(source.executionId, 'task', {
     transitionId: 'task', task: { executionId: source.executionId, objectiveId: 'wave-objective',
       objective: 'Wave at the person.', instruction: originalMessage, source: 'user',
@@ -71,11 +117,11 @@ test('curator LLM call runs through graph and saves a proposal from original inp
     return { response: JSON.stringify({ verdict: 'correct', reason: 'The saved output selected the action route.' }) }
   })
   try {
-    const state = await executeGraph(graph, { username, userId: username, cognitiveMode: 'environment',
+    const state = await executeGraph(curatorGraph, { username, userId: username, cognitiveMode: 'environment',
       environmentTrainingReview: { bank: 'decision', candidateId: candidate.id } })
     assert.equal(state.status, 'completed', state.error?.stack)
     const messages = modelMessages as Array<{ role: string; content: string }>
-    const prompt = graph.nodes.find(node => node.data.nodeType === 'environment_training_review_input')?.data.properties?.systemPrompt
+    const prompt = curatorGraph.nodes.find(node => node.data.nodeType === 'environment_training_review_input')?.data.properties?.systemPrompt
     assert.deepEqual(messages[0], { role: 'system', content: prompt }, 'Review instructions remain unchanged')
     const supplied = JSON.parse(messages[1].content)
     assert.deepEqual(supplied.decisionIdentity,
@@ -94,9 +140,37 @@ test('curator LLM call runs through graph and saves a proposal from original inp
     assert.equal(evidence.trajectory.events[1].payload.userMessage, 'Wave with the other leg.')
     assert.deepEqual(evidence.trajectory.events[2].payload.result.graphResults[0].outputs, observation)
     assert.deepEqual(new Set(evidence.trajectory.decisions.map((decision: any) => decision.id)),
-      new Set([candidate.id, repeated.id]), 'Repeated text retains separate recorded occurrences')
+      new Set([candidate.id, taskCandidate.id]), 'Both recorded decisions in the episode remain visible')
     assert.match(evidence.scope, /does not automatically attribute/)
     assert.doesNotMatch(messages[1].content, /privateToken|never-send-to-curator/)
     assert.equal(readEnvironmentTrainingProposal(username, 'decision', candidate.id)?.verdict, 'correct')
+
+    // M8: review save node rejects non-object JSON and mismatched bank/candidateId
+    await assert.rejects(
+      environmentTrainingReviewSaveNode.execute(
+        { bank: 'decision', candidateId: taskCandidate.id, sourceDigest: candidate.sourceDigest, response: '{"verdict":"correct","reason":"ok"}' },
+        { username, environmentTrainingReview: { bank: 'decision', candidateId: candidate.id } },
+        {},
+      ),
+      /identity does not match/,
+    )
+    await assert.rejects(
+      environmentTrainingReviewSaveNode.execute(
+        { bank: 'other', candidateId: candidate.id, sourceDigest: candidate.sourceDigest, response: '{"verdict":"correct","reason":"ok"}' },
+        { username, environmentTrainingReview: { bank: 'decision', candidateId: candidate.id } },
+        {},
+      ),
+      /identity does not match/,
+    )
+    for (const badJson of ['null', '[]', '"string"', '123']) {
+      await assert.rejects(
+        environmentTrainingReviewSaveNode.execute(
+          { bank: 'decision', candidateId: candidate.id, sourceDigest: candidate.sourceDigest, response: badJson },
+          { username, environmentTrainingReview: { bank: 'decision', candidateId: candidate.id } },
+          {},
+        ),
+        /incomplete review/,
+      )
+    }
   } finally { nodeExecutors.set('model_router', previous) }
 })

@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { defineNode } from '../types.js';
 import {
   getLatestEnvironmentObservation,
   getEnvironmentPerception,
+  prepareEnvironmentCommand,
 } from '../../environment-interface/store.js';
 import {
   compactPerceptionObject,
@@ -9,10 +11,12 @@ import {
   emitConversationLoopActivity,
   evictCompletedGoalImages,
   perceptionFrameId,
+  wrapSignedYawDeg,
   type EmbodiedTerminalObjective,
   type EmbodiedToolDispatchState,
   type EmbodiedToolLoopState,
   type PendingToolDispatchItem,
+  type RetainedObservationEvidence,
 } from '../../environment-interface/tool-loop.js';
 import {
   normalizeEnvironmentPerception,
@@ -29,9 +33,26 @@ import { summarizeDepthSpatialClearance, type ActiveTaskState } from '../../envi
 import { loadGraphForMode } from '../../graph-streaming.js';
 import { requireGraphNodeOutput } from '../../graph-runtime.js';
 import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../model-resolver.js';
-import { getLoadedLlamaCppContextSize } from '../../providers/llama-cpp.js';
 import type { ProviderContentPart, ProviderMessage } from '../../providers/types.js';
 import type { ExecutionEvent, ExecutionObjective } from '../../durable-execution/types.js';
+
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeObjectKey(key: unknown): key is string {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_OBJECT_KEYS.has(key);
+}
+
+function copySafeFrameMap<T>(source: Record<string, T> | undefined): Record<string, T> {
+  const out: Record<string, T> = Object.create(null);
+  if (source && typeof source === 'object') {
+    for (const key of Object.keys(source)) {
+      if (isSafeObjectKey(key) && Object.hasOwn(source, key)) {
+        out[key] = source[key]!;
+      }
+    }
+  }
+  return out;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -42,6 +63,184 @@ interface SteeringNotice {
   text: string;
   timestamp: string;
   replaceGoal: boolean;
+}
+
+interface SubconsciousMotionModulation {
+  speedScale: number;
+  glanceBearingDeg: number;
+  attentiveYield: boolean;
+}
+
+interface SubconsciousSteerNotice {
+  eventId: string;
+  note: string;
+  summary: string;
+  personName?: string;
+  greetedInParallel?: boolean;
+  spokenUtterance?: string;
+  cueDesireTitle?: string;
+  bearingDeg?: number;
+  rangeMeters?: number | null;
+  motionModulation?: SubconsciousMotionModulation;
+  timestamp: string;
+}
+
+interface SubconsciousParkNotice {
+  eventId: string;
+  reason: string;
+  nextHint?: string;
+  interruptedBy?: string;
+  timestamp: string;
+}
+
+interface ResumedObjectiveRef {
+  objectiveId: string;
+  objective?: string;
+  completionCriteria?: string;
+  nextHint?: string;
+}
+
+function extractResumedObjective(context: Record<string, unknown>): ResumedObjectiveRef | null {
+  const opCtx = isRecord(context.robotOperatorContext) ? context.robotOperatorContext : null;
+  const raw = opCtx && isRecord(opCtx.resumedObjective) ? opCtx.resumedObjective : null;
+  const objectiveId = typeof raw?.objectiveId === 'string' ? raw.objectiveId.trim() : '';
+  if (!objectiveId) return null;
+  return {
+    objectiveId,
+    ...(typeof raw?.objective === 'string' && raw.objective.trim() ? { objective: raw.objective.trim() } : {}),
+    ...(typeof raw?.completionCriteria === 'string' && raw.completionCriteria.trim()
+      ? { completionCriteria: raw.completionCriteria.trim() }
+      : {}),
+    ...(typeof raw?.nextHint === 'string' && raw.nextHint.trim() ? { nextHint: raw.nextHint.trim() } : {}),
+  };
+}
+
+function collectSurfacedSubconsciousEventIds(messages: readonly ProviderMessage[]): Set<string> {
+  const ids = new Set<string>();
+  for (const msg of messages) {
+    if (msg.role !== 'tool') continue;
+    const rawText = typeof msg.content === 'string'
+      ? msg.content
+      : Array.isArray(msg.content)
+        ? (msg.content.find(part => part.type === 'text') as { text?: string } | undefined)?.text ?? ''
+        : '';
+    if (!rawText.includes('subconscious_observations')) continue;
+    try {
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      if (Array.isArray(parsed.subconscious_observations)) {
+        for (const entry of parsed.subconscious_observations) {
+          if (isRecord(entry) && typeof entry.event_id === 'string' && entry.event_id) {
+            ids.add(entry.event_id);
+          }
+        }
+      }
+    } catch {
+      // Ignore non-JSON tool payloads.
+    }
+  }
+  return ids;
+}
+
+function extractSubconsciousSteer(event: ExecutionEvent): SubconsciousSteerNotice | null {
+  if (event.kind !== 'subconscious_steer') return null;
+  const payload = isRecord(event.payload) ? event.payload : {};
+  const personName = typeof payload.personName === 'string' && payload.personName.trim()
+    ? payload.personName.trim()
+    : undefined;
+  const greetedInParallel = typeof payload.greetedInParallel === 'boolean'
+    ? payload.greetedInParallel
+    : undefined;
+  const spokenUtterance = typeof payload.spokenUtterance === 'string' && payload.spokenUtterance.trim()
+    ? payload.spokenUtterance.trim()
+    : undefined;
+  const cueDesireTitle = typeof payload.cueDesireTitle === 'string' && payload.cueDesireTitle.trim()
+    ? payload.cueDesireTitle.trim()
+    : undefined;
+  const bearingDeg = typeof payload.bearingDeg === 'number' && Number.isFinite(payload.bearingDeg)
+    ? Number(payload.bearingDeg.toFixed(1))
+    : undefined;
+  const rangeMeters = payload.rangeMeters === null
+    ? null
+    : (typeof payload.rangeMeters === 'number' && Number.isFinite(payload.rangeMeters)
+      ? Number(payload.rangeMeters.toFixed(2))
+      : undefined);
+
+  const rawMod = isRecord(payload.motionModulation) ? payload.motionModulation : null;
+  const motionModulation: SubconsciousMotionModulation | undefined = rawMod
+    && typeof rawMod.speedScale === 'number'
+    && Number.isFinite(rawMod.speedScale)
+    && typeof rawMod.glanceBearingDeg === 'number'
+    && Number.isFinite(rawMod.glanceBearingDeg)
+    && typeof rawMod.attentiveYield === 'boolean'
+    ? {
+        speedScale: Number(rawMod.speedScale.toFixed(3)),
+        glanceBearingDeg: Number(rawMod.glanceBearingDeg.toFixed(1)),
+        attentiveYield: rawMod.attentiveYield,
+      }
+    : undefined;
+
+  let rawSummary = typeof payload.summary === 'string' ? payload.summary.trim() : '';
+  if (!rawSummary) {
+    const parts: string[] = [];
+    if (personName) {
+      const locParts: string[] = [];
+      if (bearingDeg !== undefined) locParts.push(`${bearingDeg}°`);
+      if (typeof rangeMeters === 'number') locParts.push(`${rangeMeters}m`);
+      parts.push(`${personName} observed${locParts.length ? ` at ${locParts.join(' / ')}` : ''} during active step`);
+    }
+    if (greetedInParallel) {
+      parts.push(
+        spokenUtterance
+          ? `parallel greeting ('${spokenUtterance}') was already spoken aloud`
+          : 'parallel greeting was already spoken aloud',
+      );
+    }
+    if (cueDesireTitle) {
+      parts.push(`cued desire: "${cueDesireTitle}"`);
+    }
+    if (!parts.length) return null;
+    rawSummary = `${parts.join('; ')}.`;
+  }
+  const prefix = '[Subconscious observation during step]';
+  const note = rawSummary.startsWith(prefix) ? rawSummary : `${prefix} ${rawSummary}`;
+  return {
+    eventId: event.eventId,
+    note,
+    summary: rawSummary,
+    ...(personName ? { personName } : {}),
+    ...(greetedInParallel !== undefined ? { greetedInParallel } : {}),
+    ...(spokenUtterance ? { spokenUtterance } : {}),
+    ...(cueDesireTitle ? { cueDesireTitle } : {}),
+    ...(bearingDeg !== undefined ? { bearingDeg } : {}),
+    ...(rangeMeters !== undefined ? { rangeMeters } : {}),
+    ...(motionModulation ? { motionModulation } : {}),
+    timestamp: typeof event.createdAt === 'number'
+      ? new Date(event.createdAt).toISOString()
+      : new Date().toISOString(),
+  };
+}
+
+function extractSubconsciousPark(event: ExecutionEvent): SubconsciousParkNotice | null {
+  if (event.kind !== 'subconscious_park') return null;
+  const payload = isRecord(event.payload) ? event.payload : {};
+  const reason = typeof payload.reason === 'string' && payload.reason.trim()
+    ? payload.reason.trim()
+    : 'Objective parked by Subconscious Governor.';
+  const nextHint = typeof payload.nextHint === 'string' && payload.nextHint.trim()
+    ? payload.nextHint.trim()
+    : undefined;
+  const interruptedBy = typeof payload.interruptedBy === 'string' && payload.interruptedBy.trim()
+    ? payload.interruptedBy.trim()
+    : undefined;
+  return {
+    eventId: event.eventId,
+    reason,
+    ...(nextHint ? { nextHint } : {}),
+    ...(interruptedBy ? { interruptedBy } : {}),
+    timestamp: typeof event.createdAt === 'number'
+      ? new Date(event.createdAt).toISOString()
+      : new Date().toISOString(),
+  };
 }
 
 function extractSteering(event: ExecutionEvent): SteeringNotice | null {
@@ -83,6 +282,11 @@ function summarizeActiveTaskDelta(
   const yawDelta = typeof latestYaw?.degrees === 'number' && typeof initialYaw?.degrees === 'number'
     ? Number((latestYaw.degrees - initialYaw.degrees).toFixed(1))
     : undefined;
+  const wrappedYaw = typeof curiosity?.yaw_deg === 'number'
+    ? curiosity.yaw_deg
+    : (typeof latestYaw?.degrees === 'number' && Number.isFinite(latestYaw.degrees)
+      ? wrapSignedYawDeg(latestYaw.degrees)
+      : undefined);
   const distanceM = typeof latestPos?.xMetres === 'number' && typeof initialPos?.xMetres === 'number'
     && typeof latestPos?.yMetres === 'number' && typeof initialPos?.yMetres === 'number'
     ? Number(Math.hypot(latestPos.xMetres - initialPos.xMetres, latestPos.yMetres - initialPos.yMetres).toFixed(2))
@@ -101,7 +305,9 @@ function summarizeActiveTaskDelta(
   const body = isRecord(obsState.body) ? obsState.body : {};
   const gateway = isRecord(obsState.gateway) ? obsState.gateway : {};
   const robots = isRecord(gateway.robots) ? gateway.robots : {};
-  const selectedRobot = typeof body.robotId === 'string' && isRecord(robots[body.robotId]) ? robots[body.robotId] as Record<string, unknown> : null;
+  const selectedRobot = isSafeObjectKey(body.robotId) && Object.hasOwn(robots, body.robotId) && isRecord(robots[body.robotId])
+    ? robots[body.robotId] as Record<string, unknown>
+    : null;
   const robotStatus = isRecord(selectedRobot?.status) ? selectedRobot.status : null;
   const batteryV = typeof robotStatus?.vbat === 'number' ? robotStatus.vbat : undefined;
   const stallMask = isRecord(feedback?.data) && feedback.data.stall_mask !== undefined
@@ -127,6 +333,7 @@ function summarizeActiveTaskDelta(
     status,
     action_id: state.completedActionId ?? state.motionId ?? feedback?.actionId ?? null,
     ...(yawDelta !== undefined ? { yaw_delta_deg: yawDelta } : {}),
+    ...(wrappedYaw !== undefined ? { yaw_deg: wrappedYaw } : {}),
     ...(distanceM !== undefined ? { distance_m: distanceM } : {}),
     ...(clearanceM !== undefined ? { clearance_m: clearanceM } : {}),
     ...(typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
@@ -149,7 +356,7 @@ function summarizeSenseDelta(
   workResults: Array<Record<string, unknown>>,
   feedback?: EnvironmentFeedback,
 ): Record<string, unknown> {
-  const latestObs = sessionId ? getLatestEnvironmentObservation(sessionId) : null;
+  const latestObs = sessionId ? (getLatestEnvironmentObservation(sessionId) ?? null) : null;
   let inlinePerception: EnvironmentPerception | null = null;
   let depthClearanceM: number | undefined;
   const visionOps: unknown[] = [];
@@ -187,9 +394,11 @@ function summarizeSenseDelta(
       depthClearanceM = Number(measurement.position.depthSpatial.centerMetres.toFixed(2));
     }
   }
-  const yaw = isRecord(measurement?.yaw) && typeof measurement.yaw.degrees === 'number'
-    ? Math.round(measurement.yaw.degrees)
-    : (typeof curiosity?.yaw_deg === 'number' ? curiosity.yaw_deg : undefined);
+  const yaw = typeof curiosity?.yaw_deg === 'number'
+    ? curiosity.yaw_deg
+    : (isRecord(measurement?.yaw) && typeof measurement.yaw.degrees === 'number' && Number.isFinite(measurement.yaw.degrees)
+      ? wrapSignedYawDeg(measurement.yaw.degrees)
+      : undefined);
 
   const detections = (perception?.objects ?? []).slice(0, 12).map(compactPerceptionObject);
 
@@ -210,22 +419,179 @@ function summarizeSenseDelta(
   };
 }
 
-async function queryServingContextWindow(
+function mapExactFrameDetections(perception: EnvironmentPerception): RetainedObservationEvidence['detections'] {
+  const out: RetainedObservationEvidence['detections'] = [];
+  for (const obj of (perception.objects ?? []).slice(0, 12)) {
+    if (!obj.box) continue;
+    const matchedId = obj.identity && (obj.identity.state === 'face_match' || obj.identity.state === 'tracked')
+      ? obj.identity
+      : null;
+    out.push({
+      label: obj.label,
+      score: typeof obj.score === 'number' && Number.isFinite(obj.score) ? Number(obj.score.toFixed(3)) : 0,
+      box: {
+        x: Number(obj.box.x.toFixed(4)),
+        y: Number(obj.box.y.toFixed(4)),
+        width: Number(obj.box.width.toFixed(4)),
+        height: Number(obj.box.height.toFixed(4)),
+      },
+      ...(obj.trackId ? { trackId: obj.trackId } : {}),
+      ...(matchedId?.name
+        ? {
+            identity: {
+              state: matchedId.state,
+              name: matchedId.name,
+              ...(matchedId.state === 'face_match' && typeof matchedId.similarity === 'number'
+                ? { similarity: Number(matchedId.similarity.toFixed(3)) }
+                : {}),
+            },
+          }
+        : {}),
+    });
+  }
+  return out;
+}
+
+function extractExactFrameDepth(
+  frameId: string,
+  workResults: Array<Record<string, unknown>>,
+  latestObs: EnvironmentObservation | null,
+): RetainedObservationEvidence['depth'] | undefined {
+  const candidates: Array<{ pos: Record<string, any>; matchedFrame: boolean }> = [];
+  for (const res of workResults) {
+    if (!isRecord(res.vision)) continue;
+    const visionFrameId = typeof res.vision.frameId === 'string' ? res.vision.frameId : '';
+    const pos = isRecord(res.vision.locomotionMeasurement) && isRecord(res.vision.locomotionMeasurement.position)
+      ? res.vision.locomotionMeasurement.position as Record<string, any>
+      : null;
+    if (pos) {
+      const posFrameId = typeof pos.frameId === 'string' ? pos.frameId : visionFrameId;
+      candidates.push({ pos, matchedFrame: posFrameId === frameId });
+    }
+  }
+  const obsPos = isRecord(latestObs?.state) && isRecord(latestObs.state.locomotionMeasurement) && isRecord(latestObs.state.locomotionMeasurement.position)
+    ? latestObs.state.locomotionMeasurement.position as Record<string, any>
+    : null;
+  if (obsPos && typeof obsPos.frameId === 'string' && obsPos.frameId === frameId) {
+    candidates.push({ pos: obsPos, matchedFrame: true });
+  }
+  const hit = candidates.find(c => c.matchedFrame);
+  if (!hit) return undefined;
+  const spatial = isRecord(hit.pos.depthSpatial) ? hit.pos.depthSpatial : null;
+  const clearance = summarizeDepthSpatialClearance(hit.pos as any);
+  if (
+    spatial
+    && spatial.available === true
+    && spatial.rows === 8
+    && spatial.columns === 8
+    && Array.isArray(spatial.values)
+    && Array.isArray(spatial.valid)
+    && spatial.values.length >= 64
+    && spatial.valid.length >= 64
+  ) {
+    return {
+      rows: 8,
+      columns: 8,
+      values: spatial.values.slice(0, 64).map((v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(2)) : 0)),
+      valid: spatial.valid.slice(0, 64).map((v: unknown) => v === true),
+      ...(clearance ? { clearanceM: Number(clearance.centerMetres.toFixed(2)) } : {}),
+    };
+  }
+  return clearance ? { rows: 0, columns: 0, values: [], valid: [], clearanceM: Number(clearance.centerMetres.toFixed(2)) } : undefined;
+}
+
+function buildSenseEvidence(
+  sessionId: string,
+  retainedFrame: EnvironmentVisualFrame,
+  capturedPhoto: boolean,
+  workResults: Array<Record<string, unknown>>,
+): RetainedObservationEvidence {
+  const latestObs = sessionId ? (getLatestEnvironmentObservation(sessionId) ?? null) : null;
+  let exactPerception: EnvironmentPerception | null = null;
+  for (const res of workResults) {
+    if (isRecord(res.vision) && isRecord(res.vision.perception)) {
+      try {
+        const norm = normalizeEnvironmentPerception(res.vision.perception);
+        if (perceptionFrameId(norm) === retainedFrame.id) {
+          exactPerception = norm;
+        }
+      } catch {
+        // Ignore malformed inline perception.
+      }
+    }
+  }
+  if (!exactPerception && sessionId) {
+    const live = getEnvironmentPerception(sessionId);
+    if (live && perceptionFrameId(live) === retainedFrame.id) {
+      exactPerception = live;
+    }
+  }
+  if (!exactPerception && isRecord(retainedFrame.metadata) && isRecord(retainedFrame.metadata.recognition)) {
+    try {
+      const fromMeta = normalizeEnvironmentPerception(retainedFrame.metadata.recognition);
+      if (perceptionFrameId(fromMeta) === retainedFrame.id) {
+        exactPerception = fromMeta;
+      }
+    } catch {
+      // Ignore malformed frame metadata recognition.
+    }
+  }
+  const detections = exactPerception ? mapExactFrameDetections(exactPerception) : [];
+  const depth = extractExactFrameDepth(retainedFrame.id, workResults, latestObs);
+  return {
+    frameId: retainedFrame.id,
+    timestamp: retainedFrame.timestamp || exactPerception?.observedAt || new Date().toISOString(),
+    capturedPhoto,
+    detections,
+    ...(depth ? { depth } : {}),
+  };
+}
+
+function buildVisualObservationPayload(
+  idempotencyKey: string,
+  content: string | undefined,
+  frameId: string,
+  retainedFrame: EnvironmentVisualFrame,
+  evidence: RetainedObservationEvidence | undefined,
+  detectionStatus: 'candidate' | 'confirmed' | 'detected',
+) {
+  const detections = (evidence?.detections ?? []).map(det => ({
+    ...det,
+    status: detectionStatus,
+  }));
+  return {
+    idempotencyKey,
+    ...(content ? { content } : {}),
+    timestamp: Date.now(),
+    observations: [{
+      frameId,
+      timestamp: evidence?.timestamp || retainedFrame.timestamp || new Date().toISOString(),
+      mimeType: retainedFrame.mimeType || 'image/jpeg',
+      ...(detections.length > 0 ? { detections } : {}),
+      ...(evidence?.depth ? { depth: evidence.depth } : {}),
+    }],
+  };
+}
+
+function resolveServingContextWindow(
   role: string | undefined,
   cognitiveMode: string | undefined,
   username: string | undefined,
-  signal?: AbortSignal,
-): Promise<number | null> {
+): number | null {
   try {
     const resolvedRole = (role || 'persona') as ModelRole;
     const resolved = cognitiveMode
       ? resolveModelForCognitiveMode(cognitiveMode as any, resolvedRole, username)
       : resolveModel(resolvedRole, undefined, username);
-    if (resolved.provider !== 'llama-cpp') {
-      return typeof resolved.options?.contextWindow === 'number' ? resolved.options.contextWindow : null;
+    const fromOptions = resolved.options?.contextWindow;
+    if (typeof fromOptions === 'number' && Number.isFinite(fromOptions) && fromOptions > 0) {
+      return fromOptions;
     }
-    const endpoint = typeof resolved.options?.endpoint === 'string' ? resolved.options.endpoint : 'http://127.0.0.1:8080';
-    return await getLoadedLlamaCppContextSize(endpoint, resolved.model, signal);
+    const fromMetadata = resolved.metadata?.contextWindow;
+    if (typeof fromMetadata === 'number' && Number.isFinite(fromMetadata) && fromMetadata > 0) {
+      return fromMetadata;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -265,6 +631,8 @@ export const embodiedToolWaitNode = defineNode({
     { name: 'hasFinalReply', type: 'boolean', description: 'True when done and a non-empty user-visible final reply should be delivered.' },
     { name: 'finalReply', type: 'string', description: 'Final assistant reply text for conversation delivery and Robot Status.' },
     { name: 'deliveryContext', type: 'object', description: 'Explicit context passed to the environment-conversation delivery child workflow.' },
+    { name: 'hasVisualObservation', type: 'boolean', description: 'True when this step delivers or updates a reply referring to a retained camera observation.' },
+    { name: 'visualObservation', type: 'object', description: 'Exact frame reference and frame-bound detection or depth metadata for Image Output.' },
     { name: 'taskDecision', type: 'object', description: 'Authoritative terminal objective decision for Robot Status Out.' },
     { name: 'observation', type: 'object', description: 'Latest Environment Bridge observation reference for Robot Status Out.' },
     { name: 'bridgeRecord', type: 'object', description: 'Latest robot command summary for Robot Status Out.' },
@@ -275,6 +643,7 @@ export const embodiedToolWaitNode = defineNode({
   properties: {},
   propertySchemas: {},
   async execute(inputs, context) {
+    context.abortSignal?.throwIfAborted();
     const state = structuredClone(inputs.dispatchState) as EmbodiedToolDispatchState;
     const execution = context.graphExecution;
     const messages: ProviderMessage[] = Array.isArray(state.messages) ? state.messages : [];
@@ -313,6 +682,8 @@ export const embodiedToolWaitNode = defineNode({
         hasFinalReply: false,
         finalReply: '',
         deliveryContext: null,
+        hasVisualObservation: false,
+        visualObservation: null,
         taskDecision: null,
         observation: latestObservation,
         bridgeRecord: null,
@@ -323,7 +694,13 @@ export const embodiedToolWaitNode = defineNode({
     }
 
     // 2. Collect results for all pending tool items
+    const resumedObjective = extractResumedObjective(context as Record<string, unknown>);
+    const alreadySurfacedSubconsciousIds = collectSurfacedSubconsciousEventIds(messages);
+    const seenSubconsciousEventIds = new Set<string>(alreadySurfacedSubconsciousIds);
     const steeringNotices: SteeringNotice[] = [];
+    const subconsciousSteerNotices: SubconsciousSteerNotice[] = [];
+    const getSubconsciousPark = (): SubconsciousParkNotice | null => parkedBySubconscious;
+    let parkedBySubconscious: SubconsciousParkNotice | null = null;
     let cancelledByUser = false;
 
     const resultsByCallId = new Map<string, {
@@ -335,6 +712,7 @@ export const embodiedToolWaitNode = defineNode({
     // Index pending durable waits (actionIds & work effectIds)
     const pendingActionIds = new Set<string>();
     const pendingCaptureActionIds = new Set<string>();
+    const missingCaptureFrameActionIds = new Set<string>();
     const pendingEffectIds = new Set<string>();
     const capturedFramesByActionId = new Map<string, EnvironmentVisualFrame>();
     const feedbackByActionId = new Map<string, EnvironmentFeedback>();
@@ -399,6 +777,22 @@ export const embodiedToolWaitNode = defineNode({
         if (notice) steeringNotices.push(notice);
         return;
       }
+      if (event.kind === 'subconscious_steer') {
+        if (!seenSubconsciousEventIds.has(event.eventId)) {
+          seenSubconsciousEventIds.add(event.eventId);
+          const steer = extractSubconsciousSteer(event);
+          if (steer) subconsciousSteerNotices.push(steer);
+        }
+        return;
+      }
+      if (event.kind === 'subconscious_park') {
+        if (!seenSubconsciousEventIds.has(event.eventId)) {
+          seenSubconsciousEventIds.add(event.eventId);
+          const park = extractSubconsciousPark(event);
+          if (park) parkedBySubconscious = park;
+        }
+        return;
+      }
       if (event.kind === 'work_result' && typeof payload.effectId === 'string') {
         const effId = payload.effectId;
         if (pendingEffectIds.has(effId)) {
@@ -408,7 +802,7 @@ export const embodiedToolWaitNode = defineNode({
           if (workRes.state === 'completed' && isRecord(workRes.result) && isRecord(workRes.result.visual)) {
             const vis = workRes.result.visual as unknown as EnvironmentVisualFrame;
             if (typeof vis.id === 'string' && validEnvironmentJpegDataUrl(vis.dataUrl)) {
-              execution?.recordFrames([vis]);
+              execution?.recordFrames?.([vis]);
               lastFrameId = vis.id;
             }
           }
@@ -436,16 +830,20 @@ export const embodiedToolWaitNode = defineNode({
           : null;
         if (obs) {
           latestObservation = obs;
-          const frame = [obs.visual, ...(obs.visuals ?? [])].find(f =>
-            f && (!f.metadata?.actionId || f.metadata.actionId === event.actionId),
-          );
-          if (frame) {
-            capturedFramesByActionId.set(event.actionId, frame);
-            execution?.recordFrames([frame]);
-            lastFrameId = frame.id;
-            pendingCaptureActionIds.delete(event.actionId);
-          }
         }
+        const frame = obs
+          ? [obs.visual, ...(obs.visuals ?? [])].find(f =>
+              f && (!f.metadata?.actionId || f.metadata.actionId === event.actionId),
+            )
+          : undefined;
+        if (frame && validEnvironmentJpegDataUrl(frame.dataUrl)) {
+          capturedFramesByActionId.set(event.actionId, frame);
+          execution?.recordFrames?.([frame]);
+          lastFrameId = frame.id;
+        } else {
+          missingCaptureFrameActionIds.add(event.actionId);
+        }
+        pendingCaptureActionIds.delete(event.actionId);
         return;
       }
       if (event.kind === 'physical_result' && event.actionId) {
@@ -472,6 +870,7 @@ export const embodiedToolWaitNode = defineNode({
       }
       while (
         !cancelledByUser
+        && !parkedBySubconscious
         && (pendingActionIds.size > 0 || pendingCaptureActionIds.size > 0 || pendingEffectIds.size > 0)
       ) {
         const event = execution.waitForEvent('embodied_tool_result');
@@ -480,6 +879,9 @@ export const embodiedToolWaitNode = defineNode({
     }
 
     let lastMotionCompletedAt: string | null = state.lastMotionCompletedAt ?? null;
+    let observedFramesById: Record<string, RetainedObservationEvidence> = copySafeFrameMap(state.observedFramesById);
+    let priorReferentFrameId: string | null = state.pendingVisualReferentFrameId ?? null;
+    let stepProducedReferentFrameId: string | null = null;
 
     // Run any pending robot-active-task locomotion programs via callGraph('robot-active-task')
     for (const item of state.pendingItems) {
@@ -488,6 +890,14 @@ export const embodiedToolWaitNode = defineNode({
         resultsByCallId.set(item.toolCallId, {
           delta: { status: 'cancelled', reason: 'Cancelled by user' },
           status: 'cancelled',
+        });
+        continue;
+      }
+      const midLoopPark = getSubconsciousPark();
+      if (midLoopPark) {
+        resultsByCallId.set(item.toolCallId, {
+          delta: { status: 'parked', reason: midLoopPark.reason },
+          status: 'parked',
         });
         continue;
       }
@@ -521,6 +931,56 @@ export const embodiedToolWaitNode = defineNode({
       lastMotionCompletedAt = summary.motionCompletedAt;
       if (summary.observation) latestObservation = summary.observation;
       if (summary.feedback) latestFeedback = summary.feedback;
+      const firstStep = item.activeTaskProgram.steps[0];
+      const firstGoal = firstStep?.kind === 'action' ? firstStep.action.locomotionGoal : undefined;
+      if ((firstGoal?.kind === 'approach' || firstGoal?.kind === 'follow') && firstGoal.target?.frameId) {
+        const fid = firstGoal.target.frameId;
+        const retainedTarget = typeof execution.frame === 'function' ? execution.frame(fid) : undefined;
+        if (retainedTarget?.id && validEnvironmentJpegDataUrl(retainedTarget.dataUrl) && isSafeObjectKey(fid)) {
+          const prevEv = Object.hasOwn(observedFramesById, fid) ? observedFramesById[fid] : undefined;
+          const targetMeas = isRecord(activeState.locomotion?.latest?.target)
+            ? activeState.locomotion!.latest!.target as Record<string, any>
+            : null;
+          const exactRangeM = targetMeas?.available === true
+            && typeof targetMeas.rangeMetres === 'number'
+            && Number.isFinite(targetMeas.rangeMetres)
+            && (targetMeas.frameId === fid || targetMeas.referenceFrameId === fid)
+            ? Number(targetMeas.rangeMetres.toFixed(2))
+            : undefined;
+          const fallbackLabel = typeof item.args.target_label_or_id === 'string' && item.args.target_label_or_id.trim()
+            ? item.args.target_label_or_id.trim()
+            : 'target';
+          observedFramesById[fid] = {
+            frameId: fid,
+            timestamp: prevEv?.timestamp || firstGoal.target.frameTimestamp || retainedTarget.timestamp || new Date().toISOString(),
+            capturedPhoto: prevEv?.capturedPhoto ?? false,
+            detections: prevEv?.detections?.length
+              ? prevEv.detections
+              : [{
+                  label: fallbackLabel,
+                  score: 1,
+                  box: firstGoal.target.box,
+                  ...(firstGoal.target.trackId ? { trackId: firstGoal.target.trackId } : {}),
+                }],
+            ...((prevEv?.depth || exactRangeM !== undefined || firstGoal.target.groundContact)
+              ? {
+                  depth: {
+                    rows: prevEv?.depth?.rows ?? 0,
+                    columns: prevEv?.depth?.columns ?? 0,
+                    values: prevEv?.depth?.values ?? [],
+                    valid: prevEv?.depth?.valid ?? [],
+                    ...(prevEv?.depth?.clearanceM !== undefined ? { clearanceM: prevEv.depth.clearanceM } : {}),
+                    ...(exactRangeM !== undefined ? { rangeMetres: exactRangeM } : {}),
+                    ...(firstGoal.target.groundContact ? { groundContact: firstGoal.target.groundContact } : {}),
+                  },
+                }
+              : {}),
+          };
+          if (!stepProducedReferentFrameId) {
+            stepProducedReferentFrameId = fid;
+          }
+        }
+      }
       const finalStep = item.activeTaskProgram.steps.at(-1);
       const fallbackAction = finalStep?.kind === 'action'
         ? finalStep.action
@@ -550,11 +1010,59 @@ export const embodiedToolWaitNode = defineNode({
       });
     }
 
-    // Drain any remaining queued user_steering / user_cancelled events without blocking!
+    // Drain any remaining queued user_steering / user_cancelled / subconscious_* events without blocking!
     if (execution) {
       while (execution.pendingEvents().length > 0) {
         const event = execution.waitForEvent('pending_steering');
         consumeEvent(event);
+      }
+      // Also capture subconscious_steer / subconscious_park events consumed during child robot-active-task waits
+      for (const existing of execution.events()) {
+        if (existing.kind === 'subconscious_steer' || existing.kind === 'subconscious_park') {
+          consumeEvent(existing);
+        }
+      }
+    }
+
+    // If parked by Subconscious Governor while physical motion was in flight, request clean body stop!
+    const stopPark = getSubconsciousPark();
+    if (execution && stopPark && !cancelledByUser) {
+      const inFlightMotionSession = state.pendingItems.find(item =>
+        (item.kind === 'environment_action'
+          && item.actionId
+          && pendingActionIds.has(item.actionId)
+          && item.requestedAction
+          && ['move', 'requestMotion', 'look'].includes(String(item.requestedAction.type)))
+        || (item.kind === 'active_task' && !resultsByCallId.has(item.toolCallId)),
+      )?.sessionId || (
+        pendingActionIds.size > 0
+          && state.pendingItems.some(item =>
+            item.kind === 'environment_action'
+            && item.requestedAction
+            && ['move', 'requestMotion', 'look'].includes(String(item.requestedAction.type)))
+          ? state.sessionId
+          : ''
+      );
+      if (inFlightMotionSession) {
+        try {
+          const preparedStop = prepareEnvironmentCommand(
+            { id: randomUUID(), type: 'stop', sessionId: inFlightMotionSession },
+            {
+              allowedActions: ['stop'],
+              sessionId: inFlightMotionSession,
+              username: context.username,
+              source: 'autonomy',
+              correlationId: execution.executionId,
+              originatingInstruction: stopPark.reason,
+            },
+          );
+          execution.dispatch({
+            kind: 'coordinator_work',
+            payload: { ...preparedStop, executionScope: 'independent' },
+          });
+        } catch {
+          // Session may be disconnected or absent in isolated unit tests.
+        }
       }
     }
 
@@ -716,7 +1224,34 @@ export const embodiedToolWaitNode = defineNode({
         if (frame?.id) {
           lastFrameId = frame.id;
         }
-        const delta = summarizeSenseDelta(item.sessionId || state.sessionId, frame, extraResults, fb);
+        const missingCapturedFrame = Boolean(
+          item.kind === 'capture_photo' && item.actionId && missingCaptureFrameActionIds.has(item.actionId) && !frame,
+        );
+        const delta = missingCapturedFrame
+          ? {
+              ...summarizeSenseDelta(item.sessionId || state.sessionId, null, extraResults, fb),
+              status: 'missing_frame',
+              error: 'Correlated camera observation arrived without a valid JPEG frame.',
+            }
+          : summarizeSenseDelta(item.sessionId || state.sessionId, frame, extraResults, fb);
+        const senseFrameId = typeof delta.frame_id === 'string' && delta.frame_id ? delta.frame_id : (frame?.id ?? null);
+        const retainedSenseFrame = senseFrameId && typeof execution?.frame === 'function'
+          ? (execution.frame(senseFrameId) ?? frame)
+          : frame;
+        if (retainedSenseFrame?.id && validEnvironmentJpegDataUrl(retainedSenseFrame.dataUrl)) {
+          const senseEv = buildSenseEvidence(
+            item.sessionId || state.sessionId,
+            retainedSenseFrame,
+            Boolean(item.attachImage),
+            extraResults,
+          );
+          if (isSafeObjectKey(retainedSenseFrame.id)) {
+            observedFramesById[retainedSenseFrame.id] = senseEv;
+          }
+          if (item.attachImage || senseEv.detections.length > 0) {
+            stepProducedReferentFrameId = retainedSenseFrame.id;
+          }
+        }
         if (item.requestedAction) {
           latestBridgeRecord = {
             requestedActions: [item.requestedAction],
@@ -784,6 +1319,23 @@ export const embodiedToolWaitNode = defineNode({
                 })),
               }
             : {}),
+          // Attach non-blocking subconscious observations collected during this step
+          ...(i === lastToolIdx && subconsciousSteerNotices.length > 0
+            ? {
+                subconscious_observations: subconsciousSteerNotices.map(notice => ({
+                  event_id: notice.eventId,
+                  note: notice.note,
+                  ...(notice.personName ? { personName: notice.personName } : {}),
+                  ...(notice.greetedInParallel !== undefined ? { greetedInParallel: notice.greetedInParallel } : {}),
+                  ...(notice.spokenUtterance ? { spokenUtterance: notice.spokenUtterance } : {}),
+                  ...(notice.cueDesireTitle ? { cueDesireTitle: notice.cueDesireTitle } : {}),
+                  ...(notice.bearingDeg !== undefined ? { bearingDeg: notice.bearingDeg } : {}),
+                  ...(notice.rangeMeters !== undefined ? { rangeMeters: notice.rangeMeters } : {}),
+                  ...(notice.motionModulation ? { motionModulation: notice.motionModulation } : {}),
+                  timestamp: notice.timestamp,
+                })),
+              }
+            : {}),
         };
 
         // Update factual duplicate history
@@ -817,6 +1369,9 @@ export const embodiedToolWaitNode = defineNode({
     let nextMessages = messages;
     if (goalReplacingSteering.length > 0 && !cancelledByUser) {
       nextMessages = evictCompletedGoalImages(messages);
+      observedFramesById = Object.create(null);
+      priorReferentFrameId = null;
+      stepProducedReferentFrameId = null;
       const combined = goalReplacingSteering.map(s => s.text).join('\n');
       nextMessages.push({
         role: 'user',
@@ -831,10 +1386,17 @@ export const embodiedToolWaitNode = defineNode({
       terminal = null;
     }
 
+    const finalPark = getSubconsciousPark();
     if (cancelledByUser) {
       terminal = {
         status: 'cancelled',
         summary: 'Execution cancelled by user.',
+      };
+    } else if (finalPark) {
+      terminal = {
+        status: 'parked',
+        summary: finalPark.reason,
+        ...(finalPark.nextHint ? { next_hint: finalPark.nextHint } : {}),
       };
     }
 
@@ -843,7 +1405,7 @@ export const embodiedToolWaitNode = defineNode({
       ? (state.timings.cacheN ?? 0) + (state.timings.promptN ?? 0)
       : null;
     const nCtx = state.timings
-      ? await queryServingContextWindow(state.modelRole, context.cognitiveMode, context.username, context.abortSignal)
+      ? resolveServingContextWindow(state.modelRole, context.cognitiveMode, context.username)
       : null;
     const telemetry = {
       stepCount: state.stepCount,
@@ -866,6 +1428,44 @@ export const embodiedToolWaitNode = defineNode({
       : undefined;
     const isTerminal = Boolean(terminal) || state.oneShotMode;
     if (!isTerminal) {
+      const inProgressPrev = execution?.task() ?? null;
+      if (execution && (resumedObjective || inProgressPrev)) {
+        const now = new Date().toISOString();
+        const resolvedObjectiveText = inProgressPrev?.desireId
+          ? inProgressPrev.objective
+          : (resumedObjective?.objective || inProgressPrev?.objective || state.instruction || 'Active embodied objective');
+        const resolvedCriteria = inProgressPrev?.desireId
+          ? inProgressPrev.completionCriteria
+          : (resumedObjective?.completionCriteria || inProgressPrev?.completionCriteria || resolvedObjectiveText);
+        execution.recordTask({
+          ...(inProgressPrev ?? {}),
+          objectiveId: resumedObjective?.objectiveId ?? inProgressPrev!.objectiveId,
+          executionId: execution.executionId,
+          objective: resolvedObjectiveText,
+          completionCriteria: resolvedCriteria,
+          instruction: inProgressPrev?.instruction ?? (state.instruction || resolvedObjectiveText),
+          source: inProgressPrev?.source ?? (state.origin === 'human' ? 'user' : 'autonomy'),
+          decision: {
+            outcome: 'continue',
+            reason: `Continuing step ${state.stepCount}`,
+            objectiveComplete: false,
+            ...(resumedObjective?.nextHint ? { nextInstruction: resumedObjective.nextHint } : {}),
+          },
+          selectedAction: (latestBridgeRecord?.requestedActions as any)?.[0] ?? inProgressPrev?.selectedAction ?? null,
+          actionId: (latestBridgeRecord?.commands as any)?.[0]?.id ?? inProgressPrev?.actionId ?? '',
+          actionStatus: latestFeedback?.type ?? String(latestBridgeRecord?.status ?? 'active'),
+          feedback: latestFeedback
+            ? {
+                type: latestFeedback.type,
+                actionId: latestFeedback.actionId ?? '',
+                message: latestFeedback.message,
+                observedAt: latestFeedback.timestamp || now,
+              }
+            : inProgressPrev?.feedback ?? null,
+          baselineFrame: inProgressPrev?.baselineFrame ?? null,
+          updatedAt: now,
+        });
+      }
       const stepSpeechText = (state.stepSpeechText ?? '').trim();
       const stepDeliveryKey = state.stepDeliveryKey
         || (stepSpeechText && execution ? `${execution.executionId}:step:${state.stepCount}:assistant` : undefined);
@@ -887,6 +1487,27 @@ export const embodiedToolWaitNode = defineNode({
       const nextDeliveredCount = hasMidLoopReply
         ? (state.spokenConversationParts ?? []).length
         : (state.deliveredConversationCount ?? 0);
+      const midLoopRetained = hasMidLoopReply && stepDeliveryKey && priorReferentFrameId && typeof execution?.frame === 'function'
+        ? execution.frame(priorReferentFrameId)
+        : null;
+      const midLoopVisualObservation = midLoopRetained && validEnvironmentJpegDataUrl(midLoopRetained.dataUrl)
+        ? buildVisualObservationPayload(
+            stepDeliveryKey!,
+            stepSpeechText,
+            priorReferentFrameId!,
+            midLoopRetained,
+            isSafeObjectKey(priorReferentFrameId) && Object.hasOwn(observedFramesById, priorReferentFrameId)
+              ? observedFramesById[priorReferentFrameId]
+              : undefined,
+            'candidate',
+          )
+        : null;
+      const nextPendingReferent = midLoopVisualObservation
+        ? stepProducedReferentFrameId
+        : (stepProducedReferentFrameId ?? priorReferentFrameId);
+      const nextLastDeliveredKey = hasMidLoopReply && stepDeliveryKey
+        ? stepDeliveryKey
+        : state.lastDeliveredKey;
       const nextLoopState: EmbodiedToolLoopState = {
         messages: nextMessages,
         callHistory,
@@ -902,7 +1523,10 @@ export const embodiedToolWaitNode = defineNode({
         enableThinking: nextEnableThinking,
         spokenConversationParts: state.spokenConversationParts ?? [],
         deliveredConversationCount: nextDeliveredCount,
+        ...(nextLastDeliveredKey ? { lastDeliveredKey: nextLastDeliveredKey } : {}),
         lastMotionCompletedAt,
+        observedFramesById,
+        pendingVisualReferentFrameId: nextPendingReferent,
       };
       if (execution) {
         emitConversationLoopActivity(context.username, {
@@ -926,6 +1550,8 @@ export const embodiedToolWaitNode = defineNode({
         hasFinalReply: hasMidLoopReply,
         finalReply: stepSpeechText,
         deliveryContext: midLoopDeliveryContext,
+        hasVisualObservation: Boolean(midLoopVisualObservation),
+        visualObservation: midLoopVisualObservation,
         taskDecision: null,
         observation: latestObservation,
         bridgeRecord: latestBridgeRecord,
@@ -936,16 +1562,34 @@ export const embodiedToolWaitNode = defineNode({
     }
 
     // 7. Sole authoritative task-lifecycle terminator: commit terminal ExecutionObjective to ExecutionStore!
-    if (
-      state.oneShotMode
-      && latestFeedback
-      && ['failed', 'rejected', 'expired', 'cancelled', 'outcome_unknown'].includes(latestFeedback.type)
-    ) {
-      terminal = {
-        ...(terminal ?? { summary: latestFeedback.message || `Action ${latestFeedback.type}` }),
-        status: latestFeedback.type === 'cancelled' ? 'cancelled' : 'failed',
-        summary: latestFeedback.message || `Action ${latestFeedback.type}`,
-      };
+    if (state.oneShotMode) {
+      const failedFeedback = latestFeedback
+        && ['failed', 'rejected', 'expired', 'cancelled', 'outcome_unknown'].includes(latestFeedback.type)
+        ? latestFeedback
+        : null;
+      const failedResultEntry = [...resultsByCallId.values()].find(entry =>
+        ['failed', 'rejected', 'expired', 'cancelled', 'outcome_unknown', 'invalid_arguments', 'incomplete', 'missing_frame'].includes(entry.status),
+      );
+      if (failedFeedback) {
+        terminal = {
+          ...(terminal ?? { summary: failedFeedback.message || `Action ${failedFeedback.type}` }),
+          status: failedFeedback.type === 'cancelled' ? 'cancelled' : 'failed',
+          summary: failedFeedback.message || `Action ${failedFeedback.type}`,
+        };
+      } else if (failedResultEntry) {
+        const failedSummary = typeof failedResultEntry.delta.error === 'string' && failedResultEntry.delta.error
+          ? failedResultEntry.delta.error
+          : typeof failedResultEntry.delta.reason === 'string' && failedResultEntry.delta.reason
+            ? failedResultEntry.delta.reason
+            : typeof failedResultEntry.delta.message === 'string' && failedResultEntry.delta.message
+              ? failedResultEntry.delta.message
+              : `Action ${failedResultEntry.status}`;
+        terminal = {
+          ...(terminal ?? { summary: failedSummary }),
+          status: failedResultEntry.status === 'cancelled' ? 'cancelled' : 'failed',
+          summary: failedSummary,
+        };
+      }
     }
     const effectiveTerminal: EmbodiedTerminalObjective = terminal ?? {
       status: 'completed',
@@ -959,7 +1603,8 @@ export const embodiedToolWaitNode = defineNode({
     const undeliveredParts = allSpokenParts.slice(alreadyDelivered);
     const undeliveredReply = undeliveredParts.join(' ').trim()
       || (alreadyDelivered === 0 ? explicitFinal : '');
-    const terminalDeliveryKey = alreadyDelivered > 0
+    const hasFinalReply = undeliveredReply.length > 0;
+    const terminalDeliveryKey = hasFinalReply
       ? (state.stepDeliveryKey || (execution ? `${execution.executionId}:step:${state.stepCount}:assistant` : undefined))
       : undefined;
     const mappedOutcome =
@@ -970,12 +1615,14 @@ export const embodiedToolWaitNode = defineNode({
               : 'failed';
     const objectiveComplete = effectiveTerminal.status === 'completed';
 
+    const isParkedOutcome = effectiveTerminal.status === 'parked' || effectiveTerminal.status === 'await_user';
     const taskDecision: Record<string, unknown> = {
-      objective: state.oneShotTaskDecision?.objective || state.instruction || effectiveTerminal.summary,
-      completionCriteria: state.oneShotTaskDecision?.completionCriteria || effectiveTerminal.summary,
+      objective: resumedObjective?.objective || state.oneShotTaskDecision?.objective || state.instruction || effectiveTerminal.summary,
+      completionCriteria: resumedObjective?.completionCriteria || state.oneShotTaskDecision?.completionCriteria || effectiveTerminal.summary,
       outcome: mappedOutcome,
       reason: effectiveTerminal.summary,
       objectiveComplete,
+      ...(isParkedOutcome ? { continuationPolicy: 'parked' } : {}),
       ...(effectiveTerminal.evidence_frame_id ? { completionEvidence: effectiveTerminal.evidence_frame_id } : {}),
       ...(effectiveTerminal.next_hint ? { nextInstruction: effectiveTerminal.next_hint } : {}),
     };
@@ -983,6 +1630,7 @@ export const embodiedToolWaitNode = defineNode({
     const previousTask = execution?.task() ?? null;
     const hasActionOrGoal = Boolean(
       previousTask
+      || resumedObjective
       || state.oneShotMode
       || state.stepCount > 1
       || state.pendingItems.length > 0
@@ -994,7 +1642,7 @@ export const embodiedToolWaitNode = defineNode({
       const now = new Date().toISOString();
       const nextTask: ExecutionObjective = {
         ...(previous ?? {}),
-        objectiveId: previous?.objectiveId ?? execution.occurrenceId,
+        objectiveId: resumedObjective?.objectiveId ?? previous?.objectiveId ?? execution.occurrenceId,
         executionId: execution.executionId,
         objective: previous?.desireId ? previous.objective : String(taskDecision.objective),
         completionCriteria: previous?.desireId ? previous.completionCriteria : String(taskDecision.completionCriteria),
@@ -1004,6 +1652,7 @@ export const embodiedToolWaitNode = defineNode({
           outcome: mappedOutcome,
           reason: effectiveTerminal.summary,
           objectiveComplete,
+          ...(isParkedOutcome ? { continuationPolicy: 'parked' } : {}),
           ...(effectiveTerminal.evidence_frame_id ? { completionEvidence: effectiveTerminal.evidence_frame_id } : {}),
           ...(effectiveTerminal.next_hint ? { nextInstruction: effectiveTerminal.next_hint } : {}),
         },
@@ -1032,13 +1681,41 @@ export const embodiedToolWaitNode = defineNode({
       objectiveStatus: effectiveTerminal.status,
     };
 
-    const hasFinalReply = undeliveredReply.length > 0;
     const deliveryContext = hasFinalReply
       ? {
           environmentConversationResponse: undeliveredReply,
           environmentConversationMetadata: deliveryMetadata,
           environmentConversationSpeak: false,
         }
+      : null;
+
+    const terminalFrameId = effectiveTerminal.evidence_frame_id
+      || stepProducedReferentFrameId
+      || priorReferentFrameId
+      || null;
+    const terminalTargetKey = hasFinalReply
+      ? terminalDeliveryKey
+      : (effectiveTerminal.evidence_frame_id && state.lastDeliveredKey ? state.lastDeliveredKey : undefined);
+    const terminalRetained = terminalFrameId && terminalTargetKey && typeof execution?.frame === 'function'
+      ? execution.frame(terminalFrameId)
+      : null;
+    const terminalDetectionStatus: 'candidate' | 'confirmed' | 'detected' =
+      effectiveTerminal.status === 'completed' && Boolean(effectiveTerminal.evidence_frame_id)
+        ? 'confirmed'
+        : (effectiveTerminal.status === 'parked' || effectiveTerminal.status === 'await_user'
+            ? 'candidate'
+            : 'detected');
+    const terminalVisualObservation = terminalRetained && validEnvironmentJpegDataUrl(terminalRetained.dataUrl)
+      ? buildVisualObservationPayload(
+          terminalTargetKey!,
+          hasFinalReply ? undeliveredReply : undefined,
+          terminalFrameId!,
+          terminalRetained,
+          (isSafeObjectKey(terminalFrameId) && Object.hasOwn(observedFramesById, terminalFrameId)
+            ? observedFramesById[terminalFrameId]
+            : undefined) ?? buildSenseEvidence(state.sessionId, terminalRetained, false, []),
+          terminalDetectionStatus,
+        )
       : null;
 
     const autonomySummary = state.origin === 'autonomy'
@@ -1066,6 +1743,8 @@ export const embodiedToolWaitNode = defineNode({
       hasFinalReply,
       finalReply,
       deliveryContext,
+      hasVisualObservation: Boolean(terminalVisualObservation),
+      visualObservation: terminalVisualObservation,
       taskDecision: hasActionOrGoal ? taskDecision : null,
       observation: latestObservation,
       bridgeRecord: latestBridgeRecord,

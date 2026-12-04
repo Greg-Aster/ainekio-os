@@ -10,21 +10,12 @@
  */
 export type EventSource =
   | 'core'
-  | 'web'
-  | 'agents'
   | 'whisper'
   | 'kokoro'
-
-  | 'piper'
   | 'ollama'
-
-  | 'interpreter'
   | 'big-brother'
   | 'audit'
-  | 'graph'
-  | 'memory'
-  | 'scheduler'
-  | 'telemetry';
+  | 'graph';
 
 /**
  * Log levels for filtering
@@ -72,52 +63,20 @@ export const EventTypes = {
   CORE_STARTED: 'core.started',
   CORE_SHUTDOWN: 'core.shutdown',
 
-  // Memory events
-  MEMORY_CAPTURED: 'memory.captured',
-  MEMORY_SEARCHED: 'memory.searched',
-  MEMORY_INDEXED: 'memory.indexed',
-
-  // LLM events
-  LLM_REQUEST_STARTED: 'llm.request.started',
-  LLM_REQUEST_COMPLETED: 'llm.request.completed',
-  LLM_REQUEST_FAILED: 'llm.request.failed',
-
   // Agent events
-  AGENT_STARTED: 'agent.started',
   AGENT_COMPLETED: 'agent.completed',
-  AGENT_FAILED: 'agent.failed',
-  AGENT_DESIRE_CREATED: 'agent.desire.created',
-  AGENT_DESIRE_TRANSITIONED: 'agent.desire.transitioned',
 
   // Graph execution events
   GRAPH_EXECUTION_STARTED: 'graph.execution.started',
-  GRAPH_NODE_STARTED: 'graph.node.started',
-  GRAPH_NODE_COMPLETED: 'graph.node.completed',
   GRAPH_NODE_ERROR: 'graph.node.error',
   GRAPH_EXECUTION_COMPLETED: 'graph.execution.completed',
 
   // Big Brother events
   BIG_BROTHER_ESCALATION_STARTED: 'bigbrother.escalation.started',
-  BIG_BROTHER_TOOL_INVOKED: 'bigbrother.tool.invoked',
   BIG_BROTHER_ESCALATION_COMPLETED: 'bigbrother.escalation.completed',
 
-  // Web events
-  WEB_REQUEST_STARTED: 'web.request.started',
-  WEB_REQUEST_COMPLETED: 'web.request.completed',
-  WEB_SSE_CONNECTED: 'web.sse.connected',
-  WEB_SSE_DISCONNECTED: 'web.sse.disconnected',
-
   // Audit events (forwarded from audit system)
-  AUDIT_DECISION: 'audit.decision',
-  AUDIT_ACTION: 'audit.action',
   AUDIT_SECURITY: 'audit.security',
-  AUDIT_DATA_CHANGE: 'audit.data_change',
-
-  // Voice events
-  VOICE_STT_STARTED: 'voice.stt.started',
-  VOICE_STT_COMPLETED: 'voice.stt.completed',
-  VOICE_TTS_STARTED: 'voice.tts.started',
-  VOICE_TTS_COMPLETED: 'voice.tts.completed',
 
   // Ollama events
   OLLAMA_CHAT_STARTED: 'ollama.chat.started',
@@ -129,21 +88,17 @@ export const EventTypes = {
   OLLAMA_EMBEDDINGS_COMPLETED: 'ollama.embeddings.completed',
   OLLAMA_SERVICE_STARTED: 'ollama.service.started',
   OLLAMA_SERVICE_STOPPED: 'ollama.service.stopped',
-  OLLAMA_MODEL_LOADED: 'ollama.model.loaded',
-  OLLAMA_MODEL_UNLOADED: 'ollama.model.unloaded',
 
   // Whisper STT events
   WHISPER_TRANSCRIBE_STARTED: 'whisper.transcribe.started',
   WHISPER_TRANSCRIBE_COMPLETED: 'whisper.transcribe.completed',
   WHISPER_TRANSCRIBE_FAILED: 'whisper.transcribe.failed',
-  WHISPER_SERVER_STARTED: 'whisper.server.started',
   WHISPER_SERVER_STOPPED: 'whisper.server.stopped',
 
   // Kokoro TTS events
   KOKORO_SYNTHESIZE_STARTED: 'kokoro.synthesize.started',
   KOKORO_SYNTHESIZE_COMPLETED: 'kokoro.synthesize.completed',
   KOKORO_SYNTHESIZE_FAILED: 'kokoro.synthesize.failed',
-  KOKORO_SERVER_STARTED: 'kokoro.server.started',
   KOKORO_SERVER_STOPPED: 'kokoro.server.stopped',
 
 } as const;

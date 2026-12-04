@@ -17,6 +17,8 @@ import type {
 } from './types.js';
 import { DESIRE_SOURCE_WEIGHTS } from './types.js';
 import { loadAgencyConfig as loadUserConfig } from './storage.js';
+import { getUserContext } from '../context.js';
+import { getUserByUsername } from '../users.js';
 import { meetsMinTrustLevel } from '../policy.js';
 
 // ============================================================================
@@ -76,8 +78,6 @@ export const DEFAULT_AGENCY_CONFIG: AgencyConfig = {
     decay: {
       enabled: true,
       ratePerDay: 0.03,        // Strength lost per elapsed day without reinforcement
-      minStrength: 0,       // Minimum before automatic archival
-      reinforcementBoost: 0.08, // Boost when related inputs found
       initialStrength: 0.15,   // New desires start small and grow
     },
   },
@@ -104,15 +104,14 @@ export const DEFAULT_AGENCY_CONFIG: AgencyConfig = {
   },
 
   execution: {
-    preferredBackend: 'claude-code',
-    fallbackBackend: 'codex',
+    preferredBackend: 'codex',
+    fallbackBackend: 'gemini',
     feasibilityCheckEnabled: true,
     maxPlanRetries: 3,
   },
 
   logging: {
     verbose: true,
-    logToTerminal: true,
     logToInnerDialogue: true,
   },
 };
@@ -128,7 +127,7 @@ let systemConfigMtime: number = 0;
 /**
  * Load system configuration from etc/agency.json.
  */
-export function loadSystemConfig(): AgencyConfig {
+function loadSystemConfig(): AgencyConfig {
   try {
     // Check if file has changed
     const stats = fs.statSync(SYSTEM_CONFIG_PATH);
@@ -191,8 +190,17 @@ function mergeConfig(base: AgencyConfig, override: Partial<AgencyConfig>): Agenc
   if (override.mode !== undefined) result.mode = override.mode;
 
   if (override.thresholds) {
-    const decayOverride = override.thresholds.decay as (Partial<DesireDecayConfig> & { ratePerRun?: number }) | undefined;
-    const { ratePerRun: legacyRatePerRun, ...canonicalDecayOverride } = decayOverride || {};
+    const decayOverride = override.thresholds.decay as (Partial<DesireDecayConfig> & {
+      ratePerRun?: number;
+      minStrength?: number;
+      reinforcementBoost?: number;
+    }) | undefined;
+    const {
+      ratePerRun: legacyRatePerRun,
+      minStrength: _legacyMinStrength,
+      reinforcementBoost: _legacyReinforcementBoost,
+      ...canonicalDecayOverride
+    } = decayOverride || {};
     result.thresholds = {
       ...result.thresholds,
       ...override.thresholds,
@@ -207,10 +215,13 @@ function mergeConfig(base: AgencyConfig, override: Partial<AgencyConfig>): Agenc
   }
 
   if (override.sources) {
-    result.sources = {
-      ...result.sources,
-      ...override.sources,
-    };
+    const mergedSources = { ...result.sources };
+    for (const [key, value] of Object.entries(override.sources)) {
+      if (Object.hasOwn(override.sources, key) && value !== undefined) {
+        (mergedSources as Record<string, DesireSourceConfig>)[key] = value;
+      }
+    }
+    result.sources = mergedSources;
   }
 
   if (override.limits) {
@@ -239,9 +250,11 @@ function mergeConfig(base: AgencyConfig, override: Partial<AgencyConfig>): Agenc
   }
 
   if (override.logging) {
+    const loggingOverride = override.logging as Partial<AgencyConfig['logging']> & { logToTerminal?: boolean };
+    const { logToTerminal: _legacyLogToTerminal, ...canonicalLoggingOverride } = loggingOverride;
     result.logging = {
       ...result.logging,
-      ...override.logging,
+      ...canonicalLoggingOverride,
     };
   }
 
@@ -294,12 +307,6 @@ export function validateConfig(config: AgencyConfig): { valid: boolean; errors: 
   if (!isUnitInterval(config.thresholds.decay.ratePerDay)) {
     errors.push('decay rate must be between 0 and 1');
   }
-  if (!isUnitInterval(config.thresholds.decay.minStrength)) {
-    errors.push('minimum strength must be between 0 and 1');
-  }
-  if (!isUnitInterval(config.thresholds.decay.reinforcementBoost)) {
-    errors.push('reinforcement boost must be between 0 and 1');
-  }
   if (!isUnitInterval(config.thresholds.decay.initialStrength)) {
     errors.push('initial strength must be between 0 and 1');
   }
@@ -307,7 +314,7 @@ export function validateConfig(config: AgencyConfig): { valid: boolean; errors: 
   // Validate source weights
   const expectedSources = Object.keys(DESIRE_SOURCE_WEIGHTS) as DesireSource[];
   for (const source of expectedSources) {
-    const sourceConfig = config.sources[source];
+    const sourceConfig = Object.hasOwn(config.sources, source) ? config.sources[source] : undefined;
     if (!sourceConfig) {
       errors.push(`source ${source} configuration is required`);
       continue;
@@ -320,7 +327,7 @@ export function validateConfig(config: AgencyConfig): { valid: boolean; errors: 
     }
   }
   for (const source of Object.keys(config.sources)) {
-    if (!(source in DESIRE_SOURCE_WEIGHTS)) {
+    if (!Object.hasOwn(DESIRE_SOURCE_WEIGHTS, source)) {
       errors.push(`source ${source} is not supported`);
     }
   }
@@ -399,20 +406,72 @@ export async function isAgencyEnabled(username?: string): Promise<boolean> {
 }
 
 /**
- * Get the weight for a desire source.
+ * Verify that the target profile and active user context both satisfy owner RBAC.
+ * Fails closed for unauthenticated, guest, anonymous, or non-owner accounts.
  */
-export async function getSourceWeight(source: DesireSource, username?: string): Promise<number> {
-  const config = await loadConfig(username);
-  const sourceConfig = config.sources[source];
-  return sourceConfig?.enabled ? sourceConfig.weight : 0;
+export function assertAgencyOwner(username: string | undefined, action = 'Agency operation'): string {
+  const trimmed = typeof username === 'string' ? username.trim() : '';
+  if (!trimmed || trimmed === 'guest' || trimmed === 'anonymous') {
+    throw new Error(`${action} requires an authenticated owner user`);
+  }
+
+  const activeUser = getUserContext();
+  if (activeUser && activeUser.username && activeUser.username !== 'anonymous') {
+    if (activeUser.role !== 'owner') {
+      throw new Error(`${action} requires owner role`);
+    }
+    if (activeUser.username !== trimmed && activeUser.activeProfile !== trimmed) {
+      throw new Error(`${action} context does not own profile ${trimmed}`);
+    }
+  }
+
+  const registered = getUserByUsername(trimmed);
+  if (registered) {
+    if (registered.role !== 'owner') {
+      throw new Error(`${action} requires owner role`);
+    }
+    return registered.username;
+  }
+
+  // Isolated unit tests may execute against a synthetic profile name not present in persona/users.json,
+  // provided an explicit owner ALS context attests ownership of that exact profile.
+  if (activeUser && activeUser.role === 'owner' && (activeUser.username === trimmed || activeUser.activeProfile === trimmed)) {
+    return trimmed;
+  }
+
+  throw new Error(`${action} requires an authenticated owner user`);
 }
 
-/**
- * Check if a source is enabled.
- */
-export async function isSourceEnabled(source: DesireSource, username?: string): Promise<boolean> {
-  const config = await loadConfig(username);
-  return config.sources[source]?.enabled ?? false;
+function verifyAgencyOwnerForAutoApprove(username?: string): { ok: true } | { ok: false; reason: string } {
+  const activeUser = getUserContext();
+  if (activeUser && activeUser.username && activeUser.username !== 'anonymous' && activeUser.role !== 'owner') {
+    return { ok: false, reason: 'Auto-approval requires owner role' };
+  }
+
+  const effectiveUsername = (typeof username === 'string' ? username.trim() : '')
+    || (activeUser?.username && activeUser.username !== 'anonymous' ? activeUser.username : '');
+  if (!effectiveUsername || effectiveUsername === 'guest' || effectiveUsername === 'anonymous') {
+    return { ok: false, reason: 'Auto-approval requires an authenticated owner user' };
+  }
+  if (activeUser && activeUser.username && activeUser.username !== 'anonymous'
+    && activeUser.username !== effectiveUsername && activeUser.activeProfile !== effectiveUsername) {
+    return { ok: false, reason: `Auto-approval context does not own profile ${effectiveUsername}` };
+  }
+
+  const registered = getUserByUsername(effectiveUsername);
+  if (registered) {
+    if (registered.role !== 'owner') {
+      return { ok: false, reason: 'Auto-approval requires owner role' };
+    }
+    return { ok: true };
+  }
+
+  if (activeUser && activeUser.role === 'owner'
+    && (activeUser.username === effectiveUsername || activeUser.activeProfile === effectiveUsername)) {
+    return { ok: true };
+  }
+
+  return { ok: false, reason: 'Auto-approval requires an authenticated owner user' };
 }
 
 /**
@@ -452,8 +511,14 @@ export function resolveAutoApprovalTrustRequirement(
   strength: number,
   desire?: Desire,
 ): { requiredTrust: string; reduction: number; reason: string } {
-  const configuredOrder = TRUST_LEVEL_ORDER[config.riskPolicy.autoApproveTrustLevel] ?? 3;
-  const desireOrder = desire ? (TRUST_LEVEL_ORDER[desire.requiredTrustLevel] ?? 0) : 0;
+  const configuredOrder = Object.hasOwn(TRUST_LEVEL_ORDER, config.riskPolicy.autoApproveTrustLevel)
+    ? TRUST_LEVEL_ORDER[config.riskPolicy.autoApproveTrustLevel]
+    : 3;
+  const desireOrder = desire
+    && typeof desire.requiredTrustLevel === 'string'
+    && Object.hasOwn(TRUST_LEVEL_ORDER, desire.requiredTrustLevel)
+    ? TRUST_LEVEL_ORDER[desire.requiredTrustLevel]
+    : 0;
   const baseOrder = Math.max(configuredOrder, desireOrder);
   const maturity = desire ? calculateEffectiveTrustLevel(desire) : undefined;
   const strengthReduction = strength >= 0.98 ? 2 : strength >= 0.95 ? 1 : 0;
@@ -464,7 +529,9 @@ export function resolveAutoApprovalTrustRequirement(
     ...(strengthReduction ? [`very strong desire (${strength.toFixed(2)}) reduced trust by ${strengthReduction}`] : []),
   ];
   return {
-    requiredTrust: TRUST_LEVEL_NAMES[requiredOrder] || config.riskPolicy.autoApproveTrustLevel,
+    requiredTrust: Object.hasOwn(TRUST_LEVEL_NAMES, requiredOrder)
+      ? TRUST_LEVEL_NAMES[requiredOrder]
+      : config.riskPolicy.autoApproveTrustLevel,
     reduction,
     reason: reasons.join('; ') || 'No trust reduction',
   };
@@ -515,13 +582,15 @@ const DEFAULT_TRUST_DEGRADATION: TrustDegradationConfig = {
  * @param config - Optional custom degradation config
  * @returns The effective (potentially lower) trust level required
  */
-export function calculateEffectiveTrustLevel(
+function calculateEffectiveTrustLevel(
   desire: Desire,
   config: TrustDegradationConfig = DEFAULT_TRUST_DEGRADATION
 ): { effectiveLevel: string; reduction: number; reason: string } {
   const baseLevel = desire.requiredTrustLevel || 'supervised_auto';
-  const baseLevelOrder = TRUST_LEVEL_ORDER[baseLevel] ?? 2;
-  const minLevelOrder = TRUST_LEVEL_ORDER[config.minimumTrustLevel] ?? 1;
+  const baseLevelOrder = Object.hasOwn(TRUST_LEVEL_ORDER, baseLevel) ? TRUST_LEVEL_ORDER[baseLevel] : 2;
+  const minLevelOrder = Object.hasOwn(TRUST_LEVEL_ORDER, config.minimumTrustLevel)
+    ? TRUST_LEVEL_ORDER[config.minimumTrustLevel]
+    : 1;
 
   // Get metrics (with safe defaults)
   const metrics: DesireMetrics = desire.metrics || {
@@ -597,14 +666,21 @@ export async function canAutoApprove(
 ): Promise<{ autoApprove: boolean; reason: string; trustDegradation?: { effectiveLevel: string; reduction: number; degradationReason: string } }> {
   const config = await loadConfig(username);
 
-  if (config.mode === 'yolo') {
-    return { autoApprove: true, reason: 'Agency YOLO mode bypasses user approval after plan review' };
-  }
   if (config.mode === 'off') {
     return { autoApprove: false, reason: 'Agency is off' };
   }
   if (config.mode === 'supervised') {
     return { autoApprove: false, reason: 'Agency supervised mode requires owner approval' };
+  }
+
+  // Non-owners can never auto-approve under any Agency mode or bypass setting.
+  const ownerCheck = verifyAgencyOwnerForAutoApprove(username);
+  if (!ownerCheck.ok) {
+    return { autoApprove: false, reason: ownerCheck.reason };
+  }
+
+  if (config.mode === 'yolo') {
+    return { autoApprove: true, reason: 'Agency YOLO mode bypasses user approval after plan review' };
   }
 
   // Check review bypass setting
@@ -647,7 +723,9 @@ export async function canAutoApprove(
     suggest: 0.98,
   };
 
-  const effectiveThreshold = trustStrengthThresholds[trustLevel];
+  const effectiveThreshold = Object.hasOwn(trustStrengthThresholds, trustLevel)
+    ? trustStrengthThresholds[trustLevel]
+    : undefined;
 
   // If trust level doesn't allow auto-approve at all (suggest, observe)
   if (effectiveThreshold === undefined) {
@@ -705,11 +783,4 @@ export async function isRiskBlocked(risk: string, username?: string): Promise<bo
   const config = await loadConfig(username);
   if (config.mode === 'yolo') return false;
   return config.riskPolicy.blockRisk.includes(risk as typeof config.riskPolicy.blockRisk[number]);
-}
-
-/**
- * Get the path to the system config file.
- */
-export function getSystemConfigPath(): string {
-  return SYSTEM_CONFIG_PATH;
 }

@@ -5,6 +5,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { compile } from 'svelte/compiler'
+import { readJsonSafe } from '../lib/client/api-config.js'
 
 const source = readFileSync(new URL('./EnvironmentTrainingMemory.svelte', import.meta.url), 'utf8')
 const scriptText = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1]
@@ -21,7 +22,7 @@ function fixture(respond: (call: Call) => Promise<Response> | Response) {
   const calls: Call[] = []
   let mount!: () => void
   let destroy: () => void = () => {}
-  const context = vm.createContext({ AbortController, onMount: (callback: () => void) => { mount = callback },
+  const context = vm.createContext({ AbortController, readJsonSafe, onMount: (callback: () => void) => { mount = callback },
     onDestroy: (callback: () => void) => { destroy = callback },
     apiFetch: (url: string, options?: RequestInit) => { const call = { url, options }; calls.push(call); return respond(call) },
   })
@@ -42,7 +43,7 @@ function renderState(values: Record<string, unknown>): string {
   const code = ts.transpileModule(compile(component, { filename: 'EnvironmentTrainingMemory.svelte', generate: 'server' }).js.code,
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
   const context = vm.createContext({ exports: {}, AbortController, require: (id: string) => id === 'svelte' ? { onMount() {}, onDestroy() {} }
-    : id === '../lib/client/api-config' ? { apiFetch() { assert.fail('rendering must not request or review data') } } : componentRequire(id) })
+    : id === '../lib/client/api-config' ? { apiFetch() { assert.fail('rendering must not request or review data') }, readJsonSafe } : componentRequire(id) })
   vm.runInContext(code, context)
   return componentRequire('svelte/server').render(context.exports.default).body
 }
@@ -182,4 +183,42 @@ test('read and write failures remain visible without asserting that no records e
   assert.equal(f.snapshot('reason'), 'Keep this draft')
   assert.equal(f.snapshot('saving'), false)
   assert.equal(f.calls.length, 2)
+})
+
+test('detail read omits ignored bank query param, submitReview blocks re-entrancy, handles non-JSON errors and avoids post-destroy state mutations', async () => {
+  let finishPost!: (response: Response) => void
+  const f = fixture(call => call.options?.method === 'POST'
+    ? new Promise(resolve => { finishPost = resolve })
+    : json(detail('a')))
+  await f.run(`select(${JSON.stringify(item('a'))})`)
+  assert.equal(f.calls[0].url, '/api/environment-training?id=a', 'GET detail request must omit ignored bank query param')
+
+  f.run("reason = 'Valid decision'")
+  const first = f.run('submitReview()')
+  const second = f.run('submitReview()')
+  assert.equal(f.calls.filter(call => call.options?.method === 'POST').length, 1, 're-entrant submitReview must be blocked while saving')
+  finishPost(new Response('<html>502 Bad Gateway</html>', { status: 502 }))
+  await Promise.all([first, second])
+  assert.match(f.snapshot('error'), /HTTP 502/)
+  assert.equal(f.snapshot('saving'), false)
+
+  // Post-destroy failure must not mutate destroyed component state.
+  let rejectPost!: (err: Error) => void
+  const destroyed = fixture(call => call.options?.method === 'POST'
+    ? new Promise((_resolve, reject) => { rejectPost = reject })
+    : json(detail('a')))
+  await destroyed.run(`select(${JSON.stringify(item('a'))})`)
+  destroyed.run("reason = 'Before unmount'")
+  const pending = destroyed.run('submitReview()')
+  assert.equal(destroyed.snapshot('saving'), true)
+  destroyed.destroy()
+  rejectPost(new Error('Late network failure'))
+  await pending
+  assert.equal(destroyed.snapshot('error'), '', 'catch must not mutate error after destroy')
+  assert.equal(destroyed.snapshot('saving'), true, 'finally must not mutate saving after destroy')
+
+  // Non-JSON HTML error on list read surfaces HTTP status cleanly.
+  const htmlErr = fixture(() => new Response('<html>503</html>', { status: 503 }))
+  await htmlErr.run('load()')
+  assert.equal(htmlErr.snapshot('error'), 'HTTP 503')
 })

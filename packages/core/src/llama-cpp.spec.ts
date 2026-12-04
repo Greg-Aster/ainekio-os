@@ -396,6 +396,9 @@ test('saved role assignments survive unrelated deployment backend settings', asy
 test('role-selected llama.cpp deployment preserves model, endpoint and request adapters', async () => {
   const selected = 'specialist'
   respond = async (url, init) => {
+    if (String(url).includes('/lora-adapters')) {
+      return Response.json([{ id: 1, path: '/models/specialist.gguf', scale: 0 }])
+    }
     assert.equal(String(url), `${endpoints[1]}/v1/chat/completions`)
     const body = JSON.parse(String(init?.body))
     assert.equal(body.model, selected)
@@ -404,7 +407,7 @@ test('role-selected llama.cpp deployment preserves model, endpoint and request a
   }
   const result = await callProvider('llama-cpp', messages, {
     model: selected, endpoint: endpoints[1],
-    modelCapabilities: ['text'], lora: [{ id: 1, scale: 0.8 }],
+    modelCapabilities: ['text'], lora: [{ path: '/models/specialist.gguf', scale: 0.8 }],
   })
   assert.equal(result.model, selected)
 })
@@ -453,14 +456,21 @@ test('saved specialist role changes reach the newly assigned endpoint and adapte
   const registry = JSON.parse(fs.readFileSync(file, 'utf8'))
   for (const [index, name] of ['intent-v1', 'intent-v2'].entries()) {
     registry.models[name] = { provider: 'llama-cpp', model: name, roles: ['orchestrator'], capabilities: ['text'],
-      options: { endpoint: endpoints[index + 1], lora: [{ id: index, scale: 0.8 }] } }
+      options: { endpoint: endpoints[index + 1], lora: [{ path: `/models/${name}.gguf`, scale: 0.8 }] } }
   }
   fs.writeFileSync(file, JSON.stringify(registry))
   const dispatched: any[] = []
   respond = async (url, init) => {
-    assert(String(url).endsWith('/v1/chat/completions'))
+    const target = String(url)
+    if (target.includes('/lora-adapters')) {
+      return Response.json([
+        { id: 0, path: '/models/intent-v1.gguf', scale: 0 },
+        { id: 1, path: '/models/intent-v2.gguf', scale: 0 },
+      ])
+    }
+    assert(target.endsWith('/v1/chat/completions'))
     const body = JSON.parse(String(init?.body))
-    dispatched.push({ url: String(url), model: body.model, lora: body.lora })
+    dispatched.push({ url: target, model: body.model, lora: body.lora })
     return Response.json({ ...success, model: body.model })
   }
   for (const name of ['intent-v1', 'intent-v2']) {

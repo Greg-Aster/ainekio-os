@@ -102,8 +102,8 @@ export class ModeController extends EventEmitter {
   async applyConfiguredMode(username?: string): Promise<AutonomyMode> {
     const config = loadConfig();
     const mode = config.autonomyMode;
-    if (mode === 'semi') {
-      saveConfig({ ...config, autonomyMode: 'semi', modeUpdatedAt: new Date().toISOString() });
+    if (mode === 'semi' || mode === 'full') {
+      saveConfig({ ...config, autonomyMode: mode, modeUpdatedAt: new Date().toISOString() });
     }
     await this.applyMode(mode, username || readLastActiveUsername() || 'system', false);
     return mode;
@@ -222,14 +222,6 @@ export class ModeController extends EventEmitter {
     }
   }
 
-  async start(username = 'system'): Promise<void> {
-    await this.setMode('full', username);
-  }
-
-  async stop(username = 'system'): Promise<void> {
-    await this.setMode('reactive', username);
-  }
-
   async emergencyStop(username = 'system', options?: { detach?: boolean }): Promise<void> {
     const manager = getQueueManager();
     for (const task of manager.getAllTasks()) {
@@ -275,10 +267,6 @@ export class ModeController extends EventEmitter {
           : `${mode} autonomy is selected, but Active Operator has not published an active runtime for that mode`
         : undefined,
     };
-  }
-
-  async reset(username = 'system'): Promise<void> {
-    await this.setMode('reactive', username);
   }
 }
 

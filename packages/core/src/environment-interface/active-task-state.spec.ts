@@ -16,7 +16,6 @@ setAuditEnabled(false)
 await import('../index.js')
 const { recordEnvironmentObservation, subscribeEnvironmentActions, setEnvironmentBridgeEnabled } = await import('./store.js')
 const { environmentActiveTaskStepNode: step, environmentActiveTaskWaitNode: wait } = await import('../nodes/environment/active-task.node.js')
-const { executionContextNode } = await import('../nodes/utility/execution-context.node.js')
 after(() => fs.rmSync(root, { recursive: true, force: true }))
 
 const decision = { outcome: 'act', objective: 'Find the red cup', completionCriteria: 'Identify the red cup in a fresh image',
@@ -240,53 +239,6 @@ test('a failed program preserves the selected goal decision without manufacturin
   assert.equal(f.task().feedback.type, 'rejected')
   assert.deepEqual(await f.advance(result), result)
   assert.equal(f.dispatches.length, 0, 'A retained goal does not dispatch another program on re-entry')
-})
-
-test('Goal Review eligibility stays false unless explicit autonomy/review context is supplied', async () => {
-  const f = fixture()
-  const graphExecution = (f.context as any).graphExecution
-  Object.assign(graphExecution, { events: () => [], activeExecutions: () => [] })
-  const read = (ctx: Record<string, unknown> = {}) => executionContextNode.execute({}, { ...(f.context as any), ...ctx }, {})
-  const base = { actionId: 'motion', decision: { ...decision, outcome: 'continue' },
-    feedback: { actionId: 'motion', type: 'completed', message: 'done' } }
-  for (const basis of ['visual_observation', 'environment_state', 'action_result']) {
-    for (const type of ['completed', 'failed', 'rejected', 'expired', 'cancelled']) {
-      graphExecution.recordTask({ ...base, decision: { ...base.decision, requiredCompletionBasis: basis }, feedback: { ...base.feedback, type } })
-      assert.equal((await read({ autonomy: true })).needsGoalReview, true, `${basis}: ${type}`)
-    }
-  }
-  for (const task of [
-    { ...base, decision: { ...base.decision, requiredCompletionBasis: 'user_input', outcome: 'request_user' } },
-    { ...base, decision: { ...base.decision, objectiveComplete: true, outcome: 'complete' } },
-    { ...base, desireId: 'agency-owned' },
-  ]) {
-    graphExecution.recordTask(task)
-    assert.equal((await read({ autonomy: true })).needsGoalReview, false, JSON.stringify(task))
-  }
-})
-
-test('unfinished goals retain hasActiveTask and awaitContext for explicit waiting/request_user outcomes', async () => {
-  const f = fixture()
-  const execution = (f.context as any).graphExecution
-  Object.assign(execution, { events: () => [], activeExecutions: () => [] })
-  for (const outcome of ['wait', 'request_user']) {
-    execution.recordTask({ objective: 'Find the target', decision: { ...decision,
-      outcome, requiredCompletionBasis: 'user_input', continuationPolicy: 'none' },
-      actionId: '', feedback: null })
-    const result = await executionContextNode.execute({}, f.context, {})
-    assert.equal(result.hasActiveTask, true)
-    assert.equal(result.needsGoalReview, false)
-    assert.equal(result.awaitContext, true, `${outcome}: awaiting user input survives`)
-  }
-  for (const task of [null,
-    ...['complete', 'cancel', 'abandon', 'failed'].map(outcome => ({ decision: { ...decision, outcome } })),
-    { desireId: 'agency-owned', decision: { ...decision, outcome: 'continue' } },
-  ]) {
-    execution.recordTask(task)
-    const result = await executionContextNode.execute({}, f.context, {})
-    assert.equal(result.awaitContext, false, 'Do not continue terminal, absent, or Agency-owned goals')
-    assert.equal(result.needsGoalReview, false)
-  }
 })
 
 test('cancelled task state cannot consume late results or dispatch more work', async () => {
@@ -685,21 +637,8 @@ test('user_steering during active task never dispatches retired environment.inte
   }
 })
 
-test('an applied proposal retains its turn attribution while newer input remains queued for the active owner', async () => {
-  const { executionEventWaitNode } = await import('../nodes/utility/execution-event-wait.node.js')
-  const queue = [{ kind: 'user_steering', payload: { userMessage: 'New instruction', ttsGeneration: 2 } }]
-  const supplied = { userMessage: 'Interpreted instruction', ttsGeneration: 1, environmentInterpretation: { revision: 1 } }
-  const result = await executionEventWaitNode.execute({ receivedInput: supplied }, {
-    _graphExecutorIteration: 1, graphExecution: { pendingEvents: () => queue, waitForEvent: () => queue.shift() },
-  } as never, { drain: true, userGraph: 'environment' })
-  assert.equal(result.invocation.context.userMessage, supplied.userMessage)
-  assert.equal(result.invocation.context.ttsGeneration, 1)
-  assert.equal(queue.length, 1)
-})
-
-test('routing combined input to another execution preserves every turn and the existing active owner', async () => {
+test('routing combined input to another execution preserves the existing active owner', async () => {
   const { environmentActionParserNode } = await import('../nodes/environment/action-parser.node.js')
-  const { executionEventOutNode } = await import('../nodes/utility/execution-event-out.node.js')
   const f = fixture()
   const continuation = { program, decision, state: f.state }
   const selection = await environmentActionParserNode.execute({
@@ -708,13 +647,7 @@ test('routing combined input to another execution preserves every turn and the e
   }, { ...(f.context as any), activeTaskContinuation: continuation, environmentInterpretation: { executionId: 'execution' } }, {})
   assert.deepEqual(selection.program, program)
   assert.equal(selection.continueHere, true)
-  const turns = [{ userMessage: 'Answer this.', ttsGeneration: 1 }, { userMessage: 'And slow down.', ttsGeneration: 2 }]
-  await executionEventOutNode.execute({ selection: selection.executionSelection },
-    { ...(f.context as any), pendingInstructionTurns: turns }, {})
-  const events = f.dispatches.filter(dispatch => dispatch.kind === 'execution_event')
-  assert.deepEqual(events.map(event => event.payload.context.userMessage), turns.map(turn => turn.userMessage))
-  assert.deepEqual(events.map(event => event.payload.context.ttsGeneration), [1, 2])
-  assert.ok(events.every(event => event.payload.executionId === 'other'))
+  assert.equal((selection.executionSelection as any)?.executionId, 'other')
   assert.equal(f.state.motionId, 'motion')
 })
 
@@ -1284,34 +1217,6 @@ test('selected-track steering follows that instance across reordered same-class 
 })
 
 
-test('acquisition continuation preserves instruction admission and consumes no synthetic user event', async () => {
-  const { executionEventWaitNode } = await import('../nodes/utility/execution-event-wait.node.js')
-  const entry = { role: 'user', content: 'Find my keys', timestamp: 123, meta: { idempotencyKey: 'original-turn' } }
-  const workResult = { environmentTaskEvidence: { kind: 'vision_acquisition', frameId: visionFrame.id },
-    activeTaskContinuation: { program: { steps: [{ kind: 'vision', operation: 'acquire', target: 'my keys' }] }, state: { stepIndex: 1 } } }
-  const context = { _graphExecutorIteration: 1, userMessage: entry.content,
-    graphExecution: { pendingEvents: () => [], waitForEvent: () => { throw new Error('No new user event exists') } } }
-  const inputs = { workResult, instructionEntry: entry }
-  const result = await executionEventWaitNode.execute(inputs, context as any, { drain: true, resultGraph: 'environment' })
-  assert.equal(result.invocation.graph, 'environment')
-  assert.equal(result.invocation.context.userMessageEntry, entry)
-  assert.deepEqual(result.invocation.context.environmentTaskEvidence, workResult.environmentTaskEvidence)
-  assert.deepEqual(result.invocation.context.executionEvents, [])
-  assert.equal(result.invocation.context.userMessage, undefined, 'The child inherits the original request, not a fabricated new message')
-  const later = await executionEventWaitNode.execute(inputs, { ...context, _graphExecutorIteration: 2 } as any, { drain: true })
-  assert.equal(later.invocation, null, 'A later event-tail pass cannot replay the acquisition handoff')
-  const autonomous = await executionEventWaitNode.execute(inputs, context as any, { drain: true, resultGraph: 'environment' })
-  assert.equal(autonomous.invocation.graph, 'environment')
-  const pending = [{ kind: 'user_steering', payload: { userMessage: 'Release the target', userMessageEntry: { ...entry, content: 'Release the target' } } }]
-  const correction = await executionEventWaitNode.execute(inputs, { ...context,
-    graphExecution: { pendingEvents: () => pending, waitForEvent: () => pending.shift() } } as any,
-    { drain: true, userGraph: 'environment', resultGraph: 'environment' })
-  assert.equal(correction.invocation.graph, 'environment')
-  assert.equal(correction.invocation.context.userMessage, 'Release the target')
-  assert.deepEqual(correction.invocation.context.environmentTaskEvidence, workResult.environmentTaskEvidence)
-})
-
-
 test('ended-session evidence releases a continuous task without completing its objective or running its next step', async () => {
   const f = fixture({ steps: [...program.steps, { kind: 'action', action: { type: 'requestMotion', description: 'wave' } }] })
   let state = await f.receive(f.state, 'motion', 'outcome_unknown')
@@ -1328,10 +1233,6 @@ test('ended-session evidence releases a continuous task without completing its o
   assert.equal(f.task().feedback.executionEnded, true)
   assert.equal(finished.stepIndex, 0)
   assert.equal(f.dispatches.slice(before).some(item => item.payload.type === 'environment_command'), false)
-  const graphExecution = (f.context as any).graphExecution
-  Object.assign(graphExecution, { events: () => [], activeExecutions: () => [] })
-  assert.equal((await executionContextNode.execute({}, { ...(f.context as any), autonomy: true }, {})).needsGoalReview, true,
-    'The existing reviewer receives the unresolved objective once execution has ended')
 })
 
 for (const operation of ['acquire', 'select'] as const) {

@@ -49,10 +49,12 @@
   let longPressTimer: ReturnType<typeof setTimeout> | null = null;
 
   function handleKeyPress(e: KeyboardEvent) {
+    if (readOnly) return;
     dispatch('keypress', { event: e });
   }
 
   function handleSend() {
+    if (readOnly) return;
     dispatch('send');
   }
 
@@ -61,6 +63,7 @@
   }
 
   function handleMicClick() {
+    if (readOnly) return;
     // If TTS is playing, tap to interrupt and start listening (tap-to-interrupt feature)
     if (ttsIsPlaying) {
       dispatch('ttsStopAndListen');
@@ -72,6 +75,7 @@
 
   function handleMicContextMenu(e: MouseEvent) {
     e.preventDefault();
+    if (readOnly) return;
     dispatch('micContextMenu');
   }
 
@@ -84,6 +88,7 @@
     // Prevent browser's default long-press behavior (context menu, text selection, etc.)
     e.preventDefault();
     cancelMicTouch();
+    if (readOnly) return;
     // Store initial touch position for movement threshold
     if (e.touches.length > 0) {
       touchStartX = e.touches[0].clientX;
@@ -91,6 +96,7 @@
     }
     longPressTimer = setTimeout(() => {
       longPressTimer = null;
+      if (readOnly) return;
       // Vibrate on mobile if supported (haptic feedback)
       if (navigator.vibrate) {
         navigator.vibrate(50);
@@ -100,6 +106,11 @@
   }
 
   function handleMicTouchEnd(e: TouchEvent) {
+    if (readOnly) {
+      cancelMicTouch();
+      e.preventDefault();
+      return;
+    }
     if (longPressTimer) {
       cancelMicTouch();
       handleMicClick();
@@ -107,6 +118,8 @@
     // Always prevent since we're handling everything in touch events
     e.preventDefault();
   }
+
+  $: if (readOnly) cancelMicTouch();
 
   function handleMicTouchMove(e: TouchEvent) {
     // Cancel long press only if user moves finger significantly

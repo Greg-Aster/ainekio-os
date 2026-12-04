@@ -196,14 +196,14 @@ test('shared graph accepts a new human turn with triage and without inheriting a
   assert.deepEqual(await simulate({ action: true, response: true, human: true }), ['triage', 'reasoning-0', 'reasoning-1', 'tts', 'deliver-reply', 'status-out'])
 })
 
-test('Active Operator graph runs single-LLM activation assessment, dispatches selected work, logs inner dialogue, and speaks thinking aloud', async () => {
+test('Active Operator graph runs zero-LLM Salience Governor assessment, dispatches selected work, logs inner dialogue, and speaks thinking aloud', async () => {
   const controller = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/robot-autonomy-controller-mode.json', import.meta.url), 'utf8'))
-  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'model_router').length, 1,
-    'Active Operator must run one LLM activation assessment')
+  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'model_router').length, 0,
+    'Active Operator controller must run zero selector LLMs')
   assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'orchestrator_llm').length, 0,
     'Active Operator must omit legacy 0.8B pre-router bloat')
   assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'workflow_call').length, 0)
-  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'robot_autonomy_controller_parser').length, 1)
+  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'salience_governor').length, 1)
   assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'active_operator_dispatch').length, 1)
 
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
@@ -211,7 +211,8 @@ test('Active Operator graph runs single-LLM activation assessment, dispatches se
   fs.writeFileSync(path.join(root, 'brain/agents/reflector/cli.ts'), 'export {}\n')
   fs.mkdirSync(path.join(root, 'logs/run/queue'), { recursive: true })
   fs.writeFileSync(path.join(root, 'logs/run/queue/service-token'), 'fixture-service-token\n', { mode: 0o600 })
-  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'semi' }))
+  const { saveActiveOperatorConfig } = await import('../../active-operator/index.js')
+  saveActiveOperatorConfig({ autonomyMode: 'semi', semiAssessmentMinutes: 5 })
   fs.copyFileSync(new URL('../../../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
   const { withUserContext } = await import('../../context.js')
   const { runDurableGraph } = await import('../../durable-execution/runtime.js')
@@ -235,23 +236,6 @@ test('Active Operator graph runs single-LLM activation assessment, dispatches se
     environment_bridge_input: async () => ({ observation, sessionId: observation.sessionId, isTriggeringObservation: false, bridgeSummary: null }),
     active_desires: async () => { order.push('desires'); return { desires: [{ id: 'd-1', title: 'Explore bookshelf', status: 'active' }] } },
     conversation_history: async (_inputs, _context, props) => ({ mode: props?.mode ?? 'conversation', history: [] }),
-    model_router: async (inputs, _context, props) => {
-      assert.equal(props?.role, 'autonomy')
-      assert.equal(props?.format, 'json')
-      assert.equal(props?.enableThinking, false)
-      assert.equal(inputs.enableThinking, false, 'Semi-Auto assessment must invoke llm with enableThinking === false')
-      order.push('assess-llm')
-      return {
-        response: JSON.stringify({
-          updates: [{
-            operationId: 'reflector',
-            delta: 100,
-            reason: 'Quiet moment fits companion reflection.',
-            instruction: 'Reflect warmly on recent experiences.',
-          }],
-        }),
-      }
-    },
     inner_dialogue_buffer: async inputs => {
       order.push('inner-buffer')
       const entry = inputs.entries?.[0]
@@ -286,19 +270,27 @@ test('Active Operator graph runs single-LLM activation assessment, dispatches se
           cognitiveMode: 'environment',
           environment: 'server',
           currentTime: timestamp,
-          robotOperatorContext: { robotObserver },
+          robotOperatorContext: {
+            robotObserver,
+            salienceProposal: {
+              semiDeltas: { reflector: 100 },
+              selectedOperationId: 'reflector',
+              reason: 'Quiet moment fits companion reflection.',
+              instruction: 'Reflect warmly on recent experiences.',
+            },
+          },
           requestId: 'assess-req-1',
         },
       })
       assert.equal(result.status, 'completed', result.error?.stack)
-      assert.ok(order.includes('assess-llm'))
       assert.ok(order.includes('inner-buffer'))
       assert.ok(order.includes('inner-saver'))
       assert.ok(order.includes('tts-thinking'))
       assert.equal(dispatched.length, 1)
       assert.equal(dispatched[0].input.agentId, 'reflector')
-      const assessment = result.nodes.get('parser')?.outputs?.assessment
-      assert.equal(assessment.updates[0].activation, 100)
+      const assessment = result.nodes.get('salience-governor')?.outputs?.assessment
+      const reflUpdate = assessment.updates.find((u: any) => u.operationId === 'reflector')
+      assert.equal(reflUpdate.activation, 100)
       assert.equal(assessment.levels.reflector.activation, 0, 'Triggered Semi operation resets to 0')
       assert.equal(savedEntries.length, 1)
       assert.equal(spokenInner.length, 1)
@@ -338,7 +330,8 @@ test('failed operator runtime remains visible and reports its cause', async () =
   writeRobotOperatorRuntimeState({ mode: 'full', lifecycle: 'failed', reason: 'Configured graph failed validation', children })
   assert.equal(readRobotOperatorRuntimeState()?.lifecycle, 'failed')
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
-  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'full' }))
+  const { saveActiveOperatorConfig } = await import('../../active-operator/index.js')
+  saveActiveOperatorConfig({ autonomyMode: 'full', semiAssessmentMinutes: 5 })
   fs.copyFileSync(new URL('../../../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
   const { ModeController } = await import('../../active-operator/mode-controller.js')
   const status = new ModeController().getStatus()
@@ -353,13 +346,15 @@ test('operator dashboard includes the controller and its correlated selected wor
     source: 'autonomy', createdAt: timestamp, input: {}, correlationId: 'cycle' }
   const child = { id: 'selected', handler: 'agent.reflector', state: 'failed', source: 'autonomy',
     createdAt: timestamp, input: {}, correlationId: 'cycle', error: { message: 'Selected work failed' } }
+  const controllerGraphDest = path.join(root, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json')
+  fs.mkdirSync(path.dirname(controllerGraphDest), { recursive: true })
+  fs.copyFileSync(new URL('../../../../../etc/cognitive-graphs/robot-autonomy-controller-mode.json', import.meta.url), controllerGraphDest)
   const current = mock.method(manager, 'getAllTasks', () => [])
   const history = mock.method(manager, 'getHistory', () => [controller, child] as any)
   try {
-    const { handleGetActiveOperatorStatus } = await import('../../api/handlers/active-operator.js')
-    const response = await handleGetActiveOperatorStatus()
-    assert.equal(response.status, 200)
-    const episodes = (response.data as any).robotOperator.episodes
+    const { readActiveOperatorStatus } = await import('../../api/handlers/active-operator.js')
+    const data = await readActiveOperatorStatus('fixture-owner', true)
+    const episodes = (data as any).robotOperator.episodes
     assert.equal(episodes.length, 1)
     assert.equal(episodes[0].child, 'robot-autonomy-controller')
     assert.equal(episodes[0].state, 'failed')
@@ -402,42 +397,8 @@ test('Goal Review graph is retired; terminal objective status is owned by embodi
   }
 })
 
-test('Save Visual Observation does not emit hidden inner-dialogue buffer dispatches', async () => {
-  const { saveVisualObservationNode } = await import('../environment/save-visual-observation.node.js')
-  const frame = { id: 'frame-auto-1', timestamp: '2026-10-08T18:05:00.000Z', source: 'robot-camera' }
-  const dispatches: any[] = []
-  const makeExec = () => ({
-    executionId: 'exec-auto-1',
-    occurrenceId: 'occ-auto-1',
-    recordFrames: () => {},
-    recordObservation: () => {},
-    task: () => null,
-    dispatch: (intent: any) => { dispatches.push(intent); return { effectId: 'eff-1', ...intent } },
-  })
-  await saveVisualObservationNode.execute({
-    visualObservation: { summary: 'A bright green bar beside the red drawer unit', frameIds: ['frame-auto-1'], uncertainties: [] },
-    frames: [frame],
-    observation,
-  }, {
-    username: 'fixture',
-    graphExecution: makeExec(),
-    robotOperatorContext: { robotObserver },
-  } as any)
-  assert.equal(dispatches.length, 0, 'Inner dialogue logging belongs to visible graph nodes, not save_visual_observation')
-
-  await saveVisualObservationNode.execute({
-    visualObservation: { summary: 'User requested look', frameIds: ['frame-auto-1'], uncertainties: [] },
-    frames: [frame],
-    observation,
-  }, {
-    username: 'fixture',
-    graphExecution: makeExec(),
-  } as any)
-  assert.equal(dispatches.length, 0)
-})
-
 test('input join preserves each source and producers replace inherited source-specific fields', async () => {
-  const { environmentEventRequestNode, bodyEventDecisionNode } = await import('../environment/body-event.node.js')
+  const { environmentEventRequestNode } = await import('../environment/body-event.node.js')
   const event = { kind: 'fixture-body-event', timestamp }
   const oldEvent = { instruction: 'An earlier event intention', reason: 'Earlier evidence', event }
   const inputs = { plannerDecision, robotObserver, memories: ['Preserved planner memory'],
@@ -454,32 +415,6 @@ test('input join preserves each source and producers replace inherited source-sp
   assert.deepEqual(human.memories, [])
   assert.deepEqual(human.responseMetadata, {})
   assert.equal(human.autonomy, false)
-  const eventRequest = await bodyEventDecisionNode.execute({ response: JSON.stringify({ decision: 'delegate',
-    instruction: 'Inspect this new event', reason: 'New event evidence' }) },
-    { environmentObservation: { ...observation, state: { bodyEvent: event } }, robotOperatorContext: inputs }, {})
-  assert.equal(Object.hasOwn(eventRequest.invocation.context, 'robotOperatorContext'), true)
-  assert.equal(eventRequest.invocation.context.robotOperatorContext, undefined)
-})
-
-test('body event decisions preserve null instructions only for no-action results', async () => {
-  const { bodyEventDecisionNode } = await import('../environment/body-event.node.js')
-  for (const instruction of ['', null]) {
-    const decision = { decision: 'none', instruction, reason: 'The supplied evidence does not require another response.' }
-    const result = await bodyEventDecisionNode.execute({ response: JSON.stringify(decision) }, {}, {})
-    assert.equal(result.delegate, false)
-    assert.equal(result.invocation, null)
-    assert.deepEqual(result.decision, decision, 'The parsed result is preserved without manufacturing an instruction')
-  }
-  for (const instruction of [null, '', '  ', undefined, 0, {}]) {
-    await assert.rejects(() => bodyEventDecisionNode.execute({ response: JSON.stringify({ decision: 'delegate',
-      instruction, reason: 'A response was selected.' }) }, {}, {}), /Event decision requires/)
-  }
-  for (const instruction of [undefined, 0, {}]) {
-    await assert.rejects(() => bodyEventDecisionNode.execute({ response: JSON.stringify({ decision: 'none',
-      instruction, reason: 'No response was selected.' }) }, {}, {}), /Event decision requires/)
-  }
-  await assert.rejects(() => bodyEventDecisionNode.execute({ response: JSON.stringify({ decision: 'none',
-    instruction: null, reason: null }) }, {}, {}), /Event decision requires/)
 })
 
 test('autonomy memory and inactivity ports are visible in the browser schema', async () => {
@@ -490,7 +425,7 @@ test('autonomy memory and inactivity ports are visible in the browser schema', a
 })
 
 test('supplied context avoids duplicate reads only for matching downstream selections', async () => {
-  const { environmentVisualReadNode, environmentImageInputNode } = await import('../environment/image-input.node.js')
+  const { environmentImageInputNode } = await import('../environment/image-input.node.js')
   const { environmentEventRequestNode } = await import('../environment/body-event.node.js')
   let reads = 0
   const context: any = { username: 'fixture', graphExecution: { dispatch: () => { reads++; return { effectId: 'next-read' } } } }
@@ -507,20 +442,17 @@ test('supplied context avoids duplicate reads only for matching downstream selec
   assert.deepEqual(joined.selectedContext, packet)
   const human = await environmentEventRequestNode.execute({ message: 'A new request.', plannerDecision, selectedContext: packet }, {}, {})
   assert.equal(human.selectedContext, null)
-  assert.deepEqual(await environmentVisualReadNode.execute({ sessionId: 'fixture-body', selectedContext: packet }, context, {}), { work: null })
   const image = await environmentImageInputNode.execute({ sessionId: 'fixture-body', selectedContext: packet, observationCurrent: false }, {})
   assert.equal(image.frames[0].id, frame.id)
   assert.equal(image.frames[0].timestamp, timestamp)
   assert.equal(reads, 0)
-  await environmentVisualReadNode.execute({ sessionId: 'other-body', selectedContext: packet }, context, {})
-  assert.equal(reads, 1)
   const router = nodeRegistry.get('memory_router')!
   const reused = await router.execute({ selectedContext: packet, orchestratorHints: { needsMemory: true, memoryQuery: 'retained account' } }, context, { dispatch: true, topK: 3 })
   assert.deepEqual(reused.memories, memories)
   assert.equal(reused.searchPerformed, false)
-  assert.equal(reads, 1)
+  assert.equal(reads, 0)
   await router.execute({ selectedContext: packet, orchestratorHints: { needsMemory: true, memoryQuery: 'a different account' } }, context, { dispatch: true, topK: 3 })
-  assert.equal(reads, 2)
+  assert.equal(reads, 1)
   const history = await nodeRegistry.get('conversation_history')!.execute({ selectedContext: packet }, context, { mode: 'conversation', limit: 8, includeInnerDialogue: false })
   assert.deepEqual(history.history, packet.sources.conversationHistory.value.history)
 })
@@ -597,7 +529,8 @@ test('Semi controller workflow ignores prior Full 88% assessment on mode entry, 
   fs.mkdirSync(path.join(root, 'logs/run/queue'), { recursive: true })
   fs.writeFileSync(path.join(root, 'logs/run/queue/service-token'), 'fixture-service-token\n', { mode: 0o600 })
   fs.copyFileSync(new URL('../../../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
-  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'full', semiAssessmentMinutes: 5 }))
+  const { saveActiveOperatorConfig, updateActiveOperatorConfig } = await import('../../active-operator/index.js')
+  saveActiveOperatorConfig({ autonomyMode: 'full', semiAssessmentMinutes: 5 })
 
   const { withUserContext } = await import('../../context.js')
   const { runDurableGraph } = await import('../../durable-execution/runtime.js')
@@ -605,7 +538,6 @@ test('Semi controller workflow ignores prior Full 88% assessment on mode entry, 
   const { getProfilePaths } = await import('../../path-builder.js')
   const { openExecutionStore } = await import('../../durable-execution/storage.js')
   const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js')
-  const { updateActiveOperatorConfig } = await import('../../active-operator/index.js')
 
   const owner = 'semi-full-carryover-fixture'
   fs.mkdirSync(getProfilePaths(owner).etc, { recursive: true })
@@ -688,16 +620,6 @@ test('Semi controller workflow ignores prior Full 88% assessment on mode entry, 
     environment_bridge_input: async () => ({ observation, sessionId: observation.sessionId, isTriggeringObservation: false, bridgeSummary: null }),
     active_desires: async () => ({ desires: [] }),
     conversation_history: async (_inputs, _context, props) => ({ mode: props?.mode ?? 'conversation', history: [] }),
-    model_router: async () => ({
-      response: JSON.stringify({
-        updates: [{
-          operationId: 'robot-autonomy-executor',
-          delta: cycleDelta,
-          reason: 'Gradual Semi curiosity build-up.',
-          instruction: 'Observe the room briefly.',
-        }],
-      }),
-    }),
     inner_dialogue_buffer: async inputs => ({
       saved: true,
       savedCount: Array.isArray(inputs.entries) ? inputs.entries.length : 0,
@@ -724,13 +646,21 @@ test('Semi controller workflow ignores prior Full 88% assessment on mode entry, 
           cognitiveMode: 'environment',
           environment: 'server',
           currentTime: new Date().toISOString(),
-          robotOperatorContext: { robotObserver },
+          robotOperatorContext: {
+            robotObserver,
+            salienceProposal: {
+              semiDeltas: { 'robot-autonomy-executor': cycleDelta },
+              reason: 'Gradual Semi curiosity build-up.',
+              instruction: 'Observe the room briefly.',
+            },
+          },
           requestId: 'semi-cycle-1',
         },
       })
       assert.equal(cycle1.status, 'completed', cycle1.error?.stack)
-      const assessment1 = cycle1.nodes.get('parser')?.outputs?.assessment
-      assert.equal(assessment1.updates[0].activation, 42, 'Semi cycle 1 must accumulate from 0%, ignoring prior Full 88%')
+      const assessment1 = cycle1.nodes.get('salience-governor')?.outputs?.assessment
+      const execUpdate1 = assessment1.updates.find((u: any) => u.operationId === 'robot-autonomy-executor')
+      assert.equal(execUpdate1.activation, 42, 'Semi cycle 1 must accumulate from 0%, ignoring prior Full 88%')
       assert.equal(assessment1.selected.length, 0)
       assert.equal(assessment1.levels['robot-autonomy-executor'].activation, 42)
       assert.equal(dispatched.length, 0)
@@ -745,13 +675,21 @@ test('Semi controller workflow ignores prior Full 88% assessment on mode entry, 
           cognitiveMode: 'environment',
           environment: 'server',
           currentTime: new Date().toISOString(),
-          robotOperatorContext: { robotObserver },
+          robotOperatorContext: {
+            robotObserver,
+            salienceProposal: {
+              semiDeltas: { 'robot-autonomy-executor': cycleDelta },
+              reason: 'Gradual Semi curiosity build-up.',
+              instruction: 'Observe the room briefly.',
+            },
+          },
           requestId: 'semi-cycle-2',
         },
       })
       assert.equal(cycle2.status, 'completed', cycle2.error?.stack)
-      const assessment2 = cycle2.nodes.get('parser')?.outputs?.assessment
-      assert.equal(assessment2.updates[0].activation, 100)
+      const assessment2 = cycle2.nodes.get('salience-governor')?.outputs?.assessment
+      const execUpdate2 = assessment2.updates.find((u: any) => u.operationId === 'robot-autonomy-executor')
+      assert.equal(execUpdate2.activation, 100)
       assert.equal(assessment2.selected.length, 1)
       assert.equal(assessment2.levels['robot-autonomy-executor'].activation, 0, 'Triggered Semi operation resets to 0% for the next cycle')
       assert.equal(dispatched.length, 1)
@@ -762,7 +700,7 @@ test('Semi controller workflow ignores prior Full 88% assessment on mode entry, 
   }
 })
 
-test('Active Operator controller invokes llm with enableThinking=false in Semi mode and enableThinking=true in Full mode', async () => {
+test('Active Operator Full Auto Salience Governor holds cleanly on continue and stay_available and dispatches only on propose_switch', async () => {
   const controller = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/robot-autonomy-controller-mode.json', import.meta.url), 'utf8'))
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
   fs.mkdirSync(path.join(root, 'logs/run/queue'), { recursive: true })
@@ -775,16 +713,17 @@ test('Active Operator controller invokes llm with enableThinking=false in Semi m
   const { getProfilePaths } = await import('../../path-builder.js')
   const { updateActiveOperatorConfig } = await import('../../active-operator/index.js')
 
-  const owner = 'selective-thinking-controller-fixture'
+  const owner = 'salience-full-gate-fixture'
   fs.mkdirSync(getProfilePaths(owner).etc, { recursive: true })
+  updateActiveOperatorConfig({ autonomyMode: 'full' })
 
-  const observedCalls: Array<{ mode: string; propEnableThinking: unknown; inputEnableThinking: unknown; effectiveEnableThinking: boolean }> = []
-  let activeMode: 'semi' | 'full' = 'semi'
+  const dispatched: any[] = []
   const previousFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {
     assert.match(String(url), /unified-queue|work-coordinator\/enqueue/)
     const body = JSON.parse(String(init?.body ?? '{}'))
-    return new Response(JSON.stringify({ task: { id: `sel-work-${observedCalls.length}`, ...body } }), {
+    dispatched.push(body)
+    return new Response(JSON.stringify({ task: { id: `full-work-${dispatched.length}`, ...body } }), {
       status: 200,
       headers: { 'content-type': 'application/json' },
     })
@@ -793,42 +732,6 @@ test('Active Operator controller invokes llm with enableThinking=false in Semi m
     environment_bridge_input: async () => ({ observation, sessionId: observation.sessionId, isTriggeringObservation: false, bridgeSummary: null }),
     active_desires: async () => ({ desires: [] }),
     conversation_history: async (_inputs, _context, props) => ({ mode: props?.mode ?? 'conversation', history: [] }),
-    model_router: async (inputs, _context, props) => {
-      const effective = typeof inputs.enableThinking === 'boolean'
-        ? inputs.enableThinking
-        : props?.enableThinking === true
-      observedCalls.push({
-        mode: activeMode,
-        propEnableThinking: props?.enableThinking,
-        inputEnableThinking: inputs.enableThinking,
-        effectiveEnableThinking: effective,
-      })
-      if (activeMode === 'semi') {
-        return {
-          response: JSON.stringify({
-            updates: [{
-              operationId: 'robot-autonomy-executor',
-              delta: 25,
-              reason: 'Gentle Semi curiosity check.',
-              instruction: 'Observe quietly.',
-            }],
-          }),
-        }
-      }
-      return {
-        response: JSON.stringify({
-          assessmentReason: 'Full Auto selects embodied exploration.',
-          memoryRequest: null,
-          updates: [{
-            operationId: 'robot-autonomy-executor',
-            activation: 85,
-            reason: 'Ready to explore the room.',
-            instruction: 'Look around the room and share what stands out.',
-            target: null,
-          }],
-        }),
-      }
-    },
     inner_dialogue_buffer: async inputs => ({
       saved: true,
       savedCount: Array.isArray(inputs.entries) ? inputs.entries.length : 0,
@@ -846,10 +749,8 @@ test('Active Operator controller invokes llm with enableThinking=false in Semi m
   }
   try {
     await withUserContext({ userId: owner, username: owner, role: 'owner' }, async () => {
-      for (const mode of ['semi', 'full'] as const) {
-        activeMode = mode
-        updateActiveOperatorConfig({ autonomyMode: mode })
-        const result = await runDurableGraph({
+      for (const holdAction of ['continue', 'stay_available'] as const) {
+        const holdRun = await runDurableGraph({
           graph: validateSvelteFlowGraph(controller),
           context: {
             username: owner,
@@ -857,17 +758,52 @@ test('Active Operator controller invokes llm with enableThinking=false in Semi m
             cognitiveMode: 'environment',
             environment: 'server',
             currentTime: new Date().toISOString(),
-            robotOperatorContext: { robotObserver },
-            requestId: `controller-thinking-${mode}`,
+            robotOperatorContext: {
+              robotObserver,
+              salienceProposal: {
+                policyId: 'salience_gru_v2',
+                action: holdAction,
+                continueScore: 80,
+                stayAvailableScore: 20,
+                selectedOperationId: null,
+                operationScores: { 'robot-autonomy-executor': 42 },
+                reason: `Holding on ${holdAction}`,
+              },
+            },
+            requestId: `controller-hold-${holdAction}`,
           },
         })
-        assert.equal(result.status, 'completed', result.error?.stack)
+        assert.equal(holdRun.status, 'completed', holdRun.error?.stack)
       }
+      assert.equal(dispatched.length, 0, 'continue and stay_available must never dispatch optional work')
+
+      const switchRun = await runDurableGraph({
+        graph: validateSvelteFlowGraph(controller),
+        context: {
+          username: owner,
+          userId: owner,
+          cognitiveMode: 'environment',
+          environment: 'server',
+          currentTime: new Date().toISOString(),
+          robotOperatorContext: {
+            robotObserver,
+            salienceProposal: {
+              policyId: 'salience_gru_v2',
+              action: 'propose_switch',
+              continueScore: 5,
+              stayAvailableScore: 15,
+              selectedOperationId: 'robot-autonomy-executor',
+              operationScores: { 'robot-autonomy-executor': 88 },
+              reason: 'Unexplored sector warrants calm room scan',
+            },
+          },
+          requestId: 'controller-propose-switch',
+        },
+      })
+      assert.equal(switchRun.status, 'completed', switchRun.error?.stack)
+      assert.equal(dispatched.length, 1)
+      assert.equal(dispatched[0].handler, 'environment.observation')
     })
-    assert.deepEqual(observedCalls, [
-      { mode: 'semi', propEnableThinking: false, inputEnableThinking: false, effectiveEnableThinking: false },
-      { mode: 'full', propEnableThinking: false, inputEnableThinking: true, effectiveEnableThinking: true },
-    ])
   } finally {
     globalThis.fetch = previousFetch
     for (const [id, execute] of originals) { nodeRegistry.get(id)!.execute = execute; nodeExecutors.set(id, execute) }

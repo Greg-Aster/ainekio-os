@@ -3,10 +3,8 @@
  * Provides live lifecycle status and controls
  */
 
-import fs, { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
-import { systemPaths } from './path-builder.js';
 import { getAgentCatalogSnapshot, type AgentCatalogSnapshot } from './agent-catalog.js';
+import { getLockOwnerPid } from './locks.js';
 import { getQueueManager } from './queue/unified-queue-manager.js';
 import { queryAuditLog } from './audit.js';
 import { readAgentWorkStats } from './queue/queue-persister.js';
@@ -16,6 +14,7 @@ import {
   defaultAgentCatalogEntry,
   DESCRIPTORS,
   ENVIRONMENT_BRIDGE_FIELDS,
+  hasRunnableAgentSource,
   readAgentMonitorConfig,
   SERVICE_LIFECYCLE_FIELDS,
   updateEnvironmentBridgeVariable,
@@ -25,7 +24,6 @@ import {
   getAgentFailures,
   isProcessRunning,
   readRegistry,
-  writeRegistry,
 } from './agent-monitor-registry.js';
 import {
   getEnvironmentActionSubscriberCount,
@@ -51,6 +49,7 @@ export {
   getAgentFailures,
   getRunningAgents,
   isAgentRunning,
+  pruneDeadAgents,
   recordAgentFailure,
   registerAgent,
   stopAgent,
@@ -73,8 +72,6 @@ export type {
   AgentVariableDescriptor,
   AgentVariableType,
 } from './agent-monitor-types.js';
-
-const LOG_PREFIX = '[agent-monitor]';
 
 function monitorCardForAgent(name: string, descriptor: AgentDescriptor, status?: AgentStatus): AgentMonitorCard {
   return {
@@ -115,10 +112,6 @@ function errorFromFailure(failure: AgentFailureEntry): AgentError {
     stderr: failure.stderr,
     stdout: failure.stdout,
   };
-}
-
-function variableValue(descriptor: AgentDescriptor, key: string): string | number | boolean | string[] | null | undefined {
-  return descriptor.variables.find(variable => variable.key === key)?.value;
 }
 
 function environmentBridgeReadiness(
@@ -241,13 +234,6 @@ function dataPanelForFailure(card: AgentMonitorCard, descriptor: AgentDescriptor
   };
 }
 
-function hasRunnableAgentSource(id: string): boolean {
-  const servicePath = path.join(systemPaths.brain, 'services', `${id}.ts`);
-  const modularCli = path.join(systemPaths.agents, id, 'cli.ts');
-  const modularIndex = path.join(systemPaths.agents, id, 'index.ts');
-  return [servicePath, modularCli, modularIndex].some(candidate => fs.existsSync(candidate));
-}
-
 function isTrackableAgent(id: string): boolean {
   return Boolean(DESCRIPTORS[id]) || hasRunnableAgentSource(id);
 }
@@ -309,10 +295,9 @@ export function getAgentStats(agentName: string) {
 }
 
 /**
- * Get current agent statuses
+ * Get current agent statuses (read-only; never mutates running.json)
  */
 export function getAgentStatuses(): AgentStatus[] {
-
   const registry = readRegistry();
   const availableAgents = [...new Set([
     ...Object.keys(DESCRIPTORS),
@@ -320,63 +305,57 @@ export function getAgentStatuses(): AgentStatus[] {
   ])];
   const statuses: AgentStatus[] = [];
 
-  // Clean up stale entries
-  const cleanRegistry: Record<string, { pid: number; startTime: string }> = {};
+  // Filter live entries in memory without mutating running.json on read
+  const liveRegistry: Record<string, { pid: number; startTime: string; procStartTime?: string }> = {};
   for (const [name, info] of Object.entries(registry)) {
-    if (isTrackableAgent(name) && isProcessRunning(info.pid)) {
-      cleanRegistry[name] = info;
+    if (isTrackableAgent(name) && isProcessRunning(info.pid, info.procStartTime)) {
+      liveRegistry[name] = info;
     }
   }
-  if (Object.keys(cleanRegistry).length !== Object.keys(registry).length) {
-    writeRegistry(cleanRegistry);
-  }
 
-  // Helper: fallback to lock files for services started outside registry
-  const readServiceLock = (name: string): { pid: number; startTime: string } | null => {
+  // Fallback to canonical lock owner for services started outside registry
+  const readServiceLockPid = (name: string): number | undefined => {
     const candidateLockNames = name.endsWith('-service')
       ? [`service-${name.replace(/-service$/, '')}`, `agent-${name}`]
       : [`agent-${name}`];
     for (const lockName of candidateLockNames) {
-      const lockPath = path.join(systemPaths.run, 'locks', `${lockName}.lock`);
-      if (!existsSync(lockPath)) continue;
       try {
-        const txt = readFileSync(lockPath, 'utf8');
-        const data = JSON.parse(txt || '{}');
-        if (data?.pid && isProcessRunning(data.pid)) {
-          return { pid: data.pid, startTime: data.startedAt || new Date().toISOString() };
-        }
-      } catch (error) {
-        console.warn(`${LOG_PREFIX} Failed to read service lock file:`, (error as Error).message);
+        const pid = getLockOwnerPid(lockName);
+        if (pid) return pid;
+      } catch {
+        // Ignore invalid lock names for non-standard identifiers.
       }
     }
-    return null;
+    return undefined;
   };
 
   // Build status for each available agent
   for (const name of availableAgents) {
-    let registryInfo = cleanRegistry[name];
-    // Fallback: if not in registry and is service, consult lock file
-    if (!registryInfo) {
-      const lockInfo = readServiceLock(name);
-      if (lockInfo) {
-        registryInfo = { pid: lockInfo.pid, startTime: lockInfo.startTime };
-      }
-    }
+    let registryInfo = Object.hasOwn(liveRegistry, name) ? liveRegistry[name] : undefined;
     let status: AgentStatus['status'] = 'stopped';
     let uptime: number | undefined;
+    let pid = registryInfo?.pid;
+    const startedAt = registryInfo?.startTime;
 
-    if (registryInfo && isProcessRunning(registryInfo.pid)) {
+    if (registryInfo && isProcessRunning(registryInfo.pid, registryInfo.procStartTime)) {
       status = 'running';
-      const startTime = new Date(registryInfo.startTime).getTime();
-      uptime = Math.floor((Date.now() - startTime) / 1000);
-
+      const parsedStart = Date.parse(registryInfo.startTime);
+      if (Number.isFinite(parsedStart)) {
+        uptime = Math.max(0, Math.floor((Date.now() - parsedStart) / 1000));
+      }
+    } else if (!registryInfo) {
+      const lockPid = readServiceLockPid(name);
+      if (lockPid) {
+        pid = lockPid;
+        status = 'running';
+      }
     }
 
     statuses.push({
       name,
-      pid: registryInfo?.pid,
+      pid,
       status,
-      startedAt: registryInfo?.startTime,
+      startedAt,
       uptime,
       errors: [],
     });
@@ -476,6 +455,16 @@ function coerceAgentVariable(value: unknown, descriptor: AgentVariableDescriptor
   if (descriptor.type === 'toggle') {
     return Boolean(value);
   }
+  if (descriptor.type === 'select') {
+    if (typeof value !== 'string') {
+      throw new Error(`${descriptor.label} must be one of: ${(descriptor.options ?? []).join(', ')}`);
+    }
+    const text = value.trim();
+    if (descriptor.options && !descriptor.options.includes(text)) {
+      throw new Error(`${descriptor.label} must be one of: ${descriptor.options.join(', ')}`);
+    }
+    return text;
+  }
   if (descriptor.type === 'port') {
     if (
       typeof value === 'boolean'
@@ -492,9 +481,18 @@ function coerceAgentVariable(value: unknown, descriptor: AgentVariableDescriptor
     return parsed;
   }
   if (descriptor.type === 'number') {
+    if (
+      typeof value === 'boolean'
+      || value === null
+      || value === undefined
+      || (typeof value === 'string' && value.trim() === '')
+      || (typeof value !== 'number' && typeof value !== 'string')
+    ) {
+      throw new Error(`${descriptor.label} must be a non-negative number`);
+    }
     const parsed = typeof value === 'number' ? value : Number(value);
-    if (!Number.isFinite(parsed)) {
-      throw new Error(`${descriptor.label} must be a number`);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new Error(`${descriptor.label} must be a non-negative number`);
     }
     return Math.floor(parsed);
   }
@@ -502,9 +500,20 @@ function coerceAgentVariable(value: unknown, descriptor: AgentVariableDescriptor
     return Array.isArray(value) ? value.map(item => String(item)) : [];
   }
   if (descriptor.type === 'url') {
+    if (value !== null && value !== undefined && typeof value !== 'string') {
+      throw new Error(`${descriptor.label} must be a ws:// or wss:// URL`);
+    }
     const text = String(value ?? '').trim();
     if (text) {
-      new URL(text);
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(text);
+      } catch {
+        throw new Error(`${descriptor.label} must be a valid ws:// or wss:// URL`);
+      }
+      if (parsedUrl.protocol !== 'ws:' && parsedUrl.protocol !== 'wss:') {
+        throw new Error(`${descriptor.label} must use ws:// or wss:// scheme`);
+      }
     }
     return text;
   }

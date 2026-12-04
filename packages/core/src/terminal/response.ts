@@ -15,12 +15,16 @@ export async function admitTerminalResponse(turn: {
     const metadata = { source: 'big-brother', speaker: 'Big Brother',
       terminalSessionId: turn.sessionId, submissionId: turn.submissionId, threadId: turn.threadId,
       success: turn.result.success, error: turn.result.error }
+    const parsedTimestamp = Date.parse(turn.receivedAt)
     const userEntry = {
       role: 'user' as const,
       content: turn.message,
-      timestamp: Date.parse(turn.receivedAt),
+      timestamp: Number.isFinite(parsedTimestamp) ? parsedTimestamp : Date.now(),
       meta: { ...metadata, speaker: turn.username, idempotencyKey: `${turn.submissionId}:user` },
     }
+    const responseText = turn.result.success
+      ? (turn.result.output || turn.result.error || '')
+      : [turn.result.output, turn.result.error].filter(Boolean).join('\n\n')
     const record = store.enter(turn.username, executionDefinition(loaded.graph), `terminal-response:${turn.submissionId}`, {
       graph: loaded.graph, graphSource: loadedGraphSource(loaded.graph), context: {
         username: turn.username, sessionId: turn.sessionId, userMessage: turn.message,
@@ -30,7 +34,7 @@ export async function admitTerminalResponse(turn: {
         environmentConversationSpeak: true,
         ttsSource: 'big-brother',
         environmentConversationUserEntry: userEntry,
-        environmentConversationResponse: turn.result.output || turn.result.error || '',
+        environmentConversationResponse: responseText,
         environmentConversationMetadata: { ...metadata, idempotencyKey: `${turn.submissionId}:assistant` },
       },
     })

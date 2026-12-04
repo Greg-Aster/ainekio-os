@@ -41,13 +41,22 @@ function optionalBoolean(value: unknown): boolean | null {
   return typeof value === 'boolean' ? value : null;
 }
 
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeObjectKey(key: unknown): key is string {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_OBJECT_KEYS.has(key);
+}
+
 function selectedRobot(
   gateway: Record<string, unknown> | null,
   robotId: string,
 ): Record<string, unknown> | null {
   const robots = optionalRecord(gateway?.robots);
   if (!robots) return null;
-  if (robotId) return isRecord(robots[robotId]) ? robots[robotId] : null;
+  if (robotId) {
+    if (!isSafeObjectKey(robotId) || !Object.hasOwn(robots, robotId)) return null;
+    return isRecord(robots[robotId]) ? robots[robotId] : null;
+  }
   return Object.values(robots).find(isRecord) ?? null;
 }
 

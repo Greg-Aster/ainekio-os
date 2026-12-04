@@ -121,4 +121,20 @@ test('latest bounded diagnostic WAV can be read from the owner media handler', a
   assert.equal(media.contentType, 'audio/wav');
   assert.deepEqual(media.binary, wav);
   assert.equal(media.headers?.['Cache-Control'], 'private, no-store');
+
+  const unauthMedia = await handleEnvironmentBridgeDiagnosticMedia(request({
+    path: '/api/environment-bridge/diagnostics/media',
+    method: 'GET',
+    query: { sessionId, kind: 'audio' },
+    user: { userId: '', username: '', role: 'guest', isAuthenticated: false },
+  }));
+  assert.equal(unauthMedia.status, 401);
+
+  const nonOwnerMedia = await handleEnvironmentBridgeDiagnosticMedia(request({
+    path: '/api/environment-bridge/diagnostics/media',
+    method: 'GET',
+    query: { sessionId, kind: 'audio' },
+    user: { userId: 'std-1', username: 'standard-user', role: 'standard', isAuthenticated: true },
+  }));
+  assert.equal(nonOwnerMedia.status, 403);
 });

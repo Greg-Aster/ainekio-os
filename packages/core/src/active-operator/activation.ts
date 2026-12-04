@@ -45,18 +45,18 @@ export function selectActivatedOperations(updates: ActivationUpdate[], mode: Aut
 /**
  * Select the prior assessment eligible to supply baseline levels for the current mode.
  *
- * Semi-Auto accumulates signed deltas from 0% within the current Semi session only:
- * prior Full-mode assessments and assessments recorded before entering Semi (or booting
- * into Semi) never seed Semi levels.
+ * Semi-Auto accumulates signed deltas from 0% within the current Semi session only,
+ * and Full-Auto only references prior decisions from the current Full session:
+ * assessments from a different mode or predating `modeUpdatedAt` never bleed across
+ * mode transitions or boots.
  */
 export function resolveActivationBaseline(
   previous: ActivationAssessment | null,
   mode: AutonomyMode,
   modeUpdatedAt?: string,
 ): ActivationAssessment | null {
-  if (!previous) return null
-  if (mode !== 'semi') return previous
-  if (previous.mode !== 'semi') return null
+  if (!previous || mode === 'reactive') return null
+  if (previous.mode !== mode) return null
   if (typeof modeUpdatedAt === 'string' && modeUpdatedAt.trim()) {
     const floorMs = Date.parse(modeUpdatedAt)
     if (Number.isFinite(floorMs)) {
@@ -66,11 +66,14 @@ export function resolveActivationBaseline(
       }
     }
   }
-  const semiLevels: ActivationAssessment['levels'] = {}
+  const filteredLevels: ActivationAssessment['levels'] = {}
   for (const [operationId, entry] of Object.entries(previous.levels ?? {})) {
-    if (entry && (!entry.mode || entry.mode === 'semi')) {
-      semiLevels[operationId] = entry
+    if (entry && (!entry.mode || entry.mode === mode)) {
+      filteredLevels[operationId] = entry
     }
   }
-  return { ...previous, levels: semiLevels }
+  if (Object.keys(filteredLevels).length === Object.keys(previous.levels ?? {}).length) {
+    return previous
+  }
+  return { ...previous, levels: filteredLevels }
 }

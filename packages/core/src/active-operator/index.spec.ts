@@ -166,7 +166,7 @@ test('reactive transition cancels Robot Operator assessments and controller-disp
   assert.equal(manager.getTask(userTask.id)?.state, 'queued');
   assert.equal(manager.getTask(unrelatedScheduledAutonomy.id)?.state, 'queued');
 
-  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: 'full', semiAssessmentMinutes: 5 }));
+  fs.writeFileSync(path.join(root, 'logs/run/active-operator-config.json'), JSON.stringify({ autonomyMode: 'full', semiAssessmentMinutes: 5 }));
   const status = controller.getStatus();
   assert.equal(status.mode, 'full', 'external config updates immediately reflect in ModeController status');
   await new Promise(resolve => setImmediate(resolve));
@@ -335,4 +335,26 @@ test('reactive downshift cancels active autonomous durable executions and reques
   const humanLeasedTask = manager.getTask(humanLeasedCommand.id);
   assert.equal(humanLeasedTask?.cancellationRequestedAt, undefined, 'Leased human-initiated Reactive command must not be cancelled');
   assert.equal(humanLeasedTask?.state, 'leased');
+});
+
+test('H3 & Owner Decision #1: ModeController removes dead start/stop/reset methods and refreshes modeUpdatedAt on boot for both semi and full', async () => {
+  const controller = new ModeController();
+  assert.equal('start' in controller, false, 'Dead start() method must be removed');
+  assert.equal('stop' in controller, false, 'Dead stop() method must be removed');
+  assert.equal('reset' in controller, false, 'Dead reset() method must be removed');
+
+  for (const mode of ['semi', 'full'] as const) {
+    const staleTimestamp = '2025-01-01T00:00:00.000Z';
+    fs.writeFileSync(
+      path.join(root, 'logs/run/active-operator-config.json'),
+      JSON.stringify({ autonomyMode: mode, semiAssessmentMinutes: 5, modeUpdatedAt: staleTimestamp }),
+    );
+    await controller.applyConfiguredMode('fixture');
+    const refreshed = loadActiveOperatorConfig();
+    assert.equal(refreshed.autonomyMode, mode);
+    assert.ok(
+      refreshed.modeUpdatedAt && Date.parse(refreshed.modeUpdatedAt) > Date.parse(staleTimestamp),
+      `applyConfiguredMode must refresh activation baseline on boot for ${mode}`,
+    );
+  }
 });

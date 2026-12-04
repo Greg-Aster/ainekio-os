@@ -60,7 +60,6 @@ export type TaskType =
   | 'environment_command'
   | 'environment_observation'
   | 'sleep_workflow'
-  | 'custom'
   | 'generic';
 
 export const TASK_LANE_MAP: Record<TaskType, ResourceLaneId> = {
@@ -75,7 +74,6 @@ export const TASK_LANE_MAP: Record<TaskType, ResourceLaneId> = {
   desire_checkin: 'local-llm',
   psychoanalyze: 'local-llm',
   mood_review: 'local-llm',
-  custom: 'local-llm',
   generic: 'local-llm',
   sleep_workflow: 'local-llm',
   environment_command: 'remote-llm',
@@ -102,7 +100,6 @@ export const DEFAULT_PRIORITIES: Record<TaskType, Priority> = {
   semantic_search: 'normal',
   reflect: 'normal',
   curiosity: 'normal',
-  custom: 'normal',
   generic: 'normal',
   inner_curiosity: 'low',
   dream: 'low',
@@ -134,7 +131,6 @@ export const DEFAULT_HANDLERS: Record<TaskType, string> = {
   environment_command: 'environment.command',
   environment_observation: 'environment.observation',
   sleep_workflow: 'workflow.sleep',
-  custom: 'custom',
   generic: 'generic',
 };
 
@@ -190,7 +186,6 @@ export interface TaskInput {
   correlationId?: string;
   idempotencyKey?: string;
   maxAttempts?: number;
-  callbackHandler?: string;
   metadata?: Record<string, any>;
   durable?: DurableWorkReference;
 }
@@ -238,10 +233,10 @@ export interface QueuedTask {
   cancellationReason?: string;
   startedAt?: string;
   completedAt?: string;
-  callbackHandler?: string;
   metadata?: Record<string, any>;
   output?: string[];
-
+  /** Raw AES-256 encrypted sensitive payload retained while an encrypted profile is locked. */
+  __encryptedPayload?: string;
 }
 
 export interface LaneConfig {
@@ -291,7 +286,6 @@ export type QueueEventType =
   | 'task_cancel_requested'
   | 'task_cancelled'
   | 'task_expired'
-  | 'task_reordered'
   | 'task_deleted'
   | 'execution_cancelled'
   | 'lane_blocked'

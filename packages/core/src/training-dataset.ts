@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { getProfilePaths } from './path-builder.js'
-import { getStorageStatus } from './storage-client.js'
+import { getStorageStatus, resolveProfileRoot } from './storage-client.js'
 import { loadPersonaCore } from './identity.js'
 import { buildPersonaSummary } from './persona-summary.js'
 import { episodicSourceHash, scanEpisodicMemoryRecords, type EpisodicEvent } from './memory.js'
@@ -103,7 +102,10 @@ export function inspectTrainingDataset(username: string, now = Date.now()): Trai
     const record = outcome.memory
     if (!stats.latestCuratedAt || Date.parse(record.curatedAt) > Date.parse(stats.latestCuratedAt)) stats.latestCuratedAt = record.curatedAt
     if (record.provenance?.policyVersion !== CURATOR_POLICY_VERSION
-        || record.sourceMemoryIds.some(id => !currentSources.has(id) || !sourceCurationStatus(username, currentSources.get(id)!, { recordId: record.id, recordFile: outcome.filename }).current || sourceHashes.get(id) !== record.provenance!.sourceHashes[id])) {
+        || record.sourceMemoryIds.some(id => !currentSources.has(id)
+          || !sourceCurationStatus(username, currentSources.get(id)!, { recordId: record.id, recordFile: outcome.filename }).current
+          || !Object.hasOwn(record.provenance!.sourceHashes, id)
+          || sourceHashes.get(id) !== record.provenance!.sourceHashes[id])) {
       stats.obsoleteCuratedRecords++
       continue
     }
@@ -168,7 +170,7 @@ export function selectReviewedPersonalizationDataset(
       }
       const historicalKeys = ['group:' + row.metadata.group, 'content:' + trainingSampleContentHash(row),
         ...row.metadata.sourceIds.map(id => 'source:' + id)]
-      if (historicalKeys.some(key => history?.assignments[key] && history.assignments[key] !== split)) {
+      if (historicalKeys.some(key => history && Object.hasOwn(history.assignments, key) && history.assignments[key] !== split)) {
         throw new Error('Reviewed split conflicts with previously frozen dataset history')
       }
       for (const [map, identities] of [[groups, [row.metadata.group]], [sources, row.metadata.sourceIds],
@@ -196,22 +198,65 @@ export interface TrainingDatasetHistory {
 
 /** Immutable run manifests prevent previously exposed data moving into a later holdout. */
 export function readTrainingDatasetHistory(username: string): TrainingDatasetHistory {
+  const storage = getStorageStatus(username)
+  if (!storage.available) throw new Error(storage.error || 'Training profile storage is unavailable')
+  const profileRootInfo = resolveProfileRoot(username)
+  if (!profileRootInfo.success || !profileRootInfo.profileRoot || profileRootInfo.usingFallback) {
+    throw new Error(profileRootInfo.error || 'Training profile storage is unavailable')
+  }
   const history: TrainingDatasetHistory = { assignments: {}, completedSampleIds: [] }
-  const root = path.join(getProfilePaths(username).out, 'adapters')
-  if (!fs.existsSync(root)) return history
-  for (const date of fs.readdirSync(root, { withFileTypes: true })) {
-    if (!date.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/.test(date.name)) continue
-    for (const run of fs.readdirSync(path.join(root, date.name), { withFileTypes: true })) {
-      if (!run.isDirectory()) continue
-      const directory = path.join(root, date.name, run.name)
+  const root = path.join(profileRootInfo.profileRoot, 'out', 'adapters')
+  let rootLstat: fs.Stats
+  try {
+    rootLstat = fs.lstatSync(root)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return history
+    throw error
+  }
+  if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+    throw new Error('Dataset history contains a redirected adapters directory')
+  }
+  const realProfileRoot = fs.realpathSync(profileRootInfo.profileRoot)
+  const realRoot = fs.realpathSync(root)
+  if (realRoot !== realProfileRoot && !realRoot.startsWith(realProfileRoot + path.sep)) {
+    throw new Error('Dataset history escapes its profile directory')
+  }
+  for (const date of fs.readdirSync(realRoot, { withFileTypes: true })) {
+    if (date.isSymbolicLink() || !date.isDirectory() || !/^\d{4}-\d{2}-\d{2}$/.test(date.name)) continue
+    const dateDir = path.join(realRoot, date.name)
+    if (fs.realpathSync(dateDir) !== dateDir) continue
+    for (const run of fs.readdirSync(dateDir, { withFileTypes: true })) {
+      if (run.isSymbolicLink() || !run.isDirectory()) continue
+      const directory = path.join(dateDir, run.name)
+      if (fs.realpathSync(directory) !== directory) continue
       const file = path.join(directory, 'dataset-manifest.json')
-      if (!fs.existsSync(file)) continue
-      if (fs.realpathSync(file) !== path.join(fs.realpathSync(root), date.name, run.name, 'dataset-manifest.json')) throw new Error('Dataset history contains a redirected manifest')
+      let manifestLstat: fs.Stats
+      try {
+        manifestLstat = fs.lstatSync(file)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw error
+      }
+      if (manifestLstat.isSymbolicLink() || !manifestLstat.isFile() || fs.realpathSync(file) !== path.join(realRoot, date.name, run.name, 'dataset-manifest.json')) {
+        throw new Error('Dataset history contains a redirected manifest')
+      }
       const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
       const { datasetId, ...snapshot } = manifest
       if (manifest.version !== 2 || digest(JSON.stringify(snapshot)) !== datasetId) throw new Error('Dataset history contains an invalid manifest: ' + run.name)
       const receipt = path.join(directory, 'run.json')
-      const completed = fs.existsSync(receipt) && ['candidate', 'rejected'].includes(JSON.parse(fs.readFileSync(receipt, 'utf8')).status)
+      let completed = false
+      let receiptLstat: fs.Stats | null = null
+      try {
+        receiptLstat = fs.lstatSync(receipt)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      if (receiptLstat) {
+        if (receiptLstat.isSymbolicLink() || !receiptLstat.isFile() || fs.realpathSync(receipt) !== path.join(realRoot, date.name, run.name, 'run.json')) {
+          throw new Error('Dataset history contains a redirected run receipt')
+        }
+        completed = ['candidate', 'rejected'].includes(JSON.parse(fs.readFileSync(receipt, 'utf8')).status)
+      }
       for (const split of ['train', 'evaluation'] as const) {
         const record = manifest[split]
         if (!Array.isArray(record?.sourceIds)) throw new Error('Dataset history is missing source identities')
@@ -221,7 +266,7 @@ export function readTrainingDatasetHistory(username: string): TrainingDatasetHis
           ...(record.contentHashes ?? []).map((id: string) => 'content:' + id),
         ]
         for (const key of keys) {
-          const previous = history.assignments[key]
+          const previous = Object.hasOwn(history.assignments, key) ? history.assignments[key] : undefined
           history.assignments[key] = previous && previous !== split ? 'conflict' : split
         }
         if (completed && split === 'train') history.completedSampleIds.push(...(record.sampleIds ?? []))
@@ -364,7 +409,8 @@ export function selectPersonalizationDataset(
   const cutoff = Date.parse(inspection.cutoff)
   const recentCutoff = cutoff - days * 86400000
   const allowed = candidates.filter(row => {
-    if (!(settings.memoryTypes.percentages[row.metadata.sourceType] > 0)) { exclude('type-disabled-or-unknown'); return false }
+    if (!Object.hasOwn(settings.memoryTypes.percentages, row.metadata.sourceType)
+        || !(settings.memoryTypes.percentages[row.metadata.sourceType]! > 0)) { exclude('type-disabled-or-unknown'); return false }
     if (Date.parse(row.metadata.timestamp) > cutoff) { exclude('after-cutoff'); return false }
     return true
   })
@@ -376,7 +422,10 @@ export function selectPersonalizationDataset(
   for (const row of [...recent, ...historical]) {
     const keys = ['group:' + row.metadata.group, 'content:' + trainingSampleContentHash(row), ...row.metadata.sourceIds.map(id => 'source:' + id)]
     const previous = groupHistory.get(row.metadata.group) ?? new Set<'train' | 'evaluation' | 'conflict'>()
-    for (const key of keys) { const split = options.history?.assignments[key]; if (split) previous.add(split) }
+    for (const key of keys) {
+      const split = options.history && Object.hasOwn(options.history.assignments, key) ? options.history.assignments[key] : undefined
+      if (split) previous.add(split)
+    }
     groupHistory.set(row.metadata.group, previous)
   }
   for (const row of [...recent, ...historical]) {

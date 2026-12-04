@@ -8,6 +8,7 @@ const root = mkdtempSync(path.join(os.tmpdir(), 'portal-status-'));
 after(() => rmSync(root, { recursive: true, force: true }));
 let llamaRunning = true;
 let provider = 'llama-cpp';
+let operatorConfig: Record<string, unknown> = {};
 const model = () => ({ id: 'fixture', provider, model: 'fixture-model', options: { temperature: 0.6 } });
 const registry = () => ({ version: 'fixture', models: { fixture: model() }, defaults: { persona: 'fixture' } });
 mock.module('../../identity.js', { namedExports: {
@@ -27,7 +28,7 @@ mock.module('../../llm-backend.js', { namedExports: {
 } });
 mock.module('../../runtime-mode.js', { namedExports: { getRuntimeMode: () => ({ headless: false }) } });
 mock.module('../../index.js', { namedExports: { systemPaths: { root, logs: root }, getProfilePaths: () => ({ episodic: root, etc: root }) } });
-mock.module('../../config.js', { namedExports: { loadCuriosityConfig: () => ({}), loadOperatorConfig: () => ({}) } });
+mock.module('../../config.js', { namedExports: { loadCuriosityConfig: () => ({}), loadOperatorConfig: () => operatorConfig } });
 mock.module('../../memory-metrics-cache.js', { namedExports: { getMemoryMetrics: async () => ({ totalMemories: 0, memoriesByType: {} }) } });
 let remoteFetchCalls: Array<{ serverUrl: string; auth?: { sessionId: string } }> = [];
 let remoteCredsByUser: Record<string, { serverUrl: string; sessionId: string; username?: string } | null> = {};
@@ -80,9 +81,36 @@ test('status agrees with backend health for running, offline and recovered llama
   }
 });
 
-test('status retains existing Ollama and remote model reporting', async () => {
+test('status retains existing Ollama and remote model reporting and excludes retired huggingface provider', async () => {
   for (provider of ['ollama', 'openai']) {
     assert.equal((await status()).modelRoles.persona.model, 'fixture-model');
+  }
+  provider = 'huggingface';
+  const hfStatus = await status();
+  assert.equal(hfStatus.modelRoles.persona.model, null);
+  assert.equal(hfStatus.modelRoles.persona.needsConfig, true);
+  provider = 'llama-cpp';
+});
+
+test('status reports bigBrother.enabled when operator config enables it OR any role uses big-brother', async () => {
+  try {
+    provider = 'llama-cpp';
+    operatorConfig = { bigBrotherMode: { enabled: false, provider: 'codex' } };
+    let res = await status() as any;
+    assert.equal(res.systemHealth.backendAvailability.bigBrother.enabled, false);
+    assert.equal(res.systemHealth.backendAvailability.bigBrother.provider, 'codex');
+
+    operatorConfig = { bigBrotherMode: { enabled: true, provider: 'codex' } };
+    res = await status() as any;
+    assert.equal(res.systemHealth.backendAvailability.bigBrother.enabled, true);
+
+    operatorConfig = { bigBrotherMode: { enabled: false, provider: 'codex' } };
+    provider = 'big-brother';
+    res = await status() as any;
+    assert.equal(res.systemHealth.backendAvailability.bigBrother.enabled, true);
+  } finally {
+    provider = 'llama-cpp';
+    operatorConfig = {};
   }
 });
 

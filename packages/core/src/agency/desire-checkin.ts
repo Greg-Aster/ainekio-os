@@ -14,6 +14,7 @@ import {
   type DesireCheckinEvaluation,
 } from '../nodes/agency/desire-checkin-evaluator.node.js';
 import { getUserContext } from '../context.js';
+import { assertAgencyOwner } from './config.js';
 import {
   advanceDesireMilestone,
   listDesiresFromFolders,
@@ -45,6 +46,9 @@ async function selectDesires(input: DesireCheckinInput, username: string): Promi
   if (input.desireId) {
     const desire = await loadDesire(input.desireId, username);
     if (!desire) throw new Error(`Desire not found: ${input.desireId}`);
+    if (desire.status === 'archived') {
+      throw new Error(`Cannot check in on archived desire: ${input.desireId}`);
+    }
     if (desire.goalType !== 'long_running') {
       throw new Error(`Desire is not a long-running goal: ${input.desireId}`);
     }
@@ -97,6 +101,7 @@ export async function runDesireCheckin(
   input: DesireCheckinInput,
   options: { username: string; cognitiveMode?: string; signal?: AbortSignal },
 ): Promise<DesireCheckinResult> {
+  assertAgencyOwner(options.username, 'Desire check-in');
   const desires = (await selectDesires(input, options.username)).slice(0, 2);
   const result: DesireCheckinResult = {
     processed: 0,

@@ -1,10 +1,6 @@
 {
   "version": "1.1.0",
   "revision": 9,
-  "_TEMPLATE_WARNING": "══════════════════════════════════════════════════════════════════════════",
-  "_TEMPLATE_WARNING2": "██ THIS IS A SYSTEM TEMPLATE - DO NOT USE DIRECTLY FOR INDIVIDUAL USERS ██",
-  "_TEMPLATE_WARNING3": "██ This file is COPIED to user profiles, then the user's copy is used   ██",
-  "_TEMPLATE_WARNING4": "══════════════════════════════════════════════════════════════════════════",
   "description": "Canonical finite-agent registry. Trigger Manager manages its own entries; robot-operator-owned workflows remain outside Trigger Manager runtime.",
   "globalSettings": {
     "pauseAll": false,
@@ -107,22 +103,23 @@
     "robot-autonomy-controller": {
       "id": "robot-autonomy-controller",
       "displayName": "Robot Autonomy Controller",
-      "description": "Single-LLM Active Operator activation assessment graph for Semi and Full modes. Semi applies signed delta updates in [0, 100] and triggers at 100%; Full selects the highest positive activation.",
+      "description": "1 Hz CPU Recurrent Salience Governor workflow (`usesLLM: false`) for Semi and Full modes. Semi accumulates salience in [0, 100] and triggers at 100%; Full gates between continue, stay_available, and propose_switch.",
       "enabled": true,
       "type": "manual",
       "lifecycle": "workflow",
       "runtimeOwner": "robot-operator",
       "handler": "workflow.robot-autonomy-controller",
       "priority": "low",
+      "resource": "system",
       "agentPath": "coordinator:workflow.robot-autonomy-controller",
-      "usesLLM": true,
+      "usesLLM": false,
       "allowedModes": [
         "semi",
         "full"
       ],
       "startupPolicy": "skip",
       "maxRetries": 1,
-      "comment": "Single-LLM Active Operator assessment graph: Semi applies signed [0, 100] deltas triggering at 100%; Full selects the highest positive activation and admits selected operations through Work Coordinator."
+      "comment": "CPU Salience Governor controller graph (`usesLLM: false`): Semi integrates salience in [0, 100] triggering at 100%; Full dispatches only on propose_switch through Work Coordinator."
     },
     "reflector": {
       "id": "reflector",

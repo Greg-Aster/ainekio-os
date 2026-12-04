@@ -282,6 +282,14 @@ export class TTSDeliveryQueueStore {
         );
         return null;
       }
+      if (mode === 'inner') {
+        queue.items = queue.items.filter(existing => Boolean(existing.lease) || existing.mode !== 'inner');
+      } else if (queue.items.length >= 10) {
+        const dropIdx = queue.items.findIndex(existing => !existing.lease && existing.mode === 'inner');
+        if (dropIdx !== -1) {
+          queue.items.splice(dropIdx, 1);
+        }
+      }
       if (queue.items.length >= 10) {
         console.warn('[TTS Queue] Queue is full; rejecting new speech without dropping an existing delivery');
         return null;

@@ -10,15 +10,18 @@ import type { ResponseEntryReference } from '../../cognitive-graph-contract.js';
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { streamResponse, badRequestResponse } from '../types.js';
+import {
+  badRequestResponse,
+  errorResponse,
+  forbiddenResponse,
+  streamResponse,
+  unauthorizedResponse,
+} from '../types.js';
 import {
   getActiveFacet,
   loadPersonaWithFacet,
   withUserContext,
   loadGraphForMode,
-  checkCancellation,
-  clearCancellation,
-  onCancellation,
 } from '../../index.js';
 import {
   AsyncEventQueue,
@@ -29,13 +32,15 @@ import {
   sseData,
 } from '../../graph-runtime.js';
 import { loadCognitiveMode, canWriteMemory as modeAllowsMemoryWrites } from '../../cognitive-mode.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { isProfileLockedError } from '../../profile-sync.js';
+import { storageClient } from '../../storage-client.js';
 import { recordSystemActivity } from '../../system-activity.js';
 import { submitInnerDialogue, submitInnerReflectionWithResult } from '../../buffer-admission.js';
 import { beginTTSUserTurn } from '../../tts/delivery-queue.js';
 import { getNodeExecutor } from '../../nodes/index.js';
 import { addScratchpadEntryToFolder, loadDesire, saveDesireManifest } from '../../agency/storage.js';
 import { getUserContext } from '../../context.js';
-// Early buffer save added - saves user message BEFORE graph to survive timeouts
 
 // ============================================================================
 // Types
@@ -55,6 +60,7 @@ interface GraphPipelineParams {
   contextPackage: any;
   contextInfo: string;
   allowMemoryWrites: boolean;
+  recordPersonaMemory: boolean;
   useOperator: boolean;
   yoloMode: boolean;
   replyToQuestionId?: string;
@@ -67,6 +73,9 @@ interface GraphPipelineParams {
   ttsGeneration?: number;
   signal?: AbortSignal;
 }
+
+const DESIRE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const MAX_HISTORY_SESSIONS = 200;
 
 // ============================================================================
 // In-memory State (shared across requests)
@@ -92,9 +101,48 @@ const executorsReadyPromise = (async () => {
 // Helper Functions
 // ============================================================================
 
-function getHistoryKey(mode: Mode, sessionId: string): string {
-  const username = getUserContext()?.username;
-  if (!username) throw new Error('Chat history requires an authenticated profile');
+function getProfileLockReason(username: string): string | null {
+  const status = storageClient.status(username);
+  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
+    return status.error;
+  }
+  const resolved = storageClient.resolveProfileRoot(username);
+  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
+    return resolved.error;
+  }
+  if (
+    resolved.success
+    && resolved.profileRoot
+    && isProfileEncrypted(resolved.profileRoot)
+    && !isProfileUnlocked(resolved.profileRoot)
+  ) {
+    return 'Profile is locked. Please unlock with your encryption password.';
+  }
+  return null;
+}
+
+function safeErrorMessage(error: unknown, fallback: string): string {
+  if (isProfileLockedError(error)) return (error as Error).message;
+  const err = error as NodeJS.ErrnoException | null | undefined;
+  const message = typeof err?.message === 'string' ? err.message.trim() : '';
+  if (!message) return fallback;
+  if (
+    typeof err?.code === 'string'
+    || /\b(?:ENOENT|EISDIR|ENOTDIR|EACCES|EPERM|EEXIST|ENOSPC|EMFILE|ECONNREFUSED|ETIMEDOUT|SQLITE_[A-Z_]+)\b/.test(message)
+    || /(?:^|[\s'"(])(?:\/[a-zA-Z0-9._-]+){2,}/.test(message)
+    || /[A-Za-z]:\\/.test(message)
+    || /\n\s*at\s+/.test(message)
+  ) {
+    return fallback;
+  }
+  return message;
+}
+
+function getHistoryKey(mode: Mode, sessionId: string, explicitUsername?: string): string {
+  const username = explicitUsername?.trim() || getUserContext()?.username;
+  if (!username || username === 'anonymous') {
+    throw new Error('Chat history requires an authenticated profile');
+  }
   return JSON.stringify([username, mode, sessionId]);
 }
 
@@ -105,16 +153,34 @@ export function clearPersonaChatHistoryForUser(username: string): void {
   }
 }
 
-function getHistory(mode: Mode, sessionId: string): ConversationMessage[] {
-  const key = getHistoryKey(mode, sessionId);
-  if (!histories.has(key)) {
-    histories.set(key, []);
+function getHistory(mode: Mode, sessionId: string, explicitUsername?: string): ConversationMessage[] {
+  const key = getHistoryKey(mode, sessionId, explicitUsername);
+  const existing = histories.get(key);
+  if (existing) {
+    // Refresh LRU recency
+    histories.delete(key);
+    histories.set(key, existing);
+    return existing;
   }
-  return histories.get(key)!;
+
+  // Bound total in-memory session cache via LRU eviction without truncating current session turns
+  while (histories.size >= MAX_HISTORY_SESSIONS) {
+    const oldestKey = histories.keys().next().value;
+    if (oldestKey === undefined) break;
+    histories.delete(oldestKey);
+  }
+
+  const created: ConversationMessage[] = [];
+  histories.set(key, created);
+  return created;
 }
 
-function getConversationHistorySnapshot(mode: Mode, sessionId: string): Array<{ role: Role; content: string; meta?: any; timestamp?: number }> {
-  const history = getHistory(mode, sessionId);
+function getConversationHistorySnapshot(
+  mode: Mode,
+  sessionId: string,
+  explicitUsername?: string,
+): Array<{ role: Role; content: string; meta?: any; timestamp?: number }> {
+  const history = getHistory(mode, sessionId, explicitUsername);
   return history.map(entry => ({
     role: entry.role,
     content: entry.content,
@@ -123,8 +189,13 @@ function getConversationHistorySnapshot(mode: Mode, sessionId: string): Array<{ 
   }));
 }
 
-function pushMessage(mode: Mode, message: ConversationMessage, sessionId: string): void {
-  const history = getHistory(mode, sessionId);
+function pushMessage(
+  mode: Mode,
+  message: ConversationMessage,
+  sessionId: string,
+  explicitUsername?: string,
+): void {
+  const history = getHistory(mode, sessionId, explicitUsername);
   history.push(message);
 
   // Prune to max 80 messages
@@ -205,7 +276,7 @@ async function initializeChat(
   includePersonaSummary = true,
 ): Promise<void> {
   const systemPrompt = await withUserContext(user, () => buildSystemPrompt(mode, includePersonaSummary));
-  const history = getHistory(mode, sessionId);
+  const history = getHistory(mode, sessionId, user.username);
   history.length = 0;
   // Only add system prompt if not empty (inactive persona = LoRA-only mode)
   if (systemPrompt) {
@@ -218,7 +289,29 @@ async function initializeChat(
 // ============================================================================
 
 async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerator<string> {
-  const { mode, message, sessionId, cognitiveMode, userContext, conversationHistory, contextPackage, contextInfo, allowMemoryWrites, useOperator, yoloMode, replyToQuestionId, replyToContent, replyToDesireId, replyToDesireTitle, desireContext, memoryIdempotencyKey, memoryTimestamp, ttsGeneration, signal } = params;
+  const {
+    mode,
+    message,
+    sessionId,
+    cognitiveMode,
+    userContext,
+    conversationHistory,
+    contextPackage,
+    contextInfo,
+    allowMemoryWrites,
+    recordPersonaMemory,
+    useOperator,
+    yoloMode,
+    replyToQuestionId,
+    replyToContent,
+    replyToDesireId,
+    replyToDesireTitle,
+    desireContext,
+    memoryIdempotencyKey,
+    memoryTimestamp,
+    ttsGeneration,
+    signal,
+  } = params;
 
   const push = (type: string, data: any) => {
     return sseData(type, data);
@@ -254,54 +347,37 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       signal.addEventListener('abort', onExternalAbort, { once: true });
     }
   }
-  const unsubscribeCancellation = onCancellation(sessionId, (reason) => {
-    abortGraph(reason || 'CANCELLATION_REQUESTED');
-  });
 
-  let cancellationPoll: ReturnType<typeof setInterval> | undefined;
   let graphSettled = true;
 
   try {
-    const initialCancellation = checkCancellation(sessionId);
-    if (graphAbortController.signal.aborted || initialCancellation.cancelled) {
-      abortGraph(initialCancellation.reason || signal?.reason || 'Request cancelled');
+    if (graphAbortController.signal.aborted) {
       yield push('cancelled', { message: '⏸️ Request cancelled' });
       return;
     }
 
-    // Load graph - pass username so Big Brother config can be checked properly
+    // Load graph
     const loadStartTime = Date.now();
     yield push('progress', { step: 'loading_graph', message: `Loading cognitive workflow for mode: ${cognitiveMode || mode}` });
 
     const graphKey = cognitiveMode || mode;
     yield push('progress', { step: 'loading_graph', message: `Resolving graph for key: ${graphKey}` });
 
-    const loaded = await loadGraphForMode(graphKey, userContext?.username);
+    const loaded = await loadGraphForMode(graphKey, userContext.username);
 
-    const preStartCancellation = checkCancellation(sessionId);
-    if (graphAbortController.signal.aborted || preStartCancellation.cancelled) {
-      abortGraph(preStartCancellation.reason || signal?.reason || 'Request cancelled');
+    if (graphAbortController.signal.aborted) {
       yield push('cancelled', { message: '⏸️ Request cancelled' });
       return;
     }
 
     const loadDuration = Date.now() - loadStartTime;
     yield push('progress', { step: 'loading_graph', message: `Graph loaded in ${loadDuration}ms: ${loaded.source}` });
-
-    // Show whether Big Brother mode is active for better user feedback
-    const isBigBrotherGraph = loaded.graph.name?.toLowerCase().includes('big brother') || loaded.source?.includes('bigbrother');
-    if (isBigBrotherGraph) {
-      yield push('progress', { step: 'graph_loaded', message: `🤖 Big Brother Mode: ${loaded.graph.name}` });
-      yield push('progress', { step: 'big_brother_init', message: '🔧 Initializing Claude Code terminal...' });
-    } else {
-      yield push('progress', { step: 'graph_loaded', message: `Graph: ${loaded.graph.name} (${loaded.graph.nodes.length} nodes)` });
-    }
+    yield push('progress', { step: 'graph_loaded', message: `Graph: ${loaded.graph.name} (${loaded.graph.nodes.length} nodes)` });
 
     // List the nodes that will be executed
     const nodeList = loaded.graph.nodes.map((n: any) => n.data?.nodeType || n.type || n.id).slice(0, 10);
     yield push('progress', { step: 'graph_loaded', message: `Nodes: ${nodeList.join(' → ')}${loaded.graph.nodes.length > 10 ? '...' : ''}` });
 
-    const timeoutMs = 300000; // 5 minutes
     const contextData = {
       sessionId,
       userMessage: message,
@@ -309,22 +385,19 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       mode,
       composeTarget: mode,
       cognitiveMode,
-      userId: userContext?.userId || 'anonymous',
-      username: userContext?.username,
-      userRole: userContext?.role,
-      user: userContext
-        ? { id: userContext.userId, username: userContext.username, role: userContext.role }
-        : undefined,
+      userId: userContext.userId,
+      username: userContext.username,
+      userRole: userContext.role,
+      user: { id: userContext.userId, username: userContext.username, role: userContext.role },
       conversationHistory,
       contextPackage,
       contextInfo,
       allowMemoryWrites,
-      recordPersonaMemory: Boolean(userContext?.username && userContext.username !== 'anonymous'),
+      recordPersonaMemory,
       idempotencyKey: memoryIdempotencyKey,
       memoryTimestamp,
       useOperator,
       yoloMode,
-      timeoutMs,
       ttsGeneration,
       // Reply-to context for responding to selected messages (curiosity questions, etc.)
       replyToQuestionId,
@@ -336,45 +409,14 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
     };
 
     const startedAt = Date.now();
-    const executionEvents: any[] = [];
     let lastProgressTime = Date.now();
 
     const eventHandler = (event: any) => {
-      executionEvents.push(event);
-
-      // Check cancellation
-      const cancellationStatus = checkCancellation(sessionId);
-      if (cancellationStatus.cancelled) {
-        abortGraph(cancellationStatus.reason || 'CANCELLATION_REQUESTED');
-        throw new Error('CANCELLATION_REQUESTED');
-      }
       if (graphAbortController.signal.aborted) {
         throw new Error('CANCELLATION_REQUESTED');
       }
 
-      // Forward Big Brother streaming events immediately via real-time queue
-      // These come from task-execution.node.ts via context.emitEvent()
-      if (event.type === 'big_brother_output') {
-        eventQueue.push(push('big_brother_output', {
-          chunk: event.data?.chunk || '',
-          timestamp: Date.now(),
-          sessionId,
-        }));
-      } else if (event.type === 'big_brother_waiting') {
-        eventQueue.push(push('big_brother_waiting', {
-          question: event.data?.question || '',
-          timestamp: Date.now(),
-          sessionId,
-        }));
-      } else if (event.type === 'big_brother_complete') {
-        eventQueue.push(push('big_brother_complete', {
-          success: event.data?.success ?? true,
-          error: event.data?.error,
-          timestamp: Date.now(),
-          sessionId,
-        }));
-      } else if (event.type === 'progress') {
-        // Forward progress events from nodes (Big Brother status updates, etc.)
+      if (event.type === 'progress') {
         eventQueue.push(push('progress', {
           step: event.data?.step || 'unknown',
           message: event.data?.message || 'Processing...',
@@ -395,8 +437,6 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
           let friendlyMessage = nodeName;
           if (nodeType.includes('semantic_search')) {
             friendlyMessage = '🔍 Searching memories...';
-          } else if (nodeType.includes('response_synthesizer')) {
-            friendlyMessage = '✍️ Synthesizing response...';
           } else if (nodeType.includes('model_router')) {
             friendlyMessage = '💭 Generating response...';
           }
@@ -411,9 +451,11 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
           eventQueue.push(push('progress', {
             step: 'node_error',
             message: `Error in node ${event.nodeId}`,
-            error: event.data?.error,
+            error: safeErrorMessage(
+              event.data?.error instanceof Error ? event.data.error : new Error(String(event.data?.error || '')),
+              'Node execution failed',
+            ),
           }));
-
         }
       }
     };
@@ -426,28 +468,44 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
     const graphStartTime = Date.now();
 
     graphSettled = false;
-    cancellationPoll = setInterval(() => {
-      const status = checkCancellation(sessionId);
-      if (status.cancelled) {
-        abortGraph(status.reason || 'CANCELLATION_REQUESTED');
-      }
-    }, 250);
-    cancellationPoll.unref?.();
 
     const graphPromise = withUserContext(
       {
-        userId: userContext?.userId || 'anonymous',
-        username: userContext?.username || 'anonymous',
-        role: (userContext?.role || 'anonymous') as any,
+        userId: userContext.userId,
+        username: userContext.username,
+        role: userContext.role as any,
       },
       async () => {
-        return runGraph({
-          graph: loaded.graph,
-          context: contextData,
-          eventHandler,
-          signal: graphAbortController.signal,
-        });
-      }
+        const [{ hasActiveGraphWorkScope, withGraphWork }, { getQueueManager }] = await Promise.all([
+          import('../../durable-execution/runtime.js'),
+          import('../../queue/unified-queue-manager.js'),
+        ]);
+        const interactiveLease = hasActiveGraphWorkScope()
+          ? null
+          : await getQueueManager().acquireInteractiveLease({
+              username: userContext.username || 'anonymous',
+              sessionId,
+              mode,
+              cognitiveMode: cognitiveMode as any,
+              signal: graphAbortController.signal,
+            });
+        try {
+          const execRun = () => runGraph({
+            graph: loaded.graph,
+            context: contextData,
+            eventHandler,
+            signal: graphAbortController.signal,
+          });
+          const state = interactiveLease
+            ? await withGraphWork(interactiveLease.task, interactiveLease.attachExecution, execRun)
+            : await execRun();
+          interactiveLease?.release(state.status !== 'failed' && !state.error, state.error?.message);
+          return state;
+        } catch (err) {
+          interactiveLease?.release(false, err instanceof Error ? err.message : String(err));
+          throw err;
+        }
+      },
     ).then(state => {
       graphState = state;
       eventQueue.finish(); // Signal queue is done
@@ -456,10 +514,6 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       eventQueue.finish();
     }).finally(() => {
       graphSettled = true;
-      if (cancellationPoll) {
-        clearInterval(cancellationPoll);
-        cancellationPoll = undefined;
-      }
     });
 
     // Stream events in real-time as they arrive from the event queue
@@ -533,14 +587,18 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
     ));
 
     if (outputError) {
-      yield push('error', { message: outputError });
+      yield push('error', { message: safeErrorMessage(new Error(String(outputError)), 'Graph execution failed') });
       return;
     }
 
     for (const handoff of inputHandoffs) {
-      yield push('progress', { step: 'input_forwarded', message: 'Input delivered to the selected execution',
-        executionId: handoff.inputs?.selection?.executionId, inputKind: handoff.inputs?.selection?.kind,
-        sourceExecutionId: graphState.executionId });
+      yield push('progress', {
+        step: 'input_forwarded',
+        message: 'Input delivered to the selected execution',
+        executionId: handoff.inputs?.selection?.executionId,
+        inputKind: handoff.inputs?.selection?.kind,
+        sourceExecutionId: graphState.executionId,
+      });
     }
 
     if (!responseText && !actionOnlyTurn) {
@@ -556,7 +614,7 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       yield push('system_message', { content: bridgeOutput.message });
     }
 
-    if (mode === 'inner' && userContext?.username) {
+    if (mode === 'inner' && userContext.username && userContext.role !== 'guest') {
       const innerSaved = await submitInnerReflectionWithResult(
         userContext.username,
         responseText,
@@ -584,17 +642,17 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       role: mode === 'inner' ? 'thought' : 'user',
       content: message,
       meta: mode === 'inner' ? { type: 'user_thought', unvoiced: true } : undefined,
-    }, sessionId);
+    }, sessionId, userContext.username);
     if (responseText) {
       pushMessage(mode, {
         role: mode === 'inner' ? 'reflection' : 'assistant',
         content: responseText,
         meta: { graphPipeline: true, ...(mode === 'inner' ? { type: 'inner_response' } : {}) },
-      }, sessionId);
+      }, sessionId, userContext.username);
     }
 
     // Canonical persistence is owned by the designated buffer nodes. The
-    // in-memory session history below is only a request-runtime cache.
+    // in-memory session history above is only a request-runtime cache.
 
     // Send final answer
     const facet = getActiveFacet();
@@ -615,21 +673,15 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       yield push('cancelled', { message: '⏸️ Request cancelled' });
     } else {
       console.error('[persona-chat] Error:', error);
-      yield push('error', { message: (error as Error).message });
+      yield push('error', { message: safeErrorMessage(error, 'Graph execution failed') });
     }
   } finally {
-    if (cancellationPoll) {
-      clearInterval(cancellationPoll);
-      cancellationPoll = undefined;
-    }
-    unsubscribeCancellation();
     if (signal) {
       signal.removeEventListener('abort', onExternalAbort);
     }
     if (!graphSettled) {
       abortGraph('Stream closed');
     }
-    clearCancellation(sessionId);
   }
 }
 
@@ -643,6 +695,16 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
 export async function handlePersonaChat(req: UnifiedRequest): Promise<UnifiedResponse> {
   console.log(`[persona-chat] 🔵 REQUEST RECEIVED at ${new Date().toISOString()}`);
 
+  if (
+    !req?.user?.isAuthenticated
+    || (req.user.role as string) === 'anonymous'
+    || typeof req.user.username !== 'string'
+    || !req.user.username.trim()
+    || req.user.username.trim() === 'anonymous'
+  ) {
+    return unauthorizedResponse('Authentication required');
+  }
+
   // Wait for executors
   if (!executorsReady) {
     console.log('[persona-chat] ⏳ Waiting for executors...');
@@ -650,307 +712,306 @@ export async function handlePersonaChat(req: UnifiedRequest): Promise<UnifiedRes
     console.log('[persona-chat] ✅ Executors ready');
   }
 
-  const { user, query, body } = req;
+  const { user, body } = req;
+  const username = user.username.trim();
+  const isGuest = user.role === 'guest';
 
-  // Parse params from query (GET) or body (POST)
-  const params = req.method === 'GET' ? query || {} : body || {};
+  // Parse params from request body only
+  const params = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
 
   // Ensure message is always a string (mobile may send different types)
   const message = typeof params.message === 'string' ? params.message : String(params.message || '');
   const mode: Mode = params.mode === 'conversation' ? 'conversation' : 'inner';
   const newSession = params.newSession === 'true' || params.newSession === true;
-  const sessionId = params.sessionId || `conv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const sessionId = typeof params.sessionId === 'string' && params.sessionId.trim()
+    ? params.sessionId
+    : `conv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const yolo = params.yolo === 'true' || params.yolo === true;
   // Reply-to context for responding to selected messages (curiosity questions, desires, etc.)
   const replyToQuestionId = typeof params.replyToQuestionId === 'string' ? params.replyToQuestionId : undefined;
   const replyToContent = typeof params.replyToContent === 'string' ? params.replyToContent : undefined;
-  const replyToDesireId = typeof params.replyToDesireId === 'string' ? params.replyToDesireId : undefined;
+  const replyToDesireId = typeof params.replyToDesireId === 'string' && params.replyToDesireId.length > 0
+    ? params.replyToDesireId
+    : undefined;
   const replyToDesireTitle = typeof params.replyToDesireTitle === 'string' ? params.replyToDesireTitle : undefined;
   // stream=false returns complete JSON response instead of SSE (for mobile compatibility)
   const useStreaming = params.stream !== 'false' && params.stream !== false;
 
-  // Resolve cognitive mode and permissions
-  const isAuthenticated = user.isAuthenticated;
-  const cognitiveConfig = loadCognitiveMode();
-  const loadedMode = cognitiveConfig.currentMode;
-  const cognitiveMode = isAuthenticated ? loadedMode : 'emulation';
-  const allowMemoryWrites = isAuthenticated ? modeAllowsMemoryWrites(loadedMode) : false;
-  const useOperator = isAuthenticated && cognitiveMode !== 'emulation' && cognitiveMode !== 'environment' && user.role === 'owner';
-
-  console.log(`[persona-chat] mode=${mode}, cognitiveMode=${cognitiveMode}, user=${user.username}`);
-
-  // Record user activity for proactive-admission policies.
-  if (isAuthenticated && user.username) {
-    recordSystemActivity(Date.now(), user.username);
+  if (isGuest && mode === 'inner') {
+    return forbiddenResponse('Guest accounts cannot access inner dialogue');
   }
 
-  // Initialize chat if needed
-  const history = getHistory(mode, sessionId);
-  if (newSession || history.length === 0) {
-    await initializeChat(mode, sessionId, {
-      userId: user.userId || 'anonymous',
-      username: user.username || 'anonymous',
-      role: user.role || 'anonymous',
-    });
-    if (!message) {
-      return { status: 200, data: { response: 'Chat session initialized.' } };
-    }
+  if (replyToDesireId !== undefined && !DESIRE_ID_PATTERN.test(replyToDesireId)) {
+    return badRequestResponse('Invalid replyToDesireId');
   }
 
-  if (!message) {
-    return badRequestResponse('Message is required');
+  const lockReason = getProfileLockReason(username);
+  if (lockReason) {
+    return errorResponse(lockReason, 423);
   }
 
-  if (!message.trim()) return badRequestResponse('Message is required');
-  const admittedMessage = message;
-  const memoryTimestamp = new Date().toISOString();
-  const memoryIdempotencyKey = `persona-chat:${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
-  const inheritedTTSGeneration = typeof req.metadata?.ttsGeneration === 'number'
-    ? req.metadata.ttsGeneration
-    : undefined;
-  const ttsGeneration = isAuthenticated && user.username
-    ? inheritedTTSGeneration ?? beginTTSUserTurn(user.username, 'user-input')?.generation
-    : undefined;
-
-  const conversationHistorySnapshot = getConversationHistorySnapshot(mode, sessionId);
-
-  // Load desire context if replying to a desire
-  let desireContext = null;
-  if (replyToDesireId && user.isAuthenticated) {
-    try {
-      desireContext = await loadDesire(replyToDesireId, user.username);
-      if (desireContext) {
-        console.log(`[persona-chat] Loaded desire context: ${desireContext.title} (${desireContext.status})`);
-
-        // If desire is in questioning status with pending questions, record the user's answer
-        const clarifyingQuestions = desireContext.clarifyingQuestions;
-        if (desireContext.status === 'questioning' &&
-            clarifyingQuestions?.questions &&
-            clarifyingQuestions.questions.length > 0) {
-          const now = new Date().toISOString();
-          const pendingQuestions = clarifyingQuestions.questions;
-          const existingAnswers = clarifyingQuestions.answers || [];
-
-          // Find unanswered questions and add this message as an answer
-          const answeredQuestionIds = new Set(existingAnswers.map((a: { questionId: string }) => a.questionId));
-          const unansweredQuestions = pendingQuestions.filter((q: { id: string }) => !answeredQuestionIds.has(q.id));
-
-          if (unansweredQuestions.length > 0) {
-            // Record answer for the first unanswered question
-            const questionToAnswer = unansweredQuestions[0];
-            const newAnswer = {
-              questionId: questionToAnswer.id,
-              answer: admittedMessage,
-              answeredAt: now,
-            };
-
-            const updatedAnswers = [...existingAnswers, newAnswer];
-            const allQuestionsAnswered = updatedAnswers.length >= pendingQuestions.length;
-
-            // Update desire with the answer
-            clarifyingQuestions.answers = updatedAnswers;
-            if (allQuestionsAnswered) {
-              clarifyingQuestions.completedAt = now;
-            }
-            desireContext.clarifyingQuestions = clarifyingQuestions;
-            desireContext.updatedAt = now;
-            desireContext.metrics = desireContext.metrics || {};
-            desireContext.metrics.userInputCount = (desireContext.metrics.userInputCount || 0) + 1;
-            desireContext.metrics.lastActivityAt = now;
-
-            // Update scratchpad metadata
-            const nextEntryNumber = (desireContext.scratchpad?.lastEntryNumber || 0) + 1;
-            desireContext.scratchpad = {
-              ...desireContext.scratchpad,
-              entryCount: (desireContext.scratchpad?.entryCount || 0) + 1,
-              lastEntryNumber: nextEntryNumber,
-              lastEntryAt: now,
-              lastEntryType: 'questions_answered',
-            };
-
-            // Save the updated desire
-            await saveDesireManifest(desireContext, user.username);
-            console.log(`[persona-chat] ✅ Recorded answer to clarifying question: ${questionToAnswer.id}`);
-
-            // Add scratchpad entry
-            try {
-              await addScratchpadEntryToFolder(replyToDesireId, {
-                type: 'questions_answered',
-                timestamp: now,
-                description: `User answered clarifying question`,
-                actor: 'user',
-                data: {
-                  questionId: questionToAnswer.id,
-                  question: questionToAnswer.text,
-                  answer: admittedMessage,
-                  answeredBy: user.username,
-                },
-              }, user.username);
-              console.log(`[persona-chat] ✅ Added scratchpad entry for user answer`);
-            } catch (scratchErr) {
-              console.warn(`[persona-chat] ⚠️ Failed to add scratchpad entry:`, scratchErr);
-            }
-          }
-        }
-      }
-    } catch (e) {
-      console.warn(`[persona-chat] Failed to load desire context:`, e);
-    }
-  }
-
-  // Inner compose remains a separate private feed. Conversational graphs save
-  // their input before cognition and save each response before final delivery.
-  if (mode === 'inner' && isAuthenticated && user.username) {
-    const userMessageMeta: Record<string, unknown> = {};
-    if (replyToDesireId) userMessageMeta.replyToDesireId = replyToDesireId;
-    if (replyToDesireTitle) userMessageMeta.replyToDesireTitle = replyToDesireTitle;
-    if (replyToQuestionId) userMessageMeta.replyToQuestionId = replyToQuestionId;
-    if (replyToContent) userMessageMeta.replyToContent = replyToContent;
-
-    try {
-      const innerInputAdmitted = await submitInnerDialogue(user.username, {
-        role: 'thought',
-        content: admittedMessage,
-        meta: {
-          type: 'user_thought',
-          source: 'user',
-          dialogueSource: 'user-thought',
-          sessionId,
-          ...userMessageMeta,
-        },
-      }, { idempotencyKey: memoryIdempotencyKey, memoryTimestamp, sessionId });
-      if (!innerInputAdmitted) {
-        throw new Error('Inner input was not admitted by its buffer node');
-      }
-      console.log('[persona-chat] ✅ Inner input admitted through its buffer graph with metadata:', Object.keys(userMessageMeta));
-    } catch (e) {
-      console.warn('[persona-chat] ⚠️ Inner Buffer admission failed:', e);
-      return { status: 500, error: 'Could not persist inner input before generation' };
-    }
-  }
-
-  // Create streaming generator
-  const streamGen = streamGraphExecution({
-    mode,
-    message: admittedMessage,
-    sessionId,
-    cognitiveMode,
-    userContext: { userId: user.userId, username: user.username, role: user.role },
-    conversationHistory: conversationHistorySnapshot,
-    contextPackage: {},
-    contextInfo: '',
-    allowMemoryWrites,
-    useOperator,
-    yoloMode: yolo,
-    replyToQuestionId,
-    replyToContent,
-    replyToDesireId,
-    replyToDesireTitle,
-    desireContext,
-    memoryIdempotencyKey,
-    memoryTimestamp,
-    ttsGeneration,
-    signal: req.signal,
-  });
-
-  // Non-streaming mode: collect all events and return as JSON
-  // This is used by mobile where CapacitorHttp doesn't support streaming
-  if (!useStreaming) {
-    const events: Array<{ type: string; data: any }> = [];
-    let finalResponse = '';
-    let finalFacet = null;
-    let executionTime = 0;
-    let finalTTS = null;
-    let errorMessage = null;
-
-    for await (const chunk of streamGen) {
-      // Parse SSE format: "data: {...}\n\n"
-      const match = chunk.match(/^data: (.+)\n\n$/);
-      if (match) {
-        try {
-          const parsed = JSON.parse(match[1]);
-          events.push(parsed);
-
-          // Extract final answer
-          if (parsed.type === 'answer' && parsed.data) {
-            finalResponse = parsed.data.response || '';
-            finalFacet = parsed.data.facet || null;
-            executionTime = parsed.data.executionTime || 0;
-            finalTTS = parsed.data.tts || null;
-          }
-          if (parsed.type === 'error' && parsed.data) {
-            errorMessage = parsed.data.message || 'Unknown error';
-          }
-        } catch {
-          // Ignore parse errors
-        }
-      }
-    }
-
-    if (errorMessage) {
-      return { status: 500, error: errorMessage };
-    }
-
-    return {
-      status: 200,
-      data: {
-        response: finalResponse,
-        facet: finalFacet,
-        executionTime,
-        tts: finalTTS,
-        events, // Include all events for debugging/progress if needed
-      },
-    };
-  }
-
-  // Streaming mode: return SSE stream
-  return streamResponse(streamGen);
-}
-
-/**
- * DELETE /api/persona_chat - Clear chat history
- */
-export async function handleClearPersonaChat(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { body } = req;
-  const mode: Mode = body?.mode === 'conversation' ? 'conversation' : 'inner';
-  const sessionId = body?.sessionId || 'default';
-
-  const key = getHistoryKey(mode, sessionId);
-  histories.delete(key);
-
-  return { status: 200, data: { cleared: true } };
-}
-
-/**
- * POST /api/cancel-chat - Legacy cancellation endpoint
- */
-export async function handleCancelChatAlias(req: UnifiedRequest): Promise<UnifiedResponse> {
   try {
-    const { sessionId, reason } = req.body || {};
+    // Resolve cognitive mode and permissions (guests are strictly isolated to read-only emulation)
+    let cognitiveMode: string;
+    let allowMemoryWrites: boolean;
+    let recordPersonaMemory: boolean;
+    let useOperator: boolean;
 
-    if (!sessionId) {
+    if (isGuest) {
+      cognitiveMode = 'emulation';
+      allowMemoryWrites = false;
+      recordPersonaMemory = false;
+      useOperator = false;
+    } else {
+      const cognitiveConfig = loadCognitiveMode(username);
+      cognitiveMode = cognitiveConfig.currentMode;
+      allowMemoryWrites = modeAllowsMemoryWrites(cognitiveConfig.currentMode);
+      recordPersonaMemory = true;
+      useOperator = cognitiveMode !== 'emulation' && cognitiveMode !== 'environment' && user.role === 'owner';
+    }
+
+    console.log(`[persona-chat] mode=${mode}, cognitiveMode=${cognitiveMode}, user=${username}`);
+
+    // Record user activity for proactive-admission policies (skip for guest sessions).
+    if (!isGuest) {
+      recordSystemActivity(Date.now(), username);
+    }
+
+    // Initialize chat if needed
+    const history = getHistory(mode, sessionId, username);
+    if (newSession || history.length === 0) {
+      await initializeChat(mode, sessionId, {
+        userId: user.userId,
+        username,
+        role: user.role,
+      });
+      if (!message) {
+        return { status: 200, data: { response: 'Chat session initialized.' } };
+      }
+    }
+
+    if (!message || !message.trim()) {
+      return badRequestResponse('Message is required');
+    }
+
+    const admittedMessage = message;
+    const memoryTimestamp = new Date().toISOString();
+    const memoryIdempotencyKey = `persona-chat:${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+    const inheritedTTSGeneration = typeof req.metadata?.ttsGeneration === 'number'
+      ? req.metadata.ttsGeneration
+      : undefined;
+    const ttsGeneration = inheritedTTSGeneration
+      ?? beginTTSUserTurn(username, 'user-input')?.generation;
+
+    const conversationHistorySnapshot = getConversationHistorySnapshot(mode, sessionId, username);
+
+    // Load desire context if replying to a desire (skipped for guest sessions)
+    let desireContext = null;
+    if (!isGuest && replyToDesireId) {
+      try {
+        desireContext = await loadDesire(replyToDesireId, username);
+        if (desireContext) {
+          console.log(`[persona-chat] Loaded desire context: ${desireContext.title} (${desireContext.status})`);
+
+          // If desire is in questioning status with pending questions, record the user's answer
+          const clarifyingQuestions = desireContext.clarifyingQuestions;
+          if (desireContext.status === 'questioning' &&
+              clarifyingQuestions?.questions &&
+              clarifyingQuestions.questions.length > 0) {
+            const now = new Date().toISOString();
+            const pendingQuestions = clarifyingQuestions.questions;
+            const existingAnswers = clarifyingQuestions.answers || [];
+
+            // Find unanswered questions and add this message as an answer
+            const answeredQuestionIds = new Set(existingAnswers.map((a: { questionId: string }) => a.questionId));
+            const unansweredQuestions = pendingQuestions.filter((q: { id: string }) => !answeredQuestionIds.has(q.id));
+
+            if (unansweredQuestions.length > 0) {
+              // Record answer for the first unanswered question
+              const questionToAnswer = unansweredQuestions[0];
+              const newAnswer = {
+                questionId: questionToAnswer.id,
+                answer: admittedMessage,
+                answeredAt: now,
+              };
+
+              const updatedAnswers = [...existingAnswers, newAnswer];
+              const allQuestionsAnswered = updatedAnswers.length >= pendingQuestions.length;
+
+              // Update desire with the answer
+              clarifyingQuestions.answers = updatedAnswers;
+              if (allQuestionsAnswered) {
+                clarifyingQuestions.completedAt = now;
+              }
+              desireContext.clarifyingQuestions = clarifyingQuestions;
+              desireContext.updatedAt = now;
+              desireContext.metrics = desireContext.metrics || {};
+              desireContext.metrics.userInputCount = (desireContext.metrics.userInputCount || 0) + 1;
+              desireContext.metrics.lastActivityAt = now;
+
+              // Update scratchpad metadata
+              const nextEntryNumber = (desireContext.scratchpad?.lastEntryNumber || 0) + 1;
+              desireContext.scratchpad = {
+                ...desireContext.scratchpad,
+                entryCount: (desireContext.scratchpad?.entryCount || 0) + 1,
+                lastEntryNumber: nextEntryNumber,
+                lastEntryAt: now,
+                lastEntryType: 'questions_answered',
+              };
+
+              // Save the updated desire
+              await saveDesireManifest(desireContext, username);
+              console.log(`[persona-chat] ✅ Recorded answer to clarifying question: ${questionToAnswer.id}`);
+
+              // Add scratchpad entry
+              try {
+                await addScratchpadEntryToFolder(replyToDesireId, {
+                  type: 'questions_answered',
+                  timestamp: now,
+                  description: `User answered clarifying question`,
+                  actor: 'user',
+                  data: {
+                    questionId: questionToAnswer.id,
+                    question: questionToAnswer.text,
+                    answer: admittedMessage,
+                    answeredBy: username,
+                  },
+                }, username);
+                console.log(`[persona-chat] ✅ Added scratchpad entry for user answer`);
+              } catch (scratchErr) {
+                console.warn(`[persona-chat] ⚠️ Failed to add scratchpad entry:`, scratchErr);
+              }
+            }
+          }
+        }
+      } catch (e) {
+        console.warn(`[persona-chat] Failed to load desire context:`, e);
+      }
+    }
+
+    // Inner compose remains a separate private feed (already rejected for guests above).
+    if (mode === 'inner') {
+      const userMessageMeta: Record<string, unknown> = {};
+      if (replyToDesireId) userMessageMeta.replyToDesireId = replyToDesireId;
+      if (replyToDesireTitle) userMessageMeta.replyToDesireTitle = replyToDesireTitle;
+      if (replyToQuestionId) userMessageMeta.replyToQuestionId = replyToQuestionId;
+      if (replyToContent) userMessageMeta.replyToContent = replyToContent;
+
+      try {
+        const innerInputAdmitted = await submitInnerDialogue(username, {
+          role: 'thought',
+          content: admittedMessage,
+          meta: {
+            type: 'user_thought',
+            source: 'user',
+            dialogueSource: 'user-thought',
+            sessionId,
+            ...userMessageMeta,
+          },
+        }, { idempotencyKey: memoryIdempotencyKey, memoryTimestamp, sessionId });
+        if (!innerInputAdmitted) {
+          throw new Error('Inner input was not admitted by its buffer node');
+        }
+        console.log('[persona-chat] ✅ Inner input admitted through its buffer graph with metadata:', Object.keys(userMessageMeta));
+      } catch (e) {
+        if (isProfileLockedError(e)) {
+          return errorResponse((e as Error).message, 423);
+        }
+        console.warn('[persona-chat] ⚠️ Inner Buffer admission failed:', e);
+        return errorResponse('Could not persist inner input before generation', 500);
+      }
+    }
+
+    // Create streaming generator
+    const streamGen = streamGraphExecution({
+      mode,
+      message: admittedMessage,
+      sessionId,
+      cognitiveMode,
+      userContext: { userId: user.userId, username, role: user.role },
+      conversationHistory: conversationHistorySnapshot,
+      contextPackage: {},
+      contextInfo: '',
+      allowMemoryWrites,
+      recordPersonaMemory,
+      useOperator,
+      yoloMode: yolo,
+      replyToQuestionId,
+      replyToContent,
+      replyToDesireId: isGuest ? undefined : replyToDesireId,
+      replyToDesireTitle: isGuest ? undefined : replyToDesireTitle,
+      desireContext,
+      memoryIdempotencyKey,
+      memoryTimestamp,
+      ttsGeneration,
+      signal: req.signal,
+    });
+
+    // Non-streaming mode: collect all events and return as JSON
+    // This is used by mobile where CapacitorHttp doesn't support streaming
+    if (!useStreaming) {
+      const events: Array<{ type: string; data: any }> = [];
+      let finalResponse = '';
+      let finalFacet = null;
+      let executionTime = 0;
+      let finalTTS = null;
+      let errorMessage = null;
+
+      for await (const chunk of streamGen) {
+        // Parse SSE format: "data: {...}\n\n"
+        const match = chunk.match(/^data: (.+)\n\n$/);
+        if (match) {
+          try {
+            const parsed = JSON.parse(match[1]);
+            events.push(parsed);
+
+            // Extract final answer
+            if (parsed.type === 'answer' && parsed.data) {
+              finalResponse = parsed.data.response || '';
+              finalFacet = parsed.data.facet || null;
+              executionTime = parsed.data.executionTime || 0;
+              finalTTS = parsed.data.tts || null;
+            }
+            if (parsed.type === 'error' && parsed.data) {
+              errorMessage = parsed.data.message || 'Graph execution failed';
+            }
+          } catch {
+            // Ignore parse errors
+          }
+        }
+      }
+
+      if (errorMessage) {
+        return { status: 500, error: errorMessage };
+      }
+
       return {
-        status: 400,
-        data: { error: 'sessionId is required' },
+        status: 200,
+        data: {
+          response: finalResponse,
+          facet: finalFacet,
+          executionTime,
+          tts: finalTTS,
+          events, // Include all events for debugging/progress if needed
+        },
       };
     }
 
-    const { requestCancellation } = await import('../../graph-streaming.js');
-    requestCancellation(sessionId, reason || 'User requested stop');
-
+    // Streaming mode: return SSE stream
+    const response = streamResponse(streamGen);
     return {
-      status: 200,
-      data: {
-        success: true,
-        message: `Cancellation requested for session ${sessionId}`,
+      ...response,
+      headers: {
+        ...response.headers,
+        'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
       },
     };
   } catch (error) {
-    return {
-      status: 500,
-      data: {
-        error: `Failed to cancel request: ${error instanceof Error ? error.message : 'Unknown error'}`,
-      },
-    };
+    if (isProfileLockedError(error)) {
+      return errorResponse((error as Error).message, 423);
+    }
+    console.error('[persona-chat] Handler error:', error);
+    return errorResponse('Chat request failed', 500);
   }
 }

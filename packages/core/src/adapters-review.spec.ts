@@ -95,10 +95,6 @@ test('actual review and role assignment require verified files, serving identity
   assert.equal(assigned.defaults.persona, modelId)
   assert.equal(assigned.defaults.orchestrator, 'controller')
   assert.equal(adapters.getActiveAdapter(run.username)?.runLabel, run.runLabel)
-  const { handleGetModelInfo } = await import('./api/handlers/model-info.js')
-  const info = await handleGetModelInfo({ user: { username: run.username, isAuthenticated: true } } as any)
-  assert.equal(info.data?.activeModel, run.model)
-  assert.equal(info.data?.adapter.runLabel, run.runLabel)
   assert.equal((await assign('base')).status, 200)
   assert.equal(adapters.getActiveAdapter(run.username), null)
   const reopened = await adapters.reopenTrainingCandidateReview(run.username, run.runLabel)
@@ -131,25 +127,25 @@ test('legacy adapter toggles cannot bypass role selection and persona controls s
   const registry = { version: '1.0.0', description: 'Fixture settings', globalSettings: { includePersonaSummary: true, useAdapter: true, activeAdapter: 'unreviewed-old-model' },
     defaults: { persona: 'base' }, models: { base: { provider: 'ollama', model: 'baseline:latest', roles: ['persona'], capabilities: ['text'], adapters: [], options: {} } } }
   fs.writeFileSync(file, JSON.stringify(migrateModelRegistry(registry as any).registry))
-  const { ModelResolverNode } = await import('./nodes/llm/model-resolver.node.js')
+  const { resolveModel, updateModelGlobalSettings } = await import('./model-resolver.js')
   const { handleGetAgentConfig, handleSetAgentConfig } = await import('./api/handlers/agent-config.js')
-  const { handleUpdateModelSettings } = await import('./api/handlers/model-registry.js')
   const user = { username, userId: username, role: 'owner', isAuthenticated: true }
   const persona = path.join(root, 'profiles', username, 'persona')
   fs.mkdirSync(persona, { recursive: true })
   fs.writeFileSync(path.join(persona, 'core.json'), '{}')
   const { createDefaultPersonaFacetConfig } = await import('./persona-facets.js')
   fs.writeFileSync(path.join(persona, 'facets.json'), JSON.stringify({ ...createDefaultPersonaFacetConfig(), activeFacet: 'inactive' }))
-  const resolved = await withUserContext({ username, userId: username, role: 'owner' }, () => ModelResolverNode.execute({ role: 'persona' }, { username } as any, {}))
+  const resolved = await withUserContext({ username, userId: username, role: 'owner' }, () => resolveModel('persona', undefined, username))
   assert.equal(resolved.model, 'baseline:latest')
-  assert.equal(resolved.modelId, 'base')
-  assert.equal(resolved.usingLora, false)
+  assert.equal(resolved.id, 'base')
+  assert.deepEqual(resolved.adapters, [])
+  assert.equal(adapters.getActiveAdapter(username), null)
   const initial = fs.readFileSync(file, 'utf8')
   assert.equal((await handleSetAgentConfig({ user, body: { useAdapter: true } } as any)).status, 400)
   assert.equal(fs.readFileSync(file, 'utf8'), initial)
   assert.equal((await handleSetAgentConfig({ user, body: { includePersonaSummary: false } } as any)).status, 200)
   assert.equal((await handleGetAgentConfig({ user } as any)).data?.config.includePersonaSummary, false)
-  assert.equal((await handleUpdateModelSettings({ user, body: { globalSettings: { includePersonaSummary: true } } } as any)).status, 200)
+  assert.deepEqual(updateModelGlobalSettings(username, { includePersonaSummary: true }), { includePersonaSummary: true })
   assert.equal((await handleGetAgentConfig({ user } as any)).data?.config.includePersonaSummary, true)
   const final = JSON.parse(fs.readFileSync(file, 'utf8'))
   assert.deepEqual(final.globalSettings, { includePersonaSummary: true })
@@ -225,6 +221,7 @@ test('llama.cpp review compares the exact loaded adapter against its unadapted b
   assert.equal(chats.length, 6)
   assert.ok(chats.every((request, index) => JSON.stringify(request.body.lora) === JSON.stringify(index % 2 ? [{ id: 7, scale: 1 }] : [])))
   assert.ok(chats.every(request => request.body.chat_template_kwargs.enable_thinking === false))
+  assert.ok(chats.every(request => request.body.max_tokens !== 512), 'Review must not apply a hardcoded 512 token cap')
   template = 'changed-template'
   await assert.rejects(adapters.decideTrainingCandidate(run.username, run.runLabel,
     { reviewId: review.id, decision: 'accepted', notes: 'fixture', checks: [true, true, true] }), /identity changed/)
@@ -293,4 +290,57 @@ test('llama.cpp review compares the exact loaded adapter against its unadapted b
   assert.match((await assign()).error ?? '', /checksum mismatch/)
   assert.equal(requests.length, beforeTamperedAssignment, 'Tampered assignment artifact is rejected without network discovery')
   await assert.rejects(adapters.assertTrainingModelApproved(run.username, 'llama-cpp', 'fixture-base', { endpoint, lora: [{ path: adapterPath, scale: 1 }] }), /checksum mismatch/)
+})
+
+test('unapproved Ollama candidates cannot bypass approval via uppercase or registry prefixes and locks support special usernames', async t => {
+  const specialUser = 'alice+dev@example.com'
+  const run = fixture(specialUser, 'ollama', 'local-lora')
+  const variants = [
+    run.model.toUpperCase(),
+    `  ${run.model.toUpperCase()}  `,
+    `library/${run.model}`,
+    `registry.ollama.ai/library/${run.model}`,
+    `REGISTRY.OLLAMA.AI/LIBRARY/${run.model.toUpperCase()}`,
+  ]
+  for (const variant of variants) {
+    await assert.rejects(
+      adapters.assertTrainingModelApproved(specialUser, 'ollama', variant),
+      /Review and accept|no review owned/,
+      `Expected approval gate to block ${variant}`,
+    )
+  }
+
+  // SHA-256 lock naming supports usernames containing @ and +, and AbortSignal cancels review calls cleanly
+  const aborted = new AbortController()
+  aborted.abort(new Error('cancelled before test'))
+  await assert.rejects(
+    adapters.prepareTrainingCandidate(specialUser, run.runLabel, aborted.signal),
+    /cancelled before test/,
+  )
+  await assert.rejects(
+    adapters.testTrainingCandidate(specialUser, run.runLabel, {
+      baselineProvider: 'ollama',
+      baselineModel: 'baseline:latest',
+      prompts: ['Prompt one', 'Prompt two', 'Prompt three'],
+    }, aborted.signal),
+    /cancelled before test/,
+  )
+
+  // Verify Ollama review calls do not impose a hardcoded num_predict: 512 cap
+  const chatOptions: any[] = []
+  t.mock.method(OllamaClient.prototype, 'showModel', async (model: string) => ({
+    template: 'fixture-template',
+    modelfile: model === run.model ? 'FROM sha256-' + run.result.artifacts['model.gguf'] : 'FROM baseline',
+  }))
+  t.mock.method(OllamaClient.prototype, 'chat', async (model: string, messages: any[], options?: any) => {
+    chatOptions.push(options)
+    return { model, message: { role: 'assistant', content: `${model}: ${messages.at(-1).content}` } }
+  })
+  const review = await adapters.testTrainingCandidate(specialUser, run.runLabel, {
+    baselineProvider: 'ollama',
+    baselineModel: 'baseline:latest',
+    prompts: ['Prompt one', 'Prompt two', 'Prompt three'],
+  })
+  assert.equal(review.cases.length, 3)
+  assert.ok(chatOptions.every(opt => opt?.num_predict === undefined), 'Ollama review must not hardcode num_predict: 512')
 })

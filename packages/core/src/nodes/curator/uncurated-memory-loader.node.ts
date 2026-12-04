@@ -47,6 +47,7 @@ const execute: NodeExecutor = async (_inputs, context, properties) => {
   }
 
   const assembled = assembleCuratorSources(candidates);
+  errors.push(...assembled.errors);
   // Assemble first: a changed side must bring its previously reviewed partner
   // back into the same review unit rather than becoming an orphan.
   const pending = assembled.memories.filter(memory =>

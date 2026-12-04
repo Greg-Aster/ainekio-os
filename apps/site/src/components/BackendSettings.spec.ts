@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
+import { compile } from 'svelte/compiler';
+import { writable } from 'svelte/store';
 import ts from 'typescript';
+import { MODEL_ROLE_OPTIONS } from '@metahuman/core/model-roles';
+import { readJsonSafe } from '../lib/client/api-config.js';
+
+const componentRequire = createRequire(import.meta.url);
 
 // Execute actual component scripts; HTTP, media and lifecycle are test boundaries.
 function component(name: string, apiFetch: (url: string, init?: RequestInit) => Promise<Response>) {
   const source = readFileSync(new URL(`./${name}.svelte`, import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
   const ast = ts.createSourceFile(`${name}.ts`, source, ts.ScriptTarget.Latest, true);
   let mount = () => {}, destroy = () => {};
-  const context = vm.createContext({ apiFetch, AbortController, AbortSignal, console,
+  const context = vm.createContext({ apiFetch, readJsonSafe, AbortController, AbortSignal, console,
     DEFAULT_OLLAMA_CHAT_MODEL: 'fixture-default', statusRefreshTrigger: { update() {} },
     window: { dispatchEvent() {} }, CustomEvent: class {},
     onMount(callback: () => void) { mount = callback; }, onDestroy(callback: () => void) { destroy = callback; },
@@ -19,51 +26,89 @@ function component(name: string, apiFetch: (url: string, init?: RequestInit) => 
   }).outputText, context);
   return { context, field: (code: string) => vm.runInContext(code, context), mount: () => mount(), destroy: () => destroy() };
 }
+
+function renderSvelte(file: string, initialState: Record<string, unknown>, dependencies: Record<string, unknown> = {}): string {
+  let source = readFileSync(new URL(file, import.meta.url), 'utf8');
+  const match = source.match(/<script\b[^>]*>([\s\S]*?)<\/script>/)!;
+  const offset = match.index! + match[0].indexOf('>') + 1;
+  const ast = ts.createSourceFile(file, match[1], ts.ScriptTarget.Latest, true);
+  const remaining = new Set(Object.keys(initialState));
+  const edits: Array<{ start: number; end: number; value: string }> = [];
+  for (const statement of ast.statements.filter(ts.isVariableStatement)) {
+    for (const declaration of statement.declarationList.declarations) {
+      const name = declaration.name.getText(ast);
+      if (!remaining.has(name) || !declaration.initializer) continue;
+      edits.push({
+        start: offset + declaration.initializer.getStart(ast),
+        end: offset + declaration.initializer.end,
+        value: `__renderState[${JSON.stringify(name)}]`,
+      });
+      remaining.delete(name);
+    }
+  }
+  assert.equal(remaining.size, 0, `Unknown render fields: ${[...remaining].join(', ')}`);
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    source = source.slice(0, edit.start) + edit.value + source.slice(edit.end);
+  }
+  const compiled = compile(source, { filename: file, generate: 'server' }).js.code;
+  const code = ts.transpileModule(compiled, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const mod = { exports: {} as any };
+  const fn = new Function('require', 'module', 'exports', '__renderState', code);
+  fn(
+    (specifier: string) => (specifier in dependencies ? dependencies[specifier] : componentRequire(specifier)),
+    mod,
+    mod.exports,
+    initialState,
+  );
+  const { render } = componentRequire('svelte/server');
+  return render(mod.exports.default).body;
+}
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const config = { activeBackend: 'ollama', llamaCpp: { model: 'saved-brain' }, ollama: { defaultModel: 'saved-motion' } };
 const live = { active: { resolvedBackend: 'ollama' }, available: { ollama: { installed: true, running: true } }, config, sharedArtifacts: [] };
 
-test('backend observation never reloads drafts or adapters and settings save preserves other drafts', async () => {
+test('backend observation never reloads drafts or fetches retired Ollama LoRA endpoint and settings save preserves other drafts', async () => {
   const requests: string[] = [];
   const { context, field } = component('BackendSettings', async (url, init) => {
     requests.push(url);
-    return Response.json(url.includes('loras') ? { success: true, available: [] } : init?.method === 'PUT' ? { success: true, config } : url.endsWith('/config') ? config : live);
+    return Response.json(init?.method === 'PUT' ? { success: true, config } : url.endsWith('/config') ? config : live);
   });
   await context.loadBackendSettings();
   field("llamaModel='unsaved brain';ollamaModel='unsaved motion'");
   await context.loadStatus();
   assert.equal(field('llamaModel'), 'unsaved brain');
   assert.equal(field('ollamaModel'), 'unsaved motion');
-  assert.equal(requests.filter(url => url.includes('loras')).length, 1, 'only config load reads adapters; telemetry does not');
+  assert.equal(requests.some(url => url.includes('/api/ollama/loras')), false, 'retired /api/ollama/loras path must never be fetched');
   await context.saveLlamaConfig();
   assert.equal(field('ollamaModel'), 'unsaved motion');
   assert.equal(field('configuredActiveBackend'), 'llama-cpp');
 });
 
-test('backend model reads surface failure and release replaced or destroyed observations', async () => {
-  const pending: { signal: AbortSignal; finish: (response: Response) => void }[] = [];
-  const { context, field, destroy } = component('BackendSettings', async (_url, init) => new Promise(resolve => {
-    pending.push({ signal: init!.signal!, finish: resolve });
+test('backend settings omits retired Ollama LoRA packaging path and releases replaced or destroyed status/config observations', async () => {
+  const source = readFileSync(new URL('./BackendSettings.svelte', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /\/api\/ollama\/loras|loadOllamaLoras|buildOllamaLora|ollamaLoraAdapters|adapter_model\.safetensors/);
+
+  const pending: { url: string; signal: AbortSignal; finish: (response: Response) => void }[] = [];
+  const { context, field, destroy } = component('BackendSettings', async (url, init) => new Promise(resolve => {
+    pending.push({ url, signal: init!.signal!, finish: resolve });
   }));
-  const old = context.loadOllamaLoras('old-model');
-  const current = context.loadOllamaLoras('new-model');
+  const oldStatus = context.loadStatus();
+  const currentStatus = context.loadStatus();
   assert.equal(pending[0].signal.aborted, true);
-  pending[1].finish(Response.json({ success: true, available: [{ name: 'current' }] })); await current;
-  pending[0].finish(Response.json({ success: true, available: [{ name: 'obsolete' }] })); await old;
-  assert.equal(field('ollamaLoraAdapters')[0].name, 'current');
-  const failed = context.loadOllamaLoras('new-model');
-  pending[2].finish(Response.json({ error: 'Read failed' }, { status: 503 })); await failed;
-  assert.equal(field('loraError'), 'Read failed');
-  assert.equal(field('ollamaLoraAdapters')[0].name, 'current', 'failure does not invent an empty catalog');
-  const oldModel = context.loadOllamaLoras('old-model');
-  field("ollamaModelSelection='__custom__';selectOllamaModel()");
-  assert.equal(pending[3].signal.aborted, true);
-  pending[3].finish(Response.json({ success: true, available: [{ name: 'old custom result' }] })); await oldModel;
-  assert.equal(field('ollamaLoraAdapters').length, 0, 'selecting Custom releases the previous model catalog');
+  pending[1].finish(Response.json(live)); await currentStatus;
+  pending[0].finish(Response.json({ active: { resolvedBackend: 'offline' }, available: { ollama: { installed: false, running: false } }, sharedArtifacts: [] })); await oldStatus;
+  assert.equal(field('resolvedBackend'), 'ollama');
+
+  const failedStatus = context.loadStatus();
+  pending[2].finish(Response.json({ error: 'Read failed' }, { status: 503 })); await failedStatus;
+  assert.match(field('statusWarning'), /Read failed/);
+  assert.equal(field('resolvedBackend'), 'ollama', 'failure preserves last known resolved backend');
+
   const status = context.loadStatus(); destroy();
-  assert.equal(pending[4].signal.aborted, true);
-  pending[4].finish(Response.json(live)); await status;
-  assert.equal(field('available'), null);
+  assert.equal(pending[3].signal.aborted, true);
+  pending[3].finish(Response.json(live)); await status;
   assert.equal(await context.loadStatus(), false);
 });
 
@@ -138,18 +183,43 @@ test('GPU handler returns measured memory and processes without removed Ollama p
   const ast = ts.createSourceFile('gpu-status.ts', source, ts.ScriptTarget.Latest, true);
   const queries: string[][] = [];
   let failure = '', empty = false;
-  const context = vm.createContext({ console, successResponse: (data: unknown) => ({ status: 200, data }),
-    execFileSync(command: string, args: string[]) {
-      assert.equal(command, 'nvidia-smi'); queries.push(args);
-      if (failure && args[0].includes(failure)) throw new Error('Fixture command failed');
-      if (empty && args[0].startsWith('--query-compute')) return '';
-      return args[0].startsWith('--query-gpu=') ? '0, GPU fixture, 24576, 10000, 14576, 70, 30' : '123, native-worker, 9000 MiB';
-    },
+  const execFile = (command: string, args: string[], _opts: unknown, cb: (err: Error | null, result?: { stdout: string; stderr: string }) => void) => {
+    try {
+      assert.equal(command, 'nvidia-smi');
+      queries.push(args);
+      if (failure && args[0].includes(failure)) {
+        cb(new Error('Fixture command failed'));
+        return;
+      }
+      const stdout = empty && args[0].startsWith('--query-compute')
+        ? ''
+        : args[0].startsWith('--query-gpu=')
+          ? '0, GPU fixture, 24576, 10000, 14576, 70, 30'
+          : '123, native-worker, 9000 MiB';
+      cb(null, { stdout, stderr: '' });
+    } catch (err) {
+      cb(err as Error);
+    }
+  };
+  const promisify = (fn: typeof execFile) => (command: string, args: string[], opts?: unknown) =>
+    new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      fn(command, args, opts, (err, res) => (err ? reject(err) : resolve(res!)));
+    });
+  const context = vm.createContext({
+    console,
+    successResponse: (data: unknown) => ({ status: 200, data }),
+    execFile,
+    promisify,
   });
   vm.runInContext(ts.transpileModule(ast.statements.filter(node => !ts.isImportDeclaration(node)).map(node => node.getText(ast).replace(/^export /, '')).join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText, context);
-  const response = await context.handleGetGpuStatus({});
+  const ownerReq = { user: { isAuthenticated: true, role: 'owner', username: 'owner' } };
+  const unauth = await context.handleGetGpuStatus({ user: { isAuthenticated: false } });
+  assert.equal(unauth.status, 401);
+  const standard = await context.handleGetGpuStatus({ user: { isAuthenticated: true, role: 'standard', username: 'user' } });
+  assert.equal(standard.status, 403);
+  const response = await context.handleGetGpuStatus(ownerReq);
   assert.equal(response.status, 200);
   assert.equal(response.data.gpus[0].memory.free, 14576);
   assert.equal(response.data.processes[0].pid, 123);
@@ -158,11 +228,11 @@ test('GPU handler returns measured memory and processes without removed Ollama p
   assert.equal('ollama' in response.data, false);
   assert.equal(queries.length, 2);
   empty = true;
-  assert.deepEqual(JSON.parse(JSON.stringify((await context.handleGetGpuStatus({})).data.processes)), []);
+  assert.deepEqual(JSON.parse(JSON.stringify((await context.handleGetGpuStatus(ownerReq)).data.processes)), []);
   for (failure of ['query-gpu', 'query-compute']) {
-    const failed = await context.handleGetGpuStatus({});
+    const failed = await context.handleGetGpuStatus(ownerReq);
     assert.equal(failed.status, 500);
-    assert.match(failed.error, /Fixture command failed/);
+    assert.match(failed.error, /Failed to query GPU status/i);
     assert.equal(failed.data, undefined, 'error must reach the shared adapter rather than being hidden by a fabricated data result');
   }
 });
@@ -183,7 +253,8 @@ test('unavailable backend config stays unavailable and teardown does not start i
   const count = requests.length;
   finish(Response.json(config)); await settle();
   assert.equal(field('configLoaded'), false);
-  assert.equal(requests.length, count, 'a closed initial loader cannot admit its LoRA continuation');
+  assert.equal(requests.length, count, 'a closed initial loader does not issue follow-up requests');
+  assert.equal(requests.some(url => url.includes('/api/ollama/loras')), false);
 });
 
 test('registry read replacement and teardown cannot replace edits or replay admitted writes', async () => {
@@ -211,4 +282,340 @@ test('registry read replacement and teardown cannot replace edits or replay admi
   assert.equal(writes, 1);
   assert.equal(field('models')[0].id, 'brain');
   assert.equal(field('message'), '', 'late write receipt does not update a closed view');
+});
+
+test('remote activeBackend is never coerced to auto, renders no false Selected pill, and omits retired Ollama LoRA card', async () => {
+  const remoteConfig = { activeBackend: 'remote', llamaCpp: { model: 'brain' }, ollama: { defaultModel: 'motion' }, remote: { serverUrl: 'https://remote.example' } };
+  const { context, field } = component('BackendSettings', async () => Response.json(remoteConfig));
+  await context.loadBackendSettings();
+  assert.equal(field('configuredActiveBackend'), 'remote');
+  assert.equal(field('activeBackend'), null);
+
+  const html = renderSvelte('./BackendSettings.svelte', {
+    loading: false,
+    configLoaded: true,
+    configuredActiveBackend: 'remote',
+    activeBackend: null,
+  }, {
+    '../lib/client/api-config': { apiFetch() { throw new Error('SSR must not fetch'); }, readJsonSafe },
+    '@metahuman/core/model-defaults': { DEFAULT_OLLAMA_CHAT_MODEL: 'fixture-default' },
+    '../stores/navigation': { statusRefreshTrigger: { update() {} } },
+  });
+  assert.match(html, /Current config uses Remote/);
+  assert.doesNotMatch(html, />Selected<\/span>/);
+  assert.doesNotMatch(html, /LoRA and fine-tuned models|adapter_model\.safetensors|Build &amp; use/);
+});
+
+test('switching Big Brother provider resets model and incompatible reasoning effort before saving', async () => {
+  const writes: Array<Record<string, unknown>> = [];
+  const { context, field } = component('BackendSettings', async (_url, init) => {
+    if (init?.method === 'POST') {
+      const payload = JSON.parse(String(init.body));
+      writes.push(payload);
+      return Response.json({ success: true, config: payload });
+    }
+    return Response.json({ success: true, config: { provider: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'none' } });
+  });
+  await context.loadBigBrotherConfig();
+  assert.equal(field('bigBrotherProvider'), 'codex');
+  assert.equal(field('bigBrotherReasoningEffort'), 'none');
+
+  field("bigBrotherProvider = 'gemini'; handleBigBrotherProviderChange()");
+  await settle();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0], { provider: 'gemini', model: '', reasoningEffort: '' });
+  assert.equal(field('bigBrotherReasoningEffort'), '');
+
+  field("bigBrotherReasoningEffort = 'high'; bigBrotherProvider = 'claude-code'; handleBigBrotherProviderChange()");
+  await settle();
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1], { provider: 'claude-code', model: '', reasoningEffort: '' });
+});
+
+test('non-JSON proxy HTML errors surface HTTP status cleanly and remote test/connect abort on destroy', async () => {
+  const html502 = () => new Response('<html><body>502 Bad Gateway</body></html>', { status: 502, headers: { 'Content-Type': 'text/html' } });
+  const { context, field } = component('BackendSettings', async () => html502());
+  await context.loadBackendSettings();
+  assert.match(field('configError'), /HTTP 502/);
+  await context.saveDefaultBackend('llama-cpp');
+  assert.match(field('error'), /HTTP 502/);
+  field("remoteServerUrl = 'https://remote.example'");
+  await context.testRemoteServerConnection();
+  assert.equal(field('remoteServerTestResult.success'), false);
+  assert.match(field('remoteServerTestResult.error'), /HTTP 502/);
+
+  const pending: Array<{ signal?: AbortSignal | null; resolve: (res: Response) => void }> = [];
+  const abortable = component('BackendSettings', async (_url, init) =>
+    new Promise<Response>(resolve => { pending.push({ signal: init?.signal, resolve }); })
+  );
+  abortable.field("remoteServerUrl = 'https://remote.example'");
+  const testReq = abortable.context.testRemoteServerConnection();
+  const connectReq = abortable.context.connectToRemoteServer();
+  abortable.destroy();
+  assert.equal(pending[0].signal?.aborted, true);
+  assert.equal(pending[1].signal?.aborted, true);
+  pending[0].resolve(Response.json({ success: true }));
+  pending[1].resolve(Response.json({ success: true, serverUrl: 'https://remote.example', sessionSaved: true }));
+  await Promise.all([testReq, connectReq]);
+  assert.equal(abortable.field('remoteServerTestResult'), null);
+  assert.equal(abortable.field('connectedRemoteUrl'), '');
+
+  const gpu = component('GPUMonitor', async () => html502());
+  await gpu.context.loadGPUStatus();
+  assert.equal(gpu.field('error'), 'HTTP 502');
+});
+
+test('ModelRegistrySettings rounds decimal MB image limits to integer bytes and handles non-JSON errors', async () => {
+  const writes: Array<Record<string, any>> = [];
+  let returnHtmlError = false;
+  const model = { id: 'brain', provider: 'llama-cpp', model: 'brain', source: 'user-registry', options: { maxImageBytes: 5 * 1024 * 1024, contextWindow: 8192 } };
+  const { context, field } = component('ModelRegistrySettings', async (_url, init) => {
+    if (returnHtmlError) return new Response('<html>503</html>', { status: 503 });
+    if (init?.method === 'PUT') {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json({ success: true, model });
+    }
+    return Response.json({ success: true, availableModels: [model] });
+  });
+  await context.loadRegistry();
+  field('maxImageMb = 1.3');
+  await context.saveModelOptions();
+  assert.equal(writes[0].options.maxImageBytes, Math.round(1.3 * 1024 * 1024));
+  assert.equal(Number.isInteger(writes[0].options.maxImageBytes), true);
+
+  returnHtmlError = true;
+  await context.saveModelOptions();
+  assert.match(field('error'), /HTTP 503/);
+});
+
+test('GPUMonitor renders unavailable fallback when no GPUs are present and clamps usedPercent', () => {
+  const deps = { '../lib/client/api-config': { apiFetch() { throw new Error('SSR must not fetch'); }, readJsonSafe } };
+  const unavailableHtml = renderSvelte('./GPUMonitor.svelte', {
+    loading: false,
+    status: { available: false, gpus: [] },
+  }, deps);
+  assert.match(unavailableHtml, /No compatible GPU detected|unavailable/i);
+
+  const clampedHtml = renderSvelte('./GPUMonitor.svelte', {
+    loading: false,
+    status: {
+      available: true,
+      gpus: [{
+        index: 0,
+        name: 'Fixture GPU',
+        memory: { total: 1000, used: 1500, free: 0, usedPercent: 145, freePercent: 0 },
+        utilization: { gpu: 50, memory: 50 },
+      }],
+    },
+  }, deps);
+  assert.match(clampedHtml, /width:\s*100%/);
+  assert.doesNotMatch(clampedHtml, /width:\s*145%/);
+});
+
+function serverStatusScript(
+  apiFetch: (url: string, init?: RequestInit) => Promise<Response>,
+  extra: Record<string, unknown> = {},
+) {
+  const source = readFileSync(new URL('./ServerStatus.svelte', import.meta.url), 'utf8').match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
+  const ast = ts.createSourceFile('ServerStatus.ts', source, ts.ScriptTarget.Latest, true);
+  let mountCleanup: (() => void) | undefined;
+  let mountCb: (() => unknown) | undefined;
+  const context = vm.createContext({
+    apiFetch,
+    readJsonSafe,
+    AbortController,
+    AbortSignal,
+    DOMException,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, debug() {}, error() {} },
+    alert() {},
+    MODEL_ROLE_OPTIONS,
+    statusStore: writable(null),
+    statusRefreshTrigger: writable(0),
+    activeView: writable('chat'),
+    systemSection: writable('settings'),
+    graphEditorHref: () => '?workspace=graph-editor',
+    currentMode: writable('dual'),
+    isOwner: writable(true),
+    modelRoleSections: [],
+    discoveredModels: [],
+    buildModelRoleSections: () => [],
+    buildBaseModelChoices: () => [],
+    getRemoteSyncConfig: async () => ({ configured: false }),
+    document: Object.assign(new EventTarget(), { hidden: false }),
+    window: new EventTarget(),
+    onMount(cb: () => unknown) { mountCb = cb; },
+    ...extra,
+  });
+  vm.runInContext(ts.transpileModule(
+    ast.statements.filter(node => !ts.isImportDeclaration(node) && !ts.isLabeledStatement(node)).map(node => node.getText(ast)).join('\n'),
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+  ).outputText, context);
+  return {
+    context,
+    field: (code: string) => vm.runInContext(code, context),
+    mount() {
+      const cleanup = mountCb?.();
+      if (typeof cleanup === 'function') mountCleanup = cleanup as () => void;
+    },
+    destroy() { mountCleanup?.(); },
+  };
+}
+
+test('ServerStatus Local preset routes embedder locally, stops Big Brother unconditionally, validates HTTP responses and fails closed', async () => {
+  const local9b = { id: 'llama-cpp.qwen3.5:9b', provider: 'llama-cpp', model: 'qwen3.5:9b', adapters: [], options: { lora: [] } };
+  const local08b = { id: 'llama-cpp.environment-0.8b-base', provider: 'llama-cpp', model: 'environment-0.8b-base', adapters: [], options: { lora: [] } };
+  const cpuEmbedder = { id: 'default.embedder', provider: 'llama-cpp', model: 'qwen3-embedding-0.6b', roles: ['embedder'], adapters: [], options: {} };
+  const cloudDefault = { id: 'default.persona', provider: 'openai', model: 'gpt-4o', adapters: [], options: {} };
+
+  const requests: Array<{ url: string; method: string; body?: any }> = [];
+  const ui = serverStatusScript(async (url, init) => {
+    const method = init?.method || 'GET';
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ url, method, body });
+    if (url.startsWith('/api/model-registry') && method === 'GET') {
+      return Response.json({
+        success: true,
+        availableModels: [local9b, local08b, cpuEmbedder],
+        roleAssignments: { persona: local9b.id, embedder: cpuEmbedder.id },
+        defaults: { persona: local9b.id, embedder: cpuEmbedder.id },
+        cognitiveModeMappings: { dual: { persona: local9b.id, embedder: cpuEmbedder.id } },
+        modelCategories: { local: [local9b, local08b, cpuEmbedder], remote: [], bigBrother: [] },
+      });
+    }
+    if (url === '/api/llm-backend/status') {
+      return Response.json({
+        config: { activeBackend: 'llama-cpp', llamaCpp: { endpoint: 'http://127.0.0.1:8080' }, ollama: { endpoint: 'http://127.0.0.1:11434' } },
+        available: { llamaCpp: { configured: true, running: true }, ollama: { installed: false, running: false } },
+      });
+    }
+    return Response.json({ success: true, running: false, sessionOpen: false, healthy: false, phase: 'stopped', installed: false });
+  });
+
+  // Fallback must NEVER pick non-local cloud default.{role}
+  ui.field(`availableModels = ${JSON.stringify([cloudDefault])}; modelCategories = { local: [], remote: availableModels, bigBrother: [] };`);
+  assert.equal(ui.field("resolveLocalPresetModelId('persona', 'dual')"), undefined);
+
+  // Missing local embedder must fail visibly instead of printing "Local preset applied"
+  ui.field(`availableModels = ${JSON.stringify([local9b, local08b])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
+  await ui.context.applyModelPreset('local');
+  assert.match(ui.field('modelConfigurationError'), /No local model/i);
+  assert.equal(ui.field('modelConfigurationNotice'), '');
+  assert.equal(requests.some(r => r.method === 'POST' && r.url === '/api/model-registry'), false);
+
+  // With local embedder present + remote activeBackend + closed bigBrother session, Local preset updates backend, disables & stops BB unconditionally, and assigns embedder across defaults and all 4 modes
+  requests.length = 0;
+  ui.field(`llmBackend = { activeBackend: 'remote', llamaCpp: { configured: true, running: true, endpoint: '' }, ollama: { installed: false, running: false, endpoint: '' } };`);
+  ui.field(`bigBrother = { running: false, sessionOpen: false, healthy: false, phase: 'stopped' };`);
+  ui.field(`availableModels = ${JSON.stringify([local9b, local08b, cpuEmbedder])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
+  await ui.context.applyModelPreset('local');
+  assert.equal(ui.field('modelConfigurationError'), '');
+  assert.match(ui.field('modelConfigurationNotice'), /Local preset applied/);
+  assert.ok(requests.some(r => r.url === '/api/llm-backend/config' && r.method === 'PUT' && r.body?.activeBackend === 'llama-cpp'));
+  assert.ok(requests.some(r => r.url === '/api/big-brother-config' && r.method === 'POST' && r.body?.enabled === false));
+  assert.ok(requests.some(r => r.url === '/api/big-brother-status' && r.method === 'POST' && r.body?.action === 'stop'));
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'embedder' && r.body?.modelId === cpuEmbedder.id && !r.body?.cognitiveMode));
+  for (const mode of ['dual', 'agent', 'emulation', 'environment']) {
+    assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'embedder' && r.body?.modelId === cpuEmbedder.id && r.body?.cognitiveMode === mode));
+  }
+
+  // HTTP failure on /api/big-brother-status must NOT be swallowed and must refresh registry while retaining error
+  let registryReloaded = 0;
+  const failing = serverStatusScript(async (url, init) => {
+    if (url.startsWith('/api/model-registry') && (init?.method || 'GET') === 'GET') {
+      registryReloaded++;
+      return Response.json({ success: true, availableModels: [local9b, cpuEmbedder], roleAssignments: { persona: local9b.id } });
+    }
+    if (url === '/api/big-brother-status' && init?.method === 'POST') {
+      return Response.json({ error: 'Big Brother stop denied' }, { status: 500 });
+    }
+    return Response.json({ success: true });
+  });
+  failing.field(`availableModels = ${JSON.stringify([local9b, local08b, cpuEmbedder])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
+  await failing.context.applyModelPreset('local');
+  assert.equal(registryReloaded, 1, 'catch must refresh registry from disk');
+  assert.match(failing.field('modelConfigurationError'), /Big Brother stop denied/);
+  assert.equal(failing.field('modelConfigurationNotice'), '');
+});
+
+test('ServerStatus activePreset checks all cognitive modes + defaults + embedder, fails closed on unknown IDs, renders Ollama pill and gates owner controls', async () => {
+  const local9b = { id: 'llama-cpp.qwen3.5:9b', provider: 'llama-cpp', model: 'qwen3.5:9b', adapters: [], options: { lora: [] } };
+  const cpuEmbedder = { id: 'default.embedder', provider: 'llama-cpp', model: 'qwen3-embedding-0.6b', roles: ['embedder'], adapters: [], options: {} };
+  const cloudEmbedder = { id: 'openai.embedder', provider: 'openai', model: 'text-embedding-3-small', roles: ['embedder'], adapters: [], options: {} };
+  const serverDeps = (owner: boolean) => ({
+    '../stores/navigation': { statusStore: writable(null), activeView: writable('chat'), systemSection: writable('settings'), statusRefreshTrigger: writable(0), graphEditorHref: () => '?workspace=graph-editor' },
+    '../stores/security-policy': { currentMode: writable('dual'), isOwner: writable(owner) },
+    '../lib/client/api-config': { apiFetch() { throw new Error('SSR must not fetch'); }, readJsonSafe, getApiBaseUrl: () => '', isHostedUi: () => false, setBackendUrl() {} },
+    '../lib/client/model-role-presentation': componentRequire('../lib/client/model-role-presentation.ts'),
+    '../lib/client/profile-sync': { getRemoteSyncConfig() {}, runProfileSyncAgent() {} },
+    '../lib/client/assistant-speech-preference': { applyAssistantSpeechPreference() {}, speechOutputState: () => 'browser', speechOutputSettings: () => ({}) },
+    '../lib/client/composables/useTTS': { useTTS: () => null },
+  });
+  const baseState = {
+    loading: false,
+    hasModelRegistry: true,
+    llmBackend: {
+      activeBackend: 'ollama',
+      llamaCpp: { configured: false, running: false, endpoint: 'http://127.0.0.1:8080' },
+      ollama: { installed: true, running: true, model: 'qwen3.5:9b', endpoint: 'http://127.0.0.1:11434' },
+    },
+    bigBrother: { running: true, sessionOpen: true, healthy: true, provider: 'codex', phase: 'ready' },
+    eventBus: { running: true, healthy: true, endpoint: 'http://127.0.0.1:7777', eventCount: 1, subscribers: 1 },
+    backendAvailability: { llamaCpp: { available: true, running: true, active: false }, ollama: { available: true, running: true, active: true }, runpod: { available: false, configured: false, active: false }, bigBrother: { available: true, enabled: false }, remoteServer: { available: false, configured: false } },
+    modelRoles: { persona: { modelId: local9b.id } },
+    roleAssignments: { persona: local9b.id, embedder: cpuEmbedder.id },
+    defaultRoleAssignments: { persona: local9b.id, embedder: cpuEmbedder.id },
+    cognitiveModeMappings: { dual: { persona: local9b.id }, environment: { persona: local9b.id } },
+    availableModels: [local9b, cpuEmbedder, cloudEmbedder],
+    modelCategories: { local: [local9b, cpuEmbedder], remote: [cloudEmbedder], bigBrother: [] },
+  };
+
+  // Ollama active pill highlights + non-owner disables Stop Big Brother, preset buttons, and Event Bus controls
+  const nonOwnerHtml = renderSvelte('./ServerStatus.svelte', baseState, serverDeps(false));
+  assert.match(nonOwnerHtml, /bg-violet-600[^>]*>\s*Ollama\s*<\/button>/);
+  assert.match(nonOwnerHtml, /bg-violet-600[^>]*>\s*Local\s*<\/button>/);
+  assert.match(nonOwnerHtml, /<button[^>]*disabled[^>]*>\s*Local\s*<\/button>/);
+  assert.match(nonOwnerHtml, /<button[^>]*disabled[^>]*>\s*Stop\s*<\/button>/);
+  assert.match(nonOwnerHtml, /<button[^>]*disabled[^>]*>\s*Restart\s*<\/button>/);
+
+  // Unknown openai.* model ID must fail closed (NOT highlight Local)
+  const unknownIdHtml = renderSvelte('./ServerStatus.svelte', {
+    ...baseState,
+    roleAssignments: { persona: 'openai.gpt-4o' },
+    defaultRoleAssignments: {},
+    cognitiveModeMappings: {},
+  }, serverDeps(true));
+  assert.doesNotMatch(unknownIdHtml, /bg-violet-600[^>]*>\s*Local\s*<\/button>/);
+
+  // Non-local embedder in defaults must NOT highlight Local
+  const cloudEmbedderHtml = renderSvelte('./ServerStatus.svelte', {
+    ...baseState,
+    defaultRoleAssignments: { persona: local9b.id, embedder: cloudEmbedder.id },
+  }, serverDeps(true));
+  assert.doesNotMatch(cloudEmbedderHtml, /bg-violet-600[^>]*>\s*Local\s*<\/button>/);
+
+  // Non-local role in another cognitive mode (agent) must NOT highlight Local
+  const otherModeRemoteHtml = renderSvelte('./ServerStatus.svelte', {
+    ...baseState,
+    cognitiveModeMappings: { dual: { persona: local9b.id }, agent: { persona: 'openai.unknown' } },
+  }, serverDeps(true));
+  assert.doesNotMatch(otherModeRemoteHtml, /bg-violet-600[^>]*>\s*Local\s*<\/button>/);
+
+  // Unmount aborts in-flight fetchServerStatus and blocks post-await state updates
+  const signals: AbortSignal[] = [];
+  const resolvers: Array<(res: Response) => void> = [];
+  const abortUi = serverStatusScript(async (_url, init) => {
+    if (init?.signal) signals.push(init.signal);
+    return new Promise<Response>(resolve => { resolvers.push(resolve); });
+  });
+  abortUi.mount();
+  const pendingStatus = abortUi.context.fetchServerStatus();
+  abortUi.destroy();
+  assert.ok(signals.length > 0 && signals.every(signal => signal.aborted), 'unmount must abort in-flight status requests');
+  for (const resolve of resolvers) {
+    resolve(Response.json({ running: true, sessionOpen: true, healthy: true, provider: 'codex', phase: 'ready' }));
+  }
+  await pendingStatus;
+  assert.equal(abortUi.field('bigBrother'), null, 'closed component must not apply late status updates');
 });

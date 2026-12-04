@@ -42,6 +42,72 @@ test('screen snapshots retain alternate screen and bound scrollback', async () =
   } finally { screen.dispose(); restored.dispose() }
 })
 
+test('TerminalScreen write-after-dispose is a safe no-op and write errors do not poison subsequent writes', async () => {
+  const screen = new TerminalScreen(80, 24)
+  await screen.write('before-dispose')
+  assert.match(await screen.text(), /before-dispose/)
+  screen.dispose()
+  screen.dispose() // idempotent second dispose
+  await screen.write('after-dispose')
+  assert.match(await screen.snapshot(), /before-dispose/)
+  assert.equal(await screen.text(), 'before-dispose')
+
+  const recoverable = new TerminalScreen(80, 24)
+  try {
+    const xterm = (recoverable as unknown as { terminal: { write: (data: string, cb?: () => void) => void } }).terminal
+    const originalWrite = xterm.write.bind(xterm)
+    let injected = false
+    xterm.write = (data: string, cb?: () => void) => {
+      if (!injected) {
+        injected = true
+        throw new Error('simulated xterm parser failure')
+      }
+      originalWrite(data, cb)
+    }
+    await assert.rejects(recoverable.write('bad-chunk'), /simulated xterm parser failure/)
+    await recoverable.write('recovered-chunk')
+    assert.match(await recoverable.text(), /recovered-chunk/)
+  } finally { recoverable.dispose() }
+})
+
+test('TerminalProcess writes receipts atomically with 0600 mode, tolerates EACCES on unrelated /proc entries, and quarantines corrupt receipts', async () => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' })
+  await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) })
+  const owner = TerminalProcess.record(child.pid!, receipts)
+  const receiptFile = path.join(receipts, `${child.pid}.json`)
+  assert.equal(fs.statSync(receiptFile).mode & 0o777, 0o600)
+  assert.equal(fs.readdirSync(receipts).some(file => file.endsWith('.tmp')), false)
+  const originalReadFileSync = fs.readFileSync
+  try {
+    ;(fs as unknown as { readFileSync: typeof fs.readFileSync }).readFileSync = ((target: fs.PathOrFileDescriptor, options?: any) => {
+      if (target === '/proc/1/stat') throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      return originalReadFileSync(target, options)
+    }) as typeof fs.readFileSync
+    await owner.stop()
+  } finally {
+    ;(fs as unknown as { readFileSync: typeof fs.readFileSync }).readFileSync = originalReadFileSync
+  }
+  assert.deepEqual(fs.readdirSync(receipts), [])
+
+  // Corrupt JSON receipt and leftover temp file must be quarantined/cleaned without bricking recovery.
+  fs.writeFileSync(path.join(receipts, '999999.json'), '{"pid":999999,truncated', { mode: 0o600 })
+  fs.writeFileSync(path.join(receipts, '.999999.stale.tmp'), 'partial', { mode: 0o600 })
+  await TerminalProcess.recover(receipts)
+  assert.deepEqual(fs.readdirSync(receipts), [])
+  const quarantineDir = path.join(path.dirname(receipts), 'quarantined-receipts')
+  assert.equal(fs.existsSync(quarantineDir), true)
+  assert.ok(fs.readdirSync(quarantineDir).some(file => file.startsWith('999999.json.') && file.endsWith('.corrupt')))
+
+  // Symlinked receipts directory or receipt file must be rejected.
+  const symlinkDir = path.join(root, 'symlink-receipts')
+  fs.symlinkSync(receipts, symlinkDir)
+  try {
+    await assert.rejects(TerminalProcess.recover(symlinkDir), /symlinked terminal path/)
+  } finally {
+    fs.unlinkSync(symlinkDir)
+  }
+})
+
 test('failed process termination retains receipts for retry, including job-control children', async () => {
   const childFile = path.join(root, 'background.pid')
   const child = spawn(process.execPath, ['-e', `const fs=require('fs'); const child=require('child_process').spawn('sleep',['120'],{stdio:'ignore'}); fs.writeFileSync(${JSON.stringify(childFile)},String(child.pid)); setInterval(()=>{},1000)`], { detached: true, stdio: 'ignore' })
@@ -247,7 +313,18 @@ process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', result
     assert.equal(afterCleanupRestored.success, true)
     assert.equal(afterCleanupRestored.output, 'Claude ok')
     assert.equal(runtime.state().sessions.length, 1)
+    assert.equal(runtime.state().sessions[0].mode, 'execute')
     assert.equal(runtime.state().sessions[0].phase, 'completed')
+
+    // 3. Concurrent execute() calls racing to reap a completed session must not throw spurious 404s.
+    const concurrent = await Promise.all([
+      runtime.execute('claude-code', 'race-1', { username: 'race-owner' }, new AbortController().signal, () => {}),
+      runtime.execute('claude-code', 'race-2', { username: 'race-owner' }, new AbortController().signal, () => {}),
+      runtime.execute('claude-code', 'race-3', { username: 'race-owner' }, new AbortController().signal, () => {}),
+      runtime.execute('claude-code', 'race-4', { username: 'race-owner' }, new AbortController().signal, () => {}),
+    ])
+    assert.ok(concurrent.every(result => result.success && result.output === 'Claude ok'))
+    assert.ok(runtime.state().sessions.every(session => session.mode === 'execute' && session.username === 'race-owner'))
   } finally {
     await runtime.stop().catch(() => {})
     if (fs.existsSync(bgPidFile)) {
@@ -260,4 +337,35 @@ process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', result
     }
   }
   assert.deepEqual(fs.readdirSync(receipts), [])
+})
+
+test('warmupConfiguredProviders ignores unregistered profile dirs and skips locked AES-256 profiles quietly', async () => {
+  const { createUser, updateProfileStorage } = await import('../users.js')
+  const strayDir = path.join(root, 'profiles', 'unregistered-stray', 'etc')
+  fs.mkdirSync(strayDir, { recursive: true })
+  fs.writeFileSync(path.join(strayDir, 'operator.json'), JSON.stringify({
+    bigBrotherMode: { enabled: true, provider: 'gemini', model: 'gemini-4-hydrogen-low' },
+  }))
+
+  const lockedUser = createUser('locked-aes-user', 'fixture-pass', 'standard')
+  const lockedProfileRoot = path.join(root, 'profiles', 'locked-aes-user')
+  fs.mkdirSync(path.join(lockedProfileRoot, 'etc'), { recursive: true })
+  fs.writeFileSync(path.join(lockedProfileRoot, 'etc', 'operator.json.enc'), JSON.stringify({ iv: '00', data: '00', tag: '00' }))
+  updateProfileStorage(lockedUser.id, {
+    path: lockedProfileRoot,
+    type: 'encrypted',
+    encryption: { type: 'aes256', unlocked: false },
+  })
+
+  const warmed: Array<{ provider: string; username?: string }> = []
+  const runtime = new TerminalRuntime(receipts)
+  runtime.warmup = async (provider, options) => {
+    warmed.push({ provider, username: options?.username })
+  }
+  try {
+    await runtime.warmupConfiguredProviders()
+    assert.deepEqual(warmed, [], 'neither unregistered directories nor locked AES-256 profiles should trigger warmup')
+  } finally {
+    await runtime.stop().catch(() => {})
+  }
 })

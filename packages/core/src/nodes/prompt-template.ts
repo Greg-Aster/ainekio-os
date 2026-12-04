@@ -4,7 +4,7 @@ export function renderPromptTemplate(
 ): string {
   return template.replace(/\{\{([^}]+)\}\}/g, (_match, rawKey: string) => {
     const key = rawKey.trim();
-    const value = values[key];
+    const value = Object.hasOwn(values, key) ? values[key] : undefined;
     if (value === null || value === undefined) return '';
     if (typeof value === 'string') return value;
     if (typeof value === 'number' || typeof value === 'boolean') return String(value);

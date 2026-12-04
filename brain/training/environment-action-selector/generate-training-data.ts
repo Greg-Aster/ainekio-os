@@ -244,10 +244,16 @@ export function validateDevelopmentRecords(records: ActionSelectorTrainingRecord
   }
   return errors
 }
-export async function buildDevelopmentManifest(records: ActionSelectorTrainingRecord[]) {
+export async function buildDevelopmentManifest(
+  records: ActionSelectorTrainingRecord[],
+  options: BuildRecordsOptions & {
+    evaluation?: ActionSelectorTrainingRecord[]
+    regression?: ActionSelectorTrainingRecord[]
+  } = {},
+) {
   const { lock, receipt } = await loadPriorEvaluationEvidence()
-  const evaluation = await buildDevelopmentRecords(EVALUATION_CASES)
-  const regression = await buildDevelopmentRecords(REGRESSION_CASES)
+  const evaluation = options.evaluation ?? await buildDevelopmentRecords(EVALUATION_CASES, { promptDistill: options.promptDistill })
+  const regression = options.regression ?? await buildDevelopmentRecords(REGRESSION_CASES, { promptDistill: options.promptDistill })
   return {
     version: 27, owner: 'environment-action-selector', sourceCaseCount: DEVELOPMENT_CASES.length,
     recordCount: records.length, foldCount: DEVELOPMENT_FOLD_COUNT,
@@ -276,7 +282,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   await writeFile(DEVELOPMENT_RECORDS_PATH, `${records.map(record => JSON.stringify(record)).join('\n')}\n`)
   await writeFile(EVALUATION_RECORDS_PATH, `${evaluation.map(record => JSON.stringify(record)).join('\n')}\n`)
   await writeFile(REGRESSION_RECORDS_PATH, `${regression.map(record => JSON.stringify(record)).join('\n')}\n`)
-  await writeFile(DEVELOPMENT_MANIFEST_PATH, `${JSON.stringify(await buildDevelopmentManifest(records), null, 2)}\n`)
+  await writeFile(DEVELOPMENT_MANIFEST_PATH, `${JSON.stringify(await buildDevelopmentManifest(records, { promptDistill, evaluation, regression }), null, 2)}\n`)
   console.log(`Wrote ${records.length} development and ${evaluation.length} frozen evaluation records.`)
 }
 if (import.meta.url === `file://${process.argv[1]}`) main().catch(error => { console.error(error); process.exitCode = 1 })

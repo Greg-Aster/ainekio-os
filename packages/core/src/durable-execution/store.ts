@@ -163,26 +163,49 @@ export class ExecutionStore {
   private readonly statements = new Map<string, Database.Statement>()
   private readScope: { envelopes: Map<string, any>; blobs: Map<string, any> } | null = null
 
-  constructor(filename: string, readonly codec = { encode: canonicalJSON, decode: JSON.parse as (text: string) => any },
-    private readonly originRuntimeId?: string) {
+  constructor(
+    filename: string,
+    readonly codec: {
+      encode(value: unknown): string
+      decode(text: string): any
+      digest?(value: unknown): string
+    } = { encode: canonicalJSON, decode: JSON.parse as (text: string) => any },
+    private readonly originRuntimeId?: string,
+  ) {
     if (filename !== ':memory:') fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 })
     this.db = new Database(filename)
-    if (filename !== ':memory:' && (fs.statSync(filename).mode & 0o777) !== 0o600) {
-      fs.chmodSync(filename, 0o600)
-    }
-    if (this.db.pragma('journal_mode', { simple: true }) !== 'wal') {
-      this.db.pragma('journal_mode = WAL')
-    }
-    // WAL retains committed work across application crashes without a disk
-    // sync per node. Power loss may roll back recent commits.
-    this.db.pragma('synchronous = NORMAL')
-    this.db.pragma('foreign_keys = ON')
-    this.db.pragma('busy_timeout = 5000')
-    const schemaVersion = this.db.pragma('user_version', { simple: true }) as number
-    if (schemaVersion === EXECUTION_SCHEMA_VERSION) {
-      this.hasCheckpointSchema = true
-      return
-    }
+    try {
+      if (filename !== ':memory:' && (fs.statSync(filename).mode & 0o777) !== 0o600) {
+        fs.chmodSync(filename, 0o600)
+      }
+      if (this.db.pragma('journal_mode', { simple: true }) !== 'wal') {
+        this.db.pragma('journal_mode = WAL')
+      }
+      if (filename !== ':memory:') {
+        for (const sidecar of [`${filename}-wal`, `${filename}-shm`]) {
+          try {
+            const stat = fs.lstatSync(sidecar)
+            if (!stat.isSymbolicLink() && (stat.mode & 0o777) !== 0o600) {
+              fs.chmodSync(sidecar, 0o600)
+            }
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          }
+        }
+      }
+      // WAL retains committed work across application crashes without a disk
+      // sync per node. Power loss may roll back recent commits.
+      this.db.pragma('synchronous = NORMAL')
+      this.db.pragma('foreign_keys = ON')
+      this.db.pragma('busy_timeout = 5000')
+      const schemaVersion = this.db.pragma('user_version', { simple: true }) as number
+      if (schemaVersion > EXECUTION_SCHEMA_VERSION) {
+        throw new Error(`Unsupported execution store schema version ${schemaVersion} (max supported: ${EXECUTION_SCHEMA_VERSION})`)
+      }
+      if (schemaVersion === EXECUTION_SCHEMA_VERSION) {
+        this.hasCheckpointSchema = true
+        return
+      }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS executions (
         execution_id TEXT PRIMARY KEY, username TEXT NOT NULL, definition TEXT NOT NULL,
@@ -360,6 +383,11 @@ export class ExecutionStore {
       if (schemaVersion < EXECUTION_SCHEMA_VERSION) this.db.pragma(`user_version = ${EXECUTION_SCHEMA_VERSION}`)
     }).immediate()
     this.hasCheckpointSchema = true
+    } catch (error) {
+      this.statements.clear()
+      try { this.db.close() } catch {}
+      throw error
+    }
   }
 
   stmt(sql: string): Database.Statement {
@@ -440,20 +468,103 @@ export class ExecutionStore {
     return row ? this.decodeDocument(row.task) : null
   }
 
-  /** Read projection only: idle goals are retained without claiming current work. */
+  /** Read projection only: idle and parked goals are retained without claiming current work. */
   projectedTasks(username: string): { currentTask: import('./types.js').ExecutionObjective | null; parkedGoals: import('./types.js').ExecutionObjective[] } {
-    const rows = this.db.prepare(`SELECT e.status, t.task FROM executions e
-      JOIN execution_task t USING(execution_id) WHERE e.username = ? AND e.status IN ('running', 'waiting', 'idle') ORDER BY e.created_at`)
-      .all(username) as { status: ExecutionRecord['status']; task: string }[]
-    const candidates = rows.map(record => ({ record,
-      task: { ...this.decodeDocument(record.task) as import('./types.js').ExecutionObjective, executionStatus: record.status },
-    })).filter(({ task }) => !task.decision.objectiveComplete
-      && !(task.decision.outcome === 'report' && task.decision.continuationPolicy === 'none')
-      && !['abandon', 'cancel', 'complete', 'failed'].includes(task.decision.outcome))
+    const rows = this.db.prepare(`SELECT e.execution_id, e.status,
+      EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait') AS has_embodied_tool_wait,
+      t.task
+      FROM executions e
+      JOIN execution_task t USING(execution_id)
+      WHERE e.username = ?
+        AND (
+          e.status IN ('running', 'waiting', 'idle')
+          OR (
+            json_valid(t.task) = 1
+            AND json_type(t.task) = 'object'
+            AND (
+              (
+                e.status = 'completed'
+                AND json_extract(t.task, '$.decision.objectiveComplete') = 0
+                AND json_extract(t.task, '$.decision.outcome') IN ('wait', 'request_user')
+                AND (
+                  EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait')
+                  OR json_extract(t.task, '$.decision.outcome') = 'request_user'
+                  OR IFNULL(json_extract(t.task, '$.actionStatus'), '') != ''
+                  OR json_extract(t.task, '$.decision.nextInstruction') IS NOT NULL
+                  OR json_extract(t.task, '$.decision.continuationPolicy') = 'parked'
+                )
+              )
+              OR (
+                e.status IN ('completed', 'cancelled', 'failed')
+                AND json_extract(t.task, '$.objectiveId') IS NOT NULL
+                AND EXISTS (
+                  SELECT 1 FROM executions ep
+                  JOIN execution_task tp USING(execution_id)
+                  WHERE ep.username = e.username
+                    AND ep.execution_id != e.execution_id
+                    AND json_valid(tp.task) = 1
+                    AND json_type(tp.task) = 'object'
+                    AND json_extract(tp.task, '$.objectiveId') = json_extract(t.task, '$.objectiveId')
+                    AND (
+                      ep.status = 'idle'
+                      OR (
+                        ep.status = 'completed'
+                        AND json_extract(tp.task, '$.decision.objectiveComplete') = 0
+                        AND json_extract(tp.task, '$.decision.outcome') IN ('wait', 'request_user')
+                      )
+                    )
+                )
+              )
+            )
+          )
+          OR (
+            NOT (json_valid(t.task) = 1 AND json_type(t.task) = 'object')
+            AND e.status IN ('completed', 'cancelled', 'failed')
+            AND EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait')
+          )
+        )
+      ORDER BY e.created_at, e.rowid`)
+      .all(username) as { execution_id: string; status: ExecutionRecord['status']; has_embodied_tool_wait: number; task: string }[]
+
+    const latestByObjective = new Map<string, { record: typeof rows[number]; task: import('./types.js').ExecutionObjective }>()
+    for (const record of rows) {
+      const task = { ...this.decodeDocument(record.task) as import('./types.js').ExecutionObjective, executionStatus: record.status }
+      const objectiveKey = typeof task.objectiveId === 'string' && task.objectiveId.trim()
+        ? `obj:${task.objectiveId.trim()}`
+        : `exec:${record.execution_id}`
+      const existing = latestByObjective.get(objectiveKey)
+      if (!existing || String(task.updatedAt ?? '').localeCompare(String(existing.task.updatedAt ?? '')) >= 0) {
+        latestByObjective.set(objectiveKey, { record, task })
+      }
+    }
+
+    const candidates = [...latestByObjective.values()].filter(({ record, task }) => {
+      if (record.status === 'cancelled' || record.status === 'failed') return false
+      if (task.decision.objectiveComplete) return false
+      if (task.decision.outcome === 'report' && task.decision.continuationPolicy === 'none') return false
+      if (['abandon', 'cancel', 'complete', 'failed'].includes(task.decision.outcome)) return false
+      if (record.status === 'completed') {
+        return ['wait', 'request_user'].includes(task.decision.outcome)
+          && (
+            Boolean(record.has_embodied_tool_wait)
+            || task.decision.outcome === 'request_user'
+            || Boolean(task.actionStatus)
+            || Boolean(task.decision.nextInstruction)
+            || task.decision.continuationPolicy === 'parked'
+          )
+      }
+      return true
+    })
+
     candidates.sort((a, b) => b.task.updatedAt.localeCompare(a.task.updatedAt))
+    const isParkedCandidate = ({ record, task }: (typeof candidates)[number]) =>
+      record.status === 'idle'
+      || record.status === 'completed'
+      || task.decision.continuationPolicy === 'parked'
+
     return {
-      currentTask: candidates.find(({ record }) => record.status !== 'idle')?.task ?? null,
-      parkedGoals: candidates.filter(({ record }) => record.status === 'idle').map(({ task }) => task),
+      currentTask: candidates.find(entry => !isParkedCandidate(entry))?.task ?? null,
+      parkedGoals: candidates.filter(isParkedCandidate).map(({ task }) => task),
     }
   }
 
@@ -817,6 +928,13 @@ export class ExecutionStore {
     return this.db.transaction(() => this.insertEvent(executionId, event)).immediate()
   }
 
+  recordEvent(executionId: string, kind: string, payload: unknown, eventId = randomUUID()): ExecutionEvent {
+    if (kind === 'subconscious_park') {
+      return this.deliverEvent(executionId, { eventId, kind, payload })
+    }
+    return this.appendEvent(executionId, { eventId, kind, payload })
+  }
+
   private insertEvent(executionId: string, event: NewExecutionEvent): ExecutionEvent {
     if (!event.eventId || !event.kind) throw new Error('Execution event needs an identity and kind')
     const identity = contentHash(event)
@@ -991,12 +1109,12 @@ export class ExecutionStore {
       .all(executionId) as { effect_id: string }[]).map(row => this.dispatch(row.effect_id))
   }
 
-  /** The Coordinator's cancelled, never-started receipt proves this intent was not dispatched. */
+  /** The Coordinator's cancelled/expired, never-started receipt proves this intent was not dispatched. */
   confirmUndispatched(effectId: string, receipt: Pick<import('../queue/types.js').QueuedTask,
     'id' | 'state' | 'durable' | 'startedAt' | 'bodyLease'>): ExecutionEvent {
     return this.db.transaction(() => {
       const effect = this.dispatch(effectId)
-      if (!receipt.id || receipt.state !== 'cancelled' || receipt.startedAt || receipt.bodyLease
+      if (!receipt.id || !['cancelled', 'expired'].includes(receipt.state) || receipt.startedAt || receipt.bodyLease
         || receipt.durable?.executionId !== effect.executionId || receipt.durable.effectId !== effectId
         || effect.workItemId && effect.workItemId !== receipt.id) {
         throw new ExecutionConflictError('Coordinator receipt does not prove this intent was never dispatched')
@@ -1011,18 +1129,27 @@ export class ExecutionStore {
       } } | undefined)?.feedback
       if (result?.kind === 'physical_result' && effect.actionId
         && result.actionId === effect.actionId && result.workItemId === receipt.id
-        && feedback?.actionId === effect.actionId && feedback.type === 'cancelled'
+        && feedback?.actionId === effect.actionId && ['cancelled', 'expired'].includes(feedback.type ?? '')
         && feedback.data?.delivery?.outcome === 'not_sent') return result
-      const speech = (effect.payload as { input?: { type?: string } }).input?.type === 'speak'
-      if ((!['failed', 'cancelled'].includes(this.get(effect.executionId).status) && !this.isDisplayDispatch(effect) && !speech)
+      const environmentCommand = (effect.payload as { type?: string }).type === 'environment_command'
+      const speech = environmentCommand && (effect.payload as { input?: { type?: string } }).input?.type === 'speak'
+      const executionStatus = this.get(effect.executionId).status
+      if ((!['failed', 'cancelled'].includes(executionStatus) && !environmentCommand)
         || effect.kind !== 'coordinator_work' || !['pending', 'admitted', 'cancelled'].includes(effect.status)) {
         throw new ExecutionConflictError('Execution intent is not eligible for non-dispatch confirmation')
       }
+      const reason = this.isDisplayDispatch(effect)
+        ? 'Display delivery cancelled before work started'
+        : speech
+          ? 'Speech delivery cancelled before work started'
+          : environmentCommand && !['failed', 'cancelled'].includes(executionStatus)
+            ? receipt.state === 'expired'
+              ? 'Environment command expired before work started'
+              : 'Environment command cancelled before work started'
+            : 'Execution ended before work started'
       const event = this.insertEvent(effect.executionId, {
         eventId: `work:${receipt.id}:undispatched`, kind: 'dispatch_cancelled', workItemId: receipt.id,
-        payload: { effectId, reason: this.isDisplayDispatch(effect)
-            ? 'Display delivery cancelled before work started' : speech
-              ? 'Speech delivery cancelled before work started' : 'Execution ended before work started' },
+        payload: { effectId, reason },
       })
       this.db.prepare(`UPDATE execution_outbox SET work_item_id = ?, status = 'cancelled'
         WHERE effect_id = ? AND (work_item_id IS NOT ? OR status != 'cancelled')`)
@@ -1217,7 +1344,9 @@ export class ExecutionStore {
       if (saved.status === 'completed') return
       const effect = this.assertDispatchable(effectId)
       const input = effect.payload as { executionId: string; kind: string; context: Record<string, unknown> }
-      if (this.get(input.executionId).username !== this.get(effect.executionId).username) throw new Error('Execution input belongs to a different profile')
+      const target = this.find(input.executionId)
+      if (!target) throw new ExecutionConflictError(`Target execution ${input.executionId} no longer exists`)
+      if (target.username !== this.get(effect.executionId).username) throw new Error('Execution input belongs to a different profile')
       if (['user_steering', 'autonomy_trigger'].includes(input.kind) && !this.entry(input.executionId).graph?.scheduler?.eventInputNodeId) {
         throw new ExecutionConflictError('Selected execution has no input route')
       }
@@ -1225,6 +1354,38 @@ export class ExecutionStore {
       if (input.kind === 'user_cancelled') this.cancel(input.executionId, event)
       else this.deliverEvent(input.executionId, event)
       this.db.prepare("UPDATE execution_outbox SET status='completed' WHERE effect_id=?").run(effectId)
+      this.settleEffectDelivery(effect.executionId)
+    }).immediate()
+  }
+
+  /** Record a terminal target-conflict rejection so a dead execution_event never blocks the sender outbox or pruning. */
+  rejectExecutionInput(effectId: string, reason: string): ExecutionEvent {
+    return this.db.transaction(() => {
+      const effect = this.dispatch(effectId)
+      if (effect.kind !== 'execution_event') throw new ExecutionConflictError('Not an execution input handoff')
+      const existing = this.findEvent(effect.executionId, `execution-event:${effectId}:rejected`)
+      if (existing) {
+        this.db.prepare("UPDATE execution_outbox SET status='cancelled' WHERE effect_id=? AND status='pending'").run(effectId)
+        this.settleEffectDelivery(effect.executionId)
+        return existing
+      }
+      if (!['pending', 'cancelled'].includes(effect.status)) {
+        throw new ExecutionConflictError(`Execution input ${effectId} cannot be rejected (${effect.status})`)
+      }
+      const input = effect.payload as { executionId?: string; kind?: string }
+      const event = this.insertEvent(effect.executionId, {
+        eventId: `execution-event:${effectId}:rejected`,
+        kind: 'execution_event_rejected',
+        payload: {
+          effectId,
+          targetExecutionId: input?.executionId,
+          inputKind: input?.kind,
+          reason,
+        },
+      })
+      this.db.prepare("UPDATE execution_outbox SET status='cancelled' WHERE effect_id=? AND status='pending'").run(effectId)
+      this.settleEffectDelivery(effect.executionId)
+      return event
     }).immediate()
   }
 
@@ -1408,7 +1569,7 @@ export class ExecutionStore {
       // Coordinator intents: a pending receipt may conceal enqueue-before-ack,
       // and accepted/unknown effects still need their external outcome.
       this.db.prepare(`UPDATE execution_outbox SET status = 'cancelled' WHERE execution_id = ?
-        AND status = 'pending' AND kind IN ('buffer_entry', 'conversation_feed', 'environment_text_stream', 'robot_status', 'local_tts', 'execution_event')`)
+        AND status = 'pending' AND kind IN ('buffer_entry', 'conversation_feed', 'conversation_image', 'environment_text_stream', 'robot_status', 'local_tts', 'execution_event')`)
         .run(executionId)
     }
     const rows = this.db.prepare(`SELECT effect_id FROM execution_outbox WHERE execution_id = ?
@@ -1420,19 +1581,34 @@ export class ExecutionStore {
         ? Number(effect.checkpointId.slice(6))
         : payload.eventId ? this.event(executionId, payload.eventId).sequence : undefined
       const consumed = throughSequence !== undefined && throughSequence <= execution.lastProcessedSequence
+      const recoveryVersion = effect.checkpointId.startsWith('recovery:')
+        ? Number(effect.checkpointId.slice('recovery:'.length))
+        : Number.NaN
+      const staleRecovery = Number.isInteger(recoveryVersion) && recoveryVersion < execution.checkpointVersion
       // An accepted wake owns an invocation that may still be reviewing the
       // consumed input. Its terminal work receipt settles that invocation;
-      // only unstarted wakes are redundant merely because input was consumed.
-      if ((consumed && effect.status !== 'accepted') || ['completed', 'failed', 'cancelled'].includes(execution.status)) {
+      // only unstarted wakes are redundant merely because input was consumed
+      // or checkpointVersion advanced.
+      if (((consumed || staleRecovery) && effect.status !== 'accepted')
+        || ['completed', 'failed', 'cancelled'].includes(execution.status)) {
         this.db.prepare("UPDATE execution_outbox SET status = 'completed' WHERE effect_id = ?").run(effect.effectId)
       }
     }
+  }
+
+  /** Called inside a checkpoint commit transaction once checkpoint_version advances. */
+  settleObsoleteRecoveryDispatches(executionId: string): void {
+    if (!this.db.inTransaction) throw new Error('Obsolete recovery settlement requires the owning transaction')
+    this.settleFinishedDispatches(executionId)
   }
 
   requestRecovery(executionId: string, interruptedWorkId?: string): void {
     this.db.transaction(() => {
       const record = this.get(executionId)
       if ((record.status !== 'running' && record.waitingReason !== 'interrupted') || record.cancelledAt !== null) return
+      if (this.hasLiveWriter(executionId)) return
+      this.settleFinishedDispatches(executionId)
+      if (this.hasActiveGraphResume(executionId)) return
       this.insertDispatch(executionId, `recovery:${record.checkpointVersion}`, {
         effectId: `${executionId}:recovery:${record.checkpointVersion}${interruptedWorkId ? `:${interruptedWorkId}` : ''}`, kind: 'graph_resume',
         payload: { executionId },
@@ -1478,6 +1654,11 @@ export class ExecutionStore {
           && (effect.status === 'accepted' || (throughSequence !== undefined
             ? throughSequence > record.lastProcessedSequence
             : effect.checkpointId === `recovery:${record.checkpointVersion}`))
+        this.db.prepare(`UPDATE execution_outbox SET
+          status = CASE WHEN status = 'cancelled' THEN status ELSE 'completed' END,
+          work_result_identity = ? WHERE effect_id = ?
+          AND (status NOT IN ('cancelled', 'completed') OR work_result_identity IS NOT ?)`)
+          .run(contentHash(payload), effectId, contentHash(payload))
         // A terminal wake receipt must settle its saved position, not just the
         // delivery row. A late receipt cannot overwrite a newer/live writer.
         if (!alreadyRecorded && unfinished && !['completed', 'failed', 'cancelled'].includes(record.status)
@@ -1503,11 +1684,6 @@ export class ExecutionStore {
             this.requestRecovery(effect.executionId, workItemId)
           }
         }
-        this.db.prepare(`UPDATE execution_outbox SET
-          status = CASE WHEN status = 'cancelled' THEN status ELSE 'completed' END,
-          work_result_identity = ? WHERE effect_id = ?
-          AND (status NOT IN ('cancelled', 'completed') OR work_result_identity IS NOT ?)`)
-          .run(contentHash(payload), effectId, contentHash(payload))
         return result
       }
       // The first committed receipt owns its derived graph-return snapshot.
@@ -1521,9 +1697,16 @@ export class ExecutionStore {
           throw new ExecutionConflictError('Coordinator receipt reused with different content')
         }
       }
+      const dispatchHandler = typeof (effect.payload as { handler?: unknown } | null)?.handler === 'string'
+        ? ((effect.payload as { handler: string }).handler.trim() || undefined)
+        : undefined
       const result = this.insertEvent(effect.executionId, {
         eventId: `work:${workItemId}:terminal`, kind: 'work_result', workItemId,
-        payload: { effectId, result: savedResult ?? { ...payload, ...(graphResults?.length ? { graphResults } : {}) } },
+        payload: {
+          effectId,
+          ...(dispatchHandler ? { handler: dispatchHandler } : {}),
+          result: savedResult ?? { ...payload, ...(graphResults?.length ? { graphResults } : {}) },
+        },
       })
       this.db.prepare(`UPDATE execution_outbox SET
         status = CASE WHEN status = 'cancelled' THEN status ELSE 'completed' END,
@@ -1541,7 +1724,7 @@ export class ExecutionStore {
   completeProjection(effectId: string): void {
     this.db.transaction(() => {
       const effect = this.dispatch(effectId)
-      if (!['robot_status', 'local_tts', 'buffer_entry', 'conversation_feed', 'environment_text_stream'].includes(effect.kind)) throw new ExecutionConflictError('Not a local output delivery')
+      if (!['robot_status', 'local_tts', 'buffer_entry', 'conversation_feed', 'conversation_image', 'environment_text_stream'].includes(effect.kind)) throw new ExecutionConflictError('Not a local output delivery')
       this.db.prepare("UPDATE execution_outbox SET status = 'completed' WHERE effect_id = ? AND status != 'cancelled'").run(effectId)
       this.settleEffectDelivery(effect.executionId)
     }).immediate()
@@ -1572,6 +1755,11 @@ export class ExecutionStore {
     const strings = new Map<string, string>()
     const objects = new WeakMap<object, { val: any; len: number }>()
     const reference = (item: unknown): string => {
+      if (this.codec.digest) {
+        const hash = this.codec.digest(item)
+        if (!blobs.has(hash)) blobs.set(hash, this.codec.encode(item))
+        return `${BLOB_REF_PREFIX}${hash}`
+      }
       const encoded = this.codec.encode(item)
       const hash = createHash('sha256').update(encoded).digest('hex')
       if (!blobs.has(hash)) blobs.set(hash, encoded)
@@ -1713,7 +1901,7 @@ export class ExecutionStore {
     return document.encoded
   }
 
-  decodeDocument(value: string, path: readonly (string | number)[] = []): any {
+  decodeDocument(value: string, path: readonly (string | number)[] = [], stagedBlobs?: ReadonlyMap<string, string>): any {
     const scope = this.readScope
     const documents = new Map<string, any>()
     let selectBlob: Database.Statement | undefined
@@ -1721,6 +1909,11 @@ export class ExecutionStore {
       if (typeof item !== 'string' || !item.startsWith(BLOB_REF_PREFIX)) return item
       const hash = item.slice(BLOB_REF_PREFIX.length)
       if (documents.has(hash)) return documents.get(hash)
+      if (stagedBlobs?.has(hash)) {
+        const decoded = this.codec.decode(stagedBlobs.get(hash)!)
+        documents.set(hash, decoded)
+        return decoded
+      }
       if (scope?.blobs.has(hash)) {
         const cached = scope.blobs.get(hash)
         documents.set(hash, cached)

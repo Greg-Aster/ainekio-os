@@ -11,6 +11,38 @@ import type { GraphNodeExecution } from './durable-execution/graph-contract.js';
 
 export type CanonicalBufferMode = 'inner' | 'conversation' | 'system' | 'robot' | 'terminal';
 
+export interface CameraObservationDetection {
+  label: string;
+  score: number;
+  box: { x: number; y: number; width: number; height: number };
+  trackId?: string;
+  status?: 'candidate' | 'confirmed' | 'detected';
+  identity?: {
+    state: 'face_match' | 'tracked';
+    name: string;
+    similarity?: number;
+  };
+}
+
+export interface CameraObservationDepthOverlay {
+  rows: number;
+  columns: number;
+  values: number[];
+  valid: boolean[];
+  clearanceM?: number;
+  rangeMetres?: number;
+  groundContact?: { x: number; y: number };
+}
+
+export interface CameraObservationAttachment {
+  executionId: string;
+  frameId: string;
+  timestamp: string;
+  mimeType?: string;
+  detections?: CameraObservationDetection[];
+  depth?: CameraObservationDepthOverlay;
+}
+
 export type ConversationMessage = {
   role: 'system' | 'user' | 'assistant' | 'robot' | 'thought' | 'reflection' | 'dream' | 'daydream' | 'reasoning';
   content: string;
@@ -24,6 +56,8 @@ export type ConversationBuffer = {
   userMessageCount?: number;
   /** Admission receipts outlive the visible window until every referencing execution retires. */
   executionAdmissions?: Record<string, { executionIds: string[] }>;
+  /** Bounded staging map when Image Output executes ahead of Conversation Buffer for the same idempotencyKey. */
+  pendingCameraObservations?: Record<string, CameraObservationAttachment[]>;
 };
 
 function bufferRelativePath(mode: CanonicalBufferMode): string {
@@ -135,7 +169,45 @@ function parseBufferDocument(raw: string): ConversationBuffer {
     lastUpdated: typeof parsed.lastUpdated === 'string' ? parsed.lastUpdated : new Date().toISOString(),
     userMessageCount: resolveUserMessageCount(parsed.userMessageCount, messages),
     executionAdmissions: normalizeExecutionAdmissions(parsed.executionAdmissions),
+    ...(parsed.pendingCameraObservations && typeof parsed.pendingCameraObservations === 'object' && !Array.isArray(parsed.pendingCameraObservations)
+      ? { pendingCameraObservations: parsed.pendingCameraObservations }
+      : {}),
   };
+}
+
+function sanitizeCameraObservationList(
+  items: readonly CameraObservationAttachment[],
+  fallbackExecutionId: string,
+): CameraObservationAttachment[] {
+  const seen = new Set<string>();
+  const out: CameraObservationAttachment[] = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== 'object') continue;
+    const executionId = (typeof raw.executionId === 'string' && raw.executionId.trim()) || fallbackExecutionId;
+    const frameId = typeof raw.frameId === 'string' ? raw.frameId.trim() : '';
+    const timestamp = typeof raw.timestamp === 'string' && raw.timestamp.trim() ? raw.timestamp.trim() : new Date().toISOString();
+    if (!executionId || !frameId) continue;
+    const key = `${executionId}:${frameId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      executionId,
+      frameId,
+      timestamp,
+      ...(typeof raw.mimeType === 'string' && raw.mimeType ? { mimeType: raw.mimeType } : {}),
+      ...(Array.isArray(raw.detections) && raw.detections.length > 0 ? { detections: raw.detections } : {}),
+      ...(raw.depth && typeof raw.depth === 'object' ? { depth: raw.depth } : {}),
+    });
+  }
+  return out;
+}
+
+function mergeCameraObservations(
+  existing: readonly CameraObservationAttachment[] | undefined,
+  incoming: readonly CameraObservationAttachment[],
+  fallbackExecutionId: string,
+): CameraObservationAttachment[] {
+  return sanitizeCameraObservationList([...(Array.isArray(existing) ? existing : []), ...incoming], fallbackExecutionId);
 }
 
 function writeBufferAtomically(username: string, mode: CanonicalBufferMode, buffer: ConversationBuffer): void {
@@ -380,10 +452,25 @@ export async function writeBufferEntry(
       }
 
       // Add message with timestamp
+      let mergedMeta = message.meta ? { ...message.meta } : undefined;
+      if (idempotencyKey && message.role === 'assistant' && buffer.pendingCameraObservations?.[idempotencyKey]) {
+        const staged = buffer.pendingCameraObservations[idempotencyKey]!;
+        const restPending = { ...buffer.pendingCameraObservations };
+        delete restPending[idempotencyKey];
+        buffer.pendingCameraObservations = Object.keys(restPending).length > 0 ? restPending : undefined;
+        mergedMeta = {
+          ...(mergedMeta ?? {}),
+          cameraObservations: mergeCameraObservations(
+            mergedMeta?.cameraObservations as CameraObservationAttachment[] | undefined,
+            staged,
+            executionId,
+          ),
+        };
+      }
       const newMessage: ConversationMessage = {
         role: message.role as ConversationMessage['role'],
         content: message.content,
-        meta: message.meta,
+        meta: mergedMeta,
         timestamp: typeof message.timestamp === 'number' && Number.isFinite(message.timestamp)
           ? message.timestamp
           : Date.now(),
@@ -432,4 +519,59 @@ export async function writeBufferEntry(
     }, { userId: resolvedUserId });
   }
   return result !== null;
+}
+
+/**
+ * Attach compact frame-reference metadata (zero image bytes) to an assistant
+ * buffer entry identified by idempotencyKey. Order-independent with writeBufferEntry.
+ */
+export async function attachConversationBufferImages(
+  userIdOrUsername: string,
+  mode: CanonicalBufferMode,
+  idempotencyKey: string,
+  executionId: string,
+  cameraObservations: readonly CameraObservationAttachment[],
+): Promise<boolean> {
+  const { username: usernameForBuffer } = resolveBufferIdentity(userIdOrUsername);
+  const trimmedKey = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+  if (!usernameForBuffer || usernameForBuffer === 'anonymous' || !trimmedKey) {
+    return false;
+  }
+  const sanitized = sanitizeCameraObservationList(cameraObservations, executionId);
+  if (sanitized.length === 0) return true;
+
+  const result = await withBufferLock(usernameForBuffer, mode, 'attach_images', async () => {
+    assertProfileMemoryAvailable(usernameForBuffer);
+    const buffer = readBufferForWriteLocked(usernameForBuffer, mode);
+    const target = buffer.messages.find(
+      entry => entry.role === 'assistant' && entry.meta?.idempotencyKey === trimmedKey,
+    );
+    if (target) {
+      target.meta = {
+        ...(target.meta && typeof target.meta === 'object' ? target.meta : {}),
+        cameraObservations: mergeCameraObservations(
+          target.meta?.cameraObservations as CameraObservationAttachment[] | undefined,
+          sanitized,
+          executionId,
+        ),
+      };
+    } else {
+      const nextPending: Record<string, CameraObservationAttachment[]> = {
+        ...(buffer.pendingCameraObservations ?? {}),
+      };
+      nextPending[trimmedKey] = mergeCameraObservations(nextPending[trimmedKey], sanitized, executionId);
+      const keys = Object.keys(nextPending);
+      if (keys.length > 32) {
+        for (const staleKey of keys.slice(0, keys.length - 32)) {
+          delete nextPending[staleKey];
+        }
+      }
+      buffer.pendingCameraObservations = nextPending;
+    }
+    buffer.lastUpdated = new Date().toISOString();
+    writeBufferAtomically(usernameForBuffer, mode, buffer);
+    touchBufferNotification(usernameForBuffer, mode);
+    return true;
+  });
+  return result === true;
 }

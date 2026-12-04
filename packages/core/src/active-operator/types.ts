@@ -5,6 +5,8 @@ export interface ActiveOperatorConfig {
   autonomyMode: AutonomyMode;
   semiAssessmentMinutes: number;
   modeUpdatedAt?: string;
+  /** When true, computes and records Salience Governor recommendations without suppressing Full Auto LLM assessments. */
+  salienceShadowMode?: boolean;
 }
 
 export const DEFAULT_CONFIG: ActiveOperatorConfig = {

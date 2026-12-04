@@ -13,6 +13,8 @@ import {
   type EnvironmentVisualFrame,
 } from './index.js';
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 // Joint trajectories are owned by Body Control, not the task selector.
 const DIRECT_ACTION_TYPES = new Set<EnvironmentActionType>([
   'move',
@@ -25,7 +27,7 @@ const DIRECT_ACTION_TYPES = new Set<EnvironmentActionType>([
   'faceExpression',
   'sendText',
 ]);
-export const ENVIRONMENT_TASK_OUTCOMES = [
+const ENVIRONMENT_TASK_OUTCOMES = [
   'complete',
   'observe',
   'act',
@@ -38,7 +40,7 @@ export const ENVIRONMENT_TASK_OUTCOMES = [
 
 type EnvironmentTaskOutcome = typeof ENVIRONMENT_TASK_OUTCOMES[number];
 
-export const ENVIRONMENT_COMPLETION_BASES = [
+const ENVIRONMENT_COMPLETION_BASES = [
   'none',
   'action_result',
   'visual_observation',
@@ -198,7 +200,12 @@ export function projectSelectorState(value: unknown): unknown {
   const body = isRecord(value.body) ? value.body : null;
   const gateway = isRecord(value.gateway) ? value.gateway : null;
   const robots = isRecord(gateway?.robots) ? gateway.robots : null;
-  const selected = typeof body?.robotId === 'string' ? robots?.[body.robotId] : null;
+  const selected = typeof body?.robotId === 'string'
+    && !UNSAFE_KEYS.has(body.robotId)
+    && robots
+    && Object.hasOwn(robots, body.robotId)
+    ? robots[body.robotId]
+    : null;
   const robot = isRecord(selected) ? selected : null;
   const measurement = isRecord(state.locomotionMeasurement) ? state.locomotionMeasurement : null;
   const position = isRecord(measurement?.position) ? measurement.position : null;
@@ -528,9 +535,9 @@ function parseTaskDecision(
     return { decision: null, error: 'taskDecision outcome is not supported' };
   }
 
-  const reason = typeof record.reason === 'string' ? record.reason.trim().slice(0, 500) : '';
+  const reason = typeof record.reason === 'string' ? record.reason.trim() : '';
   const objective = typeof record.objective === 'string'
-    ? record.objective.replace(/\s+/g, ' ').trim().slice(0, 1_000)
+    ? record.objective.replace(/\s+/g, ' ').trim()
     : '';
   if (!objective) {
     return { decision: null, error: 'taskDecision objective must be a non-empty string' };
@@ -958,7 +965,7 @@ export function validateEnvironmentSelectorOutput(
 
   const errors: string[] = [];
   const outputFields = includeResponse ? SELECTOR_OUTPUT_FIELDS : new Set(['program', 'taskDecision']);
-  for (const field of outputFields) if (!(field in raw)) errors.push(`${field} is required`);
+  for (const field of outputFields) if (!Object.hasOwn(raw, field)) errors.push(`${field} is required`);
   for (const field of Object.keys(raw)) if (!outputFields.has(field) && field !== 'visualObservation'
     && !(activeExecutions.length && ['executionDisposition', 'targetExecutionId'].includes(field))) errors.push(`${field} is not an Environment model-output field`);
   if (activeExecutions.length) {
@@ -978,7 +985,7 @@ export function validateEnvironmentSelectorOutput(
   if (task.error) errors.push(task.error);
   if (isRecord(raw.taskDecision)) {
     for (const field of Object.keys(raw.taskDecision)) if (!SELECTOR_TASK_DECISION_FIELDS.has(field)) errors.push(`taskDecision.${field} is not supported`);
-    for (const field of SELECTOR_SCHEMA_DECISION_REQUIRED) if (!(field in raw.taskDecision)) errors.push(`taskDecision.${field} is required`);
+    for (const field of SELECTOR_SCHEMA_DECISION_REQUIRED) if (!Object.hasOwn(raw.taskDecision, field)) errors.push(`taskDecision.${field} is required`);
   }
   const action = (value: unknown): Partial<EnvironmentAction> | null => {
     if (!isRecord(value)) return null;
@@ -1002,7 +1009,7 @@ export function validateEnvironmentSelectorOutput(
         } else if (step.kind === 'vision') {
           const fields: Record<string, string[]> = { acquire: ['target', 'referenceFrameId'], search: ['labels'], select: ['frameId', 'box', 'description'], release: [] };
           try {
-            if (typeof step.operation !== 'string' || !fields[step.operation]
+            if (typeof step.operation !== 'string' || UNSAFE_KEYS.has(step.operation) || !Object.hasOwn(fields, step.operation)
               || Object.keys(step).some(key => !['kind', 'operation', ...fields[step.operation as string]].includes(key))) throw new Error('unsupported vision operation fields');
             if (step.operation === 'acquire' && typeof step.target === 'string' && step.target.trim()
               && (step.referenceFrameId === undefined || typeof step.referenceFrameId === 'string'))

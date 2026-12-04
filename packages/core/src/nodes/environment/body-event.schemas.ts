@@ -2,24 +2,6 @@ import type { NodeSchema } from '../types.js'
 
 type PartialNodeSchema = Omit<NodeSchema, 'color' | 'bgColor' | 'execution'>
 
-export const bodyEventContextSchema: PartialNodeSchema = {
-  id: 'body_event_context', name: 'Body Event Context', category: 'environment',
-  description: 'Builds event evidence and Robot Status for the editable event prompt.',
-  inputs: [],
-  outputs: [{ name: 'messages', type: 'array', description: 'Approved event prompt and attributed event evidence for the model.' }, { name: 'event', type: 'object', description: 'Original body event with its identity and measurements.' }],
-  properties: { systemPrompt: '' },
-  propertySchemas: { systemPrompt: { type: 'text_multiline', default: '', label: 'Event Trigger Prompt', description: 'Instructions for the event-analysis model.', rows: 18 } },
-}
-
-export const bodyEventDecisionSchema: PartialNodeSchema = {
-  id: 'body_event_decision', name: 'Event Decision to Environment', category: 'environment',
-  description: 'Carries the model-authored event decision into the existing Environment Mode child workflow.',
-  inputs: [{ name: 'response', type: 'string', description: 'JSON decision returned by the event model.' }],
-  outputs: [{ name: 'delegate', type: 'boolean', description: 'Whether the model selected Environment Mode delegation.' }, { name: 'decision', type: 'object', description: 'The unchanged model-authored decision, intention and reason.' },
-    { name: 'invocation', type: 'object', description: 'Environment Mode child-workflow context, or null for no action.' }],
-  properties: {},
-}
-
 export const environmentEventRequestSchema: PartialNodeSchema = {
   id: 'environment_event_request', name: 'Turn Input', category: 'environment',
   description: 'Unified entry for human turns, body events, and autonomous ticks. Preserves provenance and optionally persists admitted human input to the conversation buffer and memory.',

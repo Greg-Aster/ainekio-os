@@ -1,20 +1,80 @@
+import { getUserContext } from '../../context.js'
+import { getUserByUsername, listUsers } from '../../users.js'
 import { defineNode } from '../types.js'
-import { graphContextSnapshot } from '../../durable-execution/graph-contract.js'
-import { loadGraphForMode } from '../../graph-streaming.js'
 import { executeBigBrotherTool } from '../../terminal/client.js'
 import { bigBrotherToolRequestSchema, bigBrotherToolExecutionSchema } from './big-brother-tools.schema.js'
+
+function requireAuthenticatedToolUsername(context: Record<string, any>): string {
+  const alsUser = getUserContext()
+  const fromContext = typeof context.username === 'string' ? context.username.trim() : ''
+  const username = fromContext || alsUser?.username?.trim() || ''
+  if (!username || username === 'guest' || username === 'anonymous') {
+    throw new Error('Big Brother tool execution requires an authenticated owner user')
+  }
+  if (alsUser && alsUser.username && alsUser.username !== 'anonymous' && alsUser.role !== 'owner') {
+    throw new Error('Big Brother tool execution requires owner role')
+  }
+  const registered = getUserByUsername(username)
+  if (registered) {
+    if (registered.role !== 'owner') {
+      throw new Error('Big Brother tool execution requires owner role')
+    }
+    return registered.username
+  }
+  // Allow isolated test fixtures with no users.json only when ALS explicitly attests owner role for this username.
+  if (listUsers().length === 0 && alsUser && alsUser.username === username && alsUser.role === 'owner') {
+    return username
+  }
+  throw new Error('Big Brother tool execution requires an authenticated owner user')
+}
+
+function explicitOptionOverrides(
+  defaults: Record<string, any>,
+  properties?: Record<string, any>,
+): Record<string, any> {
+  const overrides: Record<string, any> = {}
+  for (const [key, value] of Object.entries(properties || {})) {
+    if (value === undefined) continue
+    if (!Object.hasOwn(defaults, key) || defaults[key] !== value) {
+      overrides[key] = value
+    }
+  }
+  return overrides
+}
+
+function definedEntries(record?: Record<string, any>): Record<string, any> {
+  const result: Record<string, any> = {}
+  for (const [key, value] of Object.entries(record || {})) {
+    if (value !== undefined) result[key] = value
+  }
+  return result
+}
 
 export const bigBrotherToolRequestNode = defineNode({
   ...bigBrotherToolRequestSchema,
   async execute(inputs, context, properties) {
-    const loaded = await loadGraphForMode('big-brother-tool', context.username)
+    context.abortSignal?.throwIfAborted()
+    const username = requireAuthenticatedToolUsername(context)
+    if (!context.graphExecution) {
+      throw new Error('Big Brother tool request requires durable graph execution context')
+    }
+    const [{ loadGraphForMode }, { graphContextSnapshot }] = await Promise.all([
+      import('../../graph-streaming.js'),
+      import('../../durable-execution/graph-contract.js'),
+    ])
+    const loaded = await loadGraphForMode('big-brother-tool', username)
+    context.abortSignal?.throwIfAborted()
     const requestedAt = new Date().toISOString()
-    const effect = context.graphExecution!.dispatch({ kind: 'coordinator_work', payload: {
+    const options = explicitOptionOverrides(bigBrotherToolRequestSchema.properties, properties)
+    if (inputs.selectedContext?.readOnly === true && options.access === undefined) {
+      options.access = 'read-only'
+    }
+    const effect = context.graphExecution.dispatch({ kind: 'coordinator_work', payload: {
       type: 'big_brother_escalation', handler: 'environment.tools', resource: 'big-brother-tools',
-      executionScope: 'independent', source: 'environment', username: context.username, maxAttempts: 1,
+      executionScope: 'independent', source: 'environment', username, maxAttempts: 1,
       input: { request: inputs.request, selectedContext: inputs.selectedContext,
         responseContext: inputs.responseContext ?? { currentInstruction: inputs.request }, requestedAt,
-        options: { ...bigBrotherToolRequestSchema.properties, ...properties }, graph: loaded.graph,
+        options, graph: loaded.graph,
         graphContext: graphContextSnapshot({ ...context, graphExecution: undefined }) },
     } })
     return { toolWork: { effectId: effect.effectId, state: 'submitted', requestedAt, request: inputs.request } }
@@ -24,11 +84,29 @@ export const bigBrotherToolRequestNode = defineNode({
 export const bigBrotherToolExecutionNode = defineNode({
   ...bigBrotherToolExecutionSchema,
   async execute(inputs, context, properties) {
-    const work = context.environmentToolWork ?? {
-      request: inputs.request, selectedContext: inputs.selectedContext,
-      responseContext: inputs.selectedContext, options: properties,
-      taskId: context.graphExecution!.executionId, requestedAt: new Date().toISOString(),
+    context.abortSignal?.throwIfAborted()
+    const username = requireAuthenticatedToolUsername(context)
+    const executionId = context.graphExecution?.executionId
+    if (!context.environmentToolWork && !executionId) {
+      throw new Error('Big Brother tool execution requires environmentToolWork or durable graph execution context')
     }
+    const nodeOptions = definedEntries(properties)
+    const workOptions = definedEntries(context.environmentToolWork?.options)
+    const mergedOptions = {
+      ...bigBrotherToolExecutionSchema.properties,
+      ...nodeOptions,
+      ...workOptions,
+    }
+    const work = context.environmentToolWork
+      ? { ...context.environmentToolWork, options: mergedOptions }
+      : {
+          request: inputs.request,
+          selectedContext: inputs.selectedContext,
+          responseContext: inputs.selectedContext,
+          options: mergedOptions,
+          taskId: executionId!,
+          requestedAt: new Date().toISOString(),
+        }
     if (context.codeReview && (typeof work.request !== 'string' || !work.request.trim())) {
       return {
         request: '',
@@ -45,11 +123,29 @@ export const bigBrotherToolExecutionNode = defineNode({
         },
       }
     }
+    const codeReviewExecutionId = context.codeReview
+      ? (context.codeReview.reviewExecutionId || executionId)
+      : undefined
+    if (context.codeReview && !codeReviewExecutionId) {
+      throw new Error('Code review tool execution requires reviewExecutionId or durable graph execution context')
+    }
+    const access = (
+      work.selectedContext?.readOnly === true
+      || work.options?.access === 'read-only'
+      || work.access === 'read-only'
+    ) ? 'read-only' as const : undefined
     let result
     try {
+      const cliProvider = (work.options?.provider === 'claude-code'
+        || work.options?.provider === 'codex'
+        || work.options?.provider === 'gemini')
+        ? work.options.provider
+        : undefined
       result = await executeBigBrotherTool({ prompt: work.options.prompt, model: work.options.model || undefined,
-        reasoning: work.options.reasoning, username: context.username, toolTaskId: work.taskId,
-        ...(context.codeReview ? { codeReview: { executionId: context.codeReview.reviewExecutionId || context.graphExecution!.executionId,
+        ...(cliProvider ? { provider: cliProvider } : {}),
+        reasoning: work.options.reasoning, username, toolTaskId: work.taskId,
+        ...(access ? { access } : {}),
+        ...(context.codeReview ? { codeReview: { executionId: codeReviewExecutionId!,
           issueIds: context.codeReview.issueIds } } : {}),
         data: { request: work.request, selectedContext: work.selectedContext },
         source: { taskId: work.taskId, effectId: work.effectId, requestedAt: work.requestedAt,
@@ -57,7 +153,7 @@ export const bigBrotherToolExecutionNode = defineNode({
     } catch (error) {
       context.abortSignal?.throwIfAborted()
       // A failed provider remains explicit evidence for the return workflow.
-      result = { success: false, output: '', error: (error as Error).message }
+      result = { success: false, output: '', error: error instanceof Error ? error.message : String(error) }
     }
     context.abortSignal?.throwIfAborted()
     return { request: work.request, selectedContext: work.responseContext,

@@ -17,6 +17,9 @@ export async function executeDesireExecutionWork(
 ): Promise<ApprovedDesireExecutionResult> {
   const user = getUserByUsername(task.username)
   if (!user) throw new Error(`Desire execution user not found: ${task.username}`)
+  if (user.role !== 'owner') {
+    throw new Error(`Desire execution requires owner role (user '${user.username}' has role '${user.role}')`)
+  }
   const desireId = typeof task.input.desireId === 'string' && task.input.desireId.trim()
     ? task.input.desireId.trim()
     : undefined

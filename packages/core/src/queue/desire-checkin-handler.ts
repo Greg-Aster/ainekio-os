@@ -10,6 +10,9 @@ export async function executeDesireCheckinWork(
 ): Promise<DesireCheckinResult> {
   const user = getUserByUsername(task.username);
   if (!user) throw new Error(`Desire check-in user not found: ${task.username}`);
+  if (user.role !== 'owner') {
+    throw new Error(`Desire check-in requires owner role (user '${user.username}' has role '${user.role}')`);
+  }
   return withUserContext(
     { userId: user.id, username: user.username, role: user.role },
     () => runDesireCheckin(task.input, {

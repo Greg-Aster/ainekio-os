@@ -11,7 +11,17 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { systemPaths } from './path-builder.js';
+
+const SAFE_OPERATION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function validateOperationName(operation: string): string {
+  if (typeof operation !== 'string' || !SAFE_OPERATION_PATTERN.test(operation) || operation.includes('..')) {
+    throw new Error(`Invalid progress operation name: ${String(operation)}`);
+  }
+  return operation;
+}
 
 export interface ProgressStage {
   name: string;
@@ -42,12 +52,20 @@ export class ProgressTracker {
   private heartbeatInterval?: NodeJS.Timeout;
 
   constructor(operation: string, stages: string[], statusDir?: string) {
-    const dir = statusDir || path.join(systemPaths.logs, 'status');
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    validateOperationName(operation);
+    const dir = path.resolve(statusDir || path.join(systemPaths.logs, 'status'));
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const dirStat = fs.lstatSync(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`Progress status directory is not a regular directory: ${dir}`);
     }
+    fs.chmodSync(dir, 0o700);
 
-    this.statusFilePath = path.join(dir, `${operation}.json`);
+    const statusFilePath = path.resolve(dir, `${operation}.json`);
+    if (!statusFilePath.startsWith(dir + path.sep)) {
+      throw new Error(`Invalid progress status path for operation: ${operation}`);
+    }
+    this.statusFilePath = statusFilePath;
 
     const now = new Date().toISOString();
     this.state = {
@@ -64,23 +82,34 @@ export class ProgressTracker {
       lastHeartbeat: now,
     };
 
-    this.save();
-    this.startHeartbeat();
+    try {
+      this.save();
+      this.startHeartbeat();
+    } catch (error) {
+      this.stopHeartbeat();
+      throw error;
+    }
   }
 
   private startHeartbeat() {
-    // Update heartbeat every 10 seconds
+    // Update heartbeat every 10 seconds without keeping the process alive
     this.heartbeatInterval = setInterval(() => {
       this.state.lastHeartbeat = new Date().toISOString();
       this.save();
     }, 10000);
+    this.heartbeatInterval.unref?.();
   }
 
   private save() {
+    const tmpPath = `${this.statusFilePath}.${process.pid}.${randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(this.statusFilePath, JSON.stringify(this.state, null, 2));
+      fs.writeFileSync(tmpPath, JSON.stringify(this.state, null, 2), { mode: 0o600 });
+      fs.chmodSync(tmpPath, 0o600);
+      fs.renameSync(tmpPath, this.statusFilePath);
     } catch (err) {
       console.error(`[ProgressTracker] Failed to write status file: ${err}`);
+    } finally {
+      try { fs.rmSync(tmpPath, { force: true }); } catch {}
     }
   }
 
@@ -138,18 +167,23 @@ export class ProgressTracker {
   }
 
   failStage(stageName: string, error: string) {
-    const stage = this.state.stages.find(s => s.name === stageName);
-    if (!stage) return;
+    try {
+      const stage = this.state.stages.find(s => s.name === stageName);
+      if (!stage) return;
 
-    stage.status = 'failed';
-    stage.error = error;
-    stage.endTime = new Date().toISOString();
+      stage.status = 'failed';
+      stage.error = error;
+      stage.endTime = new Date().toISOString();
 
-    this.state.overallStatus = 'failed';
-    this.state.error = error;
+      this.state.overallStatus = 'failed';
+      this.state.error = error;
+      this.state.endTime = stage.endTime;
 
-    console.error(`[ProgressTracker] ❌ Stage failed: ${stageName} - ${error}`);
-    this.save();
+      console.error(`[ProgressTracker] ❌ Stage failed: ${stageName} - ${error}`);
+      this.save();
+    } finally {
+      this.stopHeartbeat();
+    }
   }
 
   skipStage(stageName: string, reason?: string) {
@@ -179,24 +213,30 @@ export class ProgressTracker {
   }
 
   complete(message?: string) {
-    this.state.overallStatus = 'completed';
-    this.state.overallProgress = 100;
-    this.state.endTime = new Date().toISOString();
-    if (message) this.state.metadata = { ...this.state.metadata, completionMessage: message };
+    try {
+      this.state.overallStatus = 'completed';
+      this.state.overallProgress = 100;
+      this.state.endTime = new Date().toISOString();
+      if (message) this.state.metadata = { ...this.state.metadata, completionMessage: message };
 
-    console.log(`[ProgressTracker] 🎉 Operation completed: ${this.state.operation}`);
-    this.save();
-    this.stopHeartbeat();
+      console.log(`[ProgressTracker] 🎉 Operation completed: ${this.state.operation}`);
+      this.save();
+    } finally {
+      this.stopHeartbeat();
+    }
   }
 
   fail(error: string) {
-    this.state.overallStatus = 'failed';
-    this.state.error = error;
-    this.state.endTime = new Date().toISOString();
+    try {
+      this.state.overallStatus = 'failed';
+      this.state.error = error;
+      this.state.endTime = new Date().toISOString();
 
-    console.error(`[ProgressTracker] 💥 Operation failed: ${this.state.operation} - ${error}`);
-    this.save();
-    this.stopHeartbeat();
+      console.error(`[ProgressTracker] 💥 Operation failed: ${this.state.operation} - ${error}`);
+      this.save();
+    } finally {
+      this.stopHeartbeat();
+    }
   }
 
   private stopHeartbeat() {
@@ -213,54 +253,4 @@ export class ProgressTracker {
   getStatusFilePath(): string {
     return this.statusFilePath;
   }
-}
-
-/**
- * Read progress state from file
- */
-export function readProgress(operation: string, statusDir?: string): ProgressState | null {
-  const dir = statusDir || path.join(systemPaths.logs, 'status');
-  const filePath = path.join(dir, `${operation}.json`);
-
-  try {
-    if (!fs.existsSync(filePath)) return null;
-    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-  } catch (err) {
-    console.error(`[readProgress] Failed to read ${filePath}: ${err}`);
-    return null;
-  }
-}
-
-/**
- * List all active progress operations
- */
-export function listActiveProgress(statusDir?: string): ProgressState[] {
-  const dir = statusDir || path.join(systemPaths.logs, 'status');
-  if (!fs.existsSync(dir)) return [];
-
-  const files = fs.readdirSync(dir).filter(f => f.endsWith('.json'));
-  const states: ProgressState[] = [];
-
-  for (const file of files) {
-    try {
-      const content = fs.readFileSync(path.join(dir, file), 'utf-8');
-      const state = JSON.parse(content);
-
-      // Only include running or recently completed operations
-      if (state.overallStatus === 'running' || state.overallStatus === 'starting') {
-        states.push(state);
-      } else if (state.endTime) {
-        // Include completed/failed operations from last 24 hours
-        const endTime = new Date(state.endTime);
-        const age = Date.now() - endTime.getTime();
-        if (age < 24 * 60 * 60 * 1000) {
-          states.push(state);
-        }
-      }
-    } catch (err) {
-      console.error(`[listActiveProgress] Failed to parse ${file}: ${err}`);
-    }
-  }
-
-  return states.sort((a, b) => b.startTime.localeCompare(a.startTime));
 }

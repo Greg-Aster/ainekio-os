@@ -15,7 +15,7 @@ from typing import Any
 os.environ.setdefault("UNSLOTH_COMPILE_DISABLE", "1")
 os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
 
-from train_tool_loop import normalize_messages
+from train_tool_loop import normalize_messages, verify_split_and_manifest
 
 EMBODIED_NATIVE_TOOLS: list[dict[str, Any]] = [
     {
@@ -633,6 +633,46 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
             },
             "check_kind": "already_visible_perception",
         },
+        {
+            "id": "sim-v4-photo-describe-share-think",
+            "request": "Take one photo of what’s in front of you, describe what you see, and share the photo with me in chat.",
+            "target_label": None,
+            "target_sector": None,
+            "target_range": None,
+            "blocked": [],
+            "expected_status": "completed",
+            "origin": "human",
+            "enable_thinking": True,
+            "has_look": False,
+            "check_kind": "scene_photo_description",
+        },
+        {
+            "id": "sim-v4-photo-describe-share-nothink",
+            "request": "Take one photo of what’s in front of you, describe what you see, and share the photo with me in chat.",
+            "target_label": None,
+            "target_sector": None,
+            "target_range": None,
+            "blocked": [],
+            "expected_status": "completed",
+            "origin": "human",
+            "enable_thinking": False,
+            "has_look": False,
+            "check_kind": "scene_photo_description",
+        },
+        {
+            "id": "sim-v4-turn-photo-describe-share",
+            "request": "Turn left 90 degrees, take one photo, describe what you see, and share the photo with me in chat.",
+            "target_label": None,
+            "target_sector": None,
+            "target_range": None,
+            "blocked": [],
+            "expected_status": "completed",
+            "origin": "human",
+            "enable_thinking": True,
+            "has_look": False,
+            "expected_final_sector": 2,
+            "check_kind": "scene_photo_description",
+        },
     ]
 
     results = []
@@ -654,6 +694,8 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
         total_steps = 0
         terminal_status = None
         evidence_frame = None
+        terminal_speak_final = ""
+        last_captured_fid = None
         enable_thinking = bool(sc.get("enable_thinking", True))
         has_look = bool(sc.get("has_look", False))
         sc_tools = full_tools if has_look else v2_tools
@@ -762,13 +804,16 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
                 if name == "complete_or_park_objective":
                     terminal_status = args.get("status")
                     evidence_frame = args.get("evidence_frame_id")
+                    terminal_speak_final = str(args.get("speak_final") or "")
                     terminated = True
                     break
 
                 frame_counter += 1
-                fid = f"f_sim_{frame_counter}"
+                fid = f"ainekio-camera-gw1-ainekio-1-{frame_counter}"
                 delta: dict[str, Any] = {}
                 if name == "sense_environment":
+                    if args.get("capture_photo") is True:
+                        last_captured_fid = fid
                     hits = []
                     if sc["target_sector"] is not None and sector == sc["target_sector"]:
                         rng = 0.39 if approached else sc["target_range"]
@@ -964,6 +1009,7 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
                 len(step_calls) == 1
                 and len(step_calls[0]) == 0
                 and bool(step_contents[0].strip())
+                and _contains_pi_five_digits(step_contents[0])
             )
         elif check_kind == "detector_first_search":
             step1_sense = [c for c in step_calls[0] if c["name"] == "sense_environment"] if step_calls else []
@@ -983,6 +1029,19 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
             )
         elif check_kind == "already_visible_perception":
             custom_ok = total_steps <= 4 and evidence_frame is not None
+        elif check_kind == "scene_photo_description":
+            photo_calls = [
+                c for turn in step_calls for c in turn
+                if c["name"] == "sense_environment" and c["arguments"].get("capture_photo") is True
+            ]
+            sector_ok = (sc.get("expected_final_sector") is None) or (sector == sc["expected_final_sector"])
+            custom_ok = (
+                len(photo_calls) == 1
+                and last_captured_fid is not None
+                and evidence_frame == last_captured_fid
+                and sector_ok
+                and _is_substantive_scene_description(terminal_speak_final)
+            )
 
         passed = status_ok and tool_ok and found_target_ok and custom_ok and (valid_steps == total_steps)
         results.append({
@@ -994,6 +1053,7 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
             "final_sector": sector,
             "target_sector": sc["target_sector"],
             "evidence_frame": evidence_frame,
+            "speak_final": terminal_speak_final[:220] if terminal_speak_final else None,
             "tools_called": tools_called,
             "step_tool_names": [[c["name"] for c in turn] for turn in step_calls],
             "step_contents": [c[:160] for c in step_contents],
@@ -1009,7 +1069,7 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
     return {
         "total": len(results),
         "passed": passed_count,
-        "passRate": passed_count / len(results),
+        "passRate": passed_count / len(results) if results else 0.0,
         "findKeysTotal": len(keys_scenarios),
         "findKeysPassed": keys_passed,
         "findKeysPassRate": keys_passed / len(keys_scenarios) if keys_scenarios else 1.0,
@@ -1020,9 +1080,33 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
     }
 
 
+def _tools_allow_head_pan_tilt(tools: Any) -> bool:
+    if not isinstance(tools, list):
+        return False
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function")
+        if not isinstance(fn, dict) or fn.get("name") != "control_posture_or_expression":
+            continue
+        params = fn.get("parameters")
+        if not isinstance(params, dict):
+            continue
+        props = params.get("properties")
+        if not isinstance(props, dict):
+            continue
+        kind_prop = props.get("kind")
+        if not isinstance(kind_prop, dict):
+            continue
+        enum_vals = kind_prop.get("enum")
+        return isinstance(enum_vals, list) and "head_pan_tilt" in enum_vals
+    return False
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", required=True, help="Held-out tool-loop evaluation JSONL")
+    parser.add_argument("--manifest", default=None, help="Optional tool-loop.manifest.json path (defaults next to --data)")
     parser.add_argument("--adapter", required=True, help="Trained PEFT adapter directory")
     parser.add_argument("--base-model", default="unsloth/Qwen3.5-0.8B")
     parser.add_argument("--output", required=True, help="Output JSON report path")
@@ -1032,22 +1116,81 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _check_key_args(p_args: dict[str, Any], g_args: dict[str, Any]) -> bool:
-    for key in ("mode", "kind", "target", "status", "release_search", "capture_photo", "agent_id", "direction"):
+_CAPTION_BOILERPLATE_WORDS = {
+    "a", "an", "and", "ahead", "ainekio", "area", "at", "attached", "camera",
+    "captured", "chat", "current", "directly", "dropped", "for", "frame", "fresh",
+    "from", "front", "got", "here", "heres", "i", "image", "in", "into", "is",
+    "it", "ive", "just", "lab", "looking", "me", "my", "now", "of", "on", "one",
+    "photo", "photograph", "picture", "posted", "proving", "right", "room",
+    "scene", "sent", "share", "shared", "shot", "showing", "shows", "snapped",
+    "space", "standing", "straight", "taken", "that", "the", "there", "this",
+    "to", "took", "view", "visible", "what", "where", "with", "you", "your",
+}
+
+
+def _is_substantive_scene_description(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    cleaned = text.strip()
+    words = [
+        "".join(ch for ch in tok.lower() if ch.isalnum())
+        for tok in cleaned.split()
+    ]
+    words = [w for w in words if w]
+    if len(words) < 10:
+        return False
+    descriptive_words = [w for w in words if w not in _CAPTION_BOILERPLATE_WORDS]
+    return len(descriptive_words) >= 5
+
+
+def _check_key_args(p_args: dict[str, Any], g_args: dict[str, Any], scenario_type: str = "") -> bool:
+    for key in (
+        "mode",
+        "kind",
+        "target",
+        "status",
+        "release_search",
+        "capture_photo",
+        "agent_id",
+        "direction",
+        "evidence_frame_id",
+    ):
         if key in g_args and p_args.get(key) != g_args[key]:
             return False
     if "owlv2_queries" in g_args:
         if not isinstance(p_args.get("owlv2_queries"), list) or not p_args["owlv2_queries"]:
             return False
+    is_scene_desc_turn = (
+        scenario_type in {"visual_scene_description", "visual_scene_description_direct"}
+        and "evidence_frame_id" in g_args
+        and "speak_final" in g_args
+    ) or (
+        scenario_type == "one_shot_physical"
+        and "evidence_frame_id" in g_args
+        and "speak_final" in g_args
+    )
+    if is_scene_desc_turn and not _is_substantive_scene_description(p_args.get("speak_final")):
+        return False
     return True
 
 
 def main() -> None:
     args = parse_args()
     data_path = Path(args.data).resolve()
+    manifest_path = Path(args.manifest).resolve() if args.manifest else (data_path.parent / "tool-loop.manifest.json")
     adapter_path = Path(args.adapter).resolve()
     output_path = Path(args.output).resolve()
     rows = [json.loads(line) for line in data_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    verify_split_and_manifest(rows, "evaluation", manifest_path)
+
+    adapter_cfg_path = adapter_path / "adapter_config.json"
+    if not adapter_path.is_dir() or not adapter_cfg_path.is_file():
+        raise ValueError(f"Adapter checkpoint is incomplete: {adapter_path}")
+    adapter_cfg = json.loads(adapter_cfg_path.read_text(encoding="utf-8"))
+    if adapter_cfg.get("base_model_name_or_path") != args.base_model:
+        raise ValueError(
+            f"Adapter base model ({adapter_cfg.get('base_model_name_or_path')}) does not match --base-model ({args.base_model})"
+        )
 
     offline = os.environ.get("HF_HUB_OFFLINE", "").lower() in {"1", "true", "yes"}
     import unsloth  # noqa: F401
@@ -1056,7 +1199,6 @@ def main() -> None:
     from transformers import AutoTokenizer
 
     native_tokenizer = AutoTokenizer.from_pretrained(args.base_model, local_files_only=offline)
-    full_tools_json = json.dumps(build_sim_tools(True), sort_keys=True)
 
     # Flatten every assistant turn across held-out trajectories for exact teacher-forced turn scoring
     turn_items: list[dict[str, Any]] = []
@@ -1064,7 +1206,7 @@ def main() -> None:
     for row in rows:
         tools = row["tools"]
         enable_thinking = bool(row.get("enableThinking", True))
-        allow_head_pan_tilt = json.dumps(tools, sort_keys=True) == full_tools_json
+        allow_head_pan_tilt = _tools_allow_head_pan_tilt(tools)
         norm_msgs = normalize_messages(row["messages"])
         for idx, msg in enumerate(norm_msgs):
             if msg["role"] != "assistant":
@@ -1089,6 +1231,9 @@ def main() -> None:
                 "goldContent": msg.get("content", ""),
             })
 
+    if not turn_items or not prompts:
+        raise ValueError("Evaluation trajectories contain no assistant turns to score")
+
     prompt_lengths = [len(ids) for ids in native_tokenizer(prompts, add_special_tokens=False)["input_ids"]]
     max_seq = max(prompt_lengths) + args.max_new_tokens + 128
 
@@ -1102,6 +1247,7 @@ def main() -> None:
         full_finetuning=False,
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
+        local_files_only=offline,
     )
     underlying = model.get_base_model() if hasattr(model, "get_base_model") else model
     model.config.architectures = [type(underlying).__name__]
@@ -1134,7 +1280,8 @@ def main() -> None:
             return_tensors="pt",
         )
         encoded = {k: v.to(model.device) for k, v in encoded.items()}
-        torch.cuda.synchronize()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         t0 = time.perf_counter()
         with torch.inference_mode():
             gen = model.generate(
@@ -1144,7 +1291,8 @@ def main() -> None:
                 eos_token_id=tokenizer.eos_token_id,
                 pad_token_id=tokenizer.eos_token_id,
             )
-        torch.cuda.synchronize()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         batch_ms = (time.perf_counter() - t0) * 1000 / len(batch_items)
         out_tokens = gen[:, encoded["input_ids"].shape[1] :]
         decoded = tokenizer.batch_decode(out_tokens, skip_special_tokens=True)
@@ -1161,7 +1309,7 @@ def main() -> None:
             is_arg_ok = is_name_match
             if is_name_match:
                 for p_call, g_args in zip(parsed["tool_calls"], item["goldToolArgs"], strict=True):
-                    if not _check_key_args(p_call["arguments"], g_args):
+                    if not _check_key_args(p_call["arguments"], g_args, sc_type):
                         is_arg_ok = False
 
             if sc_type == "embodied_simultaneous_speech_motion" and len(item["goldToolNames"]) == 2:
@@ -1171,7 +1319,7 @@ def main() -> None:
                 elif is_valid and len(parsed["tool_calls"]) == 2 and sorted(pred_names) == sorted(item["goldToolNames"]):
                     pred_by_name = {c["name"]: c["arguments"] for c in parsed["tool_calls"]}
                     gold_by_name = {n: a for n, a in zip(item["goldToolNames"], item["goldToolArgs"], strict=True)}
-                    is_primary_arg_ok = all(_check_key_args(pred_by_name[n], gold_by_name[n]) for n in gold_by_name)
+                    is_primary_arg_ok = all(_check_key_args(pred_by_name[n], gold_by_name[n], sc_type) for n in gold_by_name)
                 else:
                     is_primary_arg_ok = False
             elif sc_type in strict_speech_scenarios:
@@ -1184,7 +1332,7 @@ def main() -> None:
                 ]
                 is_primary_match = is_valid and [c["name"] for c in pred_primary] == [n for n, _ in gold_primary]
                 is_primary_arg_ok = is_primary_match and all(
-                    _check_key_args(p_call["arguments"], g_args)
+                    _check_key_args(p_call["arguments"], g_args, sc_type)
                     for p_call, (_, g_args) in zip(pred_primary, gold_primary, strict=True)
                 )
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { systemPaths } from './path-builder.js'
@@ -55,6 +56,18 @@ export interface RobotOperatorChildRuntimeState {
   lastOutcome?: string
 }
 
+export interface LiveSalienceRuntimeSnapshot {
+  policyId: string
+  action: 'continue' | 'stay_available' | 'propose_switch'
+  continueScore: number
+  stayAvailableScore: number
+  selectedOperationId: string | null
+  reason: string
+  levels: Record<string, number>
+  gatedOperations: Record<string, string>
+  modeUpdatedAt?: string
+}
+
 export interface RobotOperatorRuntimeState {
   version: 1
   serviceId: 'robot-operator'
@@ -63,6 +76,7 @@ export interface RobotOperatorRuntimeState {
   lifecycle: 'starting' | 'armed' | 'dormant' | 'admitting' | 'failed' | 'stopped'
   reason: string
   children: Record<RobotOperatorStimulusAgent, RobotOperatorChildRuntimeState>
+  salience?: LiveSalienceRuntimeSnapshot
 }
 
 const DEFAULT_CONFIG: RobotOperatorConfig = {
@@ -212,6 +226,50 @@ function parseRobotOperatorRuntimeRecord(parsed: Record<string, any>): RobotOper
       ...(lastOutcome ? { lastOutcome } : {}),
     }
   }
+  let salience: LiveSalienceRuntimeSnapshot | undefined
+  if (parsed.salience && typeof parsed.salience === 'object' && !Array.isArray(parsed.salience)) {
+    const rawSal = parsed.salience as Record<string, unknown>
+    const action = rawSal.action
+    if (
+      typeof rawSal.policyId === 'string'
+      && (action === 'continue' || action === 'stay_available' || action === 'propose_switch')
+    ) {
+      const levels: Record<string, number> = {}
+      if (rawSal.levels && typeof rawSal.levels === 'object' && !Array.isArray(rawSal.levels)) {
+        for (const [k, v] of Object.entries(rawSal.levels as Record<string, unknown>)) {
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            levels[k.slice(0, 80)] = Math.max(0, Math.min(100, Math.round(v)))
+          }
+        }
+      }
+      const gatedOperations: Record<string, string> = {}
+      if (rawSal.gatedOperations && typeof rawSal.gatedOperations === 'object' && !Array.isArray(rawSal.gatedOperations)) {
+        for (const [k, v] of Object.entries(rawSal.gatedOperations as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim()) {
+            gatedOperations[k.slice(0, 80)] = v.trim().slice(0, 120)
+          }
+        }
+      }
+      const modeUpdatedAt = optionalText(rawSal.modeUpdatedAt, 50)
+      salience = {
+        policyId: rawSal.policyId.slice(0, 80),
+        action,
+        continueScore: typeof rawSal.continueScore === 'number' && Number.isFinite(rawSal.continueScore)
+          ? Math.max(0, Math.min(100, Math.round(rawSal.continueScore * 10) / 10))
+          : 0,
+        stayAvailableScore: typeof rawSal.stayAvailableScore === 'number' && Number.isFinite(rawSal.stayAvailableScore)
+          ? Math.max(0, Math.min(100, Math.round(rawSal.stayAvailableScore * 10) / 10))
+          : 0,
+        selectedOperationId: typeof rawSal.selectedOperationId === 'string' && rawSal.selectedOperationId.trim()
+          ? rawSal.selectedOperationId.trim().slice(0, 80)
+          : null,
+        reason: typeof rawSal.reason === 'string' ? rawSal.reason.slice(0, 300) : '',
+        levels,
+        gatedOperations,
+        ...(modeUpdatedAt ? { modeUpdatedAt } : {}),
+      }
+    }
+  }
   return {
     version: 1,
     serviceId: 'robot-operator',
@@ -220,15 +278,19 @@ function parseRobotOperatorRuntimeRecord(parsed: Record<string, any>): RobotOper
     lifecycle: parsed.lifecycle,
     reason: typeof parsed.reason === 'string' ? parsed.reason.slice(0, 200) : '',
     children,
+    ...(salience ? { salience } : {}),
   }
 }
 
-function runtimeSemanticSignature(state: Pick<RobotOperatorRuntimeState, 'mode' | 'lifecycle' | 'reason' | 'children'>): string {
+function runtimeSemanticSignature(
+  state: Pick<RobotOperatorRuntimeState, 'mode' | 'lifecycle' | 'reason' | 'children' | 'salience'>,
+): string {
   return canonicalJSON({
     mode: state.mode,
     lifecycle: state.lifecycle,
     reason: state.reason,
     children: state.children,
+    ...(state.salience ? { salience: state.salience } : {}),
   })
 }
 
@@ -255,10 +317,16 @@ export function writeRobotOperatorRuntimeState(
   if (existing && runtimeSemanticSignature(existing) === runtimeSemanticSignature(next)) {
     return existing
   }
-  fs.mkdirSync(path.dirname(ROBOT_OPERATOR_RUNTIME_FILE), { recursive: true })
-  const temporary = `${ROBOT_OPERATOR_RUNTIME_FILE}.${process.pid}.tmp`
-  fs.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`)
-  fs.renameSync(temporary, ROBOT_OPERATOR_RUNTIME_FILE)
+  const runtimeDir = path.dirname(ROBOT_OPERATOR_RUNTIME_FILE)
+  fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 })
+  const temporary = `${ROBOT_OPERATOR_RUNTIME_FILE}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+    try { fs.chmodSync(temporary, 0o600) } catch {}
+    fs.renameSync(temporary, ROBOT_OPERATOR_RUNTIME_FILE)
+  } finally {
+    try { fs.rmSync(temporary, { force: true }) } catch {}
+  }
   return next
 }
 

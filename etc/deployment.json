@@ -42,11 +42,6 @@
           "enableLora": false
         }
       }
-    },
-
-    "huggingface": {
-      "apiKey": "${HF_API_KEY}",
-      "endpointUrl": "${HF_ENDPOINT_URL}"
     }
   }
 }

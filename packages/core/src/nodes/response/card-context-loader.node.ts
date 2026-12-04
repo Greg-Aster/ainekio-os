@@ -60,7 +60,10 @@ export const CardContextLoaderNode: NodeDefinition = defineNode({
   properties: {},
   description: 'Loads ONLY card-specific context. No memory search, no conversation buffer.',
 
-  execute: async (inputs) => {
+  execute: async (inputs, context) => {
+    const signal = (context?.abortSignal ?? context?.signal) as AbortSignal | undefined;
+    signal?.throwIfAborted();
+
     const cardType = typeof inputs.cardType === 'string' ? inputs.cardType : '';
     const cardData = (inputs.cardData || {}) as CardData;
     const responseBufferId = typeof inputs.responseBufferId === 'string' ? inputs.responseBufferId : undefined;
@@ -75,6 +78,7 @@ export const CardContextLoaderNode: NodeDefinition = defineNode({
     let desire: Desire | null = null;
     if (cardData.desireId) {
       desire = await loadDesire(cardData.desireId, userId);
+      signal?.throwIfAborted();
       if (!desire) throw new Error(`Desire not found: ${cardData.desireId}`);
       console.log(`[card-context-loader] Loaded desire: ${desire.title}`);
     }
@@ -84,6 +88,7 @@ export const CardContextLoaderNode: NodeDefinition = defineNode({
       const questionId = typeof cardData.questionId === 'string' ? cardData.questionId.trim() : '';
       if (!questionId) throw new Error('Curiosity context requires a questionId');
       const question = await curiosityQuestionStore.get(userId, questionId);
+      signal?.throwIfAborted();
       if (!question) throw new Error(`Curiosity question not found: ${questionId}`);
       if (question.status !== 'pending') throw new Error(`Curiosity question is already resolved: ${questionId}`);
       cardContent = question.question;
@@ -92,7 +97,9 @@ export const CardContextLoaderNode: NodeDefinition = defineNode({
     }
     if (!cardContent) throw new Error(`Card content is unavailable for ${cardType}`);
 
-    // Load or create response buffer
+    // Load existing response buffer before assembling context; defer creating a new
+    // buffer until all validation and context assembly succeed so failures/aborts
+    // never leave orphaned response buffer files on disk.
     let responseBuffer: ResponseBuffer | null = null;
     const cardId = cardData.desireId || cardData.questionId;
     if (!cardId) throw new Error(`Card identity is required for ${cardType}`);
@@ -105,20 +112,8 @@ export const CardContextLoaderNode: NodeDefinition = defineNode({
       console.log(`[card-context-loader] Loaded existing buffer with ${responseBuffer.exchanges.length} exchanges`);
     }
 
-    if (!responseBuffer) {
-      // Create new buffer
-      responseBuffer = createResponseBuffer(
-        userId,
-        cardType,
-        cardId,
-        cardContent,
-        desire || undefined
-      );
-      console.log(`[card-context-loader] Created new buffer: ${responseBuffer.id}`);
-    }
-
     // Build previous exchanges context
-    const previousExchanges = buildContextFromBuffer(responseBuffer);
+    const previousExchanges = responseBuffer ? buildContextFromBuffer(responseBuffer) : '';
 
     // Build card context string for the LLM
     const contextParts: string[] = [];
@@ -180,6 +175,19 @@ export const CardContextLoaderNode: NodeDefinition = defineNode({
     contextParts.push(message);
 
     const cardContext = contextParts.join('\n');
+
+    signal?.throwIfAborted();
+    if (!responseBuffer) {
+      // Create new buffer only after every load, validation, and abort check succeeded.
+      responseBuffer = createResponseBuffer(
+        userId,
+        cardType,
+        cardId,
+        cardContent,
+        desire || undefined
+      );
+      console.log(`[card-context-loader] Created new buffer: ${responseBuffer.id}`);
+    }
 
     return {
       cardContext,

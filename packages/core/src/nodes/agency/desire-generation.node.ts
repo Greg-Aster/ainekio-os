@@ -428,11 +428,13 @@ async function runReinforceStage(
       content: `Existing desires keyed by the only permitted response keys:\n${JSON.stringify(desires, null, 2)}\n\nCurrent evidence catalog:\n${JSON.stringify(evidence, null, 2)}${standingContext}${operationalContext}${taskBrief}\n\nReturn one JSON object keyed by every supplied desire ID. Each value must contain targetStrength, reason, and evidenceIds. targetStrength must be between 0 and 1 inclusive. Copy evidenceIds from the current evidence catalog.`,
     },
   ]
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
   const response = await dependencies.callModel({
     role: (properties.role ?? 'psychotherapist') as ModelRole,
     messages,
     userId,
     cognitiveMode: context.cognitiveMode,
+    signal,
     options: {
       enableThinking: properties?.enableThinking === true,
       temperature: 0.3,
@@ -497,11 +499,13 @@ async function runGenerateStage(
       content: `Current context:\n\n${formatted}${taskBrief}\n\nReturn only a JSON array with 0-5 objects containing title, description, reason, source, sourceId, goalType, risk, suggestedAction, outcomeKey, and completionCriteria. source and sourceId must identify the same supporting input, and sourceId must exactly match its value following id=.`,
     },
   ]
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
   const response = await dependencies.callModel({
     role: (properties.role ?? 'psychotherapist') as ModelRole,
     messages,
     userId,
     cognitiveMode: context.cognitiveMode,
+    signal,
     options: {
       enableThinking: properties?.enableThinking === true,
       temperature: 0.6,

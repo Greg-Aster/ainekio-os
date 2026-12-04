@@ -1,5 +1,54 @@
 # Known Issues
 
+## Full Auto exploration repeatedly scanned simulator sectors
+
+**Resolved in source (2026-12-03; live V2 simulator re-verification and next manual `tool-loop` LoRA re-fit remain open):**
+
+Inspection of the `11:40:28`–`11:47:08 a.m.` Pacific V2 simulator run (`logs/run/queue/work-items.sqlite`, `profiles/Ainekio/state/sessions/executions.sqlite` execution `4db5c593-d29d-4051-84cc-98014cad9a03`, and `logs/audit/2026-12-03.ndjson`) established that `salience_gru_v2` triggered **once** (`action:robot_autonomy_controller_completed: 1`) and held `continue` for the entire 6m 36s run with zero duplicate autonomous spawns, while exposing three downstream producer defects now repaired at their owners without hardcoded step caps:
+
+- **Dev inner-thought TTS FIFO backlog (`~70` queued items -> superseded at queue owner):** `69` of the `71` cancelled queue items at shutdown were `environment.command` (`type: "speak"`, `speechMode: "inner"`) waiting on single-lane `environment-speech:ainekio-01` (`68` unstarted + `1` interrupted mid-playback; all `32` `move` items completed cleanly) because [`Speak Thoughts Aloud (Dev)`](../etc/cognitive-graphs/environment-mode.json) (`tts-thinking-out`, `defaultMode: "inner"`) emitted `8.3–9.2 s` Kokoro clips every `~3.5 s`. [`UnifiedQueueManager.applySpeechInterruption`](../packages/core/src/queue/unified-queue-manager.ts) and [`TTSDeliveryQueueStore.enqueue`](../packages/core/src/tts/delivery-queue.ts) now supersede completely unstarted stale `inner` thoughts on the same session (discarding unstarted `.pcm` spool artifacts) while preserving outward `conversation` speech and active/multi-chunk playback.
+- **Autonomy brief & envelope handoff (`0` photos, `0` chat messages -> aligned at controller/context owners):** [`buildGroundedSalienceBrief`](../packages/core/src/nodes/robot-operator/salience-governor.node.ts) previously formatted `explore_sector` (`sector_1_45deg`) as `"Inspect sector_1_45deg near bearing 45° (explore_sector)..."`, while [`active_operator_dispatch`](../packages/core/src/nodes/robot-operator/activation-dispatch.node.ts), [`robot-autonomy-controller-mode.json`](../etc/cognitive-graphs/robot-autonomy-controller-mode.json), and [`environment_event_request`](../packages/core/src/nodes/environment/body-event.node.ts) omitted `autonomyTasks`, `activationState`, and `activeDesires` from `robotOperatorContext`, leaving `"autonomy": {}` empty in `messages[1]` and pushing the prompt-distilled `tool-loop` LoRA (seeded by an initial `0.78`-conf simulator wall `"train"` false-positive) into a `capture_photo: false` OWLv2 object search (`owlv2_queries: ["train", "locomotive"]`). `buildGroundedSalienceBrief` now emits the canonical non-prescriptive autonomous wakeup requests (keeping factual sensor detail in `reason`), and `robotOperatorContext` forwards `autonomyTasks`, `activationState`, and `activeDesires` end-to-end into `messages[1].autonomy`.
+- **Perpetual `explore_sector` affordances, unwrapped yaw, & empty-sector `tool-loop` trajectories (`113` steps -> repaired at curiosity/delta/dataset owners):** [`compactSpatialCuriosity`](../packages/core/src/environment-interface/tool-loop.ts) and [`extractObservationSalienceEvidence`](../packages/core/src/active-operator/salience-features.ts) no longer forward shifting `explore_sector` `top_affordance` entries or inflate `topSectorPriority` (`0.66`) on already-observed sectors; `compactSpatialCuriosity` projects wrapped `yaw_deg` (`[-180, 180]`) and relative `unvisited_turns` (`{ sector, turn_deg }`) from current heading; [`embodied_tool_wait`](../packages/core/src/nodes/environment/embodied-tool-wait.node.ts) wraps cumulative IMU `yaw.degrees` (eliminating `yaw_deg: 977`) across motion and sense deltas; and [`generate-tool-loop-trajectories.ts`](../brain/training/environment-action-selector/generate-tool-loop-trajectories.ts) (`tool-loop-development.jsonl` / `tool-loop-evaluation.jsonl`) now covers all 8 starting sectors, `unvisited_turns`, `active_desires: []`, and empty-sector (`visible_hits: []` / `detections: []` -> `sense_environment(capture_photo: true)` -> `complete_or_park_objective(completed)`) `full_auto_exploration` trajectories ready for the next manual `tool-loop` LoRA fit.
+
+## Full Auto stayed available after completing simulator exploration
+
+**MetaHuman OS autonomy & memory owners resolved in source (2026-12-03); external simulator level-switch WebSocket `1002` disconnect remains open in Merkin / Ainekio:**
+
+Trace of the `1:05:59`–`1:52:21 p.m.` Pacific V2 simulator run (`db80eb9e-cd81-4dbb-80f3-908ad89b3d74`, `e6c4a2cf-c72d-411d-a982-153c2b691bbb`, `c594a92d-62e4-46f2-90e6-ca1f63a740ce` in `profiles/Ainekio/state/sessions/executions.sqlite`, `logs/run/robot-operator-state.json`, and `profiles/Ainekio/memory/episodic/`) confirmed that `db80eb9e` scanned all 8 sectors, captured confirmation photos with zero speech backlog, and completed at `1:11:43 p.m.` (`21:11:43Z`), after which Full Auto remained on `stay_available` for `41` minutes (`1:11:43`–`1:52:21 p.m.`) due to three MetaHuman OS defects now repaired at their owners:
+
+- **Severed Persona Memory persistence on autonomous executions (`0` episodic memories written across `21:05`–`21:11Z` -> restored at Coordinator handlers):** [`execution-engine.ts`](../packages/core/src/queue/execution-engine.ts) set `allowMemoryWrites: Boolean(conversationInput) && canWriteMemory('environment')` on `environment.observation` (evaluating to `false` whenever player text was empty on `robotObserver` / `bodyEvent` turns), and [`robot-autonomy-trigger-handler.ts`](../packages/core/src/queue/robot-autonomy-trigger-handler.ts) hardcoded `allowMemoryWrites: false` on `workflow.robot-autonomy-controller`. Both [`memory_capture`](../packages/core/src/nodes/output/memory-capture.node.ts) and [`inner_dialogue_saver`](../packages/core/src/nodes/cognitive/inner-dialogue-saver.node.ts) silently skipped every autonomous intention, inner thought, and spoken exploration summary, leaving `Reflector`, `Train of Thought`, `Dreamer`, `Curiosity`, and `Desire Agent` with zero episodic records of what Ainekio saw or did. Both handlers now honor `canWriteMemory('environment')`.
+- **Live salience feature projection poisoning (`consecutive_same_op_norm = 1.0`, `last_model_latency_norm = 1.0`, `inner_rumination_score` blinded -> repaired in [`salience-live.ts`](../packages/core/src/active-operator/salience-live.ts), [`autonomy-activity-history.node.ts`](../packages/core/src/nodes/robot-operator/autonomy-activity-history.node.ts), [`task-catalog.node.ts`](../packages/core/src/nodes/robot-operator/task-catalog.node.ts), and [`governor.ts`](../packages/core/src/active-operator/governor.ts)):**
+  - `salience-live.ts` previously counted `consecutiveSame` across 17-hour-old and cancelled runs (`5/5 -> 1.0`, matching rumination-storm suppression), measured multi-minute durable embodied expedition span (`344 s` across 8 sectors) as single-call `lastModelLatencySec` (`30/30 -> 1.0`, matching compute-overload suppression), and sliced `inner.slice(-12)` *before* filtering `role === 'reasoning'` (so 37 tool-step reasoning entries hid prior reflections and left `inner_rumination_score` invalid).
+  - `projectAutonomyActivityOutcomes` now exposes durable execution `updatedAt`; `salience-live.ts` resolves true durable completion timestamps, measures single-turn settlement latency within a `120 s` recency window, bounds `consecutiveSame` (`<= 15 m`, non-cancelled, post-human-turn) and `recentFailureCount` (`<= 10 m`, `failed` only), filters `role !== 'reasoning'` before slicing `inner`, and resolves admissible controller candidates via `resolveControllerAdmissibleTaskIds` (excluding disabled `mood` and capacity-full `curiosity` up front); and `governor.ts` includes `dreamer` in `INNER_RUMINATION_OPERATIONS` and gates `desire-agent` on unchanged external + inner evidence.
+- **Post-exploration `stay_available` training gap & 0-desire deadlock in `salience_gru_v2` -> repaired in [`generate_episodes.py`](../brain/training/salience-governor/generate_episodes.py) and retrained into `out/salience-governor/active/salience_gru_v2.*`:** Previously, `spatial_curiosity_vs_body_safety` labeled `100%` of post-exploration `done` ticks (`unexplored_ratio <= 0.20`, `sec_since_exec < 180 s`) as `stay_available`, and `desire-agent` was only trained to fire when `eligible_desires >= 1` or a human uttered a wish (`profiles/Ainekio/state/agency/` had `0` desires). Added `continuous_companion_lifecycle` and post-exploration transitions (`reflector` -> `desire-agent` even at `0` existing desires -> `train-of-thought` -> waking `dreamer` -> embodied `robot-autonomy-executor` re-engagement) across arbitrary `human_turn_novelty` (`0.0..0.90`), holding `97.6%` gate accuracy, `98.9%` top-1 operation accuracy, and `100%` rumination & live-user-exchange non-interference.
+- **Upgraded to Generation 5 `5 Hz` Continuous Subconscious Neural Governor (`SubconsciousCore`, 2026-12-03):** Superseded single-track 44-float scalar gating as the primary autonomous controller with [`packages/core/src/subconscious-governor/`](../packages/core/src/subconscious-governor/) and [`out/subconscious-governor/active/subconscious_core_v1.*`](../brain/training/subconscious-governor/) (`15,046,213` parameters, `5 Hz` / `200 ms` closed loop + immediate perception wakeups in [`brain/agents/active-operator/core.ts`](../brain/agents/active-operator/core.ts), `5.75 ms` CPU inference / `7.56 ms` full-pipeline median tick, `1.144e-5` ONNX Runtime parity). `SubconsciousCore` ingests live multimodal `StateTokenSet` groups (`SceneEntityTokens`, `BodyAndComputeToken`, `PersonaAffectToken`, `GoalDesireObjectiveTokens` including dormant desires and parked objectives, and `StreamMemoryTokens` + shared `ForegroundMindState`) and emits five parallel heads (`DriveSalienceHead`, `ParallelReflexSocialHead` via [`parallel-reflex.ts`](../packages/core/src/environment-interface/parallel-reflex.ts) & `environment-conversation-mode.json` visible `tts-out`, `ObjectiveModulationHead` for non-blocking `subconscious_steer` and `subconscious_park`/resume across [`ExecutionStore.projectedTasks`](../packages/core/src/durable-execution/store.ts), `MemoryDesireResonanceHead` cue-triggering dormant desires, and `CortexEscalationHead`), alongside restored factual `companion` context (`persona_name`, `active_facet`, `standing_goals`, `foreground_mind`) in `Environment Mode` `messages[1]` and `1,710` dev / `242` eval companion tool-loop trajectories.
+- **Separate simulator level-switch disconnect & offline reply echo (external to MetaHuman OS):** At `1:19:49 p.m.`, switching levels in the browser simulator (`Merkin`) caused Body Control (`Ainekio/Master/gateway/server/service.py:1226-1231`) to close the simulator WebSocket with code `1002` (`malformed control frame: invalid JSON` on a text frame). When `"what do you see?"` arrived at `1:23:18 p.m.` (`e6c4a2cf`), `body_connected` and `camera_ready` were `false`, and `Qwen3.5-9B` echoed an earlier offline stretch message from `recent_dialogue`; once reconnected at `1:25:15 p.m.` (`c594a92d`), `"what do you see?"` captured a live frame and described the Proving Lab. Tracing the malformed text control frame emitted during simulator level transition belongs in `Merkin` / `Ainekio`.
+
+## Full Auto can launch optional work against the salience governor's decision
+
+**Resolved in source (2026-12-03):**
+
+- **Controller entanglement retired:** Replaced `model_router` (`Assess Operation Activation`) and `robot_autonomy_controller_parser` inside [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../etc/cognitive-graphs/robot-autonomy-controller-mode.json) with the native `salience_governor` operator node ([`salience-governor.node.ts`](../packages/core/src/nodes/robot-operator/salience-governor.node.ts), `usesLLM: false`, `resource: "system"`), and enforced strict `continue` / `stay_available` hold in [`activation-dispatch.node.ts`](../packages/core/src/nodes/robot-operator/activation-dispatch.node.ts). Both `Semi-Auto` (`[0..100%]` smooth salience integration scaled by `semiAssessmentMinutes`, triggering at `100%` and resetting to `0%`) and `Full Auto` (`continue` / `stay_available` / `propose_switch`) now run on the 1 Hz CPU Salience Governor in [`brain/agents/active-operator/core.ts`](../brain/agents/active-operator/core.ts), while `Reactive` disconnects it completely.
+- **Queue & single-body serialization repaired:** [`unified-queue-manager.ts`](../packages/core/src/queue/unified-queue-manager.ts) now shares `local-llm` (`maxConcurrent: 1`, ordered strictly by `PRIORITY_VALUES`) across direct user SSE streams (`acquireInteractiveLease` in [`persona-chat.ts`](../packages/core/src/api/handlers/persona-chat.ts) and [`execute-graph-stream.ts`](../packages/core/src/api/handlers/execute-graph-stream.ts)), `graph.resume` (`resource: "execution:<id>"`), and low-priority autonomous tasks, while gating overlapping `target: null` autonomous embodied spawns when an embodied execution is already active.
+- **Real sensor mapping & `salience_gru_v2` trained:** Fixed real Body Control `perception.objects[]` (`rtdetrv2+sface`), locomotion, IMU, depth clearance, and `spatialCuriosity.affordances` projections in [`salience-features.ts`](../packages/core/src/active-operator/salience-features.ts), wired Agency desires, sleep-window eligibility, and persona facet in [`salience-live.ts`](../packages/core/src/active-operator/salience-live.ts), and trained/exported `salience_gru_v2` (`98.60%` gate accuracy, `100%` rumination & live-user-exchange non-interference) so direct user turns retain their existing response path without competing autonomous spawns. Live physical-robot soak remains to be observed when the owner next enables Semi or Full Auto.
+See the [research handoff](investigations/TRIGGER_MANAGER_RESEARCH.md#implementation-handoff) and [overhaul scratchpad](investigations/salience-governor-overhaul-scratchpad.md).
+
+## MetaHuman reports the robot disconnected when both bodies are online
+
+On December 2, 2026, the physical V2 (`ainekio-p4-e6ebe5`) and the local V2
+simulator (`ainekio-v2-sim`) were both connected to the same Body Control
+gateway. With no bridge target selected, Body Control reported
+`robotId: null, connected: false` to MetaHuman. MetaHuman showed Body
+Control as connected and the robot as disconnected. Restarting MetaHuman
+did not clear the condition. Direct Body Control commands still reached
+the physical robot, while “please stand” in MetaHuman produced an offline
+reply and no stand command appeared in the gateway log.
+
+**Workaround.** Disconnect the simulator or explicitly select the physical
+robot as the bridge target in Body Control. After the simulator was
+disconnected, the live bridge reported the physical robot as connected.
+The stand command was not retried in that session.
+
 ## Environment Mode can omit speech from one-shot actions
 
 **Passed in the V2 simulator.** The retest confirmed limb movement and speech
@@ -359,16 +408,142 @@ confirm fast detector-guided scanning (`capture_photo=false`), GPU-accelerated
 
 ## Show robot camera observations in Conversation chat
 
-**Future idea.** In the yellow-duck retest, the camera frames were available
-in the execution record. Conversation chat only showed the user's request.
-Show a thumbnail with the robot's update when it refers to a camera
-observation, and let the user open it at full size. Reuse the saved frame
-associated with that observation so the person can see what the robot was
-looking at when it made the claim.
+**Ready for retest.** In the yellow-duck retest, the camera frames were available
+in the execution record, while Conversation chat only showed text replies.
 
-Consider an optional detection box or depth overlay when the evidence belongs
-to that exact frame. A search update could show the yellow object the robot
-noticed and indicate whether it is a candidate or a confirmed match.
+Applied December 1, 2026:
+
+1. **Visible leaf `Image Output` (`image_output`) node (`#4ade80`, `category: "output"`):**
+   - Added `ImageOutputNode` (`packages/core/src/nodes/output/image-output.node.ts`)
+     with configurable `showDetections` and `showDepth` properties and wired it
+     as a delete-safe leaf output node (`image-out`) in
+     `etc/cognitive-graphs/environment-mode.json` (`tool-wait.visualObservation -> image-out.visualObservation`,
+     `perIteration: true`) and `etc/cognitive-graphs/robot-wake-up-mode.json`
+     (`photo.frames` + `buffer.entry` -> `image-out`). Disconnecting or deleting
+     `image-out` in Svelte Flow disables chat thumbnails cleanly without
+     breaking `deliver-reply`, `tts-out`, or `execution_frames` retention.
+2. **Zero-duplication frame serving & order-independent buffer/feed attachment:**
+   - Kept `execution_frames` (`executions.sqlite`) as the sole JPEG byte store
+     (zero base64 strings written to `conversation-buffer-conversation.json` or
+     replayed into `ConversationHistoryNode`) and added authenticated
+     `GET /api/executions/:executionId/frames/:frameId` (`environment-bridge.ts`)
+     with private immutable HTTP caching.
+   - Added the `conversation_image` committed outbox projection in
+     `coordinator-outbox.ts` + `attachConversationBufferImages` in
+     `conversation-buffer.ts` and live merge in `buffer-feed.ts` so thumbnails
+     appear immediately on live `conversation.feed` bubbles and persist across
+     page reloads, attaching frames only when an outward reply refers to a
+     retained camera observation (`Candidate` mid-loop hits, `Confirmed`
+     terminal `evidence_frame_id` matches, captured stills, and startup wake
+     greetings).
+3. **Clickable thumbnail, full-size viewer, and exact-frame overlays:**
+   - Added `CameraObservationViewer.svelte` inside `AssistantMessageCard.svelte`
+     with a clickable thumbnail, full-size modal viewer (`Escape` / backdrop
+     close), and toggleable SVG detection boxes (`Candidate` / `Confirmed` /
+     face-match badges) plus `8×8` `MoGe-2` metric depth and `groundRange`
+     overlays strictly when the evidence belongs to that exact `frameId`.
+
+Recheck a visual search or photo description in Conversation chat to confirm the
+thumbnail appears alongside the robot's observation update, opens at full size
+with exact-frame detection/depth toggles, and turns off if `image-out` is
+disconnected in the workflow editor.
+
+[Image Output node](../packages/core/src/nodes/output/image-output.node.ts) ·
+[Execution frame route](../packages/core/src/api/handlers/environment-bridge.ts#L599) ·
+[Embodied wait observation](../packages/core/src/nodes/environment/embodied-tool-wait.node.ts#L200) ·
+[Chat observation viewer](../apps/site/src/components/chat/cards/CameraObservationViewer.svelte).
+
+## The robot can share a photo and skip the requested scene description
+
+**Ready for retest.** In a December 1, 2026 V2 simulator test
+(`5852c877-61ae-4b12-bcf5-e2388f911eb6`), the request was “Take one photo of
+what’s in front of you, describe what you see, and share the photo with me in
+chat.” The model received the exact JPEG that appeared in chat. Its saved
+reasoning identified the glowing blue floor markings and telemetry screens,
+then it called `complete_or_park_objective(status="completed")` with the photo
+as evidence and “Here is a photo of the scene right in front of me” as the
+final reply. Chat delivered the photo and that reply. All three model-only
+replays with the saved input also omitted a description of visible details.
+
+A later description-only request from the simulator chat
+(`b704bdd0-690d-4c03-b0f7-fae29e498d3f`) took a fresh photo and returned both a
+description and an attachment. The two requests differed in wording, entry
+point, and routing (`multi_step_loop` and `simple_chat`, respectively).
+
+Root causes isolated via SQLite trace inspection and a 10-cell single-variable
+ablation on `:8080` (`qwen3.5:9B` + `tool-loop-distilled-9b-v3-20261130`)
+holding the saved `960P` simulator JPEG (`frame 107`) and surrounding context
+from `5852c877` constant:
+
+1. **Zero scene-description trajectories under `enableThinking: true` (`multi_step_loop`):**
+   - `slim_triage` (`triage-contract.ts` + `intent-perception-cases.ts`
+     `perception-new-photograph`) maps every `"Take a photo and describe..."`
+     request to `multi_step_loop` (`enableThinking = true` in
+     `context-builder.node.ts`), whereas `"please descibe what you see in the scene"`
+     (`perception-visible-detail`) maps to `simple_chat` (`enableThinking = false`).
+   - In `v3` (`1,360` dev records), all `20` capture-and-describe examples lived
+     inside `one_shot_physical` with `enableThinking: false`, while `0 / 810`
+     `enableThinking: true` trajectories described a scene in `speak_final`
+     (placing visual details inside `<think>` and emitting a 1-clause status
+     confirmation in `speak_final`). Even after dropping `"and share the photo with me in chat"`,
+     `enableThinking = true` omitted the description, whereas flipping only
+     `enableThinking = false` produced a grounded visual description.
+2. **Zero compound *"share photo + describe"* trajectories + caption shortcut:**
+   - Keeping `enableThinking = false` and restoring `"and share the photo with me in chat"`
+     collapsed `speak_final` back to `"Here is a photo of the scene in front of me!"`
+     (or parroted raw COCO `detections` labels). Unadapted Base `Qwen3.5-9B`
+     (`LoRA = 0.0`) described the `960P` simulator image richly under both
+     `enable_thinking = true` and `false`, confirming the omission came from the
+     `v3` LoRA distribution rather than vision encoding or entry point /
+     surrounding context.
+3. **Evaluation gate blind spot (`evaluate_tool_loop.py`):**
+   - `_check_key_args` checked discrete control flags without verifying
+     `evidence_frame_id` or rejecting caption-only `speak_final` strings on
+     scene-description turns.
+
+Applied December 1, 2026:
+
+1. **Expanded `v4` trajectory corpus (`1,540` dev / `214` held-out eval, `530,780` supervised tokens, zero runtime prompt edits):**
+   - Added `visual_scene_description` (`110` dev / `16` eval, `enableThinking: true`,
+     covering single-shot capture+describe, combined capture+describe+share in
+     both clause orders, and multi-step orient/walk + capture+describe+share)
+     and `visual_scene_description_direct` (`70` dev / `12` eval,
+     `enableThinking: false`) in `generate-tool-loop-trajectories.ts`, strictly
+     disjoint from held-out eval scenes and unseen V2 Proving Lab prompts/vocabulary
+     (`tool-loop.spec.ts` `3/3`).
+2. **Tightened evaluation gate (`evaluate_tool_loop.py`):**
+   - Extended `_check_key_args` to enforce exact `evidence_frame_id` binding and
+     substantive visual descriptions (`_is_substantive_scene_description`,
+     rejecting caption-only handoffs such as `"Here is a photo..."` /
+     `"I took a photo..."`), and added `sim-v4-photo-describe-share-think`,
+     `sim-v4-photo-describe-share-nothink`, and `sim-v4-turn-photo-describe-share`
+     closed-loop rollouts.
+3. **Retrained, evaluated, and promoted `v4` specialists (`tool-loop-distilled-9b-v4-20261201` & `tool-loop-distilled-0.8b-v4-20261201`) on `:8080`:**
+   - **`tool-loop-distilled-0.8b-v4-20261201`:** `100.0%` (`731/731`) valid
+     XML/grammar, **`99.04%`** (`724/731`) held-out exact tool+arg accuracy
+     (`36/36` `visual_scene_description`, `24/24` `visual_scene_description_direct`,
+     `244/244` `visual_search_multi_step`), and `3/3` on `sim-v4-*` rollouts.
+   - **`tool-loop-distilled-9b-v4-20261201`:** `100.0%` (`731/731`) valid
+     XML/grammar, **`99.04%`** (`724/731`) held-out exact tool+arg accuracy
+     (`36/36` `visual_scene_description`, `24/24` `visual_scene_description_direct`,
+     `24/24` `one_shot_physical`, `72/72` `embodied_ordered_motion_speech`,
+     `244/244` `visual_search_multi_step`).
+   - **Focused 2-turn live `:8080` VLM comparison (same `9B-v4` model, Web Chat context, and saved `960P` simulator JPEG `frame 107`):**
+
+| Request & Mode | `v3` Baseline | `9B-v4` (`temp=0`) | `9B-v4` (`6` seeds, `temp=0.7`) | Sample `9B-v4` `speak_final` |
+| --- | :---: | :---: | :---: | --- |
+| Combined `"Take one photo... describe... and share..."` (`multi_step_loop`, `think=true`) | `0/3` *(omitted description)* | **Pass** (photo + grounded desc) | **6/6** | *"Here is a photo of my current view: I am facing a dark control room with three glowing telemetry monitors mounted above a glass barrier, two orange safety barrels on the floor, and bright blue directional floor markings leading forward."* |
+| Combined `"Take one photo... describe... and share..."` (`think=false`) | Fail *(caption-only)* | **Pass** (photo + grounded desc) | **6/6** *(5/6 >=2 groups, 6/6 grounded + photo)* | *"I took a photo and shared it with you in chat! In front of me is the Ainekio Proving Lab control room, featuring three large telemetry dashboards mounted on a dark wall above an orange-and-white barrier tape. The floor has bright blue directional arrows and glowing edge lights."* |
+| Description-only `"please descibe what you see in the scene"` (`simple_chat`, `think=false`) | Pass | **Pass** (photo + grounded desc) | **6/6** | *"Ahead of me is the Ainekio Proving Lab, a dark testing bay lit by glowing blue floor stripes and purple LED accents. Three dashboards display autonomous vision metrics, 500 Hz ... telemetry with a green ring plot, and a SLAM occupancy map..."* |
+
+Recheck the combined photo + description + chat-share request live in the V2
+simulator to confirm Conversation chat displays both the attached camera
+thumbnail and a grounded visual description of the scene.
+
+[Photo attachment workflow](#show-robot-camera-observations-in-conversation-chat) ·
+[Completion handling](../packages/core/src/nodes/environment/embodied-tool-wait.node.ts#L1209) ·
+[Scene description trajectories](../brain/training/environment-action-selector/generate-tool-loop-trajectories.ts#L3691) ·
+[Tool evaluation](../brain/training/environment-action-selector/evaluate_tool_loop.py#L1094).
 
 ## Full Auto assessments can exceed the model's context window
 
@@ -424,6 +599,153 @@ assessments stay compact and continue the active goal without context errors.
 [Conversation history](../packages/core/src/nodes/context/conversation-history.node.ts#L69) ·
 [Context builder](../packages/core/src/nodes/robot-operator/context-builder.node.ts#L987) ·
 [Repository guidance](../AGENTS.md#authority-and-scope).
+
+## Full Auto can route a body turn to Curiosity and delegate a local chat reply
+
+**Ready for retest.** In a two-minute V2 simulator test on December 1, 2026, Full Auto
+ran three assessments (`0a94af7e-65a7-43a1-9eff-0510c5f1fae4`,
+`ffabc327-8a45-4c36-9f7a-f3ecacc5ebc2`, and `1a48d629-5806-4463-aa3e-85145a5e5525`),
+spawned two embodied runs (`443f9c3c-3126-4e8b-bb5a-9262cb290f12` and
+`4bbd77b8-5f3c-4976-9be5-aecf5704f5bb`) plus one Big Brother tool workflow
+(`0609c3bb-00ab-477a-bf5c-dbbf37123a69`), took two photos, and played speech
+through the host. Body Control received no movement command, and the test ended
+in Reactive with an empty queue.
+
+- The first assessment (`0a94af7e`) paired `Turn -45 degrees.` with operation
+  `curiosity`. `active_operator_dispatch` dispatched `agent.curiosity-service`,
+  which ran `evaluateQuestionAdmission` in imperative TypeScript *before*
+  invoking `curiosity-mode.json`, exited early with `max-open` (`5/5` pending
+  questions), and never entered `robot-autonomy-executor`.
+- The second assessment (`ffabc327`) revisited a 2.5-hour-old already-answered
+  photo request (`5852c877`) and dispatched embodied execution `443f9c3c`. On
+  Step 2 (`tool-loop-distilled-9b-v3-20261130`), `443f9c3c` called
+  `delegate_operator(target="big_brother_tool", request="sendText")` before
+  attaching the photo and scene description on Step 3. `embodied-tool-dispatch`
+  admitted `0609c3bb` (`big-brother-tool-mode.json`) even though the profile was
+  in `Local` mode (`bigBrotherMode.enabled: false` in `operator.json` and all
+  roles mapped to `llama-cpp` in `models.json`). `executeBigBrotherTool` opened
+  an `x-terminal-emulator -T "MetaHuman Big Brother"` window and ran hardcoded
+  `codex` (`TerminalRuntime.pumpDiagnosticSession`), which returned that no
+  message or destination was supplied and spoke a second standalone chat reply
+  26 seconds after `443f9c3c` had already completed. The third assessment
+  (`1a48d629`) started the same photo task again before Reactive cancelled it.
+
+Root causes confirmed from `executions.sqlite`, single-variable `:8080`
+ablations on the saved prompts, and a repository-wide audit of legacy Big
+Brother / non-graph paths:
+
+1. **Out-of-distribution `tool-loop` LoRA applied to non-tool-loop calls (`role: "autonomy"` / `"persona"` / `"environmentVision"`):**
+   - `cognitiveModeMappings.environment` mapped `autonomy`, `persona`, `planner`,
+     and `environmentVision` to `tool-loop-distilled-9b`, and `model-router.ts`
+     applied that `specialist: "tool-loop"` LoRA at `scale: 1` even when a graph
+     node passed zero native `tools` (`robot-autonomy-controller-mode.json` JSON
+     assessment, `big-brother-tool-mode.json`, `robot-wake-up-mode.json`, and
+     `identifyActiveTaskImage`).
+   - Under `LoRA = 1.0`, memorized `tool-loop` scratchpad tokens leaked into
+     Active Operator's `<think>` and `reason` (`"begin active visual search for orange duck"`,
+     `"processedFps ~0.99"`), and caused `ffabc327` / `1a48d629` to treat a
+     2.5-hour-old answered user turn in `recentNarrativeContext` as a live
+     incoming request. At `LoRA = 0.0` (unadapted `Qwen3.5-9B`), `0/6` seeds
+     re-ran the answered photo request.
+2. **Cross-mode `previousDecision` bleed, `curiosity` vs `spatialCuriosity` ambiguity, and stripped skip receipts:**
+   - `resolveActivationBaseline` (`activation.ts`) guarded `semi` against `full`
+     state, but when `mode === 'full'` (`if (mode !== 'semi') return previous`)
+     it imported a 2.5-hour-old `semi` assessment (`87839d28`), seeding
+     `operations[curiosity].activation = 35` and `previousDecision` (`instruction: "Turn -45 degrees."`).
+   - `agent-catalog-definitions.ts` and `robot-autonomy-controller-mode.json`
+     (`"asking or exploring curiosity (curiosity)"` alongside Body Control's
+     `spatialCuriosity`) did not state that `curiosity` is a text-only user
+     question generator with no body/camera control, and `task-catalog.node.ts`
+     kept offering `curiosity` as executable even when saturated at
+     `openQuestions >= maxOpenQuestions` (`max-open`).
+   - `curiosity-service/core.ts` bypassed `curiosity-mode.json` on `max-open`
+     skips, `execution-engine.ts` (`runAgent`) discarded structured agent
+     outcomes in favor of `{ stdout, stderr }`, and
+     `compactControllerRecordedActivity` stripped `workReceipt.result` down to
+     `{ state: "completed", error: null }`, making `curiosity` appear to have
+     completed `"Turn -45 degrees."`.
+3. **Orphaned pre-model-selector Big Brother / `claude-code` paths and `"sendText"` capability projection:**
+   - After Big Brother was rolled into the backend model selector
+     (`models.json` role assignments `big-brother.configured` / `codex` /
+     `gemini`, retiring `big-brother.claude`), four legacy paths still bypassed
+     role resolution or retained retired `'claude-code'` defaults:
+     `embodied-tool-dispatch.node.ts` + `buildEmbodiedNativeTools` (advertising
+     and dispatching `big_brother_tool` even when all profile roles are `Local`),
+     `curiosity-research.node.ts` (calling `executeBigBrotherTool` whenever
+     `curiosity.json` had `researchMode: "web"` even in `Local` mode),
+     `desire-executor.node.ts` + `etc/agency.json` (`preferredBackend: "claude-code"`),
+     `etc/tool-executor.json` (`activeBackend` / `defaultBackend: "claude-code"`),
+     and `TerminalRuntime.pumpDiagnosticSession` (hardcoding `'codex'`).
+   - On the embodied side, `buildToolLoopInitialUserMessage` advertised internal
+     bridge action `"sendText"` first in `robot.capabilities.actions`; in `v3`
+     that led Step 2 to escalate `"sendText"` to `big_brother_tool` (replaying
+     `443f9c3c` Step 2 on `9B-v4` yielded `0/7` `delegate_operator` calls).
+
+Applied December 2, 2026:
+
+- **Decoupled `specialist: "tool-loop"` LoRAs from non-tool-loop calls (`model-router.ts`):**
+  When a role resolves to a `specialist: "tool-loop"` model entry without native
+  `tools` (`!hasNativeTools` and no explicit per-call `options.lora`),
+  `model-router.ts` now zeros the per-request LoRA scale (`scale: 0`) so
+  `robot-autonomy-controller-mode.json`, `robot-wake-up-mode.json`,
+  `big-brother-tool-mode.json`, and `identifyActiveTaskImage` run on the
+  already-resident unadapted `qwen3.5:9b` base model with zero VRAM reload and
+  zero LoRA scratchpad bleed, while `environment-mode.json` `reasoning-model`
+  (`tools.length === 6`) continues running at `scale: 1`.
+- **Isolated Semi/Full activation state, moved `curiosity` admission into the node graph, and preserved structured agent receipts:**
+  - `resolveActivationBaseline` (`activation.ts`) now isolates `semi` and `full`
+    baselines symmetrically (`previous.mode !== mode` returns `null`), enforces
+    `modeUpdatedAt` across both modes, and strips opposite-mode `levels` entries.
+  - Moved `evaluateQuestionAdmission` (`disabled`, `trust`, `max-open`) into
+    `curiosity-questions.ts` and wired outward admission directly into
+    `inner_curiosity_state` inside `curiosity-mode.json` so `curiosity-service`
+    always runs through the cognitive graph instead of bypassing `runGraph`.
+  - `resolveAvailableAutonomyTasks` (`task-catalog.node.ts`) now gates saturated
+    (`max-open`) or disabled `curiosity` into `unavailableTaskIds`,
+    `agent-catalog-definitions.ts` + `robot-autonomy-controller-mode.json`
+    clarify that `curiosity` is a text-only user-question generator (while
+    physical movement and `spatialCuriosity` belong to `robot-autonomy-executor`)
+    and enforce timestamp/assistant-reply checking on `recentNarrativeContext`,
+    and `execution-engine.ts` (`mh:agent-result` IPC) +
+    `compactControllerRecordedActivity` preserve structured agent outcomes
+    (`skipped`, `reason`, `questionId`) on `workReceipt.result`.
+- **Migrated legacy Big Brother / `claude-code` paths to model-selector governance and dropped `"sendText"` projection:**
+  - Added `resolveBigBrotherDelegationModel(username, cognitiveMode)` in
+    `model-resolver.ts` so external CLI delegation is governed by the profile's
+    selected `big-brother` backend (`models.json` / `operator.json`), returning
+    `null` when the profile is in `Local` mode, and migrated retired
+    `'claude-code'` fallback defaults in `model-resolver.ts`,
+    `etc/tool-executor.json`, `tool-executor-config.ts`, `etc/agency.json`, and
+    `agency/config.ts` to `'codex'` (`fallbackBackend: 'gemini'`).
+  - Wired `DiagnosticRequest.provider` through `big-brother-tools.node.ts` and
+    `TerminalRuntime.pumpDiagnosticSession` so `'tool'` sessions honor the
+    configured Big Brother CLI provider (`codex` | `gemini` | `claude-code`),
+    gated `embodied-tool-dispatch.node.ts`, `curiosity-research.node.ts`
+    (`web` mode), and `desire-executor.node.ts` (falling back to local `coder`
+    `callLLM`) on `resolveBigBrotherDelegationModel`, hid `'big_brother_tool'`
+    from non-distilled `buildEmbodiedNativeTools` in `Local` mode (keeping
+    distilled 6-tool schemas intact for BPE prefix parity), and filtered
+    internal `'sendText'` out of model-facing `robot.capabilities.actions` in
+    `tool-loop.ts`.
+- **Verified against live `:8080` (`12/12` seeds) and regression suites:**
+  Replaying the Full Auto controller state on live `:8080` routed `6/6` seeds to
+  `robot-autonomy-executor` (`0/6` `curiosity` misroutes, `0/6` `"orange duck"`
+  hallucinations, `0/6` repeats of the answered photo turn) when `curiosity` is
+  at `5/5` `max-open`, and achieved `6/6` (`100%`) operation-to-intention
+  alignment when `curiosity` has open capacity (`5/6` physical sector exploration
+  via `robot-autonomy-executor`, `1/6` genuine text-only user question via
+  `curiosity`). All 23 cognitive graphs validate cleanly and all regression
+  suites pass.
+
+[LoRA tool gating](../packages/core/src/model-router.ts#L339) ·
+[Mode baseline isolation](../packages/core/src/active-operator/activation.ts#L45) ·
+[Curiosity catalog entry](../packages/core/src/agent-catalog-definitions.ts#L100) ·
+[Graph question admission](../packages/core/src/nodes/curiosity/inner-curiosity-lifecycle.node.ts#L360) ·
+[Autonomy task catalog](../packages/core/src/nodes/robot-operator/task-catalog.node.ts#L48) ·
+[Big Brother role resolver](../packages/core/src/model-resolver.ts#L788) ·
+[Big Brother delegation](../packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts#L1515) ·
+[Delegated backend settings](../etc/tool-executor.json) ·
+[Terminal backend](technical/BIG_BROTHER.md).
 
 ## Detector results can lack their source camera frame
 
@@ -506,3 +828,235 @@ errors.
 [Approach provenance](../packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts#L294) ·
 [Visual read store](../packages/core/src/environment-interface/store.ts#L1438) ·
 [Execution frame storage](../packages/core/src/durable-execution/store.ts#L914).
+
+## Simulator telemetry can stall mid-turn and leave the command pending
+
+**Ready for retest.** On December 1, 2026 at 8:42 a.m. Pacific, a Reactive
+yellow-duck search in the V2 simulator (`769d6165-3245-4250-ac0c-f5dabb317617`)
+sent a 90° left turn as Body Control command sequence 12 in connection epoch 2.
+The gateway recorded the command at 08:42:25.179. Across the next 0.38 seconds,
+the simulator reported active locomotion and its IMU heading changed by 13.46°.
+Body Control then stopped receiving telemetry. The steering update timed out,
+and the simulator remained marked stale with sequence 12 still pending.
+
+Cancelling the search ended the Ainekio OS execution. Body Control returned
+`outcome_unknown` for the original turn because it could not confirm
+termination. The queue entry records that unresolved outcome. The turn's
+final position, the approach, and a confirmation photo were unverified.
+
+Root causes:
+
+1. **Reentrant `_send_lock` self-deadlock between `GatewayConnection.send_command` and `NeuralPosePresence._on_command`:**
+   Kernel TCP telemetry (`Recv-Q = 1.81 MB` in Body Control, `Send-Q = 2.57 MB`
+   in the browser simulator across `502.6 s` of continued simulator streaming)
+   and `freestyle-recordings.sqlite` confirmed a host-side deadlock, not a
+   simulator failure. Spoken update `0feb57a3` activated external speech at
+   `16:42:24.071Z`; `NeuralPosePresence` set foreground expression `seq: 11`
+   (`"expr": "talk_happy"`, `"token": "pr_0fbbecaf7fb440738cfe6e17"`) at
+   `16:42:25.009Z` and marked `foreground_face_owned = True`. When `dd8e029a`
+   dispatched `seq: 12` (`walk` `turn_l`) at `16:42:25.179Z`,
+   `GatewayConnection.send_command` awaited `self.service._publish_command(...)`
+   while still holding non-reentrant `self._send_lock`, and
+   `NeuralPosePresence._on_command` awaited `_release_foreground_face` ->
+   `queue_intent("face", release=True)` -> `send_command` -> `self._send_lock`
+   on the same task. `GatewayConnection.run()` continued reading 21 IMU samples
+   and 1 `status` frame until `16:42:25.560Z`, when replying `pong` to an
+   incoming `ping` blocked on `self._send_lock`.
+2. **Inline subscriber awaits and teardown/walk-update coupling:**
+   `GatewayConnection.run()` awaited event and frame subscribers on the same
+   coroutine that read WebSocket frames and checked `CONTROL_STALE_SECONDS`,
+   allowing a blocked subscriber to freeze `websocket.recv()` and suppress
+   heartbeat cleanup (or a slow host event loop to evaluate staleness before
+   draining buffered frames). `EnvironmentAdapter._update_walk` also awaited
+   `queue_intent` without bounding dispatch, leaving singleton
+   `_walk_update_task` hung across later epochs when `_send_lock` stalled, and
+   `GatewayConnection.close()` did not cancel a stuck reader/subscriber task on
+   session replacement.
+
+Applied December 1, 2026:
+
+1. **Lock-free command publication & single-owner presence face release:**
+   - Moved `await self.service._publish_command(...)` outside
+     `async with self._send_lock:` in `GatewayConnection.send_command`
+     (`Master/gateway/server/service.py`), preserving synchronous audit and
+     recording sequence order while preventing subscriber awaits from holding or
+     re-entering `_send_lock`.
+   - Made `NeuralPosePresence._on_command`
+     (`experiments/freestyle/neural_pose/presence.py`) synchronous and removed
+     its duplicate inline `_release_foreground_face` call so `_robot_loop` is
+     the sole owner of mutual-exclusion face release on immediate wakeup.
+2. **Adaptive per-connection subscriber queue, drain-before-stale liveness, and bounded teardown:**
+   - Decoupled async event/frame subscriber delivery onto a per-connection
+     worker (`_deliver_publications`) in `GatewayConnection` that coalesces
+     unconsumed high-rate `imu` / `status` / `servo_feedback` updates and excess
+     preview JPEGs when host hardware is slow. Discrete events and requested
+     stills are kept in the queue. When 1,024 microphone PCM frames are waiting
+     (about 20 seconds of audio), the next frame displaces the oldest one. This
+     was reproduced by deliberately filling the queue in an isolated test.
+   - Updated `GatewayConnection.run()` to drain buffered incoming frames before
+     evaluating `CONTROL_STALE_SECONDS` (preventing false disconnects after slow
+     host stalls while still closing dead sessions on schedule) and updated
+     `GatewayConnection.close()` / `GatewayService.handler()` to cancel stuck
+     reader/subscriber tasks on disconnect or session replacement so
+     `disconnected` always publishes.
+   - Bounded `queue_intent` dispatch in `EnvironmentAdapter._update_walk` by
+     `max(WALK_UPDATE_ACK_TIMEOUT_SECONDS, validity_ms / 1000.0)` with explicit
+     rejection/uncertainty messages so `_walk_update_task` always settles and
+     clears (`test_gateway_service.py`, `test_active_movement.py`, and
+     `test_neural_pose.py` `NeuralPosePresenceTests`).
+
+Restart Body Control to clear the pre-fix leaked `epoch: 2` task in the live
+gateway process, then recheck a spoken-update + continuous turn + steering
+update + cancellation sequence in the V2 simulator.
+
+[Command lock boundary](../../Ainekio/Master/gateway/server/service.py#L708) ·
+[Adaptive subscriber queue & receive loop](../../Ainekio/Master/gateway/server/service.py#L1160) ·
+[Presence preemption wakeup](../../Ainekio/Master/gateway/server/service.py#L1569) ·
+[Presence command observer](../../Ainekio/experiments/freestyle/neural_pose/presence.py#L258) ·
+[Walk update dispatch bound](../../Ainekio/Master/gateway/environment_adapter/server.py#L690) ·
+[Body Control cancellation result](../../Ainekio/Master/gateway/environment_adapter/server.py#L2626).
+
+## Hosted simulator opens but cannot connect to Body Control
+
+**Ready for retest.** On December 1, 2026, the Body Control cockpit's **Open
+remote simulator** button opened `https://simulator.ainek.io/`. The hosted page
+responded with HTTP 200, while `wss://robot-gateway.ainek.io/robot` returned
+HTTP 530 with Cloudflare error 1033 because `SimulationManager` emitted the
+configured Cloudflare hostname whenever `AINEKIO_CLOUDFLARE_TUNNEL_ID` was set
+in `.env` without starting or supervising a `cloudflared` tunnel connector.
+
+Root cause & fix:
+1. `SimulationManager` (`Master/gateway/simulation.py`) now owns an on-demand,
+   lifeline-supervised `cloudflared` `/robot` relay (`ensure_remote_relay`,
+   `start_remote_relay`, `stop_remote_relay`) that validates `/robot`-only
+   ingress (`^/robot$` -> `127.0.0.1:<gateway_port>`, `http_status:404` catch-all,
+   never exposing `:8791` or `/environment`), refuses in-repo credential files,
+   reuses an external connector if one is already running, and waits for local
+   `/ready` edge registration before returning the launch URL.
+2. Body Control's **Virtual simulation** tab (`dashboard.html` + `dashboard.js` +
+   `POST /api/simulation`) now triggers `op: "open_remote"` when clicking **Open
+   remote simulator (simulator.ainek.io)**—automatically starting the relay and
+   opening `https://simulator.ainek.io/` in one click just like **Open local
+   simulator tab**—alongside a live relay status indicator and an explicit
+   **Start / Stop remote relay** toggle button (plus auto-start when copying a
+   remote pairing code).
+
+Restart Body Control (`./Master/start-physical-gateway.sh` after stopping the
+previous gateway process) to load the updated cockpit and server before live
+retesting. A live retest passes when clicking **Open remote simulator** starts
+the relay, `https://simulator.ainek.io/` connects through
+`wss://robot-gateway.ainek.io/robot`, Body Control reports `ainekio-v2-sim`
+online, and Ainekio OS selects it and receives a fresh camera frame.
+
+[Managed /robot relay](../../Ainekio/Master/gateway/simulation.py#L937) ·
+[Remote launch prepare](../../Ainekio/Master/gateway/simulation.py#L1327) ·
+[Dashboard /api/simulation](../../Ainekio/Master/gateway/dashboard/server.py#L1358) ·
+[Virtual simulation controls](../../Ainekio/Master/gateway/dashboard/static/dashboard.html#L1381) ·
+[One-click remote open](../../Ainekio/Master/gateway/dashboard/static/dashboard.js#L4117).
+
+## Spoken body warnings can hide which event occurred
+
+**Ready for retest.** During physical V2 testing on December 2, 2026, the Fast Body Event
+workflow said “I'm trying to keep you steady, but your fear is just a
+distraction” for `servo_stall`, `rapid_movement`, and `tipped` events (`20`
+consecutive executions from `08:19 AM` to `10:13 AM`). The spoken line gave no
+indication which event had occurred or whether a walk had stopped.
+
+The rapid-movement suppression checks whether the body is in a commanded
+movement phase. The two traced `rapid_movement` events were recorded about
+35 seconds and nearly five minutes after the corresponding walks had stopped.
+All 30 focused body-event tests passed, including suppression during commanded
+locomotion. The repeated wording made the separate fault and motion events
+sound like a single sensor problem.
+
+Root causes confirmed from `executions.sqlite` (`33` historical `Fast Body Event`
+runs) and live `:8080` single-variable replays:
+
+1. **Silent `top_k = 1` greedy decoding on `[environment-0.8b-base]`:**
+   `[environment-0.8b-base]` in `~/.config/llama.cpp/models.ini` sets `top-k = 1`
+   for deterministic `triage` and `task` LoRAs. Neither `llama-cpp.environment-0.8b-base`
+   in `models.json` nor `fast-body-event-mode.json` set `topK`, so `callLlamaCpp`
+   omitted `top_k` and `llama-server` applied `top_k = 1` before `temperature`,
+   making `temperature: 0.8` a no-op.
+2. **Cross-event `recentReactions` echo-locking:**
+   `fast-body-event.node.ts` injected `6` non-deduplicated `{ eventKind, speech, timestamp }`
+   objects across all event kinds into the user JSON. Once `rapid_movement`
+   drifted onto `"I'm trying to keep you steady, but your fear is just a distraction."`,
+   6 repeated `{ eventKind, speech }` objects acted as 6-shot pattern completion
+   for unadapted `0.8B`, overriding `motorStallPrompt` on run `#14` and locking
+   runs `#14`–`#33` (`servo_stall`, `rapid_movement`, `tipped`) into an identical
+   fixed-point output.
+3. **Stripped event telemetry & missing stopped-motion evidence:**
+   `fast-body-event.node.ts` omitted `tilt_degrees`, `acceleration_change_g`,
+   `rotation_dps`, and `active_motion` from `tipped` / `rapid_movement`, and
+   Body Control's `servo_stall` payload did not record whether cancelling
+   pending locomotion / Freestyle commands stopped an active walk or motion.
+4. **Unadapted `0.8B` perspective confusion vs resident `qwen3.5:9b`:**
+   Even with `top_k = 40` and empty history, unadapted `Qwen3.5-0.8B` frequently
+   inverted `you` vs `me` on physical body events, whereas the already-resident
+   `qwen3.5:9b` base (`enableThinking: false`, `lora: []`) generates grounded
+   first-person reactions in `~500–700 ms` warm with zero VRAM reload.
+
+Applied December 2, 2026:
+
+1. **Non-greedy `topK: 40` sampling & Option A `lightweight` routing (`qwen3.5:9b`, `enableThinking: false`):**
+   - Added explicit `topK: 40` to `llama-cpp.qwen3.5:9b` and
+     `llama-cpp.environment-0.8b-base` in `profiles/Ainekio/etc/models.json`,
+     optional `topK` support on `ModelRouterNode` (`topK: 40` in
+     `fast-body-event-mode.json`), and routed `lightweight` under **Local**
+     (`ServerStatus.svelte`, `profiles/Ainekio/etc/models.json`, and
+     `etc/models.json`) to the resident unadapted `qwen3.5:9b` base deployment
+     with `enableThinking: false`.
+2. **Deduplicated `avoidRepeatingPhrases` & compact situational telemetry:**
+   - Replaced raw `{ eventKind, speech }` history in `fast-body-event.node.ts`
+     with normalized, deduplicated `avoidRepeatingPhrases: string[]` (collapsing
+     any historical duplicate echoes to a single entry).
+   - Supplied compact rounded `tilt_degrees` / `active_motion` on `tipped`,
+     `acceleration_change_g` / `rotation_dps` / notable `tilt_degrees` on
+     `rapid_movement`, and human-readable `stalled_joint_names` +
+     `motion_stopped` / `stopped_commands` (populated by
+     `GatewayConnection._abort_pending_motion_on_stall` and
+     `EnvironmentAdapter._abort_released_stall_waiters` in Body Control) on
+     `servo_stall`, alongside updated first-person prompts in
+     `fast-body-event-mode.json`.
+3. **Verified with unit suites and live `:8080` replay against `Ainekio` SQLite:**
+   - `fast-body-event.spec.ts` (`19/19`), `test_body_events` +
+     `test_released_servo_stall` (`31/31`), `ChatLayout.spec.ts`, and
+     `validate-graphs.ts` (`23/23`) all pass.
+   - Live `:8080` 5-event replay against `Ainekio`'s existing SQLite store
+     produced distinct, event-specific speech in `571–957 ms` warm across
+     walk-stopping `servo_stall`, idle multi-joint `servo_stall`, back-to-back
+     `rapid_movement` jolts, and walk-interrupting `tipped` events (`0/5`
+     generic repeats).
+
+[Body event classification](../../Ainekio/Master/gateway/body_events.py#L155) ·
+[Stall motion-stop tracking](../../Ainekio/Master/gateway/server/service.py#L436) ·
+[Fast Body Event context](../packages/core/src/nodes/environment/fast-body-event.node.ts#L71) ·
+[Fast Body Event workflow](../etc/cognitive-graphs/fast-body-event-mode.json) ·
+[Suppression test](../../Ainekio/tests/test_body_events.py#L75).
+
+## The front-right crank repeatedly reports no position progress
+
+**Open.** The front-right crank appeared in all five stall reports inspected
+from the same December 2 physical V2 test. One report corresponded to an
+active NeuralPose posture operation in a Freestyle jig (epoch 2, sequence
+2026). The command log labels the host stream `walk`, but its requested body
+velocity was zero. About four seconds after that stream started, the firmware
+reported `no_position_progress` with `outputs_released: true`, and the gateway
+recorded the stream as cancelled with reason `servo_stall`. The other four
+reports carried command sequence 0. One of those also named the rear-left carrier.
+
+All 169 recorded joint-feedback frames attributed to sequence 2026 marked
+the front-right crank below its ADC calibration range and unusable. It was
+already below range in the preceding host stream. NeuralPose receives the
+commanded angle and marks the measurement unavailable in that case. The
+firmware's separate thermal protection calculation can still use the
+extrapolated reading. The policy is trained to unload a snagged foot with
+small steps through continuous feedback. The thermal cutoff accumulates
+estimated load across motion commands and does not time a recovery attempt.
+Whether the foot caught on the carpet and whether the policy lifted the foot
+before the cutoff remain unverified.
+
+[Servo-stall event mapping](../../Ainekio/Master/gateway/body_events.py#L74) ·
+[Firmware motion completion and stall handling](../../Ainekio/Slave/firmware/esp32p4-wifi6/main/body.c#L2162) ·
+[NeuralPose observation contract](../../Ainekio/experiments/freestyle/neural_pose/contract.py#L46).

@@ -18,6 +18,7 @@ const { setAuditEnabled } = await import('../audit.js');
 setAuditEnabled(false);
 const {
   dispatchEnvironmentActions,
+  dispatchEnvironmentVisualReads,
   attachEnvironmentObservationTiming,
   enqueueConnectedEnvironmentStops,
   enqueueEnvironmentAction,
@@ -30,6 +31,7 @@ const {
   recordEnvironmentActionResult,
   recordEnvironmentObservation,
   recordEnvironmentRobotStatus,
+  recordEnvironmentVisualReadResult,
   sanitizeEnvironmentBridgeObservation,
   subscribeEnvironmentActions,
   writeEnvironmentBridgeState,
@@ -50,8 +52,31 @@ const { environmentContextBuilderNode } = await import('../nodes/environment/con
 const { environmentImageInputNode } = await import('../nodes/environment/image-input.node.js');
 const { environmentSendActionNode } = await import('../nodes/environment/send-action.node.js');
 const { TextInputNode } = await import('../nodes/input/text-input.node.js');
-const { JSONParserNode } = await import('../nodes/utility/json-parser.node.js');
+const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js');
 import type { EnvironmentFeedback, EnvironmentObservation } from './types.js';
+
+const testJsonParserNode = defineNode({
+  id: 'test_compat_json_parser',
+  name: 'Test JSON Parser',
+  category: 'utility',
+  description: 'Test-only JSON parser for bridge compatibility fixtures',
+  inputs: [{ name: 'text', type: 'string' }],
+  outputs: [{ name: 'data', type: 'any' }],
+  async execute(inputs) { return { success: true, data: JSON.parse(String(inputs.text)) }; },
+});
+
+const testWaitNode = defineNode({
+  id: 'test_compat_result_wait',
+  name: 'Test Result Wait',
+  category: 'utility',
+  description: 'Test-only durable wait node for bridge observation replay fixtures',
+  inputs: [{ name: 'trigger', type: 'any' }],
+  outputs: [{ name: 'done', type: 'boolean' }],
+  async execute(_inputs, context) {
+    context.graphExecution?.waitForEvent('robot_result');
+    return { done: true };
+  },
+});
 
 const statePath = getEnvironmentBridgeStatePath();
 const stateExisted = fs.existsSync(statePath);
@@ -63,7 +88,16 @@ const { runDurableGraph, withGraphWork } = await import('../durable-execution/ru
 const { openExecutionStore } = await import('../durable-execution/storage.js');
 const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js');
 
-async function sendAction(inputs: Record<string, unknown>, context: Record<string, unknown>, properties: Record<string, unknown>) {
+async function sendAction(
+  inputs: Record<string, unknown>,
+  context: Record<string, unknown>,
+  properties: Record<string, unknown>,
+  options: { waitForResult?: boolean } = {},
+) {
+  nodeRegistry.set(testJsonParserNode.id, testJsonParserNode);
+  nodeExecutors.set(testJsonParserNode.id, testJsonParserNode.execute);
+  nodeRegistry.set(testWaitNode.id, testWaitNode);
+  nodeExecutors.set(testWaitNode.id, testWaitNode.execute);
   const nodes: any[] = [{ id: 'send', type: 'environmentNode', position: { x: 600, y: 0 },
     data: { label: 'Bridge Out', nodeType: environmentSendActionNode.id, properties } }];
   const edges: any[] = [];
@@ -71,21 +105,33 @@ async function sendAction(inputs: Record<string, unknown>, context: Record<strin
     nodes.push({ id: key, type: 'inputNode', position: { x: 0, y: nodes.length * 80 },
       data: { label: key, nodeType: 'text_input', properties: { inputKey: '', message: JSON.stringify(value) } } },
     { id: `${key}-parsed`, type: 'utilityNode', position: { x: 300, y: nodes.length * 80 },
-      data: { label: key, nodeType: 'json_parser', properties: {} } });
+      data: { label: key, nodeType: testJsonParserNode.id, properties: {} } });
     edges.push({ id: `${key}-parse`, source: key, sourceHandle: 'text', target: `${key}-parsed`, targetHandle: 'text' },
       { id: `${key}-send`, source: `${key}-parsed`, sourceHandle: 'data', target: 'send', targetHandle: key });
+  }
+  if (options.waitForResult) {
+    nodes.push({ id: 'wait', type: 'utilityNode', position: { x: 900, y: 0 },
+      data: { label: 'Wait Result', nodeType: testWaitNode.id, properties: {} } });
+    edges.push({ id: 'send-wait', source: 'send', sourceHandle: 'status', target: 'wait', targetHandle: 'trigger' });
   }
   const work = manager.enqueue({ type: 'generic', handler: 'graph.resume', source: 'user',
     username: 'bridge-spec', input: { requestId: randomUUID() } });
   assert.ok(manager.claim(work.id));
-  const result = await withGraphWork(work, id => manager.attachExecution(work.id, id), () => runDurableGraph({
-    graph: validateSvelteFlowGraph({ name: 'Bridge contract', version: '1.0', format: 'svelte-flow',
-      scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 5 }, nodes, edges }),
-    context: { ...context, username: 'bridge-spec', requestId: randomUUID(), environment: 'server' },
-  }), async input => manager.enqueue(input));
-  manager.complete(work.id, result.status !== 'failed', { status: result.status, executionId: result.executionId });
-  assert.notEqual(result.status, 'failed', result.error?.stack);
-  return result.nodes.get('send')!.outputs!;
+  try {
+    const result = await withGraphWork(work, id => manager.attachExecution(work.id, id), () => runDurableGraph({
+      graph: validateSvelteFlowGraph({ name: 'Bridge contract', version: '1.0', format: 'svelte-flow',
+        scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 5 }, nodes, edges }),
+      context: { ...context, username: 'bridge-spec', requestId: randomUUID(), environment: 'server' },
+    }), async input => manager.enqueue(input));
+    manager.complete(work.id, result.status !== 'failed', { status: result.status, executionId: result.executionId });
+    assert.notEqual(result.status, 'failed', result.error?.stack);
+    return result.nodes.get('send')!.outputs!;
+  } finally {
+    nodeRegistry.delete(testJsonParserNode.id);
+    nodeExecutors.delete(testJsonParserNode.id);
+    nodeRegistry.delete(testWaitNode.id);
+    nodeExecutors.delete(testWaitNode.id);
+  }
 }
 
 function resetState(): void {
@@ -339,9 +385,20 @@ try {
   assert.equal(manager.getTask(movement.workItemId!)?.state, 'cancelled');
 
   resetState();
+  const stateWithStale = readEnvironmentBridgeState();
+  stateWithStale.sessions['dead-historical-robot'] = {
+    sessionId: 'dead-historical-robot',
+    environmentId: 'ainekio-old',
+    adapter: 'ainekio-gateway',
+    status: 'connected',
+    firstSeenAt: new Date(Date.now() - 120_000).toISOString(),
+    lastSeenAt: new Date(Date.now() - 120_000).toISOString(),
+  };
+  writeEnvironmentBridgeState(stateWithStale);
   const emergencyMovement = enqueueEnvironmentAction({ type: 'requestMotion', description: 'walk', sessionId: 'robot-1' });
-  const emergencyStops = enqueueConnectedEnvironmentStops('greggles', 'spec emergency stop', Date.parse('2026-07-14T12:00:00Z'));
-  assert.equal(emergencyStops.length, 1);
+  const emergencyStops = enqueueConnectedEnvironmentStops('greggles', 'spec emergency stop', Date.now());
+  assert.equal(emergencyStops.length, 1, 'Emergency stop must skip stale historical sessions');
+  assert.equal(emergencyStops[0]?.sessionId, 'robot-1');
   assert.equal(emergencyStops[0]?.type, 'stop');
   assert.equal(manager.getTask(emergencyStops[0]!.workItemId!)?.priority, 'critical');
   assert.equal(manager.getTask(emergencyMovement.workItemId!)?.state, 'cancelled');
@@ -1057,7 +1114,7 @@ try {
   }, {
     username: 'bridge-spec',
     sessionId: 'chat-online',
-  } as never, {});
+  } as never, {}, { waitForResult: true });
   unsubscribeOnline();
   assert.equal(bodyQueued.status, 'coordinated_for_adapter');
   assert.equal(bodyQueued.count, 1);
@@ -1124,7 +1181,7 @@ try {
         assert.equal(response.data.workId, first.data.workId);
         assert.deepEqual(replayStore.event(executionId, eventId), saved, 'A replay must not rewrite committed evidence');
       }
-      assert.equal(admittedResumes - resumesBefore, 1);
+      assert.equal(admittedResumes, 1, 'Waiting execution admits one coalesced graph.resume across observation deliveries and replays');
       assert.equal(replayStore.events(executionId).filter(event => event.eventId === eventId).length, 1);
       const lastGood = readEnvironmentBridgeState().sessions['robot-1']!.latestObservation;
       assert.equal(typeof lastGood?.metadata?.actionTiming, 'object', 'Receipt diagnostics remain available in the Bridge snapshot');
@@ -1234,7 +1291,7 @@ try {
     return new Response(JSON.stringify({ task: manager.enqueue(input) }), { status: 200 });
   };
   try {
-    for (const origin of ['legacy-delivery', 'transport-unknown', 'prepare-failure', 'adapter-failure'] as const) {
+    for (const origin of ['transport-unknown', 'prepare-failure', 'adapter-failure'] as const) {
       const f = await claimedActionFixture();
       try {
         const first = { ...f.feedback(origin === 'transport-unknown' ? 'outcome_unknown' : 'failed'),
@@ -1259,16 +1316,16 @@ try {
         assert.equal(denied.data.admitted, false);
         assert.equal(denied.data.action, undefined, 'Older Bridge clients must not mistake a historical receipt for dispatch permission');
         const terminal = f.feedback('cancelled');
-        if (origin === 'legacy-delivery' || origin === 'transport-unknown') {
+        if (origin === 'transport-unknown') {
           assert.equal((await f.post(terminal)).status, 200);
           const once = f.store.event(f.execution.executionId, terminal.id);
-          assert.equal(once.parentEventId, origin === 'legacy-delivery' ? first.id : undefined);
+          assert.equal(once.parentEventId, undefined);
           assert.equal((await f.post(terminal)).status, 200);
           assert.deepEqual(f.store.event(f.execution.executionId, terminal.id), once);
           await assert.rejects(f.post({ ...terminal, message: 'Changed terminal evidence' }), /different content/);
           await assert.rejects(f.post(f.feedback('completed')), /not waiting/);
         } else {
-          await assert.rejects(f.post(terminal), /not waiting/, 'A definitive preparation or adapter failure is not a legacy transport conclusion');
+          await assert.rejects(f.post(terminal), /not waiting/, 'A definitive preparation or adapter failure is not an unknown transport conclusion');
         }
         assert.deepEqual(f.store.event(f.execution.executionId, first.id), firstEvent);
         assert.equal(f.store.get(f.execution.executionId).status, 'failed');
@@ -1342,7 +1399,7 @@ try {
     message: '{"type":"captureImage"}',
     inputKey: '',
   });
-  const observerCaptureAction = await JSONParserNode.execute({
+  const observerCaptureAction = await testJsonParserNode.execute({
     text: observerCaptureText.text,
   }, {}, {});
   assert.equal(observerCaptureAction.success, true);
@@ -1552,7 +1609,7 @@ try {
         outcome: 'complete',
         reason: 'The fresh correlated image supplies the requested visual answer.',
         continuationPolicy: 'none',
-        requiredCompletionBasis: 'response',
+        requiredCompletionBasis: 'visual_observation',
         actionPurpose: 'information_gain',
       },
     }),
@@ -1668,6 +1725,104 @@ try {
   assert.deepEqual(generalQuestionContext.images, []);
   assert.doesNotMatch(String(generalQuestionContext.message), /Visual frame/);
 
+  await test('hardens bridge state permissions, rejects prototype-pollution keys, prunes replaced/stale sessions, cleans failed depthDemand, and validates numeric controls', async () => {
+    resetState();
+    const stateFilePath = getEnvironmentBridgeStatePath();
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(stateFilePath).mode & 0o777, 0o600, 'State file must be owner-only (0600)');
+      assert.equal(fs.statSync(path.dirname(stateFilePath)).mode & 0o777, 0o700, 'State directory must be owner-only (0700)');
+    }
+
+    // C1: prototype pollution keys rejected at ingress and stripped by cloneBridgeJson
+    for (const unsafe of ['__proto__', 'constructor', 'prototype']) {
+      assert.throws(() => recordEnvironmentObservation({
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        sessionId: unsafe,
+        timestamp: new Date().toISOString(),
+        capabilities: { actions: [] },
+      }), /Invalid sessionId/);
+      assert.throws(() => prepareEnvironmentCommand({ type: 'stop', sessionId: unsafe }), /Invalid sessionId/);
+      assert.deepEqual(dispatchEnvironmentActions(unsafe), []);
+    }
+    const poisoned = JSON.parse('{"environmentId":"ainekio","adapter":"ainekio-gateway","sessionId":"robot-1","timestamp":"' + new Date().toISOString() + '","capabilities":{"actions":[]},"state":{"__proto__":{"polluted":true},"ok":1}}');
+    recordEnvironmentObservation(poisoned);
+    const storedObs = readEnvironmentBridgeState().sessions['robot-1']?.latestObservation;
+    assert.equal((storedObs?.state as any)?.polluted, undefined);
+    assert.equal((Object.prototype as any).polluted, undefined);
+
+    // H8: replaced and stale unreferenced sessions are pruned on observation update
+    const beforePrune = readEnvironmentBridgeState();
+    beforePrune.sessions['stale-orphan'] = {
+      sessionId: 'stale-orphan',
+      environmentId: 'other-env',
+      adapter: 'ainekio-gateway',
+      status: 'connected',
+      firstSeenAt: new Date(Date.now() - 120_000).toISOString(),
+      lastSeenAt: new Date(Date.now() - 120_000).toISOString(),
+    };
+    writeEnvironmentBridgeState(beforePrune);
+    recordEnvironmentObservation({
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      sessionId: 'robot-1-replacement',
+      timestamp: new Date().toISOString(),
+      capabilities: { actions: [] },
+    });
+    const afterPrune = readEnvironmentBridgeState();
+    assert.equal(Object.hasOwn(afterPrune.sessions, 'robot-1-replacement'), true);
+    assert.equal(Object.hasOwn(afterPrune.sessions, 'robot-1'), false, 'Replaced session without active work must be pruned');
+    assert.equal(Object.hasOwn(afterPrune.sessions, 'stale-orphan'), false, 'Stale session beyond STALE_AFTER_MS must be pruned');
+
+    // M6: failed depthDemand acquire cleans up depthDemands; invalid depthDemand is cancelled before claim
+    const unsub = subscribeEnvironmentActions('robot-1-replacement', () => {});
+    try {
+      const invalidDemand = manager.enqueue({
+        type: 'generic',
+        handler: 'environment.visual-read',
+        username: 'bridge-spec',
+        source: 'environment',
+        maxAttempts: 1,
+        input: { sessionId: 'robot-1-replacement', vision: { operation: 'depthDemand', consumerId: 'bad-no-exec', enabled: true } },
+      });
+      const validDemand = manager.enqueue({
+        type: 'generic',
+        handler: 'environment.visual-read',
+        username: 'bridge-spec',
+        source: 'environment',
+        maxAttempts: 1,
+        input: {
+          sessionId: 'robot-1-replacement',
+          depthExecutionId: 'exec-depth-fail',
+          vision: { operation: 'depthDemand', consumerId: 'fail-consumer', enabled: true },
+        },
+      });
+      const dispatched = dispatchEnvironmentVisualReads('robot-1-replacement', 'owner-1');
+      assert.equal(manager.getTask(invalidDemand.id)?.state, 'cancelled', 'Invalid depthDemand must cancel instead of stranding leased');
+      assert.equal(dispatched.length, 1);
+      assert.equal(dispatched[0]?.requestId, validDemand.id);
+      assert.ok(readEnvironmentBridgeState().sessions['robot-1-replacement']?.depthDemands?.['fail-consumer']);
+      recordEnvironmentVisualReadResult({
+        requestId: validDemand.id,
+        sessionId: 'robot-1-replacement',
+        error: 'MoGe-2 unavailable',
+      });
+      assert.equal(
+        readEnvironmentBridgeState().sessions['robot-1-replacement']?.depthDemands?.['fail-consumer'],
+        undefined,
+        'Failed depthDemand acquire must release its demand entry',
+      );
+    } finally {
+      unsub();
+    }
+
+    // L1: normalizeAction rejects NaN / out-of-range numeric locomotion controls
+    assert.throws(() => prepareEnvironmentCommand({ type: 'move', direction: 'forward', durationMs: 500, units: Number.NaN, sessionId: 'robot-1-replacement' }), /Invalid units/);
+    assert.throws(() => prepareEnvironmentCommand({ type: 'move', direction: 'forward', durationMs: 500, amount: Number.NaN, sessionId: 'robot-1-replacement' }), /Invalid amount/);
+    assert.throws(() => prepareEnvironmentCommand({ type: 'move', direction: 'forward', durationMs: 500, speed: 500, sessionId: 'robot-1-replacement' }), /Invalid speed/);
+    assert.throws(() => prepareEnvironmentCommand({ type: 'move', direction: 'forward', durationMs: 500, forward: 200, sessionId: 'robot-1-replacement' }), /Invalid forward/);
+  });
+
   console.log('Environment bridge coordinator checks passed');
 } finally {
   manager.importState(originalWork);
@@ -1675,4 +1830,5 @@ try {
   else if (fs.existsSync(statePath)) fs.unlinkSync(statePath);
   if (originalToken === undefined) delete process.env.MH_ENVIRONMENT_BRIDGE_TOKEN;
   else process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = originalToken;
+  fs.rmSync(isolatedRoot, { recursive: true, force: true });
 }

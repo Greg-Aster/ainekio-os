@@ -63,7 +63,7 @@ export async function recoverDurableExecutions(manager: UnifiedQueueManager, ret
   // active/durable/pending work and the execution DB has not changed on disk.
   if (!hasPendingWork && retentionDays > 0) {
     const resolved = resolvePath({ username, category: 'state', subcategory: 'sessions', relativePath: 'executions.sqlite' })
-    if (resolved.success && resolved.path) {
+    if (resolved.success && resolved.path && !resolved.usingFallback) {
       if (!fs.existsSync(resolved.path)) return
       const sweepKey = `${runtimeId}:${userId}:${resolved.path}:${retentionDays}`
       const signature = fileSignature(resolved.path)
@@ -93,7 +93,9 @@ export async function recoverDurableExecutions(manager: UnifiedQueueManager, ret
   if (!stillActive()) return
   recovery: try {
     const resolved = resolvePath({ username, category: 'state', subcategory: 'sessions', relativePath: 'executions.sqlite' })
-    if (!resolved.success || !resolved.path) throw new Error(resolved.error || 'Execution storage cannot be resolved')
+    if (!resolved.success || !resolved.path || resolved.usingFallback) {
+      throw new Error(resolved.error || 'Execution storage cannot be resolved')
+    }
     const profileTasks = tasks.filter(task => task.durable)
     if (!fs.existsSync(resolved.path)) {
       if (profileTasks.length) throw new Error('Durable work exists but its execution storage is missing')
@@ -161,8 +163,15 @@ export async function recoverDurableExecutions(manager: UnifiedQueueManager, ret
             }
           } else if (['running', 'waiting'].includes(execution.status)) {
             const latest = profileTasksFrom(manager, username)
-            const claimed = latest.some(task => task.graphExecutions?.includes(execution.executionId)
-              && ['queued', 'leased', 'waiting'].includes(manager.getTask(task.id)?.state ?? task.state))
+            const claimed = latest.some(task => {
+              const state = manager.getTask(task.id)?.state ?? task.state
+              if (!['queued', 'leased', 'waiting'].includes(state)) return false
+              return Boolean(
+                task.graphExecutions?.includes(execution.executionId)
+                || (task.handler === 'graph.resume'
+                  && (task.durable?.executionId === execution.executionId || task.input?.executionId === execution.executionId)),
+              )
+            })
             if (!claimed) store.requestRecovery(execution.executionId)
             await relayExecutionOutbox(store, execution.executionId, enqueue, stillActive)
           }

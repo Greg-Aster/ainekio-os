@@ -8,7 +8,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import { getProfilePaths } from '../path-builder.js';
+import { ENCRYPTED_EXTENSION, isProfileEncrypted, isProfileUnlocked } from '../encryption.js';
+import { isProfileLockedError } from '../profile-sync.js';
+import { storageClient } from '../storage-client.js';
 import { generateId } from '../paths.js';
 import { audit } from '../audit.js';
 import type {
@@ -25,8 +27,12 @@ import type {
 export * from './types.js';
 
 const TICKETS_DIR = 'help-tickets';
+const TICKET_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const MAX_CACHED_TICKET_DIRS = 32;
+const MAX_CACHED_TICKETS_PER_DIR = 500;
 
 interface CachedTicketFile {
+  statPath: string;
   mtimeMs: number;
   ctimeMs: number;
   size: number;
@@ -44,20 +50,87 @@ interface CachedTicketDir {
 
 const ticketDirCache = new Map<string, CachedTicketDir>();
 
+function validateTicketId(ticketId: string): string {
+  if (typeof ticketId !== 'string' || !TICKET_ID_PATTERN.test(ticketId)) {
+    throw new Error('Invalid ticket ID');
+  }
+  return ticketId;
+}
+
+function ticketStorageRequest(username: string, relativePath?: string) {
+  return {
+    username,
+    category: 'state' as const,
+    subcategory: TICKETS_DIR,
+    ...(relativePath ? { relativePath } : {}),
+  };
+}
+
+function getProfileLockReason(username: string): string | null {
+  const status = storageClient.status(username);
+  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
+    return status.error;
+  }
+  const resolved = storageClient.resolveProfileRoot(username);
+  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
+    return resolved.error;
+  }
+  if (
+    resolved.success
+    && resolved.profileRoot
+    && isProfileEncrypted(resolved.profileRoot)
+    && !isProfileUnlocked(resolved.profileRoot)
+  ) {
+    return 'Profile is locked. Please unlock with your encryption password.';
+  }
+  return null;
+}
+
+function setBoundedFileCache(
+  entry: CachedTicketDir,
+  filename: string,
+  value: CachedTicketFile,
+): void {
+  if (entry.files.has(filename)) {
+    entry.files.delete(filename);
+  }
+  entry.files.set(filename, value);
+  while (entry.files.size > MAX_CACHED_TICKETS_PER_DIR) {
+    const oldest = entry.files.keys().next().value;
+    if (oldest === undefined) break;
+    entry.files.delete(oldest);
+  }
+}
+
 function getOrCreateDirCache(dir: string): CachedTicketDir {
   let entry = ticketDirCache.get(dir);
-  if (!entry) {
-    entry = { mtimeMs: -1, ctimeMs: -1, ino: -1, filenames: [], files: new Map() };
+  if (entry) {
+    ticketDirCache.delete(dir);
     ticketDirCache.set(dir, entry);
+    return entry;
+  }
+  entry = { mtimeMs: -1, ctimeMs: -1, ino: -1, filenames: [], files: new Map() };
+  ticketDirCache.set(dir, entry);
+  while (ticketDirCache.size > MAX_CACHED_TICKET_DIRS) {
+    const oldest = ticketDirCache.keys().next().value;
+    if (oldest === undefined) break;
+    ticketDirCache.delete(oldest);
   }
   return entry;
 }
 
-function cacheWrittenTicket(dir: string, filename: string, ticketPath: string, ticket: HelpTicket): void {
+function resolveStatPath(dir: string, filename: string): string {
+  const plainPath = path.join(dir, filename);
+  const encryptedPath = `${plainPath}${ENCRYPTED_EXTENSION}`;
+  return fs.existsSync(encryptedPath) ? encryptedPath : plainPath;
+}
+
+function cacheWrittenTicket(dir: string, filename: string, writtenPath: string, ticket: HelpTicket): void {
   try {
-    const fileStat = fs.statSync(ticketPath);
+    const fileStat = fs.statSync(writtenPath);
     const entry = getOrCreateDirCache(dir);
-    entry.files.set(filename, {
+    setBoundedFileCache(entry, filename, {
+      statPath: writtenPath,
       mtimeMs: fileStat.mtimeMs,
       ctimeMs: fileStat.ctimeMs,
       size: fileStat.size,
@@ -72,11 +145,16 @@ function cacheWrittenTicket(dir: string, filename: string, ticketPath: string, t
   }
 }
 
-function readCachedTicketFile(dir: string, filename: string, entry: CachedTicketDir): HelpTicket | null {
-  const filePath = path.join(dir, filename);
+function readCachedTicketFile(
+  username: string,
+  dir: string,
+  filename: string,
+  entry: CachedTicketDir,
+): HelpTicket | null {
+  const statPath = resolveStatPath(dir, filename);
   let stat: fs.Stats;
   try {
-    stat = fs.statSync(filePath);
+    stat = fs.statSync(statPath);
   } catch {
     entry.files.delete(filename);
     return null;
@@ -84,6 +162,7 @@ function readCachedTicketFile(dir: string, filename: string, entry: CachedTicket
   const cached = entry.files.get(filename);
   if (
     cached
+    && cached.statPath === statPath
     && cached.mtimeMs === stat.mtimeMs
     && cached.ctimeMs === stat.ctimeMs
     && cached.size === stat.size
@@ -91,13 +170,30 @@ function readCachedTicketFile(dir: string, filename: string, entry: CachedTicket
   ) {
     return cached.ticket;
   }
+
+  const read = storageClient.readSync({
+    ...ticketStorageRequest(username, filename),
+    encoding: 'utf8',
+  });
+  if (!read.success) {
+    if (read.error && isProfileLockedError(new Error(read.error))) {
+      ticketDirCache.delete(dir);
+      throw new Error(read.error);
+    }
+    entry.files.delete(filename);
+    return null;
+  }
+
   let parsed: HelpTicket | null = null;
   try {
-    parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as HelpTicket;
+    const raw = typeof read.data === 'string' ? read.data : read.data?.toString('utf8');
+    parsed = raw ? JSON.parse(raw) as HelpTicket : null;
   } catch {
     parsed = null;
   }
-  entry.files.set(filename, {
+
+  setBoundedFileCache(entry, filename, {
+    statPath,
     mtimeMs: stat.mtimeMs,
     ctimeMs: stat.ctimeMs,
     size: stat.size,
@@ -107,27 +203,24 @@ function readCachedTicketFile(dir: string, filename: string, entry: CachedTicket
   return parsed;
 }
 
+function writeTicketRecord(username: string, ticket: HelpTicket): void {
+  const id = validateTicketId(ticket.id);
+  const filename = `${id}.json`;
+  const written = storageClient.writeSync({
+    ...ticketStorageRequest(username, filename),
+    data: JSON.stringify(ticket, null, 2),
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  if (!written.success || !written.path) {
+    throw new Error(written.error || `Failed to save help ticket ${id}`);
+  }
+  const dir = path.dirname(written.path);
+  cacheWrittenTicket(dir, filename, written.path, ticket);
+}
+
 export function buildSystemErrorTicketId(evidence: Pick<SystemErrorEvidence, 'source' | 'eventId'>): string {
   return `ticket-${createHash('sha256').update(JSON.stringify([evidence.source, evidence.eventId])).digest('hex')}`;
-}
-
-/**
- * Get the directory path for help tickets
- */
-function getTicketsDir(username: string): string {
-  const profilePaths = getProfilePaths(username);
-  return path.join(profilePaths.state, TICKETS_DIR);
-}
-
-/**
- * Ensure the tickets directory exists
- */
-function ensureTicketsDir(username: string): string {
-  const dir = getTicketsDir(username);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  return dir;
 }
 
 /**
@@ -139,8 +232,7 @@ export function createHelpTicket(
   feedbackTargetType: 'conversation' | 'task' | 'memory',
   feedbackTargetId?: string,
 ): HelpTicket {
-  const dir = ensureTicketsDir(username);
-  const id = generateId('ticket');
+  const id = validateTicketId(generateId('ticket'));
   const now = new Date().toISOString();
 
   const ticket: HelpTicket = {
@@ -166,10 +258,7 @@ export function createHelpTicket(
     }],
   };
 
-  const filename = `${id}.json`;
-  const ticketPath = path.join(dir, filename);
-  fs.writeFileSync(ticketPath, JSON.stringify(ticket, null, 2));
-  cacheWrittenTicket(dir, filename, ticketPath, ticket);
+  writeTicketRecord(username, ticket);
 
   audit({
     category: 'action',
@@ -192,7 +281,7 @@ export function recordSystemError(username: string, evidence: SystemErrorEvidenc
     || !Number.isFinite(Date.parse(evidence.occurredAt))) {
     throw new Error('System error evidence requires a source, event identity, message and timestamp');
   }
-  const id = buildSystemErrorTicketId(evidence);
+  const id = validateTicketId(buildSystemErrorTicketId(evidence));
   const previous = getTicket(username, id);
   if (previous) return previous;
   const now = new Date().toISOString();
@@ -203,11 +292,7 @@ export function recordSystemError(username: string, evidence: SystemErrorEvidenc
     category: 'system_error', priority: 'medium', errorEvidence: { ...evidence },
     history: [{ timestamp: now, action: 'system_error_recorded', actor: 'system', details: { evidence } }],
   };
-  const dir = ensureTicketsDir(username);
-  const filename = `${id}.json`;
-  const ticketPath = path.join(dir, filename);
-  fs.writeFileSync(ticketPath, JSON.stringify(ticket, null, 2));
-  cacheWrittenTicket(dir, filename, ticketPath, ticket);
+  writeTicketRecord(username, ticket);
   return ticket;
 }
 
@@ -220,10 +305,27 @@ export function getPendingTechnicalTickets(username: string): HelpTicket[] {
  * Load a specific ticket
  */
 export function getTicket(username: string, ticketId: string): HelpTicket | null {
-  const dir = getTicketsDir(username);
-  const filename = `${ticketId}.json`;
-  const entry = getOrCreateDirCache(dir);
-  const cached = readCachedTicketFile(dir, filename, entry);
+  const id = validateTicketId(ticketId);
+  const lockReason = getProfileLockReason(username);
+  if (lockReason) {
+    const resolved = storageClient.resolvePath(ticketStorageRequest(username));
+    if (resolved.success && resolved.path) ticketDirCache.delete(resolved.path);
+    throw new Error(lockReason);
+  }
+
+  const resolved = storageClient.resolvePath(ticketStorageRequest(username));
+  if (!resolved.success || !resolved.path) {
+    throw new Error(resolved.error || 'Failed to resolve help tickets storage');
+  }
+
+  if (!fs.existsSync(resolved.path)) {
+    ticketDirCache.delete(resolved.path);
+    return null;
+  }
+
+  const filename = `${id}.json`;
+  const entry = getOrCreateDirCache(resolved.path);
+  const cached = readCachedTicketFile(username, resolved.path, filename, entry);
   return cached ? structuredClone(cached) : null;
 }
 
@@ -237,7 +339,8 @@ export function updateTicket(
   actor: TicketHistoryEntry['actor'] = 'system',
   actionDescription?: string,
 ): HelpTicket | null {
-  const ticket = getTicket(username, ticketId);
+  const id = validateTicketId(ticketId);
+  const ticket = getTicket(username, id);
   if (!ticket) return null;
 
   const now = new Date().toISOString();
@@ -260,12 +363,7 @@ export function updateTicket(
     ],
   };
 
-  const dir = getTicketsDir(username);
-  const filename = `${ticketId}.json`;
-  const ticketPath = path.join(dir, filename);
-  fs.writeFileSync(ticketPath, JSON.stringify(updated, null, 2));
-  cacheWrittenTicket(dir, filename, ticketPath, updated);
-
+  writeTicketRecord(username, updated);
   return updated;
 }
 
@@ -280,7 +378,17 @@ export function listTickets(
     priority?: TicketPriority;
   },
 ): HelpTicket[] {
-  const dir = getTicketsDir(username);
+  const resolved = storageClient.resolvePath(ticketStorageRequest(username));
+  if (!resolved.success || !resolved.path) {
+    return [];
+  }
+  const dir = resolved.path;
+
+  if (getProfileLockReason(username)) {
+    ticketDirCache.delete(dir);
+    return [];
+  }
+
   let dirStat: fs.Stats;
   try {
     dirStat = fs.statSync(dir);
@@ -295,7 +403,21 @@ export function listTickets(
     || entry.ctimeMs !== dirStat.ctimeMs
     || entry.ino !== dirStat.ino
   ) {
-    const filenames = fs.readdirSync(dir).filter(f => f.endsWith('.json'));
+    const rawNames = fs.readdirSync(dir);
+    const seen = new Set<string>();
+    const filenames: string[] = [];
+    for (const rawName of rawNames) {
+      const logical = rawName.endsWith(ENCRYPTED_EXTENSION)
+        ? rawName.slice(0, -ENCRYPTED_EXTENSION.length)
+        : rawName;
+      if (!logical.endsWith('.json')) continue;
+      const candidateId = logical.slice(0, -5);
+      if (!TICKET_ID_PATTERN.test(candidateId)) continue;
+      if (!seen.has(logical)) {
+        seen.add(logical);
+        filenames.push(logical);
+      }
+    }
     const present = new Set(filenames);
     for (const existing of entry.files.keys()) {
       if (!present.has(existing)) entry.files.delete(existing);
@@ -312,7 +434,16 @@ export function listTickets(
   const tickets: HelpTicket[] = [];
 
   for (const file of entry.filenames) {
-    const ticket = readCachedTicketFile(dir, file, entry);
+    let ticket: HelpTicket | null;
+    try {
+      ticket = readCachedTicketFile(username, dir, file, entry);
+    } catch (error) {
+      if (isProfileLockedError(error)) {
+        ticketDirCache.delete(dir);
+        return [];
+      }
+      continue;
+    }
     if (!ticket) continue;
     if (statuses && !statuses.includes(ticket.status)) continue;
     if (filter?.category && ticket.category !== filter.category) continue;
@@ -444,9 +575,9 @@ export function shouldReviewTickets(username: string): HelpTicketTriggerResult {
 export function startTicketReview(username: string, ticketId: string): HelpTicket | null {
   return updateTicket(
     username,
-    ticketId,
+    validateTicketId(ticketId),
     { status: 'reviewing' },
-    'lizard_brain',
+    'system',
     'started review'
   );
 }
@@ -469,9 +600,9 @@ export function saveTicketAnalysis(
 
   return updateTicket(
     username,
-    ticketId,
+    validateTicketId(ticketId),
     updates,
-    'lizard_brain',
+    'system',
     'completed analysis'
   );
 }
@@ -486,7 +617,7 @@ export function resolveTicket(
 ): HelpTicket | null {
   return updateTicket(
     username,
-    ticketId,
+    validateTicketId(ticketId),
     {
       status: 'resolved',
       resolution,
@@ -506,7 +637,7 @@ export function wontFixTicket(
 ): HelpTicket | null {
   return updateTicket(
     username,
-    ticketId,
+    validateTicketId(ticketId),
     {
       status: 'wont_fix',
       resolution: {
@@ -515,7 +646,7 @@ export function wontFixTicket(
         summary: reason,
       },
     },
-    'lizard_brain',
+    'system',
     `marked as won't fix: ${reason}`
   );
 }

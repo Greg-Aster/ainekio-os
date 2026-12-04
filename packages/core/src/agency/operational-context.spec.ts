@@ -17,13 +17,16 @@ test('execution evidence retains original request separately from wrong selected
   const events = [event('physical_result', { action: { type: 'requestMotion', description: 'act surprised' }, feedback: { type: 'completed', message: 'done', actionId: 'command-1' } })]
   const result = projectDesireExecutionEvidence(record,
     { context: { userMessage: 'Please stretch', userMessageEntry: { role: 'user', content: 'Please stretch', timestamp: 10 } } }, null, events,
-    [{ namespace: 'child-1', checkpointId: 'checkpoint-2', nodes: [['task', {
-      status: 'completed', definition: { type: 'environment_task_planner' }, startTime: 15, endTime: 18,
-      outputs: { program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'act surprised' } }] },
-        taskDecision: { objective: 'React with surprise', objectiveComplete: false }, valid: true },
+    [{ namespace: 'child-1', checkpointId: 'checkpoint-2', nodes: [['tool-wait', {
+      status: 'completed', definition: { type: 'embodied_tool_wait' }, startTime: 15, endTime: 18,
+      outputs: {
+        taskDecision: { objective: 'React with surprise', objectiveComplete: false },
+        terminalFeedback: { type: 'completed', message: 'done', actionId: 'command-1' },
+        done: false,
+      },
     }]] }])
   assert.equal(result.admittedInput.userMessage, 'Please stretch')
-  assert.deepEqual(result.selections[0].program, { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'act surprised' } }] })
+  assert.deepEqual(result.selections[0].taskDecision, { objective: 'React with surprise', objectiveComplete: false })
   assert.equal(result.status, 'waiting')
   assert.equal(result.task, null, 'absent overall objective is not synthesized from command completion')
   assert.deepEqual(result.events, events)
@@ -37,9 +40,9 @@ test('autonomous instruction keeps its source while selections retain temporal o
     }]] as Array<[string, { status: string; definition: { type: string }; startTime: number; outputs: Record<string, unknown> }]>,
   })
   const result = projectDesireExecutionEvidence(record, { context: {} }, null, [], [
-    node(40, 'environment_task_planner', { program: null, taskDecision: { outcome: 'wait' } }),
+    node(40, 'embodied_tool_wait', { taskDecision: { outcome: 'wait' }, done: false }),
     node(10, 'environment_event_request', { message: 'Inspect the window', plannerDecision: { source: 'autonomy', reason: 'Glare' } }),
-    node(20, 'environment_task_planner', { program: { steps: [] }, taskDecision: { outcome: 'act' } }),
+    node(20, 'embodied_tool_dispatch', { speechText: 'Checking the glare near the window.' }),
   ])
   assert.equal(result.admittedInput.userMessage, undefined)
   assert.equal(result.instructions[0].message, 'Inspect the window')

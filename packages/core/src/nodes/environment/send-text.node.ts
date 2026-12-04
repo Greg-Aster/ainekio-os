@@ -4,15 +4,17 @@ import {
   summarizeEnvironmentBridgeState,
 } from '../../environment-interface/index.js';
 
-function extractTextValue(raw: unknown): string {
+function extractTextValue(raw: unknown, seen = new WeakSet<object>()): string {
   if (typeof raw === 'string') return raw.trim();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return '';
+  if (seen.has(raw)) return '';
+  seen.add(raw);
   const record = raw as Record<string, unknown>;
   for (const key of ['response', 'content', 'cleaned', 'text', 'output', 'message']) {
     const candidate = record[key];
     if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
     if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-      const nested = extractTextValue(candidate);
+      const nested = extractTextValue(candidate, seen);
       if (nested) return nested;
     }
   }

@@ -1,6 +1,53 @@
-import { listActiveDesires, listNascentDesires } from '../../agency/storage.js'
-import { projectDesireAwareness } from '../../agency/lifecycle-policy.js'
+import { listActiveDesires, listAllDesires, listNascentDesires } from '../../agency/storage.js'
+import { findCueMatchedDesires, isOpenDesire, projectDesireAwareness } from '../../agency/lifecycle-policy.js'
+import { getEnvironmentPerception } from '../../environment-interface/store.js'
+import {
+  readForegroundMindState,
+  recordCueRecalledDesires,
+} from '../../subconscious-governor/foreground-mind.js'
+import type { CueRecalledDesire } from '../../subconscious-governor/types.js'
 import { defineNode } from '../types.js'
+
+const MIN_CUE_RESONANCE = 0.22
+
+function extractLivePerceptionCues(rawObs: unknown): Array<{ source: string; text: string }> {
+  if (!rawObs || typeof rawObs !== 'object' || Array.isArray(rawObs)) return []
+  const obs = rawObs as Record<string, any>
+  const directObjects = Array.isArray(obs.perception?.objects)
+    ? obs.perception.objects
+    : Array.isArray(obs.state?.perception?.objects)
+      ? obs.state.perception.objects
+      : (() => {
+          const sessionId = typeof obs.sessionId === 'string' && obs.sessionId.trim() ? obs.sessionId.trim() : ''
+          if (!sessionId) return []
+          try {
+            const stored = getEnvironmentPerception(sessionId)
+            return Array.isArray(stored?.objects) ? stored.objects : []
+          } catch {
+            return []
+          }
+        })()
+
+  const cues: Array<{ source: string; text: string }> = []
+  const seen = new Set<string>()
+  for (const item of directObjects) {
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, any>
+    const identityName = typeof obj.identity?.name === 'string' ? obj.identity.name.trim() : ''
+    const rawLabel = typeof obj.label === 'string'
+      ? obj.label.trim()
+      : typeof obj.name === 'string'
+        ? obj.name.trim()
+        : ''
+    const candidate = identityName || (rawLabel.toLowerCase() === 'person' ? '' : rawLabel)
+    if (!candidate) continue
+    const key = candidate.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    cues.push({ source: 'scene', text: candidate })
+  }
+  return cues
+}
 
 export const activeDesiresNode = defineNode({
   id: 'active_desires',
@@ -49,8 +96,73 @@ export const activeDesiresNode = defineNode({
     const limit = Number.isInteger(configuredLimit)
       ? Math.max(1, Math.min(10, Number(configuredLimit)))
       : 5
-    desires.sort((a, b) => b.strength - a.strength || b.updatedAt.localeCompare(a.updatedAt))
-    const summaries = projectDesireAwareness(desires, limit, { includeNascent })
+
+    const recalledMap = new Map<string, CueRecalledDesire>()
+    if (username !== 'anonymous') {
+      try {
+        const fg = readForegroundMindState(username)
+        for (const item of fg.cueRecalledDesires) {
+          if (item.resonanceScore >= MIN_CUE_RESONANCE) {
+            recalledMap.set(item.desireId, item)
+          }
+        }
+      } catch {
+        // Ignore foreground-mind read errors on locked or minimal profiles.
+      }
+
+      const obsCandidate = (_inputs && typeof _inputs === 'object' && 'observation' in _inputs
+        ? (_inputs as Record<string, unknown>).observation
+        : undefined) ?? context.environmentObservation
+      const liveCues = extractLivePerceptionCues(obsCandidate)
+
+      if (liveCues.length > 0 || recalledMap.size > 0) {
+        try {
+          const allDesires = await listAllDesires(username)
+          if (liveCues.length > 0 && allDesires.length > 0) {
+            const liveMatched = findCueMatchedDesires({
+              username,
+              desires: allDesires,
+              cueTexts: liveCues,
+              minSimilarity: MIN_CUE_RESONANCE,
+              limit,
+            })
+            if (liveMatched.length > 0) {
+              for (const match of liveMatched) {
+                const prev = recalledMap.get(match.desireId)
+                if (!prev || match.resonanceScore >= prev.resonanceScore) {
+                  recalledMap.set(match.desireId, match)
+                }
+              }
+              try {
+                recordCueRecalledDesires(username, Array.from(recalledMap.values()))
+              } catch {
+                // Best-effort foreground-mind persistence.
+              }
+            }
+          }
+
+          for (const candidate of allDesires) {
+            if (!candidate?.id || seen.has(candidate.id)) continue
+            if (recalledMap.has(candidate.id) && isOpenDesire(candidate)) {
+              seen.add(candidate.id)
+              desires.push(candidate)
+            }
+          }
+        } catch {
+          // Fall back cleanly to active/nascent desires if listAllDesires fails.
+        }
+      }
+    }
+
+    desires.sort((a, b) => {
+      const effA = Math.max(a.strength ?? 0, recalledMap.get(a.id)?.resonanceScore ?? 0)
+      const effB = Math.max(b.strength ?? 0, recalledMap.get(b.id)?.resonanceScore ?? 0)
+      return effB - effA || (b.strength - a.strength) || b.updatedAt.localeCompare(a.updatedAt)
+    })
+    const summaries = projectDesireAwareness(desires, limit, {
+      includeNascent,
+      ...(recalledMap.size > 0 ? { cueRecalledById: recalledMap } : {}),
+    })
     return {
       desires: summaries,
       count: desires.length,

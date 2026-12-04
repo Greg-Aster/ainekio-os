@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
+import { get } from 'svelte/store';
 import {
   MAX_LIVE_CONVERSATION_MESSAGES,
+  appendBufferMessage,
   projectBufferFeed,
   receiveLiveConversation,
   reconcileLivePresentations,
+  removeBufferMessages,
   replaceBufferSlice,
   stampBufferSource,
   type BufferView,
   type FeedMessage,
 } from './buffer-feed.js';
+import { useMessages } from './composables/useMessages.js';
 
 type TestMessage = FeedMessage & {
   role: string;
@@ -222,6 +226,189 @@ assert.equal(boundedLive.at(-1)?.content, `live-${MAX_LIVE_CONVERSATION_MESSAGES
     ['Post-clear reply'],
     'New live replies received after a clear remain visible',
   );
+}
+
+// 9. Live conversation_feed text and image_output cameraObservations merge in either arrival order without blanking content.
+{
+  const textLive: TestMessage = {
+    role: 'assistant',
+    content: 'I spotted a yellow candidate ahead.',
+    timestamp: 300,
+    meta: { liveConversation: true, idempotencyKey: 'exec-1:step:2:assistant' },
+  };
+  const imgOnlyLive = {
+    role: 'assistant',
+    timestamp: 305,
+    meta: {
+      liveConversation: true,
+      idempotencyKey: 'exec-1:step:2:assistant',
+      cameraObservations: [{ executionId: 'exec-1', frameId: 'frame-77', timestamp: '2026-12-01T00:00:00Z' }],
+    },
+  } as unknown as TestMessage;
+
+  const textThenImg = receiveLiveConversation(receiveLiveConversation<TestMessage>([], textLive), imgOnlyLive);
+  assert.equal(textThenImg.length, 1);
+  assert.equal(textThenImg[0]!.content, 'I spotted a yellow candidate ahead.');
+  assert.equal(textThenImg[0]!.meta?.cameraObservations?.[0]?.frameId, 'frame-77');
+
+  const imgThenText = receiveLiveConversation(receiveLiveConversation<TestMessage>([], imgOnlyLive), textLive);
+  assert.equal(imgThenText.length, 1);
+  assert.equal(imgThenText[0]!.content, 'I spotted a yellow candidate ahead.');
+  assert.equal(imgThenText[0]!.meta?.cameraObservations?.[0]?.frameId, 'frame-77');
+
+  const savedBuffers = replaceBufferSlice<TestMessage>([], 'conversation', [
+    { role: 'assistant', content: 'I spotted a yellow candidate ahead.', timestamp: 300, meta: { idempotencyKey: 'exec-1:step:2:assistant' } },
+  ]);
+  const projected = projectBufferFeed(savedBuffers, new Set<BufferView>(['conversation']), [imgOnlyLive]);
+  assert.equal(projected.length, 1);
+  assert.equal(projected[0]!.content, 'I spotted a yellow candidate ahead.');
+  assert.equal(projected[0]!.meta?.cameraObservations?.[0]?.frameId, 'frame-77');
+}
+
+// 10. High #7: pushMessage / deleteMessage array replacements must preserve BufferFeedState
+// so evicted, cleared, or deleted messages never resurrect from live presentations.
+{
+  const evictedSaved: TestMessage = {
+    role: 'assistant',
+    content: 'Evicted reply',
+    timestamp: 100,
+    relPath: 'profile:memory/evicted.json',
+    meta: { idempotencyKey: 'evicted-1' },
+  };
+  const retainedSaved: TestMessage = {
+    role: 'assistant',
+    content: 'Retained reply',
+    timestamp: 200,
+    relPath: 'profile:memory/retained.json',
+    meta: { idempotencyKey: 'retained-1' },
+  };
+  const evictedLive: TestMessage = {
+    role: 'assistant',
+    content: '<think>old</think>Evicted reply',
+    timestamp: 105,
+    taskId: 'task-evicted',
+    responseEntry: { mode: 'conversation', id: 'evicted-1' },
+    meta: { bufferSource: 'conversation' },
+  };
+  const retainedLive: TestMessage = {
+    role: 'assistant',
+    content: '<think>keep</think>Retained reply',
+    timestamp: 205,
+    taskId: 'task-retained',
+    responseEntry: { mode: 'conversation', id: 'retained-1' },
+    meta: { bufferSource: 'conversation' },
+  };
+
+  let buffers = replaceBufferSlice<TestMessage>([], 'conversation', [evictedSaved]);
+  let presentations = receiveLiveConversation<TestMessage>([], evictedLive);
+  presentations = receiveLiveConversation(presentations, retainedLive);
+
+  // Evict evicted-1 and retain retained-1.
+  buffers = replaceBufferSlice(buffers, 'conversation', [retainedSaved]);
+
+  // Appending a local message must preserve seenCanonicalIds so evicted-1 stays dropped.
+  buffers = appendBufferMessage(buffers, {
+    role: 'user',
+    content: 'Follow-up prompt',
+    timestamp: 250,
+    meta: { bufferSource: 'conversation' },
+  });
+  assert.deepEqual(
+    projectBufferFeed(buffers, new Set<BufferView>(['conversation']), presentations).map(m => m.content),
+    ['<think>keep</think>Retained reply', 'Follow-up prompt'],
+    'appendBufferMessage preserves seenCanonicalIds so evicted messages cannot resurrect',
+  );
+
+  // Removing a message must preserve seenCanonicalIds AND prevent the deleted message itself from resurrecting.
+  buffers = removeBufferMessages(buffers, m => m.relPath === retainedSaved.relPath);
+  assert.deepEqual(
+    projectBufferFeed(buffers, new Set<BufferView>(['conversation']), presentations).map(m => m.content),
+    ['Follow-up prompt'],
+    'removeBufferMessages keeps evicted messages dropped and stops deleted message resurrection',
+  );
+
+  // Clearing a source sets clearedEpoch; appending a local message afterward must preserve clearedEpoch.
+  const preClearLive: TestMessage = {
+    role: 'assistant',
+    content: 'Pre-clear live reply',
+    timestamp: 300,
+    meta: { liveConversation: true, idempotencyKey: 'pre-clear-2' },
+  };
+  const liveAfterClear = receiveLiveConversation<TestMessage>([], preClearLive);
+  let clearedBuffers = replaceBufferSlice<TestMessage>([], 'conversation', [
+    { role: 'user', content: 'Before clear', timestamp: 290, meta: { idempotencyKey: 'before-clear' } },
+  ]);
+  clearedBuffers = replaceBufferSlice(clearedBuffers, 'conversation', []);
+  clearedBuffers = appendBufferMessage(clearedBuffers, {
+    role: 'user',
+    content: 'New local prompt after clear',
+    timestamp: 350,
+    meta: { bufferSource: 'conversation' },
+  });
+  assert.deepEqual(
+    projectBufferFeed(clearedBuffers, new Set<BufferView>(['conversation']), liveAfterClear).map(m => m.content),
+    ['New local prompt after clear'],
+    'appendBufferMessage preserves clearedEpoch so pre-clear presentations never resurrect',
+  );
+}
+
+// 11. End-to-end check through useMessages().pushMessage and useMessages().deleteMessage.
+const originalFetch = globalThis.fetch;
+try {
+  globalThis.fetch = async () => new Response(JSON.stringify({ success: true }), { status: 200 });
+  const api = useMessages({ getMode: () => 'conversation' });
+  const oldReply = {
+    role: 'assistant' as const,
+    content: 'Old evicted reply',
+    timestamp: 10,
+    relPath: 'profile:memory/old.json',
+    meta: { idempotencyKey: 'old-key' },
+  };
+  const activeReply = {
+    role: 'assistant' as const,
+    content: 'Active reply',
+    timestamp: 20,
+    relPath: 'profile:memory/active.json',
+    meta: { idempotencyKey: 'active-key' },
+  };
+  const oldPresentation = {
+    role: 'assistant' as const,
+    content: '<think>old</think>Old evicted reply',
+    timestamp: 12,
+    taskId: 't-old',
+    responseEntry: { mode: 'conversation' as const, id: 'old-key' },
+    meta: { bufferSource: 'conversation' as const },
+  };
+  const activePresentation = {
+    role: 'assistant' as const,
+    content: '<think>active</think>Active reply',
+    timestamp: 22,
+    taskId: 't-active',
+    responseEntry: { mode: 'conversation' as const, id: 'active-key' },
+    meta: { bufferSource: 'conversation' as const },
+  };
+
+  let presentations = receiveLiveConversation([], oldPresentation);
+  presentations = receiveLiveConversation(presentations, activePresentation);
+
+  api.messages.update(current => replaceBufferSlice(current, 'conversation', [oldReply]));
+  api.messages.update(current => replaceBufferSlice(current, 'conversation', [activeReply]));
+  api.pushMessage('user', 'New user turn', undefined, { bufferSource: 'conversation' });
+
+  assert.deepEqual(
+    projectBufferFeed(get(api.messages), new Set<BufferView>(['conversation']), presentations).map(m => m.content),
+    ['<think>active</think>Active reply', 'New user turn'],
+    'useMessages.pushMessage must not wipe WeakMap BufferFeedState or resurrect evicted entries',
+  );
+
+  assert.equal(await api.deleteMessage(activeReply.relPath), true);
+  assert.deepEqual(
+    projectBufferFeed(get(api.messages), new Set<BufferView>(['conversation']), presentations).map(m => m.content),
+    ['New user turn'],
+    'useMessages.deleteMessage must not resurrect evicted or newly deleted entries',
+  );
+} finally {
+  globalThis.fetch = originalFetch;
 }
 
 console.log('buffer-feed.spec.ts: all assertions passed');

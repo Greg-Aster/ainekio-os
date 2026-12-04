@@ -159,3 +159,99 @@ test('sleep-owned agents have no independent autonomy schedules', async () => {
   assert.equal(SLEEP_WORKFLOW_STAGES.find(stage => stage.id.includes('desire'))?.agentId, 'desire-agent')
   assert.equal(SLEEP_WORKFLOW_STAGES.at(-1)?.handler, 'vector.index-build')
 })
+
+test('wakeSleepSession persists waking phase while tasks drain and reconcileSleepRuntime finalizes to awake', async () => {
+  const runtimeFile = path.join('/tmp', `metahuman-sleep-waking-${randomUUID()}.json`)
+  const prevEnv = process.env.MH_SLEEP_RUNTIME_FILE
+  process.env.MH_SLEEP_RUNTIME_FILE = runtimeFile
+  const [{ advanceSleepWorkflow, beginSleepWorkflow }, { UnifiedQueueManager }, runtime] = await Promise.all([
+    import('./sleep-workflow.js'),
+    import('./unified-queue-manager.js'),
+    import('../sleep-runtime.js'),
+  ])
+
+  try {
+    const manager = new UnifiedQueueManager()
+    const started = beginSleepWorkflow({
+      id: 'sleep-parent-waking',
+      username: 'test-owner',
+      source: 'user',
+      input: { force: true },
+    } as any, manager.enqueue.bind(manager))
+    assert.equal('skipped' in started, false)
+    const [stageTask] = manager.getAllTasks()
+    assert.ok(stageTask)
+
+    // Guest activity must not wake an active sleep session.
+    const ignoredGuest = runtime.wakeSleepSession('Guest ping', { hasActiveTasks: true, username: 'guest' })
+    assert.equal(ignoredGuest.phase, 'sleeping')
+
+    // Waking with active tasks persists phase: 'waking' and blocks progression / new sessions.
+    const waking = runtime.wakeSleepSession('User activity resumed', { hasActiveTasks: true, username: 'test-owner' })
+    assert.equal(waking.phase, 'waking')
+    assert.equal(runtime.isSleepRuntimeActive(waking), true)
+    assert.ok(waking.currentSession)
+    assert.equal(advanceSleepWorkflow(manager, stageTask, 'completed'), null, 'waking session must not enqueue next stage')
+
+    // Reconcile while active sleep tasks remain keeps phase: 'waking'.
+    const stillWaking = runtime.reconcileSleepRuntime(manager.getAllTasks())
+    assert.equal(stillWaking.phase, 'waking')
+    assert.ok(stillWaking.currentSession)
+
+    // Once active sleep tasks drain, reconcile transitions waking -> awake and records cancelled session.
+    manager.cancel(stageTask.id, 'User activity resumed')
+    const awake = runtime.reconcileSleepRuntime(manager.getAllTasks())
+    assert.equal(awake.phase, 'awake')
+    assert.equal(awake.currentSession, undefined)
+    assert.equal(awake.recentSessions[0]?.state, 'cancelled')
+    assert.equal(awake.recentSessions[0]?.reason, 'User activity resumed')
+  } finally {
+    fs.rmSync(runtimeFile, { force: true })
+    if (prevEnv === undefined) delete process.env.MH_SLEEP_RUNTIME_FILE
+    else process.env.MH_SLEEP_RUNTIME_FILE = prevEnv
+  }
+})
+
+test('sleep workflow handles unregistered environment-training-curator without crashing', async () => {
+  const { TriggerConfigService, getTriggerConfigService } = await import('./trigger-config-service.js')
+  const { SLEEP_WORKFLOW_STAGES, advanceSleepWorkflow, beginSleepWorkflow } = await import('./sleep-workflow.js')
+  const { UnifiedQueueManager } = await import('./unified-queue-manager.js')
+  const runtime = await import('../sleep-runtime.js')
+
+  const tempDir = fs.mkdtempSync('/tmp/metahuman-sleep-unreg-')
+  const agentsPath = path.join(tempDir, 'agents.json')
+  const baseAgents = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc', 'agents.json'), 'utf8'))
+  delete baseAgents.agents['environment-training-curator']
+  fs.writeFileSync(agentsPath, `${JSON.stringify(baseAgents, null, 2)}\n`)
+
+  const originalLoad = getTriggerConfigService().load.bind(getTriggerConfigService())
+  const customService = new TriggerConfigService(agentsPath)
+  getTriggerConfigService().load = (notify?: boolean) => customService.load(notify)
+
+  try {
+    const manager = new UnifiedQueueManager()
+    const started = beginSleepWorkflow({
+      id: 'sleep-parent-unregistered-etc',
+      username: 'test-owner',
+      source: 'user',
+      input: { force: true },
+    } as any, manager.enqueue.bind(manager))
+    assert.equal('skipped' in started, false)
+
+    const executedHandlers: string[] = []
+    while (manager.getAllTasks().length > 0) {
+      const [active] = manager.getAllTasks()
+      executedHandlers.push(active.handler)
+      const claimed = manager.claim(active.id)!
+      manager.complete(claimed.id, true, {})
+      advanceSleepWorkflow(manager, claimed, 'completed')
+    }
+    assert.equal(executedHandlers.includes('agent.environment-training-curator'), false)
+    assert.equal(executedHandlers.length, SLEEP_WORKFLOW_STAGES.length - 1)
+    const finished = runtime.readSleepRuntimeState().recentSessions[0]
+    assert.equal(finished?.stages.find(s => s.id === 'curate-environment-decisions')?.state, 'skipped')
+  } finally {
+    getTriggerConfigService().load = originalLoad
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+})

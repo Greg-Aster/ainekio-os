@@ -9,7 +9,14 @@ import type {
   GraphOutputCondition,
   GraphSchedulerContract,
 } from '@metahuman/core/cognitive-graph-contract'
+import { validateSafeCssColor } from './node-property-state'
 import type { SvelteFlowGraph } from './template-converter'
+
+const UNSAFE_PROPERTY_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isSafePropertyKey(key: string): boolean {
+  return !UNSAFE_PROPERTY_KEYS.has(key)
+}
 
 export type AuthoringIssueLevel = 'error' | 'warning'
 
@@ -35,7 +42,7 @@ function optionValue(option: string | { value: string; label: string }): string 
   return typeof option === 'string' ? option : option.value
 }
 
-export function slotFor(
+function slotFor(
   node: Node | undefined,
   direction: 'input' | 'output',
   handle: string | null | undefined,
@@ -88,7 +95,7 @@ function getPathValue(value: unknown, path: string): { found: boolean; value: un
   const segments = path.split('.').filter(Boolean)
   let current = value
   for (const segment of segments) {
-    if (!current || typeof current !== 'object' || !(segment in current)) {
+    if (!isSafePropertyKey(segment) || !current || typeof current !== 'object' || !Object.hasOwn(current, segment)) {
       return { found: false, value: undefined }
     }
     current = (current as Record<string, unknown>)[segment]
@@ -96,24 +103,24 @@ function getPathValue(value: unknown, path: string): { found: boolean; value: un
   return { found: true, value: current }
 }
 
-export function matchesCondition(outputs: unknown, condition: GraphOutputCondition): boolean | null {
+function matchesCondition(outputs: unknown, condition: GraphOutputCondition): boolean | null {
   const selected = getPathValue(outputs, condition.output)
   if (!selected.found) return null
-  if ('equals' in condition) return Object.is(selected.value, condition.equals)
-  if ('notEquals' in condition) return !Object.is(selected.value, condition.notEquals)
-  if ('truthy' in condition) return Boolean(selected.value) === condition.truthy
+  if (Object.hasOwn(condition, 'equals')) return Object.is(selected.value, condition.equals)
+  if (Object.hasOwn(condition, 'notEquals')) return !Object.is(selected.value, condition.notEquals)
+  if (Object.hasOwn(condition, 'truthy')) return Boolean(selected.value) === condition.truthy
   return Boolean(selected.value)
 }
 
-export function describeCondition(condition: GraphOutputCondition | undefined): string {
+function describeCondition(condition: GraphOutputCondition | undefined): string {
   if (!condition) return ''
-  if ('equals' in condition) return `${condition.output} = ${formatScalar(condition.equals)}`
-  if ('notEquals' in condition) return `${condition.output} ≠ ${formatScalar(condition.notEquals)}`
-  if ('truthy' in condition) return `${condition.output} is ${condition.truthy ? 'truthy' : 'falsey'}`
+  if (Object.hasOwn(condition, 'equals')) return `${condition.output} = ${formatScalar(condition.equals)}`
+  if (Object.hasOwn(condition, 'notEquals')) return `${condition.output} ≠ ${formatScalar(condition.notEquals)}`
+  if (Object.hasOwn(condition, 'truthy')) return `${condition.output} is ${condition.truthy ? 'truthy' : 'falsey'}`
   return `${condition.output} is truthy`
 }
 
-export function edgeLabel(edge: Edge): string | undefined {
+function edgeLabel(edge: Edge): string | undefined {
   const data = (edge.data || {}) as Record<string, any>
   const parts: string[] = []
   if (data.kind === 'control') parts.push('control')
@@ -145,7 +152,7 @@ export function branchResults(graph: SvelteFlowGraph, nodeOutputs: Record<string
       return {
         edgeId: edge.id,
         label: edgeLabel(edge) || edge.id,
-        selected: edge.source in nodeOutputs
+        selected: isSafePropertyKey(edge.source) && Object.hasOwn(nodeOutputs, edge.source)
           ? matchesCondition(nodeOutputs[edge.source], condition)
           : null,
       }
@@ -174,8 +181,9 @@ function validateScheduler(scheduler: GraphSchedulerContract, issues: AuthoringI
 }
 
 function effectivePropertyValue(node: Node, key: string, schema: PropertySchema): unknown {
+  if (!isSafePropertyKey(key)) return undefined
   const properties = (node.data?.properties || {}) as Record<string, unknown>
-  return key in properties ? properties[key] : schema.default
+  return Object.hasOwn(properties, key) ? properties[key] : schema.default
 }
 
 export function validateAuthoringGraph(graph: SvelteFlowGraph): AuthoringIssue[] {
@@ -202,7 +210,10 @@ export function validateAuthoringGraph(graph: SvelteFlowGraph): AuthoringIssue[]
       issues.push({ level: 'warning', nodeId: node.id, message: `${schema.name} is deprecated.` })
     }
     for (const [key, propertySchema] of Object.entries(schema.propertySchemas || {})) {
-      const problem = validatePropertyValue(effectivePropertyValue(node, key, propertySchema), propertySchema)
+      if (!isSafePropertyKey(key)) continue
+      const value = effectivePropertyValue(node, key, propertySchema)
+      const problem = validatePropertyValue(value, propertySchema)
+        ?? (propertySchema.type === 'color' ? validateSafeCssColor(value) : null)
       if (problem) {
         issues.push({
           level: 'error',

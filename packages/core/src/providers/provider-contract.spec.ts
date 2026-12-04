@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import test from 'node:test';
-import { HuggingFaceProvider } from './huggingface.js';
 import { callRemoteProvider } from './remote.js';
 import { RunPodServerlessProvider } from './runpod.js';
 
@@ -12,8 +11,8 @@ test('rejects incomplete provider configuration at construction', () => {
     /API key is required/,
   );
   assert.throws(
-    () => new HuggingFaceProvider({ apiKey: 'token', endpointUrl: '', timeout: 1000 }),
-    /endpoint URL is required/,
+    () => new RunPodServerlessProvider({ apiKey: 'token', endpointId: '../evil' }),
+    /invalid characters/,
   );
 });
 
@@ -40,25 +39,13 @@ test('honors a zero-retry RunPod policy', async (context) => {
   assert.equal(calls, 1);
 });
 
-test('rejects unsupported HuggingFace image content before transport', async () => {
-  const provider = new HuggingFaceProvider({
-    apiKey: 'token',
-    endpointUrl: 'https://example.test/generate',
-  });
-  await assert.rejects(
-    provider.generate([{
-      role: 'user',
-      content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }],
-    }]),
-    /do not support image message content/,
-  );
-});
-
-test('direct Gemini API preserves system instructions, inline images, and normalized JSON schemas', async () => {
+test('direct Gemini API sends x-goog-api-key header, preserves system instructions, inline images, and normalized JSON schemas', async () => {
   let capturedUrl = '';
+  let capturedHeaders: Record<string, string | string[] | undefined> = {};
   let capturedBody: any = null;
   const server = createServer(async (req, res) => {
     capturedUrl = req.url || '';
+    capturedHeaders = req.headers;
     let raw = '';
     for await (const chunk of req) raw += chunk;
     capturedBody = JSON.parse(raw);
@@ -97,7 +84,8 @@ test('direct Gemini API preserves system instructions, inline images, and normal
         },
       },
     );
-    assert.equal(capturedUrl, '/v1beta/models/gemini-3.5-flash-lite:generateContent?key=test-key');
+    assert.equal(capturedUrl, '/v1beta/models/gemini-3.5-flash-lite:generateContent');
+    assert.equal(capturedHeaders['x-goog-api-key'], 'test-key');
     assert.deepEqual(capturedBody.systemInstruction, { parts: [{ text: 'Ainekio OS persona system prompt.' }] });
     assert.deepEqual(capturedBody.contents, [{
       role: 'user',

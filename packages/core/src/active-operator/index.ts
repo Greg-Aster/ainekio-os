@@ -33,3 +33,10 @@ export {
   type AutonomyMemoryRequest,
   type AutonomyTarget,
 } from './activation.js';
+
+export * from './governor.js';
+export * from './salience-novelty.js';
+export * from './salience-features.js';
+export * from './salience-replay.js';
+export * from './salience-gru.js';
+export * from './salience-live.js';

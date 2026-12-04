@@ -118,3 +118,29 @@ test('parseContext blocks prototype traversal and handles null/primitive/missing
   assert.deepEqual(parsed.missingRef, { $ref: '#/doesNotExist/deep' });
   assert.equal(parsed.validArrRef, 'first');
 });
+
+test('L2: serializeContext handles undefined safely and parseContext expands deep DAG fan-out in linear time', () => {
+  assert.equal(serializeContext(undefined), 'null');
+  assert.equal(parseContext(serializeContext(undefined)), null);
+
+  // Build a 30-level binary DAG of $ref pointers (2^30 > 1e9 logical leaves if expanded without memoization).
+  const dag: Record<string, unknown> = {
+    n0: { leaf: 'value' },
+  };
+  for (let level = 1; level <= 30; level++) {
+    const prev = `#/n${level - 1}`;
+    dag[`n${level}`] = [{ $ref: prev }, { $ref: prev }];
+  }
+  const start = Date.now();
+  const expanded = parseContext(JSON.stringify(dag));
+  const elapsedMs = Date.now() - start;
+  assert.ok(elapsedMs < 1000, `DAG expansion should stay linear and fast (took ${elapsedMs}ms)`);
+  let cursor: any = expanded.n30;
+  for (let level = 30; level >= 1; level--) {
+    assert.ok(Array.isArray(cursor));
+    assert.equal(cursor.length, 2);
+    assert.equal(cursor[0], cursor[1]);
+    cursor = cursor[0];
+  }
+  assert.deepEqual(cursor, { leaf: 'value' });
+});

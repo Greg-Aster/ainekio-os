@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte'
 
-  import { apiFetch } from '../lib/client/api-config'
-  import { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL } from '../lib/client/model-defaults'
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config'
+  import { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL } from '@metahuman/core/model-defaults'
   import TrainingDataControls from './TrainingDataControls.svelte'
   import { parseTrainingDataSettings, type TrainingDataSettings, type TrainingTarget } from '@metahuman/core/training-schema'
 
@@ -70,6 +70,9 @@
   let dataSettings: TrainingDataSettings | null = null
   let lastSampleCap = 3000
   const observation = new AbortController()
+  let statusRead: AbortController | null = null
+  let capabilitiesRead: AbortController | null = null
+  let dataRead: AbortController | null = null
 
   let loading = true
   let saving = false
@@ -138,28 +141,41 @@
   }
 
   async function loadStatus() {
+    if (observation.signal.aborted) return
+    statusRead?.abort()
+    const read = new AbortController()
+    statusRead = read
+    const signal = AbortSignal.any([observation.signal, read.signal])
     loading = true
     error = ''
     try {
-      const response = await apiFetch('/api/training/automatic', { signal: observation.signal })
-      const body = await response.json()
-      if (observation.signal.aborted) return
-      if (!response.ok) throw new Error(body.error || 'Failed to load automatic training settings')
+      const response = await apiFetch('/api/training/automatic', { signal })
+      const body = await readJsonSafe<AutomaticTrainingStatus & { error?: string }>(response)
+      if (signal.aborted) return
+      if (!response.ok || !body) throw new Error(body?.error || `Failed to load automatic training settings (HTTP ${response.status})`)
       applyStatus(body)
     } catch (cause) {
-      if (!observation.signal.aborted) error = cause instanceof Error ? cause.message : 'Failed to load automatic training settings'
+      if (!signal.aborted) error = cause instanceof Error ? cause.message : 'Failed to load automatic training settings'
     } finally {
-      loading = false
+      if (statusRead === read) {
+        statusRead = null
+        if (!observation.signal.aborted) loading = false
+      }
     }
   }
 
   async function loadCapabilities() {
+    if (observation.signal.aborted) return
+    capabilitiesRead?.abort()
+    const read = new AbortController()
+    capabilitiesRead = read
+    const signal = AbortSignal.any([observation.signal, read.signal])
     capabilityError = ''
     try {
-      const response = await apiFetch('/api/system/gpu-info', { signal: observation.signal })
-      const body = await response.json()
-      if (observation.signal.aborted) return
-      if (!response.ok) throw new Error(body.error || 'Failed to inspect training capabilities')
+      const response = await apiFetch('/api/system/gpu-info', { signal })
+      const body = await readJsonSafe<Record<string, any>>(response)
+      if (signal.aborted) return
+      if (!response.ok || !body) throw new Error(body?.error || `Failed to inspect training capabilities (HTTP ${response.status})`)
       capabilities = {
         hasLocalGPU: body.hasLocalGPU === true,
         gpuModel: typeof body.gpuModel === 'string' ? body.gpuModel : null,
@@ -169,28 +185,38 @@
         hasS3Configured: body.hasS3Configured === true,
       }
     } catch (cause) {
-      if (!observation.signal.aborted) capabilityError = cause instanceof Error ? cause.message : 'Failed to inspect training capabilities'
+      if (!signal.aborted) capabilityError = cause instanceof Error ? cause.message : 'Failed to inspect training capabilities'
+    } finally {
+      if (capabilitiesRead === read) capabilitiesRead = null
     }
   }
 
   async function loadTrainingDataConfig() {
+    if (observation.signal.aborted) return
+    dataRead?.abort()
+    const read = new AbortController()
+    dataRead = read
+    const signal = AbortSignal.any([observation.signal, read.signal])
     dataLoading = true
     dataError = ''
     try {
-      const response = await apiFetch('/api/training-data', { signal: observation.signal })
-      const body = await response.json()
-      if (observation.signal.aborted) return
-      if (!response.ok) throw new Error(body.error || 'Failed to load training-data composition')
+      const response = await apiFetch('/api/training-data', { signal })
+      const body = await readJsonSafe<{ config?: unknown; error?: string }>(response)
+      if (signal.aborted) return
+      if (!response.ok || !body) throw new Error(body?.error || `Failed to load training-data composition (HTTP ${response.status})`)
       dataSettings = parseTrainingDataSettings(body.config)
     } catch (cause) {
-      if (!observation.signal.aborted) dataError = cause instanceof Error ? cause.message : 'Failed to load training-data composition'
+      if (!signal.aborted) dataError = cause instanceof Error ? cause.message : 'Failed to load training-data composition'
     } finally {
-      dataLoading = false
+      if (dataRead === read) {
+        dataRead = null
+        if (!observation.signal.aborted) dataLoading = false
+      }
     }
   }
 
   async function saveSettings() {
-    if (!config) return
+    if (!config || saving) return
     const submitted = JSON.stringify(config)
     saving = true
     error = ''
@@ -201,21 +227,21 @@
         headers: { 'Content-Type': 'application/json' },
         body: submitted,
       })
-      const body = await response.json()
-      if (!response.ok) throw new Error(body.error || 'Failed to save automatic training settings')
+      const body = await readJsonSafe<AutomaticTrainingStatus & { error?: string }>(response)
+      if (!response.ok || !body) throw new Error(body?.error || `Failed to save automatic training settings (HTTP ${response.status})`)
       if (observation.signal.aborted) return
       const changed = JSON.stringify(config) !== submitted
       applyStatus(body, submitted)
       savedMessage = changed ? 'Submitted settings saved. Your newer edits are not saved.' : 'Automatic training settings saved.'
     } catch (cause) {
-      error = cause instanceof Error ? cause.message : 'Failed to save automatic training settings'
+      if (!observation.signal.aborted) error = cause instanceof Error ? cause.message : 'Failed to save automatic training settings'
     } finally {
-      saving = false
+      if (!observation.signal.aborted) saving = false
     }
   }
 
   async function saveTrainingDataConfig() {
-    if (!dataSettings) return
+    if (!dataSettings || dataSaving) return
     const submitted = JSON.stringify(dataSettings)
     dataSaving = true
     dataError = ''
@@ -226,17 +252,17 @@
         headers: { 'Content-Type': 'application/json' },
         body: submitted,
       })
-      const body = await response.json()
-      if (!response.ok) throw new Error(body.error || 'Failed to save training-data composition')
+      const body = await readJsonSafe<{ config?: unknown; error?: string }>(response)
+      if (!response.ok || !body) throw new Error(body?.error || `Failed to save training-data composition (HTTP ${response.status})`)
       if (observation.signal.aborted) return
       const changed = JSON.stringify(dataSettings) !== submitted
       if (!changed) dataSettings = parseTrainingDataSettings(body.config)
       dataSavedMessage = changed ? 'Submitted composition saved. Your newer edits are not saved.' : 'Training-data composition saved for manual and automatic runs.'
       void loadStatus()
     } catch (cause) {
-      dataError = cause instanceof Error ? cause.message : 'Failed to save training-data composition'
+      if (!observation.signal.aborted) dataError = cause instanceof Error ? cause.message : 'Failed to save training-data composition'
     } finally {
-      dataSaving = false
+      if (!observation.signal.aborted) dataSaving = false
     }
   }
 
@@ -249,7 +275,12 @@
     void loadStatus()
     void loadCapabilities()
     void loadTrainingDataConfig()
-    return () => observation.abort()
+    return () => {
+      observation.abort()
+      statusRead?.abort()
+      capabilitiesRead?.abort()
+      dataRead?.abort()
+    }
   })
 </script>
 

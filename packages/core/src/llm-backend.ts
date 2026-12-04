@@ -2,7 +2,7 @@
  * LLM Backend Manager
  *
  * Manages backend selection and status. Externally managed llama.cpp servers keep their own process lifecycle.
- * This is separate from cloud providers (RunPod, HuggingFace), which are
+ * This is separate from cloud providers (RunPod), which are
  * managed by the Core provider layer.
  *
  * Local backends: Run on the user's machine, toggled in Settings UI
@@ -16,8 +16,12 @@ import path from 'node:path';
 import { ROOT } from './path-builder.js';
 import type { ModelRole } from './model-roles.js';
 import { audit } from './audit.js';
+import { getUserContext } from './context.js';
+import { resolveProviderCredentials } from './llm-config.js';
+import { safeWriteJSON } from './safe-file.js';
 import {
   DEFAULT_LLAMA_CPP_CONFIG,
+  clearLlamaCppCaches,
   getLlamaCppStatus,
   getLoadedLlamaCppContextSize,
   validateLlamaCppConfig,
@@ -40,7 +44,7 @@ import { getCurrentlyActiveUser, onAuthenticatedSessionChange } from './sessions
  * Backend types:
  * - 'ollama': Managed local LLM backends
  * - 'llama-cpp': An externally managed llama-server
- * - 'remote': Cloud provider (RunPod, Claude, OpenRouter, OpenAI)
+ * - 'remote': Cloud provider (RunPod, Claude, OpenRouter, OpenAI, Gemini, Server)
  * - 'auto': Intelligent selection - prefer local if available, fallback to remote
  */
 export type BackendType = 'llama-cpp' | 'ollama' | 'remote' | 'auto';
@@ -49,7 +53,7 @@ export type BackendType = 'llama-cpp' | 'ollama' | 'remote' | 'auto';
 export type LocalBackendType = 'llama-cpp' | 'ollama';
 
 /** Remote provider types supported */
-export type RemoteProviderType = 'claude' | 'runpod' | 'openrouter' | 'openai' | 'server';
+export type RemoteProviderType = 'claude' | 'runpod' | 'openrouter' | 'openai' | 'gemini' | 'server';
 
 export interface OllamaBackendConfig {
   endpoint: string;
@@ -79,12 +83,6 @@ export interface RemoteBackendConfig {
   serverUrl?: string;
   /** Default model for remote provider */
   model?: string;
-  /** Saved credentials for remote server authentication (session-based, secure) */
-  credentials?: {
-    username?: string;
-    /** Session ID from remote server login (mh_session cookie value) */
-    sessionId?: string;
-  };
 }
 
 export interface BackendConfig {
@@ -131,6 +129,25 @@ let cachedConfig: BackendConfig | null = null;
 let cacheTime = 0;
 const CACHE_TTL = 5000; // 5 seconds
 
+function sanitizeRemoteConfig(remote: unknown): RemoteBackendConfig | undefined {
+  if (!remote || typeof remote !== 'object' || Array.isArray(remote)) {
+    return undefined;
+  }
+  const record = remote as Record<string, unknown>;
+  const sanitized: Partial<RemoteBackendConfig> = {};
+  if (typeof record.provider === 'string' && record.provider.trim()) {
+    sanitized.provider = record.provider.trim() as RemoteProviderType;
+  }
+  if (typeof record.serverUrl === 'string' && record.serverUrl.trim()) {
+    sanitized.serverUrl = record.serverUrl.trim();
+  }
+  if (typeof record.model === 'string' && record.model.trim()) {
+    sanitized.model = record.model.trim();
+  }
+  // Explicitly strip any legacy plaintext credentials/sessionId/apiKey fields from global config.
+  return Object.keys(sanitized).length > 0 ? (sanitized as RemoteBackendConfig) : undefined;
+}
+
 /**
  * Load backend configuration
  */
@@ -138,7 +155,7 @@ export function loadBackendConfig(forceFresh = false): BackendConfig {
   const now = Date.now();
 
   if (!forceFresh && cachedConfig && now - cacheTime < CACHE_TTL) {
-    return cachedConfig;
+    return structuredClone(cachedConfig);
   }
 
   const defaultConfig: BackendConfig = {
@@ -165,13 +182,20 @@ export function loadBackendConfig(forceFresh = false): BackendConfig {
     if (fs.existsSync(CONFIG_PATH)) {
       const raw = fs.readFileSync(CONFIG_PATH, 'utf-8');
       const parsed = JSON.parse(raw);
+      const sanitizedRemote = sanitizeRemoteConfig(parsed.remote);
       // Deep merge to ensure all default fields are present
-      cachedConfig = {
+      const merged: BackendConfig = {
         ...defaultConfig,
         ...parsed,
         llamaCpp: { ...defaultConfig.llamaCpp, ...parsed.llamaCpp },
         ollama: { ...defaultConfig.ollama, ...parsed.ollama },
       };
+      if (sanitizedRemote) {
+        merged.remote = sanitizedRemote;
+      } else {
+        delete merged.remote;
+      }
+      cachedConfig = merged;
     } else {
       cachedConfig = defaultConfig;
     }
@@ -181,7 +205,7 @@ export function loadBackendConfig(forceFresh = false): BackendConfig {
   }
 
   cacheTime = now;
-  return cachedConfig!;
+  return structuredClone(cachedConfig!);
 }
 
 /**
@@ -189,7 +213,7 @@ export function loadBackendConfig(forceFresh = false): BackendConfig {
  */
 export function saveBackendConfig(updates: Partial<BackendConfig>): void {
   const config = loadBackendConfig(true);
-  const newConfig = { ...config, ...updates };
+  const newConfig: BackendConfig = { ...config, ...updates };
 
   if (updates.llamaCpp) newConfig.llamaCpp = { ...config.llamaCpp, ...updates.llamaCpp };
   if (updates.llamaCpp || newConfig.activeBackend === 'llama-cpp') validateLlamaCppConfig(newConfig.llamaCpp);
@@ -198,8 +222,20 @@ export function saveBackendConfig(updates: Partial<BackendConfig>): void {
   if (updates.ollama) {
     newConfig.ollama = { ...config.ollama, ...updates.ollama };
   }
-  if (updates.remote) {
-    newConfig.remote = { ...config.remote, ...updates.remote };
+  if (updates.remote !== undefined) {
+    const mergedRemote = sanitizeRemoteConfig({ ...config.remote, ...updates.remote });
+    if (mergedRemote) {
+      newConfig.remote = mergedRemote;
+    } else {
+      delete newConfig.remote;
+    }
+  } else if (newConfig.remote !== undefined) {
+    const cleaned = sanitizeRemoteConfig(newConfig.remote);
+    if (cleaned) {
+      newConfig.remote = cleaned;
+    } else {
+      delete newConfig.remote;
+    }
   }
 
   // Keep the manual backend auto-start preference aligned with selection.
@@ -210,8 +246,11 @@ export function saveBackendConfig(updates: Partial<BackendConfig>): void {
     newConfig.ollama = { ...newConfig.ollama, autoStart: false };
   }
 
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(newConfig, null, 2));
-  cachedConfig = newConfig;
+  safeWriteJSON(CONFIG_PATH, newConfig);
+  if (updates.llamaCpp) {
+    clearLlamaCppCaches();
+  }
+  cachedConfig = structuredClone(newConfig);
   cacheTime = Date.now();
 }
 
@@ -246,15 +285,24 @@ async function configuredBackendStatus(config: BackendConfig): Promise<BackendSt
   // Handle 'remote' mode
   if (backend === 'remote') {
     const remoteConfig = config.remote;
+    if (!remoteConfig?.provider) {
+      return {
+        backend: 'remote',
+        resolvedBackend: 'offline',
+        running: false,
+        health: 'offline',
+        reason: 'Remote provider is not configured',
+      };
+    }
     return {
       backend: 'remote',
       resolvedBackend: 'remote',
-      remoteProvider: remoteConfig?.provider,
-      running: true, // Remote is always "running" if configured
-      model: remoteConfig?.model,
-      endpoint: remoteConfig?.serverUrl,
-      health: remoteConfig?.provider ? 'healthy' : 'offline',
-      reason: 'Configured for remote provider',
+      remoteProvider: remoteConfig.provider,
+      running: true,
+      model: remoteConfig.model,
+      endpoint: remoteConfig.provider === 'server' ? remoteConfig.serverUrl : undefined,
+      health: 'healthy',
+      reason: `Configured for remote provider (${remoteConfig.provider})`,
     };
   }
 
@@ -399,14 +447,22 @@ export async function detectAvailableBackends(): Promise<AvailableBackends> {
   }
 
   // Check remote configuration
-  const remoteConfigured = !!config.remote?.provider;
-  // Note: Credentials checked during actual LLM call, not at backend switch time
-  const hasCredentials = remoteConfigured; // For now, assume configured = has credentials
+  const remoteProvider = config.remote?.provider;
+  const remoteConfigured = Boolean(remoteProvider);
+  let hasCredentials = false;
+  if (remoteProvider) {
+    try {
+      const username = getUserContext()?.username || getCurrentlyActiveUser()?.username;
+      hasCredentials = Boolean(resolveProviderCredentials(username, remoteProvider)?.apiKey);
+    } catch {
+      hasCredentials = false;
+    }
+  }
 
   return {
     llamaCpp: { configured: !!config.llamaCpp.model, ...llamaCpp, model: config.llamaCpp.model || undefined },
     ollama: { installed: ollamaInstalled, running: ollamaRunning, model: ollamaModel },
-    remote: { configured: remoteConfigured, provider: config.remote?.provider, hasCredentials },
+    remote: { configured: remoteConfigured, provider: remoteProvider, hasCredentials },
     sharedArtifacts: listLocalModelArtifacts(),
   };
 }
@@ -464,30 +520,6 @@ export async function switchBackend(
 }
 
 /**
- * Auto-select the best available backend
- */
-export async function autoSelectBackend(): Promise<BackendType> {
-  const available = await detectAvailableBackends();
-
-  if (available.llamaCpp.running && loadBackendConfig().preferredLocalBackend === 'llama-cpp') return 'llama-cpp';
-
-  // If Ollama is running, use it
-  if (available.ollama.running) {
-    return 'ollama';
-  }
-
-  if (available.llamaCpp.running) return 'llama-cpp';
-
-  // Neither running - check what's installed, prefer Ollama (simpler)
-  if (available.ollama.installed) {
-    return 'ollama';
-  }
-
-  // Default to Ollama
-  return 'ollama';
-}
-
-/**
  * Ensure the active backend is running
  */
 export async function ensureBackendRunning(
@@ -500,6 +532,7 @@ export async function ensureBackendRunning(
   if (backend === 'llama-cpp') return getLlamaCppStatus(config.llamaCpp);
 
   async function startConfiguredBackend(): Promise<{ running: boolean; error?: string }> {
+    ollama.setEndpoint(config.ollama.endpoint);
     const result = await startOllamaService();
     return result.success ? { running: true } : { running: false, error: result.error };
   }
@@ -531,6 +564,7 @@ export async function ensureBackendRunning(
   }
 
   if (backend === 'ollama') {
+    ollama.setEndpoint(config.ollama.endpoint);
     const running = await isOllamaRunning();
     if (!running) {
       if (forceStart || config.ollama.autoStart) {
@@ -558,11 +592,19 @@ export async function startAssignedModelServices(username: string, roles?: Model
     endpoint: model.options.endpoint ?? config.llamaCpp.endpoint, model: model.model,
   }));
   if (llamaModels.length) {
-    await promisify(execFile)(path.join(ROOT, 'bin/llama-cpp-services'), ['start', JSON.stringify(llamaModels)]);
+    clearLlamaCppCaches();
+    await promisify(execFile)(
+      path.join(ROOT, 'bin/llama-cpp-services'),
+      ['start', JSON.stringify(llamaModels)],
+      { timeout: 30_000, maxBuffer: 1024 * 1024 },
+    );
   }
-  if (selected.some(model => model.provider === 'ollama') && config.ollama.autoStart && await isOllamaInstalled() && !await isOllamaRunning()) {
-    const result = await startOllamaService();
-    if (!result.success) throw new Error(result.error || 'Selected Ollama service failed to start');
+  if (selected.some(model => model.provider === 'ollama') && config.ollama.autoStart) {
+    ollama.setEndpoint(config.ollama.endpoint);
+    if (await isOllamaInstalled() && !await isOllamaRunning()) {
+      const result = await startOllamaService();
+      if (!result.success) throw new Error(result.error || 'Selected Ollama service failed to start');
+    }
   }
 }
 
@@ -570,8 +612,10 @@ export async function startAssignedModelServices(username: string, roles?: Model
 export function startAuthenticatedModelServices(): () => void {
   let inFlight: Promise<void> | null = null;
   let pendingUsername: string | null = null;
+  let disposed = false;
 
   const trigger = (username: string) => {
+    if (disposed) return;
     if (inFlight) {
       pendingUsername = username;
       return;
@@ -582,6 +626,10 @@ export function startAuthenticatedModelServices(): () => void {
       })
       .finally(() => {
         inFlight = null;
+        if (disposed) {
+          pendingUsername = null;
+          return;
+        }
         if (pendingUsername) {
           const next = pendingUsername;
           pendingUsername = null;
@@ -591,11 +639,16 @@ export function startAuthenticatedModelServices(): () => void {
   };
 
   const startSelected = () => {
+    if (disposed) return;
     const user = getCurrentlyActiveUser();
     if (!user || user.role === 'guest') return;
     trigger(user.username);
   };
   const unsubscribe = onAuthenticatedSessionChange(startSelected);
   startSelected();
-  return unsubscribe;
+  return () => {
+    disposed = true;
+    pendingUsername = null;
+    unsubscribe();
+  };
 }

@@ -1,8 +1,35 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { acquireLock } from './locks.js'
 import { systemPaths } from './path-builder.js'
 import { storageClient } from './storage-client.js'
+
+const PSYCHO_CONFIG_LOCK_WAIT_MS = 2_000
+const PSYCHO_CONFIG_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
+
+function withPsychoanalyzerConfigLock<T>(username: string, operation: () => T): T {
+  const hash = createHash('sha256').update(username).digest('hex').slice(0, 16)
+  const lockName = `psychoanalyzer-config-${hash}`
+  const deadline = Date.now() + PSYCHO_CONFIG_LOCK_WAIT_MS
+  while (true) {
+    try {
+      const lock = acquireLock(lockName, { exitOnSignal: false })
+      try {
+        return operation()
+      } finally {
+        lock.release()
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
+        Atomics.wait(PSYCHO_CONFIG_LOCK_SLEEP, 0, 0, 15)
+        continue
+      }
+      throw error
+    }
+  }
+}
 
 export const PSYCHOANALYZER_FIELD_PATHS = [
   'personality.traits',
@@ -204,15 +231,18 @@ export function loadSystemPsychoanalyzerConfig(): PsychoanalyzerConfig {
 
 export async function savePsychoanalyzerConfig(username: string, config: PsychoanalyzerConfig): Promise<void> {
   const validated = validatePsychoanalyzerConfig(config)
-  const write = await storageClient.write({
-    username,
-    category: 'config',
-    subcategory: 'etc',
-    relativePath: 'psychoanalyzer.json',
-    data: JSON.stringify(validated, null, 2),
-    encoding: 'utf8',
+  withPsychoanalyzerConfigLock(username, () => {
+    const write = storageClient.writeSync({
+      username,
+      category: 'config',
+      subcategory: 'etc',
+      relativePath: 'psychoanalyzer.json',
+      data: `${JSON.stringify(validated, null, 2)}\n`,
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+    if (!write.success) throw new Error(write.error || 'Cannot persist psychoanalyzer configuration')
   })
-  if (!write.success) throw new Error(write.error || 'Cannot persist psychoanalyzer configuration')
 }
 
 export async function loadPsychoanalyzerConfig(username?: string): Promise<PsychoanalyzerConfig> {

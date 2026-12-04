@@ -6,15 +6,21 @@ import { openExecutionStore } from '../../durable-execution/storage.js'
 import { autonomyActivityLimitSchema, autonomyActivityHistoryLimit, readRobotAutonomyActivity, type RobotAutonomyActivityRecord } from './autonomy-activity-history.node.js'
 import { readActivationAssessmentsFromStore } from '../../active-operator/activation-history.js'
 import { resolveActivationBaseline, type ActivationAssessment } from '../../active-operator/activation.js'
+import type { AutonomyGovernorEvaluation } from '../../active-operator/governor.js'
+import { evaluateLiveSalienceGovernor } from '../../active-operator/salience-live.js'
 import { loadConfig as loadActiveOperatorConfig } from '../../active-operator/state-persister.js'
+import { loadCuriosityConfig } from '../../config.js'
 import { loadBufferForUser } from '../../conversation-buffer.js'
+import { curiosityQuestionStore, evaluateQuestionAdmission } from '../../curiosity-questions.js'
 import { getLatestEnvironmentObservation } from '../../environment-interface/store.js'
 import type { EnvironmentObservation } from '../../environment-interface/types.js'
 import { systemPaths } from '../../path-builder.js'
-import { loadRobotOperatorConfig, readRobotOperatorBodyConnection } from '../../robot-operator.js'
+import { loadRobotOperatorConfig, readRobotOperatorBodyConnection, readRobotOperatorRuntimeState } from '../../robot-operator.js'
 import type { QueuedTask } from '../../queue/types.js'
+import { getTriggerConfigService } from '../../queue/trigger-config-service.js'
 import { getQueueManager } from '../../queue/unified-queue-manager.js'
 import { collectSystemReviewIssues } from '../../help-tickets/code-review.js'
+import { loadTrustLevel } from '../../skills.js'
 import { defineNode } from '../types.js'
 import {
   DEFAULT_ROBOT_AUTONOMY_TASK_IDS,
@@ -42,15 +48,37 @@ function configuredTaskIds(value: unknown): string[] {
     .filter(Boolean))]
 }
 
-function resolveAvailableAutonomyTasks(taskIdsValue: unknown): {
+async function isCuriosityAdmissibleForUser(username: string | undefined): Promise<boolean> {
+  const normalized = typeof username === 'string' ? username.trim() : ''
+  if (!normalized || normalized === 'anonymous') return true
+  try {
+    const config = loadCuriosityConfig(normalized)
+    const openQuestions = await curiosityQuestionStore.countPending(normalized)
+    const trust = loadTrustLevel({ strict: false, username: normalized })
+    return evaluateQuestionAdmission({
+      maxOpenQuestions: config.maxOpenQuestions,
+      openQuestions,
+      currentTrust: trust,
+      requiredTrust: config.minTrustLevel,
+    }) === null
+  } catch {
+    return true
+  }
+}
+
+async function resolveAvailableAutonomyTasks(
+  taskIdsValue: unknown,
+  options?: { username?: string; enforceRuntimeAdmission?: boolean },
+): Promise<{
   tasks: RobotAutonomyTaskDescriptor[]
   unavailableTaskIds: string[]
-} {
+}> {
   const selectedIds = configuredTaskIds(taskIdsValue)
   const catalog = getAgentCatalogSnapshot()
   const catalogById = new Map(catalog.agents.map(agent => [agent.id, agent]))
   const tasks: RobotAutonomyTaskDescriptor[] = []
   const unavailableTaskIds: string[] = []
+  const checkAdmission = options?.enforceRuntimeAdmission === true && Boolean(options?.username?.trim())
 
   for (const id of selectedIds) {
     if (id === ROBOT_AUTONOMY_EXECUTOR_TASK_ID) {
@@ -69,6 +97,10 @@ function resolveAvailableAutonomyTasks(taskIdsValue: unknown): {
 
     const agent = catalogById.get(id)
     if (!agent || agent.lifecycle === 'service' || !agent.canRun || ROBOT_AUTONOMY_LIFECYCLE_TASK_IDS.has(id)) {
+      unavailableTaskIds.push(id)
+      continue
+    }
+    if (checkAdmission && id === 'curiosity' && !(await isCuriosityAdmissibleForUser(options?.username))) {
       unavailableTaskIds.push(id)
       continue
     }
@@ -194,20 +226,58 @@ function readControllerCatalogProperties(graphKey: string): Record<string, unkno
   }
 }
 
+export async function resolveControllerAdmissibleTaskIds(username?: string): Promise<string[]> {
+  let configuredIds: unknown = DEFAULT_ROBOT_AUTONOMY_TASK_IDS
+  try {
+    const props = readControllerCatalogProperties(loadRobotOperatorConfig().robotAutonomyControllerGraph)
+    if (props?.taskIds !== undefined) configuredIds = props.taskIds
+  } catch {
+    configuredIds = DEFAULT_ROBOT_AUTONOMY_TASK_IDS
+  }
+  const normalizedUser = typeof username === 'string' && username.trim() && username.trim() !== 'anonymous'
+    ? username.trim()
+    : undefined
+  const { tasks } = await resolveAvailableAutonomyTasks(configuredIds, {
+    username: normalizedUser,
+    enforceRuntimeAdmission: Boolean(normalizedUser),
+  })
+  if (tasks.some(task => task.kind === 'agent') || fs.existsSync(systemPaths.agents)) {
+    return tasks.map(task => task.id)
+  }
+  // Isolated temp-root test fixtures may copy `etc/agents.json` without `brain/agents/`
+  const configuredAgents = getTriggerConfigService().load(false).config.agents
+  const fallbackIds: string[] = []
+  for (const id of configuredTaskIds(configuredIds)) {
+    if (id === ROBOT_AUTONOMY_EXECUTOR_TASK_ID) {
+      fallbackIds.push(id)
+      continue
+    }
+    if (configuredAgents[id]?.enabled === false) continue
+    if (normalizedUser && id === 'curiosity' && !(await isCuriosityAdmissibleForUser(normalizedUser))) continue
+    fallbackIds.push(id)
+  }
+  return fallbackIds
+}
+
 export async function readActiveOperatorCatalogStatus(
   username: string,
   allWork: QueuedTask[],
   assessmentLimit = 12,
 ) {
   const properties = readControllerCatalogProperties(loadRobotOperatorConfig().robotAutonomyControllerGraph)
-  const { tasks } = resolveAvailableAutonomyTasks(properties?.taskIds)
+  const { tasks } = await resolveAvailableAutonomyTasks(properties?.taskIds)
   const taskIds = new Set(tasks.map(task => task.id))
   const work = allWork.filter(item => item.username === username
     && (taskIds.has(String(item.input?.agentId ?? '')) || taskIds.has(String(item.metadata?.selectedAgent ?? ''))))
+  const activeOperatorConfig = loadActiveOperatorConfig()
   const store = openExecutionStore(username)
   try {
     const assessments = await readActivationAssessmentsFromStore(store, username, assessmentLimit)
-    const previous = assessments[0] ?? null
+    const previous = resolveActivationBaseline(
+      assessments[0] ?? null,
+      activeOperatorConfig.autonomyMode,
+      activeOperatorConfig.modeUpdatedAt,
+    )
     const activity = await readRobotAutonomyActivity(
       store,
       username,
@@ -215,9 +285,46 @@ export async function readActiveOperatorCatalogStatus(
       autonomyActivityHistoryLimit(properties?.limit),
       tasks.map(task => task.id),
     )
+    const baseOperations = buildAutonomyOperations(tasks, previous, activity)
+    const runtime = readRobotOperatorRuntimeState()
+    const liveSalience = runtime?.salience
+    const runtimeMs = runtime?.updatedAt ? Date.parse(runtime.updatedAt) : NaN
+    const prevMs = previous?.assessedAt ? Date.parse(previous.assessedAt) : 0
+    const modeMs = activeOperatorConfig.modeUpdatedAt ? Date.parse(activeOperatorConfig.modeUpdatedAt) : 0
+    const useLiveSalienceLevels = (
+      (activeOperatorConfig.autonomyMode === 'semi' || activeOperatorConfig.autonomyMode === 'full')
+      && runtime?.mode === activeOperatorConfig.autonomyMode
+      && Boolean(liveSalience)
+      && (!activeOperatorConfig.modeUpdatedAt || liveSalience?.modeUpdatedAt === activeOperatorConfig.modeUpdatedAt)
+      && Number.isFinite(runtimeMs)
+      && runtimeMs >= Math.max(prevMs, Number.isFinite(modeMs) ? modeMs : 0)
+    )
+    const operations = useLiveSalienceLevels && liveSalience
+      ? baseOperations.map(op => ({
+          ...op,
+          activation: typeof liveSalience.levels[op.id] === 'number'
+            ? liveSalience.levels[op.id]!
+            : op.activation,
+          ...(!op.lastAssessment && liveSalience.reason
+            ? {
+                lastAssessment: {
+                  operationId: op.id,
+                  activation: liveSalience.levels[op.id] ?? 0,
+                  reason: liveSalience.gatedOperations[op.id]
+                    ? `Gated (${liveSalience.gatedOperations[op.id]})`
+                    : liveSalience.reason,
+                  instruction: '',
+                  assessedAt: runtime!.updatedAt,
+                  mode: activeOperatorConfig.autonomyMode,
+                },
+              }
+            : {}),
+        }))
+      : baseOperations
     return {
-      operations: buildAutonomyOperations(tasks, previous, activity),
+      operations,
       assessments,
+      ...(useLiveSalienceLevels && liveSalience ? { salience: liveSalience } : {}),
     }
   } finally {
     store.close()
@@ -229,11 +336,6 @@ export function measureSecondsSinceHumanInteraction(
   observation: EnvironmentObservation | undefined,
   nowMs = Date.now(),
 ): number | null {
-  const candidates: number[] = []
-  const bodyHumanSec = observation?.state?.spatialCuriosity?.secondsSinceHumanActivity
-  if (typeof bodyHumanSec === 'number' && Number.isFinite(bodyHumanSec) && bodyHumanSec >= 0) {
-    candidates.push(bodyHumanSec)
-  }
   const normalizedUsername = typeof username === 'string' ? username.trim() : ''
   if (normalizedUsername) {
     const messages = loadBufferForUser(normalizedUsername, 'conversation').messages
@@ -247,12 +349,15 @@ export function measureSecondsSinceHumanInteraction(
           ? (Number.isFinite(Number(rawTs)) ? Number(rawTs) : Date.parse(rawTs))
           : NaN
       if (Number.isFinite(parsedMs) && parsedMs > 0) {
-        candidates.push(Math.max(0, (nowMs - parsedMs) / 1000))
-        break
+        return Math.max(0, (nowMs - parsedMs) / 1000)
       }
     }
   }
-  return candidates.length > 0 ? Math.min(...candidates) : null
+  const bodyHumanSec = observation?.state?.spatialCuriosity?.secondsSinceHumanActivity
+  if (typeof bodyHumanSec === 'number' && Number.isFinite(bodyHumanSec) && bodyHumanSec >= 0) {
+    return bodyHumanSec
+  }
+  return null
 }
 
 export const robotAutonomyTaskCatalogNode = defineNode({
@@ -290,7 +395,10 @@ export const robotAutonomyTaskCatalogNode = defineNode({
   },
   description: 'Loads the configured Active Operator operations from the canonical Agent Catalog. It advertises capabilities to the LLM but does not choose or start a task.',
   async execute(inputs, context, properties) {
-    const { tasks, unavailableTaskIds } = resolveAvailableAutonomyTasks(properties?.taskIds)
+    const { tasks: catalogTasks, unavailableTaskIds } = await resolveAvailableAutonomyTasks(properties?.taskIds, {
+      username: context.username,
+      enforceRuntimeAdmission: true,
+    })
     const activeOperatorConfig = loadActiveOperatorConfig()
     const mode = activeOperatorConfig.autonomyMode
     const bodyConnection = readRobotOperatorBodyConnection(context.robotOperatorContext?.sessionId)
@@ -302,18 +410,47 @@ export const robotAutonomyTaskCatalogNode = defineNode({
       : null
     let previous: ActivationAssessment | null = null
     let activity: Awaited<ReturnType<typeof readRobotAutonomyActivity>> = []
+    let governor: AutonomyGovernorEvaluation | undefined
+    let salienceEvidence: unknown
+    let semiAccumulation: unknown
+    let tasks = catalogTasks
     if (context.username) {
       const store = openExecutionStore(context.username)
       try {
         const latestAssessment = (await readActivationAssessmentsFromStore(store, context.username, 1))[0] ?? null
         previous = resolveActivationBaseline(latestAssessment, mode, activeOperatorConfig.modeUpdatedAt)
+        const manager = getQueueManager()
+        const allQueueTasks = manager.getAllTasks()
         if (properties?.includeActivityHistory !== false) {
-          const manager = getQueueManager()
-          const taskIdSet = new Set(tasks.map(task => task.id))
-          const work = [...manager.getAllTasks(), ...manager.getHistory()].filter(item => item.username === context.username
+          const taskIdSet = new Set(catalogTasks.map(task => task.id))
+          const work = [...allQueueTasks, ...manager.getHistory()].filter(item => item.username === context.username
             && (taskIdSet.has(String(item.input?.agentId ?? '')) || taskIdSet.has(String(item.metadata?.selectedAgent ?? ''))))
           activity = await readRobotAutonomyActivity(store, context.username, work,
-            autonomyActivityHistoryLimit(properties?.limit), tasks.map(task => task.id))
+            autonomyActivityHistoryLimit(properties?.limit), catalogTasks.map(task => task.id))
+        }
+        const liveGov = await evaluateLiveSalienceGovernor({
+          username: context.username,
+          mode,
+          semiAssessmentMinutes: activeOperatorConfig.semiAssessmentMinutes,
+          modeUpdatedAt: activeOperatorConfig.modeUpdatedAt,
+          candidateTaskIds: catalogTasks.map(task => task.id),
+          sessionId: bodyConnection.sessionId ?? undefined,
+          bodyConnected: bodyConnection.connected,
+          observation,
+          activity,
+          queueItems: allQueueTasks,
+          store,
+          dryRun: true,
+        })
+        governor = liveGov.gate
+        salienceEvidence = liveGov.evidenceSummary
+        semiAccumulation = liveGov.semiAccumulation
+        const admittedSet = new Set(governor.admittedTaskIds)
+        tasks = catalogTasks.filter(task => admittedSet.has(task.id))
+        for (const task of catalogTasks) {
+          if (!admittedSet.has(task.id) && !unavailableTaskIds.includes(task.id)) {
+            unavailableTaskIds.push(task.id)
+          }
         }
       } finally { store.close() }
     }
@@ -324,6 +461,9 @@ export const robotAutonomyTaskCatalogNode = defineNode({
         secondsSinceHumanInteraction,
         secondsStationary,
       },
+      ...(governor ? { governor } : {}),
+      ...(salienceEvidence ? { salienceEvidence } : {}),
+      ...(semiAccumulation ? { semiAccumulation } : {}),
       localTime: new Date().toString(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       systemIssues: context.username && tasks.some(task => task.id === 'system-code-review')
         ? collectSystemReviewIssues(context.username, { persist: Boolean(context.graphExecution) }) : [],

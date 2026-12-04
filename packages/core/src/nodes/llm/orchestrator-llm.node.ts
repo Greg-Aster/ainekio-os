@@ -21,12 +21,27 @@ import { ENVIRONMENT_CONTEXT_ENTRIES, selectedEnvironmentRoutes, type Environmen
  */
 
 import { defineNode, type NodeDefinition } from '../types.js';
+import { getUserContext } from '../../context.js';
+import { getUser } from '../../users.js';
 import { projectEnvironmentHistory } from '../../environment-interface/task-selection.js';
-import { callLLM } from '../../model-router.js';
+import { callLLM, getContextualCognitiveMode } from '../../model-router.js';
 import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../model-resolver.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import { PROMPT_DISTILLED_SPECIALIST_HEADERS } from '../environment/context-builder.node.js';
 import { modelRouterDefinition } from './model-router.schema.js'; // Update persona/preferences
+
+function resolveTargetUsername(context: Record<string, any>): string | undefined {
+  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
+  if (fromContext && fromContext !== 'anonymous') return fromContext;
+  const fromAls = getUserContext()?.username?.trim() || '';
+  if (fromAls && fromAls !== 'anonymous') return fromAls;
+  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+  if (userId) {
+    const resolved = getUser(userId)?.username?.trim() || '';
+    if (resolved) return resolved;
+  }
+  return undefined;
+}
 
 const DEFAULT_SYSTEM_PROMPT_TEMPLATE = `You are the Intent Orchestrator. Analyze the user's message and determine routing.
 
@@ -325,6 +340,67 @@ export function resolveOrchestratorActionRequirement(input: {
     || (input.cognitiveMode !== 'environment' && input.complexity > 0.7);
 }
 
+export function parseGeneralOrchestratorOutput(
+  rawContent: string,
+  options: { conversationLength: number; cognitiveMode?: string } = { conversationLength: 0 },
+): Record<string, any> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch (parseError) {
+    throw new Error(
+      `Intent Orchestrator returned invalid JSON: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Intent Orchestrator output must be a JSON object');
+  }
+  const record = parsed as Record<string, any>;
+  const needsEnvironment = typeof record.needsEnvironment === 'boolean'
+    ? record.needsEnvironment
+    : undefined;
+  const needsVision = typeof record.needsVision === 'boolean'
+    ? record.needsVision
+    : undefined;
+
+  const responseLength = typeof record.responseLength === 'string' && record.responseLength.trim()
+    ? record.responseLength.trim()
+    : 'medium';
+
+  const needsAction = record.needsAction === true;
+  const complexity = typeof record.complexity === 'number' && Number.isFinite(record.complexity)
+    ? Math.max(0, Math.min(1, record.complexity))
+    : 0.3;
+  const actionType = typeof record.actionType === 'string' && record.actionType.trim()
+    ? record.actionType
+    : 'none';
+  const triggersBigBrother = resolveOrchestratorActionRequirement({
+    declaredNeedsAction: needsAction,
+    actionType,
+    complexity,
+    cognitiveMode: options.cognitiveMode,
+  });
+
+  return withAnalysis({
+    needsMemory: record.needsMemory ?? false,
+    needsToolUse: record.needsToolUse === true || triggersBigBrother,
+    memoryTier: record.memoryTier || 'hot',
+    memoryQuery: record.memoryQuery || '',
+    memoryTypes: Array.isArray(record.memoryTypes) ? record.memoryTypes : [],
+    needsEnvironment,
+    needsVision,
+    needsAction: triggersBigBrother,
+    actionType,
+    actionParams: record.actionParams || {},
+    complexity,
+    responseStyle: record.responseStyle || 'conversational',
+    responseLength,
+    isFollowUp: record.isFollowUp ?? (options.conversationLength > 0),
+    emotionalTone: record.emotionalTone || 'neutral',
+    conversationDepth: options.conversationLength,
+  });
+}
+
 export const OrchestratorLLMNode: NodeDefinition = defineNode({
   id: 'orchestrator_llm',
   name: 'Intent Orchestrator',
@@ -456,7 +532,6 @@ export const OrchestratorLLMNode: NodeDefinition = defineNode({
 
     // Analyze conversation context
     const conversationLength = Array.isArray(conversationHistory) ? conversationHistory.length : 0;
-    const isInConversation = conversationLength > 2;
 
     // Check if this is a refinement iteration
     const isRefinementPass = feedbackContext !== null;
@@ -531,16 +606,17 @@ Adjust your routing based on this feedback. If memory search already failed, con
       const effectiveRole = (inputs.autonomy === true && typeof properties?.autonomyRole === 'string' && properties.autonomyRole.trim())
         ? properties.autonomyRole.trim()
         : (properties?.role || 'orchestrator');
+      const resolvedUsername = resolveTargetUsername(context);
       const promptDistilled = (requestOnly || slimTriage) && (
         (context as Record<string, unknown>).promptDistilledSpecialist === true
         || (context as Record<string, unknown>).promptDistilledOrchestrator === true
         || (() => {
           try {
-            const owner = context.username || context.userId;
-            if (!owner && !context.cognitiveMode) return false;
-            const resolved = context.cognitiveMode
-              ? resolveModelForCognitiveMode(context.cognitiveMode, effectiveRole as ModelRole, owner)
-              : resolveModel(effectiveRole as ModelRole, undefined, owner);
+            if (!resolvedUsername) return false;
+            const effectiveMode = getContextualCognitiveMode(context.cognitiveMode, resolvedUsername);
+            const resolved = effectiveMode
+              ? resolveModelForCognitiveMode(effectiveMode, effectiveRole as ModelRole, resolvedUsername)
+              : resolveModel(effectiveRole as ModelRole, undefined, resolvedUsername);
             return resolved.metadata?.promptDistilled === true || resolved.options?.promptDistilled === true;
           } catch {
             return false;
@@ -573,7 +649,7 @@ Adjust your routing based on this feedback. If memory search already failed, con
       const response = await callLLM({
         signal: context.abortSignal,
         role: effectiveRole,
-        userId: context.userId || context.username,
+        userId: resolvedUsername,
         messages,
         cognitiveMode: context.cognitiveMode,
         options: {
@@ -618,7 +694,14 @@ Adjust your routing based on this feedback. If memory search already failed, con
           thinking: response.thinking,
         };
       }
-      if (autonomyContext) return { ...withAnalysis(parseAutonomyContext(response.content)), raw: response.content, modelMessages: messages };
+      if (autonomyContext) {
+        return {
+          ...withAnalysis(parseAutonomyContext(response.content)),
+          raw: response.content,
+          modelMessages: messages,
+          thinking: response.thinking,
+        };
+      }
       if (environmentContract) {
         const routing = parseEnvironmentIntentRouting(response.content, requestOnly);
         return {
@@ -632,126 +715,19 @@ Adjust your routing based on this feedback. If memory search already failed, con
         };
       }
 
-      try {
-        const parsed = JSON.parse(response.content);
-        const needsEnvironment = typeof parsed.needsEnvironment === 'boolean'
-          ? parsed.needsEnvironment
-          : undefined;
-        const needsVision = typeof parsed.needsVision === 'boolean'
-          ? parsed.needsVision
-          : undefined;
-
-        // Force medium+ response length in active conversations
-        let responseLength = parsed.responseLength || 'medium';
-        if (isInConversation && responseLength === 'brief') {
-          responseLength = 'medium';
-        }
-
-        // Determine if action requires Big Brother
-        const needsAction = parsed.needsAction === true;
-        const complexity = typeof parsed.complexity === 'number' && Number.isFinite(parsed.complexity)
-          ? Math.max(0, Math.min(1, parsed.complexity))
-          : 0.3;
-        const actionType = parsed.actionType || 'none';
-        const triggersBigBrother = resolveOrchestratorActionRequirement({
-          declaredNeedsAction: needsAction,
-          actionType,
-          complexity,
+      return {
+        ...parseGeneralOrchestratorOutput(response.content, {
+          conversationLength,
           cognitiveMode: context.cognitiveMode,
-        });
-
-        return withAnalysis({
-          needsMemory: parsed.needsMemory ?? false,
-          needsToolUse: parsed.needsToolUse === true || triggersBigBrother,
-          memoryTier: parsed.memoryTier || 'hot',
-          memoryQuery: parsed.memoryQuery || '',
-          memoryTypes: Array.isArray(parsed.memoryTypes) ? parsed.memoryTypes : [],
-          needsEnvironment,
-          needsVision,
-          needsAction: triggersBigBrother,
-          actionType: actionType,
-          actionParams: parsed.actionParams || {},
-          complexity,
-          responseStyle: parsed.responseStyle || 'conversational',
-          responseLength,
-          isFollowUp: parsed.isFollowUp ?? (conversationLength > 0),
-          emotionalTone: parsed.emotionalTone || 'neutral',
-          conversationDepth: conversationLength,
-          raw: response.content,
-          thinking: response.thinking, // Pass through reasoning for graph executor
-        });
-      } catch {
-        // Fallback parsing for malformed JSON
-        const needsMemoryMatch = response.content.match(/needsMemory[":]\s*(true|false)/i);
-        const needsEnvironmentMatch = response.content.match(/needsEnvironment[":]\s*(true|false)/i);
-        const needsVisionMatch = response.content.match(/needsVision[":]\s*(true|false)/i);
-        const tierMatch = response.content.match(/memoryTier[":]\s*["']?(hot|warm|cold|facts|all)/i);
-        const needsActionMatch = response.content.match(/needsAction[":]\s*(true|false)/i);
-        const actionTypeMatch = response.content.match(/actionType[":]\s*["']?(\w+)/i);
-        const complexityMatch = response.content.match(/complexity[":]\s*([\d.]+)/i);
-        const responseLengthMatch = response.content.match(/responseLength[":]\s*["']?(brief|medium|detailed)/i);
-
-        const parsedComplexity = complexityMatch ? parseFloat(complexityMatch[1]) : 0.3;
-        const complexity = Number.isFinite(parsedComplexity)
-          ? Math.max(0, Math.min(1, parsedComplexity))
-          : 0.3;
-        const needsAction = needsActionMatch?.[1]?.toLowerCase() === 'true';
-        const actionType = actionTypeMatch?.[1]?.toLowerCase() || 'none';
-
-        const resolvedNeedsAction = resolveOrchestratorActionRequirement({
-          declaredNeedsAction: needsAction,
-          actionType,
-          complexity,
-          cognitiveMode: context.cognitiveMode,
-        });
-
-        return withAnalysis({
-          needsMemory: needsMemoryMatch?.[1]?.toLowerCase() === 'true' || false,
-          needsToolUse: resolvedNeedsAction,
-          memoryTier: tierMatch?.[1]?.toLowerCase() || 'hot',
-          memoryQuery: '',
-          memoryTypes: [],
-          needsEnvironment: needsEnvironmentMatch
-            ? needsEnvironmentMatch[1]?.toLowerCase() === 'true'
-            : undefined,
-          needsVision: needsVisionMatch
-            ? needsVisionMatch[1]?.toLowerCase() === 'true'
-            : undefined,
-          needsAction: resolvedNeedsAction,
-          actionType,
-          actionParams: {},
-          complexity,
-          responseStyle: 'conversational',
-          responseLength: isInConversation ? 'medium' : (responseLengthMatch?.[1] || 'brief'),
-          isFollowUp: conversationLength > 0,
-          emotionalTone: 'neutral',
-          conversationDepth: conversationLength,
-          raw: response.content,
-          thinking: response.thinking, // Pass through reasoning for graph executor
-        });
-      }
+        }),
+        raw: response.content,
+        thinking: response.thinking, // Pass through reasoning for graph executor
+      };
     } catch (error) {
       console.error('[OrchestratorLLM] Error:', error);
-      if (environmentContract) throw error;
-      return withAnalysis({
-        needsMemory: false,
-        needsToolUse: false,
-        memoryTier: 'hot',
-        memoryQuery: '',
-        memoryTypes: [],
-        needsEnvironment: undefined,
-        needsVision: undefined,
-        needsAction: false,
-        actionType: 'none',
-        actionParams: {},
-        complexity: 0,
-        responseStyle: 'conversational',
-        responseLength: isInConversation ? 'medium' : 'brief',
-        isFollowUp: conversationLength > 0,
-        emotionalTone: 'neutral',
-        conversationDepth: conversationLength,
-        error: (error as Error).message,
-      });
+      // Never mask cancellations, provider failures, auth/locked-profile errors,
+      // or contract failures by fabricating default routing flags.
+      throw error;
     }
   },
 });

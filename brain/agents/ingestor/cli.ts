@@ -26,7 +26,12 @@ async function main(): Promise<void> {
 
   try {
     const options = parseIngestorOptions(process.argv.slice(2))
-    const result = await runIngestor({ ...options, signal: controller.signal })
+    const triggerUsername = process.env.MH_TRIGGER_USERNAME?.trim() || undefined
+    const result = await runIngestor({
+      ...options,
+      ...(triggerUsername ? { username: triggerUsername } : {}),
+      signal: controller.signal,
+    })
     console.log(
       `[ingestor] ${result.success ? 'Completed' : 'Failed'}: ${result.filesProcessed} processed, ${result.filesFailed} failed, ${result.chunksDeduplicated} deduplicated`,
     )

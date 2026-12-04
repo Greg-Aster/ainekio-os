@@ -390,3 +390,136 @@ test('seamlessly migrates legacy 2-column work-items.sqlite to indexed handler/s
   }
   clearQueueState();
 });
+
+test('AES-256 encrypted profiles encrypt sensitive queue payloads, enforce 0o700/0o600 WAL/SHM permissions, survive locked reload, and decrypt lazily on unlock', async () => {
+  clearQueueState();
+  const { systemPaths, registerProfileStorageConfigGetter } = await import('../path-builder.js');
+  const { getProfileStorageConfig } = await import('../users.js');
+  const { initializeEncryption, lockProfile, unlockProfile } = await import('../encryption.js');
+  const profileDir = fs.mkdtempSync(path.join(root, 'aes-profile-'));
+  const username = 'aes-queue-owner';
+  const prevUsersDb = systemPaths.usersDb;
+  const usersDb = path.join(root, 'aes-users.json');
+  systemPaths.usersDb = usersDb;
+  fs.writeFileSync(usersDb, JSON.stringify({
+    version: 1,
+    users: [{
+      id: 'aes-owner-id',
+      username,
+      role: 'owner',
+      metadata: { profileStorage: { path: profileDir, type: 'encrypted', encryption: { type: 'aes256' } } },
+    }],
+  }));
+  registerProfileStorageConfigGetter(getProfileStorageConfig);
+  initializeEncryption(profileDir, 'synthetic-queue-password');
+
+  try {
+    const manager = new UnifiedQueueManager();
+    manager.setOnQueueChange(ids => persistQueueState(manager.exportState(), ids));
+
+    const speechTask = manager.enqueue({
+      type: 'environment_command',
+      handler: 'environment.command',
+      resource: 'environment-speech:body',
+      username,
+      source: 'user',
+      input: { type: 'speak', sessionId: 'body', speechArtifactId: 'speech-secret-123', text: 'TOP_SECRET_UTTERANCE' },
+      metadata: { secretNote: 'TOP_SECRET_META' },
+      durable: { executionId: 'exec-aes-1', effectId: 'eff-aes-1', recovery: 'reconcile' },
+    });
+    const terminalTask = manager.enqueue({
+      type: 'generic',
+      handler: 'chat.persona',
+      username,
+      source: 'user',
+      input: { message: 'TOP_SECRET_PROMPT' },
+      metadata: { secretMeta: 'TOP_SECRET_CHAT_META' },
+    });
+    manager.claim(terminalTask.id);
+    manager.appendOutput(terminalTask.id, 'TOP_SECRET_STREAM_CHUNK_1');
+    manager.appendOutput(terminalTask.id, 'TOP_SECRET_STREAM_CHUNK_2');
+    manager.complete(terminalTask.id, true, { reply: 'TOP_SECRET_REPLY' });
+
+    // Verify directory is 0o700 and sqlite/wal/shm files are 0o600
+    const stateDir = getQueueStateDir();
+    assert.equal(fs.lstatSync(stateDir).mode & 0o777, 0o700);
+    const dbPath = path.join(stateDir, 'work-items.sqlite');
+    assert.equal(fs.lstatSync(dbPath).mode & 0o777, 0o600);
+    for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+      if (fs.existsSync(sidecar)) {
+        assert.equal(fs.lstatSync(sidecar).mode & 0o777, 0o600, `${sidecar} must be 0o600`);
+      }
+    }
+
+    // Inspect raw SQLite documents: no plaintext secrets, envelope fields remain readable
+    const inspect = new Database(dbPath, { readonly: true });
+    try {
+      const rows = inspect.prepare('SELECT id, document FROM work_items').all() as Array<{ id: string; document: string }>;
+      assert.equal(rows.length, 2);
+      for (const row of rows) {
+        assert.doesNotMatch(row.document, /TOP_SECRET_/);
+        const parsed = JSON.parse(row.document);
+        assert.equal(typeof parsed.__encryptedPayload, 'string');
+        assert.equal(parsed.username, username);
+        assert.equal(parsed.input, undefined);
+        assert.equal(parsed.result, undefined);
+        assert.equal(parsed.output, undefined);
+        assert.equal(parsed.metadata, undefined);
+        assert.equal(parsed.admissionIdentity, undefined);
+      }
+    } finally {
+      inspect.close();
+    }
+
+    // While unlocked, loadQueueState, readActiveQueueItems, readPendingSpeechArtifacts decrypt cleanly,
+    // and completed terminal task omits persisted output stream chunks for encrypted profiles.
+    const unlockedLoaded = loadQueueState()!;
+    const loadedSpeech = unlockedLoaded.items!.find(t => t.id === speechTask.id)!;
+    assert.equal(loadedSpeech.input.text, 'TOP_SECRET_UTTERANCE');
+    assert.equal(loadedSpeech.metadata?.secretNote, 'TOP_SECRET_META');
+    assert.equal(loadedSpeech.__encryptedPayload, undefined);
+    const loadedTerminal = unlockedLoaded.history!.find(t => t.id === terminalTask.id)!;
+    assert.equal(loadedTerminal.result?.reply, 'TOP_SECRET_REPLY');
+    assert.equal(loadedTerminal.output, undefined, 'Terminal encrypted tasks must not persist output stream chunks');
+    assert.deepEqual(readPendingSpeechArtifacts(), new Set(['speech-secret-123']));
+    assert.equal(readActiveQueueItems()[0]?.input.text, 'TOP_SECRET_UTTERANCE');
+
+    // Lock the profile: startup load, active reads, speech artifact scan, and re-persist must NOT crash
+    // and must preserve the raw __encryptedPayload ciphertext unchanged.
+    lockProfile(profileDir);
+    const lockedLoaded = loadQueueState()!;
+    const lockedSpeech = lockedLoaded.items!.find(t => t.id === speechTask.id)!;
+    assert.equal(typeof lockedSpeech.__encryptedPayload, 'string');
+    assert.deepEqual(lockedSpeech.input, {});
+    const rawCiphertextBeforePersist = lockedSpeech.__encryptedPayload;
+    assert.equal(readActiveQueueItems().length, 1);
+    assert.deepEqual(readPendingSpeechArtifacts(), new Set());
+
+    const lockedManager = new UnifiedQueueManager();
+    lockedManager.importState(lockedLoaded);
+    // Locked tasks must not be claimed while encrypted payload cannot be decrypted
+    assert.equal(lockedManager.getNextExecutable(), null);
+    assert.equal(lockedManager.claim(speechTask.id), null);
+    persistQueueState(lockedManager.exportState());
+
+    const verifyRaw = new Database(dbPath, { readonly: true });
+    try {
+      const row = verifyRaw.prepare('SELECT document FROM work_items WHERE id=?').get(speechTask.id) as { document: string };
+      assert.equal(JSON.parse(row.document).__encryptedPayload, rawCiphertextBeforePersist);
+    } finally {
+      verifyRaw.close();
+    }
+
+    // Once unlocked, UnifiedQueueManager lazily decrypts the retained task in-place without reloading from disk.
+    assert.equal(unlockProfile(profileDir, 'synthetic-queue-password'), true);
+    const hydrated = lockedManager.getTask(speechTask.id)!;
+    assert.equal(hydrated.__encryptedPayload, undefined);
+    assert.equal(hydrated.input.text, 'TOP_SECRET_UTTERANCE');
+    assert.equal(hydrated.metadata?.secretNote, 'TOP_SECRET_META');
+    assert.equal(lockedManager.getNextExecutable()?.id, speechTask.id);
+  } finally {
+    lockProfile(profileDir);
+    systemPaths.usersDb = prevUsersDb;
+    clearQueueState();
+  }
+});

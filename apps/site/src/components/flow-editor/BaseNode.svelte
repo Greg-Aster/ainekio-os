@@ -64,12 +64,13 @@
   const schema = $derived(data.schema)
   const presentation = $derived(schema?.presentation)
   const properties = $derived(data.properties ?? {})
-  const graphNoteStyle = $derived(
-    schema?.id === 'graph_note'
-      ? NOTE_STYLE_COLORS[String(properties.style ?? 'info') as keyof typeof NOTE_STYLE_COLORS]
-        ?? NOTE_STYLE_COLORS.info
-      : null,
-  )
+  const graphNoteStyle = $derived.by(() => {
+    if (schema?.id !== 'graph_note') return null
+    const styleKey = String(properties.style ?? 'info')
+    return Object.hasOwn(NOTE_STYLE_COLORS, styleKey)
+      ? NOTE_STYLE_COLORS[styleKey as keyof typeof NOTE_STYLE_COLORS]
+      : NOTE_STYLE_COLORS.info
+  })
   const isGroupFrame = $derived(schema?.id === 'graph_note' && properties.frame === true)
   const nodeColor = $derived(graphNoteStyle?.color ?? schema?.color ?? '#94a3b8')
   const nodeBackground = $derived(graphNoteStyle?.bgColor ?? schema?.bgColor ?? '#475569')

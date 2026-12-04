@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { randomUUID } from 'node:crypto';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-visual-read-'));
@@ -19,7 +19,7 @@ const { dispatchEnvironmentVisualReads, recordEnvironmentVisualReadResult, relea
   recordEnvironmentObservation, reconcileEnvironmentDepthDemands, getActiveEnvironmentDepthConsumer,
   prepareEnvironmentCommand, enqueueConnectedEnvironmentStops, dispatchEnvironmentActions, recordEnvironmentActionResult } = await import('./store.js');
 const { environmentImageInputNode } = await import('../nodes/environment/image-input.node.js');
-const { nodeRegistry, nodeExecutors, nodeSchemas, extractSchema } = await import('../nodes/index.js');
+const { defineNode, nodeRegistry, nodeExecutors, nodeSchemas, extractSchema } = await import('../nodes/index.js');
 const { runDurableGraph, withGraphWork } = await import('../durable-execution/runtime.js');
 const { ExecutionEngine } = await import('../queue/execution-engine.js');
 new ExecutionEngine({}, manager); // Adapter work must deliver receipts without a recovery sweep.
@@ -31,11 +31,48 @@ const username = 'read-fixture';
 const visual = { id: 'latest-stream', timestamp: '2026-10-11T01:00:00.000Z',
   mimeType: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
   metadata: { robotId: 'selected', gatewayInstance: 'gateway', epoch: 2, counter: 5 } };
+const visualReadFixtureId = 'test_visual_read_dispatch_fixture';
+const visualReadFixtureNode = defineNode({
+  id: visualReadFixtureId,
+  name: 'Test Visual Read Dispatch Fixture',
+  category: 'environment',
+  inputs: [{ name: 'sessionId', type: 'string', optional: true }],
+  outputs: [{ name: 'work', type: 'object', optional: true }],
+  properties: {},
+  description: 'Test-only fixture node that dispatches environment.visual-read work to exercise durable camera reads.',
+  async execute(inputs, context) {
+    const sid = typeof inputs.sessionId === 'string' ? inputs.sessionId.trim() : '';
+    if (!sid) return { work: null };
+    const work = context.graphExecution!.dispatch({
+      kind: 'coordinator_work',
+      payload: {
+        type: 'generic',
+        handler: 'environment.visual-read',
+        resource: `environment-visual-read:${sid}`,
+        source: 'environment',
+        username: context.username,
+        maxAttempts: 1,
+        input: { sessionId: sid },
+      },
+    });
+    return { work: { effectId: work.effectId } };
+  },
+});
+nodeRegistry.set(visualReadFixtureId, visualReadFixtureNode);
+nodeExecutors.set(visualReadFixtureId, visualReadFixtureNode.execute);
+nodeSchemas.set(visualReadFixtureId, extractSchema(visualReadFixtureNode));
+after(() => {
+  nodeRegistry.delete(visualReadFixtureId);
+  nodeExecutors.delete(visualReadFixtureId);
+  nodeSchemas.delete(visualReadFixtureId);
+  eventBus.disconnect();
+  fs.rmSync(root, { recursive: true, force: true });
+});
 const graph = validateSvelteFlowGraph({ name: 'Selected camera read', version: '1.0', format: 'svelte-flow',
   scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 5 },
   nodes: [
     { id: 'session', type: 'inputNode', position: { x: 0, y: 0 }, data: { label: 'Session', nodeType: 'text_input', properties: { inputKey: '', message: sessionId } } },
-    { id: 'read', type: 'environmentNode', position: { x: 1, y: 0 }, data: { label: 'Read', nodeType: 'environment_visual_read', properties: {} } },
+    { id: 'read', type: 'environmentNode', position: { x: 1, y: 0 }, data: { label: 'Read', nodeType: visualReadFixtureId, properties: {} } },
     { id: 'select', type: 'environmentNode', position: { x: 2, y: 0 }, data: { label: 'Select', nodeType: 'environment_image_input', properties: {} } },
   ], edges: [
     { id: 'session-read', source: 'session', sourceHandle: 'text', target: 'read', targetHandle: 'sessionId' },
@@ -395,7 +432,7 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
 
     const nowMs = Date.now();
     const obsIso = new Date(nowMs - 200).toISOString();
-    const expIso = new Date(nowMs + 4_000).toISOString();
+    const expIso = new Date(nowMs + 25_000).toISOString();
     const staleStill = {
       id: 'ainekio-camera-gw1-bot1-2-10750',
       timestamp: new Date(nowMs - 20_000).toISOString(),

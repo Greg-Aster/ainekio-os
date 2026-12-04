@@ -11,6 +11,36 @@ const ALLOWED_ACCESS_ENV_KEYS = new Set([
   'TUNNEL_SERVICE_TOKEN_ID',
   'TUNNEL_SERVICE_TOKEN_SECRET',
 ]);
+const ALLOWED_FORWARDER_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'SSH_AUTH_SOCK',
+  'LANG',
+  'LC_ALL',
+  'TERM',
+  'TMPDIR',
+  'TZ',
+]);
+const SSH_TARGET_PATTERN = /^[a-zA-Z0-9._-]+(?:@[a-zA-Z0-9._:-]+)?$/;
+
+function buildForwarderChildEnv(credentials: Record<string, string>): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (ALLOWED_FORWARDER_ENV_KEYS.has(key) || key.startsWith('XDG_')) {
+      childEnv[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(credentials)) {
+    if (ALLOWED_ACCESS_ENV_KEYS.has(key)) {
+      childEnv[key] = value;
+    }
+  }
+  return childEnv;
+}
 
 export interface RemoteForwarder {
   signal: AbortSignal;
@@ -41,7 +71,14 @@ function validateSshTarget(raw: unknown): string {
   if (!target) {
     throw new Error('Configure the Environment Bridge SSH destination (user@host or SSH host alias)');
   }
-  if (target.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(target)) {
+  const atIndex = target.indexOf('@');
+  const hostPart = atIndex >= 0 ? target.slice(atIndex + 1) : target;
+  if (
+    target.startsWith('-')
+    || !hostPart
+    || hostPart.startsWith('-')
+    || !SSH_TARGET_PATTERN.test(target)
+  ) {
     throw new Error('Invalid Environment Bridge SSH destination');
   }
   return target;
@@ -65,15 +102,25 @@ function validateCloudflareHostname(raw: unknown): string {
 
 function readAccessCredentials(filePath: string): Record<string, string> {
   const lstat = fs.lstatSync(filePath);
-  const stats = lstat.isSymbolicLink() ? fs.statSync(filePath) : lstat;
-  if (!stats.isFile()) {
+  if (lstat.isSymbolicLink()) {
+    throw new Error(`Environment Bridge access env file must not be a symbolic link: ${filePath}`);
+  }
+  if (!lstat.isFile()) {
     throw new Error(`Environment Bridge access env file must be a regular file: ${filePath}`);
   }
-  if (stats.size > MAX_ACCESS_ENV_BYTES) {
+  if (lstat.size > MAX_ACCESS_ENV_BYTES) {
     throw new Error(`Environment Bridge access env file exceeds ${MAX_ACCESS_ENV_BYTES} bytes: ${filePath}`);
   }
+  if (process.platform !== 'win32') {
+    if ((lstat.mode & 0o077) !== 0) {
+      throw new Error(`Environment Bridge access env file must be mode 0600 (no group/other permissions): ${filePath}`);
+    }
+    if (typeof process.getuid === 'function' && lstat.uid !== process.getuid()) {
+      throw new Error(`Environment Bridge access env file must be owned by the current user: ${filePath}`);
+    }
+  }
 
-  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
   const fd = fs.openSync(filePath, openFlags);
   try {
     const fdStats = fs.fstatSync(fd);
@@ -82,6 +129,14 @@ function readAccessCredentials(filePath: string): Record<string, string> {
     }
     if (fdStats.size > MAX_ACCESS_ENV_BYTES) {
       throw new Error(`Environment Bridge access env file exceeds ${MAX_ACCESS_ENV_BYTES} bytes: ${filePath}`);
+    }
+    if (process.platform !== 'win32') {
+      if ((fdStats.mode & 0o077) !== 0) {
+        throw new Error(`Environment Bridge access env file must be mode 0600 (no group/other permissions): ${filePath}`);
+      }
+      if (typeof process.getuid === 'function' && fdStats.uid !== process.getuid()) {
+        throw new Error(`Environment Bridge access env file must be owned by the current user: ${filePath}`);
+      }
     }
 
     const buffer = Buffer.alloc(MAX_ACCESS_ENV_BYTES + 1);
@@ -129,7 +184,13 @@ export function startRemoteForwarder(
   const services = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/services.json'), 'utf8'));
   const service = services.services?.['environment-bridge'] ?? {};
   const endpoint = new URL(adapterUrl);
-  if (endpoint.protocol !== 'ws:' || !['127.0.0.1', 'localhost'].includes(endpoint.hostname) || !endpoint.port) {
+  if (
+    endpoint.protocol !== 'ws:'
+    || endpoint.hostname !== '127.0.0.1'
+    || !endpoint.port
+    || endpoint.username
+    || endpoint.password
+  ) {
     throw new Error('Remote Adapter URL must use ws://127.0.0.1:PORT/environment for remote forwarding');
   }
   const localPort = parsePort(endpoint.port, 'Remote Adapter URL port');
@@ -145,6 +206,10 @@ export function startRemoteForwarder(
     args = [
       '-N', '-T',
       '-o', 'BatchMode=yes',
+      '-o', 'StrictHostKeyChecking=yes',
+      '-o', 'ClearAllForwardings=yes',
+      '-o', 'ForwardAgent=no',
+      '-o', 'PermitLocalCommand=no',
       '-o', 'ExitOnForwardFailure=yes',
       '-o', 'ConnectTimeout=10',
       '-o', 'ServerAliveInterval=15',
@@ -164,7 +229,7 @@ export function startRemoteForwarder(
 
   const useProcessGroup = process.platform !== 'win32';
   const child = spawn(command, args, {
-    env: { ...process.env, ...credentials },
+    env: buildForwarderChildEnv(credentials),
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: useProcessGroup,
   });
@@ -253,7 +318,6 @@ export function startRemoteForwarder(
   const stopChild = () => signalChild('SIGTERM');
   const abort = () => controller.abort();
   signal.addEventListener('abort', abort, { once: true });
-  controller.signal.addEventListener('abort', stopChild, { once: true });
 
   return {
     signal: controller.signal,
@@ -278,7 +342,6 @@ export function startRemoteForwarder(
       } finally {
         clearTimeout(killTimer);
         destroyStreams();
-        controller.signal.removeEventListener('abort', stopChild);
       }
     },
   };

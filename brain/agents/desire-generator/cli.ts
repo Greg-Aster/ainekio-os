@@ -9,7 +9,6 @@
  *
  * Options:
  *   --username <name>  Process specific user
- *   --single-user      Process only the default user
  */
 
 import { initGlobalLogger, audit } from '@metahuman/core';

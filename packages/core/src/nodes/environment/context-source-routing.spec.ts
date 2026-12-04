@@ -56,48 +56,32 @@ test('conversation and task still select Robot Status independently', async () =
   assert.equal(JSON.stringify(context).includes('previous-task'), false)
 })
 
-test('goal review exposes the originating request separately from the selected objective', async () => {
-  const { robotGoalReviewContextNode } = await import('../robot-operator/context-builder.node.js')
-  const execution = { task: { instruction: 'Please rest.', source: 'user', objective: 'Stand up' } }
-  const result = await robotGoalReviewContextNode.execute({
-    instruction: 'Review the supplied execution.', execution, observation,
-  }, {} as never, {})
-  assert.equal(result.valid, true)
-  const envelope = parseContext(result.messages[1].content)
-  assert.deepEqual(envelope.originatingInstruction, { content: 'Please rest.', source: 'user' })
-  assert.deepEqual(envelope.execution, execution)
-  assert.deepEqual(envelope.robotStimulus.capabilities.actions,
-    observation.capabilities.actions)
-})
-
 const completeText = (label: string) => `${label}\n${'Recorded context. '.repeat(900)}\n${label} END: the later result changed the situation.`
 
-for (const owner of ['robotAutonomyControllerContextNode', 'robotGoalReviewContextNode'] as const) {
-  test(`${owner} delivers complete context entries and source metadata`, async () => {
-    const node = (await import('../robot-operator/context-builder.node.js'))[owner]
-    const thought = completeText('Private reflection')
-    const spoken = completeText('Spoken conversation')
-    const instruction = completeText('Supplied instruction')
-    const persona = completeText('Supplied persona')
-    const source = `source-${'x'.repeat(250)}`
-    const timestamp = 1791745046078
-    const result = await node.execute({ instruction, observation, personaText: persona,
-      conversationHistory: [{ role: 'user', content: spoken, timestamp }],
-      innerHistory: [{ role: 'reflection', content: thought, timestamp,
-        meta: { dialogueSource: source, correlationId: source, tags: ['inner-curiosity'] } }],
-    }, {} as never, {})
-    assert.equal(result.messages[0].content, instruction)
-    const envelope = parseContext(result.messages[1].content)
-    assert.equal(envelope.robotOperatorContext.activePersona, persona)
-    const entries = envelope.robotOperatorContext.recentNarrativeContext.entries
-    assert.equal(entries[0].content, spoken)
-    assert.equal(entries[0].timestamp, timestamp)
-    assert.equal(entries[1].content, thought)
-    assert.equal(entries[1].timestamp, timestamp)
-    assert.deepEqual(entries[1].context, { isInnerDialogue: true, originalRole: 'reflection',
-      dialogueSource: source, correlationId: source, tags: ['inner-curiosity'] })
-  })
-}
+test('robotAutonomyControllerContextNode delivers complete context entries and source metadata', async () => {
+  const { robotAutonomyControllerContextNode: node } = await import('../robot-operator/context-builder.node.js')
+  const thought = completeText('Private reflection')
+  const spoken = completeText('Spoken conversation')
+  const instruction = completeText('Supplied instruction')
+  const persona = completeText('Supplied persona')
+  const source = `source-${'x'.repeat(250)}`
+  const timestamp = 1791745046078
+  const result = await node.execute({ instruction, observation, personaText: persona,
+    conversationHistory: [{ role: 'user', content: spoken, timestamp }],
+    innerHistory: [{ role: 'reflection', content: thought, timestamp,
+      meta: { dialogueSource: source, correlationId: source, tags: ['inner-curiosity'] } }],
+  }, {} as never, {})
+  assert.equal(result.messages[0].content, instruction)
+  const envelope = parseContext(result.messages[1].content)
+  assert.equal(envelope.robotOperatorContext.activePersona, persona)
+  const entries = envelope.robotOperatorContext.recentNarrativeContext.entries
+  assert.equal(entries[0].content, spoken)
+  assert.equal(entries[0].timestamp, timestamp)
+  assert.equal(entries[1].content, thought)
+  assert.equal(entries[1].timestamp, timestamp)
+  assert.deepEqual(entries[1].context, { isInnerDialogue: true, originalRole: 'reflection',
+    dialogueSource: source, correlationId: source, tags: ['inner-curiosity'] })
+})
 
 test('Environment context delivers complete selected text to task and conversation consumers', async () => {
   const instruction = completeText('Current instruction')

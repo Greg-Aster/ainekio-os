@@ -206,7 +206,7 @@ export function evaluateLocomotionGoal(goal: EnvironmentLocomotionGoal, measurem
     }
     const bearing = Math.atan2(dy, dx) * 180 / Math.PI
     const reverse = goal.direction === 'back'
-    const headingError = ((bearing - p!.headingDegrees - (reverse ? 180 : 0) + 540) % 360) - 180
+    const headingError = ((((bearing - p!.headingDegrees - (reverse ? 180 : 0)) % 360) + 540) % 360) - 180
     return { reached: remainingMetres <= goal.tolerance, forward: (reverse ? -1 : 1) * Math.cos(headingError * Math.PI / 180) * 100,
       turn: Math.max(-100, Math.min(100, headingError)), progress }
   }
@@ -254,7 +254,9 @@ export function evaluateLocomotionGoal(goal: EnvironmentLocomotionGoal, measurem
     }
   }
   return { reached: goal.kind === 'approach' && satisfied, forward: satisfied ? 0 : Math.sign(error) * 100,
-    turn: typeof t.horizontalOffset === 'number' ? t.horizontalOffset * 100 : 0, progress }
+    turn: typeof t.horizontalOffset === 'number' && Number.isFinite(t.horizontalOffset)
+      ? Math.max(-100, Math.min(100, t.horizontalOffset * 100))
+      : 0, progress }
 }
 
 export type EnvironmentVisionStep =
@@ -300,7 +302,14 @@ export interface InstructionInterpretation {
 export function interpretationBody(observation?: EnvironmentObservation): string {
   const updates = observation?.state?.activeMovementUpdates as Record<string, any> | undefined
   const gateway = observation?.state?.gateway as any
-  const robot = gateway?.robots?.[updates?.robotId]
+  const robots = gateway?.robots && typeof gateway.robots === 'object' && !Array.isArray(gateway.robots)
+    ? gateway.robots as Record<string, any>
+    : undefined
+  const robotId = typeof updates?.robotId === 'string' ? updates.robotId : undefined
+  const robot = robotId && robotId !== '__proto__' && robotId !== 'constructor' && robotId !== 'prototype'
+    && robots && Object.hasOwn(robots, robotId)
+    ? robots[robotId]
+    : undefined
   return JSON.stringify([observation?.sessionId, updates?.gatewayInstance, updates?.robotId,
     updates?.epoch, robot?.body_command_sequence])
 }
@@ -405,8 +414,16 @@ export function observeSinglePerson(state: ActiveTaskState, now: number): void {
   // Re-reading a frame cannot count as more evidence or renew the window.
   if (key === loss.lastFrame) return
   const observedAt = Date.parse(perception.observedAt)
-  const sameSource = loss.lastFrame && JSON.parse(loss.lastFrame).slice(0, 3).join() === JSON.parse(key).slice(0, 3).join()
-  const advance = loss.lastFrame ? (perception.frameCounter - JSON.parse(loss.lastFrame)[3]) >>> 0 : 1
+  const previousTuple = loss.lastFrame
+    ? JSON.parse(loss.lastFrame) as [unknown, unknown, unknown, number]
+    : null
+  const sameSource = Boolean(
+    previousTuple
+    && previousTuple[0] === perception.gatewayInstance
+    && previousTuple[1] === perception.robotId
+    && previousTuple[2] === perception.epoch,
+  )
+  const advance = previousTuple ? (perception.frameCounter - previousTuple[3]) >>> 0 : 1
   if (sameSource && (advance === 0 || advance >= 0x80000000 || observedAt <= loss.lastObservedAt!)) return
   const consecutive = loss.lastObservedAt !== undefined && observedAt > loss.lastObservedAt
     && observedAt <= loss.lastExpiresAt!

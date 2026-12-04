@@ -23,7 +23,7 @@ export interface TrainingCandidateResult {
   artifacts: Record<string, string>
 }
 
-export const TRAINING_TARGETS = ['llama-cpp', 'ollama'] as const
+const TRAINING_TARGETS = ['llama-cpp', 'ollama'] as const
 export type TrainingTarget = typeof TRAINING_TARGETS[number]
 export function isTrainingTarget(value: unknown): value is TrainingTarget {
   return TRAINING_TARGETS.some(target => target === value)
@@ -88,7 +88,7 @@ export interface TrainingDataSettings {
   seed: string
 }
 
-export const DEFAULT_TRAINING_DATA: TrainingDataSettings = {
+const DEFAULT_TRAINING_DATA: TrainingDataSettings = {
   objective: 'human-continuation',
   objectivesByMode: { dual: 'human-continuation', environment: 'assistant-continuation' },
   includePersona: true,
@@ -183,8 +183,17 @@ export function validatePersonalizationSample(value: unknown): asserts value is 
   const metadata = object(row.metadata, 'Training sample metadata')
   const hashes = object(metadata.sourceHashes, 'Training source hashes')
   if (!Array.isArray(metadata.sourceIds) || metadata.sourceIds.length === 0
-      || metadata.sourceIds.some(id => typeof id !== 'string' || typeof hashes[id] !== 'string' || !/^[a-f0-9]{64}$/.test(String(hashes[id])))) {
+      || metadata.sourceIds.some(id => typeof id !== 'string' || !id.trim()
+        || !Object.hasOwn(hashes, id) || typeof hashes[id] !== 'string' || !/^[a-f0-9]{64}$/.test(String(hashes[id])))) {
     throw new Error('Training sample requires source identities and hashes')
+  }
+  if (!Array.isArray(metadata.curatedRecordIds)
+      || metadata.curatedRecordIds.some(id => typeof id !== 'string' || !id.trim())) {
+    throw new Error('Training sample requires valid curatedRecordIds')
+  }
+  if (typeof metadata.sourceType !== 'string' || !metadata.sourceType.trim()
+      || !['dual', 'agent', 'emulation', 'environment'].includes(String(metadata.mode))) {
+    throw new Error('Training sample has invalid sourceType or mode')
   }
   if (typeof metadata.group !== 'string' || !metadata.group.trim()
       || typeof metadata.timestamp !== 'string' || !Number.isFinite(Date.parse(metadata.timestamp))

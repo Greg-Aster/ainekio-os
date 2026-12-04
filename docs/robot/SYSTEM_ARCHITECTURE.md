@@ -192,11 +192,11 @@ flowchart LR
   DESIRE["Desire Agent<br/>Review desires and plans;<br/>call internal Desire Planner"]:::software
   UTILITY["Profile and body-event jobs<br/>Synchronize data or analyze an event"]:::software
   RESULT["Saved result or error"]:::data
-  OP["Active Operator<br/>LLM-assessed Semi/Full autonomy"]:::service
-  WORKFLOWS["Robot workflows<br/>Environment Mode (16-node tool loop),<br/>Autonomy Controller (14-node LLM), Wake-Up &amp; Fast Body Event"]:::software
+  OP["Active Operator<br/>Continuous neural salience governor"]:::service
+  WORKFLOWS["Robot workflows<br/>Environment Mode (17-node tool loop),<br/>Autonomy Controller (11-node Salience Governor), Wake-Up &amp; Fast Body Event"]:::software
   JOB --> MEM & TRAIN & THOUGHT & CURIOSITY & PERSONA & DESIRE & UTILITY
   MEM & TRAIN & THOUGHT & CURIOSITY & PERSONA & DESIRE & UTILITY --> RESULT
-  OP <-->|"LLM-assessed autonomy &amp; status"| WORKFLOWS
+  OP <-->|"Continuous salience governance &amp; status"| WORKFLOWS
   classDef human fill:#263344,stroke:#cbd5e1,color:#f1f5f9
   classDef ui fill:#172d47,stroke:#60a5fa,color:#dbeafe
   classDef software fill:#29233e,stroke:#b39aef,color:#ede9fe
@@ -382,7 +382,7 @@ model does not move durable task state to that server.
 | Operator → Body Control | Dashboard HTTP, default **8791**, independent of Ainekio OS's web UI |
 | Simulator browser → Body Control | Body Control serves the local simulator on **8792** by default. The virtual robot connects through authenticated `/robot` on **8790** |
 | Bridge → Body Control | Authenticated `/environment` on **8790**; gateway accepts loopback peers. Remote SSH/Cloudflare forwarding terminates there |
-| Bridge ↔ Ainekio OS Core | Authenticated `/api/environment-bridge/*`: observation and result POSTs; `/stream` carries outbound work |
+| Bridge ↔ Ainekio OS Core | Loopback-only service-token `/api/environment-bridge/*` (`observation`, `action-result`, `visual-result`, `telemetry`, `diagnostics/audio`, `behavior-settings`, and `/stream` SSE); owner-guarded `/api/environment-bridge/{status,diagnostics/media}` and `/api/executions/:executionId/frames/:frameId` (for `Conversation Image Output`) |
 | Freestyle executor → generator | Configured HTTP endpoint, default `127.0.0.1:8794`; generator calls shared `llama.cpp` or Big Brother over SSH |
 | Gateway ↔ neural gait service | Local HTTP/MuJoCo policy service, default `127.0.0.1:8796` |
 
@@ -487,10 +487,10 @@ changes.
 ### A request to move
 
 1. Human input, non-fast body events (`origin: "body_event"`), and embodied
-   autonomous intentions selected by the LLM-assessed 14-node
+   autonomous intentions selected by the 11-node Salience Governor
    [`robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
-   (`origin: "autonomy"`, applying `[0, 100]` signed `delta`s in `Semi` and
-   highest positive activation in `Full`) all enter the unified 16-node
+   (`origin: "autonomy"`, `usesLLM: false`, integrating `[0, 100]` salience to `100%` in `Semi` and
+   gating `continue` / `stay_available` / `propose_switch` in `Full`) all enter the unified 17-node
    [`environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)
    at `Turn Input` (`environment_event_request`).
 2. Human turns pass through 0.8B `Fast Triage` (`orchestrator_llm` with
@@ -645,9 +645,9 @@ Site and CLI remain interfaces over Core.
 ## State, memory and learning
 
 Core's [audit owner](../../packages/core/src/audit.ts) stores structured activity
-history separately from memories and execution receipts. Audit Viewer, training
-logs and explicit agent diagnostics share its paged reader; agent run statistics
-come from retained Coordinator receipts. The event bus transports audit events
+history separately from memories and execution receipts. Explicit audit
+diagnostics, training logs and agent diagnostics share its paged reader; agent
+run statistics come from retained Coordinator receipts. The event bus transports audit events
 live without storing duplicate audit history. Machine `etc/logging.json` owns
 recording and retention; Maintenance and housekeeping use that policy.
 
@@ -657,21 +657,24 @@ recording and retention; Maintenance and housekeeping use that policy.
 | Adapter action and delivery receipts | [ActionReceipts](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/environment_adapter/action_receipts.py) (`environment-actions.sqlite`) → Bridge/Core admission, evidence ingestion and `episodes.py` | Acknowledgement deletes the delivery copy; `speechAudio` retains raw PCM only while `received` and compacts to byte count and SHA-256 on dispatch/completion. Action history remains until terminal, its observation is recorded, no delivery refers to it, and the existing age policy permits pruning. [Adapter recovery](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/environment_adapter/server.py) invokes that pruning; unresolved outcomes remain recoverable |
 | Freestyle motion and active body evidence | [Recorder](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/recordings.py) (`freestyle-recordings.sqlite`, `freestyle-inference.sqlite`) and gateway `operations.jsonl` → trial review, Motion Library export and `episodes.py` | Only active multi-tick motion commands (`motion_plan`, non-update motion `intent`, setter `calibration`) capture `imu`/`servo_feedback`/`status` telemetry until terminal (`done`, `nak`, `cancelled`, `calibration_status`), disconnect or `stop`/`mode`/`state`; `episodes.py` projects compact recent-episode summaries across these stores without copying them |
 | Coordinator work and terminal results | [Queue manager](../../packages/core/src/queue/unified-queue-manager.ts) / [persister](../../packages/core/src/queue/queue-persister.ts) → executor and [durable receipt ingestion](../../packages/core/src/durable-execution/work-results.ts) | A terminal worker releases execution capacity. A durable result remains until its execution owner has committed the correlated receipt and acknowledges delivery; remaining terminal history follows the existing queue history policy |
-| Goals, checkpoints, effects and evidence references | [Execution store](../../packages/core/src/durable-execution/store.ts), profile `state/sessions/executions.sqlite` → graph resume, [execution context](../../packages/core/src/nodes/utility/execution-context.node.ts), [Desire operational context](../../packages/core/src/agency/operational-context.ts) and `state/robot-status.json` | Pending delivery, unresolved effects and live writers prevent retirement. [Checkpointer](../../packages/core/src/durable-execution/checkpointer.ts) retention removes eligible terminal history and then unreferenced observations/blobs; [recovery](../../packages/core/src/durable-execution/recovery.ts) supplies unfinished-work exclusions. Read-time context projection strips image `dataUrl` bytes, raw `selectedRobot.status` 50 Hz telemetry and nested `feedback.data.observation` duplicates, diffs object arrays (`spatialCuriosity.sectors`) by element, and omits internal loop wakeups from Desire evidence without mutating stored receipts |
+| Goals, checkpoints, effects and evidence references | [Execution store](../../packages/core/src/durable-execution/store.ts), profile `state/sessions/executions.sqlite` → graph resume, [execution context](../../packages/core/src/durable-execution/execution-context-helpers.ts), [Desire operational context](../../packages/core/src/agency/operational-context.ts) and `state/robot-status.json` | Pending delivery, unresolved effects and live writers prevent retirement. [Checkpointer](../../packages/core/src/durable-execution/checkpointer.ts) retention removes eligible terminal history and then unreferenced observations/blobs; [recovery](../../packages/core/src/durable-execution/recovery.ts) supplies unfinished-work exclusions. Read-time context projection strips image `dataUrl` bytes, raw `selectedRobot.status` 50 Hz telemetry and nested `feedback.data.observation` duplicates, diffs object arrays (`spatialCuriosity.sectors`) by element, and omits internal loop wakeups from Desire evidence without mutating stored receipts |
 | Conversation, persona, desires and persistent experience | [Buffer admission](../../packages/core/src/buffer-admission.ts) (`state/conversation-buffer-{conversation,inner,robot}.json`), [memory](../../packages/core/src/memory.ts), [Agency storage](../../packages/core/src/agency/storage.ts) (`state/agency/`) and profile owners → selected context, Desire review and learning | Domain retention is independent of worker completion. Execution cleanup does not erase conversation, desires or learned facts; attribution, deduplication (including `verifiedActionHistory` over the robot buffer and `analyzedInputTokens` pruning of already-reviewed executions in Desire Generator) belong to these owners |
-| Training examples, model artifacts and CAD | Existing Core/Brain training owners (including `environment_training_output` decision banks), Freestyle dataset/deployment owners and Ainekio hardware owners → evaluation, serving, rollback or manufacturing | A completed training job does not make its dataset, active weights or rollback artifact an orphan. Verify references and intended retention at that owner before removal |
+| Training examples, model artifacts and CAD | Existing Core/Brain training owners (including [`environment-training-bank.ts`](../../packages/core/src/environment-training-bank.ts) decision banks), Freestyle dataset/deployment owners and Ainekio hardware owners → evaluation, serving, rollback or manufacturing | A completed training job does not make its dataset, active weights or rollback artifact an orphan. Verify references and intended retention at that owner before removal |
 
 Missing release behavior must be repaired at its producing owner and verified
 through normal consumption rather than compensated for with a separate cleanup
 sweep.
 
 Autonomy, Desire, reflection and sleep initiate work through the Coordinator and
-graph owners. Active Operator assesses which operations to request through the
-14-node LLM-assessed `robot-autonomy-controller-mode.json`, Desire owns
+graph owners. Active Operator currently executes the transitional 11-node CPU
+Salience Governor `robot-autonomy-controller-mode.json` (`usesLLM: false`,
+`salience_gru_v2`) while evolving toward the full Continuous Subconscious Neural
+Governor specified in the [Robot Bible](ROBOT_BIBLE.md#mandatory-agent-brief) and
+[autonomy overhaul plan](../investigations/salience-governor-overhaul-scratchpad.md); Desire owns
 reviewed multi-step plans, and Active Task executes body programs. Dynamic
 `Qwen3.5-9B` Persona LoRA routing (`persona` / `autonomy`), Inner Dialogue
 continuity, and context reuse across Active Operator and Environment Mode follow
-the [assessment context contract](COMPANION_BEHAVIOR.md#active-operator-execution-contract)
+the [Active Operator and Subconscious Governor contract](COMPANION_BEHAVIOR.md#active-operator-and-subconscious-governor-contract)
 and [Full Auto contract](COMPANION_BEHAVIOR.md#full-auto-continuity--owner-contract).
 [Models and learning](MODELS_AND_LEARNING.md) owns the learning and activation
 contracts.
@@ -683,17 +686,15 @@ motion execution; Ainekio OS owns cognition and durable objectives. Model-backed
 behavior selection remains with the relevant models, while transport and UI
 layers report observations and outcomes.
 
-One Environment Bridge owns the gateway connection. With **Follow the same robot
-across saved hosts** enabled, it watches the configured local host and saved SSH
-or Cloudflare route concurrently while maintaining a single Body Control action
-stream. An authenticated host remains usable without a physical robot (including
-for host computer speech). A host advertising the selected robot takes precedence
-over a host without one; when that body moves hosts, the bridge reconnects to the
-new host. Selecting an explicit robot identity persists across restarts; without
-one, automatic mode follows the first available body for that process lifetime
-and never switches to a different robot when unavailable. Manual mode connects
-only to the explicitly selected host (manual Local closes the remote forwarder).
-WireGuard remains an OS-managed interface.
+One Environment Bridge owns the gateway connection. With **Follow active Body
+Control across saved hosts** enabled, it watches the configured local host and
+saved SSH or Cloudflare route concurrently while maintaining a single Body
+Control action stream. An authenticated host remains usable without a physical
+robot (including for host computer speech). A host advertising an active robot
+takes precedence over a host without one, and the bridge follows whichever
+active robot Body Control reports. Manual mode connects only to the explicitly
+selected host (manual Local closes the remote forwarder). WireGuard remains an
+OS-managed interface.
 
 Authenticated Body Control availability, physical robot availability, and Core
 stream readiness are reported separately. Agent Monitor exposes Environment

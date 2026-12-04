@@ -337,9 +337,7 @@ Consider:
             if (!result.success || !result.result || typeof result.result !== 'object') return [];
             const response = (result.result as Record<string, unknown>).response;
             if (typeof response !== 'string' || !response) return [];
-            // Truncate to first 1500 chars to avoid bloating the prompt
-            const truncated = response.length > 1500 ? response.slice(0, 1500) + '...' : response;
-            return [`### Step ${i + 1} Results\n${truncated}`];
+            return [`### Step ${i + 1} Results\n${response}`];
           });
 
         if (accomplishments.length > 0) {
@@ -404,11 +402,16 @@ Consider:
     { role: 'user', content: userPrompt },
   ];
 
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
+  signal?.throwIfAborted();
+
   try {
     const response = await callLLM({
       role,
       messages,
       userId,
+      cognitiveMode: typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+      signal,
       options: {
         enableThinking: properties?.enableThinking === true,
         temperature,

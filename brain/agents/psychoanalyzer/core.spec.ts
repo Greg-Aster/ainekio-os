@@ -13,17 +13,34 @@ import {
   executePsychoanalysis,
   selectMemories,
   parsePsychoanalyzerArgs,
+  run,
   type PsychoanalyzerExecutionDependencies,
   type PsychoanalyzerMemory,
   type PsychoanalyzerTarget,
   type PsychoanalyzerConfig,
 } from './core.js'
 
-test('psychoanalyzer accepts only an explicit username option', () => {
+test('C2: psychoanalyzer rejects cross-user override, duplicates, unknown options, and invalid usernames', async () => {
   assert.deepEqual(parsePsychoanalyzerArgs([]), {})
   assert.deepEqual(parsePsychoanalyzerArgs(['--username', 'profile-a']), { username: 'profile-a' })
+  assert.deepEqual(parsePsychoanalyzerArgs(['--username=profile-a'], 'profile-a'), { username: 'profile-a' })
   assert.throws(() => parsePsychoanalyzerArgs(['--username']), /requires a value/)
   assert.throws(() => parsePsychoanalyzerArgs(['--single-user']), /Unknown psychoanalyzer option/)
+  assert.throws(() => parsePsychoanalyzerArgs(['--username=bob'], 'alice'), /conflicts with the triggering user/i)
+  assert.throws(() => parsePsychoanalyzerArgs(['--username=a', '--username=a']), /Duplicate psychoanalyzer option/i)
+  assert.throws(() => parsePsychoanalyzerArgs(['--username=../evil']), /Invalid username format/i)
+
+  const conflictOpt = await run({ username: 'alice', dataDir: '/tmp' }, { options: { username: 'bob' } })
+  assert.equal(conflictOpt.success, false)
+  assert.match(conflictOpt.error || '', /conflicts with the triggering user/i)
+
+  const conflictArg = await run({ username: 'alice', dataDir: '/tmp' }, { args: ['--username', 'bob'] })
+  assert.equal(conflictArg.success, false)
+  assert.match(conflictArg.error || '', /conflicts with the triggering user/i)
+
+  const unknownOpt = await run({ username: 'alice', dataDir: '/tmp' }, { options: { bogus: true } })
+  assert.equal(unknownOpt.success, false)
+  assert.match(unknownOpt.error || '', /Unknown psychoanalyzer option/i)
 })
 
 test('psychoanalyzer retires the duplicate executions.json ledger in favor of canonical state', () => {
@@ -311,7 +328,7 @@ test('persona evidence selection respects canonical speakers and preserves legac
   assert.equal(selected.find(record => record.id === 'user')?.cognitiveMode, 'environment')
   assert.equal(selected.find(record => record.id === 'unknown')?.cognitiveMode, undefined)
   assert.equal(selected.find(record => record.id === 'legacy')?.content, 'I enjoy music.')
-  assert.equal(selected.find(record => record.id === 'legacy')?.role, undefined)
+  assert.equal(selected.find(record => record.id === 'legacy')?.role, 'user')
   assert.equal(selected.find(record => record.id === 'unknown')?.role, undefined)
   settings.memorySelection.userInputOnly = false
   const all = await selectMemories(settings, { username, now: new Date('2026-08-29T12:00:00.000Z') })

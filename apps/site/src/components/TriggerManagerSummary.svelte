@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { openTriggerManagerDashboard } from '../stores/navigation';
+  import { isOwner } from '../stores/security-policy';
   import {
     setTriggerAdmissionPaused,
     triggerManagerConnection,
@@ -14,10 +15,12 @@
   let offsetMs = 0;
   let anchoredServerTime = '';
   let busy = false;
+  let destroyed = false;
 
   $: if ($triggerManagerSnapshot?.serverTime && $triggerManagerSnapshot.serverTime !== anchoredServerTime) {
     anchoredServerTime = $triggerManagerSnapshot.serverTime;
-    offsetMs = Date.parse(anchoredServerTime) - Date.now();
+    const parsedServerTime = Date.parse(anchoredServerTime);
+    offsetMs = Number.isFinite(parsedServerTime) ? parsedServerTime - Date.now() : 0;
   }
   $: nextTriggers = ($triggerManagerSnapshot?.triggers || [])
     .filter(trigger => trigger.enabled && trigger.nextRun)
@@ -27,7 +30,10 @@
 
   function until(timestamp?: string): string {
     if (!timestamp) return 'not scheduled';
-    const remaining = Date.parse(timestamp) - (now + offsetMs);
+    const parsed = Date.parse(timestamp);
+    const current = now + (Number.isFinite(offsetMs) ? offsetMs : 0);
+    if (!Number.isFinite(parsed) || !Number.isFinite(current)) return '—';
+    const remaining = parsed - current;
     if (remaining <= 0) return 'due now';
     if (remaining < 60_000) return `in ${Math.ceil(remaining / 1_000)}s`;
     if (remaining < 3_600_000) return `in ${Math.ceil(remaining / 60_000)}m`;
@@ -35,14 +41,14 @@
   }
 
   async function toggleAdmission() {
-    if (!$triggerManagerSnapshot || busy) return;
+    if (!$triggerManagerSnapshot || busy || destroyed) return;
     busy = true;
     try {
       await setTriggerAdmissionPaused(!$triggerManagerSnapshot.admissionPaused);
     } catch (error) {
-      alert((error as Error).message);
+      if (!destroyed) alert((error as Error).message);
     } finally {
-      busy = false;
+      if (!destroyed) busy = false;
     }
   }
 
@@ -50,12 +56,14 @@
     const release = useTriggerManager();
     const clock = setInterval(() => now = Date.now(), 1_000);
     return () => {
+      destroyed = true;
       release();
       clearInterval(clock);
     };
   });
 </script>
 
+{#if $isOwner}
 <section class="mb-3 rounded border border-violet-500/30 bg-violet-500/5 p-2 text-xs">
   <div class="flex items-start justify-between gap-2">
     <button class="min-w-0 text-left" on:click={openTriggerManagerDashboard} title="Open the full Trigger Manager dashboard">
@@ -113,3 +121,4 @@
     {/if}
   {/if}
 </section>
+{/if}

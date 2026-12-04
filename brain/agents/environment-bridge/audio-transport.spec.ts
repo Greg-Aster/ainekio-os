@@ -121,6 +121,29 @@ test('rejects audio whose metadata duration does not match the WAV payload', () 
   );
 });
 
+test('rejects control characters and CRLF in header-forwarded audio metadata (L3)', () => {
+  for (const [field, badValue] of [
+    ['sessionId', 'robot-session\r\nX-Injected: 1'],
+    ['utteranceId', 'utterance\n1'],
+    ['robotId', 'robot\x00id'],
+    ['endedAt', '2026-07-17T12:00:00.060Z\r\n'],
+  ] as const) {
+    const encoded = audioMessage();
+    const metadataBytes = encoded.readUInt32LE(8);
+    const metadata = JSON.parse(encoded.toString('utf8', 12, 12 + metadataBytes));
+    metadata[field] = badValue;
+    const replacement = Buffer.from(JSON.stringify(metadata));
+    const header = Buffer.alloc(12);
+    header.write('AIKAUD01', 0, 'ascii');
+    header.writeUInt32LE(replacement.length, 8);
+    const malformed = Buffer.concat([header, replacement, encoded.subarray(12 + metadataBytes)]);
+    assert.throws(
+      () => parseAudioUtteranceMessage(malformed),
+      new RegExp(`Audio utterance ${field} is invalid`),
+    );
+  }
+});
+
 test('transcribeAudioUtterance forwards AbortSignal and stops immediately when aborted', async () => {
   const parsed = parseAudioUtteranceMessage(audioMessage());
 

@@ -47,7 +47,7 @@ function hasEdge(source: string, sourceHandle: string, target: string, targetHan
 test('Environment Mode runs the unified 2-speed native tool loop with visible TTS and single Robot Status writer', () => {
   assert.equal(graph.scheduler?.maxLoopIterations, 0, 'Gate 3 forbidden: environment-mode loop stays unbounded');
   const ttsThinkingOut = graph.nodes.find(node => node.id === 'tts-thinking-out');
-  assert.equal(graph.nodes.length, ttsThinkingOut ? 16 : 15);
+  assert.equal(graph.nodes.length, ttsThinkingOut ? 17 : 16);
 
   const turnInput = graph.nodes.find(node => node.id === 'turn-input')!;
   const history = graph.nodes.find(node => node.id === 'conversation-history')!;
@@ -62,6 +62,7 @@ test('Environment Mode runs the unified 2-speed native tool loop with visible TT
   const ttsOut = graph.nodes.find(node => node.id === 'tts-out')!;
   const toolWait = graph.nodes.find(node => node.id === 'tool-wait')!;
   const deliverReply = graph.nodes.find(node => node.id === 'deliver-reply')!;
+  const imageOut = graph.nodes.find(node => node.id === 'image-out')!;
   const statusOut = graph.nodes.find(node => node.id === 'robot-status-out')!;
 
   assert.equal(turnInput.data.nodeType, 'environment_event_request');
@@ -71,8 +72,10 @@ test('Environment Mode runs the unified 2-speed native tool loop with visible TT
   assert.equal(triage.data.nodeType, 'orchestrator_llm');
   assert.equal(triage.data.properties?.role, 'orchestrator');
   assert.equal(triage.data.properties?.outputContract, 'slim_triage');
+  assert.equal(triage.data.properties?.maxTokens, -1);
   assert.equal(triage.data.properties?.modelId, undefined);
   assert.equal(fastOneShot.data.properties?.role, 'environmentActionSelector');
+  assert.equal(fastOneShot.data.properties?.maxTokens, -1);
   assert.equal(reasoningModel.data.properties?.role, 'persona');
   assert.equal(reasoningModel.data.properties?.enableThinking, false);
   assert.equal(contextBuilder.data.properties?.purpose, 'tool_loop');
@@ -83,12 +86,18 @@ test('Environment Mode runs the unified 2-speed native tool loop with visible TT
   if (ttsThinkingOut) {
     assert.equal(ttsThinkingOut.data.nodeType, 'tts');
     assert.equal(ttsThinkingOut.data.properties?.defaultMode, 'inner');
+    assert.deepEqual(ttsThinkingOut.data.activation, {
+      mode: 'required-inputs',
+      requiredInputs: ['innerDialogue'],
+    });
   }
   assert.equal(toolWait.data.nodeType, 'embodied_tool_wait');
   assert.equal(ttsOut.data.nodeType, 'tts');
   assert.equal(ttsOut.data.properties?.defaultMode, 'conversation');
   assert.equal(deliverReply.data.nodeType, 'workflow_call');
   assert.equal(deliverReply.data.properties?.graph, 'environment-conversation');
+  assert.equal(imageOut.data.nodeType, 'image_output');
+  assert.deepEqual(imageOut.data.activation?.when, [{ nodeId: 'tool-wait', output: 'hasVisualObservation', truthy: true }]);
   assert.equal(statusOut.data.nodeType, 'robot_status_out');
   assert.equal(graph.nodes.filter(n => n.data.nodeType === 'tts').length, ttsThinkingOut ? 2 : 1);
   assert.equal(graph.nodes.filter(n => n.data.nodeType === 'inner_dialogue_buffer').length, 1);
@@ -100,6 +109,9 @@ test('Environment Mode runs the unified 2-speed native tool loop with visible TT
   assert.ok(nodeIds.indexOf('inner-dialogue-saver') < nodeIds.indexOf('tool-wait'));
 
   assert.equal(hasEdge('turn-input', 'message', 'fast-triage', 'message'), true);
+  assert.equal(hasEdge('turn-input', 'memories', 'loop-context-init', 'memories'), true);
+  assert.equal(hasEdge('robot-state', 'batteryVoltage', 'loop-context-init', 'batteryVoltage'), true);
+  assert.equal(hasEdge('robot-state', 'bodyState', 'loop-context-init', 'bodyState'), true);
   assert.equal(hasEdge('fast-triage', 'analysis', 'memory-search', 'orchestratorHints'), true);
   assert.equal(hasEdge('loop-context-init', 'tools', 'reasoning-model', 'tools'), true);
   assert.equal(hasEdge('loop-context-init', 'modelRole', 'reasoning-model', 'role'), true);
@@ -110,6 +122,8 @@ test('Environment Mode runs the unified 2-speed native tool loop with visible TT
   assert.equal(hasEdge('inner-dialogue-out', 'entries', 'inner-dialogue-saver', 'entries'), true);
   if (ttsThinkingOut) {
     assert.equal(hasEdge('inner-dialogue-out', 'passthrough', 'tts-thinking-out', 'innerDialogue'), true);
+    const thinkingEdge = graph.edges.find(edge => edge.source === 'inner-dialogue-out' && edge.target === 'tts-thinking-out');
+    assert.deepEqual(thinkingEdge?.data?.when, { output: 'passthrough', notEquals: '' });
   }
   assert.equal(hasEdge('tool-dispatch', 'speechText', 'tts-out', 'conversation'), true);
   assert.equal(hasEdge('tool-dispatch', 'dispatchState', 'tool-wait', 'dispatchState'), true);
@@ -117,6 +131,7 @@ test('Environment Mode runs the unified 2-speed native tool loop with visible TT
   assert.equal(hasEdge('tool-wait', 'enableThinking', 'reasoning-model', 'enableThinking'), true);
   assert.equal(hasEdge('tool-wait', 'loopState', 'tool-dispatch', 'loopState'), true);
   assert.equal(hasEdge('tool-wait', 'deliveryContext', 'deliver-reply', 'context'), true);
+  assert.equal(hasEdge('tool-wait', 'visualObservation', 'image-out', 'visualObservation'), true);
   assert.equal(hasEdge('tool-wait', 'taskDecision', 'robot-status-out', 'taskDecision'), true);
   assert.deepEqual(memoryRouter.data.activation?.when, [{ nodeId: 'fast-triage', output: 'needsMemory', truthy: true }]);
 
@@ -144,9 +159,10 @@ test('Environment Mode runs the unified 2-speed native tool loop with visible TT
 });
 
 test('ModelRouterNode exposes every consumed setting and Slim Triage / legacy intent parsers validate strictly', () => {
+  const optionalOverrideOnlyKeys = new Set(['topK']);
   const defaults = Object.keys(ModelRouterNode.properties ?? {}).sort();
   const editable = Object.keys(ModelRouterNode.propertySchemas ?? {}).sort();
-  assert.deepEqual(editable, defaults);
+  assert.deepEqual(editable.filter(key => !optionalOverrideOnlyKeys.has(key)), defaults);
   assert.equal(ModelRouterNode.properties?.repeatPenalty, 1.15);
   assert.equal(ModelRouterNode.propertySchemas?.repeatPenalty?.advanced, true);
   for (const key of editable) {

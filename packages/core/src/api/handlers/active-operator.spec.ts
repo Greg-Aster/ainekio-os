@@ -85,7 +85,6 @@ const runnerMock = mock.module('../../agent-process-runner.js', {
 
 const {
   handleActiveOperatorControl,
-  handleGetActiveOperatorStatus,
   handleUpdateActiveOperatorConfig,
   readActiveOperatorStatus,
 } = await import('./active-operator.js');
@@ -128,9 +127,10 @@ after(async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('set-mode and start launch robot-operator when enabled in services.json and not running', async () => {
+test('set-mode launches robot-operator when enabled in services.json and retired actions are rejected', async () => {
   const fullRes = await handleActiveOperatorControl(ownerRequest({ action: 'set-mode', mode: 'full' }));
   assert.equal(fullRes.status, 200);
+  assert.equal(fullRes.headers?.['Cache-Control'], 'no-store');
   assert.equal(loadActiveOperatorConfig().autonomyMode, 'full');
   assert.equal(startCalls.length, 1);
   assert.equal(startCalls[0].agent, 'robot-operator');
@@ -150,10 +150,13 @@ test('set-mode and start launch robot-operator when enabled in services.json and
   assert.equal(startCalls.length, 1);
 
   startCalls.length = 0;
-  const startRes = await handleActiveOperatorControl(ownerRequest({ action: 'start' }));
-  assert.equal(startRes.status, 200);
-  assert.equal(loadActiveOperatorConfig().autonomyMode, 'full');
-  assert.equal(startCalls.length, 1);
+  for (const retiredAction of ['start', 'stop', 'reset']) {
+    const retiredRes = await handleActiveOperatorControl(ownerRequest({ action: retiredAction }));
+    assert.equal(retiredRes.status, 400, `Retired action '${retiredAction}' must be rejected with 400`);
+    assert.equal(retiredRes.headers?.['Cache-Control'], 'no-store');
+  }
+  assert.equal(startCalls.length, 0);
+  assert.equal(loadActiveOperatorConfig().autonomyMode, 'semi');
 });
 
 test('does not start robot-operator when already running, disabled in services.json, or switching to reactive', async () => {
@@ -171,8 +174,7 @@ test('does not start robot-operator when already running, disabled in services.j
   writeServicesConfig(true);
   for (const body of [
     { action: 'set-mode', mode: 'reactive' },
-    { action: 'stop' },
-    { action: 'reset' },
+    { action: 'emergency-stop' },
   ]) {
     const res = await handleActiveOperatorControl(ownerRequest(body));
     assert.equal(res.status, 200);
@@ -201,10 +203,14 @@ test('treats lock-repaired alreadyRunning start result as success and surfaces g
   };
   const failedRes = await handleActiveOperatorControl(ownerRequest({ action: 'set-mode', mode: 'full' }));
   assert.equal(failedRes.status, 500);
-  assert.equal(failedRes.error, 'Agent bootstrap not found');
+  assert.equal(failedRes.error, 'Failed to control active operator');
 });
 
-test('POST /api/active-operator/config also starts robot-operator when activating semi or full', async () => {
+test('POST /api/active-operator/config starts robot-operator, delegates autonomyMode to ModeController, and rejects invalid inputs', async () => {
+  // First ensure mode is reactive so transitioning to semi updates modeUpdatedAt via ModeController.setMode
+  await handleActiveOperatorControl(ownerRequest({ action: 'set-mode', mode: 'reactive' }));
+  startCalls.length = 0;
+  const beforeTransition = Date.now();
   const res = await handleUpdateActiveOperatorConfig({
     path: '/api/active-operator/config',
     method: 'POST',
@@ -212,9 +218,32 @@ test('POST /api/active-operator/config also starts robot-operator when activatin
     user: { userId: 'fixture-owner', username: 'fixture-owner', role: 'owner', isAuthenticated: true },
   });
   assert.equal(res.status, 200);
+  assert.equal(res.headers?.['Cache-Control'], 'no-store');
   assert.equal(startCalls.length, 1);
   assert.equal(startCalls[0].agent, 'robot-operator');
   assert.equal((startCalls[0].options as { source: string }).source, 'api/active-operator/config');
+  const persisted = loadActiveOperatorConfig();
+  assert.equal(persisted.autonomyMode, 'semi');
+  assert.equal(persisted.semiAssessmentMinutes, 2);
+  assert.ok(persisted.modeUpdatedAt && Date.parse(persisted.modeUpdatedAt) >= beforeTransition - 1000);
+
+  // Reject unknown keys, unbounded semiAssessmentMinutes, arrays, and prototype pollution
+  for (const badBody of [
+    { unknownField: true },
+    { semiAssessmentMinutes: 10_081 },
+    { semiAssessmentMinutes: 0 },
+    ['semi'],
+    JSON.parse('{"__proto__":{"polluted":true}}'),
+  ]) {
+    const badRes = await handleUpdateActiveOperatorConfig({
+      path: '/api/active-operator/config',
+      method: 'POST',
+      body: badBody,
+      user: { userId: 'fixture-owner', username: 'fixture-owner', role: 'owner', isAuthenticated: true },
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.headers?.['Cache-Control'], 'no-store');
+  }
 });
 
 test('passive status and non-graph catalog reads do not create or mutate help tickets while active graph execution persists system errors', async () => {
@@ -237,13 +266,9 @@ test('passive status and non-graph catalog reads do not create or mutate help ti
     }),
   );
 
-  const statusRes = await handleGetActiveOperatorStatus({
-    path: '/api/active-operator/status',
-    method: 'GET',
-    user: { userId: username, username, role: 'owner', isAuthenticated: true },
-  });
-  assert.equal(statusRes.status, 200);
-  assert.equal(fs.existsSync(ticketsDir), false, 'GET /api/active-operator/status must not create help-tickets directory');
+  const passiveStatus = await readActiveOperatorStatus(username, true);
+  assert.ok(passiveStatus);
+  assert.equal(fs.existsSync(ticketsDir), false, 'readActiveOperatorStatus must not create help-tickets directory');
 
   const passiveCatalog = await robotAutonomyTaskCatalogNode.execute(
     {},
@@ -281,6 +306,7 @@ test('passive status and non-graph catalog reads do not create or mutate help ti
 });
 
 test('readActiveOperatorStatus caches controller graph properties and terminal assessments while reflecting real file and store changes', async () => {
+  await handleActiveOperatorControl(ownerRequest({ action: 'set-mode', mode: 'full' }));
   const username = 'cached-status-owner';
   const controllerGraphFile = path.join(root, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json');
   fs.writeFileSync(controllerGraphFile, defaultControllerGraph);
@@ -405,6 +431,12 @@ test('readActiveOperatorStatus caches controller graph properties and terminal a
     const afterNewAssessment = await readActiveOperatorStatus(username, true);
     assert.equal(afterNewAssessment.assessments.length, 2);
     assert.equal((afterNewAssessment.operations[0] as { activation: number }).activation, 95);
+
+    // Mode transition to reactive clears active baseline activation without losing assessment history
+    await handleActiveOperatorControl(ownerRequest({ action: 'set-mode', mode: 'reactive' }));
+    const afterReactive = await readActiveOperatorStatus(username, true);
+    assert.equal(afterReactive.assessments.length, 2);
+    assert.equal((afterReactive.operations[0] as { activation: number }).activation, 0);
   } finally {
     readSpy.mock.restore();
     decodeSpy.mock.restore();

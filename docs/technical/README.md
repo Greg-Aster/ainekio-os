@@ -14,6 +14,12 @@
 - Memory, vector index, conversation buffers, and persona: [systems/memory-buffers-persona.md](systems/memory-buffers-persona.md)
 - External perimeter, tunnels, addons, and updater: [systems/perimeter-tunnels-updater.md](systems/perimeter-tunnels-updater.md)
 - Voice pipeline (TTS, STT, and audio): [systems/voice-pipeline.md](systems/voice-pipeline.md)
+- Model routing and LLM backends: [systems/model-routing-backends.md](systems/model-routing-backends.md)
+- Work Coordinator, durable execution, event bus, and agent supervision: [systems/work-coordinator-durable-execution-supervision.md](systems/work-coordinator-durable-execution-supervision.md)
+- Cognitive graph runtime, node executors, and Chat / Flow Editor: [systems/cognitive-graph-runtime-chat-editor.md](systems/cognitive-graph-runtime-chat-editor.md)
+- Training, LoRA, and dataset pipeline: [systems/training-lora-dataset-pipeline.md](systems/training-lora-dataset-pipeline.md)
+- Autonomy, Agency (Desires), and background agents: [systems/autonomy-agency-background-agents.md](systems/autonomy-agency-background-agents.md)
+- Robot / embodied environment bridge and perception: [systems/robot-embodied-environment-bridge-perception.md](systems/robot-embodied-environment-bridge-perception.md)
 - Big Brother diagnostics and terminal delegation: [BIG_BROTHER.md](BIG_BROTHER.md)
 - Robot and embodied companion software map: [../robot/SYSTEM_ARCHITECTURE.md](../robot/SYSTEM_ARCHITECTURE.md)
 

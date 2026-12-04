@@ -57,10 +57,7 @@
       "data": {
         "label": "Apply Persona Facet",
         "nodeType": "mood_persona_switch",
-        "properties": {},
-        "schema": {
-          "isOutputNode": true
-        }
+        "properties": {}
       },
       "width": 250,
       "height": 110

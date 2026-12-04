@@ -1,22 +1,34 @@
 /**
  * Cognitive Graph API Handlers
  *
- * GET/POST/DELETE single cognitive graph operations.
+ * GET/POST single cognitive graph operations (owner-only).
  * Works for both web (Astro) and mobile (nodejs-mobile).
  *
  * Save behavior:
- * - Creates backup before overwriting existing graphs
- * - Saves existing graphs to their original location
+ * - Creates atomic backup before overwriting existing graphs
+ * - Resolves scope consistently between GET and POST (custom overrides builtin unless explicit scope is given)
  * - Saves new user graphs to the custom runtime directory
  * - Backups stored in etc/cognitive-graphs/backups/
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
-import { promises as fs } from 'node:fs';
-import { existsSync } from 'node:fs';
+import {
+  badRequestResponse,
+  errorResponse,
+  forbiddenResponse,
+  notFoundResponse,
+  successResponse,
+  unauthorizedResponse,
+} from '../types.js';
+import { randomBytes } from 'node:crypto';
+import { existsSync, lstatSync, promises as fs, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { systemPaths } from '../../paths.js';
+import { audit } from '../../audit.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { clearGraphCache } from '../../graph-streaming.js';
+import { isProfileLockedError } from '../../profile-sync.js';
+import { storageClient } from '../../storage-client.js';
 import { getNode, materializeNodeProperties } from '../../nodes/index.js';
 import {
   DEFAULT_GRAPH_SCHEDULER,
@@ -26,26 +38,160 @@ import {
 const GRAPHS_DIR = path.join(systemPaths.etc, 'cognitive-graphs');
 const CUSTOM_DIR = path.join(GRAPHS_DIR, 'custom');
 const BACKUPS_DIR = path.join(GRAPHS_DIR, 'backups');
-const NAME_REGEX = /^[a-z0-9_\-]+$/i;
+const NAME_REGEX = /^[a-z0-9_-]+$/i;
+const BACKUP_TIMESTAMP_SUFFIX_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?Z\.json$/;
+
+type ReadGraphScope = 'builtin' | 'custom' | 'backup';
+type WriteGraphScope = 'builtin' | 'custom';
+
+class GraphPathContainmentError extends Error {
+  constructor(message = 'Graph path escapes cognitive graphs directory') {
+    super(message);
+    this.name = 'GraphPathContainmentError';
+  }
+}
+
+function getProfileLockReason(username: string): string | null {
+  const status = storageClient.status(username);
+  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
+    return status.error;
+  }
+  const resolved = storageClient.resolveProfileRoot(username);
+  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
+    return resolved.error;
+  }
+  if (
+    resolved.success
+    && resolved.profileRoot
+    && isProfileEncrypted(resolved.profileRoot)
+    && !isProfileUnlocked(resolved.profileRoot)
+  ) {
+    return 'Profile is locked. Please unlock with your encryption password.';
+  }
+  return null;
+}
+
+function requireOwnerAccess(req: UnifiedRequest): UnifiedResponse | null {
+  if (
+    !req?.user?.isAuthenticated
+    || (req.user.role as string) === 'anonymous'
+    || typeof req.user.username !== 'string'
+    || !req.user.username.trim()
+    || req.user.username.trim() === 'anonymous'
+  ) {
+    return unauthorizedResponse('Authentication required');
+  }
+  if (req.user.role !== 'owner') {
+    return forbiddenResponse('Owner permission required');
+  }
+  const lockReason = getProfileLockReason(req.user.username.trim());
+  if (lockReason) {
+    return errorResponse(lockReason, 423);
+  }
+  return null;
+}
+
+function isPathWithin(target: string, root: string): boolean {
+  const normalizedTarget = path.resolve(target);
+  const normalizedRoot = path.resolve(root);
+  return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(normalizedRoot + path.sep);
+}
+
+function assertContainedDirectory(dirPath: string): string {
+  const realRoot = realpathSync(GRAPHS_DIR);
+  const realDir = realpathSync(dirPath);
+  if (!isPathWithin(realDir, realRoot)) {
+    throw new GraphPathContainmentError();
+  }
+  return realDir;
+}
+
+function assertContainedExistingFile(filePath: string, expectedDir: string): string {
+  const realDir = assertContainedDirectory(expectedDir);
+  const lstat = lstatSync(filePath);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    throw new GraphPathContainmentError();
+  }
+  const realFile = realpathSync(filePath);
+  if (!isPathWithin(realFile, realDir) || path.dirname(realFile) !== realDir) {
+    throw new GraphPathContainmentError();
+  }
+  return realFile;
+}
+
+function assertContainedWriteTarget(filePath: string, expectedDir: string): string {
+  const realDir = assertContainedDirectory(expectedDir);
+  const resolvedTarget = path.resolve(realDir, path.basename(filePath));
+  if (!isPathWithin(resolvedTarget, realDir) || path.dirname(resolvedTarget) !== realDir) {
+    throw new GraphPathContainmentError();
+  }
+  if (existsSync(filePath)) {
+    const lstat = lstatSync(filePath);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw new GraphPathContainmentError();
+    }
+    const realFile = realpathSync(filePath);
+    if (!isPathWithin(realFile, realDir) || path.dirname(realFile) !== realDir) {
+      throw new GraphPathContainmentError();
+    }
+  }
+  return resolvedTarget;
+}
+
+async function ensureGraphsDir(): Promise<void> {
+  await fs.mkdir(GRAPHS_DIR, { recursive: true });
+}
 
 async function ensureCustomDir(): Promise<void> {
-  await fs.mkdir(CUSTOM_DIR, { recursive: true });
+  await ensureGraphsDir();
+  if (!existsSync(CUSTOM_DIR)) {
+    await fs.mkdir(CUSTOM_DIR, { recursive: true, mode: 0o700 });
+    try { await fs.chmod(CUSTOM_DIR, 0o700); } catch {}
+  }
+  assertContainedDirectory(CUSTOM_DIR);
 }
 
 async function ensureBackupsDir(): Promise<void> {
-  await fs.mkdir(BACKUPS_DIR, { recursive: true });
+  await ensureGraphsDir();
+  if (!existsSync(BACKUPS_DIR)) {
+    await fs.mkdir(BACKUPS_DIR, { recursive: true, mode: 0o700 });
+    try { await fs.chmod(BACKUPS_DIR, 0o700); } catch {}
+  }
+  assertContainedDirectory(BACKUPS_DIR);
+}
+
+async function writeFileAtomically(filePath: string, content: string): Promise<void> {
+  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}`;
+  try {
+    await fs.writeFile(tempPath, content, { encoding: 'utf-8', mode: 0o600 });
+    try { await fs.chmod(tempPath, 0o600); } catch {}
+    await fs.rename(tempPath, filePath);
+  } catch (error) {
+    await fs.unlink(tempPath).catch(() => {});
+    throw error;
+  }
+}
+
+function isBackupEntryForGraph(entry: string, graphName: string): boolean {
+  if (!entry.startsWith(graphName)) return false;
+  const remainder = entry.slice(graphName.length);
+  if (remainder.length === 0 || (remainder[0] !== '_' && remainder[0] !== '-')) {
+    return false;
+  }
+  return BACKUP_TIMESTAMP_SUFFIX_RE.test(remainder.slice(1));
 }
 
 /**
- * Check if a backup already exists for this graph
+ * Check if a backup already exists for this exact graph name
  */
 async function backupExists(graphName: string): Promise<boolean> {
   try {
     if (!existsSync(BACKUPS_DIR)) return false;
+    assertContainedDirectory(BACKUPS_DIR);
     const entries = await fs.readdir(BACKUPS_DIR);
-    // Check if any backup starts with this graph name
-    return entries.some(entry => entry.startsWith(`${graphName}_`) && entry.endsWith('.json'));
-  } catch {
+    return entries.some(entry => isBackupEntryForGraph(entry, graphName));
+  } catch (error) {
+    if (error instanceof GraphPathContainmentError) throw error;
     return false;
   }
 }
@@ -54,45 +200,59 @@ async function backupExists(graphName: string): Promise<boolean> {
  * Create a backup of an existing graph before overwriting
  * Only creates ONE backup per graph (the original) - subsequent saves don't create new backups
  */
-async function createBackup(filePath: string, graphName: string): Promise<string | null> {
-  try {
-    if (!(await fileExists(filePath))) {
-      return null;
-    }
-
-    // Only create backup if one doesn't already exist for this graph
-    if (await backupExists(graphName)) {
-      console.log(`[cognitive-graph] Backup already exists for ${graphName}, skipping`);
-      return null;
-    }
-
-    await ensureBackupsDir();
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupName = `${graphName}_${timestamp}.json`;
-    const backupPath = path.join(BACKUPS_DIR, backupName);
-
-    await fs.copyFile(filePath, backupPath);
-    console.log(`[cognitive-graph] Created backup: ${backupName}`);
-    return backupName;
-  } catch (error) {
-    console.error('[cognitive-graph] Backup failed:', error);
+async function createBackup(filePath: string, expectedDir: string, graphName: string): Promise<string | null> {
+  if (!(await fileExists(filePath))) {
     return null;
   }
+  const safeSourcePath = assertContainedExistingFile(filePath, expectedDir);
+
+  // Only create backup if one doesn't already exist for this graph
+  if (await backupExists(graphName)) {
+    console.log(`[cognitive-graph] Backup already exists for ${graphName}, skipping`);
+    return null;
+  }
+
+  await ensureBackupsDir();
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupName = `${graphName}_${timestamp}.json`;
+  const backupPath = assertContainedWriteTarget(path.join(BACKUPS_DIR, backupName), BACKUPS_DIR);
+
+  const existingContent = await fs.readFile(safeSourcePath, 'utf-8');
+  await writeFileAtomically(backupPath, existingContent);
+  console.log(`[cognitive-graph] Created backup: ${backupName}`);
+  return backupName;
 }
 
 async function fileExists(filePath: string): Promise<boolean> {
   try {
-    await fs.access(filePath);
+    await fs.lstat(filePath);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
 }
 
 function sanitizeName(name: string | null | undefined): string | null {
-  if (!name) return null;
+  if (typeof name !== 'string' || !name) return null;
   if (!NAME_REGEX.test(name)) return null;
   return name;
+}
+
+function parseReadScope(scope: string | undefined): { valid: boolean; value?: ReadGraphScope } {
+  if (scope === undefined || scope === '') return { valid: true };
+  if (scope === 'builtin' || scope === 'custom' || scope === 'backup') {
+    return { valid: true, value: scope };
+  }
+  return { valid: false };
+}
+
+function parseWriteScope(scope: unknown): { valid: boolean; value?: WriteGraphScope } {
+  if (scope === undefined || scope === null || scope === '') return { valid: true };
+  if (scope === 'builtin' || scope === 'custom') {
+    return { valid: true, value: scope };
+  }
+  return { valid: false };
 }
 
 function sanitizeNodeProperties(nodeType: string, properties: Record<string, any> | undefined): Record<string, any> {
@@ -108,7 +268,10 @@ function sanitizeGraphForPersistence(graph: any, rawName: string): any {
     graph.nodes.some((node: any) => node?.position || node?.data?.nodeType)
   );
 
-  if (!isSvelteFlow) return graph;
+  if (!isSvelteFlow) {
+    const { last_modified: _ignoredLastModified, ...rest } = graph;
+    return rest;
+  }
 
   return {
     version: graph.version || '1.0',
@@ -126,6 +289,10 @@ function sanitizeGraphForPersistence(graph: any, rawName: string): any {
         position: node.position,
         width: node.width,
         height: node.height,
+        ...(node.parentId !== undefined ? { parentId: node.parentId } : {}),
+        ...(node.extent !== undefined ? { extent: node.extent } : {}),
+        ...(node.expandParent !== undefined ? { expandParent: node.expandParent } : {}),
+        ...(node.zIndex !== undefined ? { zIndex: node.zIndex } : {}),
         data: {
           label,
           nodeType,
@@ -151,27 +318,47 @@ function sanitizeGraphForPersistence(graph: any, rawName: string): any {
 
 async function resolveGraphPath(
   name: string,
-  scope?: string
-): Promise<{ filePath: string; scope: 'builtin' | 'custom' | 'backup' } | null> {
+  scope?: ReadGraphScope,
+): Promise<{ filePath: string; scope: ReadGraphScope } | null> {
+  if (!existsSync(GRAPHS_DIR)) return null;
   const fileName = `${name}.json`;
 
-  // If scope is specified, only look in that location
   if (scope === 'backup') {
+    if (!existsSync(BACKUPS_DIR)) return null;
     const backupPath = path.join(BACKUPS_DIR, fileName);
     if (await fileExists(backupPath)) {
-      return { filePath: backupPath, scope: 'backup' };
+      return { filePath: assertContainedExistingFile(backupPath, BACKUPS_DIR), scope: 'backup' };
     }
     return null;
   }
 
-  // Otherwise, check custom then builtin
-  const customPath = path.join(CUSTOM_DIR, fileName);
-  if (await fileExists(customPath)) {
-    return { filePath: customPath, scope: 'custom' };
+  if (scope === 'custom') {
+    if (!existsSync(CUSTOM_DIR)) return null;
+    const customPath = path.join(CUSTOM_DIR, fileName);
+    if (await fileExists(customPath)) {
+      return { filePath: assertContainedExistingFile(customPath, CUSTOM_DIR), scope: 'custom' };
+    }
+    return null;
+  }
+
+  if (scope === 'builtin') {
+    const builtinPath = path.join(GRAPHS_DIR, fileName);
+    if (await fileExists(builtinPath)) {
+      return { filePath: assertContainedExistingFile(builtinPath, GRAPHS_DIR), scope: 'builtin' };
+    }
+    return null;
+  }
+
+  // Unscoped resolution: custom overrides builtin (matching loadGraphForMode and POST)
+  if (existsSync(CUSTOM_DIR)) {
+    const customPath = path.join(CUSTOM_DIR, fileName);
+    if (await fileExists(customPath)) {
+      return { filePath: assertContainedExistingFile(customPath, CUSTOM_DIR), scope: 'custom' };
+    }
   }
   const builtinPath = path.join(GRAPHS_DIR, fileName);
   if (await fileExists(builtinPath)) {
-    return { filePath: builtinPath, scope: 'builtin' };
+    return { filePath: assertContainedExistingFile(builtinPath, GRAPHS_DIR), scope: 'builtin' };
   }
   return null;
 }
@@ -180,28 +367,40 @@ async function resolveGraphPath(
  * GET /api/cognitive-graph - Get a single cognitive graph by name
  * Query params:
  *   - name: string (required) - Graph name (filename without .json)
- *   - scope: string (optional) - 'backup' to load from backups directory
+ *   - scope: string (optional) - 'builtin' | 'custom' | 'backup'
  */
 export async function handleGetCognitiveGraph(req: UnifiedRequest): Promise<UnifiedResponse> {
+  const denied = requireOwnerAccess(req);
+  if (denied) return denied;
+
   try {
     const rawName = sanitizeName(req.query?.name);
-    const scope = req.query?.scope;
-
     if (!rawName) {
-      return { status: 400, error: 'Missing or invalid graph name' };
+      return badRequestResponse('Missing or invalid graph name');
     }
 
-    const resolved = await resolveGraphPath(rawName, scope);
+    const parsedScope = parseReadScope(req.query?.scope);
+    if (!parsedScope.valid) {
+      return badRequestResponse('Invalid graph scope');
+    }
+
+    const resolved = await resolveGraphPath(rawName, parsedScope.value);
     if (!resolved) {
-      return { status: 404, error: 'Graph not found' };
+      return notFoundResponse('Graph not found');
     }
 
     const raw = await fs.readFile(resolved.filePath, 'utf-8');
     const graph = JSON.parse(raw);
     return successResponse({ name: rawName, scope: resolved.scope, graph });
   } catch (error) {
+    if (error instanceof GraphPathContainmentError) {
+      return forbiddenResponse('Invalid graph path');
+    }
+    if (isProfileLockedError(error)) {
+      return errorResponse((error as Error).message, 423);
+    }
     console.error('[cognitive-graph] GET failed:', error);
-    return { status: 500, error: 'Failed to load graph' };
+    return errorResponse('Failed to load graph', 500);
   }
 }
 
@@ -209,53 +408,83 @@ export async function handleGetCognitiveGraph(req: UnifiedRequest): Promise<Unif
  * POST /api/cognitive-graph - Create/update a cognitive graph
  *
  * Behavior:
- * - If graph exists (built-in or custom), creates backup then overwrites
- * - If new graph, saves to the custom runtime directory
- * - Always creates backup before overwriting existing files
+ * - Respects explicit scope ('custom' | 'builtin') when provided
+ * - When scope is omitted, resolves consistently with GET/loadGraphForMode (custom first, then builtin, else new custom)
+ * - Always creates an atomic backup before overwriting an existing file
+ * - Authors last_modified server-side, clears the runtime graph cache, and emits a security audit event
  */
 export async function handleCreateCognitiveGraph(req: UnifiedRequest): Promise<UnifiedResponse> {
+  const denied = requireOwnerAccess(req);
+  if (denied) return denied;
+
   try {
-    const { body } = req;
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : null;
     const rawName = sanitizeName(body?.name);
     const graph = body?.graph;
 
     if (!rawName || !graph || typeof graph !== 'object' || Array.isArray(graph)) {
-      return { status: 400, error: 'Invalid payload' };
+      return badRequestResponse('Invalid payload');
+    }
+
+    const parsedScope = parseWriteScope(body?.scope);
+    if (!parsedScope.valid) {
+      return badRequestResponse('Invalid graph scope');
     }
 
     const cleanGraph = sanitizeGraphForPersistence(graph, rawName);
     try {
       validateSvelteFlowGraph(cleanGraph);
     } catch (error) {
-      return {
-        status: 400,
-        error: error instanceof Error ? error.message : 'Invalid graph scheduler contract',
-      };
+      return badRequestResponse(
+        error instanceof Error ? error.message : 'Invalid graph scheduler contract',
+      );
     }
 
-    // Determine where to save: check if built-in exists first, then custom
+    await ensureGraphsDir();
     const builtinPath = path.join(GRAPHS_DIR, `${rawName}.json`);
     const customPath = path.join(CUSTOM_DIR, `${rawName}.json`);
 
     let targetPath: string;
-    let scope: 'builtin' | 'custom';
+    let targetDir: string;
+    let scope: WriteGraphScope;
     let backupCreated: string | null = null;
 
-    if (existsSync(builtinPath)) {
-      // Overwriting built-in graph - create backup first
-      backupCreated = await createBackup(builtinPath, rawName);
-      targetPath = builtinPath;
-      scope = 'builtin';
-    } else if (existsSync(customPath)) {
-      // Overwriting custom graph - create backup first
-      backupCreated = await createBackup(customPath, rawName);
-      targetPath = customPath;
+    if (parsedScope.value === 'custom') {
+      await ensureCustomDir();
+      targetDir = CUSTOM_DIR;
       scope = 'custom';
+      if (await fileExists(customPath)) {
+        backupCreated = await createBackup(customPath, CUSTOM_DIR, rawName);
+      }
+      targetPath = assertContainedWriteTarget(customPath, CUSTOM_DIR);
+    } else if (parsedScope.value === 'builtin') {
+      assertContainedDirectory(GRAPHS_DIR);
+      targetDir = GRAPHS_DIR;
+      scope = 'builtin';
+      if (await fileExists(builtinPath)) {
+        backupCreated = await createBackup(builtinPath, GRAPHS_DIR, rawName);
+      }
+      targetPath = assertContainedWriteTarget(builtinPath, GRAPHS_DIR);
+    } else if (existsSync(CUSTOM_DIR) && await fileExists(customPath)) {
+      assertContainedDirectory(CUSTOM_DIR);
+      targetDir = CUSTOM_DIR;
+      scope = 'custom';
+      backupCreated = await createBackup(customPath, CUSTOM_DIR, rawName);
+      targetPath = assertContainedWriteTarget(customPath, CUSTOM_DIR);
+    } else if (await fileExists(builtinPath)) {
+      assertContainedDirectory(GRAPHS_DIR);
+      targetDir = GRAPHS_DIR;
+      scope = 'builtin';
+      backupCreated = await createBackup(builtinPath, GRAPHS_DIR, rawName);
+      targetPath = assertContainedWriteTarget(builtinPath, GRAPHS_DIR);
     } else {
       await ensureCustomDir();
-      targetPath = customPath;
+      targetDir = CUSTOM_DIR;
       scope = 'custom';
+      targetPath = assertContainedWriteTarget(customPath, CUSTOM_DIR);
     }
+
+    assertContainedDirectory(targetDir);
 
     const now = new Date().toISOString();
     const graphPayload = {
@@ -265,11 +494,25 @@ export async function handleCreateCognitiveGraph(req: UnifiedRequest): Promise<U
       description: cleanGraph.description || '',
       cognitiveMode: cleanGraph.cognitiveMode || null,
       scheduler: cleanGraph.scheduler || { ...DEFAULT_GRAPH_SCHEDULER },
-      last_modified: now,
       ...cleanGraph,
+      last_modified: now,
     };
 
-    await fs.writeFile(targetPath, JSON.stringify(graphPayload, null, 2), 'utf-8');
+    await writeFileAtomically(targetPath, JSON.stringify(graphPayload, null, 2));
+    clearGraphCache();
+
+    audit({
+      level: 'info',
+      category: 'security',
+      event: 'cognitive_graph_saved',
+      actor: req.user.username.trim(),
+      details: {
+        name: rawName,
+        scope,
+        backupCreated,
+        updatedAt: now,
+      },
+    });
 
     console.log(`[cognitive-graph] Saved ${rawName} to ${scope} (backup: ${backupCreated || 'none'})`);
 
@@ -281,30 +524,13 @@ export async function handleCreateCognitiveGraph(req: UnifiedRequest): Promise<U
       backupCreated,
     });
   } catch (error) {
+    if (error instanceof GraphPathContainmentError) {
+      return forbiddenResponse('Invalid graph path');
+    }
+    if (isProfileLockedError(error)) {
+      return errorResponse((error as Error).message, 423);
+    }
     console.error('[cognitive-graph] POST failed:', error);
-    return { status: 500, error: 'Failed to save graph' };
-  }
-}
-
-/**
- * DELETE /api/cognitive-graph - Delete a custom cognitive graph
- */
-export async function handleDeleteCognitiveGraph(req: UnifiedRequest): Promise<UnifiedResponse> {
-  try {
-    const rawName = sanitizeName(req.query?.name);
-    if (!rawName) {
-      return { status: 400, error: 'Missing or invalid graph name' };
-    }
-
-    const targetPath = path.join(CUSTOM_DIR, `${rawName}.json`);
-    if (!(await fileExists(targetPath))) {
-      return { status: 404, error: 'Graph not found or not deletable' };
-    }
-
-    await fs.unlink(targetPath);
-    return successResponse({ status: 'deleted', name: rawName });
-  } catch (error) {
-    console.error('[cognitive-graph] DELETE failed:', error);
-    return { status: 500, error: 'Failed to delete graph' };
+    return errorResponse('Failed to save graph', 500);
   }
 }

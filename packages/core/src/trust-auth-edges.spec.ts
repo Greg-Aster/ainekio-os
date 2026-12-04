@@ -13,7 +13,6 @@ const { withUserContext } = await import('./context.js');
 const { getProfilePaths, systemPaths } = await import('./path-builder.js');
 const { createUser, updateUserMetadata } = await import('./users.js');
 const { initializeEncryption, lockProfile, unlockProfile } = await import('./encryption.js');
-const { AuthCheckNode } = await import('./nodes/routing/auth-check.node.js');
 const { PolicyLoaderNode } = await import('./nodes/cognitive/policy-loader.node.js');
 const {
   getDefaultDecisionRules,
@@ -45,93 +44,6 @@ after(() => {
 const ownerUser = createUser('edge-owner', 'owner-password', 'owner');
 const standardUser = createUser('edge-standard', 'standard-password', 'standard');
 const guestUser = createUser('guest', '', 'guest');
-
-test('AuthCheckNode derives strict booleans and real SecurityPolicy roles without elevating unauthenticated/guest/standard users', async () => {
-  // Unauthenticated, empty, anonymous, unauthenticated literal, and spoofed context without ALS
-  for (const ctx of [
-    {},
-    { userId: '' },
-    { userId: 'anonymous' },
-    { userId: 'unauthenticated' },
-    { userId: 'attacker-id', username: 'attacker', role: 'owner' },
-    { userId: standardUser.id, username: standardUser.username, role: 'owner' }, // role mismatch
-    { userId: guestUser.id, username: ownerUser.username }, // id/username mismatch
-  ]) {
-    const out = await AuthCheckNode.execute({}, ctx);
-    assert.strictEqual(out.authenticated, false);
-    assert.strictEqual(out.isAuthenticated, false);
-    assert.strictEqual(out.userId, 'anonymous');
-    assert.strictEqual(out.role, 'anonymous');
-    assert.strictEqual(out.canWriteMemory, false);
-    assert.strictEqual(out.canExecuteSkills, false);
-  }
-
-  // Guest via ALS and verified context: authenticated but cannot write memory or execute skills
-  const guestAls = await withUserContext(
-    { userId: guestUser.id, username: guestUser.username, role: 'guest' },
-    () => AuthCheckNode.execute({}, {}),
-  );
-  assert.strictEqual(guestAls.authenticated, true);
-  assert.strictEqual(guestAls.isAuthenticated, true);
-  assert.strictEqual(guestAls.userId, guestUser.id);
-  assert.strictEqual(guestAls.role, 'guest');
-  assert.strictEqual(guestAls.canWriteMemory, false);
-  assert.strictEqual(guestAls.canExecuteSkills, false);
-
-  const guestFallback = await AuthCheckNode.execute({}, {
-    userId: guestUser.id,
-    username: guestUser.username,
-    role: 'guest',
-  });
-  assert.deepEqual(guestFallback, guestAls);
-
-  // Standard user in dual mode vs emulation mode
-  await withUserContext(
-    { userId: standardUser.id, username: standardUser.username, role: 'standard' },
-    async () => {
-      saveCognitiveMode('dual', standardUser.username);
-      const dualOut = await AuthCheckNode.execute({}, {});
-      assert.strictEqual(dualOut.authenticated, true);
-      assert.strictEqual(dualOut.isAuthenticated, true);
-      assert.strictEqual(dualOut.userId, standardUser.id);
-      assert.strictEqual(dualOut.role, 'standard');
-      assert.strictEqual(dualOut.canWriteMemory, true);
-      assert.strictEqual(dualOut.canExecuteSkills, true);
-
-      saveCognitiveMode('emulation', standardUser.username);
-      const emuOut = await AuthCheckNode.execute({}, {});
-      assert.strictEqual(emuOut.role, 'standard');
-      assert.strictEqual(emuOut.canWriteMemory, true);
-      assert.strictEqual(emuOut.canExecuteSkills, false);
-    },
-  );
-
-  // Verified context fallback without ALS respects standard user's saved emulation mode
-  const stdFallback = await AuthCheckNode.execute({}, {
-    userId: standardUser.id,
-    username: standardUser.username,
-    role: 'standard',
-  });
-  assert.strictEqual(stdFallback.authenticated, true);
-  assert.strictEqual(stdFallback.role, 'standard');
-  assert.strictEqual(stdFallback.canWriteMemory, true);
-  assert.strictEqual(stdFallback.canExecuteSkills, false);
-
-  // Owner in dual mode
-  await withUserContext(
-    { userId: ownerUser.id, username: ownerUser.username, role: 'owner' },
-    async () => {
-      saveCognitiveMode('dual', ownerUser.username);
-      const ownerOut = await AuthCheckNode.execute({}, {});
-      assert.strictEqual(ownerOut.authenticated, true);
-      assert.strictEqual(ownerOut.isAuthenticated, true);
-      assert.strictEqual(ownerOut.userId, ownerUser.id);
-      assert.strictEqual(ownerOut.role, 'owner');
-      assert.strictEqual(ownerOut.canWriteMemory, true);
-      assert.strictEqual(ownerOut.canExecuteSkills, true);
-    },
-  );
-});
 
 test('handleExecuteGraphStream and handleTriggerAgent enforce defense-in-depth auth and role boundaries', async () => {
   const unauthReq = {

@@ -1,12 +1,11 @@
 /**
  * Agency Metrics API Handlers
  *
- * GET agency metrics and desire counts.
+ * Owner-only GET agency metrics and desire counts.
  * Works for both web (Astro) and mobile (nodejs-mobile).
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
 import {
   DESIRE_STATUSES,
   IN_PROGRESS_DESIRE_STATUSES,
@@ -16,24 +15,28 @@ import {
 } from '../../agency/lifecycle-policy.js';
 import type { DesireStatus } from '../../agency/types.js';
 import { listAllDesires, loadMetrics } from '../../agency/storage.js';
+import {
+  agencySuccess,
+  mapAgencyHandlerError,
+  requireOwnerAgencyAccess,
+} from './agency-access.js';
 
 /**
- * GET /api/agency/metrics - Get agency metrics and desire counts
+ * GET /api/agency/metrics - Get agency metrics and desire counts (owner only)
  */
 export async function handleGetAgencyMetrics(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to view metrics',
+    forbiddenMessage: 'Owner role required to view agency metrics.',
+  });
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return {
-      status: 401,
-      error: 'Authentication required to view metrics',
-    };
-  }
+  const username = req.user.username.trim();
 
   try {
     const [metrics, desires] = await Promise.all([
-      loadMetrics(user.username),
-      listAllDesires(user.username),
+      loadMetrics(username),
+      listAllDesires(username),
     ]);
     const counts = Object.fromEntries(
       DESIRE_STATUSES.map(status => [status, 0]),
@@ -42,7 +45,7 @@ export async function handleGetAgencyMetrics(req: UnifiedRequest): Promise<Unifi
       if (desire.status in counts) counts[desire.status] += 1;
     }
 
-    return successResponse({
+    return agencySuccess({
       metrics,
       counts,
       summary: {
@@ -57,10 +60,8 @@ export async function handleGetAgencyMetrics(req: UnifiedRequest): Promise<Unifi
       },
     });
   } catch (error) {
-    console.error('[agency/metrics] GET error:', error);
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
+    return mapAgencyHandlerError(error, 'Failed to load agency metrics', {
+      logPrefix: '[agency/metrics] GET',
+    });
   }
 }

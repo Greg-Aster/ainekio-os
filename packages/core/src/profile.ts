@@ -607,15 +607,6 @@ async function createDefaultConfigs(profileRoot: string, _username: string): Pro
 
   await writeJsonIfMissing(path.join(etcDir, 'sleep.json'), sleep);
 
-  // autonomy.json - Autonomy settings
-  const autonomy = {
-    trustLevel: 'suggest',
-    allowedActions: ['capture_memory', 'create_task', 'reflect'],
-    requireApproval: ['edit_persona', 'delete_data', 'external_api_calls'],
-  };
-
-  await writeJsonIfMissing(path.join(etcDir, 'autonomy.json'), autonomy);
-
   // voice.json - Voice and audio configuration
   // Note: Voice models are system-wide shared resources (not profile-specific)
   const systemVoicesDir = path.join(systemPaths.out, 'voices');
@@ -1036,7 +1027,6 @@ async function createDefaultConfigs(profileRoot: string, _username: string): Pro
     strengthThresholds: {
       initial: 0.15,
       activation: 0.7,
-      reinforcementBoost: 0.08,
       decayRate: 0.03,
     },
     riskPolicy: {
@@ -1282,7 +1272,6 @@ export async function initializeGuestProfile(): Promise<void> {
     const configFilesToCopy = [
       'models.json',
       'training.json',
-      'autonomy.json',
       'trust-coupling.json',
       'sleep.json',
       'voice.json',
@@ -1643,7 +1632,6 @@ export async function copyPersonaToGuest(sourceUsername: string): Promise<void> 
     const configFilesToCopy = [
       'models.json',
       'training.json',
-      'autonomy.json',
       'trust-coupling.json',
       'sleep.json',
       'voice.json',

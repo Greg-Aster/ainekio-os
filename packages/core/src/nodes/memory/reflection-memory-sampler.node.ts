@@ -45,11 +45,6 @@ const AGENT_TYPES = new Set([
   'tool_invocation',
 ])
 
-const TECHNICAL_KEYWORDS = [
-  'agent', 'astro', 'audit', 'codebase', 'development', 'llm', 'metahuman',
-  'model', 'node graph', 'ollama', 'package.json', 'persona', 'typescript',
-]
-
 const STOP_WORDS = new Set([
   'about', 'after', 'again', 'also', 'because', 'been', 'before', 'being',
   'could', 'does', 'from', 'have', 'into', 'just', 'more', 'only', 'other',
@@ -234,9 +229,6 @@ export function selectReflectionMemories(
       const timestamp = new Date(memory.timestamp).getTime()
       const ageDays = Math.max(0, now - timestamp) / 86_400_000
       let weight = Math.exp(-Math.LN2 * ageDays / halfLife)
-      if (TECHNICAL_KEYWORDS.some(keyword => memory.text.toLowerCase().includes(keyword))) {
-        weight *= 0.35
-      }
       if (selectedKeywords.size > 0) {
         const sharedTerms = memory.keywords.filter(keyword => selectedKeywords.has(keyword)).length
         weight *= 1 + Math.min(sharedTerms, 4) * Math.max(0, associationBoost)
@@ -324,7 +316,7 @@ const execute: NodeExecutor = async (_inputs, context, properties) => {
       'associationBoost',
       0,
     )
-    const maxMemoryChars = integerProperty(
+    integerProperty(
       properties?.maxMemoryChars,
       1_200,
       'maxMemoryChars',
@@ -357,10 +349,7 @@ const execute: NodeExecutor = async (_inputs, context, properties) => {
       memoryCount,
       recencyHalfLifeDays,
       associationBoost,
-    ).map(memory => ({
-      ...memory,
-      text: memory.text.slice(0, maxMemoryChars),
-    }))
+    )
 
     const error = memories.length < 2 && scan.failures.length > 0
       ? `${scan.failures.length} episodic memory file(s) failed validation while fewer than 2 usable memories remained`

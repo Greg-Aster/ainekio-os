@@ -1,21 +1,110 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-import { getProfilePaths } from './path-builder.js'
+import { acquireLock } from './locks.js'
 import { systemPaths } from './paths.js'
-import { safeWriteJSON } from './safe-file.js'
+import { storageClient } from './storage-client.js'
 import { parseTrainingDataSettings, type TrainingDataSettings } from './training-schema.js'
 
-function readObject(filePath: string, label: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function copySafeObject(source: Record<string, unknown>, label: string): Record<string, unknown> {
+  const result: Record<string, unknown> = {}
+  for (const key of Object.getOwnPropertyNames(source)) {
+    if (PROTOTYPE_KEYS.has(key)) {
+      throw new Error(`${label} contains disallowed key: ${key}`)
+    }
+    if (Object.hasOwn(source, key)) {
+      result[key] = source[key]
+    }
+  }
+  return result
+}
+
+function mergeSafeObjects(
+  base: Record<string, unknown>,
+  overlay: Record<string, unknown>,
+  label: string,
+): Record<string, unknown> {
+  const merged = copySafeObject(base, label)
+  for (const key of Object.getOwnPropertyNames(overlay)) {
+    if (PROTOTYPE_KEYS.has(key)) {
+      throw new Error(`${label} contains disallowed key: ${key}`)
+    }
+    if (Object.hasOwn(overlay, key)) {
+      merged[key] = overlay[key]
+    }
+  }
+  return merged
+}
+
+function parseObject(raw: string, label: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(raw)
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`${label} must contain a JSON object`)
   }
-  return parsed as Record<string, unknown>
+  return copySafeObject(parsed as Record<string, unknown>, label)
 }
 
-export function profileTrainingConfigPath(username: string): string {
-  return path.join(getProfilePaths(username).etc, 'training.json')
+function readObject(filePath: string, label: string): Record<string, unknown> {
+  return parseObject(fs.readFileSync(filePath, 'utf8'), label)
+}
+
+function isGuestOrAnonymous(username: string): boolean {
+  const normalized = typeof username === 'string' ? username.trim().toLowerCase() : ''
+  return !normalized || normalized === 'guest' || normalized === 'anonymous'
+}
+
+function trainingConfigLockName(username: string): string {
+  return `training-config-${createHash('sha256').update(username).digest('hex')}`
+}
+
+function trainingStorageRequest(username: string) {
+  return {
+    username,
+    category: 'config' as const,
+    subcategory: 'etc',
+    relativePath: 'training.json',
+  }
+}
+
+function readStoredProfileTrainingConfig(username: string): {
+  exists: boolean
+  path?: string
+  data?: Record<string, unknown>
+} {
+  const result = storageClient.readSync({
+    ...trainingStorageRequest(username),
+    encoding: 'utf8',
+  })
+  if (!result.success) {
+    if (result.error?.startsWith('File not found:')) {
+      return { exists: false }
+    }
+    throw new Error(result.error || `Failed to read training configuration for ${username}`)
+  }
+  return {
+    exists: true,
+    path: result.path,
+    data: parseObject(String(result.data), `Training configuration for ${username}`),
+  }
+}
+
+function writeStoredProfileTrainingConfig(username: string, data: Record<string, unknown>): string {
+  if (isGuestOrAnonymous(username)) {
+    throw new Error('Cannot persist training configuration for guest or anonymous profile')
+  }
+  const result = storageClient.writeSync({
+    ...trainingStorageRequest(username),
+    data: JSON.stringify(data, null, 2),
+    encoding: 'utf8',
+    mode: 0o600,
+  })
+  if (!result.success || !result.path) {
+    throw new Error(result.error || `Failed to save training configuration for ${username}`)
+  }
+  return result.path
 }
 
 export function readTrainingConfigSeed(): Record<string, unknown> {
@@ -26,28 +115,25 @@ export function readTrainingConfigSeed(): Record<string, unknown> {
   return readObject(seedPath, 'Training configuration seed')
 }
 
-export function ensureProfileTrainingConfig(username: string): string {
-  const destination = profileTrainingConfigPath(username)
-  if (!fs.existsSync(destination)) {
-    safeWriteJSON(destination, readTrainingConfigSeed())
-  }
-  return destination
-}
-
 /**
  * Read the profile configuration with current system defaults filling fields that
  * predate the current training contract. Profile values remain authoritative.
  */
 export function readProfileTrainingConfig(username: string): Record<string, unknown> {
-  const profilePath = ensureProfileTrainingConfig(username)
-  return {
-    ...readTrainingConfigSeed(),
-    ...readObject(profilePath, `Training configuration for ${username}`),
+  const seed = readTrainingConfigSeed()
+  if (isGuestOrAnonymous(username)) {
+    return seed
   }
+  const stored = readStoredProfileTrainingConfig(username)
+  if (!stored.exists || !stored.data) {
+    return seed
+  }
+  return mergeSafeObjects(seed, stored.data, `Training configuration for ${username}`)
 }
 
 export function readTrainingDataSettings(username: string): TrainingDataSettings {
-  return parseTrainingDataSettings(readProfileTrainingConfig(username).data ?? {})
+  const config = readProfileTrainingConfig(username)
+  return parseTrainingDataSettings(Object.hasOwn(config, 'data') ? config.data : {})
 }
 
 export function updateTrainingDataSettings(username: string, value: unknown): TrainingDataSettings {
@@ -63,9 +149,18 @@ export function updateProfileTrainingConfig(
   username: string,
   updates: Record<string, unknown>,
 ): Record<string, unknown> {
-  const profilePath = ensureProfileTrainingConfig(username)
-  const current = readObject(profilePath, `Training configuration for ${username}`)
-  const updated = { ...current, ...updates }
-  safeWriteJSON(profilePath, updated)
-  return updated
+  if (isGuestOrAnonymous(username)) {
+    throw new Error('Cannot update training configuration for guest or anonymous profile')
+  }
+  const safeUpdates = copySafeObject(updates, 'Training configuration update')
+  const lock = acquireLock(trainingConfigLockName(username), { exitOnSignal: false })
+  try {
+    const stored = readStoredProfileTrainingConfig(username)
+    const current = stored.exists && stored.data ? stored.data : readTrainingConfigSeed()
+    const updated = mergeSafeObjects(current, safeUpdates, `Training configuration for ${username}`)
+    writeStoredProfileTrainingConfig(username, updated)
+    return updated
+  } finally {
+    lock.release()
+  }
 }

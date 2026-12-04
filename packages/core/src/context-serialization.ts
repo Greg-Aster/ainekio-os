@@ -60,6 +60,7 @@ function resolvePointer(root: unknown, pointer: string): { found: boolean; value
 
 export function serializeContext(value: unknown, deduplicateText = false): string {
   const json = JSON.stringify(value);
+  if (json === undefined) return 'null';
   const firstOccurrence = new Map<string, string>();
   function project(item: any, pointer: string, pointerAddressable: boolean): any {
     if (item === null || (typeof item !== 'object' && (!deduplicateText || typeof item !== 'string'))) return item;
@@ -100,22 +101,36 @@ export function serializeContext(value: unknown, deduplicateText = false): strin
 /** Read the lossless context representation, including shared JSON Pointer values. */
 export function parseContext(text: string): any {
   const root = JSON.parse(text);
-  const expand = (value: any, currentPointer: string | null, activePointers: Set<string>): any => {
-    if (!value || typeof value !== 'object') return value;
+  // Memoize expanded acyclic pointer targets so DAG fan-out shares expanded subtrees in O(N) instead of cloning exponentially.
+  const resolvedPointers = new Map<string, any>();
+
+  const expand = (
+    value: any,
+    currentPointer: string | null,
+    activePointers: Set<string>,
+  ): { value: any; hitCycle: boolean } => {
+    if (!value || typeof value !== 'object') return { value, hitCycle: false };
     if (isPointerReference(value)) {
       const pointer = value.$ref;
       if (pointer === currentPointer || activePointers.has(pointer)) {
-        return { $ref: pointer };
+        return { value: { $ref: pointer }, hitCycle: true };
+      }
+      if (resolvedPointers.has(pointer)) {
+        return { value: resolvedPointers.get(pointer), hitCycle: false };
       }
       const resolved = resolvePointer(root, pointer);
       if (!resolved.found) {
-        return { $ref: pointer };
+        return { value: { $ref: pointer }, hitCycle: false };
       }
       const addedCurrent = currentPointer !== null && !activePointers.has(currentPointer);
       if (addedCurrent) activePointers.add(currentPointer);
       activePointers.add(pointer);
       try {
-        return expand(resolved.value, pointer, activePointers);
+        const expanded = expand(resolved.value, pointer, activePointers);
+        if (!expanded.hitCycle) {
+          resolvedPointers.set(pointer, expanded.value);
+        }
+        return expanded;
       } finally {
         activePointers.delete(pointer);
         if (addedCurrent) activePointers.delete(currentPointer);
@@ -124,27 +139,35 @@ export function parseContext(text: string): any {
     if (isEscapedRefWrapper(value)) {
       const inner = value.$escapedRef;
       if (typeof inner === 'string' && inner.startsWith('#/')) {
-        return { $ref: inner };
+        return { value: { $ref: inner }, hitCycle: false };
       }
       if (Array.isArray(inner) && inner.length === 1) {
         const childPointer = currentPointer !== null ? `${currentPointer}/$escapedRef/0` : null;
-        return { $escapedRef: expand(inner[0], childPointer, activePointers) };
+        const expanded = expand(inner[0], childPointer, activePointers);
+        return { value: { $escapedRef: expanded.value }, hitCycle: expanded.hitCycle };
       }
     }
     const addedCurrent = currentPointer !== null && !activePointers.has(currentPointer);
     if (addedCurrent) activePointers.add(currentPointer);
     try {
+      let hitCycle = false;
       if (Array.isArray(value)) {
-        return value.map((child, index) =>
-          expand(child, currentPointer !== null ? `${currentPointer}/${index}` : null, activePointers));
+        const mapped = value.map((child, index) => {
+          const expanded = expand(child, currentPointer !== null ? `${currentPointer}/${index}` : null, activePointers);
+          if (expanded.hitCycle) hitCycle = true;
+          return expanded.value;
+        });
+        return { value: mapped, hitCycle };
       }
-      return Object.fromEntries(Object.entries(value).map(([key, child]) => [
-        key,
-        expand(child, currentPointer !== null ? `${currentPointer}/${escapePointerSegment(key)}` : null, activePointers),
-      ]));
+      const entries = Object.entries(value).map(([key, child]) => {
+        const expanded = expand(child, currentPointer !== null ? `${currentPointer}/${escapePointerSegment(key)}` : null, activePointers);
+        if (expanded.hitCycle) hitCycle = true;
+        return [key, expanded.value] as const;
+      });
+      return { value: Object.fromEntries(entries), hitCycle };
     } finally {
       if (addedCurrent) activePointers.delete(currentPointer);
     }
   };
-  return expand(root, '#', new Set());
+  return expand(root, '#', new Set()).value;
 }

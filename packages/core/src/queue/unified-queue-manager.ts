@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { agentHandlerId } from './agent-work-catalog.js';
 import { assertProfileMemoryAvailable } from '../locks.js';
 import { canonicalJSON } from '../durable-execution/store.js';
+import { decryptLockedTask } from './queue-persister.js';
 import { getTTSQueueState } from '../tts/delivery-queue.js';
 import { discardRobotSpeech } from '../tts/robot-audio.js';
 import {
@@ -22,6 +23,7 @@ import {
   type QueueEvent,
   type QueueEventListener,
   type QueueState,
+  type WorkCognitiveMode,
   type QueuedTask,
   type ResourceLane,
   type ResourceLaneId,
@@ -232,12 +234,60 @@ export class UnifiedQueueManager {
     return this.admit(input, reason);
   }
 
+  private shouldEmitFailureNotice(task: Pick<QueuedTask, 'username'>): boolean {
+    const username = task.username?.trim();
+    return Boolean(username && username !== 'system' && username !== 'anonymous');
+  }
+
+  private hydrateTask(task: QueuedTask): QueuedTask {
+    if (typeof task.__encryptedPayload !== 'string') return task;
+    const decrypted = decryptLockedTask(task);
+    if (!decrypted) return task;
+    const hydrated = protectAdmission(decrypted);
+    this.tasks.set(task.id, hydrated);
+    if (this.committed?.tasks.has(task.id)) {
+      const { input, metadata, durable, admissionIdentity, admittedRuntimeId, ...state } = hydrated;
+      this.committed.tasks.set(task.id, {
+        ...structuredClone(state),
+        input,
+        metadata,
+        durable,
+        admissionIdentity,
+        admittedRuntimeId,
+      });
+    }
+    return hydrated;
+  }
+
+  private pruneIdleResources(now = Date.now()): void {
+    const activeResources = new Set<WorkResource>();
+    for (const task of this.tasks.values()) {
+      if (!TERMINAL_STATES.has(task.state)) activeResources.add(task.resource);
+    }
+    for (const [key, resource] of this.resources) {
+      if (RESOURCE_LANES.includes(key as ResourceLaneId)) continue;
+      if (resource.currentRunning > 0 || activeResources.has(key)) continue;
+      const cooldownMs = resource.config.cooldownMs ?? 0;
+      if (cooldownMs > 0 && resource.lastExecutionAt) {
+        const lastAt = new Date(resource.lastExecutionAt).getTime();
+        if (Number.isFinite(lastAt) && now - lastAt < cooldownMs) continue;
+      }
+      this.resources.delete(key);
+    }
+  }
+
   private admit(input: TaskInput, cancellationReason?: string): QueuedTask {
     if (this.unconfirmedCommit) this.notifyChange();
     input = immutableJSON(input);
     if (!input.username?.trim()) throw new Error('Work item username is required');
     assertProfileMemoryAvailable(input.username);
     if (!input.type) throw new Error('Work item type is required');
+    if (input.notBefore !== undefined && !Number.isFinite(Date.parse(input.notBefore))) {
+      throw new Error(`Invalid work item notBefore timestamp: ${input.notBefore}`);
+    }
+    if (input.deadline !== undefined && !Number.isFinite(Date.parse(input.deadline))) {
+      throw new Error(`Invalid work item deadline timestamp: ${input.deadline}`);
+    }
     const handler = input.handler || DEFAULT_HANDLERS[input.type];
     const admissionIdentity = input.durable ? canonicalJSON({
       ...input, handler, resource: input.resource || TASK_LANE_MAP[input.type],
@@ -257,7 +307,8 @@ export class UnifiedQueueManager {
     }
     if (scope) {
       const existingId = this.idempotency.get(scope);
-      const existing = existingId ? this.tasks.get(existingId) : undefined;
+      const rawExisting = existingId ? this.tasks.get(existingId) : undefined;
+      const existing = rawExisting ? this.hydrateTask(rawExisting) : undefined;
       if (existing && (input.durable || !TERMINAL_STATES.has(existing.state))) {
         if (input.durable && existing.admissionIdentity !== admissionIdentity) {
           throw new Error(`Durable admission conflict: ${input.durable.effectId}`);
@@ -329,7 +380,6 @@ export class UnifiedQueueManager {
       attempt: 0,
       maxAttempts,
       input: input.input,
-      callbackHandler: input.callbackHandler,
       metadata: input.metadata,
     };
 
@@ -372,10 +422,10 @@ export class UnifiedQueueManager {
     return task;
   }
 
-  private supersedePendingDisplay(next: QueuedTask): Omit<QueueEvent, 'timestamp'>[] {
+  private supersedePendingDisplay(next: QueuedTask, candidates?: Iterable<QueuedTask>): Omit<QueueEvent, 'timestamp'>[] {
     if (next.state !== 'queued' || next.type !== 'environment_command' || next.input.type !== 'faceExpression') return [];
     const events: Omit<QueueEvent, 'timestamp'>[] = [];
-    for (const prior of this.tasks.values()) {
+    for (const prior of candidates ?? this.tasks.values()) {
       if (prior.id === next.id) break;
       if (prior.state !== 'queued' || prior.startedAt || prior.bodyLease
         || prior.type !== 'environment_command' || prior.input.type !== 'faceExpression'
@@ -393,25 +443,16 @@ export class UnifiedQueueManager {
     return events;
   }
 
-  enqueueUserMessage(message: string, username: string, options: Partial<TaskInput> = {}): QueuedTask {
-    return this.enqueue({
-      type: 'user_message',
-      handler: options.handler || 'chat.persona',
-      resource: options.resource || 'local-llm',
-      source: options.source || 'user',
-      input: { message, ...options.input },
-      username,
-      priority: 'critical',
-      ...options,
-    });
-  }
-
   private sortTasks(tasks: QueuedTask[]): QueuedTask[] {
     // Stable sort retains durable admission order for equal timestamps. Random
     // work IDs must not place a display release before the expression it clears.
     return tasks.sort((left, right) =>
       PRIORITY_VALUES[left.priority] - PRIORITY_VALUES[right.priority]
       || new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime());
+  }
+
+  private sharesLocalLlmLane(task: Pick<QueuedTask, 'handler' | 'resource'>): boolean {
+    return task.handler === 'graph.resume' && task.resource !== 'local-llm';
   }
 
   private capacityFor(task: QueuedTask): ResourceLane {
@@ -429,6 +470,22 @@ export class UnifiedQueueManager {
   private isResourceAvailable(task: QueuedTask, now = Date.now()): boolean {
     const resource = this.capacityFor(task);
     if (resource.currentRunning >= resource.config.maxConcurrent) return false;
+    if (this.sharesLocalLlmLane(task)) {
+      const llmLane = this.resources.get('local-llm')!;
+      if (llmLane.currentRunning >= llmLane.config.maxConcurrent) return false;
+      if (llmLane.lastExecutionAt && llmLane.config.cooldownMs > 0) {
+        if (now - new Date(llmLane.lastExecutionAt).getTime() < llmLane.config.cooldownMs) return false;
+      }
+    }
+    if (task.handler !== 'chat.persona.stream' && this.laneFor(task.resource, task.type) === 'local-llm') {
+      const yieldsToInteractive = [...this.tasks.values()].some(other =>
+        other.id !== task.id
+        && other.state === 'queued'
+        && other.handler === 'chat.persona.stream'
+        && !other.cancellationRequestedAt
+        && PRIORITY_VALUES[other.priority] < PRIORITY_VALUES[task.priority]);
+      if (yieldsToInteractive) return false;
+    }
     // Initial graph work can still be running when its first feedback arrives.
     // Its attached execution owns the same writer as subsequent resume jobs.
     const executionId = task.handler === 'graph.resume' ? task.durable?.executionId ?? task.input?.executionId : undefined;
@@ -456,6 +513,7 @@ export class UnifiedQueueManager {
       if ((task.state !== 'queued' && task.state !== 'waiting') || !task.deadline || task.bodyLease) continue;
       if (new Date(task.deadline).getTime() <= now) this.expire(task.id);
     }
+    this.pruneIdleResources(now);
   }
 
   getNextExecutable(canHandle?: (task: QueuedTask) => boolean): QueuedTask | null {
@@ -463,8 +521,9 @@ export class UnifiedQueueManager {
     if (this.paused) return null;
     const now = Date.now();
     this.reconcileTimeBounds(now);
-    const candidates = this.sortTasks([...this.tasks.values()].filter(task => {
+    const candidates = this.sortTasks([...this.tasks.values()].map(task => this.hydrateTask(task)).filter(task => {
       if (task.state !== 'queued') return false;
+      if (typeof task.__encryptedPayload === 'string') return false;
       if (!this.recoveryEligible(task)) return false;
       if (task.cancellationRequestedAt) return false;
       if (task.notBefore && new Date(task.notBefore).getTime() > now) return false;
@@ -476,8 +535,10 @@ export class UnifiedQueueManager {
 
   claim(taskId: string, leaseOwner = 'execution-engine'): QueuedTask | null {
     if (this.unconfirmedCommit) this.notifyChange();
-    const task = this.tasks.get(taskId);
+    const rawTask = this.tasks.get(taskId);
+    const task = rawTask ? this.hydrateTask(rawTask) : undefined;
     if (!task || task.state !== 'queued' || task.cancellationRequestedAt || this.paused) return null;
+    if (typeof task.__encryptedPayload === 'string') return null;
     if (!this.recoveryEligible(task)) return null;
     const now = Date.now();
     if (task.notBefore && new Date(task.notBefore).getTime() > now) return null;
@@ -503,6 +564,9 @@ export class UnifiedQueueManager {
       this.bodyOwners.set(ownerKey, task.bodyLease);
     }
     this.capacityFor(task).currentRunning += 1;
+    if (this.sharesLocalLlmLane(task)) {
+      this.resources.get('local-llm')!.currentRunning += 1;
+    }
     this.notifyChange();
     this.emit({
       type: 'task_started',
@@ -529,9 +593,15 @@ export class UnifiedQueueManager {
   }
 
   private releaseCapacity(task: QueuedTask): void {
+    const nowIso = new Date().toISOString();
     const resource = this.capacityFor(task);
     resource.currentRunning = Math.max(0, resource.currentRunning - 1);
-    resource.lastExecutionAt = new Date().toISOString();
+    resource.lastExecutionAt = nowIso;
+    if (this.sharesLocalLlmLane(task)) {
+      const llmLane = this.resources.get('local-llm')!;
+      llmLane.currentRunning = Math.max(0, llmLane.currentRunning - 1);
+      llmLane.lastExecutionAt = nowIso;
+    }
     task.leaseOwner = undefined;
     task.activeGraphExecutionId = undefined;
   }
@@ -554,6 +624,7 @@ export class UnifiedQueueManager {
       const removed = this.tasks.get(removedId);
       if (removed && (!removed.durable || removed.resultDelivered)) this.forgetTask(removed);
     }
+    this.pruneIdleResources();
   }
 
   private forgetTask(task: QueuedTask): void {
@@ -562,6 +633,7 @@ export class UnifiedQueueManager {
     this.tasks.delete(task.id);
     const index = this.terminalOrder.indexOf(task.id);
     if (index >= 0) this.terminalOrder.splice(index, 1);
+    this.pruneIdleResources();
   }
 
   /** Called after the existing execution owner commits the correlated result. */
@@ -590,7 +662,7 @@ export class UnifiedQueueManager {
       task.error = undefined;
     } else if (!success) {
       task.error = this.normalizeError(resultOrError as string | WorkError | undefined, 'execution_failed');
-      task.failureNoticePending = true;
+      if (this.shouldEmitFailureNotice(task)) task.failureNoticePending = true;
     }
     this.addTerminal(task);
     this.notifyChange();
@@ -642,10 +714,9 @@ export class UnifiedQueueManager {
       current.completedAt = new Date().toISOString();
       const exhausted = this.normalizeError(error || 'Maximum attempts exhausted', 'attempts_exhausted');
       current.error = exhausted && { ...exhausted, retryable: false };
-      current.failureNoticePending = true;
+      if (this.shouldEmitFailureNotice(current)) current.failureNoticePending = true;
       this.addTerminal(current);
       this.emit({ type: 'task_failed', taskId: current.id, lane: this.laneFor(current.resource, current.type), details: { error: current.error } });
-      this.notifyChange();
       return false;
     }
 
@@ -658,7 +729,6 @@ export class UnifiedQueueManager {
       lane: this.laneFor(current.resource, current.type),
       details: { attempt: current.attempt, maxAttempts: current.maxAttempts },
     });
-    this.notifyChange();
     return true;
   }
 
@@ -692,7 +762,6 @@ export class UnifiedQueueManager {
     const interruption = this.reconcileInterruptedSpeech(task);
     this.emit({ type: 'task_waiting', taskId, lane: this.laneFor(task.resource, task.type), details: { reason, wakeAt } });
     for (const event of interruption) this.emit(event);
-    this.notifyChange();
     for (const event of interruption) {
       if (event.type === 'task_cancelled' && event.taskId) {
         this.discardUnstartedSpeechArtifact(this.tasks.get(event.taskId));
@@ -759,17 +828,55 @@ export class UnifiedQueueManager {
     }
   }
 
+  private isInnerSpeechTask(task: QueuedTask | undefined): boolean {
+    if (!task) return false;
+    if (task.handler === 'tts.robot-speech') return task.input?.mode === 'inner';
+    return task.type === 'environment_command'
+      && task.input?.type === 'speak'
+      && task.input?.metadata?.speechMode === 'inner';
+  }
+
+  private speechRequestId(task: QueuedTask | undefined): string | undefined {
+    const raw = task?.input?.requestId ?? task?.input?.metadata?.speechRequestId;
+    return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+  }
+
   private applySpeechInterruption(username: string, reason: string, replacement?: QueuedTask): Omit<QueueEvent, 'timestamp'>[] {
     const events: Omit<QueueEvent, 'timestamp'>[] = [];
-    if (
-      replacement
-      && ((replacement.handler === 'tts.robot-speech' && replacement.input?.mode === 'inner')
-        || (replacement.type === 'environment_command'
-          && replacement.input?.type === 'speak'
-          && replacement.input?.metadata?.speechMode === 'inner'))
-    ) {
-      // Dev inner thoughts queue FIFO on robot-speech-render and environment-speech
-      // without aborting in-flight synthesis/playback or dropping queued speech.
+    if (replacement && this.isInnerSpeechTask(replacement)) {
+      // Dev inner thoughts never interrupt outward conversation speech or chop an
+      // actively playing inner utterance mid-sentence, but supersede completely
+      // unstarted stale inner requests on the same session so fast reasoning loops
+      // always speak the latest thought next instead of building an unbounded backlog.
+      const replacementReqId = this.speechRequestId(replacement);
+      const startedReqIds = new Set<string>();
+      for (const task of this.tasks.values()) {
+        if (task.username !== username || task.input?.sessionId !== replacement.input?.sessionId) continue;
+        if (!this.isInnerSpeechTask(task)) continue;
+        const reqId = this.speechRequestId(task);
+        if (!reqId) continue;
+        const playbackOrRenderStarted = Boolean(
+          task.startedAt
+          || task.bodyLease
+          || task.state === 'leased'
+          || task.state === 'waiting'
+          || (task.type === 'environment_command' && task.input?.type === 'speak' && task.state === 'completed'),
+        );
+        if (playbackOrRenderStarted) {
+          startedReqIds.add(reqId);
+        }
+      }
+      for (const prior of this.tasks.values()) {
+        if (prior === replacement || prior.username !== username || TERMINAL_STATES.has(prior.state)) continue;
+        if (!this.isInnerSpeechTask(prior)) continue;
+        if (prior.input?.sessionId !== replacement.input?.sessionId) continue;
+        const priorReqId = this.speechRequestId(prior);
+        if (priorReqId && replacementReqId && priorReqId === replacementReqId) continue;
+        if (prior.state !== 'queued' || prior.startedAt || prior.bodyLease) continue;
+        if (priorReqId && startedReqIds.has(priorReqId)) continue;
+        const event = this.applyCancellation(prior, 'Superseded by newer inner thought');
+        if (event) events.push(event);
+      }
       return events;
     }
     for (const prior of this.tasks.values()) {
@@ -851,7 +958,6 @@ export class UnifiedQueueManager {
     task.error = { code: 'deadline_expired', message: 'Work deadline expired before execution', retryable: false };
     this.addTerminal(task);
     this.emit({ type: 'task_expired', taskId, lane: this.laneFor(task.resource, task.type), details: { deadline: task.deadline } });
-    this.notifyChange();
     this.discardUnstartedSpeechArtifact(task);
     return task;
   }
@@ -868,22 +974,123 @@ export class UnifiedQueueManager {
   }
 
   getOutput(taskId: string): string[] {
-    return [...(this.tasks.get(taskId)?.output || [])];
+    const task = this.tasks.get(taskId);
+    return [...((task ? this.hydrateTask(task) : undefined)?.output || [])];
   }
 
-  hasTaskOfType(type: TaskType, username?: string): boolean {
-    return [...this.tasks.values()].some(task =>
-      !TERMINAL_STATES.has(task.state)
-      && task.type === type
-      && (!username || task.username === username));
+  /**
+   * Claims critical-priority `local-llm` capacity for an interactive HTTP/SSE graph turn
+   * (`persona-chat` / `execute-graph-stream`), queueing ahead of background/autonomy work
+   * if `local-llm` is currently occupied and releasing deterministically when settled.
+   */
+  async acquireInteractiveLease(params: {
+    username: string;
+    sessionId?: string;
+    mode?: string;
+    cognitiveMode?: WorkCognitiveMode;
+    signal?: AbortSignal;
+  }): Promise<{
+    task: QueuedTask;
+    attachExecution: (executionId: string) => () => void;
+    release: (success: boolean, error?: string | WorkError) => void;
+  }> {
+    if (params.signal?.aborted) {
+      throw new DOMException('Interactive request aborted before queue admission', 'AbortError');
+    }
+    const admitted = this.enqueue({
+      type: 'user_message',
+      handler: 'chat.persona.stream',
+      priority: 'critical',
+      source: 'user',
+      resource: 'local-llm',
+      username: params.username?.trim() || 'anonymous',
+      cognitiveMode: params.cognitiveMode,
+      maxAttempts: 1,
+      input: {
+        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+        ...(params.mode ? { mode: params.mode } : {}),
+        usesLLM: true,
+      },
+    });
+
+    let settled = false;
+    const finalize = (success: boolean, error?: string | WorkError) => {
+      if (settled) return;
+      settled = true;
+      const current = this.tasks.get(admitted.id);
+      if (!current || TERMINAL_STATES.has(current.state)) return;
+      if (current.cancellationRequestedAt) {
+        this.acknowledgeCancellation(admitted.id);
+      } else if (current.state === 'leased') {
+        this.complete(admitted.id, success, error);
+      } else {
+        this.cancel(admitted.id, typeof error === 'string' ? error : 'Interactive stream closed');
+      }
+    };
+
+    const immediate = this.claim(admitted.id, 'interactive-stream');
+    if (immediate) {
+      return {
+        task: immediate,
+        attachExecution: executionId => this.attachExecution(immediate.id, executionId),
+        release: finalize,
+      };
+    }
+
+    const leased = await new Promise<QueuedTask>((resolve, reject) => {
+      let done = false;
+      const cleanup = () => {
+        if (done) return;
+        done = true;
+        clearInterval(pollTimer);
+        this.removeEventListener(onEvent);
+        params.signal?.removeEventListener('abort', onAbort);
+      };
+      const tryClaim = () => {
+        if (done) return;
+        const current = this.tasks.get(admitted.id);
+        if (!current || current.state === 'cancelled' || current.state === 'expired' || current.state === 'failed') {
+          cleanup();
+          reject(new DOMException(current?.cancellationReason || 'Interactive request cancelled while queued', 'AbortError'));
+          return;
+        }
+        const claimed = this.claim(admitted.id, 'interactive-stream');
+        if (claimed) {
+          cleanup();
+          resolve(claimed);
+        }
+      };
+      const onEvent: QueueEventListener = () => tryClaim();
+      const onAbort = () => {
+        cleanup();
+        this.cancel(admitted.id, 'Interactive request aborted while queued');
+        reject(new DOMException('Interactive request aborted while queued', 'AbortError'));
+      };
+      this.addEventListener(onEvent);
+      params.signal?.addEventListener('abort', onAbort, { once: true });
+      const pollTimer = setInterval(tryClaim, 50);
+      pollTimer.unref?.();
+      tryClaim();
+    });
+
+    return {
+      task: leased,
+      attachExecution: executionId => this.attachExecution(leased.id, executionId),
+      release: finalize,
+    };
   }
 
   getTask(taskId: string): QueuedTask | null {
-    return this.tasks.get(taskId) || null;
+    const task = this.tasks.get(taskId);
+    return task ? this.hydrateTask(task) : null;
   }
 
   findTask(match: (task: QueuedTask) => boolean): QueuedTask | null {
-    return [...this.tasks.values()].find(match) || null;
+    for (const raw of this.tasks.values()) {
+      const task = this.hydrateTask(raw);
+      if (match(task)) return task;
+    }
+    return null;
   }
 
   attachExecution(taskId: string, executionId: string): () => void {
@@ -895,18 +1102,27 @@ export class UnifiedQueueManager {
     task.activeGraphExecutionId = executionId;
     this.notifyChange();
     return () => {
-      this.changedTaskIds.add(task.id);
-      task.activeGraphExecutionId = undefined;
+      const current = this.tasks.get(taskId);
+      if (!current || current.activeGraphExecutionId !== executionId) return;
+      this.changedTaskIds.add(current.id);
+      current.activeGraphExecutionId = undefined;
       this.notifyChange();
     };
   }
 
   getAllTasks(): QueuedTask[] {
-    return this.sortTasks([...this.tasks.values()].filter(task => !TERMINAL_STATES.has(task.state)));
+    return this.sortTasks(
+      [...this.tasks.values()]
+        .filter(task => !TERMINAL_STATES.has(task.state))
+        .map(task => this.hydrateTask(task)),
+    );
   }
 
   getHistory(): QueuedTask[] {
-    return this.terminalOrder.map(id => this.tasks.get(id)).filter((task): task is QueuedTask => Boolean(task));
+    return this.terminalOrder
+      .map(id => this.tasks.get(id))
+      .filter((task): task is QueuedTask => Boolean(task))
+      .map(task => this.hydrateTask(task));
   }
 
   acknowledgeFailureNotice(taskId: string): void {
@@ -921,13 +1137,11 @@ export class UnifiedQueueManager {
   pause(): void {
     this.paused = true;
     this.emit({ type: 'lane_blocked', details: { reason: 'coordinator_paused' } });
-    this.notifyChange();
   }
 
   resume(): void {
     this.paused = false;
     this.emit({ type: 'lane_unblocked', details: { reason: 'coordinator_resumed' } });
-    this.notifyChange();
   }
 
   isPaused(): boolean {
@@ -987,8 +1201,9 @@ export class UnifiedQueueManager {
     return {
       items,
       history: this.getHistory(),
-      durableReceipts: [...this.tasks.values()].filter(task => task.durable
-        && TERMINAL_STATES.has(task.state) && !terminalSet.has(task.id)),
+      durableReceipts: [...this.tasks.values()]
+        .filter(task => task.durable && TERMINAL_STATES.has(task.state) && !terminalSet.has(task.id))
+        .map(task => this.hydrateTask(task)),
       bodyOwners: Object.fromEntries(this.bodyOwners),
       lastUpdated: new Date().toISOString(),
     };
@@ -1030,6 +1245,17 @@ export class UnifiedQueueManager {
     for (const rawTask of state.items || []) {
       const task = protectAdmission({ ...rawTask });
       task.activeGraphExecutionId = undefined;
+      if (task.handler === 'chat.persona.stream' && !TERMINAL_STATES.has(task.state)) {
+        task.state = 'cancelled';
+        task.startedAt = undefined;
+        task.leaseOwner = undefined;
+        task.cancellationReason = 'Interactive HTTP stream closed across restart';
+        task.completedAt = new Date().toISOString();
+        this.tasks.set(task.id, task);
+        this.changedTaskIds.add(task.id);
+        this.addTerminal(task);
+        continue;
+      }
       if (task.type === 'user_message'
         || task.type === 'desire_execute'
         || task.type === 'desire_review') task.maxAttempts = 1;
@@ -1079,7 +1305,7 @@ export class UnifiedQueueManager {
           task.state = 'failed';
           task.completedAt = new Date().toISOString();
           task.error = { code: 'restart_attempts_exhausted', message: 'Interrupted work exhausted its attempt budget', retryable: false };
-          task.failureNoticePending = true;
+          if (this.shouldEmitFailureNotice(task)) task.failureNoticePending = true;
         } else {
           task.state = 'queued';
           task.error = { code: 'restart_recovery', message: 'Interrupted work was requeued after restart', retryable: true };
@@ -1095,7 +1321,10 @@ export class UnifiedQueueManager {
         task.completedAt = new Date().toISOString();
         task.error = { code: 'outcome_unknown', message: task.error?.message
           ?? task.waitingReason ?? 'Display delivery interrupted; displayed outcome is unknown', retryable: false };
-        task.failureNoticePending = true;
+        if (this.shouldEmitFailureNotice(task)) task.failureNoticePending = true;
+      }
+      if (task.failureNoticePending && !this.shouldEmitFailureNotice(task)) {
+        task.failureNoticePending = false;
       }
       this.tasks.set(task.id, task);
       this.changedTaskIds.add(task.id);
@@ -1114,8 +1343,21 @@ export class UnifiedQueueManager {
       }
     }
     // Recovery uses the same replacement semantics as live admission; old
-    // queued thinking faces must not play back after a reconnect.
-    for (const task of this.tasks.values()) this.supersedePendingDisplay(task);
+    // queued thinking faces must not play back after a reconnect. Process in
+    // chronological createdAt order (breaking ties by admission order), never
+    // priority-sorted export order.
+    const orderedTasks = [...this.tasks.values()]
+      .map((task, index) => ({ task, index, createdMs: Date.parse(task.createdAt) }))
+      .sort((left, right) => {
+        const l = Number.isFinite(left.createdMs) ? left.createdMs : 0;
+        const r = Number.isFinite(right.createdMs) ? right.createdMs : 0;
+        return l - r || left.index - right.index;
+      })
+      .map(entry => entry.task);
+    for (let idx = 0; idx < orderedTasks.length; idx += 1) {
+      this.supersedePendingDisplay(orderedTasks[idx]!, orderedTasks.slice(0, idx));
+    }
+    this.pruneIdleResources();
     this.notifyChange();
     for (const cancelled of discardedDuringImport) {
       this.discardUnstartedSpeechArtifact(cancelled);
@@ -1130,7 +1372,11 @@ export class UnifiedQueueManager {
     this.bodyOwners.clear();
     this.paused = false;
     this.unconfirmedCommit = false;
-    for (const resource of this.resources.values()) {
+    for (const [key, resource] of this.resources) {
+      if (!RESOURCE_LANES.includes(key as ResourceLaneId)) {
+        this.resources.delete(key);
+        continue;
+      }
       resource.currentRunning = 0;
       resource.lastExecutionAt = undefined;
     }

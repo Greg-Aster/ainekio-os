@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { audit } from '../audit.js';
+import { acquireLock } from '../locks.js';
 import { systemPaths } from '../path-builder.js';
 import {
   agentHandlerId,
@@ -71,7 +72,15 @@ export interface TriggerConfigPatch {
 
 type ConfigListener = (value: TriggerConfigRead) => void;
 
-const AGENT_PATCH_FIELDS = new Set([
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const HANDLER_PATTERN = /^(?:agent|workflow|vector|training|generic|custom)(?:\.[a-z0-9-]+)*$/;
+const RESOURCE_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const COORDINATOR_PATH_PATTERN = /^coordinator:[a-z0-9._-]+$/;
+const TRIGGER_CONFIG_LOCK = 'trigger-config';
+const TRIGGER_CONFIG_LOCK_WAIT_MS = 2_000;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+const AGENT_CONFIG_FIELDS = new Set([
   'id',
   'displayName',
   'description',
@@ -101,6 +110,13 @@ const AGENT_PATCH_FIELDS = new Set([
   'comment',
 ]);
 
+// Runtime-ownership and executable-dispatch fields cannot be mutated over HTTP PATCH.
+const IMMUTABLE_PATCH_FIELDS = new Set(['agentPath', 'handler', 'runtimeOwner']);
+
+const AGENT_PATCH_FIELDS = new Set(
+  [...AGENT_CONFIG_FIELDS].filter(field => !IMMUTABLE_PATCH_FIELDS.has(field)),
+);
+
 const CONFIG_FIELDS = new Set([
   '$schema',
   'version',
@@ -123,6 +139,32 @@ const GLOBAL_PATCH_FIELDS = new Set([
   'memoryContentModeOptions',
 ]);
 
+const ALLOWED_CONDITION_FIELDS = new Set(['requiresSleepMode']);
+
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function withTriggerConfigLock<T>(operation: () => T): T {
+  const deadline = Date.now() + TRIGGER_CONFIG_LOCK_WAIT_MS;
+  while (true) {
+    try {
+      const lock = acquireLock(TRIGGER_CONFIG_LOCK, { exitOnSignal: false });
+      try {
+        return operation();
+      } finally {
+        lock.release();
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
+        Atomics.wait(SLEEP_BUFFER, 0, 0, 15);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 function defaultTimezone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 }
@@ -135,6 +177,28 @@ function assertTimezone(value: unknown): string {
     throw new Error(`Invalid timezone: ${value}`);
   }
   return value;
+}
+
+export function isWithinClockWindow(
+  window: { start: string; end: string },
+  timezone: string,
+  now = new Date(),
+): boolean {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone || defaultTimezone(),
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+  const rawHour = Number(parts.find(part => part.type === 'hour')?.value ?? 0);
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = Number(parts.find(part => part.type === 'minute')?.value ?? 0);
+  const current = hour * 60 + minute;
+  const [startHour, startMinute] = window.start.split(':').map(Number);
+  const [endHour, endMinute] = window.end.split(':').map(Number);
+  const start = startHour * 60 + startMinute;
+  const end = endHour * 60 + endMinute;
+  return start > end ? current >= start || current < end : current >= start && current < end;
 }
 
 function assertClock(value: unknown, field: string): string {
@@ -160,10 +224,34 @@ function finiteNumber(value: unknown, field: string, minimum: number, maximum = 
 }
 
 function assertAgentId(agentId: string): string {
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(agentId)) {
+  if (RESERVED_KEYS.has(agentId) || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(agentId)) {
     throw new Error('Agent id must use lowercase kebab-case');
   }
   return agentId;
+}
+
+function assertAgentPath(agentId: string, value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`agents.${agentId}.agentPath must be a non-empty string`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.startsWith('coordinator:')) {
+    if (!COORDINATOR_PATH_PATTERN.test(trimmed)) {
+      throw new Error(`agents.${agentId}.agentPath has an invalid coordinator target`);
+    }
+    return trimmed;
+  }
+  if (path.isAbsolute(trimmed) || trimmed.includes('..') || trimmed.includes('\0') || trimmed.includes('\\')) {
+    throw new Error(`agents.${agentId}.agentPath must stay within brain directory`);
+  }
+  const baseDir = trimmed.startsWith('services/')
+    ? path.resolve(systemPaths.brain)
+    : path.resolve(systemPaths.agents);
+  const resolved = path.resolve(baseDir, trimmed);
+  if (!resolved.startsWith(baseDir + path.sep)) {
+    throw new Error(`agents.${agentId}.agentPath escapes its allowed directory`);
+  }
+  return trimmed;
 }
 
 function normalizeModes(value: unknown, type: TriggerType): AutonomyMode[] {
@@ -180,8 +268,9 @@ function normalizeModes(value: unknown, type: TriggerType): AutonomyMode[] {
 }
 
 function normalizeAgent(agentId: string, raw: Record<string, any>): AgentTriggerConfig {
+  assertAgentId(agentId);
   for (const field of Object.keys(raw)) {
-    if (!AGENT_PATCH_FIELDS.has(field)) throw new Error(`Unknown trigger field: agents.${agentId}.${field}`);
+    if (!AGENT_CONFIG_FIELDS.has(field)) throw new Error(`Unknown trigger field: agents.${agentId}.${field}`);
   }
   if (raw.id !== undefined && raw.id !== agentId) {
     throw new Error(`agents.${agentId}.id must match its catalog key`);
@@ -200,6 +289,35 @@ function normalizeAgent(agentId: string, raw: Record<string, any>): AgentTrigger
   if (raw.runtimeOwner !== undefined && !['trigger-manager', 'robot-operator'].includes(raw.runtimeOwner)) {
     throw new Error(`agents.${agentId}.runtimeOwner is invalid`);
   }
+  if (raw.handler !== undefined) {
+    if (typeof raw.handler !== 'string' || !HANDLER_PATTERN.test(raw.handler.trim())) {
+      throw new Error(`agents.${agentId}.handler is invalid`);
+    }
+  }
+  if (raw.agentPath !== undefined) {
+    assertAgentPath(agentId, raw.agentPath);
+  }
+  if (raw.resource !== undefined) {
+    if (typeof raw.resource !== 'string' || raw.resource.length > 64 || !RESOURCE_PATTERN.test(raw.resource)) {
+      throw new Error(`agents.${agentId}.resource must be a valid lowercase kebab-case resource identifier`);
+    }
+  }
+  if (raw.usesLLM !== undefined && typeof raw.usesLLM !== 'boolean') {
+    throw new Error(`agents.${agentId}.usesLLM must be boolean`);
+  }
+  if (raw.conditions !== undefined) {
+    if (!isPlainObject(raw.conditions)) {
+      throw new Error(`agents.${agentId}.conditions must be an object`);
+    }
+    for (const condKey of Object.keys(raw.conditions)) {
+      if (!ALLOWED_CONDITION_FIELDS.has(condKey)) {
+        throw new Error(`Unknown trigger condition: agents.${agentId}.conditions.${condKey}`);
+      }
+    }
+    if (raw.conditions.requiresSleepMode !== undefined && typeof raw.conditions.requiresSleepMode !== 'boolean') {
+      throw new Error(`agents.${agentId}.conditions.requiresSleepMode must be boolean`);
+    }
+  }
   const priority = raw.priority ?? 'normal';
   if (!['low', 'normal', 'high'].includes(priority)) throw new Error(`agents.${agentId}.priority is invalid`);
   if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') throw new Error(`agents.${agentId}.enabled must be boolean`);
@@ -207,6 +325,9 @@ function normalizeAgent(agentId: string, raw: Record<string, any>): AgentTrigger
   if (raw.inactivityThreshold !== undefined) finiteNumber(raw.inactivityThreshold, `agents.${agentId}.inactivityThreshold`, 1, 31_536_000);
   if (raw.debounce !== undefined) finiteNumber(raw.debounce, `agents.${agentId}.debounce`, 0, 86_400_000);
   if (raw.jitterMs !== undefined) finiteNumber(raw.jitterMs, `agents.${agentId}.jitterMs`, 0, 86_400_000);
+  if (type === 'interval' && raw.jitterMs !== undefined && raw.interval !== undefined && raw.jitterMs >= raw.interval * 1000) {
+    throw new Error(`agents.${agentId}.jitterMs must be less than interval (${raw.interval * 1000}ms)`);
+  }
   if (raw.maxRetries !== undefined) finiteNumber(raw.maxRetries, `agents.${agentId}.maxRetries`, 0, 20);
   if (raw.probability !== undefined) finiteNumber(raw.probability, `agents.${agentId}.probability`, 0, 1);
   if (raw.eventCountThreshold !== undefined) {
@@ -243,7 +364,7 @@ function normalizeAgent(agentId: string, raw: Record<string, any>): AgentTrigger
     enabled: raw.enabled ?? false,
     type,
     lifecycle,
-    handler: typeof raw.handler === 'string' && raw.handler.trim() ? raw.handler : agentHandlerId(agentId),
+    handler: typeof raw.handler === 'string' && raw.handler.trim() ? raw.handler.trim() : agentHandlerId(agentId),
     priority,
     allowedModes: normalizeModes(raw.allowedModes, type),
     startupPolicy,
@@ -251,12 +372,15 @@ function normalizeAgent(agentId: string, raw: Record<string, any>): AgentTrigger
 }
 
 function normalizeConfig(raw: Record<string, any>): TriggerManagerConfig {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('agents.json must contain an object');
+  if (!isPlainObject(raw)) throw new Error('agents.json must contain an object');
   for (const field of Object.keys(raw)) {
     if (!CONFIG_FIELDS.has(field)) throw new Error(`Unknown trigger configuration field: ${field}`);
   }
-  if (!raw.agents || typeof raw.agents !== 'object' || Array.isArray(raw.agents)) throw new Error('agents.json agents must contain an object');
-  const globalRaw = raw.globalSettings && typeof raw.globalSettings === 'object' ? raw.globalSettings : {};
+  if (!isPlainObject(raw.agents)) throw new Error('agents.json agents must contain an object');
+  if (raw.globalSettings !== undefined && !isPlainObject(raw.globalSettings)) {
+    throw new Error('agents.json globalSettings must contain an object');
+  }
+  const globalRaw = isPlainObject(raw.globalSettings) ? raw.globalSettings : {};
   for (const field of Object.keys(globalRaw)) {
     if (!GLOBAL_PATCH_FIELDS.has(field)) throw new Error(`Unknown global trigger setting: ${field}`);
   }
@@ -265,9 +389,7 @@ function normalizeConfig(raw: Record<string, any>): TriggerManagerConfig {
   }
   const memoryContentMode = normalizeMemoryContentMode(globalRaw.memoryContentMode);
   if (globalRaw.memoryContentModeOptions !== undefined) {
-    if (!globalRaw.memoryContentModeOptions
-        || typeof globalRaw.memoryContentModeOptions !== 'object'
-        || Array.isArray(globalRaw.memoryContentModeOptions)) {
+    if (!isPlainObject(globalRaw.memoryContentModeOptions)) {
       throw new Error('globalSettings.memoryContentModeOptions must be an object');
     }
     const modeOptions = globalRaw.memoryContentModeOptions as Record<string, unknown>;
@@ -278,7 +400,7 @@ function normalizeConfig(raw: Record<string, any>): TriggerManagerConfig {
   }
   const timezone = assertTimezone(globalRaw.timezone ?? defaultTimezone());
   if (globalRaw.quietHours !== undefined) {
-    if (!globalRaw.quietHours || typeof globalRaw.quietHours !== 'object') throw new Error('globalSettings.quietHours must be an object');
+    if (!isPlainObject(globalRaw.quietHours)) throw new Error('globalSettings.quietHours must be an object');
     for (const field of Object.keys(globalRaw.quietHours)) {
       if (!['enabled', 'start', 'end'].includes(field)) throw new Error(`Unknown quiet-hours setting: ${field}`);
     }
@@ -288,8 +410,8 @@ function normalizeConfig(raw: Record<string, any>): TriggerManagerConfig {
   }
   const agents = Object.fromEntries(
     Object.entries(raw.agents).map(([agentId, agent]) => {
-      if (!agent || typeof agent !== 'object' || Array.isArray(agent)) throw new Error(`agents.${agentId} must be an object`);
-      return [agentId, normalizeAgent(agentId, agent as Record<string, any>)];
+      if (!isPlainObject(agent)) throw new Error(`agents.${agentId} must be an object`);
+      return [agentId, normalizeAgent(agentId, agent)];
     }),
   );
   return {
@@ -307,19 +429,32 @@ function normalizeConfig(raw: Record<string, any>): TriggerManagerConfig {
 }
 
 function validatePatch(patch: TriggerConfigPatch): void {
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('Trigger configuration patch must be an object');
+  if (!isPlainObject(patch)) throw new Error('Trigger configuration patch must be an object');
   for (const field of Object.keys(patch)) {
     if (field !== 'globalSettings' && field !== 'agents') {
       throw new Error(`Unknown trigger configuration field: ${field}`);
     }
   }
-  for (const field of Object.keys(patch.globalSettings || {})) {
-    if (!GLOBAL_PATCH_FIELDS.has(field)) throw new Error(`Unknown global trigger setting: ${field}`);
+  if (patch.globalSettings !== undefined) {
+    if (!isPlainObject(patch.globalSettings)) throw new Error('globalSettings must be an object');
+    for (const field of Object.keys(patch.globalSettings)) {
+      if (!GLOBAL_PATCH_FIELDS.has(field)) throw new Error(`Unknown global trigger setting: ${field}`);
+    }
+    if (patch.globalSettings.quietHours !== undefined && !isPlainObject(patch.globalSettings.quietHours)) {
+      throw new Error('globalSettings.quietHours must be an object');
+    }
   }
-  for (const [agentId, values] of Object.entries(patch.agents || {})) {
-    if (!values || typeof values !== 'object' || Array.isArray(values)) throw new Error(`agents.${agentId} patch must be an object`);
-    for (const field of Object.keys(values)) {
-      if (!AGENT_PATCH_FIELDS.has(field)) throw new Error(`Unknown trigger field: agents.${agentId}.${field}`);
+  if (patch.agents !== undefined) {
+    if (!isPlainObject(patch.agents)) throw new Error('agents patch must be an object');
+    for (const [agentId, values] of Object.entries(patch.agents)) {
+      if (RESERVED_KEYS.has(agentId)) throw new Error(`Unknown trigger: ${agentId}`);
+      if (!isPlainObject(values)) throw new Error(`agents.${agentId} patch must be an object`);
+      for (const field of Object.keys(values)) {
+        if (IMMUTABLE_PATCH_FIELDS.has(field)) {
+          throw new Error(`Field agents.${agentId}.${field} cannot be modified via patch`);
+        }
+        if (!AGENT_PATCH_FIELDS.has(field)) throw new Error(`Unknown trigger field: agents.${agentId}.${field}`);
+      }
     }
   }
 }
@@ -368,7 +503,8 @@ export class TriggerConfigService {
     const temporaryPath = `${this.configPath}.tmp-${randomUUID()}`;
     fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
     try {
-      fs.writeFileSync(temporaryPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+      fs.writeFileSync(temporaryPath, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      try { fs.chmodSync(temporaryPath, 0o600); } catch {}
       fs.renameSync(temporaryPath, this.configPath);
     } finally { fs.rmSync(temporaryPath, { force: true }); }
     const value = { config: next, scope: 'system' as const, revision: next.revision, loadedAt: new Date().toISOString() };
@@ -393,7 +529,7 @@ export class TriggerConfigService {
     const current = this.load(false);
     const mergedAgents: Record<string, Record<string, unknown>> = { ...current.config.agents };
     for (const [agentId, values] of Object.entries(patch.agents || {})) {
-      if (!mergedAgents[agentId]) throw new Error(`Unknown trigger: ${agentId}`);
+      if (!Object.hasOwn(mergedAgents, agentId)) throw new Error(`Unknown trigger: ${agentId}`);
       if (mergedAgents[agentId]?.runtimeOwner === 'robot-operator') {
         throw new Error(`${agentId} is owned by Robot Operator, not Trigger Manager`);
       }
@@ -421,11 +557,13 @@ export class TriggerConfigService {
   }
 
   update(patch: TriggerConfigPatch, actor: string): TriggerConfigRead {
-    const { current, rawNext } = this.prepareUpdate(patch);
-    return this.commit(current, rawNext, actor, {
-      operation: 'patch',
-      globalFields: Object.keys(patch.globalSettings || {}),
-      agents: Object.keys(patch.agents || {}),
+    return withTriggerConfigLock(() => {
+      const { current, rawNext } = this.prepareUpdate(patch);
+      return this.commit(current, rawNext, actor, {
+        operation: 'patch',
+        globalFields: Object.keys(patch.globalSettings || {}),
+        agents: Object.keys(patch.agents || {}),
+      });
     });
   }
 
@@ -434,30 +572,34 @@ export class TriggerConfigService {
     if (config.runtimeOwner === 'robot-operator') {
       throw new Error('Robot Operator children cannot be registered through Trigger Manager');
     }
-    const current = this.load(false);
-    if (current.config.agents[agentId]) throw new Error(`Trigger already registered: ${agentId}`);
-    return this.commit(current, {
-      ...current.config,
-      agents: {
-        ...current.config.agents,
-        [agentId]: { ...config, id: agentId },
-      },
-    }, actor, { operation: 'register', agents: [agentId] });
+    return withTriggerConfigLock(() => {
+      const current = this.load(false);
+      if (Object.hasOwn(current.config.agents, agentId)) throw new Error(`Trigger already registered: ${agentId}`);
+      return this.commit(current, {
+        ...current.config,
+        agents: {
+          ...current.config.agents,
+          [agentId]: { ...config, id: agentId },
+        },
+      }, actor, { operation: 'register', agents: [agentId] });
+    });
   }
 
   unregisterAgent(agentId: string, actor: string): TriggerConfigRead {
     assertAgentId(agentId);
-    const current = this.load(false);
-    if (!current.config.agents[agentId]) throw new Error(`Trigger is not registered: ${agentId}`);
-    if (current.config.agents[agentId]?.runtimeOwner === 'robot-operator') {
-      throw new Error(`${agentId} is owned by Robot Operator, not Trigger Manager`);
-    }
-    const agents = { ...current.config.agents };
-    delete agents[agentId];
-    return this.commit(current, {
-      ...current.config,
-      agents,
-    }, actor, { operation: 'unregister', agents: [agentId] });
+    return withTriggerConfigLock(() => {
+      const current = this.load(false);
+      if (!Object.hasOwn(current.config.agents, agentId)) throw new Error(`Trigger is not registered: ${agentId}`);
+      if (current.config.agents[agentId]?.runtimeOwner === 'robot-operator') {
+        throw new Error(`${agentId} is owned by Robot Operator, not Trigger Manager`);
+      }
+      const agents = { ...current.config.agents };
+      delete agents[agentId];
+      return this.commit(current, {
+        ...current.config,
+        agents,
+      }, actor, { operation: 'unregister', agents: [agentId] });
+    });
   }
 
   getStatus(): { scope: 'system'; revision?: number; loadedAt?: string; error?: string } {
@@ -475,10 +617,6 @@ let instance: TriggerConfigService | null = null;
 export function getTriggerConfigService(): TriggerConfigService {
   if (!instance) instance = new TriggerConfigService();
   return instance;
-}
-
-export function resetTriggerConfigService(): void {
-  instance = null;
 }
 
 export function priorityForTriggeredWork(priority: AgentTriggerConfig['priority']): Priority {

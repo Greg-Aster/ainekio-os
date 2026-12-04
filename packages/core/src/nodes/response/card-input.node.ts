@@ -15,7 +15,22 @@
  *   - isMultiTurn: Whether this is a follow-up message
  */
 
+import { getUserContext } from '../../context.js';
+import { getUser } from '../../users.js';
 import { defineNode, type NodeDefinition } from '../types.js';
+
+function resolveTargetUsername(context: Record<string, any>): string {
+  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
+  if (fromContext) return fromContext;
+  const fromAls = getUserContext()?.username?.trim() || '';
+  if (fromAls && fromAls !== 'anonymous') return fromAls;
+  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+  if (userId) {
+    const resolved = getUser(userId)?.username?.trim() || '';
+    if (resolved) return resolved;
+  }
+  return '';
+}
 
 export const CardInputNode: NodeDefinition = defineNode({
   id: 'card_input',
@@ -42,7 +57,7 @@ export const CardInputNode: NodeDefinition = defineNode({
     const message = typeof context.userMessage === 'string' ? context.userMessage.trim() : '';
     const responseBufferId = context.responseBufferId || null;
     const isMultiTurn = !!responseBufferId;
-    const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+    const userId = resolveTargetUsername(context);
     const sessionId = typeof context.sessionId === 'string' ? context.sessionId.trim() : '';
 
     if (!cardType) throw new Error('Card Input requires a card type');

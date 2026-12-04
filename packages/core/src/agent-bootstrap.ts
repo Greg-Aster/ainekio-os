@@ -24,6 +24,8 @@ async function executeAgent(agentPath: string, agentArgs: string[]): Promise<voi
   }
 }
 
+const VALID_AGENT_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
 async function main(): Promise<void> {
   const agentName = process.argv[2];
   const agentArgs = process.argv.slice(3);
@@ -31,6 +33,11 @@ async function main(): Promise<void> {
   if (!agentName) {
     console.error('[bootstrap] Error: Agent name required');
     console.error('Usage: tsx packages/core/src/agent-bootstrap.ts <agent-name> [...args]');
+    process.exit(1);
+  }
+
+  if (!VALID_AGENT_NAME_PATTERN.test(agentName)) {
+    console.error(`[bootstrap] Error: Invalid agent name: ${agentName}`);
     process.exit(1);
   }
 

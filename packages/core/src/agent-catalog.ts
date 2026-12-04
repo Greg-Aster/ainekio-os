@@ -5,7 +5,6 @@ import {
   canonicalAgentIdForSource,
   getAgentCatalogDefinition,
   sourceAgentId,
-  type AgentCatalogDefinition,
   type AgentCatalogLifecycle,
   type AgentCatalogRisk,
   type AgentCatalogTriggerType,
@@ -133,26 +132,49 @@ export class AgentCatalogService {
     return discovered;
   }
 
+  private resolveContainedFile(baseDir: string, relativePath: string): string | undefined {
+    if (!relativePath || path.isAbsolute(relativePath)) return undefined;
+    const baseResolved = path.resolve(baseDir);
+    const candidate = path.resolve(baseResolved, relativePath);
+    if (!candidate.startsWith(baseResolved + path.sep)) return undefined;
+    try {
+      const stat = fs.lstatSync(candidate);
+      if (stat.isSymbolicLink() || !stat.isFile()) return undefined;
+      const baseReal = fs.realpathSync(baseResolved);
+      const candidateReal = fs.realpathSync(candidate);
+      if (!candidateReal.startsWith(baseReal + path.sep)) return undefined;
+      return candidate;
+    } catch {
+      return undefined;
+    }
+  }
+
   private resolveConfiguredPath(agentId: string, configuredPath?: unknown): string | undefined {
     if (typeof configuredPath === 'string' && configuredPath.trim()) {
-      if (configuredPath.startsWith('coordinator:')) return configuredPath;
-      const relative = configuredPath.startsWith('services/')
-        ? path.join(this.brainDir, configuredPath)
-        : path.join(this.agentsDir, configuredPath);
-      if (fs.existsSync(relative)) return relative;
+      const trimmed = configuredPath.trim();
+      if (trimmed.startsWith('coordinator:')) return trimmed;
+      const resolved = trimmed.startsWith('services/')
+        ? this.resolveContainedFile(this.brainDir, trimmed)
+        : this.resolveContainedFile(this.agentsDir, trimmed);
+      if (resolved) return resolved;
+      // Configured path was explicitly set but invalid/escaping/symlinked; do not fall through silently if it attempted traversal.
+      if (path.isAbsolute(trimmed) || trimmed.includes('..')) return undefined;
     }
     if (this.agentsDir === systemPaths.agents && this.brainDir === systemPaths.brain) {
       return resolveAgentExecutablePath(agentId) ?? undefined;
     }
     const definition = getAgentCatalogDefinition(agentId);
     if (definition?.servicePath) {
-      const servicePath = path.join(this.brainDir, definition.servicePath);
-      if (fs.existsSync(servicePath)) return servicePath;
+      const servicePath = this.resolveContainedFile(this.brainDir, definition.servicePath);
+      if (servicePath) return servicePath;
     }
     const sourceId = sourceAgentId(agentId);
-    return ['cli.ts', 'index.ts']
-      .map(filename => path.join(this.agentsDir, sourceId, filename))
-      .find(candidate => fs.existsSync(candidate));
+    if (!validAgentId(sourceId)) return undefined;
+    for (const filename of ['cli.ts', 'index.ts']) {
+      const candidate = this.resolveContainedFile(this.agentsDir, path.join(sourceId, filename));
+      if (candidate) return candidate;
+    }
+    return undefined;
   }
 
   private serviceConfig(): Record<string, ServiceConfigEntry> {
@@ -305,6 +327,7 @@ export class AgentCatalogService {
       maxRetries: defaultTrigger.maxRetries ?? 1,
       comment: `Registered from Agent Catalog by ${actor}.`,
     };
+    if (definition?.resource !== undefined) config.resource = definition.resource;
     if (defaultTrigger.interval !== undefined) config.interval = defaultTrigger.interval;
     if (defaultTrigger.schedule !== undefined) config.schedule = defaultTrigger.schedule;
     if (defaultTrigger.inactivityThreshold !== undefined) config.inactivityThreshold = defaultTrigger.inactivityThreshold;
@@ -335,14 +358,6 @@ export function getAgentCatalogService(): AgentCatalogService {
   return instance;
 }
 
-export function resetAgentCatalogService(): void {
-  instance = null;
-}
-
 export function getAgentCatalogSnapshot(): AgentCatalogSnapshot {
   return getAgentCatalogService().getSnapshot();
-}
-
-export function getCatalogDefinition(agentId: string): AgentCatalogDefinition | undefined {
-  return getAgentCatalogDefinition(agentId);
 }

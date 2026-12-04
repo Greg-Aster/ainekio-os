@@ -4,6 +4,10 @@ import test from 'node:test'
 import { ROOT } from '../path-builder.js'
 import { withUserContext } from '../context.js'
 import { getNode } from '../nodes/index.js'
+import { listUsers } from '../users.js'
+import { executeDesireExecutionWork } from '../queue/desire-execution-handler.js'
+import { executeDesireOutcomeReviewWork } from '../queue/desire-outcome-handler.js'
+import { executeDesireCheckinWork } from '../queue/desire-checkin-handler.js'
 import { ExecutionEngine } from '../queue/execution-engine.js'
 import { UnifiedQueueManager } from '../queue/unified-queue-manager.js'
 import { DEFAULT_HANDLERS } from '../queue/types.js'
@@ -99,6 +103,13 @@ function completedGraphState(
   }
 }
 
+function asProfileAOwner<T>(fn: () => Promise<T>): Promise<T> {
+  return withUserContext(
+    { userId: 'owner-profile-a', username: 'profile-a', role: 'owner' },
+    fn,
+  )
+}
+
 test('desire graph context preserves authenticated identity and Agent mode', async () => {
   const desire = approvedDesire('desire-context')
   await withUserContext(
@@ -112,7 +123,16 @@ test('desire graph context preserves authenticated identity and Agent mode', asy
       assert.equal(context.desire, desire)
       assert.throws(
         () => buildDesireExecutionGraphContext(desire, 'different-profile'),
-        /does not own profile different-profile/,
+        /does not own profile different-profile|owner role/i,
+      )
+    },
+  )
+  await withUserContext(
+    { userId: 'standard-1', username: 'profile-a', role: 'standard' },
+    async () => {
+      assert.throws(
+        () => buildDesireExecutionGraphContext(desire, 'profile-a'),
+        /requires owner role/i,
       )
     },
   )
@@ -162,7 +182,7 @@ test('pre-aborted desire work cannot claim or execute an external action', async
   })
 
   await assert.rejects(
-    execute({ username: 'profile-a', desireId: 'desire-cancelled', signal: controller.signal }),
+    asProfileAOwner(() => execute({ username: 'profile-a', desireId: 'desire-cancelled', signal: controller.signal })),
     error => error instanceof DOMException
       && error.name === 'AbortError'
       && error.message === 'cancelled before admission',
@@ -191,7 +211,7 @@ test('approved desire execution claims once and reports the durable graph result
   }
 
   const execute = createApprovedDesireExecutor(deps)
-  const result = await execute({ username: 'profile-a' })
+  const result = await asProfileAOwner(() => execute({ username: 'profile-a' }))
 
   assert.deepEqual(result, {
     considered: 1,
@@ -216,14 +236,14 @@ test('a durable robot wait remains executing and is not an infrastructure failur
     addScratchpadEntry: async () => initializeScratchpadSummary(),
     executeGraph: async () => ({ success: false, graphCompleted: false, waiting: true }),
   })
-  const result = await execute({ username: 'profile-a', desireId: stored.id })
+  const result = await asProfileAOwner(() => execute({ username: 'profile-a', desireId: stored.id }))
   assert.equal(result.waiting, 1)
   assert.equal(result.failed, 0)
   assert.equal(result.succeeded, 0)
   assert.equal(stored.status, 'executing')
   assert.equal(stored.execution?.status, 'in_progress')
   assert.equal(stored.execution?.planId, stored.plan?.id)
-  const repeat = await execute({ username: 'profile-a', desireId: stored.id })
+  const repeat = await asProfileAOwner(() => execute({ username: 'profile-a', desireId: stored.id }))
   assert.equal(repeat.executed, 0)
 })
 
@@ -254,9 +274,9 @@ test('concurrent admission cannot execute the same profile desire twice', async 
     },
   })
 
-  const first = execute({ username: 'profile-a', desireId: stored.id })
+  const first = asProfileAOwner(() => execute({ username: 'profile-a', desireId: stored.id }))
   await executionStarted
-  const second = await execute({ username: 'profile-a', desireId: stored.id })
+  const second = await asProfileAOwner(() => execute({ username: 'profile-a', desireId: stored.id }))
   continueExecution()
   const firstResult = await first
 
@@ -287,7 +307,7 @@ test('graph infrastructure failure is durably handed to outcome review and rejec
   })
 
   await assert.rejects(
-    execute({ username: 'profile-a', desireId: stored.id }),
+    asProfileAOwner(() => execute({ username: 'profile-a', desireId: stored.id })),
     /executor node persistence failed/,
   )
   assert.equal(stored.status, 'awaiting_review')
@@ -316,7 +336,7 @@ test('execution rejects understated aggregate risk before claiming or invoking t
   })
 
   await assert.rejects(
-    execute({ username: 'profile-a', desireId: stored.id }),
+    asProfileAOwner(() => execute({ username: 'profile-a', desireId: stored.id })),
     /lower than highest step risk/,
   )
   assert.equal(saveCalls, 1, "Invalid approved plans are moved to owner attention before any action")
@@ -340,7 +360,7 @@ test('execution rejects auto-approval when any step requires explicit user appro
   })
 
   await assert.rejects(
-    execute({ username: 'profile-a', desireId: stored.id }),
+    asProfileAOwner(() => execute({ username: 'profile-a', desireId: stored.id })),
     /step requiring user approval was auto-approved/,
   )
   assert.equal(graphCalls, 0)
@@ -359,7 +379,7 @@ test('infrastructure failure after starting a robot step preserves an unknown ou
       return { success: false, graphCompleted: false, error: 'Interrupted before a receipt was recorded' }
     },
   })
-  await assert.rejects(execute({ username: 'profile-a', desireId: stored.id }), /Interrupted before a receipt/)
+  await assert.rejects(asProfileAOwner(() => execute({ username: 'profile-a', desireId: stored.id })), /Interrupted before a receipt/)
   assert.equal(stored.status, 'awaiting_review')
   assert.equal(stored.execution?.status, 'outcome_unknown')
 })
@@ -380,7 +400,7 @@ test('an explicit Agency YOLO policy can execute an auto-approved manual step af
       return { success: true, graphCompleted: true, execution: completedExecution() }
     },
   })
-  const result = await execute({ username: 'profile-a', desireId: stored.id })
+  const result = await asProfileAOwner(() => execute({ username: 'profile-a', desireId: stored.id }))
   assert.equal(result.executed, 1)
   assert.equal(graphCalls, 1)
 })
@@ -399,11 +419,108 @@ test('configured daily execution capacity reports a skipped desire without claim
       return { success: true, graphCompleted: true, execution: completedExecution() }
     },
   })
-  const result = await execute({ username: 'profile-a', desireId: stored.id })
+  const result = await asProfileAOwner(() => execute({ username: 'profile-a', desireId: stored.id }))
   assert.equal(result.executed, 0)
   assert.equal(result.skipped, 1)
   assert.match(result.skippedReasons[stored.id], /maximum daily/)
   assert.equal(graphCalls, 0)
+})
+
+test('desire execution service and queue handlers enforce owner RBAC (C1)', async () => {
+  let loadCalls = 0
+  let graphCalls = 0
+  const execute = createApprovedDesireExecutor({
+    loadDesire: async () => {
+      loadCalls += 1
+      return approvedDesire('desire-rbac')
+    },
+    listApproved: async () => [approvedDesire('desire-rbac')],
+    saveManifest: async () => undefined,
+    addScratchpadEntry: async () => initializeScratchpadSummary(),
+    executeGraph: async () => {
+      graphCalls += 1
+      return { success: true, graphCompleted: true, execution: completedExecution() }
+    },
+  })
+
+  await assert.rejects(
+    execute({ username: 'profile-a', desireId: 'desire-rbac' }),
+    /requires (?:an authenticated owner|owner role)/i,
+  )
+  await assert.rejects(
+    withUserContext(
+      { userId: 'std-1', username: 'profile-a', role: 'standard' },
+      () => execute({ username: 'profile-a', desireId: 'desire-rbac' }),
+    ),
+    /requires owner role/i,
+  )
+  await assert.rejects(
+    withUserContext(
+      { userId: 'guest-1', username: 'profile-a', role: 'guest' },
+      () => execute({ username: 'profile-a', desireId: 'desire-rbac' }),
+    ),
+    /requires owner role/i,
+  )
+  assert.equal(loadCalls, 0)
+  assert.equal(graphCalls, 0)
+
+  const stubContext = {
+    signal: new AbortController().signal,
+    emit: () => undefined,
+    enqueue: () => { throw new Error('must not enqueue') },
+  } as any
+  const makeTask = (username: string, handler: string) => ({
+    id: `task-${handler}`,
+    type: 'generic' as const,
+    handler,
+    username,
+    priority: 'normal' as const,
+    source: 'system' as const,
+    resource: 'remote-llm' as const,
+    state: 'leased' as const,
+    createdAt: '2026-08-25T00:00:00.000Z',
+    attempt: 1,
+    maxAttempts: 1,
+    input: {},
+  })
+
+  await assert.rejects(
+    executeDesireExecutionWork(makeTask('nonexistent-user-rbac', 'agency.desire-execute'), stubContext),
+    /user not found/i,
+  )
+  await assert.rejects(
+    executeDesireOutcomeReviewWork(makeTask('nonexistent-user-rbac', 'agency.desire-outcome-review'), stubContext),
+    /user not found/i,
+  )
+  await assert.rejects(
+    executeDesireCheckinWork(makeTask('nonexistent-user-rbac', 'agency.desire-checkin'), stubContext),
+    /user not found/i,
+  )
+
+  const nonOwner = listUsers().find(user => user.role !== 'owner')
+  if (nonOwner) {
+    await assert.rejects(
+      executeDesireExecutionWork(makeTask(nonOwner.username, 'agency.desire-execute'), stubContext),
+      /requires owner role/i,
+    )
+    await assert.rejects(
+      executeDesireOutcomeReviewWork(makeTask(nonOwner.username, 'agency.desire-outcome-review'), stubContext),
+      /requires owner role/i,
+    )
+    await assert.rejects(
+      executeDesireCheckinWork(makeTask(nonOwner.username, 'agency.desire-checkin'), stubContext),
+      /requires owner role/i,
+    )
+  }
+
+  for (const handlerPath of [
+    'packages/core/src/queue/desire-execution-handler.ts',
+    'packages/core/src/queue/desire-outcome-handler.ts',
+    'packages/core/src/queue/desire-checkin-handler.ts',
+  ]) {
+    const handlerSource = fs.readFileSync(`${ROOT}/${handlerPath}`, 'utf8')
+    assert.match(handlerSource, /user\.role !== 'owner'/, `${handlerPath} enforces owner role`)
+  }
 })
 
 test('desire executor graph and coordinator configuration have one valid finalization path', () => {
@@ -411,12 +528,23 @@ test('desire executor graph and coordinator configuration have one valid finaliz
   const executorNodeSource = fs.readFileSync(`${ROOT}/packages/core/src/nodes/agency/desire-executor.node.ts`, 'utf8')
   const nodeTypes = graph.nodes.map((node: any) => node.data.nodeType)
   assert.equal(nodeTypes.filter((type: string) => type === 'desire_executor').length, 1)
-  assert.equal(nodeTypes.includes('desire_updater'), false)
+  const updaterNodes = graph.nodes.filter((node: any) => node.data.nodeType === 'desire_updater')
+  assert.equal(updaterNodes.length, 1)
+  assert.equal(updaterNodes[0].data.properties?.applyOutcomePolicy, true)
+  assert.deepEqual(updaterNodes[0].data.activation?.when, [
+    { nodeId: '1', output: 'stage', equals: 'outcome_review' },
+  ])
+  assert.equal(
+    graph.edges.some((edge: any) => edge.source === '3' && edge.target === updaterNodes[0].id),
+    false,
+    'execute stage finalization must not route through desire_updater',
+  )
   assert.equal(nodeTypes.includes('scratchpad_writer'), false)
   assert.equal(nodeTypes.includes('audit_logger'), false)
   assert.equal(JSON.stringify(graph).includes('"executed"'), false)
   assert.equal(JSON.stringify(graph).includes('slot_0'), false)
-  assert.equal(executorNodeSource.match(/await escalate\(/g)?.length, 1)
+  assert.doesNotMatch(executorNodeSource, /\bescalate\s*\(/, 'desire-executor must not call unsandboxed escalate()')
+  assert.match(executorNodeSource, /await deps\.executeTool\(/, 'desire-executor routes delegated steps through executeBigBrotherTool')
   assert.match(executorNodeSource, /configured fallback backend is unavailable/)
   assert.doesNotMatch(executorNodeSource, /context\.desire|inputs\['slot_0'\]|inputs\[0\]/)
   assert.ok(graph.edges.some((edge: any) =>
@@ -429,11 +557,14 @@ test('desire executor graph and coordinator configuration have one valid finaliz
     && edge.sourceHandle === 'entries'
     && edge.target === '9'
     && edge.targetHandle === 'entries'))
+  const ttsNode = graph.nodes.find((node: any) => node.id === '8')
+  assert.equal(ttsNode?.data?.nodeType, 'tts')
+  assert.equal(ttsNode?.data?.properties?.defaultMode, 'inner')
   assert.ok(graph.edges.some((edge: any) =>
     edge.source === '9'
     && edge.sourceHandle === 'text'
     && edge.target === '8'
-    && edge.targetHandle === 'conversation'))
+    && edge.targetHandle === 'innerDialogue'))
 
   const nodeById = new Map(graph.nodes.map((node: any) => [node.id, node]))
   for (const node of graph.nodes) {

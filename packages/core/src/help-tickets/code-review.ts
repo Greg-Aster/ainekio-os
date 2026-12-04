@@ -1,7 +1,7 @@
 import fs from 'node:fs';
-import path from 'node:path';
-import { getProfilePaths } from '../paths.js';
-import type { TrustLevel } from '../skills.js';
+import { ENCRYPTED_EXTENSION } from '../encryption.js';
+import { storageClient } from '../storage-client.js';
+import { loadTrustLevel } from '../skills.js';
 import { loadBufferForUser, type CanonicalBufferMode } from '../conversation-buffer.js';
 import {
   buildSystemErrorTicketId,
@@ -14,6 +14,7 @@ import {
 } from './index.js';
 
 interface CachedBufferErrors {
+  statTarget: string;
   mtimeMs: number;
   ctimeMs: number;
   size: number;
@@ -31,17 +32,33 @@ const PRIORITY_ORDER: Record<TicketPriority, number> = {
 };
 
 function readBufferErrorCandidates(username: string, mode: CanonicalBufferMode): SystemErrorEvidence[] {
-  const bufferFile = path.join(getProfilePaths(username).state, `conversation-buffer-${mode}.json`);
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(bufferFile);
-  } catch {
-    bufferErrorCache.delete(bufferFile);
+  const storageRequest = {
+    username,
+    category: 'state' as const,
+    relativePath: `conversation-buffer-${mode}.json`,
+  };
+  const resolved = storageClient.resolvePath(storageRequest);
+  if (!resolved.success || !resolved.path) {
     return [];
   }
-  const cached = bufferErrorCache.get(bufferFile);
+  const cacheKey = `${username}:${mode}:${resolved.path}`;
+  if (!storageClient.exists(storageRequest)) {
+    bufferErrorCache.delete(cacheKey);
+    return [];
+  }
+  const encryptedPath = `${resolved.path}${ENCRYPTED_EXTENSION}`;
+  const statTarget = fs.existsSync(encryptedPath) ? encryptedPath : resolved.path;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(statTarget);
+  } catch {
+    bufferErrorCache.delete(cacheKey);
+    return [];
+  }
+  const cached = bufferErrorCache.get(cacheKey);
   if (
     cached
+    && cached.statTarget === statTarget
     && cached.mtimeMs === stat.mtimeMs
     && cached.ctimeMs === stat.ctimeMs
     && cached.size === stat.size
@@ -50,7 +67,14 @@ function readBufferErrorCandidates(username: string, mode: CanonicalBufferMode):
     return cached.candidates;
   }
   const candidates: SystemErrorEvidence[] = [];
-  for (const entry of loadBufferForUser(username, mode).messages) {
+  let messages;
+  try {
+    messages = loadBufferForUser(username, mode).messages;
+  } catch {
+    bufferErrorCache.delete(cacheKey);
+    return [];
+  }
+  for (const entry of messages) {
     const meta = entry.meta ?? {};
     if (typeof meta.ticketId === 'string') continue;
     if (entry.role === 'user' && meta.severity !== 'error' && meta.type !== 'work_failure') continue;
@@ -69,7 +93,8 @@ function readBufferErrorCandidates(username: string, mode: CanonicalBufferMode):
       nodeId: meta.nodeId,
     });
   }
-  bufferErrorCache.set(bufferFile, {
+  bufferErrorCache.set(cacheKey, {
+    statTarget,
     mtimeMs: stat.mtimeMs,
     ctimeMs: stat.ctimeMs,
     size: stat.size,
@@ -81,15 +106,7 @@ function readBufferErrorCandidates(username: string, mode: CanonicalBufferMode):
 
 /** The status widget's YOLO step retains adaptive_auto as its server trust level. */
 export function systemCodeReviewAuthorization(username: string) {
-  let trustLevel: TrustLevel = 'suggest';
-  try {
-    const rulesPath = path.join(getProfilePaths(username).persona, 'decision-rules.json');
-    if (fs.existsSync(rulesPath)) {
-      trustLevel = JSON.parse(fs.readFileSync(rulesPath, 'utf-8')).trustLevel as TrustLevel;
-    }
-  } catch {
-    // Preserve the existing policy when the profile rules cannot be read.
-  }
+  const trustLevel = loadTrustLevel({ strict: false, username });
   const approval = trustLevel === 'observe' ? 'observe_only'
     : trustLevel === 'adaptive_auto' ? 'auto_approve' : 'require_approval';
   return { trustLevel, approval, canRepair: approval === 'auto_approve',

@@ -1,19 +1,25 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { compile } from 'svelte/compiler';
 import { writable } from 'svelte/store';
+import { readJsonSafe } from '../lib/client/api-config.js';
 import { readServerEvents } from '../lib/client/sse';
 
+const componentRequire = createRequire(import.meta.url);
 const component = readFileSync(new URL('./AgencyDashboard.svelte', import.meta.url), 'utf8');
 const ast = ts.createSourceFile('AgencyDashboard.ts', component.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1], ts.ScriptTarget.Latest, true);
 const transpile = (code: string) => ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const handlers = ast.statements.filter(ts.isFunctionDeclaration).map(node => node.getText(ast)).join('\n');
 function dashboard(extra: Record<string, unknown> = {}) {
-  const state = vm.createContext({ AbortController, URLSearchParams, console, readServerEvents,
+  const state = vm.createContext({ AbortController, URLSearchParams, console, readServerEvents, readJsonSafe,
+    $isOwner: true,
     streamObservation: new AbortController(), listRead: null, executionRead: null, operationRead: null,
-    streamEventSource: null, agentProcessingId: null, processingId: null, agentOperation: null,
+    agentProcessingId: null, processingId: null, agentOperation: null,
+    creatingDesire: false, savingAgencyConfig: false, revisingId: null,
     currentLoadingMessage: '', streamingPhase: '', streamingOutput: '', streamingSteps: 0,
     desires: [], metrics: null, summary: null, agencyConfig: null, agencyConfigDirty: false, activationThreshold: null,
     statusFilter: 'open', loading: true, dataError: '', error: '', executionData: {}, expandedCardId: null,
@@ -260,4 +266,215 @@ test('saving Agency settings preserves edits made while the request is in flight
   assert.equal(state.agencyConfig.mode, 'off');
   assert.equal(state.agencyConfigDirty, true);
   assert.equal(state.savingAgencyConfig, false);
+});
+
+test('outcome review uses POST + readServerEvents, preserves stream errors without clobbering, and removes EventSource', async () => {
+  assert.doesNotMatch(component, /\bapiEventSource\b/, 'AgencyDashboard must not import or use GET apiEventSource');
+  assert.doesNotMatch(component, /\bstreamEventSource\b/, 'dead streamEventSource state must be removed');
+  assert.doesNotMatch(component, /\.json\(/, 'AgencyDashboard must use readJsonSafe instead of raw .json()');
+  assert.doesNotMatch(component, /\bsetInterval\b/, 'AgencyDashboard must not use setInterval polling');
+  assert.doesNotMatch(component, /\{@html\b|innerHTML/, 'AgencyDashboard must not use HTML sinks');
+
+  const requests: Array<{ url: string; method?: string; hasSignal: boolean }> = [];
+  let reloads = 0;
+  const successState = dashboard({
+    apiFetch: async (url: string, init?: RequestInit) => {
+      requests.push({ url, method: init?.method, hasSignal: Boolean(init?.signal) });
+      return new Response([
+        'data: {"type":"phase","phase":"Loading desire..."}\n\n',
+        'data: {"type":"log","message":"Queued review task"}\n\n',
+        'data: {"type":"result","data":{"outcomeReview":{"verdict":"achieved"}}}\n\n',
+        'data: {"type":"done"}\n\n',
+      ].join(''));
+    },
+  });
+  successState.loadAll = async () => { reloads++; };
+  await successState.handleOutcomeReview('desire-1');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/agency/desires/desire-1/outcome-review-stream');
+  assert.equal(requests[0].method, 'POST');
+  assert.equal(requests[0].hasSignal, true);
+  assert.equal(successState.error, '');
+  assert.equal(reloads, 1);
+  assert.equal(successState.processingId, null);
+
+  // Stream error frame followed by EOF must NOT be clobbered by a generic connection-lost error.
+  let errorReloads = 0;
+  const errState = dashboard({
+    apiFetch: async () => new Response('data: {"type":"error","message":"Outcome verifier rejected"}\n\n'),
+  });
+  errState.loadAll = async () => { errorReloads++; };
+  await errState.handleOutcomeReview('desire-2');
+  assert.equal(errState.error, 'Outcome verifier rejected');
+  assert.equal(errorReloads, 0);
+  assert.equal(errState.processingId, null);
+
+  // Unexpected EOF with neither error nor done reports unconfirmed outcome.
+  const eofState = dashboard({ apiFetch: async () => new Response('') });
+  eofState.loadAll = async () => { assert.fail('must not reload on unconfirmed EOF'); };
+  await eofState.handleOutcomeReview('desire-3');
+  assert.match(eofState.error, /unconfirmed|outcome/i);
+
+  // Non-JSON 502 HTTP rejection surfaces HTTP status via readJsonSafe.
+  const badGatewayState = dashboard({
+    apiFetch: async () => new Response('<html>502 Bad Gateway</html>', { status: 502 }),
+  });
+  await badGatewayState.handleOutcomeReview('desire-4');
+  assert.match(badGatewayState.error, /502/);
+  assert.doesNotMatch(badGatewayState.error, /Unexpected token|JSON/i);
+});
+
+test('in-flight guards prevent duplicate creation, concurrent saves/actions, non-JSON crashes, and post-unmount alerts', async () => {
+  // Duplicate desire submission blocked while creatingDesire is true.
+  let finishCreate!: (res: Response) => void;
+  let createCalls = 0;
+  const createState = dashboard({
+    newDesire: { title: 'Test', description: 'Desc', reason: '', risk: 'low', goalType: 'one_time', strength: 0.8, status: 'pending', decayRate: 0.03, tags: '' },
+    showNewDesire: true,
+    apiFetch: () => { createCalls++; return new Promise<Response>(resolve => { finishCreate = resolve; }); },
+  });
+  createState.loadAll = async () => {};
+  const firstCreate = createState.handleCreateDesire();
+  assert.equal(createState.creatingDesire, true);
+  await createState.handleCreateDesire();
+  assert.equal(createCalls, 1, 'duplicate create click while in flight must be ignored');
+  finishCreate(new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+  await firstCreate;
+  assert.equal(createState.creatingDesire, false);
+  assert.match(createState.error, /502/);
+
+  // Concurrent cross-card actions and saves are rejected while busy.
+  let finishApprove!: (res: Response) => void;
+  const actionUrls: string[] = [];
+  const busyState = dashboard({
+    confirm: () => true,
+    critiqueText: { b: 'Revise step 1' },
+    apiFetch: (url: string) => {
+      actionUrls.push(url);
+      return new Promise<Response>(resolve => { finishApprove = resolve; });
+    },
+  });
+  busyState.loadAll = async () => {};
+  const approving = busyState.handleApprove('a');
+  assert.equal(busyState.processingId, 'a');
+  await busyState.handleDelete('b');
+  await busyState.handleRevise('b');
+  await busyState.handlePause('b');
+  assert.deepEqual(actionUrls, ['/api/agency/desires/a/approve']);
+  finishApprove(new Response('<html>503 Service Unavailable</html>', { status: 503 }));
+  await approving;
+  assert.equal(busyState.processingId, null);
+  assert.match(busyState.error, /503/);
+
+  // Post-unmount abort prevents alert() and state writes after requestCheckin resolves.
+  let finishCheckin!: (res: Response) => void;
+  let alertCount = 0;
+  const unmountState = dashboard({
+    alert: () => { alertCount++; },
+    apiFetch: () => new Promise<Response>(resolve => { finishCheckin = resolve; }),
+  });
+  const pendingCheckin = unmountState.requestCheckin('long-goal');
+  unmountState.streamObservation.abort();
+  finishCheckin(Response.json({ message: 'Queued' }));
+  await pendingCheckin;
+  assert.equal(alertCount, 0, 'aborted/unmounted view must not call alert()');
+
+  // Non-owner calls to reads & mutations must never hit network.
+  let nonOwnerFetches = 0;
+  const nonOwnerState = dashboard({
+    $isOwner: false,
+    confirm: () => true,
+    agencyConfig: { mode: 'supervised' },
+    newDesire: { title: 'Blocked', description: 'Desc', reason: '', risk: 'low', goalType: 'one_time', strength: 0.8, status: 'pending', decayRate: 0.03, tags: '' },
+    apiFetch: async () => { nonOwnerFetches++; return Response.json({ success: true }); },
+  });
+  await nonOwnerState.loadAll();
+  await nonOwnerState.handleCreateDesire();
+  await nonOwnerState.saveAgencySettings();
+  await nonOwnerState.handleApprove('d1');
+  await nonOwnerState.handleOutcomeReview('d1');
+  assert.equal(nonOwnerFetches, 0, 'non-owner must not trigger Agency API calls');
+});
+
+test('dead minStrength/reinforcementBoost fields are stripped from config payloads, progress widths clamp to 0..100, and non-owners see restricted notice', async () => {
+  // Stripping dead decay fields from PUT /api/agency/config payload
+  let sentBody = '';
+  const saveState = dashboard({
+    agencyConfig: {
+      mode: 'supervised',
+      thresholds: {
+        activation: 0.6,
+        autoApprove: 0.9,
+        decay: { enabled: true, ratePerDay: 0.02, initialStrength: 0.5, minStrength: 0.1, reinforcementBoost: 0.08 },
+      },
+    },
+    apiFetch: async (_url: string, init?: RequestInit) => {
+      sentBody = String(init?.body || '');
+      return Response.json({ config: JSON.parse(sentBody) });
+    },
+  });
+  await saveState.saveAgencySettings();
+  const parsed = JSON.parse(sentBody);
+  assert.equal('minStrength' in parsed.thresholds.decay, false, 'minStrength must not be sent');
+  assert.equal('reinforcementBoost' in parsed.thresholds.decay, false, 'reinforcementBoost must not be sent');
+  assert.equal(parsed.thresholds.decay.ratePerDay, 0.02);
+  assert.equal(parsed.thresholds.decay.initialStrength, 0.5);
+
+  // clampPercent bounds
+  assert.equal(saveState.clampPercent(-25), 0);
+  assert.equal(saveState.clampPercent(0), 0);
+  assert.equal(saveState.clampPercent(42), 42);
+  assert.equal(saveState.clampPercent(145), 100);
+  assert.equal(saveState.clampPercent(Number.NaN), 0);
+  assert.equal(saveState.clampPercent(Number.POSITIVE_INFINITY), 0);
+
+  // Template verification via real Svelte SSR compilation
+  const templateMarkup = component.split('</script>')[1] || '';
+  assert.doesNotMatch(templateMarkup, /minStrength|reinforcementBoost|Minimum strength|Reinforcement boost/, 'dead decay config inputs must be removed from AgencyDashboard.svelte template');
+  const { render } = componentRequire('svelte/server');
+  function renderAgency(owner: boolean, initialState: Record<string, unknown> = {}) {
+    let source = component;
+    const match = source.match(/<script\b[^>]*>([\s\S]*?)<\/script>/)!;
+    const offset = match.index! + match[0].indexOf('>') + 1;
+    const scriptAst = ts.createSourceFile('AgencyDashboard.svelte', match[1], ts.ScriptTarget.Latest, true);
+    const edits: Array<{ start: number; end: number; value: string }> = [];
+    for (const statement of scriptAst.statements.filter(ts.isVariableStatement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        const name = declaration.name.getText(scriptAst);
+        if (!Object.hasOwn(initialState, name) || !declaration.initializer) continue;
+        edits.push({ start: offset + declaration.initializer.getStart(scriptAst), end: offset + declaration.initializer.end, value: `__renderState[${JSON.stringify(name)}]` });
+      }
+    }
+    for (const edit of edits.sort((a, b) => b.start - a.start)) {
+      source = source.slice(0, edit.start) + edit.value + source.slice(edit.end);
+    }
+    const compiled = compile(source, { filename: 'AgencyDashboard.svelte', generate: 'server' }).js.code;
+    const code = ts.transpileModule(compiled, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+    const deps: Record<string, unknown> = {
+      svelte: { ...componentRequire('svelte'), onMount() {}, onDestroy() {} },
+      'svelte/transition': { slide: () => ({}) },
+      '../stores/security-policy': { isOwner: writable(owner) },
+      '../lib/client/api-config': { apiFetch() { throw new Error('SSR must not fetch'); }, readJsonSafe },
+      '../lib/client/sse': { readServerEvents },
+      '../lib/stores/work-coordinator': { coordinatorSnapshot: writable(null), coordinatorConnection: writable('live'), coordinatorError: writable(''), useWorkCoordinator: () => () => {} },
+    };
+    const ctx = vm.createContext({ AbortController, __renderState: initialState, exports: {}, require: (id: string) => Object.hasOwn(deps, id) ? deps[id] : componentRequire(id) });
+    vm.runInContext(code, ctx);
+    return render(ctx.exports.default).body as string;
+  }
+
+  const guestHtml = renderAgency(false, { loading: false });
+  assert.match(guestHtml, /Agency Access Restricted/);
+  assert.doesNotMatch(guestHtml, /Save Agency settings|\+ New Desire/);
+
+  const ownerHtml = renderAgency(true, {
+    loading: false,
+    desires: [
+      { id: 'd-over', title: 'Over', description: 'D', source: 'task', status: 'pending', risk: 'low', strength: 1.45, goalType: 'long_running', milestones: [{ title: 'M1', status: 'in_progress' }], goalProgress: { progressPercent: 180, currentMilestone: 0, completedMilestones: 0, totalMilestones: 1 }, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' },
+      { id: 'd-neg', title: 'Neg', description: 'D', source: 'task', status: 'pending', risk: 'low', strength: -0.3, goalType: 'long_running', milestones: [{ title: 'M1', status: 'pending' }], goalProgress: { progressPercent: -20, currentMilestone: 0, completedMilestones: 0, totalMilestones: 1 }, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' },
+    ],
+  });
+  assert.match(ownerHtml, /width:\s*100%/);
+  assert.match(ownerHtml, /width:\s*0%/);
+  assert.doesNotMatch(ownerHtml, /width:\s*145%|width:\s*180%|width:\s*-/);
 });

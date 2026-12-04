@@ -10,9 +10,13 @@ import {
   type DesireProgressCallback,
   type ExecuteDesireResult,
 } from './executor.js'
-import type { Desire, DesireExecution, DesirePlan, DesireReview } from './types.js'
-import { planRequiresManualApproval, desirePlanExecutionErrors } from './plan-policy.js'
-import { loadConfig } from './config.js'
+import type { Desire, DesireExecution } from './types.js'
+import {
+  assertDesireExecutable,
+  type ExecutableDesire,
+} from './plan-policy.js'
+export { assertDesireExecutable, type ExecutableDesire } from './plan-policy.js'
+import { assertAgencyOwner, loadConfig } from './config.js'
 
 export interface ApprovedDesireExecutionOptions {
   username: string
@@ -40,6 +44,7 @@ export interface DesireExecutionDependencies {
   executeGraph: typeof executeDesireViaGraph
   allowAutoApprovedManualSteps: (username: string) => Promise<boolean>
   remainingDailyExecutions: (username: string) => Promise<number>
+  assertOwner: (username: string) => void
 }
 
 const activeExecutions = new Set<string>()
@@ -76,33 +81,6 @@ async function calculateRemainingDailyExecutions(username: string): Promise<numb
     }).length
   }
   return Math.max(0, config.limits.maxDailyExecutions - attemptsToday)
-}
-
-export type ExecutableDesire = Desire & { plan: DesirePlan; review: DesireReview }
-
-export function assertDesireExecutable(
-  desire: Desire,
-  allowAutoApprovedManualSteps = false,
-): asserts desire is ExecutableDesire {
-  if (desire.status !== 'approved') {
-    throw new Error(`Cannot execute desire ${desire.id} in '${desire.status}' status; expected 'approved'`)
-  }
-  if (!desire.plan?.steps?.length) {
-    throw new Error(`Cannot execute desire ${desire.id} without an approved plan`)
-  }
-  const errors = desirePlanExecutionErrors(desire.plan)
-  if (errors.length) throw new Error(`Cannot execute desire ${desire.id}: ${errors.join('; ')}`)
-  if (!desire.review
-    || desire.review.planId !== desire.plan.id
-    || desire.review.planVersion !== desire.plan.version
-    || desire.review.verdict !== 'approve') {
-    throw new Error(`Cannot execute desire ${desire.id} without a matching plan-version review`)
-  }
-  if (planRequiresManualApproval(desire.plan)
-    && desire.review.autoApprove === true
-    && !allowAutoApprovedManualSteps) {
-    throw new Error(`Cannot execute desire ${desire.id} because a step requiring user approval was auto-approved`)
-  }
 }
 
 function failedExecution(desire: Desire, error: string, startedAt: string): DesireExecution {
@@ -248,6 +226,7 @@ export function createApprovedDesireExecutor(dependencies: Partial<DesireExecuti
     executeGraph: executeDesireViaGraph,
     allowAutoApprovedManualSteps: async username => (await loadConfig(username)).mode === 'yolo',
     remainingDailyExecutions: calculateRemainingDailyExecutions,
+    assertOwner: username => { assertAgencyOwner(username, 'Desire execution') },
     ...dependencies,
   }
 
@@ -255,6 +234,7 @@ export function createApprovedDesireExecutor(dependencies: Partial<DesireExecuti
     options: ApprovedDesireExecutionOptions,
   ): Promise<ApprovedDesireExecutionResult> {
     if (!options.username.trim()) throw new Error('Desire execution requires a username')
+    deps.assertOwner(options.username)
     throwIfAborted(options.signal)
 
     const desires = options.desireId

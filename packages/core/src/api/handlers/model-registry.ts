@@ -14,36 +14,35 @@ import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 import { assertTrainingModelApproved } from '../../adapters.js';
 import { resolveCredentials } from '../../llm-config.js';
-import { safeWriteJSON } from '../../safe-file.js';
 import {
-  getProfilePaths,
   systemPaths,
   audit,
   loadBackendConfig,
   storageClient,
   getBackendStatus,
   detectAvailableBackends,
-  listLocalModelArtifacts,
   ollama,
 } from '../../index.js';
 import {
   isModelRole,
-  BIG_BROTHER_MODEL_ID,
   BIG_BROTHER_MODEL_IDS,
   bigBrotherModelDefinition,
-  configuredBigBrotherModel,
   isBigBrotherModelId,
-  resolveModelById,
+  resolveModel,
   resolveModelForCognitiveMode,
   invalidateModelCache,
-  updateModelGlobalSettings,
   migrateModelRegistry,
   parseModelRegistry,
   type ModelRegistry,
   type ModelDefinition,
+  type ResolvedModel,
 } from '../../model-resolver.js';
+import {
+  validateRemoteServerUrl,
+  assertResolvedRemoteHostSafe,
+  RemoteHostNotAllowedError,
+} from '../../network-url-guard.js';
 import type { CognitiveModeId } from '../../cognitive-mode.js';
-// NOTE: invalidateStatusCache was removed - statusCache no longer exists (was redundant)
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -182,48 +181,154 @@ export function collapseModelInventory(models: AvailableRegistryModel[]): Availa
     if (!existing.description && model.description) existing.description = model.description
     if (!existing.baseModel && model.baseModel) existing.baseModel = model.baseModel
 
-    // Prefer the provider-native runtime ID over legacy role aliases such as
-    // default.orchestrator when both identify the same installed model.
-    if (model.id === `${model.provider}.${model.model}`) existing.id = model.id
+    if (existing.source !== 'user-registry' && model.source === 'user-registry') {
+      existing.source = 'user-registry'
+      existing.id = model.id
+    } else if (
+      model.id === `${model.provider}.${model.model}`
+      && (existing.source !== 'user-registry' || model.source === 'user-registry')
+    ) {
+      // Prefer the provider-native ID over legacy role aliases such as
+      // default.orchestrator only when both entries share the same persistence
+      // tier; never replace a persisted user-registry key with an unpersisted runtime ID.
+      existing.id = model.id
+    }
   }
 
   return Array.from(inventory.values())
 }
 
-/**
- * Resolve models.json path for a user
- */
-function resolveModelsPath(username: string): string {
-  const result = storageClient.resolvePath({
-    username,
-    category: 'config',
-    subcategory: 'etc',
-    relativePath: 'models.json',
-  });
-  if (result.success && result.path) {
-    return result.path;
+class ProfileStorageLockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProfileStorageLockedError';
   }
-  // Fallback to profile path
-  const profilePaths = getProfilePaths(username);
-  return path.join(profilePaths.etc, 'models.json');
 }
 
-/**
- * Ensure user has their own models.json registry.
- * If not, initialize from system defaults (ONE-TIME only).
- *
- * CRITICAL: After this initialization, NEVER read from system registry again.
- * User's models.json is the ONLY source of truth.
- */
-function ensureUserRegistry(username: string): void {
-  const userPath = resolveModelsPath(username);
-
-  if (fs.existsSync(userPath)) {
-    // User already has a registry - do nothing
-    return;
+class ProfileStorageReadOnlyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProfileStorageReadOnlyError';
   }
+}
 
-  // Copy from system registry ONE TIME
+class ModelRegistryReadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ModelRegistryReadError';
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isProfileLockedMessage(message?: string): boolean {
+  return Boolean(message && /profile is locked|please unlock/i.test(message));
+}
+
+function isProfileReadOnlyMessage(message?: string): boolean {
+  return Boolean(message && /read-only fallback mode|write blocked/i.test(message));
+}
+
+function modelsStorageRequest(username: string) {
+  return {
+    username,
+    category: 'config' as const,
+    subcategory: 'etc',
+    relativePath: 'models.json',
+  };
+}
+
+function mapRegistryError(error: unknown, fallbackMessage: string): UnifiedResponse {
+  if (error instanceof ProfileStorageLockedError) {
+    return { status: 423, error: 'Profile is locked. Please unlock with your encryption password.' };
+  }
+  if (error instanceof ProfileStorageReadOnlyError) {
+    return { status: 403, error: 'Write blocked: profile is in read-only fallback mode' };
+  }
+  if (error instanceof ModelRegistryReadError) {
+    return { status: 500, error: error.message };
+  }
+  return { status: 500, error: fallbackMessage };
+}
+
+function sanitizeAdapterLabel(value: string): string {
+  if (value.includes('/') || value.includes('\\')) {
+    return path.basename(value);
+  }
+  return value;
+}
+
+function sanitizeMetadataForResponse(metadata: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!isPlainObject(metadata)) return {};
+  const cleaned: Record<string, unknown> = { ...metadata };
+  delete cleaned.artifactPath;
+  delete cleaned.evaluationReport;
+  delete cleaned.baseArtifact;
+  delete cleaned.trainingProvenance;
+  if (isPlainObject(cleaned.promotionDecision)) {
+    const decision = { ...cleaned.promotionDecision };
+    delete decision.currentReport;
+    cleaned.promotionDecision = decision;
+  }
+  return cleaned;
+}
+
+function sanitizeOptionsForResponse(options: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!isPlainObject(options)) return {};
+  const cleaned: Record<string, unknown> = { ...options };
+  if (Array.isArray(cleaned.lora)) {
+    cleaned.lora = cleaned.lora.map(entry => {
+      if (isPlainObject(entry) && typeof entry.path === 'string') {
+        return { ...entry, path: sanitizeAdapterLabel(entry.path) };
+      }
+      return entry;
+    });
+  }
+  return cleaned;
+}
+
+function sanitizeAvailableModelForResponse(model: AvailableRegistryModel): AvailableRegistryModel {
+  return {
+    ...model,
+    adapters: (model.adapters || []).map(sanitizeAdapterLabel),
+    metadata: sanitizeMetadataForResponse(model.metadata),
+    options: sanitizeOptionsForResponse(model.options),
+  };
+}
+
+function sanitizeResolvedModelForResponse(resolved: ResolvedModel): ResolvedModel {
+  return {
+    ...resolved,
+    adapters: (resolved.adapters || []).map(sanitizeAdapterLabel),
+    metadata: sanitizeMetadataForResponse(resolved.metadata),
+    options: sanitizeOptionsForResponse(resolved.options),
+  };
+}
+
+function sanitizeModelDefinitionForResponse(def: ModelDefinition): ModelDefinition {
+  return {
+    ...def,
+    adapters: (def.adapters || []).map(sanitizeAdapterLabel),
+    ...(def.metadata ? { metadata: sanitizeMetadataForResponse(def.metadata) } : {}),
+    options: sanitizeOptionsForResponse(def.options),
+  };
+}
+
+function sanitizeRoleResolutionError(error: unknown): string {
+  const message = error instanceof Error ? error.message : '';
+  if (
+    /^Role .+ is disabled in cognitive mode:/i.test(message)
+    || /^No default model configured for role:/i.test(message)
+    || /^Model definition not found for ID:/i.test(message)
+  ) {
+    return message;
+  }
+  return 'Failed to resolve model for role';
+}
+
+function buildInitialUserRegistry(): ModelRegistry {
   const systemPath = path.join(systemPaths.etc, 'models.json');
   let userRegistry: ModelRegistry = {
     version: '1.0.0',
@@ -240,7 +345,6 @@ function ensureUserRegistry(username: string): void {
     try {
       const systemRegistry = parseModelRegistry(JSON.parse(fs.readFileSync(systemPath, 'utf-8')));
 
-      // Copy structure from system registry
       userRegistry = {
         version: systemRegistry.version || '1.0.0',
         description: systemRegistry.description,
@@ -252,51 +356,105 @@ function ensureUserRegistry(username: string): void {
         providers: { ...(systemRegistry.providers || {}) }
       };
     } catch (err) {
-      throw new Error('Cannot initialize model registry: ' + (err as Error).message);
+      throw new ModelRegistryReadError('Cannot initialize model registry: ' + (err as Error).message);
     }
   }
 
-  // Create directory and write user's registry
-  fs.mkdirSync(path.dirname(userPath), { recursive: true });
-  fs.writeFileSync(userPath, JSON.stringify(userRegistry, null, 2));
+  return migrateModelRegistry(userRegistry).registry;
 }
 
 /**
- * Read model registry from user's profile
+ * Read model registry from user's profile through storageClient (AES-256 & fallback aware).
+ * Initializes from system defaults ONE TIME if missing.
  */
 function readModelRegistry(username: string): ModelRegistry {
-  // Ensure user has their own registry (one-time initialization)
-  ensureUserRegistry(username);
+  const readResult = storageClient.readSync({
+    ...modelsStorageRequest(username),
+    encoding: 'utf8',
+  });
 
-  try {
-    const p = resolveModelsPath(username);
-    if (fs.existsSync(p)) {
-      const parsed = parseModelRegistry(JSON.parse(fs.readFileSync(p, 'utf-8')));
-      const migration = migrateModelRegistry(parsed);
-      if (migration.changed) {
-        const temporaryPath = `${p}.migration-${process.pid}`;
-        fs.writeFileSync(temporaryPath, `${JSON.stringify(migration.registry, null, 2)}\n`, 'utf8');
-        fs.renameSync(temporaryPath, p);
-        invalidateModelCache();
-      }
-      return migration.registry;
+  if (!readResult.success) {
+    if (isProfileLockedMessage(readResult.error)) {
+      throw new ProfileStorageLockedError(readResult.error || 'Profile is locked. Please unlock with your encryption password.');
     }
-  } catch (e) {
-    throw new Error('Cannot read the profile model registry; existing assignments were preserved: ' + (e as Error).message);
+    if (readResult.error?.startsWith('File not found:')) {
+      const initialized = buildInitialUserRegistry();
+      writeModelRegistry(username, initialized);
+      return initialized;
+    }
+    throw new ModelRegistryReadError('Cannot read the profile model registry; existing assignments were preserved');
   }
 
-  throw new Error('Profile model registry is unavailable after initialization');
+  let parsed: ModelRegistry;
+  try {
+    parsed = parseModelRegistry(JSON.parse(String(readResult.data)));
+  } catch {
+    throw new ModelRegistryReadError('Cannot read the profile model registry; existing assignments were preserved');
+  }
+
+  const migration = migrateModelRegistry(parsed);
+  if (migration.changed) {
+    writeModelRegistry(username, migration.registry);
+  }
+  return migration.registry;
 }
 
 /**
- * Write model registry to user's profile
+ * Write model registry to user's profile through storageClient (AES-256 & fallback aware).
  */
 function writeModelRegistry(username: string, registry: ModelRegistry): void {
-  const p = resolveModelsPath(username);
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  safeWriteJSON(p, registry);
+  const result = storageClient.writeSync({
+    ...modelsStorageRequest(username),
+    data: `${JSON.stringify(registry, null, 2)}\n`,
+    encoding: 'utf8',
+  });
+  if (!result.success) {
+    if (isProfileLockedMessage(result.error)) {
+      throw new ProfileStorageLockedError(result.error || 'Profile is locked. Please unlock with your encryption password.');
+    }
+    if (isProfileReadOnlyMessage(result.error)) {
+      throw new ProfileStorageReadOnlyError(result.error || 'Write blocked: profile is in read-only fallback mode');
+    }
+    throw new Error(result.error || 'Failed to write profile model registry');
+  }
   // Invalidate model cache to force reload
   invalidateModelCache();
+}
+
+async function validateLlamaCppEndpoint(rawEndpoint: unknown): Promise<{ ok: true; endpoint: string } | { ok: false; error: string }> {
+  const validated = validateRemoteServerUrl(rawEndpoint, { label: 'options.endpoint' });
+  if (!validated.ok) {
+    return { ok: false, error: validated.error };
+  }
+  try {
+    const safeUrl = await assertResolvedRemoteHostSafe(validated.origin, undefined, { label: 'options.endpoint' });
+    return { ok: true, endpoint: safeUrl };
+  } catch (error) {
+    if (error instanceof RemoteHostNotAllowedError) {
+      return { ok: false, error: error.message };
+    }
+    return { ok: false, error: 'options.endpoint host could not be resolved' };
+  }
+}
+
+function resolvePersistedModelIds(registry: ModelRegistry, modelId: string): string[] {
+  if (registry.models?.[modelId]) {
+    return [modelId];
+  }
+  const dotIndex = modelId.indexOf('.');
+  if (dotIndex <= 0) return [];
+  const provider = modelId.slice(0, dotIndex);
+  const modelName = modelId.slice(dotIndex + 1);
+  if (!modelName) return [];
+
+  return Object.entries(registry.models || {})
+    .filter(([, def]) => (
+      def.provider === provider
+      && def.model === modelName
+      && (!def.adapters || def.adapters.length === 0)
+      && (!Array.isArray(def.options?.lora) || def.options.lora.length === 0)
+    ))
+    .map(([id]) => id);
 }
 
 /** Commit an evaluated Environment LoRA through the profile's existing role owner. */
@@ -371,15 +529,16 @@ function normalizeProviderCapabilities(value: unknown): Array<'text' | 'image'> 
  * GET /api/model-registry - Get model registry (owner or standard)
  */
 export async function handleGetModelRegistry(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, query } = req;
+  const user = req?.user;
+  const query = req?.query;
 
   try {
-    if (!user.isAuthenticated) {
+    if (!user?.isAuthenticated) {
       return { status: 401, error: 'Authentication required' };
     }
-
-    // Allow authenticated users (owner or standard) to view model registry
-    // Note: isAuthenticated check above already excludes guest/anonymous
+    if (user.role === 'guest') {
+      return { status: 403, error: 'Guest sessions cannot access model registry' };
+    }
 
     // CRITICAL: Read ONLY from user's registry (initialized from system on first access)
     // DO NOT fall back to system registry here
@@ -487,10 +646,11 @@ export async function handleGetModelRegistry(req: UnifiedRequest): Promise<Unifi
     } | null = null;
 
     // Registered llama.cpp deployments remain selectable independently of server state.
-    const cloudProviderSet = new Set(['runpod_serverless', 'huggingface', 'openai', 'openrouter', 'claude', 'gemini', 'remote-server']);
+    const cloudProviderSet = new Set(['runpod_serverless', 'openai', 'openrouter', 'claude', 'gemini', 'remote-server']);
     const bigBrotherProviders = new Set(['big-brother']);
+    const resolvedGemini = resolveCredentials(user.username, 'gemini');
     const hasGeminiApiKey = Boolean(
-      resolveCredentials(user.username, 'gemini')?.apiKey
+      (resolvedGemini?.provider === 'gemini' && Boolean(resolvedGemini.apiKey))
       || process.env.GOOGLE_API_KEY
       || process.env.GEMINI_API_KEY
     );
@@ -535,22 +695,24 @@ export async function handleGetModelRegistry(req: UnifiedRequest): Promise<Unifi
       id: `llama-cpp.${llamaConfig.model}`, provider: 'llama-cpp', model: llamaConfig.model,
       roles: [], capabilities: llamaConfig.capabilities, adapters: [], baseModel: null,
       description: 'Configured llama.cpp model', options: { ...llamaConfig, lora: [] },
-      metadata: {}, source: 'user-registry',
+      metadata: {}, source: 'runtime-discovery',
     });
     // Registered adapters remain visible while their model is unloaded. Inventory
     // reads must not call /lora-adapters: that endpoint can wake the model.
 
     availableModels = collapseModelInventory(availableModels);
-    const llamaModels = availableModels.filter(model => model.provider === 'llama-cpp');
+    const sanitizedAvailableModels = availableModels.map(sanitizeAvailableModelForResponse);
+    const sanitizedInstalledOllama = installedOllamaModels.map(sanitizeAvailableModelForResponse);
+    const llamaModels = sanitizedAvailableModels.filter(model => model.provider === 'llama-cpp');
     if (resolvedBackend === 'llama-cpp' && llamaModels.length) {
       localModel = { id: `llama-cpp.${llamaConfig.model}`, name: backendStatus.model!, provider: 'llama-cpp', locked: true };
     }
 
     const bigBrotherOrder = new Map<string, number>(BIG_BROTHER_MODEL_IDS.map((id, idx) => [id, idx]));
     const modelCategories = {
-      local: [...llamaModels, ...(activeBackend !== 'llama-cpp' && isOllamaRunning ? installedOllamaModels : [])],
-      remote: availableModels.filter(m => cloudProviderSet.has(m.provider)),
-      bigBrother: availableModels
+      local: [...llamaModels, ...(activeBackend !== 'llama-cpp' && isOllamaRunning ? sanitizedInstalledOllama : [])],
+      remote: sanitizedAvailableModels.filter(m => cloudProviderSet.has(m.provider)),
+      bigBrother: sanitizedAvailableModels
         .filter(m => bigBrotherProviders.has(m.provider))
         .sort((a, b) => (bigBrotherOrder.get(a.id) ?? 99) - (bigBrotherOrder.get(b.id) ?? 99)),
     };
@@ -568,11 +730,18 @@ export async function handleGetModelRegistry(req: UnifiedRequest): Promise<Unifi
 
     return successResponse({
       success: true,
-      availableModels,
+      availableModels: sanitizedAvailableModels,
+      defaults,
       roleAssignments,
       resolvedRoles: Object.fromEntries(Object.keys(roleAssignments).filter(isModelRole).map(role => {
-        try { return [role, resolveModelForCognitiveMode(currentMode || 'dual', role, user.username)]; }
-        catch (error) { return [role, { error: (error as Error).message }]; }
+        try {
+          const resolved = currentMode
+            ? resolveModelForCognitiveMode(currentMode, role, user.username)
+            : resolveModel(role, undefined, user.username);
+          return [role, sanitizeResolvedModelForResponse(resolved)];
+        } catch (error) {
+          return [role, { error: sanitizeRoleResolutionError(error) }];
+        }
       })),
       workflowModels: currentMode ? await workflowModelBindings(currentMode, user.username) : [],
       cognitiveModeMappings,
@@ -581,12 +750,11 @@ export async function handleGetModelRegistry(req: UnifiedRequest): Promise<Unifi
       activeBackend,
       resolvedBackend,
       localModel,
-      sharedArtifacts: listLocalModelArtifacts(),
       modelCategories
     });
   } catch (error) {
     console.error('[model-registry] GET error:', error);
-    return { status: 500, error: (error as Error).message };
+    return mapRegistryError(error, 'Failed to load model registry');
   }
 }
 
@@ -594,17 +762,21 @@ export async function handleGetModelRegistry(req: UnifiedRequest): Promise<Unifi
  * POST /api/model-registry - Assign model to role (owner or standard)
  */
 export async function handleAssignModelRole(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, body } = req;
+  const user = req?.user;
+  const body = req?.body;
 
   try {
-    if (!user.isAuthenticated) {
+    if (!user?.isAuthenticated) {
       return { status: 401, error: 'Authentication required' };
     }
+    if (user.role === 'guest') {
+      return { status: 403, error: 'Guest sessions cannot modify model registry' };
+    }
+    if (!isPlainObject(body)) {
+      return { status: 400, error: 'Request body must be a JSON object' };
+    }
 
-    // Allow authenticated users (owner or standard) to modify their model registry
-    // Note: isAuthenticated check above already excludes guest/anonymous
-
-    const { role, modelId, cognitiveMode } = body || {};
+    const { role, modelId, cognitiveMode } = body;
 
     if (!role || !modelId) {
       return { status: 400, error: 'role and modelId are required' };
@@ -618,8 +790,8 @@ export async function handleAssignModelRole(req: UnifiedRequest): Promise<Unifie
     if (!isModelRole(role)) {
       return { status: 400, error: `Unsupported model role: ${String(role)}` };
     }
-    if (typeof modelId !== 'string') {
-      return { status: 400, error: 'modelId must be a string' };
+    if (typeof modelId !== 'string' || !modelId.trim()) {
+      return { status: 400, error: 'modelId must be a non-empty string' };
     }
     if (cognitiveMode !== undefined && !isConfigurableCognitiveMode(cognitiveMode)) {
       return { status: 400, error: `Unsupported cognitive mode: ${String(cognitiveMode)}` };
@@ -630,10 +802,17 @@ export async function handleAssignModelRole(req: UnifiedRequest): Promise<Unifie
         error: 'The retired Environment Router artifact cannot serve the Environment action-selector contract',
       };
     }
+    if (isBigBrotherModelId(modelId) && user.role !== 'owner') {
+      return { status: 403, error: 'Owner role required to assign Big Brother models' };
+    }
 
     // CRITICAL: User's registry is the ONLY source of truth (initialized from system on first access)
     const registry = readModelRegistry(user.username);
     registry.models = registry.models || {};
+
+    if (registry.models[modelId]?.provider === 'big-brother' && user.role !== 'owner') {
+      return { status: 403, error: 'Owner role required to assign Big Brother models' };
+    }
 
     // Auto-register runtime-discovered models that aren't in user's registry
     // NO SYSTEM REGISTRY FALLBACK - only dynamic discovery types
@@ -658,21 +837,33 @@ export async function handleAssignModelRole(req: UnifiedRequest): Promise<Unifie
           description: 'Configured llama.cpp model', options: { ...config, lora: [] } };
       } else if (modelId.startsWith('ollama.')) {
         // Ollama model - runtime discovery
-        const inferredName = modelId.replace(/^ollama\./, '');
-        const details = await ollama.showModel(inferredName).catch(() => ({})) as { capabilities?: string[] };
+        const rawName = modelId.slice('ollama.'.length);
+        const inferredName = rawName.trim();
+        if (!inferredName || inferredName !== rawName || inferredName.length > 256 || /[\x00-\x1f\x7f\s]/.test(inferredName)) {
+          return { status: 400, error: 'Invalid Ollama model ID' };
+        }
+        let details: { capabilities?: string[] };
+        try {
+          details = await ollama.showModel(inferredName) as { capabilities?: string[] };
+        } catch {
+          return { status: 400, error: `Ollama model ${inferredName} was not found or could not be verified` };
+        }
         registry.models[modelId] = {
           provider: 'ollama',
           model: inferredName,
           roles: role ? [role] : [],
-          capabilities: normalizeProviderCapabilities(details.capabilities),
+          capabilities: normalizeProviderCapabilities(details?.capabilities),
           adapters: [],
           description: `Ollama model ${inferredName}`,
           options: {},
           metadata: { source: 'ollama-discovery' }
         };
       } else if (modelId.startsWith('gemini.')) {
-        const geminiModelName = modelId.replace(/^gemini\./, '');
-        if (!geminiModelName) return { status: 400, error: 'Invalid Gemini model ID' };
+        const rawName = modelId.slice('gemini.'.length);
+        const geminiModelName = rawName.trim();
+        if (!geminiModelName || geminiModelName !== rawName || geminiModelName.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(geminiModelName)) {
+          return { status: 400, error: 'Invalid Gemini model ID' };
+        }
         registry.models[modelId] = {
           provider: 'gemini',
           model: geminiModelName,
@@ -686,10 +877,14 @@ export async function handleAssignModelRole(req: UnifiedRequest): Promise<Unifie
       } else if (modelId.startsWith('remote-server:')) {
         // Remote server model - runtime discovery from connected remote server
         // ID format: remote-server:remote-ollama-modelname or remote-server:remote-llama-cpp-modelname
-        const remoteId = modelId.replace(/^remote-server:/, '');
-        const isLlamaCpp = remoteId.startsWith('remote-llama-cpp-');
-        const modelName = remoteId.replace(/^remote-(?:ollama|llama-cpp)-/, '');
-        const remoteProvider = isLlamaCpp ? 'remote-llama-cpp' : 'remote-ollama';
+        const remoteId = modelId.slice('remote-server:'.length);
+        const match = /^(remote-(?:ollama|llama-cpp))-(.+)$/.exec(remoteId);
+        const remoteProvider = match?.[1];
+        const rawModelName = match?.[2];
+        const modelName = rawModelName?.trim();
+        if (!remoteProvider || !modelName || modelName !== rawModelName || modelName.length > 256 || /[\x00-\x1f\x7f\s]/.test(modelName)) {
+          return { status: 400, error: 'Invalid remote-server model ID' };
+        }
 
         registry.models[modelId] = {
           provider: 'remote-server',
@@ -723,8 +918,13 @@ export async function handleAssignModelRole(req: UnifiedRequest): Promise<Unifie
         error: `Embedding model ${modelId} can only be assigned to the embedder role`,
       };
     }
-    const trainingCandidate = await assertTrainingModelApproved(user.username, entry.provider, entry.model,
-      { endpoint: entry.options.endpoint, lora: entry.options.lora }, 'assignment');
+    let trainingCandidate: Awaited<ReturnType<typeof assertTrainingModelApproved>>;
+    try {
+      trainingCandidate = await assertTrainingModelApproved(user.username, entry.provider, entry.model,
+        { endpoint: entry.options.endpoint, lora: entry.options.lora }, 'assignment');
+    } catch (approvalError) {
+      return { status: 400, error: (approvalError as Error).message || 'Training candidate is not approved for assignment' };
+    }
     if (trainingCandidate) {
       entry.metadata = { ...entry.metadata, trainingRunLabel: trainingCandidate.runLabel,
         trainingActivatedAt: new Date().toISOString() };
@@ -748,8 +948,10 @@ export async function handleAssignModelRole(req: UnifiedRequest): Promise<Unifie
 
     writeModelRegistry(user.username, registry);
 
-
-    if (isModelRole(role)) await startAssignedModelServices(user.username, [role], cognitiveMode);
+    // Only owners may trigger shared host model service launches.
+    if (isModelRole(role) && user.role === 'owner') {
+      await startAssignedModelServices(user.username, [role], cognitiveMode);
+    }
 
     await audit({
       category: 'data_change',
@@ -762,7 +964,6 @@ export async function handleAssignModelRole(req: UnifiedRequest): Promise<Unifie
         role,
         modelId,
         cognitiveMode: cognitiveMode || 'default',
-        profilePath: resolveModelsPath(user.username)
       }
     });
 
@@ -777,27 +978,33 @@ export async function handleAssignModelRole(req: UnifiedRequest): Promise<Unifie
     });
   } catch (error) {
     console.error('[model-registry] POST error:', error);
-    return { status: 500, error: (error as Error).message };
+    return mapRegistryError(error, 'Failed to assign model role');
   }
 }
 
 /**
- * PUT /api/model-registry - Update global settings (owner or standard)
+ * PUT /api/model-registry - Register llama.cpp deployments (owner) or update model options
  */
 export async function handleUpdateModelSettings(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, body } = req;
+  const user = req?.user;
+  const body = req?.body;
 
   try {
-    if (!user.isAuthenticated) {
+    if (!user?.isAuthenticated) {
       return { status: 401, error: 'Authentication required' };
     }
+    if (user.role === 'guest') {
+      return { status: 403, error: 'Guest sessions cannot modify model settings' };
+    }
+    if (!isPlainObject(body)) {
+      return { status: 400, error: 'Request body must be a JSON object' };
+    }
 
-    // Allow authenticated users (owner or standard) to modify their own settings
-    // Note: isAuthenticated check above already excludes guest/anonymous
-
-    const registry = readModelRegistry(user.username);
-
-    if (body?.operation === 'register') {
+    if (body.operation === 'register') {
+      if (user.role !== 'owner') {
+        return { status: 403, error: 'Owner role required to register llama.cpp models' };
+      }
+      const registry = readModelRegistry(user.username);
       const candidate = body.model as ModelDefinition | undefined;
       if (!candidate || candidate.provider !== 'llama-cpp'
         || typeof candidate.model !== 'string' || !candidate.model.trim()
@@ -807,26 +1014,37 @@ export async function handleUpdateModelSettings(req: UnifiedRequest): Promise<Un
         || !candidate.options || typeof candidate.options !== 'object' || Array.isArray(candidate.options)) {
         return { status: 400, error: 'model must be an explicit llama-cpp ModelDefinition' };
       }
-      const endpoint = candidate.options.endpoint;
-      try {
-        if (typeof endpoint !== 'string' || !['http:', 'https:'].includes(new URL(endpoint).protocol)) {
-          throw new Error('Invalid endpoint');
-        }
-      } catch {
-        return { status: 400, error: 'options.endpoint must be an HTTP(S) URL' };
+      const endpointCheck = await validateLlamaCppEndpoint(candidate.options.endpoint);
+      if (!endpointCheck.ok) {
+        return { status: 400, error: endpointCheck.error };
       }
-      const lora = candidate.options.lora ?? [];
-      if (!Array.isArray(lora) || lora.some(value => !value || typeof value.path !== 'string'
-        || !value.path || (value.scale !== undefined && (typeof value.scale !== 'number' || !Number.isFinite(value.scale))))) {
-        return { status: 400, error: 'options.lora must contain adapter paths and optional numeric scales' };
+      const endpoint = endpointCheck.endpoint;
+      const rawLora = candidate.options.lora ?? [];
+      if (!Array.isArray(rawLora) || rawLora.some(value => !isPlainObject(value)
+        || typeof value.path !== 'string' || !value.path.trim()
+        || (value.scale !== undefined && (typeof value.scale !== 'number' || !Number.isFinite(value.scale))))) {
+        return { status: 400, error: 'options.lora must contain adapter paths and optional finite numeric scales' };
       }
-      const adapterIdentity = lora.length === 1 ? lora[0].path : JSON.stringify(lora.map(value => value.path));
-      const registeredId = lora.length
+      const normalizedLora = rawLora.map(entry => ({
+        path: String(entry.path).trim(),
+        scale: (entry.scale as number | undefined) ?? 1,
+      }));
+      const adapterIdentity = normalizedLora.length === 1
+        ? normalizedLora[0].path
+        : JSON.stringify(normalizedLora.map(value => value.path));
+      const registeredId = normalizedLora.length
         ? llamaAdapterModelId(candidate.model, endpoint, adapterIdentity)
         : `llama-cpp.${candidate.model}`;
       const existing = registry.models[registeredId];
-      const saved: ModelDefinition = { ...existing, ...candidate,
-        options: { ...existing?.options, ...candidate.options },
+      const saved: ModelDefinition = {
+        ...existing,
+        ...candidate,
+        options: {
+          ...existing?.options,
+          ...candidate.options,
+          endpoint,
+          lora: normalizedLora,
+        },
         ...(existing?.metadata || candidate.metadata
           ? { metadata: { ...existing?.metadata, ...candidate.metadata } } : {}),
       };
@@ -834,130 +1052,116 @@ export async function handleUpdateModelSettings(req: UnifiedRequest): Promise<Un
         registry.models[registeredId] = saved;
         writeModelRegistry(user.username, registry);
         await audit({ category: 'data_change', level: 'info', action: 'model_registered', actor: user.username,
-          details: { modelId: registeredId, provider: candidate.provider, profilePath: resolveModelsPath(user.username) } });
+          details: { modelId: registeredId, provider: candidate.provider } });
       }
-      return successResponse({ success: true, modelId: registeredId, model: saved });
+      return successResponse({ success: true, modelId: registeredId, model: sanitizeModelDefinitionForResponse(saved) });
     }
 
-    const { globalSettings, modelId, capabilities, options } = body || {};
-    if (modelId !== undefined) {
-      if (typeof modelId !== 'string' || !modelId) {
-        return { status: 400, error: 'modelId must be a non-empty string' };
+    const { modelId, capabilities, options } = body;
+    if (modelId === undefined) {
+      return { status: 400, error: 'modelId is required' };
+    }
+    if (typeof modelId !== 'string' || !modelId.trim()) {
+      return { status: 400, error: 'modelId must be a non-empty string' };
+    }
+
+    const registry = readModelRegistry(user.username);
+    const targetIds = resolvePersistedModelIds(registry, modelId);
+    if (targetIds.length === 0) {
+      return { status: 404, error: `Model ${modelId} is not registered. Assign it to a role before editing its options.` };
+    }
+
+    const targetModels = targetIds.map(id => registry.models[id]!);
+
+    if (capabilities !== undefined) {
+      if (!Array.isArray(capabilities)
+        || capabilities.some((value: unknown) => value !== 'text' && value !== 'image')) {
+        return { status: 400, error: 'capabilities may contain only text and image' };
       }
-      const model = registry.models?.[modelId];
-      if (!model) {
-        return { status: 404, error: `Model ${modelId} is not registered. Assign it to a role before editing its options.` };
+      const nextCapabilities = Array.from(new Set(capabilities));
+      for (const model of targetModels) {
+        model.capabilities = [...nextCapabilities];
+      }
+    }
+
+    if (options !== undefined) {
+      if (!isPlainObject(options)) {
+        return { status: 400, error: 'options must be an object' };
       }
 
-      if (capabilities !== undefined) {
-        if (!Array.isArray(capabilities)
-          || capabilities.some((value: unknown) => value !== 'text' && value !== 'image')) {
-          return { status: 400, error: 'capabilities may contain only text and image' };
+      const nextOptions: Record<string, unknown> = {};
+      if (options.endpoint !== undefined) {
+        if (user.role !== 'owner') {
+          return { status: 403, error: 'Owner role required to change llama.cpp endpoints' };
         }
-        model.capabilities = Array.from(new Set(capabilities));
+        if (targetModels.some(model => model.provider !== 'llama-cpp')) {
+          return { status: 400, error: 'options.endpoint is supported only for llama-cpp models' };
+        }
+        const endpointCheck = await validateLlamaCppEndpoint(options.endpoint);
+        if (!endpointCheck.ok) {
+          return { status: 400, error: endpointCheck.error };
+        }
+        nextOptions.endpoint = endpointCheck.endpoint;
+      }
+      if (options.contextWindow !== undefined) {
+        if (!Number.isInteger(options.contextWindow) || (options.contextWindow as number) < 512) {
+          return { status: 400, error: 'options.contextWindow must be an integer of at least 512' };
+        }
+        nextOptions.contextWindow = options.contextWindow;
+      }
+      if (options.enableThinking !== undefined) {
+        if (typeof options.enableThinking !== 'boolean') {
+          return { status: 400, error: 'options.enableThinking must be a boolean' };
+        }
+        nextOptions.enableThinking = options.enableThinking;
+      }
+      if (options.maxImageBytes !== undefined) {
+        if (!Number.isInteger(options.maxImageBytes) || (options.maxImageBytes as number) < 1 || (options.maxImageBytes as number) > 20 * 1024 * 1024) {
+          return { status: 400, error: 'options.maxImageBytes must be an integer between 1 and 20971520' };
+        }
+        nextOptions.maxImageBytes = options.maxImageBytes;
+      }
+      if (options.allowedImageMimeTypes !== undefined) {
+        if (!Array.isArray(options.allowedImageMimeTypes)
+          || options.allowedImageMimeTypes.length === 0
+          || options.allowedImageMimeTypes.some((value: unknown) => typeof value !== 'string' || !value.startsWith('image/'))) {
+          return { status: 400, error: 'options.allowedImageMimeTypes must contain image MIME types' };
+        }
+        nextOptions.allowedImageMimeTypes = Array.from(new Set(options.allowedImageMimeTypes));
       }
 
-      if (options !== undefined) {
-        if (!options || typeof options !== 'object' || Array.isArray(options)) {
-          return { status: 400, error: 'options must be an object' };
-        }
-
-        const nextOptions: Record<string, unknown> = {};
-        if (options.endpoint !== undefined) {
-          if (model.provider !== 'llama-cpp') {
-            return { status: 400, error: 'options.endpoint is supported only for llama-cpp models' };
-          }
-          let endpoint: URL;
-          try {
-            if (typeof options.endpoint !== 'string') throw new Error('Invalid endpoint');
-            endpoint = new URL(options.endpoint);
-          } catch {
-            return { status: 400, error: 'options.endpoint must be an HTTP(S) URL' };
-          }
-          if (endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:') {
-            return { status: 400, error: 'options.endpoint must be an HTTP(S) URL' };
-          }
-          nextOptions.endpoint = options.endpoint;
-        }
-        if (options.contextWindow !== undefined) {
-          if (!Number.isInteger(options.contextWindow) || options.contextWindow < 512) {
-            return { status: 400, error: 'options.contextWindow must be an integer of at least 512' };
-          }
-          nextOptions.contextWindow = options.contextWindow;
-        }
-        if (options.enableThinking !== undefined) {
-          if (typeof options.enableThinking !== 'boolean') {
-            return { status: 400, error: 'options.enableThinking must be a boolean' };
-          }
-          nextOptions.enableThinking = options.enableThinking;
-        }
-        if (options.maxImageBytes !== undefined) {
-          if (!Number.isInteger(options.maxImageBytes) || options.maxImageBytes < 1 || options.maxImageBytes > 20 * 1024 * 1024) {
-            return { status: 400, error: 'options.maxImageBytes must be an integer between 1 and 20971520' };
-          }
-          nextOptions.maxImageBytes = options.maxImageBytes;
-        }
-        if (options.allowedImageMimeTypes !== undefined) {
-          if (!Array.isArray(options.allowedImageMimeTypes)
-            || options.allowedImageMimeTypes.length === 0
-            || options.allowedImageMimeTypes.some((value: unknown) => typeof value !== 'string' || !value.startsWith('image/'))) {
-            return { status: 400, error: 'options.allowedImageMimeTypes must contain image MIME types' };
-          }
-          nextOptions.allowedImageMimeTypes = Array.from(new Set(options.allowedImageMimeTypes));
-        }
-
+      for (const model of targetModels) {
         const mergedModelOptions = { ...(model.options || {}), ...nextOptions };
         delete mergedModelOptions.maxImages;
         model.options = mergedModelOptions;
       }
-
-      writeModelRegistry(user.username, registry);
-      await audit({
-        category: 'data_change',
-        level: 'info',
-        event: 'model_options_updated',
-        action: 'model_options_updated',
-        actor: user.username,
-        userId: user.userId,
-        metadata: { modelId, capabilities: model.capabilities, options: model.options },
-      });
-
-      return successResponse({
-        success: true,
-        message: `Model ${modelId} options updated`,
-        model: {
-          id: modelId,
-          capabilities: model.capabilities || [],
-          options: model.options || {},
-        },
-      });
     }
 
-    if (!globalSettings) {
-      return { status: 400, error: 'globalSettings or modelId is required' };
-    }
+    const primaryId = targetIds[0]!;
+    const primaryModel = registry.models[primaryId]!;
 
-    const savedSettings = updateModelGlobalSettings(user.username, globalSettings);
-
+    writeModelRegistry(user.username, registry);
     await audit({
       category: 'data_change',
       level: 'info',
-      action: 'model_global_settings_updated',
+      event: 'model_options_updated',
+      action: 'model_options_updated',
       actor: user.username,
-      details: {
-        userId: user.id ?? user.userId,
-        settings: globalSettings,
-        profilePath: resolveModelsPath(user.username)
-      }
+      userId: user.userId,
+      metadata: { modelId: primaryId, requestedModelId: modelId, capabilities: primaryModel.capabilities, options: sanitizeOptionsForResponse(primaryModel.options) },
     });
 
     return successResponse({
       success: true,
-      message: 'Global settings updated',
-      globalSettings: savedSettings
+      message: `Model ${modelId} options updated`,
+      model: {
+        id: modelId,
+        capabilities: primaryModel.capabilities || [],
+        options: sanitizeOptionsForResponse(primaryModel.options),
+      },
     });
   } catch (error) {
     console.error('[model-registry] PUT error:', error);
-    return { status: 500, error: (error as Error).message };
+    return mapRegistryError(error, 'Failed to update model settings');
   }
 }

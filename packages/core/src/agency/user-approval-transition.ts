@@ -1,7 +1,9 @@
 import {
   addScratchpadEntryToFolder,
-  saveDesireManifest,
+  loadDesire,
+  saveDesireProgress,
 } from './storage.js'
+import { assertAgencyOwner } from './config.js'
 import {
   initializeDesireMetrics,
   initializeStageIterations,
@@ -11,8 +13,10 @@ import {
 import { validateDesireForUserApproval } from './lifecycle-policy.js'
 
 export interface UserApprovalTransitionDependencies {
+  loadDesire: typeof loadDesire
   addScratchpadEntry: typeof addScratchpadEntryToFolder
-  saveManifest: typeof saveDesireManifest
+  saveManifest: (desire: Desire, username?: string) => Promise<void>
+  assertOwner: (username: string) => void
   now: () => string
 }
 
@@ -22,15 +26,26 @@ export async function approveDesireForExecution(
   dependencies: Partial<UserApprovalTransitionDependencies> = {},
 ): Promise<Desire> {
   const deps: UserApprovalTransitionDependencies = {
+    loadDesire,
     addScratchpadEntry: addScratchpadEntryToFolder,
-    saveManifest: saveDesireManifest,
+    saveManifest: (updated, user) => saveDesireProgress(updated, user),
+    assertOwner: user => { assertAgencyOwner(user, 'Desire approval') },
     now: () => new Date().toISOString(),
     ...dependencies,
   }
 
   if (!username.trim()) throw new Error('Desire approval requires a username')
+  deps.assertOwner(username)
+  if (desire.status === 'archived') {
+    throw new Error(`Cannot approve archived desire ${desire.id}`)
+  }
   const validationError = validateDesireForUserApproval(desire)
   if (validationError) throw new Error(validationError)
+
+  const persisted = await deps.loadDesire(desire.id, username)
+  if (persisted?.status === 'archived') {
+    throw new Error(`Cannot approve archived desire ${desire.id}`)
+  }
 
   const now = deps.now()
   const scratchpad = await deps.addScratchpadEntry(desire.id, {
@@ -67,5 +82,8 @@ export async function approveDesireForExecution(
   }
 
   await deps.saveManifest(updated, username)
+  if (updated.status === 'archived') {
+    throw new Error(`Cannot approve archived desire ${desire.id}`)
+  }
   return updated
 }

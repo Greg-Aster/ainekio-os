@@ -113,6 +113,10 @@ test('LAN/Wi-Fi SSH uses the configured machine and loopback gateway; owns clean
       assert.deepEqual(current.args, [
         '-N', '-T',
         '-o', 'BatchMode=yes',
+        '-o', 'StrictHostKeyChecking=yes',
+        '-o', 'ClearAllForwardings=yes',
+        '-o', 'ForwardAgent=no',
+        '-o', 'PermitLocalCommand=no',
         '-o', 'ExitOnForwardFailure=yes',
         '-o', 'ConnectTimeout=10',
         '-o', 'ServerAliveInterval=15',

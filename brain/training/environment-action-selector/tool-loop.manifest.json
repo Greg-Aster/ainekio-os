@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "owner": "environment-action-selector",
   "specialist": "tool-loop",
   "systemHeader": "Role: embodied_tool_loop_specialist",
@@ -11,17 +11,17 @@
     "delegate_operator",
     "complete_or_park_objective"
   ],
-  "developmentCount": 1360,
-  "developmentAssistantTurns": 5099,
+  "developmentCount": 1710,
+  "developmentAssistantTurns": 6017,
   "developmentThinkingSplit": {
-    "thinkingEnabled": 900,
-    "thinkingDisabled": 460
+    "thinkingEnabled": 1180,
+    "thinkingDisabled": 530
   },
-  "evaluationCount": 186,
-  "evaluationAssistantTurns": 671,
+  "evaluationCount": 242,
+  "evaluationAssistantTurns": 814,
   "evaluationThinkingSplit": {
-    "thinkingEnabled": 118,
-    "thinkingDisabled": 68
+    "thinkingEnabled": 162,
+    "thinkingDisabled": 80
   },
   "developmentByScenario": {
     "visual_search_multi_step": 320,
@@ -35,7 +35,12 @@
     "full_auto_exploration": 70,
     "full_auto_delegation": 50,
     "operator_delegation": 40,
-    "simple_chat_no_tool": 100
+    "simple_chat_no_tool": 100,
+    "visual_scene_description": 110,
+    "visual_scene_description_direct": 70,
+    "subconscious_social_steering": 60,
+    "cue_triggered_desire_pursuit": 60,
+    "dream_waking_continuity": 50
   },
   "evaluationByScenario": {
     "visual_search_multi_step": 40,
@@ -49,9 +54,14 @@
     "full_auto_exploration": 10,
     "full_auto_delegation": 8,
     "operator_delegation": 8,
-    "simple_chat_no_tool": 16
+    "simple_chat_no_tool": 16,
+    "visual_scene_description": 16,
+    "visual_scene_description_direct": 12,
+    "subconscious_social_steering": 10,
+    "cue_triggered_desire_pursuit": 10,
+    "dream_waking_continuity": 8
   },
-  "developmentDigest": "825a0def65c172c71673d19c0ddf5dfe816d1d179079f06a88c6c9ac6d40b1f6",
-  "evaluationDigest": "b52a9e9067d1ecdfb14dba8bf68a1cb6586b12a38797ebf83b735ca81862c7e6",
+  "developmentDigest": "7e14ab5793d6a6a00ae065a52a910cf703230f312269200ebe9e8e0d50f903ef",
+  "evaluationDigest": "83a64b51cdda1b8be88e0a1c59c4cb0413ff10f851e94d09784454d900cc22a8",
   "profileDataUsed": false
 }

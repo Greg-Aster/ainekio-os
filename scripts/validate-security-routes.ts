@@ -165,6 +165,10 @@ const AUTH_BOOTSTRAP_PATTERNS = [
   '/api/internal/work-coordinator/enqueue',
 ];
 
+const PUBLIC_GET_PATTERNS = [
+  '/api/environment-bridge/stream',
+];
+
 // Routes where every registered method (including GET) must require owner guard.
 const OWNER_ROUTE_PATTERNS = [
   '/api/architecture/',
@@ -175,10 +179,14 @@ const OWNER_ROUTE_PATTERNS = [
   '/api/active-operator/config',
   '/api/active-operator/control',
   '/api/agents/',
+  '/api/agency/',
+  '/api/environment-bridge/status',
   '/api/environment-bridge/diagnostics/media',
+  '/api/executions/',
   '/outcome-review-stream',
   '/api/addons',
   '/api/training-config',
+  '/api/training-data',
   '/api/trust',
   '/api/agent-config',
   '/api/audit',
@@ -190,21 +198,27 @@ const OWNER_ROUTE_PATTERNS = [
   '/api/unified-queue/control',
   '/api/unified-queue/clear',
   '/api/runpod/',
+  '/api/cognitive-graph',
   '/api/graph-traces',
   '/api/execute-graph-stream',
   '/api/llm-backend/config',
   '/api/llm-backend/ollama',
+  '/api/llm/chat',
+  '/api/gpu-status',
+  '/api/system/gpu-info',
+  '/api/training-models',
   '/api/cloudflare/',
   '/api/training/status',
   '/api/training/launch',
   '/api/training/cancel',
   '/api/training/console-logs',
   '/api/training/running',
+  '/api/training/dataset-stats',
   '/api/training/automatic',
   '/api/training/logs',
-  '/api/training/log-file',
+  '/api/training/stream',
   '/api/training/history',
-  '/api/training/(?<id>',
+  '/api/environment-training',
   '/api/profile-sync/credentials',
   '/api/server-update',
   '/api/remote-server/',
@@ -220,10 +234,7 @@ const OWNER_MUTATING_ROUTE_PATTERNS = [
   '/api/whisper-server',
   '/api/cognitive-mode',
   '/api/embeddings',
-  '/api/training-data',
   '/api/logging-config',
-  '/api/agency/config',
-  '/api/ollama/loras',
   '/api/reset-factory',
 ];
 
@@ -238,9 +249,13 @@ const HIGH_RISK_READ_PATTERNS = [
   '/api/voice-models',
   '/api/tts-queue-stream',
   '/api/terminal/',
-  '/api/active-operator/config',
+  '/api/agency/',
+  '/api/environment-bridge/status',
+  '/api/environment-bridge/diagnostics/media',
+  '/api/executions/',
   '/api/conversation-buffer',
   '/api/training-config',
+  '/api/training-data',
   '/api/profiles/list',
   '/api/trust',
   '/api/audit',
@@ -253,11 +268,18 @@ const HIGH_RISK_READ_PATTERNS = [
   '/api/memory-content',
   '/api/memories_all',
   '/api/recovery-codes',
+  '/api/cognitive-mode',
   '/api/cognitive-graph',
   '/api/graph-traces',
   '/api/llm-backend/config',
+  '/api/gpu-status',
+  '/api/system/gpu-info',
+  '/api/training-models',
   '/api/cloudflare/status',
   '/api/training/',
+  '/api/training/dataset-stats',
+  '/api/training/stream',
+  '/api/environment-training',
   '/api/profile-sync/credentials',
   '/api/runpod/config',
   '/api/server-update',
@@ -299,6 +321,9 @@ const publicMutatingRoutes = mutatingRoutes.filter(route => route.isPublic);
 const unsafeMutatingRoutes = mutatingRoutes.filter(route => !route.requiresAuth && !routeHasPublicReason(route));
 const unexpectedPublicRoutes = publicMutatingRoutes.filter(route => !matchesAnyPattern(route, AUTH_BOOTSTRAP_PATTERNS));
 
+const publicGetRoutes = ROUTES.filter(route => hasGetMethod(route) && route.isPublic);
+const unexpectedPublicGetRoutes = publicGetRoutes.filter(route => !matchesAnyPattern(route, PUBLIC_GET_PATTERNS));
+
 const ownerRoutesMissingOwner = ROUTES.filter(route => {
   const mustBeOwner = matchesAnyPattern(route, OWNER_ROUTE_PATTERNS)
     || (isMutatingRoute(route) && matchesAnyPattern(route, OWNER_MUTATING_ROUTE_PATTERNS));
@@ -320,7 +345,8 @@ const triggerAgentRoute = ROUTES.find(route =>
 );
 const triggerAgentGuardValid = Boolean(triggerAgentRoute?.requiresAuth)
   && /req\.user\.role\s*===\s*['"]guest['"]/.test(UNIFIED_QUEUE_HANDLER_SOURCE)
-  && /req\.user\.role\s*!==\s*['"]owner['"]\s*&&\s*agentId\s*!==\s*['"]profile-sync['"]\s*&&\s*agentId\s*!==\s*['"]environment-training-trainer['"]/.test(UNIFIED_QUEUE_HANDLER_SOURCE);
+  && /req\.user\.role\s*!==\s*['"]owner['"]\s*&&\s*agentId\s*!==\s*['"]profile-sync['"]/.test(UNIFIED_QUEUE_HANDLER_SOURCE)
+  && !/agentId\s*!==\s*['"]environment-training-trainer['"]/.test(UNIFIED_QUEUE_HANDLER_SOURCE);
 
 const checks: Check[] = [
   check(
@@ -342,6 +368,16 @@ const checks: Check[] = [
     'public mutating routes carry publicReason',
     publicMutatingRoutes.every(routeHasPublicReason),
     formatRoutes(publicMutatingRoutes.filter(route => !routeHasPublicReason(route))),
+  ),
+  check(
+    'public GET routes are on the explicit public-GET allowlist',
+    unexpectedPublicGetRoutes.length === 0,
+    formatRoutes(unexpectedPublicGetRoutes),
+  ),
+  check(
+    'public GET routes carry publicReason',
+    publicGetRoutes.every(routeHasPublicReason),
+    formatRoutes(publicGetRoutes.filter(route => !routeHasPublicReason(route))),
   ),
   check(
     'high-impact routes require owner',
@@ -368,8 +404,48 @@ const checks: Check[] = [
     !/writeMode|operatorMode/.test(SOURCE),
   ),
   check(
+    'retired /api/model-info route is removed',
+    !ROUTES.some(route => route.pattern === '/api/model-info'),
+  ),
+  check(
+    'retired training and ollama-lora routes are removed',
+    !ROUTES.some(route =>
+      route.pattern === '/api/ollama/loras'
+      || route.pattern === '/api/training/log-file'
+      || route.pattern.includes('/api/training/(?<id>'),
+    ),
+  ),
+  check(
+    'outcome-review-stream does not allow GET',
+    !ROUTES.some(route =>
+      route.pattern.includes('/outcome-review-stream')
+      && route.methods.includes('GET'),
+    ),
+  ),
+  check(
+    'retired agency and active-operator GET routes are removed',
+    !ROUTES.some(route =>
+      (route.pattern === '/api/active-operator/status' && route.methods.includes('GET'))
+      || (route.pattern === '/api/active-operator/config' && route.methods.includes('GET'))
+      || (route.pattern === '/api/agency/plans' && route.methods.includes('PUT'))
+      || (route.pattern === '/api/agency/desires/(?<id>[^/]+)' && (route.methods.includes('GET') || route.methods.includes('PUT')))
+      || (route.pattern.startsWith('/api/agency/desires/') && (
+        route.pattern.endsWith('/confirm-complete')
+        || route.pattern.endsWith('/execute')
+        || route.pattern.endsWith('/feedback')
+        || route.pattern.endsWith('/ready-to-plan')
+        || route.pattern.endsWith('/request-revision')
+      )),
+    ),
+  ),
+  check(
     'router has local/shared request boundary',
     /function requestExposureMode/.test(SOURCE) && /function checkRequestBoundary/.test(SOURCE),
+  ),
+  check(
+    'router enforces loopback boundary on internal coordinator and service-token environment-bridge routes',
+    /route\.pattern\s*===\s*'\/api\/internal\/work-coordinator\/enqueue'\s*&&\s*!isInternalLoopbackRequest\(req\)/.test(SOURCE)
+      && /route\.pattern\.startsWith\('\/api\/environment-bridge\/'\)\s*&&\s*!isInternalLoopbackRequest\(req\)/.test(SOURCE),
   ),
   check(
     'Astro config defaults to local exposure',

@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { acquireLock } from './locks.js';
 import { systemPaths } from './path-builder.js';
 import {
   getEnvironmentActionSubscriberCount,
@@ -16,7 +18,12 @@ import type {
   AgentMonitorConfig,
 } from './agent-monitor-types.js';
 import type { AgentCatalogItem } from './agent-catalog.js';
-import { AGENT_CATALOG_DEFINITIONS, getAgentCatalogDefinition, type AgentCatalogDefinition } from './agent-catalog-definitions.js';
+import {
+  AGENT_CATALOG_DEFINITIONS,
+  getAgentCatalogDefinition,
+  sourceAgentId,
+  type AgentCatalogDefinition,
+} from './agent-catalog-definitions.js';
 
 function monitorKind(definition: AgentCatalogDefinition): AgentKind {
   if (definition.id === 'environment-bridge') return 'connection';
@@ -60,15 +67,16 @@ export const SERVICE_LIFECYCLE_FIELDS = new Set([
   'environmentGraph',
   'jitterMs',
   'robotAutonomyControllerGraph',
-  'boredomObserverGraph',
-  'boredomMovementGraph',
-  'boredomReflectionGraph',
   'sessionId',
 ]);
 
 export const ENVIRONMENT_BRIDGE_FIELDS = new Set([
   'deliveryEnabled',
 ]);
+
+const SERVICE_CONFIG_LOCK = 'service-config';
+const SERVICE_CONFIG_LOCK_WAIT_MS = 2_000;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 function triggerConfigPath(): string {
   return path.join(systemPaths.root, 'etc', 'agents.json');
@@ -92,15 +100,44 @@ export function readAgentMonitorConfig(): AgentMonitorConfig {
   return { agents, services };
 }
 
+function withServiceConfigLock<T>(operation: () => T): T {
+  const deadline = Date.now() + SERVICE_CONFIG_LOCK_WAIT_MS;
+  while (true) {
+    try {
+      const lock = acquireLock(SERVICE_CONFIG_LOCK, { exitOnSignal: false });
+      try {
+        return operation();
+      } finally {
+        lock.release();
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
+        Atomics.wait(SLEEP_BUFFER, 0, 0, 15);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 export function writeServiceConfig(config: AgentMonitorConfig): void {
   const serviceConfig = {
     version: '1.0.0',
     description: 'Persistent service lifecycle configuration',
     services: config.services ?? {},
   };
-  const temporaryPath = `${serviceConfigPath()}.tmp-${process.pid}`;
-  fs.writeFileSync(temporaryPath, `${JSON.stringify(serviceConfig, null, 2)}\n`);
-  fs.renameSync(temporaryPath, serviceConfigPath());
+  const targetPath = serviceConfigPath();
+  withServiceConfigLock(() => {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    const temporaryPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporaryPath, `${JSON.stringify(serviceConfig, null, 2)}\n`, { mode: 0o600 });
+      fs.chmodSync(temporaryPath, 0o600);
+      fs.renameSync(temporaryPath, targetPath);
+    } finally {
+      try { fs.rmSync(temporaryPath, { force: true }); } catch {}
+    }
+  });
 }
 
 function labelFromId(id: string): string {
@@ -163,13 +200,23 @@ function defaultAgentPath(id: string): string {
   return `${id}.ts`;
 }
 
-function hasRunnableAgentSource(id: string): boolean {
-  return [
-    path.join(systemPaths.brain, 'services', `${id}.ts`),
-    path.join(systemPaths.agents, id, 'cli.ts'),
-    path.join(systemPaths.agents, id, 'index.ts'),
-    path.join(systemPaths.agents, `${id}.ts`),
-  ].some(candidate => fs.existsSync(candidate));
+export function hasRunnableAgentSource(id: string): boolean {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) return false;
+  const definition = getAgentCatalogDefinition(id);
+  const candidates: string[] = [];
+  if (definition?.servicePath) {
+    candidates.push(path.join(systemPaths.brain, definition.servicePath));
+  }
+  const sourceId = sourceAgentId(id);
+  if (/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(sourceId)) {
+    candidates.push(
+      path.join(systemPaths.brain, 'services', `${sourceId}.ts`),
+      path.join(systemPaths.agents, sourceId, 'cli.ts'),
+      path.join(systemPaths.agents, sourceId, 'index.ts'),
+      path.join(systemPaths.agents, `${sourceId}.ts`),
+    );
+  }
+  return candidates.some(candidate => fs.existsSync(candidate));
 }
 
 export function defaultAgentCatalogEntry(id: string, kind: AgentKind): AgentCatalogEntry {

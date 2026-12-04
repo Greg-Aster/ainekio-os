@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  cognitiveModeGraphName,
   normalizeGraphFileName,
   overwritesDifferentGraph,
   saveDialogFileName,
@@ -23,4 +24,16 @@ test('only an existing graph other than the loaded graph needs overwrite confirm
   assert.equal(overwritesDifferentGraph('environment-mode', 'environment-mode', known), false)
   assert.equal(overwritesDifferentGraph('environment-mode', 'new-workflow', known), false)
   assert.equal(overwritesDifferentGraph('environment-mode', 'robot-autonomy-executor', known), true)
+})
+
+test('cognitive modes map to canonical graph filenames without 404ing in agent or emulation modes', () => {
+  assert.equal(cognitiveModeGraphName('environment'), 'environment-mode')
+  assert.equal(cognitiveModeGraphName('dual'), 'dual-mode')
+  assert.equal(cognitiveModeGraphName('agent'), 'dual-mode')
+  assert.equal(cognitiveModeGraphName('emulation'), 'dual-mode')
+  assert.equal(cognitiveModeGraphName(' AGENT '), 'dual-mode')
+  assert.equal(cognitiveModeGraphName(null), null)
+  assert.equal(cognitiveModeGraphName(undefined), null)
+  assert.equal(cognitiveModeGraphName(''), null)
+  assert.equal(cognitiveModeGraphName('unknown-mode'), null)
 })

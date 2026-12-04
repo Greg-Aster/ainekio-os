@@ -31,8 +31,7 @@
         "properties": {
           "temperature": 0.75,
           "extractKeywords": true,
-          "maxTokens": 512,
-          "timeout": 300000
+          "maxTokens": 512
         }
       }
     },
@@ -84,11 +83,7 @@
         "properties": {
           "summaryStyle": "narrative",
           "maxLength": 200,
-          "maxTokens": 800,
-          "timeout": 300000
-        },
-        "schema": {
-          "isOutputNode": true
+          "maxTokens": 800
         }
       }
     },

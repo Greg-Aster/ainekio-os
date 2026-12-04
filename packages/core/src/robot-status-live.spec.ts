@@ -15,8 +15,8 @@ const { getQueueManager } = await import('./queue/index.js')
 const { openExecutionStore } = await import('./durable-execution/storage.js')
 const { ExecutionCheckpointer } = await import('./durable-execution/checkpointer.js')
 const { robotStatusNode } = await import('./nodes/robot-status/status.node.js')
-const { bodyEventContextNode } = await import('./nodes/environment/body-event.node.js')
-const { saveRobotStatus, loadRobotStatus } = await import('./robot-status.js')
+const { environmentEventRequestNode } = await import('./nodes/environment/body-event.node.js')
+const { saveRobotStatus, loadRobotStatus, projectRobotStatusContext } = await import('./robot-status.js')
 const { environmentContextBuilderNode } = await import('./nodes/environment/context-builder.node.js')
 const { handleEnvironmentBridgeTelemetry } = await import('./api/handlers/environment-bridge.js')
 after(() => { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }) })
@@ -60,23 +60,20 @@ test('a new body event uses shared status context without importing an older raw
     lastAction: null, activeDesires: [],
   })
   const event = { data: { kind: 'wake', reason: 'boot' }, event_id: 'new-boot' }
-  const otherExecutions = [{ executionId: 'earlier-execution', task: { instruction: 'Earlier task' } }]
   const before = loadRobotStatus(username)
   const jobs = getQueueManager().getAllTasks().length
-  const result = await bodyEventContextNode.execute({}, { username,
+  const turn = await environmentEventRequestNode.execute({}, {
+    username,
     environmentObservation: { ...current, state: { ...current.state, bodyEvent: event } },
-    graphExecution: { executionId: 'new-execution', task: () => null, activeExecutions: () => otherExecutions },
-  } as any, { systemPrompt: 'Existing test instruction' })
-  const input = JSON.parse(result.messages[1].content)
-  assert.deepEqual(input.event, event)
-  assert.equal(input.currentTask, null)
-  assert.equal(input.executionId, 'new-execution')
-  assert.deepEqual(input.activeExecutions, otherExecutions)
-  assert.equal(input.robotStatus.saved.projection.executionId, 'earlier-execution')
-  assert.equal(input.robotStatus.saved.body.observationAt, historicalAt)
-  assert.equal('state' in input.robotStatus.saved.body, false)
-  assert.equal(input.robotStatus.live.sessionId, current.sessionId)
-  assert.equal(result.messages[0].content, 'Existing test instruction')
+  } as any, {})
+  const projectedSaved = projectRobotStatusContext(loadRobotStatus(username)) as any
+  const live = await readRobotStatusLive(username, current.sessionId)
+  assert.equal(turn.origin, 'body_event')
+  assert.deepEqual(turn.bodyEvent, event)
+  assert.equal(projectedSaved.projection.executionId, 'earlier-execution')
+  assert.equal(projectedSaved.body.observationAt, historicalAt)
+  assert.equal('state' in projectedSaved.body, false)
+  assert.equal(live.sessionId, current.sessionId)
   assert.deepEqual(loadRobotStatus(username), before)
   assert.equal(getQueueManager().getAllTasks().length, jobs)
 })
@@ -536,9 +533,10 @@ test('actual active behavior graph exposes its current checkpoint through Robot 
   reset(source)
   const manager = getQueueManager(); const username = 'actual-behavior'
   const work = manager.enqueue({ type: 'generic', username, handler: 'graph.resume', input: {} })
-  const { subscribeEnvironmentActions } = await import('./environment-interface/store.js')
+  const { subscribeEnvironmentActions, dispatchEnvironmentVisualReads, recordEnvironmentVisualReadResult } = await import('./environment-interface/store.js')
+  const { deliverDurableWorkReceipt } = await import('./durable-execution/work-results.js')
   const unsubscribe = subscribeEnvironmentActions(source.sessionId, () => {})
-  const result = await withGraphWork(work, () => {}, () => runDurableGraph({ graph, context: {
+  const context = {
     username, userId: username, sessionId: source.sessionId, environment: 'server', activeTaskSessionId: source.sessionId,
     activeProgram: { steps: [{ kind: 'behavior', target: 'current candidate person', completionCriteria: 'Until cancelled',
       motion: { type: 'move', continuous: true, direction: 'forward', speed: 40,
@@ -546,7 +544,26 @@ test('actual active behavior graph exposes its current checkpoint through Robot 
       candidateLabels: ['person'], identifyEveryFrames: 100, steering: null }] },
     activeTaskDecision: { outcome: 'act', objective: 'Observe candidate', reason: 'Directly selected fixture', objectiveComplete: false,
       completionCriteria: 'Until cancelled', requiredCompletionBasis: 'visual_observation' },
-  } }), async input => manager.enqueue(input))
+  }
+  let result = await withGraphWork(work, () => {}, () => runDurableGraph({ graph, context }), async input => manager.enqueue(input))
+  assert.equal(result.status, 'waiting', result.error?.stack)
+  const [depthRequest] = dispatchEnvironmentVisualReads(source.sessionId)
+  if (depthRequest) {
+    assert.equal(depthRequest.operation, 'depthDemand')
+    recordEnvironmentVisualReadResult({
+      ...depthRequest,
+      vision: {
+        enabled: true,
+        locomotionMeasurement: {
+          ...source.state.locomotionMeasurement,
+          position: { available: true, observedAt: observed.timestamp, xMetres: 0, yMetres: 0 },
+        },
+      },
+    })
+    const depthTask = manager.getTask(String(depthRequest.requestId))
+    if (depthTask) await deliverDurableWorkReceipt(depthTask, manager)
+    result = await withGraphWork(work, () => {}, () => runDurableGraph({ graph, executionId: result.executionId, context }), async input => manager.enqueue(input))
+  }
   unsubscribe()
   assert.equal(result.status, 'waiting', result.error?.stack)
   const live = await readRobotStatusLive(username, source.sessionId)
@@ -734,4 +751,56 @@ test('model context projection omits hardcoded always-false sensor placeholders 
     routingAnalysis: { needsResponse: true, needsAction: false, taskContext: ['robotStatus'], conversationContext: ['robotStatus'] },
   }, { username: 'status-user', sessionId: source.sessionId } as any, { purpose: 'conversation' })
   assert.doesNotMatch(envOut.message, /measuredPhysicalMotion|physicalRestConfirmed|obstacleClearance|headingReference/)
+})
+
+test('M8 + H6: readRobotStatusLive ignores missing executions, bad steering JSON, and prototype-key robotIds', async () => {
+  const source = observation()
+  ;(source.state.body as any).robotId = '__proto__'
+  reset(source)
+  const username = 'resilient-live-user'
+  const manager = getQueueManager()
+  const orphanWork = manager.enqueue({
+    type: 'environment_command',
+    handler: 'environment.command',
+    username,
+    input: { id: randomUUID(), type: 'move', sessionId: source.sessionId },
+    durable: { executionId: 'non-existent-execution-id', effectId: 'orphan-eff', recovery: 'reconcile' },
+  })
+  const store = openExecutionStore(username)
+  const definition = { graphId: 'bad-json', graphHash: 'h', runtimeVersion: 'v', checkpointSchemaVersion: 1, nodeVersions: {} }
+  const execution = store.create(username, definition)
+  const lease = store.claim(execution.executionId, definition)
+  try {
+    const saver = new ExecutionCheckpointer(store, lease)
+    await saver.put({ configurable: { thread_id: execution.executionId } }, {
+      v: 4, id: randomUUID(), ts: new Date().toISOString(), channel_versions: {}, versions_seen: {},
+      channel_values: {
+        contextSnapshot: { activeTaskSessionId: source.sessionId, activeProgram: { steps: [{ kind: 'action', action: { type: 'move' } }] } },
+        nodeEntries: [['step', { definition: { type: 'environment_active_task_step' }, endTime: Date.now(),
+          outputs: { state: { stepIndex: 0, evidence: [], pendingControls: { controls: '{malformed' }, acknowledgedControls: 'not-json' } } }]],
+        executionTransition: {
+          transitionId: 'bad-json-step',
+          task: {
+            executionId: execution.executionId, objectiveId: randomUUID(), objective: 'Move safely',
+            completionCriteria: 'Done', instruction: 'Move', source: 'user',
+            decision: { outcome: 'act', reason: 'test', objectiveComplete: false },
+            selectedAction: null, actionId: '', actionStatus: '', feedback: null, baselineFrame: null,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      },
+    }, { source: 'loop', step: 0, parents: {} })
+
+    const live = await readRobotStatusLive(username, source.sessionId)
+    assert.equal(live.connection, 'connected')
+    const validExec = live.executions.find(item => item.executionId === execution.executionId)
+    assert.ok(validExec)
+    assert.equal(validExec.behavior?.pendingSteering, null)
+    assert.equal(validExec.behavior?.acknowledgedSteering, null)
+    assert.equal(live.executions.some(item => item.executionId === 'non-existent-execution-id'), false)
+  } finally {
+    manager.complete(orphanWork.id, true, { fixture: true })
+    store.release(lease)
+    store.close()
+  }
 })

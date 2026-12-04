@@ -160,4 +160,34 @@ assert.equal(revisions, 4, 'register and unregister must each live-notify config
 assert.throws(() => catalog.register('maintenance-service', 'catalog-spec'), /persistent service/);
 assert.throws(() => catalog.register('../escape', 'catalog-spec'), /lowercase kebab-case/);
 
+// Catalog metadata alignment checks
+assert.equal(AGENT_CATALOG_DEFINITIONS['system-code-review'].resource, 'system-code-review');
+assert.deepEqual(AGENT_CATALOG_DEFINITIONS['desire-agent'].defaultTrigger?.allowedModes, ['semi', 'full']);
+assert.equal(/embedding preload/i.test(AGENT_CATALOG_DEFINITIONS['maintenance-service'].description), false);
+const repoServices = JSON.parse(fs.readFileSync(path.join(sourceRoot, 'etc', 'services.json'), 'utf8'));
+assert.equal(repoServices.services['robot-operator'].agentPath, 'active-operator/cli.ts');
+assert.equal(AGENT_CATALOG_DEFINITIONS['robot-operator'].servicePath, 'agents/active-operator/cli.ts');
+
+// Path containment & non-symlink rejection for configuredPath in AgentCatalogService
+const escapeTarget = path.join(root, 'outside-agent.ts');
+fs.writeFileSync(escapeTarget, 'export {};\n');
+const symlinkAgentDir = path.join(agentsDir, 'symlink-agent');
+fs.mkdirSync(symlinkAgentDir, { recursive: true });
+fs.symlinkSync(escapeTarget, path.join(symlinkAgentDir, 'cli.ts'));
+const containmentServicesPath = path.join(etcDir, 'services-containment.json');
+fs.writeFileSync(containmentServicesPath, JSON.stringify({
+  services: {
+    'traversal-service': { id: 'traversal-service', enabled: true, agentPath: '../../outside-agent.ts' },
+    'symlink-service': { id: 'symlink-service', enabled: true, agentPath: 'symlink-agent/cli.ts' },
+  },
+}));
+const containmentCatalog = new AgentCatalogService({
+  agentsDir,
+  brainDir,
+  servicesConfigPath: containmentServicesPath,
+  triggerConfigService: triggerConfig,
+}).getSnapshot();
+assert.equal(containmentCatalog.agents.find(a => a.id === 'traversal-service')?.sourceReady, false);
+assert.equal(containmentCatalog.agents.find(a => a.id === 'symlink-service')?.sourceReady, false);
+
 console.log('agent-catalog.spec.ts passed');

@@ -202,7 +202,7 @@ test('selective-thinking-contract enforces enableThinking=false defaults and dyn
     );
 
     const violations = checkSelectiveThinkingContract(fixture.rootDir);
-    assert.equal(violations.length, 5, `Expected 5 selective-thinking violations, got: ${JSON.stringify(violations)}`);
+    assert.equal(violations.length, 6, `Expected 6 selective-thinking/controller violations, got: ${JSON.stringify(violations)}`);
     assert.ok(violations.every((v) => v.rule === 'selective-thinking-contract'));
 
     writeFixtureFile(
@@ -233,14 +233,17 @@ test('selective-thinking-contract enforces enableThinking=false defaults and dyn
       fixture.rootDir,
       'etc/cognitive-graphs/robot-autonomy-controller-mode.json',
       JSON.stringify({
-        nodes: [{ id: 'llm', data: { nodeType: 'model_router', properties: { enableThinking: false } } }],
+        nodes: [
+          { id: 'salience-governor', data: { nodeType: 'salience_governor', properties: {} } },
+          { id: 'activation-dispatch', data: { nodeType: 'active_operator_dispatch', properties: {} } },
+        ],
         edges: [
           {
-            id: 'e-mode-thinking',
-            source: 'context',
-            sourceHandle: 'fullMode',
-            target: 'llm',
-            targetHandle: 'enableThinking',
+            id: 'e-governor-dispatch-assessment',
+            source: 'salience-governor',
+            sourceHandle: 'assessment',
+            target: 'activation-dispatch',
+            targetHandle: 'assessment',
           },
         ],
       }),

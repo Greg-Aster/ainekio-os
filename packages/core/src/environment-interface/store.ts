@@ -1,11 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getProfilePaths, systemPaths } from '../paths.js';
-import { resolveModelForCognitiveMode, type ModelProvider } from '../model-resolver.js';
+import { systemPaths } from '../paths.js';
+import { isBigBrotherModelId, resolveModelForCognitiveMode, type ModelProvider } from '../model-resolver.js';
+import { isCloudProvider, isRemoteServerProvider } from '../providers/types.js';
+import { getActiveBackend, type LocalBackendType } from '../llm-backend.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../encryption.js';
+import { isProfileLockedError } from '../profile-sync.js';
+import { acquireLock } from '../locks.js';
 import { getQueueManager, type UnifiedQueueManager } from '../queue/unified-queue-manager.js';
 import type { QueuedTask, ResourceLaneId, TaskInput } from '../queue/types.js';
 import { randomUUID } from 'node:crypto';
-import { resolvePath } from '../storage-client.js';
+import { resolvePath, storageClient } from '../storage-client.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import { ExecutionStore, contentHash } from '../durable-execution/store.js';
 import { ExecutionConflictError, type NewExecutionEvent } from '../durable-execution/types.js';
@@ -23,13 +28,11 @@ import type {
   EnvironmentFeedback,
   EnvironmentObservation,
   EnvironmentSessionState,
-  EnvironmentTextEvent,
   EnvironmentVisualFrame,
 } from './types.js';
 import { environmentActionHasEnded } from './types.js';
 import { validEnvironmentJpegDataUrl } from './visual-correlation.js';
 import {
-  attachEnvironmentObservationTiming,
   environmentActionStageDurations,
   mergeEnvironmentActionTiming,
   immutableEnvironmentVisualFrame,
@@ -42,36 +45,117 @@ import {
   getEnvironmentBridgeDiagnosticsSnapshot,
 } from './diagnostics.js';
 const STATE_FILE = path.join(systemPaths.run, 'environment-bridge-state.json');
+const BRIDGE_STATE_LOCK_NAME = 'environment-bridge-state';
+const BRIDGE_STATE_LOCK_WAIT_MS = 2_000;
+const BRIDGE_STATE_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+const MAX_STATE_FILE_BYTES = 16 * 1024 * 1024;
 const STALE_AFTER_MS = 45_000;
 const FUTURE_CLOCK_SKEW_MS = 5_000;
 const MAX_FEEDBACK = 200;
-const MAX_PROCESSED_TEXT_EVENTS = 1_000;
 const MAX_QUEUED_TEXT_STREAM_ITEMS = 64;
 const MAX_DELIVERED_TEXT_STREAM_IDS = 128;
 const DEFAULT_MAX_ACTION_DURATION_MS = 1_500;
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ACTION_TYPES = new Set<EnvironmentActionType>([
   'move', 'look', 'jump', 'interact', 'stop', 'captureImage', 'requestMotion', 'faceExpression', 'speak', 'sendText',
 ]);
-const REMOTE_LLM_PROVIDERS = new Set<ModelProvider>([
-  'big-brother',
-  'openai',
-  'openrouter',
-  'claude',
-  'gemini',
-  'runpod_serverless',
-  'huggingface',
-  'remote-server',
-]);
+const LOCAL_BACKEND_PROVIDERS = new Set<LocalBackendType>(['llama-cpp', 'ollama']);
+let bridgeStateLockDepth = 0;
+
+function isSafeKey(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && !UNSAFE_KEYS.has(value);
+}
+
+function assertSafeKey(value: unknown, label: string): string {
+  if (!isSafeKey(value)) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return value;
+}
+
+function getOwnRecordValue<T>(
+  record: Record<string, T> | null | undefined,
+  key: unknown,
+): T | undefined {
+  if (!record || !isSafeKey(key) || !Object.hasOwn(record, key)) return undefined;
+  return record[key];
+}
+
+function withBridgeStateLock<T>(operation: () => T): T {
+  if (bridgeStateLockDepth > 0) {
+    return operation();
+  }
+  const deadline = Date.now() + BRIDGE_STATE_LOCK_WAIT_MS;
+  while (true) {
+    try {
+      const lock = acquireLock(BRIDGE_STATE_LOCK_NAME, { exitOnSignal: false });
+      bridgeStateLockDepth += 1;
+      try {
+        return operation();
+      } finally {
+        bridgeStateLockDepth -= 1;
+        lock.release();
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
+        Atomics.wait(BRIDGE_STATE_SLEEP_BUFFER, 0, 0, 15);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+function isLocalModelProvider(provider: ModelProvider, modelId: string): boolean {
+  if (isCloudProvider(provider) || isRemoteServerProvider(provider) || isBigBrotherModelId(modelId)) {
+    return false;
+  }
+  if (provider === 'local') {
+    try {
+      return getActiveBackend() !== 'remote';
+    } catch {
+      return true;
+    }
+  }
+  return LOCAL_BACKEND_PROVIDERS.has(provider as LocalBackendType);
+}
+
+function getProfileLockReason(username: string): string | null {
+  try {
+    const status = storageClient.status(username);
+    if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
+      return status.error;
+    }
+    const resolved = storageClient.resolveProfileRoot(username);
+    if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
+      return resolved.error;
+    }
+    if (
+      resolved.success
+      && resolved.profileRoot
+      && isProfileEncrypted(resolved.profileRoot)
+      && !isProfileUnlocked(resolved.profileRoot)
+    ) {
+      return 'Profile is locked. Please unlock with your encryption password.';
+    }
+  } catch (error) {
+    if (isProfileLockedError(error)) {
+      return (error as Error).message;
+    }
+  }
+  return null;
+}
 
 function environmentObservationResource(username?: string): ResourceLaneId {
   if (!username || !/^[a-zA-Z0-9_-]+$/.test(username) || username.length > 50) {
     return 'local-llm';
   }
   try {
-    const modelsPath = path.join(getProfilePaths(username).etc, 'models.json');
-    if (!fs.existsSync(modelsPath)) return 'local-llm';
+    if (!storageClient.exists({ username, category: 'config', subcategory: 'etc', relativePath: 'models.json' })) {
+      return 'local-llm';
+    }
     const resolved = resolveModelForCognitiveMode('environment', 'orchestrator', username);
-    return REMOTE_LLM_PROVIDERS.has(resolved.provider) ? 'remote-llm' : 'local-llm';
+    return isLocalModelProvider(resolved.provider, resolved.id) ? 'local-llm' : 'remote-llm';
   } catch {
     return 'local-llm';
   }
@@ -92,7 +176,8 @@ function environmentBodyEpoch(observation: EnvironmentObservation | undefined): 
   const robotId = typeof body?.robotId === 'string' ? body.robotId : '';
   const gateway = isRecord(observation?.state?.gateway) ? observation.state.gateway : null;
   const robots = isRecord(gateway?.robots) ? gateway.robots : null;
-  const robot = robotId && isRecord(robots?.[robotId]) ? robots[robotId] : null;
+  const selectedRobot = getOwnRecordValue(robots, robotId);
+  const robot = isRecord(selectedRobot) ? selectedRobot : null;
   const epoch = typeof robot?.epoch === 'number' || typeof robot?.epoch === 'string'
     ? String(robot.epoch)
     : '';
@@ -140,11 +225,32 @@ function boundedFeedback(items: EnvironmentFeedback[]): EnvironmentFeedback[] {
 
 function normalizeState(value: Partial<EnvironmentBridgeState> | null | undefined): EnvironmentBridgeState {
   const fallback = defaultState();
+  const rawSessions = value?.sessions && isRecord(value.sessions) ? value.sessions : {};
+  const sessions: Record<string, EnvironmentSessionState> = {};
+  for (const key of Object.keys(rawSessions)) {
+    if (!isSafeKey(key)) continue;
+    const rawSession = rawSessions[key];
+    if (!isRecord(rawSession)) continue;
+    const clonedSession = cloneBridgeJson(rawSession) as Record<string, unknown>;
+    delete clonedSession.processedTextEventIds;
+    if (isRecord(clonedSession.depthDemands)) {
+      const safeDemands: NonNullable<EnvironmentSessionState['depthDemands']> = {};
+      for (const consumerId of Object.keys(clonedSession.depthDemands)) {
+        if (!isSafeKey(consumerId)) continue;
+        const demand = clonedSession.depthDemands[consumerId];
+        if (isRecord(demand)) {
+          safeDemands[consumerId] = demand as NonNullable<EnvironmentSessionState['depthDemands']>[string];
+        }
+      }
+      clonedSession.depthDemands = safeDemands;
+    }
+    sessions[key] = clonedSession as unknown as EnvironmentSessionState;
+  }
   return {
     enabled: typeof value?.enabled === 'boolean' ? value.enabled : fallback.enabled,
     updatedAt: typeof value?.updatedAt === 'string' ? value.updatedAt : fallback.updatedAt,
-    sessions: value?.sessions && typeof value.sessions === 'object' ? value.sessions : {},
-    feedback: Array.isArray(value?.feedback) ? boundedFeedback(value.feedback) : [],
+    sessions,
+    feedback: Array.isArray(value?.feedback) ? boundedFeedback(cloneBridgeJson(value.feedback)) : [],
   };
 }
 
@@ -164,7 +270,7 @@ function connectionFacts(session: EnvironmentSessionState): unknown {
   const body = isRecord(source?.body) ? source.body : null;
   const gateway = isRecord(source?.gateway) ? source.gateway : null;
   const robots = isRecord(gateway?.robots) ? gateway.robots : null;
-  const selectedRobot = typeof body?.robotId === 'string' ? robots?.[body.robotId] : null;
+  const selectedRobot = getOwnRecordValue(robots, body?.robotId);
   const robot = isRecord(selectedRobot) ? selectedRobot : null;
   const movement = isRecord(source?.activeMovementUpdates) ? source.activeMovementUpdates : null;
   return { sessionId: session.sessionId, environmentId: session.environmentId, adapter: session.adapter,
@@ -188,7 +294,7 @@ function retainedBodyEvent(observation: EnvironmentObservation,
   const robots = isRecord(gateway?.robots) ? gateway.robots : null;
   const robotId = typeof event.robot_id === 'string' ? event.robot_id
     : typeof body?.robotId === 'string' ? body.robotId : undefined;
-  const selectedRobot = robotId ? robots?.[robotId] : null;
+  const selectedRobot = getOwnRecordValue(robots, robotId);
   const robot = isRecord(selectedRobot) ? selectedRobot : null;
   const epoch = event.epoch ?? robot?.epoch;
   const movement = isRecord(source?.activeMovementUpdates) ? source.activeMovementUpdates : null;
@@ -213,7 +319,7 @@ function commandStatus(task: QueuedTask): EnvironmentCommandWork['status'] {
   return 'rejected';
 }
 
-export function commandView(task: QueuedTask): EnvironmentCommandWork {
+function commandView(task: QueuedTask): EnvironmentCommandWork {
   const action = task.input as Omit<EnvironmentAction, 'id' | 'createdAt'>;
   const feedback = task.result?.feedback as EnvironmentFeedback | undefined;
   const timing = mergeEnvironmentActionTiming(
@@ -355,13 +461,79 @@ function cloneBridgeJson<T>(value: T): T {
   }
   const source = value as Record<string, unknown>;
   const copy: Record<string, unknown> = {};
-  for (const key of Object.keys(source)) copy[key] = cloneBridgeJson(source[key]);
+  for (const key of Object.keys(source)) {
+    if (UNSAFE_KEYS.has(key)) continue;
+    copy[key] = cloneBridgeJson(source[key]);
+  }
   return copy as T;
 }
 
 function bridgeDiskSignature(): string {
-  const stat = fs.statSync(STATE_FILE, { bigint: true, throwIfNoEntry: false });
-  return stat ? `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}` : 'missing';
+  const stat = fs.lstatSync(STATE_FILE, { bigint: true, throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) return 'missing';
+  return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+}
+
+function readStateFileSafely(): { content: string; signature: string } | null {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(STATE_FILE, flags);
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.size > BigInt(MAX_STATE_FILE_BYTES)) {
+      return null;
+    }
+    const signature = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+    const content = fs.readFileSync(fd, 'utf8');
+    return { content, signature };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function mergeInMemorySensorState(
+  loaded: EnvironmentBridgeState,
+  previous: EnvironmentBridgeState | undefined,
+): EnvironmentBridgeState {
+  if (!previous) return loaded;
+  for (const [sessionId, session] of Object.entries(loaded.sessions)) {
+    const prior = getOwnRecordValue(previous.sessions, sessionId);
+    const loadedObs = session.latestObservation;
+    const priorObs = prior?.latestObservation;
+    if (!loadedObs || !priorObs) continue;
+    const loadedEpoch = environmentBodyEpoch(loadedObs);
+    if (!loadedEpoch || loadedEpoch !== environmentBodyEpoch(priorObs)) continue;
+    let nextState: Record<string, unknown> | undefined;
+    const priorPerception = priorObs.state?.perception;
+    if (priorPerception) {
+      const loadedPerception = loadedObs.state?.perception;
+      let keepPriorPerception = !loadedPerception;
+      if (loadedPerception) {
+        try {
+          const prevNorm = normalizeEnvironmentPerception(priorPerception);
+          const loadNorm = normalizeEnvironmentPerception(loadedPerception);
+          if (prevNorm.gatewayInstance === loadNorm.gatewayInstance && prevNorm.epoch === loadNorm.epoch) {
+            const advance = (prevNorm.frameCounter - loadNorm.frameCounter) >>> 0;
+            keepPriorPerception = advance > 0 && advance < 0x80000000;
+          }
+        } catch {}
+      }
+      if (keepPriorPerception && currentEnvironmentPerception(loadedObs, priorPerception)) {
+        nextState = { ...(loadedObs.state ?? {}), perception: priorPerception };
+      }
+    }
+    if (!loadedObs.state?.locomotionMeasurement && priorObs.state?.locomotionMeasurement) {
+      nextState = { ...(nextState ?? loadedObs.state ?? {}), locomotionMeasurement: priorObs.state.locomotionMeasurement };
+    }
+    if (nextState) {
+      session.latestObservation = { ...loadedObs, state: nextState };
+    }
+  }
+  return loaded;
 }
 
 function peekEnvironmentBridgeState(): EnvironmentBridgeState {
@@ -375,8 +547,15 @@ function peekEnvironmentBridgeState(): EnvironmentBridgeState {
       cachedBridgeState = { diskSignature: 'missing', state: empty };
       return empty;
     }
-    const loaded = normalizeState(JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')));
-    cachedBridgeState = { diskSignature: bridgeDiskSignature(), state: loaded };
+    const read = readStateFileSafely();
+    if (!read) {
+      return defaultState();
+    }
+    const loaded = mergeInMemorySensorState(
+      normalizeState(JSON.parse(read.content)),
+      cachedBridgeState?.state,
+    );
+    cachedBridgeState = { diskSignature: read.signature, state: loaded };
     return loaded;
   } catch {
     return defaultState();
@@ -384,8 +563,9 @@ function peekEnvironmentBridgeState(): EnvironmentBridgeState {
 }
 
 function updateEnvironmentSensorObservation(sessionId: string, latestObservation: EnvironmentObservation): void {
+  if (!isSafeKey(sessionId)) return;
   const current = peekEnvironmentBridgeState();
-  const session = current.sessions[sessionId];
+  const session = getOwnRecordValue(current.sessions, sessionId);
   if (!session) return;
   cachedBridgeState = {
     diskSignature: bridgeDiskSignature(),
@@ -402,6 +582,37 @@ function updateEnvironmentSensorObservation(sessionId: string, latestObservation
   };
 }
 
+function pruneInactiveSessions(
+  state: EnvironmentBridgeState,
+  protectedSessionId: string,
+  options: { replacedMatch?: { environmentId: string; adapter: string }; nowMs?: number } = {},
+): string[] {
+  const nowMs = options.nowMs ?? Date.now();
+  const activeTaskSessions = new Set(
+    getQueueManager().getAllTasks()
+      .filter(task => ['queued', 'leased', 'waiting'].includes(task.state) && typeof task.input.sessionId === 'string')
+      .map(task => String(task.input.sessionId)),
+  );
+  const replacedSessions: string[] = [];
+  for (const [otherId, other] of Object.entries(state.sessions)) {
+    if (otherId === protectedSessionId) continue;
+    const isReplaced = Boolean(
+      options.replacedMatch
+      && other.environmentId === options.replacedMatch.environmentId
+      && other.adapter === options.replacedMatch.adapter,
+    );
+    if (isReplaced) replacedSessions.push(otherId);
+    const isStale = nowMs - sessionLastSeenMs(other) > STALE_AFTER_MS;
+    if (!isReplaced && !isStale) continue;
+    const hasDepthDemands = Boolean(other.depthDemands && Object.keys(other.depthDemands).length > 0);
+    if (hasDepthDemands || activeTaskSessions.has(otherId) || getEnvironmentActionSubscriberCount(otherId) > 0) {
+      continue;
+    }
+    delete state.sessions[otherId];
+  }
+  return replacedSessions;
+}
+
 export function getEnvironmentBridgeStatePath(): string {
   return STATE_FILE;
 }
@@ -411,37 +622,50 @@ export function readEnvironmentBridgeState(): EnvironmentBridgeState {
 }
 
 export function writeEnvironmentBridgeState(state: EnvironmentBridgeState): EnvironmentBridgeState {
-  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  const previousSessionIds = cachedBridgeState ? Object.keys(cachedBridgeState.state.sessions) : [];
-  const next = normalizeState({ ...state, updatedAt: nowIso() });
-  const temporary = `${STATE_FILE}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    fs.writeFileSync(temporary, `${JSON.stringify(next)}\n`);
-    fs.renameSync(temporary, STATE_FILE);
-  } catch (error) {
-    try { fs.unlinkSync(temporary); } catch {}
-    throw error;
-  }
-  const stored = cloneBridgeJson(next);
-  cachedBridgeState = { diskSignature: bridgeDiskSignature(), state: stored };
-  for (const sessionId of previousSessionIds) {
-    if (!stored.sessions[sessionId]) {
-      evictEnvironmentBridgeDiagnosticSession(sessionId);
+  return withBridgeStateLock(() => {
+    const stateDir = path.dirname(STATE_FILE);
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(stateDir, 0o700); } catch {}
+    const dirStat = fs.lstatSync(stateDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`Environment bridge state directory is not a regular directory: ${stateDir}`);
     }
-  }
-  for (const [sessionId, sess] of Object.entries(stored.sessions)) {
-    if (sessionStatus(sess) !== 'connected') {
-      clearEnvironmentBridgeDiagnosticMedia(sessionId);
+    const existingStat = fs.lstatSync(STATE_FILE, { throwIfNoEntry: false });
+    if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
+      throw new Error(`Environment bridge state path is not a regular file: ${STATE_FILE}`);
     }
-  }
-  for (const sessionId of Array.from(lastLocomotionWakeBySession.keys())) {
-    const sess = stored.sessions[sessionId];
-    if (!sess || sessionStatus(sess) !== 'connected') {
-      lastLocomotionWakeBySession.delete(sessionId);
+    const previousSessionIds = cachedBridgeState ? Object.keys(cachedBridgeState.state.sessions) : [];
+    const next = normalizeState({ ...state, updatedAt: nowIso() });
+    const temporary = `${STATE_FILE}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporary, `${JSON.stringify(next)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      fs.chmodSync(temporary, 0o600);
+      fs.renameSync(temporary, STATE_FILE);
+    } catch (error) {
+      try { fs.unlinkSync(temporary); } catch {}
+      throw error;
     }
-  }
-  notifyEnvironmentBridgeStateSubscribers();
-  return cloneBridgeJson(stored);
+    const stored = cloneBridgeJson(next);
+    cachedBridgeState = { diskSignature: bridgeDiskSignature(), state: stored };
+    for (const sessionId of previousSessionIds) {
+      if (!Object.hasOwn(stored.sessions, sessionId)) {
+        evictEnvironmentBridgeDiagnosticSession(sessionId);
+      }
+    }
+    for (const [sessionId, sess] of Object.entries(stored.sessions)) {
+      if (sessionStatus(sess) !== 'connected') {
+        clearEnvironmentBridgeDiagnosticMedia(sessionId);
+      }
+    }
+    for (const sessionId of Array.from(lastLocomotionWakeBySession.keys())) {
+      const sess = getOwnRecordValue(stored.sessions, sessionId);
+      if (!sess || sessionStatus(sess) !== 'connected') {
+        lastLocomotionWakeBySession.delete(sessionId);
+      }
+    }
+    notifyEnvironmentBridgeStateSubscribers();
+    return cloneBridgeJson(stored);
+  });
 }
 
 export function summarizeEnvironmentBridgeState(state?: EnvironmentBridgeState): EnvironmentBridgeSummary {
@@ -465,9 +689,11 @@ export function summarizeEnvironmentBridgeState(state?: EnvironmentBridgeState):
 }
 
 export function setEnvironmentBridgeEnabled(enabled: boolean): EnvironmentBridgeState {
-  const state = readEnvironmentBridgeState();
-  state.enabled = enabled;
-  const next = writeEnvironmentBridgeState(state);
+  const next = withBridgeStateLock(() => {
+    const state = readEnvironmentBridgeState();
+    state.enabled = enabled;
+    return writeEnvironmentBridgeState(state);
+  });
   notifyEnvironmentActionSubscribers();
   return next;
 }
@@ -578,49 +804,53 @@ export function sanitizeEnvironmentBridgeObservation(
 function persistEnvironmentObservation(
   observation: EnvironmentObservation,
 ): { summary: EnvironmentBridgeSummary; observation: EnvironmentObservation } {
-  const contextualObservation = environmentBridgeObservation(observation);
-  const state = readEnvironmentBridgeState();
-  const existing = state.sessions[contextualObservation.sessionId];
-  const poseAwareObservation = carryEnvironmentState(
-    contextualObservation,
-    existing?.latestObservation,
-  );
-  const now = nowIso();
-  const sameVisualSource = existing?.environmentId === poseAwareObservation.environmentId
-    && existing.adapter === poseAwareObservation.adapter
-    && environmentBodyEpoch(existing.latestObservation) === environmentBodyEpoch(poseAwareObservation)
-    && (existing.latestObservation?.state?.body as Record<string, unknown> | undefined)?.robotId
-      === (poseAwareObservation.state?.body as Record<string, unknown> | undefined)?.robotId;
-  const latestVisual = [
-    ...(sameVisualSource && existing.latestVisual ? [existing.latestVisual] : []),
-    ...(poseAwareObservation.visual ? [poseAwareObservation.visual] : []),
-    ...(poseAwareObservation.visuals ?? []),
-  ].filter(frame => validEnvironmentJpegDataUrl(frame.dataUrl))
-    .sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? ''))[0];
-  const session: EnvironmentSessionState = {
-    sessionId: poseAwareObservation.sessionId,
-    environmentId: poseAwareObservation.environmentId,
-    adapter: poseAwareObservation.adapter,
-    status: 'connected',
-    firstSeenAt: existing?.firstSeenAt ?? poseAwareObservation.timestamp ?? now,
-    lastSeenAt: poseAwareObservation.timestamp ?? now,
-    latestObservation: poseAwareObservation,
-    latestBodyEvent: retainedBodyEvent(poseAwareObservation, existing?.latestBodyEvent),
-    latestVisual,
-    processedTextEventIds: existing?.processedTextEventIds ?? [],
-    depthDemands: existing?.depthDemands,
-  };
-  session.connectionRevision = connectionRevision(existing, session);
-  const replacedSessions = Object.values(state.sessions)
-    .filter(other => other.sessionId !== session.sessionId
-      && other.environmentId === session.environmentId
-      && other.adapter === session.adapter)
-    .map(other => other.sessionId);
-  state.sessions[poseAwareObservation.sessionId] = session;
-  if (poseAwareObservation.feedback?.length) {
-    state.feedback = boundedFeedback([...state.feedback, ...poseAwareObservation.feedback]);
-  }
-  const written = writeEnvironmentBridgeState(state);
+  const sessionId = assertSafeKey(observation.sessionId, 'sessionId');
+  const contextualObservation = environmentBridgeObservation(cloneBridgeJson(observation));
+  const { written, poseAwareObservation, replacedSessions } = withBridgeStateLock(() => {
+    const state = readEnvironmentBridgeState();
+    const existing = getOwnRecordValue(state.sessions, sessionId);
+    const poseAware = carryEnvironmentState(
+      contextualObservation,
+      existing?.latestObservation,
+    );
+    const now = nowIso();
+    const sameVisualSource = existing?.environmentId === poseAware.environmentId
+      && existing.adapter === poseAware.adapter
+      && environmentBodyEpoch(existing.latestObservation) === environmentBodyEpoch(poseAware)
+      && (existing.latestObservation?.state?.body as Record<string, unknown> | undefined)?.robotId
+        === (poseAware.state?.body as Record<string, unknown> | undefined)?.robotId;
+    const latestVisual = [
+      ...(sameVisualSource && existing.latestVisual ? [existing.latestVisual] : []),
+      ...(poseAware.visual ? [poseAware.visual] : []),
+      ...(poseAware.visuals ?? []),
+    ].filter(frame => validEnvironmentJpegDataUrl(frame.dataUrl))
+      .sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? ''))[0];
+    const session: EnvironmentSessionState = {
+      sessionId: poseAware.sessionId,
+      environmentId: poseAware.environmentId,
+      adapter: poseAware.adapter,
+      status: 'connected',
+      firstSeenAt: existing?.firstSeenAt ?? poseAware.timestamp ?? now,
+      lastSeenAt: poseAware.timestamp ?? now,
+      latestObservation: poseAware,
+      latestBodyEvent: retainedBodyEvent(poseAware, existing?.latestBodyEvent),
+      latestVisual,
+      depthDemands: existing?.depthDemands,
+    };
+    session.connectionRevision = connectionRevision(existing, session);
+    const replaced = pruneInactiveSessions(state, session.sessionId, {
+      replacedMatch: { environmentId: session.environmentId, adapter: session.adapter },
+    });
+    state.sessions[sessionId] = session;
+    if (poseAware.feedback?.length) {
+      state.feedback = boundedFeedback([...state.feedback, ...poseAware.feedback]);
+    }
+    return {
+      written: writeEnvironmentBridgeState(state),
+      poseAwareObservation: poseAware,
+      replacedSessions: replaced,
+    };
+  });
   for (const staleSessionId of replacedSessions) {
     clearEnvironmentBridgeDiagnosticMedia(staleSessionId);
   }
@@ -658,7 +888,9 @@ export function applyRobotStatusToEnvironmentObservation(
 
   const gateway = isRecord(observation.state?.gateway) ? observation.state.gateway : {};
   const robots = isRecord(gateway.robots) ? gateway.robots : {};
-  const robot = observedRobotId && isRecord(robots[observedRobotId]) ? robots[observedRobotId] : {};
+  const safeObservedRobotId = isSafeKey(observedRobotId) ? observedRobotId : undefined;
+  const selectedRobot = getOwnRecordValue(robots, safeObservedRobotId);
+  const robot = isRecord(selectedRobot) ? selectedRobot : {};
   if (robotStatus.epoch !== undefined && robot.epoch !== undefined && robotStatus.epoch !== robot.epoch) return observation;
   const cameraReady = typeof robotStatus.camera_ready === 'boolean' ? robotStatus.camera_ready : bodyRecord?.cameraReady;
   const hasCamera = typeof cameraReady === 'boolean';
@@ -679,8 +911,8 @@ export function applyRobotStatusToEnvironmentObservation(
         ...(bodyRecord ?? {}),
         ...(hasCamera ? { cameraReady } : {}),
       },
-      ...(observedRobotId ? { gateway: { ...gateway, robots: { ...robots, [observedRobotId]: {
-        ...robot, status: { ...(isRecord(robot.status) ? robot.status : {}), ...robotStatus },
+      ...(safeObservedRobotId ? { gateway: { ...gateway, robots: { ...robots, [safeObservedRobotId]: {
+        ...robot, status: { ...(isRecord(robot.status) ? robot.status : {}), ...cloneBridgeJson(robotStatus) },
       } } } } : {}),
     },
   };
@@ -690,19 +922,22 @@ export function recordEnvironmentRobotStatus(
   sessionId: string,
   robotStatus: Record<string, unknown>,
 ): EnvironmentBridgeSummary {
-  const state = readEnvironmentBridgeState();
-  const session = state.sessions[sessionId];
-  const observation = session?.latestObservation;
-  if (!session || !observation) {
-    return summarizeEnvironmentBridgeState(state);
-  }
-  const nextObservation = applyRobotStatusToEnvironmentObservation(observation, robotStatus);
-  if (nextObservation === observation || JSON.stringify(nextObservation) === JSON.stringify(observation)) {
-    return summarizeEnvironmentBridgeState(state);
-  }
-  session.latestObservation = nextObservation;
-  state.sessions[sessionId] = session;
-  return summarizeEnvironmentBridgeState(writeEnvironmentBridgeState(state));
+  if (UNSAFE_KEYS.has(sessionId)) throw new Error('Invalid sessionId');
+  return withBridgeStateLock(() => {
+    const state = readEnvironmentBridgeState();
+    const session = getOwnRecordValue(state.sessions, sessionId);
+    const observation = session?.latestObservation;
+    if (!session || !observation) {
+      return summarizeEnvironmentBridgeState(state);
+    }
+    const nextObservation = applyRobotStatusToEnvironmentObservation(observation, robotStatus);
+    if (nextObservation === observation || JSON.stringify(nextObservation) === JSON.stringify(observation)) {
+      return summarizeEnvironmentBridgeState(state);
+    }
+    session.latestObservation = nextObservation;
+    state.sessions[sessionId] = session;
+    return summarizeEnvironmentBridgeState(writeEnvironmentBridgeState(state));
+  });
 }
 
 function sqliteFileSignature(filePath: string): string {
@@ -742,6 +977,7 @@ function sensorWaitStateSignature(username: string): { exists: boolean; signatur
 async function wakeEnvironmentSensorWaiters(sessionId: string, event: NewExecutionEvent,
   enqueue?: (input: TaskInput) => Promise<QueuedTask>, username?: string | null): Promise<boolean> {
   if (!username) return false;
+  if (getProfileLockReason(username)) return false;
   const locomotionOnly = isRecord(event.payload) && event.payload.locomotionMeasurement !== undefined;
   const reasons = [`active_task:${sessionId}:perception:locomotion`,
     ...(!locomotionOnly ? [`active_task:${sessionId}:perception`] : [])];
@@ -752,8 +988,9 @@ async function wakeEnvironmentSensorWaiters(sessionId: string, event: NewExecuti
     return false;
   }
   let emptyResult = false;
-  const executions = openExecutionStore(username);
+  let executions: ExecutionStore | undefined;
   try {
+    executions = openExecutionStore(username);
     const waiting = executions.waitingFor(username, reasons);
     if (waiting.length === 0) {
       emptyResult = true;
@@ -769,8 +1006,13 @@ async function wakeEnvironmentSensorWaiters(sessionId: string, event: NewExecuti
       await relayExecutionOutbox(executions, execution.executionId, enqueue);
     }
     return true;
+  } catch (error) {
+    if (isProfileLockedError(error)) {
+      return false;
+    }
+    throw error;
   } finally {
-    executions.close();
+    executions?.close();
     if (emptyResult) {
       if (locomotionOnly) lastLocomotionWakeBySession.delete(sessionId);
       const afterSignature = sensorWaitStateSignature(username);
@@ -788,9 +1030,10 @@ async function wakeEnvironmentSensorWaiters(sessionId: string, event: NewExecuti
 /** Preserve source measurements and wake only an existing sensor subscription. */
 export async function recordEnvironmentLocomotionMeasurement(sessionId: string, value: unknown,
   enqueue?: (input: TaskInput) => Promise<QueuedTask>, username?: string | null): Promise<boolean> {
+  assertSafeKey(sessionId, 'sessionId');
   if (!isRecord(value)) throw new Error('Locomotion measurement must be an object');
   const state = peekEnvironmentBridgeState();
-  const session = state.sessions[sessionId];
+  const session = getOwnRecordValue(state.sessions, sessionId);
   const observation = session?.latestObservation;
   if (!session || sessionStatus(session) !== 'connected' || !observation) return false;
   const body = isRecord(observation.state?.body) ? observation.state.body : {};
@@ -822,9 +1065,10 @@ export async function recordEnvironmentLocomotionMeasurement(sessionId: string, 
 /** Update sensor state and wake an existing local behavior; never admit a new objective. */
 export async function recordEnvironmentPerception(sessionId: string, value: unknown,
   enqueue?: (input: TaskInput) => Promise<QueuedTask>, username?: string | null): Promise<boolean> {
+  assertSafeKey(sessionId, 'sessionId');
   const perception = normalizeEnvironmentPerception(value);
   const state = peekEnvironmentBridgeState();
-  const session = state.sessions[sessionId];
+  const session = getOwnRecordValue(state.sessions, sessionId);
   const observation = session?.latestObservation;
   if (!session || sessionStatus(session) !== 'connected'
     || !currentEnvironmentPerception(observation, perception)) return false;
@@ -855,7 +1099,7 @@ export async function recordEnvironmentPerception(sessionId: string, value: unkn
 
 export function getEnvironmentPerception(sessionId: string) {
   const state = peekEnvironmentBridgeState();
-  const session = state.sessions[sessionId];
+  const session = getOwnRecordValue(state.sessions, sessionId);
   const current = session && sessionStatus(session) === 'connected'
     ? currentEnvironmentPerception(session.latestObservation) : null;
   return current ? cloneBridgeJson(current) : null;
@@ -935,29 +1179,17 @@ export function publishEnvironmentObservation(
 }
 
 export function touchEnvironmentSession(sessionId: string): EnvironmentBridgeSummary {
-  const state = readEnvironmentBridgeState();
-  const session = state.sessions[sessionId];
-  if (!session) return summarizeEnvironmentBridgeState(state);
-  const next = { ...session, lastSeenAt: nowIso(), status: 'connected' as const };
-  next.connectionRevision = connectionRevision(session, next);
-  state.sessions[sessionId] = next;
-  return summarizeEnvironmentBridgeState(writeEnvironmentBridgeState(state));
-}
-
-export function claimEnvironmentTextEvents(observation: EnvironmentObservation): EnvironmentTextEvent[] {
-  const state = readEnvironmentBridgeState();
-  const session = state.sessions[observation.sessionId];
-  if (!session) return [];
-  const processed = new Set(session.processedTextEventIds ?? []);
-  const claimed = (observation.text ?? []).filter(event => {
-    if (!event.id || !event.text.trim() || processed.has(event.id)) return false;
-    processed.add(event.id);
-    return true;
+  if (UNSAFE_KEYS.has(sessionId)) throw new Error('Invalid sessionId');
+  return withBridgeStateLock(() => {
+    const state = readEnvironmentBridgeState();
+    const session = getOwnRecordValue(state.sessions, sessionId);
+    if (!session) return summarizeEnvironmentBridgeState(state);
+    const next = { ...session, lastSeenAt: nowIso(), status: 'connected' as const };
+    next.connectionRevision = connectionRevision(session, next);
+    pruneInactiveSessions(state, sessionId);
+    state.sessions[sessionId] = next;
+    return summarizeEnvironmentBridgeState(writeEnvironmentBridgeState(state));
   });
-  if (claimed.length === 0) return [];
-  session.processedTextEventIds = [...processed].slice(-MAX_PROCESSED_TEXT_EVENTS);
-  writeEnvironmentBridgeState(state);
-  return claimed;
 }
 
 /**
@@ -1001,7 +1233,7 @@ export function resolveEnvironmentSessionId(
 export function getLatestEnvironmentObservation(sessionId?: string): EnvironmentObservation | undefined {
   const state = peekEnvironmentBridgeState();
   if (sessionId) {
-    const observation = state.sessions[sessionId]?.latestObservation;
+    const observation = getOwnRecordValue(state.sessions, sessionId)?.latestObservation;
     return observation ? cloneBridgeJson(projectCurrentEnvironmentPerception(observation)) : undefined;
   }
   const now = Date.now();
@@ -1013,17 +1245,8 @@ export function getLatestEnvironmentObservation(sessionId?: string): Environment
 }
 
 export function getLatestEnvironmentVisual(sessionId: string): EnvironmentVisualFrame | undefined {
-  const visual = peekEnvironmentBridgeState().sessions[sessionId]?.latestVisual;
+  const visual = getOwnRecordValue(peekEnvironmentBridgeState().sessions, sessionId)?.latestVisual;
   return visual ? cloneBridgeJson(visual) : undefined;
-}
-
-export function getEnvironmentFeedback(options: { actionId?: string; limit?: number } = {}): EnvironmentFeedback[] {
-  const state = peekEnvironmentBridgeState();
-  const limit = Number.isFinite(options.limit) ? Math.max(1, Math.floor(options.limit!)) : 20;
-  return cloneBridgeJson(
-    (options.actionId ? state.feedback.filter(item => item.actionId === options.actionId) : state.feedback)
-      .slice(-limit),
-  );
 }
 
 export function queueEnvironmentBridgeText(input: {
@@ -1040,70 +1263,86 @@ export function queueEnvironmentBridgeText(input: {
   if (!trimmed) {
     return { queued: false, reason: 'empty', targetSessionId: '' };
   }
-  const state = readEnvironmentBridgeState();
-  if (!state.enabled) {
-    return { queued: false, reason: 'bridge_disabled', targetSessionId: '' };
-  }
-  const now = Date.now();
   const requestedSession = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
-  const connectedSessions = Object.values(state.sessions)
-    .filter(session => sessionStatus(session, now) === 'connected')
-    .sort((a, b) => sessionLastSeenMs(b) - sessionLastSeenMs(a));
-  const targetSession = requestedSession
-    ? connectedSessions.find(session => session.sessionId === requestedSession)
-    : connectedSessions[0];
-  if (!targetSession) {
-    return { queued: false, reason: 'no_session', targetSessionId: requestedSession };
+  if (UNSAFE_KEYS.has(requestedSession)) {
+    throw new Error('Invalid sessionId');
   }
-  const targetSessionId = targetSession.sessionId;
-  const sessionRecord = state.sessions[targetSessionId]!;
-  const id = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : `bridge-text-${randomUUID()}`;
-  const deliveredIds = new Set(sessionRecord.deliveredTextStreamIds ?? []);
-  const pending = [...(sessionRecord.pendingTextStream ?? [])];
-  if (deliveredIds.has(id) || pending.some(existing => existing.id === id)) {
-    return {
-      queued: true,
-      item: pending.find(existing => existing.id === id),
-      targetSessionId,
+  const outcome = withBridgeStateLock(() => {
+    const state = readEnvironmentBridgeState();
+    if (!state.enabled) {
+      return { queued: false as const, reason: 'bridge_disabled', targetSessionId: '', notify: false };
+    }
+    const now = Date.now();
+    const connectedSessions = Object.values(state.sessions)
+      .filter(session => sessionStatus(session, now) === 'connected')
+      .sort((a, b) => sessionLastSeenMs(b) - sessionLastSeenMs(a));
+    const targetSession = requestedSession
+      ? connectedSessions.find(session => session.sessionId === requestedSession)
+      : connectedSessions[0];
+    if (!targetSession) {
+      return { queued: false as const, reason: 'no_session', targetSessionId: requestedSession, notify: false };
+    }
+    const targetSessionId = targetSession.sessionId;
+    const sessionRecord = getOwnRecordValue(state.sessions, targetSessionId)!;
+    const id = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : `bridge-text-${randomUUID()}`;
+    const deliveredIds = new Set(sessionRecord.deliveredTextStreamIds ?? []);
+    const pending = [...(sessionRecord.pendingTextStream ?? [])];
+    if (deliveredIds.has(id) || pending.some(existing => existing.id === id)) {
+      return {
+        queued: true as const,
+        item: pending.find(existing => existing.id === id),
+        targetSessionId,
+        notify: false,
+      };
+    }
+    const role: 'assistant' | 'user' | 'system' = input.role === 'user' || input.role === 'system' ? input.role : 'assistant';
+    const item: EnvironmentBridgeTextStreamItem = {
+      id,
+      sessionId: targetSessionId,
+      text: trimmed,
+      role,
+      ...(typeof input.source === 'string' && input.source.trim() ? { source: input.source.trim() } : {}),
+      ...(typeof input.cognitiveMode === 'string' && input.cognitiveMode.trim() ? { cognitiveMode: input.cognitiveMode.trim() } : {}),
+      ...(typeof input.executionId === 'string' && input.executionId.trim() ? { executionId: input.executionId.trim() } : {}),
+      timestamp: typeof input.timestamp === 'string' && input.timestamp.trim() ? input.timestamp.trim() : nowIso(),
     };
+    pending.push(item);
+    sessionRecord.pendingTextStream = pending.slice(-MAX_QUEUED_TEXT_STREAM_ITEMS);
+    writeEnvironmentBridgeState(state);
+    return { queued: true as const, item, targetSessionId, notify: true };
+  });
+  if (outcome.notify && outcome.item) {
+    notifyEnvironmentActionSubscribers(outcome.targetSessionId);
+    try {
+      eventBus.emit('graph', 'environment.text_stream', { sessionId: outcome.targetSessionId, messageId: outcome.item.id });
+    } catch {}
   }
-  const role: 'assistant' | 'user' | 'system' = input.role === 'user' || input.role === 'system' ? input.role : 'assistant';
-  const item: EnvironmentBridgeTextStreamItem = {
-    id,
-    sessionId: targetSessionId,
-    text: trimmed,
-    role,
-    ...(typeof input.source === 'string' && input.source.trim() ? { source: input.source.trim() } : {}),
-    ...(typeof input.cognitiveMode === 'string' && input.cognitiveMode.trim() ? { cognitiveMode: input.cognitiveMode.trim() } : {}),
-    ...(typeof input.executionId === 'string' && input.executionId.trim() ? { executionId: input.executionId.trim() } : {}),
-    timestamp: typeof input.timestamp === 'string' && input.timestamp.trim() ? input.timestamp.trim() : nowIso(),
+  return {
+    queued: outcome.queued,
+    ...('reason' in outcome && outcome.reason ? { reason: outcome.reason } : {}),
+    ...('item' in outcome && outcome.item ? { item: outcome.item } : {}),
+    targetSessionId: outcome.targetSessionId,
   };
-  pending.push(item);
-  sessionRecord.pendingTextStream = pending.slice(-MAX_QUEUED_TEXT_STREAM_ITEMS);
-  writeEnvironmentBridgeState(state);
-  notifyEnvironmentActionSubscribers(targetSessionId);
-  try {
-    eventBus.emit('graph', 'environment.text_stream', { sessionId: targetSessionId, messageId: item.id });
-  } catch {}
-  return { queued: true, item, targetSessionId };
 }
 
 export function drainEnvironmentBridgeText(sessionId: string, limit = 32): EnvironmentBridgeTextStreamItem[] {
-  if (!sessionId) return [];
+  if (!isSafeKey(sessionId)) return [];
   const state = peekEnvironmentBridgeState();
   if (!state.enabled) return [];
-  const cachedSession = state.sessions[sessionId];
+  const cachedSession = getOwnRecordValue(state.sessions, sessionId);
   if (!cachedSession?.pendingTextStream?.length) return [];
-  const writable = readEnvironmentBridgeState();
-  const session = writable.sessions[sessionId];
-  if (!session?.pendingTextStream?.length) return [];
-  const batchCount = Math.max(1, Math.floor(limit));
-  const drained = session.pendingTextStream.slice(0, batchCount);
-  session.pendingTextStream = session.pendingTextStream.slice(batchCount);
-  const delivered = [...(session.deliveredTextStreamIds ?? []), ...drained.map(item => item.id)];
-  session.deliveredTextStreamIds = delivered.slice(-MAX_DELIVERED_TEXT_STREAM_IDS);
-  writeEnvironmentBridgeState(writable);
-  return drained;
+  return withBridgeStateLock(() => {
+    const writable = readEnvironmentBridgeState();
+    const session = getOwnRecordValue(writable.sessions, sessionId);
+    if (!session?.pendingTextStream?.length) return [];
+    const batchCount = Math.max(1, Math.floor(limit));
+    const drained = session.pendingTextStream.slice(0, batchCount);
+    session.pendingTextStream = session.pendingTextStream.slice(batchCount);
+    const delivered = [...(session.deliveredTextStreamIds ?? []), ...drained.map(item => item.id)];
+    session.deliveredTextStreamIds = delivered.slice(-MAX_DELIVERED_TEXT_STREAM_IDS);
+    writeEnvironmentBridgeState(writable);
+    return drained;
+  });
 }
 
 function normalizeAction(
@@ -1163,6 +1402,46 @@ function normalizeAction(
   }
   const sessionId = action.sessionId || options.sessionId || getLatestEnvironmentObservation()?.sessionId;
   if (!sessionId) throw new Error('Environment action requires a connected target session');
+  assertSafeKey(sessionId, 'sessionId');
+  let units: number | undefined;
+  if (action.units !== undefined) {
+    if (typeof action.units !== 'number' || !Number.isFinite(action.units) || action.units < 0) {
+      throw new Error(`Invalid units: ${String(action.units)}`);
+    }
+    units = Math.floor(action.units);
+  }
+  let amount: number | undefined;
+  if (action.amount !== undefined) {
+    if (typeof action.amount !== 'number' || !Number.isFinite(action.amount)) {
+      throw new Error(`Invalid amount: ${String(action.amount)}`);
+    }
+    amount = Math.max(0, Math.min(1, action.amount));
+  }
+  if (action.gait !== undefined && !['walk', 'crawl', 'run', 'crab'].includes(action.gait)) {
+    throw new Error(`Invalid gait: ${String(action.gait)}`);
+  }
+  const maxSpeed = action.gait === 'crawl' || action.gait === 'crab' ? 100 : 200;
+  if (action.speed !== undefined) {
+    if (typeof action.speed !== 'number' || !Number.isFinite(action.speed) || action.speed < 0 || action.speed > maxSpeed) {
+      throw new Error(`Invalid speed: ${String(action.speed)}`);
+    }
+  }
+  if (action.stride !== undefined) {
+    if (typeof action.stride !== 'number' || !Number.isFinite(action.stride) || action.stride < 1 || action.stride > 100) {
+      throw new Error(`Invalid stride: ${String(action.stride)}`);
+    }
+  }
+  if (action.rate !== undefined) {
+    if (typeof action.rate !== 'number' || !Number.isFinite(action.rate) || action.rate < 0.25 || action.rate > 3) {
+      throw new Error(`Invalid rate: ${String(action.rate)}`);
+    }
+  }
+  for (const axis of ['forward', 'turn', 'lateral'] as const) {
+    const axisVal = action[axis];
+    if (axisVal !== undefined && (typeof axisVal !== 'number' || !Number.isFinite(axisVal) || axisVal < -100 || axisVal > 100)) {
+      throw new Error(`Invalid ${axis}: ${String(axisVal)}`);
+    }
+  }
   const type = action.type;
   return {
     type,
@@ -1177,8 +1456,8 @@ function normalizeAction(
       displayToken: action.displayToken, displayIfToken: action.displayIfToken, displayTimeoutMs: action.displayTimeoutMs,
       displayBackground: action.displayBackground, displayRelease: action.displayRelease,
     } : {}),
-    units: typeof action.units === 'number' ? Math.max(0, Math.floor(action.units)) : undefined,
-    amount: typeof action.amount === 'number' ? Math.max(0, Math.min(1, action.amount)) : undefined,
+    units,
+    amount,
     durationMs,
     locomotionGoal: action.locomotionGoal,
     continuous: action.continuous, speed: action.speed, stride: action.stride, rate: action.rate,
@@ -1242,7 +1521,7 @@ export function enqueueConnectedEnvironmentStops(
   if (!state.enabled) return [];
   const detach = options?.detach === true;
   return Object.values(state.sessions)
-    .filter(session => session.status === 'connected')
+    .filter(session => sessionStatus(session, now) === 'connected')
     .map(session => enqueueEnvironmentAction(
       {
         type: 'stop',
@@ -1269,18 +1548,25 @@ export function pendingEnvironmentCancellations(sessionId: string): Record<strin
 
 export function dispatchEnvironmentActions(sessionId: string, limit = 10, owner = `environment-adapter:${sessionId}`): EnvironmentCommandWork[] {
   const state = peekEnvironmentBridgeState();
-  if (!state.enabled || !state.sessions[sessionId]) return [];
+  if (!state.enabled || !getOwnRecordValue(state.sessions, sessionId)) return [];
   const manager = getQueueManager();
   const claimed: EnvironmentCommandWork[] = [];
+  const skippedTaskIds = new Set<string>();
   while (claimed.length < Math.max(1, limit)) {
     const next = manager.getNextExecutable(task =>
-      task.type === 'environment_command'
+      !skippedTaskIds.has(task.id)
+      && task.type === 'environment_command'
       && task.handler === 'environment.command'
       && task.input.sessionId === sessionId);
     if (!next) break;
     if (next.durable) {
-      const store = openExecutionStore(next.username);
+      if (getProfileLockReason(next.username)) {
+        skippedTaskIds.add(next.id);
+        continue;
+      }
+      let store: ExecutionStore | undefined;
       try {
+        store = openExecutionStore(next.username);
         reconcileTerminatedExecutionWork(store, next.durable.executionId, manager);
         if (manager.getTask(next.id)?.state === 'cancelled') continue;
         const effect = store.assertDispatchable(next.durable.effectId);
@@ -1290,12 +1576,18 @@ export function dispatchEnvironmentActions(sessionId: string, limit = 10, owner 
         } else if (effect.workItemId !== next.id) throw new Error('Body work does not match its admission receipt');
       }
       catch (error) {
+        if (isProfileLockedError(error)) {
+          skippedTaskIds.add(next.id);
+          continue;
+        }
         // A different worker can terminate the execution after the first read.
         // Advance only when the admission owner proves this work never started.
-        const cancelled = reconcileTerminatedExecutionWork(store, next.durable.executionId, manager);
-        if (cancelled.some(receipt => receipt.id === next.id)) continue;
+        if (store) {
+          const cancelled = reconcileTerminatedExecutionWork(store, next.durable.executionId, manager);
+          if (cancelled.some(receipt => receipt.id === next.id)) continue;
+        }
         throw error;
-      } finally { store.close(); }
+      } finally { store?.close(); }
     }
     const task = manager.claim(next.id, owner);
     if (!task) break;
@@ -1306,13 +1598,13 @@ export function dispatchEnvironmentActions(sessionId: string, limit = 10, owner 
 }
 
 export function getActiveEnvironmentDepthConsumer(sessionId: string, executionId: string): string | undefined {
-  if (!sessionId || !executionId) return undefined;
+  if (!isSafeKey(sessionId) || !executionId) return undefined;
   const state = peekEnvironmentBridgeState();
-  const demands = state.sessions[sessionId]?.depthDemands;
+  const demands = getOwnRecordValue(state.sessions, sessionId)?.depthDemands;
   if (!demands) return undefined;
   const manager = getQueueManager();
   for (const [consumerId, demand] of Object.entries(demands)) {
-    if (demand.executionId !== executionId) continue;
+    if (!isSafeKey(consumerId) || demand.executionId !== executionId) continue;
     const releasing = manager.getAllTasks().some(task =>
       task.handler === 'environment.visual-read'
       && task.input.sessionId === sessionId
@@ -1332,14 +1624,20 @@ export function reconcileEnvironmentDepthDemands(executionId?: string): void {
   for (const session of Object.values(state.sessions)) {
     if (!getEnvironmentActionSubscriberCount(session.sessionId)) continue;
     for (const [consumerId, demand] of Object.entries(session.depthDemands ?? {})) {
+      if (!isSafeKey(consumerId)) continue;
       if (executionId && demand.executionId !== executionId) continue;
-      const store = openExecutionStore(demand.username);
+      if (getProfileLockReason(demand.username)) continue;
+      let store: ExecutionStore | undefined;
       let ended: boolean;
       try {
+        store = openExecutionStore(demand.username);
         const execution = store.find(demand.executionId);
         // Executions in 'running', 'waiting', or 'idle' (awaiting continuation input) retain warm depthDemand.
         ended = !execution || ['completed', 'failed', 'cancelled'].includes(execution.status);
-      } finally { store.close(); }
+      } catch (error) {
+        if (isProfileLockedError(error)) continue;
+        throw error;
+      } finally { store?.close(); }
       if (!ended) continue;
       const alreadyReleasing = manager.getAllTasks().some(task =>
         task.handler === 'environment.visual-read'
@@ -1359,18 +1657,26 @@ export function reconcileEnvironmentDepthDemands(executionId?: string): void {
 }
 
 export function dispatchEnvironmentVisualReads(sessionId: string, owner = `environment-adapter:${sessionId}`): Record<string, unknown>[] {
+  if (!isSafeKey(sessionId)) return [];
   const manager = getQueueManager();
   reconcileEnvironmentDepthDemands();
-  const state = readEnvironmentBridgeState();
-  const session = state.sessions[sessionId];
+  const state = peekEnvironmentBridgeState();
+  const session = getOwnRecordValue(state.sessions, sessionId);
   for (const [consumerId, demand] of Object.entries(session?.depthDemands ?? {})) {
+    if (!isSafeKey(consumerId)) continue;
     if (demand.readOwner === owner) continue;
     const pending = manager.getTask(demand.requestId);
     if (pending && ['queued', 'leased', 'waiting'].includes(pending.state)) continue;
-    const store = openExecutionStore(demand.username);
-    let active: boolean;
-    try { active = ['running', 'waiting', 'idle'].includes(store.find(demand.executionId)?.status ?? ''); }
-    finally { store.close(); }
+    if (getProfileLockReason(demand.username)) continue;
+    let store: ExecutionStore | undefined;
+    let active = false;
+    try {
+      store = openExecutionStore(demand.username);
+      active = ['running', 'waiting', 'idle'].includes(store.find(demand.executionId)?.status ?? '');
+    } catch (error) {
+      if (isProfileLockedError(error)) continue;
+      throw error;
+    } finally { store?.close(); }
     if (active) manager.enqueue({ type: 'generic', handler: 'environment.visual-read',
       resource: `environment-depth-acquire:${consumerId}`, username: demand.username, source: 'environment', maxAttempts: 1,
       idempotencyKey: `depth-reconnect:${consumerId}:${owner}`,
@@ -1381,13 +1687,29 @@ export function dispatchEnvironmentVisualReads(sessionId: string, owner = `envir
     const next = manager.getNextExecutable(task => task.handler === 'environment.visual-read'
       && task.input.sessionId === sessionId);
     if (!next) break;
+    const isDepthAcquire = next.input.vision?.operation === 'depthDemand' && next.input.vision.enabled === true;
+    const depthExecutionId = isDepthAcquire ? (next.durable?.executionId ?? next.input.depthExecutionId) : undefined;
+    const depthConsumerId = isDepthAcquire ? next.input.vision?.consumerId : undefined;
+    if (isDepthAcquire && (typeof depthExecutionId !== 'string' || !depthExecutionId.trim() || !next.username || !isSafeKey(depthConsumerId))) {
+      manager.cancel(next.id, 'Depth demand requires a valid execution owner and consumerId');
+      continue;
+    }
     const task = manager.claim(next.id, owner);
     if (!task) break;
-    if (session && task.input.vision?.operation === 'depthDemand' && task.input.vision.enabled === true) {
-      const executionId = task.durable?.executionId ?? task.input.depthExecutionId;
-      if (typeof executionId !== 'string' || !task.username) throw new Error('Depth demand requires an execution owner');
-      (session.depthDemands ??= {})[task.input.vision.consumerId] = { executionId, username: task.username, readOwner: owner, requestId: task.id };
-      writeEnvironmentBridgeState(state);
+    if (isDepthAcquire && typeof depthExecutionId === 'string' && isSafeKey(depthConsumerId)) {
+      withBridgeStateLock(() => {
+        const writable = readEnvironmentBridgeState();
+        const targetSession = getOwnRecordValue(writable.sessions, sessionId);
+        if (targetSession) {
+          (targetSession.depthDemands ??= {})[depthConsumerId] = {
+            executionId: depthExecutionId,
+            username: task.username,
+            readOwner: owner,
+            requestId: task.id,
+          };
+          writeEnvironmentBridgeState(writable);
+        }
+      });
     }
     requests.push({ ...(isRecord(task.input.vision) ? task.input.vision : {}),
       ...(typeof task.input.frameId === 'string' && task.input.frameId.trim() ? { frameId: task.input.frameId.trim() } : {}),
@@ -1402,26 +1724,39 @@ export function recordEnvironmentVisualReadResult(result: Record<string, unknown
   if (!task || task.handler !== 'environment.visual-read' || task.input.sessionId !== result.sessionId) {
     throw new Error('Camera read result does not match a Coordinator request');
   }
+  const sessionId = assertSafeKey(result.sessionId, 'sessionId');
   if (task.input.vision?.operation === 'depthDemand') {
-    const state = readEnvironmentBridgeState();
-    const session = state.sessions[String(result.sessionId)];
-    if (session && result.error === undefined && task.input.vision.enabled === false) {
-      delete session.depthDemands?.[task.input.vision.consumerId];
-      writeEnvironmentBridgeState(state);
-    }
-    const vision = isRecord(result.vision) ? result.vision : undefined;
-    if (session?.latestObservation && task.input.vision.enabled === true && isRecord(vision?.locomotionMeasurement)) {
-      session.latestObservation = { ...session.latestObservation,
-        state: { ...session.latestObservation.state, locomotionMeasurement: vision.locomotionMeasurement } };
-      writeEnvironmentBridgeState(state);
-    }
+    const consumerId = task.input.vision.consumerId;
+    withBridgeStateLock(() => {
+      const state = readEnvironmentBridgeState();
+      const session = getOwnRecordValue(state.sessions, sessionId);
+      if (!session) return;
+      let changed = false;
+      if (isSafeKey(consumerId) && session.depthDemands && Object.hasOwn(session.depthDemands, consumerId)) {
+        const shouldRemoveOnRelease = result.error === undefined && task.input.vision.enabled === false;
+        const shouldRemoveOnFailedAcquire = result.error !== undefined && task.input.vision.enabled === true
+          && session.depthDemands[consumerId]?.requestId === task.id;
+        if (shouldRemoveOnRelease || shouldRemoveOnFailedAcquire) {
+          delete session.depthDemands[consumerId];
+          changed = true;
+        }
+      }
+      const vision = isRecord(result.vision) ? result.vision : undefined;
+      if (session.latestObservation && task.input.vision.enabled === true && isRecord(vision?.locomotionMeasurement)) {
+        session.latestObservation = {
+          ...session.latestObservation,
+          state: { ...session.latestObservation.state, locomotionMeasurement: cloneBridgeJson(vision.locomotionMeasurement) },
+        };
+        changed = true;
+      }
+      if (changed) writeEnvironmentBridgeState(state);
+    });
   }
   if (result.error === undefined && isRecord(result.vision) && isRecord(result.vision.perception)) {
     try {
       const normalized = normalizeEnvironmentPerception(result.vision.perception);
       const state = peekEnvironmentBridgeState();
-      const sessionId = String(result.sessionId);
-      const session = state.sessions[sessionId];
+      const session = getOwnRecordValue(state.sessions, sessionId);
       if (session?.latestObservation && currentEnvironmentPerception(session.latestObservation, normalized)) {
         updateEnvironmentSensorObservation(sessionId, {
           ...session.latestObservation,
@@ -1540,13 +1875,6 @@ export interface RecordedEnvironmentActionResult {
   admitted?: boolean;
 }
 
-function isLegacyBridgeDeliveryFailure(feedback: EnvironmentFeedback | undefined): boolean {
-  // Pre-provenance Bridge releases generated this receipt namespace. Remove
-  // this compatibility recognition once those failures are reconciled/retired.
-  return feedback?.type === 'failed' && /^delivery-feedback-\d+-[a-z0-9]{1,6}$/.test(feedback.id)
-    && feedback.data?.producer === undefined && feedback.data?.delivery === undefined;
-}
-
 export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): RecordedEnvironmentActionResult | undefined {
   if (!feedback.actionId) return undefined;
 
@@ -1582,12 +1910,11 @@ export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): Re
           && feedback.type === 'outcome_unknown'
           && (transport && delivery?.outcome === 'unknown' || feedback.data?.executionEnded === true);
         const priorResult = effect.status === 'completed' && !previous && !transport
-          && !isLegacyBridgeDeliveryFailure(feedback) && ['completed', 'failed', 'rejected', 'cancelled', 'expired'].includes(feedback.type)
+          && ['completed', 'failed', 'rejected', 'cancelled', 'expired'].includes(feedback.type)
           ? store.events(effect.executionId).filter(event => event.actionId === feedback.actionId && event.kind === 'physical_result').at(-1)
           : undefined;
         const reconcilesEventId = priorResult && isRecord(priorResult.payload)
-          && (isLegacyBridgeDeliveryFailure(priorResult.payload.feedback as EnvironmentFeedback | undefined)
-            || task.input.type === 'faceExpression'
+          && (task.input.type === 'faceExpression'
               && (priorResult.payload.feedback as EnvironmentFeedback | undefined)?.type === 'outcome_unknown'
             || (priorResult.payload.feedback as EnvironmentFeedback | undefined)?.data?.producer === 'owner_confirmation'
             || (priorResult.payload.feedback as EnvironmentFeedback | undefined)?.type === 'outcome_unknown'

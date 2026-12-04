@@ -7,6 +7,18 @@ interface EnvironmentBridgeDiagnosticEvent {
   message?: string
 }
 
+export interface EnvironmentBodyConnection {
+  endpoint: string
+  sessionId?: string
+  gatewayInstance?: string
+  robotId?: string
+  adapterConnected: boolean
+  connected: boolean
+  active: boolean
+  ready?: boolean
+  error?: string
+}
+
 export interface EnvironmentBridgeDiagnosticsSession {
   sessionId: string
   robotId?: string
@@ -30,6 +42,14 @@ export interface EnvironmentBridgeDiagnosticsSession {
   lastTranscriptionStatus?: string
   lastTranscript?: string
   robotStatus?: Record<string, unknown>
+  recognition?: {
+    reportedAt: string
+    observedAt: string
+    robotId: string
+    epoch: number
+    gatewayInstance: string
+    processing: Record<string, number | null>
+  }
   freestyleMovement?: {
     supported: boolean
     enabled: boolean
@@ -67,15 +87,5 @@ export interface EnvironmentBridgeDiagnosticsSession {
 export interface EnvironmentBridgeDiagnosticsSnapshot {
   updatedAt: string
   sessions: EnvironmentBridgeDiagnosticsSession[]
-  connections: Array<{
-    endpoint: string
-    sessionId?: string
-    gatewayInstance?: string
-    robotId?: string
-    adapterConnected: boolean
-    connected: boolean
-    active: boolean
-    ready?: boolean
-    error?: string
-  }>
+  connections?: EnvironmentBodyConnection[]
 }

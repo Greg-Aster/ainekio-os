@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { buildCuratorGraphContext, loadCuratorGraph, normalizeCuratorOptions, parseCuratorArgs } from './core.js'
+import {
+  buildCuratorGraphContext,
+  loadCuratorGraph,
+  normalizeCuratorOptions,
+  parseCuratorArgs,
+  runCycle,
+} from './core.js'
 
 test('Curator CLI options are strict and expose bounded batch controls', () => {
   assert.deepEqual(
@@ -16,10 +22,28 @@ test('Curator CLI options are strict and expose bounded batch controls', () => {
     },
   )
   assert.equal(parseCuratorArgs([], 'trigger-user').username, 'trigger-user')
+  assert.equal(parseCuratorArgs(['--username', 'trigger-user'], 'trigger-user').username, 'trigger-user')
   assert.throws(() => parseCuratorArgs(['--unknown']), /Unknown curator option/)
   assert.throws(() => parseCuratorArgs(['--limit', '0']), /between 1 and 500/)
   assert.throws(() => parseCuratorArgs(['--temperature', '1.1']), /between 0 and 1/)
   assert.throws(() => normalizeCuratorOptions({ username: '../escape' }), /Invalid username format/)
+})
+
+test('Curator rejects cross-user --username overrides against MH_TRIGGER_USERNAME', async () => {
+  assert.throws(() => parseCuratorArgs(['--username', 'other-user'], 'trigger-user'), /cannot override/)
+  assert.throws(() => parseCuratorArgs(['--username=other-user'], 'trigger-user'), /cannot override/)
+  assert.throws(() => parseCuratorArgs(['--username', 'a', '--username', 'b']), /only once/)
+
+  const previous = process.env.MH_TRIGGER_USERNAME
+  process.env.MH_TRIGGER_USERNAME = 'trigger-user'
+  try {
+    const result = await runCycle({ username: 'other-user' })
+    assert.equal(result.success, false)
+    assert.ok(result.errors.some(err => /cannot override/.test(err)))
+  } finally {
+    if (previous === undefined) delete process.env.MH_TRIGGER_USERNAME
+    else process.env.MH_TRIGGER_USERNAME = previous
+  }
 })
 
 test('Curator passes runtime options via context without mutating canonical graph nodes', async () => {

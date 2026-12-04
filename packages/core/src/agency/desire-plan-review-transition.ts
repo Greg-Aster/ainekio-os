@@ -9,8 +9,9 @@ import {
 } from './types.js'
 import {
   addScratchpadEntryToFolder,
+  loadDesire,
   loadDesireReviewFromFolder,
-  saveDesireManifest,
+  saveDesireProgress,
   saveDesireReviewToFolder,
 } from './storage.js'
 import { archiveCurrentDesireCycle } from './desire-outcome-transition.js'
@@ -20,6 +21,7 @@ export type DesirePlanReviewAction =
   | 'auto_approved'
   | 'revision_required'
   | 'awaiting_approval'
+  | 'archived'
 
 export interface RecordedDesirePlanReview {
   review: DesireReview
@@ -36,12 +38,14 @@ export interface AppliedDesirePlanReview {
 }
 
 export interface DesirePlanReviewRecorderDependencies {
+  loadDesire: typeof loadDesire
   loadReview: typeof loadDesireReviewFromFolder
   saveReview: typeof saveDesireReviewToFolder
 }
 
 export interface DesirePlanReviewTransitionDependencies {
-  saveManifest: typeof saveDesireManifest
+  loadDesire: typeof loadDesire
+  saveManifest: (desire: Desire, username?: string) => Promise<void>
   addScratchpadEntry: typeof addScratchpadEntryToFolder
   now: () => string
 }
@@ -85,6 +89,7 @@ export async function recordDesirePlanReview(
   dependencies: Partial<DesirePlanReviewRecorderDependencies> = {},
 ): Promise<RecordedDesirePlanReview> {
   const deps: DesirePlanReviewRecorderDependencies = {
+    loadDesire,
     loadReview: loadDesireReviewFromFolder,
     saveReview: saveDesireReviewToFolder,
     ...dependencies,
@@ -93,6 +98,10 @@ export async function recordDesirePlanReview(
   if (!username.trim()) throw new Error('Plan review recording requires a username')
   if (desire.status !== 'reviewing') {
     throw new Error(`Cannot record plan review for desire ${desire.id} in '${desire.status}' status`)
+  }
+  const persisted = await deps.loadDesire(desire.id, username)
+  if (persisted?.status === 'archived') {
+    throw new Error(`Cannot record plan review for archived desire ${desire.id}`)
   }
   validateReview(desire, review, autoApprove)
 
@@ -132,7 +141,8 @@ export async function applyDesirePlanReview(
   dependencies: Partial<DesirePlanReviewTransitionDependencies> = {},
 ): Promise<AppliedDesirePlanReview> {
   const deps: DesirePlanReviewTransitionDependencies = {
-    saveManifest: saveDesireManifest,
+    loadDesire,
+    saveManifest: (updated, user) => saveDesireProgress(updated, user),
     addScratchpadEntry: addScratchpadEntryToFolder,
     now: () => new Date().toISOString(),
     ...dependencies,
@@ -143,6 +153,16 @@ export async function applyDesirePlanReview(
     throw new Error(`Cannot apply plan review to desire ${desire.id} in '${desire.status}' status`)
   }
   validateReview(desire, review, autoApprove)
+
+  const persisted = await deps.loadDesire(desire.id, username)
+  if (persisted?.status === 'archived') {
+    return {
+      desire: persisted,
+      review,
+      action: 'archived',
+      summary: persisted.dispositionReason || `Desire ${desire.id} was archived before plan review could be applied.`,
+    }
+  }
 
   const now = deps.now()
   const metrics = desire.metrics || initializeDesireMetrics()
@@ -219,5 +239,9 @@ export async function applyDesirePlanReview(
   )
   updated.scratchpad = await deps.addScratchpadEntry(updated.id, entry, username)
   await deps.saveManifest(updated, username)
+  if ((updated as Desire).status === 'archived') {
+    action = 'archived'
+    summary = updated.dispositionReason || `Desire ${desire.id} was archived before plan review completed.`
+  }
   return { desire: updated, review, action, summary }
 }

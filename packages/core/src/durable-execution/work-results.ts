@@ -13,7 +13,8 @@ export function requiresDurableWorkReceipt(task: QueuedTask): boolean {
 /** Repeating this after a Coordinator restart returns the same committed event. */
 export async function deliverDurableWorkReceipt(task: QueuedTask, manager: Pick<UnifiedQueueManager, 'enqueue' | 'acknowledgeResult'>,
   profileStore?: ExecutionStore, stillActive?: () => boolean): Promise<void> {
-  const cancelledBeforeDispatch = task.type === 'environment_command' && task.input.type === 'speak' && task.state === 'cancelled'
+  const undispatchedBeforeStart = task.type === 'environment_command' && task.input.type !== 'faceExpression'
+    && (task.state === 'cancelled' || task.state === 'expired')
     && !task.startedAt && !task.bodyLease
   if (!task.durable || !requiresDurableWorkReceipt(task)) return
   const enqueue = async (input: TaskInput) => manager.enqueue(input)
@@ -25,9 +26,13 @@ export async function deliverDurableWorkReceipt(task: QueuedTask, manager: Pick<
       return
     }
     const effect = store.dispatch(task.durable.effectId)
-    if (task.type === 'environment_command' && task.input.type !== 'faceExpression' && !cancelledBeforeDispatch) {
-      if (store.hasActionResultReceipt(effect.effectId, task.id)) manager.acknowledgeResult(task.id)
-      return
+    if (task.type === 'environment_command' && task.input.type !== 'faceExpression') {
+      if (store.hasActionResultReceipt(effect.effectId, task.id)) {
+        manager.acknowledgeResult(task.id)
+        await relayExecutionOutbox(store, task.durable.executionId, enqueue, stillActive)
+        return
+      }
+      if (!undispatchedBeforeStart) return
     }
     if (!effect.workItemId) {
       const receipt = await enqueue(executionWorkInput(store, effect))
@@ -41,23 +46,29 @@ export async function deliverDurableWorkReceipt(task: QueuedTask, manager: Pick<
       await relayExecutionOutbox(store, task.durable.executionId, enqueue, stillActive)
       return
     }
-    if (cancelledBeforeDispatch) {
+    if (undispatchedBeforeStart) {
       store.confirmUndispatched(effect.effectId, task)
-      store.deliverActionResult(effect.executionId, effect.actionId!, {
-        eventId: `work:${task.id}:not-sent`, kind: 'physical_result', actionId: effect.actionId,
-        workItemId: task.id, payload: { action: task.input, feedback: {
-          id: `work:${task.id}:not-sent`, actionId: effect.actionId, type: 'cancelled',
-          timestamp: task.completedAt, message: task.cancellationReason,
-          data: { producer: 'work-coordinator', delivery: { outcome: 'not_sent' } },
-        } },
-      }, false, true)
+      if (effect.actionId) {
+        store.deliverActionResult(effect.executionId, effect.actionId, {
+          eventId: `work:${task.id}:not-sent`, kind: 'physical_result', actionId: effect.actionId,
+          workItemId: task.id, payload: { action: task.input, feedback: {
+            id: `work:${task.id}:not-sent`, actionId: effect.actionId,
+            type: task.state === 'expired' ? 'expired' : 'cancelled',
+            timestamp: task.completedAt,
+            message: task.state === 'expired'
+              ? (task.error?.message ?? 'Work deadline expired before execution')
+              : task.cancellationReason,
+            data: { producer: 'work-coordinator', delivery: { outcome: 'not_sent' } },
+          } },
+        }, false, true)
+      }
       manager.acknowledgeResult(task.id)
       await relayExecutionOutbox(store, task.durable.executionId, enqueue, stillActive)
       return
     }
     if (task.type === 'environment_command') {
       if (task.startedAt || task.bodyLease) store.recordActionAcceptance(effect.effectId, task)
-      else if (task.state === 'cancelled' && ['pending', 'admitted', 'cancelled'].includes(effect.status)) {
+      else if ((task.state === 'cancelled' || task.state === 'expired') && ['pending', 'admitted', 'cancelled'].includes(effect.status)) {
         store.confirmUndispatched(effect.effectId, task)
       }
     }

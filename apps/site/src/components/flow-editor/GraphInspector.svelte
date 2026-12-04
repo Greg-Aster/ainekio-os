@@ -59,7 +59,7 @@
         onchange={(event) => onUpdateGraph?.({ eventInputNodeId: (event.target as HTMLSelectElement).value })}>
         <option value="">No input receiver</option>
         {#each graph.nodes.filter(node => (node.data?.schema as NodeSchema | undefined)?.execution?.eventInput) as node}
-          <option value={node.id}>{String(node.data?.label ?? node.id)}</option>
+          <option value={node.id}>{String(node.data?.title || node.data?.label || node.data?.schema?.name || node.id)}</option>
         {/each}
       </select>
       <p class="hint">If new input arrives before completion, resume this node and its following branch. Earlier actions are not replayed. The receiver must be enabled with Always activation.</p>

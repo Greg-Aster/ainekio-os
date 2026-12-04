@@ -124,6 +124,7 @@ export class QueueSystem extends EventEmitter {
   private readonly triggerConfig = getTriggerConfigService();
   private lifecycle: QueueLifecycleState = 'stopped';
   private initialized = false;
+  private started = false;
   private proactiveScheduling = false;
   private lastError?: string;
   private immediateSave?: (changedTaskIds?: ReadonlySet<string>) => void;
@@ -155,7 +156,39 @@ export class QueueSystem extends EventEmitter {
     }));
     this.unsubscribeTriggerConfig = this.triggerConfig.subscribe(read => this.applyTriggerConfig(read));
     this.unsubscribeEventBus = eventBus.subscribe(event => this.triggerManager.triggerEvent(event.event, event.data));
-    this.queueListener = event => this.emit('queue', event);
+    this.queueListener = event => {
+      if (event.taskId && ['task_completed', 'task_failed', 'task_cancelled', 'task_expired'].includes(event.type)) {
+        const task = this.queueManager.getTask(event.taskId);
+        const sleepState = readSleepRuntimeState();
+        const sleep = sleepState.currentSession;
+        if (sleep) {
+          const isSleepTask = event.taskId === sleep.parentTaskId
+            || task?.input?.sleepWorkflow?.sessionId === sleep.id
+            || task?.type === 'sleep_workflow';
+          // Only reconcile on terminal stage events while waking (draining cancelled/waking tasks)
+          // or when the parent sleep task itself terminates abnormally. During normal 'sleeping'
+          // stage completions/failures, ExecutionEngine.execute() runs advanceSleepWorkflow()
+          // right after manager.complete(), so reconciling synchronously inside task_completed
+          // would falsely mark the session interrupted before the next stage is enqueued.
+          const shouldReconcile = isSleepTask && (
+            sleepState.phase === 'waking'
+            || (event.taskId === sleep.parentTaskId && event.type !== 'task_completed')
+          );
+          if (shouldReconcile) {
+            reconcileSleepRuntime(this.queueManager.getAllTasks());
+          }
+        }
+        eventBus.emit('core', 'queue.task_terminal', {
+          taskId: event.taskId,
+          eventType: event.type,
+          handler: task?.handler,
+          type: task?.type,
+          state: task?.state,
+          producer: task?.metadata?.producer,
+        });
+      }
+      this.emit('queue', event);
+    };
     this.queueManager.addEventListener(this.queueListener);
     this.triggerManager.on('stateChange', event => this.emit('triggerState', event));
   }
@@ -239,6 +272,9 @@ export class QueueSystem extends EventEmitter {
           this.setLifecycle('degraded', (error as Error).message);
           throw error;
         }
+        if (this.lifecycle === 'degraded' && this.started) {
+          this.setLifecycle(this.queueManager.isPaused() ? 'paused' : 'running');
+        }
         this.emit('stateChange', this.getState());
       });
       this.initialized = true;
@@ -274,11 +310,13 @@ export class QueueSystem extends EventEmitter {
       // until authentication selects a storage-ready user in this server lifetime.
       this.executionEngine.start();
       this.triggerManager.start();
+      this.started = true;
       this.setLifecycle('running');
       audit({ level: 'info', category: 'system', event: 'queue_system_started', actor: 'queue_system' });
       this.emit('started');
       return true;
     } catch (error) {
+      this.started = false;
       this.setLifecycle('degraded', (error as Error).message);
       this.emit('error', { error });
       return false;
@@ -287,6 +325,7 @@ export class QueueSystem extends EventEmitter {
 
   async stop(): Promise<boolean> {
     if (this.lifecycle === 'stopped') return true;
+    this.started = false;
     this.setLifecycle('stopping');
     try {
       this.triggerManager.stop();
@@ -306,6 +345,7 @@ export class QueueSystem extends EventEmitter {
   async dispose(): Promise<boolean> {
     const stopped = await this.stop();
     this.triggerManager.dispose();
+    this.executionEngine.dispose();
     this.queueManager.removeEventListener(this.queueListener);
     this.unsubscribeTriggerConfig();
     this.unsubscribeEventBus();
@@ -313,18 +353,9 @@ export class QueueSystem extends EventEmitter {
     return stopped;
   }
 
-  setProactiveScheduling(enabled: boolean): void {
-    this.proactiveScheduling = enabled;
-    this.triggerManager.setAutonomyMode(enabled ? 'semi' : 'reactive');
-  }
-
   setAutonomyMode(mode: AutonomyMode): void {
     this.proactiveScheduling = mode === 'semi' || mode === 'full';
     this.triggerManager.setAutonomyMode(mode);
-  }
-
-  isProactiveSchedulingEnabled(): boolean {
-    return this.proactiveScheduling;
   }
 
   pause(): void {
@@ -341,17 +372,7 @@ export class QueueSystem extends EventEmitter {
     if (!this.initialize()) {
       throw new Error(this.lastError || 'Work coordinator is not configured');
     }
-    if (input.handler?.startsWith('agent.') && typeof input.input?.agentId === 'string') {
-      this.executionEngine.registerAgentHandler(input.input.agentId, input.handler);
-    }
     return this.queueManager.enqueue(input);
-  }
-
-  enqueueUserMessage(message: string, username: string, options?: Partial<TaskInput>): QueuedTask {
-    if (!this.initialize()) {
-      throw new Error(this.lastError || 'Work coordinator is not configured');
-    }
-    return this.queueManager.enqueueUserMessage(message, username, options);
   }
 
   triggerAgent(agentId: string, username?: string, args: string[] = []): string | null {
@@ -398,14 +419,17 @@ export class QueueSystem extends EventEmitter {
   recordActivity(username?: string): void {
     this.triggerManager.recordActivity(username);
     const sleep = readSleepRuntimeState().currentSession;
-    if (!sleep) return;
-    const reason = username ? `User activity resumed for ${username}` : 'User activity resumed';
+    if (!sleep || !username || sleep.username !== username) return;
+    const reason = `User activity resumed for ${username}`;
     for (const task of this.queueManager.getAllTasks()) {
       if (task.id === sleep.parentTaskId || task.input?.sleepWorkflow?.sessionId === sleep.id) {
         this.queueManager.cancel(task.id, reason);
       }
     }
-    wakeSleepSession(reason);
+    const hasActiveTasks = this.queueManager.getAllTasks().some(task =>
+      task.id === sleep.parentTaskId || task.input?.sleepWorkflow?.sessionId === sleep.id,
+    );
+    wakeSleepSession(reason, { hasActiveTasks, username });
   }
 
   getStats() {
@@ -419,7 +443,9 @@ export class QueueSystem extends EventEmitter {
   /** The queue is a view/control surface for saved executions, not their owner. */
   getExecutions(username: string, terminalHistoryCount?: number) {
     const resolved = resolvePath({ username, category: 'state', subcategory: 'sessions', relativePath: 'executions.sqlite' });
-    if (!resolved.success || !resolved.path) throw new Error(resolved.error || 'Execution storage cannot be resolved');
+    if (!resolved.success || !resolved.path || resolved.usingFallback) {
+      throw new Error(resolved.error || 'Execution storage cannot be resolved');
+    }
     if (!fs.existsSync(resolved.path)) return [];
     const store = openExecutionStore(username);
     try {
@@ -449,7 +475,8 @@ export class QueueSystem extends EventEmitter {
 
   private taskExecutions(task: QueuedTask): string[] {
     return [...new Set([
-      ...(task.graphExecutions ?? []), ...(task.durable ? [task.durable.executionId] : []),
+      ...(task.graphExecutions ?? []),
+      ...(task.durable && task.durable.scope !== 'independent' ? [task.durable.executionId] : []),
       ...(task.handler === 'graph.resume' ? [task.input.executionId] : []),
     ].filter((id): id is string => typeof id === 'string' && Boolean(id)))];
   }
@@ -473,14 +500,21 @@ export class QueueSystem extends EventEmitter {
   cancelTask(taskId: string, reason: string): QueuedTask | null {
     const task = this.queueManager.getTask(taskId);
     if (!task) return null;
-    for (const executionId of this.taskExecutions(task)) this.cancelExecution(task.username, executionId, reason);
+    for (const executionId of this.taskExecutions(task)) {
+      try {
+        this.cancelExecution(task.username, executionId, reason);
+      } catch (error) {
+        // Locked, unavailable, or already-retired execution storage must not prevent cancelling the queue item.
+        console.error(`[QueueSystem] Failed to cancel execution ${executionId} for task ${taskId}:`, error);
+      }
+    }
     return this.queueManager.cancel(taskId, reason) ?? this.queueManager.getTask(taskId);
   }
 
   cancelPending(username: string, reason: string): number {
     const tasks = this.queueManager.getAllTasks();
     const running = new Set(tasks.filter(task => task.state === 'leased').flatMap(task => this.taskExecutions(task)));
-    const pending = tasks.filter(task => task.username === username && ['queued', 'waiting'].includes(task.state)
+    const pending = tasks.filter(task => (task.username === username || task.username === 'system') && ['queued', 'waiting'].includes(task.state)
       && !this.taskExecutions(task).some(id => running.has(id)));
     const executions = this.getExecutions(username).filter(execution => execution.status === 'waiting'
       && !execution.liveWriter && !running.has(execution.executionId));
@@ -500,7 +534,15 @@ export class QueueSystem extends EventEmitter {
     recordEnvironmentActionResult({ id: `owner-stopped:${task.id}`, actionId: task.input.id || task.id,
       timestamp: task.cancellationRequestedAt, type: 'cancelled', message: 'Owner confirmed the robot is stopped',
       data: { producer: 'owner_confirmation', confirmedBy } });
-    return this.queueManager.getTask(taskId)!;
+    if (task.durable?.executionId) {
+      const store = openExecutionStore(task.username);
+      try {
+        await relayExecutionOutbox(store, task.durable.executionId, async work => this.enqueue(work));
+      } finally {
+        store.close();
+      }
+    }
+    return this.queueManager.getTask(taskId) ?? current;
   }
 
   getState() {
@@ -541,14 +583,6 @@ export class QueueSystem extends EventEmitter {
   get triggerConfiguration() {
     return this.triggerConfig;
   }
-
-  getLifecycleState(): QueueLifecycleState {
-    return this.lifecycle;
-  }
-
-  isRunning(): boolean {
-    return this.lifecycle === 'running' || this.lifecycle === 'paused';
-  }
 }
 
 let instance: QueueSystem | null = null;
@@ -569,9 +603,4 @@ export async function ensureQueueSystemStarted(): Promise<QueueSystem> {
     throw new Error(state.error || `Work coordinator failed to start (${state.lifecycle})`);
   }
   return system;
-}
-
-export function resetQueueSystem(): void {
-  if (instance) void instance.dispose();
-  instance = null;
 }

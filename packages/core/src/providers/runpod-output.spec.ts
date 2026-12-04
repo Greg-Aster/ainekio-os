@@ -52,3 +52,16 @@ test('rejects malformed output without coercing it', () => {
   assert.deepEqual(extractRunPodOutput({ content: 42 }), {});
   assert.deepEqual(extractRunPodOutput([{ choices: [{ tokens: ['valid', 42] }] }]), {});
 });
+
+test('falls back to choice.text and message.content when tokens array is empty', () => {
+  assert.deepEqual(extractRunPodOutput([{
+    choices: [{ tokens: [], text: 'fallback text' }],
+  }]), {
+    content: 'fallback text',
+  });
+  assert.deepEqual(extractRunPodOutput([{
+    choices: [{ tokens: [], message: { content: 'fallback message' } }],
+  }]), {
+    content: 'fallback message',
+  });
+});

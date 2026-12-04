@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { derived, get } from 'svelte/store';
-  import { apiFetch } from '../lib/client/api-config';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
   import { isOwner } from '../stores/security-policy';
   import { currentUserStore } from '../stores/navigation';
   import { coordinatorSnapshot, coordinatorConnection, coordinatorError, useWorkCoordinator } from '../lib/stores/work-coordinator';
@@ -47,7 +47,9 @@
   }
 
   function formatStrength(strength: number): string {
-    return `${Math.round(strength * 100)}%`;
+    const numeric = Number(strength);
+    const pct = Number.isFinite(numeric) ? Math.max(0, Math.min(100, Math.round(numeric * 100))) : 0;
+    return `${pct}%`;
   }
 
   function formatDate(iso: string): string {
@@ -72,9 +74,9 @@
     signal.addEventListener('abort', abort, { once: true });
     try {
       const response = await apiFetch('/api/agency/desires?status=awaiting_approval', { signal: read.signal });
-      const data = await response.json();
+      const data = await readJsonSafe<{ desires?: PendingDesire[]; error?: string }>(response);
       if (read.signal.aborted) return;
-      if (!response.ok || !Array.isArray(data.desires)) throw new Error(data.error || `Unable to load Desire approvals (${response.status})`);
+      if (!response.ok || !Array.isArray(data?.desires)) throw new Error(data?.error || `Unable to load Desire approvals (${response.status})`);
       pendingDesires = data.desires.filter((desire: PendingDesire) => desire.status === 'awaiting_approval');
       if (!pendingDesires.some(desire => desire.id === expandedDesireId)) expandedDesireId = null;
       loadError = '';
@@ -91,8 +93,8 @@
       method: 'POST',
       ...(decision === 'reject' ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'User rejected' }) } : {}),
     });
-    const data = await response.json();
-    if (!response.ok || data.success === false) throw new Error(data.error || `Failed to ${decision} desire`);
+    const data = await readJsonSafe<{ success?: boolean; error?: string }>(response);
+    if (!response.ok || !data || data.success === false) throw new Error(data?.error || `Failed to ${decision} desire (${response.status})`);
   }
 
   async function handleDecision(id: string, decision: Decision, event?: Event) {
@@ -186,7 +188,7 @@
 
       <div class="flex gap-1">
         <button
-          class="px-2 py-1 rounded text-xs cursor-pointer transition-all bg-green-500 text-white hover:bg-green-600"
+          class="px-2 py-1 rounded text-xs cursor-pointer transition-all bg-green-500 text-white hover:bg-green-600 disabled:opacity-50 disabled:cursor-not-allowed"
           disabled={processingId !== null}
           on:click={handleApproveAll}
           title="Approve all"

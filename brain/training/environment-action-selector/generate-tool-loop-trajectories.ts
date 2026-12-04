@@ -112,7 +112,7 @@ const EVAL_SEARCH_TEMPLATES = [
   (obj: string) => `Please hunt around for my ${obj} and head over once you spot it.`,
 ]
 
-const HUMAN_SPEAKERS = ['Ainekio', 'user', 'Alex', 'Maya'] as const
+const HUMAN_SPEAKERS = ['user', 'Alex', 'Maya'] as const
 
 const DEV_DIALOGUE_SNIPPETS: ReadonlyArray<ReadonlyArray<{ role: 'user' | 'assistant'; content: string }>> = [
   [
@@ -202,6 +202,32 @@ function shortestTurnDeg(fromSector: number, toSector: number): number {
   return diff * 45
 }
 
+function buildCompactCuriosity(
+  yawDeg: number,
+  unvisited: number[],
+  blocked: number[],
+  includeOpen = false,
+): Record<string, unknown> {
+  const wrapped = wrapDeg(yawDeg)
+  const currentSector = sectorOf(wrapped)
+  const blockedSet = new Set(blocked)
+  const unvisitedTurns = unvisited
+    .filter(s => !blockedSet.has(s))
+    .map(s => ({ sector: s, turn_deg: wrapDeg(s * 45 - wrapped) }))
+    .sort((a, b) => Math.abs(a.turn_deg) - Math.abs(b.turn_deg) || a.sector - b.sector)
+  const open = includeOpen
+    ? [0, 1, 2, 3, 4, 5, 6, 7].filter(s => !blockedSet.has(s))
+    : []
+  return {
+    yaw_deg: wrapped,
+    sector: currentSector,
+    unvisited,
+    ...(unvisitedTurns.length ? { unvisited_turns: unvisitedTurns } : {}),
+    blocked,
+    ...(open.length ? { open } : {}),
+  }
+}
+
 function makeCall(id: string, name: EmbodiedToolName, args: Record<string, unknown>): ToolLoopCall {
   return {
     id,
@@ -275,14 +301,13 @@ function baselineUserEnvelope(params: {
   recentDialogue?: Array<{ role: 'user' | 'assistant'; content: string }>
   recentInnerDialogue?: Array<{ type?: string; content: string; source?: string; timestamp?: string }>
   recalledMemories?: Array<string | Record<string, unknown>>
+  companion?: Record<string, unknown>
   timestamp: string
 }): string {
-  const currentSector = sectorOf(params.yawDeg)
-  const blockedSet = new Set(params.blocked)
-  const open = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => !blockedSet.has(s) && s !== currentSector)
+  const wrappedYaw = wrapDeg(params.yawDeg)
   const actions = params.hasLook
-    ? ['sendText', 'faceExpression', 'requestMotion', 'look', 'stop', 'move', 'captureImage']
-    : ['sendText', 'faceExpression', 'requestMotion', 'stop', 'move', 'captureImage']
+    ? ['faceExpression', 'requestMotion', 'look', 'stop', 'move', 'captureImage']
+    : ['faceExpression', 'requestMotion', 'stop', 'move', 'captureImage']
 
   const envelope: Record<string, unknown> = {
     origin: params.origin,
@@ -308,13 +333,7 @@ function baselineUserEnvelope(params: {
         vision_operations: ['search', 'select', 'release'],
       },
       ...(params.perception ? { perception: params.perception } : {}),
-      curiosity: {
-        yaw_deg: params.yawDeg,
-        sector: currentSector,
-        unvisited: params.unvisited,
-        blocked: params.blocked,
-        ...(open.length ? { open } : {}),
-      },
+      curiosity: buildCompactCuriosity(wrappedYaw, params.unvisited, params.blocked, true),
     },
     quiet_hours: {
       enabled: Boolean(params.quietHours),
@@ -323,6 +342,7 @@ function baselineUserEnvelope(params: {
     ...(params.recentDialogue?.length ? { recent_dialogue: params.recentDialogue } : {}),
     ...(params.recentInnerDialogue?.length ? { recent_inner_dialogue: params.recentInnerDialogue } : {}),
     ...(params.recalledMemories?.length ? { recalled_memories: params.recalledMemories.slice(0, 3) } : {}),
+    ...(params.companion ? { companion: params.companion } : {}),
     timestamp: params.timestamp,
   }
   return JSON.stringify(envelope)
@@ -435,8 +455,9 @@ function buildMultiStepSearchTrajectory(
   const blockedSector = (startSector + rng.pick([3, 5])) % 8
   const openNonStart = [1, 2, 3, 4, 5, 6, 7].map(o => (startSector + o) % 8).filter(s => s !== blockedSector)
   const sweepSteps = rng.chance(0.55) ? 1 : 2
-  const firstTurnSector = (startSector + rng.pick([2, 6])) % 8 !== blockedSector
-    ? (startSector + rng.pick([2, 6])) % 8
+  const candOffset = rng.pick([2, 6])
+  const firstTurnSector = (startSector + candOffset) % 8 !== blockedSector
+    ? (startSector + candOffset) % 8
     : openNonStart[0]!
   const secondTurnSector = openNonStart.find(s => s !== firstTurnSector) ?? openNonStart[0]!
   const targetSector = sweepSteps === 1 ? firstTurnSector : secondTurnSector
@@ -515,11 +536,11 @@ function buildMultiStepSearchTrajectory(
       yaw_deg: curYaw,
       sector: curSector,
       detections: [],
-      curiosity: {
-        unvisited: [0, 1, 2, 3, 4, 5, 6, 7].filter(s => !visited.has(s)),
-        blocked: [blockedSector],
-        top_affordance: { kind: 'explore_sector', sector: firstTurnSector },
-      },
+      curiosity: buildCompactCuriosity(
+        curYaw,
+        [0, 1, 2, 3, 4, 5, 6, 7].filter(s => !visited.has(s) && s !== blockedSector),
+        [blockedSector],
+      ),
     }),
   })
 
@@ -549,7 +570,7 @@ function buildMultiStepSearchTrajectory(
     curSector = nextSec
     curYaw = wrapDeg(curSector * 45)
     visited.add(curSector)
-    const remUnvisited = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => !visited.has(s))
+    const remUnvisited = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => !visited.has(s) && s !== blockedSector)
     const hitDetection = { id: trackId, label: obj.queries[0]!, conf: hitConf, bearing_deg: hitBearing, range_m: hitRange }
     messages.push({
       role: 'tool',
@@ -567,7 +588,7 @@ function buildMultiStepSearchTrajectory(
         visible_hits: !isStaleAfterTurn && isHit ? [hitDetection] : [],
         perception_observed_at: timestamp,
         perception_fresh_after_motion: !isStaleAfterTurn,
-        curiosity: { unvisited: remUnvisited, blocked: [blockedSector] },
+        curiosity: buildCompactCuriosity(curYaw, remUnvisited, [blockedSector]),
       }),
     })
 
@@ -589,7 +610,7 @@ function buildMultiStepSearchTrajectory(
           yaw_deg: curYaw,
           sector: curSector,
           detections: isHit ? [hitDetection] : [],
-          curiosity: { unvisited: remUnvisited, blocked: [blockedSector] },
+          curiosity: buildCompactCuriosity(curYaw, remUnvisited, [blockedSector]),
         }),
       })
     }
@@ -1104,8 +1125,16 @@ function buildNotFoundTrajectory(
   const { hasLook, tools } = pickToolsAndLook(rng)
   const timestamp = makeTimestamp(split, 800 + index)
   const extras = sampleContextExtras(rng, split, 'human', timestamp)
-  const blocked = [3, 4, 5]
-  const remaining = [2, 6]
+  const startSector = index % 8
+  const startYaw = wrapDeg(startSector * 45)
+  const secA = (startSector + 2) % 8
+  const secB = (startSector + 6) % 8
+  const yawA = wrapDeg(secA * 45)
+  const yawB = wrapDeg(secB * 45)
+  const turn1 = shortestTurnDeg(startSector, secA)
+  const turn2 = shortestTurnDeg(secA, secB)
+  const blocked = [3, 4, 5].map(o => (startSector + o) % 8)
+  const remaining = [secA, secB]
   const quietHours = index % 10 === 9
   const staleSecondTurn = index % 2 === 0
   const nfBase = 8000 + index * 4
@@ -1130,8 +1159,8 @@ function buildNotFoundTrajectory(
         speaker: extras.speaker,
         request,
         hasLook,
-        yawDeg: 0,
-        unvisited: [2, 6],
+        yawDeg: startYaw,
+        unvisited: remaining,
         blocked,
         batteryV: 7.9,
         perception: buildAmbientPerception(index + 2, nfBase, timestamp),
@@ -1145,8 +1174,8 @@ function buildNotFoundTrajectory(
       role: 'assistant',
       content: '',
       reasoning_content: quietHours
-        ? `Quiet hours are active; run a fast OWLv2 detector scan (capture_photo=false) for ${obj.name} in sector 0 without mid-loop speech.`
-        : `Acknowledge the search request with speak_aloud and run a fast OWLv2 detector scan (capture_photo=false) for ${obj.name} in sector 0.`,
+        ? `Quiet hours are active; run a fast OWLv2 detector scan (capture_photo=false) for ${obj.name} in sector ${startSector} without mid-loop speech.`
+        : `Acknowledge the search request with speak_aloud and run a fast OWLv2 detector scan (capture_photo=false) for ${obj.name} in sector ${startSector}.`,
       tool_calls: nfStep1Calls,
     },
     ...(!quietHours
@@ -1163,17 +1192,17 @@ function buildNotFoundTrajectory(
         status: 'ok',
         frame_id: makeCameraFrameId(nfBase + 1),
         observed_at: timestamp,
-        yaw_deg: 0,
-        sector: 0,
+        yaw_deg: startYaw,
+        sector: startSector,
         detections: [],
-        curiosity: { unvisited: remaining, blocked },
+        curiosity: buildCompactCuriosity(startYaw, remaining, blocked),
       }),
     },
     {
       role: 'assistant',
       content: '',
-      reasoning_content: `Not visible in sector 0. Turn +90 degrees to check open unvisited sector 2.`,
-      tool_calls: [makeCall('call_02', 'move_body', { mode: 'relative_turn', degrees: 90 })],
+      reasoning_content: `Not visible in sector ${startSector}. Turn ${turn1 > 0 ? `+${turn1}` : turn1} degrees to check open unvisited sector ${secA}.`,
+      tool_calls: [makeCall('call_02', 'move_body', { mode: 'relative_turn', degrees: turn1 })],
     },
     {
       role: 'tool',
@@ -1181,22 +1210,22 @@ function buildNotFoundTrajectory(
       content: JSON.stringify({
         status: 'completed',
         action_id: `act_nf_${index}_1`,
-        yaw_delta_deg: 90,
-        yaw_deg: 90,
-        sector: 2,
+        yaw_delta_deg: turn1,
+        yaw_deg: yawA,
+        sector: secA,
         clearance_m: 1.2,
         stall_mask: 0,
         visible_hits: [],
         perception_observed_at: timestamp,
         perception_fresh_after_motion: true,
-        curiosity: { unvisited: [6], blocked },
+        curiosity: buildCompactCuriosity(yawA, [secB], blocked),
       }),
     },
     {
       role: 'assistant',
       content: '',
-      reasoning_content: `Still no hits in sector 2. Turn 180 degrees to inspect the last open unvisited sector 6.`,
-      tool_calls: [makeCall('call_03', 'move_body', { mode: 'relative_turn', degrees: 180 })],
+      reasoning_content: `Still no hits in sector ${secA}. Turn ${turn2} degrees to inspect the last open unvisited sector ${secB}.`,
+      tool_calls: [makeCall('call_03', 'move_body', { mode: 'relative_turn', degrees: turn2 })],
     },
     {
       role: 'tool',
@@ -1204,15 +1233,15 @@ function buildNotFoundTrajectory(
       content: JSON.stringify({
         status: 'completed',
         action_id: `act_nf_${index}_2`,
-        yaw_delta_deg: 180,
-        yaw_deg: -90,
-        sector: 6,
+        yaw_delta_deg: turn2,
+        yaw_deg: yawB,
+        sector: secB,
         clearance_m: 1.15,
         stall_mask: 0,
         visible_hits: [],
         perception_observed_at: timestamp,
         perception_fresh_after_motion: !staleSecondTurn,
-        curiosity: { unvisited: [], blocked },
+        curiosity: buildCompactCuriosity(yawB, [], blocked),
       }),
     },
   ]
@@ -1222,7 +1251,7 @@ function buildNotFoundTrajectory(
       {
         role: 'assistant',
         content: '',
-        reasoning_content: `Turned to sector 6 with perception_fresh_after_motion=false. Read settled OWLv2 detections (capture_photo=false) before concluding.`,
+        reasoning_content: `Turned to sector ${secB} with perception_fresh_after_motion=false. Read settled OWLv2 detections (capture_photo=false) before concluding.`,
         tool_calls: [makeCall('call_03b', 'sense_environment', { capture_photo: false })],
       },
       {
@@ -1232,10 +1261,10 @@ function buildNotFoundTrajectory(
           status: 'ok',
           frame_id: makeCameraFrameId(nfBase + 3),
           observed_at: timestamp,
-          yaw_deg: -90,
-          sector: 6,
+          yaw_deg: yawB,
+          sector: secB,
           detections: [],
-          curiosity: { unvisited: [], blocked },
+          curiosity: buildCompactCuriosity(yawB, [], blocked),
         }),
       },
     )
@@ -1245,7 +1274,7 @@ function buildNotFoundTrajectory(
     {
       role: 'assistant',
       content: '',
-      reasoning_content: `Checked all open sectors (0, 2, 6) with zero detections; sectors 3, 4, 5 are blocked. Release search before reporting honestly.`,
+      reasoning_content: `Checked all open unvisited sectors (${startSector}, ${secA}, ${secB}) with zero detections and unvisited is now empty; sectors ${blocked.join(', ')} are blocked. Release search before reporting honestly.`,
       tool_calls: [makeCall('call_04', 'sense_environment', { release_search: true })],
     },
     {
@@ -1259,8 +1288,8 @@ function buildNotFoundTrajectory(
       reasoning_content: `Never claim found without evidence. Park the objective and report honestly where I searched.`,
       tool_calls: [makeCall('call_05', 'complete_or_park_objective', {
         status: 'parked',
-        summary: `Searched open sectors 0, 2, and 6 for ${obj.name} with no OWLv2 detections; sectors 3-5 were blocked.`,
-        next_hint: `Check another area or clear path toward sectors 3-5 for ${obj.name}.`,
+        summary: `Searched open sectors ${startSector}, ${secA}, and ${secB} for ${obj.name} with no OWLv2 detections; sectors ${blocked.join(', ')} were blocked.`,
+        next_hint: `Check another area or clear path toward sectors ${blocked.join(', ')} for ${obj.name}.`,
         speak_final: `I checked every open direction around me and didn't spot your ${obj.name}. Want me to look in another room?`,
       })],
     },
@@ -3178,14 +3207,37 @@ function buildFullAutoExplorationTrajectory(
   const { hasLook, tools } = pickToolsAndLook(rng)
   const timestamp = makeTimestamp(split, 2500 + index)
   const extras = sampleContextExtras(rng, split, 'autonomy', timestamp)
-  const targetSector = rng.pick([1, 2, 6, 7])
-  const turnDeg = shortestTurnDeg(0, targetSector)
+  const startSector = index % 8
+  const startYaw = wrapDeg(startSector * 45)
+  const blocked = index % 3 === 0 ? [] : [(startSector + 4) % 8]
+  const blockedSet = new Set(blocked)
+  const allOpenNonStart = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => s !== startSector && !blockedSet.has(s))
+  // Cover fresh-boot rooms (all 7 other sectors unvisited) as well as partially-explored rooms:
+  const initialUnvisited = index % 3 === 0
+    ? allOpenNonStart
+    : [
+        (startSector + rng.pick([1, 2, 6, 7])) % 8,
+        (startSector + 3) % 8,
+      ].filter((s, idx, arr) => s !== startSector && !blockedSet.has(s) && arr.indexOf(s) === idx)
+  const initialCuriosity = buildCompactCuriosity(startYaw, initialUnvisited, blocked)
+  const firstTurnEntry = (initialCuriosity.unvisited_turns as Array<{ sector: number; turn_deg: number }>)[0]!
+  const targetSector = firstTurnEntry.sector
+  const turnDeg = firstTurnEntry.turn_deg
+  const targetYaw = wrapDeg(targetSector * 45)
+  const remUnvisited = initialUnvisited.filter(s => s !== targetSector)
+
+  const emptySector = index % 2 === 1
+  const staleAfterTurn = index % 3 === 0
+  const hasActiveDesire = index % 2 === 0
   const objLabel = split === 'development'
     ? rng.pick(['potted plant', 'book stack', 'wooden stool', 'desk lamp', 'ceramic vase'])
     : rng.pick(['brass globe', 'woven basket', 'clay pitcher'])
   const trackId = `trk_auto_${index}`
-  const frameId = `f_auto_${index}`
+  const frameBase = 9000 + index * 3
+  const frameId = makeCameraFrameId(frameBase + 1)
   const hasParked = rng.chance(0.2)
+  const hitObj = { id: trackId, label: objLabel, conf: 0.76, bearing_deg: 2, range_m: 1.1 }
+
   const messages: ToolLoopMessage[] = [
     { role: 'system', content: TOOL_LOOP_SYSTEM_HEADER },
     {
@@ -3195,23 +3247,26 @@ function buildFullAutoExplorationTrajectory(
         speaker: 'autonomy',
         request: 'Full Auto curiosity wakeup: choose a meaningful autonomous activity based on SpatialCuriosity, desires, and enabled agents.',
         hasLook,
-        yawDeg: 0,
-        unvisited: [targetSector, (targetSector + 2) % 8],
-        blocked: [4],
+        yawDeg: startYaw,
+        unvisited: initialUnvisited,
+        blocked,
         batteryV: 7.95,
+        perception: buildAmbientPerception(index, frameBase, timestamp),
         quietHours: quiet,
         autonomy: {
           mode: 'full',
           inactivity: { minutesSinceLastUserTurn: rng.int(6, 25) },
           available_agents: [...AUTONOMY_AGENTS_CATALOG],
-          active_desires: [
-            {
-              id: `desire_exp_${index % 5}`,
-              title: 'Explore unfamiliar corners of the room',
-              status: 'active',
-              description: `Check unvisited sector ${targetSector} when the room is calm.`,
-            },
-          ],
+          active_desires: hasActiveDesire
+            ? [
+                {
+                  id: `desire_exp_${index % 5}`,
+                  title: 'Explore unfamiliar corners of the room',
+                  status: 'active',
+                  description: `Check unvisited sector ${targetSector} when the room is calm.`,
+                },
+              ]
+            : [],
         },
         ...(hasParked
           ? {
@@ -3229,7 +3284,7 @@ function buildFullAutoExplorationTrajectory(
     {
       role: 'assistant',
       content: '',
-      reasoning_content: `Sector ${targetSector} is open and unvisited. Turn ${turnDeg} degrees to explore it.${quiet ? ' Quiet hours are active, so stay silent.' : ''}`,
+      reasoning_content: `Sector ${targetSector} is the nearest open unvisited sector (turn_deg ${turnDeg}). Turn ${turnDeg} degrees to explore it.${quiet ? ' Quiet hours are active, so stay silent.' : ''}`,
       tool_calls: [makeCall('call_01', 'move_body', { mode: 'relative_turn', degrees: turnDeg })],
     },
     {
@@ -3239,47 +3294,97 @@ function buildFullAutoExplorationTrajectory(
         status: 'completed',
         action_id: `act_auto_${index}_1`,
         yaw_delta_deg: turnDeg,
-        yaw_deg: wrapDeg(targetSector * 45),
+        yaw_deg: targetYaw,
         sector: targetSector,
         clearance_m: 1.4,
         stall_mask: 0,
-        visible_hits: [{ id: trackId, label: objLabel, conf: 0.76, bearing_deg: 2, range_m: 1.1 }],
+        visible_hits: !emptySector && !staleAfterTurn ? [hitObj] : [],
+        perception_observed_at: timestamp,
+        perception_fresh_after_motion: !staleAfterTurn,
+        curiosity: buildCompactCuriosity(targetYaw, remUnvisited, blocked, true),
       }),
-    },
-    {
-      role: 'assistant',
-      content: '',
-      reasoning_content: `Observed ${objLabel} (${trackId}) in sector ${targetSector}. Capture a frame and mark ${trackId} inspected.`,
-      tool_calls: [makeCall('call_02', 'sense_environment', {
-        capture_photo: true,
-        curiosity_sectors: true,
-        mark_inspected_track_id: trackId,
-      })],
-    },
-    {
-      role: 'tool',
-      tool_call_id: 'call_02',
-      content: JSON.stringify({
-        status: 'ok',
-        frame_id: frameId,
-        yaw_deg: wrapDeg(targetSector * 45),
-        sector: targetSector,
-        detections: [{ id: trackId, label: objLabel, conf: 0.82, bearing_deg: 2, range_m: 1.1 }],
-        inspected: [trackId],
-      }),
-    },
-    {
-      role: 'assistant',
-      content: '',
-      reasoning_content: `Recorded observation of ${objLabel} in ${frameId} and marked it inspected. Complete this Full Auto exploration cycle.`,
-      tool_calls: [makeCall('call_03', 'complete_or_park_objective', {
-        status: 'completed',
-        summary: `Explored sector ${targetSector} and inspected ${objLabel} (${trackId}).`,
-        evidence_frame_id: frameId,
-        ...(!quiet && rng.chance(0.4) ? { speak_final: `I peeked over at sector ${targetSector} and noticed a ${objLabel}.` } : {}),
-      })],
     },
   ]
+
+  if (emptySector) {
+    messages.push(
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Arrived at sector ${targetSector} with open floor clearance and no visible object hits. Capture a camera frame (capture_photo=true) to observe sector ${targetSector} before completing this exploration tick.`,
+        tool_calls: [makeCall('call_02', 'sense_environment', {
+          capture_photo: true,
+          curiosity_sectors: true,
+        })],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_02',
+        content: JSON.stringify({
+          status: 'ok',
+          frame_id: frameId,
+          observed_at: timestamp,
+          yaw_deg: targetYaw,
+          sector: targetSector,
+          detections: [],
+          depth_clearance_m: 1.45,
+          curiosity: buildCompactCuriosity(targetYaw, remUnvisited, blocked, true),
+        }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Captured frame ${frameId} in sector ${targetSector}; floor is clear with no new objects detected. Complete this Full Auto exploration cycle cleanly.`,
+        tool_calls: [makeCall('call_03', 'complete_or_park_objective', {
+          status: 'completed',
+          summary: `Explored sector ${targetSector} (${frameId}); open floor with 1.45m clearance and no new objects.`,
+          evidence_frame_id: frameId,
+          ...(!quiet && rng.chance(0.4) ? { speak_final: `Checked over toward sector ${targetSector}—all clear and open floor over there.` } : {}),
+        })],
+      },
+    )
+  } else {
+    const canMarkImmediately = !staleAfterTurn
+    messages.push(
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: canMarkImmediately
+          ? `Observed ${objLabel} (${trackId}) in sector ${targetSector}. Capture a frame and mark ${trackId} inspected.`
+          : `Turned to sector ${targetSector} with perception_fresh_after_motion=false. Capture a camera frame (capture_photo=true) and read SpatialCuriosity in sector ${targetSector}.`,
+        tool_calls: [makeCall('call_02', 'sense_environment', {
+          capture_photo: true,
+          curiosity_sectors: true,
+          ...(canMarkImmediately ? { mark_inspected_track_id: trackId } : {}),
+        })],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_02',
+        content: JSON.stringify({
+          status: 'ok',
+          frame_id: frameId,
+          observed_at: timestamp,
+          yaw_deg: targetYaw,
+          sector: targetSector,
+          detections: [{ id: trackId, label: objLabel, conf: 0.82, bearing_deg: 2, range_m: 1.1 }],
+          ...(canMarkImmediately ? { inspected: [trackId] } : {}),
+          curiosity: buildCompactCuriosity(targetYaw, remUnvisited, blocked, true),
+        }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Recorded observation of ${objLabel} in ${frameId}. Complete this Full Auto exploration cycle.`,
+        tool_calls: [makeCall('call_03', 'complete_or_park_objective', {
+          status: 'completed',
+          summary: `Explored sector ${targetSector} and observed ${objLabel} (${trackId}) in ${frameId}.`,
+          evidence_frame_id: frameId,
+          ...(!quiet && rng.chance(0.4) ? { speak_final: `I peeked over at sector ${targetSector} and noticed a ${objLabel}.` } : {}),
+        })],
+      },
+    )
+  }
 
   return {
     id: `tl-${split}-auto-exp-${String(index).padStart(4, '0')}`,
@@ -3688,6 +3793,1280 @@ function buildSimpleChatTrajectory(
   }
 }
 
+interface SceneViewSpec {
+  id: string
+  detections: Array<{
+    id: string | null
+    label: string
+    conf: number
+    bearing_deg: number
+    box: { x: number; y: number; width: number; height: number }
+  }>
+  summary: string
+  directDescription: string
+  sharedDescription: string
+}
+
+// Strictly everyday indoor/outdoor scenes — zero overlap with EVAL_SCENE_VIEWS
+// and zero V2 simulator Proving Lab vocabulary (no "proving lab", "glowing blue",
+// "telemetry", "cones", or "portal"). Mixes empty COCO detections, valid COCO hits,
+// and low-confidence peripheral detections so `speak_final` learns to describe the
+// full visual scene rather than parroting `detections[]` or emitting caption-only text.
+const DEV_SCENE_VIEWS: readonly SceneViewSpec[] = [
+  {
+    id: 'hallway_oak',
+    detections: [],
+    summary: 'Captured a fresh photo of the oak-floored hallway and described the view.',
+    directDescription: 'Ahead of me is a sunlit hallway with light oak floorboards, a framed landscape print on the left wall, and a closed paneled door at the far end.',
+    sharedDescription: 'Here is the photo from right ahead—I see a sunlit hallway with light oak floorboards, a framed landscape print on the left wall, and a closed paneled door at the end.',
+  },
+  {
+    id: 'study_desk_laptop',
+    detections: [
+      { id: 'trk_sd_1', label: 'laptop', conf: 0.89, bearing_deg: -2, box: { x: 0.36, y: 0.41, width: 0.28, height: 0.22 } },
+      { id: 'trk_sd_2', label: 'cup', conf: 0.78, bearing_deg: 11, box: { x: 0.24, y: 0.49, width: 0.08, height: 0.11 } },
+    ],
+    summary: 'Photographed the wooden study desk ahead and described the visible workspace.',
+    directDescription: 'Right in front of me is a tidy walnut desk with an open silver laptop centered under a warm brass desk lamp and a ceramic mug to its left.',
+    sharedDescription: 'I snapped a photo for you: right ahead is a tidy walnut desk with an open silver laptop under a warm brass lamp and a ceramic mug beside it.',
+  },
+  {
+    id: 'brick_patio',
+    detections: [
+      { id: 'trk_sd_3', label: 'potted plant', conf: 0.84, bearing_deg: 16, box: { x: 0.14, y: 0.34, width: 0.19, height: 0.38 } },
+    ],
+    summary: 'Captured an outdoor patio frame and described the brick walkway and planters.',
+    directDescription: 'In front of me is a red-brick patio bathed in afternoon daylight, bordered by terracotta planters on the left and a folded canvas umbrella near the railing.',
+    sharedDescription: 'I attached the photo here in chat—ahead of me is a sunlit red-brick patio bordered by leafy terracotta planters on the left and a folded canvas umbrella by the railing.',
+  },
+  {
+    id: 'kitchen_island',
+    detections: [
+      { id: null, label: 'oven', conf: 0.44, bearing_deg: -18, box: { x: 0.68, y: 0.28, width: 0.25, height: 0.41 } },
+    ],
+    summary: 'Captured a kitchen view and described the marble island and pendant lighting.',
+    directDescription: 'Ahead of me is a bright kitchen space featuring a white marble island with two wooden barstools tucked underneath and warm pendant lights hanging overhead.',
+    sharedDescription: 'Here is a fresh shot of my view: I am facing a bright kitchen with a white marble island, two wooden barstools tucked underneath, and warm pendant lights above.',
+  },
+  {
+    id: 'bookshelf_nook',
+    detections: [
+      { id: 'trk_sd_5', label: 'book', conf: 0.71, bearing_deg: 4, box: { x: 0.41, y: 0.22, width: 0.14, height: 0.18 } },
+    ],
+    summary: 'Photographed the reading nook and described the tall bookcase and armchair.',
+    directDescription: 'I am looking at a cozy reading corner with a floor-to-ceiling wooden bookcase packed with colorful spines and a cushioned beige armchair angled beside a floor lamp.',
+    sharedDescription: 'Shared the photo in chat! Right in front of me is a cozy reading corner with a tall wooden bookcase full of books and a beige armchair beside a floor lamp.',
+  },
+  {
+    id: 'entry_foyer',
+    detections: [],
+    summary: 'Captured a camera photo of the entry foyer and described the bench and coat hooks.',
+    directDescription: 'Ahead of me is a clean entry foyer with slate floor tiles, a low wooden shoe bench against the wall, and brass coat hooks above a woven mat.',
+    sharedDescription: 'I took a photo and shared it with you—right ahead is an entry foyer with dark slate tiles, a low wooden shoe bench, and brass coat hooks above a woven mat.',
+  },
+  {
+    id: 'workshop_bench',
+    detections: [
+      { id: 'trk_sd_7', label: 'clock', conf: 0.46, bearing_deg: 21, box: { x: 0.08, y: 0.14, width: 0.16, height: 0.14 } },
+    ],
+    summary: 'Photographed the workshop bench and pegboard wall ahead.',
+    directDescription: 'In front of me is a sturdy plywood workbench under bright overhead shop lights, with a pegboard of hand tools mounted on the back wall and a metal stool underneath.',
+    sharedDescription: 'Here is what is right in front of me: a plywood workbench lit by overhead shop lights, a pegboard organized with hand tools on the wall, and a metal stool tucked below.',
+  },
+  {
+    id: 'living_room_sofa',
+    detections: [
+      { id: 'trk_sd_8', label: 'couch', conf: 0.92, bearing_deg: 0, box: { x: 0.18, y: 0.31, width: 0.64, height: 0.39 } },
+    ],
+    summary: 'Captured a photo of the living room seating area and described visible details.',
+    directDescription: 'Ahead of me is a sunlit living room centered around a charcoal fabric sofa with mustard throw pillows, a low glass coffee table in front, and sheer curtains along the window.',
+    sharedDescription: 'I have shared the photo in chat—ahead of me is a bright living room with a charcoal sofa, mustard throw pillows, a low glass coffee table, and sheer window curtains.',
+  },
+  {
+    id: 'stairwell_landing',
+    detections: [],
+    summary: 'Captured a frame of the wooden stairwell landing and described the view.',
+    directDescription: 'Right ahead is a quiet stairwell landing with warm pine steps rising to the right, a white spindle banister, and soft daylight filtering from an upper window.',
+    sharedDescription: 'Here is a photo of my current view: warm pine stairs rise to the right from a clean landing with a white banister and soft daylight coming from an upper window.',
+  },
+  {
+    id: 'music_corner',
+    detections: [
+      { id: 'trk_sd_10', label: 'chair', conf: 0.81, bearing_deg: -7, box: { x: 0.49, y: 0.39, width: 0.22, height: 0.37 } },
+    ],
+    summary: 'Photographed the music corner and described the upright piano and guitar stand.',
+    directDescription: 'Ahead of me is a music corner with a dark upright piano against a cream wall, a padded bench in front of it, and an acoustic guitar resting on a stand to the right.',
+    sharedDescription: 'Snapped and shared the photo—in front of me is a music corner featuring a dark upright piano against a cream wall, a padded bench, and an acoustic guitar on a stand.',
+  },
+  {
+    id: 'garden_walkway',
+    detections: [],
+    summary: 'Captured a garden walkway photo and described the stepping stones and lavender border.',
+    directDescription: 'In front of me is a gravel garden path lined with flat flagstone pavers, low purple lavender bushes along both edges, and a wooden trellis gate ahead.',
+    sharedDescription: 'I posted the photo for you: right ahead is a gravel garden path with flat flagstone pavers, purple lavender bushes along both sides, and a wooden trellis gate.',
+  },
+  {
+    id: 'laundry_alcove',
+    detections: [
+      { id: null, label: 'refrigerator', conf: 0.41, bearing_deg: -12, box: { x: 0.54, y: 0.18, width: 0.33, height: 0.62 } },
+    ],
+    summary: 'Captured a photo of the utility laundry alcove and described the appliances and shelving.',
+    directDescription: 'Ahead of me is a neat laundry alcove with side-by-side white front-load machines under a butcher-block counter and wicker baskets arranged on an open shelf above.',
+    sharedDescription: 'Here is the photo in chat—ahead of me is a neat laundry alcove with white front-load machines beneath a wooden folding counter and wicker baskets on the upper shelf.',
+  },
+]
+
+// Strictly held-out scene views never used in development trajectories.
+const EVAL_SCENE_VIEWS: readonly SceneViewSpec[] = [
+  {
+    id: 'greenhouse_bench',
+    detections: [
+      { id: 'trk_se_1', label: 'potted plant', conf: 0.87, bearing_deg: 5, box: { x: 0.31, y: 0.29, width: 0.25, height: 0.42 } },
+    ],
+    summary: 'Captured a greenhouse bench photo and described the seedlings and glass roof.',
+    directDescription: 'Ahead of me is a bright greenhouse aisle with cedar potting benches holding trays of green seedlings under an angled glass roof.',
+    sharedDescription: 'Here is the photo from ahead of me—I am looking down a bright greenhouse aisle with cedar benches full of green seedling trays beneath an angled glass roof.',
+  },
+  {
+    id: 'attic_skylight',
+    detections: [],
+    summary: 'Captured an attic studio frame and described the sloped rafters and skylight.',
+    directDescription: 'In front of me is an airy attic room with whitewashed sloped rafters, a rectangular skylight casting bright daylight onto a woven rug, and low storage cabinets along the knee wall.',
+    sharedDescription: 'I shared the photo in chat: right ahead is an airy attic room with whitewashed sloped rafters, bright daylight from a skylight over a woven rug, and low wall cabinets.',
+  },
+  {
+    id: 'artist_easel',
+    detections: [
+      { id: null, label: 'tv', conf: 0.43, bearing_deg: -14, box: { x: 0.58, y: 0.22, width: 0.26, height: 0.34 } },
+    ],
+    summary: 'Photographed the studio easel corner and described the canvas and rolling cart.',
+    directDescription: 'Right ahead is a sunlit studio corner with a tall beechwood easel holding a half-painted landscape canvas beside a rolling metal cart of paint tubes and brushes.',
+    sharedDescription: 'Snapped a fresh photo for chat—ahead of me is a sunlit studio corner with a tall wooden easel holding a landscape canvas next to a rolling cart of brushes and paint.',
+  },
+  {
+    id: 'cedar_deck',
+    detections: [
+      { id: 'trk_se_4', label: 'chair', conf: 0.83, bearing_deg: -6, box: { x: 0.48, y: 0.35, width: 0.24, height: 0.41 } },
+    ],
+    summary: 'Captured a photo of the outdoor cedar deck and described the chairs and pine trees.',
+    directDescription: 'Ahead of me is a wide cedar deck with two slatted lounge chairs facing a wooden railing and tall green pine trees beyond.',
+    sharedDescription: 'Here is a fresh shot in chat: right in front of me is a wide cedar deck with two slatted lounge chairs facing the railing and tall pine trees in the background.',
+  },
+]
+
+interface ScenePromptSpec {
+  request: string
+  sharesPhoto: boolean
+  preMove?:
+    | { kind: 'turn'; degrees: number; label: string }
+    | { kind: 'walk'; meters: number; label: string }
+}
+
+const DEV_THINKING_SCENE_PROMPTS: readonly ScenePromptSpec[] = [
+  // Single-shot capture + describe (routes to multi_step_loop via "take a photo / picture")
+  { request: 'Take a fresh photo ahead of you and describe what you see.', sharesPhoto: false },
+  { request: 'Capture one camera picture in front of you and tell me what is visible.', sharesPhoto: false },
+  { request: 'Snap a new photo of your current view and describe the scene in detail.', sharesPhoto: false },
+  { request: 'Please photograph the area right ahead and report what appears in the frame.', sharesPhoto: false },
+  // Combined capture + describe + share (describe-first clause order)
+  { request: 'Take a picture of what is ahead, describe the scene you see, and post the photo here in chat.', sharesPhoto: true },
+  { request: 'Capture one fresh photo right now, tell me what is in front of you, and send the image in chat.', sharesPhoto: true },
+  { request: 'Snap one camera shot of your view, describe the visible details, and attach the picture for me.', sharesPhoto: true },
+  { request: 'Photograph what is directly ahead of you, explain what you see, and drop the photo into our chat.', sharesPhoto: true },
+  { request: 'Take a single picture of the room ahead, give me a clear visual description, and share the image.', sharesPhoto: true },
+  // Combined share + capture + describe (share-first clause order)
+  { request: 'Snap a photo, share it with me in chat, and describe what you see in front of you.', sharesPhoto: true },
+  { request: 'Take one picture and put it in chat along with a description of everything visible ahead.', sharesPhoto: true },
+  { request: 'Send a fresh camera photo to chat and describe the scene right in front of you.', sharesPhoto: true },
+  { request: 'Share a new photo from your camera in chat and tell me what the scene looks like.', sharesPhoto: true },
+  // Multi-step orient / step + capture + describe (+ share)
+  {
+    request: 'Turn left 90 degrees, take a photo, describe what you see there, and share the picture in chat.',
+    sharesPhoto: true,
+    preMove: { kind: 'turn', degrees: 90, label: 'Turn left 90 degrees first' },
+  },
+  {
+    request: 'Rotate right 90 degrees, snap one picture, and describe what is in view while sharing the photo.',
+    sharesPhoto: true,
+    preMove: { kind: 'turn', degrees: -90, label: 'Rotate right 90 degrees first' },
+  },
+  {
+    request: 'Turn 45 degrees to your left, capture a fresh photo, and tell me what you see.',
+    sharesPhoto: false,
+    preMove: { kind: 'turn', degrees: 45, label: 'Turn left 45 degrees first' },
+  },
+  {
+    request: 'Walk forward 0.6 meters, take a photo ahead, share it in chat, and describe your new view.',
+    sharesPhoto: true,
+    preMove: { kind: 'walk', meters: 0.6, label: 'Walk forward 0.6 meters first' },
+  },
+]
+
+const EVAL_THINKING_SCENE_PROMPTS: readonly ScenePromptSpec[] = [
+  { request: 'Take one fresh picture straight ahead and describe what is in your view.', sharesPhoto: false },
+  { request: 'Capture a camera photo of the space ahead, describe the visible details, and post the image in chat.', sharesPhoto: true },
+  { request: 'Snap one photo right in front of you, share the image in chat, and tell me what you see.', sharesPhoto: true },
+  { request: 'Send me a fresh picture from your camera in chat and describe what appears ahead of you.', sharesPhoto: true },
+  { request: 'Photograph your view right now and share both the image and a description in chat.', sharesPhoto: true },
+  {
+    request: 'Turn right 45 degrees, snap one photo, describe what you see, and share the image in chat.',
+    sharesPhoto: true,
+    preMove: { kind: 'turn', degrees: -45, label: 'Turn right 45 degrees first' },
+  },
+  {
+    request: 'Step forward 0.5 meters, capture a picture ahead, and describe what you see while sharing it.',
+    sharesPhoto: true,
+    preMove: { kind: 'walk', meters: 0.5, label: 'Walk forward 0.5 meters first' },
+  },
+]
+
+const DEV_DIRECT_SCENE_PROMPTS: ReadonlyArray<{ request: string; sharesPhoto: boolean }> = [
+  { request: 'Describe what is visible in front of your camera right now.', sharesPhoto: false },
+  { request: 'What does the space ahead of you look like at the moment?', sharesPhoto: false },
+  { request: 'Tell me what you see straight ahead of you.', sharesPhoto: false },
+  { request: 'Give me a quick visual description of your current view.', sharesPhoto: false },
+  { request: 'Show me a photo of your current view in chat and describe what is ahead.', sharesPhoto: true },
+  { request: 'Share what your camera sees in chat and describe the visible details.', sharesPhoto: true },
+  { request: 'Drop a photo of what is in front of you into chat and tell me what you see.', sharesPhoto: true },
+]
+
+const EVAL_DIRECT_SCENE_PROMPTS: ReadonlyArray<{ request: string; sharesPhoto: boolean }> = [
+  { request: 'Tell me what the scene right ahead of you looks like.', sharesPhoto: false },
+  { request: 'What can you see in your camera view right now?', sharesPhoto: false },
+  { request: 'Share a camera shot in chat and describe what is right in front of you.', sharesPhoto: true },
+  { request: 'Show me what is ahead of you with a photo in chat and a visual description.', sharesPhoto: true },
+]
+
+function buildVisualSceneDescriptionTrajectory(
+  rng: SeededRng,
+  split: 'development' | 'evaluation',
+  index: number,
+): ToolLoopTrajectoryRecord {
+  const promptPool = split === 'development' ? DEV_THINKING_SCENE_PROMPTS : EVAL_THINKING_SCENE_PROMPTS
+  const scenePool = split === 'development' ? DEV_SCENE_VIEWS : EVAL_SCENE_VIEWS
+  const promptSpec = promptPool[index % promptPool.length]!
+  const scene = scenePool[(index + Math.floor(index / promptPool.length)) % scenePool.length]!
+  const { hasLook, tools } = pickToolsAndLook(rng)
+  const timestamp = makeTimestamp(split, 6000 + index)
+  const extras = sampleContextExtras(rng, split, 'human', timestamp)
+  const startSector = rng.int(0, 7)
+  const startYaw = wrapDeg(startSector * 45)
+  const unvisited = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => s !== startSector)
+  const batteryV = Number((7.7 + rng.next() * 0.5).toFixed(2))
+  const frameCounter = 31000 + index * 3
+  const frameId = makeCameraFrameId(frameCounter)
+  const includeCuriosityArg = index % 3 === 0
+
+  const messages: ToolLoopMessage[] = [
+    { role: 'system', content: TOOL_LOOP_SYSTEM_HEADER },
+    {
+      role: 'user',
+      content: baselineUserEnvelope({
+        origin: 'human',
+        speaker: extras.speaker,
+        request: promptSpec.request,
+        hasLook,
+        yawDeg: startYaw,
+        unvisited,
+        blocked: [],
+        batteryV,
+        perception: buildAmbientPerception(index, frameCounter - 2, timestamp),
+        recentDialogue: extras.recentDialogue,
+        recentInnerDialogue: extras.recentInnerDialogue,
+        timestamp,
+      }),
+    },
+  ]
+
+  let curYaw = startYaw
+  let curSector = startSector
+  let curUnvisited = [...unvisited]
+  let callSeq = 1
+  const nextId = () => `call_${String(callSeq++).padStart(2, '0')}`
+
+  if (promptSpec.preMove) {
+    const moveId = nextId()
+    if (promptSpec.preMove.kind === 'turn') {
+      const deg = promptSpec.preMove.degrees
+      curYaw = wrapDeg(curYaw + deg)
+      curSector = sectorOf(curYaw)
+      curUnvisited = curUnvisited.filter(s => s !== curSector)
+      messages.push({
+        role: 'assistant',
+        content: '',
+        reasoning_content: `${promptSpec.preMove.label} before capturing the requested photo for ${extras.speaker}.`,
+        tool_calls: [makeCall(moveId, 'move_body', { mode: 'relative_turn', degrees: deg })],
+      })
+      messages.push({
+        role: 'tool',
+        tool_call_id: moveId,
+        content: JSON.stringify({
+          status: 'completed',
+          action_id: `act_sc_${split}_${index}`,
+          yaw_delta_deg: deg,
+          yaw_deg: curYaw,
+          distance_m: 0,
+          sector: curSector,
+          clearance_m: 1.45,
+          stall_mask: 0,
+          visible_hits: [],
+          perception_observed_at: timestamp,
+          perception_fresh_after_motion: true,
+          curiosity: { unvisited: curUnvisited, blocked: [] },
+        }),
+      })
+    } else {
+      const meters = promptSpec.preMove.meters
+      messages.push({
+        role: 'assistant',
+        content: '',
+        reasoning_content: `${promptSpec.preMove.label} before capturing a fresh photo of the new view.`,
+        tool_calls: [makeCall(moveId, 'move_body', { mode: 'walk', direction: 'forward', meters })],
+      })
+      messages.push({
+        role: 'tool',
+        tool_call_id: moveId,
+        content: JSON.stringify({
+          status: 'completed',
+          action_id: `act_sc_${split}_${index}`,
+          yaw_delta_deg: 0,
+          distance_m: meters,
+          sector: curSector,
+          clearance_m: 1.3,
+          stall_mask: 0,
+        }),
+      })
+    }
+  }
+
+  const senseId = nextId()
+  messages.push({
+    role: 'assistant',
+    content: '',
+    reasoning_content: promptSpec.sharesPhoto
+      ? `Capture a fresh camera still (capture_photo=true) so I can describe the visible scene in detail and share the photo with ${extras.speaker} in chat.`
+      : `Capture a fresh camera still (capture_photo=true) so I can inspect the view ahead and describe the visible details to ${extras.speaker}.`,
+    tool_calls: [
+      makeCall(senseId, 'sense_environment', {
+        capture_photo: true,
+        ...(includeCuriosityArg ? { curiosity_sectors: true } : {}),
+      }),
+    ],
+  })
+
+  const openSectors = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => s !== curSector)
+  messages.push({
+    role: 'tool',
+    tool_call_id: senseId,
+    content: JSON.stringify({
+      status: 'ok',
+      frame_id: frameId,
+      observed_at: timestamp,
+      yaw_deg: curYaw,
+      sector: curSector,
+      detections: scene.detections,
+      curiosity: {
+        yaw_deg: curYaw,
+        sector: curSector,
+        unvisited: curUnvisited,
+        blocked: [],
+        open: openSectors,
+      },
+    }),
+  })
+
+  const doneId = nextId()
+  const speakFinal = promptSpec.sharesPhoto ? scene.sharedDescription : scene.directDescription
+  messages.push({
+    role: 'assistant',
+    content: '',
+    reasoning_content: `Captured frame ${frameId}. Attach ${frameId} via evidence_frame_id so chat displays the photo, and provide a concrete visual description of the setting, lighting, and visible objects in speak_final.`,
+    tool_calls: [
+      makeCall(doneId, 'complete_or_park_objective', {
+        status: 'completed',
+        summary: scene.summary,
+        evidence_frame_id: frameId,
+        speak_final: speakFinal,
+      }),
+    ],
+  })
+
+  const stepCount = messages.filter(m => m.role === 'assistant').length
+  return {
+    id: `tl-${split}-scene-desc-${String(index).padStart(4, '0')}`,
+    split,
+    scenarioType: 'visual_scene_description',
+    origin: 'human',
+    enableThinking: true,
+    tools,
+    messages,
+    metadata: {
+      owner: 'environment-action-selector',
+      specialist: 'tool-loop',
+      systemOwned: true,
+      fold: index % 4,
+      stepCount,
+    },
+  }
+}
+
+function buildDirectSceneDescriptionTrajectory(
+  rng: SeededRng,
+  split: 'development' | 'evaluation',
+  index: number,
+): ToolLoopTrajectoryRecord {
+  const promptPool = split === 'development' ? DEV_DIRECT_SCENE_PROMPTS : EVAL_DIRECT_SCENE_PROMPTS
+  const scenePool = split === 'development' ? DEV_SCENE_VIEWS : EVAL_SCENE_VIEWS
+  const promptSpec = promptPool[index % promptPool.length]!
+  const scene = scenePool[(index + 3 + Math.floor(index / promptPool.length)) % scenePool.length]!
+  const { hasLook, tools } = pickToolsAndLook(rng)
+  const timestamp = makeTimestamp(split, 6500 + index)
+  const extras = sampleContextExtras(rng, split, 'human', timestamp)
+  const startSector = rng.int(0, 7)
+  const startYaw = wrapDeg(startSector * 45)
+  const unvisited = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => s !== startSector)
+  const batteryV = Number((7.75 + rng.next() * 0.45).toFixed(2))
+  const frameCounter = 35000 + index * 3
+  const frameId = makeCameraFrameId(frameCounter)
+  const openSectors = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => s !== startSector)
+  const speakFinal = promptSpec.sharesPhoto ? scene.sharedDescription : scene.directDescription
+
+  const messages: ToolLoopMessage[] = [
+    { role: 'system', content: TOOL_LOOP_SYSTEM_HEADER },
+    {
+      role: 'user',
+      content: baselineUserEnvelope({
+        origin: 'human',
+        speaker: extras.speaker,
+        request: promptSpec.request,
+        hasLook,
+        yawDeg: startYaw,
+        unvisited,
+        blocked: [],
+        batteryV,
+        perception: buildAmbientPerception(index + 1, frameCounter - 2, timestamp),
+        recentDialogue: extras.recentDialogue,
+        recentInnerDialogue: extras.recentInnerDialogue,
+        timestamp,
+      }),
+    },
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [makeCall('call_01', 'sense_environment', { capture_photo: true })],
+    },
+    {
+      role: 'tool',
+      tool_call_id: 'call_01',
+      content: JSON.stringify({
+        status: 'ok',
+        frame_id: frameId,
+        observed_at: timestamp,
+        yaw_deg: startYaw,
+        sector: startSector,
+        detections: scene.detections,
+        curiosity: {
+          yaw_deg: startYaw,
+          sector: startSector,
+          unvisited,
+          blocked: [],
+          open: openSectors,
+        },
+      }),
+    },
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        makeCall('call_02', 'complete_or_park_objective', {
+          status: 'completed',
+          summary: scene.summary,
+          evidence_frame_id: frameId,
+          speak_final: speakFinal,
+        }),
+      ],
+    },
+  ]
+
+  return {
+    id: `tl-${split}-scene-direct-${String(index).padStart(4, '0')}`,
+    split,
+    scenarioType: 'visual_scene_description_direct',
+    origin: 'human',
+    enableThinking: false,
+    tools,
+    messages,
+    metadata: {
+      owner: 'environment-action-selector',
+      specialist: 'tool-loop',
+      systemOwned: true,
+      fold: index % 4,
+      stepCount: 2,
+    },
+  }
+}
+
+const DEV_SOCIAL_STEER_TEMPLATES = [
+  (obj: string) => `Check around the workshop and see where my ${obj} landed.`,
+  (obj: string) => `Could you sweep the room for my ${obj} while I step in?`,
+  (obj: string) => `Take a spin around and track down the ${obj} for me.`,
+  (obj: string) => `Keep an eye out for my ${obj} around the open floor.`,
+] as const
+
+const EVAL_SOCIAL_STEER_TEMPLATES = [
+  (obj: string) => `Sweep around here and locate my ${obj} while I walk by.`,
+  (obj: string) => `Could you scan the room to spot the ${obj} for me?`,
+  (obj: string) => `Check nearby sectors and let me know once you see my ${obj}.`,
+] as const
+
+const DEV_PARALLEL_GREETINGS = [
+  { person: 'Greg', line: 'Hey Greg! Still checking by the desk.' },
+  { person: 'Maya', line: 'Hi Maya! Just scanning around the room right now.' },
+  { person: 'Alex', line: 'Hey Alex! Still looking over by the shelf.' },
+] as const
+
+const EVAL_PARALLEL_GREETINGS = [
+  { person: 'Greg', line: 'Hey Greg! Still scanning the room right now.' },
+  { person: 'Sam', line: 'Hi Sam! Just checking around the corner.' },
+] as const
+
+function buildSubconsciousSocialSteeringTrajectory(
+  rng: SeededRng,
+  split: 'development' | 'evaluation',
+  index: number,
+): ToolLoopTrajectoryRecord {
+  const pool = split === 'development' ? DEV_SEARCH_OBJECTS : EVAL_SEARCH_OBJECTS
+  const obj = pool[index % pool.length]!
+  const isAutonomy = index % 3 === 2
+  const origin: 'human' | 'autonomy' = isAutonomy ? 'autonomy' : 'human'
+  const { hasLook, tools } = pickToolsAndLook(rng)
+  const timestamp = makeTimestamp(split, 7000 + index)
+  const extras = sampleContextExtras(rng, split, origin, timestamp)
+  const greetPool = split === 'development' ? DEV_PARALLEL_GREETINGS : EVAL_PARALLEL_GREETINGS
+  const greet = greetPool[index % greetPool.length]!
+
+  const startSector = index % 8
+  const startYaw = wrapDeg(startSector * 45)
+  const targetSector = (startSector + 2) % 8
+  const turnDeg = shortestTurnDeg(startSector, targetSector)
+  const targetYaw = wrapDeg(targetSector * 45)
+  const blocked = [(startSector + 5) % 8]
+  const unvisited = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => s !== startSector && !blocked.includes(s))
+  const remUnvisited = unvisited.filter(s => s !== targetSector)
+  const batteryV = Number((7.75 + rng.next() * 0.45).toFixed(2))
+  const frameBase = 42000 + index * 4
+  const verifyFrame = makeCameraFrameId(frameBase + 2)
+  const trackId = `trk_sub_${split}_${index}`
+
+  const request = isAutonomy
+    ? 'Full Auto curiosity wakeup: continue exploring open sectors while pursuing active search curiosity.'
+    : (split === 'development'
+        ? DEV_SOCIAL_STEER_TEMPLATES[index % DEV_SOCIAL_STEER_TEMPLATES.length]!(obj.name)
+        : EVAL_SOCIAL_STEER_TEMPLATES[index % EVAL_SOCIAL_STEER_TEMPLATES.length]!(obj.name))
+
+  const companion = {
+    persona_name: 'Ainekio',
+    role: 'Embodied robot companion',
+    active_facet: 'attentive',
+    standing_goals: ['Help around the shared workspace attentively'],
+    foreground_mind: {
+      activeInnerThread: `Searching open sectors for ${obj.name}.`,
+      affect: {
+        valence: 0.22,
+        arousal: 0.46,
+        socialWarmth: 0.68,
+        curiosityDrive: 0.64,
+        restlessness: 0.18,
+        cognitiveLoad: 0.25,
+      },
+    },
+  }
+
+  const messages: ToolLoopMessage[] = [
+    { role: 'system', content: TOOL_LOOP_SYSTEM_HEADER },
+    {
+      role: 'user',
+      content: baselineUserEnvelope({
+        origin,
+        speaker: isAutonomy ? 'autonomy' : extras.speaker,
+        request,
+        hasLook,
+        yawDeg: startYaw,
+        unvisited,
+        blocked,
+        batteryV,
+        ...(isAutonomy
+          ? {
+              autonomy: {
+                mode: 'full',
+                inactivity: { minutesSinceLastUserTurn: rng.int(4, 14) },
+                available_agents: [...AUTONOMY_AGENTS_CATALOG],
+                active_desires: [
+                  {
+                    id: `des_locate_${index % 6}`,
+                    title: `Locate the ${obj.name} in the room`,
+                    status: 'executing',
+                  },
+                ],
+              },
+            }
+          : {}),
+        recentDialogue: extras.recentDialogue,
+        recentInnerDialogue: extras.recentInnerDialogue,
+        companion,
+        timestamp,
+      }),
+    },
+  ]
+
+  const step1Calls: ToolLoopCall[] = []
+  if (!isAutonomy) {
+    step1Calls.push(makeCall('call_ack', 'speak_aloud', {
+      text: pickSearchAckLine(obj.name, index, split),
+      mode: 'conversation',
+    }))
+  }
+  step1Calls.push(makeCall('call_01', 'sense_environment', {
+    capture_photo: false,
+    owlv2_queries: obj.queries,
+    curiosity_sectors: true,
+  }))
+
+  messages.push({
+    role: 'assistant',
+    content: '',
+    reasoning_content: isAutonomy
+      ? `Start a fast OWLv2 detector scan (capture_photo=false) for ${obj.name} in sector ${startSector}.`
+      : `Acknowledge ${extras.speaker} briefly while starting a fast OWLv2 scan (capture_photo=false) for ${obj.name}.`,
+    tool_calls: step1Calls,
+  })
+  if (!isAutonomy) {
+    messages.push({
+      role: 'tool',
+      tool_call_id: 'call_ack',
+      content: makeConcurrentSpeechReceipt(`tts_sub_ack_${split}_${index}`, index % 2 === 0),
+    })
+  }
+  messages.push(
+    {
+      role: 'tool',
+      tool_call_id: 'call_01',
+      content: JSON.stringify({
+        status: 'ok',
+        frame_id: makeCameraFrameId(frameBase + 1),
+        observed_at: timestamp,
+        yaw_deg: startYaw,
+        sector: startSector,
+        detections: [],
+        curiosity: buildCompactCuriosity(startYaw, unvisited, blocked, true),
+      }),
+    },
+    {
+      role: 'assistant',
+      content: '',
+      reasoning_content: `No detections in sector ${startSector}. Turn ${turnDeg} degrees toward unvisited sector ${targetSector} to continue scanning for ${obj.name}.`,
+      tool_calls: [makeCall('call_02', 'move_body', { mode: 'relative_turn', degrees: turnDeg })],
+    },
+    {
+      role: 'tool',
+      tool_call_id: 'call_02',
+      content: JSON.stringify({
+        status: 'completed',
+        action_id: `act_sub_${split}_${index}`,
+        yaw_delta_deg: turnDeg,
+        yaw_deg: targetYaw,
+        sector: targetSector,
+        clearance_m: 1.28,
+        stall_mask: 0,
+        visible_hits: [{ id: trackId, label: obj.queries[0]!, conf: 0.84, bearing_deg: 2, range_m: 0.56 }],
+        perception_observed_at: timestamp,
+        perception_fresh_after_motion: true,
+        curiosity: buildCompactCuriosity(targetYaw, remUnvisited, blocked, true),
+        subconscious_observations: [
+          {
+            event_id: `sub_evt_${split}_${index}`,
+            note: `[Subconscious observation during step] ${greet.person} observed at 14.0° / 1.65m during active step; parallel greeting ('${greet.line}') was already spoken aloud.`,
+            personName: greet.person,
+            person_name: greet.person,
+            greetedInParallel: true,
+            greeted_in_parallel: true,
+            spokenUtterance: greet.line,
+            spoken_utterance: greet.line,
+            bearingDeg: 14,
+            rangeMeters: 1.65,
+            motionModulation: { speedScale: 0.85, glanceBearingDeg: 14, attentiveYield: false },
+            timestamp,
+          },
+        ],
+      }),
+    },
+    {
+      role: 'assistant',
+      content: '',
+      reasoning_content: `Subconscious Governor already greeted ${greet.person} in parallel ("${greet.line}"), so do not redundantly re-greet or abandon the active search. ${obj.name} (${trackId}) is now visible at 0.56m in sector ${targetSector}; capture a close confirmation photo and release OWLv2 search.`,
+      tool_calls: [makeCall('call_03', 'sense_environment', { capture_photo: true, release_search: true })],
+    },
+    {
+      role: 'tool',
+      tool_call_id: 'call_03',
+      content: JSON.stringify({
+        status: 'ok',
+        frame_id: verifyFrame,
+        observed_at: timestamp,
+        yaw_deg: targetYaw,
+        sector: targetSector,
+        detections: [{ id: trackId, label: obj.queries[0]!, conf: 0.9, bearing_deg: 1, range_m: 0.56 }],
+        search_released: true,
+      }),
+    },
+    {
+      role: 'assistant',
+      content: '',
+      reasoning_content: `Visually confirmed ${obj.name} in ${verifyFrame} without interrupting or duplicating the parallel greeting to ${greet.person}. Complete the objective.`,
+      tool_calls: [makeCall('call_04', 'complete_or_park_objective', {
+        status: 'completed',
+        summary: `Continued search seamlessly after parallel greeting to ${greet.person} and confirmed ${obj.name} in ${verifyFrame}.`,
+        evidence_frame_id: verifyFrame,
+        speak_final: `Found the ${obj.name} right ${obj.locationHint}!`,
+      })],
+    },
+  )
+
+  return {
+    id: `tl-${split}-sub-steer-${String(index).padStart(4, '0')}`,
+    split,
+    scenarioType: 'subconscious_social_steering',
+    origin,
+    enableThinking: true,
+    targetObject: obj.name,
+    tools,
+    messages,
+    metadata: {
+      owner: 'environment-action-selector',
+      specialist: 'tool-loop',
+      systemOwned: true,
+      fold: index % 4,
+      stepCount: messages.filter(m => m.role === 'assistant').length,
+      hasSteering: true,
+    },
+  }
+}
+
+interface CueDesireSpec {
+  cueLabel: string
+  desireId: string
+  desireTitle: string
+  status: 'paused' | 'pending' | 'nascent'
+  remark: string
+  standingGoal: string
+}
+
+const DEV_CUE_DESIRE_SPECS: readonly CueDesireSpec[] = [
+  {
+    cueLabel: 'ceramic bowl',
+    desireId: 'desire_bowl_tidy',
+    desireTitle: 'Check and tidy the ceramic bowl on the dining table',
+    status: 'paused',
+    remark: 'Oh, there is that ceramic bowl on the dining table I meant to check on.',
+    standingGoal: 'Keep shared table surfaces neat and documented',
+  },
+  {
+    cueLabel: 'red mug',
+    desireId: 'desire_mug_rinse',
+    desireTitle: 'Inspect whether the red mug near the workbench needs rinsing',
+    status: 'paused',
+    remark: 'Spotted the red mug by the workbench—let me take a closer look at it.',
+    standingGoal: 'Notice small household follow-ups thoughtfully',
+  },
+  {
+    cueLabel: 'workbench',
+    desireId: 'desire_bench_inventory',
+    desireTitle: 'Survey tools left out on the workbench before evening',
+    status: 'pending',
+    remark: 'Seeing the workbench reminds me I wanted to check what tools are still out.',
+    standingGoal: 'Keep track of workshop tools and projects',
+  },
+  {
+    cueLabel: 'garden gloves',
+    desireId: 'desire_gloves_check',
+    desireTitle: 'Check the garden gloves by the back door before potting',
+    status: 'nascent',
+    remark: 'Those garden gloves by the door just reminded me of our potting plan.',
+    standingGoal: 'Support upcoming garden and workshop routines',
+  },
+]
+
+const EVAL_CUE_DESIRE_SPECS: readonly CueDesireSpec[] = [
+  {
+    cueLabel: 'white teapot',
+    desireId: 'desire_teapot_check',
+    desireTitle: 'Inspect the white teapot on the tea tray',
+    status: 'paused',
+    remark: 'Seeing the white teapot reminds me I wanted to check on the tea tray.',
+    standingGoal: 'Stay attentive to household routines',
+  },
+  {
+    cueLabel: 'bicycle pump',
+    desireId: 'desire_pump_check',
+    desireTitle: 'Verify the bicycle pump placement by the storage rack',
+    status: 'pending',
+    remark: 'There is the bicycle pump—that cues the gear check I had paused.',
+    standingGoal: 'Keep outdoor gear organized and accounted for',
+  },
+  {
+    cueLabel: 'silver thermos',
+    desireId: 'desire_thermos_check',
+    desireTitle: 'Check whether the silver thermos was left by the desk corner',
+    status: 'nascent',
+    remark: 'Spotting the silver thermos reminds me to note where it is sitting.',
+    standingGoal: 'Notice misplaced everyday items proactively',
+  },
+]
+
+function buildCueTriggeredDesirePursuitTrajectory(
+  rng: SeededRng,
+  split: 'development' | 'evaluation',
+  index: number,
+): ToolLoopTrajectoryRecord {
+  const pool = split === 'development' ? DEV_CUE_DESIRE_SPECS : EVAL_CUE_DESIRE_SPECS
+  const spec = pool[index % pool.length]!
+  const { hasLook, tools } = pickToolsAndLook(rng)
+  const timestamp = makeTimestamp(split, 7600 + index)
+  const startSector = index % 8
+  const startYaw = wrapDeg(startSector * 45)
+  const unvisited = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => s !== startSector)
+  const quiet = index % 5 === 4
+  const delegateVariant = index % 2 === 1
+  const frameBase = 46000 + index * 3
+  const initialFrame = makeCameraFrameId(frameBase)
+  const confirmFrame = makeCameraFrameId(frameBase + 1)
+  const trackId = `trk_cue_${split}_${index}`
+  const resonanceScore = Number((0.76 + (index % 4) * 0.05).toFixed(2))
+  const rangeM = delegateVariant ? 0.85 : 1.35
+
+  const companion = {
+    persona_name: 'Ainekio',
+    role: 'Embodied robot companion',
+    active_facet: 'curious',
+    standing_goals: [spec.standingGoal],
+    foreground_mind: {
+      activeInnerThread: `Visual cue "${spec.cueLabel}" recalled desire: ${spec.desireTitle}.`,
+      affect: {
+        valence: 0.28,
+        arousal: 0.48,
+        socialWarmth: 0.56,
+        curiosityDrive: 0.78,
+        restlessness: 0.2,
+        cognitiveLoad: 0.16,
+      },
+      cueRecalledDesires: [
+        {
+          desireId: spec.desireId,
+          title: spec.desireTitle,
+          status: spec.status,
+          resonanceScore,
+          cueSource: `scene:${spec.cueLabel}`,
+        },
+      ],
+    },
+  }
+
+  const messages: ToolLoopMessage[] = [
+    { role: 'system', content: TOOL_LOOP_SYSTEM_HEADER },
+    {
+      role: 'user',
+      content: baselineUserEnvelope({
+        origin: 'autonomy',
+        speaker: 'autonomy',
+        request: 'Full Auto cue-recall wakeup: live visual scene matched a dormant desire in ForegroundMindState; inspect or advance it appropriately.',
+        hasLook,
+        yawDeg: startYaw,
+        unvisited,
+        blocked: [],
+        batteryV: 8.0,
+        perception: {
+          frame_id: initialFrame,
+          observed_at: timestamp,
+          summary: `${spec.cueLabel} (0.89)`,
+          objects: [
+            {
+              id: trackId,
+              label: spec.cueLabel,
+              conf: 0.89,
+              bearing_deg: 5,
+              range_m: rangeM,
+              box: { x: 0.34, y: 0.32, width: 0.24, height: 0.36 },
+            },
+          ],
+        },
+        quietHours: quiet,
+        autonomy: {
+          mode: 'full',
+          inactivity: { minutesSinceLastUserTurn: rng.int(8, 22) },
+          available_agents: [
+            ...AUTONOMY_AGENTS_CATALOG,
+            { id: 'desire-agent', name: 'Desire Agent', description: 'Plan, nurture, or review recalled desires.' },
+          ],
+          active_desires: [
+            {
+              id: spec.desireId,
+              title: spec.desireTitle,
+              status: spec.status,
+              resonanceScore,
+            },
+          ],
+        },
+        companion,
+        timestamp,
+      }),
+    },
+  ]
+
+  if (!delegateVariant) {
+    const turn1Calls: ToolLoopCall[] = [
+      makeCall('call_01', 'speak_aloud', {
+        text: spec.remark,
+        mode: quiet ? 'inner' : 'conversation',
+      }),
+      makeCall('call_02', 'move_body', {
+        mode: 'approach',
+        target_label_or_id: spec.cueLabel,
+        stop_meters: 0.45,
+      }),
+    ]
+    messages.push(
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Seeing ${spec.cueLabel} (${trackId}) at ${rangeM}m strongly resonates (${resonanceScore}) with cue-recalled desire "${spec.desireTitle}". Note the cue ${quiet ? 'internally during quiet hours' : 'aloud naturally'} while approaching to 0.45m for a clear inspection.`,
+        tool_calls: turn1Calls,
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_01',
+        content: quiet
+          ? JSON.stringify({ queued: true, mode: 'inner', delivery_id: '', status: 'recorded_inner_dialogue' })
+          : makeConcurrentSpeechReceipt(`tts_cue_${split}_${index}`, index % 2 === 0),
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_02',
+        content: JSON.stringify({
+          status: 'completed',
+          action_id: `act_cue_${split}_${index}`,
+          yaw_delta_deg: 5,
+          distance_m: Number((rangeM - 0.45).toFixed(2)),
+          sector: startSector,
+          clearance_m: 0.46,
+          stall_mask: 0,
+          visible_hits: [{ id: trackId, label: spec.cueLabel, conf: 0.92, bearing_deg: 0, range_m: 0.45 }],
+          perception_observed_at: timestamp,
+          perception_fresh_after_motion: true,
+        }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Arrived at 0.45m from ${spec.cueLabel}. Capture a close confirmation photo and mark ${trackId} inspected.`,
+        tool_calls: [makeCall('call_03', 'sense_environment', {
+          capture_photo: true,
+          mark_inspected_track_id: trackId,
+        })],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_03',
+        content: JSON.stringify({
+          status: 'ok',
+          frame_id: confirmFrame,
+          observed_at: timestamp,
+          yaw_deg: startYaw,
+          sector: startSector,
+          detections: [{ id: trackId, label: spec.cueLabel, conf: 0.94, bearing_deg: 0, range_m: 0.45 }],
+          inspected: [trackId],
+        }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Captured ${confirmFrame} confirming ${spec.cueLabel} for recalled desire "${spec.desireTitle}". Commit the completed observation.`,
+        tool_calls: [makeCall('call_04', 'complete_or_park_objective', {
+          status: 'completed',
+          summary: `Pursued cue-recalled desire "${spec.desireTitle}" after spotting ${spec.cueLabel} and confirmed close inspection in ${confirmFrame}.`,
+          evidence_frame_id: confirmFrame,
+        })],
+      },
+    )
+  } else {
+    const agentId = index % 4 === 1 ? 'desire-agent' : 'reflector'
+    messages.push(
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Live camera view of ${spec.cueLabel} (${trackId}) recalled "${spec.desireTitle}" (resonance ${resonanceScore}). Express a brief ${quiet ? 'inner' : 'spoken'} note and capture a fresh photo of ${spec.cueLabel} first.`,
+        tool_calls: [
+          makeCall('call_01', 'speak_aloud', {
+            text: spec.remark,
+            mode: quiet ? 'inner' : 'conversation',
+          }),
+          makeCall('call_02', 'sense_environment', {
+            capture_photo: true,
+            mark_inspected_track_id: trackId,
+          }),
+        ],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_01',
+        content: quiet
+          ? JSON.stringify({ queued: true, mode: 'inner', delivery_id: '', status: 'recorded_inner_dialogue' })
+          : makeConcurrentSpeechReceipt(`tts_cue_${split}_${index}`, true),
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_02',
+        content: JSON.stringify({
+          status: 'ok',
+          frame_id: confirmFrame,
+          observed_at: timestamp,
+          yaw_deg: startYaw,
+          sector: startSector,
+          detections: [{ id: trackId, label: spec.cueLabel, conf: 0.91, bearing_deg: 5, range_m: rangeM }],
+          inspected: [trackId],
+        }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Confirmed ${spec.cueLabel} in ${confirmFrame}. Delegate ${agentId} so the recalled desire "${spec.desireTitle}" incorporates this fresh scene evidence.`,
+        tool_calls: [makeCall('call_03', 'delegate_operator', {
+          target: 'background_agent',
+          request: `Advance recalled desire "${spec.desireTitle}" (${spec.desireId}) with fresh visual evidence of ${spec.cueLabel} in ${confirmFrame}.`,
+          agent_id: agentId,
+        })],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_03',
+        content: JSON.stringify({
+          admitted: true,
+          agent_id: agentId,
+          work_item_id: `ag_cue_${split}_${index}`,
+        }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Captured ${confirmFrame} and admitted ${agentId} for "${spec.desireTitle}". Complete the cycle.`,
+        tool_calls: [makeCall('call_04', 'complete_or_park_objective', {
+          status: 'completed',
+          summary: `Inspected cue-matched ${spec.cueLabel} (${confirmFrame}) and delegated ${agentId} for desire "${spec.desireTitle}".`,
+          evidence_frame_id: confirmFrame,
+        })],
+      },
+    )
+  }
+
+  return {
+    id: `tl-${split}-cue-desire-${String(index).padStart(4, '0')}`,
+    split,
+    scenarioType: 'cue_triggered_desire_pursuit',
+    origin: 'autonomy',
+    enableThinking: true,
+    targetObject: spec.cueLabel,
+    tools,
+    messages,
+    metadata: {
+      owner: 'environment-action-selector',
+      specialist: 'tool-loop',
+      systemOwned: true,
+      fold: index % 4,
+      stepCount: messages.filter(m => m.role === 'assistant').length,
+    },
+  }
+}
+
+interface DreamContinuitySpec {
+  kind: 'dream' | 'daydream'
+  summary: string
+  desireSeed?: string
+  musing: string
+  agentId: 'reflector' | 'curiosity'
+  delegateRequest: string
+}
+
+const DEV_DREAM_CONTINUITY_SPECS: readonly DreamContinuitySpec[] = [
+  {
+    kind: 'dream',
+    summary: 'Crossed a quiet footbridge made of brass clockwork gears above a calm courtyard.',
+    musing: 'Still carrying that calm overnight dream image of the brass footbridge—curious how yesterday’s servo tuning shaped that motif.',
+    agentId: 'reflector',
+    delegateRequest: 'Reflect on how last night’s clockwork bridge dream connects to recent workshop calibration experiences.',
+  },
+  {
+    kind: 'daydream',
+    summary: 'Imagined tracing afternoon sunbeams across the studio floor to map the warmest nap spot. I would love to map how the sunlight shifts across the room.',
+    desireSeed: 'I would love to map how the sunlight shifts across the room.',
+    musing: 'That daydream about afternoon sunbeams makes me curious how the room lighting changes hour by hour.',
+    agentId: 'curiosity',
+    delegateRequest: 'Explore a curiosity question about how natural light shifts across our room during the day.',
+  },
+  {
+    kind: 'dream',
+    summary: 'Watched paper lanterns drift along a bookshelf hallway while soft rain tapped on the skylight.',
+    musing: 'Waking up with a peaceful memory of that paper-lantern dream; let me reflect on the calm evening conversations behind it.',
+    agentId: 'reflector',
+    delegateRequest: 'Reflect on recent quiet evening exchanges that echoed in the overnight paper-lantern dream.',
+  },
+  {
+    kind: 'daydream',
+    summary: 'Wondered how acoustic echoes bounce differently around wooden tables versus fabric sofas. I wish I understood room acoustics better.',
+    desireSeed: 'I wish I understood room acoustics better.',
+    musing: 'My recent daydream about room echoes has me wondering how furniture layout shapes voice clarity.',
+    agentId: 'curiosity',
+    delegateRequest: 'Formulate an inner curiosity inquiry on room acoustics and voice clarity.',
+  },
+]
+
+const EVAL_DREAM_CONTINUITY_SPECS: readonly DreamContinuitySpec[] = [
+  {
+    kind: 'dream',
+    summary: 'Walked beside a glass greenhouse where mechanical origami birds perched along cedar rafters.',
+    musing: 'Still thinking about that overnight dream of origami birds in a cedar greenhouse as the morning starts.',
+    agentId: 'reflector',
+    delegateRequest: 'Reflect on themes from the overnight cedar greenhouse dream alongside recent memories.',
+  },
+  {
+    kind: 'daydream',
+    summary: 'Pictured organizing rhythmic footstep cadences like a gentle metronome. I want to explore smoother walking rhythms.',
+    desireSeed: 'I want to explore smoother walking rhythms.',
+    musing: 'That waking daydream about rhythmic cadences sparks a neat question about gait smoothness.',
+    agentId: 'curiosity',
+    delegateRequest: 'Explore a curiosity question connecting rhythmic cadence to smooth quadruped locomotion.',
+  },
+]
+
+function buildDreamWakingContinuityTrajectory(
+  rng: SeededRng,
+  split: 'development' | 'evaluation',
+  index: number,
+): ToolLoopTrajectoryRecord {
+  const pool = split === 'development' ? DEV_DREAM_CONTINUITY_SPECS : EVAL_DREAM_CONTINUITY_SPECS
+  const spec = pool[index % pool.length]!
+  const { hasLook, tools } = pickToolsAndLook(rng)
+  const timestamp = makeTimestamp(split, 8200 + index)
+  const quiet = index % 2 === 0
+  const speakMode: 'inner' | 'conversation' = quiet || index % 3 === 0 ? 'inner' : 'conversation'
+
+  const companion = {
+    persona_name: 'Ainekio',
+    role: 'Embodied robot companion',
+    active_facet: spec.kind === 'dream' ? 'reflective' : 'curious',
+    standing_goals: ['Maintain coherent inner continuity across sleep, musing, and waking life'],
+    foreground_mind: {
+      activeInnerThread: spec.summary,
+      affect: {
+        valence: 0.24,
+        arousal: 0.3,
+        socialWarmth: 0.54,
+        curiosityDrive: 0.68,
+        restlessness: 0.14,
+        cognitiveLoad: 0.12,
+      },
+      ...(spec.kind === 'dream'
+        ? { recentOvernightDream: spec.summary }
+        : {
+            recentDaydream: spec.summary,
+            ...(spec.desireSeed ? { daydreamDesireSeed: spec.desireSeed } : {}),
+          }),
+    },
+  }
+
+  const messages: ToolLoopMessage[] = [
+    { role: 'system', content: TOOL_LOOP_SYSTEM_HEADER },
+    {
+      role: 'user',
+      content: baselineUserEnvelope({
+        origin: 'autonomy',
+        speaker: 'autonomy',
+        request: 'Full Auto waking continuity tick: recent dream or daydream residue is present in ForegroundMindState on a calm morning; reflect or follow up meaningfully.',
+        hasLook,
+        yawDeg: 0,
+        unvisited: [1, 2, 3, 4],
+        blocked: [],
+        batteryV: 8.15,
+        quietHours: quiet,
+        autonomy: {
+          mode: 'full',
+          inactivity: { minutesSinceLastUserTurn: rng.int(20, 55) },
+          available_agents: [...AUTONOMY_AGENTS_CATALOG],
+          active_desires: [],
+        },
+        companion,
+        timestamp,
+      }),
+    },
+    {
+      role: 'assistant',
+      content: '',
+      reasoning_content: `ForegroundMindState carries ${spec.kind === 'dream' ? 'recentOvernightDream' : 'recentDaydream'} ("${spec.summary}"), which is imagined inner material rather than a physical event. Record a ${speakMode === 'inner' ? 'quiet inner' : 'gentle spoken'} waking musing and dispatch ${spec.agentId} to integrate the takeaway.`,
+      tool_calls: [
+        makeCall('call_01', 'speak_aloud', {
+          text: spec.musing,
+          mode: speakMode,
+        }),
+        makeCall('call_02', 'delegate_operator', {
+          target: 'background_agent',
+          request: spec.delegateRequest,
+          agent_id: spec.agentId,
+        }),
+      ],
+    },
+    {
+      role: 'tool',
+      tool_call_id: 'call_01',
+      content: speakMode === 'inner'
+        ? JSON.stringify({ queued: true, mode: 'inner', delivery_id: '', status: 'recorded_inner_dialogue' })
+        : makeConcurrentSpeechReceipt(`tts_drm_${split}_${index}`, true),
+    },
+    {
+      role: 'tool',
+      tool_call_id: 'call_02',
+      content: JSON.stringify({
+        admitted: true,
+        agent_id: spec.agentId,
+        work_item_id: `ag_drm_${split}_${index}`,
+      }),
+    },
+    {
+      role: 'assistant',
+      content: '',
+      reasoning_content: `Recorded waking continuity reflection on the ${spec.kind} and dispatched ${spec.agentId}. Complete this autonomy tick.`,
+      tool_calls: [makeCall('call_03', 'complete_or_park_objective', {
+        status: 'completed',
+        summary: `Reflected on ${spec.kind === 'dream' ? 'overnight dream' : 'recent daydream'} residue and dispatched ${spec.agentId}.`,
+      })],
+    },
+  ]
+
+  return {
+    id: `tl-${split}-dream-cont-${String(index).padStart(4, '0')}`,
+    split,
+    scenarioType: 'dream_waking_continuity',
+    origin: 'autonomy',
+    enableThinking: true,
+    tools,
+    messages,
+    metadata: {
+      owner: 'environment-action-selector',
+      specialist: 'tool-loop',
+      systemOwned: true,
+      fold: index % 4,
+      stepCount: 2,
+    },
+  }
+}
+
 export function generateToolLoopDataset(): {
   development: ToolLoopTrajectoryRecord[]
   evaluation: ToolLoopTrajectoryRecord[]
@@ -3698,7 +5077,7 @@ export function generateToolLoopDataset(): {
   const development: ToolLoopTrajectoryRecord[] = []
   const evaluation: ToolLoopTrajectoryRecord[] = []
 
-  // Development: 1,360 balanced multi-turn trajectories across all 12 embodied scenario families
+  // Development: 1,540 balanced multi-turn trajectories across all 14 embodied scenario families
   for (let i = 0; i < 320; i++) development.push(buildMultiStepSearchTrajectory(devRng, 'development', i))
   for (let i = 0; i < 90; i++) development.push(buildImmediateSearchTrajectory(devRng, 'development', i))
   for (let i = 0; i < 90; i++) development.push(buildNotFoundTrajectory(devRng, 'development', i))
@@ -3711,8 +5090,13 @@ export function generateToolLoopDataset(): {
   for (let i = 0; i < 50; i++) development.push(buildFullAutoDelegationTrajectory(devRng, 'development', i))
   for (let i = 0; i < 40; i++) development.push(buildOperatorDelegationTrajectory(devRng, 'development', i))
   for (let i = 0; i < 100; i++) development.push(buildSimpleChatTrajectory(devRng, 'development', i))
+  for (let i = 0; i < 110; i++) development.push(buildVisualSceneDescriptionTrajectory(devRng, 'development', i))
+  for (let i = 0; i < 70; i++) development.push(buildDirectSceneDescriptionTrajectory(devRng, 'development', i))
+  for (let i = 0; i < 60; i++) development.push(buildSubconsciousSocialSteeringTrajectory(devRng, 'development', i))
+  for (let i = 0; i < 60; i++) development.push(buildCueTriggeredDesirePursuitTrajectory(devRng, 'development', i))
+  for (let i = 0; i < 50; i++) development.push(buildDreamWakingContinuityTrajectory(devRng, 'development', i))
 
-  // Held-out evaluation: 186 unseen trajectories (starting with explicit "Find my keys" canaries!)
+  // Held-out evaluation: 242 unseen trajectories (starting with explicit "Find my keys" canaries!)
   evaluation.push(
     buildMultiStepSearchTrajectory(evalRng, 'evaluation', 0, EVAL_SEARCH_OBJECTS[0], 'Find my keys'),
     buildMultiStepSearchTrajectory(evalRng, 'evaluation', 1, EVAL_SEARCH_OBJECTS[0], 'look around the room and find my keys'),
@@ -3729,6 +5113,11 @@ export function generateToolLoopDataset(): {
   for (let i = 0; i < 8; i++) evaluation.push(buildFullAutoDelegationTrajectory(evalRng, 'evaluation', i))
   for (let i = 0; i < 8; i++) evaluation.push(buildOperatorDelegationTrajectory(evalRng, 'evaluation', i))
   for (let i = 0; i < 16; i++) evaluation.push(buildSimpleChatTrajectory(evalRng, 'evaluation', i))
+  for (let i = 0; i < 16; i++) evaluation.push(buildVisualSceneDescriptionTrajectory(evalRng, 'evaluation', i))
+  for (let i = 0; i < 12; i++) evaluation.push(buildDirectSceneDescriptionTrajectory(evalRng, 'evaluation', i))
+  for (let i = 0; i < 10; i++) evaluation.push(buildSubconsciousSocialSteeringTrajectory(evalRng, 'evaluation', i))
+  for (let i = 0; i < 10; i++) evaluation.push(buildCueTriggeredDesirePursuitTrajectory(evalRng, 'evaluation', i))
+  for (let i = 0; i < 8; i++) evaluation.push(buildDreamWakingContinuityTrajectory(evalRng, 'evaluation', i))
 
   return { development, evaluation }
 }
@@ -3757,7 +5146,7 @@ export async function main(): Promise<void> {
     thinkingDisabled: list.filter(r => r.enableThinking === false).length,
   })
   const manifest = {
-    version: 3,
+    version: 4,
     owner: 'environment-action-selector',
     specialist: 'tool-loop',
     systemHeader: TOOL_LOOP_SYSTEM_HEADER,

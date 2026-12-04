@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { withUserContext } from '../context.js'
 import {
   initializeDesireMetrics,
   initializeScratchpadSummary,
@@ -65,14 +66,18 @@ function candidate(status: Desire['status'] = 'awaiting_approval'): Desire {
 test('user approval writes one idempotent audit entry and advances the reviewed plan', async () => {
   const entries: DesireScratchpadEntry[] = []
   const saved: Desire[] = []
-  const result = await approveDesireForExecution(candidate(), 'profile-a', {
-    now: () => '2026-09-02T00:02:00.000Z',
-    addScratchpadEntry: async (_id, entry) => {
-      entries.push(entry)
-      return { ...initializeScratchpadSummary(), entryCount: 1, lastEntryNumber: 1 }
-    },
-    saveManifest: async desire => { saved.push(structuredClone(desire)) },
-  })
+  const result = await withUserContext(
+    { userId: 'owner-1', username: 'profile-a', role: 'owner' },
+    () => approveDesireForExecution(candidate(), 'profile-a', {
+      loadDesire: async () => null,
+      now: () => '2026-09-02T00:02:00.000Z',
+      addScratchpadEntry: async (_id, entry) => {
+        entries.push(entry)
+        return { ...initializeScratchpadSummary(), entryCount: 1, lastEntryNumber: 1 }
+      },
+      saveManifest: async desire => { saved.push(structuredClone(desire)) },
+    }),
+  )
 
   assert.equal(result.status, 'approved')
   assert.equal(result.currentStage, 'executing')
@@ -84,14 +89,55 @@ test('user approval writes one idempotent audit entry and advances the reviewed 
 })
 
 test('user approval cannot bypass the reviewer state or approve a stale review', async () => {
-  await assert.rejects(
-    approveDesireForExecution(candidate('reviewing'), 'profile-a'),
-    /must first produce 'awaiting_approval'/,
+  await withUserContext(
+    { userId: 'owner-1', username: 'profile-a', role: 'owner' },
+    async () => {
+      await assert.rejects(
+        approveDesireForExecution(candidate('reviewing'), 'profile-a', { loadDesire: async () => null }),
+        /must first produce 'awaiting_approval'/,
+      )
+      const stale = candidate()
+      stale.review!.planVersion = 2
+      await assert.rejects(
+        approveDesireForExecution(stale, 'profile-a', { loadDesire: async () => null }),
+        /does not match the current plan version/,
+      )
+    },
   )
-  const stale = candidate()
-  stale.review!.planVersion = 2
+})
+
+test('user approval enforces owner RBAC and refuses to reopen archived desires', async () => {
   await assert.rejects(
-    approveDesireForExecution(stale, 'profile-a'),
-    /does not match the current plan version/,
+    approveDesireForExecution(candidate(), 'profile-a', { loadDesire: async () => null }),
+    /owner/i,
+  )
+  await withUserContext(
+    { userId: 'std-1', username: 'profile-a', role: 'standard' },
+    async () => {
+      await assert.rejects(
+        approveDesireForExecution(candidate(), 'profile-a', { loadDesire: async () => null }),
+        /owner role/i,
+      )
+    },
+  )
+  await withUserContext(
+    { userId: 'owner-1', username: 'profile-a', role: 'owner' },
+    async () => {
+      let wroteScratchpad = false
+      let wroteManifest = false
+      await assert.rejects(
+        approveDesireForExecution(candidate(), 'profile-a', {
+          loadDesire: async () => ({ ...candidate('archived'), strength: 0 }),
+          addScratchpadEntry: async () => {
+            wroteScratchpad = true
+            return initializeScratchpadSummary()
+          },
+          saveManifest: async () => { wroteManifest = true },
+        }),
+        /Cannot approve archived desire/,
+      )
+      assert.equal(wroteScratchpad, false)
+      assert.equal(wroteManifest, false)
+    },
   )
 })

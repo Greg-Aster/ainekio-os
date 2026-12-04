@@ -286,6 +286,79 @@ class TrainerContractTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exactly one"):
                 trainer.gguf_artifact(root, "q4_k_m")
 
+    def test_write_json_sets_0600_and_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "result.json"
+            trainer.write_json(target, {"ok": True})
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            link = root / "link.json"
+            link.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                trainer.write_json(link, {"ok": False})
+
+    def test_validate_config_rejects_unsafe_model_revision_optimizer_dropout_and_generation_eval(self):
+        for update in (
+            {"base_model": "--malicious-flag"},
+            {"base_model": "org/model\ninjected"},
+            {"base_model": "../escape"},
+            {"base_model_revision": "--rev"},
+            {"base_model_revision": "main\nfoo"},
+            {"lora_dropout": -0.1},
+            {"lora_dropout": 1.0},
+            {"optimizer": "shell_exec"},
+            {"per_device_eval_batch_size": 0},
+            {"save_total_limit": 0},
+            {"seed": -1},
+            {"generationEvaluation": {"cases": [], "maxNewTokens": 16, "temperature": 0.7, "topP": 0.9, "topK": 40, "repeatPenalty": 1.1}},
+            {"generationEvaluation": {"cases": [{"id": "c1", "messages": [{"role": "user", "content": "hi"}]}], "maxNewTokens": 99999, "temperature": 0.7, "topP": 0.9, "topK": 40, "repeatPenalty": 1.1}},
+        ):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                trainer.validate_config({**config(), **update})
+
+    def test_gguf_artifact_ignores_symlinks_and_export_cleans_conversion_dir_on_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            outside = root / "outside.q4_k_m.gguf"
+            outside.write_bytes(b"GGUFweights")
+            scan_dir = root / "scan"
+            scan_dir.mkdir()
+            (scan_dir / "linked.q4_k_m.gguf").symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                trainer.gguf_artifact(scan_dir, "q4_k_m")
+
+            output = root / "candidate"
+            output.mkdir()
+            model = MagicMock()
+            model.save_pretrained_gguf.side_effect = RuntimeError("quantize boom")
+            cfg = {**config(), "gguf_conversion": {"enabled": True, "quantization_type": "Q4_K_M"}}
+            with self.assertRaisesRegex(RuntimeError, "quantize boom"):
+                trainer.export_gguf(model, MagicMock(), cfg, output)
+            self.assertFalse((output / "gguf-conversion").exists())
+
+    def test_pinned_base_artifacts_fails_cleanly_when_not_cached_and_offline_propagates(self):
+        hub = MagicMock()
+        hub.try_to_load_from_cache.return_value = None
+        with patch.dict(sys.modules, {"huggingface_hub": hub}), self.assertRaisesRegex(ValueError, "local cache"):
+            trainer.pinned_base_artifacts({**config(), "base_model_revision": "deadbeef"})
+
+        base, tokenizer = MagicMock(), MagicMock()
+        fast = MagicMock()
+        fast.from_pretrained.return_value = (base, tokenizer)
+        torch = MagicMock()
+        with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), \
+                patch.dict(sys.modules, {"unsloth": MagicMock(FastModel=fast), "torch": torch}):
+            trainer.load_runtime(config())
+        self.assertTrue(fast.from_pretrained.call_args.kwargs.get("local_files_only"))
+
+    def test_dockerfile_requirements_parity_and_start_sh_syntax(self):
+        docker_dir = Path(__file__).parent
+        dockerfile = (docker_dir / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("COPY requirements.txt /workspace/requirements.txt", dockerfile)
+        self.assertIn("PasswordAuthentication no", dockerfile)
+        self.assertIn("AllowTcpForwarding no", dockerfile)
+        subprocess.run(["bash", "-n", str(docker_dir / "start.sh")], check=True)
+
 
 @unittest.skipUnless(os.environ.get("METAHUMAN_TRAINING_SMOKE_MODEL"), "Set METAHUMAN_TRAINING_SMOKE_MODEL to run the isolated GPU optimizer/reload checks")
 class TrainerGpuSmokeTest(unittest.TestCase):

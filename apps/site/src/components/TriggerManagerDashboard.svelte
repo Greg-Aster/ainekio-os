@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { openTriggerManagerSettings } from '../stores/navigation';
+  import { isOwner } from '../stores/security-policy';
   import { autonomyModeDefinition } from '../lib/client/active-operator-modes';
   import {
     reloadTriggerConfig,
@@ -17,10 +18,12 @@
   let offsetMs = 0;
   let anchoredServerTime = '';
   let busy = '';
+  let destroyed = false;
 
   $: if ($triggerManagerSnapshot?.serverTime && $triggerManagerSnapshot.serverTime !== anchoredServerTime) {
     anchoredServerTime = $triggerManagerSnapshot.serverTime;
-    offsetMs = Date.parse(anchoredServerTime) - Date.now();
+    const parsedServerTime = Date.parse(anchoredServerTime);
+    offsetMs = Number.isFinite(parsedServerTime) ? parsedServerTime - Date.now() : 0;
   }
   $: mode = autonomyModeDefinition($triggerManagerSnapshot?.autonomyMode || 'reactive');
   $: timeline = ($triggerManagerSnapshot?.triggers || []).filter(trigger => trigger.enabled && trigger.nextRun).slice(0, 12);
@@ -30,18 +33,49 @@
     ...($triggerManagerError ? [$triggerManagerError] : []),
   ];
 
+  function formatInTimeZone(timestamp: string, timeZone?: string): string {
+    const parsed = Date.parse(timestamp);
+    if (!Number.isFinite(parsed)) return '—';
+    const date = new Date(parsed);
+    if (timeZone) {
+      try {
+        return new Intl.DateTimeFormat(undefined, {
+          timeZone,
+          dateStyle: 'medium',
+          timeStyle: 'medium',
+        }).format(date);
+      } catch {
+        // Invalid IANA timezone string: fall back cleanly without crashing render.
+      }
+    }
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'medium',
+        timeStyle: 'medium',
+      }).format(date);
+    } catch {
+      return date.toISOString();
+    }
+  }
+
   function absolute(timestamp?: string): string {
     if (!timestamp || !$triggerManagerSnapshot) return '—';
-    return new Intl.DateTimeFormat(undefined, {
-      timeZone: $triggerManagerSnapshot.timezone,
-      dateStyle: 'medium',
-      timeStyle: 'medium',
-    }).format(new Date(timestamp));
+    return formatInTimeZone(timestamp, $triggerManagerSnapshot.timezone);
+  }
+
+  function serverClock(referenceNow: number): string {
+    if (!$triggerManagerSnapshot) return '—';
+    const serverMs = referenceNow + (Number.isFinite(offsetMs) ? offsetMs : 0);
+    if (!Number.isFinite(serverMs)) return '—';
+    return formatInTimeZone(new Date(serverMs).toISOString(), $triggerManagerSnapshot.timezone);
   }
 
   function countdown(timestamp?: string): string {
     if (!timestamp) return '—';
-    const remaining = Date.parse(timestamp) - (now + offsetMs);
+    const parsed = Date.parse(timestamp);
+    const current = now + (Number.isFinite(offsetMs) ? offsetMs : 0);
+    if (!Number.isFinite(parsed) || !Number.isFinite(current)) return '—';
+    const remaining = parsed - current;
     if (remaining <= 0) return 'due now';
     const seconds = Math.ceil(remaining / 1_000);
     if (seconds < 60) return `${seconds}s`;
@@ -73,18 +107,19 @@
   }
 
   async function action(name: string, fn: () => Promise<unknown>) {
-    if (busy) return;
+    if (busy || destroyed) return;
     busy = name;
     try {
       await fn();
     } catch (error) {
-      alert((error as Error).message);
+      if (!destroyed) alert((error as Error).message);
     } finally {
-      busy = '';
+      if (!destroyed) busy = '';
     }
   }
 
   function runNow(trigger: TriggerView) {
+    if (busy || destroyed) return;
     if (!confirm(`Queue one ${trigger.displayName} run through the Work Coordinator?`)) return;
     void action(`run:${trigger.id}`, () => runTriggerNow(trigger.id));
   }
@@ -93,6 +128,7 @@
     const release = useTriggerManager();
     const clock = setInterval(() => now = Date.now(), 1_000);
     return () => {
+      destroyed = true;
       release();
       clearInterval(clock);
     };
@@ -106,28 +142,34 @@
         <h2 class="text-xl font-semibold text-gray-900 dark:text-gray-100">Trigger Manager</h2>
         <p class="mt-1 text-gray-500 dark:text-gray-400">Configured clocks and event admissions feeding the single Work Coordinator.</p>
       </div>
-      <div class="flex flex-wrap gap-2">
-        <button class="rounded border px-3 py-2 text-xs dark:border-gray-700" on:click={openTriggerManagerSettings}>Settings</button>
-        <button class="rounded border px-3 py-2 text-xs dark:border-gray-700" disabled={!!busy} on:click={() => action('reload', reloadTriggerConfig)}>Reload config</button>
-        <button class="rounded border border-violet-500 px-3 py-2 text-xs text-violet-700 dark:text-violet-300" disabled={!$triggerManagerSnapshot || !!busy} on:click={() => $triggerManagerSnapshot && action('pause', () => setTriggerAdmissionPaused(!$triggerManagerSnapshot!.admissionPaused))}>
-          {$triggerManagerSnapshot?.admissionPaused ? 'Resume admissions' : 'Pause admissions'}
-        </button>
-      </div>
+      {#if $isOwner}
+        <div class="flex flex-wrap gap-2">
+          <button class="rounded border px-3 py-2 text-xs dark:border-gray-700" on:click={openTriggerManagerSettings}>Settings</button>
+          <button class="rounded border px-3 py-2 text-xs dark:border-gray-700" disabled={!!busy} on:click={() => action('reload', reloadTriggerConfig)}>Reload config</button>
+          <button class="rounded border border-violet-500 px-3 py-2 text-xs text-violet-700 dark:text-violet-300" disabled={!$triggerManagerSnapshot || !!busy} on:click={() => $triggerManagerSnapshot && action('pause', () => setTriggerAdmissionPaused(!$triggerManagerSnapshot!.admissionPaused))}>
+            {$triggerManagerSnapshot?.admissionPaused ? 'Resume admissions' : 'Pause admissions'}
+          </button>
+        </div>
+      {/if}
     </div>
 
-    {#if $triggerManagerSnapshot}
+    {#if $isOwner && $triggerManagerSnapshot}
       <div class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
         <div><div class="text-xs text-gray-500">Lifecycle</div><div class="font-semibold capitalize">{$triggerManagerSnapshot.lifecycle}</div></div>
         <div><div class="text-xs text-gray-500">Operator mode</div><div class="font-semibold">{mode.label}</div></div>
         <div><div class="text-xs text-gray-500">Admission</div><div class="font-semibold">{$triggerManagerSnapshot.admissionPaused ? 'Paused' : $triggerManagerSnapshot.admissionEnabled ? 'Enabled' : 'Suppressed'}</div></div>
-        <div><div class="text-xs text-gray-500">Server clock</div><div class="font-semibold">{absolute(new Date(now + offsetMs).toISOString())}</div></div>
+        <div><div class="text-xs text-gray-500">Server clock</div><div class="font-semibold">{serverClock(now)}</div></div>
         <div><div class="text-xs text-gray-500">Timezone</div><div class="font-semibold">{$triggerManagerSnapshot.timezone}</div></div>
         <div><div class="text-xs text-gray-500">Config</div><div class="font-semibold">r{$triggerManagerSnapshot.config.runtimeRevision ?? '—'} · {$triggerManagerSnapshot.config.scope}</div><div class="text-xs text-gray-500">{$triggerManagerConnection}</div></div>
       </div>
     {/if}
   </header>
 
-  {#if !$triggerManagerSnapshot}
+  {#if !$isOwner}
+    <div class="rounded border border-gray-200 p-6 text-sm text-gray-500 dark:border-gray-800 dark:text-gray-400">
+      Owner access is required to view Trigger Manager state.
+    </div>
+  {:else if !$triggerManagerSnapshot}
     {#if $triggerManagerError}
       <div class="py-12 text-center text-red-600 dark:text-red-300">{$triggerManagerError}</div>
     {:else}

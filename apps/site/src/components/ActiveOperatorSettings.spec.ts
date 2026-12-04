@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
+import { readJsonSafe } from '../lib/client/api-config.js';
 
 const component = fs.readFileSync(new URL('./ActiveOperatorSettings.svelte', import.meta.url), 'utf8');
 const script = ts.createSourceFile('ActiveOperatorSettings.ts', component.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1], ts.ScriptTarget.Latest, true);
@@ -20,8 +21,8 @@ const projection = ts.transpileModule(script.statements.filter(ts.isLabeledState
 }).outputText;
 
 function settings(fetch: (url: string, options: RequestInit) => Promise<Response>) {
-  const state = vm.createContext({ apiFetch: fetch, semiAssessmentMinutes: 7, intervalDraft: { value: 7 },
-    saving: false, error: '', autonomyMode: 'semi', confirm: () => true, $coordinatorError: '',
+  const state = vm.createContext({ apiFetch: fetch, readJsonSafe, semiAssessmentMinutes: 7, intervalDraft: { value: 7 },
+    saving: false, stopping: false, error: '', autonomyMode: 'semi', confirm: () => true, $coordinatorError: '',
     $coordinatorSnapshot: { activeOperator: { configuration: { autonomyMode: 'semi', semiAssessmentMinutes: 5 } } } });
   vm.runInContext(code, state);
   vm.runInContext(projection, state);
@@ -115,6 +116,51 @@ test('a successful emergency stop clears a previous error and leaves mode owners
   assert.equal(state.error, '');
   assert.equal(state.autonomyMode, 'full', 'the confirmed mode arrives through the Coordinator stream');
   assert.equal(state.saving, false);
+  assert.equal(state.stopping, false);
+});
+
+test('emergency stop is independent of saving, prevents double-click, and survives non-JSON 502 responses', async () => {
+  assert.doesNotMatch(component, /\.json\(/, 'ActiveOperatorSettings must use readJsonSafe');
+  assert.doesNotMatch(component, /\bsetInterval\b/, 'ActiveOperatorSettings must not poll');
+  assert.doesNotMatch(component, /\{@html\b|innerHTML/, 'ActiveOperatorSettings must not use HTML sinks');
+  assert.doesNotMatch(component, /\/api\/active-operator\/status|action:\s*['"](?:start|stop|reset)['"]/, 'must only call surviving active-operator endpoints');
+
+  let finishSave!: (res: Response) => void;
+  let finishStop!: (res: Response) => void;
+  const calls: Array<{ url: string; body: any }> = [];
+  const state = settings((url, options) => {
+    const body = JSON.parse(String(options.body));
+    calls.push({ url, body });
+    if (url === '/api/active-operator/config') return new Promise(resolve => { finishSave = resolve; });
+    return new Promise(resolve => { finishStop = resolve; });
+  });
+
+  // Start a slow config save (saving === true), then immediately invoke Emergency Stop.
+  const savePromise = state.saveAssessmentInterval();
+  assert.equal(state.saving, true);
+  assert.equal(state.stopping, false);
+  const stopPromise = state.emergencyStop();
+  assert.equal(state.stopping, true);
+  // Second emergencyStop click while stopping is ignored.
+  await state.emergencyStop();
+  assert.equal(calls.length, 2, 'Emergency stop must run while saving is true, without duplicating on double-click');
+  assert.deepEqual(calls[1], { url: '/api/active-operator/control', body: { action: 'emergency-stop' } });
+
+  finishStop(new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+  await stopPromise;
+  assert.equal(state.stopping, false);
+  assert.equal(state.saving, true, 'Emergency stop completion must not prematurely clear saving');
+  assert.match(state.error, /Emergency stop failed \(502\)/);
+
+  finishSave(new Response('<html>503 Service Unavailable</html>', { status: 503 }));
+  await savePromise;
+  assert.equal(state.saving, false);
+  assert.match(state.error, /Failed to save assessment interval \(503\)/);
+
+  const modeState = settings(async () => new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+  await modeState.setMode('full');
+  assert.match(modeState.error, /Failed to change autonomy mode \(502\)/);
+  assert.equal(modeState.saving, false);
 });
 
 test('cancelling the existing stop confirmation does not send a command or change local state', async () => {
@@ -229,12 +275,19 @@ test('native Svelte rendering preserves loading, saved values, reconnect status 
     stores.coordinatorConnection.set('live');
     body = render(Settings).body;
     assert.match(body, /value="8"/);
-    assert.doesNotMatch(body, /Emergency stop autonomy/);
+    assert.match(body, /Emergency stop autonomy/, 'Emergency stop must be visible in semi mode');
+    assert.doesNotMatch(body.match(/<button[^>]*class="danger-button[^"]*"[^>]*>/)![0], /\bdisabled\b/);
     stores.coordinatorConnection.set('reconnecting');
     assert.match(render(Settings).body, /reconnecting/);
     stores.coordinatorSnapshot.set({ ...frame, activeOperator: { ...frame.activeOperator!,
       configuration: { autonomyMode: 'full', semiAssessmentMinutes: 8 } } });
-    assert.match(render(Settings).body, /Emergency stop autonomy/);
+    assert.match(render(Settings).body, /Emergency stop autonomy/, 'Emergency stop must be visible in full mode');
+    stores.coordinatorSnapshot.set({ ...frame, activeOperator: { ...frame.activeOperator!,
+      configuration: { autonomyMode: 'reactive', semiAssessmentMinutes: 8 } } });
+    assert.doesNotMatch(render(Settings).body, /Emergency stop autonomy/, 'Emergency stop is hidden in reactive mode');
+    // Emergency stop button uses independent `stopping` flag, never `saving`.
+    assert.match(component, /class="danger-button mt-4"\s+disabled=\{stopping\}/);
+    assert.doesNotMatch(component, /class="danger-button[^"]*"[^>]*disabled=\{saving\}/);
     policyStore.set({ ...policy, role: 'guest' });
     assert.doesNotMatch(render(Settings).body, /Active Operator/);
   } finally {

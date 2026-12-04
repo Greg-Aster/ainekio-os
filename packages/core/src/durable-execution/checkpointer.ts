@@ -457,7 +457,7 @@ export class ExecutionCheckpointer extends SqliteSaver {
 
   private sameDocument(left: Uint8Array, right: Uint8Array): boolean {
     return canonicalJSON(this.store.decodeDocument(Buffer.from(left).toString('utf8')))
-      === canonicalJSON(this.store.decodeDocument(Buffer.from(right).toString('utf8')))
+      === canonicalJSON(this.store.decodeDocument(Buffer.from(right).toString('utf8'), [], this.documents.get(right)?.blobs))
   }
 
   private checkConfig(config: CheckpointConfig): { executionId: string; namespace: string; parentId: string | null } {
@@ -483,8 +483,6 @@ export class ExecutionCheckpointer extends SqliteSaver {
       const existing = this.store.stmt(`SELECT checkpoint, metadata, parent_checkpoint_id FROM checkpoints
         WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?`).get(executionId, namespace, checkpoint.id) as any
       if (!existing && (head?.checkpoint_id ?? null) !== parentId) throw new ExecutionConflictError('Stale checkpoint parent')
-      this.store.commitDocument(executionId, this.documents.get(serializedCheckpoint)!)
-      this.store.commitDocument(executionId, this.documents.get(serializedMetadata)!)
       if (existing) {
         if (!this.sameDocument(existing.checkpoint, serializedCheckpoint)
           || !this.sameDocument(existing.metadata, serializedMetadata)
@@ -493,6 +491,8 @@ export class ExecutionCheckpointer extends SqliteSaver {
         }
         return
       }
+      this.store.commitDocument(executionId, this.documents.get(serializedCheckpoint)!)
+      this.store.commitDocument(executionId, this.documents.get(serializedMetadata)!)
       this.store.stmt(`INSERT INTO checkpoints
         (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata)
         VALUES (?, ?, ?, ?, ?, ?, ?)`).run(executionId, namespace, checkpoint.id, parentId, type, serializedCheckpoint, serializedMetadata)
@@ -503,6 +503,7 @@ export class ExecutionCheckpointer extends SqliteSaver {
       if (transition) this.store.commitTransition(executionId, checkpoint.id, transition)
       this.store.stmt(`UPDATE executions SET checkpoint_version = checkpoint_version + 1, updated_at = ?
         WHERE execution_id = ?`).run(Date.now(), executionId)
+      this.store.settleObsoleteRecoveryDispatches(executionId)
     }).immediate()
     await this.afterCommit?.()
     // Resolved promises alone keep successive graph writes in the microtask
@@ -531,15 +532,16 @@ export class ExecutionCheckpointer extends SqliteSaver {
       const insertWrite = this.store.stmt(`INSERT INTO writes
         (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
       for (const row of rows) {
-        this.store.commitDocument(executionId, this.documents.get(row.serialized)!)
         const existing = selectExisting.get(executionId, namespace, parentId, taskId, row.index) as any
         if (existing) {
           if (existing.channel === row.channel && existing.type === row.type && this.sameDocument(existing.value, row.serialized)) continue
           // LangGraph revises diagnostic/error/interrupt slots when a task resumes.
           // Successful ordinary task output is immutable, never INSERT OR IGNORE.
           if (!(row.channel in WRITES_IDX_MAP)) throw new ExecutionConflictError('Task output conflicts with a committed result')
+          this.store.commitDocument(executionId, this.documents.get(row.serialized)!)
           updateWrite.run(row.channel, row.type, row.serialized, executionId, namespace, parentId, taskId, row.index)
         } else {
+          this.store.commitDocument(executionId, this.documents.get(row.serialized)!)
           insertWrite.run(executionId, namespace, parentId, taskId, row.index, row.channel, row.type, row.serialized)
         }
       }

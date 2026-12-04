@@ -1,7 +1,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { systemPaths } from './path-builder.js'
+import { isProfileUnlocked } from './encryption.js'
+import { acquireLock } from './locks.js'
+import { getDefaultProfilePath, resolveProfileRoot, systemPaths } from './path-builder.js'
+import { getCurrentlyActiveUser } from './sessions.js'
+import { getProfileStorageConfig, getUserByUsername } from './users.js'
 import type { QueuedTask } from './queue/types.js'
 
 export type SleepRuntimePhase = 'awake' | 'sleeping' | 'waking'
@@ -46,10 +50,38 @@ export interface SleepStageDefinition {
   handler: string
 }
 
+export interface WakeSleepSessionOptions {
+  hasActiveTasks?: boolean
+  username?: string
+}
+
 export const SLEEP_RUNTIME_FILE = process.env.MH_SLEEP_RUNTIME_FILE
   ? path.resolve(process.env.MH_SLEEP_RUNTIME_FILE)
   : path.join(systemPaths.run, 'sleep-state.json')
 const MAX_RECENT_SESSIONS = 10
+const SLEEP_RUNTIME_LOCK_NAME = 'sleep-runtime'
+const SLEEP_RUNTIME_LOCK_WAIT_MS = 2_000
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
+
+function withSleepRuntimeLock<T>(operation: () => T): T {
+  const deadline = Date.now() + SLEEP_RUNTIME_LOCK_WAIT_MS
+  while (true) {
+    try {
+      const lock = acquireLock(SLEEP_RUNTIME_LOCK_NAME, { exitOnSignal: false })
+      try {
+        return operation()
+      } finally {
+        lock.release()
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
+        Atomics.wait(SLEEP_BUFFER, 0, 0, 15)
+        continue
+      }
+      throw error
+    }
+  }
+}
 
 function defaultState(): SleepRuntimeState {
   return {
@@ -86,8 +118,13 @@ function writeSleepRuntimeState(state: SleepRuntimeState): SleepRuntimeState {
   fs.mkdirSync(path.dirname(SLEEP_RUNTIME_FILE), { recursive: true })
   const next = { ...state, updatedAt: new Date().toISOString() }
   const temporary = `${SLEEP_RUNTIME_FILE}.${process.pid}.${randomUUID()}.tmp`
-  fs.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
-  fs.renameSync(temporary, SLEEP_RUNTIME_FILE)
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+    fs.chmodSync(temporary, 0o600)
+    fs.renameSync(temporary, SLEEP_RUNTIME_FILE)
+  } finally {
+    try { fs.rmSync(temporary, { force: true }) } catch {}
+  }
   return next
 }
 
@@ -103,22 +140,24 @@ export function beginSleepSession(input: {
   reason: string
   stages: readonly SleepStageDefinition[]
 }): SleepSessionRuntime | null {
-  const state = readSleepRuntimeState()
-  if (isSleepRuntimeActive(state)) return null
-  const now = new Date().toISOString()
-  const session: SleepSessionRuntime = {
-    id: randomUUID(),
-    parentTaskId: input.parentTaskId,
-    username: input.username,
-    source: input.source,
-    ...(input.originatingCognitiveMode ? { originatingCognitiveMode: input.originatingCognitiveMode } : {}),
-    reason: input.reason,
-    state: 'running',
-    startedAt: now,
-    stages: input.stages.map(stage => ({ ...stage, state: 'pending' })),
-  }
-  writeSleepRuntimeState({ ...state, phase: 'sleeping', currentSession: session })
-  return cloneSession(session)
+  return withSleepRuntimeLock(() => {
+    const state = readSleepRuntimeState()
+    if (isSleepRuntimeActive(state)) return null
+    const now = new Date().toISOString()
+    const session: SleepSessionRuntime = {
+      id: randomUUID(),
+      parentTaskId: input.parentTaskId,
+      username: input.username,
+      source: input.source,
+      ...(input.originatingCognitiveMode ? { originatingCognitiveMode: input.originatingCognitiveMode } : {}),
+      reason: input.reason,
+      state: 'running',
+      startedAt: now,
+      stages: input.stages.map(stage => ({ ...stage, state: 'pending' })),
+    }
+    writeSleepRuntimeState({ ...state, phase: 'sleeping', currentSession: session })
+    return cloneSession(session)
+  })
 }
 
 export function updateSleepStage(
@@ -126,15 +165,17 @@ export function updateSleepStage(
   stageId: string,
   patch: Partial<Omit<SleepStageRuntime, 'id' | 'displayName' | 'handler'>>,
 ): SleepSessionRuntime | null {
-  const state = readSleepRuntimeState()
-  const session = state.currentSession
-  if (!session || session.id !== sessionId || session.state !== 'running') return null
-  const stage = session.stages.find(candidate => candidate.id === stageId)
-  if (!stage) return null
-  Object.assign(stage, patch)
-  session.currentStageId = ['queued', 'running'].includes(patch.state ?? stage.state) ? stageId : session.currentStageId
-  writeSleepRuntimeState({ ...state, currentSession: session })
-  return cloneSession(session)
+  return withSleepRuntimeLock(() => {
+    const state = readSleepRuntimeState()
+    const session = state.currentSession
+    if (state.phase !== 'sleeping' || !session || session.id !== sessionId || session.state !== 'running') return null
+    const stage = session.stages.find(candidate => candidate.id === stageId)
+    if (!stage) return null
+    Object.assign(stage, patch)
+    session.currentStageId = ['queued', 'running'].includes(patch.state ?? stage.state) ? stageId : session.currentStageId
+    writeSleepRuntimeState({ ...state, currentSession: session })
+    return cloneSession(session)
+  })
 }
 
 function finishSession(
@@ -171,27 +212,95 @@ function finishSession(
 }
 
 export function completeSleepSession(sessionId: string): SleepRuntimeState {
-  const state = readSleepRuntimeState()
-  const session = state.currentSession
-  if (!session || session.id !== sessionId) return state
-  return finishSession(state, session, 'completed')
+  return withSleepRuntimeLock(() => {
+    const state = readSleepRuntimeState()
+    const session = state.currentSession
+    if (!session || session.id !== sessionId) return state
+    return finishSession(state, session, 'completed')
+  })
 }
 
-export function wakeSleepSession(reason = 'User activity resumed'): SleepRuntimeState {
-  const state = readSleepRuntimeState()
-  const session = state.currentSession
-  if (!session) return state.phase === 'awake' ? state : writeSleepRuntimeState({ ...state, phase: 'awake' })
-  return finishSession({ ...state, phase: 'waking' }, session, 'cancelled', reason)
+export function wakeSleepSession(
+  reason = 'User activity resumed',
+  options?: WakeSleepSessionOptions,
+): SleepRuntimeState {
+  return withSleepRuntimeLock(() => {
+    const state = readSleepRuntimeState()
+    if (options?.username === 'guest') return state
+    const session = state.currentSession
+    if (!session) return state.phase === 'awake' ? state : writeSleepRuntimeState({ ...state, phase: 'awake' })
+    if (options?.hasActiveTasks) {
+      const wakingSession = cloneSession(session)
+      wakingSession.state = 'cancelled'
+      wakingSession.reason = reason
+      const now = new Date().toISOString()
+      for (const stage of wakingSession.stages) {
+        if (stage.state === 'pending') {
+          stage.state = 'skipped'
+          stage.completedAt = now
+          stage.error = reason
+        }
+      }
+      return writeSleepRuntimeState({
+        ...state,
+        phase: 'waking',
+        currentSession: wakingSession,
+      })
+    }
+    return finishSession({ ...state, phase: 'waking' }, session, 'cancelled', reason)
+  })
+}
+
+function sleepSessionUserUnavailableReason(username: string): string | null {
+  try {
+    const user = getUserByUsername(username)
+    if (!user) return null
+    const storageConfig = getProfileStorageConfig(username)
+    if (storageConfig?.encryption?.type === 'aes256') {
+      const profileRoot = storageConfig.path
+        ? resolveProfileRoot(username).root
+        : getDefaultProfilePath(username)
+      if (!isProfileUnlocked(profileRoot)) {
+        return 'Sleep workflow interrupted because the profile is locked'
+      }
+    }
+    const activeUser = getCurrentlyActiveUser()
+    if (!activeUser || activeUser.username !== username) {
+      return 'Sleep workflow interrupted because the user session is no longer authenticated'
+    }
+    return null
+  } catch {
+    return null
+  }
 }
 
 export function reconcileSleepRuntime(activeTasks: readonly QueuedTask[]): SleepRuntimeState {
-  const state = readSleepRuntimeState()
-  const session = state.currentSession
-  if (!session) return state
-  const sessionStillActive = activeTasks.some(task =>
-    task.id === session.parentTaskId || task.input?.sleepWorkflow?.sessionId === session.id,
-  )
-  return sessionStillActive
-    ? state
-    : finishSession(state, session, 'interrupted', 'Sleep workflow was interrupted before coordinator recovery')
+  return withSleepRuntimeLock(() => {
+    const state = readSleepRuntimeState()
+    const session = state.currentSession
+    if (!session) {
+      return state.phase === 'awake' ? state : writeSleepRuntimeState({ ...state, phase: 'awake' })
+    }
+    const sessionStillActive = activeTasks.some(task => {
+      if (task.state && !['queued', 'leased'].includes(task.state)) return false
+      return task.id === session.parentTaskId || task.input?.sleepWorkflow?.sessionId === session.id
+    })
+
+    if (state.phase === 'waking') {
+      return sessionStillActive
+        ? state
+        : finishSession(state, session, 'cancelled', session.reason)
+    }
+
+    if (!sessionStillActive) {
+      return finishSession(state, session, 'interrupted', 'Sleep workflow was interrupted before coordinator recovery')
+    }
+
+    const unavailableReason = sleepSessionUserUnavailableReason(session.username)
+    if (unavailableReason) {
+      return finishSession(state, session, 'interrupted', unavailableReason)
+    }
+
+    return state
+  })
 }

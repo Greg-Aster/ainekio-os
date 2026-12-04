@@ -95,10 +95,15 @@ export async function executeDesireCheckinEvaluator(
     throw new Error('Desire check-in evaluator requires one long-running desire')
   }
   const currentMilestoneIndex = desire.goalProgress?.currentMilestone || 0
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
+  const userId = (typeof context.userId === 'string' && context.userId.trim())
+    ? context.userId.trim()
+    : (typeof context.username === 'string' && context.username.trim() ? context.username.trim() : undefined)
   const response = await dependencies.callModel({
     role: (properties?.role ?? 'psychotherapist') as ModelRole,
-    userId: typeof context.userId === 'string' ? context.userId : context.username,
+    userId,
     cognitiveMode: typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+    signal,
     messages: [
       {
         role: 'system',
@@ -123,7 +128,7 @@ Use only the supplied goal state and memory references. Do not claim work was co
         }),
       },
     ],
-    options: { enableThinking: properties?.enableThinking === true, temperature: 0.3, maxTokens: 800 },
+    options: { enableThinking: properties?.enableThinking === true, temperature: 0.3 },
   })
   throwIfAborted(context)
   const evaluation = parseDesireCheckinEvaluation(response)

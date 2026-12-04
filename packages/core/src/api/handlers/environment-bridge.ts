@@ -1,14 +1,21 @@
-import { timingSafeEqual, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import { createHash, timingSafeEqual, randomUUID } from 'node:crypto';
 import {
-  badRequestResponse,
-  errorResponse,
-  notFoundResponse,
   streamResponse,
-  successResponse,
-  unauthorizedResponse,
   type UnifiedRequest,
   type UnifiedResponse,
 } from '../types.js';
+import { isLoopbackHost, parseOriginHost } from '../request-boundary.js';
+import {
+  NO_STORE_HEADERS,
+  getProfileLockReason,
+  hasPrototypePollutionKeys,
+  isLockedStorageError,
+  isPlainObject,
+  requireOwnerAgencyAccess,
+  safeStreamErrorMessage,
+  sanitizeClientErrorMessage,
+} from './agency-access.js';
 import {
   dispatchEnvironmentActions,
   dispatchEnvironmentVisualReads,
@@ -39,22 +46,42 @@ import {
   type EnvironmentBridgeSummary,
   type EnvironmentFeedback,
   type EnvironmentObservation,
-  mergeEnvironmentActionTiming,
-  environmentActionStageDurations,
   resolveBodyEventGraph,
 } from '../../environment-interface/index.js';
 import { submitRobotBridgeRecord } from '../../buffer-admission.js';
+import { isInnerMonologueSpeechAction } from '../../nodes/output/robot-buffer.node.js';
 import { audit } from '../../audit.js';
 import { getCurrentlyActiveUser } from '../../sessions.js';
 import { openExecutionStore } from '../../durable-execution/storage.js';
 import { relayExecutionOutbox } from '../../durable-execution/coordinator-outbox.js';
+import { ExecutionConflictError } from '../../durable-execution/types.js';
 import { beginTTSUserTurn, getTTSQueueState } from '../../tts/delivery-queue.js';
 import { getQueueManager } from '../../queue/index.js';
 import { getQueueSystem } from '../../queue/queue-system.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
+import { storageClient } from '../../storage-client.js';
 
 const STREAM_HEARTBEAT_MS = 15_000;
 const BRIDGE_TOKEN_ENV = 'MH_ENVIRONMENT_BRIDGE_TOKEN';
+const MAX_BRIDGE_ID_LENGTH = 512;
+const MAX_EXECUTION_PARAM_LENGTH = 256;
+const MAX_EXECUTION_FRAME_BYTES = 512 * 1024;
+const MAX_EXECUTION_FRAME_BASE64_LENGTH = Math.ceil((MAX_EXECUTION_FRAME_BYTES * 4) / 3) + 4;
+const MAX_OBSERVATION_VISUALS = 16;
+const MAX_OBSERVATION_TEXT_EVENTS = 64;
+const MAX_OBSERVATION_FEEDBACK_EVENTS = 64;
+const MAX_BODY_CONNECTIONS = 64;
+const MAX_TELEMETRY_EVENTS = 200;
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+const RASTER_DATA_URL_PATTERN = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/;
+const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const INTERNAL_ERROR_PATTERN = /\b(?:ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|EMFILE|ENOSPC|EROFS|ECONNREFUSED|SQLITE_[A-Z_]+)\b/;
+const HOST_PATH_CHECK = /(?:[A-Za-z]:\\[^\s'"]+)|(?:\/(?:home|Users|tmp|var|etc|opt|srv|root|mnt|media|private|proc|sys|dev|usr|bin|lib|run)(?:\/[^\s'",;:)\]]*)*)/;
+const OBSERVATION_VALIDATION_ERROR_PATTERN = /^(?:Locomotion measurement must be an object|Observation belongs to a different robot session|Robot result belongs to a different profile|Observation does not match the dispatched action)$/;
+const VISUAL_RESULT_VALIDATION_ERROR_PATTERN = /^(?:Camera read result does not match a Coordinator request|Camera read returned invalid image evidence)$/;
+const TELEMETRY_VALIDATION_ERROR_PATTERN = /^(?:Invalid bridge connection availability|Environment bridge telemetry requires a sessionId|Locomotion measurement must be an object|.+ must be an object|.+ requires bounded text|.+ is outside its integer range|recognition score and coordinates must be finite numbers from 0 to 1|unsupported identity estimate state|identity fields do not match its evidence state|invalid face evidence age|invalid face cosine similarity|unsupported perception contract|perception requires a receipt-based validity window of at most 30 seconds|perception lists exceed their limits|recognized object contains unsupported fields|object box requires normalized x, y, width and height|object box must have visible area within the frame|identity requires a localized person)$/;
+const DIAGNOSTIC_AUDIO_VALIDATION_ERROR_PATTERN = /^(?:Diagnostic audio requires session and utterance identifiers|Diagnostic audio must be a bounded WAV file)$/;
+const ACTION_RESULT_VALIDATION_ERROR_PATTERN = /^Robot report does not match its admitted action$/;
 const FEEDBACK_TYPES = new Set<EnvironmentFeedback['type']>([
   'outcome_unknown',
   'accepted',
@@ -72,43 +99,171 @@ const ROBOT_STATUS_KEYS = new Set([
   'output_ready', 'output_armed', 'output_fault', 'power_monitor_ready', 'status_received_at',
 ]);
 
+function bridgeSuccess(data: unknown, status = 200): UnifiedResponse {
+  return {
+    status,
+    data,
+    headers: { ...NO_STORE_HEADERS },
+  };
+}
+
+function bridgeFailure(error: string, status = 500): UnifiedResponse {
+  return {
+    status,
+    error,
+    headers: { ...NO_STORE_HEADERS },
+  };
+}
+
 function requestHeader(req: UnifiedRequest, name: string): string | undefined {
   const target = name.toLowerCase();
   return Object.entries(req.headers ?? {}).find(([key]) => key.toLowerCase() === target)?.[1];
 }
 
+function extractCookieSessionId(req: UnifiedRequest | undefined): string | undefined {
+  const cookie = req ? requestHeader(req, 'cookie') : undefined;
+  if (!cookie) return undefined;
+  for (const part of cookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    if (part.slice(0, idx).trim() === 'mh_session') {
+      return part.slice(idx + 1).trim();
+    }
+  }
+  return undefined;
+}
+
+function requireOwnerBridgeAccess(req: UnifiedRequest | undefined): UnifiedResponse | null {
+  if (!req) return requireOwnerAgencyAccess(req);
+  const hasExplicitSession = req.sessionId !== undefined || req.user?.sessionId !== undefined;
+  if (!hasExplicitSession) {
+    const cookieSessionId = extractCookieSessionId(req);
+    if (cookieSessionId !== undefined) {
+      return requireOwnerAgencyAccess({ ...req, sessionId: cookieSessionId });
+    }
+  }
+  return requireOwnerAgencyAccess(req);
+}
+
+function isLoopbackIp(raw: string): boolean {
+  const normalized = raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (LOOPBACK_IPS.has(normalized)) return true;
+  if (normalized.startsWith('127.')) {
+    const octets = normalized.split('.');
+    return octets.length === 4 && octets.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+  }
+  return false;
+}
+
+function isLoopbackBridgeRequest(req: UnifiedRequest): boolean {
+  const host = requestHeader(req, 'host');
+  if (host && !isLoopbackHost(host)) return false;
+
+  const origin = requestHeader(req, 'origin');
+  if (origin && !isLoopbackHost(parseOriginHost(origin))) return false;
+
+  if (
+    requestHeader(req, 'cf-connecting-ip')
+    || requestHeader(req, 'cf-ray')
+    || requestHeader(req, 'true-client-ip')
+    || requestHeader(req, 'forwarded')
+  ) {
+    return false;
+  }
+
+  const forwardedHost = requestHeader(req, 'x-forwarded-host');
+  if (forwardedHost && forwardedHost.split(',').some(hop => !isLoopbackHost(hop))) return false;
+
+  const forwardedFor = requestHeader(req, 'x-forwarded-for');
+  if (forwardedFor && forwardedFor.split(',').some(hop => !isLoopbackIp(hop))) return false;
+
+  const realIp = requestHeader(req, 'x-real-ip');
+  if (realIp && !isLoopbackIp(realIp)) return false;
+
+  const remoteAddress = req.metadata?.remoteAddress;
+  if (typeof remoteAddress === 'string' && remoteAddress.trim() && !isLoopbackIp(remoteAddress)) {
+    return false;
+  }
+
+  return true;
+}
+
 function bridgeAuthorizationFailure(req: UnifiedRequest): UnifiedResponse | null {
+  if (!isLoopbackBridgeRequest(req)) {
+    return bridgeFailure('Environment bridge service endpoint only accepts loopback requests', 403);
+  }
+
   const expected = process.env[BRIDGE_TOKEN_ENV]?.trim();
   if (!expected) {
-    return errorResponse(`Environment bridge is unavailable until ${BRIDGE_TOKEN_ENV} is configured`, 503);
+    return bridgeFailure(`Environment bridge is unavailable until ${BRIDGE_TOKEN_ENV} is configured`, 503);
   }
 
   const authorization = requestHeader(req, 'authorization');
   const supplied = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
-  const expectedBytes = Buffer.from(expected);
-  const suppliedBytes = Buffer.from(supplied);
-  if (expectedBytes.length !== suppliedBytes.length || !timingSafeEqual(expectedBytes, suppliedBytes)) {
-    return unauthorizedResponse('Valid environment bridge service token required');
+  const expectedDigest = createHash('sha256').update(expected, 'utf8').digest();
+  const suppliedDigest = createHash('sha256').update(supplied, 'utf8').digest();
+  if (!timingSafeEqual(expectedDigest, suppliedDigest)) {
+    return bridgeFailure('Valid environment bridge service token required', 401);
   }
   return null;
 }
 
-function bodyRecord(req: UnifiedRequest): Record<string, unknown> {
-  return req.body && typeof req.body === 'object' ? req.body as Record<string, unknown> : {};
+function isValidId(value: string, maxLength: number): boolean {
+  return value.length > 0 && value.length <= maxLength && !CONTROL_CHAR_PATTERN.test(value);
+}
+
+function parseBridgeJsonBody(
+  req: UnifiedRequest,
+  options: { allowUndefined?: boolean; label?: string } = {},
+): { ok: true; value: Record<string, unknown> } | { ok: false; response: UnifiedResponse } {
+  const label = options.label ?? 'Request body';
+  if (req.body === undefined && options.allowUndefined) {
+    return { ok: true, value: {} };
+  }
+  if (!isPlainObject(req.body)) {
+    return { ok: false, response: bridgeFailure(`${label} must be a plain JSON object`, 400) };
+  }
+  if (hasPrototypePollutionKeys(req.body)) {
+    return { ok: false, response: bridgeFailure(`${label} contains forbidden property names`, 400) };
+  }
+  return { ok: true, value: req.body };
+}
+
+function isInternalError(error: Error): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (typeof code === 'string' && code.length > 0) return true;
+  if (INTERNAL_ERROR_PATTERN.test(error.message)) return true;
+  if (HOST_PATH_CHECK.test(error.message)) return true;
+  return false;
+}
+
+function mapBridgeHandlerError(
+  error: unknown,
+  fallbackMessage: string,
+  logPrefix: string,
+  validationPattern?: RegExp,
+): UnifiedResponse {
+  if (isLockedStorageError(error)) {
+    return bridgeFailure('Profile is locked. Please unlock with your encryption password.', 423);
+  }
+  if (error instanceof Error && !isInternalError(error) && validationPattern?.test(error.message)) {
+    return bridgeFailure(sanitizeClientErrorMessage(error.message, fallbackMessage), 400);
+  }
+  console.error(`${logPrefix} Error:`, error);
+  return bridgeFailure(fallbackMessage, 500);
 }
 
 function isObservation(value: Record<string, unknown>): boolean {
   return (
-    typeof value.environmentId === 'string' &&
-    typeof value.adapter === 'string' &&
-    typeof value.sessionId === 'string' &&
-    typeof value.timestamp === 'string' &&
-    Boolean(value.capabilities) &&
-    typeof value.capabilities === 'object'
+    typeof value.environmentId === 'string' && value.environmentId.trim().length > 0
+    && typeof value.adapter === 'string' && value.adapter.trim().length > 0
+    && typeof value.sessionId === 'string' && isValidId(value.sessionId.trim(), MAX_BRIDGE_ID_LENGTH)
+    && typeof value.timestamp === 'string' && value.timestamp.trim().length > 0
+    && isPlainObject(value.capabilities)
   );
 }
 
-export function isBodyTriggerObservation(observation: EnvironmentObservation): boolean {
+function isBodyTriggerObservation(observation: EnvironmentObservation): boolean {
   const event = observation.state?.bodyEvent as Record<string, unknown> | undefined;
   return observation.metadata?.perceptionEvent === 'body_event'
     && event?.name === 'body_event' && typeof event.event_id === 'string' && event.event_id.trim().length > 0
@@ -237,6 +392,9 @@ function buildFeedback(value: Record<string, unknown>): EnvironmentFeedback | nu
   ) {
     return null;
   }
+  if (value.data !== undefined && !isPlainObject(value.data)) {
+    return null;
+  }
 
   return {
     id: typeof value.id === 'string' ? value.id : `env-feedback-${randomUUID()}`,
@@ -244,7 +402,7 @@ function buildFeedback(value: Record<string, unknown>): EnvironmentFeedback | nu
     type: value.type as EnvironmentFeedback['type'],
     message: value.message,
     actionId: typeof value.actionId === 'string' ? value.actionId : undefined,
-    data: value.data && typeof value.data === 'object' ? value.data as Record<string, unknown> : undefined,
+    data: isPlainObject(value.data) ? value.data : undefined,
   };
 }
 
@@ -264,22 +422,32 @@ export function environmentBridgeSessionOptions(summary: EnvironmentBridgeSummar
 }
 
 export async function handleEnvironmentBridgeStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const summary = summarizeEnvironmentBridgeState();
-  if (req.query?.view === 'expression-options') {
-    const observation = getLatestEnvironmentObservation();
-    return successResponse({ sessionId: observation?.sessionId,
-      expressionLibrary: observation?.capabilities.expressionLibrary ?? [] });
+  const accessFailure = requireOwnerBridgeAccess(req);
+  if (accessFailure) return accessFailure;
+
+  const view = req.query?.view;
+  if (view !== 'session-options' && view !== 'expression-options') {
+    return bridgeFailure("Environment bridge status requires view='session-options' or view='expression-options'", 400);
   }
-  return successResponse(
-    req.query?.view === 'session-options'
-      ? environmentBridgeSessionOptions(summary)
-      : summary,
-  );
+
+  try {
+    if (view === 'expression-options') {
+      const observation = getLatestEnvironmentObservation();
+      return bridgeSuccess({
+        sessionId: observation?.sessionId,
+        expressionLibrary: observation?.capabilities.expressionLibrary ?? [],
+      });
+    }
+    const summary = summarizeEnvironmentBridgeState();
+    return bridgeSuccess(environmentBridgeSessionOptions(summary));
+  } catch (error) {
+    return mapBridgeHandlerError(error, 'Unable to read environment bridge status', '[environment-bridge:status]');
+  }
 }
 
-export type EnvironmentObservationUserResolver = () => string | null;
+type EnvironmentObservationUserResolver = () => string | null;
 
-export function resolveEnvironmentObservationUser(): string | null {
+function resolveEnvironmentObservationUser(): string | null {
   const activeUser = getCurrentlyActiveUser();
   return activeUser?.role === 'owner' ? activeUser.username : null;
 }
@@ -288,40 +456,73 @@ export function resolveEnvironmentObservationUser(): string | null {
 export async function handleEnvironmentBridgeBehaviorSettings(req: UnifiedRequest): Promise<UnifiedResponse> {
   const authorizationFailure = bridgeAuthorizationFailure(req);
   if (authorizationFailure) return authorizationFailure;
+  const parsedBody = parseBridgeJsonBody(req, { allowUndefined: true, label: 'Behavior settings payload' });
+  if (!parsedBody.ok) return parsedBody.response;
   const username = resolveEnvironmentObservationUser();
-  if (!username) return errorResponse('Sign in to MetaHuman as the owner to control robot behavior', 409);
-  const { enabled } = bodyRecord(req);
-  if (enabled !== undefined && typeof enabled !== 'boolean') return badRequestResponse('enabled must be boolean');
-  const system = getQueueSystem();
-  const store = openExecutionStore(username);
+  if (!username) return bridgeFailure('Sign in to MetaHuman as the owner to control robot behavior', 409);
+  const lockReason = getProfileLockReason(username);
+  if (lockReason) return bridgeFailure(lockReason, 423);
+  const { enabled } = parsedBody.value;
+  if (enabled !== undefined && typeof enabled !== 'boolean') return bridgeFailure('enabled must be boolean', 400);
+  let store: ReturnType<typeof openExecutionStore> | undefined;
   try {
+    const system = getQueueSystem();
+    store = openExecutionStore(username);
     const executions = store.active(username).filter(record => {
       if (!['running', 'waiting'].includes(record.status)) return false;
-      if (store.task(record.executionId)) return true;
-      const entry = store.entry(record.executionId);
+      if (store!.task(record.executionId)) return true;
+      const entry = store!.entryOrNull(record.executionId);
       return entry?.graph?.cognitiveMode === 'environment' || entry?.context?.cognitiveMode === 'environment';
     });
     if (enabled === false) {
       // Stop admission first. Cancellation receipts still flow through the disabled bridge.
       setEnvironmentBridgeEnabled(false);
-      for (const record of executions) system.cancelExecution(username, record.executionId, 'Robot control switched off in Body Control');
+      let cancelledExecutionCount = 0;
+      for (const record of executions) {
+        system.cancelExecution(username, record.executionId, 'Robot control switched off in Body Control');
+        cancelledExecutionCount += 1;
+      }
+      let cancelledCommandCount = 0;
       for (const task of system.getAllTasks()) {
         if (task.username === username && task.type === 'environment_command') {
           system.cancelTask(task.id, 'Robot control switched off in Body Control');
+          cancelledCommandCount += 1;
         }
       }
+      audit({
+        level: 'info',
+        category: 'action',
+        event: 'environment_bridge_behavior_settings_updated',
+        actor: username,
+        details: { enabled: false, cancelledExecutionCount, cancelledCommandCount },
+      });
     } else if (enabled === true) {
       setEnvironmentBridgeEnabled(true);
+      audit({
+        level: 'info',
+        category: 'action',
+        event: 'environment_bridge_behavior_settings_updated',
+        actor: username,
+        details: { enabled: true, cancelledExecutionCount: 0, cancelledCommandCount: 0 },
+      });
     }
-    return successResponse({ enabled: readEnvironmentBridgeState().enabled, username,
-      executions: executions.map(record => ({ executionId: record.executionId,
-        status: store.get(record.executionId).status, objective: store.task(record.executionId)?.objective ?? record.definition.graphId })),
-      unresolvedActions: system.getAllTasks().filter(task => task.username === username && task.type === 'environment_command')
+    return bridgeSuccess({
+      enabled: readEnvironmentBridgeState().enabled,
+      username,
+      executions: executions.map(record => ({
+        executionId: record.executionId,
+        status: store!.get(record.executionId).status,
+        objective: store!.task(record.executionId)?.objective ?? record.definition.graphId,
+      })),
+      unresolvedActions: system.getAllTasks()
+        .filter(task => task.username === username && task.type === 'environment_command')
         .map(task => ({ id: task.id, state: task.state, cancellationRequested: Boolean(task.cancellationRequestedAt) })),
     });
   } catch (error) {
-    return errorResponse(`Unable to change robot control: ${(error as Error).message}`, 500);
-  } finally { store.close(); }
+    return mapBridgeHandlerError(error, 'Unable to update robot control settings', '[environment-bridge:behavior-settings]');
+  } finally {
+    store?.close();
+  }
 }
 
 export async function handleEnvironmentBridgeObservation(
@@ -331,9 +532,20 @@ export async function handleEnvironmentBridgeObservation(
   const authorizationFailure = bridgeAuthorizationFailure(req);
   if (authorizationFailure) return authorizationFailure;
 
-  const body = bodyRecord(req);
+  const parsedBody = parseBridgeJsonBody(req, { label: 'Environment observation payload' });
+  if (!parsedBody.ok) return parsedBody.response;
+  const body = parsedBody.value;
   if (!isObservation(body)) {
-    return badRequestResponse('Invalid environment observation payload');
+    return bridgeFailure('Invalid environment observation payload', 400);
+  }
+  if (body.visuals !== undefined && (!Array.isArray(body.visuals) || body.visuals.length > MAX_OBSERVATION_VISUALS)) {
+    return bridgeFailure('Invalid environment observation visuals payload', 400);
+  }
+  if (body.text !== undefined && (!Array.isArray(body.text) || body.text.length > MAX_OBSERVATION_TEXT_EVENTS)) {
+    return bridgeFailure('Invalid environment observation text payload', 400);
+  }
+  if (body.feedback !== undefined && (!Array.isArray(body.feedback) || body.feedback.length > MAX_OBSERVATION_FEEDBACK_EVENTS)) {
+    return bridgeFailure('Invalid environment observation feedback payload', 400);
   }
 
   try {
@@ -376,7 +588,7 @@ export async function handleEnvironmentBridgeObservation(
           actor: username || 'system',
         });
       }
-      return successResponse({
+      return bridgeSuccess({
         success: true,
         bridge,
         graphQueued: false,
@@ -392,7 +604,7 @@ export async function handleEnvironmentBridgeObservation(
           await recordEnvironmentLocomotionMeasurement(observation.sessionId,
             observation.state.locomotionMeasurement, undefined, username);
         }
-        return successResponse({ success: true, bridge, graphQueued: true, workId: existingWorkId });
+        return bridgeSuccess({ success: true, bridge, graphQueued: true, workId: existingWorkId });
       }
       const existingExecutionId = findAdmittedBodyEventExecutionId(username, observation.sessionId, bodyIdentity);
       if (existingExecutionId) {
@@ -401,7 +613,7 @@ export async function handleEnvironmentBridgeObservation(
           await recordEnvironmentLocomotionMeasurement(observation.sessionId,
             observation.state.locomotionMeasurement, undefined, username);
         }
-        return successResponse({
+        return bridgeSuccess({
           success: true,
           bridge,
           graphQueued: false,
@@ -424,49 +636,103 @@ export async function handleEnvironmentBridgeObservation(
       const store = openExecutionStore(username);
       try { await relayExecutionOutbox(store, published.executionId); } finally { store.close(); }
     }
-    return successResponse({ success: true, bridge: published.summary, graphQueued: true, workId: published.workId });
+    return bridgeSuccess({ success: true, bridge: published.summary, graphQueued: true, workId: published.workId });
   } catch (error) {
-    return errorResponse((error as Error).message);
+    if (error instanceof ExecutionConflictError && !isInternalError(error)) {
+      return bridgeFailure(
+        sanitizeClientErrorMessage(error.message, 'Unable to process environment observation'),
+        500,
+      );
+    }
+    return mapBridgeHandlerError(
+      error,
+      'Unable to process environment observation',
+      '[environment-bridge:observation]',
+      OBSERVATION_VALIDATION_ERROR_PATTERN,
+    );
   }
 }
 
 export async function handleEnvironmentBridgeVisualResult(req: UnifiedRequest): Promise<UnifiedResponse> {
   const authorizationFailure = bridgeAuthorizationFailure(req);
   if (authorizationFailure) return authorizationFailure;
+  const parsedBody = parseBridgeJsonBody(req, { label: 'Visual read result payload' });
+  if (!parsedBody.ok) return parsedBody.response;
   try {
-    recordEnvironmentVisualReadResult(bodyRecord(req));
-    return successResponse({ success: true });
+    recordEnvironmentVisualReadResult(parsedBody.value);
+    return bridgeSuccess({ success: true });
   } catch (error) {
-    return badRequestResponse((error as Error).message);
+    return mapBridgeHandlerError(
+      error,
+      'Unable to record visual read result',
+      '[environment-bridge:visual-result]',
+      VISUAL_RESULT_VALIDATION_ERROR_PATTERN,
+    );
   }
 }
 
 export async function handleEnvironmentBridgeTelemetry(req: UnifiedRequest): Promise<UnifiedResponse> {
   const authorizationFailure = bridgeAuthorizationFailure(req);
   if (authorizationFailure) return authorizationFailure;
-  const body = bodyRecord(req);
+  const parsedBody = parseBridgeJsonBody(req, { label: 'Environment bridge telemetry payload' });
+  if (!parsedBody.ok) return parsedBody.response;
+  const body = parsedBody.value;
   if (body.connections !== undefined) {
-    try { return successResponse({ success: true, diagnostics: recordEnvironmentBodyConnections(body.connections) }); }
-    catch (error) { return badRequestResponse((error as Error).message); }
+    if (!Array.isArray(body.connections) || body.connections.length > MAX_BODY_CONNECTIONS) {
+      return bridgeFailure('Invalid bridge connection availability', 400);
+    }
+    try { return bridgeSuccess({ success: true, diagnostics: recordEnvironmentBodyConnections(body.connections) }); }
+    catch (error) {
+      return mapBridgeHandlerError(
+        error,
+        'Unable to record bridge connections',
+        '[environment-bridge:telemetry]',
+        TELEMETRY_VALIDATION_ERROR_PATTERN,
+      );
+    }
   }
-  if (typeof body.sessionId !== 'string' || !body.sessionId.trim()) {
-    return badRequestResponse('Environment bridge telemetry requires a sessionId');
+  if (typeof body.sessionId !== 'string' || !isValidId(body.sessionId.trim(), MAX_BRIDGE_ID_LENGTH)) {
+    return bridgeFailure('Environment bridge telemetry requires a valid sessionId', 400);
   }
-  const robotStatus = body.robotStatus && typeof body.robotStatus === 'object'
+  if (body.robotStatus !== undefined && !isPlainObject(body.robotStatus)) {
+    return bridgeFailure('robotStatus must be a plain object', 400);
+  }
+  if (body.freestyleMovement !== undefined && !isPlainObject(body.freestyleMovement)) {
+    return bridgeFailure('freestyleMovement must be a plain object', 400);
+  }
+  if (body.movementPlan !== undefined && !isPlainObject(body.movementPlan)) {
+    return bridgeFailure('movementPlan must be a plain object', 400);
+  }
+  if (body.recognitionProcessing !== undefined && !isPlainObject(body.recognitionProcessing)) {
+    return bridgeFailure('recognitionProcessing must be a plain object', 400);
+  }
+  if (body.events !== undefined && (!Array.isArray(body.events) || body.events.length > MAX_TELEMETRY_EVENTS)) {
+    return bridgeFailure('Telemetry events payload is invalid', 400);
+  }
+  const robotStatus = isPlainObject(body.robotStatus)
     ? Object.fromEntries(
-        Object.entries(body.robotStatus as Record<string, unknown>)
+        Object.entries(body.robotStatus)
           .filter(([key]) => ROBOT_STATUS_KEYS.has(key)),
       )
     : undefined;
   try {
     if (body.displayLifecycle !== undefined) {
-      const update = body.displayLifecycle as { utteranceId?: string; stage?: string };
-      if (typeof update?.utteranceId !== 'string' || !update.utteranceId
-        || !['processing', 'ignored', 'failed'].includes(update.stage ?? '')) {
-        return badRequestResponse('Display lifecycle requires an utterance identity and stage');
+      if (!isPlainObject(body.displayLifecycle)) {
+        return bridgeFailure('Display lifecycle payload must be a plain object', 400);
+      }
+      const update = body.displayLifecycle as { utteranceId?: unknown; stage?: unknown };
+      if (
+        typeof update.utteranceId !== 'string'
+        || !isValidId(update.utteranceId.trim(), MAX_BRIDGE_ID_LENGTH)
+        || typeof update.stage !== 'string'
+        || !['processing', 'ignored', 'failed'].includes(update.stage)
+      ) {
+        return bridgeFailure('Display lifecycle requires an utterance identity and stage', 400);
       }
       const username = resolveEnvironmentObservationUser();
-      if (!username) return badRequestResponse('Display lifecycle requires an active owner');
+      if (!username) return bridgeFailure('Display lifecycle requires an active owner', 409);
+      const lockReason = getProfileLockReason(username);
+      if (lockReason) return bridgeFailure(lockReason, 423);
       const { displayFeedbackToken, submitDisplayFeedback } = await import('../../environment-interface/display-feedback.js');
       const token = displayFeedbackToken(`${body.sessionId}:${update.utteranceId}`);
       const work = await submitDisplayFeedback(username, {
@@ -475,7 +741,7 @@ export async function handleEnvironmentBridgeTelemetry(req: UnifiedRequest): Pro
         stage: update.stage === 'failed' ? 'error' : 'processing',
         ...(update.stage === 'failed' ? { ifToken: token } : {}),
       }, `${token}:${update.stage}`);
-      return successResponse({ success: true, workId: work.id });
+      return bridgeSuccess({ success: true, workId: work.id });
     }
     const locomotionAccepted = body.locomotionMeasurement !== undefined
       ? await recordEnvironmentLocomotionMeasurement(body.sessionId, body.locomotionMeasurement,
@@ -484,7 +750,7 @@ export async function handleEnvironmentBridgeTelemetry(req: UnifiedRequest): Pro
     if (body.perception !== undefined) {
       const perceptionAccepted = await recordEnvironmentPerception(body.sessionId, body.perception,
         undefined, resolveEnvironmentObservationUser());
-      if (perceptionAccepted && body.recognitionProcessing && typeof body.recognitionProcessing === 'object') {
+      if (perceptionAccepted && isPlainObject(body.recognitionProcessing)) {
         const perception = body.perception as { observedAt: string; robotId: string; epoch: number; gatewayInstance: string };
         const processing = Object.fromEntries(Object.entries(body.recognitionProcessing).filter(([key, value]) =>
           ['receivedFrames', 'processedFrames', 'freshResults', 'droppedFrames', 'staleFrames', 'errors',
@@ -493,10 +759,10 @@ export async function handleEnvironmentBridgeTelemetry(req: UnifiedRequest): Pro
         recordEnvironmentBridgeTelemetry({ sessionId: body.sessionId, recognition: { reportedAt: typeof body.recognitionReportedAt === 'string' ? body.recognitionReportedAt : new Date().toISOString(), observedAt: perception.observedAt, robotId: perception.robotId, epoch: perception.epoch, gatewayInstance: perception.gatewayInstance,
           processing: processing as Record<string, number | null> } });
       }
-      return successResponse({ success: true, perceptionAccepted,
+      return bridgeSuccess({ success: true, perceptionAccepted,
         ...(locomotionAccepted !== undefined ? { locomotionAccepted } : {}) });
     }
-    if (locomotionAccepted !== undefined) return successResponse({ success: true, locomotionAccepted });
+    if (locomotionAccepted !== undefined) return bridgeSuccess({ success: true, locomotionAccepted });
     const diagnostics = recordEnvironmentBridgeTelemetry({
       sessionId: body.sessionId,
       timestamp: typeof body.timestamp === 'string' ? body.timestamp : undefined,
@@ -519,14 +785,14 @@ export async function handleEnvironmentBridgeTelemetry(req: UnifiedRequest): Pro
         : undefined,
       transcript: typeof body.transcript === 'string' ? body.transcript : undefined,
       robotStatus,
-      freestyleMovement: body.freestyleMovement && typeof body.freestyleMovement === 'object'
+      freestyleMovement: isPlainObject(body.freestyleMovement)
         ? body.freestyleMovement as {
             supported: boolean;
             enabled: boolean;
             available: boolean;
           }
         : undefined,
-      movementPlan: body.movementPlan && typeof body.movementPlan === 'object'
+      movementPlan: isPlainObject(body.movementPlan)
         ? body.movementPlan as {
             actionId?: string;
             sequence?: number;
@@ -545,9 +811,14 @@ export async function handleEnvironmentBridgeTelemetry(req: UnifiedRequest): Pro
     if (robotStatus) {
       recordEnvironmentRobotStatus(body.sessionId, robotStatus);
     }
-    return successResponse({ success: true, diagnostics });
+    return bridgeSuccess({ success: true, diagnostics });
   } catch (error) {
-    return badRequestResponse((error as Error).message);
+    return mapBridgeHandlerError(
+      error,
+      'Unable to process environment bridge telemetry',
+      '[environment-bridge:telemetry]',
+      TELEMETRY_VALIDATION_ERROR_PATTERN,
+    );
   }
 }
 
@@ -556,8 +827,12 @@ export async function handleEnvironmentBridgeDiagnosticAudio(req: UnifiedRequest
   if (authorizationFailure) return authorizationFailure;
   const sessionId = requestHeader(req, 'x-environment-session-id')?.trim() ?? '';
   const utteranceId = requestHeader(req, 'x-environment-utterance-id')?.trim() ?? '';
-  if (!req.rawBody || !sessionId || !utteranceId) {
-    return badRequestResponse('Diagnostic audio requires a WAV body, sessionId, and utteranceId');
+  if (
+    !req.rawBody
+    || !isValidId(sessionId, MAX_BRIDGE_ID_LENGTH)
+    || !isValidId(utteranceId, MAX_BRIDGE_ID_LENGTH)
+  ) {
+    return bridgeFailure('Diagnostic audio requires a WAV body, sessionId, and utteranceId', 400);
   }
   try {
     const durationHeader = requestHeader(req, 'x-environment-duration-ms');
@@ -569,20 +844,28 @@ export async function handleEnvironmentBridgeDiagnosticAudio(req: UnifiedRequest
       wakeTriggered: requestHeader(req, 'x-environment-wake-triggered') === 'true',
       truncated: requestHeader(req, 'x-environment-truncated') === 'true',
     });
-    return successResponse({ success: true });
+    return bridgeSuccess({ success: true });
   } catch (error) {
-    return badRequestResponse((error as Error).message);
+    return mapBridgeHandlerError(
+      error,
+      'Unable to store diagnostic audio',
+      '[environment-bridge:diagnostic-audio]',
+      DIAGNOSTIC_AUDIO_VALIDATION_ERROR_PATTERN,
+    );
   }
 }
 
 export async function handleEnvironmentBridgeDiagnosticMedia(req: UnifiedRequest): Promise<UnifiedResponse> {
+  const accessFailure = requireOwnerBridgeAccess(req);
+  if (accessFailure) return accessFailure;
+
   const sessionId = req.query?.sessionId?.trim() ?? '';
   const kind = req.query?.kind;
-  if (!sessionId || (kind !== 'image' && kind !== 'audio')) {
-    return badRequestResponse('Diagnostic media requires sessionId and image or audio kind');
+  if (!isValidId(sessionId, MAX_BRIDGE_ID_LENGTH) || (kind !== 'image' && kind !== 'audio')) {
+    return bridgeFailure('Diagnostic media requires sessionId and image or audio kind', 400);
   }
   const item = getEnvironmentBridgeDiagnosticMedia(sessionId, kind);
-  if (!item) return notFoundResponse('No diagnostic media is available for that session');
+  if (!item) return bridgeFailure('No diagnostic media is available for that session', 404);
   return {
     status: 200,
     binary: item.data,
@@ -595,32 +878,99 @@ export async function handleEnvironmentBridgeDiagnosticMedia(req: UnifiedRequest
   };
 }
 
+export async function handleGetExecutionFrame(req: UnifiedRequest): Promise<UnifiedResponse> {
+  const accessFailure = requireOwnerBridgeAccess(req);
+  if (accessFailure) return accessFailure;
+
+  const username = req.user.username.trim();
+  const executionId = typeof req.params?.executionId === 'string' ? req.params.executionId.trim() : '';
+  const frameId = typeof req.params?.frameId === 'string' ? req.params.frameId.trim() : '';
+  if (!isValidId(executionId, MAX_EXECUTION_PARAM_LENGTH) || !isValidId(frameId, MAX_EXECUTION_PARAM_LENGTH)) {
+    return bridgeFailure('Execution frame requires valid executionId and frameId', 400);
+  }
+
+  const resolved = storageClient.resolvePath({
+    username,
+    category: 'state',
+    subcategory: 'sessions',
+    relativePath: 'executions.sqlite',
+  });
+  if (!resolved.success || !resolved.path) {
+    if (resolved.error && isLockedStorageError(new Error(resolved.error))) {
+      return bridgeFailure('Profile is locked. Please unlock with your encryption password.', 423);
+    }
+    return bridgeFailure('Execution not found', 404);
+  }
+  if (resolved.usingFallback || !fs.existsSync(resolved.path)) {
+    return bridgeFailure('Execution not found', 404);
+  }
+
+  let store: ReturnType<typeof openExecutionStore> | undefined;
+  try {
+    store = openExecutionStore(username);
+    const record = store.find(executionId);
+    if (!record || record.username !== username) {
+      return bridgeFailure('Execution not found', 404);
+    }
+    const frame = store.frame(executionId, frameId);
+    if (!frame?.dataUrl) {
+      return bridgeFailure('Frame not found', 404);
+    }
+    const match = RASTER_DATA_URL_PATTERN.exec(frame.dataUrl);
+    if (!match || match[2]!.length > MAX_EXECUTION_FRAME_BASE64_LENGTH) {
+      return bridgeFailure('Stored frame has unsupported encoding', 404);
+    }
+    const contentType = match[1]!;
+    const data = Buffer.from(match[2]!, 'base64');
+    if (data.length === 0 || data.length > MAX_EXECUTION_FRAME_BYTES) {
+      return bridgeFailure('Stored frame has unsupported encoding', 404);
+    }
+    return {
+      status: 200,
+      binary: data,
+      contentType,
+      headers: {
+        'Content-Length': String(data.length),
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    };
+  } catch (error) {
+    return mapBridgeHandlerError(error, 'Unable to load execution frame', '[environment-bridge:execution-frame]');
+  } finally {
+    store?.close();
+  }
+}
+
 export async function handleEnvironmentBridgeStream(req: UnifiedRequest): Promise<UnifiedResponse> {
   const authorizationFailure = bridgeAuthorizationFailure(req);
   if (authorizationFailure) return authorizationFailure;
 
-  const sessionId = req.query?.sessionId;
-  if (!sessionId) {
-    return badRequestResponse('Missing sessionId');
+  const sessionId = typeof req.query?.sessionId === 'string' ? req.query.sessionId.trim() : '';
+  if (!isValidId(sessionId, MAX_BRIDGE_ID_LENGTH)) {
+    return bridgeFailure('Missing or invalid sessionId', 400);
   }
 
-  const limit = req.query?.limit ? Math.max(1, Math.min(50, Number(req.query.limit))) : 10;
+  const rawLimit = req.query?.limit ? Number(req.query.limit) : 10;
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 10;
   const response = streamResponse(streamEnvironmentActions(
     sessionId,
-    Number.isFinite(limit) ? limit : 10,
+    limit,
     req.signal,
+    () => bridgeAuthorizationFailure(req),
   ));
 
   return {
     ...response,
     headers: {
       ...response.headers,
+      'Cache-Control': 'no-store',
       'X-Accel-Buffering': 'no',
     },
   };
 }
 
-export type RobotBridgeRecordAdmitter = (
+type RobotBridgeRecordAdmitter = (
   username: string,
   record: Record<string, unknown>,
 ) => Promise<boolean>;
@@ -632,23 +982,51 @@ export async function handleEnvironmentBridgeActionResult(
   const authorizationFailure = bridgeAuthorizationFailure(req);
   if (authorizationFailure) return authorizationFailure;
 
-  const feedback = buildFeedback(bodyRecord(req));
+  const parsedBody = parseBridgeJsonBody(req, { label: 'Action result payload' });
+  if (!parsedBody.ok) return parsedBody.response;
+  const feedback = buildFeedback(parsedBody.value);
   if (!feedback) {
-    return badRequestResponse('Invalid action result payload');
+    return bridgeFailure('Invalid action result payload', 400);
   }
 
-  const result = await recordEnvironmentActionResult(feedback);
-  if (!result) {
-    return successResponse({ success: true, action: undefined, admitted: false, robotBufferPersisted: false });
-  }
-  if (feedback.type === 'accepted') {
-    const admitted = result.admitted === true;
-    return successResponse({ success: true, action: admitted ? result.action : undefined,
-      admitted, receiptRecorded: true, robotBufferPersisted: false });
-  }
-  if (result.action.executionId) {
-    const store = openExecutionStore(result.username);
-    try { await relayExecutionOutbox(store, result.action.executionId); } finally { store.close(); }
+  let result: Awaited<ReturnType<typeof recordEnvironmentActionResult>>;
+  try {
+    result = await recordEnvironmentActionResult(feedback);
+    if (!result) {
+      return bridgeSuccess({ success: true, action: undefined, admitted: false, robotBufferPersisted: false });
+    }
+    if (feedback.type === 'accepted') {
+      const admitted = result.admitted === true;
+      return bridgeSuccess({
+        success: true,
+        action: admitted ? result.action : undefined,
+        admitted,
+        receiptRecorded: true,
+        robotBufferPersisted: false,
+      });
+    }
+    if (result.action.executionId) {
+      const store = openExecutionStore(result.username);
+      try { await relayExecutionOutbox(store, result.action.executionId); } finally { store.close(); }
+    }
+    if (isInnerMonologueSpeechAction(result.action)) {
+      return bridgeSuccess({
+        success: true,
+        action: result.action,
+        receiptRecorded: true,
+        robotBufferPersisted: false,
+      });
+    }
+  } catch (error) {
+    if (error instanceof ExecutionConflictError) {
+      throw error;
+    }
+    return mapBridgeHandlerError(
+      error,
+      'Unable to record robot action result',
+      '[environment-bridge:action-result]',
+      ACTION_RESULT_VALIDATION_ERROR_PATTERN,
+    );
   }
 
   const bridgeRecord = {
@@ -669,16 +1047,19 @@ export async function handleEnvironmentBridgeActionResult(
   try {
     const robotBufferPersisted = await admitRobotRecord(result.username, bridgeRecord);
     if (!robotBufferPersisted) {
-      return errorResponse('Robot action result was received but could not be admitted to Robot Buffer', 500);
+      return bridgeFailure('Robot action result was received but could not be admitted to Robot Buffer', 500);
     }
-    return successResponse({
+    return bridgeSuccess({
       success: true,
       action: result.action,
       robotBufferPersisted: true,
     });
   } catch (error) {
+    if (isLockedStorageError(error)) {
+      return bridgeFailure('Profile is locked. Please unlock with your encryption password.', 423);
+    }
     console.error('[environment-bridge] Failed to admit robot action result:', error);
-    return errorResponse('Robot action result was received but could not be admitted to Robot Buffer', 500);
+    return bridgeFailure('Robot action result was received but could not be admitted to Robot Buffer', 500);
   }
 }
 
@@ -690,7 +1071,12 @@ async function* streamEnvironmentActions(
   sessionId: string,
   limit: number,
   signal: AbortSignal | undefined,
+  checkAuthorization: () => UnifiedResponse | null,
 ): AsyncGenerator<string> {
+  if (signal?.aborted) {
+    return;
+  }
+
   const queue: string[] = [];
   const readOwner = `environment-adapter:${sessionId}:${randomUUID()}`;
   let wake: (() => void) | undefined;
@@ -719,7 +1105,7 @@ async function* streamEnvironmentActions(
     releaseEnvironmentStreamWork(sessionId, readOwner);
   };
 
-  const dispatch = () => {
+  const dispatchCore = () => {
     if (closed) {
       return;
     }
@@ -744,10 +1130,24 @@ async function* streamEnvironmentActions(
     }
   };
 
-  unsubscribe = subscribeEnvironmentActions(sessionId, dispatch);
+  const safeDispatch = () => {
+    try {
+      dispatchCore();
+    } catch (error) {
+      if (isLockedStorageError(error)) {
+        return;
+      }
+      console.error('[environment-bridge] Stream dispatch error:', error);
+      push('error', {
+        error: safeStreamErrorMessage(error, 'Environment bridge dispatch unavailable'),
+      });
+    }
+  };
+
+  unsubscribe = subscribeEnvironmentActions(sessionId, safeDispatch);
   unsubscribeBus = eventBus.subscribe((ev) => {
     if (ev.event === 'environment.text_stream' && (!ev.data?.sessionId || ev.data.sessionId === sessionId)) {
-      dispatch();
+      safeDispatch();
     }
   });
   try {
@@ -759,30 +1159,55 @@ async function* streamEnvironmentActions(
       enabled: readEnvironmentBridgeState().enabled,
       serverTime: new Date().toISOString(),
     });
-    dispatch();
+    try {
+      dispatchCore();
+    } catch (error) {
+      if (!isLockedStorageError(error)) {
+        throw error;
+      }
+    }
     while (!closed) {
       if (queue.length === 0) {
         let heartbeat: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
         try {
           await Promise.race([
             new Promise<void>((resolve) => {
               wake = resolve;
             }),
-            new Promise<void>((resolve) => { heartbeat = setTimeout(resolve, STREAM_HEARTBEAT_MS); }),
+            new Promise<void>((resolve) => {
+              heartbeat = setTimeout(() => {
+                timedOut = true;
+                resolve();
+              }, STREAM_HEARTBEAT_MS);
+              heartbeat?.unref?.();
+            }),
           ]);
         } finally {
           if (heartbeat !== undefined) clearTimeout(heartbeat);
         }
-        if (!closed && queue.length === 0) {
-          touchEnvironmentSession(sessionId);
-          push('heartbeat', {
-            sessionId,
-            enabled: readEnvironmentBridgeState().enabled,
-            serverTime: new Date().toISOString(),
-          });
-        }
         if (wake) {
           wake = undefined;
+        }
+        if (!closed && timedOut) {
+          const authFailure = checkAuthorization();
+          if (authFailure) {
+            const errorEvent = sse('error', {
+              error: authFailure.error ?? 'Environment bridge authorization revoked',
+              status: authFailure.status,
+            });
+            close();
+            yield errorEvent;
+            return;
+          }
+          if (queue.length === 0) {
+            touchEnvironmentSession(sessionId);
+            push('heartbeat', {
+              sessionId,
+              enabled: readEnvironmentBridgeState().enabled,
+              serverTime: new Date().toISOString(),
+            });
+          }
         }
         continue;
       }

@@ -59,4 +59,28 @@ test('embedding selection honors the same saved cognitive-mode role as the sideb
   assert.equal((await callEmbeddings({ text: 'fixture', userId: 'fixture', cognitiveMode: 'environment' })).model, 'other-embedding');
   assert.equal((await callEmbeddings({ text: 'fixture', userId: 'fixture' })).model, 'fixture-embedding');
   assert.deepEqual(models, ['other-embedding', 'fixture-embedding']);
+
+  // Cognitive mode selection is still honored when overrides are supplied.
+  models.length = 0;
+  const overridden = await callEmbeddings({
+    text: 'fixture',
+    userId: 'fixture',
+    cognitiveMode: 'environment',
+    overrides: { options: { dimensions: 3 } },
+  });
+  assert.equal(overridden.model, 'other-embedding');
+  assert.equal(overridden.dimensions, 3);
+  assert.deepEqual(models, ['other-embedding']);
+
+  // Non-finite or empty embedding vectors are rejected.
+  handler = async () => Response.json({ data: [{ embedding: [0.1, Number.NaN] }] });
+  await assert.rejects(callEmbeddings({ text: 'fixture', userId: 'fixture' }), /invalid embedding vector/i);
+
+  // AbortSignal stops embedding calls before dispatch.
+  const controller = new AbortController();
+  controller.abort(new DOMException('Embedding cancelled', 'AbortError'));
+  await assert.rejects(
+    callEmbeddings({ text: 'fixture', userId: 'fixture', signal: controller.signal }),
+    /Embedding cancelled|AbortError/,
+  );
 });

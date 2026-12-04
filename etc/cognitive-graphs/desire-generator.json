@@ -39,10 +39,7 @@
         "label": "Reinforce and Generate Desires",
         "nodeType": "desire_generation",
         "properties": { "role": "psychotherapist",
-          "enableThinking": false },
-        "schema": {
-          "isOutputNode": true
-        }
+          "enableThinking": false }
       }
     },
     {

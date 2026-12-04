@@ -69,8 +69,7 @@
           "temperature": 1,
           "daydreamTemperature": 0.9,
           "daydreamMaxTokens": 200,
-          "role": "persona",
-          "timeout": 300000
+          "role": "persona"
         }
       },
       "width": 240,
@@ -86,9 +85,7 @@
         "properties": {
           "temperature": 1,
           "continuationChance": 0.75,
-          "maxContinuations": 4,
-          "delaySeconds": 60,
-          "timeout": 300000
+          "maxContinuations": 4
         }
       },
       "width": 220,

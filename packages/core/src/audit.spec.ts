@@ -196,3 +196,150 @@ test('repeated console logger initialization records a warning once and retains 
     assert.equal(entries[0].actor, 'second');
   } finally { console.warn = previous; console.error = previousError; }
 });
+
+test('audit rejects traversal dates, skips mixed corrupt lines with warning, and guards limit=0', () => {
+  for (const badDate of ['../etc/passwd', '2026-11-04/../evil', '2026-1-1', 'today', '2026-11-04\0']) {
+    assert.throws(() => auditOwner.queryAuditLog({ date: badDate }), /Invalid audit date/);
+    assert.throws(() => auditOwner.queryAuditLog({ date: badDate, limit: 0 }), /Invalid audit date/);
+  }
+
+  const date = '2026-11-05';
+  const dir = path.join(root, 'logs/audit');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${date}.ndjson`);
+  const valid1 = JSON.stringify({ timestamp: `${date}T01:00:00Z`, level: 'info', category: 'system', event: 'ok-1' });
+  const valid2 = JSON.stringify({ timestamp: `${date}T02:00:00Z`, level: 'info', category: 'system', event: 'ok-2' });
+  fs.writeFileSync(file, `${valid1}\n{truncated-corrupt-line\n${valid2}\n`);
+
+  const previous = process.stderr.write;
+  const warnings: string[] = [];
+  process.stderr.write = chunk => { warnings.push(String(chunk)); return true; };
+  try {
+    const result = auditOwner.queryAuditLog({ date, limit: 10 });
+    assert.deepEqual(result.entries.map(e => e.event), ['ok-2', 'ok-1']);
+    assert.equal(result.nextCursor, null);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Skipping corrupt audit line/);
+
+    const zero = auditOwner.queryAuditLog({ date, limit: 0 });
+    assert.deepEqual(zero.entries, []);
+    assert.equal(zero.nextCursor, undefined);
+  } finally {
+    process.stderr.write = previous;
+  }
+});
+
+test('audit redacts sensitive keys recursively, preserves non-sensitive IDs, and enforces 0700/0600 permissions', () => {
+  const emitted: Array<Record<string, unknown>> = [];
+  const originalEmit = eventBus.emit;
+  eventBus.emit = ((_source: any, _event: any, data: any) => {
+    emitted.push(data);
+  }) as typeof eventBus.emit;
+  try {
+    auditOwner.audit({
+      level: 'info',
+      category: 'security',
+      event: 'fixture-redaction',
+      actor: 'alice',
+      details: {
+        password: 'super-secret-password',
+        apiKey: 'sk-live-123456',
+        nested: {
+          secret: 'my-secret',
+          accessToken: 'eyJ.access.token',
+          refreshToken: 'eyJ.refresh.token',
+          authorization: 'Bearer secret-bearer',
+          cookie: 'mh_session=abc123',
+          mh_session: 'raw-cookie-val',
+          token: 'raw-token-val',
+        },
+        sessionId: 'term-session-42',
+        executionId: 'exec-1',
+        taskId: 'task-2',
+        requestId: 'req-3',
+        terminalSessionId: 'ts-4',
+        username: 'alice',
+        maxTokens: 2048,
+      },
+    });
+  } finally {
+    eventBus.emit = originalEmit;
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const auditDir = path.join(root, 'logs/audit');
+  const logFile = path.join(auditDir, `${today}.ndjson`);
+  assert.equal(fs.statSync(auditDir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(logFile).mode & 0o777, 0o600);
+
+  const fileText = fs.readFileSync(logFile, 'utf8');
+  for (const rawSecret of [
+    'super-secret-password',
+    'sk-live-123456',
+    'my-secret',
+    'eyJ.access.token',
+    'eyJ.refresh.token',
+    'Bearer secret-bearer',
+    'mh_session=abc123',
+    'raw-cookie-val',
+    'raw-token-val',
+  ]) {
+    assert.equal(fileText.includes(rawSecret), false, `secret must not appear on disk: ${rawSecret}`);
+    assert.equal(JSON.stringify(emitted).includes(rawSecret), false, `secret must not appear on event bus: ${rawSecret}`);
+  }
+
+  const stored = auditOwner.queryAuditLog({
+    date: today,
+    match: entry => entry.event === 'fixture-redaction',
+  }).entries[0];
+  assert.equal(stored.details.password, '[REDACTED]');
+  assert.equal(stored.details.apiKey, '[REDACTED]');
+  assert.equal(stored.details.nested.secret, '[REDACTED]');
+  assert.equal(stored.details.nested.accessToken, '[REDACTED]');
+  assert.equal(stored.details.nested.authorization, '[REDACTED]');
+  assert.equal(stored.details.sessionId, 'term-session-42');
+  assert.equal(stored.details.executionId, 'exec-1');
+  assert.equal(stored.details.taskId, 'task-2');
+  assert.equal(stored.details.requestId, 'req-3');
+  assert.equal(stored.details.terminalSessionId, 'ts-4');
+  assert.equal(stored.details.username, 'alice');
+  assert.equal(stored.details.maxTokens, 2048);
+});
+
+test('purgeOldAuditLogs ignores symlinks and logger/progress tracker enforce validation and 0600 permissions', async () => {
+  const targetOutside = path.join(root, 'outside-secret.txt');
+  fs.writeFileSync(targetOutside, 'keep-me');
+  const symlinkPath = path.join(root, 'logs/audit/2000-01-01.ndjson');
+  const oldRegular = path.join(root, 'logs/audit/2000-01-02.ndjson');
+  fs.symlinkSync(targetOutside, symlinkPath);
+  fs.writeFileSync(oldRegular, '{"timestamp":"2000-01-02T00:00:00Z","level":"info","category":"system"}\n');
+  const purged = auditOwner.purgeOldAuditLogs();
+  assert.ok(purged.removed >= 1);
+  assert.equal(fs.existsSync(oldRegular), false, 'old regular audit file should be purged');
+  assert.equal(fs.existsSync(targetOutside), true, 'symlink target must remain untouched');
+  assert.equal(fs.lstatSync(symlinkPath).isSymbolicLink(), true, 'symlink entry must not be followed or unlinked');
+  fs.unlinkSync(symlinkPath);
+
+  const { updateLoggingConfig } = await import('./logger.js');
+  assert.throws(() => updateLoggingConfig({ level: 'verbose' as any }), /Logging level/);
+  assert.throws(() => updateLoggingConfig({ levels: ['info'] as any }), /plain object/);
+  assert.throws(() => updateLoggingConfig({ levels: { bad: 'bogus' as any } }), /Invalid log level/);
+  assert.throws(() => updateLoggingConfig({ audit: { enabled: 'yes' as any, retentionDays: 7 } }), /boolean/);
+  assert.throws(() => updateLoggingConfig({ audit: { enabled: true, retentionDays: 0 } }), /between 1 and 3650/);
+  assert.throws(() => updateLoggingConfig({ audit: { enabled: true, retentionDays: 3651 } }), /between 1 and 3650/);
+  assert.throws(() => updateLoggingConfig({ audit: { enabled: true, retentionDays: 1.5 } }), /between 1 and 3650/);
+  const updated = updateLoggingConfig({ level: 'info', audit: { enabled: true, retentionDays: 7 } });
+  assert.equal(updated.level, 'info');
+  assert.equal(fs.statSync(path.join(root, 'etc/logging.json')).mode & 0o777, 0o600);
+
+  const { ProgressTracker } = await import('./progress-tracker.js');
+  const statusDir = path.join(root, 'logs/status-test');
+  assert.throws(() => new ProgressTracker('../escape', ['s1'], statusDir), /Invalid progress operation name/);
+  assert.throws(() => new ProgressTracker('a/b', ['s1'], statusDir), /Invalid progress operation name/);
+  const tracker = new ProgressTracker('safe-op-1', ['stage-a'], statusDir);
+  assert.equal(fs.statSync(statusDir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(tracker.getStatusFilePath()).mode & 0o777, 0o600);
+  tracker.failStage('stage-a', 'boom');
+  assert.equal(tracker.getState().overallStatus, 'failed');
+  assert.equal((tracker as any).heartbeatInterval, undefined, 'failStage must stop heartbeat timer');
+});

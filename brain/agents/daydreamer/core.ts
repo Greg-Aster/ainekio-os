@@ -8,15 +8,12 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import fsp from 'node:fs/promises';
-import path from 'node:path';
 import {
-  ROOT,
   audit,
   getTargetUser,
+  loadGraphForMode,
   withUserContext,
   runGraph,
-  validateSvelteFlowGraph,
   getActiveBackend,
   getFirstFailedNode,
   type GraphExecutionState,
@@ -154,11 +151,9 @@ export function evaluateDaydreamerGraph(
 /**
  * Load daydreamer cognitive graph
  */
-export async function loadDaydreamerGraph(): Promise<SvelteFlowGraph> {
-  const graphPath = path.join(ROOT, 'etc', 'cognitive-graphs', 'dreamer-mode.json');
-  const raw = await fsp.readFile(graphPath, 'utf-8');
-  const parsed = JSON.parse(raw);
-  return validateSvelteFlowGraph(parsed);
+export async function loadDaydreamerGraph(username?: string): Promise<SvelteFlowGraph> {
+  const loaded = await loadGraphForMode('dreamer', username);
+  return loaded.graph;
 }
 
 // ============================================================================
@@ -188,7 +183,7 @@ export async function generateUserDaydream(
     }
 
     // Load daydreamer cognitive graph
-    const graph = await loadDaydreamerGraph();
+    const graph = await loadDaydreamerGraph(username);
 
     // Execute graph with user context
     // SECURITY: userId is passed explicitly to ensure user-specific path resolution
@@ -266,9 +261,7 @@ export async function runCycle(): Promise<DaydreamerResult> {
   };
 
   try {
-    const triggerProfile = normalizeTriggerProfile(
-      process.env.MH_TRIGGER_PROFILE || process.env.MH_TRIGGER_USERNAME,
-    );
+    const triggerUsername = normalizeTriggerProfile(process.env.MH_TRIGGER_USERNAME);
 
     console.log(`${LOG_PREFIX} Mind wandering...`);
 
@@ -279,25 +272,25 @@ export async function runCycle(): Promise<DaydreamerResult> {
       event: 'daydream_started',
       details: {
         agent: 'daydreamer',
-        mode: triggerProfile ? 'targeted-single-user' : 'single-active-user',
+        mode: triggerUsername ? 'targeted-single-user' : 'single-active-user',
       },
       actor: 'daydreamer',
     });
 
     // Get target user
-    const activeUser = getTargetUser();
+    const activeUser = getTargetUser(triggerUsername ? { username: triggerUsername } : undefined);
 
     // Handle manual trigger override
-    if (triggerProfile) {
+    if (triggerUsername) {
       if (
         !activeUser ||
-        (activeUser.username !== triggerProfile &&
-          activeUser.userId !== triggerProfile)
+        (activeUser.username !== triggerUsername &&
+          activeUser.userId !== triggerUsername)
       ) {
         console.warn(
-          `${LOG_PREFIX} Trigger requested for ${triggerProfile} but user is not the active user.`
+          `${LOG_PREFIX} Trigger requested for ${triggerUsername} but user is not the active user.`
         );
-        result.errors.push(`User ${triggerProfile} is not the currently active user`);
+        result.errors.push(`User ${triggerUsername} is not the currently active user`);
         return result;
       }
     }

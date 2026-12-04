@@ -10,7 +10,7 @@ import { compiledAgents } from './compiled-agents.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
 const staticUi = process.env.MH_SITE_OUTPUT === 'static';
-const staticPages = ['index', 'audit', 'user-guide'];
+const staticPages = ['index', 'user-guide'];
 
 // Publish UI shells only. API routes and middleware belong to the local server
 // and must never be prerendered here.
@@ -57,7 +57,8 @@ function externalizeMetahumanCoreForClient() {
         // Allow the explicit browser-safe contracts to be bundled for client.
         if (id.includes('/nodes/types')
           || id.includes('/cognitive-graph-contract')
-          || id.includes('/training-schema') || id.includes('/model-roles')) {
+          || id.includes('/training-schema') || id.includes('/model-roles')
+          || id.includes('/model-defaults')) {
           return null; // Let Vite bundle this normally
         }
         // Return external with empty module to prevent bundling

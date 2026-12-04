@@ -3,12 +3,13 @@
   import { onDestroy, onMount } from 'svelte';
   import { readable, type Readable } from 'svelte/store';
   import type { SvelteComponent } from 'svelte';
-  import { apiFetch } from '../lib/client/api-config';
-  import { isOwner, policyStore } from '../stores/security-policy';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
+  import { canWriteMemory, isOwner, policyStore } from '../stores/security-policy';
   
   // Chat and speech delivery are mounted with the application.
   import ChatInterface from './ChatInterface.svelte';
   import TTSQueueConsumer from './TTSQueueConsumer.svelte';
+  import { sanitizeCssColor } from './chat/message-discriminator';
 
   function optionalStore<T>(store: Readable<T> | undefined): Readable<T | null> {
     return store ?? (typeof readable === 'function' ? readable(null) : { subscribe: () => () => {} });
@@ -16,12 +17,41 @@
 
   const safePolicyStore = optionalStore(typeof policyStore !== 'undefined' ? policyStore : undefined);
   const safeCurrentUserStore = optionalStore(typeof currentUserStore !== 'undefined' ? currentUserStore : undefined);
+  const safeCanWriteMemory = optionalStore(typeof canWriteMemory !== 'undefined' ? canWriteMemory : undefined);
 
   let isGuestSession = false;
+  let canMutateMemory = false;
   $: {
     const role = (typeof $safePolicyStore !== 'undefined' ? $safePolicyStore?.role : undefined)
       ?? (typeof $safeCurrentUserStore !== 'undefined' ? $safeCurrentUserStore?.role : undefined);
     isGuestSession = role === 'guest' || role === 'anonymous';
+    const explicitWrite = typeof $safeCanWriteMemory !== 'undefined' ? $safeCanWriteMemory : null;
+    canMutateMemory = typeof explicitWrite === 'boolean' ? explicitWrite : !isGuestSession;
+  }
+
+  function hasMemoryWriteAccess(): boolean {
+    if (typeof $safeCanWriteMemory === 'boolean') return $safeCanWriteMemory;
+    if (typeof canWriteMemory !== 'undefined' && canWriteMemory && typeof canWriteMemory.subscribe === 'function') {
+      let value = false;
+      canWriteMemory.subscribe(v => { value = Boolean(v); })();
+      return value;
+    }
+    return !isGuestSession;
+  }
+
+  function readJson<T = any>(response: Response): Promise<T | null> {
+    return typeof readJsonSafe === 'function'
+      ? readJsonSafe<T>(response)
+      : response.json().catch(() => null);
+  }
+
+  const ownerDashboardSections = new Set([
+    'agent-catalog',
+    'trigger-manager',
+  ]);
+
+  $: if (!$isOwner && ownerDashboardSections.has($dashboardSection)) {
+    dashboardSection.set('overview');
   }
 
   const ownerSystemSections = new Set([
@@ -162,7 +192,7 @@ const itemsPerPage = 50
 
 let personaTab: 'editor' | 'memory' | 'generator' = 'editor'
 let memoryTab: 'episodic' | 'reflections' | 'tasks' | 'curated' | 'ai-ingestor' | 'audio' | 'dreams' | 'curiosity' | 'environment-training' = 'episodic'
-let trainingTab: 'wizard' | 'automatic' | 'datasets' | 'monitor' = 'wizard'
+let trainingTab: 'wizard' | 'automatic' | 'datasets' | 'monitor' = 'datasets'
 
 
 // Expansion and lazily loaded memory-content state
@@ -208,9 +238,9 @@ async function loadEvents() {
     try {
       // Load all memories (limit=0 means no limit, client-side pagination handles display)
       const res = await apiFetch('/api/memories_all?limit=0', { signal: current.signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
+      const data = await readJson<Record<string, any>>(res);
       if (current.signal.aborted) return;
+      if (!res.ok || !data) throw new Error(data?.error || `HTTP ${res.status}`);
       const episodicEvents = Array.isArray(data.episodic) ? data.episodic : [];
       const reflections = Array.isArray(data.reflections) ? data.reflections : [];
       const dreams = Array.isArray(data.dreams) ? data.dreams : [];
@@ -257,7 +287,7 @@ async function loadEvents() {
 }
 
 $: if ($activeView === 'persona' && personaTab === 'memory') {
-  loadEvents();
+  if (typeof window !== 'undefined') loadEvents();
 } else {
   cancelEventsRead();
 }
@@ -273,6 +303,18 @@ $: if (isGuestSession && personaTab === 'generator') {
   personaTab = 'editor';
 }
 
+
+$: if (!$isOwner && $activeView === 'training') {
+  activeView.set('chat');
+}
+
+$: if (!$isOwner && $activeView === 'agency') {
+  activeView.set('chat');
+}
+
+$: if (!$isOwner && memoryTab === 'environment-training') {
+  memoryTab = 'episodic';
+}
 
 $: if ($activeView !== 'training') {
   trainingTab = 'datasets';
@@ -378,13 +420,13 @@ function formatDialogueSource(source: string): string {
     'curiosity': '❓ Curiosity',
     'dreamer': '🌙 Dream',
     'boredom-observer': '👀 Boredom Observer',
-    'boredom-movement': '🐾 Boredom Movement',
     'boredom-reflection': '💭 Boredom Reflection',
   };
   return labels[source] || source;
 }
 
 function openMemoryEditor(relPath: string, type: string = 'Memory') {
+  if (!hasMemoryWriteAccess()) return;
   editorRelPath = relPath
   editorMemoryType = type
   editorOpen = true
@@ -416,9 +458,9 @@ async function loadMemoryContent(relPath: string) {
 
   try {
     const res = await apiFetch(`/api/memory-content?relPath=${encodeURIComponent(relPath)}`);
-    const data = await res.json();
-    if (!res.ok || !data.success) {
-      throw new Error(data?.error || 'Failed to load memory content');
+    const data = await readJson<{ success?: boolean; content?: string; error?: string }>(res);
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || `Failed to load memory content (${res.status})`);
     }
 
     current.status = 'ready';
@@ -436,7 +478,7 @@ async function loadMemoryContent(relPath: string) {
   let saving: Record<string, boolean> = {}
   let deleting: Record<string, boolean> = {}
   async function setValidation(item: EventItem, status: 'correct' | 'incorrect') {
-    if (saving[item.relPath]) return
+    if (!hasMemoryWriteAccess() || saving[item.relPath]) return
     saving = { ...saving, [item.relPath]: true }
     try {
       const res = await apiFetch('/api/memories/validate', {
@@ -444,8 +486,8 @@ async function loadMemoryContent(relPath: string) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ relPath: item.relPath, status })
       })
-      const data = await res.json()
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to set validation')
+      const data = await readJson<{ success?: boolean; error?: string }>(res)
+      if (!res.ok || !data?.success) throw new Error(data?.error || `Failed to set validation (${res.status})`)
       cancelEventsRead()
       const validated = (memory: EventItem) => memory.relPath === item.relPath
         ? { ...memory, validation: { status } } : memory
@@ -464,7 +506,7 @@ async function loadMemoryContent(relPath: string) {
   }
 
   async function deleteMemory(item: EventItem) {
-    if (deleting[item.relPath]) return
+    if (!hasMemoryWriteAccess() || deleting[item.relPath]) return
     deleting = { ...deleting, [item.relPath]: true }
     try {
       const res = await apiFetch('/api/memories/delete', {
@@ -472,8 +514,8 @@ async function loadMemoryContent(relPath: string) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ relPath: item.relPath })
       })
-      const data = await res.json()
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to delete memory')
+      const data = await readJson<{ success?: boolean; error?: string }>(res)
+      if (!res.ok || !data?.success) throw new Error(data?.error || `Failed to delete memory (${res.status})`)
       cancelEventsRead()
       events = events.filter(e => e.relPath !== item.relPath)
       reflectionMemories = reflectionMemories.filter(e => e.relPath !== item.relPath)
@@ -515,8 +557,10 @@ async function loadMemoryContent(relPath: string) {
           <button class="tab-button {$dashboardSection === 'overview' ? 'active' : ''}" on:click={() => dashboardSection.set('overview')}>Overview</button>
           <button class="tab-button {$dashboardSection === 'tasks' ? 'active' : ''}" on:click={() => dashboardSection.set('tasks')}>Tasks</button>
           <button class="tab-button {$dashboardSection === 'sleep' ? 'active' : ''}" on:click={() => dashboardSection.set('sleep')}>Sleep</button>
-          <button class="tab-button {$dashboardSection === 'agent-catalog' ? 'active' : ''}" on:click={() => dashboardSection.set('agent-catalog')}>Agent Catalog</button>
-          <button class="tab-button {$dashboardSection === 'trigger-manager' ? 'active' : ''}" on:click={() => dashboardSection.set('trigger-manager')}>Trigger Manager</button>
+          {#if $isOwner}
+            <button class="tab-button {$dashboardSection === 'agent-catalog' ? 'active' : ''}" on:click={() => dashboardSection.set('agent-catalog')}>Agent Catalog</button>
+            <button class="tab-button {$dashboardSection === 'trigger-manager' ? 'active' : ''}" on:click={() => dashboardSection.set('trigger-manager')}>Trigger Manager</button>
+          {/if}
         </div>
         {#if $dashboardSection === 'overview'}
           {#await loadComponent('Dashboard')}
@@ -542,7 +586,7 @@ async function loadMemoryContent(relPath: string) {
           {:catch error}
             <p class="view-error" role="alert">Could not load this view: {error.message}</p>
           {/await}
-        {:else if $dashboardSection === 'agent-catalog'}
+        {:else if $dashboardSection === 'agent-catalog' && $isOwner}
           {#await loadComponent('AgentCatalogDashboard')}
             <div class="flex items-center justify-center p-8 text-gray-400 dark:text-gray-500 text-sm animate-pulse">Loading Agent Catalog…</div>
           {:then Component}
@@ -550,7 +594,7 @@ async function loadMemoryContent(relPath: string) {
           {:catch error}
             <p class="view-error" role="alert">Could not load this view: {error.message}</p>
           {/await}
-        {:else if $dashboardSection === 'trigger-manager'}
+        {:else if $dashboardSection === 'trigger-manager' && $isOwner}
           {#await loadComponent('TriggerManagerDashboard')}
             <div class="flex items-center justify-center p-8 text-gray-400 dark:text-gray-500 text-sm animate-pulse">Loading Trigger Manager…</div>
           {:then Component}
@@ -577,7 +621,7 @@ async function loadMemoryContent(relPath: string) {
           {/await}
       </div>
     </div>
-  {:else if $activeView === 'training'}
+  {:else if $activeView === 'training' && $isOwner}
     <div class="view-container">
       <div class="view-header">
         <h2 class="view-title">🧠 AI Training</h2>
@@ -668,7 +712,9 @@ async function loadMemoryContent(relPath: string) {
             <button class="tab-button {memoryTab==='audio' ? 'active' : ''}" on:click={() => memoryTab='audio'}>Audio</button>
             <button class="tab-button {memoryTab==='dreams' ? 'active' : ''}" on:click={() => memoryTab='dreams'}>Dreams 💭</button>
             <button class="tab-button {memoryTab==='curiosity' ? 'active' : ''}" on:click={() => memoryTab='curiosity'}>Curiosity ❓</button>
-            <button class="tab-button {memoryTab==='environment-training' ? 'active' : ''}" on:click={() => memoryTab='environment-training'}>Environment Training</button>
+            {#if $isOwner}
+              <button class="tab-button {memoryTab==='environment-training' ? 'active' : ''}" on:click={() => memoryTab='environment-training'}>Environment Training</button>
+            {/if}
           </div>
 
           <!-- Search and Pagination Controls -->
@@ -734,7 +780,7 @@ async function loadMemoryContent(relPath: string) {
             {/if}
           {/if}
 
-          {#if memoryTab==='environment-training'}
+          {#if memoryTab==='environment-training' && $isOwner}
             {#await loadComponent('EnvironmentTrainingMemory')}
               <div class="loading-state">Loading environment decisions...</div>
             {:then Component}
@@ -776,17 +822,19 @@ async function loadMemoryContent(relPath: string) {
                     <span class="text-xs text-gray-500 dark:text-gray-400" aria-hidden="true">{isOpen ? '▲' : '▼'}</span>
                     <span class="sr-only">{isOpen ? 'Collapse memory' : 'Expand memory'}</span>
                   </button>
-                  <div class="flex gap-1">
-                    <button class="w-7 h-7 rounded-md border border-blue-600/30 bg-white dark:bg-white/5 font-bold cursor-pointer transition-all hover:scale-105 hover:bg-blue-50 dark:hover:bg-blue-900/20 text-blue-600 disabled:opacity-50 disabled:cursor-not-allowed" title="Edit memory" on:click|stopPropagation={() => openMemoryEditor(event.relPath, 'Memory')}>
-                      <svg class="w-3 h-3 mx-auto" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
-                      </svg>
-                    </button>
-                    <button class="w-7 h-7 rounded-md border border-green-600/30 bg-white dark:bg-white/5 font-bold cursor-pointer transition-all hover:scale-105 hover:bg-green-50 dark:hover:bg-green-900/20 text-green-600 disabled:opacity-50 disabled:cursor-not-allowed" title="Mark as correct" on:click={() => setValidation(event, 'correct')} disabled={saving[event.relPath] || event.validation?.status === 'correct'}>+
-                    </button>
-                    <button class="w-7 h-7 rounded-md border border-red-600/30 bg-white dark:bg-white/5 font-bold cursor-pointer transition-all hover:scale-105 hover:bg-red-50 dark:hover:bg-red-900/20 text-red-600 disabled:opacity-50 disabled:cursor-not-allowed" title="Delete memory" on:click={() => onMinusClick(event)} disabled={deleting[event.relPath]}>−
-                    </button>
-                  </div>
+                  {#if canMutateMemory}
+                    <div class="flex gap-1">
+                      <button class="w-7 h-7 rounded-md border border-blue-600/30 bg-white dark:bg-white/5 font-bold cursor-pointer transition-all hover:scale-105 hover:bg-blue-50 dark:hover:bg-blue-900/20 text-blue-600 disabled:opacity-50 disabled:cursor-not-allowed" title="Edit memory" on:click|stopPropagation={() => openMemoryEditor(event.relPath, 'Memory')}>
+                        <svg class="w-3 h-3 mx-auto" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
+                        </svg>
+                      </button>
+                      <button class="w-7 h-7 rounded-md border border-green-600/30 bg-white dark:bg-white/5 font-bold cursor-pointer transition-all hover:scale-105 hover:bg-green-50 dark:hover:bg-green-900/20 text-green-600 disabled:opacity-50 disabled:cursor-not-allowed" title="Mark as correct" on:click={() => setValidation(event, 'correct')} disabled={saving[event.relPath] || event.validation?.status === 'correct'}>+
+                      </button>
+                      <button class="w-7 h-7 rounded-md border border-red-600/30 bg-white dark:bg-white/5 font-bold cursor-pointer transition-all hover:scale-105 hover:bg-red-50 dark:hover:bg-red-900/20 text-red-600 disabled:opacity-50 disabled:cursor-not-allowed" title="Delete memory" on:click={() => onMinusClick(event)} disabled={deleting[event.relPath]}>−
+                      </button>
+                    </div>
+                  {/if}
                 </div>
                 {#if isOpen}
                   {#if event.relPath}
@@ -828,7 +876,7 @@ async function loadMemoryContent(relPath: string) {
               {#each paginatedReflections as event}
                 {@const key = getEventKey(event)}
                 {@const isOpen = key ? !!expanded[key] : false}
-                {@const displayColor = event.metadata?.displayColor || ''}
+                {@const displayColor = sanitizeCssColor(event.metadata?.displayColor)}
                 {@const dialogueSource = event.metadata?.dialogueSource || ''}
                 <div class="event-card">
                   <div class="event-card-header">
@@ -845,17 +893,19 @@ async function loadMemoryContent(relPath: string) {
                       <span class="event-toggle-icon" aria-hidden="true">{isOpen ? '▲' : '▼'}</span>
                       <span class="sr-only">{isOpen ? 'Collapse memory' : 'Expand memory'}</span>
                     </button>
-                    <div class="validation-controls">
-                      <button class="val-btn edit" title="Edit reflection" on:click|stopPropagation={() => openMemoryEditor(event.relPath, 'Reflection')}>
-                        <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
-                        </svg>
-                      </button>
-                      <button class="val-btn good" title="Mark as correct" on:click={() => setValidation(event, 'correct')} disabled={saving[event.relPath] || event.validation?.status === 'correct'}>+
-                      </button>
-                      <button class="val-btn bad" title="Delete memory" on:click={() => onMinusClick(event)} disabled={deleting[event.relPath]}>−
-                      </button>
-                    </div>
+                    {#if canMutateMemory}
+                      <div class="validation-controls">
+                        <button class="val-btn edit" title="Edit reflection" on:click|stopPropagation={() => openMemoryEditor(event.relPath, 'Reflection')}>
+                          <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
+                          </svg>
+                        </button>
+                        <button class="val-btn good" title="Mark as correct" on:click={() => setValidation(event, 'correct')} disabled={saving[event.relPath] || event.validation?.status === 'correct'}>+
+                        </button>
+                        <button class="val-btn bad" title="Delete memory" on:click={() => onMinusClick(event)} disabled={deleting[event.relPath]}>−
+                        </button>
+                      </div>
+                    {/if}
                   </div>
                   {#if isOpen}
                     {#if event.relPath}
@@ -1000,12 +1050,14 @@ async function loadMemoryContent(relPath: string) {
                       <span class="event-toggle-icon" aria-hidden="true">{isOpen ? '▲' : '▼'}</span>
                       <span class="sr-only">{isOpen ? 'Collapse memory' : 'Expand memory'}</span>
                     </button>
-                    <div class="validation-controls">
-                      <button class="val-btn good" title="Mark as correct" on:click={() => setValidation(event, 'correct')} disabled={saving[event.relPath] || event.validation?.status === 'correct'}>+
-                      </button>
-                      <button class="val-btn bad" title="Delete memory" on:click={() => onMinusClick(event)} disabled={deleting[event.relPath]}>−
-                      </button>
-                    </div>
+                    {#if canMutateMemory}
+                      <div class="validation-controls">
+                        <button class="val-btn good" title="Mark as correct" on:click={() => setValidation(event, 'correct')} disabled={saving[event.relPath] || event.validation?.status === 'correct'}>+
+                        </button>
+                        <button class="val-btn bad" title="Delete memory" on:click={() => onMinusClick(event)} disabled={deleting[event.relPath]}>−
+                        </button>
+                      </div>
+                    {/if}
                   </div>
                   {#if isOpen}
                     {#if event.relPath}
@@ -1075,12 +1127,14 @@ async function loadMemoryContent(relPath: string) {
                       <span class="event-toggle-icon" aria-hidden="true">{isOpen ? '▲' : '▼'}</span>
                       <span class="sr-only">{isOpen ? 'Collapse memory' : 'Expand memory'}</span>
                     </button>
-                    <div class="validation-controls">
-                      <button class="val-btn good" title="Mark as correct" on:click={() => setValidation(event, 'correct')} disabled={saving[event.relPath] || event.validation?.status === 'correct'}>+
-                      </button>
-                      <button class="val-btn bad" title="Delete memory" on:click={() => onMinusClick(event)} disabled={deleting[event.relPath]}>−
-                      </button>
-                    </div>
+                    {#if canMutateMemory}
+                      <div class="validation-controls">
+                        <button class="val-btn good" title="Mark as correct" on:click={() => setValidation(event, 'correct')} disabled={saving[event.relPath] || event.validation?.status === 'correct'}>+
+                        </button>
+                        <button class="val-btn bad" title="Delete memory" on:click={() => onMinusClick(event)} disabled={deleting[event.relPath]}>−
+                        </button>
+                      </div>
+                    {/if}
                   </div>
                   {#if isOpen}
                     {#if event.relPath}
@@ -1143,13 +1197,15 @@ async function loadMemoryContent(relPath: string) {
                       <span class="event-toggle-icon" aria-hidden="true">{isOpen ? '▲' : '▼'}</span>
                       <span class="sr-only">{isOpen ? 'Collapse memory' : 'Expand memory'}</span>
                     </button>
-                    <div class="validation-controls">
-                      <button class="val-btn edit" title="Edit dream" on:click|stopPropagation={() => openMemoryEditor(event.relPath, event.type === 'daydream' ? 'Daydream' : 'Dream')}>
-                        <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
-                        </svg>
-                      </button>
-                    </div>
+                    {#if canMutateMemory}
+                      <div class="validation-controls">
+                        <button class="val-btn edit" title="Edit dream" on:click|stopPropagation={() => openMemoryEditor(event.relPath, event.type === 'daydream' ? 'Daydream' : 'Dream')}>
+                          <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
+                          </svg>
+                        </button>
+                      </div>
+                    {/if}
                   </div>
                   {#if isOpen}
                     {#if event.relPath}
@@ -1201,15 +1257,17 @@ async function loadMemoryContent(relPath: string) {
                   {question.question}
                 </div>
                 <div class="event-card-footer">
-                  <button class="btn-view" on:click={() => openMemoryEditor(question.relPath, 'Question')}>
-                    View Details
-                  </button>
-                  {#if question.status === 'pending'}
-                    <button class="btn-reply" on:click={() => {
-                      activeView.set('chat');
-                    }}>
-                      Reply in Chat
+                  {#if canMutateMemory}
+                    <button class="btn-view" on:click={() => openMemoryEditor(question.relPath, 'Question')}>
+                      View Details
                     </button>
+                    {#if question.status === 'pending'}
+                      <button class="btn-reply" on:click={() => {
+                        activeView.set('chat');
+                      }}>
+                        Reply in Chat
+                      </button>
+                    {/if}
                   {/if}
                   {#if question.answeredAt}
                     <span class="answered-badge">Answered {new Date(question.answeredAt).toLocaleDateString()}</span>
@@ -1355,7 +1413,7 @@ async function loadMemoryContent(relPath: string) {
         <p class="view-error" role="alert">Could not load this view: {error.message}</p>
       {/await}
     </div>
-  {:else if $activeView === 'agency'}
+  {:else if $activeView === 'agency' && $isOwner}
     <div class="view-container">
       <div class="view-header">
         <h2 class="view-title">🎯 Agency</h2>
@@ -1634,7 +1692,7 @@ async function loadMemoryContent(relPath: string) {
 </style>
 
 <!-- Memory Editor Modal (lazy-loaded when opened) -->
-{#if editorOpen}
+{#if editorOpen && canMutateMemory}
   {#await loadComponent('MemoryEditor')}
     <!-- Modal loading state -->
   {:then Component}

@@ -13,10 +13,32 @@ export * from './profile-sync.js';
 export * from './cognitive-mode.js';
 export * from './conversation.js';
 export * from './agency.js';
+export {
+  AGENCY_SSE_HEADERS,
+  CURIOSITY_QUESTION_ID_PATTERN,
+  DESIRE_ID_PATTERN,
+  SCRATCHPAD_FILENAME_PATTERN,
+  agencyFailure,
+  agencySuccess,
+  checkActiveSession,
+  checkLiveStreamAccess,
+  isLockedStorageError,
+  isValidCuriosityQuestionId,
+  isValidDesireId,
+  isValidScratchpadFilename,
+  mapAgencyHandlerError,
+  parseBoundedIntegerQuery,
+  rejectUnknownKeys,
+  requireAuthenticatedAccess,
+  requireAuthenticatedUserAccess,
+  requireNonGuestAccess,
+  requireOwnerAgencyAccess,
+  safeStreamErrorMessage,
+  validatePlainObjectBody,
+} from './agency-access.js';
 export * from './agency-workflows.js';
 export * from './curiosity-questions.js';
 export * from './execute-graph-stream.js';
-export * from './response-pipeline.js';
 export * from './voice-settings.js';
 export * from './terminal.js';
 export * from './server-info.js';
@@ -33,6 +55,7 @@ export * from './buffer-stream.js';
 export * from './monitor-stream.js';
 export * from './tts-stream.js';
 export * from './addons.js';
-export * from './ollama-loras.js';
 export * from './training.js';
+export * from './training-access.js';
+export * from './training-stream.js';
 export * from './architecture-live.js';

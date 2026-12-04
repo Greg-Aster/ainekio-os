@@ -40,8 +40,92 @@ import { getAgentCatalogSnapshot } from '../../agent-catalog.js';
 import { agentTaskType } from '../../queue/agent-work-catalog.js';
 import { loadGraphForMode } from '../../graph-streaming.js';
 import { graphContextSnapshot } from '../../durable-execution/graph-contract.js';
-import { bigBrotherToolRequestSchema } from '../utility/big-brother-tools.schema.js';
+import { getUserContext } from '../../context.js';
+import { resolveBigBrotherDelegationModel } from '../../model-resolver.js';
+import { getUserByUsername, listUsers } from '../../users.js';
 import type { ProviderMessage, ProviderTimings, ProviderToolCall } from '../../providers/types.js';
+
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeObjectKey(key: unknown): key is string {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_OBJECT_KEYS.has(key);
+}
+
+function copySafeFrameMap<T>(source: Record<string, T> | undefined): Record<string, T> {
+  const out: Record<string, T> = Object.create(null);
+  if (source && typeof source === 'object') {
+    for (const key of Object.keys(source)) {
+      if (isSafeObjectKey(key) && Object.hasOwn(source, key)) {
+        out[key] = source[key]!;
+      }
+    }
+  }
+  return out;
+}
+
+const OWNER_ONLY_BACKGROUND_AGENT_IDS = new Set([
+  'profile-sync',
+  'curator',
+  'sleep',
+  'sleep-workflow',
+  'workflow.sleep',
+]);
+
+function isOwnerOnlyBackgroundAgent(agentId: string, risk?: string): boolean {
+  if (risk && risk !== 'standard') return true;
+  if (OWNER_ONLY_BACKGROUND_AGENT_IDS.has(agentId)) return true;
+  if (agentId.startsWith('environment-training-')) return true;
+  return false;
+}
+
+function authorizeDelegation(
+  username: string,
+  options: { requireOwner: boolean; actionLabel: string },
+): { authorized: true } | { authorized: false; error: string } {
+  const normalized = username.trim();
+  const normalizedLower = normalized.toLowerCase();
+  const alsUser = getUserContext();
+  const alsActive = Boolean(alsUser && alsUser.username && alsUser.username.toLowerCase() !== 'anonymous');
+  const registeredUser = normalized ? getUserByUsername(normalized) : null;
+
+  if (!normalized || normalizedLower === 'guest' || normalizedLower === 'anonymous') {
+    return {
+      authorized: false,
+      error: options.requireOwner
+        ? `${options.actionLabel} requires owner role`
+        : `${options.actionLabel} requires an authenticated non-guest user`,
+    };
+  }
+  if (alsActive && alsUser!.username !== normalized) {
+    return {
+      authorized: false,
+      error: `${options.actionLabel} cannot cross authenticated user boundaries`,
+    };
+  }
+  const isGuest = registeredUser?.role === 'guest'
+    || (alsActive && (alsUser!.role === 'guest' || alsUser!.username.toLowerCase() === 'guest'));
+  if (isGuest) {
+    return {
+      authorized: false,
+      error: options.requireOwner
+        ? `${options.actionLabel} requires owner role`
+        : `${options.actionLabel} requires an authenticated non-guest user`,
+    };
+  }
+  if (!options.requireOwner) {
+    return { authorized: true };
+  }
+  const ownerAuthorized = (
+    (!alsActive || alsUser!.role === 'owner')
+    && (registeredUser
+      ? registeredUser.role === 'owner'
+      : (listUsers().length === 0 && alsActive && alsUser!.username === normalized && alsUser!.role === 'owner'))
+  );
+  if (!ownerAuthorized) {
+    return { authorized: false, error: `${options.actionLabel} requires owner role` };
+  }
+  return { authorized: true };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -178,6 +262,49 @@ function resolveBodyAvailability(sessionId: string, observation: EnvironmentObse
     capabilities,
     bodyOffline,
   };
+}
+
+function checkPhysicalDispatchAvailability(
+  bodyInfo: ReturnType<typeof resolveBodyAvailability>,
+  hasGraphExecution: boolean,
+  requiredAction?: EnvironmentAction['type'],
+): { ok: true } | { ok: false; reason: string; error: string } {
+  if (!bodyInfo.bridgeEnabled) {
+    return { ok: false, reason: 'environment_bridge_disabled', error: 'Environment Bridge is disabled' };
+  }
+  if (!bodyInfo.targetSessionId) {
+    return { ok: false, reason: 'no_connected_environment_adapter', error: 'No connected Environment Bridge session' };
+  }
+  if (bodyInfo.bodyOffline) {
+    return { ok: false, reason: 'robot_body_offline', error: 'Physical robot body is offline' };
+  }
+  if (!hasGraphExecution) {
+    return { ok: false, reason: 'durable_runtime_required', error: 'Durable graph runtime required' };
+  }
+  if (
+    requiredAction
+    && bodyInfo.capabilities
+    && Array.isArray(bodyInfo.capabilities.actions)
+    && !bodyInfo.capabilities.actions.includes(requiredAction)
+  ) {
+    return {
+      ok: false,
+      reason: 'capability_unavailable',
+      error: `Body does not advertise ${requiredAction} capability`,
+    };
+  }
+  return { ok: true };
+}
+
+function safePrepareEnvironmentCommand(
+  actionPayload: Partial<EnvironmentAction>,
+  options: Parameters<typeof prepareEnvironmentCommand>[1],
+): { ok: true; prepared: ReturnType<typeof prepareEnvironmentCommand> } | { ok: false; error: string } {
+  try {
+    return { ok: true, prepared: prepareEnvironmentCommand(actionPayload, options) };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
 }
 
 function normalizeMoveDirection(direction: unknown): 'forward' | 'back' | 'left' | 'right' {
@@ -456,6 +583,7 @@ export const embodiedToolDispatchNode = defineNode({
   properties: {},
   propertySchemas: {},
   async execute(inputs, context) {
+    context.abortSignal?.throwIfAborted();
     const prior = isRecord(inputs.loopState) ? inputs.loopState as unknown as EmbodiedToolLoopState : null;
     const origin: EmbodiedTurnOrigin = prior?.origin
       ?? (inputs.origin === 'autonomy' || inputs.origin === 'body_event' ? inputs.origin : 'human');
@@ -505,7 +633,10 @@ export const embodiedToolDispatchNode = defineNode({
       enableThinking,
       spokenConversationParts,
       deliveredConversationCount,
+      ...(prior?.lastDeliveredKey ? { lastDeliveredKey: prior.lastDeliveredKey } : {}),
       lastMotionCompletedAt: prior?.lastMotionCompletedAt ?? null,
+      observedFramesById: copySafeFrameMap(prior?.observedFramesById),
+      pendingVisualReferentFrameId: prior?.pendingVisualReferentFrameId ?? null,
     };
 
     // ------------------------------------------------------------------
@@ -578,7 +709,8 @@ export const embodiedToolDispatchNode = defineNode({
         if (isSimpleDirectAction && singleAction) {
           const actionId = randomUUID();
           oneShotActionSummary = { ...singleAction, id: actionId };
-          if (context.graphExecution && sessionId && !bodyInfo.bodyOffline) {
+          const avail = checkPhysicalDispatchAvailability(bodyInfo, Boolean(context.graphExecution), singleAction.type);
+          if (avail.ok && context.graphExecution) {
             const actionPayload: Partial<EnvironmentAction> = {
               ...singleAction,
               id: actionId,
@@ -590,7 +722,7 @@ export const embodiedToolDispatchNode = defineNode({
                   }
                 : {}),
             };
-            const prepared = prepareEnvironmentCommand(actionPayload, {
+            const prep = safePrepareEnvironmentCommand(actionPayload, {
               allowedActions: [singleAction.type!],
               sessionId,
               username: context.username,
@@ -598,66 +730,120 @@ export const embodiedToolDispatchNode = defineNode({
               correlationId: context.graphExecution.executionId,
               originatingInstruction: instruction,
             });
-            const effect = context.graphExecution.dispatch({
-              kind: 'coordinator_work',
-              actionId: prepared.input.id,
-              payload: prepared,
-            });
-            pendingItems.push({
-              toolCallId: `oneshot:${actionId}`,
-              toolName: singleAction.type === 'captureImage' ? 'sense_environment' : 'control_posture_or_expression',
-              canonicalKey: canonicalToolCallKey('one_shot', actionPayload as Record<string, unknown>),
-              args: actionPayload as Record<string, unknown>,
-              kind: singleAction.type === 'captureImage' ? 'capture_photo' : 'environment_action',
-              actionId: prepared.input.id,
-              effectId: effect.effectId,
-              sessionId,
-              requestedAction: oneShotActionSummary,
-              attachImage: false,
-            });
+            if (!prep.ok) {
+              pendingItems.push({
+                toolCallId: `oneshot:${actionId}`,
+                toolName: 'one_shot',
+                canonicalKey: 'one_shot:invalid_arguments',
+                args: actionPayload as Record<string, unknown>,
+                kind: 'immediate',
+                immediateResult: {
+                  status: 'invalid_arguments',
+                  reason: 'invalid_arguments',
+                  error: prep.error,
+                },
+              });
+            } else {
+              const prepared = prep.prepared;
+              const effect = context.graphExecution.dispatch({
+                kind: 'coordinator_work',
+                actionId: prepared.input.id,
+                payload: prepared,
+              });
+              pendingItems.push({
+                toolCallId: `oneshot:${actionId}`,
+                toolName: singleAction.type === 'captureImage' ? 'sense_environment' : 'control_posture_or_expression',
+                canonicalKey: canonicalToolCallKey('one_shot', actionPayload as Record<string, unknown>),
+                args: actionPayload as Record<string, unknown>,
+                kind: singleAction.type === 'captureImage' ? 'capture_photo' : 'environment_action',
+                actionId: prepared.input.id,
+                effectId: effect.effectId,
+                sessionId,
+                requestedAction: oneShotActionSummary,
+                attachImage: false,
+              });
+            }
           } else {
             pendingItems.push({
               toolCallId: `oneshot:${actionId}`,
               toolName: 'one_shot',
-              canonicalKey: 'one_shot:offline',
+              canonicalKey: `one_shot:${avail.ok ? 'unavailable' : avail.reason}`,
               args: {},
               kind: 'immediate',
               immediateResult: {
                 status: 'rejected',
-                reason: !sessionId ? 'no_connected_environment_adapter' : 'robot_body_offline',
+                reason: avail.ok ? 'durable_runtime_required' : avail.reason,
+                ...(!avail.ok ? { error: avail.error } : {}),
               },
             });
           }
         } else {
-          pendingItems.push({
-            toolCallId: `oneshot:program:${randomUUID().slice(0, 8)}`,
-            toolName: 'move_body',
-            canonicalKey: canonicalToolCallKey('one_shot_program', { steps: program.steps }),
-            args: {},
-            kind: 'active_task',
-            activeTaskProgram: program,
-            activeTaskDecision: taskDecision ?? {
-              outcome: 'act',
-              objective: instruction || 'Execute selected robot action',
-              completionCriteria: 'Selected action program finishes.',
-              reason: '1-shot specialist selection',
-              objectiveComplete: false,
-              continuationPolicy: 'none',
-              requiredCompletionBasis: 'action_result',
-            },
-            sessionId,
-          });
+          const requiredStepAction = program.steps
+            .map(step => (step.kind === 'action' ? step.action.type : step.kind === 'behavior' ? step.motion?.type : undefined))
+            .find((actionType): actionType is EnvironmentAction['type'] => Boolean(
+              actionType && capabilities && Array.isArray(capabilities.actions) && !capabilities.actions.includes(actionType),
+            ));
+          const avail = checkPhysicalDispatchAvailability(bodyInfo, Boolean(context.graphExecution), requiredStepAction);
+          if (!avail.ok) {
+            pendingItems.push({
+              toolCallId: `oneshot:program:${randomUUID().slice(0, 8)}`,
+              toolName: 'move_body',
+              canonicalKey: canonicalToolCallKey('one_shot_program', { steps: program.steps }),
+              args: {},
+              kind: 'immediate',
+              immediateResult: {
+                status: 'rejected',
+                reason: avail.reason,
+                error: avail.error,
+              },
+            });
+          } else {
+            pendingItems.push({
+              toolCallId: `oneshot:program:${randomUUID().slice(0, 8)}`,
+              toolName: 'move_body',
+              canonicalKey: canonicalToolCallKey('one_shot_program', { steps: program.steps }),
+              args: {},
+              kind: 'active_task',
+              activeTaskProgram: program,
+              activeTaskDecision: taskDecision ?? {
+                outcome: 'act',
+                objective: instruction || 'Execute selected robot action',
+                completionCriteria: 'Selected action program finishes.',
+                reason: '1-shot specialist selection',
+                objectiveComplete: false,
+                continuationPolicy: 'none',
+                requiredCompletionBasis: 'action_result',
+              },
+              sessionId,
+            });
+          }
         }
       }
+
+      const immediateOneShotFailure = pendingItems.find(
+        item => item.kind === 'immediate'
+          && ['rejected', 'failed', 'invalid_arguments', 'cancelled'].includes(String(item.immediateResult?.status ?? '')),
+      );
+      const oneShotTerminal: EmbodiedTerminalObjective = immediateOneShotFailure
+        ? {
+            status: immediateOneShotFailure.immediateResult?.status === 'cancelled' ? 'cancelled' : 'failed',
+            summary: String(
+              immediateOneShotFailure.immediateResult?.error
+              || immediateOneShotFailure.immediateResult?.reason
+              || `1-shot action ${String(immediateOneShotFailure.immediateResult?.status)}`,
+            ),
+            ...(response ? { speak_final: response } : {}),
+          }
+        : {
+            status: 'completed',
+            summary: taskDecision?.reason || 'Completed 1-shot action.',
+            ...(response ? { speak_final: response } : {}),
+          };
 
       const dispatchState: EmbodiedToolDispatchState = {
         ...baseState,
         pendingItems,
-        terminal: {
-          status: 'completed',
-          summary: taskDecision?.reason || 'Completed 1-shot action.',
-          ...(response ? { speak_final: response } : {}),
-        },
+        terminal: oneShotTerminal,
         escalateToLoop: false,
         oneShotMode: true,
         oneShotTaskDecision: taskDecision ?? null,
@@ -857,6 +1043,7 @@ export const embodiedToolDispatchNode = defineNode({
           terminal.evidence_frame_id
           && terminal.evidence_frame_id.startsWith('ainekio-camera-')
           && context.graphExecution
+          && bodyInfo.bridgeEnabled
           && sessionId
           && !bodyInfo.bodyOffline
           && !context.graphExecution.frame?.(terminal.evidence_frame_id)
@@ -902,7 +1089,7 @@ export const embodiedToolDispatchNode = defineNode({
         const releaseSearch = args.release_search === true;
         const wantsDepth = args.depth === true;
         const markTrackId = typeof args.mark_inspected_track_id === 'string' ? args.mark_inspected_track_id.trim() : '';
-        const includeCuriosity = args.curiosity_sectors === true || true;
+        const includeCuriosity = true;
 
         const currentPerception = sessionId ? getEnvironmentPerception(sessionId) : null;
         const perceptionStaleAfterMotion = Boolean(
@@ -916,6 +1103,7 @@ export const embodiedToolDispatchNode = defineNode({
           && !markTrackId
           && Boolean(
             context.graphExecution
+            && bodyInfo.bridgeEnabled
             && sessionId
             && !bodyInfo.bodyOffline
             && capabilities?.visual
@@ -936,7 +1124,12 @@ export const embodiedToolDispatchNode = defineNode({
           continue;
         }
 
-        if (!context.graphExecution || !sessionId || bodyInfo.bodyOffline) {
+        const senseAvail = checkPhysicalDispatchAvailability(
+          bodyInfo,
+          Boolean(context.graphExecution),
+          wantsPhoto ? 'captureImage' : undefined,
+        );
+        if (!senseAvail.ok) {
           pendingItems.push({
             toolCallId: callId,
             toolName,
@@ -946,15 +1139,54 @@ export const embodiedToolDispatchNode = defineNode({
             kind: 'immediate',
             immediateResult: {
               ...buildImmediateSenseSnapshot(sessionId, observation),
-              status: !sessionId ? 'unavailable' : bodyInfo.bodyOffline ? 'body_offline' : 'cached_only',
-              reason: !sessionId
-                ? 'No connected Environment Bridge session'
-                : bodyInfo.bodyOffline
-                  ? 'Physical robot body is offline'
-                  : 'Durable graph runtime required for live capture',
+              status: !bodyInfo.bridgeEnabled
+                ? 'rejected'
+                : senseAvail.reason === 'capability_unavailable'
+                  ? 'rejected'
+                  : !sessionId
+                    ? 'unavailable'
+                    : bodyInfo.bodyOffline
+                      ? 'body_offline'
+                      : 'cached_only',
+              reason: senseAvail.reason,
+              error: senseAvail.error,
             },
           });
           continue;
+        }
+
+        let preparedPhoto: ReturnType<typeof prepareEnvironmentCommand> | null = null;
+        if (wantsPhoto) {
+          const actionId = randomUUID();
+          const prep = safePrepareEnvironmentCommand(
+            { id: actionId, type: 'captureImage', sessionId },
+            {
+              allowedActions: ['captureImage'],
+              sessionId,
+              username: context.username,
+              source: origin === 'human' ? 'user' : 'autonomy',
+              correlationId: context.graphExecution!.executionId,
+              originatingInstruction: instruction,
+            },
+          );
+          if (!prep.ok) {
+            pendingItems.push({
+              toolCallId: callId,
+              toolName,
+              canonicalKey,
+              args,
+              duplicateMeta,
+              kind: 'immediate',
+              immediateResult: {
+                ...buildImmediateSenseSnapshot(sessionId, observation),
+                status: 'invalid_arguments',
+                reason: 'invalid_arguments',
+                error: prep.error,
+              },
+            });
+            continue;
+          }
+          preparedPhoto = prep.prepared;
         }
 
         const extraEffectIds: string[] = [];
@@ -1071,25 +1303,13 @@ export const embodiedToolDispatchNode = defineNode({
           }
         }
 
-        if (wantsPhoto) {
-          const actionId = randomUUID();
-          const prepared = prepareEnvironmentCommand(
-            { id: actionId, type: 'captureImage', sessionId },
-            {
-              allowedActions: ['captureImage'],
-              sessionId,
-              username: context.username,
-              source: origin === 'human' ? 'user' : 'autonomy',
-              correlationId: context.graphExecution.executionId,
-              originatingInstruction: instruction,
-            },
-          );
-          const eff = context.graphExecution.dispatch({
+        if (wantsPhoto && preparedPhoto) {
+          const eff = context.graphExecution!.dispatch({
             kind: 'coordinator_work',
-            actionId: prepared.input.id,
-            payload: prepared,
+            actionId: preparedPhoto.input.id,
+            payload: preparedPhoto,
           });
-          primaryActionId = prepared.input.id;
+          primaryActionId = preparedPhoto.input.id;
           if (primaryEffectId) extraEffectIds.push(primaryEffectId);
           primaryEffectId = eff.effectId;
         }
@@ -1128,7 +1348,13 @@ export const embodiedToolDispatchNode = defineNode({
       // 4. move_body
       if (toolName === 'move_body') {
         const mode = typeof args.mode === 'string' ? args.mode : '';
-        if (!context.graphExecution || !sessionId || bodyInfo.bodyOffline) {
+        const requiredMoveAction: EnvironmentAction['type'] | undefined = mode === 'stop'
+          ? 'stop'
+          : (mode === 'walk' || mode === 'relative_turn' || mode === 'approach')
+            ? 'move'
+            : undefined;
+        const moveAvail = checkPhysicalDispatchAvailability(bodyInfo, Boolean(context.graphExecution), requiredMoveAction);
+        if (!moveAvail.ok) {
           pendingItems.push({
             toolCallId: callId,
             toolName,
@@ -1138,7 +1364,8 @@ export const embodiedToolDispatchNode = defineNode({
             kind: 'immediate',
             immediateResult: {
               status: 'rejected',
-              reason: !sessionId ? 'no_connected_environment_adapter' : bodyInfo.bodyOffline ? 'robot_body_offline' : 'durable_runtime_required',
+              reason: moveAvail.reason,
+              error: moveAvail.error,
             },
           });
           continue;
@@ -1147,18 +1374,31 @@ export const embodiedToolDispatchNode = defineNode({
         if (mode === 'stop') {
           const actionId = randomUUID();
           const detach = args.release_servos === true;
-          const prepared = prepareEnvironmentCommand(
+          const prep = safePrepareEnvironmentCommand(
             { id: actionId, type: 'stop', sessionId, detach },
             {
               allowedActions: ['stop'],
               sessionId,
               username: context.username,
               source: origin === 'human' ? 'user' : 'autonomy',
-              correlationId: context.graphExecution.executionId,
+              correlationId: context.graphExecution!.executionId,
               originatingInstruction: instruction,
             },
           );
-          const eff = context.graphExecution.dispatch({
+          if (!prep.ok) {
+            pendingItems.push({
+              toolCallId: callId,
+              toolName,
+              canonicalKey,
+              args,
+              duplicateMeta,
+              kind: 'immediate',
+              immediateResult: { status: 'invalid_arguments', reason: 'invalid_arguments', error: prep.error },
+            });
+            continue;
+          }
+          const prepared = prep.prepared;
+          const eff = context.graphExecution!.dispatch({
             kind: 'coordinator_work',
             actionId: prepared.input.id,
             payload: prepared,
@@ -1240,7 +1480,15 @@ export const embodiedToolDispatchNode = defineNode({
           continue;
         }
 
-        if (!context.graphExecution || !sessionId || bodyInfo.bodyOffline) {
+        const requiredPostureAction: EnvironmentAction['type'] | undefined = kind === 'face_expression'
+          ? 'faceExpression'
+          : (kind === 'posture' || kind === 'freestyle_gesture')
+            ? 'requestMotion'
+            : kind === 'head_pan_tilt'
+              ? 'look'
+              : undefined;
+        const postureAvail = checkPhysicalDispatchAvailability(bodyInfo, Boolean(context.graphExecution), requiredPostureAction);
+        if (!postureAvail.ok) {
           pendingItems.push({
             toolCallId: callId,
             toolName,
@@ -1250,7 +1498,8 @@ export const embodiedToolDispatchNode = defineNode({
             kind: 'immediate',
             immediateResult: {
               status: 'rejected',
-              reason: !sessionId ? 'no_connected_environment_adapter' : bodyInfo.bodyOffline ? 'robot_body_offline' : 'durable_runtime_required',
+              reason: postureAvail.reason,
+              error: postureAvail.error,
             },
           });
           continue;
@@ -1289,10 +1538,10 @@ export const embodiedToolDispatchNode = defineNode({
           }
           const actionId = randomUUID();
           const token = createHash('sha256')
-            .update(`${context.graphExecution.occurrenceId}:${callId}`)
+            .update(`${context.graphExecution!.occurrenceId}:${callId}`)
             .digest('hex')
             .slice(0, 32);
-          const prepared = prepareEnvironmentCommand(
+          const prep = safePrepareEnvironmentCommand(
             {
               id: actionId,
               type: 'faceExpression',
@@ -1307,11 +1556,24 @@ export const embodiedToolDispatchNode = defineNode({
               sessionId,
               username: context.username,
               source: origin === 'human' ? 'user' : 'autonomy',
-              correlationId: context.graphExecution.executionId,
+              correlationId: context.graphExecution!.executionId,
               originatingInstruction: instruction,
             },
           );
-          const eff = context.graphExecution.dispatch({
+          if (!prep.ok) {
+            pendingItems.push({
+              toolCallId: callId,
+              toolName,
+              canonicalKey,
+              args,
+              duplicateMeta,
+              kind: 'immediate',
+              immediateResult: { status: 'invalid_arguments', reason: 'invalid_arguments', error: prep.error },
+            });
+            continue;
+          }
+          const prepared = prep.prepared;
+          const eff = context.graphExecution!.dispatch({
             kind: 'coordinator_work',
             actionId: prepared.input.id,
             payload: prepared,
@@ -1346,18 +1608,31 @@ export const embodiedToolDispatchNode = defineNode({
             continue;
           }
           const actionId = randomUUID();
-          const prepared = prepareEnvironmentCommand(
+          const prep = safePrepareEnvironmentCommand(
             { id: actionId, type: 'requestMotion', sessionId, description },
             {
               allowedActions: ['requestMotion'],
               sessionId,
               username: context.username,
               source: origin === 'human' ? 'user' : 'autonomy',
-              correlationId: context.graphExecution.executionId,
+              correlationId: context.graphExecution!.executionId,
               originatingInstruction: instruction,
             },
           );
-          const eff = context.graphExecution.dispatch({
+          if (!prep.ok) {
+            pendingItems.push({
+              toolCallId: callId,
+              toolName,
+              canonicalKey,
+              args,
+              duplicateMeta,
+              kind: 'immediate',
+              immediateResult: { status: 'invalid_arguments', reason: 'invalid_arguments', error: prep.error },
+            });
+            continue;
+          }
+          const prepared = prep.prepared;
+          const eff = context.graphExecution!.dispatch({
             kind: 'coordinator_work',
             actionId: prepared.input.id,
             payload: prepared,
@@ -1379,7 +1654,7 @@ export const embodiedToolDispatchNode = defineNode({
 
         if (kind === 'head_pan_tilt') {
           const actionId = randomUUID();
-          const prepared = prepareEnvironmentCommand(
+          const prep = safePrepareEnvironmentCommand(
             {
               id: actionId,
               type: 'look',
@@ -1394,11 +1669,24 @@ export const embodiedToolDispatchNode = defineNode({
               sessionId,
               username: context.username,
               source: origin === 'human' ? 'user' : 'autonomy',
-              correlationId: context.graphExecution.executionId,
+              correlationId: context.graphExecution!.executionId,
               originatingInstruction: instruction,
             },
           );
-          const eff = context.graphExecution.dispatch({
+          if (!prep.ok) {
+            pendingItems.push({
+              toolCallId: callId,
+              toolName,
+              canonicalKey,
+              args,
+              duplicateMeta,
+              kind: 'immediate',
+              immediateResult: { status: 'invalid_arguments', reason: 'invalid_arguments', error: prep.error },
+            });
+            continue;
+          }
+          const prepared = prep.prepared;
+          const eff = context.graphExecution!.dispatch({
             kind: 'coordinator_work',
             actionId: prepared.input.id,
             payload: prepared,
@@ -1461,6 +1749,22 @@ export const embodiedToolDispatchNode = defineNode({
             });
             continue;
           }
+          const auth = authorizeDelegation(username, {
+            requireOwner: false,
+            actionLabel: 'memory_search',
+          });
+          if (!auth.authorized) {
+            pendingItems.push({
+              toolCallId: callId,
+              toolName,
+              canonicalKey,
+              args,
+              duplicateMeta,
+              kind: 'immediate',
+              immediateResult: { admitted: false, error: auth.error },
+            });
+            continue;
+          }
           const eff = context.graphExecution.dispatch({
             kind: 'coordinator_work',
             payload: {
@@ -1497,9 +1801,50 @@ export const embodiedToolDispatchNode = defineNode({
             });
             continue;
           }
+          const auth = authorizeDelegation(username, {
+            requireOwner: true,
+            actionLabel: 'Big Brother tool execution',
+          });
+          if (!auth.authorized) {
+            pendingItems.push({
+              toolCallId: callId,
+              toolName,
+              canonicalKey,
+              args,
+              duplicateMeta,
+              kind: 'immediate',
+              immediateResult: { admitted: false, error: auth.error },
+            });
+            continue;
+          }
+          const delegatedModel = resolveBigBrotherDelegationModel(
+            username,
+            typeof context.cognitiveMode === 'string' ? context.cognitiveMode : 'environment',
+          );
+          if (!delegatedModel) {
+            pendingItems.push({
+              toolCallId: callId,
+              toolName,
+              canonicalKey,
+              args,
+              duplicateMeta,
+              kind: 'immediate',
+              immediateResult: {
+                admitted: false,
+                error: 'Big Brother delegation is disabled in the active Local model configuration; complete this turn directly with embodied or conversation tools.',
+              },
+            });
+            continue;
+          }
           try {
             const loaded = await loadGraphForMode('big-brother-tool', username);
             const requestedAt = new Date().toISOString();
+            const readOnly = args.read_only === true;
+            const delegatedCliProvider = (delegatedModel.metadata?.cliProvider === 'claude-code'
+              || delegatedModel.metadata?.cliProvider === 'codex'
+              || delegatedModel.metadata?.cliProvider === 'gemini')
+              ? delegatedModel.metadata.cliProvider
+              : undefined;
             const eff = context.graphExecution.dispatch({
               kind: 'coordinator_work',
               payload: {
@@ -1512,10 +1857,14 @@ export const embodiedToolDispatchNode = defineNode({
                 maxAttempts: 1,
                 input: {
                   request: requestText,
-                  selectedContext: { currentInstruction: requestText, readOnly: args.read_only === true },
+                  selectedContext: { currentInstruction: requestText, readOnly },
                   responseContext: { currentInstruction: requestText },
                   requestedAt,
-                  options: { ...bigBrotherToolRequestSchema.properties },
+                  options: {
+                    ...(readOnly ? { access: 'read-only' } : {}),
+                    ...(delegatedCliProvider ? { provider: delegatedCliProvider } : {}),
+                    ...(delegatedModel.model ? { model: delegatedModel.model } : {}),
+                  },
                   graph: loaded.graph,
                   graphContext: graphContextSnapshot({ ...context, graphExecution: undefined }),
                 },
@@ -1559,7 +1908,37 @@ export const embodiedToolDispatchNode = defineNode({
             });
             continue;
           }
-          if (agentId === 'sleep' || agentId === 'workflow.sleep') {
+          if (agentId === 'sleep' || agentId === 'workflow.sleep' || agentId === 'sleep-workflow') {
+            const sleepAuth = authorizeDelegation(username, {
+              requireOwner: true,
+              actionLabel: 'Sleep workflow',
+            });
+            if (!sleepAuth.authorized) {
+              pendingItems.push({
+                toolCallId: callId,
+                toolName,
+                canonicalKey,
+                args,
+                duplicateMeta,
+                kind: 'immediate',
+                immediateResult: { admitted: false, error: sleepAuth.error },
+              });
+              continue;
+            }
+            const catalog = getAgentCatalogSnapshot();
+            const sleepAgent = catalog.agents.find(a => a.id === 'sleep-workflow');
+            if (!sleepAgent || !sleepAgent.enabled || !sleepAgent.canRun) {
+              pendingItems.push({
+                toolCallId: callId,
+                toolName,
+                canonicalKey,
+                args,
+                duplicateMeta,
+                kind: 'immediate',
+                immediateResult: { admitted: false, error: 'Sleep workflow is unavailable or disabled' },
+              });
+              continue;
+            }
             const eff = context.graphExecution.dispatch({
               kind: 'coordinator_work',
               payload: {
@@ -1586,6 +1965,22 @@ export const embodiedToolDispatchNode = defineNode({
           }
           const catalog = getAgentCatalogSnapshot();
           const agent = catalog.agents.find(a => a.id === agentId);
+          const agentAuth = authorizeDelegation(username, {
+            requireOwner: isOwnerOnlyBackgroundAgent(agentId, agent?.risk),
+            actionLabel: `Background agent "${agentId}"`,
+          });
+          if (!agentAuth.authorized) {
+            pendingItems.push({
+              toolCallId: callId,
+              toolName,
+              canonicalKey,
+              args,
+              duplicateMeta,
+              kind: 'immediate',
+              immediateResult: { admitted: false, error: agentAuth.error },
+            });
+            continue;
+          }
           if (!agent || !agent.canRun || agent.lifecycle === 'service') {
             pendingItems.push({
               toolCallId: callId,

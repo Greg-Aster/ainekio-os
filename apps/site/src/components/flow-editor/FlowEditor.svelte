@@ -49,12 +49,17 @@
     onHistoryChange?: ((state: { canUndo: boolean; canRedo: boolean; canPaste: boolean }) => void) | null;
   } = $props();
 
+  type GraphCognitiveMode = SvelteFlowGraph['cognitiveMode'];
+
   // State - use regular $state for two-way binding with Svelte Flow
   let nodes = $state<Node[]>([]);
   let edges = $state<Edge[]>([]);
   let viewport = $state<Viewport>({ x: 0, y: 0, zoom: 1 });
   let hasStoredViewport = $state(false);
   let flowInstanceKey = $state(0);
+  let graphVersion = $state('1.0');
+  let graphCognitiveMode = $state<GraphCognitiveMode>(undefined);
+  let hasLoadedGraph = $state(false);
   let graphName = $state('Untitled Graph');
   let graphDescription = $state('');
   let scheduler = $state({ ...DEFAULT_GRAPH_SCHEDULER });
@@ -66,13 +71,16 @@
     nodes: Node[];
     edges: Edge[];
     viewport: Viewport;
+    graphVersion: string;
+    graphCognitiveMode?: GraphCognitiveMode;
+    hasLoadedGraph: boolean;
     graphName: string;
     graphDescription: string;
     scheduler: typeof scheduler;
   };
 
   let history = $state<GraphHistory<EditorSnapshot>>(emptyGraphHistory());
-  let clipboard = $state<{ nodes: Node[]; edges: Edge[] } | null>(null);
+  let clipboard = $state<{ nodes: Node[]; edges: Edge[]; pasteCount: number } | null>(null);
   let lastHistoryKey = '';
   let lastHistoryAt = 0;
 
@@ -110,6 +118,9 @@
       nodes,
       edges,
       viewport,
+      graphVersion,
+      graphCognitiveMode,
+      hasLoadedGraph,
       graphName,
       graphDescription,
       scheduler,
@@ -138,8 +149,8 @@
       return;
     }
     history = recordGraphHistory(history, captureSnapshot());
-    lastHistoryKey = key;
-    lastHistoryAt = now;
+    lastHistoryKey = coalesce ? key : '';
+    lastHistoryAt = coalesce ? now : 0;
     notifyHistoryChange();
   }
 
@@ -147,6 +158,9 @@
     nodes = cloneValue(snapshot.nodes);
     edges = snapshot.edges.map(edge => decorateEdge(cloneValue(edge)));
     viewport = { ...snapshot.viewport };
+    graphVersion = snapshot.graphVersion || '1.0';
+    graphCognitiveMode = snapshot.graphCognitiveMode;
+    hasLoadedGraph = Boolean(snapshot.hasLoadedGraph);
     graphName = snapshot.graphName;
     graphDescription = snapshot.graphDescription;
     scheduler = { ...snapshot.scheduler };
@@ -158,6 +172,8 @@
     const transition = undoGraphHistory(history, captureSnapshot());
     if (!transition.value) return;
     history = transition.history;
+    lastHistoryKey = '';
+    lastHistoryAt = 0;
     restoreSnapshot(transition.value);
     notifyHistoryChange();
   }
@@ -166,6 +182,8 @@
     const transition = redoGraphHistory(history, captureSnapshot());
     if (!transition.value) return;
     history = transition.history;
+    lastHistoryKey = '';
+    lastHistoryAt = 0;
     restoreSnapshot(transition.value);
     notifyHistoryChange();
   }
@@ -302,11 +320,14 @@
    * Get current graph in Svelte Flow format
    */
   export function getCurrentGraph(): SvelteFlowGraph {
+    const resolvedCognitiveMode = hasLoadedGraph
+      ? graphCognitiveMode
+      : ((cognitiveMode || undefined) as GraphCognitiveMode);
     return {
-      version: '1.0',
+      version: graphVersion || '1.0',
       name: graphName,
       description: graphDescription,
-      cognitiveMode: cognitiveMode as 'dual' | 'agent' | 'emulation' | 'environment' | undefined,
+      cognitiveMode: resolvedCognitiveMode,
       scheduler: { ...scheduler },
       nodes,
       edges,
@@ -326,6 +347,9 @@
     nodes = graph.nodes;
     edges = graph.edges.map(decorateEdge);
     restoreGraphViewport(graph.viewport);
+    graphVersion = graph.version || '1.0';
+    graphCognitiveMode = graph.cognitiveMode;
+    hasLoadedGraph = true;
     graphName = graph.name;
     graphDescription = graph.description;
     scheduler = { ...(graph.scheduler || DEFAULT_GRAPH_SCHEDULER) };
@@ -340,6 +364,9 @@
     nodes = [];
     edges = [];
     restoreGraphViewport(undefined);
+    graphVersion = '1.0';
+    graphCognitiveMode = undefined;
+    hasLoadedGraph = false;
     graphName = 'Untitled Graph';
     graphDescription = '';
     scheduler = { ...DEFAULT_GRAPH_SCHEDULER };
@@ -517,33 +544,6 @@
   }
 
   /**
-   * Delete selected nodes and edges
-   */
-  export function deleteSelected() {
-    const selectedNodeIds = new Set(nodes.filter(n => n.selected).map(n => n.id));
-    const selectedEdgeIds = new Set(edges.filter(e => e.selected).map(e => e.id));
-
-    if (selectedNodeIds.size === 0 && selectedEdgeIds.size === 0) {
-      console.log('[FlowEditor] No nodes or edges selected for deletion');
-      return;
-    }
-    recordHistory('delete');
-
-    // Remove selected nodes
-    nodes = nodes.filter(n => !selectedNodeIds.has(n.id));
-
-    // Remove selected edges AND edges connected to deleted nodes
-    edges = edges.filter(e =>
-      !selectedEdgeIds.has(e.id) &&
-      !selectedNodeIds.has(e.source) &&
-      !selectedNodeIds.has(e.target)
-    );
-
-    console.log(`[FlowEditor] Deleted ${selectedNodeIds.size} nodes, ${selectedEdgeIds.size} edges`);
-    notifyGraphChange();
-  }
-
-  /**
    * Update display nodes with execution output
    * Called after graph execution to show results in chat_view and display_buffer nodes
    */
@@ -603,7 +603,7 @@
   export function updateNodeOutputs(nodeOutputs: Record<string, unknown>) {
     nodes = nodes.map((node) => {
       const statusFields = node.data?.schema?.presentation?.statusFields;
-      if (!statusFields?.length || !(node.id in nodeOutputs)) return node;
+      if (!statusFields?.length || !Object.hasOwn(nodeOutputs, node.id)) return node;
 
       return {
         ...node,
@@ -615,60 +615,104 @@
     });
   }
 
-  export function copySelected(): void {
+  function collectSelectedSelection(): { nodes: Node[]; edges: Edge[] } | null {
     const directlySelected = nodes.filter(node => node.selected);
-    if (directlySelected.length === 0) return;
+    if (directlySelected.length === 0) return null;
     const selectedIds = new Set(directlySelected.map(node => node.id));
-    for (const node of nodes) {
-      if (node.parentId && selectedIds.has(node.parentId)) selectedIds.add(node.id);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const node of nodes) {
+        if (node.parentId && selectedIds.has(node.parentId) && !selectedIds.has(node.id)) {
+          selectedIds.add(node.id);
+          added = true;
+        }
+      }
     }
     const selected = nodes.filter(node => selectedIds.has(node.id));
-    clipboard = cloneValue({
+    return cloneValue({
       nodes: selected,
       edges: edges.filter(edge => selectedIds.has(edge.source) && selectedIds.has(edge.target)),
     });
+  }
+
+  export function copySelected(): void {
+    const selection = collectSelectedSelection();
+    if (!selection) return;
+    clipboard = { ...selection, pasteCount: 0 };
     notifyHistoryChange();
   }
 
-  function uniqueNodeId(prefix = 'node'): string {
+  function uniqueNodeId(prefix = 'node', usedIds?: Set<string>): string {
     let suffix = 0;
     let id = `${prefix}-${Date.now()}`;
-    while (nodes.some(node => node.id === id)) id = `${prefix}-${Date.now()}-${++suffix}`;
+    while (usedIds?.has(id) || nodes.some(node => node.id === id)) {
+      id = `${prefix}-${Date.now()}-${++suffix}`;
+    }
     return id;
   }
 
-  export function paste(): void {
-    if (!clipboard?.nodes.length) return;
-    recordHistory('paste');
+  function insertClonedSelection(
+    source: { nodes: Node[]; edges: Edge[] },
+    offset: number,
+    historyKey: string,
+  ): void {
+    if (!source.nodes.length) return;
+    recordHistory(historyKey);
+    const usedNodeIds = new Set(nodes.map(node => node.id));
     const idMap = new Map<string, string>();
-    clipboard.nodes.forEach((node, index) => idMap.set(node.id, uniqueNodeId(`node-${index + 1}`)));
-    const pastedNodes = clipboard.nodes.map(node => ({
-      ...cloneValue(node),
-      id: idMap.get(node.id)!,
-      parentId: node.parentId ? (idMap.get(node.parentId) || node.parentId) : undefined,
-      position: { x: node.position.x + 48, y: node.position.y + 48 },
-      selected: true,
-    }));
-    const pastedEdges = clipboard.edges.map((edge, index) => decorateEdge({
-      ...cloneValue(edge),
-      id: `e-paste-${Date.now()}-${index}`,
-      source: idMap.get(edge.source)!,
-      target: idMap.get(edge.target)!,
-      selected: false,
-    }));
+    source.nodes.forEach((node, index) => {
+      const id = uniqueNodeId(`node-${index + 1}`, usedNodeIds);
+      usedNodeIds.add(id);
+      idMap.set(node.id, id);
+    });
+    const usedEdgeIds = new Set(edges.map(edge => edge.id));
+    const pastedNodes = source.nodes.map(node => {
+      const cloned = cloneValue(node);
+      const parentWasCloned = Boolean(node.parentId && idMap.has(node.parentId));
+      return {
+        ...cloned,
+        id: idMap.get(node.id)!,
+        parentId: node.parentId ? (idMap.get(node.parentId) || node.parentId) : undefined,
+        position: parentWasCloned
+          ? { ...cloned.position }
+          : { x: cloned.position.x + offset, y: cloned.position.y + offset },
+        selected: true,
+      };
+    });
+    const pastedEdges = source.edges.map((edge, index) => {
+      let edgeId = `e-${historyKey}-${Date.now()}-${index}`;
+      let suffix = 0;
+      while (usedEdgeIds.has(edgeId)) edgeId = `e-${historyKey}-${Date.now()}-${index}-${++suffix}`;
+      usedEdgeIds.add(edgeId);
+      return decorateEdge({
+        ...cloneValue(edge),
+        id: edgeId,
+        source: idMap.get(edge.source)!,
+        target: idMap.get(edge.target)!,
+        selected: false,
+      });
+    });
     nodes = [
       ...nodes.map(node => ({ ...node, selected: false })),
       ...pastedNodes,
     ];
     edges = [...edges.map(edge => ({ ...edge, selected: false })), ...pastedEdges];
-    clipboard = cloneValue({ nodes: pastedNodes, edges: pastedEdges });
     notifyGraphChange();
     notifyHistoryChange();
   }
 
+  export function paste(): void {
+    if (!clipboard?.nodes.length) return;
+    const nextPasteCount = clipboard.pasteCount + 1;
+    clipboard = { ...clipboard, pasteCount: nextPasteCount };
+    insertClonedSelection(clipboard, nextPasteCount * 48, 'paste');
+  }
+
   export function duplicateSelected(): void {
-    copySelected();
-    paste();
+    const selection = collectSelectedSelection();
+    if (!selection) return;
+    insertClonedSelection(selection, 48, 'duplicate');
   }
 
   export function autoLayout(): void {
@@ -746,14 +790,16 @@
         nextNodes.push(node);
         continue;
       }
-      const parent = groups.get(node.parentId)!;
+      const parent = groups.get(node.parentId);
       const { parentId: _parentId, extent: _extent, expandParent: _expandParent, ...rest } = node;
       nextNodes.push({
         ...rest,
-        position: {
-          x: parent.position.x + node.position.x,
-          y: parent.position.y + node.position.y,
-        },
+        position: parent
+          ? {
+              x: parent.position.x + node.position.x,
+              y: parent.position.y + node.position.y,
+            }
+          : { ...node.position },
         zIndex: undefined,
         selected: true,
       });

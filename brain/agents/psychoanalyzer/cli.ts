@@ -22,14 +22,10 @@ import { parsePsychoanalyzerArgs, runCycle } from './core.js';
 async function main() {
   initGlobalLogger('psychoanalyzer');
 
-  const args = process.argv.slice(2);
-  const triggerUsername = process.env.MH_TRIGGER_USERNAME;
-  const options = parsePsychoanalyzerArgs(args);
-  options.username ??= triggerUsername;
-
-  console.log('[psychoanalyzer] Starting with options:', options);
-
   try {
+    const options = parsePsychoanalyzerArgs(process.argv.slice(2), process.env.MH_TRIGGER_USERNAME);
+    console.log('[psychoanalyzer] Starting with options:', options);
+
     const result = await runCycle(options);
 
     console.log(`[psychoanalyzer] Completed: ${result.usersProcessed} users processed`);

@@ -1,5 +1,5 @@
 import { queryIndexWithReconciliation, type VectorIndexItem } from '../../vector-index.js';
-import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js';
+import type { NodeExecutionContext } from '../types.js';
 
 export interface InnerCuriositySearchDependencies {
   query: typeof queryIndexWithReconciliation;
@@ -67,24 +67,3 @@ export async function executeInnerCuriosityMemorySearch(
   const searchResults = [...new Map(results.map(result => [result.id, result])).values()].slice(0, maxResults);
   return { question, terms, searchResults, count: searchResults.length };
 }
-
-export const InnerCuriosityMemorySearchNode: NodeDefinition = defineNode({
-  id: 'inner_curiosity_memory_search',
-  name: 'Search Inner Curiosity Memories',
-  category: 'curiosity',
-  inputs: [{ name: 'question', type: 'string' }],
-  outputs: [
-    { name: 'question', type: 'string' },
-    { name: 'terms', type: 'array' },
-    { name: 'searchResults', type: 'array' },
-    { name: 'count', type: 'number' },
-  ],
-  properties: { maxTerms: 3, resultsPerTerm: 3, maxResults: 9 },
-  propertySchemas: {
-    maxTerms: { type: 'number', default: 3, min: 1, max: 12, label: 'Maximum Search Terms' },
-    resultsPerTerm: { type: 'number', default: 3, min: 1, max: 20, label: 'Results Per Term' },
-    maxResults: { type: 'number', default: 9, min: 1, max: 50, label: 'Maximum Results' },
-  },
-  description: 'Queries the canonical reconciled profile index for memories related to the generated private question.',
-  execute: executeInnerCuriosityMemorySearch,
-});

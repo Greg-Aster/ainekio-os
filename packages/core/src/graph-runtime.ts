@@ -6,12 +6,14 @@
  * owns runtime behavior.
  */
 
+import fs from 'node:fs'
 import path from 'node:path'
 import type { ResponseEntryReference } from './cognitive-graph-contract.js'
 import type { SvelteFlowGraph, SvelteFlowNode } from './cognitive-graph-schema.js'
 import {
   executeGraph,
   getGraphOutput,
+  readOutputPath,
   type ExecutionEventHandler,
   type GraphExecutionState,
 } from './graph-executor.js'
@@ -163,22 +165,27 @@ export function findResponseEntryReference(
     conversation_buffer: { outputs: ['response'], input: 'response' },
     memory_capture: { outputs: ['passthrough'], input: 'passthrough' },
   }
+  const hasNonNullOutput = (outputs: Record<string, any> | undefined, handle: string): boolean => {
+    if (!outputs) return false
+    const resolved = readOutputPath(outputs, handle)
+    return resolved.found && resolved.value != null
+  }
   const origin = (nodeId: string, port: string): string | undefined => {
     const visited = new Set<string>()
     while (true) {
       const key = JSON.stringify([nodeId, port])
       const node = state.nodes.get(nodeId)
-      if (visited.has(key) || node?.status !== 'completed' || node.outputs?.[port] == null) return undefined
+      if (visited.has(key) || node?.status !== 'completed' || !hasNonNullOutput(node.outputs, port)) return undefined
       visited.add(key)
       const type = node.definition?.type || ''
-      const spec = passthrough[type]
+      const spec = Object.hasOwn(passthrough, type) ? passthrough[type] : undefined
       if (!spec?.outputs.includes(port)) return key
       if (type === 'conversation_buffer' && node.inputs?.entry?.role === 'assistant') return key
       if (!node.inputs || !Object.hasOwn(node.inputs, spec.input)) return undefined
       const incoming = graph.edges.filter(edge => {
         if (edge.target !== nodeId || edge.targetHandle !== spec.input) return false
         const source = state.nodes.get(edge.source)
-        return source?.status === 'completed' && Boolean(edge.sourceHandle) && source.outputs?.[edge.sourceHandle] != null
+        return source?.status === 'completed' && Boolean(edge.sourceHandle) && hasNonNullOutput(source.outputs, edge.sourceHandle)
       })
       // A Buffer may receive an explicit typed entry instead of a response input.
       if (type === 'conversation_buffer' && incoming.length === 0) return key
@@ -226,18 +233,19 @@ export function findResponseEntryReference(
         if (!edge.targetHandle || !current.targetHandles.includes(edge.targetHandle)) continue
         if (!Object.hasOwn(targetNode.inputs, edge.targetHandle)) continue
         const source = state.nodes.get(edge.source)
-        if (source?.status !== 'completed' || !edge.sourceHandle || source.outputs?.[edge.sourceHandle] == null) continue
+        if (source?.status !== 'completed' || !edge.sourceHandle || !hasNonNullOutput(source.outputs, edge.sourceHandle)) continue
 
         if (edge.source === selectedNodeId || edge.source === selectedOriginNodeId) return true
         if (origin(edge.source, edge.sourceHandle) === selectedOrigin) return true
 
         const sourceType = source.definition?.type || ''
+        const sourceSpec = Object.hasOwn(passthrough, sourceType) ? passthrough[sourceType] : undefined
         if (sourceType === 'embodied_tool_wait') {
           queue.push({ nodeId: edge.source, targetHandles: ['dispatchState'] })
         } else if (sourceType === 'embodied_tool_dispatch') {
           queue.push({ nodeId: edge.source, targetHandles: ['response', 'oneShotResponse'] })
-        } else if (passthrough[sourceType]?.outputs.includes(edge.sourceHandle)) {
-          queue.push({ nodeId: edge.source, targetHandles: [passthrough[sourceType].input] })
+        } else if (sourceSpec?.outputs.includes(edge.sourceHandle)) {
+          queue.push({ nodeId: edge.source, targetHandles: [sourceSpec.input] })
         }
       }
     }
@@ -376,7 +384,53 @@ export function findMissingExecutors(graph: SvelteFlowGraph): MissingExecutorInf
 }
 
 export function cognitiveGraphPath(fileName: string): string {
-  return path.join(ROOT, 'etc', 'cognitive-graphs', fileName)
+  if (
+    typeof fileName !== 'string'
+    || !fileName.trim()
+    || fileName.includes('\0')
+    || fileName.includes('/')
+    || fileName.includes('\\')
+    || fileName.includes('..')
+    || !/^[a-z0-9._-]+$/i.test(fileName)
+  ) {
+    throw new Error(`Invalid cognitive graph filename: ${String(fileName)}`)
+  }
+  const graphsDir = path.resolve(ROOT, 'etc', 'cognitive-graphs')
+  const resolved = path.resolve(graphsDir, fileName)
+  const rel = path.relative(graphsDir, resolved)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Cognitive graph path escapes cognitive-graphs directory: ${fileName}`)
+  }
+  if (fs.existsSync(graphsDir)) {
+    const realGraphsDir = fs.realpathSync(graphsDir)
+    let linkStat: fs.Stats | undefined
+    try {
+      linkStat = fs.lstatSync(resolved)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+    }
+    if (linkStat) {
+      let realTarget: string
+      try {
+        realTarget = fs.realpathSync(resolved)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT' && linkStat.isSymbolicLink()) {
+          const linkDest = path.resolve(path.dirname(resolved), fs.readlinkSync(resolved))
+          const destRel = path.relative(realGraphsDir, linkDest)
+          if (!destRel || destRel.startsWith('..') || path.isAbsolute(destRel)) {
+            throw new Error(`Cognitive graph symlink escapes cognitive-graphs directory: ${fileName}`)
+          }
+          return resolved
+        }
+        throw error
+      }
+      const realRel = path.relative(realGraphsDir, realTarget)
+      if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+        throw new Error(`Cognitive graph symlink escapes cognitive-graphs directory: ${fileName}`)
+      }
+    }
+  }
+  return resolved
 }
 
 export function isDurableExecutionCompleted(username: string, executionId: string): boolean {

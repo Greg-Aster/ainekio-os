@@ -50,7 +50,7 @@ function externalizeMetahumanCoreForClient() {
       // Only externalize for non-SSR (client) builds
       if (!options?.ssr && (id.startsWith('@metahuman/core') || id.startsWith('@metahuman/'))) {
         // ALLOW browser-safe schemas to be bundled for client
-        if (id.includes('/nodes/types') || id.includes('/training-schema') || id.includes('/model-roles')) {
+        if (id.includes('/nodes/types') || id.includes('/training-schema') || id.includes('/model-roles') || id.includes('/model-defaults')) {
           return null; // Let Vite bundle this normally
         }
         // Return external with empty module to prevent bundling

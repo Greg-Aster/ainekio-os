@@ -1,12 +1,16 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import {
   audit, systemPaths, inspectTrainingDataset, readTrainingDataSettings,
   selectPersonalizationDataset, trainingPersonaContext,
   readTrainingDatasetHistory, trainingSampleContentHash,
-  selectReviewedPersonalizationDataset, type ReviewedPersonalizationDataset, type TrainingDatasetInspection,
+  selectReviewedPersonalizationDataset,
+  getProfileStorageConfig, getProfilePaths, storageClient,
+  isProfileUnlocked, getCachedKey, encrypt, decrypt, ENCRYPTED_EXTENSION,
+  type ReviewedPersonalizationDataset, type TrainingDatasetInspection,
 } from '@metahuman/core'
 import type { CognitiveMode, TrainingDataSettings } from '@metahuman/core/training-schema'
 
@@ -48,12 +52,164 @@ export interface PreparedPersonalizationDataset {
   manifestPath: string
   datasetId: string
   systemPrompt?: string
+  encryptedAtRest?: boolean
 }
 
 const tsxPath = path.join(systemPaths.root, 'node_modules', '.bin', 'tsx')
 const programPaths: Record<PersonalizationProgram, string> = {
   organizer: path.join(systemPaths.brain, 'agents', 'organizer', 'cli.ts'),
   curator: path.join(systemPaths.brain, 'agents', 'curator', 'cli.ts'),
+}
+
+const SECRET_SUBPROCESS_ENV_PATTERN = /^(?:RUNPOD_|S3_|AWS_SECRET_ACCESS_KEY$|AWS_ACCESS_KEY_ID$|AWS_SESSION_TOKEN$)/i
+
+/** Strip RunPod and S3/AWS credentials before spawning local child processes. */
+export function sanitizeSubprocessEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const cleaned: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined || SECRET_SUBPROCESS_ENV_PATTERN.test(key)) continue
+    cleaned[key] = value
+  }
+  return cleaned
+}
+
+function isAes256Profile(username: string): boolean {
+  try {
+    return getProfileStorageConfig(username)?.encryption?.type === 'aes256'
+  } catch {
+    return false
+  }
+}
+
+function requireProfileAesKey(username: string): Buffer {
+  const rootResult = storageClient.resolveProfileRoot(username)
+  if (!rootResult.success || !rootResult.profileRoot) {
+    throw new Error(rootResult.error || `Cannot resolve encrypted profile root for ${username}`)
+  }
+  if (!isProfileUnlocked(rootResult.profileRoot)) {
+    throw new Error('Profile is locked. Please unlock with your encryption password.')
+  }
+  const key = getCachedKey(rootResult.profileRoot)
+  if (!key) {
+    throw new Error('Profile is locked. Please unlock first.')
+  }
+  return key
+}
+
+function ensurePrivateDir(dirPath: string): void {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 })
+  fs.chmodSync(dirPath, 0o700)
+}
+
+function isWithinDir(target: string, root: string): boolean {
+  const resolvedTarget = path.resolve(target)
+  const resolvedRoot = path.resolve(root)
+  return resolvedTarget === resolvedRoot || resolvedTarget.startsWith(resolvedRoot + path.sep)
+}
+
+function writeArtifactAtRest(
+  username: string,
+  targetPath: string,
+  content: string,
+  aesKey: Buffer | null,
+): string {
+  const dir = path.dirname(targetPath)
+  ensurePrivateDir(dir)
+  if (!aesKey) {
+    fs.writeFileSync(targetPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    fs.chmodSync(targetPath, 0o600)
+    return targetPath
+  }
+  const encryptedPath = targetPath.endsWith(ENCRYPTED_EXTENSION)
+    ? targetPath
+    : `${targetPath}${ENCRYPTED_EXTENSION}`
+  if (fs.existsSync(targetPath) || fs.existsSync(encryptedPath)) {
+    throw new Error('Dataset output already exists: ' + targetPath)
+  }
+  let profileOut: string | null = null
+  try {
+    profileOut = getProfilePaths(username).out
+  } catch {
+    profileOut = null
+  }
+  if (profileOut && isWithinDir(targetPath, profileOut)) {
+    const relativePath = path.relative(profileOut, targetPath)
+    const writeResult = storageClient.writeSync({
+      username,
+      category: 'output',
+      relativePath,
+      data: content,
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+    if (!writeResult.success || !writeResult.path) {
+      throw new Error(writeResult.error || `Failed to persist encrypted dataset artifact: ${targetPath}`)
+    }
+    ensurePrivateDir(path.dirname(writeResult.path))
+    fs.chmodSync(writeResult.path, 0o600)
+    return writeResult.path
+  }
+  const encrypted = encrypt(Buffer.from(content, 'utf8'), aesKey)
+  fs.writeFileSync(encryptedPath, JSON.stringify(encrypted), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+  fs.chmodSync(encryptedPath, 0o600)
+  return encryptedPath
+}
+
+/** Read a personalization artifact transparently whether stored plaintext or AES-256 encrypted. */
+export function readPersonalizationArtifact(username: string, artifactPath: string): string {
+  if (!artifactPath.endsWith(ENCRYPTED_EXTENSION)) {
+    return fs.readFileSync(artifactPath, 'utf8')
+  }
+  const key = requireProfileAesKey(username)
+  const payload = JSON.parse(fs.readFileSync(artifactPath, 'utf8'))
+  return decrypt(payload, key).toString('utf8')
+}
+
+/**
+ * Materialize plaintext inputs strictly inside an ephemeral 0o700 directory with
+ * 0o600 files when an AES-256 profile's dataset is encrypted at rest, and remove
+ * the directory unconditionally in finally.
+ */
+export async function withMaterializedPersonalizationDataset<T>(
+  username: string,
+  dataset: Pick<PreparedPersonalizationDataset, 'datasetPaths' | 'evaluationPaths' | 'manifestPath' | 'encryptedAtRest'>,
+  work: (paths: { trainingPath: string; evaluationPath: string; manifestPath: string }) => Promise<T>,
+): Promise<T> {
+  const trainSource = dataset.datasetPaths[0]
+  const evalSource = dataset.evaluationPaths[0]
+  if (!trainSource || !evalSource) {
+    throw new Error('Prepared personalization dataset is missing training or evaluation paths')
+  }
+  const encrypted = dataset.encryptedAtRest === true
+    || trainSource.endsWith(ENCRYPTED_EXTENSION)
+    || evalSource.endsWith(ENCRYPTED_EXTENSION)
+    || dataset.manifestPath.endsWith(ENCRYPTED_EXTENSION)
+  if (!encrypted) {
+    return work({
+      trainingPath: trainSource,
+      evaluationPath: evalSource,
+      manifestPath: dataset.manifestPath,
+    })
+  }
+  const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-training-stage-'))
+  try {
+    fs.chmodSync(stagingDir, 0o700)
+    const trainingPath = path.join(stagingDir, 'train.jsonl')
+    const evaluationPath = path.join(stagingDir, 'train.eval.jsonl')
+    const manifestPath = path.join(stagingDir, 'dataset-manifest.json')
+    for (const [src, dst] of [
+      [trainSource, trainingPath],
+      [evalSource, evaluationPath],
+      [dataset.manifestPath, manifestPath],
+    ] as const) {
+      const plaintext = readPersonalizationArtifact(username, src)
+      fs.writeFileSync(dst, plaintext, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      fs.chmodSync(dst, 0o600)
+    }
+    return await work({ trainingPath, evaluationPath, manifestPath })
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true })
+  }
 }
 
 export function parsePositiveInteger(value: string, name: string): number {
@@ -76,6 +232,7 @@ async function runPersonalizationProgram(
   args: string[],
   options: ProgramRunOptions,
 ): Promise<number> {
+  options.signal?.throwIfAborted()
   const programPath = programPaths[program]
   if (!fs.existsSync(programPath)) {
     console.error(`[${options.logPrefix}] Program not found: ${programPath}`)
@@ -92,12 +249,41 @@ async function runPersonalizationProgram(
     const captureOutput = options.captureOutput === true
     const child = spawn(tsxPath, [programPath, ...args], {
       cwd: systemPaths.root,
-      signal: options.signal,
+      env: sanitizeSubprocessEnv(process.env),
       stdio: captureOutput ? ['inherit', 'pipe', 'pipe'] : 'inherit',
     })
 
     let stdout = ''
     let stderr = ''
+    let abortReason: unknown
+
+    const terminateChild = (reason: unknown) => {
+      if (abortReason === undefined) abortReason = reason
+      try {
+        child.kill('SIGTERM')
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ESRCH') throw error
+      }
+    }
+    const onAbort = () => terminateChild(options.signal?.reason ?? new Error(`${program} aborted`))
+    const onProcessSignal = (sig: NodeJS.Signals) => terminateChild(new Error(`${program} interrupted by ${sig}`))
+
+    if (options.signal) {
+      if (options.signal.aborted) onAbort()
+      else options.signal.addEventListener('abort', onAbort, { once: true })
+    } else {
+      process.on('SIGTERM', onProcessSignal)
+      process.on('SIGINT', onProcessSignal)
+    }
+
+    const cleanup = () => {
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onAbort)
+      } else {
+        process.removeListener('SIGTERM', onProcessSignal)
+        process.removeListener('SIGINT', onProcessSignal)
+      }
+    }
 
     if (captureOutput && child.stdout && child.stderr) {
       child.stdout.on('data', data => {
@@ -112,15 +298,23 @@ async function runPersonalizationProgram(
       })
     }
 
-    child.once('error', reject)
-    child.once('close', code => {
-      const exitCode = code ?? 1
+    child.once('error', error => {
+      cleanup()
+      reject(error)
+    })
+    child.once('close', (code, signal) => {
+      cleanup()
+      if (abortReason !== undefined) {
+        reject(abortReason instanceof Error ? abortReason : new Error(String(abortReason)))
+        return
+      }
+      const exitCode = signal ? 1 : (code ?? 1)
       if (exitCode !== 0) {
         audit({
           level: 'error',
           category: 'action',
           event: `${program}_failed`,
-          details: { args, exitCode, stdout, stderr },
+          details: { args, exitCode, signal, stdout, stderr },
           actor: options.actor,
         })
       }
@@ -157,7 +351,11 @@ export async function preparePersonalizationDataset(
   const cutoff = options.cutoff ?? process.env.METAHUMAN_DATASET_CUTOFF ?? new Date().toISOString()
   if (!Number.isFinite(Date.parse(cutoff))) throw new Error('Dataset cutoff must be a valid timestamp')
   const manifestPath = path.join(options.outputRoot, 'dataset-manifest.json')
-  if (fs.existsSync(manifestPath)) throw new Error('This run already has a frozen dataset; use a new run directory')
+  if (fs.existsSync(manifestPath) || fs.existsSync(`${manifestPath}${ENCRYPTED_EXTENSION}`)) {
+    throw new Error('This run already has a frozen dataset; use a new run directory')
+  }
+  const encryptedProfile = isAes256Profile(options.username)
+  const aesKey = encryptedProfile ? requireProfileAesKey(options.username) : null
   const runProgram = dependencies.runProgram ?? runPersonalizationProgram
   const settings = dependencies.settings ?? readTrainingDataSettings(options.username)
   if (!options.skipPreprocessing && !options.reviewedDataset) {
@@ -211,27 +409,36 @@ export async function preparePersonalizationDataset(
     sourceHashes, excluded: selected.excluded, inspectionErrors: inspection.errors,
   }
   const datasetId = sha256(JSON.stringify(snapshot))
+  const writtenDatasetPaths: string[] = []
   const evaluationPaths: string[] = []
   const destinations = options.datasetPaths.flatMap(file => [path.resolve(file), path.resolve(file.replace(/\.jsonl$/, '') + '.eval.jsonl')])
-  if (new Set(destinations).size !== destinations.length || destinations.some(file => fs.existsSync(file))) {
+  if (new Set(destinations).size !== destinations.length
+    || destinations.some(file => fs.existsSync(file) || fs.existsSync(`${file}${ENCRYPTED_EXTENSION}`))) {
     throw new Error('Dataset destinations must be distinct, unused paths')
   }
   for (const datasetPath of options.datasetPaths) {
     const evaluationPath = datasetPath.replace(/\.jsonl$/, '') + '.eval.jsonl'
-    if (fs.existsSync(datasetPath) || fs.existsSync(evaluationPath)) throw new Error('Dataset output already exists: ' + datasetPath)
-    fs.mkdirSync(path.dirname(datasetPath), { recursive: true, mode: 0o700 })
-    fs.writeFileSync(datasetPath, trainingText, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-    fs.writeFileSync(evaluationPath, evaluationText, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-    evaluationPaths.push(evaluationPath)
+    if (fs.existsSync(datasetPath) || fs.existsSync(`${datasetPath}${ENCRYPTED_EXTENSION}`)
+      || fs.existsSync(evaluationPath) || fs.existsSync(`${evaluationPath}${ENCRYPTED_EXTENSION}`)) {
+      throw new Error('Dataset output already exists: ' + datasetPath)
+    }
+    writtenDatasetPaths.push(writeArtifactAtRest(options.username, datasetPath, trainingText, aesKey))
+    evaluationPaths.push(writeArtifactAtRest(options.username, evaluationPath, evaluationText, aesKey))
   }
-  fs.mkdirSync(options.outputRoot, { recursive: true, mode: 0o700 })
+  ensurePrivateDir(options.outputRoot)
   // The manifest is committed last; an interrupted preparation is never a
   // complete dataset and cannot be submitted to a trainer.
-  fs.writeFileSync(manifestPath, JSON.stringify({ ...snapshot, datasetId }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+  const writtenManifestPath = writeArtifactAtRest(
+    options.username,
+    manifestPath,
+    JSON.stringify({ ...snapshot, datasetId }, null, 2) + '\n',
+    aesKey,
+  )
   audit({ category: 'action', level: 'info', event: 'personalization_dataset_prepared', actor: options.actor,
-    details: { datasetId, training: selected.train.length, evaluation: selected.evaluation.length, excluded: selected.excluded } })
+    details: { datasetId, training: selected.train.length, evaluation: selected.evaluation.length, excluded: selected.excluded, encryptedAtRest: encryptedProfile } })
   return {
-    datasetBytes: Buffer.byteLength(trainingText), datasetPaths: [...options.datasetPaths], sampleCount: selected.train.length,
-    evaluationPaths, evaluationCount: selected.evaluation.length, manifestPath, datasetId, systemPrompt,
+    datasetBytes: Buffer.byteLength(trainingText), datasetPaths: writtenDatasetPaths, sampleCount: selected.train.length,
+    evaluationPaths, evaluationCount: selected.evaluation.length, manifestPath: writtenManifestPath, datasetId, systemPrompt,
+    encryptedAtRest: encryptedProfile,
   }
 }

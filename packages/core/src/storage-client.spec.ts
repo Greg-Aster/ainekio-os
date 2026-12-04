@@ -6,128 +6,222 @@ import test from 'node:test'
 
 import { setAuditEnabled } from './audit.js'
 import { initializeEncryption, lockProfile } from './encryption.js'
-import { systemPaths, registerProfileStorageConfigGetter } from './path-builder.js'
-import { exists, listFiles, profileDataCodec, readFileSync, resolvePath, writeFileSync } from './storage-client.js'
+import { registerProfileStorageConfigGetter, systemPaths } from './path-builder.js'
+import { storageClient } from './storage-client.js'
 import { getProfileStorageConfig } from './users.js'
-import { withUserContext } from './context.js'
-import { captureEventWithDetails } from './memory.js'
-import { eventBus } from './infrastructure/event-bus/client.js'
 
 setAuditEnabled(false)
 
-test('storage uses the resolved profile key for encrypted files, captures and row stores', async t => {
-  t.mock.method(eventBus, 'emit', () => {})
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ task: { id: 'fixture-index' } }))
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-storage-key-'))
-  const username = 'encrypted-training-test'
-  const usersDb = systemPaths.usersDb
+function createProfileFixture(
+  t: test.TestContext,
+  options: { encrypted?: boolean } = {},
+) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-storage-client-'))
+  const profileDir = path.join(root, 'profile')
+  const outsideDir = path.join(root, 'outside')
+  fs.mkdirSync(profileDir, { recursive: true })
+  fs.mkdirSync(outsideDir, { recursive: true })
+  const username = `storage-user-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+  const origUsersDb = systemPaths.usersDb
+  const origRun = systemPaths.run
   systemPaths.usersDb = path.join(root, 'users.json')
-  fs.writeFileSync(systemPaths.usersDb, JSON.stringify({ version: 1, users: [{
-    id: 'test-owner', username, role: 'owner',
-    metadata: { profileStorage: { path: root, type: 'encrypted', encryption: { type: 'aes256' } } },
-  }] }))
+  systemPaths.run = path.join(root, 'run')
+
+  const storageConfig = options.encrypted
+    ? { path: profileDir, type: 'encrypted' as const, encryption: { type: 'aes256' as const } }
+    : { path: profileDir, type: 'internal' as const }
+
+  fs.writeFileSync(
+    systemPaths.usersDb,
+    JSON.stringify({
+      version: 1,
+      users: [{ id: `uid-${username}`, username, role: 'owner', metadata: { profileStorage: storageConfig } }],
+    }),
+  )
   registerProfileStorageConfigGetter(getProfileStorageConfig)
-  initializeEncryption(root, 'synthetic-test-password')
+
+  if (options.encrypted) {
+    initializeEncryption(profileDir, 'storage-test-pass')
+  }
+
   t.after(() => {
-    lockProfile(root)
-    systemPaths.usersDb = usersDb
+    lockProfile(profileDir)
+    systemPaths.usersDb = origUsersDb
+    systemPaths.run = origRun
     fs.rmSync(root, { recursive: true, force: true })
   })
 
-  const request = { username, category: 'memory' as const, subcategory: 'curated/conversations', relativePath: 'sample.json' }
-  const write = writeFileSync({ ...request, data: JSON.stringify({ value: 'synthetic training example' }) })
-  assert.equal(write.success, true, write.error)
-  assert.ok(write.path?.endsWith('.json.enc'))
-  assert.equal(fs.existsSync(path.join(root, 'memory/curated/conversations/sample.json')), false)
-  assert.doesNotMatch(fs.readFileSync(write.path!, 'utf8'), /synthetic training example/)
-  const read = readFileSync({ ...request, encoding: 'utf8' })
-  assert.equal(read.success, true, read.error)
-  assert.deepEqual(JSON.parse(String(read.data)), { value: 'synthetic training example' })
-  assert.equal(exists(request), true, 'exists() must detect AES-256 .enc files')
-  const listed = await listFiles({ username, category: 'memory', subcategory: 'curated/conversations' })
-  assert.equal(listed.success, true)
-  assert.deepEqual(listed.files, ['sample.json'], 'listFiles() must expose logical filenames without .enc')
-  assert.equal(
-    resolvePath({ username, category: 'memory', subcategory: 'episodic', relativePath: '../../etc/models.json' }).success,
-    false,
-    'resolvePath() must reject .. traversal outside category'
-  )
+  return { root, profileDir, outsideDir, username }
+}
 
-  const codec = profileDataCodec(username)
-  const row = codec.encode({ identity: 'synthetic run' })
-  assert.deepEqual(codec.decode(row), { identity: 'synthetic run' })
-  assert.doesNotMatch(row, /synthetic run/)
+test('H1: storageClient defaults file writes to 0o600 and created directories to 0o700', async t => {
+  const { profileDir, username } = createProfileFixture(t)
 
-  const capture = (content: string) => withUserContext({ username, userId: 'test-owner', role: 'owner' }, () =>
-    captureEventWithDetails(content, { type: 'conversation', timestamp: '2026-09-09T00:00:00Z',
-      idempotencyKey: 'fixture-encrypted-capture', metadata: { skipDedup: true, role: 'user' } }))
-  const captured = await capture('  Exact encrypted message.\n')
-  assert.equal(captured.encrypted, true)
-  assert.doesNotMatch(fs.readFileSync(captured.filePath, 'utf8'), /Exact encrypted message/)
-  assert.equal((await capture('  Exact encrypted message.\n')).deduplicated, true)
-  await assert.rejects(capture('A changed retry'), /conflicts/)
+  const writeRes = await storageClient.write({
+    username,
+    category: 'state',
+    subcategory: 'inner-curiosity',
+    relativePath: 'receipt.json',
+    data: JSON.stringify({ secret: true }),
+    encoding: 'utf8',
+  })
+  assert.equal(writeRes.success, true)
+  assert.ok(writeRes.path)
 
-  lockProfile(root)
-  await assert.rejects(capture('Must not be written as plaintext'), /locked/i)
-  assert.equal(fs.existsSync(captured.filePath.replace(/\.enc$/, '')), false)
-  assert.equal(readFileSync({ ...request, encoding: 'utf8' }).success, false)
-  assert.equal(writeFileSync({ ...request, data: '{}' }).success, false)
-  assert.throws(() => codec.decode(row), /locked/i)
-  assert.throws(() => codec.encode({}), /locked/i)
+  const fileMode = fs.statSync(writeRes.path!).mode & 0o777
+  const subDirMode = fs.statSync(path.join(profileDir, 'state', 'inner-curiosity')).mode & 0o777
+  const stateDirMode = fs.statSync(path.join(profileDir, 'state')).mode & 0o777
+  assert.equal(fileMode, 0o600)
+  assert.equal(subDirMode, 0o700)
+  assert.equal(stateDirMode, 0o700)
+
+  const readRes = await storageClient.read({
+    username,
+    category: 'state',
+    subcategory: 'inner-curiosity',
+    relativePath: 'receipt.json',
+    encoding: 'utf8',
+  })
+  assert.equal(readRes.success, true)
+  assert.equal(readRes.data, JSON.stringify({ secret: true }))
+  assert.equal(typeof readRes.mtimeMs, 'number')
 })
 
-test('profileDataCodec reuses unchanged users config without repeated disk reads and reacts to config changes', t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-codec-cache-'))
-  const username = 'codec-cache-test'
-  const usersDb = systemPaths.usersDb
-  const customDb = path.join(root, 'users.json')
-  systemPaths.usersDb = customDb
-  fs.writeFileSync(customDb, JSON.stringify({
-    version: 1,
-    users: [{ id: 'test-owner', username, role: 'owner' }],
-  }))
-  registerProfileStorageConfigGetter(getProfileStorageConfig)
-  t.after(() => {
-    lockProfile(root)
-    systemPaths.usersDb = usersDb
-    fs.rmSync(root, { recursive: true, force: true })
+test('H1: storageClient rejects symlinked intermediate directories and target files on read/write/delete/list/exists', async t => {
+  const { profileDir, outsideDir, username } = createProfileFixture(t)
+  const outsideSecret = path.join(outsideDir, 'secret.txt')
+  fs.writeFileSync(outsideSecret, 'OUTSIDE_SECRET')
+
+  // 1. Symlinked directory inside profile (memory/inbox -> outsideDir)
+  fs.mkdirSync(path.join(profileDir, 'memory'), { recursive: true })
+  fs.symlinkSync(outsideDir, path.join(profileDir, 'memory', 'inbox'))
+
+  const resolveDir = storageClient.resolvePath({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'secret.txt',
   })
+  assert.equal(resolveDir.success, false)
+  assert.match(resolveDir.error || '', /symbolic link/i)
 
-  const origReadFileSync = fs.readFileSync.bind(fs)
-  let usersReads = 0
-  t.mock.method(fs, 'readFileSync', ((filePath: fs.PathOrFileDescriptor, ...rest: any[]) => {
-    if (String(filePath) === customDb) usersReads++
-    return (origReadFileSync as any)(filePath, ...rest)
-  }) as typeof fs.readFileSync)
+  const listDir = await storageClient.list({ username, category: 'memory', subcategory: 'inbox' })
+  assert.equal(listDir.success, false)
+  assert.match(listDir.error || '', /symbolic link/i)
 
-  const codec = profileDataCodec(username)
-  const first = codec.encode({ n: 1 })
-  assert.equal(usersReads, 1)
-  for (let i = 0; i < 10; i++) {
-    assert.deepEqual(codec.decode(codec.encode({ n: i })), { n: i })
-  }
-  assert.equal(usersReads, 1, 'Repeated encode/decode with unchanged users.json must not re-read users.json')
+  const readThroughDir = await storageClient.read({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'secret.txt',
+    encoding: 'utf8',
+  })
+  assert.equal(readThroughDir.success, false)
+  assert.match(readThroughDir.error || '', /symbolic link/i)
 
-  // Updating users.json to enable aes256 invalidates immediately via file stat change.
-  initializeEncryption(root, 'synthetic-test-password')
-  fs.writeFileSync(customDb, JSON.stringify({
-    version: 1,
-    users: [{
-      id: 'test-owner',
-      username,
-      role: 'owner',
-      metadata: { profileStorage: { path: root, type: 'encrypted', encryption: { type: 'aes256' } } },
-    }],
-  }))
-  assert.throws(() => codec.decode(first), /unencrypted/i)
-  const encrypted = codec.encode({ n: 2 })
-  assert.deepEqual(codec.decode(encrypted), { n: 2 })
-  assert.equal(usersReads, 3, 'Changing users.json reloads profile storage config once (plus one path resolution)')
-  for (let i = 0; i < 10; i++) {
-    assert.deepEqual(codec.decode(codec.encode({ n: i })), { n: i })
-  }
-  assert.equal(usersReads, 3, 'Repeated encrypted encode/decode must not re-read users.json')
+  const writeThroughDir = await storageClient.write({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'pwn.txt',
+    data: 'escaped',
+  })
+  assert.equal(writeThroughDir.success, false)
+  assert.equal(fs.existsSync(path.join(outsideDir, 'pwn.txt')), false)
 
-  lockProfile(root)
-  assert.throws(() => codec.encode({ n: 3 }), /locked/i)
+  const deleteThroughDir = await storageClient.delete({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'secret.txt',
+  })
+  assert.equal(deleteThroughDir.success, false)
+  assert.equal(fs.readFileSync(outsideSecret, 'utf8'), 'OUTSIDE_SECRET')
+  assert.equal(
+    storageClient.exists({ username, category: 'memory', subcategory: 'inbox', relativePath: 'secret.txt' }),
+    false,
+  )
+
+  // 2. Replace symlinked directory with real directory and plant a symlinked leaf file
+  fs.unlinkSync(path.join(profileDir, 'memory', 'inbox'))
+  fs.mkdirSync(path.join(profileDir, 'memory', 'inbox'), { recursive: true })
+  fs.symlinkSync(outsideSecret, path.join(profileDir, 'memory', 'inbox', 'linked.txt'))
+
+  const readLeaf = await storageClient.read({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'linked.txt',
+    encoding: 'utf8',
+  })
+  assert.equal(readLeaf.success, false)
+  assert.match(readLeaf.error || '', /symbolic link/i)
+
+  const writeLeaf = await storageClient.write({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'linked.txt',
+    data: 'overwritten',
+  })
+  assert.equal(writeLeaf.success, false)
+  assert.equal(fs.readFileSync(outsideSecret, 'utf8'), 'OUTSIDE_SECRET')
+
+  const deleteLeaf = await storageClient.delete({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'linked.txt',
+  })
+  assert.equal(deleteLeaf.success, false)
+  assert.equal(fs.existsSync(path.join(profileDir, 'memory', 'inbox', 'linked.txt')), true)
+  assert.equal(fs.readFileSync(outsideSecret, 'utf8'), 'OUTSIDE_SECRET')
+})
+
+test('H1: encrypted profiles enforce 0o600 permissions, reject .enc symlinks, and enforce maxBytes', async t => {
+  const { profileDir, outsideDir, username } = createProfileFixture(t, { encrypted: true })
+  const outsideFile = path.join(outsideDir, 'outside.enc')
+  fs.writeFileSync(outsideFile, '{"iv":"00","data":"00","tag":"00"}')
+
+  const written = await storageClient.write({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'note.txt',
+    data: '0123456789',
+  })
+  assert.equal(written.success, true)
+  assert.ok(written.path?.endsWith('.enc'))
+  assert.equal(fs.statSync(written.path!).mode & 0o777, 0o600)
+
+  const boundedFail = await storageClient.read({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'note.txt',
+    maxBytes: 5,
+  })
+  assert.equal(boundedFail.success, false)
+  assert.match(boundedFail.error || '', /exceeds the 5-byte limit/i)
+
+  // Plant a symlink at .enc path
+  fs.symlinkSync(outsideFile, path.join(profileDir, 'memory', 'inbox', 'evil.txt.enc'))
+  const readEncLink = await storageClient.read({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'evil.txt',
+  })
+  assert.equal(readEncLink.success, false)
+  assert.match(readEncLink.error || '', /symbolic link/i)
+
+  const writeEncLink = await storageClient.write({
+    username,
+    category: 'memory',
+    subcategory: 'inbox',
+    relativePath: 'evil.txt',
+    data: 'attempt',
+  })
+  assert.equal(writeEncLink.success, false)
+  assert.equal(fs.readFileSync(outsideFile, 'utf8'), '{"iv":"00","data":"00","tag":"00"}')
 })

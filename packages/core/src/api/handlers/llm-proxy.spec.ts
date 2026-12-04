@@ -17,13 +17,15 @@ mock.module(new URL('../../llm-backend.ts', import.meta.url).href, { namedExport
   getBackendStatus: async () => { backendCalls++; return availableBackend },
 } })
 const bridge = await import('../../providers/bridge.js')
+const { ProviderInputError } = await import('../../providers/types.js')
 const calls: any[] = []
 let failure: Error | undefined
+let providerReply: Record<string, unknown> = { content: '{"matchesTarget":true}' }
 mock.module(new URL('../../providers/bridge.ts', import.meta.url).href, { namedExports: { ...bridge,
   callProvider: async (provider: string, messages: unknown[], options: any) => {
     calls.push({ provider, messages, options })
     if (failure) throw failure
-    return { provider, model: options.model, content: '{"matchesTarget":true}' }
+    return { provider, model: options.model, ...providerReply }
   },
 } })
 const { handleLlmChat } = await import('./llm-proxy.js')
@@ -57,31 +59,140 @@ test('remote chat default model selects the configured server model', async () =
   assert.equal(calls.at(-1)?.options.model, 'server-vision')
 })
 
-test('remote chat exposes provider failure rather than reporting perception success', async () => {
-  failure = new Error('Simulated server inference outage')
+test('remote chat sanitizes unexpected 500 failures and preserves typed ProviderInputError as 400', async () => {
+  failure = new Error('Simulated server inference outage at /secret/host/path')
   try {
     const result = await handleLlmChat(request({ model: 'server-vision', messages }))
     assert.equal(result.status, 500)
-    assert.match(result.error ?? '', /Simulated server inference outage/)
+    assert.equal(result.data, undefined)
+    assert.equal(result.error, 'LLM chat request failed')
+    assert.equal(result.error?.includes('/secret/host/path'), false)
+  } finally { failure = undefined }
+
+  failure = new ProviderInputError('Unsupported image MIME type')
+  try {
+    const result = await handleLlmChat(request({ model: 'server-vision', messages }))
+    assert.equal(result.status, 400)
+    assert.equal(result.error, 'Unsupported image MIME type')
   } finally { failure = undefined }
 })
 
-test('remote chat requires login before contacting any backend', async () => {
+test('remote chat requires authenticated owner before contacting any backend', async () => {
   const before = backendCalls
   const input = request({ messages })
-  const result = await handleLlmChat({ ...input, user: { ...input.user, isAuthenticated: false } })
-  assert.equal(result.status, 401)
+  const unauth = await handleLlmChat({ ...input, user: { ...input.user, isAuthenticated: false } })
+  assert.equal(unauth.status, 401)
+  const guest = await handleLlmChat({ ...input, user: { ...input.user, role: 'guest' } })
+  assert.equal(guest.status, 403)
+  const standard = await handleLlmChat({ ...input, user: { ...input.user, role: 'standard' } })
+  assert.equal(standard.status, 403)
   assert.equal(backendCalls, before)
 })
 
-test('remote chat does not fabricate a provider or model when the server is unavailable', async () => {
+test('remote chat rejects offline, remote, and unavailable backends with 503', async () => {
   const before = calls.length
   const configured = availableBackend
-  availableBackend = { resolvedBackend: null, model: null }
   try {
-    const result = await handleLlmChat(request({ model: 'default', messages }))
-    assert.equal(result.status, 503)
-    assert.match(result.error ?? '', /no configured and available inference backend or model/)
+    for (const candidate of [
+      { resolvedBackend: null, model: null },
+      { resolvedBackend: 'offline', model: 'server-vision' },
+      { resolvedBackend: 'remote', model: 'server-vision' },
+    ]) {
+      availableBackend = candidate
+      const result = await handleLlmChat(request({ model: 'default', messages }))
+      assert.equal(result.status, 503, `Expected 503 for resolvedBackend=${String(candidate.resolvedBackend)}`)
+      assert.match(result.error ?? '', /no configured and available inference backend or model/)
+    }
     assert.equal(calls.length, before)
   } finally { availableBackend = configured }
+})
+
+test('remote chat validates model, messages, and lora paths and forwards tool/thinking/cache/slot/numeric-0 options', async () => {
+  const before = calls.length
+  for (const invalidBody of [
+    null,
+    [],
+    { model: 123, messages },
+    { model: '   ', messages },
+    { messages: ['not-an-object'] },
+    { messages: [{ content: 'missing role' }] },
+    { messages: [{ role: 'admin', content: 'bad role' }] },
+    { messages, options: 'not-an-object' },
+    { messages, options: { lora: [{ id: 0, scale: 1 }] } },
+    { messages, options: { lora: [{ path: '', scale: 1 }] } },
+    { messages, options: { lora: [{ path: '/adapter.gguf', scale: Number.NaN }] } },
+  ]) {
+    const res = await handleLlmChat(request(invalidBody))
+    assert.equal(res.status, 400, `Expected 400 for body=${JSON.stringify(invalidBody)}`)
+  }
+  assert.equal(calls.length, before)
+
+  const toolMessages = [
+    { role: 'user', content: 'Check weather' },
+    {
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"SF"}' } }],
+    },
+    { role: 'tool', tool_call_id: 'call_1', name: 'get_weather', content: '{"temp":62}' },
+  ]
+  const tools = [{ type: 'function', function: { name: 'get_weather', parameters: { type: 'object' } } }]
+  const expectedToolCalls = [{ id: 'call_2', type: 'function', function: { name: 'report', arguments: '{}' } }]
+  const expectedTimings = { cacheN: 12, promptN: 40, promptMs: 25, predictedN: 10, predictedMs: 50 }
+  providerReply = {
+    content: '62F',
+    thinking: 'checked weather',
+    toolCalls: expectedToolCalls,
+    finishReason: 'tool_calls',
+    timings: expectedTimings,
+  }
+  try {
+    const res = await handleLlmChat(request({
+      model: 'server-vision',
+      messages: toolMessages,
+      options: {
+        temperature: 0,
+        top_p: 0,
+        top_k: 0,
+        min_p: 0,
+        num_predict: 0,
+        num_ctx: 2048,
+        enableThinking: true,
+        reasoningEffort: 'medium',
+        tools,
+        toolChoice: 'required',
+        parallelToolCalls: false,
+        cachePrompt: true,
+        idSlot: 0,
+        lora: [{ path: '/models/a.gguf', scale: 0.75 }],
+      },
+    }))
+    assert.equal(res.status, 200)
+    const call = calls.at(-1)
+    assert.deepEqual(call.messages, toolMessages)
+    assert.equal(call.options.username, 'server-fixture')
+    assert.equal(call.options.temperature, 0)
+    assert.equal(call.options.topP, 0)
+    assert.equal(call.options.topK, 0)
+    assert.equal(call.options.minP, 0)
+    assert.equal(call.options.maxTokens, 0)
+    assert.equal(call.options.contextWindow, 2048)
+    assert.equal(call.options.enableThinking, true)
+    assert.equal(call.options.reasoningEffort, 'medium')
+    assert.deepEqual(call.options.tools, tools)
+    assert.equal(call.options.toolChoice, 'required')
+    assert.equal(call.options.parallelToolCalls, false)
+    assert.equal(call.options.cachePrompt, true)
+    assert.equal(call.options.idSlot, 0)
+    assert.deepEqual(call.options.lora, [{ path: '/models/a.gguf', scale: 0.75 }])
+
+    assert.equal(res.data.thinking, 'checked weather')
+    assert.deepEqual(res.data.toolCalls, expectedToolCalls)
+    assert.equal(res.data.finishReason, 'tool_calls')
+    assert.deepEqual(res.data.timings, expectedTimings)
+    assert.equal(res.data.message.reasoning_content, 'checked weather')
+    assert.deepEqual(res.data.message.tool_calls, expectedToolCalls)
+  } finally {
+    providerReply = { content: '{"matchesTarget":true}' }
+  }
 })

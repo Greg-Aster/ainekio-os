@@ -12,6 +12,7 @@ import { ENVIRONMENT_SELECTOR_JSON_SCHEMA } from '../../environment-interface/ta
 export const ModelRouterNode: NodeDefinition = defineNode({
   ...modelRouterDefinition,
   execute: async (inputs, context, properties) => {
+    context.abortSignal?.throwIfAborted();
     const precomputedResponse = typeof inputs.precomputedResponse === 'string'
       ? inputs.precomputedResponse.trim()
       : '';
@@ -68,6 +69,9 @@ export const ModelRouterNode: NodeDefinition = defineNode({
           maxTokens: properties?.maxTokens ?? 2048,
           repeatPenalty: properties?.repeatPenalty ?? 1.15,
           temperature: properties?.temperature ?? 0.7,
+          ...(typeof properties?.topK === 'number' && Number.isFinite(properties.topK)
+            ? { topK: Math.max(0, Math.trunc(properties.topK)) }
+            : {}),
           format: !tools && properties?.format === 'json' ? 'json' : undefined,
           jsonSchema: !tools && properties?.format === 'json'
             ? jsonSchema ?? (role === 'environmentActionSelector'

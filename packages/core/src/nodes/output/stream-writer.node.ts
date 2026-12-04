@@ -15,9 +15,9 @@ export const StreamWriterNode: NodeDefinition = defineNode({
     { name: 'response', type: 'string', description: 'Response to output' },
   ],
   outputs: [
-    { name: 'output', type: 'string', description: 'Output text (for chaining to chat view)' },
+    { name: 'output', type: 'string', description: 'Output text' },
     { name: 'completed', type: 'boolean', description: 'Whether output completed' },
-    { name: 'displayTrigger', type: 'any', description: 'Trigger for display_buffer node' },
+    { name: 'displayTrigger', type: 'any', description: 'Completion payload for downstream consumers' },
   ],
   description: 'Streams response to client (terminal node)',
   properties: { publishToConversation: false },
@@ -32,16 +32,8 @@ export const StreamWriterNode: NodeDefinition = defineNode({
     // Named inputs with array fallback
     const inputData = inputs.response ?? inputs[0];
 
-    console.log(`[StreamWriter] Input keys: ${Object.keys(inputs).join(',')}`);
-    console.log(`[StreamWriter] inputData type: ${typeof inputData}`);
-    console.log(`[StreamWriter] inputData keys: ${typeof inputData === 'object' && inputData ? Object.keys(inputData).join(',') : 'N/A'}`);
-    if (typeof inputData === 'string') {
-      console.log(`[StreamWriter] inputData (first 100): "${inputData.substring(0, 100)}..."`);
-    }
-
-    // Early exit if input is null (e.g., from closed gateway)
+    // Early exit if input is null
     if (inputData === null || inputData === undefined) {
-      console.log('[StreamWriter] Received null input - gate may be closed, skipping');
       return {
         output: '',
         completed: false,
@@ -80,8 +72,6 @@ export const StreamWriterNode: NodeDefinition = defineNode({
       };
     }
 
-    console.log('[StreamWriter]', response.substring(0, 100) + (response.length > 100 ? '...' : ''));
-
     if (properties?.publishToConversation === true) {
       if (!context.graphExecution) throw new Error('Conversation feed delivery requires the durable graph runtime');
       context.graphExecution.dispatch({ kind: 'conversation_feed', payload: {
@@ -95,7 +85,7 @@ export const StreamWriterNode: NodeDefinition = defineNode({
       output: response,
       response: response, // Alias for handler compatibility
       completed: true,
-      displayTrigger: { output: response, completed: true }, // Trigger for display_buffer node
+      displayTrigger: { output: response, completed: true },
     };
   },
 });

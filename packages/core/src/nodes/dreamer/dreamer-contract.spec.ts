@@ -54,10 +54,6 @@ test('Dreamer generators reject malformed editable numeric properties before mod
     /continuationChance must be between 0 and 1/,
   )
   await assert.rejects(
-    () => DreamerContinuationGeneratorNode.execute!({ previousDream: '' }, {}, { delaySeconds: -1 }),
-    /delaySeconds must be between 0 and 3600/,
-  )
-  await assert.rejects(
     () => DreamerContinuationGeneratorNode.execute!({ previousDream: '' }, {}, { maxTokens: 0 }),
     /maxTokens must be an integer between 1 and 32768/,
   )

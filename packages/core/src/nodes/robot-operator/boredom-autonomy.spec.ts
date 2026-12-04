@@ -32,7 +32,6 @@ const { TextInputNode } = await import('../input/text-input.node.js');
 const { ModelRouterNode } = await import('../llm/model-router.node.js');
 const {
   robotAutonomyControllerContextNode,
-  robotGoalReviewContextNode,
 } = await import('./context-builder.node.js');
 const { robotAutonomyTaskCatalogNode } = await import('./task-catalog.node.js');
 const { robotOperatorInputNode } = await import('./input.node.js');
@@ -47,28 +46,8 @@ const ALL_AUTONOMY_ROUTES = {
   needsAction: true,
 };
 
-test('an input wait handles real user and autonomy events without an authorization state', async () => {
-  const { executionEventWaitNode } = await import('../utility/execution-event-wait.node.js');
-  const config = path.join(testRoot, 'etc', 'active-operator.json');
-  for (const mode of ['full', 'semi', 'reactive']) {
-    fs.writeFileSync(config, JSON.stringify({ autonomyMode: mode }));
-    const events = [{ kind: 'autonomy_trigger', payload: { triggerId: 'fixture' } },
-      { kind: 'user_steering', payload: { userMessage: 'Updated intention', ttsGeneration: 7 } }];
-    const reasons: string[] = [];
-    const result = await executionEventWaitNode.execute({}, {
-      graphExecution: { waitForEvent: (reason: string) => { reasons.push(reason); return events.shift(); } },
-    }, { userGraph: 'environment', autonomyGraph: 'robot-autonomy-controller' });
-    assert.deepEqual(reasons, Array(mode === 'reactive' ? 2 : 1).fill('user_or_autonomy'));
-    assert.equal(result.invocation.graph, mode === 'reactive' ? 'environment' : 'robot-autonomy-controller');
-    if (mode === 'reactive') {
-      assert.equal(result.invocation.context.userMessage, 'Updated intention');
-      assert.equal(result.invocation.context.ttsGeneration, 7);
-    } else assert.equal(result.invocation.context.triggerId, 'fixture');
-  }
-});
-
 test('execution context represents repeated observations losslessly without copying their unchanged envelopes', async () => {
-  const { executionEventContext } = await import('../utility/execution-context.node.js');
+  const { executionEventContext } = await import('../../durable-execution/execution-context-helpers.js');
   const base = { capabilities: { descriptions: 'Capability information. '.repeat(500) },
     state: { body: { voltage: 7.1 }, toRemove: true }, visual: { id: 'frame-1', timestamp: 'first', dataUrl: 'raw-image-data' } };
   const changed = structuredClone(base);
@@ -103,7 +82,7 @@ test('execution context represents repeated observations losslessly without copy
 
 
 test('execution observations use selected-body evidence without leaking transport diagnostics', async () => {
-  const { executionEventContext } = await import('../utility/execution-context.node.js');
+  const { executionEventContext } = await import('../../durable-execution/execution-context-helpers.js');
   const { projectSelectorState } = await import('../../environment-interface/task-selection.js');
   const details = Array.from({ length: 30 }, (_, index) => ({ index, text: 'Evidence retained. '.repeat(40) }));
   const state = { body: { robotId: 'selected', authenticated: true }, scene: { details }, gateway: {
@@ -225,22 +204,20 @@ test('autonomy tracking evidence retains camera identity without stale raw detec
   const status = { live: { recognition } };
   const observation = { ...robotObservation(), state: { perception: { summary: 'Obsolete raw detection' },
     recognition: { visionOperations: ['search', 'select', 'release'] } } };
-  for (const build of [robotAutonomyControllerContextNode, robotGoalReviewContextNode]) {
-    for (const counter of [12, 13]) {
-      const selected = { ...frame, metadata: { ...sourceFrame, counter } };
-      const result = await build.execute({ instruction: 'Fixture instructions.', observation,
-        robotStatus: status, currentVisualEvidence: true, frames: [selected],
-        images: [{ type: 'image_url', image_url: { url: selected.dataUrl } }] }, {});
-      const envelope = modelInputEnvelope(result);
-      const supplied = envelope.robotOperatorContext.robotStatus.state.live.recognition;
-      assert.equal(supplied.imageAssociation, counter === 12 ? 'exact_frame' : 'different_frame');
-      assert.deepEqual(supplied.matchingVisualFrameIds, counter === 12 ? [frame.id] : []);
-      assert.equal(supplied.queryId, 'selected-object');
-      assert.equal(supplied.objects[0].trackId, 'track-7');
-      assert.deepEqual(envelope.robotStimulus.visualEvidence.frames[0].cameraFrame, selected.metadata);
-      assert.equal(envelope.robotStimulus.state.perception, undefined);
-      assert.deepEqual(envelope.robotStimulus.state.recognition.visionOperations, ['search', 'select', 'release']);
-    }
+  for (const counter of [12, 13]) {
+    const selected = { ...frame, metadata: { ...sourceFrame, counter } };
+    const result = await robotAutonomyControllerContextNode.execute({ instruction: 'Fixture instructions.', observation,
+      robotStatus: status, currentVisualEvidence: true, frames: [selected],
+      images: [{ type: 'image_url', image_url: { url: selected.dataUrl } }] }, {});
+    const envelope = modelInputEnvelope(result);
+    const supplied = envelope.robotOperatorContext.robotStatus.state.live.recognition;
+    assert.equal(supplied.imageAssociation, counter === 12 ? 'exact_frame' : 'different_frame');
+    assert.deepEqual(supplied.matchingVisualFrameIds, counter === 12 ? [frame.id] : []);
+    assert.equal(supplied.queryId, 'selected-object');
+    assert.equal(supplied.objects[0].trackId, 'track-7');
+    assert.deepEqual(envelope.robotStimulus.visualEvidence.frames[0].cameraFrame, selected.metadata);
+    assert.equal(envelope.robotStimulus.state.perception, undefined);
+    assert.deepEqual(envelope.robotStimulus.state.recognition.visionOperations, ['search', 'select', 'release']);
   }
   assert.equal('imageAssociation' in recognition, false, 'Projection must not mutate upstream status');
   assert.equal(observation.state.perception.summary, 'Obsolete raw detection');
@@ -523,46 +500,13 @@ test('Robot Autonomy Controller context distinguishes checked-empty desires from
   assert.equal(Object.hasOwn(absentContext, 'activeDesires'), false);
 });
 
-test('Robot Goal Review context includes current active desires with its other decision inputs', async () => {
-  const result = await robotGoalReviewContextNode.execute({
-    instruction: 'Review the current objective from supplied context.',
-    observation: robotObservation(),
-    robotStatus: {
-      task: {
-        objective: 'Find the missing keys.',
-        decision: { objectiveComplete: false, outcome: 'incomplete' },
-      },
-    },
-    conversationHistory: [
-      { role: 'user', content: 'Please help me find the missing keys.' },
-      ...Array.from({ length: 8 }, (_, index) => ({
-        role: 'assistant',
-        content: `Later goal narrative ${index + 1}.`,
-      })),
-    ],
-    activeDesires: [{ id: 'desire-1', title: 'Help find important objects', status: 'pending' }],
-    robotObserver: {
-      cycleId: 'goal-review-cycle',
-      step: 1,
-      triggerSource: 'autonomy',
-      graph: 'robot-autonomy-controller',
-      requestedBy: 'robot-autonomy-controller',
-    },
-  }, {}, {});
-
-  assert.equal(result.valid, true);
-  assert.equal(result.context.activeDesireCount, 1);
-  assert.match(JSON.stringify(result.messages), /Help find important objects/);
-  assert.match(JSON.stringify(result.messages), /Please help me find the missing keys/);
-});
-
-test('Active Operator autonomy controller graph runs compact single-LLM activation assessment with surviving catalog tasks', () => {
+test('Active Operator autonomy controller graph runs zero-LLM Salience Governor with surviving catalog tasks', () => {
   const graph = JSON.parse(fs.readFileSync(
     path.join(ROOT, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'),
     'utf8',
   ));
   const nodeTypes = graph.nodes.map((node: any) => node.data?.nodeType);
-  assert.equal(nodeTypes.filter((type: string) => type === 'model_router').length, 1);
+  assert.equal(nodeTypes.filter((type: string) => type === 'model_router').length, 0);
   assert.equal(nodeTypes.filter((type: string) => type === 'orchestrator_llm').length, 0);
   for (const required of [
     'robot_operator_input',
@@ -570,10 +514,7 @@ test('Active Operator autonomy controller graph runs compact single-LLM activati
     'robot_autonomy_task_catalog',
     'active_desires',
     'conversation_history',
-    'text_input',
-    'robot_autonomy_controller_context',
-    'model_router',
-    'robot_autonomy_controller_parser',
+    'salience_governor',
     'active_operator_dispatch',
     'inner_dialogue_buffer',
     'inner_dialogue_saver',
@@ -596,7 +537,7 @@ test('Active Operator autonomy controller graph runs compact single-LLM activati
     assert.equal(configuredTasks.includes(retired), false);
   }
   assert.ok(graph.edges.some((edge: any) => (
-    edge.source === 'parser'
+    edge.source === 'salience-governor'
     && edge.sourceHandle === 'assessment'
     && edge.target === 'activation-dispatch'
     && edge.targetHandle === 'assessment'
@@ -639,7 +580,7 @@ test('Robot Operator input preserves directly delegated records without changing
   assert.equal(fs.existsSync(path.join(ROOT, 'etc/cognitive-graphs/robot-operator-mode.json')), false);
 });
 
-test('Goal Review correlates narrative by real identity and preserves unrelated speakers and dates', async () => {
+test('Controller context correlates narrative by real identity and preserves unrelated speakers and dates', async () => {
   const messages = [
     { role: 'user', content: 'Please bow.', timestamp: 1000, meta: { executionId: 'current' } },
     { role: 'assistant', content: 'I am holding a bow.', timestamp: 2000, meta: { executionId: 'current' } },
@@ -647,12 +588,12 @@ test('Goal Review correlates narrative by real identity and preserves unrelated 
     { role: 'assistant', content: 'An unrelated recollection.', timestamp: 600, meta: { executionId: 'other' } },
   ];
   for (const executionId of ['', 'current']) {
-    const result = await robotGoalReviewContextNode.execute({
-      instruction: 'Review the current objective from supplied context.',
+    const result = await robotAutonomyControllerContextNode.execute({
+      instruction: 'Assess the current objective from supplied context.',
       observation: robotObservation(), conversationHistory: messages,
       execution: { executionId, task: { objective: 'Please bow.' } },
     }, {}, {});
-    const envelope = JSON.parse(result.messages[1].content);
+    const envelope = modelInputEnvelope(result);
     const narrative = envelope.robotOperatorContext;
     assert.deepEqual(narrative.correlatedTaskNarrative.map((entry: any) => entry.content),
       executionId ? messages.slice(0, 2).map(entry => entry.content) : []);
@@ -668,18 +609,16 @@ test('autonomy receives image-bound face estimates separately from a different l
   const frame = { ...robotObservation().visual, metadata: {
     robotId: 'p4', gatewayInstance: 'gateway', epoch: 3, counter: 43, recognition,
   } }
-  for (const build of [robotAutonomyControllerContextNode, robotGoalReviewContextNode]) {
-    const result = await build.execute({ instruction: 'Fixture instructions.', observation: robotObservation(),
-      robotStatus: { live: { recognition: { sourceFrame: { robotId: 'p4', gatewayInstance: 'gateway', epoch: 3, counter: 44 }, objects: [] } } },
-      currentVisualEvidence: true, frames: [frame],
-      images: [{ type: 'image_url', image_url: { url: frame.dataUrl } }],
-    }, {})
-    const envelope = modelInputEnvelope(result)
-    assert.deepEqual(envelope.robotStimulus.visualEvidence.frames[0].recognition, recognition)
-    assert.equal(envelope.robotOperatorContext.robotStatus.state.live.recognition.imageAssociation, 'different_frame')
-    assert.deepEqual(result.frames, [frame])
-    assert.ok(result.messages[1].content.some((part: any) => part.image_url?.url === frame.dataUrl))
-  }
+  const result = await robotAutonomyControllerContextNode.execute({ instruction: 'Fixture instructions.', observation: robotObservation(),
+    robotStatus: { live: { recognition: { sourceFrame: { robotId: 'p4', gatewayInstance: 'gateway', epoch: 3, counter: 44 }, objects: [] } } },
+    currentVisualEvidence: true, frames: [frame],
+    images: [{ type: 'image_url', image_url: { url: frame.dataUrl } }],
+  }, {})
+  const envelope = modelInputEnvelope(result)
+  assert.deepEqual(envelope.robotStimulus.visualEvidence.frames[0].recognition, recognition)
+  assert.equal(envelope.robotOperatorContext.robotStatus.state.live.recognition.imageAssociation, 'different_frame')
+  assert.deepEqual(result.frames, [frame])
+  assert.ok(result.messages[1].content.some((part: any) => part.image_url?.url === frame.dataUrl))
 })
 
 test('Full assessment separates dated operation decisions from current capabilities and retains inner execution attribution', async () => {

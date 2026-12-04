@@ -27,13 +27,24 @@ async function ensureBackendFunctions(): Promise<boolean> {
   }
 }
 
+function sanitizeArtifact(artifact: any) {
+  if (!artifact || typeof artifact !== 'object') return artifact;
+  const { path: _path, manifestPath: _manifestPath, ...safe } = artifact;
+  return safe;
+}
+
 /**
  * GET /api/llm-backend/status - Get LLM backend status
  */
 export async function handleGetLlmBackendStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
-  if (!req.user.isAuthenticated) {
+  if (!req?.user?.isAuthenticated) {
     return { status: 401, error: 'Authentication required' };
   }
+  if (req.user.role === 'guest') {
+    return { status: 403, error: 'Guest sessions cannot inspect LLM backend status' };
+  }
+  const isOwner = req.user.role === 'owner';
+
   try {
     const available = await ensureBackendFunctions();
     if (!available) {
@@ -46,15 +57,37 @@ export async function handleGetLlmBackendStatus(req: UnifiedRequest): Promise<Un
       Promise.resolve(loadBackendConfig()),
     ]);
 
+    const { sharedArtifacts: rawSharedArtifacts, ...availableWithoutArtifacts } = availableBackends || {};
+    const sanitizedSharedArtifacts = Array.isArray(rawSharedArtifacts)
+      ? rawSharedArtifacts.map(sanitizeArtifact)
+      : [];
+
+    const activeStatus = status && typeof status === 'object' ? { ...status } : status;
+    if (activeStatus && typeof activeStatus === 'object') {
+      if (activeStatus.artifact) {
+        activeStatus.artifact = sanitizeArtifact(activeStatus.artifact);
+      }
+      if (!isOwner) {
+        delete activeStatus.endpoint;
+      }
+    }
+
+    const llamaCppConfig = config.llamaCpp && typeof config.llamaCpp === 'object'
+      ? { ...config.llamaCpp }
+      : config.llamaCpp;
+    if (!isOwner && llamaCppConfig && typeof llamaCppConfig === 'object') {
+      delete llamaCppConfig.endpoint;
+    }
+
     return successResponse({
-      active: status,
-      available: availableBackends,
+      active: activeStatus,
+      available: availableWithoutArtifacts,
       config: {
         activeBackend: config.activeBackend,
-        llamaCpp: config.llamaCpp,
+        llamaCpp: llamaCppConfig,
         preferredLocalBackend: config.preferredLocalBackend || 'ollama',
         ollama: {
-          endpoint: config.ollama.endpoint,
+          ...(isOwner ? { endpoint: config.ollama.endpoint } : {}),
           autoStart: config.ollama.autoStart,
           defaultModel: config.ollama.defaultModel,
           contextWindow: config.ollama.contextWindow,
@@ -70,14 +103,14 @@ export async function handleGetLlmBackendStatus(req: UnifiedRequest): Promise<Un
         },
         remote: config.remote ? {
           provider: config.remote.provider,
-          serverUrl: config.remote.serverUrl,
+          ...(isOwner ? { serverUrl: config.remote.serverUrl } : {}),
           model: config.remote.model,
         } : null,
       },
-      sharedArtifacts: availableBackends.sharedArtifacts || [],
+      sharedArtifacts: sanitizedSharedArtifacts,
     });
   } catch (error) {
     console.error('[llm-backend-status] GET failed:', error);
-    return { status: 500, error: (error as Error).message };
+    return { status: 500, error: 'Failed to load LLM backend status' };
   }
 }

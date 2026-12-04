@@ -19,6 +19,16 @@ async function main() {
     if (args.length > 0) throw new Error('Curiosity Service does not accept command-line arguments');
     console.log('[curiosity-service] Starting one coordinator-managed cycle');
     const result = await runCycle();
+    if (typeof process.send === 'function') {
+      process.send({
+        type: 'mh:agent-result',
+        outcome: {
+          questionsAsked: result.questionsAsked,
+          questionsSkipped: result.questionsSkipped,
+          ...(result.outcome ? { outcome: result.outcome } : {}),
+        },
+      });
+    }
 
     console.log(`[curiosity-service] Completed: ${result.questionsAsked} asked, ${result.questionsSkipped} skipped`);
 

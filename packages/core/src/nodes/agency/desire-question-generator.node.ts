@@ -27,7 +27,7 @@ import {
   needsClarifyingQuestions,
   parseDesireQuestionsResponse,
 } from '../../agency/desire-questions.js';
-import { callLLMPrompt, normalizeModelRole } from '../../model-router.js';
+import { callLLM, normalizeModelRole } from '../../model-router.js';
 import { audit } from '../../audit.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
@@ -85,15 +85,24 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       desire,
     },
   );
-  const response = await callLLMPrompt(
-    normalizeModelRole(properties?.role, 'persona'),
-    prompt,
-    { enableThinking: properties?.enableThinking === true,
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
+  signal?.throwIfAborted();
+  const userId = (typeof context.userId === 'string' && context.userId.trim())
+    ? context.userId.trim()
+    : (typeof context.username === 'string' && context.username.trim() ? context.username.trim() : undefined);
+  const response = await callLLM({
+    role: normalizeModelRole(properties?.role, 'persona'),
+    messages: [{ role: 'user', content: prompt }],
+    userId,
+    cognitiveMode: typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+    signal,
+    options: {
+      enableThinking: properties?.enableThinking === true,
       temperature: properties?.temperature ?? 0.5,
-      maxTokens: properties?.maxTokens ?? 500,
     },
-  );
-  const questions = parseDesireQuestionsResponse(response);
+  });
+  signal?.throwIfAborted();
+  const questions = parseDesireQuestionsResponse(response.content);
 
   // Update desire with questions
   const now = new Date().toISOString();
@@ -149,7 +158,6 @@ export const definition: NodeDefinition = defineNode({
     promptTemplate: DEFAULT_QUESTION_PROMPT_TEMPLATE,
     role: 'persona',
     temperature: 0.5,
-    maxTokens: 500,
   },
   propertySchemas: {
     enableThinking: reasoningProperty,
@@ -170,11 +178,6 @@ export const definition: NodeDefinition = defineNode({
       type: 'number',
       default: 0.5,
       label: 'Temperature',
-    },
-    maxTokens: {
-      type: 'number',
-      default: 500,
-      label: 'Max Tokens',
     },
   },
   execute,

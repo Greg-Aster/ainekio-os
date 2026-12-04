@@ -37,7 +37,13 @@ import {
 import type { SvelteFlowGraph } from '../../cognitive-graph-schema.js';
 import type { GraphExecutionState } from '../../graph-executor.js';
 import type { NodeExecutionContext } from '../../nodes/types.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { isProfileLockedError } from '../../profile-sync.js';
+import { validateSession } from '../../sessions.js';
+import { storageClient } from '../../storage-client.js';
 import { beginTTSUserTurn } from '../../tts/delivery-queue.js';
+
+const STREAM_HEARTBEAT_MS = 15_000;
 
 // ============================================================================
 // Types
@@ -79,6 +85,12 @@ export interface ResponsePipelineResult {
   executionTimeMs?: number;
 }
 
+export interface StreamResponsePipelineOptions {
+  sessionId?: string;
+  userId?: string;
+  heartbeatIntervalMs?: number;
+}
+
 export const RESPONSE_PIPELINE_CARD_TYPES = [
   'curiosity_response',
   'desire_rejection',
@@ -87,6 +99,43 @@ export const RESPONSE_PIPELINE_CARD_TYPES = [
 ] as const;
 
 const RESPONSE_PIPELINE_CARD_TYPE_SET = new Set<string>(RESPONSE_PIPELINE_CARD_TYPES);
+
+function getProfileLockReason(username: string): string | null {
+  const status = storageClient.status(username);
+  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
+    return status.error;
+  }
+  const resolved = storageClient.resolveProfileRoot(username);
+  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
+    return resolved.error;
+  }
+  if (
+    resolved.success
+    && resolved.profileRoot
+    && isProfileEncrypted(resolved.profileRoot)
+    && !isProfileUnlocked(resolved.profileRoot)
+  ) {
+    return 'Profile is locked. Please unlock with your encryption password.';
+  }
+  return null;
+}
+
+function safeStreamErrorMessage(error: unknown, fallback: string): string {
+  if (isProfileLockedError(error)) return (error as Error).message;
+  const err = error as NodeJS.ErrnoException | null | undefined;
+  const message = typeof err?.message === 'string' ? err.message.trim() : '';
+  if (!message) return fallback;
+  if (
+    typeof err?.code === 'string'
+    || /\b(?:ENOENT|EISDIR|ENOTDIR|EACCES|EPERM|EEXIST|ENOSPC|EMFILE|ECONNREFUSED|ETIMEDOUT|SQLITE_[A-Z_]+)\b/.test(message)
+    || /(?:^|[\s'"(])(?:\/[a-zA-Z0-9._-]+){2,}/.test(message)
+    || /[A-Za-z]:\\/.test(message)
+    || /\n\s*at\s+/.test(message)
+  ) {
+    return fallback;
+  }
+  return message;
+}
 
 export function validateResponsePipelineRequest(request: ResponsePipelineRequest): string | null {
   if (!request.message || typeof request.message !== 'string' || !request.message.trim()) {
@@ -275,171 +324,6 @@ export function extractResponsePipelineResult(
 }
 
 // ============================================================================
-// Main Handler
-// ============================================================================
-
-/**
- * Execute the response pipeline for a card response
- */
-export async function handleResponsePipeline(
-  request: ResponsePipelineRequest,
-  username: string,
-  signal?: AbortSignal,
-  userRole?: UnifiedUser['role'],
-): Promise<ResponsePipelineResult> {
-  const startTime = Date.now();
-  const LOG = '[response-pipeline-handler]';
-
-  // Step-by-step logging helper
-  const logStep = (step: number, msg: string, data?: any) => {
-    const elapsed = Date.now() - startTime;
-    console.log(`${LOG} [${elapsed}ms] Step ${step}: ${msg}`, data ? JSON.stringify(data, null, 2) : '');
-  };
-
-  try {
-    logStep(1, 'HANDLER STARTED', { username, requestKeys: Object.keys(request) });
-
-    const { message, cardType, cardData, responseBufferId, sessionId, ttsGeneration } = request;
-
-    // Step 2: Validate inputs
-    logStep(2, 'Validating inputs');
-    const validationError = validateResponsePipelineRequest(request);
-    if (validationError) {
-      console.error(`${LOG} Validation failed: ${validationError}`);
-      return { success: false, error: validationError };
-    }
-
-    logStep(2, 'Inputs validated', {
-      cardType,
-      desireId: cardData?.desireId,
-      hasExistingBuffer: !!responseBufferId,
-      messageLength: message.length,
-    });
-
-    // Step 3: Load the graph
-    logStep(3, 'Loading response pipeline graph');
-    const graph = await loadResponsePipelineGraph();
-    if (!graph) {
-      console.error(`${LOG} FAILED: Could not load graph`);
-      return { success: false, error: 'Failed to load response pipeline graph' };
-    }
-    logStep(3, 'Graph loaded', { graphName: graph.name, nodeCount: graph.nodes?.length });
-
-    // Step 4: Build execution context
-    logStep(4, 'Building execution context');
-    const executionContext = buildResponsePipelineExecutionContext(
-      { message, cardType, cardData, responseBufferId, sessionId, ttsGeneration },
-      username,
-      loadCognitiveMode().currentMode,
-      signal,
-      userRole,
-    );
-
-    logStep(4, 'Context built', {
-      sessionId: executionContext.sessionId,
-      cardType,
-      userId: username,
-    });
-
-    // Step 5: Execute the graph
-    logStep(5, 'Starting graph execution');
-    let nodeExecutionCount = 0;
-    const graphState = await runGraph({ graph, context: executionContext, signal, eventHandler: (event) => {
-      // Log ALL events for comprehensive debugging
-      if (event.type === 'node_start') {
-        nodeExecutionCount++;
-        console.log(`${LOG}   [node ${nodeExecutionCount}] STARTED: ${event.nodeId} (${event.data?.nodeType || 'unknown'})`);
-      } else if (event.type === 'node_complete') {
-        console.log(`${LOG}   [node ${nodeExecutionCount}] COMPLETE: ${event.nodeId}`);
-      } else if (event.type === 'node_error') {
-        console.error(`${LOG}   [node ${nodeExecutionCount}] ERROR: ${event.nodeId}`, event.data?.error);
-      } else {
-        console.log(`${LOG}   [event] ${event.type}:`, event.nodeId);
-      }
-    } });
-
-    const executionTimeMs = Date.now() - startTime;
-    logStep(5, 'Graph execution complete', { nodeExecutionCount, executionTimeMs });
-
-    // Step 5.5: Validate graph execution status
-    logStep(5.5, 'Validating graph execution status', { status: graphState.status });
-
-    if (graphState.status === 'failed' || graphState.error) {
-      console.error(`${LOG} FAILED: Graph execution failed`);
-
-      // Find which node(s) failed and collect error details
-      const failedNodes = listFailedNodes(graphState);
-      const firstFailedNode = getFirstFailedNode(graphState);
-      const failedNode = failedNodeType(graphState, firstFailedNode?.nodeId ?? null);
-      const failedNodeError = graphState.error?.message || firstFailedNode?.error || null;
-
-      logStep(5.5, 'Graph failed - nodes with errors', { failedNodes });
-
-      return {
-        success: false,
-        error: failedNode ? `Pipeline failed at node: ${failedNode}` : failedNodeError || 'Response pipeline failed',
-        errorDetails: failedNodeError || 'No error details available',
-        suggestion: getErrorSuggestion(failedNodeError || '', failedNode),
-        failedNode,
-        failedNodes: failedNodes.length > 1 ? failedNodes : undefined,
-        executionTimeMs,
-      };
-    }
-
-    // Step 6: Extract output
-    logStep(6, 'Extracting output from graph state');
-    const output = extractResponsePipelineResult(graphState, graph);
-
-    logStep(6, 'Output extracted', { outputKeys: Object.keys(output) });
-
-    // Step 7: Build result
-    logStep(7, 'Building response result');
-    const response = output.response || '';
-    const responseBufferIdResult = output.responseBufferId;
-    const actionTaken = output.actionTaken || '';
-    const pipelineTriggered = output.pipelineTriggered === true;
-    const nextStatus = output.nextStatus || undefined;
-
-    logStep(7, 'Result ready', {
-      hasResponse: !!response,
-      responseLength: response.length,
-      responseBufferId: responseBufferIdResult,
-      actionTaken,
-      pipelineTriggered,
-      nextStatus,
-      executionTimeMs,
-    });
-
-    console.log(`${LOG} ========== SUCCESS ==========`);
-    console.log(`${LOG} Total execution time: ${executionTimeMs}ms`);
-    console.log(`${LOG} Response preview: ${response.substring(0, 100)}${response.length > 100 ? '...' : ''}`);
-
-    return {
-      success: true,
-      response,
-      responseBufferId: responseBufferIdResult,
-      actionTaken,
-      pipelineTriggered,
-      nextStatus,
-      executionTimeMs,
-    };
-
-  } catch (error) {
-    const executionTimeMs = Date.now() - startTime;
-    console.error(`${LOG} ========== FATAL ERROR ==========`);
-    console.error(`${LOG} Error type:`, (error as Error).constructor?.name);
-    console.error(`${LOG} Error message:`, (error as Error).message);
-    console.error(`${LOG} Stack trace:`, (error as Error).stack);
-    console.error(`${LOG} Execution time before error: ${executionTimeMs}ms`);
-    return {
-      success: false,
-      error: (error as Error).message || 'Unknown error',
-      executionTimeMs,
-    };
-  }
-}
-
-// ============================================================================
 // Streaming Handler (for SSE)
 // ============================================================================
 
@@ -451,47 +335,156 @@ export function streamResponsePipeline(
   username: string,
   signal?: AbortSignal,
   userRole?: UnifiedUser['role'],
+  options: StreamResponsePipelineOptions = {},
 ): Response {
   const { message, cardType, cardData, responseBufferId, sessionId, ttsGeneration } = request;
+  const heartbeatIntervalMs = typeof options.heartbeatIntervalMs === 'number' && options.heartbeatIntervalMs > 0
+    ? options.heartbeatIntervalMs
+    : STREAM_HEARTBEAT_MS;
+
+  const streamAbort = new AbortController();
+  let heartbeatTimer: NodeJS.Timeout | undefined;
+  let closed = false;
+
+  const abortStream = (reason: unknown) => {
+    if (!streamAbort.signal.aborted) {
+      streamAbort.abort(
+        reason instanceof Error
+          ? reason
+          : new DOMException(typeof reason === 'string' && reason ? reason : 'Response pipeline cancelled', 'AbortError'),
+      );
+    }
+  };
+
+  const onExternalAbort = () => {
+    abortStream(signal?.reason ?? 'Response pipeline cancelled');
+  };
+
+  const clearHeartbeat = () => {
+    if (heartbeatTimer) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+  };
+
+  const cleanup = () => {
+    clearHeartbeat();
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      onExternalAbort();
+    } else {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const checkStreamAccess = (): string | null => {
+    if (options.sessionId) {
+      const session = validateSession(options.sessionId);
+      if (
+        !session
+        || (options.userId && session.userId !== options.userId)
+        || (userRole && session.role !== userRole)
+        || session.role === 'guest'
+      ) {
+        return 'Session expired or revoked';
+      }
+    }
+    return getProfileLockReason(username);
+  };
 
   const stream = new ReadableStream({
     async start(controller) {
       const encoder = new TextEncoder();
-      let closed = false;
 
-      const push = (type: string, data: any) => {
+      const closeController = () => {
+        if (closed) return;
+        closed = true;
+        cleanup();
+        try { controller.close(); } catch {}
+      };
+
+      const pushRaw = (frame: string) => {
         if (closed) return;
         try {
-          controller.enqueue(encoder.encode(sseData(type, data)));
+          controller.enqueue(encoder.encode(frame));
         } catch (err) {
           console.error('[response-pipeline-stream] Push error:', err);
           closed = true;
+          cleanup();
         }
       };
 
+      const push = (type: string, data: any) => {
+        pushRaw(sseData(type, data));
+      };
+
+      const scheduleHeartbeat = () => {
+        if (closed || heartbeatIntervalMs <= 0) return;
+        heartbeatTimer = setTimeout(() => {
+          heartbeatTimer = undefined;
+          if (closed) return;
+          const denial = checkStreamAccess();
+          if (denial) {
+            abortStream(denial);
+            push('error', { message: denial });
+            closeController();
+            return;
+          }
+          pushRaw(': heartbeat\n\n');
+          scheduleHeartbeat();
+        }, heartbeatIntervalMs);
+        heartbeatTimer.unref?.();
+      };
+
       try {
+        if (streamAbort.signal.aborted) {
+          closeController();
+          return;
+        }
+
+        const initialDenial = checkStreamAccess();
+        if (initialDenial) {
+          push('error', { message: initialDenial });
+          closeController();
+          return;
+        }
+
         const validationError = validateResponsePipelineRequest(request);
-        if (validationError) throw new Error(validationError);
+        if (validationError) {
+          push('error', { message: validationError });
+          closeController();
+          return;
+        }
+
+        scheduleHeartbeat();
 
         push('progress', { step: 'loading', message: 'Loading response pipeline...' });
 
         // Load graph
         const graph = await loadResponsePipelineGraph();
+        if (closed) return;
         if (!graph) {
           push('error', { message: 'Failed to load response pipeline graph' });
-          closed = true;
-          try { controller.close(); } catch {}
+          closeController();
           return;
         }
 
         push('progress', { step: 'loaded', message: 'Pipeline loaded, processing...' });
 
+        // Resolve mode explicitly by username so ALS loss after HTTP handler return cannot fall back
+        const cognitiveMode = loadCognitiveMode(username).currentMode;
+
         // Build context
         const executionContext = buildResponsePipelineExecutionContext(
           { message, cardType, cardData, responseBufferId, sessionId, ttsGeneration },
           username,
-          loadCognitiveMode().currentMode,
-          signal,
+          cognitiveMode,
+          streamAbort.signal,
           userRole,
         );
 
@@ -499,6 +492,7 @@ export function streamResponsePipeline(
 
         // Event handler
         const eventHandler = (event: any) => {
+          if (closed) return;
           if (event.type === 'node_start') {
             push('progress', {
               step: 'node_executing',
@@ -509,34 +503,53 @@ export function streamResponsePipeline(
             push('progress', {
               step: 'node_error',
               nodeId: event.nodeId,
-              error: event.data?.error,
+              error: safeStreamErrorMessage(
+                event.data?.error instanceof Error ? event.data.error : new Error(String(event.data?.error || '')),
+                'Node execution failed',
+              ),
             });
           }
         };
 
         // Execute
-        const graphState = await runGraph({ graph, context: executionContext, eventHandler, signal });
+        const graphState = await runGraph({
+          graph,
+          context: executionContext,
+          eventHandler,
+          signal: streamAbort.signal,
+        });
+        if (closed) return;
+
         const duration = Date.now() - startedAt;
         if (graphState.status !== 'completed' || graphState.error) {
           const failedNodes = listFailedNodes(graphState);
           const firstFailedNode = getFirstFailedNode(graphState);
           const failedNode = failedNodeType(graphState, firstFailedNode?.nodeId ?? null);
-          const message = graphState.error?.message || firstFailedNode?.error
-            || (signal?.aborted ? 'Response pipeline cancelled' : `Pipeline ended with status ${graphState.status}`);
+          const rawError = graphState.error
+            ?? (firstFailedNode?.error ? new Error(firstFailedNode.error) : null);
+          const rawMessage = rawError?.message
+            || (streamAbort.signal.aborted ? 'Response pipeline cancelled' : `Pipeline ended with status ${graphState.status}`);
+          const sanitizedMessage = safeStreamErrorMessage(
+            rawError ?? new Error(rawMessage),
+            'Response pipeline failed',
+          );
+          const sanitizedFailedNodes = failedNodes.map(node => ({
+            nodeId: node.nodeId,
+            error: safeStreamErrorMessage(new Error(node.error), 'Node execution failed'),
+          }));
           push('error', {
-            message,
+            message: sanitizedMessage,
             failedNode,
-            failedNodes,
-            suggestion: getErrorSuggestion(message, failedNode),
+            failedNodes: sanitizedFailedNodes,
+            suggestion: getErrorSuggestion(rawMessage, failedNode),
           });
-          closed = true;
-          try { controller.close(); } catch {}
+          closeController();
           return;
         }
 
         const output = extractResponsePipelineResult(graphState, graph);
 
-        // Send result
+        // Send result immediately without artificial shutdown delay
         push('progress', { step: 'complete', message: `Completed in ${duration}ms` });
 
         push('answer', {
@@ -549,24 +562,30 @@ export function streamResponsePipeline(
           executionTime: duration,
         });
 
-        // Small delay before closing
-        await new Promise(resolve => setTimeout(resolve, 100));
-        closed = true;
-        try { controller.close(); } catch {}
-
+        closeController();
       } catch (error) {
-        push('error', { message: (error as Error).message || 'Unknown error' });
-        closed = true;
-        try { controller.close(); } catch {}
+        if (!closed) {
+          console.error('[response-pipeline-stream] Execution error:', error);
+          push('error', { message: safeStreamErrorMessage(error, 'Response pipeline failed') });
+          closeController();
+        }
+      } finally {
+        cleanup();
       }
+    },
+    cancel() {
+      closed = true;
+      abortStream('Stream cancelled');
+      cleanup();
     },
   });
 
   return new Response(stream, {
     headers: {
       'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
+      'Cache-Control': 'no-store',
       Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
     },
   });
 }
@@ -578,11 +597,15 @@ async function* responseToChunks(response: Response): AsyncIterable<string> {
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
+  let completed = false;
 
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        completed = true;
+        break;
+      }
       yield decoder.decode(value, { stream: true });
     }
 
@@ -591,23 +614,68 @@ async function* responseToChunks(response: Response): AsyncIterable<string> {
       yield tail;
     }
   } finally {
+    if (!completed) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }
 
 /**
- * POST /api/response-pipeline
+ * Response Pipeline unified handler (invoked via Work Coordinator chat work handler)
  */
 export async function handleResponsePipelineApi(req: UnifiedRequest): Promise<UnifiedResponse> {
-  if (!req.user.isAuthenticated) {
+  if (
+    !req?.user?.isAuthenticated
+    || (req.user.role as string) === 'anonymous'
+    || typeof req.user.username !== 'string'
+    || !req.user.username.trim()
+    || req.user.username.trim() === 'anonymous'
+  ) {
     return {
       status: 401,
       data: { error: 'Authentication required.' },
     };
   }
 
-  const body = req.body as (ResponsePipelineRequest & { streaming?: boolean }) | undefined;
-  const { message, cardType, cardData, responseBufferId, sessionId, streaming } = body || {};
+  const hasExplicitSession = req.sessionId !== undefined || req.user.sessionId !== undefined;
+  const authSessionId = req.sessionId ?? req.user.sessionId;
+  if (hasExplicitSession) {
+    if (typeof authSessionId !== 'string' || !authSessionId.trim()) {
+      return {
+        status: 401,
+        data: { error: 'Session expired or revoked' },
+      };
+    }
+    const session = validateSession(authSessionId);
+    if (!session || (req.user.userId && session.userId !== req.user.userId) || session.role !== req.user.role) {
+      return {
+        status: 401,
+        data: { error: 'Session expired or revoked' },
+      };
+    }
+  }
+
+  if (req.user.role === 'guest') {
+    return {
+      status: 403,
+      data: { error: 'Guest accounts cannot use the response pipeline.' },
+    };
+  }
+
+  const username = req.user.username.trim();
+  const lockReason = getProfileLockReason(username);
+  if (lockReason) {
+    return {
+      status: 423,
+      data: { error: lockReason },
+    };
+  }
+
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+    ? req.body as ResponsePipelineRequest
+    : undefined;
+  const { message, cardType, cardData, responseBufferId, sessionId } = body || {};
 
   try {
     const pipelineRequest: ResponsePipelineRequest = {
@@ -621,42 +689,50 @@ export async function handleResponsePipelineApi(req: UnifiedRequest): Promise<Un
     if (validationError) {
       return { status: 400, data: { error: validationError } };
     }
+
     const inheritedTTSGeneration = typeof req.metadata?.ttsGeneration === 'number'
       ? req.metadata.ttsGeneration
       : undefined;
     pipelineRequest.ttsGeneration = inheritedTTSGeneration
-      ?? beginTTSUserTurn(req.user.username, 'user-input')?.generation;
+      ?? beginTTSUserTurn(username, 'user-input')?.generation;
 
-    if (streaming) {
-      const response = streamResponsePipeline(pipelineRequest, req.user.username, req.signal, req.user.role);
-      return {
-        status: response.status,
-        stream: responseToChunks(response),
-        headers: {
-          'Content-Type': 'text/event-stream',
-          'Cache-Control': 'no-cache',
-          Connection: 'keep-alive',
-        },
-      };
-    }
+    const rawHeartbeatMs = req.metadata?.streamHeartbeatMs;
+    const heartbeatIntervalMs = typeof rawHeartbeatMs === 'number' && rawHeartbeatMs > 0
+      ? rawHeartbeatMs
+      : STREAM_HEARTBEAT_MS;
 
-    const result = await handleResponsePipeline(pipelineRequest, req.user.username, req.signal, req.user.role);
-
-    if (!result.success) {
-      return {
-        status: 500,
-        data: { error: result.error },
-      };
-    }
-
+    const response = streamResponsePipeline(
+      pipelineRequest,
+      username,
+      req.signal,
+      req.user.role,
+      {
+        sessionId: hasExplicitSession && typeof authSessionId === 'string' ? authSessionId : undefined,
+        userId: req.user.userId,
+        heartbeatIntervalMs,
+      },
+    );
     return {
-      status: 200,
-      data: result,
+      status: response.status,
+      stream: responseToChunks(response),
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-store',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      },
     };
   } catch (error) {
+    if (isProfileLockedError(error)) {
+      return {
+        status: 423,
+        data: { error: (error as Error).message },
+      };
+    }
+    console.error('[response-pipeline] Handler error:', error);
     return {
       status: 500,
-      data: { error: error instanceof Error ? error.message : 'Unknown error' },
+      data: { error: 'Response pipeline failed' },
     };
   }
 }

@@ -2,15 +2,11 @@
  * Schema validation for cognitive graph persistence
  *
  * This module defines the structure and validation logic for cognitive graphs
- * that can be saved, loaded, and executed by the node editor.
- *
- * Supports two formats:
- * - Legacy (LiteGraph): numeric IDs, pos arrays, links array
- * - Svelte Flow: string IDs, position objects, edges array with handles
+ * that can be saved, loaded, and executed by the node editor in Svelte Flow format.
  */
 
 import { getNode } from './nodes/index.js';
-import { validatePropertyValue } from './nodes/types.js';
+import { isForbiddenPropertyKey, validatePropertyValue } from './nodes/types.js';
 import type {
   GraphNodeActivation,
   GraphOutputCondition,
@@ -27,73 +23,6 @@ export type {
 export { DEFAULT_GRAPH_SCHEDULER } from './cognitive-graph-contract.js';
 
 const LOG_PREFIX = '[cognitive-graph-schema]';
-
-// ============================================================================
-// LEGACY FORMAT (LiteGraph) - compatibility types only; not executable
-// ============================================================================
-
-export interface CognitiveGraphNode {
-  id: number;
-  type: string;
-  pos: [number, number];
-  size?: [number, number];
-  properties?: Record<string, any>;
-  title?: string;
-  muted?: boolean;  // When true, node is skipped during execution
-  flags?: {
-    collapsed?: boolean;
-    pinned?: boolean;
-  };
-}
-
-export interface CognitiveGraphLink {
-  id: number;
-  origin_id: number;
-  origin_slot: number;
-  target_id: number;
-  target_slot: number;
-  type?: string;
-  comment?: string;
-}
-
-export interface CognitiveGraphGroup {
-  title: string;
-  bounding: [number, number, number, number]; // [x, y, width, height]
-  color?: string;
-  font_size?: number;
-}
-
-export interface CognitiveGraphMetadata {
-  version: string;
-  name: string;
-  description: string;
-  cognitiveMode?: 'dual' | 'agent' | 'emulation' | 'environment';
-  author?: string;
-  created?: string;
-  last_modified?: string;
-  tags?: string[];
-}
-
-export interface CognitiveGraph {
-  // Metadata
-  version: string;
-  name: string;
-  description: string;
-  cognitiveMode?: 'dual' | 'agent' | 'emulation' | 'environment';
-  author?: string;
-  created?: string;
-  last_modified?: string;
-  tags?: string[];
-
-  // Graph structure
-  nodes: CognitiveGraphNode[];
-  links: CognitiveGraphLink[];
-  groups?: CognitiveGraphGroup[];
-
-  // LiteGraph compatibility
-  config?: Record<string, any>;
-  extra?: Record<string, any>;
-}
 
 // ============================================================================
 // SVELTE FLOW FORMAT - Used by visual editor
@@ -146,6 +75,8 @@ export interface SvelteFlowEdge {
     when?: GraphOutputCondition;
     /** Explicitly removes this edge from the acyclic schedule and bounds re-entry. */
     loop?: boolean;
+    /** Runs a downstream leaf/side-effect node on each iteration of a loop source. */
+    perIteration?: boolean;
   };
 }
 
@@ -178,100 +109,6 @@ export function isSvelteFlowFormat(graph: unknown): graph is SvelteFlowGraph {
 }
 
 /**
- * Extract slot index from handle name
- * Handles formats like: "output_0", "input_1", "continue", "loop_back"
- * Returns the extracted index or a fallback based on handle name semantics
- */
-function extractSlotIndex(handleName: string, isOutput: boolean): number {
-  // Try to extract numeric index from handle name (e.g., "output_0" -> 0)
-  const match = handleName.match(/^(?:output|input)_(\d+)$/);
-  if (match) {
-    return parseInt(match[1], 10);
-  }
-
-  // Known semantic handle names for routers (used for back-edge detection)
-  // Slot 0 = continue/forward path, Slot 1+ = loop/back paths
-  if (isOutput) {
-    const outputSlotMap: Record<string, number> = {
-      'continue': 0,
-      'forward': 0,
-      'output': 0,
-      'response': 0,
-      'result': 0,
-      'loop_back': 1,
-      'loop': 1,
-      'back': 1,
-      'retry': 1,
-      'refine': 1,
-      'feedbackContext': 1,  // feedback router back-edge
-      'false': 1,  // conditional router false branch
-      'true': 0,   // conditional router true branch
-    };
-    if (handleName in outputSlotMap) {
-      return outputSlotMap[handleName];
-    }
-  }
-
-  // Default to 0 if we can't determine
-  return 0;
-}
-
-/**
- * Convert Svelte Flow graph to legacy format for execution
- */
-export function convertToLegacyFormat(sfGraph: SvelteFlowGraph): CognitiveGraph {
-  
-  // Convert nodes
-  const nodes: CognitiveGraphNode[] = sfGraph.nodes.map((node) => {
-    const numericId = parseInt(node.id, 10);
-    const nodeType = node.data.nodeType;
-    return {
-      id: numericId,
-      type: nodeType.includes('/') ? nodeType : `cognitive/${nodeType}`,
-      pos: [node.position.x, node.position.y] as [number, number],
-      size: node.width && node.height ? [node.width, node.height] as [number, number] : undefined,
-      properties: node.data.properties,
-      title: node.data.label,
-      muted: node.data.muted,
-    };
-  });
-
-  // Convert edges to links, preserving slot indices from handle names
-  const links: CognitiveGraphLink[] = sfGraph.edges.map((edge, index) => {
-    return {
-      id: index + 1,
-      origin_id: parseInt(edge.source, 10),
-      origin_slot: extractSlotIndex(edge.sourceHandle, true),
-      target_id: parseInt(edge.target, 10),
-      target_slot: extractSlotIndex(edge.targetHandle, false),
-      type: edge.data?.type,
-      comment: edge.data?.comment,
-    };
-  });
-
-  return {
-    version: sfGraph.version,
-    name: sfGraph.name,
-    description: sfGraph.description || '',
-    cognitiveMode: sfGraph.cognitiveMode,
-    last_modified: sfGraph.last_modified,
-    nodes,
-    links,
-  };
-}
-
-/**
- * Normalize any graph format to legacy format for execution
- */
-export function normalizeForExecution(graph: unknown): CognitiveGraph {
-  const g = graph as any;
-  if (isSvelteFlowFormat(graph)) {
-    return convertToLegacyFormat(graph as SvelteFlowGraph);
-  }
-  return g as CognitiveGraph;
-}
-
-/**
  * Validation errors
  */
 export class GraphValidationError extends Error {
@@ -286,19 +123,24 @@ function validateOutputCondition(condition: any, label: string, errors: string[]
     errors.push(`${label}: condition must be an object`);
     return;
   }
-  if (typeof condition.output !== 'string' || !condition.output.trim()) {
+  for (const key of Object.keys(condition)) {
+    if (isForbiddenPropertyKey(key)) {
+      errors.push(`${label}: condition contains forbidden key "${key}"`);
+    }
+  }
+  if (!Object.hasOwn(condition, 'output') || typeof condition.output !== 'string' || !condition.output.trim()) {
     errors.push(`${label}: condition output must be a non-empty string`);
   }
 
-  const operators = ['equals', 'notEquals', 'truthy'].filter(operator => operator in condition);
+  const operators = ['equals', 'notEquals', 'truthy'].filter(operator => Object.hasOwn(condition, operator));
   if (operators.length !== 1) {
     errors.push(`${label}: condition must define exactly one of equals, notEquals, or truthy`);
   }
-  if ('truthy' in condition && typeof condition.truthy !== 'boolean') {
+  if (Object.hasOwn(condition, 'truthy') && typeof condition.truthy !== 'boolean') {
     errors.push(`${label}: truthy must be boolean`);
   }
   for (const operator of ['equals', 'notEquals'] as const) {
-    if (!(operator in condition)) continue;
+    if (!Object.hasOwn(condition, operator)) continue;
     const value = condition[operator];
     if (value !== null && !['string', 'number', 'boolean'].includes(typeof value)) {
       errors.push(`${label}: ${operator} must be a string, number, boolean, or null`);
@@ -333,16 +175,23 @@ function validateRegisteredNodeContracts(graph: any, errors: string[]): void {
     }
 
     const declaredProperties = definition.propertySchemas || {};
-    for (const property of Object.keys(node.data?.properties || {})) {
-      if (!(property in declaredProperties)) {
+    const configuredProperties = node.data?.properties && typeof node.data.properties === 'object' && !Array.isArray(node.data.properties)
+      ? node.data.properties
+      : {};
+    for (const property of Object.keys(configuredProperties)) {
+      if (isForbiddenPropertyKey(property)) {
+        errors.push(`Node ${node.id} (${definition.id}) persists forbidden prototype property "${property}"`);
+        continue;
+      }
+      if (!Object.hasOwn(declaredProperties, property)) {
         errors.push(`Node ${node.id} (${definition.id}) persists undeclared property "${property}"`);
       }
     }
     for (const [property, schema] of Object.entries(declaredProperties)) {
-      const configured = node.data?.properties || {};
-      const value = property in configured
-        ? configured[property]
-        : (property in (definition.properties || {}) ? definition.properties?.[property] : schema.default);
+      const defaults = definition.properties || {};
+      const value = Object.hasOwn(configuredProperties, property)
+        ? configuredProperties[property]
+        : (Object.hasOwn(defaults, property) ? defaults[property] : schema.default);
       const validationError = validatePropertyValue(value, schema);
       if (validationError) {
         errors.push(`Node ${node.id} (${definition.id}) property "${property}": ${validationError}`);
@@ -535,6 +384,9 @@ export function validateSvelteFlowGraph(graph: any): SvelteFlowGraph {
       if (edge.data?.loop !== undefined && typeof edge.data.loop !== 'boolean') {
         errors.push(`Edge ${index}: loop must be boolean`);
       }
+      if (edge.data?.perIteration !== undefined && typeof edge.data.perIteration !== 'boolean') {
+        errors.push(`Edge ${index}: perIteration must be boolean`);
+      }
       if (edge.data?.when !== undefined) {
         validateOutputCondition(edge.data.when, `Edge ${index}`, errors);
       }
@@ -657,165 +509,4 @@ export function validateSvelteFlowGraph(graph: any): SvelteFlowGraph {
   }
 
   return graph as SvelteFlowGraph;
-}
-
-/**
- * Validate a cognitive graph structure
- */
-export function validateCognitiveGraph(graph: any): CognitiveGraph {
-  const errors: string[] = [];
-
-  // Required metadata
-  if (!graph.version || typeof graph.version !== 'string') {
-    errors.push('Missing or invalid version');
-  }
-  if (!graph.name || typeof graph.name !== 'string') {
-    errors.push('Missing or invalid name');
-  }
-  if (!graph.description || typeof graph.description !== 'string') {
-    errors.push('Missing or invalid description');
-  }
-
-  // Validate cognitive mode if provided
-  if (graph.cognitiveMode && !['dual', 'agent', 'emulation', 'environment'].includes(graph.cognitiveMode)) {
-    errors.push(`Invalid cognitiveMode: "${graph.cognitiveMode}". Must be one of: dual, agent, emulation, environment, or omit the field entirely for cross-mode graphs.`);
-  }
-
-  // Required structure
-  if (!Array.isArray(graph.nodes)) {
-    errors.push('Missing or invalid nodes array');
-  } else {
-    graph.nodes.forEach((node: any, index: number) => {
-      if (typeof node.id !== 'number') {
-        errors.push(`Node ${index}: missing or invalid id`);
-      }
-      if (!node.type || typeof node.type !== 'string') {
-        errors.push(`Node ${index}: missing or invalid type`);
-      }
-      if (!Array.isArray(node.pos) || node.pos.length !== 2) {
-        errors.push(`Node ${index}: missing or invalid pos (must be [x, y])`);
-      }
-    });
-  }
-
-  if (!Array.isArray(graph.links)) {
-    errors.push('Missing or invalid links array');
-  } else {
-    graph.links.forEach((link: any, index: number) => {
-      if (typeof link.id !== 'number') {
-        errors.push(`Link ${index}: missing or invalid id`);
-      }
-      if (typeof link.origin_id !== 'number') {
-        errors.push(`Link ${index}: missing or invalid origin_id`);
-      }
-      if (typeof link.target_id !== 'number') {
-        errors.push(`Link ${index}: missing or invalid target_id`);
-      }
-    });
-  }
-
-  // Legacy links have no scheduler metadata, so every dependency participates
-  // in cycle detection. Executable loops require the Svelte Flow contract.
-  if (Array.isArray(graph.links) && graph.links.length > 0 && Array.isArray(graph.nodes)) {
-    const linkMap = new Map<number, number[]>();
-    graph.links.forEach((link: any) => {
-      if (!linkMap.has(link.origin_id)) {
-        linkMap.set(link.origin_id, []);
-      }
-      linkMap.get(link.origin_id)!.push(link.target_id);
-    });
-
-    // Cycle detection using every legacy dependency.
-    const visited = new Set<number>();
-    const recursionStack = new Set<number>();
-
-    const hasCycle = (node: number): boolean => {
-      if (recursionStack.has(node)) return true;
-      if (visited.has(node)) return false;
-
-      visited.add(node);
-      recursionStack.add(node);
-
-      const neighbors = linkMap.get(node) || [];
-      for (const neighbor of neighbors) {
-        if (hasCycle(neighbor)) return true;
-      }
-
-      recursionStack.delete(node);
-      return false;
-    };
-
-    for (const nodeId of Array.from(linkMap.keys())) {
-      if (hasCycle(nodeId)) {
-        errors.push('Legacy graph contains a circular dependency; migrate it to the Svelte Flow scheduler contract to declare a loop');
-        break;
-      }
-    }
-  }
-
-  if (errors.length > 0) {
-    console.error(`${LOG_PREFIX} Cognitive graph validation failed with ${errors.length} errors:`, errors);
-    throw new GraphValidationError(errors);
-  }
-
-  return graph as CognitiveGraph;
-}
-
-/**
- * Sanitize graph name for filesystem
- */
-export function sanitizeGraphName(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9-_]/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 64);
-}
-
-/**
- * Generate filename for a graph
- */
-export function graphNameToFilename(name: string): string {
-  return `${sanitizeGraphName(name)}.json`;
-}
-
-/**
- * Check if a graph is a built-in template
- */
-export function isBuiltInTemplate(name: string): boolean {
-  return [
-    'dual-mode',
-    'environment-mode',
-  ].includes(name);
-}
-
-/**
- * Create a new graph with default metadata
- */
-export function createEmptyGraph(name: string, description?: string): CognitiveGraph {
-  const timestamp = new Date().toISOString();
-  return {
-    version: '1.0',
-    name,
-    description: description || 'Custom cognitive graph',
-    created: timestamp,
-    last_modified: timestamp,
-    nodes: [],
-    links: [],
-    groups: [],
-    config: {},
-    extra: {},
-  };
-}
-
-/**
- * Update graph metadata before saving
- */
-export function updateGraphMetadata(graph: CognitiveGraph, updates: Partial<CognitiveGraphMetadata>): CognitiveGraph {
-  return {
-    ...graph,
-    ...updates,
-    last_modified: new Date().toISOString(),
-  };
 }

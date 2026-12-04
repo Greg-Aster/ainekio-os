@@ -247,6 +247,8 @@ function isAllowedClientCoreImport(specifier: string, typeOnly: boolean): boolea
   if (specifier === '@metahuman/core/training-schema') return true;
   // Dependency-free model role names shared by the sidebar and node editors.
   if (specifier === '@metahuman/core/model-roles') return true;
+  // Dependency-free maintained model defaults shared by server and client UI.
+  if (specifier === '@metahuman/core/model-defaults') return true;
   // This explicit public subpath contains only serializable schema contracts
   // and their dependency-free value validator. The site bundler maintains the
   // matching browser-safe allowlist.
@@ -624,37 +626,43 @@ export function checkSelectiveThinkingContract(rootDir: string): Violation[] {
       };
       const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
       const edges = Array.isArray(parsed.edges) ? parsed.edges : [];
-      const llmNode = nodes.find((node) => node?.id === 'llm');
-      if (!llmNode) {
+      const salienceNode = nodes.find(
+        (node) => node?.id === 'salience-governor' && node?.data?.nodeType === 'salience_governor',
+      );
+      if (!salienceNode) {
         add(
           violations,
           seen,
           'selective-thinking-contract',
           controllerGraphRel,
-          'robot-autonomy-controller-mode.json must define node "llm"',
-        );
-      } else if (llmNode.data?.properties?.enableThinking !== false) {
-        add(
-          violations,
-          seen,
-          'selective-thinking-contract',
-          controllerGraphRel,
-          'llm must keep data.properties.enableThinking === false by default',
+          'robot-autonomy-controller-mode.json must define node "salience-governor" (salience_governor)',
         );
       }
-      const hasFullModeThinkingEdge = edges.some(
-        (edge) => edge?.source === 'context'
-          && edge?.sourceHandle === 'fullMode'
-          && edge?.target === 'llm'
-          && edge?.targetHandle === 'enableThinking',
+      const hasSelectorLlm = nodes.some(
+        (node) => node?.data?.nodeType === 'model_router' || node?.data?.nodeType === 'orchestrator_llm',
       );
-      if (!hasFullModeThinkingEdge) {
+      if (hasSelectorLlm) {
         add(
           violations,
           seen,
           'selective-thinking-contract',
           controllerGraphRel,
-          'llm must receive an incoming enableThinking edge from context (sourceHandle "fullMode")',
+          'robot-autonomy-controller-mode.json must remain zero-LLM (usesLLM: false) without model_router or orchestrator_llm',
+        );
+      }
+      const hasSalienceDispatchEdge = edges.some(
+        (edge) => edge?.source === 'salience-governor'
+          && edge?.sourceHandle === 'assessment'
+          && edge?.target === 'activation-dispatch'
+          && edge?.targetHandle === 'assessment',
+      );
+      if (!hasSalienceDispatchEdge) {
+        add(
+          violations,
+          seen,
+          'selective-thinking-contract',
+          controllerGraphRel,
+          'salience-governor must connect assessment to activation-dispatch',
         );
       }
     } catch (error) {

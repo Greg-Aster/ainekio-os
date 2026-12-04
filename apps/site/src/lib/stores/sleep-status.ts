@@ -1,8 +1,13 @@
 import { readable } from 'svelte/store'
-import { apiFetch } from '../client/api-config'
+import {
+  coordinatorConnection,
+  coordinatorError,
+  coordinatorSnapshot,
+  useWorkCoordinator,
+} from './work-coordinator'
 
-type SleepState = 'awake' | 'sleeping' | 'dreaming'
-type SleepPhase = 'awake' | 'sleeping' | 'waking'
+export type SleepState = 'awake' | 'sleeping' | 'dreaming' | 'waking'
+export type SleepPhase = 'awake' | 'sleeping' | 'waking'
 
 export interface SleepStageStatus {
   id: string
@@ -30,7 +35,9 @@ export interface SleepSessionStatus {
   stages: SleepStageStatus[]
 }
 
-interface SleepStatus {
+export type SleepSessionSummary = SleepSessionStatus
+
+export interface SleepStatus {
   status: SleepState
   phase: SleepPhase
   config: {
@@ -44,41 +51,67 @@ interface SleepStatus {
   lastChecked: string
 }
 
+export type SleepStatusData = SleepStatus
+
 export interface SleepStatusSnapshot {
   data: SleepStatus | null
   error: string
 }
 
-export const sleepStatus = readable<SleepStatusSnapshot>({ data: null, error: '' }, (set, update) => {
+export const sleepStatusConnection = coordinatorConnection
+
+// Derived strictly from the shared /api/queue-stream coordinator SSE connection (zero HTTP polling).
+export const sleepStatus = readable<SleepStatusSnapshot>({ data: null, error: '' }, set => {
   if (typeof window === 'undefined') return () => {}
 
-  let disposed = false
+  let lastData: SleepStatus | null = null
+  let snapshotError = ''
+  let streamError = ''
+  let active = true
 
-  let requestId = 0
-  let publishedRequest = 0
-  const fetchStatus = async () => {
-    const request = ++requestId
-    let next: SleepStatusSnapshot | Pick<SleepStatusSnapshot, 'error'>
-    try {
-      const res = await apiFetch('/api/sleep-status', { cache: 'no-store' })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || `Sleep status request failed: ${res.status}`)
-      next = { data: data as SleepStatus, error: '' }
-    } catch (error) {
-      next = { error: (error as Error).message }
+  const publish = () => {
+    if (!active) return
+    set({ data: lastData, error: snapshotError || streamError })
+  }
+
+  const unsubscribeSnapshot = coordinatorSnapshot.subscribe(snapshot => {
+    if (!snapshot) {
+      lastData = null
+      snapshotError = ''
+    } else {
+      snapshotError = snapshot.sleepStatusError ?? ''
+      if (snapshot.sleepStatus !== undefined) {
+        if (snapshot.sleepStatus !== null || !snapshotError) {
+          lastData = snapshot.sleepStatus
+        }
+      }
     }
-    if (!disposed && request > publishedRequest) {
-      publishedRequest = request
-      update(state => ({ ...state, ...next }))
+    publish()
+  })
+
+  const unsubscribeError = coordinatorError.subscribe(error => {
+    streamError = error
+    publish()
+  })
+
+  let releaseCoordinator: (() => void) | undefined
+  try {
+    releaseCoordinator = useWorkCoordinator()
+  } catch (error) {
+    active = false
+    unsubscribeSnapshot()
+    unsubscribeError()
+    set({ data: null, error: error instanceof Error ? error.message : String(error) })
+    return () => {
+      set({ data: null, error: '' })
     }
   }
 
-  void fetchStatus()
-  const interval = window.setInterval(fetchStatus, 10_000)
-
   return () => {
-    disposed = true
-    window.clearInterval(interval)
+    active = false
+    unsubscribeSnapshot()
+    unsubscribeError()
+    releaseCoordinator?.()
     set({ data: null, error: '' })
   }
 })

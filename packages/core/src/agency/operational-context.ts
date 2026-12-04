@@ -3,7 +3,7 @@ import { readEnvironmentBridgeState } from '../environment-interface/store.js'
 import { projectSpatialAffordances } from '../environment-interface/task-selection.js'
 import { openExecutionStore } from '../durable-execution/storage.js'
 import { ExecutionCheckpointer } from '../durable-execution/checkpointer.js'
-import { executionEventContext } from '../nodes/utility/execution-context.node.js'
+import { executionEventContext } from '../durable-execution/execution-context-helpers.js'
 import type { ExecutionEvent, ExecutionObjective, ExecutionRecord } from '../durable-execution/types.js'
 
 type SavedNode = {

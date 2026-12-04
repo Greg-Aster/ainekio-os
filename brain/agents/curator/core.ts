@@ -8,7 +8,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import type { AgentContext, AgentInput, AgentResult } from '@metahuman/agent-runtime';
 import {
   audit,
   getTargetUser,
@@ -21,7 +20,6 @@ import {
   withUserContext,
   type SvelteFlowGraph,
 } from '@metahuman/core';
-import { registerAgent, unregisterAgent } from '@metahuman/core/agent-monitor';
 
 const LOG_PREFIX = '[curator-core]';
 const DEFAULT_BATCH_LIMIT = 20;
@@ -109,7 +107,9 @@ export function normalizeCuratorOptions(options: CuratorOptions): CuratorOptions
 }
 
 export function parseCuratorArgs(args: string[], environmentUsername?: string): CuratorOptions {
-  const parsed: CuratorOptions = { username: environmentUsername || undefined };
+  const lockedUsername = environmentUsername?.trim() || undefined;
+  let cliUsername: string | undefined;
+  const parsed: CuratorOptions = {};
 
   for (let index = 0; index < args.length;) {
     const argument = args[index];
@@ -126,7 +126,13 @@ export function parseCuratorArgs(args: string[], environmentUsername?: string): 
 
     const username = optionValue(args, index, '--username');
     if (username) {
-      parsed.username = username.value;
+      if (cliUsername !== undefined) {
+        throw new Error('--username may be provided only once');
+      }
+      cliUsername = username.value.trim();
+      if (!cliUsername) {
+        throw new Error('--username requires a value');
+      }
       index += username.consumed;
       continue;
     }
@@ -157,6 +163,11 @@ export function parseCuratorArgs(args: string[], environmentUsername?: string): 
 
     throw new Error(`Unknown curator option: ${argument}`);
   }
+
+  if (cliUsername && lockedUsername && cliUsername !== lockedUsername) {
+    throw new Error('--username cannot override the Work Coordinator user');
+  }
+  parsed.username = lockedUsername || cliUsername;
 
   return normalizeCuratorOptions(parsed);
 }
@@ -219,86 +230,85 @@ export async function runCuratorForUser(
   options: Pick<CuratorOptions, 'limit' | 'temperature' | 'cutoff'> = {},
 ): Promise<UserCuratorStats> {
   if (!validUsername(username)) throw new Error(`Invalid username format: ${username}`);
+  const lockedUsername = process.env.MH_TRIGGER_USERNAME?.trim() || undefined;
+  if (lockedUsername && username !== lockedUsername) {
+    throw new Error('--username cannot override the Work Coordinator user');
+  }
 
   return withUserContext(
     { userId: username, username, role: 'owner' },
     async () => {
-      registerAgent('curator', process.pid);
-      try {
-        const graph = await loadCuratorGraph();
-        const graphResult = await runGraph({
-          graph,
-          context: buildCuratorGraphContext(username, options),
-        });
+      const graph = await loadCuratorGraph();
+      const graphResult = await runGraph({
+        graph,
+        context: buildCuratorGraphContext(username, options),
+      });
 
-        if (graphResult.status !== 'completed') {
-          const failures = listFailedNodes(graphResult);
-          const detail = failures.map(failure => `${failure.nodeId}: ${failure.error}`).join('; ');
-          throw new Error(`Curator graph failed${detail ? ` (${detail})` : ''}`);
-        }
-
-        const loader = requireGraphNodeOutput(graphResult, 'uncurated_memory_loader');
-        const llm = requireGraphNodeOutput(graphResult, 'curator_llm');
-        const saver = requireGraphNodeOutput(graphResult, 'curated_memory_saver');
-        const marker = requireGraphNodeOutput(graphResult, 'memory_marker');
-        if (Array.isArray(loader.errors) && loader.errors.length > 0) {
-          console.warn(`[curator] Excluded ${loader.errors.length} invalid source records from this batch:`, loader.errors);
-        }
-
-        const attempted = numericOutput(llm.count, 'attempted count');
-        const sourceAttempted = numericOutput(llm.sourceCount ?? llm.count, 'source attempted count');
-        const accepted = numericOutput(llm.acceptedCount, 'accepted count');
-        const rejected = numericOutput(llm.rejectedCount, 'rejected count');
-        const failed = numericOutput(llm.failedCount, 'failed count');
-        const saved = numericOutput(saver.savedCount, 'saved count');
-        const newlyMarked = numericOutput(marker.markedCount, 'marked count');
-        const alreadyMarked = numericOutput(marker.alreadyMarkedCount, 'already-marked count');
-        const committed = newlyMarked + alreadyMarked;
-        const sourceNewlyMarked = numericOutput(
-          marker.sourceMarkedCount ?? marker.markedCount,
-          'source marked count',
-        );
-        const sourceAlreadyMarked = numericOutput(
-          marker.sourceAlreadyMarkedCount ?? marker.alreadyMarkedCount,
-          'source already-marked count',
-        );
-        const marked = sourceNewlyMarked + sourceAlreadyMarked;
-
-        if (failed !== 0) throw new Error(`Curator graph completed with ${failed} failed memory record(s)`);
-        if (attempted !== accepted + rejected || saved !== attempted || committed !== attempted) {
-          throw new Error(
-            `Curator commit mismatch: attempted=${attempted}, accepted=${accepted}, rejected=${rejected}, saved=${saved}, committed=${committed}`,
-          );
-        }
-
-        const stats: UserCuratorStats = {
-          memoriesAttempted: sourceAttempted,
-          memoriesProcessed: marked,
-          accepted,
-          rejected,
-          saved,
-          marked,
-          batches: 1,
-          hasMore: loader.hasMore === true,
-        };
-
-        if (marked > 0) {
-          await submitInnerReflection(
-            username,
-            `📚 Curated ${marked} ${marked === 1 ? 'memory' : 'memories'} (${accepted} accepted, ${rejected} rejected).`,
-            {
-              type: 'curator_summary',
-              tags: ['curator', 'training-data', 'background-task', 'inner'],
-              dialogueSource: 'curator',
-              curator: { ...stats, timestamp: new Date().toISOString() },
-            },
-          );
-        }
-
-        return stats;
-      } finally {
-        unregisterAgent('curator');
+      if (graphResult.status !== 'completed') {
+        const failures = listFailedNodes(graphResult);
+        const detail = failures.map(failure => `${failure.nodeId}: ${failure.error}`).join('; ');
+        throw new Error(`Curator graph failed${detail ? ` (${detail})` : ''}`);
       }
+
+      const loader = requireGraphNodeOutput(graphResult, 'uncurated_memory_loader');
+      const llm = requireGraphNodeOutput(graphResult, 'curator_llm');
+      const saver = requireGraphNodeOutput(graphResult, 'curated_memory_saver');
+      const marker = requireGraphNodeOutput(graphResult, 'memory_marker');
+      if (Array.isArray(loader.errors) && loader.errors.length > 0) {
+        console.warn(`[curator] Excluded ${loader.errors.length} invalid source records from this batch:`, loader.errors);
+      }
+
+      const attempted = numericOutput(llm.count, 'attempted count');
+      const sourceAttempted = numericOutput(llm.sourceCount ?? llm.count, 'source attempted count');
+      const accepted = numericOutput(llm.acceptedCount, 'accepted count');
+      const rejected = numericOutput(llm.rejectedCount, 'rejected count');
+      const failed = numericOutput(llm.failedCount, 'failed count');
+      const saved = numericOutput(saver.savedCount, 'saved count');
+      const newlyMarked = numericOutput(marker.markedCount, 'marked count');
+      const alreadyMarked = numericOutput(marker.alreadyMarkedCount, 'already-marked count');
+      const committed = newlyMarked + alreadyMarked;
+      const sourceNewlyMarked = numericOutput(
+        marker.sourceMarkedCount ?? marker.markedCount,
+        'source marked count',
+      );
+      const sourceAlreadyMarked = numericOutput(
+        marker.sourceAlreadyMarkedCount ?? marker.alreadyMarkedCount,
+        'source already-marked count',
+      );
+      const marked = sourceNewlyMarked + sourceAlreadyMarked;
+
+      if (failed !== 0) throw new Error(`Curator graph completed with ${failed} failed memory record(s)`);
+      if (attempted !== accepted + rejected || saved !== attempted || committed !== attempted) {
+        throw new Error(
+          `Curator commit mismatch: attempted=${attempted}, accepted=${accepted}, rejected=${rejected}, saved=${saved}, committed=${committed}`,
+        );
+      }
+
+      const stats: UserCuratorStats = {
+        memoriesAttempted: sourceAttempted,
+        memoriesProcessed: marked,
+        accepted,
+        rejected,
+        saved,
+        marked,
+        batches: 1,
+        hasMore: loader.hasMore === true,
+      };
+
+      if (marked > 0) {
+        await submitInnerReflection(
+          username,
+          `📚 Curated ${marked} ${marked === 1 ? 'memory' : 'memories'} (${accepted} accepted, ${rejected} rejected).`,
+          {
+            type: 'curator_summary',
+            tags: ['curator', 'training-data', 'background-task', 'inner'],
+            dialogueSource: 'curator',
+            curator: { ...stats, timestamp: new Date().toISOString() },
+          },
+        );
+      }
+
+      return stats;
     },
   );
 }
@@ -309,7 +319,14 @@ export async function runCycle(rawOptions: CuratorOptions = {}): Promise<Curator
 
   try {
     const options = normalizeCuratorOptions(rawOptions);
-    const username = options.username ?? getTargetUser()?.username;
+    const lockedUsername = process.env.MH_TRIGGER_USERNAME?.trim() || undefined;
+    if (lockedUsername && !validUsername(lockedUsername)) {
+      throw new Error(`Invalid username format: ${lockedUsername}`);
+    }
+    if (options.username && lockedUsername && options.username !== lockedUsername) {
+      throw new Error('--username cannot override the Work Coordinator user');
+    }
+    const username = lockedUsername ?? options.username ?? getTargetUser()?.username;
     if (!username) throw new Error('No target user was provided for Curator');
     if (!validUsername(username)) throw new Error(`Invalid username format: ${username}`);
 
@@ -356,36 +373,4 @@ export async function runCycle(rawOptions: CuratorOptions = {}): Promise<Curator
   }
 
   return result;
-}
-
-export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentResult> {
-  const startTime = Date.now();
-  try {
-    const argumentOptions = parseCuratorArgs(input.args || []);
-    const direct = input.options || {};
-    const effectiveUserId = ctx.userId !== 'system' ? ctx.userId : undefined;
-    const options = normalizeCuratorOptions({
-      ...argumentOptions,
-      singleUser: direct.singleUser === true || argumentOptions.singleUser,
-      all: direct.all === true || argumentOptions.all,
-      username: typeof direct.username === 'string' ? direct.username : argumentOptions.username ?? effectiveUserId,
-      limit: direct.limit !== undefined ? Number(direct.limit) : argumentOptions.limit,
-      maxBatches: direct.maxBatches !== undefined ? Number(direct.maxBatches) : argumentOptions.maxBatches,
-      temperature: direct.temperature !== undefined ? Number(direct.temperature) : argumentOptions.temperature,
-      cutoff: typeof direct.cutoff === 'string' ? direct.cutoff : argumentOptions.cutoff,
-    });
-    const result = await runCycle(options);
-    return {
-      success: result.success,
-      data: { usersProcessed: result.usersProcessed, stats: result.stats },
-      errors: result.errors.length > 0 ? result.errors : undefined,
-      durationMs: Date.now() - startTime,
-    };
-  } catch (error) {
-    return {
-      success: false,
-      error: (error as Error).message,
-      durationMs: Date.now() - startTime,
-    };
-  }
 }

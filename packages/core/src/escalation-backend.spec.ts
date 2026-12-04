@@ -241,8 +241,13 @@ test('status-widget assignments route Persona to Big Brother and preserve indepe
     let data: any;
     if (request.url === '/health') data = { status: 'ok' };
     else if (request.url === '/v1/models') data = { data: [{ id: 'qwen-fixture' }] };
-    else if (request.url?.startsWith('/lora-adapters?model=')) data = [];
-    else {
+    else if (request.url?.startsWith('/lora-adapters?model=')) {
+      data = [
+        { id: 0, path: '/models/local.gguf', scale: 0 },
+        { id: 1, path: '/models/intent.gguf', scale: 0 },
+        { id: 2, path: '/models/task.gguf', scale: 0 },
+      ];
+    } else {
       assert.equal(request.url, '/v1/chat/completions');
       let body = '';
       for await (const chunk of request) body += chunk;
@@ -258,15 +263,22 @@ test('status-widget assignments route Persona to Big Brother and preserve indepe
   fs.writeFileSync(path.join(root, 'etc', 'llm-backend.json'), JSON.stringify({
     activeBackend: 'llama-cpp', llamaCpp: { endpoint, model: 'qwen-fixture' },
   }));
-  const definition = (id: number) => ({ provider: 'llama-cpp', model: 'qwen-fixture', roles: [],
-    description: 'Fixture specialist', adapters: [], options: { endpoint, lora: [{ id, scale: 1 }] } });
+  const definition = (adapterPath: string) => ({ provider: 'llama-cpp', model: 'qwen-fixture', roles: [],
+    description: 'Fixture specialist', adapters: [], options: { endpoint, lora: [{ path: adapterPath, scale: 1 }] } });
   saveUserConfig('models.json', { version: '1', description: 'Mixed role fixture',
     defaults: { persona: 'local', orchestrator: 'intent', environmentActionSelector: 'task' },
-    models: { local: definition(0), intent: definition(1), task: definition(2) },
+    models: {
+      local: definition('/models/local.gguf'),
+      intent: definition('/models/intent.gguf'),
+      task: definition('/models/task.gguf'),
+    },
     cognitiveModeMappings: { environment: { persona: 'local', orchestrator: 'intent', environmentActionSelector: 'task' } },
   }, 'fixture');
   saveUserConfig('operator.json', { bigBrotherMode: { enabled: false, delegateAll: false,
     provider: 'codex', model: 'fixture-sol', reasoningEffort: 'none' } }, 'fixture');
+  fs.writeFileSync(path.join(root, 'etc', 'tool-executor.json'), JSON.stringify({
+    backends: { gemini: { modelId: 'fixture-gemini-model' } },
+  }));
   const user = { username: 'fixture', userId: 'fixture', role: 'owner', isAuthenticated: true } as const;
   const assign = (role: string, modelId: string) => handleAssignModelRole({ user, body: { role, modelId, cognitiveMode: 'environment' } } as any);
   try {
@@ -301,7 +313,7 @@ test('status-widget assignments route Persona to Big Brother and preserve indepe
       assert.equal((await assign('persona', 'big-brother.gemini')).status, 200);
       const geminiSelected = resolveModelForCognitiveMode('environment', 'persona', 'fixture');
       assert.equal(geminiSelected.provider, 'big-brother');
-      assert.equal(geminiSelected.model, 'gemini-4-hydrogen-low');
+      assert.equal(geminiSelected.model, 'fixture-gemini-model');
       assert.equal(geminiSelected.metadata?.cliProvider, 'gemini');
       assert.deepEqual(geminiSelected.capabilities, ['text', 'image']);
       const geminiResult = await callLLM({
@@ -317,7 +329,7 @@ test('status-widget assignments route Persona to Big Brother and preserve indepe
         }],
       });
       assert.equal(geminiResult.provider, 'big-brother');
-      assert.equal(geminiResult.model, 'gemini-4-hydrogen-low');
+      assert.equal(geminiResult.model, 'fixture-gemini-model');
       assert.equal(calls.at(-1), 'execute:gemini');
       assert.deepEqual(receivedOptions?.modelRequest?.messages, [{
         role: 'user',
@@ -451,5 +463,175 @@ test('handleSetBigBrotherConfig pre-warms enabled/switched Big Brother provider 
   } finally {
     process.off('unhandledRejection', onUnhandled);
     installFixtureBackends();
+  }
+});
+
+test('escalation_execute audit log omits promptPreview content and supports async isReady()', async () => {
+  const { setAuditEnabled: toggleAudit } = await import('./audit.js');
+  const auditDir = path.join(root, 'logs', 'audit');
+  fs.rmSync(auditDir, { recursive: true, force: true });
+  let readyCalls = 0;
+  let startCalls = 0;
+  registry.registerBackend({
+    id: 'codex',
+    name: 'codex',
+    description: 'async-ready fixture',
+    supportsStreaming: true,
+    async isAvailable() { return true; },
+    async isReady() {
+      readyCalls++;
+      return readyCalls > 1;
+    },
+    async start() {
+      startCalls++;
+      return true;
+    },
+    stop() {},
+    async execute() { return { success: true, output: 'done' }; },
+  });
+
+  toggleAudit(true);
+  try {
+    const secretPrompt = 'TOP_SECRET_USER_PROMPT_SHOULD_NOT_BE_LOGGED_12345';
+    const first = await registry.escalate(secretPrompt, { preferredBackend: 'codex' });
+    assert.equal(first.success, true);
+    assert.equal(startCalls, 1, 'async isReady() === false triggers start()');
+
+    const second = await registry.escalate(secretPrompt, { preferredBackend: 'codex' });
+    assert.equal(second.success, true);
+    assert.equal(startCalls, 1, 'async isReady() === true skips start()');
+
+    const files = fs.readdirSync(auditDir).filter(f => f.endsWith('.ndjson'));
+    assert.ok(files.length > 0, 'Audit file must be written');
+    const lines = files.flatMap(f => fs.readFileSync(path.join(auditDir, f), 'utf8').trim().split('\n').filter(Boolean));
+    const execEvents = lines.map(l => JSON.parse(l)).filter(e => e.event === 'escalation_execute');
+    assert.equal(execEvents.length, 2);
+    for (const evt of execEvents) {
+      assert.equal(Object.hasOwn(evt.details || {}, 'promptPreview'), false, 'promptPreview must not be logged');
+      assert.equal(JSON.stringify(evt).includes('TOP_SECRET_USER_PROMPT'), false, 'Prompt content must not leak into audit log');
+      assert.equal(evt.details.promptLength, secretPrompt.length);
+    }
+  } finally {
+    toggleAudit(false);
+    installFixtureBackends();
+  }
+});
+
+test('tool-loop specialist LoRAs zero scale on non-tool calls, and resolveBigBrotherDelegationModel blocks Local-mode delegation', async () => {
+  const { saveUserConfig } = await import('./config.js');
+  const { withUserContext } = await import('./context.js');
+  const { callLLM } = await import('./model-router.js');
+  const { resolveBigBrotherDelegationModel } = await import('./model-resolver.js');
+  const requests: any[] = [];
+  const server = createServer(async (request, response) => {
+    let data: any;
+    if (request.url === '/health') data = { status: 'ok' };
+    else if (request.url === '/v1/models') data = { data: [{ id: 'qwen-tool-fixture' }] };
+    else if (request.url?.startsWith('/lora-adapters?model=')) {
+      data = [{ id: 0, path: '/models/tool-loop.gguf', scale: 0 }];
+    } else {
+      let body = '';
+      for await (const chunk of request) body += chunk;
+      requests.push(JSON.parse(body));
+      data = { model: 'qwen-tool-fixture', choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }] };
+    }
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify(data));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const endpoint = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
+  try {
+    saveUserConfig('models.json', {
+      version: '1',
+      description: 'Local tool-loop specialist fixture',
+      defaults: { autonomy: 'tool-loop-9b', coder: 'base-9b' },
+      models: {
+        'base-9b': {
+          provider: 'llama-cpp',
+          model: 'qwen-tool-fixture',
+          roles: ['coder'],
+          description: 'Unadapted base',
+          adapters: [],
+          options: { endpoint, lora: [] },
+        },
+        'tool-loop-9b': {
+          provider: 'llama-cpp',
+          model: 'qwen-tool-fixture',
+          roles: ['autonomy', 'persona'],
+          description: 'Tool-loop specialist',
+          adapters: ['/models/tool-loop.gguf'],
+          options: { endpoint, lora: [{ path: '/models/tool-loop.gguf', scale: 1 }] },
+          metadata: { specialist: 'tool-loop', promptDistilled: true },
+        },
+      },
+      cognitiveModeMappings: {
+        environment: { autonomy: 'tool-loop-9b', persona: 'tool-loop-9b', coder: 'base-9b' },
+      },
+    }, 'local-owner');
+    saveUserConfig('operator.json', {
+      bigBrotherMode: { enabled: false, provider: 'gemini', model: 'gemini-4-hydrogen-low', delegateAll: false },
+    }, 'local-owner');
+
+    await withUserContext({ userId: 'local-owner', username: 'local-owner', role: 'owner' }, async () => {
+      assert.equal(
+        resolveBigBrotherDelegationModel('local-owner', 'environment'),
+        null,
+        'Local-only model assignments with bigBrotherMode.enabled=false must not enable Big Brother delegation',
+      );
+
+      // 1. Non-tool controller assessment on role='autonomy' -> scale=0
+      await callLLM({
+        role: 'autonomy',
+        cognitiveMode: 'environment',
+        userId: 'local-owner',
+        messages: [{ role: 'user', content: 'Assess controller activations' }],
+        options: { format: 'json' },
+      });
+      assert.deepEqual(requests.at(-1)?.lora, [{ id: 0, scale: 0 }]);
+
+      // 2. Embodied tool-loop call on role='autonomy' WITH native tools -> scale=1
+      await callLLM({
+        role: 'autonomy',
+        cognitiveMode: 'environment',
+        userId: 'local-owner',
+        messages: [{ role: 'user', content: 'Turn 45 deg' }],
+        options: {
+          tools: [{
+            type: 'function',
+            function: { name: 'move_body', description: 'Move', parameters: { type: 'object', properties: {} } },
+          }],
+        },
+      });
+      assert.deepEqual(requests.at(-1)?.lora, [{ id: 0, scale: 1 }]);
+
+      // 3. Assigning coder to big-brother.gemini enables resolveBigBrotherDelegationModel with gemini provider
+      saveUserConfig('models.json', {
+        version: '1',
+        description: 'Hybrid Big Brother coder fixture',
+        defaults: { autonomy: 'tool-loop-9b', coder: 'big-brother.gemini' },
+        models: {
+          'tool-loop-9b': {
+            provider: 'llama-cpp',
+            model: 'qwen-tool-fixture',
+            roles: ['autonomy'],
+            description: 'Tool-loop specialist',
+            adapters: ['/models/tool-loop.gguf'],
+            options: { endpoint, lora: [{ path: '/models/tool-loop.gguf', scale: 1 }] },
+            metadata: { specialist: 'tool-loop', promptDistilled: true },
+          },
+        },
+        cognitiveModeMappings: {
+          environment: { autonomy: 'tool-loop-9b', coder: 'big-brother.gemini' },
+        },
+      }, 'local-owner');
+      const delegated = resolveBigBrotherDelegationModel('local-owner', 'environment');
+      assert.ok(delegated);
+      assert.equal(delegated.provider, 'big-brother');
+      assert.equal(delegated.metadata?.cliProvider, 'gemini');
+    });
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });

@@ -7,6 +7,7 @@ import { robotSpeechDeliveryProgress } from '../../tts/robot-speech.js'
 export const environmentFaceExpressionNode = defineNode({
   ...faceExpressionSchema,
   async execute(inputs, context, properties) {
+    context.abortSignal?.throwIfAborted()
     const feedback = inputs.feedback ?? {}
     const event = context.environmentObservation?.state?.bodyEvent
     // The body-event branch supplies its event kind as control. Attribute that
@@ -24,6 +25,7 @@ export const environmentFaceExpressionNode = defineNode({
       // worker while speech renders/plays, without gating any other channel.
       while (['rendering', 'playing'].includes(
         robotSpeechDeliveryProgress(inputs.delivery, execution.events()).status)) {
+        context.abortSignal?.throwIfAborted()
         execution.waitForEvent('robot_result')
       }
     }

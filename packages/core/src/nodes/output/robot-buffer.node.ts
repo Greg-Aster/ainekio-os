@@ -71,6 +71,19 @@ export type RobotBridgeRecord = {
   };
 };
 
+export function isInnerMonologueSpeechAction(action: unknown): boolean {
+  if (!action || typeof action !== 'object' || Array.isArray(action)) return false;
+  const record = action as Record<string, unknown>;
+  if (record.type !== 'speak') return false;
+  const meta = record.metadata;
+  return Boolean(
+    meta
+    && typeof meta === 'object'
+    && !Array.isArray(meta)
+    && (meta as Record<string, unknown>).speechMode === 'inner',
+  );
+}
+
 export function createRobotBufferMessage(record: RobotBridgeRecord) {
   const direction = record.direction === 'inbound' ? 'inbound' : 'outbound';
   const status = typeof record.status === 'string' && record.status.trim()
@@ -141,6 +154,16 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       skipped: true,
       entries: [],
       reason: 'No robot action was sent',
+      status,
+      bufferPath: getBufferPathForUser(username, 'robot'),
+    };
+  }
+  if (isInnerMonologueSpeechAction(bridgeRecord.action)) {
+    return {
+      persisted: false,
+      skipped: true,
+      entries: [],
+      reason: 'Inner monologue dev speech does not belong in Robot Buffer',
       status,
       bufferPath: getBufferPathForUser(username, 'robot'),
     };

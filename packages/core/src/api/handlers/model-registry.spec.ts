@@ -75,7 +75,7 @@ function model(
   }
 }
 
-test('collapseModelInventory lists a provider model once across role aliases', () => {
+test('collapseModelInventory lists a provider model once across role aliases without clobbering persisted user-registry keys', () => {
   const inventory = collapseModelInventory([
     model('default.orchestrator', 'ollama', 'qwen3.5:9b', ['orchestrator']),
     model('default.persona', 'ollama', 'qwen3.5:9b', ['persona']),
@@ -87,7 +87,8 @@ test('collapseModelInventory lists a provider model once across role aliases', (
   ])
 
   assert.equal(inventory.length, 1)
-  assert.equal(inventory[0]?.id, 'ollama.qwen3.5:9b')
+  assert.equal(inventory[0]?.id, 'default.orchestrator')
+  assert.equal(inventory[0]?.source, 'user-registry')
   assert.deepEqual(inventory[0]?.aliases, [
     'default.orchestrator',
     'default.persona',
@@ -95,6 +96,13 @@ test('collapseModelInventory lists a provider model once across role aliases', (
   ])
   assert.deepEqual(inventory[0]?.roles, ['orchestrator', 'persona'])
   assert.deepEqual(inventory[0]?.capabilities, ['text', 'image'])
+
+  const persistedProviderNative = collapseModelInventory([
+    model('default.orchestrator', 'ollama', 'qwen3.5:9b', ['orchestrator']),
+    model('ollama.qwen3.5:9b', 'ollama', 'qwen3.5:9b', ['persona']),
+  ])
+  assert.equal(persistedProviderNative.length, 1)
+  assert.equal(persistedProviderNative[0]?.id, 'ollama.qwen3.5:9b')
 })
 
 test('collapseModelInventory keeps the same model name from different providers distinct', () => {

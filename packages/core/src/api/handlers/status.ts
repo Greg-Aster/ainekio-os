@@ -76,15 +76,21 @@ function detectBigBrotherAvailability(username?: string): { available: boolean; 
   try {
     const config = loadOperatorConfig(username);
     const bigBrotherConfig = config.bigBrotherMode || { enabled: false, provider: 'claude-code' };
-    const registry = loadModelRegistry(false, username);
+    let roleUsesBigBrother = false;
+    try {
+      const registry = loadModelRegistry(false, username);
+      roleUsesBigBrother = [registry.defaults, ...Object.values(registry.cognitiveModeMappings ?? {})]
+        .some(mapping => Object.values(mapping).some(id => typeof id === 'string' && registry.models[id]?.provider === 'big-brother'));
+    } catch {
+      // Registry unavailable; still honor explicit bigBrotherConfig.enabled
+    }
 
     // Big Brother is available if we're not on mobile (mobile has no terminal)
     // For now, always mark as available since server-side can't detect mobile
     // The UI will hide it on mobile if needed
     return {
       available: true,
-      enabled: [registry.defaults, ...Object.values(registry.cognitiveModeMappings ?? {})]
-        .some(mapping => Object.values(mapping).some(id => typeof id === 'string' && registry.models[id]?.provider === 'big-brother')),
+      enabled: Boolean(bigBrotherConfig.enabled) || roleUsesBigBrother,
       provider: bigBrotherConfig.provider || 'claude-code',
     };
   } catch {
@@ -255,7 +261,6 @@ export async function handleGetStatus(req: UnifiedRequest): Promise<UnifiedRespo
     availableProviders.add('runpod_serverless');
     availableProviders.add('openai');
     availableProviders.add('openrouter');
-    availableProviders.add('huggingface');
     availableProviders.add('big-brother');
     availableProviders.add('claude-code');
     availableProviders.add('anthropic');
@@ -639,7 +644,7 @@ function getDefaultMemoryStats() {
  * Used for mobile to get the list of available cloud providers in dropdowns
  */
 function loadCloudModelsFromRegistry(username?: string): Array<{ id: string; model: string; provider: string }> {
-  const cloudProviders = ['runpod_serverless', 'huggingface', 'openai', 'openrouter'];
+  const cloudProviders = ['runpod_serverless', 'openai', 'openrouter'];
   const cloudModels: Array<{ id: string; model: string; provider: string }> = [];
 
   // Must have a username to load profile-specific models

@@ -316,3 +316,33 @@ test('AES-256 profile TTS delivery queue encrypts state via storageClient and fa
   unlockProfile(profileRoot, 'queue-passphrase');
   assert.equal(peekTTSQueue(username).length, 1);
 });
+
+test('local TTS queue supersedes unleased inner thoughts while preserving leased playback and outward conversation capacity', () => {
+  const fixture = createTestStore();
+  try {
+    const activeInner = fixture.store.enqueue('Currently speaking thought.', 'inner', 'environment-mode-inner');
+    assert.ok(activeInner);
+    const claim = fixture.store.claimNext('browser-tab');
+    assert.equal(claim.item?.id, activeInner.id);
+
+    const conv1 = fixture.store.enqueue('Hello there!', 'conversation', 'environment-mode');
+    const staleInner1 = fixture.store.enqueue('Old unplayed thought 1.', 'inner', 'environment-mode-inner');
+    const staleInner2 = fixture.store.enqueue('Old unplayed thought 2.', 'inner', 'environment-mode-inner');
+    const latestInner = fixture.store.enqueue('Latest unplayed thought.', 'inner', 'environment-mode-inner');
+    assert.ok(conv1 && staleInner1 && staleInner2 && latestInner);
+
+    const ids = fixture.store.peek().map(item => item.id);
+    assert.deepEqual(ids, [activeInner.id, conv1.id, latestInner.id], 'Unleased stale inner items are superseded while leased inner and conversation items stay');
+
+    // Fill remaining slots up to 10 and prove outward conversation evicts unleased inner before failing
+    for (let i = 0; i < 7; i++) {
+      assert.ok(fixture.store.enqueue(`Outward line ${i}`, 'conversation', 'environment-mode'));
+    }
+    assert.equal(fixture.store.peek().length, 10);
+    const convOverflow = fixture.store.enqueue('Important final reply', 'conversation', 'environment-mode');
+    assert.ok(convOverflow, 'Outward conversation speech evicts unleased inner item instead of failing at 10 items');
+    assert.equal(fixture.store.peek().some(item => item.id === latestInner.id), false);
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});

@@ -15,18 +15,28 @@ WORKDIR ${WORKDIR}
 RUN apt-get update && \
     apt-get install -y --no-install-recommends openssh-server git ca-certificates ninja-build && \
     rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /var/run/sshd /output/adapter /workspace/input
+    mkdir -p /var/run/sshd /output/adapter /workspace/input && \
+    chmod 700 /output /output/adapter /workspace/input
 
-# Configure sshd for key-only auth
-RUN sed -i 's/^#\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config && \
-    sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config && \
-    sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
+# Configure sshd strictly for key-only auth with forwarding disabled
+RUN mkdir -p /etc/ssh/sshd_config.d && \
+    printf '%s\n' \
+      'PubkeyAuthentication yes' \
+      'PasswordAuthentication no' \
+      'KbdInteractiveAuthentication no' \
+      'ChallengeResponseAuthentication no' \
+      'PermitEmptyPasswords no' \
+      'PermitRootLogin prohibit-password' \
+      'X11Forwarding no' \
+      'AllowTcpForwarding no' \
+      'AllowAgentForwarding no' \
+      > /etc/ssh/sshd_config.d/00-runpod-trainer.conf
 
 # The local setup script installs this same dependency contract.
-COPY requirements.txt /workspace/trainer-requirements.txt
+COPY requirements.txt /workspace/requirements.txt
 RUN python3 -m venv ${VENV_DIR} && \
     ${VENV_DIR}/bin/pip install --upgrade pip setuptools wheel && \
-    ${VENV_DIR}/bin/pip install --no-cache-dir -r /workspace/trainer-requirements.txt && \
+    ${VENV_DIR}/bin/pip install --no-cache-dir -r /workspace/requirements.txt && \
     ${VENV_DIR}/bin/pip check
 
 # Training script

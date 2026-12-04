@@ -1,30 +1,45 @@
 import { randomUUID } from 'node:crypto'
 import { defineNode } from '../types.js'
 import { selectActivatedOperations, type ActivationAssessment } from '../../active-operator/activation.js'
+import {
+  buildSalienceDecisionTrace,
+  collectInFlightAutonomyOperations,
+  isAutonomyAgentInFlight,
+  type SalienceGovernorRecommendation,
+} from '../../active-operator/governor.js'
+import { loadConfig as loadActiveOperatorConfig } from '../../active-operator/state-persister.js'
 import type { RobotAutonomyTaskDescriptor } from './autonomy-task-options.js'
 import type { TaskInput } from '../../queue/types.js'
 import { getTriggerConfigService } from '../../queue/trigger-config-service.js'
 import { buildDesireAgentTaskInput } from '../../queue/work-submission.js'
 import { getOperatorMode } from '../../active-operator/mode-controller.js'
-import {
-  sanitizeEnvironmentBridgeObservation,
-  type EnvironmentObservation,
-  type EnvironmentVisualFrame,
-} from '../../environment-interface/index.js'
+import { sanitizeEnvironmentBridgeObservation } from '../../environment-interface/store.js'
+import type {
+  EnvironmentObservation,
+  EnvironmentVisualFrame,
+} from '../../environment-interface/types.js'
 import { parseRobotObserverCycle, type RobotObserverCycleMetadata } from '../../robot-operator.js'
 
 export const activeOperatorDispatchNode = defineNode({
   id: 'active_operator_dispatch', name: 'Request Activated Operations', category: 'operator',
   inputs: [
     { name: 'selectedContext', type: 'object', optional: true, description: 'Attributed context already selected and read for the originating assessment.' },
+    { name: 'activationState', type: 'object', optional: true, description: 'Task catalog activation state carrying Salience Governor recommendation for audit/provenance.' },
+    { name: 'salience', type: 'object', optional: true, description: 'Authoritative Salience Governor recommendation emitted by salience_governor.' },
     { name: 'assessment', type: 'object' }, { name: 'availableTasks', type: 'array' },
+    { name: 'activeDesires', type: 'array', optional: true, description: 'Active and nascent desires forwarded into embodied autonomy context.' },
     { name: 'observation', type: 'object', optional: true },
     { name: 'robotObserver', type: 'object', optional: true },
     { name: 'frames', type: 'array', optional: true },
     { name: 'currentVisualEvidence', type: 'boolean', optional: true },
     { name: 'observationCurrent', type: 'boolean', optional: true },
   ],
-  outputs: [{ name: 'requests', type: 'array' }, { name: 'innerEntries', type: 'array' }, { name: 'inactiveReason', type: 'string', optional: true }],
+  outputs: [
+    { name: 'requests', type: 'array' },
+    { name: 'innerEntries', type: 'array' },
+    { name: 'inactiveReason', type: 'string', optional: true },
+    { name: 'salienceTrace', type: 'object', optional: true },
+  ],
   properties: {}, propertySchemas: {},
   description: 'Stages selected operations through the existing Work Coordinator. Their results remain independent of the next activation assessment.',
   async execute(inputs, context) {
@@ -32,26 +47,109 @@ export const activeOperatorDispatchNode = defineNode({
       return { requests: [], innerEntries: [], inactiveReason: 'No active assessment' }
     }
     const assessment = inputs.assessment as ActivationAssessment
-    const tasks = inputs.availableTasks as RobotAutonomyTaskDescriptor[]
+    const tasks = Array.isArray(inputs.availableTasks) ? inputs.availableTasks as RobotAutonomyTaskDescriptor[] : []
     const requests: TaskInput[] = []
     const innerEntries: any[] = []
     // Mode transitions remain owned by Mode Controller, including Reactive admission.
-    const selected = selectActivatedOperations(assessment.updates, getOperatorMode())
+    const currentMode = getOperatorMode()
+    const rawSelected = selectActivatedOperations(assessment.updates, currentMode)
+    const proposalFromCtx = (
+      context.robotOperatorContext
+      && typeof context.robotOperatorContext === 'object'
+      && (context.robotOperatorContext as any).salienceProposal
+      && typeof (context.robotOperatorContext as any).salienceProposal === 'object'
+      && (context.robotOperatorContext as any).salienceProposal.action
+    )
+      ? ((context.robotOperatorContext as any).salienceProposal as SalienceGovernorRecommendation)
+      : undefined
+    const salienceRec = (
+      (inputs.salience && typeof inputs.salience === 'object' && (inputs.salience as any).action
+        ? (inputs.salience as SalienceGovernorRecommendation)
+        : undefined)
+      ?? proposalFromCtx
+      ?? (inputs.activationState
+        && typeof inputs.activationState === 'object'
+        && (inputs.activationState as any).governor?.salience)
+    ) as SalienceGovernorRecommendation | undefined
+    const shadowMode = loadActiveOperatorConfig().salienceShadowMode === true
+    const subconsciousSituation = salienceRec?.subconsciousSituation ?? proposalFromCtx?.subconsciousSituation ?? undefined
+    const resumedObjective = salienceRec?.resumedObjective ?? proposalFromCtx?.resumedObjective ?? undefined
+    const cueRecalledDesires = (
+      Array.isArray(salienceRec?.cueRecalledDesires) && salienceRec.cueRecalledDesires.length > 0
+        ? salienceRec.cueRecalledDesires
+        : Array.isArray(proposalFromCtx?.cueRecalledDesires) && proposalFromCtx.cueRecalledDesires.length > 0
+          ? proposalFromCtx.cueRecalledDesires
+          : undefined
+    )
+    const blockedBySalienceHold = (
+      currentMode === 'full'
+      && !shadowMode
+      && Boolean(salienceRec)
+      && salienceRec!.action !== 'propose_switch'
+    )
+    const selected = blockedBySalienceHold ? [] : rawSelected
+
+    if (selected.length === 0) {
+      const emptyTrace = buildSalienceDecisionTrace({
+        recommendation: salienceRec,
+        shadowMode,
+        llmSelectedOperationIds: rawSelected.map(s => s.operationId),
+        admittedOperationIds: [],
+        llmReason: rawSelected[0]?.reason ?? assessment.assessmentReason ?? null,
+      })
+      return {
+        requests,
+        innerEntries,
+        ...(blockedBySalienceHold && salienceRec ? { inactiveReason: `salience_${salienceRec.action}` } : {}),
+        ...(emptyTrace ? { salienceTrace: emptyTrace } : {}),
+      }
+    }
+    const username = typeof context.username === 'string' ? context.username.trim() : ''
+    if (!username || username === 'system' || username === 'anonymous') {
+      throw new Error('Active Operator intention could not be prepared: missing_user_owner')
+    }
+    const graphExecution = context.graphExecution
+    if (!graphExecution) {
+      throw new Error('Active Operator dispatch requires durable graph execution context')
+    }
     for (const [index, update] of selected.entries()) {
-      const task = tasks.find(candidate => candidate.id === update.operationId)!
+      const task = tasks.find(candidate => candidate.id === update.operationId)
+      if (!task) {
+        throw new Error(`Active Operator selected unknown operation: ${update.operationId}`)
+      }
       const config = getTriggerConfigService().load(false).config.agents[task.id]
       const cycleId = `${assessment.executionId}:${index}`
       const observationSummary = JSON.stringify({ sessionId: inputs.observation?.sessionId ?? null,
         sourceObservationAt: inputs.observation?.timestamp ?? null })
       const plannerDecision = { instruction: update.instruction, reason: update.reason,
         observed: observationSummary, decidedAt: assessment.assessedAt }
+      const taskBriefPayload = {
+        ...plannerDecision,
+        ...(subconsciousSituation ? { subconsciousSituation } : {}),
+        ...(resumedObjective ? { resumedObjective } : {}),
+        ...(cueRecalledDesires ? { cueRecalledDesires } : {}),
+      }
       if (update.target?.kind === 'desire') {
-        requests.push({ ...buildDesireAgentTaskInput({ operation: update.target.operation,
-          desireId: update.target.desireId, username: context.username!, source: 'autonomy',
+        const desireTask = buildDesireAgentTaskInput({ operation: update.target.operation,
+          desireId: update.target.desireId, username, source: 'autonomy',
           reason: update.reason, correlationId: cycleId, idempotencyKey: `active-operator:${cycleId}`,
           metadata: { producer: 'robot-autonomy-controller', selectedAgent: task.id,
-            decisionInstruction: update.instruction, decisionReason: update.reason, activation: update.activation },
-        }), executionScope: 'independent', cognitiveMode: 'environment' })
+            decisionInstruction: update.instruction, decisionReason: update.reason, activation: update.activation,
+            ...(subconsciousSituation ? { subconsciousSituation } : {}),
+            ...(cueRecalledDesires ? { cueRecalledDesires } : {}) },
+        })
+        if (subconsciousSituation || cueRecalledDesires) {
+          desireTask.input = {
+            ...(desireTask.input ?? {}),
+            graphContext: {
+              ...((desireTask.input?.graphContext as Record<string, unknown> | undefined) ?? {}),
+              taskBrief: JSON.stringify(taskBriefPayload),
+              ...(subconsciousSituation ? { subconsciousSituation } : {}),
+              ...(cueRecalledDesires ? { cueRecalledDesires } : {}),
+            },
+          }
+        }
+        requests.push({ ...desireTask, executionScope: 'independent', cognitiveMode: 'environment' })
         innerEntries.push({ role: 'reflection', timestamp: assessment.assessedAt,
           content: `Intention: ${update.instruction}\n\nReason: ${update.reason}`,
           meta: { source: 'autonomy', dialogueSource: 'robot-autonomy-controller', executionId: assessment.executionId,
@@ -62,7 +160,12 @@ export const activeOperatorDispatchNode = defineNode({
         agentId: task.id, args: [], triggeredBy: 'robot-autonomy-controller', usesLLM: true, cycleId,
         sessionId: inputs.observation?.sessionId,
         plannerDecision,
-        graphContext: { taskBrief: JSON.stringify(plannerDecision) },
+        graphContext: {
+          taskBrief: JSON.stringify(taskBriefPayload),
+          ...(subconsciousSituation ? { subconsciousSituation } : {}),
+          ...(resumedObjective ? { resumedObjective } : {}),
+          ...(cueRecalledDesires ? { cueRecalledDesires } : {}),
+        },
       }
       let innerEntry: any
       if (task.kind === 'environment-executor') {
@@ -72,8 +175,6 @@ export const activeOperatorDispatchNode = defineNode({
         const obsSessionId = typeof rawObs?.sessionId === 'string' && rawObs.sessionId.trim()
           ? rawObs.sessionId.trim()
           : undefined
-        const username = typeof context.username === 'string' ? context.username.trim() : ''
-        if (!username || username === 'system') throw new Error('Active Operator intention could not be prepared: missing_user_owner')
         const graph = typeof context.robotOperatorEnvironmentGraph === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(context.robotOperatorEnvironmentGraph.trim())
           ? context.robotOperatorEnvironmentGraph.trim()
           : 'environment'
@@ -90,13 +191,20 @@ export const activeOperatorDispatchNode = defineNode({
               metadata: { ...(rawObs.metadata ?? {}), correlationId: cycle.cycleId },
             })
           : undefined
+        const activeDesires = Array.isArray(inputs.activeDesires) ? inputs.activeDesires : []
         const robotOperatorContext: Record<string, unknown> = {
           robotObserver: cycle,
           ...(rawObs?.timestamp ? { sourceObservationAt: rawObs.timestamp } : {}),
           currentVisualEvidence: inputs.currentVisualEvidence === true,
           ...(obsSessionId ? { sessionId: obsSessionId } : {}),
           plannerDecision,
+          autonomyTasks: tasks,
+          ...(inputs.activationState !== undefined ? { activationState: inputs.activationState } : {}),
+          activeDesires,
           ...(inputs.selectedContext ? { selectedContext: inputs.selectedContext } : {}),
+          ...(subconsciousSituation ? { subconsciousSituation } : {}),
+          ...(resumedObjective && update.operationId === 'robot-autonomy-executor' ? { resumedObjective } : {}),
+          ...(cueRecalledDesires ? { cueRecalledDesires } : {}),
         }
         input = {
           ...input,
@@ -118,7 +226,7 @@ export const activeOperatorDispatchNode = defineNode({
             triggerSource: cycle.triggerSource,
             cognitiveMode: context.cognitiveMode ?? 'environment',
             ...(obsSessionId ? { sessionId: obsSessionId } : {}),
-            executionId: context.graphExecution?.executionId ?? assessment.executionId,
+            executionId: graphExecution.executionId ?? assessment.executionId,
             correlationId: cycle.cycleId,
             cycleId: cycle.cycleId,
             step: cycle.step,
@@ -136,10 +244,10 @@ export const activeOperatorDispatchNode = defineNode({
       }
       if (update.target?.kind === 'execution') {
         const targetExecutionId = update.target.executionId
-        const liveTargets = context.graphExecution?.activeExecutions?.() as Array<{ executionId: string; canSteer?: boolean }> | undefined
+        const liveTargets = graphExecution.activeExecutions?.() as Array<{ executionId: string; canSteer?: boolean }> | undefined
         const matchedTarget = liveTargets?.find(item => item.executionId === targetExecutionId)
         if (!liveTargets || (matchedTarget && matchedTarget.canSteer !== false)) {
-          context.graphExecution!.dispatch({ kind: 'execution_event', payload: {
+          graphExecution.dispatch({ kind: 'execution_event', payload: {
             executionId: targetExecutionId, kind: 'autonomy_trigger',
             context: { userMessage: null, conversationInput: null, userMessageEntry: null,
               sessionId: context.sessionId ?? null, memoryTimestamp: assessment.assessedAt,
@@ -153,15 +261,49 @@ export const activeOperatorDispatchNode = defineNode({
           continue
         }
       }
+      if (task.kind === 'environment-executor') {
+        const snapshot = collectInFlightAutonomyOperations(username)
+        if (
+          snapshot.inFlightOperationIds.includes('robot-autonomy-executor')
+          || snapshot.activeExecutionIds.length > 0
+        ) {
+          continue
+        }
+      }
+      if (task.kind === 'agent' && isAutonomyAgentInFlight(username, task.id)) {
+        continue
+      }
       requests.push({ type: task.taskType as TaskInput['type'], handler: task.handler,
-        executionScope: 'independent', source: 'autonomy', priority: task.priority, username: context.username!, cognitiveMode: 'environment',
+        executionScope: 'independent', source: 'autonomy', priority: task.priority, username, cognitiveMode: 'environment',
         resource: config?.resource, input, correlationId: cycleId,
         idempotencyKey: `active-operator:${cycleId}`, maxAttempts: Math.max(1, (config?.maxRetries ?? 0) + 1),
         metadata: { producer: 'robot-autonomy-controller', selectedAgent: task.id,
           decisionInstruction: update.instruction, decisionReason: update.reason, activation: update.activation } })
       innerEntries.push(innerEntry)
     }
-    for (const request of requests) context.graphExecution!.dispatch({ kind: 'coordinator_work', payload: request })
-    return { requests, innerEntries }
+    const salienceTrace = buildSalienceDecisionTrace({
+      recommendation: salienceRec,
+      shadowMode,
+      llmSelectedOperationIds: selected.map(s => s.operationId),
+      admittedOperationIds: requests.map(r => String(r.metadata?.selectedAgent ?? '')).filter(Boolean),
+      llmReason: selected[0]?.reason ?? assessment.assessmentReason ?? null,
+    })
+    if (salienceTrace) {
+      for (const req of requests) {
+        req.metadata = { ...(req.metadata ?? {}), salienceTrace }
+      }
+      for (const entry of innerEntries) {
+        if (entry && typeof entry === 'object' && entry.meta && typeof entry.meta === 'object') {
+          entry.meta.salienceTrace = salienceTrace
+        }
+      }
+    }
+    for (const request of requests) graphExecution.dispatch({ kind: 'coordinator_work', payload: request })
+    return {
+      requests,
+      innerEntries,
+      ...(requests.length === 0 && selected.length > 0 ? { inactiveReason: 'operation_already_in_flight' } : {}),
+      ...(salienceTrace ? { salienceTrace } : {}),
+    }
   },
 })

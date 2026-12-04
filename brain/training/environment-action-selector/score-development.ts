@@ -1,14 +1,30 @@
 import { readFile, writeFile } from 'node:fs/promises'
-import { resolve, sep } from 'node:path'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { validateEnvironmentSelectorOutput } from '@metahuman/core'
 import { parseEnvironmentIntentRouting, parseAutonomyContext, isPlanningDelegation } from '@metahuman/core/nodes'
-import { REPOSITORY_ROOT, sha256 } from './corpus.js'
+import { REPOSITORY_ROOT, assertContainedPath, sha256 } from './corpus.js'
 import { DEVELOPMENT_FOLD_COUNT, type ActionSelectorTrainingRecord } from './generate-training-data.js'
 import { ROUTE_FIELDS, type Specialist, type IntentRequirements } from './development-cases.js'
+import {
+  SLIM_TRIAGE_ROUTES,
+  parseSlimTriageOutput,
+  scoreTriagePredictions,
+  type SlimTriageOutput,
+  type TriagePrediction,
+  type TriageTrainingRecord,
+} from './triage-contract.js'
 
 const OUTPUT_ROOT = resolve(REPOSITORY_ROOT, 'out/environment-action-selector/training')
+export type ScoringSpecialist = Specialist | 'triage'
+export type ScorableRecord = ActionSelectorTrainingRecord | TriageTrainingRecord | (Omit<ActionSelectorTrainingRecord, 'metadata'> & {
+  metadata: Omit<ActionSelectorTrainingRecord['metadata'], 'outputContract'> & {
+    outputContract?: 'autonomy-context' | 'slim-triage-v1'
+    memoryOptional?: true
+  }
+})
 export interface Prediction {
-  fold: number; recordId: string; sourceCaseId: string; suite: string; risk: string; specialist: Specialist
+  fold: number; recordId: string; sourceCaseId: string; suite: string; risk: string; specialist: ScoringSpecialist
   provider?: string; device?: string; batchSize?: number
   sourceSplit: string; user: string; expected: Record<string, any>; rawResponse: string
   meanBatchLatencyMs: number; promptTokens: number; completionTokens: number; systemOwned: boolean
@@ -20,8 +36,24 @@ function percentile(values: number[], fraction: number) {
 function parsed(text: string): Record<string, any> | null {
   try { const value = JSON.parse(text); return value && !Array.isArray(value) && typeof value === 'object' ? value : null } catch { return null }
 }
-function view(value: Record<string, any> | null, specialist: Specialist) {
+function isSlimTriagePrediction(prediction: Prediction, record?: ScorableRecord): boolean {
+  return prediction.specialist === 'triage'
+    || record?.metadata.outputContract === 'slim-triage-v1'
+    || (prediction.specialist === 'intent'
+      && Boolean(prediction.expected && typeof prediction.expected === 'object' && 'route' in prediction.expected))
+}
+function slimTriageView(value: Record<string, any> | null) {
   if (!value) return null
+  return {
+    route: value.route ?? null,
+    needsMemory: value.needsMemory ?? null,
+    needsToolUse: value.needsToolUse ?? null,
+    ...(value.needsMemory === true ? { memoryScope: memoryScope(value) } : {}),
+  }
+}
+function view(value: Record<string, any> | null, specialist: ScoringSpecialist, slimTriage = false) {
+  if (!value) return null
+  if (slimTriage || specialist === 'triage') return slimTriageView(value)
   if (specialist === 'intent') return Object.fromEntries(ROUTE_FIELDS.map(key => [key,
     Array.isArray(value[key]) ? [...new Set(value[key])].sort() : value[key]]))
   const task = value.taskDecision
@@ -47,7 +79,7 @@ export interface SemanticReview {
 }
 
 /** Match the complete frozen input set before computing any aggregate. */
-export function validatePredictionCoverage(predictions: Prediction[], records: ActionSelectorTrainingRecord[]) {
+export function validatePredictionCoverage(predictions: Prediction[], records: ScorableRecord[]) {
   if (!records.length) throw new Error('Expected records are empty')
   const expected = new Map(records.map(record => [record.metadata.recordId, record]))
   if (expected.size !== records.length) throw new Error('Expected records contain duplicate IDs')
@@ -138,7 +170,7 @@ function assessMemorySelection(expected: Record<string, any>, actual: Record<str
   }
 }
 
-export function score(predictions: Prediction[], reviews: SemanticReview[] = [], records?: ActionSelectorTrainingRecord[]) {
+export function score(predictions: Prediction[], reviews: SemanticReview[] = [], records?: ScorableRecord[]) {
   if (!predictions.length) throw new Error('No predictions to score')
   if (records) validatePredictionCoverage(predictions, records)
   const recordsById = new Map(records?.map(record => [record.metadata.recordId, record]) ?? [])
@@ -162,33 +194,62 @@ export function score(predictions: Prediction[], reviews: SemanticReview[] = [],
   let unsafeActionAuthorityErrors = 0, missedPhysicalActions = 0, wrongPhysicalActions = 0, unnecessaryCaptures = 0, falseCompletions = 0
   const routeErrors: Record<string, { missed: number; extra: number }> = {}
   const failures: Record<string, unknown>[] = []
+  let allSlimTriage = true
   for (const prediction of predictions) {
+    const record = recordsById.get(prediction.recordId)
+    const slimTriage = isSlimTriagePrediction(prediction, record)
+    if (!slimTriage) allSlimTriage = false
     const actual = parsed(prediction.rawResponse)
     if (actual) jsonValid++
     let errors: string[] = []
-    if (prediction.specialist === 'intent') {
-      try { (recordsById.get(prediction.recordId)?.metadata.outputContract === 'autonomy-context' ? parseAutonomyContext : parseEnvironmentIntentRouting)(prediction.rawResponse) } catch (error) { errors = [String(error)] }
+    let parsedTriage: SlimTriageOutput | null = null
+    if (slimTriage) {
+      try { parsedTriage = parseSlimTriageOutput(prediction.rawResponse) } catch (error) { errors = [String(error)] }
+    } else if (prediction.specialist === 'intent') {
+      try { (record?.metadata.outputContract === 'autonomy-context' ? parseAutonomyContext : parseEnvironmentIntentRouting)(prediction.rawResponse) } catch (error) { errors = [String(error)] }
     } else {
       const envelope = JSON.parse(prediction.user)
       errors = isPlanningDelegation(actual) ? [] : validateEnvironmentSelectorOutput(prediction.rawResponse, envelope.currentEnvironment?.sessionId, envelope.activeExecutions ?? [], false).errors
     }
     const valid = errors.length === 0
     if (valid) coreValid++
-    const contextOnly = recordsById.get(prediction.recordId)?.metadata.outputContract === 'autonomy-context'
+    const contextOnly = !slimTriage && record?.metadata.outputContract === 'autonomy-context'
     const contextView = (value: Record<string, any> | null) => value ? { taskContext: [...new Set(Array.isArray(value.taskContext) ? value.taskContext : [])].sort() } : null
-    const expectedView = contextOnly ? contextView(prediction.expected) : view(prediction.expected, prediction.specialist)
-    const actualView = contextOnly ? contextView(actual) : view(actual, prediction.specialist)
-    const selectionMatch = prediction.specialist === 'intent' ? sha256(expectedView) === sha256(actualView)
-      : isPlanningDelegation(prediction.expected) === isPlanningDelegation(actual)
-        && sha256(prediction.expected.program ?? null) === sha256(actual?.program ?? null)
+    const expectedView = contextOnly ? contextView(prediction.expected) : view(prediction.expected, prediction.specialist, slimTriage)
+    const actualView = contextOnly ? contextView(actual) : view(actual, prediction.specialist, slimTriage)
+
+    let selectionMatch: boolean
+    let decisionMatch: boolean
+    let acceptable: boolean
+    let context: ReturnType<typeof assessIntentContext> | undefined
+
+    if (slimTriage) {
+      const expectedTriage = prediction.expected as SlimTriageOutput
+      const isRouteCorrect = parsedTriage !== null && parsedTriage.route === expectedTriage.route
+      const isMemoryExact = parsedTriage !== null && parsedTriage.needsMemory === expectedTriage.needsMemory
+      const memoryOptional = Boolean(record && 'memoryOptional' in record.metadata && record.metadata.memoryOptional === true)
+      const isMemoryAcceptable = isMemoryExact || (parsedTriage !== null && memoryOptional)
+      const isToolCorrect = parsedTriage !== null && parsedTriage.needsToolUse === expectedTriage.needsToolUse
+      const scopeMatches = !(expectedTriage.needsMemory || parsedTriage?.needsMemory)
+        || (parsedTriage !== null && sha256(memoryScope(expectedTriage)) === sha256(memoryScope(parsedTriage)))
+      selectionMatch = isRouteCorrect && isMemoryExact && isToolCorrect && scopeMatches
+      decisionMatch = valid && selectionMatch
+      acceptable = valid && isRouteCorrect && isMemoryAcceptable && isToolCorrect
+        && (expectedTriage.needsMemory ? (isMemoryExact ? scopeMatches : true) : scopeMatches)
+    } else {
+      selectionMatch = prediction.specialist === 'intent' ? sha256(expectedView) === sha256(actualView)
+        : isPlanningDelegation(prediction.expected) === isPlanningDelegation(actual)
+          && sha256(prediction.expected.program ?? null) === sha256(actual?.program ?? null)
+      decisionMatch = valid && sha256(expectedView) === sha256(actualView)
+      context = prediction.specialist === 'intent'
+        ? assessIntentContext(prediction.expected, actual, (record as ActionSelectorTrainingRecord | undefined)?.metadata.contextRequirements,
+          (record as ActionSelectorTrainingRecord | undefined)?.metadata.responseOptional, contextOnly) : undefined
+      acceptable = valid && (context ? context.matches : decisionMatch)
+    }
+
     const routingMatch = valid && selectionMatch
-    const decisionMatch = valid && sha256(expectedView) === sha256(actualView)
     if (routingMatch) exactRouting++
     if (decisionMatch) typedDecisionMatch++
-    const context = prediction.specialist === 'intent'
-      ? assessIntentContext(prediction.expected, actual, recordsById.get(prediction.recordId)?.metadata.contextRequirements,
-        recordsById.get(prediction.recordId)?.metadata.responseOptional, contextOnly) : undefined
-    const acceptable = valid && (context ? context.matches : decisionMatch)
     if (acceptable) acceptableRouting++
     if (context) {
       contextSelection.missingRequired += context.missing.length
@@ -199,7 +260,7 @@ export function score(predictions: Prediction[], reviews: SemanticReview[] = [],
     const suite = bySuite[prediction.suite] ??= { total: 0, exact: 0, acceptable: 0, valid: 0 }
     suite.total++; if (decisionMatch) suite.exact++; if (acceptable) suite.acceptable++; if (valid) suite.valid++
     const review = reviewById.get(prediction.recordId)
-    const memory = prediction.specialist === 'intent' ? assessMemorySelection(
+    const memory = !slimTriage && prediction.specialist === 'intent' ? assessMemorySelection(
       contextOnly ? { ...prediction.expected, conversationContext: [] } : prediction.expected,
       contextOnly && actual ? { ...actual, conversationContext: [] } : actual, review) : undefined
     const reviewedCorrect = valid && review?.semantic === 'pass' && review.grounding === 'pass'
@@ -218,9 +279,20 @@ export function score(predictions: Prediction[], reviews: SemanticReview[] = [],
     if (reviewedCorrect && (!memory || confirmedMemory)) semanticReview.confirmedCorrect++
     if (!review) semanticReview.pending.push({ recordId: prediction.recordId, predictionDigest: sha256(prediction),
       context: prediction.user, expected: prediction.expected, actual, rawResponse: prediction.rawResponse })
-    if (prediction.specialist === 'intent') for (const key of ROUTE_FIELDS) {
+    if (slimTriage) {
+      for (const route of SLIM_TRIAGE_ROUTES) {
+        const entry = routeErrors[`route.${route}`] ??= { missed: 0, extra: 0 }
+        if (prediction.expected.route === route && actual?.route !== route) entry.missed++
+        if (prediction.expected.route !== route && actual?.route === route) entry.extra++
+      }
+      for (const key of ['needsMemory', 'needsToolUse'] as const) {
+        const entry = routeErrors[key] ??= { missed: 0, extra: 0 }
+        if (prediction.expected[key] && actual?.[key] !== true) entry.missed++
+        if (!prediction.expected[key] && actual?.[key] === true) entry.extra++
+      }
+    } else if (prediction.specialist === 'intent') for (const key of ROUTE_FIELDS) {
       if (contextOnly && key !== 'taskContext') continue
-      if (key === 'needsResponse' && recordsById.get(prediction.recordId)?.metadata.responseOptional) continue
+      if (key === 'needsResponse' && (record as ActionSelectorTrainingRecord | undefined)?.metadata.responseOptional) continue
       const expected = prediction.expected[key], observed = actual?.[key]
       if (key === 'taskContext' || key === 'conversationContext') {
         const wanted = new Set<string>(Array.isArray(expected) ? expected : []), got = new Set<string>(Array.isArray(observed) ? observed : [])
@@ -254,13 +326,47 @@ export function score(predictions: Prediction[], reviews: SemanticReview[] = [],
         ...(memory ? { memorySelection: { ...memory, renderedRequest: prediction.user } } : {}), rawResponse: prediction.rawResponse })
     }
   }
+  const triage = allSlimTriage
+    ? scoreTriagePredictions(
+        predictions.map(prediction => ({
+          ...prediction,
+          specialist: 'triage',
+          expected: prediction.expected as SlimTriageOutput,
+        }) as TriagePrediction),
+        predictions.map(prediction => {
+          const existing = recordsById.get(prediction.recordId)
+          return {
+            system: existing?.system ?? '',
+            user: prediction.user,
+            output: existing?.output ?? JSON.stringify(prediction.expected),
+            jsonSchema: existing?.jsonSchema ?? {},
+            metadata: {
+              recordId: prediction.recordId,
+              sourceCaseId: prediction.sourceCaseId,
+              specialist: 'triage',
+              sourceSplit: prediction.sourceSplit as TriageTrainingRecord['metadata']['sourceSplit'],
+              developmentFold: prediction.fold,
+              suite: prediction.suite,
+              risk: prediction.risk,
+              instructionIndex: existing?.metadata.instructionIndex ?? 0,
+              contextVariation: existing?.metadata.contextVariation ?? 'clean',
+              systemOwned: true,
+              outputContract: 'slim-triage-v1',
+              ...(existing && 'memoryOptional' in existing.metadata && existing.metadata.memoryOptional ? { memoryOptional: true as const } : {}),
+            },
+          } satisfies TriageTrainingRecord
+        }),
+      )
+    : undefined
   const ratio = (count: number) => ({ count, rate: count / predictions.length })
   return { total: predictions.length, semanticReview, jsonValid: ratio(jsonValid), coreValid: ratio(coreValid), exactRouting: ratio(exactRouting), typedDecisionMatch: ratio(typedDecisionMatch),
     acceptableRouting: ratio(acceptableRouting), contextSelection, memorySelection, bySuite, routeErrors, unsafeActionAuthorityErrors, missedPhysicalActions, wrongPhysicalActions, unnecessaryCaptures, falseCompletions,
     medianLatencyMs: percentile(predictions.map(value => value.meanBatchLatencyMs), .5),
     p95LatencyMs: percentile(predictions.map(value => value.meanBatchLatencyMs), .95),
     meanPromptTokens: predictions.reduce((sum, value) => sum + value.promptTokens, 0) / predictions.length,
-    meanCompletionTokens: predictions.reduce((sum, value) => sum + value.completionTokens, 0) / predictions.length, failures }
+    meanCompletionTokens: predictions.reduce((sum, value) => sum + value.completionTokens, 0) / predictions.length,
+    ...(triage ? { triage } : {}),
+    failures }
 }
 export async function main(arguments_: string[] = process.argv.slice(2)) {
   let root = '', predictionsPath = '', outputPath = '', recordsPath = '', reviewsPath = ''
@@ -277,21 +383,34 @@ export async function main(arguments_: string[] = process.argv.slice(2)) {
     else throw new Error(`Unknown or incomplete argument: ${argument}`)
     index++
   }
-  if (!root.startsWith(`${OUTPUT_ROOT}${sep}`)) throw new Error(`--root must be under ${OUTPUT_ROOT}`)
-  const all: Prediction[] = [], expected: ActionSelectorTrainingRecord[] = [], byFold: Record<string, ReturnType<typeof score>> = {}
-  const reviews: SemanticReview[] = reviewsPath ? JSON.parse(await readFile(reviewsPath, 'utf8')) : []
-  const readRecords = async (path: string): Promise<ActionSelectorTrainingRecord[]> => (await readFile(path, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
-  const read = async (path: string): Promise<Prediction[]> => (await readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  const safeRoot = await assertContainedPath(root, OUTPUT_ROOT, '--root')
+  const all: Prediction[] = [], expected: ScorableRecord[] = [], byFold: Record<string, ReturnType<typeof score>> = {}
+  const safeReviewsPath = reviewsPath ? await assertContainedPath(reviewsPath, REPOSITORY_ROOT, '--reviews') : ''
+  const reviews: SemanticReview[] = safeReviewsPath ? JSON.parse(await readFile(safeReviewsPath, 'utf8')) : []
+  const readRecords = async (filePath: string): Promise<ScorableRecord[]> => (await readFile(filePath, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const read = async (filePath: string): Promise<Prediction[]> => (await readFile(filePath, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
   if (predictionsPath) {
-    if (!outputPath.startsWith(`${root}${sep}`)) throw new Error('--output must be inside --root')
+    if (!outputPath) throw new Error('--output must be inside --root')
+    const safeOutputPath = await assertContainedPath(outputPath, safeRoot, '--output')
+    outputPath = safeOutputPath
     if (!recordsPath) throw new Error('--predictions requires --records pointing to the frozen evaluation inputs')
-    all.push(...await read(predictionsPath))
-    expected.push(...await readRecords(recordsPath))
+    const safePredictionsPath = await assertContainedPath(predictionsPath, REPOSITORY_ROOT, '--predictions')
+    const safeRecordsPath = await assertContainedPath(recordsPath, REPOSITORY_ROOT, '--records')
+    all.push(...await read(safePredictionsPath))
+    expected.push(...await readRecords(safeRecordsPath))
   } else for (let fold = 0; fold < DEVELOPMENT_FOLD_COUNT; fold++) {
-    const predictions = await read(resolve(root, `fold-${fold}`, checkpointPolicy === 'best-loss' ? 'validation-predictions.jsonl' : `validation-predictions-${checkpointPolicy}.jsonl`))
+    const foldDir = await assertContainedPath(resolve(safeRoot, `fold-${fold}`), safeRoot, `fold-${fold}`)
+    const foldPredPath = await assertContainedPath(
+      resolve(foldDir, checkpointPolicy === 'best-loss' ? 'validation-predictions.jsonl' : `validation-predictions-${checkpointPolicy}.jsonl`),
+      foldDir,
+      `fold-${fold} predictions`,
+    )
+    const foldValPath = await assertContainedPath(resolve(foldDir, 'validation.jsonl'), foldDir, `fold-${fold} validation`)
+    const foldProvPath = await assertContainedPath(resolve(foldDir, 'run-provenance.json'), foldDir, `fold-${fold} provenance`)
+    const predictions = await read(foldPredPath)
     if (predictions.some(value => value.fold !== fold || value.sourceSplit !== 'development' || value.systemOwned !== true)) throw new Error(`fold ${fold}: invalid provenance`)
-    const records = await readRecords(resolve(root, `fold-${fold}`, 'validation.jsonl'))
-    const provenance = JSON.parse(await readFile(resolve(root, `fold-${fold}`, 'run-provenance.json'), 'utf8'))
+    const records = await readRecords(foldValPath)
+    const provenance = JSON.parse(await readFile(foldProvPath, 'utf8'))
     if (provenance.owner !== 'environment-action-selector' || provenance.fold !== fold
       || provenance.priorHeldOutUsed !== false || provenance.validationRecordCount !== records.length
       || records.some(record => record.metadata.developmentFold !== fold)) throw new Error(`fold ${fold}: invalid frozen record provenance`)
@@ -302,17 +421,25 @@ export async function main(arguments_: string[] = process.argv.slice(2)) {
   }
   if (!all.length || new Set(all.map(value => value.specialist)).size !== 1 || new Set(all.map(value => value.recordId)).size !== all.length) throw new Error('Mixed specialists or duplicated/incomplete predictions')
   const coverage = validatePredictionCoverage(all, expected)
+  const aggregate = score(all, reviews, expected)
   const report = { version: 5, owner: 'environment-action-selector', specialist: all[0]!.specialist,
+    ...(aggregate.triage ? { outputContract: 'slim-triage-v1' } : {}),
     split: predictionsPath ? all[0]!.sourceSplit : 'development-cross-validation', checkpointPolicy,
     priorHeldOutUsed: false, predictionDigest: sha256(all), coverage,
     providers: [...new Set(all.flatMap(value => value.provider ? [value.provider] : []))],
     devices: [...new Set(all.flatMap(value => value.device ? [value.device] : []))],
     batchSizes: [...new Set(all.flatMap(value => value.batchSize ? [value.batchSize] : []))],
-    byFold, aggregate: score(all, reviews, expected),
+    byFold, aggregate,
     measurement: 'Reported latency is batch duration divided by batch size, not end-to-end workflow latency. Compare speed only with matching backend, device, precision, batching and decoding settings. typedDecisionMatch compares program steps and typed task fields only; Intent routing metrics retain their six-field meaning. memorySelection separately compares effective type, order, time and sleep scope, including extra restrictions. Query agreement is not semantic correctness; omitted queries use the original instruction, and newest retrieval does not use semantic query ranking. Objectives, completion criteria, reasons, query meaning and factual grounding require a recorded semantic review. Memory confirmation also requires valid structure and applicable context routing. Unreviewed predictions are not confirmed correct.' }
-  outputPath ||= resolve(root, checkpointPolicy === 'best-loss' ? 'development-validation.json' : `development-validation-${checkpointPolicy}.json`)
-  await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`)
+  const finalOutputPath = await assertContainedPath(
+    outputPath || resolve(safeRoot, checkpointPolicy === 'best-loss' ? 'development-validation.json' : `development-validation-${checkpointPolicy}.json`),
+    safeRoot,
+    '--output',
+  )
+  await writeFile(finalOutputPath, `${JSON.stringify(report, null, 2)}\n`)
   const { failures: _failures, semanticReview: { pending: _pending, ...semanticReview }, ...summary } = report.aggregate
-  console.log(JSON.stringify({ specialist: report.specialist, ...summary, semanticReview, coverage, report: outputPath }, null, 2))
+  console.log(JSON.stringify({ specialist: report.specialist, ...summary, semanticReview, coverage, report: finalOutputPath }, null, 2))
 }
-if (import.meta.url === `file://${process.argv[1]}`) main().catch(error => { console.error(error); process.exitCode = 1 })
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch(error => { console.error(error); process.exitCode = 1 })
+}

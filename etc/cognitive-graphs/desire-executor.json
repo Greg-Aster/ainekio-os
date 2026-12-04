@@ -148,7 +148,7 @@
         "nodeType": "tts",
         "properties": {
           "source": "desire-executor",
-          "defaultMode": "conversation"
+          "defaultMode": "inner"
         }
       },
       "width": 180,
@@ -170,6 +170,6 @@
     { "id": "e-1-desire-checkin-desire", "source": "1", "target": "checkin", "sourceHandle": "desire", "targetHandle": "desire", "data": { "type": "object" } },
     { "id": "e-checkin-search-memories-checkin-memories", "source": "checkin-search", "target": "checkin", "sourceHandle": "memories", "targetHandle": "memories", "data": { "type": "array" } },
     { "id": "e-7-entries-9-entries", "source": "7", "target": "9", "sourceHandle": "entries", "targetHandle": "entries", "data": { "type": "array", "comment": "Buffer-admitted summary to Persona Memory" } },
-    { "id": "e-9-text-8-conversation", "source": "9", "target": "8", "sourceHandle": "text", "targetHandle": "conversation", "data": { "type": "string", "comment": "Long-term persisted Desire summary to spoken TTS" } }
+    { "id": "e-9-text-8-innerDialogue", "source": "9", "target": "8", "sourceHandle": "text", "targetHandle": "innerDialogue", "data": { "type": "string", "comment": "Long-term persisted Desire summary to spoken inner TTS" } }
   ]
 }

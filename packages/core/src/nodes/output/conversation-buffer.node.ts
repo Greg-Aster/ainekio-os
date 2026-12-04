@@ -94,7 +94,6 @@ function taskLifecycleMetadata(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   try {
     const encoded = JSON.stringify(value);
-    if (encoded.length > 8_000) return null;
     return JSON.parse(encoded) as Record<string, unknown>;
   } catch {
     return null;

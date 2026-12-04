@@ -6,14 +6,118 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import tempfile
 from urllib.parse import urlparse
 
 UNIT = 'llama-cpp.service'
+CONTROL_CHARS = ('\n', '\r', '\0')
 
 
 def systemctl(*args):
     return subprocess.run(['systemctl', '--user', *args], check=True,
                           text=True, stdout=subprocess.PIPE).stdout
+
+
+def validate_no_control_chars(value, label):
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be a string')
+    if any(ch in value for ch in CONTROL_CHARS):
+        raise ValueError(f'{label} must not contain newline, carriage return, or NUL characters')
+    return value
+
+
+def quote_env(value):
+    validate_no_control_chars(value, 'systemd environment value')
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
+
+
+def quote_exec(value):
+    validate_no_control_chars(value, 'systemd ExecStart argument')
+    return '"' + (
+        value
+        .replace('\\', '\\\\')
+        .replace('"', '\\"')
+        .replace('%', '%%')
+        .replace('$', '$$')
+    ) + '"'
+
+
+def parse_exec_start_from_unit(unit_text):
+    """Parse [Service] ExecStart= cleanly from systemd unit file text."""
+    in_service = False
+    logical_lines = []
+    continuation = ''
+
+    for raw_line in unit_text.splitlines():
+        stripped = raw_line.strip()
+        if not continuation and (not stripped or stripped.startswith('#') or stripped.startswith(';')):
+            continue
+        if raw_line.endswith('\\'):
+            continuation += raw_line[:-1] + ' '
+            continue
+        logical_lines.append(continuation + raw_line)
+        continuation = ''
+    if continuation:
+        logical_lines.append(continuation)
+
+    exec_start_value = None
+    for line in logical_lines:
+        stripped = line.strip()
+        if stripped.startswith('[') and stripped.endswith(']'):
+            in_service = (stripped == '[Service]')
+            continue
+        if not in_service or '=' not in stripped:
+            continue
+        key, value = stripped.split('=', 1)
+        if key.strip() == 'ExecStart':
+            candidate = value.strip()
+            if candidate:
+                exec_start_value = candidate
+
+    if not exec_start_value:
+        raise ValueError(f'{UNIT} has no ExecStart entry')
+
+    # Strip optional systemd ExecStart command prefixes (@, -, :, +, !)
+    while exec_start_value and exec_start_value[0] in '@-:+!':
+        exec_start_value = exec_start_value[1:]
+
+    tokens = shlex.split(exec_start_value, posix=True)
+    return [token.replace('$$', '$').replace('%%', '%') for token in tokens]
+
+
+def parse_exec_start_property(description):
+    if 'argv[]=' not in description:
+        raise ValueError(f'{UNIT} has no ExecStart entry')
+    raw_argv = description.split('argv[]=', 1)[1].split(' ;', 1)[0].strip()
+    if not raw_argv:
+        raise ValueError(f'{UNIT} has no ExecStart entry')
+    try:
+        return shlex.split(raw_argv)
+    except ValueError:
+        return raw_argv.split()
+
+
+def read_installed_exec_start():
+    # Let systemctl failures propagate cleanly instead of silently falling back.
+    output = systemctl('show', UNIT, '--property=FragmentPath', '--property=ExecStart', '--value')
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    fragment_path = ''
+    exec_description = ''
+    for line in lines:
+        if 'argv[]=' in line:
+            exec_description = line
+        elif not fragment_path and line.startswith('/'):
+            fragment_path = line
+
+    if fragment_path:
+        unit_file = Path(fragment_path)
+        if unit_file.is_file():
+            return parse_exec_start_from_unit(unit_file.read_text(encoding='utf-8'))
+
+    if exec_description:
+        return parse_exec_start_property(exec_description)
+
+    raise ValueError(f'{UNIT} is not installed on this computer')
 
 
 def option(arguments, name, default=None):
@@ -36,10 +140,7 @@ def start(selection):
     if not any(endpoint.hostname in local for endpoint in endpoints):
         return
     # One known host unit. Never discover or start per-application/model units.
-    description = systemctl('show', UNIT, '--property=ExecStart')
-    if 'argv[]=' not in description:
-        raise ValueError(f'{UNIT} is not installed on this computer')
-    arguments = shlex.split(description.split('argv[]=', 1)[1].split(' ;', 1)[0])
+    arguments = read_installed_exec_start()
     host = option(arguments, '--host', '127.0.0.1')
     port = int(option(arguments, '--port', '8080'))
     if any(endpoint.scheme == 'http' and (endpoint.port or 80) == port and (
@@ -50,21 +151,47 @@ def start(selection):
 
 
 def install(binary, arguments):
-    binary = str(Path(binary).resolve())
+    validate_no_control_chars(binary, 'binary path')
+    if not binary.strip():
+        raise ValueError('binary path must be non-empty')
+    raw_binary_path = Path(binary)
+    if not raw_binary_path.is_absolute():
+        raise ValueError(f'llama-server binary must be an absolute path: {binary}')
+    binary_path = raw_binary_path.resolve()
+    resolved_binary = validate_no_control_chars(str(binary_path), 'resolved binary path')
+    if binary_path.exists() and (not binary_path.is_file() or not os.access(binary_path, os.X_OK)):
+        raise ValueError(f'llama-server binary is not an executable file: {resolved_binary}')
+
+    for arg in arguments:
+        validate_no_control_chars(arg, 'llama-server argument')
+
     if not option(arguments, '--models-preset'):
         raise ValueError('install requires --models-preset PATH')
-    def quote(value):
-        return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
+
     directory = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'systemd/user'
     directory.mkdir(parents=True, exist_ok=True)
     # The installed unit invokes the native binary, not this repo or either app.
     unit = ('[Unit]\nDescription=Shared native llama.cpp inference on this computer\n\n'
             '[Service]\nType=simple\n'
-            f'Environment={quote("LD_LIBRARY_PATH=" + str(Path(binary).parent))}\n'
+            f'Environment={quote_env("LD_LIBRARY_PATH=" + str(binary_path.parent))}\n'
             'Environment=LLAMA_CUDA_DYNAMIC_KV=1\n'
-            'ExecStart=' + ' '.join(quote(arg) for arg in [binary, *arguments]) + '\n\n'
+            'ExecStart=' + ' '.join(quote_exec(arg) for arg in [resolved_binary, *arguments]) + '\n\n'
             '[Install]\nWantedBy=default.target\n')
-    (directory / UNIT).write_text(unit)
+
+    unit_path = directory / UNIT
+    fd, temp_name = tempfile.mkstemp(prefix=f'.{UNIT}.tmp.', dir=str(directory))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(unit)
+        os.chmod(temp_name, 0o644)
+        os.replace(temp_name, unit_path)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
     systemctl('daemon-reload')
     systemctl('enable', UNIT)
 

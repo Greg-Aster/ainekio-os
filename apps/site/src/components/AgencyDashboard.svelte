@@ -3,7 +3,7 @@
   import { readServerEvents } from '../lib/client/sse';
   import { slide } from 'svelte/transition';
   import { isOwner } from '../stores/security-policy';
-  import { apiEventSource, apiFetch } from '../lib/client/api-config';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
 
   import type { Desire, DesirePlan, DesireScratchpadEntry, DesireMetrics, DesireGoalType, AgencyMetrics, AgencyConfig } from '@metahuman/core/agency/types';
   import { coordinatorSnapshot, coordinatorConnection, coordinatorError, useWorkCoordinator } from '../lib/stores/work-coordinator';
@@ -41,6 +41,7 @@
 
   // New desire form
   let showNewDesire = false;
+  let creatingDesire = false;
   let newDesire = {
     title: '',
     description: '',
@@ -107,9 +108,35 @@
   let streamingPhase = '';
   let streamingOutput = '';
   let streamingSteps = 0;
-  let streamEventSource: EventSource | null = null;
   const streamObservation = new AbortController();
   let operationRead: AbortController | null = null;
+
+  function hasOwnerAccess(): boolean {
+    return typeof $isOwner === 'undefined' ? true : Boolean($isOwner);
+  }
+
+  function clampPercent(value: unknown): number {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return 0;
+    return Math.max(0, Math.min(100, numeric));
+  }
+
+  function stripLegacyDecayFields<T>(config: T): T {
+    if (!config || typeof config !== 'object') return config;
+    const candidate = config as Record<string, any>;
+    if (!candidate.thresholds || typeof candidate.thresholds !== 'object') return config;
+    const decay = candidate.thresholds.decay;
+    if (!decay || typeof decay !== 'object') return config;
+    if (!('minStrength' in decay) && !('reinforcementBoost' in decay)) return config;
+    const { minStrength: _min, reinforcementBoost: _boost, ...cleanDecay } = decay;
+    return {
+      ...candidate,
+      thresholds: {
+        ...candidate.thresholds,
+        decay: cleanDecay,
+      },
+    } as T;
+  }
 
   function beginOperation(id: string, operation: 'planning' | 'reviewing' | 'executing', message: string): AbortController {
     finishOperation();
@@ -125,10 +152,6 @@
     operationRead?.abort();
     operationRead = null;
     processingId = null;
-    if (streamEventSource) {
-      streamEventSource.close();
-      streamEventSource = null;
-    }
     agentProcessingId = null;
     agentOperation = null;
     currentLoadingMessage = '';
@@ -383,26 +406,28 @@
   }
 
   async function saveAgencySettings() {
-    if (!agencyConfig) return;
-    const submitted = JSON.stringify(agencyConfig);
+    if (!hasOwnerAccess() || !agencyConfig || savingAgencyConfig || streamObservation.signal.aborted) return;
+    const submittedSnapshot = JSON.stringify(agencyConfig);
+    const payload = JSON.stringify(stripLegacyDecayFields(agencyConfig));
     savingAgencyConfig = true;
     try {
       const res = await apiFetch('/api/agency/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: submitted,
+        body: payload,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to save Agency settings');
+      const data = await readJsonSafe<{ config?: AgencyConfig; error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
+      if (!res.ok || !data) throw new Error(data?.error || `Failed to save Agency settings (${res.status})`);
       activationThreshold = data.config?.thresholds?.activation ?? null;
-      if (JSON.stringify(agencyConfig) === submitted) {
+      if (JSON.stringify(agencyConfig) === submittedSnapshot) {
         agencyConfigDirty = false;
-        agencyConfig = data.config;
+        agencyConfig = data.config ? stripLegacyDecayFields(data.config) : agencyConfig;
       }
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      savingAgencyConfig = false;
+      if (!streamObservation.signal.aborted) savingAgencyConfig = false;
     }
   }
 
@@ -410,6 +435,7 @@
    * Load scratchpad entries for a desire
    */
   async function loadScratchpadEntries(desireId: string, offset = 0) {
+    if (!hasOwnerAccess() || streamObservation.signal.aborted) return;
     scratchpadRead?.abort();
     const read = new AbortController();
     scratchpadRead = read;
@@ -419,17 +445,20 @@
     try {
       const params = new URLSearchParams({ desireId, offset: String(offset), limit: String(scratchpadLimit) });
       const res = await apiFetch(`/api/agency/scratchpad?${params}`, { signal: read.signal });
-      const data = await res.json();
-      if (read.signal.aborted) return;
-      if (!res.ok) throw new Error(data.error || 'Failed to load scratchpad');
+      const data = await readJsonSafe<{ entries?: DesireScratchpadEntry[]; files?: string[]; total?: number; error?: string }>(res);
+      if (read.signal.aborted || streamObservation.signal.aborted) return;
+      if (!res.ok || !data) throw new Error(data?.error || `Failed to load scratchpad (${res.status})`);
       scratchpadEntries = data.entries || [];
       scratchpadFiles = data.files || [];
       scratchpadTotal = data.total || 0;
       scratchpadOffset = offset;
     } catch (e) {
-      if (!read.signal.aborted) scratchpadError = (e as Error).message;
+      if (!read.signal.aborted && !streamObservation.signal.aborted) scratchpadError = (e as Error).message;
     } finally {
-      if (scratchpadRead === read) { scratchpadRead = null; scratchpadLoading = false; }
+      if (scratchpadRead === read) {
+        scratchpadRead = null;
+        if (!streamObservation.signal.aborted) scratchpadLoading = false;
+      }
     }
   }
 
@@ -437,6 +466,7 @@
    * Load a specific scratchpad file by name
    */
   async function loadScratchpadFile(desireId: string, filename: string) {
+    if (!hasOwnerAccess() || streamObservation.signal.aborted) return;
     fileRead?.abort();
     const read = new AbortController();
     fileRead = read;
@@ -447,14 +477,17 @@
     try {
       const params = new URLSearchParams({ desireId, filename });
       const res = await apiFetch(`/api/agency/scratchpad?${params}`, { signal: read.signal });
-      const data = await res.json();
-      if (read.signal.aborted) return;
-      if (!res.ok) throw new Error(data.error || 'Failed to load file');
-      selectedFileContent = data.entry;
+      const data = await readJsonSafe<{ entry?: DesireScratchpadEntry | null; error?: string }>(res);
+      if (read.signal.aborted || streamObservation.signal.aborted) return;
+      if (!res.ok || !data) throw new Error(data?.error || `Failed to load file (${res.status})`);
+      selectedFileContent = data.entry ?? null;
     } catch (e) {
-      if (!read.signal.aborted) fileError = (e as Error).message;
+      if (!read.signal.aborted && !streamObservation.signal.aborted) fileError = (e as Error).message;
     } finally {
-      if (fileRead === read) { fileRead = null; fileViewLoading = false; }
+      if (fileRead === read) {
+        fileRead = null;
+        if (!streamObservation.signal.aborted) fileViewLoading = false;
+      }
     }
   }
 
@@ -472,18 +505,19 @@
    * Load plan versions for a desire
    */
   async function loadPlanVersions(desireId: string) {
+    if (!hasOwnerAccess() || streamObservation.signal.aborted) return;
     planListRead?.abort();
     const read = new AbortController();
     planListRead = read;
     planListError = '';
     try {
       const res = await apiFetch(`/api/agency/plans?desireId=${encodeURIComponent(desireId)}`, { signal: read.signal });
-      const data = await res.json();
-      if (read.signal.aborted) return;
-      if (!res.ok) throw new Error(data.error || 'Failed to load plans');
+      const data = await readJsonSafe<{ versions?: string[]; error?: string }>(res);
+      if (read.signal.aborted || streamObservation.signal.aborted) return;
+      if (!res.ok || !data) throw new Error(data?.error || `Failed to load plans (${res.status})`);
       planVersions = data.versions || [];
     } catch (e) {
-      if (!read.signal.aborted) planListError = (e as Error).message;
+      if (!read.signal.aborted && !streamObservation.signal.aborted) planListError = (e as Error).message;
     } finally {
       if (planListRead === read) planListRead = null;
     }
@@ -493,6 +527,7 @@
    * Load a specific plan version
    */
   async function loadPlanVersion(desireId: string, version: number) {
+    if (!hasOwnerAccess() || streamObservation.signal.aborted) return;
     planRead?.abort();
     const read = new AbortController();
     planRead = read;
@@ -501,12 +536,12 @@
     planError = '';
     try {
       const res = await apiFetch(`/api/agency/plans?desireId=${encodeURIComponent(desireId)}&version=${version}`, { signal: read.signal });
-      const data = await res.json();
-      if (read.signal.aborted) return;
-      if (!res.ok) throw new Error(data.error || 'Failed to load plan version');
-      viewingPlan = data.plan;
+      const data = await readJsonSafe<{ plan?: DesirePlan | null; error?: string }>(res);
+      if (read.signal.aborted || streamObservation.signal.aborted) return;
+      if (!res.ok || !data) throw new Error(data?.error || `Failed to load plan version (${res.status})`);
+      viewingPlan = data.plan ?? null;
     } catch (e) {
-      if (!read.signal.aborted) planError = (e as Error).message;
+      if (!read.signal.aborted && !streamObservation.signal.aborted) planError = (e as Error).message;
     } finally {
       if (planRead === read) planRead = null;
     }
@@ -524,22 +559,26 @@
    * Load execution attempts for a desire
    */
   async function loadExecutionData(desireId: string) {
+    if (!hasOwnerAccess() || streamObservation.signal.aborted) return;
     executionRead?.abort();
     const read = new AbortController();
     executionRead = read;
     executionLoading = { [desireId]: true };
     executionErrors = { ...executionErrors, [desireId]: '' };
     try {
-      const res = await apiFetch(`/api/agency/desires/${desireId}/executions`, { signal: read.signal });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load executions');
-      if (!read.signal.aborted) executionData = { ...executionData, [desireId]: data.executions };
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(desireId)}/executions`, { signal: read.signal });
+      const data = await readJsonSafe<{ executions?: any[]; error?: string }>(res);
+      if (read.signal.aborted || streamObservation.signal.aborted) return;
+      if (!res.ok || !data) throw new Error(data?.error || `Failed to load executions (${res.status})`);
+      executionData = { ...executionData, [desireId]: data.executions || [] };
     } catch (e) {
-      if (!read.signal.aborted) executionErrors = { ...executionErrors, [desireId]: (e as Error).message };
+      if (!read.signal.aborted && !streamObservation.signal.aborted) {
+        executionErrors = { ...executionErrors, [desireId]: (e as Error).message };
+      }
     } finally {
       if (executionRead === read) {
         executionRead = null;
-        executionLoading = {};
+        if (!streamObservation.signal.aborted) executionLoading = {};
       }
     }
   }
@@ -574,7 +613,7 @@
   }
 
   async function loadAll(showLoading = true) {
-    if (streamObservation.signal.aborted) return;
+    if (!hasOwnerAccess() || streamObservation.signal.aborted) return;
     listRead?.abort();
     const read = new AbortController();
     listRead = read;
@@ -585,16 +624,17 @@
         `/api/agency/desires?${params}`, '/api/agency/metrics', '/api/agency/config',
       ].map(async url => {
         const response = await apiFetch(url, { signal: read.signal });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || `Failed to load ${url}`);
+        const data = await readJsonSafe<Record<string, any>>(response);
+        if (read.signal.aborted || streamObservation.signal.aborted) return null;
+        if (!response.ok || !data) throw new Error(data?.error || `Failed to load ${url} (${response.status})`);
         return data;
       }));
-      if (read.signal.aborted) return;
+      if (read.signal.aborted || streamObservation.signal.aborted || !list || !stats || !settings) return;
       desires = list.desires;
       metrics = stats.metrics;
       summary = stats.summary;
       activationThreshold = settings.config?.thresholds?.activation ?? null;
-      if (!agencyConfigDirty) agencyConfig = settings.config;
+      if (!agencyConfigDirty) agencyConfig = stripLegacyDecayFields(settings.config);
       dataError = '';
       executionData = {};
       if (expandedCardId) void loadExecutionData(expandedCardId);
@@ -603,49 +643,58 @@
         void loadPlanVersions(showScratchpadFor);
       }
     } catch (caught) {
-      if (!read.signal.aborted) dataError = (caught as Error).message;
+      if (!read.signal.aborted && !streamObservation.signal.aborted) dataError = (caught as Error).message;
     } finally {
-      if (listRead === read) { listRead = null; loading = false; }
+      if (listRead === read) {
+        listRead = null;
+        if (!streamObservation.signal.aborted) loading = false;
+      }
     }
   }
 
   async function handleApprove(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     if (!confirm('Approve this desire for execution?')) return;
+    if (processingId !== null || streamObservation.signal.aborted) return;
     processingId = id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${id}/approve`, { method: 'POST' });
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/approve`, { method: 'POST' });
+      const data = await readJsonSafe<{ error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to approve desire');
+        throw new Error(data?.error || `Failed to approve desire (${res.status})`);
       }
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      processingId = null;
+      if (!streamObservation.signal.aborted && processingId === id) processingId = null;
     }
   }
 
   async function handleReject(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     const reason = prompt('Reason for rejection (optional):');
     if (reason === null) return; // Cancelled
+    if (processingId !== null || streamObservation.signal.aborted) return;
 
     processingId = id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${id}/reject`, {
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/reject`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: reason || 'User rejected' }),
       });
+      const data = await readJsonSafe<{ error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to reject desire');
+        throw new Error(data?.error || `Failed to reject desire (${res.status})`);
       }
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      processingId = null;
+      if (!streamObservation.signal.aborted && processingId === id) processingId = null;
     }
   }
 
@@ -654,90 +703,101 @@
    * Queues durable desire_checkin work through the Work Coordinator.
    */
   async function requestCheckin(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     processingId = id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${id}/checkin`, {
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/checkin`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ force: true }),
       });
+      const data = await readJsonSafe<{ message?: string; error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to request check-in');
+        throw new Error(data?.error || `Failed to request check-in (${res.status})`);
       }
-      const data = await res.json();
       // Show success feedback
-      alert(`✅ Check-in requested!\n\n${data.message || 'The system will evaluate progress on this goal shortly.'}`);
-      await loadAll();
+      alert(`✅ Check-in requested!\n\n${data?.message || 'The system will evaluate progress on this goal shortly.'}`);
+      if (!streamObservation.signal.aborted) await loadAll();
     } catch (e) {
-      error = (e as Error).message;
-      alert(`❌ Failed to request check-in: ${error}`);
+      if (!streamObservation.signal.aborted) {
+        error = (e as Error).message;
+        alert(`❌ Failed to request check-in: ${error}`);
+      }
     } finally {
-      processingId = null;
+      if (!streamObservation.signal.aborted && processingId === id) processingId = null;
     }
   }
 
   async function handleReset(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     if (!confirm('Reset this desire back to planning?\n\nThis clears clarifying questions and queues a fresh planning pass. Active executions must be cancelled from the queue first.')) return;
+    if (processingId !== null || streamObservation.signal.aborted) return;
 
     processingId = id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${id}/reset?target=planning`, {
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/reset?target=planning`, {
         method: 'POST',
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ message?: string; error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
 
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to reset desire');
+        throw new Error(data?.error || `Failed to reset desire (${res.status})`);
       }
 
-      console.log(`[AgencyDashboard] 🔄 ${data.message}`);
+      console.log(`[AgencyDashboard] 🔄 ${data?.message || 'Desire reset'}`);
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      processingId = null;
+      if (!streamObservation.signal.aborted && processingId === id) processingId = null;
     }
   }
 
   async function handleArchive(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     if (!confirm('Archive this desire? It will become dormant but can be revived later.')) return;
+    if (processingId !== null || streamObservation.signal.aborted) return;
     processingId = id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${id}/advance`, {
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/advance`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ newStatus: 'archived', reason: 'Archived by owner' }),
       });
+      const data = await readJsonSafe<{ error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to archive desire');
+        throw new Error(data?.error || `Failed to archive desire (${res.status})`);
       }
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      processingId = null;
+      if (!streamObservation.signal.aborted && processingId === id) processingId = null;
     }
   }
 
   async function handlePause(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     processingId = id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${id}/advance`, {
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/advance`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ newStatus: 'paused', reason: 'Paused by owner' }),
       });
+      const data = await readJsonSafe<{ error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to pause desire');
+        throw new Error(data?.error || `Failed to pause desire (${res.status})`);
       }
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      processingId = null;
+      if (!streamObservation.signal.aborted && processingId === id) processingId = null;
     }
   }
 
@@ -749,6 +809,7 @@
   }
 
   async function handleAnswerQuestions(desire: Desire) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     const questions = desire.clarifyingQuestions?.questions || [];
     const values = questionAnswers[desire.id] || {};
     const missing = questions.filter(question => question.required && !values[question.id]?.trim());
@@ -758,7 +819,7 @@
     }
     processingId = desire.id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${desire.id}/answer`, {
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(desire.id)}/answer`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -767,107 +828,117 @@
             .filter(answer => answer.answer),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to submit clarifying answers');
+      const data = await readJsonSafe<{ error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
+      if (!res.ok) throw new Error(data?.error || `Failed to submit clarifying answers (${res.status})`);
       if (questionAnswers[desire.id] === values) {
         delete questionAnswers[desire.id];
         questionAnswers = { ...questionAnswers };
       }
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      processingId = null;
+      if (!streamObservation.signal.aborted && processingId === desire.id) processingId = null;
     }
   }
 
   async function handleRevive(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     processingId = id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${id}/advance`, {
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/advance`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ newStatus: 'pending' }),
       });
+      const data = await readJsonSafe<{ error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to revive desire');
+        throw new Error(data?.error || `Failed to revive desire (${res.status})`);
       }
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      processingId = null;
+      if (!streamObservation.signal.aborted && processingId === id) processingId = null;
     }
   }
 
   async function handleDelete(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     if (!confirm('Delete this desire permanently?')) return;
+    if (processingId !== null || streamObservation.signal.aborted) return;
     processingId = id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${id}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const data = await readJsonSafe<{ error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to delete desire');
+        throw new Error(data?.error || `Failed to delete desire (${res.status})`);
       }
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      processingId = null;
+      if (!streamObservation.signal.aborted && processingId === id) processingId = null;
     }
   }
 
   async function handleAdvanceStage(id: string, newStatus: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     processingId = id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${id}/advance`, {
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/advance`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ newStatus }),
       });
+      const data = await readJsonSafe<{ error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to advance desire');
+        throw new Error(data?.error || `Failed to advance desire (${res.status})`);
       }
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      processingId = null;
+      if (!streamObservation.signal.aborted && processingId === id) processingId = null;
     }
   }
 
   /** Generate a plan through the coordinator-owned Desire Planner agent. */
   async function handleGeneratePlan(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     const read = beginOperation(id, 'planning', 'Requesting a plan…');
     let outcome: 'pending' | 'complete' | 'failed' = 'pending';
 
     try {
       // Read coordinator progress from the transport-only SSE route.
-      const response = await apiFetch(`/api/agency/desires/${id}/generate-plan-stream`, {
+      const response = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/generate-plan-stream`, {
         method: 'POST',
         signal: read.signal,
       });
 
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to start plan generation stream');
+        const data = await readJsonSafe<{ error?: string }>(response);
+        throw new Error(data?.error || `Failed to start plan generation stream (${response.status})`);
       }
 
       for await (const frame of readServerEvents(response, read.signal)) {
+        if (read.signal.aborted || streamObservation.signal.aborted) return;
         handleStreamEvent(frame.event, JSON.parse(frame.data));
         if (frame.event === 'complete') outcome = 'complete';
         else if (frame.event === 'error') outcome = 'failed';
       }
 
-      if (read.signal.aborted) return;
+      if (read.signal.aborted || streamObservation.signal.aborted) return;
       if (outcome === 'pending') throw new Error('Planning observation ended without a completed outcome. The result is unconfirmed.');
       if (outcome === 'failed') return;
       if (expandedCardId === id) expandedCardId = null;
-      if (!read.signal.aborted) await loadAll();
+      if (!read.signal.aborted && !streamObservation.signal.aborted) await loadAll();
     } catch (e) {
-      if (!read.signal.aborted) error = (e as Error).message;
+      if (!read.signal.aborted && !streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
       finishOperation(read);
     }
@@ -908,7 +979,9 @@
    * Shows step-by-step execution progress in the UI
    */
   async function handleExecute(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     if (!confirm('Execute this desire now? This will run the plan through Big Brother.')) return;
+    if (processingId !== null || streamObservation.signal.aborted) return;
 
     const read = beginOperation(id, 'executing', 'Requesting execution…');
     let outcome: 'pending' | 'complete' | 'failed' = 'pending';
@@ -916,28 +989,31 @@
     try {
       // Use streaming endpoint with POST for real-time progress
       // (EventSource is GET-only, so we use fetch with manual SSE parsing)
-      const res = await apiFetch(`/api/agency/desires/${id}/run-stream`, {
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/run-stream`, {
         method: 'POST',
         signal: read.signal,
       });
 
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to start execution');
+        const data = await readJsonSafe<{ error?: string }>(res);
+        throw new Error(data?.error || `Failed to start execution (${res.status})`);
       }
 
       for await (const frame of readServerEvents(res, read.signal)) {
+        if (read.signal.aborted || streamObservation.signal.aborted) return;
         handleExecutionEvent(frame.event, JSON.parse(frame.data));
         if (frame.event === 'complete') outcome = 'complete';
         else if (frame.event === 'error') outcome = 'failed';
       }
 
-      if (read.signal.aborted) return;
+      if (read.signal.aborted || streamObservation.signal.aborted) return;
       if (outcome === 'pending') throw new Error('Execution observation ended without a completed outcome. The result is unconfirmed.');
       if (outcome === 'complete') await loadAll();
     } catch (e) {
-      if (!read.signal.aborted) error = (e as Error).message;
-      if (!read.signal.aborted) streamingPhase = `Error: ${error}`;
+      if (!read.signal.aborted && !streamObservation.signal.aborted) {
+        error = (e as Error).message;
+        streamingPhase = `Error: ${error}`;
+      }
     } finally {
       finishOperation(read);
     }
@@ -997,66 +1073,70 @@
   }
 
   async function handleOutcomeReview(id: string) {
+    if (!hasOwnerAccess() || processingId !== null || streamObservation.signal.aborted) return;
     const read = beginOperation(id, 'reviewing', 'Requesting outcome review…');
+    let outcome: 'pending' | 'complete' | 'failed' = 'pending';
 
     try {
-      // Use streaming endpoint to show progress
-      const eventSource = apiEventSource(`/api/agency/desires/${id}/outcome-review-stream`);
-      streamEventSource = eventSource;
+      const response = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/outcome-review-stream`, {
+        method: 'POST',
+        signal: read.signal,
+      });
 
-      eventSource.onmessage = async (event) => {
-        if (read.signal.aborted) return;
-        try {
-          const data = JSON.parse(event.data);
+      if (!response.ok) {
+        const data = await readJsonSafe<{ error?: string }>(response);
+        throw new Error(data?.error || `Failed to start outcome review (${response.status})`);
+      }
 
-          switch (data.type) {
-            case 'phase':
-              streamingPhase = data.phase;
-              currentLoadingMessage = data.phase;
-              break;
+      for await (const frame of readServerEvents(response, read.signal)) {
+        if (read.signal.aborted || streamObservation.signal.aborted) return;
+        const data = JSON.parse(frame.data);
+        const eventType = frame.event && frame.event !== 'message' ? frame.event : data?.type;
 
-            case 'log':
-              // Append log messages to streaming output
-              streamingOutput += (streamingOutput ? '\n' : '') + data.message;
-              break;
+        switch (eventType) {
+          case 'phase':
+            streamingPhase = data.phase || data.message || '';
+            currentLoadingMessage = data.phase || data.message || currentLoadingMessage;
+            break;
 
-            case 'result':
-              // Process completed successfully
-              console.log(`[AgencyDashboard] ✅ Outcome review complete: ${data.data?.outcomeReview?.verdict}`);
-              break;
+          case 'log':
+            streamingOutput += (streamingOutput ? '\n' : '') + (data.message || '');
+            break;
 
-            case 'error':
-              error = data.message || 'Unknown error';
-              console.log(`[AgencyDashboard] ❌ Outcome review error: ${error}`);
-              break;
+          case 'result':
+            console.log(`[AgencyDashboard] ✅ Outcome review complete: ${data.data?.outcomeReview?.verdict}`);
+            break;
 
-            case 'done':
-              // Close stream and overlay when done
-              finishOperation(read);
-              // Refresh list after completion
-              await loadAll();
-              break;
-          }
-        } catch (e) {
-          error = (e as Error).message;
-          finishOperation(read);
+          case 'error':
+            outcome = 'failed';
+            streamingPhase = 'Error';
+            error = data.message || data.error || 'Unknown error';
+            console.log(`[AgencyDashboard] ❌ Outcome review error: ${error}`);
+            break;
+
+          case 'done':
+          case 'complete':
+            outcome = 'complete';
+            break;
         }
-      };
+      }
 
-      eventSource.onerror = (err) => {
-        if (read.signal.aborted) return;
-        console.error('[AgencyDashboard] SSE error:', err);
-        finishOperation(read);
-        error = 'Connection lost during outcome review';
-      };
-
+      if (read.signal.aborted || streamObservation.signal.aborted) return;
+      if (outcome === 'failed') return;
+      if (outcome === 'pending') {
+        throw new Error('Outcome review observation ended without a completed outcome. The result is unconfirmed.');
+      }
+      finishOperation(read);
+      await loadAll();
     } catch (e) {
-      if (!read.signal.aborted) error = (e as Error).message;
+      if (!read.signal.aborted && !streamObservation.signal.aborted) error = (e as Error).message;
+    } finally {
       finishOperation(read);
     }
   }
 
   async function handleRevise(id: string) {
+    if (!hasOwnerAccess() || revisingId !== null || processingId !== null || streamObservation.signal.aborted) return;
     const critique = critiqueText[id];
     if (!critique || critique.trim().length === 0) {
       error = 'Please enter your critique/feedback before requesting revision';
@@ -1065,14 +1145,15 @@
 
     revisingId = id;
     try {
-      const res = await apiFetch(`/api/agency/desires/${id}/revise`, {
+      const res = await apiFetch(`/api/agency/desires/${encodeURIComponent(id)}/revise`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ critique: critique.trim() }),
       });
+      const data = await readJsonSafe<{ error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to request revision');
+        throw new Error(data?.error || `Failed to request revision (${res.status})`);
       }
       // Clear the critique text after successful submission
       if (critiqueText[id] === critique) {
@@ -1081,9 +1162,9 @@
       }
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
     } finally {
-      revisingId = null;
+      if (!streamObservation.signal.aborted && revisingId === id) revisingId = null;
     }
   }
 
@@ -1120,12 +1201,14 @@
   }
 
   async function handleCreateDesire() {
+    if (!hasOwnerAccess() || creatingDesire || streamObservation.signal.aborted) return;
     if (!newDesire.title.trim() || !newDesire.description.trim()) {
       error = 'Title and description are required';
       return;
     }
 
     const submitted = JSON.stringify(newDesire);
+    creatingDesire = true;
     try {
       // Convert tags string to array
       const tagsArray = newDesire.tags
@@ -1141,9 +1224,10 @@
           tags: tagsArray,
         }),
       });
+      const data = await readJsonSafe<{ error?: string }>(res);
+      if (streamObservation.signal.aborted) return;
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to create desire');
+        throw new Error(data?.error || `Failed to create desire (${res.status})`);
       }
       if (JSON.stringify(newDesire) === submitted) {
         newDesire = {
@@ -1162,8 +1246,18 @@
       }
       await loadAll();
     } catch (e) {
-      error = (e as Error).message;
+      if (!streamObservation.signal.aborted) error = (e as Error).message;
+    } finally {
+      if (!streamObservation.signal.aborted) creatingDesire = false;
     }
+  }
+
+  $: if (!$isOwner) {
+    listRead?.abort();
+    executionRead?.abort();
+    closeScratchpadView();
+    finishOperation();
+    loading = false;
   }
 
   onMount(() => {
@@ -1336,14 +1430,6 @@
           <label class="flex flex-col gap-1">
             <span>Decay per elapsed day</span>
             <input class="input-field" type="number" min="0" max="1" step="0.001" bind:value={agencyConfig.thresholds.decay.ratePerDay} />
-          </label>
-          <label class="flex flex-col gap-1">
-            <span>Minimum strength</span>
-            <input class="input-field" type="number" min="0" max="1" step="0.01" bind:value={agencyConfig.thresholds.decay.minStrength} />
-          </label>
-          <label class="flex flex-col gap-1">
-            <span>Reinforcement boost</span>
-            <input class="input-field" type="number" min="0" max="1" step="0.01" bind:value={agencyConfig.thresholds.decay.reinforcementBoost} />
           </label>
           <label class="flex flex-col gap-1">
             <span>New desire strength</span>
@@ -1543,8 +1629,8 @@
         {/if}
 
         <div class="flex justify-end gap-2 pt-2">
-          <button class="btn-secondary btn-sm" on:click={() => { showNewDesire = false; showAdvancedOptions = false; }}>Cancel</button>
-          <button class="btn-primary btn-sm" on:click={handleCreateDesire}>Create Desire</button>
+          <button class="btn-secondary btn-sm" disabled={creatingDesire} on:click={() => { showNewDesire = false; showAdvancedOptions = false; }}>Cancel</button>
+          <button class="btn-primary btn-sm" disabled={creatingDesire} on:click={handleCreateDesire}>{creatingDesire ? 'Creating…' : 'Create Desire'}</button>
         </div>
       </div>
     {/if}
@@ -1603,7 +1689,7 @@
                   <div class="w-10 h-1 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
                     <div
                       class="h-full rounded-full transition-all duration-300"
-                      style="width: {(desire.strength || 0) * 100}%; background: {activationThreshold === null ? '#94a3b8' : (desire.strength || 0) >= activationThreshold ? '#22c55e' : '#f59e0b'};"
+                      style="width: {clampPercent((desire.strength || 0) * 100)}%; background: {activationThreshold === null ? '#94a3b8' : (desire.strength || 0) >= activationThreshold ? '#22c55e' : '#f59e0b'};"
                     ></div>
                   </div>
                   <span class="font-semibold text-xs min-w-[35px]">
@@ -1640,7 +1726,7 @@
                     <div class="flex-1 h-1.5 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
                       <div
                         class="h-full bg-violet-500 rounded-full transition-all duration-500"
-                        style="width: {desire.goalProgress?.progressPercent || 0}%;"
+                        style="width: {clampPercent(desire.goalProgress?.progressPercent)}%;"
                       ></div>
                     </div>
                     <span class="font-semibold text-violet-500 min-w-[40px] text-right">
@@ -1708,7 +1794,7 @@
                     <div class="flex justify-end mt-3">
                       <button
                         class="btn-primary btn-sm"
-                        disabled={processingId === desire.id}
+                        disabled={processingId !== null || agentProcessingId !== null}
                         on:click={() => handleAnswerQuestions(desire)}
                       >
                         {processingId === desire.id ? 'Submitting…' : 'Submit answers and continue'}
@@ -1923,9 +2009,9 @@
                           </span>
                           <button
                             type="button"
-                            class="text-xs px-2 py-1 bg-violet-100 hover:bg-violet-200 dark:bg-violet-800 dark:hover:bg-violet-700 text-violet-700 dark:text-violet-200 rounded transition-colors"
+                            class="text-xs px-2 py-1 bg-violet-100 hover:bg-violet-200 dark:bg-violet-800 dark:hover:bg-violet-700 text-violet-700 dark:text-violet-200 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             on:click|stopPropagation={() => requestCheckin(desire.id)}
-                            disabled={processingId === desire.id}
+                            disabled={processingId !== null || agentProcessingId !== null}
                           >
                             {processingId === desire.id ? '⏳' : '🔄'} Request Check-in
                           </button>
@@ -1934,9 +2020,9 @@
                         <div class="mt-3 pt-2 border-t border-violet-200 dark:border-violet-800 flex items-center justify-end">
                           <button
                             type="button"
-                            class="text-xs px-2 py-1 bg-violet-100 hover:bg-violet-200 dark:bg-violet-800 dark:hover:bg-violet-700 text-violet-700 dark:text-violet-200 rounded transition-colors"
+                            class="text-xs px-2 py-1 bg-violet-100 hover:bg-violet-200 dark:bg-violet-800 dark:hover:bg-violet-700 text-violet-700 dark:text-violet-200 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             on:click|stopPropagation={() => requestCheckin(desire.id)}
-                            disabled={processingId === desire.id}
+                            disabled={processingId !== null || agentProcessingId !== null}
                           >
                             {processingId === desire.id ? '⏳' : '🔄'} Request Check-in
                           </button>
@@ -2064,7 +2150,7 @@
                           <div class="mt-2 flex justify-end">
                             <button
                               class="px-3 py-1.5 text-xs font-medium rounded bg-violet-600 hover:bg-violet-700 text-white disabled:opacity-50 disabled:cursor-not-allowed"
-                              disabled={revisingId === desire.id || !critiqueText[desire.id]?.trim()}
+                              disabled={revisingId !== null || processingId !== null || !critiqueText[desire.id]?.trim()}
                               on:click|stopPropagation={() => handleRevise(desire.id)}
                             >
                               {revisingId === desire.id ? 'Requesting...' : '🔄 Request Revision'}
@@ -2398,7 +2484,7 @@
                   {#if desire.status === 'nascent'}
                     <button
                       class="btn-primary btn-xs"
-                      disabled={processingId === desire.id}
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handleAdvanceStage(desire.id, 'pending')}
                     >
                       → Pending
@@ -2408,7 +2494,7 @@
                     <button
                       class="px-3 py-1.5 text-xs font-medium rounded text-white disabled:opacity-50 disabled:cursor-not-allowed"
                       style="background: linear-gradient(135deg, #6d28d9, #8b5cf6);"
-                      disabled={processingId === desire.id || agentProcessingId === desire.id}
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handleGeneratePlan(desire.id)}
                     >
                       {#if agentProcessingId === desire.id && agentOperation === 'planning'}
@@ -2423,7 +2509,7 @@
                     <button
                       class="px-3 py-1.5 text-xs font-medium rounded text-white disabled:opacity-50 disabled:cursor-not-allowed"
                       style="background: linear-gradient(135deg, #6d28d9, #8b5cf6);"
-                      disabled={processingId === desire.id || agentProcessingId === desire.id}
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handleGeneratePlan(desire.id)}
                     >
                       {#if agentProcessingId === desire.id && agentOperation === 'planning'}
@@ -2437,7 +2523,7 @@
                   {#if desire.status === 'awaiting_approval'}
                     <button
                       class="btn-success btn-xs"
-                      disabled={processingId === desire.id}
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handleApprove(desire.id)}
                     >
                       ✅ Approve Plan
@@ -2448,7 +2534,7 @@
                       <button
                         class="px-3 py-1.5 text-xs font-medium rounded text-white disabled:opacity-50 disabled:cursor-not-allowed"
                         style="background: linear-gradient(135deg, #6d28d9, #8b5cf6);"
-                        disabled={processingId === desire.id || agentProcessingId === desire.id}
+                        disabled={processingId !== null || agentProcessingId !== null}
                         on:click={() => handleExecute(desire.id)}
                       >
                         {#if agentProcessingId === desire.id && agentOperation === 'executing'}
@@ -2462,7 +2548,7 @@
                       <!-- No plan - need to generate one first -->
                       <button
                         class="px-3 py-1.5 text-xs font-medium rounded text-white disabled:opacity-50 disabled:cursor-not-allowed bg-amber-500 hover:bg-amber-600"
-                        disabled={processingId === desire.id || agentProcessingId === desire.id}
+                        disabled={processingId !== null || agentProcessingId !== null}
                         on:click={() => handleGeneratePlan(desire.id)}
                         title="Generate an execution plan for this desire"
                       >
@@ -2481,7 +2567,7 @@
                     <button
                       class="px-3 py-1.5 text-xs font-medium rounded text-white inline-flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
                       style="background: linear-gradient(135deg, #f59e0b, #d97706);"
-                      disabled={processingId === desire.id}
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handleReset(desire.id)}
                       title="Reset this desire back to planning stage (clears questions for fresh start)"
                     >
@@ -2494,7 +2580,7 @@
                     <button
                       class="px-3 py-1.5 text-xs font-medium rounded text-white disabled:opacity-50 disabled:cursor-not-allowed"
                       style="background: linear-gradient(135deg, #6d28d9, #8b5cf6);"
-                      disabled={processingId === desire.id || agentProcessingId === desire.id}
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handleOutcomeReview(desire.id)}
                       title="Run outcome review to verify completion"
                     >
@@ -2511,7 +2597,7 @@
                   {#if ['nascent', 'pending', 'planning', 'reviewing', 'awaiting_approval', 'approved', 'needs_attention'].includes(desire.status)}
                     <button
                       class="btn-danger btn-xs"
-                      disabled={processingId === desire.id}
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handleReject(desire.id)}
                     >
                       ❌ Reject
@@ -2522,7 +2608,7 @@
                     <button
                       class="px-3 py-1.5 text-xs font-medium rounded text-white inline-flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
                       style="background: linear-gradient(135deg, #8b5cf6, #7c3aed);"
-                      disabled={processingId === desire.id}
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handleArchive(desire.id)}
                       title="Archive this desire (can be revived later)"
                     >
@@ -2532,8 +2618,8 @@
 
                   {#if ['nascent', 'pending', 'planning', 'questioning', 'reviewing', 'awaiting_approval', 'approved', 'needs_attention'].includes(desire.status)}
                     <button
-                      class="px-3 py-1.5 text-xs font-medium rounded bg-slate-600 hover:bg-slate-700 text-white disabled:opacity-50"
-                      disabled={processingId === desire.id}
+                      class="px-3 py-1.5 text-xs font-medium rounded bg-slate-600 hover:bg-slate-700 text-white disabled:opacity-50 disabled:cursor-not-allowed"
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handlePause(desire.id)}
                       title="Pause autonomous processing without archiving history"
                     >
@@ -2546,7 +2632,7 @@
                     <button
                       class="px-3 py-1.5 text-xs font-medium rounded text-white inline-flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
                       style="background: linear-gradient(135deg, #10b981, #059669);"
-                      disabled={processingId === desire.id}
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handleRevive(desire.id)}
                       title="Revive this desire back to pending"
                     >
@@ -2556,8 +2642,8 @@
 
                   {#if ['nascent', 'pending', 'rejected', 'abandoned', 'archived', 'failed', 'completed', 'awaiting_review'].includes(desire.status)}
                     <button
-                      class="px-3 py-1.5 text-xs font-medium rounded bg-gray-500 hover:bg-gray-600 text-white disabled:opacity-50"
-                      disabled={processingId === desire.id}
+                      class="px-3 py-1.5 text-xs font-medium rounded bg-gray-500 hover:bg-gray-600 text-white disabled:opacity-50 disabled:cursor-not-allowed"
+                      disabled={processingId !== null || agentProcessingId !== null}
                       on:click={() => handleDelete(desire.id)}
                     >
                       🗑️ Delete
@@ -2574,7 +2660,7 @@
   {/if}
 
   <!-- Progress received from the active workflow -->
-  {#if agentProcessingId && currentLoadingMessage}
+  {#if $isOwner && agentProcessingId && currentLoadingMessage}
     <div class="fixed inset-0 bg-black/75 flex items-center justify-center z-[9999] backdrop-blur-sm">
       <div
         class="border-2 border-violet-500 rounded-2xl p-8 text-center shadow-[0_0_40px_rgba(139,92,246,0.4)] animate-pulse"

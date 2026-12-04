@@ -37,6 +37,47 @@ test('turning off an adapter-only deployment prepares a plain base without train
   assert.equal(JSON.stringify(intent), snapshot);
 });
 
+test('synthesized base strips adapter-specific option keys and copies only serving options', () => {
+  const allowedImageMimeTypes = ['image/jpeg', 'image/png'];
+  const distilledAdapter: ModelInventoryEntry = {
+    id: 'llama-cpp-lora.distilled',
+    provider: 'llama-cpp',
+    model: 'environment-0.8b-base',
+    baseModel: 'training/environment-0.8b-base',
+    adapters: ['/distilled.gguf'],
+    capabilities: ['text', 'image'],
+    options: {
+      endpoint: 'http://127.0.0.1:8080',
+      contextWindow: 16384,
+      enableThinking: false,
+      temperature: 0.2,
+      topP: 0.9,
+      repeatPenalty: 1.05,
+      maxImageBytes: 4194304,
+      allowedImageMimeTypes,
+      promptDistilled: true,
+      specialistTag: 'triage',
+      lora: [{ path: '/distilled.gguf', scale: 1 }],
+    },
+    metadata: { specialist: 'triage', promptDistilled: true },
+  };
+  const [choice] = buildBaseModelChoices([distilledAdapter]);
+  assert.deepEqual(choice.base.options, {
+    endpoint: 'http://127.0.0.1:8080',
+    contextWindow: 16384,
+    enableThinking: false,
+    temperature: 0.2,
+    topP: 0.9,
+    repeatPenalty: 1.05,
+    maxImageBytes: 4194304,
+    allowedImageMimeTypes: ['image/jpeg', 'image/png'],
+    lora: [],
+  });
+  assert.equal('promptDistilled' in (choice.base.options || {}), false);
+  assert.equal('specialistTag' in (choice.base.options || {}), false);
+  assert.notEqual(choice.base.options?.allowedImageMimeTypes, allowedImageMimeTypes);
+});
+
 test('distinct providers and endpoints remain distinct model deployments', () => {
   const choices = buildBaseModelChoices([base, intent,
     { ...base, id: 'other-server', options: { ...base.options, endpoint: 'http://localhost:8082' } },

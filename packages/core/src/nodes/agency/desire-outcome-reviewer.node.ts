@@ -17,7 +17,7 @@ import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import type { Desire, DesireExecution, DesireOutcomeReview, OutcomeVerdict, FailureCategory } from '../../agency/types.js';
+import { generateOutcomeReviewId, type Desire, type DesireExecution, type DesireOutcomeReview, type OutcomeVerdict, type FailureCategory } from '../../agency/types.js';
 import { callLLM, normalizeModelRole, type ModelRole, type RouterMessage } from '../../model-router.js';
 import { audit } from '../../audit.js';
 import { renderPromptTemplate } from '../prompt-template.js';
@@ -261,6 +261,7 @@ interface DesireOutcomeReviewOptions {
   role?: ModelRole;
   temperature?: number;
   cognitiveMode?: string;
+  signal?: AbortSignal;
 }
 
 export async function runDesireOutcomeReview(
@@ -285,7 +286,7 @@ export async function runDesireOutcomeReview(
   const completedMilestones = desire.goalProgress?.completedMilestones || 0;
 
   const stepResults = exec?.stepResults?.map((r: { success: boolean; error?: string; result?: unknown }, i: number) =>
-    `${i + 1}. ${r.success ? 'success' : 'failed'} ${plan?.steps?.[i]?.action || 'Unknown step'}${r.error ? `\n   Error: ${r.error}` : ''}${r.result ? `\n   Output: ${typeof r.result === 'string' ? r.result.substring(0, 200) : JSON.stringify(r.result).substring(0, 200)}` : ''}`
+    `${i + 1}. ${r.success ? 'success' : 'failed'} ${plan?.steps?.[i]?.action || 'Unknown step'}${r.error ? `\n   Error: ${r.error}` : ''}${r.result !== undefined && r.result !== null ? `\n   Output: ${typeof r.result === 'string' ? r.result : JSON.stringify(r.result)}` : ''}`
   ).join('\n') || 'No step results available';
 
   const userPrompt = renderPromptTemplate(options.userPromptTemplate ?? DEFAULT_USER_PROMPT_TEMPLATE, {
@@ -323,11 +324,13 @@ export async function runDesireOutcomeReview(
     { role: 'user', content: userPrompt },
   ];
 
+  options.signal?.throwIfAborted();
   const response = await call({
     role: options.role ?? 'psychotherapist',
     messages,
     userId,
     cognitiveMode: options.cognitiveMode,
+    signal: options.signal,
     options: {
       enableThinking: options?.enableThinking === true,
       temperature: options.temperature ?? 0.3,
@@ -362,7 +365,11 @@ export async function runDesireOutcomeReview(
 const execute: NodeExecutor = async (inputs, context, properties) => {
   const desireInput = (inputs.desire || inputs[0]) as { desire?: Desire; execution?: DesireExecution } | Desire | undefined;
   const executionInput = (inputs.execution || inputs[1]) as { execution?: DesireExecution } | DesireExecution | undefined;
-  const userId = typeof context.userId === 'string' ? context.userId : undefined;
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
+  signal?.throwIfAborted();
+  const userId = (typeof context.userId === 'string' && context.userId.trim())
+    ? context.userId.trim()
+    : (typeof context.username === 'string' && context.username.trim() ? context.username.trim() : undefined);
 
   // Handle both wrapped { desire } format and direct Desire object
   // Also check context.desire for cases where desire is injected directly
@@ -389,10 +396,11 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       role: normalizeModelRole(properties?.role, 'psychotherapist'),
       temperature: properties?.temperature ?? 0.3,
       cognitiveMode: typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+      signal,
   });
 
     const outcomeReview: DesireOutcomeReview = {
-      id: `outcome-${desire.id}-${Date.now()}`,
+      id: generateOutcomeReviewId(desire.id),
       planId: desire.plan?.id,
       planVersion: desire.plan?.version,
       executionStartedAt: execution.startedAt,

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -45,6 +46,14 @@ mock.module('@metahuman/core', { namedExports: {
   submitDesireAgent: async (input: any) => { archiveRequests.push(input.desireId); archiveKeys.push(input.idempotencyKey); if (failArchiveAdmission) throw new Error('Archive admission unavailable'); return {} },
   listActiveTasks: async () => tasks,
   listEpisodicFiles: () => memoryFiles,
+  scanEpisodicMemoryRecords: function* () {
+    for (const filePath of memoryFiles) {
+      const event = JSON.parse(fsSync.readFileSync(filePath, 'utf8'))
+      yield { status: 'ok' as const, record: { relativePath: path.basename(filePath), fullPath: filePath, event } }
+    }
+  },
+  getUserByUsername: (username: string) => ({ id: username, username, role: 'owner' }),
+  assertAgencyOwner: (username: string) => ({ id: username, username, role: 'owner' }),
   readDesireOperationalContext: async () => operationalContext,
   listActiveDesires: async () => [], listNascentDesires: async () => [],
   listPendingDesires: async () => pendingDesires, listDesiresByStatus: async () => [],
@@ -163,7 +172,7 @@ test('recorded attribution survives the actual memory loader into generation and
     assert.ok(delivered.includes(changed.content))
     assert.ok(delivered.includes(`timestamp=${original.timestamp}`))
     assert.ok(delivered.includes(`attribution=${JSON.stringify(attribution)}`))
-    const gathered = await gatherInputs(['memory_pattern'])
+    const gathered = await gatherInputs('test', ['memory_pattern'])
     assert.deepEqual(gathered.recentMemories[0].attribution, attribution)
     let reinforcement = ''
     await executeDesireGeneration({ operation: 'reinforce', inputs: gathered, existingDesires: [{ id: 'desire-test', title: 'Recorded desire', description: 'Recorded description', reason: 'Recorded reason', strength: 0.5, source: 'memory_pattern' }] }, { username: 'test' }, {}, {
@@ -181,9 +190,9 @@ test('recorded attribution survives the actual memory loader into generation and
     await generateDesiresForUser('test')
     assert.equal(modelCalls, before + 1)
     await fs.writeFile(memoryFiles[0], JSON.stringify({ ...original, metadata: { role: 'user', source: 'conversation' } }))
-    assert.deepEqual((await gatherInputs(['memory_pattern'])).recentMemories[0].attribution, { role: 'user', source: 'conversation' })
+    assert.deepEqual((await gatherInputs('test', ['memory_pattern'])).recentMemories[0].attribution, { role: 'user', source: 'conversation' })
     await fs.writeFile(memoryFiles[0], JSON.stringify(original))
-    assert.equal((await gatherInputs(['memory_pattern'])).recentMemories[0].attribution, undefined)
+    assert.equal((await gatherInputs('test', ['memory_pattern'])).recentMemories[0].attribution, undefined)
   } finally {
     memoryFiles = []
     await fs.rm(directory, { recursive: true, force: true })

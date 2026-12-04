@@ -155,6 +155,7 @@ export async function executePsychoanalyzerAnalysis(
     role: 'user',
     content: `${instruction}\n\nSUBJECT IDENTITY:\n${JSON.stringify(persona.identity, null, 2)}\n\nCURRENT LEARNABLE PERSONA:\n${JSON.stringify(learnablePersona(persona), null, 2)}\n\nEVIDENCE:\n${JSON.stringify(evidence, null, 2)}`,
   }]
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
   const response = await dependencies.callModel({
     role: (inputs.role || properties.role || config.analysis.model) as ModelRole,
     messages,
@@ -166,6 +167,7 @@ export async function executePsychoanalyzerAnalysis(
       maxTokens: config.analysis.maxTokens,
     },
     keepAlive: 0,
+    signal,
     onProgress: context.emitProgress,
   })
   throwIfAborted(context)

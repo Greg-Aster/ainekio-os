@@ -1,9 +1,20 @@
-import type { UnifiedRequest, UnifiedResponse } from '../types.js'
-import { successResponse } from '../types.js'
-import { readTrainingOperations } from '../../training-process.js'
+import type { UnifiedRequest, UnifiedResponse } from '../types.js';
+import { readTrainingOperations } from '../../training-process.js';
+import {
+  mapTrainingHandlerError,
+  requireOwnerTrainingAccess,
+  trainingSuccess,
+} from './training-access.js';
 
 export async function handleGetTrainingStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
-  if (!req.user.isAuthenticated) return { status: 401, error: 'Authentication required' }
-  try { return successResponse({ operations: readTrainingOperations(req.user.username) }) }
-  catch (error) { return { status: 500, error: (error as Error).message } }
+  const denied = requireOwnerTrainingAccess(req);
+  if (denied) return denied;
+
+  try {
+    return trainingSuccess({ operations: readTrainingOperations(req.user.username.trim()) });
+  } catch (error) {
+    return mapTrainingHandlerError(error, 'Failed to load training status', {
+      logPrefix: '[training-status]',
+    });
+  }
 }

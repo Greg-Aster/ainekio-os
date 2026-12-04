@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { apiFetch, getApiBaseUrl, isHostedUi, setBackendUrl } from '../lib/client/api-config';
+  import { readable, type Readable } from 'svelte/store';
+  import { apiFetch, getApiBaseUrl, isHostedUi, readJsonSafe, setBackendUrl } from '../lib/client/api-config';
   import {
     activeView,
     systemSection,
@@ -8,7 +9,13 @@
     statusRefreshTrigger,
     graphEditorHref,
   } from '../stores/navigation';
-  import { currentMode, isOwner } from '../stores/security-policy';
+  import { canWriteMemory, currentMode, isOwner } from '../stores/security-policy';
+
+  function optionalStore<T>(store: Readable<T> | undefined, fallback: T): Readable<T> {
+    return store ?? (typeof readable === 'function' ? readable(fallback) : { subscribe: (run) => { run(fallback); return () => {}; } });
+  }
+
+  const safeCanWriteMemory = optionalStore(typeof canWriteMemory !== 'undefined' ? canWriteMemory : undefined, true);
   import { MODEL_ROLE_OPTIONS } from '@metahuman/core/model-roles';
   import {
     buildModelRoleSections,
@@ -174,6 +181,7 @@
   let actionError = '';
 
   // Model registry & role routing state
+  let statusRead: AbortController | undefined;
   let registryRead: AbortController | undefined;
   let remoteRead: AbortController | undefined;
   let storageRead: AbortController | undefined;
@@ -187,6 +195,8 @@
   let hasModelRegistry = false;
   let availableModels: AvailableModel[] = [];
   let roleAssignments: Record<string, string> = {};
+  let defaultRoleAssignments: Record<string, string> = {};
+  let cognitiveModeMappings: Record<string, Record<string, string | null | undefined>> = {};
   let loraEnabled: Record<string, boolean> = {};
   let loadingModelRegistry = false;
   let modelConfigurationMode: ModelConfigurationMode = 'dual';
@@ -235,8 +245,22 @@
     { name: 'kokoro', displayName: 'Kokoro TTS', endpoint: '/api/kokoro-server' },
   ];
 
-  async function fetchStatusEndpoint(endpoint: string): Promise<Response> {
+  function readJson<T = any>(response: Response): Promise<T | null> {
+    return typeof readJsonSafe === 'function'
+      ? readJsonSafe<T>(response)
+      : response.json().catch(() => null);
+  }
+
+  async function fetchStatusEndpoint(endpoint: string, parentSignal?: AbortSignal): Promise<Response> {
     const controller = new AbortController();
+    const onParentAbort = () => controller.abort(parentSignal?.reason);
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        controller.abort(parentSignal.reason);
+      } else {
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
     const timeout = setTimeout(() => controller.abort(
       new DOMException(`Status request exceeded ${STATUS_FETCH_TIMEOUT_MS}ms`, 'TimeoutError')
     ), STATUS_FETCH_TIMEOUT_MS);
@@ -245,6 +269,7 @@
       return await apiFetch(endpoint, { signal: controller.signal });
     } finally {
       clearTimeout(timeout);
+      parentSignal?.removeEventListener('abort', onParentAbort);
     }
   }
 
@@ -257,41 +282,66 @@
     return `${label}: ${error instanceof Error ? error.message : String(error)}`;
   }
 
-  async function fetchVoiceServiceStatus({ name, displayName, endpoint }: Pick<ServerInfo, 'name' | 'displayName' | 'endpoint'>): Promise<ServerInfo> {
+  async function fetchVoiceServiceStatus(
+    { name, displayName, endpoint }: Pick<ServerInfo, 'name' | 'displayName' | 'endpoint'>,
+    signal?: AbortSignal,
+  ): Promise<ServerInfo> {
     try {
-      const response = await fetchStatusEndpoint(endpoint);
-      const data = await response.json().catch(() => null);
+      const response = await fetchStatusEndpoint(endpoint, signal);
+      const data = typeof readJsonSafe === 'function'
+        ? await readJsonSafe(response)
+        : await response.json().catch(() => null);
       if (!response.ok || !data || typeof data !== 'object') {
         throw new Error(data?.error || `Status request failed (${response.status})`);
       }
-      if (typeof data.remoteUrl === 'string' && voiceRemoteUrlInputs[name] === undefined) {
+      if (
+        !signal?.aborted
+        && !(typeof closed === 'boolean' && closed)
+        && typeof data.remoteUrl === 'string'
+        && voiceRemoteUrlInputs[name] === undefined
+      ) {
         voiceRemoteUrlInputs = { ...voiceRemoteUrlInputs, [name]: data.remoteUrl };
       }
       return { name, displayName, endpoint, ...normalizeServerState(data), installed: data.installed, details: data };
     } catch (error) {
-      reportStatusFetchFailure(displayName, error);
+      if (!signal?.aborted) {
+        reportStatusFetchFailure(displayName, error);
+      }
       return { name, displayName, endpoint, status: 'unknown', healthy: false, installed: false,
         details: { error: error instanceof Error ? error.message : String(error) } };
     }
   }
 
   async function fetchServerStatus() {
+    if (typeof closed === 'boolean' && closed) return;
     if (statusFetchInProgress) {
       console.log('[ServerStatus] Skipping refresh; previous refresh still running');
       return;
     }
 
+    if (typeof statusRead !== 'undefined') statusRead?.abort();
+    const current = new AbortController();
+    statusRead = current;
     statusFetchInProgress = true;
     loading = servers.length === 0;
     const newServers: ServerInfo[] = [];
     const errors: Record<string, string> = {};
 
+    const ownerAccess = typeof $isOwner !== 'undefined'
+      ? Boolean($isOwner)
+      : (typeof isOwner !== 'undefined' && isOwner && typeof isOwner.subscribe === 'function'
+          ? (() => { let value = false; isOwner.subscribe(v => { value = Boolean(v); })(); return value; })()
+          : true);
+
     try {
       const [, , , voiceResults] = await Promise.all([
         (async () => {
           try {
-            const llmResponse = await fetchStatusEndpoint('/api/llm-backend/status');
-            const data = await llmResponse.json().catch(() => null);
+            const llmResponse = await fetchStatusEndpoint('/api/llm-backend/status', current.signal);
+            const data = typeof readJsonSafe === 'function'
+              ? await readJsonSafe(llmResponse)
+              : await llmResponse.json().catch(() => null);
+            if (current.signal.aborted || (typeof closed === 'boolean' && closed)) return;
             if (llmResponse.ok && data && typeof data === 'object') {
               llmBackend = {
                 activeBackend: data.config.activeBackend,
@@ -307,13 +357,21 @@
               };
             } else throw new Error(data?.error || `Status request failed (${llmResponse.status})`);
           } catch (error) {
+            if (current.signal.aborted || (typeof closed === 'boolean' && closed)) return;
             errors['LLM backend'] = reportStatusFetchFailure('LLM backend', error);
           }
         })(),
         (async () => {
+          if (!ownerAccess) {
+            bigBrother = null;
+            return;
+          }
           try {
-            const bigBrotherResponse = await fetchStatusEndpoint('/api/big-brother-status');
-            const data = await bigBrotherResponse.json().catch(() => null);
+            const bigBrotherResponse = await fetchStatusEndpoint('/api/big-brother-status', current.signal);
+            const data = typeof readJsonSafe === 'function'
+              ? await readJsonSafe(bigBrotherResponse)
+              : await bigBrotherResponse.json().catch(() => null);
+            if (current.signal.aborted || (typeof closed === 'boolean' && closed)) return;
             if (bigBrotherResponse.ok && data && typeof data === 'object') {
               bigBrother = {
                 running: data.running,
@@ -324,14 +382,22 @@
               };
             } else throw new Error(data?.error || `Status request failed (${bigBrotherResponse.status})`);
           } catch (error) {
+            if (current.signal.aborted || (typeof closed === 'boolean' && closed)) return;
             errors['Big Brother'] = reportStatusFetchFailure('Big Brother', error);
             bigBrother = null;
           }
         })(),
         (async () => {
+          if (!ownerAccess) {
+            eventBus = null;
+            return;
+          }
           try {
-            const eventBusResponse = await fetchStatusEndpoint('/api/event-bus-status');
-            const data = await eventBusResponse.json().catch(() => null);
+            const eventBusResponse = await fetchStatusEndpoint('/api/event-bus-status', current.signal);
+            const data = typeof readJsonSafe === 'function'
+              ? await readJsonSafe(eventBusResponse)
+              : await eventBusResponse.json().catch(() => null);
+            if (current.signal.aborted || (typeof closed === 'boolean' && closed)) return;
             if (eventBusResponse.ok && data && typeof data === 'object') {
               eventBus = {
                 running: data.running,
@@ -342,22 +408,28 @@
               };
             } else throw new Error(data?.error || `Status request failed (${eventBusResponse.status})`);
           } catch (error) {
+            if (current.signal.aborted || (typeof closed === 'boolean' && closed)) return;
             errors['Event Bus'] = reportStatusFetchFailure('Event Bus', error);
             eventBus = null;
           }
         })(),
-        Promise.all(serverConfigs.map(fetchVoiceServiceStatus)),
+        Promise.all(serverConfigs.map(cfg => fetchVoiceServiceStatus(cfg, current.signal))),
       ]);
 
+      if (current.signal.aborted || (typeof closed === 'boolean' && closed)) return;
       newServers.push(...voiceResults);
       servers = newServers;
     } finally {
-      statusErrors = errors;
-      if (newServers.length > 0 || servers.length === 0) {
-        servers = newServers;
+      if (!current.signal.aborted && !(typeof closed === 'boolean' && closed)) {
+        statusErrors = errors;
+        if (newServers.length > 0 || servers.length === 0) {
+          servers = newServers;
+        }
+        loading = false;
       }
-      loading = false;
-      statusFetchInProgress = false;
+      if (typeof statusRead === 'undefined' || statusRead === current) {
+        statusFetchInProgress = false;
+      }
     }
   }
 
@@ -389,6 +461,7 @@
   }
 
   async function testRemoteNode() {
+    if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     const serverUrl = remoteNodeUrlInput.trim() || backendAvailability.remoteServer.serverUrl || llmBackend?.remote?.serverUrl || '';
     if (!serverUrl || remoteNodeBusy) return;
     remoteNodeBusy = 'test';
@@ -405,7 +478,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json().catch(() => null);
+      const data = await readJson(res);
+      if (closed) return;
       if (!res.ok || !data?.success) {
         throw new Error(data?.authError || data?.error || `Remote node test failed (${res.status})`);
       }
@@ -413,13 +487,14 @@
       const modelCount = Array.isArray(data.models) ? data.models.length : 0;
       remoteNodeNotice = `Reachable (${remoteNodeLatencyMs ?? 0}ms)${modelCount ? ` · ${modelCount} model(s)` : ''}${data.needsAuth ? ' · Auth required to connect' : ''}`;
     } catch (error) {
-      remoteNodeError = (error as Error).message;
+      if (!closed) remoteNodeError = error instanceof Error ? error.message : String(error);
     } finally {
-      remoteNodeBusy = null;
+      if (!closed) remoteNodeBusy = null;
     }
   }
 
   async function connectRemoteNode() {
+    if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     const serverUrl = remoteNodeUrlInput.trim();
     if (!serverUrl || remoteNodeBusy) return;
     remoteNodeBusy = 'connect';
@@ -439,7 +514,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json().catch(() => null);
+      const data = await readJson(res);
+      if (closed) return;
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || `Failed to connect to remote node (${res.status})`);
       }
@@ -456,20 +532,22 @@
       statusRefreshTrigger.update(n => n + 1);
       await Promise.all([fetchServerStatus(), loadModelRegistry()]);
     } catch (error) {
-      remoteNodeError = (error as Error).message;
+      if (!closed) remoteNodeError = error instanceof Error ? error.message : String(error);
     } finally {
-      remoteNodeBusy = null;
+      if (!closed) remoteNodeBusy = null;
     }
   }
 
   async function disconnectRemoteNode() {
+    if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     if (remoteNodeBusy) return;
     remoteNodeBusy = 'disconnect';
     remoteNodeError = '';
     remoteNodeNotice = '';
     try {
       const res = await apiFetch('/api/remote-server/disconnect', { method: 'DELETE' });
-      const data = await res.json().catch(() => null);
+      const data = await readJson(res);
+      if (closed) return;
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || `Failed to disconnect remote node (${res.status})`);
       }
@@ -483,9 +561,9 @@
       statusRefreshTrigger.update(n => n + 1);
       await Promise.all([fetchServerStatus(), loadModelRegistry()]);
     } catch (error) {
-      remoteNodeError = (error as Error).message;
+      if (!closed) remoteNodeError = error instanceof Error ? error.message : String(error);
     } finally {
-      remoteNodeBusy = null;
+      if (!closed) remoteNodeBusy = null;
     }
   }
 
@@ -499,7 +577,7 @@
       statusRefreshTrigger.update(n => n + 1);
       refreshAll();
     } catch (error) {
-      actionError = (error as Error).message;
+      actionError = error instanceof Error ? error.message : String(error);
     }
   }
 
@@ -514,33 +592,19 @@
     remoteHealthError = '';
     try {
       const res = await apiFetch(`/api/remote-server/health?serverUrl=${encodeURIComponent(serverUrl)}`, { signal: current.signal });
-      const data = await res.json().catch(() => null);
-      if (current.signal.aborted || backendAvailability.remoteServer.serverUrl !== serverUrl) return;
+      const data = await readJson(res);
+      if (current.signal.aborted || closed || backendAvailability.remoteServer.serverUrl !== serverUrl) return;
       backendAvailability.remoteServer.connected = res.ok && Boolean(data?.healthy);
       if (!backendAvailability.remoteServer.connected) remoteHealthError = data?.error || `Remote server health check failed (${res.status})`;
     } catch (error) {
-      if (current.signal.aborted) return;
+      if (current.signal.aborted || closed) return;
       backendAvailability.remoteServer.connected = false;
-      remoteHealthError = (error as Error).message;
+      remoteHealthError = error instanceof Error ? error.message : String(error);
     } finally {
-      if (!current.signal.aborted) remoteHealthLoading = false;
+      if (!current.signal.aborted && !closed) remoteHealthLoading = false;
     }
   }
 
-  function getOllamaTooltip(ba: BackendAvailability['ollama']): string {
-    if (!ba.available) return 'Ollama: Not installed';
-    if (ba.running) return `Ollama: Running${ba.model ? ` (${ba.model})` : ''}${ba.active ? ' [ACTIVE]' : ''}`;
-    return 'Ollama: Installed but not running';
-  }
-  function getRunPodTooltip(ba: BackendAvailability['runpod']): string {
-    if (!ba.available) return 'RunPod: Not configured';
-    return `RunPod: Configured${ba.active ? ' [ACTIVE]' : ''}`;
-  }
-  function getBigBrotherTooltip(ba: BackendAvailability['bigBrother']): string {
-    if (!ba.available) return 'Big Brother: Not available';
-    if (ba.enabled) return `Big Brother: Enabled (${ba.provider || 'claude-code'})`;
-    return 'Big Brother: Disabled';
-  }
   function getRemoteServerTooltip(ba: BackendAvailability['remoteServer'], pending: boolean, error: string, models: AvailableModel[]): string {
     if (!ba.configured) return 'Remote Server: Not configured - Configure in Settings → Backend';
     if (ba.connected) {
@@ -626,6 +690,7 @@
   }
 
   async function selectBaseModel(role: string, key: string) {
+    if (typeof $safeCanWriteMemory !== 'undefined' && !$safeCanWriteMemory) return;
     const choice = baseModelChoices.find(model => model.key === key);
     if (!choice) return;
     await assignModelToRole(role, choice.base.id, undefined,
@@ -633,6 +698,7 @@
   }
 
   async function toggleRoleLora(role: string, checked: boolean, choice: BaseModelChoice) {
+    if (typeof $safeCanWriteMemory !== 'undefined' && !$safeCanWriteMemory) return;
     loraEnabled = { ...loraEnabled, [role]: checked };
     if (!checked) await selectBaseModel(role, choice.key);
   }
@@ -649,15 +715,21 @@
     try {
       const queryParams = `?cognitiveMode=${encodeURIComponent(mode)}&_t=${Date.now()}`;
       const response = await apiFetch(`/api/model-registry${queryParams}`, { cache: 'no-store', signal: current.signal });
-      const data = await response.json().catch(() => null);
+      const data = await readJson(response);
 
-      if (current.signal.aborted || mode !== modelConfigurationMode) return;
+      if (current.signal.aborted || closed || mode !== modelConfigurationMode) return;
 
       if (response.ok && data?.success) {
         availableModels = data.availableModels || [];
         resolvedRoleModels = data.resolvedRoles || {};
         workflowModels = data.workflowModels || [];
         roleAssignments = { ...(data.roleAssignments || {}) };
+        defaultRoleAssignments = data.defaults && typeof data.defaults === 'object'
+          ? { ...data.defaults }
+          : {};
+        cognitiveModeMappings = data.cognitiveModeMappings && typeof data.cognitiveModeMappings === 'object'
+          ? { ...data.cognitiveModeMappings }
+          : {};
 
         if (data.modelCategories) {
           modelCategories = {
@@ -669,14 +741,14 @@
 
         syncModelRoleDisplay(roleAssignments);
       } else {
-        throw new Error(data?.error || `Failed to load ${mode}-mode model assignments`);
+        throw new Error(data?.error || `Failed to load ${mode}-mode model assignments (HTTP ${response.status})`);
       }
     } catch (error) {
-      if (current.signal.aborted) return;
+      if (current.signal.aborted || closed) return;
       console.error('Error loading model registry:', error);
-      modelConfigurationError = (error as Error).message;
+      modelConfigurationError = error instanceof Error ? error.message : String(error);
     } finally {
-      if (!current.signal.aborted) loadingModelRegistry = false;
+      if (!current.signal.aborted && !closed) loadingModelRegistry = false;
     }
   }
 
@@ -689,6 +761,10 @@
     void loadModelRegistry(mode);
   }
 
+  function isLocalProvider(provider?: string): boolean {
+    return provider === 'llama-cpp' || provider === 'ollama' || provider === 'local';
+  }
+
   function isEmbedderOnlyModel(model: AvailableModel): boolean {
     return model.id === 'default.embedder'
       || model.model.toLowerCase().includes('embedding')
@@ -697,7 +773,16 @@
 
   function resolveLocalPresetModelId(role: string, targetMode: ModelConfigurationMode = modelConfigurationMode): string | undefined {
     if (role === 'embedder') {
-      return availableModels.find(m => m.id === 'default.embedder')?.id;
+      const localPool = [...modelCategories.local, ...availableModels].filter(m => isLocalProvider(m.provider));
+      const qwenCpuEmbedder = localPool.find(
+        m => m.provider === 'llama-cpp' && m.model === 'qwen3-embedding-0.6b'
+      );
+      if (qwenCpuEmbedder) return qwenCpuEmbedder.id;
+      const defaultEmbedder = localPool.find(
+        m => m.id === 'default.embedder' || m.aliases?.includes('default.embedder')
+      );
+      if (defaultEmbedder) return defaultEmbedder.id;
+      return localPool.find(m => isEmbedderOnlyModel(m))?.id;
     }
     if (targetMode === 'environment' || targetMode === 'agent') {
       if (role === 'orchestrator') {
@@ -740,15 +825,6 @@
         ?? toolLoop9bLoras.at(-1);
       if (preferredToolLoop9b) return preferredToolLoop9b.id;
     }
-    if (role === 'lightweight') {
-      const fastBase = modelCategories.local.find(
-        m => m.provider === 'llama-cpp'
-          && !isEmbedderOnlyModel(m)
-          && !(m.adapters?.length || m.options?.lora?.length)
-          && m.model === 'environment-0.8b-base'
-      );
-      if (fastBase) return fastBase.id;
-    }
     const qwen9b = modelCategories.local.find(
       m => m.provider === 'llama-cpp'
         && !isEmbedderOnlyModel(m)
@@ -763,10 +839,11 @@
     );
     if (primaryLlama) return primaryLlama.id;
     const defaultRoleModel = availableModels.find(
-      m => m.id === `default.${role}` && m.provider !== 'big-brother' && !isEmbedderOnlyModel(m)
+      m => m.id === `default.${role}` && isLocalProvider(m.provider) && !isEmbedderOnlyModel(m)
     );
     if (defaultRoleModel) return defaultRoleModel.id;
-    return modelCategories.local.find(m => !isEmbedderOnlyModel(m))?.id;
+    return modelCategories.local.find(m => isLocalProvider(m.provider) && !isEmbedderOnlyModel(m))?.id
+      ?? availableModels.find(m => isLocalProvider(m.provider) && !isEmbedderOnlyModel(m))?.id;
   }
 
   function resolveRemotePresetModelId(): string | undefined {
@@ -778,85 +855,114 @@
   }
 
   async function applyModelPreset(preset: 'local' | 'hybrid' | 'bb-codex' | 'bb-gemini') {
+    if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     if (savingModelRole || loadingModelRegistry) return;
     const mode = modelConfigurationMode;
     savingModelRole = `preset:${preset}`;
     modelConfigurationError = '';
     modelConfigurationNotice = '';
     try {
-      const hybridRemoteTarget = preset === 'hybrid' ? resolveRemotePresetModelId() : undefined;
-      if (preset === 'local') {
-        if (llmBackend && llmBackend.activeBackend === 'remote') {
-          await apiFetch('/api/llm-backend/config', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ activeBackend: 'llama-cpp', preferredLocalBackend: 'llama-cpp' }),
-          });
-        }
-        await apiFetch('/api/big-brother-config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: false }),
-        });
-        if (bigBrother?.sessionOpen) {
-          await apiFetch('/api/big-brother-status', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'stop' }),
-          });
-        }
-      } else if (preset === 'bb-codex' || preset === 'bb-gemini' || hybridRemoteTarget === 'big-brother.gemini') {
-        const bbPayload = preset === 'bb-codex'
-          ? { enabled: true, provider: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'low' }
-          : { enabled: true, provider: 'gemini', model: 'gemini-4-hydrogen-low', reasoningEffort: 'low' };
-        const bbRes = await apiFetch('/api/big-brother-config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(bbPayload),
-        });
-        const bbData = await bbRes.json();
-        if (!bbRes.ok || !bbData.success) {
-          throw new Error(bbData.error || 'Failed to update Big Brother provider configuration');
-        }
-      }
-
-      const targetRoles = Array.from(new Set([
+      const allRoles = Array.from(new Set([
         ...CONFIGURABLE_MODEL_ROLES,
         ...modelRoleSections.flatMap(section => section.roles.map(r => r.role)),
-      ])).filter(role => role !== 'embedder');
+      ]));
+      const targetRoles = preset === 'local'
+        ? allRoles
+        : allRoles.filter(role => role !== 'embedder');
 
-      const fastEdgeRoles = new Set(['orchestrator', 'environmentActionSelector', 'lightweight']);
+      const fastEdgeRoles = new Set(['orchestrator', 'environmentActionSelector']);
 
       if (preset === 'local') {
+        const defaultPlan: Array<{ role: string; modelId: string }> = [];
+        const modePlan: Array<{ role: string; modelId: string; mode: ModelConfigurationMode }> = [];
         for (const role of targetRoles) {
           const defaultModelId = resolveLocalPresetModelId(role, 'dual');
-          if (!defaultModelId) continue;
-          const response = await apiFetch('/api/model-registry', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ role, modelId: defaultModelId }),
-          });
-          const result = await response.json();
-          if (!response.ok || !result.success) {
-            throw new Error(result.error || `Failed to assign default ${role}`);
+          if (!defaultModelId) {
+            throw new Error(`No local model is registered for role "${modelRoleLabel(role)}"`);
           }
+          defaultPlan.push({ role, modelId: defaultModelId });
         }
         for (const modeOption of MODEL_CONFIGURATION_MODES) {
           for (const role of targetRoles) {
             const targetModelId = resolveLocalPresetModelId(role, modeOption.id);
-            if (!targetModelId) continue;
-            const response = await apiFetch('/api/model-registry', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ role, modelId: targetModelId, cognitiveMode: modeOption.id }),
-            });
-            const result = await response.json();
-            if (!response.ok || !result.success) {
-              throw new Error(result.error || `Failed to assign ${role} for ${modeOption.id}`);
+            if (!targetModelId) {
+              throw new Error(`No local model is registered for role "${modelRoleLabel(role)}" in ${modeOption.label} mode`);
             }
+            modePlan.push({ role, modelId: targetModelId, mode: modeOption.id });
+          }
+        }
+
+        if (llmBackend && llmBackend.activeBackend === 'remote') {
+          const backendRes = await apiFetch('/api/llm-backend/config', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ activeBackend: 'llama-cpp', preferredLocalBackend: 'llama-cpp' }),
+          });
+          const backendData = await readJson(backendRes);
+          if (!backendRes.ok || backendData?.success === false) {
+            throw new Error(backendData?.error || `Failed to switch default backend to llama.cpp (HTTP ${backendRes.status})`);
+          }
+        }
+
+        const bbDisableRes = await apiFetch('/api/big-brother-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false }),
+        });
+        const bbDisableData = await readJson(bbDisableRes);
+        if (!bbDisableRes.ok || bbDisableData?.success === false) {
+          throw new Error(bbDisableData?.error || `Failed to disable Big Brother (HTTP ${bbDisableRes.status})`);
+        }
+
+        const bbStopRes = await apiFetch('/api/big-brother-status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'stop' }),
+        });
+        const bbStopData = await readJson(bbStopRes);
+        if (!bbStopRes.ok || bbStopData?.success === false) {
+          throw new Error(bbStopData?.error || `Failed to stop Big Brother session (HTTP ${bbStopRes.status})`);
+        }
+
+        for (const { role, modelId } of defaultPlan) {
+          const response = await apiFetch('/api/model-registry', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role, modelId }),
+          });
+          const result = await readJson(response);
+          if (!response.ok || !result?.success) {
+            throw new Error(result?.error || `Failed to assign default ${role} (HTTP ${response.status})`);
+          }
+        }
+        for (const { role, modelId, mode: targetMode } of modePlan) {
+          const response = await apiFetch('/api/model-registry', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role, modelId, cognitiveMode: targetMode }),
+          });
+          const result = await readJson(response);
+          if (!response.ok || !result?.success) {
+            throw new Error(result?.error || `Failed to assign ${role} for ${targetMode} (HTTP ${response.status})`);
           }
         }
       } else {
+        const hybridRemoteTarget = preset === 'hybrid' ? resolveRemotePresetModelId() : undefined;
+        if (preset === 'bb-codex' || preset === 'bb-gemini' || hybridRemoteTarget === 'big-brother.gemini') {
+          const bbPayload = preset === 'bb-codex'
+            ? { enabled: true, provider: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'low' }
+            : { enabled: true, provider: 'gemini', model: 'gemini-4-hydrogen-low', reasoningEffort: 'low' };
+          const bbRes = await apiFetch('/api/big-brother-config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bbPayload),
+          });
+          const bbData = await readJson(bbRes);
+          if (!bbRes.ok || !bbData?.success) {
+            throw new Error(bbData?.error || `Failed to update Big Brother provider configuration (HTTP ${bbRes.status})`);
+          }
+        }
+
         for (const role of targetRoles) {
           let targetModelId: string | undefined;
           if (preset === 'hybrid') {
@@ -874,13 +980,14 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ role, modelId: targetModelId, cognitiveMode: mode }),
           });
-          const result = await response.json();
-          if (!response.ok || !result.success) {
-            throw new Error(result.error || `Failed to assign ${role}`);
+          const result = await readJson(response);
+          if (!response.ok || !result?.success) {
+            throw new Error(result?.error || `Failed to assign ${role} (HTTP ${response.status})`);
           }
         }
       }
 
+      if (closed) return;
       loraEnabled = {};
       const presetLabel = preset === 'local'
         ? 'Local (all cognitive modes)'
@@ -896,14 +1003,23 @@
       await Promise.all([fetchServerStatus(), loadModelRegistry(mode)]);
     } catch (error) {
       console.error('Error applying model preset:', error);
-      modelConfigurationError = (error as Error).message;
+      const failureMessage = error instanceof Error ? error.message : String(error);
+      if (!closed) {
+        await loadModelRegistry(mode);
+        if (!closed) {
+          modelConfigurationError = failureMessage;
+        }
+      }
     } finally {
-      savingModelRole = null;
-      loraEnabled = {};
+      if (!closed) {
+        savingModelRole = null;
+        loraEnabled = {};
+      }
     }
   }
 
   async function assignModelToRole(role: string, modelId: string, cognitiveModeOverride?: string, baseDefinition?: AvailableModel) {
+    if (typeof $safeCanWriteMemory !== 'undefined' && !$safeCanWriteMemory) return;
     if (savingModelRole) return;
     const modeCandidate = cognitiveModeOverride || modelConfigurationMode;
     if (!isModelConfigurationMode(modeCandidate)) {
@@ -921,8 +1037,10 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ operation: 'register', model: baseDefinition }),
         });
-        const registered = await registration.json();
-        if (!registration.ok || !registered.success) throw new Error(registered.error || 'Failed to register base model');
+        const registered = await readJson(registration);
+        if (!registration.ok || !registered?.success) {
+          throw new Error(registered?.error || `Failed to register base model (HTTP ${registration.status})`);
+        }
         modelId = registered.modelId;
       }
       const payload: Record<string, any> = { role, modelId, cognitiveMode: mode };
@@ -933,26 +1051,30 @@
         body: JSON.stringify(payload),
       });
 
-      const result = await response.json();
+      const result = await readJson(response);
 
-      if (response.ok && result.success) {
+      if (response.ok && result?.success) {
+        statusRefreshTrigger.update(n => n + 1);
+        if (closed) return;
         loraEnabled = {};
         modelConfigurationNotice = `${modelRoleLabel(role)} saved for ${MODEL_CONFIGURATION_MODES.find(item => item.id === mode)?.label || mode}.`;
-        statusRefreshTrigger.update(n => n + 1);
         await loadModelRegistry();
       } else {
-        throw new Error(result.error || 'Failed to save model assignment');
+        throw new Error(result?.error || `Failed to save model assignment (HTTP ${response.status})`);
       }
     } catch (error) {
       console.error('Error assigning model:', error);
-      modelConfigurationError = (error as Error).message;
+      if (!closed) modelConfigurationError = error instanceof Error ? error.message : String(error);
     } finally {
-      if (savingModelRole === role) savingModelRole = null;
-      loraEnabled = {};
+      if (!closed) {
+        if (savingModelRole === role) savingModelRole = null;
+        loraEnabled = {};
+      }
     }
   }
 
   async function switchDefaultBackend(target: 'llama-cpp' | 'ollama' | 'auto' | 'remote') {
+    if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     if (actionInProgress) return;
     actionInProgress = `backend-${target}`;
     actionError = '';
@@ -972,20 +1094,21 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates),
       });
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Failed to switch default backend');
+      const data = await readJson(response);
+      if (closed) return;
+      if (!response.ok || !data?.success) {
+        throw new Error(data?.error || `Failed to switch default backend (HTTP ${response.status})`);
       }
-      actionNotice = `Default backend switched to ${target === 'llama-cpp' ? 'llama.cpp' : target === 'remote' ? 'Remote Server' : target}.`;
+      actionNotice = `Default backend switched to ${target === 'llama-cpp' ? 'llama.cpp' : target === 'ollama' ? 'Ollama' : target === 'remote' ? 'Remote Server' : 'Auto'}.`;
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('backend-changed', { detail: { backend: target } }));
       }
       statusRefreshTrigger.update(n => n + 1);
       await fetchServerStatus();
     } catch (error) {
-      actionError = (error as Error).message;
+      if (!closed) actionError = error instanceof Error ? error.message : String(error);
     } finally {
-      actionInProgress = null;
+      if (!closed) actionInProgress = null;
     }
   }
 
@@ -1007,6 +1130,7 @@
   }
 
   async function controlBigBrother(action: 'stop') {
+    if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     actionInProgress = `bigbrother-${action}`;
     try {
       const response = await apiFetch('/api/big-brother-status', {
@@ -1014,20 +1138,22 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const data = await response.json().catch(() => null);
+      const data = await readJson(response);
+      if (closed) return;
       if (!response.ok || !data?.success) {
         alert(`Failed to ${action} Big Brother: ${data?.error || `HTTP ${response.status}`}`);
       } else {
         await fetchServerStatus();
       }
     } catch (error) {
-      alert(`Error ${action}ing Big Brother: ${(error as Error).message}`);
+      if (!closed) alert(`Error ${action}ing Big Brother: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      actionInProgress = null;
+      if (!closed) actionInProgress = null;
     }
   }
 
   async function switchBigBrotherProvider(provider: 'codex' | 'claude-code' | 'gemini') {
+    if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     if (actionInProgress) return;
     actionInProgress = `bb-provider-${provider}`;
     actionError = '';
@@ -1038,7 +1164,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: true, provider }),
       });
-      const data = await response.json().catch(() => null);
+      const data = await readJson(response);
+      if (closed) return;
       if (!response.ok || !data?.success) {
         throw new Error(data?.error || `Failed to update Big Brother provider (${response.status})`);
       }
@@ -1046,13 +1173,14 @@
       statusRefreshTrigger.update(n => n + 1);
       await fetchServerStatus();
     } catch (error) {
-      actionError = (error as Error).message;
+      if (!closed) actionError = error instanceof Error ? error.message : String(error);
     } finally {
-      actionInProgress = null;
+      if (!closed) actionInProgress = null;
     }
   }
 
   async function controlEventBus(action: 'start' | 'stop' | 'restart') {
+    if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     actionInProgress = `eventbus-${action}`;
     try {
       const response = await apiFetch('/api/event-bus-status', {
@@ -1060,20 +1188,22 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const data = await response.json().catch(() => null);
+      const data = await readJson(response);
+      if (closed) return;
       if (!response.ok || !data?.success) {
         alert(`Failed to ${action} Event Bus: ${data?.error || `HTTP ${response.status}`}`);
       } else {
         await fetchServerStatus();
       }
     } catch (error) {
-      alert(`Error ${action}ing Event Bus: ${(error as Error).message}`);
+      if (!closed) alert(`Error ${action}ing Event Bus: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      actionInProgress = null;
+      if (!closed) actionInProgress = null;
     }
   }
 
   async function controlServer(server: ServerInfo, action: 'start' | 'stop') {
+    if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     const pending = `${server.name}-${action}`;
     voiceActions[pending] = true;
     try {
@@ -1082,23 +1212,32 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const data = await response.json().catch(() => null);
+      const data = typeof readJsonSafe === 'function'
+        ? await readJsonSafe(response)
+        : await response.json().catch(() => null);
+      if (typeof closed === 'boolean' && closed) return;
       if (!response.ok || !data?.success) {
         alert(`Failed to ${action} ${server.displayName}: ${data?.error || data?.message || `HTTP ${response.status}`}`);
       } else {
         const updated = await fetchVoiceServiceStatus(server);
+        if (typeof closed === 'boolean' && closed) return;
         servers = servers.map(current => current.name === server.name ? updated : current);
       }
     } catch (error) {
-      alert(`Error ${action}ing ${server.displayName}: ${(error as Error).message}`);
+      if (!(typeof closed === 'boolean' && closed)) {
+        alert(`Error ${action}ing ${server.displayName}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     } finally {
-      const updated = { ...voiceActions };
-      delete updated[pending];
-      voiceActions = updated;
+      if (!(typeof closed === 'boolean' && closed)) {
+        const updated = { ...voiceActions };
+        delete updated[pending];
+        voiceActions = updated;
+      }
     }
   }
 
   async function setVoiceServiceTarget(server: ServerInfo, target: 'local' | 'remote', customRemoteUrl?: string) {
+    if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     const pending = `${server.name}-target`;
     voiceActions = { ...voiceActions, [pending]: true };
     try {
@@ -1108,19 +1247,27 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'set-target', target, remoteUrl }),
       });
-      const data = await response.json().catch(() => null);
+      const data = typeof readJsonSafe === 'function'
+        ? await readJsonSafe(response)
+        : await response.json().catch(() => null);
+      if (typeof closed === 'boolean' && closed) return;
       if (!response.ok || !data?.success) {
         alert(`Failed to switch ${server.displayName} target: ${data?.error || data?.message || `HTTP ${response.status}`}`);
       } else {
         const updated = await fetchVoiceServiceStatus(server);
+        if (typeof closed === 'boolean' && closed) return;
         servers = servers.map(current => current.name === server.name ? updated : current);
       }
     } catch (error) {
-      alert(`Error switching ${server.displayName} target: ${(error as Error).message}`);
+      if (!(typeof closed === 'boolean' && closed)) {
+        alert(`Error switching ${server.displayName} target: ${error instanceof Error ? error.message : String(error)}`);
+      }
     } finally {
-      const updated = { ...voiceActions };
-      delete updated[pending];
-      voiceActions = updated;
+      if (!(typeof closed === 'boolean' && closed)) {
+        const updated = { ...voiceActions };
+        delete updated[pending];
+        voiceActions = updated;
+      }
     }
   }
 
@@ -1131,8 +1278,8 @@
     try {
       const response = await apiFetch('/api/voice-settings', { signal: current.signal });
       if (!response.ok) return;
-      const data = await response.json().catch(() => null);
-      if (current.signal.aborted || !data || typeof data !== 'object') return;
+      const data = await readJson(response);
+      if (current.signal.aborted || closed || !data || typeof data !== 'object') return;
       voiceOutputTarget = speechOutputState(data);
       const provider = data.provider ?? data.tts?.provider;
       if (provider === 'kokoro' || provider === 'piper') voiceTtsProvider = provider;
@@ -1151,6 +1298,7 @@
   }
 
   async function saveVoiceQuickPref(patch: { outputTarget?: SpeechOutputState; provider?: 'kokoro' | 'piper' }) {
+    if (typeof $safeCanWriteMemory !== 'undefined' && !$safeCanWriteMemory) return;
     if (savingVoicePref) return;
     savingVoicePref = true;
     const previousTarget = voiceOutputTarget;
@@ -1230,25 +1378,31 @@
         apiFetch('/api/profile-path/devices', { signal: current.signal }),
         getRemoteSyncConfig({ signal: current.signal }),
       ]);
-      if (current.signal.aborted) return;
+      if (current.signal.aborted || closed) return;
       if (pathRes.status === 'fulfilled' && pathRes.value.ok) {
-        profileStorage = await pathRes.value.json();
+        const pathData = await readJson(pathRes.value);
+        if (!current.signal.aborted && !closed && pathData) {
+          profileStorage = pathData;
+        }
       }
       if (devRes.status === 'fulfilled' && devRes.value.ok) {
-        const devData = await devRes.value.json();
-        storageDevices = devData.devices || [];
+        const devData = await readJson(devRes.value);
+        if (!current.signal.aborted && !closed && devData) {
+          storageDevices = devData.devices || [];
+        }
       }
-      if (syncRes.status === 'fulfilled') {
+      if (syncRes.status === 'fulfilled' && !current.signal.aborted && !closed) {
         syncConfig = syncRes.value;
       }
     } catch (error) {
-      if (!current.signal.aborted) {
-        storageError = (error as Error).message;
+      if (!current.signal.aborted && !closed) {
+        storageError = error instanceof Error ? error.message : String(error);
       }
     }
   }
 
   async function switchProfileLocation(targetPath: string) {
+    if (typeof $safeCanWriteMemory !== 'undefined' && !$safeCanWriteMemory) return;
     if (switchingStorage) return;
     switchingStorage = true;
     storageError = '';
@@ -1256,8 +1410,9 @@
     try {
       if (targetPath === '__default__') {
         const response = await apiFetch('/api/profile-path', { method: 'DELETE' });
-        const data = await response.json();
-        if (!response.ok || !data.success) throw new Error(data.error || 'Failed to reset to default profile path');
+        const data = await readJson(response);
+        if (closed) return;
+        if (!response.ok || !data?.success) throw new Error(data?.error || `Failed to reset to default profile path (HTTP ${response.status})`);
         storageNotice = 'Switched to default local profile storage.';
       } else {
         const response = await apiFetch('/api/profile-path', {
@@ -1265,20 +1420,22 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path: targetPath, type: 'external' }),
         });
-        const data = await response.json();
-        if (!response.ok || !data.success) throw new Error(data.error || 'Failed to switch profile storage location');
+        const data = await readJson(response);
+        if (closed) return;
+        if (!response.ok || !data?.success) throw new Error(data?.error || `Failed to switch profile storage location (HTTP ${response.status})`);
         storageNotice = `Switched profile storage to ${targetPath}.`;
       }
       statusRefreshTrigger.update(n => n + 1);
       await loadProfileStorage();
     } catch (error) {
-      storageError = (error as Error).message;
+      if (!closed) storageError = error instanceof Error ? error.message : String(error);
     } finally {
-      switchingStorage = false;
+      if (!closed) switchingStorage = false;
     }
   }
 
   async function triggerProfileSync() {
+    if (typeof $safeCanWriteMemory !== 'undefined' && !$safeCanWriteMemory) return;
     if (syncingProfile) return;
     syncAbort?.abort();
     const current = syncAbort = new AbortController();
@@ -1290,11 +1447,11 @@
       const result = await runProfileSyncAgent(
         [],
         (progress: RemoteSyncProgress) => {
-          syncProgressMessage = progress.message;
+          if (!current.signal.aborted && !closed) syncProgressMessage = progress.message;
         },
         { signal: current.signal },
       );
-      if (current.signal.aborted) return;
+      if (current.signal.aborted || closed) return;
       if (!result.success) {
         throw new Error(result.error || 'Profile Sync failed');
       }
@@ -1302,11 +1459,11 @@
       statusRefreshTrigger.update(n => n + 1);
       await loadProfileStorage();
     } catch (error) {
-      if (!current.signal.aborted) {
-        storageError = (error as Error).message;
+      if (!current.signal.aborted && !closed) {
+        storageError = error instanceof Error ? error.message : String(error);
       }
     } finally {
-      if (syncAbort === current) {
+      if (syncAbort === current && !closed) {
         syncingProfile = false;
         syncProgressMessage = '';
       }
@@ -1340,7 +1497,24 @@
     void loadVoicePreferences();
   }
 
-  $: if (mounted && isPageVisible) void fetchServerStatus();
+  let lastOwnerStatusFetch: boolean | undefined;
+  $: if (mounted && isPageVisible) {
+    const ownerNow = Boolean($isOwner);
+    const ownerChanged = lastOwnerStatusFetch !== undefined && lastOwnerStatusFetch !== ownerNow;
+    lastOwnerStatusFetch = ownerNow;
+    if (!ownerNow) {
+      bigBrother = null;
+      eventBus = null;
+      delete statusErrors['Big Brother'];
+      delete statusErrors['Event Bus'];
+      statusErrors = { ...statusErrors };
+    }
+    if (ownerChanged && statusFetchInProgress) {
+      statusRead?.abort();
+      statusFetchInProgress = false;
+    }
+    void fetchServerStatus();
+  }
 
   function handleVisibilityChange() {
     isPageVisible = !document.hidden;
@@ -1378,6 +1552,7 @@
     return () => {
       closed = true;
       mounted = false;
+      statusRead?.abort();
       registryRead?.abort();
       remoteRead?.abort();
       storageRead?.abort();
@@ -1413,27 +1588,44 @@
     const checkRoles = CONFIGURABLE_MODEL_ROLES.filter(
       role => role !== 'embedder' && Boolean(roleAssignments[role])
     );
-    if (checkRoles.length === 0) return 'custom';
+    const isLocalAssignment = (role: string, id: string): boolean => {
+      const m = findAssignedModel(id);
+      if (!m || !isLocalProvider(m.provider)) return false;
+      return role === 'embedder' ? true : !isEmbedderOnlyModel(m);
+    };
+    const isLocalNonEmbedder = (id: string): boolean => isLocalAssignment('persona', id);
+
+    const allAssignmentPairs: Array<[string, string]> = [];
+    const collectAssignments = (mapping: Record<string, string | null | undefined> | undefined) => {
+      if (!mapping) return;
+      for (const [role, id] of Object.entries(mapping)) {
+        if (role === 'description' || typeof id !== 'string' || !id) continue;
+        allAssignmentPairs.push([role, id]);
+      }
+    };
+    collectAssignments(defaultRoleAssignments);
+    collectAssignments(roleAssignments);
+    for (const modeOption of MODEL_CONFIGURATION_MODES) {
+      collectAssignments(cognitiveModeMappings[modeOption.id]);
+    }
+
+    if (checkRoles.length === 0 && allAssignmentPairs.length === 0) return 'custom';
     const assigned = checkRoles.map(role => roleAssignments[role]);
-    if (assigned.every(id => id === 'big-brother.codex' || (id === 'big-brother.configured' && backendAvailability.bigBrother.provider === 'codex'))) {
+    if (assigned.length > 0 && assigned.every(id => id === 'big-brother.codex' || (id === 'big-brother.configured' && backendAvailability.bigBrother.provider === 'codex'))) {
       return 'bb-codex';
     }
-    if (assigned.every(id => id === 'big-brother.gemini' || (id === 'big-brother.configured' && backendAvailability.bigBrother.provider === 'gemini'))) {
+    if (assigned.length > 0 && assigned.every(id => id === 'big-brother.gemini' || (id === 'big-brother.configured' && backendAvailability.bigBrother.provider === 'gemini'))) {
       return 'bb-gemini';
     }
-    if (assigned.every(id => id.startsWith('gemini.'))) {
-      return 'gemini-api';
-    }
-    const isLocalModel = (id: string) => {
-      const m = findAssignedModel(id);
-      return m
-        ? (!isEmbedderOnlyModel(m) && (m.provider === 'llama-cpp' || m.provider === 'ollama' || m.provider === 'local'))
-        : !id.startsWith('big-brother.') && !id.startsWith('remote-server:') && !id.startsWith('gemini.');
-    };
-    if (assigned.every(isLocalModel) && !backendAvailability.bigBrother.enabled) {
+    if (
+      allAssignmentPairs.length > 0
+      && allAssignmentPairs.every(([role, id]) => isLocalAssignment(role, id))
+      && !backendAvailability.bigBrother.enabled
+      && llmBackend?.activeBackend !== 'remote'
+    ) {
       return 'local';
     }
-    if (roleAssignments.orchestrator && isLocalModel(roleAssignments.orchestrator) && assigned.some(id => !isLocalModel(id))) {
+    if (roleAssignments.orchestrator && isLocalNonEmbedder(roleAssignments.orchestrator) && assigned.some(id => !isLocalNonEmbedder(id))) {
       return 'hybrid';
     }
     return 'custom';
@@ -1488,21 +1680,24 @@
         <div class="border rounded-lg p-3 bg-white dark:bg-gray-800 border-black/10 dark:border-white/10">
           <div class="flex items-center justify-between mb-2">
             <span class="text-xs font-semibold text-gray-700 dark:text-gray-300">Default Backend</span>
-            <button class="text-[0.6875rem] text-violet-600 dark:text-violet-400 underline bg-transparent border-0 p-0 cursor-pointer" on:click={openBackendSettings}>
-              Configure backend
-            </button>
+            {#if $isOwner}
+              <button class="text-[0.6875rem] text-violet-600 dark:text-violet-400 underline bg-transparent border-0 p-0 cursor-pointer" on:click={openBackendSettings}>
+                Configure backend
+              </button>
+            {/if}
           </div>
-          <div class="grid grid-cols-3 gap-1 p-1 rounded-lg bg-black/5 dark:bg-white/5 mb-2.5" role="group" aria-label="Default LLM Backend">
+          <div class="grid grid-cols-4 gap-1 p-1 rounded-lg bg-black/5 dark:bg-white/5 mb-2.5" role="group" aria-label="Default LLM Backend">
             {#each [
               { id: 'llama-cpp', label: 'llama.cpp' },
+              { id: 'ollama', label: 'Ollama' },
               { id: 'remote', label: 'Remote' },
               { id: 'auto', label: 'Auto' },
             ] as option (option.id)}
               <button
                 type="button"
-                class="py-1 px-1.5 rounded text-[0.68rem] font-semibold transition-all cursor-pointer border-0 {llmBackend.activeBackend === option.id ? 'bg-violet-600 text-white shadow-sm' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
+                class="py-1 px-1 rounded text-[0.65rem] font-semibold transition-all cursor-pointer border-0 truncate {llmBackend.activeBackend === option.id ? 'bg-violet-600 text-white shadow-sm' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
                 disabled={actionInProgress !== null || !$isOwner}
-                on:click={() => switchDefaultBackend(option.id as 'llama-cpp' | 'remote' | 'auto')}
+                on:click={() => switchDefaultBackend(option.id as 'llama-cpp' | 'ollama' | 'remote' | 'auto')}
               >
                 {option.label}
               </button>
@@ -1520,6 +1715,21 @@
               <div class="text-xs font-mono mt-1 text-gray-800 dark:text-gray-200">{llmBackend.llamaCpp.model || 'No default model'}</div>
               <div class="text-[0.6875rem] text-gray-500 mt-0.5">{llmBackend.llamaCpp.endpoint}</div>
               {#if llmBackend.llamaCpp.error}<p class="text-xs text-red-500 mt-1 mb-0">{llmBackend.llamaCpp.error}</p>{/if}
+            </div>
+          {/if}
+
+          {#if llmBackend.ollama.installed || llmBackend.activeBackend === 'ollama'}
+            <div class="rounded-md p-2 mb-2 bg-black/[0.02] dark:bg-white/[0.03] border {llmBackend.activeBackend === 'ollama' ? 'border-emerald-500/50' : 'border-gray-200 dark:border-gray-700'}">
+              <div class="flex items-center justify-between text-xs">
+                <strong>Ollama</strong>
+                <span class={llmBackend.ollama.running ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-gray-500'}>
+                  {llmBackend.ollama.running ? 'Running' : llmBackend.ollama.installed ? 'Stopped' : 'Not installed'}
+                </span>
+              </div>
+              {#if llmBackend.ollama.model}
+                <div class="text-xs font-mono mt-1 text-gray-800 dark:text-gray-200">{llmBackend.ollama.model}</div>
+              {/if}
+              <div class="text-[0.6875rem] text-gray-500 mt-0.5">{llmBackend.ollama.endpoint}</div>
             </div>
           {/if}
 
@@ -1698,7 +1908,7 @@
         {/if}
         <div class="flex gap-2">
           {#if bigBrother?.sessionOpen}
-            <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-red-500 text-white hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlBigBrother('stop')} disabled={actionInProgress !== null}>
+            <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-red-500 text-white hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlBigBrother('stop')} disabled={actionInProgress !== null || !$isOwner}>
               {actionInProgress === 'bigbrother-stop' ? '...' : 'Stop'}
             </button>
           {:else if bigBrother}
@@ -1727,7 +1937,7 @@
             <button
               type="button"
               class="py-1 px-1 rounded text-[0.65rem] font-semibold transition-all cursor-pointer border-0 truncate {activePreset === 'local' ? 'bg-violet-600 text-white shadow-sm' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
-              disabled={loadingModelRegistry || Boolean(savingModelRole)}
+              disabled={loadingModelRegistry || Boolean(savingModelRole) || !$isOwner}
               on:click={() => applyModelPreset('local')}
               title="Run all roles on local llama.cpp (0.8B LoRA specialists + 9B local base)"
             >
@@ -1736,7 +1946,7 @@
             <button
               type="button"
               class="py-1 px-1 rounded text-[0.65rem] font-semibold transition-all cursor-pointer border-0 truncate {activePreset === 'hybrid' ? 'bg-violet-600 text-white shadow-sm' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
-              disabled={loadingModelRegistry || Boolean(savingModelRole)}
+              disabled={loadingModelRegistry || Boolean(savingModelRole) || !$isOwner}
               on:click={() => applyModelPreset('hybrid')}
               title="Hybrid: Fast 0.8B local LoRAs for Intent/Task + warm BB-Gemini ACP (paid Google subscription) for Persona & Vision"
             >
@@ -1745,7 +1955,7 @@
             <button
               type="button"
               class="py-1 px-1 rounded text-[0.65rem] font-semibold transition-all cursor-pointer border-0 truncate {activePreset === 'bb-codex' ? 'bg-violet-600 text-white shadow-sm' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
-              disabled={loadingModelRegistry || Boolean(savingModelRole)}
+              disabled={loadingModelRegistry || Boolean(savingModelRole) || !$isOwner}
               on:click={() => applyModelPreset('bb-codex')}
               title="Route roles to Big Brother Codex (gpt-6.1-sol)"
             >
@@ -1754,7 +1964,7 @@
             <button
               type="button"
               class="py-1 px-1 rounded text-[0.65rem] font-semibold transition-all cursor-pointer border-0 truncate {activePreset === 'bb-gemini' ? 'bg-violet-600 text-white shadow-sm' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
-              disabled={loadingModelRegistry || Boolean(savingModelRole)}
+              disabled={loadingModelRegistry || Boolean(savingModelRole) || !$isOwner}
               on:click={() => applyModelPreset('bb-gemini')}
               title="Route all roles to warm BB-Gemini ACP server on your paid Google subscription (gemini-4-hydrogen-low)"
             >
@@ -1821,11 +2031,11 @@
                     </div>
                     <div class="flex min-w-0 items-center gap-2">
                       <select
-                        class="text-gray-900 dark:text-gray-100 font-mono text-[0.7rem] font-medium bg-transparent border border-gray-200 dark:border-gray-700 rounded-md px-2 py-1 cursor-pointer flex-1 min-w-0"
+                        class="text-gray-900 dark:text-gray-100 font-mono text-[0.7rem] font-medium bg-transparent border border-gray-200 dark:border-gray-700 rounded-md px-2 py-1 cursor-pointer flex-1 min-w-0 disabled:opacity-50 disabled:cursor-not-allowed"
                         aria-label={`Model for ${presentation.label}`}
                         title={modelRoleTooltip(role, info)}
                         value={choice?.key || ''}
-                        disabled={loadingModelRegistry || Boolean(savingModelRole)}
+                        disabled={loadingModelRegistry || Boolean(savingModelRole) || !$safeCanWriteMemory}
                         on:change={async event => {
                           const input = event.currentTarget;
                           await selectBaseModel(role, input.value);
@@ -1845,7 +2055,7 @@
                           type="checkbox"
                           aria-label={`Use LoRA for ${presentation.label}`}
                           checked={useLora}
-                          disabled={!choice?.adapters.length || loadingModelRegistry || Boolean(savingModelRole)}
+                          disabled={!choice?.adapters.length || loadingModelRegistry || Boolean(savingModelRole) || !$safeCanWriteMemory}
                           on:change={async event => {
                             const input = event.currentTarget;
                             if (choice) await toggleRoleLora(role, input.checked, choice);
@@ -1858,10 +2068,10 @@
                     </div>
                     {#if useLora && choice}
                       <select
-                        class="text-gray-900 dark:text-gray-100 font-mono text-[0.7rem] font-medium bg-transparent border border-gray-200 dark:border-gray-700 rounded-md px-2 py-1 cursor-pointer w-full"
+                        class="text-gray-900 dark:text-gray-100 font-mono text-[0.7rem] font-medium bg-transparent border border-gray-200 dark:border-gray-700 rounded-md px-2 py-1 cursor-pointer w-full disabled:opacity-50 disabled:cursor-not-allowed"
                         aria-label={`LoRA for ${presentation.label}`}
                         value={adapter?.id || ''}
-                        disabled={loadingModelRegistry || Boolean(savingModelRole)}
+                        disabled={loadingModelRegistry || Boolean(savingModelRole) || !$safeCanWriteMemory}
                         on:change={async event => {
                           const input = event.currentTarget;
                           await assignModelToRole(role, input.value);
@@ -1885,7 +2095,11 @@
           {/each}
 
           <div class="flex items-center justify-between pt-1 border-t border-black/5 dark:border-white/10 text-[0.6875rem] text-gray-400">
-            <a href={graphEditorHref()} target="_blank" rel="noopener noreferrer" class="underline">Inspect workflow roles</a>
+            {#if $isOwner}
+              <a href={graphEditorHref()} target="_blank" rel="noopener noreferrer" class="underline">Inspect workflow roles</a>
+            {:else}
+              <span></span>
+            {/if}
             <button type="button" class="underline bg-transparent border-0 p-0 cursor-pointer text-gray-400" on:click={() => loadModelRegistry()} disabled={loadingModelRegistry}>Refresh</button>
           </div>
           {#each workflowModels as workflow (workflow.key)}
@@ -1923,8 +2137,8 @@
                 ] as dest (dest.id)}
                   <button
                     type="button"
-                    class="px-2 py-0.5 rounded text-[0.65rem] font-semibold border-0 cursor-pointer {voiceOutputTarget === dest.id ? 'bg-violet-600 text-white' : 'bg-transparent text-gray-600 dark:text-gray-300'}"
-                    disabled={savingVoicePref}
+                    class="px-2 py-0.5 rounded text-[0.65rem] font-semibold border-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed {voiceOutputTarget === dest.id ? 'bg-violet-600 text-white' : 'bg-transparent text-gray-600 dark:text-gray-300'}"
+                    disabled={savingVoicePref || !$safeCanWriteMemory}
                     on:click={() => saveVoiceQuickPref({ outputTarget: dest.id as SpeechOutputState })}
                   >
                     {dest.label}
@@ -1941,8 +2155,8 @@
                 ] as eng (eng.id)}
                   <button
                     type="button"
-                    class="px-2 py-0.5 rounded text-[0.65rem] font-semibold border-0 cursor-pointer {voiceTtsProvider === eng.id ? 'bg-violet-600 text-white' : 'bg-transparent text-gray-600 dark:text-gray-300'}"
-                    disabled={savingVoicePref}
+                    class="px-2 py-0.5 rounded text-[0.65rem] font-semibold border-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed {voiceTtsProvider === eng.id ? 'bg-violet-600 text-white' : 'bg-transparent text-gray-600 dark:text-gray-300'}"
+                    disabled={savingVoicePref || !$safeCanWriteMemory}
                     on:click={() => saveVoiceQuickPref({ provider: eng.id as 'kokoro' | 'piper' })}
                   >
                     {eng.label}
@@ -2001,8 +2215,9 @@
             <div class="flex gap-1.5 mt-2">
               <input
                 type="text"
-                class="flex-1 min-w-0 rounded border border-gray-300 dark:border-gray-700 bg-transparent px-2 py-1 text-[0.6875rem] font-mono text-gray-800 dark:text-gray-200"
+                class="flex-1 min-w-0 rounded border border-gray-300 dark:border-gray-700 bg-transparent px-2 py-1 text-[0.6875rem] font-mono text-gray-800 dark:text-gray-200 disabled:opacity-50 disabled:cursor-not-allowed"
                 placeholder="Default remote host URL (or http://dndiy:port)"
+                disabled={voiceActions[`${server.name}-target`] || !$isOwner}
                 value={voiceRemoteUrlInputs[server.name] ?? server.details?.remoteUrl ?? ''}
                 on:input={event => {
                   voiceRemoteUrlInputs = { ...voiceRemoteUrlInputs, [server.name]: event.currentTarget.value };
@@ -2089,9 +2304,9 @@
               <label class="flex items-center justify-between gap-2 text-[0.6875rem] text-gray-500 dark:text-gray-400">
                 <span class="shrink-0">Switch Location:</span>
                 <select
-                  class="min-w-0 flex-1 rounded border border-gray-300 dark:border-white/15 bg-white dark:bg-gray-900 px-1.5 py-0.5 text-[0.6875rem] font-medium text-gray-800 dark:text-gray-100"
+                  class="min-w-0 flex-1 rounded border border-gray-300 dark:border-white/15 bg-white dark:bg-gray-900 px-1.5 py-0.5 text-[0.6875rem] font-medium text-gray-800 dark:text-gray-100 disabled:opacity-50 disabled:cursor-not-allowed"
                   value={profileStorage.usingCustomPath ? profileStorage.currentPath : '__default__'}
-                  disabled={switchingStorage}
+                  disabled={switchingStorage || !$safeCanWriteMemory}
                   on:change={event => switchProfileLocation(event.currentTarget.value)}
                 >
                   <option value="__default__">Local Default ({profileStorage.defaultPath})</option>
@@ -2110,8 +2325,8 @@
                 {#if syncConfig.configured}
                   <button
                     type="button"
-                    class="px-2 py-0.5 rounded bg-cyan-600 hover:bg-cyan-700 text-white text-[0.68rem] font-semibold border-0 cursor-pointer disabled:opacity-50"
-                    disabled={syncingProfile}
+                    class="px-2 py-0.5 rounded bg-cyan-600 hover:bg-cyan-700 text-white text-[0.68rem] font-semibold border-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    disabled={syncingProfile || !$safeCanWriteMemory}
                     on:click={triggerProfileSync}
                   >
                     {syncingProfile ? '↻ Syncing…' : '↻ Sync Now'}
@@ -2167,14 +2382,14 @@
         </div>
         <div class="flex gap-2">
           {#if eventBus?.running}
-            <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-red-500 text-white hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlEventBus('stop')} disabled={actionInProgress !== null}>
+            <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-red-500 text-white hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlEventBus('stop')} disabled={actionInProgress !== null || !$isOwner}>
               {actionInProgress === 'eventbus-stop' ? '...' : 'Stop'}
             </button>
-            <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlEventBus('restart')} disabled={actionInProgress !== null}>
+            <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlEventBus('restart')} disabled={actionInProgress !== null || !$isOwner}>
               {actionInProgress === 'eventbus-restart' ? '...' : 'Restart'}
             </button>
           {:else}
-            <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-emerald-500 text-white hover:bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlEventBus('start')} disabled={actionInProgress !== null}>
+            <button class="flex-1 py-1.5 px-3 border-none rounded-md text-xs font-semibold cursor-pointer transition-all bg-emerald-500 text-white hover:bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => controlEventBus('start')} disabled={actionInProgress !== null || !$isOwner}>
               {actionInProgress === 'eventbus-start' ? '...' : 'Start'}
             </button>
           {/if}

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { coordinatorSnapshot, coordinatorConnection, coordinatorError, useWorkCoordinator } from '../lib/stores/work-coordinator';
-  import { apiFetch } from '../lib/client/api-config';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
   import { AUTONOMY_MODES, type AutonomyMode } from '../lib/client/active-operator-modes';
   import { isOwner } from '../stores/security-policy';
 
@@ -15,6 +15,7 @@
   $: streamError = $coordinatorSnapshot?.activeOperatorError || $coordinatorError;
   let intervalDraft: { value: number | undefined; savedFrom?: number } | null = null;
   let saving = false;
+  let stopping = false;
   let error = '';
 
   const modes = AUTONOMY_MODES;
@@ -22,6 +23,7 @@
   onMount(useWorkCoordinator);
 
   async function saveAssessmentInterval() {
+    if (saving) return;
     const submitted = { value: semiAssessmentMinutes, savedFrom: interval };
     saving = true;
     error = '';
@@ -31,8 +33,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ semiAssessmentMinutes: submitted.value }),
       });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || 'Failed to save assessment interval');
+      const result = await readJsonSafe<{ error?: string }>(response);
+      if (!response.ok) throw new Error(result?.error || `Failed to save assessment interval (${response.status})`);
       intervalDraft = submitted;
     } catch (caught) {
       error = (caught as Error).message;
@@ -42,6 +44,7 @@
   }
 
   async function setMode(mode: AutonomyMode) {
+    if (saving) return;
     saving = true;
     error = '';
     try {
@@ -50,8 +53,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'set-mode', mode }),
       });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || 'Failed to change autonomy mode');
+      const result = await readJsonSafe<{ error?: string }>(response);
+      if (!response.ok) throw new Error(result?.error || `Failed to change autonomy mode (${response.status})`);
     } catch (caught) {
       error = (caught as Error).message;
     } finally {
@@ -60,8 +63,10 @@
   }
 
   async function emergencyStop() {
+    if (stopping) return;
     if (!confirm('Cancel active autonomous work and return to reactive mode?')) return;
-    saving = true;
+    if (stopping) return;
+    stopping = true;
     error = '';
     try {
       const response = await apiFetch('/api/active-operator/control', {
@@ -69,12 +74,12 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'emergency-stop' }),
       });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || 'Emergency stop failed');
+      const result = await readJsonSafe<{ error?: string }>(response);
+      if (!response.ok) throw new Error(result?.error || `Emergency stop failed (${response.status})`);
     } catch (caught) {
       error = (caught as Error).message;
     } finally {
-      saving = false;
+      stopping = false;
     }
   }
 </script>
@@ -120,8 +125,8 @@
     <p class="mt-2 text-xs text-gray-500">Default: 5 minutes between assessments. Conversation does not restart the interval. Selected tasks run independently. Full Auto does not use this interval.</p>
   </form>
 
-  {#if autonomyMode === 'full'}
-    <button class="danger-button mt-4" disabled={saving} on:click={emergencyStop}>Emergency stop autonomy</button>
+  {#if autonomyMode === 'semi' || autonomyMode === 'full'}
+    <button class="danger-button mt-4" disabled={stopping} on:click={emergencyStop}>{stopping ? 'Stopping autonomy…' : 'Emergency stop autonomy'}</button>
   {/if}
 </div>
 {/if}

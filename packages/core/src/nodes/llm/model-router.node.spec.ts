@@ -105,3 +105,25 @@ test('Model Router forwards native tool-calling inputs and exposes thinking, too
     nextCallResult = previous;
   }
 });
+
+test('Model Router forwards toolAccess read-only and honors already-aborted signals', async () => {
+  const before = calls.length;
+  await ModelRouterNode.execute(
+    { messages: [{ role: 'user', content: 'Review changes' }], toolAccess: 'read-only' },
+    { username: 'fixture', cognitiveMode: 'dual' },
+    { role: 'coder' },
+  );
+  assert.equal(calls.length, before + 1);
+  assert.equal(calls.at(-1)?.options?.toolAccess, 'read-only');
+
+  const aborted = new AbortController();
+  aborted.abort(new DOMException('Cancelled model router', 'AbortError'));
+  await assert.rejects(
+    ModelRouterNode.execute(
+      { messages: [{ role: 'user', content: 'Skip me' }], precomputedResponse: 'cached' },
+      { username: 'fixture', abortSignal: aborted.signal },
+      {},
+    ),
+    /Cancelled model router|AbortError/,
+  );
+});

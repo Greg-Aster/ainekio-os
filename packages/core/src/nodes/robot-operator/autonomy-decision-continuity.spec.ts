@@ -23,7 +23,22 @@ const storage = await import('../../durable-execution/storage.js')
 mock.module('../../durable-execution/storage.js', { namedExports: { ...storage,
   openExecutionStore: () => new ExecutionStore(filename) } })
 const { robotAutonomyTaskCatalogNode } = await import('./task-catalog.node.js')
-const { robotAutonomyActivityHistoryNode, readRobotAutonomyActivity } = await import('./autonomy-activity-history.node.js')
+const { readRobotAutonomyActivity } = await import('./autonomy-activity-history.node.js')
+
+async function readActivityHistory(username: string, limit: number): Promise<{ history: any[]; count: number }> {
+  const store = new ExecutionStore(filename)
+  try {
+    const history = await readRobotAutonomyActivity(
+      store,
+      username,
+      [...manager.getAllTasks(), ...manager.getHistory()],
+      limit,
+    )
+    return { history, count: history.length }
+  } finally {
+    store.close()
+  }
+}
 
 const parentDefinition = { graphId: 'Editable Active Operator', graphHash: 'parent', runtimeVersion: 'fixture',
   checkpointSchemaVersion: 1, nodeVersions: { active_operator_dispatch: 'fixture', robot_autonomy_controller_parser: 'fixture' } }
@@ -131,11 +146,9 @@ test('Agency status retains activity when the assessment graph reads history in 
   const inferenceCatalog = await robotAutonomyTaskCatalogNode.execute({}, { username: 'fixture' }, catalog.data.properties)
   assert.deepEqual(inferenceCatalog.activationState.operations[0].recordedActivity, [])
 
-  const { handleGetActiveOperatorStatus } = await import('../../api/handlers/active-operator.js')
-  const response = await handleGetActiveOperatorStatus({ path: '/api/active-operator/status', method: 'GET',
-    user: { isAuthenticated: true, userId: 'fixture', username: 'fixture', role: 'owner' } })
-  assert.equal(response.status, 200, response.error)
-  const records = response.data.operations[0].recordedActivity
+  const { readActiveOperatorStatus } = await import('../../api/handlers/active-operator.js')
+  const status = await readActiveOperatorStatus('fixture', true)
+  const records = (status.operations as any[])[0].recordedActivity
   const retained = records.find((item: any) => item.taskId === activity.workId)
   assert.ok(retained, 'Agency shows the real activity after its queue admission has been evicted')
   assert.equal(retained.result.executions[0].executionId, activity.childId)
@@ -237,7 +250,7 @@ async function admitAssessment(username = 'fixture', observer: unknown = {
 test('current assessments and selected child outcomes remain separately attributed after reopening', async () => {
   const activity = await admitActivity('completed', 'Inspect the selected target')
   evictWork()
-  const result = await robotAutonomyActivityHistoryNode.execute({}, { username: 'fixture' }, { limit: 10 })
+  const result = await readActivityHistory('fixture', 10)
   assert.equal(result.count, 2)
   const assessment = result.history.find((item: any) => item.result.assessment)
   assert.deepEqual(assessment.executionIds, [activity.parentId])
@@ -318,7 +331,7 @@ test('durable selection excludes other profiles and non-autonomy provenance befo
   await admitAssessment('fixture', null)
   await admitAssessment('fixture', { requestedBy: 'diagnostic-copy', triggerSource: 'autonomy' })
   for (let repeat = 0; repeat < 2; repeat++) {
-    const result = await robotAutonomyActivityHistoryNode.execute({}, { username: 'fixture' }, { limit: 1 })
+    const result = await readActivityHistory('fixture', 1)
     assert.equal(result.count, 1)
     assert.deepEqual(result.history[0].executionIds, [own.record.executionId])
     assert.deepEqual(result.history[0].result.assessment, own.assessment)
@@ -336,7 +349,7 @@ test('recent selection decodes selected assessments rather than all older checkp
     checkpoints++; return getTuple.apply(this, args)
   })
   try {
-    const result = await robotAutonomyActivityHistoryNode.execute({}, { username: 'fixture' }, { limit: 10 })
+    const result = await readActivityHistory('fixture', 10)
     assert.deepEqual(new Set(result.history.map((item: any) => item.executionIds[0])), new Set(expected.slice(-10).map(item => item.record.executionId)))
     for (const item of result.history) assert.deepEqual(item.result.assessment, expected.find(row => row.record.executionId === item.executionIds[0])!.assessment)
     assert.equal(checkpoints, 10, 'Unselected old checkpoint channels must not be loaded')

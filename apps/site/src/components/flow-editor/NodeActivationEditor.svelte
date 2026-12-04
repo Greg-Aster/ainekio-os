@@ -64,8 +64,8 @@
   }
 
   function conditionOperator(condition: GraphOutputCondition): 'equals' | 'notEquals' | 'truthy' {
-    if ('equals' in condition) return 'equals'
-    if ('notEquals' in condition) return 'notEquals'
+    if (Object.hasOwn(condition, 'equals')) return 'equals'
+    if (Object.hasOwn(condition, 'notEquals')) return 'notEquals'
     return 'truthy'
   }
 

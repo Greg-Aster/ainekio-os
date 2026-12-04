@@ -6,41 +6,72 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
 import { queryAuditLog, type AuditEntry } from '../../audit.js';
+import {
+  mapTrainingHandlerError,
+  requireOwnerTrainingAccess,
+  trainingFailure,
+  trainingSuccess,
+} from './training-access.js';
+
+export const TRAINING_AUDIT_EVENT_PATTERN = /^(?:full_cycle_|adapter_|curator_|builder_|training_)|^(?:dataset_prepared|samples_collected)$/;
+
+export function readTrainingAuditLogsForUser(
+  username: string,
+  limit: number,
+  signal?: AbortSignal,
+): AuditEntry[] {
+  const logs: AuditEntry[] = [];
+  const today = new Date().toISOString().slice(0, 10);
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  for (const date of [today, yesterday]) {
+    if (logs.length >= limit) break;
+    logs.push(
+      ...queryAuditLog({
+        date,
+        limit: limit - logs.length,
+        signal,
+        match: entry =>
+          (entry.details?.username === username || entry.actor === username)
+          && TRAINING_AUDIT_EVENT_PATTERN.test(entry.event || ''),
+      }).entries,
+    );
+  }
+  logs.reverse();
+  return logs;
+}
+
+function parseMaxLines(raw: string | undefined): number | null {
+  if (raw === undefined) return 100;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 5000) return null;
+  return parsed;
+}
 
 /**
  * GET /api/training/logs - Get recent training audit logs
  */
 export async function handleGetTrainingLogs(req: UnifiedRequest): Promise<UnifiedResponse> {
-  if (!req.user.isAuthenticated) return { status: 401, error: 'Authentication required' };
+  const denied = requireOwnerTrainingAccess(req);
+  if (denied) return denied;
+
+  const maxLines = parseMaxLines(req.query?.maxLines);
+  if (maxLines === null) {
+    return trainingFailure('maxLines must be from 1 to 5000', 400);
+  }
+
   try {
-    const { query } = req;
-    const maxLines = Number(query?.maxLines ?? 100);
-    if (!Number.isInteger(maxLines) || maxLines < 1 || maxLines > 5000) return { status: 400, error: 'maxLines must be from 1 to 5000' };
-
-    const logs: AuditEntry[] = [];
-    const today = new Date().toISOString().slice(0, 10);
-    const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-    for (const date of [today, yesterday]) {
-      if (logs.length === maxLines) break;
-      logs.push(...queryAuditLog({ date, limit: maxLines - logs.length, signal: req.signal, match: entry =>
-        (entry.details?.username === req.user.username || entry.actor === req.user.username)
-        && /^(full_cycle_|adapter_|curator_|builder_|training_)|^(dataset_prepared|samples_collected)$/.test(entry.event || '')
-      }).entries);
-    }
-    logs.reverse();
-
-    return successResponse({
+    const logs = readTrainingAuditLogsForUser(req.user.username.trim(), maxLines, req.signal);
+    return trainingSuccess({
       success: true,
       logs,
       count: logs.length,
     });
   } catch (error) {
-    console.error('[training-logs] GET failed:', error);
-    return {
-      status: 500,
-      error: (error as Error)?.message || 'Failed to load training logs',
-    };
+    return mapTrainingHandlerError(error, 'Failed to load training logs', {
+      logPrefix: '[training-logs]',
+    });
   }
 }

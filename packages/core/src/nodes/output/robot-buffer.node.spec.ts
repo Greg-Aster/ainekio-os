@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { setAuditEnabled } from '../../audit.js'
 import { loadBufferForUser } from '../../conversation-buffer.js'
 import { registerProfileStorageConfigGetter, systemPaths } from '../../path-builder.js'
-import { createRobotBufferMessage, RobotBufferNode } from './robot-buffer.node.js'
+import { createRobotBufferMessage, isInnerMonologueSpeechAction, RobotBufferNode } from './robot-buffer.node.js'
 
 setAuditEnabled(false)
 
@@ -88,8 +88,53 @@ test('RobotBufferNode rejects anonymous, propagates identity/timestamp, and retu
   assert.equal(outbound.entries[0].meta.idempotencyKey, 'robot-ctx-key')
   assert.equal(outbound.entries[0].timestamp, Date.parse(outboundTimestamp))
 
+  const innerSpeech = await RobotBufferNode.execute(
+    {
+      bridgeRecord: {
+        direction: 'inbound',
+        status: 'completed',
+        message: 'speech_played',
+        actionId: 'speak-inner-1',
+        action: {
+          id: 'speak-inner-1',
+          type: 'speak',
+          metadata: { owner: 'tts-out', speechMode: 'inner', speechText: 'Private thought monitor' },
+        },
+        feedback: { id: 'fb-inner-1', timestamp: '2026-10-21T02:00:00.000Z', type: 'completed' },
+      },
+    },
+    { username },
+    {},
+  )
+  assert.equal(isInnerMonologueSpeechAction({ type: 'speak', metadata: { speechMode: 'inner' } }), true)
+  assert.equal(isInnerMonologueSpeechAction({ type: 'speak', metadata: { speechMode: 'conversation' } }), false)
+  assert.equal(innerSpeech.persisted, false)
+  assert.equal(innerSpeech.skipped, true)
+  assert.deepEqual(innerSpeech.entries, [])
+
+  const outwardSpeech = await RobotBufferNode.execute(
+    {
+      bridgeRecord: {
+        direction: 'inbound',
+        status: 'completed',
+        message: 'speech_played',
+        actionId: 'speak-conv-1',
+        action: {
+          id: 'speak-conv-1',
+          type: 'speak',
+          metadata: { owner: 'tts-out', speechMode: 'conversation' },
+        },
+        feedback: { id: 'fb-conv-1', timestamp: '2026-10-21T02:01:00.000Z', type: 'completed' },
+      },
+    },
+    { username },
+    {},
+  )
+  assert.equal(outwardSpeech.persisted, true)
+
   const persisted = loadBufferForUser(username, 'robot').messages
-  assert.equal(persisted.length, 2)
+  assert.equal(persisted.length, 3)
   assert.equal(persisted[0].meta.idempotencyKey, 'environment-feedback:fb-123')
   assert.equal(persisted[1].meta.idempotencyKey, 'robot-ctx-key')
+  assert.equal(persisted[2].meta.idempotencyKey, 'environment-feedback:fb-conv-1')
 })

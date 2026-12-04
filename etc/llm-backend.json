@@ -3,7 +3,7 @@
   "llamaCpp": {
     "endpoint": "http://127.0.0.1:8080",
     "model": "qwen3.5:9b",
-    "contextWindow": 262144,
+    "contextWindow": 16384,
     "maxTokens": -1,
     "temperature": 0.7,
     "topP": 0.9,
@@ -33,7 +33,7 @@
   "description": "LLM backend configuration - controls which local inference engine is used",
   "remote": {
     "provider": "runpod",
-    "serverUrl": "",
+    "serverUrl": "https://mh.dndiy.org",
     "model": ""
   }
 }

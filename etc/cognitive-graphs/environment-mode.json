@@ -81,7 +81,7 @@
           "role": "orchestrator",
           "outputContract": "slim_triage",
           "temperature": 0,
-          "maxTokens": 128,
+          "maxTokens": -1,
           "enableThinking": false
         },
         "activation": {
@@ -157,7 +157,7 @@
           "format": "json",
           "enableThinking": false,
           "temperature": 0,
-          "maxTokens": 512,
+          "maxTokens": -1,
           "repeatPenalty": 1.05,
           "cachePrompt": true
         },
@@ -296,12 +296,9 @@
           "defaultMode": "inner"
         },
         "activation": {
-          "when": [
-            {
-              "nodeId": "tool-dispatch",
-              "output": "hasInnerThoughts",
-              "truthy": true
-            }
+          "mode": "required-inputs",
+          "requiredInputs": [
+            "innerDialogue"
           ]
         },
         "comment": "Dev thinking-aloud TTS output. Disconnect or remove in the graph editor to silence internal thoughts without affecting Inner Dialogue Buffer or Conversation TTS Output."
@@ -360,7 +357,7 @@
       "type": "utilityNode",
       "position": {
         "x": 2560,
-        "y": 200
+        "y": 180
       },
       "width": 280,
       "data": {
@@ -382,11 +379,38 @@
       }
     },
     {
+      "id": "image-out",
+      "type": "outputNode",
+      "position": {
+        "x": 2560,
+        "y": 380
+      },
+      "width": 280,
+      "data": {
+        "label": "Conversation Image Output",
+        "nodeType": "image_output",
+        "properties": {
+          "showDetections": true,
+          "showDepth": true
+        },
+        "activation": {
+          "when": [
+            {
+              "nodeId": "tool-wait",
+              "output": "hasVisualObservation",
+              "truthy": true
+            }
+          ]
+        },
+        "comment": "Attaches retained camera observation thumbnails and exact-frame overlays to Conversation chat; remove this node to disable chat images."
+      }
+    },
+    {
       "id": "robot-status-out",
       "type": "outputNode",
       "position": {
         "x": 2560,
-        "y": 460
+        "y": 580
       },
       "width": 280,
       "data": {
@@ -529,6 +553,21 @@
       }
     },
     {
+      "id": "e-turn-memories-init",
+      "source": "turn-input",
+      "sourceHandle": "memories",
+      "target": "loop-context-init",
+      "targetHandle": "memories",
+      "type": "default",
+      "data": {
+        "type": "array",
+        "when": {
+          "output": "isHuman",
+          "equals": false
+        }
+      }
+    },
+    {
       "id": "e-triage-route-init",
       "source": "fast-triage",
       "sourceHandle": "route",
@@ -548,6 +587,28 @@
       "type": "default",
       "data": {
         "type": "object"
+      }
+    },
+    {
+      "id": "e-robot-vbat-init",
+      "source": "robot-state",
+      "sourceHandle": "batteryVoltage",
+      "target": "loop-context-init",
+      "targetHandle": "batteryVoltage",
+      "type": "default",
+      "data": {
+        "type": "number"
+      }
+    },
+    {
+      "id": "e-robot-bodystate-init",
+      "source": "robot-state",
+      "sourceHandle": "bodyState",
+      "target": "loop-context-init",
+      "targetHandle": "bodyState",
+      "type": "default",
+      "data": {
+        "type": "string"
       }
     },
     {
@@ -882,7 +943,11 @@
       "targetHandle": "innerDialogue",
       "type": "default",
       "data": {
-        "type": "string"
+        "type": "string",
+        "when": {
+          "output": "passthrough",
+          "notEquals": ""
+        }
       }
     },
     {
@@ -1020,6 +1085,18 @@
       "sourceHandle": "deliveryContext",
       "target": "deliver-reply",
       "targetHandle": "context",
+      "type": "default",
+      "data": {
+        "type": "object",
+        "perIteration": true
+      }
+    },
+    {
+      "id": "e-wait-visual-image-out",
+      "source": "tool-wait",
+      "sourceHandle": "visualObservation",
+      "target": "image-out",
+      "targetHandle": "visualObservation",
       "type": "default",
       "data": {
         "type": "object",

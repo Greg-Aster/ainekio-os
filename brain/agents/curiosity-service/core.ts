@@ -9,21 +9,17 @@
  * - Mobile: imported directly and run in-process
  */
 
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
-  ROOT,
   audit,
   getTargetUser,
+  loadGraphForMode,
   withUserContext,
-  loadCuriosityConfig,
-  loadTrustLevel,
-  curiosityQuestionStore,
+  evaluateQuestionAdmission,
   listFailedNodes,
   runGraph,
-  validateSvelteFlowGraph,
   getActiveBackend,
+  type CuriosityQuestionSkipReason,
   type SvelteFlowGraph,
 } from '@metahuman/core';
 import type { AgentContext, AgentInput, AgentResult } from '@metahuman/agent-runtime';
@@ -32,7 +28,7 @@ import type { AgentContext, AgentInput, AgentResult } from '@metahuman/agent-run
 // Types
 // ============================================================================
 
-export type CuriosityQuestionSkipReason = 'disabled' | 'trust' | 'max-open' | 'no-memories';
+export { evaluateQuestionAdmission, type CuriosityQuestionSkipReason };
 
 export type CuriosityQuestionOutcome =
   | { status: 'generated'; questionId: string; memoriesConsidered: number; openQuestionsBefore: number }
@@ -47,8 +43,6 @@ export interface CuriosityServiceResult {
   errors: string[];
 }
 
-const TRUST_LEVELS = ['observe', 'suggest', 'supervised_auto', 'bounded_auto', 'adaptive_auto'] as const;
-
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -56,11 +50,9 @@ const TRUST_LEVELS = ['observe', 'suggest', 'supervised_auto', 'bounded_auto', '
 /**
  * Load curiosity cognitive graph
  */
-export async function loadCuriosityGraph(): Promise<SvelteFlowGraph> {
-  const graphPath = path.join(ROOT, 'etc', 'cognitive-graphs', 'curiosity-mode.json');
-  const raw = await fs.readFile(graphPath, 'utf-8');
-  const parsed = JSON.parse(raw);
-  return validateSvelteFlowGraph(parsed);
+export async function loadCuriosityGraph(username?: string): Promise<SvelteFlowGraph> {
+  const loaded = await loadGraphForMode('curiosity', username);
+  return loaded.graph;
 }
 
 export function curiosityQuestionIdForExecution(value: unknown): string | undefined {
@@ -95,28 +87,6 @@ function requiredNodeId(graph: SvelteFlowGraph, nodeType: string): string {
   return matching[0].id;
 }
 
-export function evaluateQuestionAdmission(input: {
-  maxOpenQuestions: number;
-  openQuestions: number;
-  currentTrust: string;
-  requiredTrust: string;
-}): CuriosityQuestionSkipReason | null {
-  if (!Number.isInteger(input.maxOpenQuestions) || input.maxOpenQuestions < 0) {
-    throw new Error('maxOpenQuestions must be a non-negative integer');
-  }
-  if (!Number.isInteger(input.openQuestions) || input.openQuestions < 0) {
-    throw new Error('openQuestions must be a non-negative integer');
-  }
-  if (input.maxOpenQuestions === 0) return 'disabled';
-  const currentTrustIdx = TRUST_LEVELS.indexOf(input.currentTrust as typeof TRUST_LEVELS[number]);
-  const requiredTrustIdx = TRUST_LEVELS.indexOf(input.requiredTrust as typeof TRUST_LEVELS[number]);
-  if (currentTrustIdx < 0) throw new Error(`Unknown current trust level: ${input.currentTrust}`);
-  if (requiredTrustIdx < 0) throw new Error(`Unknown minimum curiosity trust level: ${input.requiredTrust}`);
-  if (currentTrustIdx < requiredTrustIdx) return 'trust';
-  if (input.openQuestions >= input.maxOpenQuestions) return 'max-open';
-  return null;
-}
-
 // ============================================================================
 // Question Generation
 // ============================================================================
@@ -132,37 +102,7 @@ export async function generateUserQuestion(
 ): Promise<CuriosityQuestionOutcome> {
   console.log(`[curiosity-service] Processing user: ${username}`);
 
-  const config = loadCuriosityConfig(username);
   const stableQuestionId = curiosityQuestionIdForExecution(options.idempotencyKey);
-  const existingQuestion = stableQuestionId
-    ? await curiosityQuestionStore.get(username, stableQuestionId)
-    : null;
-  if (existingQuestion && existingQuestion.status !== 'pending') {
-    return {
-      status: 'generated',
-      questionId: existingQuestion.id,
-      memoriesConsidered: existingQuestion.seedMemories.length,
-      openQuestionsBefore: await curiosityQuestionStore.countPending(username),
-    };
-  }
-  if (config.maxOpenQuestions === 0) {
-    console.log(`[curiosity-service] Skipping ${username}: disabled`);
-    return { status: 'skipped', reason: 'disabled' };
-  }
-  const trust = loadTrustLevel({ strict: true });
-  const openQuestions = await curiosityQuestionStore.countPending(username);
-  const skipReason = evaluateQuestionAdmission({
-    maxOpenQuestions: config.maxOpenQuestions,
-    openQuestions: existingQuestion?.status === 'pending'
-      ? Math.max(0, openQuestions - 1)
-      : openQuestions,
-    currentTrust: trust,
-    requiredTrust: config.minTrustLevel,
-  });
-  if (skipReason) {
-    console.log(`[curiosity-service] Skipping ${username}: ${skipReason}`);
-    return { status: 'skipped', reason: skipReason, openQuestionsBefore: openQuestions };
-  }
 
   // Log which backend is active (model router handles actual availability)
   try {
@@ -172,7 +112,8 @@ export async function generateUserQuestion(
     console.log('[curiosity-service] Using model router (backend auto-selected)');
   }
 
-  const graph = await loadCuriosityGraph();
+  const graph = await loadCuriosityGraph(username);
+  const stateNodeId = requiredNodeId(graph, 'inner_curiosity_state');
   const samplerNodeId = requiredNodeId(graph, 'curiosity_weighted_sampler');
   const saverNodeId = requiredNodeId(graph, 'curiosity_question_saver');
   const conversationBufferNodeId = requiredNodeId(graph, 'conversation_buffer');
@@ -198,6 +139,20 @@ export async function generateUserQuestion(
     throw new Error(`Curiosity graph failed${details ? ` (${details})` : ''}`);
   }
 
+  const stateNode = graphResult.nodes.get(stateNodeId);
+  const stateStatus = stateNode?.outputs?.status;
+  const stateOutcome = stateNode?.outputs?.outcome as Record<string, any> | undefined;
+  if (stateStatus === 'skipped' && stateOutcome?.status === 'skipped') {
+    console.log(`[curiosity-service] Skipping ${username}: ${String(stateOutcome.reason)}`);
+    return stateOutcome as CuriosityQuestionOutcome;
+  }
+  if (stateStatus === 'completed' && stateOutcome?.status === 'generated') {
+    return stateOutcome as CuriosityQuestionOutcome;
+  }
+
+  const openQuestions = Number(stateOutcome?.openQuestionsBefore ?? 0);
+  const existingSeedCount = Number(stateOutcome?.existingSeedCount ?? 0);
+  const trust = typeof stateOutcome?.trust === 'string' ? stateOutcome.trust : 'observe';
   const samplerNode = graphResult.nodes.get(samplerNodeId);
   const saverNode = graphResult.nodes.get(saverNodeId);
   const conversationBufferNode = graphResult.nodes.get(conversationBufferNodeId);
@@ -220,7 +175,7 @@ export async function generateUserQuestion(
 
   const memoriesConsidered = Math.max(
     memoriesCount,
-    existingQuestion?.seedMemories.length ?? 0,
+    existingSeedCount,
   );
 
   console.log(`[curiosity-service] Asked question ${questionId} from ${memoriesConsidered} weighted memories`);
@@ -275,8 +230,9 @@ export async function runCycle(): Promise<CuriosityServiceResult> {
   });
 
   try {
-    // SECURITY: Get target user - prioritizes explicit username, then API trigger, then most recently active
-    const activeUser = getTargetUser();
+    // SECURITY: Get target user - prioritizes explicit MH_TRIGGER_USERNAME, then most recently active
+    const triggerUsername = process.env.MH_TRIGGER_USERNAME?.trim() || undefined;
+    const activeUser = getTargetUser(triggerUsername ? { username: triggerUsername } : undefined);
 
     if (!activeUser) {
       console.log('[curiosity-service] No active users found, exiting.');

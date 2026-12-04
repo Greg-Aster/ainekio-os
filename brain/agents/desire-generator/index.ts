@@ -23,7 +23,6 @@ export {
   runCycle,
   generateDesiresForUser,
   gatherInputs,
-  identifyDesires,
   parseDesireGeneratorArgs,
   selectRecentUserRequests,
   type DesireGeneratorOptions,

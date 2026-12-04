@@ -42,25 +42,13 @@ export * from './desire-strength.js';
 export * from './migration.js';
 export * from './user-approval-transition.js';
 
-// Outcome review remains a public Agency operation. Desire execution itself is
-// internal to the coordinator-owned desire-execution service.
-export {
-  evaluateDesireOutcomeReviewGraph,
-  loadDesireOutcomeReviewerGraph,
-  type DesireOutcomeReviewGraphResult,
-  reviewDesireOutcomeViaGraph,
-} from './executor.js';
-
 // Re-export common functions at top level for convenience
 export {
+  assertAgencyOwner,
   loadConfig,
-  loadSystemConfig,
   isAgencyEnabled,
-  getSourceWeight,
-  isSourceEnabled,
   getEnabledSources,
   canAutoApprove,
-  calculateEffectiveTrustLevel,
   isRiskBlocked,
   DEFAULT_AGENCY_CONFIG,
 } from './config.js';
@@ -68,7 +56,7 @@ export {
 export type { TrustDegradationConfig } from './config.js';
 
 export {
-  // Original status-based storage
+  // Canonical folder-based storage
   saveDesire,
   saveDesireMigrationBackup,
   loadDesire,
@@ -76,26 +64,17 @@ export {
   pruneExpiredDesires,
   moveDesire,
   listActiveDesires,
-  listOpenDesires,
-  listDesiresNeedingAction,
-  listTerminalDesires,
   listPendingDesires,
   listNascentDesires,
   listDesiresByStatus,
-  listDesiresPendingApproval,
   listAllDesires,
-  savePlan,
-  loadPlan,
   loadMetrics,
-  saveMetrics,
-  initializeMetrics,
   incrementMetric,
   initializeAgencyStorage,
   saveAgencyConfig,
-  // New folder-based storage
   getDesireFolderPath,
-  createDesireFolder,
   saveDesireManifest,
+  saveDesireProgress,
   loadDesireFromFolder,
   addScratchpadEntryToFolder,
   listScratchpadEntries,
@@ -109,19 +88,12 @@ export {
   saveExecutionToFolder,
   loadExecutionAttempts,
   loadExecutionAttempt,
-  getDesireFolderSize,
-  listDesireFolders,
   listDesiresFromFolders,
-  findSimilarDesires,
-  reinforceDesire,
   applyDesireRelevance,
   depreciateDesire,
-  loadGeneratorScratchpad,
-  saveGeneratorScratchpad,
   filterUnanalyzedGeneratorInputs,
   markGeneratorInputsAnalyzed,
   // Long-running goal functions
-  updateDesireMilestones,
   advanceDesireMilestone,
   listLongRunningDesiresNeedingCheckin,
   recordDesireCheckin,

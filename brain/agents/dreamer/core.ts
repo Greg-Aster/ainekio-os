@@ -7,17 +7,14 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import fsp from 'node:fs/promises'
-import path from 'node:path'
 import {
-  ROOT,
   audit,
   getFirstFailedNode,
   getTargetUser,
+  isSleepRuntimeActive,
+  loadGraphForMode,
   loadSleepConfig as loadCoreSleepConfig,
-  recordSystemActivity,
   runGraph,
-  validateSvelteFlowGraph,
   withUserContext,
   type GraphExecutionState,
   type SleepConfig,
@@ -27,6 +24,8 @@ import type { AgentContext, AgentInput, AgentResult } from '@metahuman/agent-run
 
 export interface DreamerOptions {
   forceRun?: boolean
+  mode?: 'dream' | 'daydream'
+  taskBrief?: string
   config?: SleepConfig
   username?: string
   executionId?: string
@@ -56,14 +55,7 @@ export interface DreamerGraphEvaluation extends UserDreamerStats {
 }
 
 const MAX_EXECUTION_ID_CHARS = 400
-
-function markBackgroundActivity(): void {
-  try {
-    recordSystemActivity()
-  } catch (error) {
-    console.warn('[dreamer] Could not record background activity:', (error as Error).message)
-  }
-}
+const SAFE_USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,50}$/
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new DOMException('Dreamer execution cancelled', 'AbortError')
@@ -95,17 +87,21 @@ export function buildDreamerGraphContext(
   options: DreamerOptions = {},
 ): Record<string, any> {
   const identity = resolveExecutionIdentity(options)
+  const mode = options.mode === 'daydream' ? 'daydream' : 'dream'
+  const effectiveMaxDreams = mode === 'daydream' ? 1 : maxDreams
   return {
     userId: username,
     username,
-    mode: 'dream' as const,
+    mode,
     allowMemoryWrites: true,
     cognitiveMode: 'agent' as const,
-    maxDreams,
+    maxDreams: effectiveMaxDreams,
     idempotencyKey: `dreamer:${username}:${identity.executionId}`,
     memoryTimestamp: identity.executionTimestamp,
+    ...(options.taskBrief ? { taskBrief: options.taskBrief } : {}),
     ...(options.sleepSessionId ? { sleepSessionId: options.sleepSessionId } : {}),
     signal: options.signal,
+    abortSignal: options.signal,
   }
 }
 
@@ -131,18 +127,20 @@ export function loadSleepConfig(username?: string): SleepConfig {
   return loadCoreSleepConfig(username)
 }
 
-export async function loadDreamerGraph(): Promise<SvelteFlowGraph> {
-  const graphPath = path.join(ROOT, 'etc', 'cognitive-graphs', 'dreamer-mode.json')
-  const raw = await fsp.readFile(graphPath, 'utf-8')
-  return validateSvelteFlowGraph(JSON.parse(raw))
+export async function loadDreamerGraph(username?: string): Promise<SvelteFlowGraph> {
+  const loaded = await loadGraphForMode('dreamer', username)
+  return loaded.graph
 }
 
 export function evaluateDreamerGraph(
   graph: SvelteFlowGraph,
   graphResult: GraphExecutionState,
   maxDreams: number,
+  mode: 'dream' | 'daydream' = 'dream',
 ): DreamerGraphEvaluation {
-  if (graphResult.status !== 'completed') {
+  const deliveryPending = graphResult.status === 'waiting'
+    && graphResult.endTime !== undefined && !graphResult.pending?.length
+  if (graphResult.status !== 'completed' && !deliveryPending) {
     const failure = getFirstFailedNode(graphResult)
     throw new Error(
       failure
@@ -204,7 +202,10 @@ export function evaluateDreamerGraph(
       `Inner-dialogue persistence failed: ${innerDialogue.error || innerDialogue.reason || 'unknown error'}`,
     )
   }
-  if (Number(innerDialogue.roleCounts?.dream) !== dreamsGenerated) {
+  const expectedRoleCount = mode === 'daydream'
+    ? Number(innerDialogue.roleCounts?.daydream ?? innerDialogue.roleCounts?.dream)
+    : Number(innerDialogue.roleCounts?.dream)
+  if (expectedRoleCount !== dreamsGenerated) {
     throw new Error('Inner-dialogue persistence did not admit every generated dream')
   }
 
@@ -221,13 +222,13 @@ export async function generateUserDreams(
   username: string,
   options: DreamerOptions = {},
 ): Promise<UserDreamerStats> {
-  const heartbeat = setInterval(markBackgroundActivity, 15_000)
   console.log(`[dreamer] Processing user: ${username}`)
 
   try {
     throwIfAborted(options.signal)
     const config = options.config ?? loadSleepConfig(username)
-    if (!config.enabled && !options.forceRun) {
+    const mode = options.mode === 'daydream' ? 'daydream' : 'dream'
+    if (!config.enabled && !options.forceRun && mode !== 'daydream') {
       audit({
         level: 'info',
         category: 'action',
@@ -238,14 +239,15 @@ export async function generateUserDreams(
       return { dreamsGenerated: 0, memoriesCurated: 0, skippedReason: 'disabled' }
     }
 
-    const graph = await loadDreamerGraph()
-    const graphContext = buildDreamerGraphContext(username, config.maxDreamsPerNight, options)
+    const effectiveMaxDreams = mode === 'daydream' ? 1 : config.maxDreamsPerNight
+    const graph = await loadDreamerGraph(username)
+    const graphContext = buildDreamerGraphContext(username, effectiveMaxDreams, { ...options, mode })
     const graphResult = await runGraph({
       graph,
       context: graphContext,
       signal: options.signal,
     })
-    const evaluation = evaluateDreamerGraph(graph, graphResult, config.maxDreamsPerNight)
+    const evaluation = evaluateDreamerGraph(graph, graphResult, effectiveMaxDreams, mode)
 
     if (evaluation.skippedReason === 'insufficient_memories') {
       audit({
@@ -262,7 +264,6 @@ export async function generateUserDreams(
       return evaluation
     }
 
-    markBackgroundActivity()
     audit({
       level: 'info',
       category: 'action',
@@ -290,28 +291,40 @@ export async function generateUserDreams(
       actor: 'dreamer',
     })
     throw error
-  } finally {
-    clearInterval(heartbeat)
-    markBackgroundActivity()
   }
 }
 
 export function parseDreamerArgs(
   args: string[],
   environment: NodeJS.ProcessEnv = process.env,
-): Pick<DreamerOptions, 'forceRun' | 'username' | 'executionId' | 'executionTimestamp' | 'sleepSessionId'> {
-  const options: Pick<DreamerOptions, 'forceRun' | 'username' | 'executionId' | 'executionTimestamp' | 'sleepSessionId'> = {}
-  const username = environment.MH_TRIGGER_USERNAME?.trim() || environment.MH_TRIGGER_PROFILE?.trim()
+): Pick<DreamerOptions, 'forceRun' | 'username' | 'executionId' | 'executionTimestamp' | 'sleepSessionId' | 'taskBrief'> {
+  const options: Pick<DreamerOptions, 'forceRun' | 'username' | 'executionId' | 'executionTimestamp' | 'sleepSessionId' | 'taskBrief'> = {}
+  const username = environment.MH_TRIGGER_USERNAME?.trim()
   const executionId = environment.MH_TASK_ID?.trim()
   const executionTimestamp = environment.MH_TASK_CREATED_AT?.trim()
-  if (username) options.username = username
+  if (username) {
+    if (!SAFE_USERNAME_PATTERN.test(username)) {
+      throw new Error(`Invalid username format: ${username}`)
+    }
+    options.username = username
+  }
   if (executionId) options.executionId = executionId
   if (executionTimestamp) options.executionTimestamp = executionTimestamp
   const payload = parseTaskPayload(environment.MH_TASK_PAYLOAD)
   const sleepSessionId = payload?.sleepWorkflow?.sessionId
   if (typeof sleepSessionId === 'string' && sleepSessionId.trim()) options.sleepSessionId = sleepSessionId
+  const graphTaskBrief = payload?.graphContext && typeof payload.graphContext === 'object' && !Array.isArray(payload.graphContext)
+    ? (payload.graphContext as Record<string, unknown>).taskBrief
+    : undefined
+  if (typeof graphTaskBrief === 'string' && graphTaskBrief.trim()) {
+    options.taskBrief = graphTaskBrief.trim()
+  }
+  let seenForce = false
   for (const argument of args) {
+    if (argument === '--') continue
     if (argument === '--force') {
+      if (seenForce) throw new Error('Duplicate dreamer option: --force')
+      seenForce = true
       options.forceRun = true
       continue
     }
@@ -328,13 +341,26 @@ function parseTaskPayload(payload?: string): Record<string, any> | null {
   } catch {
     throw new Error('MH_TASK_PAYLOAD must contain valid JSON')
   }
-  if (!parsed || typeof parsed !== 'object') return null
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('MH_TASK_PAYLOAD must contain a JSON object')
+  }
   return parsed as Record<string, any>
 }
 
 export function taskTriggerKind(payload = process.env.MH_TASK_PAYLOAD): string | null {
   const triggeredBy = parseTaskPayload(payload)?.triggeredBy
   return typeof triggeredBy === 'string' && triggeredBy.trim() ? triggeredBy.trim() : null
+}
+
+export function resolveDreamerRunMode(
+  options: Pick<DreamerOptions, 'mode' | 'forceRun'> = {},
+  triggerKind = taskTriggerKind(),
+  sleepActive = isSleepRuntimeActive(),
+): { mode: 'dream' | 'daydream'; forceRun: boolean } {
+  const autonomyWaking = triggerKind === 'robot-autonomy-controller' && !sleepActive
+  const mode = options.mode ?? (autonomyWaking ? 'daydream' : 'dream')
+  const forceRun = options.forceRun === true || triggerKind === 'manual' || autonomyWaking
+  return { mode, forceRun }
 }
 
 export async function runCycle(options: DreamerOptions = {}): Promise<DreamerResult> {
@@ -349,21 +375,30 @@ export async function runCycle(options: DreamerOptions = {}): Promise<DreamerRes
   try {
     throwIfAborted(options.signal)
     const triggerKind = taskTriggerKind()
-    const triggerProfile = process.env.MH_TRIGGER_PROFILE || process.env.MH_TRIGGER_USERNAME
-    const requestedUsername = options.username || triggerProfile
+    const triggerUsername = process.env.MH_TRIGGER_USERNAME?.trim() || undefined
+    if (triggerUsername && options.username && triggerUsername !== options.username.trim()) {
+      throw new Error('Dreamer username conflicts with the triggering user')
+    }
+    const requestedUsername = triggerUsername || options.username?.trim()
     const targetUser = getTargetUser(requestedUsername ? { username: requestedUsername } : undefined)
     if (!targetUser) throw new Error('No authenticated target user resolved for Dreamer')
 
     result.userCount = 1
     const config = options.config ?? loadSleepConfig(targetUser.username)
-    const forceRun = options.forceRun === true || triggerKind === 'manual'
+    const { mode, forceRun } = resolveDreamerRunMode(options, triggerKind, isSleepRuntimeActive())
 
     audit({
       level: 'info',
       category: 'action',
       event: 'dreamer_cycle_started',
       details: {
-        mode: triggerKind === 'sleep-workflow' ? 'sleep-workflow' : forceRun ? 'manual' : 'direct',
+        mode: triggerKind === 'sleep-workflow'
+          ? 'sleep-workflow'
+          : mode === 'daydream'
+            ? 'daydream'
+            : forceRun
+              ? 'manual'
+              : 'direct',
         username: targetUser.username,
       },
       actor: 'dreamer',
@@ -374,6 +409,8 @@ export async function runCycle(options: DreamerOptions = {}): Promise<DreamerRes
       () => generateUserDreams(targetUser.username, {
         config,
         forceRun,
+        mode,
+        taskBrief: options.taskBrief,
         executionId: options.executionId,
         executionTimestamp: options.executionTimestamp,
         sleepSessionId: options.sleepSessionId,

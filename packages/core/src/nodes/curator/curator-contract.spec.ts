@@ -18,7 +18,10 @@ import { systemPaths, registerProfileStorageConfigGetter } from '../../path-buil
 import { getProfileStorageConfig } from '../../users.js'
 import { encrypt, initializeEncryption, lockProfile } from '../../encryption.js'
 import { curatedRecordFilename, readCuratedMemory, scanCuratedMemories, sourceCurationStatus } from './curated-store.js'
+import { PersonaSummaryLoaderNode } from './persona-summary-loader.node.js'
 import { UncuratedMemoryLoaderNode } from './uncurated-memory-loader.node.js'
+import { withUserContext } from '../../context.js'
+import { createDefaultPersonaFacetConfig } from '../../persona-facets.js'
 
 setAuditEnabled(false)
 
@@ -479,4 +482,124 @@ test('Curator never pairs unrelated sessionless or reverse-ordered legacy messag
   const legacy = sources.map(source => ({ ...source, metadata: { ...source.metadata, sessionId: 'legacy' } }))
   assert.equal(assembleCuratorSources(legacy).memories.length, 0)
   assert.equal(assembleCuratorSources(legacy).deferredPaths.length, 2)
+})
+
+test('PersonaSummaryLoaderNode resolves explicit username and falls back to core when activeFacet is inactive', async t => {
+  const { root, username } = profile(t)
+  const personaDir = path.join(root, 'persona')
+  fs.mkdirSync(personaDir, { recursive: true })
+  const core = {
+    ...getDefaultPersonaCore(),
+    identity: { ...getDefaultPersonaCore().identity, name: 'ExplicitCuratorTarget' },
+  }
+  fs.writeFileSync(path.join(personaDir, 'core.json'), JSON.stringify(core))
+  fs.writeFileSync(
+    path.join(personaDir, 'facets.json'),
+    JSON.stringify({ ...createDefaultPersonaFacetConfig(), activeFacet: 'inactive' }),
+  )
+
+  // Even when ALS user context points to a different user, explicit context.username wins
+  const result = await withUserContext({ username: 'ambient-other-user', userId: 'ambient-other-user', role: 'owner' }, () =>
+    PersonaSummaryLoaderNode.execute({}, { username, userId: 'ambient-other-user' }, {}),
+  )
+  assert.match(String(result.personaSummary), /ExplicitCuratorTarget/)
+})
+
+test('scanCuratedMemories fails closed on locked profiles and symlinks, and writeCuratedMemory enforces 0600', t => {
+  const { root, username, curatedDir } = profile(t, true)
+  const item: CuratorItemResult = {
+    success: true,
+    disposition: 'accepted',
+    curated: curated('enc-rec', true),
+    originalMemoryPath: path.join(root, 'memory/episodic/src.json'),
+    memoryId: 'enc-rec',
+  }
+  const saved = saveCuratedResults([item], username)
+  assert.equal(fs.statSync(saved.savedPaths[0]!).mode & 0o777, 0o600)
+
+  lockProfile(root)
+  assert.throws(() => [...scanCuratedMemories(username)], /locked/i)
+
+  const plain = profile(t, false)
+  fs.mkdirSync(plain.curatedDir, { recursive: true })
+  const outside = path.join(os.tmpdir(), `metahuman-curator-escape-${process.pid}.json`)
+  fs.writeFileSync(outside, '{}')
+  t.after(() => fs.rmSync(outside, { force: true }))
+  fs.symlinkSync(outside, path.join(plain.curatedDir, '2026-08-24-escape.json'))
+  assert.throws(() => [...scanCuratedMemories(plain.username)], /escapes its profile/)
+})
+
+test('Curator isolates conflicting-mode pairs, trims reply keys, strips unknown provenance keys, and isolates fast-reject poison pills', async () => {
+  // Conflicting cognitive-mode pair does not crash the batch; valid pairs still assemble
+  const assembly = assembleCuratorSources([
+    {
+      id: 'bad-u',
+      timestamp: '2026-08-24T19:00:00.000Z',
+      type: 'conversation',
+      content: 'conflict user',
+      path: '/tmp/bad-u.json',
+      metadata: { role: 'user', idempotencyKey: '  conflict-1:user  ', cognitiveMode: 'dual' },
+    },
+    {
+      id: 'bad-a',
+      timestamp: '2026-08-24T19:00:01.000Z',
+      type: 'conversation',
+      content: 'conflict assistant',
+      path: '/tmp/bad-a.json',
+      metadata: { role: 'assistant', idempotencyKey: '  conflict-1:assistant  ', cognitiveMode: 'environment' },
+    },
+    {
+      id: 'good-u',
+      timestamp: '2026-08-24T19:01:00.000Z',
+      type: 'conversation',
+      content: 'trimmed user',
+      path: '/tmp/good-u.json',
+      metadata: { role: 'user', idempotencyKey: '  trimmed-key  ', cognitiveMode: 'environment' },
+    },
+    {
+      id: 'good-a',
+      timestamp: '2026-08-24T19:01:01.000Z',
+      type: 'conversation',
+      content: 'trimmed assistant',
+      path: '/tmp/good-a.json',
+      metadata: { role: 'assistant', inReplyTo: '  trimmed-key  ', cognitiveMode: 'environment' },
+    },
+  ])
+  assert.equal(assembly.memories.length, 1)
+  assert.equal(assembly.memories[0]?.content, 'trimmed user')
+  assert.equal(assembly.errors.length, 1)
+  assert.match(assembly.errors[0]!, /conflicting cognitive modes/)
+  assert.equal(assembly.deferredPaths.includes('/tmp/bad-u.json'), true)
+  assert.equal(assembly.deferredPaths.includes('/tmp/bad-a.json'), true)
+
+  // Unknown extra provenance keys are stripped by parseStoredCuratedMemory
+  const recordWithExtra = curated('strip-extra', true)
+  const parsed = parseStoredCuratedMemory({
+    ...recordWithExtra,
+    provenance: { ...recordWithExtra.provenance!, extraMaliciousKey: 'drop-me' } as any,
+  })
+  assert.equal('extraMaliciousKey' in (parsed.provenance ?? {}), false)
+
+  // Fast-reject feedback item with bad timestamp is isolated without crashing sibling items
+  const badFeedback = {
+    id: 'bad-feedback',
+    timestamp: 'not-a-timestamp',
+    content: 'bad feedback memory',
+    path: '/tmp/bad-fb.json',
+    metadata: { cognitiveMode: 'dual', reinforcementSignal: -1 },
+  }
+  const goodFeedback = {
+    ...memory('good-feedback'),
+    path: '/tmp/good-fb.json',
+    metadata: { cognitiveMode: 'dual', reinforcementSignal: -1 },
+  }
+  const result = await CuratorLLMNode.execute(
+    { memories: [badFeedback, goodFeedback], personaSummary: 'Synthetic persona' },
+    { userId: 'curator-user' },
+    {},
+  )
+  assert.equal(result.failedCount, 1)
+  assert.equal(result.rejectedCount, 1)
+  assert.equal(result.curatedMemories[0].success, false)
+  assert.equal(result.curatedMemories[1].disposition, 'rejected')
 })

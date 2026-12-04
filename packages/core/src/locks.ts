@@ -26,8 +26,9 @@ export function assertProfileMemoryAvailable(username: string): void {
   }
 }
 
-const MAX_ACQUIRE_ATTEMPTS = 5
+const MAX_ACQUIRE_ATTEMPTS = 10
 const CORRUPT_LOCK_GRACE_MS = 1000
+const STALE_RECLAIM_DIR_MS = 10_000
 
 interface ProcInfo {
   state: string
@@ -36,8 +37,20 @@ interface ProcInfo {
 
 type LockInspection =
   | { status: 'missing' }
+  | { status: 'symlink'; stat: fs.Stats }
   | { status: 'live'; pid?: number; stat: fs.Stats }
   | { status: 'stale'; stat: fs.Stats }
+
+function ensureLockDir(): string {
+  const dir = path.join(systemPaths.run, 'locks')
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const stat = fs.lstatSync(dir)
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Lock directory is not a regular directory: ${dir}`)
+  }
+  fs.chmodSync(dir, 0o700)
+  return dir
+}
 
 function validateLockName(name: string): string {
   if (typeof name !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(name) || name.includes('..') || name === '.') {
@@ -90,15 +103,32 @@ function isLockOwnerAlive(pid: unknown, recordedStartTime?: unknown): boolean {
 }
 
 function inspectLockFile(lockPath: string): LockInspection {
+  let lstat: fs.Stats
+  try {
+    lstat = fs.lstatSync(lockPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' }
+    throw error
+  }
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    return { status: 'symlink', stat: lstat }
+  }
+
   let fd: number | undefined
   let stat: fs.Stats
   let content: string
+  const readFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)
   try {
-    fd = fs.openSync(lockPath, 'r')
+    fd = fs.openSync(lockPath, readFlags)
     stat = fs.fstatSync(fd)
+    if (!stat.isFile()) {
+      return { status: 'symlink', stat }
+    }
     content = fs.readFileSync(fd, 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' }
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return { status: 'missing' }
+    if (code === 'ELOOP') return { status: 'symlink', stat: lstat }
     throw error
   } finally {
     if (fd !== undefined) {
@@ -144,12 +174,66 @@ function unlinkIfSameInode(lockPath: string, expected: fs.Stats): boolean {
 }
 
 /**
+ * Serialize stale-lock and symlink reclamation through a per-lock atomic
+ * directory mutex so two processes can never race to unlink a freshly
+ * acquired live lock file.
+ */
+function reclaimStaleLock(lockPath: string, expected: fs.Stats, expectSymlink = false): boolean {
+  const reclaimDir = `${lockPath}.reclaim`
+  let acquired = false
+  try {
+    fs.mkdirSync(reclaimDir, { mode: 0o700 })
+    acquired = true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'EEXIST') {
+      try {
+        const dirStat = fs.lstatSync(reclaimDir)
+        if (Date.now() - dirStat.mtimeMs > STALE_RECLAIM_DIR_MS) {
+          fs.rmdirSync(reclaimDir)
+        }
+      } catch {}
+      return false
+    }
+    throw error
+  }
+
+  try {
+    const current = fs.lstatSync(lockPath)
+    if (current.dev !== expected.dev || current.ino !== expected.ino) {
+      return false
+    }
+    if (expectSymlink) {
+      if (!current.isSymbolicLink() && current.isFile()) return false
+      fs.unlinkSync(lockPath)
+      return true
+    }
+    const reinspected = inspectLockFile(lockPath)
+    if (
+      reinspected.status !== 'stale'
+      || reinspected.stat.dev !== expected.dev
+      || reinspected.stat.ino !== expected.ino
+    ) {
+      return false
+    }
+    fs.unlinkSync(lockPath)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  } finally {
+    if (acquired) {
+      try { fs.rmdirSync(reclaimDir) } catch {}
+    }
+  }
+}
+
+/**
  * Acquire a simple file lock. Returns a handle or throws if already locked.
  */
 export function acquireLock(name: string, options: AcquireLockOptions = {}): LockHandle {
   validateLockName(name)
-  const dir = path.join(systemPaths.run, 'locks')
-  fs.mkdirSync(dir, { recursive: true })
+  const dir = ensureLockDir()
   const lockPath = path.join(dir, `${name}.lock`)
 
   let identity: fs.Stats | undefined
@@ -158,6 +242,7 @@ export function acquireLock(name: string, options: AcquireLockOptions = {}): Loc
     let createdIdentity: fs.Stats | undefined
     try {
       fd = fs.openSync(lockPath, 'wx', 0o600)
+      fs.fchmodSync(fd, 0o600)
       createdIdentity = fs.fstatSync(fd)
       const procStartTime = readLinuxProcInfo(process.pid)?.startTime
       const payload = JSON.stringify({
@@ -187,8 +272,12 @@ export function acquireLock(name: string, options: AcquireLockOptions = {}): Loc
         if (inspection.status === 'missing') {
           continue
         }
+        if (inspection.status === 'symlink') {
+          reclaimStaleLock(lockPath, inspection.stat, true)
+          continue
+        }
         if (inspection.status === 'stale') {
-          unlinkIfSameInode(lockPath, inspection.stat)
+          reclaimStaleLock(lockPath, inspection.stat, false)
           continue
         }
         throw createLockHeldError(name)
@@ -214,7 +303,7 @@ export function acquireLock(name: string, options: AcquireLockOptions = {}): Loc
   }
 
   process.once('exit', release)
-  if (options.exitOnSignal !== false) {
+  if (options.exitOnSignal === true) {
     process.once('SIGINT', onSignal)
     process.once('SIGTERM', onSignal)
   }
@@ -231,9 +320,15 @@ export function isLocked(name: string): boolean {
     if (inspection.status === 'missing') {
       return false
     }
+    if (inspection.status === 'symlink') {
+      try {
+        reclaimStaleLock(lockPath, inspection.stat, true)
+      } catch {}
+      return false
+    }
     if (inspection.status === 'stale') {
       try {
-        unlinkIfSameInode(lockPath, inspection.stat)
+        reclaimStaleLock(lockPath, inspection.stat, false)
       } catch {}
       return false
     }
@@ -250,9 +345,15 @@ export function getLockOwnerPid(name: string): number | undefined {
   const lockPath = path.join(systemPaths.run, 'locks', `${name}.lock`)
   try {
     const inspection = inspectLockFile(lockPath)
+    if (inspection.status === 'symlink') {
+      try {
+        reclaimStaleLock(lockPath, inspection.stat, true)
+      } catch {}
+      return undefined
+    }
     if (inspection.status === 'stale') {
       try {
-        unlinkIfSameInode(lockPath, inspection.stat)
+        reclaimStaleLock(lockPath, inspection.stat, false)
       } catch {}
       return undefined
     }
@@ -281,7 +382,9 @@ export function cleanupStaleLocks(): number {
 
     try {
       const inspection = inspectLockFile(lockPath)
-      if (inspection.status === 'stale' && unlinkIfSameInode(lockPath, inspection.stat)) {
+      if (inspection.status === 'symlink' && reclaimStaleLock(lockPath, inspection.stat, true)) {
+        cleaned++
+      } else if (inspection.status === 'stale' && reclaimStaleLock(lockPath, inspection.stat, false)) {
         cleaned++
       }
     } catch {

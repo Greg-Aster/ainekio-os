@@ -6,12 +6,12 @@ import {
   DEFAULT_OLLAMA_CHAT_MODEL as CORE_OLLAMA_MODEL,
   DEFAULT_TRAINING_MODEL as CORE_TRAINING_MODEL,
   DEFAULT_FULL_TRAINING_MODEL as CORE_FULL_TRAINING_MODEL,
-} from '../packages/core/src/model-defaults.js'
+} from '@metahuman/core/model-defaults'
 import {
-  DEFAULT_OLLAMA_CHAT_MODEL as SITE_OLLAMA_MODEL,
-  DEFAULT_TRAINING_MODEL as SITE_TRAINING_MODEL,
-  DEFAULT_FULL_TRAINING_MODEL as SITE_FULL_TRAINING_MODEL,
-} from '../apps/site/src/lib/client/model-defaults.js'
+  MODEL_ROLES,
+  isModelRole,
+  validateRegistry,
+} from '../packages/core/src/model-resolver.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const retiredModelIds = [
@@ -34,9 +34,13 @@ function walkFiles(directory: string): string[] {
 assert.equal(CORE_OLLAMA_MODEL, 'qwen3.5:9b')
 assert.equal(CORE_TRAINING_MODEL, 'unsloth/Qwen3.5-4B')
 assert.equal(CORE_FULL_TRAINING_MODEL, 'Qwen/Qwen3.5-4B')
-assert.equal(SITE_OLLAMA_MODEL, CORE_OLLAMA_MODEL)
-assert.equal(SITE_TRAINING_MODEL, CORE_TRAINING_MODEL)
-assert.equal(SITE_FULL_TRAINING_MODEL, CORE_FULL_TRAINING_MODEL)
+
+// Verify @metahuman/core/model-defaults stays dependency-free and browser-safe.
+const coreModelDefaultsSource = fs.readFileSync(path.join(ROOT, 'packages/core/src/model-defaults.ts'), 'utf8')
+assert.doesNotMatch(coreModelDefaultsSource, /^\s*import\b/m, 'packages/core/src/model-defaults.ts must remain dependency-free')
+assert.doesNotMatch(coreModelDefaultsSource, /\bexport\b[^;\n]*\bfrom\s+['"]/, 'packages/core/src/model-defaults.ts must not re-export runtime modules')
+assert.doesNotMatch(coreModelDefaultsSource, /\b(?:require|import)\s*\(/, 'packages/core/src/model-defaults.ts must not dynamically load dependencies')
+assert.doesNotMatch(coreModelDefaultsSource, /\b(?:node:|process\.)/, 'packages/core/src/model-defaults.ts must remain browser-safe')
 
 for (const relativeRoot of [
   'etc',
@@ -61,7 +65,30 @@ for (const relativePath of ['etc/models.json']) {
   const registry = JSON.parse(fs.readFileSync(path.join(ROOT, relativePath), 'utf8'))
   assert.equal(Object.hasOwn(registry.globalSettings ?? {}, 'useAdapter'), false, `${relativePath} must not recreate the retired adapter toggle`)
   assert.equal(Object.hasOwn(registry.globalSettings ?? {}, 'activeAdapter'), false, `${relativePath} must not recreate a second model-selection pointer`)
+  assert.equal(Object.hasOwn(registry, 'roleHierarchy'), false, `${relativePath} must not ship dead roleHierarchy`)
+  assert.equal(Object.hasOwn(registry, 'providers'), false, `${relativePath} must not ship dead providers`)
+  assert.equal(registry.models?.['big-brother.claude'], undefined, `${relativePath} must not retain broken big-brother.claude`)
+  assert.equal(registry.models?.['cloud.qwen3-coder-30b'], undefined, `${relativePath} must not retain stale cloud.qwen3-coder-30b`)
   assert.equal(registry.models?.['ollama.qwen3.5:9b']?.model, CORE_OLLAMA_MODEL)
+
+  const validation = validateRegistry(registry)
+  assert.equal(validation.valid, true, `${relativePath} failed validateRegistry: ${validation.errors.join('; ')}`)
+
+  for (const role of MODEL_ROLES) {
+    assert.ok(registry.defaults[role], `${relativePath} missing default for canonical role ${role}`)
+  }
+
+  for (const [modelId, model] of Object.entries(registry.models) as Array<[string, any]>) {
+    for (const role of model.roles ?? []) {
+      assert.equal(isModelRole(role), true, `${relativePath}:${modelId} declares non-canonical role '${role}'`)
+    }
+    if (model.model === CORE_OLLAMA_MODEL) {
+      assert.ok(
+        Array.isArray(model.capabilities) && model.capabilities.includes('text') && model.capabilities.includes('image'),
+        `${relativePath}:${modelId} must declare text and image capabilities`,
+      )
+    }
+  }
 
   for (const modelId of Object.values(registry.defaults) as string[]) {
     const model = registry.models[modelId]
@@ -70,6 +97,13 @@ for (const relativePath of ['etc/models.json']) {
     }
   }
 }
+
+const embeddingsSeed = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/embeddings.json'), 'utf8'))
+assert.deepEqual(Object.keys(embeddingsSeed), ['indexContentMode'], 'etc/embeddings.json must only contain indexContentMode')
+
+const providerPolicy = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/llm-provider-policy.json'), 'utf8'))
+assert.equal(providerPolicy.allowSystemFallback, false, 'etc/llm-provider-policy.json must default allowSystemFallback to false')
+assert.equal(providerPolicy.providerPriority.includes('gemini'), true, 'etc/llm-provider-policy.json must include gemini in providerPriority')
 
 for (const relativePath of ['etc/llm-backend.json']) {
   const config = JSON.parse(fs.readFileSync(path.join(ROOT, relativePath), 'utf8'))
@@ -91,6 +125,7 @@ assert.match(requirements, /^pillow==/m)
 assert.doesNotMatch(trainerDockerfile, /facebookresearch\/xformers/)
 
 for (const removedPath of [
+  'apps/site/src/lib/client/model-defaults.ts',
   'docker/runpod-trainer/train_full_finetune.py',
   'etc/training-local.json',
   'etc/fine-tune-config.json',

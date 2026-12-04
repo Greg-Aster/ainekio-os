@@ -137,7 +137,12 @@ const DEFAULT_INBOX_STORAGE: IngestorInboxStorage = {
         subcategory: 'inbox',
         relativePath: name,
       })
-      if (!entryPath.success || !entryPath.path) continue
+      if (!entryPath.success || !entryPath.path) {
+        if (/symbolic link/i.test(entryPath.error || '')) {
+          candidates.push(name)
+        }
+        continue
+      }
       try {
         if (fs.lstatSync(entryPath.path).isDirectory()) continue
       } catch (error) {
@@ -150,51 +155,24 @@ const DEFAULT_INBOX_STORAGE: IngestorInboxStorage = {
 
   async readFile(fileName: string, username?: string): Promise<{ data: Buffer; mtime: Date }> {
     const resolvedUsername = resolveEffectiveUsername(username)
-    const resolved = storageClient.resolvePath({
-      username: resolvedUsername,
-      category: 'memory',
-      subcategory: 'inbox',
-      relativePath: fileName,
-    })
-    if (!resolved.success || !resolved.path) {
-      throw new Error(resolved.error || `Cannot resolve inbox file: ${fileName}`)
-    }
-    for (const candidate of [`${resolved.path}.enc`, resolved.path]) {
-      try {
-        const stat = fs.lstatSync(candidate)
-        if (!stat.isFile()) {
-          throw new Error(`${fileName} is not a regular file`)
-        }
-        const maxPhysicalBytes = candidate.endsWith('.enc')
-          ? MAX_FILE_BYTES * 2 + 4096
-          : MAX_FILE_BYTES
-        if (stat.size > maxPhysicalBytes) {
-          throw new Error(`${fileName} exceeds the ${MAX_FILE_BYTES}-byte ingestion limit`)
-        }
-        break
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
-        throw error
-      }
-    }
-
     const read = await storageClient.read({
       username: resolvedUsername,
       category: 'memory',
       subcategory: 'inbox',
       relativePath: fileName,
+      maxBytes: MAX_FILE_BYTES,
     })
     if (!read.success || read.data === undefined) {
-      throw new Error(read.error || `Cannot read inbox file: ${fileName}`)
+      const error = read.error || `Cannot read inbox file: ${fileName}`
+      if (/exceeds the \d+-byte limit/i.test(error)) {
+        throw new Error(`${fileName} exceeds the ${MAX_FILE_BYTES}-byte ingestion limit`)
+      }
+      throw new Error(error)
     }
     const data = Buffer.isBuffer(read.data) ? read.data : Buffer.from(read.data, 'utf8')
-    const physicalStat = read.path ? fs.statSync(read.path) : undefined
-    if (physicalStat && !physicalStat.isFile()) {
-      throw new Error(`${fileName} is not a regular file`)
-    }
     return {
       data,
-      mtime: physicalStat?.mtime ?? new Date(),
+      mtime: read.mtimeMs !== undefined ? new Date(read.mtimeMs) : new Date(),
     }
   },
 
@@ -303,15 +281,24 @@ export function parseIngestorOptions(
   args: string[] = [],
   structured: Record<string, unknown> = {},
 ): Pick<IngestorOptions, 'limit' | 'maxChars'> {
+  const allowedStructured = new Set(['limit', 'maxChars'])
+  for (const key of Object.keys(structured)) {
+    if (!allowedStructured.has(key)) {
+      throw new Error(`Unknown ingestor option: ${key}`)
+    }
+  }
   const parsed: Pick<IngestorOptions, 'limit' | 'maxChars'> = {
     limit: positiveInteger(structured.limit, 'limit', MAX_FILES_PER_RUN),
     maxChars: positiveInteger(structured.maxChars, 'maxChars', MAX_CHUNK_CHARS),
   }
 
+  const seenFlags = new Set<string>()
   for (const argument of args) {
     if (argument === '--') continue
     const match = /^--(limit|max-chars)=(.+)$/.exec(argument)
     if (!match) throw new Error(`Unknown ingestor option: ${argument}`)
+    if (seenFlags.has(match[1])) throw new Error(`Duplicate ingestor option: --${match[1]}`)
+    seenFlags.add(match[1])
     const value = Number(match[2])
     if (match[1] === 'limit') parsed.limit = positiveInteger(value, 'limit', MAX_FILES_PER_RUN)
     else parsed.maxChars = positiveInteger(value, 'maxChars', MAX_CHUNK_CHARS)

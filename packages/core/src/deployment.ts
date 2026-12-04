@@ -58,16 +58,11 @@ export interface RunPodConfig {
 
 export interface ServerConfig {
   /** LLM provider for server mode */
-  llmProvider: 'runpod_serverless' | 'huggingface' | 'ollama';
+  llmProvider: 'runpod_serverless' | 'ollama';
   /** Base storage path on network volume */
   storagePath: string;
   /** RunPod configuration (required if llmProvider is runpod_serverless) */
   runpod?: RunPodConfig;
-  /** HuggingFace configuration (required if llmProvider is huggingface) */
-  huggingface?: {
-    apiKey: string;
-    endpointUrl: string;
-  };
 }
 
 export interface DeploymentConfig {
@@ -89,10 +84,6 @@ const ALLOWED_DEPLOYMENT_ENV_EXACT = new Set([
   'API_SERVER_URL',
   'AUTH_TOKEN',
   'OLLAMA_ENDPOINT',
-  'HF_API_KEY',
-  'HF_ENDPOINT_URL',
-  'HUGGINGFACE_API_KEY',
-  'HUGGINGFACE_ENDPOINT_URL',
 ]);
 
 const ALLOWED_DEPLOYMENT_ENV_PREFIXES = [

@@ -102,12 +102,14 @@ export async function executeInnerCuriosityAnswerGenerator(
   const maxTokens = properties.maxTokens === -1
     ? -1
     : boundedNumber(properties.maxTokens, 768, 'Inner Curiosity answer maxTokens', 64, 4_096, true);
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
   const response = await dependencies.callModel({
     role: 'persona',
     messages,
     userId: typeof context.userId === 'string' ? context.userId : context.username,
     cognitiveMode: context.cognitiveMode,
     options: { enableThinking: properties?.enableThinking === true, temperature, maxTokens },
+    signal,
     onProgress: context.emitProgress,
   });
   throwIfAborted(context);
@@ -141,7 +143,6 @@ export const InnerCuriosityAnswerGeneratorNode: NodeDefinition = defineNode({
     enableThinking: false,
     temperature: 0.7,
     maxTokens: 768,
-    timeout: 300_000,
     maxTerms: 3,
     resultsPerTerm: 3,
     maxResults: 9,
@@ -152,7 +153,6 @@ export const InnerCuriosityAnswerGeneratorNode: NodeDefinition = defineNode({
     enableThinking: reasoningProperty,
     temperature: { type: 'slider', default: 0.7, min: 0, max: 2, step: 0.05, label: 'Temperature' },
     maxTokens: { type: 'number', default: -1, min: -1, max: 4_096, label: 'Maximum Tokens' },
-    timeout: { type: 'number', default: 300_000, min: 1_000, label: 'Timeout (ms)', advanced: true },
     maxTerms: { type: 'number', default: 3, min: 1, max: 12, label: 'Maximum Search Terms', advanced: true },
     resultsPerTerm: { type: 'number', default: 3, min: 1, max: 20, label: 'Results Per Term', advanced: true },
     maxResults: { type: 'number', default: 9, min: 1, max: 50, label: 'Maximum Results', advanced: true },

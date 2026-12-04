@@ -41,107 +41,105 @@ assert.doesNotMatch(
   'Robot Buffer must delegate persistence to the canonical conversation-buffer service',
 );
 
-const nodeId = (nodeType: string): string => {
-  const matches = graph.nodes.filter(node => node.data?.nodeType === nodeType && !node.id.startsWith('input-'));
-  assert.equal(matches.length, 1, `Environment Mode must contain exactly one ${nodeType} node`);
+const deliveryGraph = JSON.parse(
+  fs.readFileSync(path.join(ROOT, 'etc/cognitive-graphs/environment-conversation-mode.json'), 'utf8'),
+) as typeof graph;
+
+const nodeId = (g: typeof graph, nodeType: string): string => {
+  const matches = g.nodes.filter(node => node.data?.nodeType === nodeType && !node.id.startsWith('input-'));
+  assert.equal(matches.length, 1, `Graph must contain exactly one ${nodeType} node`);
   return matches[0]!.id;
 };
-const hasEdge = (source: string, sourceHandle: string, target: string, targetHandle: string): boolean =>
-  graph.edges.some(edge =>
+const hasEdge = (g: typeof graph, source: string, sourceHandle: string, target: string, targetHandle: string): boolean =>
+  g.edges.some(edge =>
     edge.source === source
     && edge.sourceHandle === sourceHandle
     && edge.target === target
     && edge.targetHandle === targetHandle,
   );
 
-const historyId = nodeId('conversation_history');
-const userInputId = nodeId('user_input');
-assert.equal(graph.nodes.find(node => node.id === userInputId)?.data?.properties?.saveToBuffer, true);
-assert.equal(graph.nodes.find(node => node.id === userInputId)?.data?.properties?.saveToLongTermMemory, true);
-const orchestratorId = nodeId('orchestrator_llm');
-const bridgeInputId = nodeId('environment_bridge_input');
-const memoryRouterId = nodeId('memory_router');
-const contextId = nodeId('environment_context_builder');
-const personaLoaderId = nodeId('persona_loader');
-const actionParserId = nodeId('environment_action_parser');
-const activeId = nodeId('environment_active_task');
-const bufferId = nodeId('conversation_buffer');
-const captureId = nodeId('memory_capture');
-const streamId = nodeId('stream_writer');
-const ttsId = nodeId('tts');
-const robotStatusId = nodeId('robot_status');
-const robotStatusOutId = 'robot-status-out';
+// Unified 17-node environment-mode.json ownership contract
+const turnInputId = nodeId(graph, 'environment_event_request');
+assert.equal(graph.nodes.find(node => node.id === turnInputId)?.data?.properties?.saveToBuffer, true);
+assert.equal(graph.nodes.find(node => node.id === turnInputId)?.data?.properties?.saveToLongTermMemory, true);
+const historyId = nodeId(graph, 'conversation_history');
+assert.equal(graph.nodes.find(node => node.id === historyId)?.data?.properties?.includeInnerDialogue, true);
+const triageId = nodeId(graph, 'orchestrator_llm');
+assert.equal(graph.nodes.find(node => node.id === triageId)?.data?.properties?.outputContract, 'slim_triage');
+const bridgeInputId = nodeId(graph, 'environment_bridge_input');
+const memoryRouterId = nodeId(graph, 'memory_router');
+const contextId = nodeId(graph, 'environment_context_builder');
+assert.equal(graph.nodes.find(node => node.id === contextId)?.data?.properties?.purpose, 'tool_loop');
+const dispatchId = nodeId(graph, 'embodied_tool_dispatch');
+const waitId = nodeId(graph, 'embodied_tool_wait');
+const innerBufferId = nodeId(graph, 'inner_dialogue_buffer');
+const innerSaverId = nodeId(graph, 'inner_dialogue_saver');
+const deliverReplyId = nodeId(graph, 'workflow_call');
+assert.equal(graph.nodes.find(node => node.id === deliverReplyId)?.data?.properties?.graph, 'environment-conversation');
+const imageOutId = nodeId(graph, 'image_output');
+const robotStatusOutId = nodeId(graph, 'robot_status_out');
+const ttsNodes = graph.nodes.filter(node => node.data?.nodeType === 'tts');
+assert.ok(ttsNodes.some(node => node.id === 'tts-out' && node.data?.properties?.defaultMode === 'conversation'));
 
-assert.ok(hasEdge(historyId, 'history', contextId, 'conversationHistory'));
-assert.ok(hasEdge(userInputId, 'message', orchestratorId, 'message'));
-assert.equal(hasEdge(historyId, 'history', orchestratorId, 'conversationHistory'), false);
-assert.ok(hasEdge(orchestratorId, 'analysis', contextId, 'routingAnalysis'));
-assert.equal(
-  graph.nodes.find(node => node.id === orchestratorId)?.data?.properties?.outputContract,
-  'environment-request',
-);
-assert.ok(hasEdge(userInputId, 'message', memoryRouterId, 'userMessage'));
-assert.ok(hasEdge(orchestratorId, 'analysis', memoryRouterId, 'orchestratorHints'));
-assert.ok(hasEdge(memoryRouterId, 'memories', contextId, 'memories'));
-assert.ok(hasEdge(personaLoaderId, 'formatted', contextId, 'personaText'));
-assert.ok(hasEdge(actionParserId, 'response', bufferId, 'response'));
-assert.equal(
-  graph.nodes.some(node => node.data?.nodeType === 'instruction_resolver'),
-  false,
-  'Interactive Environment Mode must not retain the autonomous instruction adapter',
-);
-assert.ok(hasEdge(robotStatusId, 'context', contextId, 'robotStatus'));
-assert.ok(hasEdge(userInputId, 'message', contextId, 'instruction'));
-assert.ok(hasEdge(userInputId, 'message', contextId, 'userInstruction'));
-assert.equal(graph.edges.some(edge => edge.target === bufferId && edge.targetHandle === 'userMessage'), false);
-assert.ok(hasEdge(bridgeInputId, 'observation', contextId, 'observation'));
-assert.ok(hasEdge(bridgeInputId, 'isTriggeringObservation', contextId, 'observationCurrent'));
+assert.ok(hasEdge(graph, historyId, 'history', contextId, 'conversationHistory'));
+assert.ok(hasEdge(graph, turnInputId, 'message', triageId, 'message'));
+assert.equal(hasEdge(graph, historyId, 'history', triageId, 'conversationHistory'), false);
+assert.ok(hasEdge(graph, triageId, 'analysis', memoryRouterId, 'orchestratorHints'));
+assert.ok(hasEdge(graph, turnInputId, 'message', memoryRouterId, 'userMessage'));
+assert.ok(hasEdge(graph, memoryRouterId, 'memories', contextId, 'memories'));
+assert.ok(hasEdge(graph, turnInputId, 'memories', contextId, 'memories'));
+assert.ok(hasEdge(graph, turnInputId, 'message', contextId, 'instruction'));
+assert.ok(hasEdge(graph, bridgeInputId, 'observation', contextId, 'observation'));
+assert.ok(hasEdge(graph, bridgeInputId, 'batteryVoltage', contextId, 'batteryVoltage'));
+assert.ok(hasEdge(graph, bridgeInputId, 'bodyState', contextId, 'bodyState'));
+assert.ok(hasEdge(graph, dispatchId, 'innerEntries', innerBufferId, 'entries'));
+assert.ok(hasEdge(graph, innerBufferId, 'entries', innerSaverId, 'entries'));
+assert.ok(hasEdge(graph, dispatchId, 'speechText', 'tts-out', 'conversation'));
+assert.ok(hasEdge(graph, dispatchId, 'dispatchState', waitId, 'dispatchState'));
+assert.ok(hasEdge(graph, waitId, 'deliveryContext', deliverReplyId, 'context'));
+assert.ok(hasEdge(graph, waitId, 'visualObservation', imageOutId, 'visualObservation'));
+assert.ok(hasEdge(graph, waitId, 'taskDecision', robotStatusOutId, 'taskDecision'));
+
 assert.equal(
   graph.nodes.some(node => [
+    'instruction_resolver',
     'environment_observation',
     'environment_instruction_interpreter',
     'environment_prompt',
+    'environment_task_input',
+    'environment_task_preparation',
+    'environment_task_reducer',
+    'environment_action_context_input',
+    'environment_feedback',
+    'response_synthesizer',
+    'buffer_manager',
+    'inner_dialogue_capture',
+    'reasoning_capture',
   ].includes(node.data?.nodeType || '')),
   false,
-  'Environment Mode must expose independent inputs instead of a multifunction observation/interpreter path',
+  'Environment Mode must not retain retired pre-overhaul input, task, or legacy buffer nodes',
 );
 assert.doesNotMatch(
   executionEngineSource,
   /environmentTaskInstruction|environmentActionSource/,
   'The queue owner must not inject hidden instruction or provenance channels around graph edges',
 );
-assert.ok(hasEdge(actionParserId, 'program', activeId, 'program'));
-assert.ok(hasEdge(activeId, 'taskDecision', 'task-result', 'taskDecision'));
-assert.ok(hasEdge(actionParserId, 'taskDecision', robotStatusOutId, 'taskDecision'));
-assert.equal(
-  graph.nodes.some(node => [
-    'environment_task_input',
-    'environment_task_preparation',
-    'environment_task_reducer',
-  ].includes(node.data?.nodeType || '')),
-  false,
-  'Retired Environment task stores remain absent; task state belongs to the durable execution',
-);
-assert.ok(hasEdge(bufferId, 'entries', captureId, 'entries'));
-assert.ok(hasEdge(bufferId, 'response', captureId, 'passthrough'));
-assert.ok(hasEdge(captureId, 'passthrough', streamId, 'response'));
-assert.ok(hasEdge(captureId, 'passthrough', ttsId, 'conversation'));
-assert.equal(
-  graph.nodes.some(node => ['environment_action_context_input', 'environment_feedback'].includes(node.data?.nodeType || '')),
-  false,
-  'Interactive Environment Mode must leave action-result correlation to the active executor',
-);
-assert.equal(
-  graph.nodes.some(node => node.data?.nodeType === 'response_synthesizer'),
-  false,
-  'Environment Mode must not rewrite an already generated response with a second LLM pass',
-);
+
+// Shared outward delivery subgraph (environment-conversation-mode.json) owns Conversation Buffer, Memory Saver, Cockpit text, Stream Writer, and optional standalone TTS
+const deliveryResultId = nodeId(deliveryGraph, 'environment_conversation_result');
+const bufferId = nodeId(deliveryGraph, 'conversation_buffer');
+const captureId = nodeId(deliveryGraph, 'memory_capture');
+const sendTextId = nodeId(deliveryGraph, 'environment_send_text');
+const streamId = nodeId(deliveryGraph, 'stream_writer');
+const deliveryTtsId = nodeId(deliveryGraph, 'tts');
+assert.ok(hasEdge(deliveryGraph, deliveryResultId, 'response', bufferId, 'response'));
+assert.equal(deliveryGraph.edges.some(edge => edge.target === bufferId && edge.targetHandle === 'userMessage'), false);
+assert.ok(hasEdge(deliveryGraph, bufferId, 'entries', captureId, 'entries'));
+assert.ok(hasEdge(deliveryGraph, bufferId, 'response', captureId, 'passthrough'));
+assert.ok(hasEdge(deliveryGraph, captureId, 'passthrough', sendTextId, 'text'));
+assert.ok(hasEdge(deliveryGraph, captureId, 'passthrough', streamId, 'response'));
+assert.ok(hasEdge(deliveryGraph, captureId, 'passthrough', deliveryTtsId, 'conversation'));
 assert.equal(ConversationBufferNode.id, 'conversation_buffer');
-assert.equal(
-  graph.nodes.some(node => ['buffer_manager', 'inner_dialogue_capture', 'reasoning_capture'].includes(node.data?.nodeType || '')),
-  false,
-  'Environment Mode must not retain legacy buffer writers',
-);
 assert.equal(RobotBufferNode.id, 'robot_buffer');
 
 const robotMessage = createRobotBufferMessage({
@@ -213,11 +211,12 @@ assert.doesNotMatch(String(context.messages[0]?.content), /My name is Greg/);
 const memorySelectorEnvelope = JSON.parse(String(context.messages.at(-1)?.content)) as {
   currentInstruction: string;
   currentEnvironment: { capabilities: { actions: string[] } };
-  memories: string[];
+  memories: Array<string | { content?: string }>;
 };
 assert.equal(memorySelectorEnvelope.currentInstruction, 'What is my name?');
 assert.deepEqual(memorySelectorEnvelope.currentEnvironment.capabilities.actions, ['requestMotion']);
-assert.match(memorySelectorEnvelope.memories[0] ?? '', /My name is Greg/);
+const firstMemory = memorySelectorEnvelope.memories[0];
+assert.match(typeof firstMemory === 'string' ? firstMemory : firstMemory?.content ?? '', /My name is Greg/);
 assert.equal(
   JSON.stringify(memorySelectorEnvelope.memories).match(/My name is Greg/g)?.length,
   1,
@@ -271,9 +270,12 @@ assert.equal(
   false,
   'Unselected memory output must not enter the selector context',
 );
-assert.equal(JSON.parse(String(selfContainedMessages.at(-1)?.content)).currentEnvironment, null);
+const selfContainedEnv = JSON.parse(String(selfContainedMessages.at(-1)?.content)).currentEnvironment;
+assert.deepEqual(selfContainedEnv.state, {}, 'Unselected environment omits mutable body/room state while keeping capability catalog');
+assert.deepEqual(selfContainedEnv.visualFrames, []);
+assert.deepEqual(selfContainedEnv.feedback, []);
 assert.deepEqual(selfContainedContext.context.contextAdmission, {
-  environment: false,
+  environment: true,
   vision: false,
   actionContracts: false,
   selector: true,
@@ -356,7 +358,7 @@ assert.match(String(currentStateContext.messages[0]?.content), /EXECUTION GROUND
 assert.deepEqual(currentStateContext.context.contextAdmission, {
   environment: true,
   vision: false,
-  actionContracts: false,
+  actionContracts: true,
   selector: true,
 });
 

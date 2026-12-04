@@ -146,6 +146,35 @@ test('readiness enforces new-sample and cooldown thresholds after a completed ru
   assert.match(readiness.blockers.join(' '), /Cooldown/)
 })
 
+test('readiness blocks on unconfirmed cleanup and handles invalid run timestamps safely', () => {
+  const config = { ...DEFAULT_AUTOMATIC_TRAINING_CONFIG, enabled: true }
+  const data = selection()
+  const blockedByCleanup = evaluateAutomaticTrainingReadiness(
+    config,
+    data,
+    [{ startTime: 'not-a-timestamp', endTime: 'also-invalid', status: 'failed' }],
+    [],
+    false,
+    Date.parse('2026-01-03T00:00:00.000Z'),
+    { assignments: {}, completedSampleIds: [] },
+    [{ runLabel: '2026-01-02T00-00-00-000Z', podId: 'pod-1', podName: 'metahuman-training-owner-2026-01-02T00-00-00-000Z' }],
+  )
+  assert.equal(blockedByCleanup.eligible, false)
+  assert.equal(blockedByCleanup.cooldownEndsAt, null)
+  assert.match(blockedByCleanup.blockers.join(' '), /unconfirmed RunPod cleanup/i)
+
+  const invalidOnly = evaluateAutomaticTrainingReadiness(
+    config,
+    data,
+    [{ startTime: 'not-a-timestamp', status: 'failed' }],
+    [],
+    false,
+    Date.parse('2026-01-03T00:00:00.000Z'),
+  )
+  assert.equal(invalidOnly.eligible, true)
+  assert.equal(invalidOnly.cooldownEndsAt, null)
+})
+
 test('automatic policy maps every launch control into the shared training request', t => {
   const username = `automatic-launch-${process.pid}`
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-automatic-launch-'))

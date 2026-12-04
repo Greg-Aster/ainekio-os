@@ -4,6 +4,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { parseTrainingDataSettings } from '@metahuman/core/training-schema'
+import { readJsonSafe } from '../lib/client/api-config.js'
 
 const DEFAULT_AUTOMATIC_TRAINING_CONFIG = {
   enabled: false,
@@ -26,7 +27,7 @@ const response = (body: unknown, code = 200) => new Response(JSON.stringify(body
 
 function screen(fetch: (url: string, options?: RequestInit) => Promise<Response>) {
   let mount!: () => (() => void)
-  const context = vm.createContext({ apiFetch: fetch, parseTrainingDataSettings, AbortController,
+  const context = vm.createContext({ apiFetch: fetch, readJsonSafe, parseTrainingDataSettings, AbortController, AbortSignal,
     DEFAULT_TRAINING_MODEL: 'fixture-lora', DEFAULT_FULL_TRAINING_MODEL: 'fixture-full',
     onMount: (callback: typeof mount) => { mount = callback } })
   vm.runInContext(code, context)
@@ -84,4 +85,73 @@ test('navigation cancels observation and prevents late replies from changing the
     assert.equal(ui.run('config'), null)
     assert.equal(ui.run('dataSettings'), null)
   }
+})
+
+test('saveSettings and saveTrainingDataConfig block re-entrant submissions and handle non-JSON proxy errors cleanly', async () => {
+  const posts: string[] = []
+  let resolvePost!: (value: Response) => void
+  const ui = screen((url, options) => {
+    if (options?.method === 'POST') {
+      posts.push(url)
+      return new Promise(resolve => { resolvePost = resolve })
+    }
+    return Promise.resolve(response(url.endsWith('/automatic') ? status() : { config: parseTrainingDataSettings() }))
+  })
+  await ui.run('loadStatus()')
+  await ui.run('loadTrainingDataConfig()')
+
+  const save1 = ui.run('saveSettings()')
+  const save2 = ui.run('saveSettings()')
+  assert.equal(posts.length, 1, 're-entrant saveSettings must be ignored while saving')
+  resolvePost(new Response('<html>502 Bad Gateway</html>', { status: 502, headers: { 'Content-Type': 'text/html' } }))
+  await Promise.all([save1, save2])
+  assert.match(ui.run('error'), /HTTP 502/)
+  assert.equal(ui.run('saving'), false)
+
+  const dataSave1 = ui.run('saveTrainingDataConfig()')
+  const dataSave2 = ui.run('saveTrainingDataConfig()')
+  assert.equal(posts.length, 2, 're-entrant saveTrainingDataConfig must be ignored while dataSaving')
+  resolvePost(new Response('<html>503 Service Unavailable</html>', { status: 503, headers: { 'Content-Type': 'text/html' } }))
+  await Promise.all([dataSave1, dataSave2])
+  assert.match(ui.run('dataError'), /HTTP 503/)
+  assert.equal(ui.run('dataSaving'), false)
+})
+
+test('refreshable reads abort superseded requests so stale replies never overwrite newer state or clear loading early', async () => {
+  const pending: Array<{ url: string; signal?: AbortSignal | null; resolve: (value: Response) => void }> = []
+  const ui = screen((url, options) => new Promise(resolve => {
+    pending.push({ url, signal: options?.signal, resolve })
+  }))
+
+  const firstStatus = ui.run('loadStatus()')
+  const secondStatus = ui.run('loadStatus()')
+  assert.equal(pending[0].signal?.aborted, true, 'newer loadStatus aborts prior request')
+  pending[0].resolve(response({ ...status(), readiness: { trainableSamples: 1 } }))
+  await firstStatus
+  assert.equal(ui.run('loading'), true, 'aborted loadStatus must not clear active loading flag')
+  pending[1].resolve(response({ ...status(), readiness: { trainableSamples: 99 } }))
+  await secondStatus
+  assert.equal(ui.run('status.readiness.trainableSamples'), 99)
+  assert.equal(ui.run('loading'), false)
+
+  const firstCap = ui.run('loadCapabilities()')
+  const secondCap = ui.run('loadCapabilities()')
+  assert.equal(pending[2].signal?.aborted, true)
+  pending[3].resolve(response({ hasLocalGPU: true, gpuModel: 'Fixture GPU', vramGB: 24, hasUnsloth: true, hasS3Configured: false }))
+  await secondCap
+  pending[2].resolve(new Response('<html>502</html>', { status: 502 }))
+  await firstCap
+  assert.equal(ui.run('capabilities.gpuModel'), 'Fixture GPU')
+  assert.equal(ui.run('capabilityError'), '')
+
+  const firstData = ui.run('loadTrainingDataConfig()')
+  const secondData = ui.run('loadTrainingDataConfig()')
+  assert.equal(pending[4].signal?.aborted, true)
+  pending[4].resolve(response({ config: parseTrainingDataSettings({ seed: 'stale-seed' }) }))
+  await firstData
+  assert.equal(ui.run('dataLoading'), true)
+  pending[5].resolve(response({ config: parseTrainingDataSettings({ seed: 'fresh-seed' }) }))
+  await secondData
+  assert.equal(ui.run('dataSettings.seed'), 'fresh-seed')
+  assert.equal(ui.run('dataLoading'), false)
 })

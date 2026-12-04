@@ -14,7 +14,7 @@ import {
   type GraphSchedulerContract,
   type GraphNodeActivation,
 } from '@metahuman/core/cognitive-graph-contract';
-import { apiFetch } from '../api-config';
+import { apiFetch, readJsonSafe } from '../api-config';
 import { getNodeComponentType } from './node-component-map';
 import { decorateEdge } from './graph-authoring';
 
@@ -65,6 +65,12 @@ function cacheSchemas(schemas: NodeSchema[]): void {
   }
 }
 
+const UNSAFE_PROPERTY_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafePropertyKey(key: string): boolean {
+  return !UNSAFE_PROPERTY_KEYS.has(key);
+}
+
 function clonePropertyValue<T>(value: T): T {
   if (Array.isArray(value)) {
     return value.map(item => clonePropertyValue(item)) as T;
@@ -73,6 +79,7 @@ function clonePropertyValue<T>(value: T): T {
   if (value && typeof value === 'object') {
     const cloned: Record<string, unknown> = {};
     for (const [key, nestedValue] of Object.entries(value as Record<string, unknown>)) {
+      if (!isSafePropertyKey(key)) continue;
       cloned[key] = clonePropertyValue(nestedValue);
     }
     return cloned as T;
@@ -88,16 +95,19 @@ export function materializeSchemaProperties(
   const properties: Record<string, any> = {};
 
   for (const [key, value] of Object.entries(schema?.properties || {})) {
+    if (!isSafePropertyKey(key)) continue;
     properties[key] = clonePropertyValue(value);
   }
 
   for (const [key, propertySchema] of Object.entries(schema?.propertySchemas || {})) {
-    if (!(key in properties) && propertySchema && 'default' in propertySchema) {
+    if (!isSafePropertyKey(key)) continue;
+    if (!Object.hasOwn(properties, key) && propertySchema && Object.hasOwn(propertySchema, 'default')) {
       properties[key] = clonePropertyValue(propertySchema.default);
     }
   }
 
   for (const [key, value] of Object.entries(overrides || {})) {
+    if (!isSafePropertyKey(key)) continue;
     properties[key] = clonePropertyValue(value);
   }
 
@@ -113,11 +123,12 @@ export async function loadSchemas(): Promise<NodeSchema[]> {
 
   schemaLoadPromise = (async () => {
     const response = await apiFetch('/api/node-schemas');
-    const data = await response.json();
+    const data = await readJsonSafe<NodeSchema[] | { error?: string; schemas?: NodeSchema[] }>(response);
     if (!response.ok) {
-      throw new Error(data.error || `Failed to load node schemas: ${response.status} ${response.statusText}`);
+      const errorMessage = data && !Array.isArray(data) ? data.error : undefined;
+      throw new Error(errorMessage || `Failed to load node schemas: ${response.status} ${response.statusText}`);
     }
-    const schemas = Array.isArray(data) ? data : data.schemas;
+    const schemas = Array.isArray(data) ? data : data?.schemas;
     if (!Array.isArray(schemas)) {
       throw new Error('Invalid node schema response');
     }
@@ -195,6 +206,9 @@ export function enrichGraphWithSchemas(sfGraph: any): SvelteFlowGraph {
     const schema = getCachedSchema(nodeType);
     const category = schema?.category || inferCategoryFromType(nodeType);
     const existingProperties = sfNode.data?.properties || sfNode.properties || {};
+    const properties = schema
+      ? materializeSchemaProperties(schema, existingProperties)
+      : clonePropertyValue(existingProperties);
     const title = sfNode.data?.label || sfNode.data?.title || sfNode.title;
     const position = sfNode.position || {
       x: Array.isArray(sfNode.pos) ? sfNode.pos[0] : 0,
@@ -206,7 +220,7 @@ export function enrichGraphWithSchemas(sfGraph: any): SvelteFlowGraph {
       type: getNodeComponentType(category, nodeType),
       position,
       width: sfNode.width || sfNode.size?.[0],
-      ...(existingProperties.frame === true && sfNode.height !== undefined ? { height: sfNode.height } : {}),
+      ...(properties.frame === true && sfNode.height !== undefined ? { height: sfNode.height } : {}),
       parentId: sfNode.parentId,
       extent: sfNode.extent,
       expandParent: sfNode.expandParent,
@@ -214,7 +228,7 @@ export function enrichGraphWithSchemas(sfGraph: any): SvelteFlowGraph {
       data: {
         nodeType: nodeType,
         schema: schema || createFallbackSchema(nodeType),
-        properties: schema ? materializeSchemaProperties(schema, existingProperties) : existingProperties,
+        properties,
         title,
         muted: sfNode.data?.muted,
         comment: sfNode.data?.comment,
@@ -230,7 +244,7 @@ export function enrichGraphWithSchemas(sfGraph: any): SvelteFlowGraph {
     target: String(edge.target),
     sourceHandle: edge.sourceHandle,
     targetHandle: edge.targetHandle,
-    type: 'default',
+    type: edge.type || 'default',
     data: edge.data || {},
   }));
 
@@ -259,7 +273,7 @@ export function serializeGraphForPersistence(sfGraph: SvelteFlowGraph): SvelteFl
       const schema = getCachedSchema(nodeType) || data.schema;
       const properties = schema
         ? materializeSchemaProperties(schema, data.properties || {})
-        : (data.properties || {});
+        : clonePropertyValue(data.properties || {});
       const title = data.label || data.title;
 
       return {
@@ -267,7 +281,7 @@ export function serializeGraphForPersistence(sfGraph: SvelteFlowGraph): SvelteFl
         type: node.type,
         position: node.position,
         width: node.width,
-        ...(data.properties?.frame === true && node.height !== undefined ? { height: node.height } : {}),
+        ...(properties?.frame === true && node.height !== undefined ? { height: node.height } : {}),
         parentId: node.parentId,
         extent: node.extent,
         expandParent: node.expandParent,

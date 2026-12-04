@@ -98,7 +98,7 @@ export interface SystemErrorEvidence {
 export interface TicketHistoryEntry {
   timestamp: string;
   action: string;
-  actor: 'user' | 'lizard_brain' | 'system';
+  actor: 'user' | 'system';
   details?: Record<string, unknown>;
 }
 
@@ -111,7 +111,6 @@ export interface TicketSummary {
   needsAttention: number;  // new + reviewing + needs_fix + investigating
 }
 
-// Task type for Lizard Brain
 export type HelpTicketTaskType = 'help_ticket_review';
 
 // Trigger result for Lizard Brain

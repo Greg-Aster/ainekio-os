@@ -65,20 +65,22 @@ test('existing trust policy controls source repair while every level permits dia
   fs.writeFileSync(path.join(profile.persona, 'decision-rules.json'), JSON.stringify({ trustLevel: 'observe' }));
 });
 
-test('code review preserves its existing unreadable and unsupported trust policy behavior', () => {
+test('H4: code review delegates trust reading to canonical loadTrustLevel and defaults unreadable/unsupported policies to observe', () => {
   const file = path.join(profile.persona, 'decision-rules.json');
-  const suggested = { trustLevel: 'suggest', approval: 'require_approval', canRepair: false, access: 'read-only' };
+  const observed = { trustLevel: 'observe', approval: 'observe_only', canRepair: false, access: 'read-only' };
   try {
     fs.rmSync(file);
-    assert.deepEqual(systemCodeReviewAuthorization(username), suggested);
+    assert.deepEqual(systemCodeReviewAuthorization(username), observed);
     fs.writeFileSync(file, 'malformed rules');
-    assert.deepEqual(systemCodeReviewAuthorization(username), suggested);
+    assert.deepEqual(systemCodeReviewAuthorization(username), observed);
     for (const trustLevel of [undefined, 'unsupported']) {
       fs.writeFileSync(file, JSON.stringify({ trustLevel }));
-      assert.deepEqual(systemCodeReviewAuthorization(username), {
-        trustLevel, approval: 'require_approval', canRepair: false, access: 'read-only',
-      });
+      assert.deepEqual(systemCodeReviewAuthorization(username), observed);
     }
+    fs.writeFileSync(file, JSON.stringify({ trust_level: 'adaptive_auto' }));
+    assert.deepEqual(systemCodeReviewAuthorization(username), {
+      trustLevel: 'adaptive_auto', approval: 'auto_approve', canRepair: true, access: 'repair',
+    });
   } finally { fs.writeFileSync(file, JSON.stringify({ trustLevel: 'observe' })); }
 });
 
@@ -267,4 +269,79 @@ test('the terminal receives explicit array field types and its multi-issue repor
     assert.equal(loadBufferForUser(username, 'conversation').messages.at(-1)!.content, JSON.parse(reply).report);
     assert.ok(fs.existsSync(getTicket(username, duplicate.id)!.lastCodeReview!.memoryPath!));
   });
+});
+
+test('AES-256 encrypted profiles decrypt trust policy and buffer issues when unlocked and fail closed when locked', async t => {
+  const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+  const { getProfileStorageConfig, updateProfileStorage } = await import('../users.js');
+  const { initializeEncryption, lockProfile, unlockProfile } = await import('../encryption.js');
+  const { storageClient } = await import('../storage-client.js');
+  const { writeBufferEntry } = await import('../conversation-buffer.js');
+  const { collectSystemReviewIssues } = await import('./code-review.js');
+
+  registerProfileStorageConfigGetter(getProfileStorageConfig);
+  const encUsername = 'enc-review-owner';
+  const encPassword = 'code-review-aes-pass';
+  const encUser = createUser(encUsername, 'login-pass-only', 'standard');
+  const encRoot = path.join(root, 'profiles', encUsername);
+  fs.mkdirSync(encRoot, { recursive: true });
+  initializeEncryption(encRoot, encPassword);
+  updateProfileStorage(encUser.id, {
+    path: encRoot,
+    type: 'encrypted',
+    encryption: { type: 'aes256', unlocked: true },
+  });
+  t.after(() => lockProfile(encRoot));
+
+  const writeRules = storageClient.writeSync({
+    username: encUsername,
+    category: 'config',
+    subcategory: 'persona',
+    relativePath: 'decision-rules.json',
+    data: JSON.stringify({ trustLevel: 'adaptive_auto' }),
+    encoding: 'utf8',
+  });
+  assert.equal(writeRules.success, true, writeRules.error);
+  assert.equal(fs.existsSync(path.join(encRoot, 'persona', 'decision-rules.json')), false);
+  assert.equal(fs.existsSync(path.join(encRoot, 'persona', 'decision-rules.json.enc')), true);
+
+  assert.deepEqual(systemCodeReviewAuthorization(encUsername), {
+    trustLevel: 'adaptive_auto',
+    approval: 'auto_approve',
+    canRepair: true,
+    access: 'repair',
+  });
+
+  const wroteError = await writeBufferEntry(encUsername, 'system', {
+    role: 'system',
+    content: 'Encrypted buffer failure',
+    meta: { severity: 'error', source: 'encrypted-test', submissionId: 'enc-err-1' },
+  });
+  assert.equal(wroteError, true);
+  assert.equal(fs.existsSync(path.join(encRoot, 'state', 'conversation-buffer-system.json')), false);
+  assert.equal(fs.existsSync(path.join(encRoot, 'state', 'conversation-buffer-system.json.enc')), true);
+
+  const unlockedIssues = collectSystemReviewIssues(encUsername, { persist: false });
+  assert.equal(unlockedIssues.some(item => item.errorEvidence?.eventId === 'enc-err-1'), true);
+
+  lockProfile(encRoot);
+  assert.deepEqual(systemCodeReviewAuthorization(encUsername), {
+    trustLevel: 'observe',
+    approval: 'observe_only',
+    canRepair: false,
+    access: 'read-only',
+  });
+  assert.deepEqual(collectSystemReviewIssues(encUsername, { persist: false }), []);
+
+  assert.equal(unlockProfile(encRoot, encPassword), true);
+  assert.deepEqual(systemCodeReviewAuthorization(encUsername), {
+    trustLevel: 'adaptive_auto',
+    approval: 'auto_approve',
+    canRepair: true,
+    access: 'repair',
+  });
+  assert.equal(
+    collectSystemReviewIssues(encUsername, { persist: false }).some(item => item.errorEvidence?.eventId === 'enc-err-1'),
+    true,
+  );
 });

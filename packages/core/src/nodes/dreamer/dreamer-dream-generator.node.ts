@@ -7,7 +7,6 @@ import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { callLLM, type RouterMessage } from '../../model-router.js';
-import { recordSystemActivity } from '../../system-activity.js';
 import { parseThinkingBlocks } from '../output/thinking-stripper.node.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
@@ -28,14 +27,6 @@ function numberProperty(
     throw new Error(`${name} must be between ${minimum} and ${maximum}`);
   }
   return resolved;
-}
-
-function markBackgroundActivity() {
-  try {
-    recordSystemActivity();
-  } catch (error) {
-    console.warn('[DreamerDreamGenerator] Failed to record system activity:', error);
-  }
 }
 
 const DEFAULT_SYSTEM_PROMPT_TEMPLATE = `You are the dreamer. You are processing recent experiences into a surreal, metaphorical dream.
@@ -129,10 +120,10 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       : '';
   const memoriesText = mode === 'daydream'
     ? memories
-      .map((m: Memory, i: number) => `${i + 1}. ${(m.content || '').substring(0, 200)}`)
+      .map((m: Memory, i: number) => `${i + 1}. ${m.content || ''}`)
       .join('\n')
     : memories
-      .map((m: Memory) => `- A fragment: ${(m.content || '').substring(0, 300)}`)
+      .map((m: Memory) => `- A fragment: ${m.content || ''}`)
       .join('\n');
 
   const promptValues = { memoriesText, taskBrief };
@@ -150,9 +141,11 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   ).trim();
 
   throwIfAborted(signal);
-  markBackgroundActivity();
 
-  const maxTokens = mode === 'daydream' ? (properties?.daydreamMaxTokens ?? 200) : properties?.maxTokens;
+  const configuredMaxTokens = mode === 'daydream' ? properties?.daydreamMaxTokens : properties?.maxTokens;
+  const maxTokens = typeof configuredMaxTokens === 'number' && Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0
+    ? configuredMaxTokens
+    : undefined;
   const response = await callLLM({
     role,
     messages: buildDreamerMessages(systemPrompt, userPrompt, inputs.personaPrompt),
@@ -160,8 +153,9 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     options: {
       enableThinking: properties?.enableThinking === true,
       temperature,
-      ...(typeof maxTokens === 'number' ? { maxTokens } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
     },
+    signal,
   });
 
   throwIfAborted(signal);
@@ -206,9 +200,7 @@ export const DreamerDreamGeneratorNode: NodeDefinition = defineNode({
     mode: 'dream',
     temperature: 1.0,
     daydreamTemperature: 0.9,
-    daydreamMaxTokens: 200,
     role: 'persona',
-    timeout: 300000,
     systemPrompt: DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     userPromptTemplate: DEFAULT_USER_PROMPT_TEMPLATE,
     daydreamSystemPrompt: DEFAULT_DAYDREAM_SYSTEM_PROMPT,
@@ -252,16 +244,6 @@ export const DreamerDreamGeneratorNode: NodeDefinition = defineNode({
       default: 'persona',
       label: 'LLM Role',
       options: [...MODEL_ROLE_OPTIONS],
-    },
-    timeout: {
-      type: 'number',
-      default: 300000,
-      label: 'Execution Timeout (ms)',
-      description: 'Maximum time allowed for this model node.',
-      min: 1000,
-      max: 900000,
-      step: 1000,
-      advanced: true,
     },
     systemPrompt: {
       type: 'text_multiline',

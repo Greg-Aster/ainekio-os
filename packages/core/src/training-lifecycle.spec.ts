@@ -8,7 +8,6 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-training-lifecycle
 process.env.METAHUMAN_ROOT = root
 const { readTrainingLogForUser, readTrainingOperations, listUnconfirmedTrainingCleanup, recoverTrainingCleanup } = await import('./training-process.js')
 const { launchTrainingJob } = await import('./training-launch.js')
-const { handleGetTrainingLogFile } = await import('./api/handlers/training-log-file.js')
 const { handleGetTrainingConsoleLogs } = await import('./api/handlers/training-console-logs.js')
 after(() => fs.rmSync(root, { recursive: true, force: true }))
 
@@ -33,9 +32,14 @@ test('console and monitor resolve the profile and require terminal evidence', as
   assert.equal(operations[0].overallStatus, 'failed')
   assert.equal(operations[0].metadata?.username, 'alice')
   assert.equal(operations[0].overallProgress, 0)
-  const user = { username: 'alice', isAuthenticated: true }
-  assert.equal((await handleGetTrainingLogFile({ user, query: { file: names.bob } } as any)).status, 400)
+  const user = { userId: 'alice', username: 'alice', role: 'owner' as const, isAuthenticated: true }
+  const ownLog = await handleGetTrainingConsoleLogs({ user, query: { file: names.alice } } as any)
+  assert.equal(ownLog.status, 200)
+  assert.equal(ownLog.headers?.['Cache-Control'], 'no-store')
+  assert.equal(ownLog.data.logFile, names.alice)
+  assert.equal((await handleGetTrainingConsoleLogs({ user, query: { file: names.bob } } as any)).status, 400)
   assert.equal((await handleGetTrainingConsoleLogs({ user, query: { maxLines: '0' } } as any)).status, 400)
+  assert.equal((await handleGetTrainingConsoleLogs({ user: { ...user, role: 'standard' }, query: { file: names.alice } } as any)).status, 403)
   assert.equal((await handleGetTrainingConsoleLogs({ user: { isAuthenticated: false } } as any)).status, 401)
 })
 

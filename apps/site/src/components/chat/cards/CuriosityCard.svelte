@@ -13,7 +13,8 @@
    */
   import BaseMessageCard from './BaseMessageCard.svelte';
   import type { ChatMessage } from '../../../lib/client/composables/useMessages';
-  import { apiFetch } from '../../../lib/client/api-config';
+  import { apiFetch, readJsonSafe } from '../../../lib/client/api-config';
+  import { canWriteMemory } from '../../../stores/security-policy';
 
   export let message: ChatMessage;
   export let index: number;
@@ -32,6 +33,7 @@
    * Resolves the canonical pending question as skipped.
    */
   async function handleSkip() {
+    if (typeof $canWriteMemory !== 'undefined' && !$canWriteMemory) return;
     if (isSkipping || hasResponded) return;
 
     const requestedQuestionId = questionId;
@@ -47,8 +49,8 @@
         }),
       });
       if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || `Could not skip curiosity question (${response.status})`);
+        const data = await readJsonSafe<{ error?: string }>(response);
+        throw new Error(data?.error || `Could not skip curiosity question (${response.status})`);
       }
       skippedQuestionId = requestedQuestionId;
     } catch (error) {
@@ -104,18 +106,20 @@
           </div>
         {/if}
 
-        <button
-          class="skip-btn"
-          on:click|stopPropagation={handleSkip}
-          disabled={isSkipping}
-          title="Skip this question"
-        >
-          {#if isSkipping}
-            <span class="spinner"></span>
-          {:else}
-            Skip
-          {/if}
-        </button>
+        {#if $canWriteMemory}
+          <button
+            class="skip-btn"
+            on:click|stopPropagation={handleSkip}
+            disabled={isSkipping}
+            title="Skip this question"
+          >
+            {#if isSkipping}
+              <span class="spinner"></span>
+            {:else}
+              Skip
+            {/if}
+          </button>
+        {/if}
       </div>
       {#if skipError?.questionId === questionId && skipError}
         <p class="skip-error" role="alert">{skipError.message}</p>

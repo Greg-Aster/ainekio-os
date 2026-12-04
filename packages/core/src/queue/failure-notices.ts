@@ -6,6 +6,10 @@ import { recordSystemError } from '../help-tickets/index.js'
 /** Coordinator terminal receipts own notice delivery; the System Buffer owns persistence. */
 export async function deliverWorkFailureNotice(task: QueuedTask, manager: UnifiedQueueManager): Promise<void> {
   if (!task.failureNoticePending) return
+  if (!task.username?.trim() || task.username === 'system' || task.username === 'anonymous') {
+    manager.acknowledgeFailureNotice(task.id)
+    return
+  }
   const title = task.handler === 'environment.conversation' ? 'Conversation response failed' : `Work failed: ${task.handler}`
   if (task.username) recordSystemError(task.username, { source: 'work-coordinator', eventId: `work-failure:${task.id}`,
     message: task.error?.message || 'The worker reported failure without an error description.',

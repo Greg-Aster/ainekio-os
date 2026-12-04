@@ -7,7 +7,10 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 interface GPUInfo {
   index: number;
@@ -31,64 +34,73 @@ interface GPUProcess {
   memory: number;
 }
 
+function parseFiniteNonNegativeInt(raw: string | undefined): number {
+  const value = Number.parseInt(raw ?? '', 10);
+  return Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
 /**
- * GET /api/gpu-status - Get measured GPU status
+ * GET /api/gpu-status - Get measured GPU status (owner only)
  */
 export async function handleGetGpuStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
-  if (req?.user) {
-    if (!req.user.isAuthenticated) {
-      return { status: 401, error: 'Authentication required' };
-    }
-    if (req.user.role === 'guest') {
-      return { status: 403, error: 'Guest accounts cannot inspect host GPU status' };
-    }
+  if (!req?.user?.isAuthenticated) {
+    return { status: 401, error: 'Authentication required' };
+  }
+  if (req.user.role !== 'owner') {
+    return { status: 403, error: 'Owner role required' };
   }
 
   try {
-    // Get GPU information
-    const gpuQuery = execFileSync('nvidia-smi', [
+    // Get GPU information asynchronously, honoring request cancellation
+    const { stdout: gpuQuery } = await execFileAsync('nvidia-smi', [
       '--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory',
       '--format=csv,noheader,nounits',
-    ], { encoding: 'utf8', timeout: 5000 });
+    ], { encoding: 'utf8', timeout: 5000, signal: req.signal });
 
-    const lines = gpuQuery.trim().split('\n');
+    const lines = gpuQuery.trim().split('\n').filter(line => line.trim());
     const gpus: GPUInfo[] = lines.map(line => {
       const [index, name, total, used, free, gpuUtil, memUtil] = line
         .split(',')
         .map(s => s.trim());
 
-      const totalNum = parseInt(total, 10);
-      const usedNum = parseInt(used, 10);
-      const freeNum = parseInt(free, 10);
+      const totalNum = parseFiniteNonNegativeInt(total);
+      const usedNum = parseFiniteNonNegativeInt(used);
+      const freeNum = parseFiniteNonNegativeInt(free);
+      const hasValidTotal = totalNum > 0 && Number.isFinite(totalNum);
 
       return {
-        index: parseInt(index, 10),
-        name,
+        index: parseFiniteNonNegativeInt(index),
+        name: name || 'Unknown GPU',
         memory: {
           total: totalNum,
           used: usedNum,
           free: freeNum,
-          usedPercent: Math.round((usedNum * 100) / totalNum),
-          freePercent: Math.round((freeNum * 100) / totalNum),
+          usedPercent: hasValidTotal ? Math.round((usedNum * 100) / totalNum) : 0,
+          freePercent: hasValidTotal ? Math.round((freeNum * 100) / totalNum) : 0,
         },
         utilization: {
-          gpu: parseInt(gpuUtil, 10),
-          memory: parseInt(memUtil, 10),
+          gpu: parseFiniteNonNegativeInt(gpuUtil),
+          memory: parseFiniteNonNegativeInt(memUtil),
         },
       };
     });
 
-    const processOutput = execFileSync('nvidia-smi', [
+    const { stdout: processOutput } = await execFileAsync('nvidia-smi', [
       '--query-compute-apps=pid,process_name,used_memory',
       '--format=csv,noheader',
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
+    ], { encoding: 'utf8', timeout: 5000, signal: req.signal });
+
     const processes: GPUProcess[] = processOutput
       .trim()
       .split('\n')
-      .filter(line => line)
+      .filter(line => line.trim())
       .map(line => {
         const [pid, name, mem] = line.split(',').map(s => s.trim());
-        return { pid: parseInt(pid, 10), name, memory: parseInt(mem, 10) };
+        return {
+          pid: parseFiniteNonNegativeInt(pid),
+          name: name || 'unknown',
+          memory: parseFiniteNonNegativeInt(mem),
+        };
       });
 
     return successResponse({
@@ -100,7 +112,7 @@ export async function handleGetGpuStatus(req: UnifiedRequest): Promise<UnifiedRe
     console.error('[gpu-status] GET error:', error);
     return {
       status: 500,
-      error: String(error),
+      error: 'Failed to query GPU status',
     };
   }
 }

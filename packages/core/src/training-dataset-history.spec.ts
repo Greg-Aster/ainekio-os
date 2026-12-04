@@ -8,7 +8,9 @@ import { after, test } from 'node:test'
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-dataset-history-'))
 process.env.METAHUMAN_ROOT = root
 const { readTrainingDatasetHistory } = await import('./training-dataset.js')
-const { getProfilePaths } = await import('./path-builder.js')
+const { getProfilePaths, registerProfileStorageConfigGetter, systemPaths } = await import('./path-builder.js')
+const { initializeEncryption, lockProfile } = await import('./encryption.js')
+const { getProfileStorageConfig } = await import('./users.js')
 const { eventBus } = await import('./infrastructure/event-bus/client.js')
 eventBus.disconnect()
 after(() => { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }) })
@@ -47,4 +49,37 @@ test('persisted exposure survives failed runs, completed novelty is profile scop
   fs.writeFileSync(redirected, valid)
   fs.symlinkSync(redirected, file)
   assert.throws(() => readTrainingDatasetHistory(username), /redirected manifest/)
+  fs.unlinkSync(file)
+  fs.writeFileSync(file, valid)
+  const receiptFile = path.join(path.dirname(file), 'run.json')
+  fs.unlinkSync(receiptFile)
+  const redirectedReceipt = path.join(root, 'redirected-run.json')
+  fs.writeFileSync(redirectedReceipt, JSON.stringify({ status: 'candidate' }))
+  fs.symlinkSync(redirectedReceipt, receiptFile)
+  assert.throws(() => readTrainingDatasetHistory(username), /redirected run receipt/)
+})
+
+test('readTrainingDatasetHistory fails closed on locked encrypted profiles', t => {
+  const encRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-dataset-enc-'))
+  const previousUsersDb = systemPaths.usersDb
+  const lockedUser = 'locked-history-owner'
+  t.after(() => {
+    lockProfile(encRoot)
+    systemPaths.usersDb = previousUsersDb
+    fs.rmSync(encRoot, { recursive: true, force: true })
+  })
+  systemPaths.usersDb = path.join(encRoot, 'users.json')
+  fs.writeFileSync(systemPaths.usersDb, JSON.stringify({
+    version: 1,
+    users: [{
+      id: 'u1',
+      username: lockedUser,
+      role: 'owner',
+      metadata: { profileStorage: { path: encRoot, type: 'encrypted', encryption: { type: 'aes256' } } },
+    }],
+  }))
+  registerProfileStorageConfigGetter(getProfileStorageConfig)
+  initializeEncryption(encRoot, 'test-password')
+  lockProfile(encRoot)
+  assert.throws(() => readTrainingDatasetHistory(lockedUser), /locked/i)
 })

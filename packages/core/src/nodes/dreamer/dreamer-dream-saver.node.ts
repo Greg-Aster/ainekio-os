@@ -12,6 +12,7 @@ import {
   type CaptureEventOptions,
   type CaptureResult,
 } from '../../memory.js';
+import { recordDreamInForegroundMind } from '../../subconscious-governor/foreground-mind.js';
 
 interface Memory {
   id: string;
@@ -171,6 +172,21 @@ function auditCapture(
   });
 }
 
+const DAYDREAM_DESIRE_SEED_RE = /\b(?:i\s+want\b|i\s+wish\b|i['’]d\s+love\s+to\b|i\s+would\s+love\s+to\b)/i;
+
+export function extractDaydreamDesireSeed(text: string): string | undefined {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (!normalized) return undefined;
+  const sentences = normalized.split(/(?<=[.!?])\s+/);
+  for (const rawSentence of sentences) {
+    const sentence = rawSentence.trim();
+    if (sentence && DAYDREAM_DESIRE_SEED_RE.test(sentence)) {
+      return sentence;
+    }
+  }
+  return undefined;
+}
+
 const execute: NodeExecutor = async (inputs, context, properties) => {
   // inputs is an object keyed by handle name, not an array
   const dreamInput = inputs.dreamData;
@@ -280,6 +296,25 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       eventIds.push(continuationResult.eventId);
       if (continuationResult.deduplicated === true) deduplicatedCount++;
       if (continuationResult.eventId !== 'duplicate') parentEventId = continuationResult.eventId;
+    }
+
+    const finalDreamText = dreams.join(' ').trim();
+    if (username !== 'anonymous' && finalDreamText) {
+      try {
+        const timestamp = stableIdentity?.timestamp
+          ?? (typeof context.executionTimestamp === 'string' && context.executionTimestamp.trim()
+            ? context.executionTimestamp
+            : undefined);
+        const desireSeed = type === 'daydream' ? extractDaydreamDesireSeed(finalDreamText) : undefined;
+        recordDreamInForegroundMind(username, {
+          kind: type,
+          summary: finalDreamText,
+          ...(desireSeed ? { desireSeed } : {}),
+          ...(timestamp ? { timestamp } : {}),
+        });
+      } catch {
+        // Best-effort foreground-mind continuity; never fail dream persistence.
+      }
     }
 
     return {

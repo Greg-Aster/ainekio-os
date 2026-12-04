@@ -83,4 +83,4 @@ Runtime status is evidence about the current installation. Documentation, source
 code, or a successful build does not prove that an optional provider, remote
 server, environment adapter, or physical robot is connected.
 
-Last source reconciliation: 2026-11-29.
+Last source reconciliation: 2026-12-01.

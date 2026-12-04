@@ -12,7 +12,7 @@ assert.equal(fs.realpathSync(isolatedRoot), isolatedRoot);
 process.env.METAHUMAN_ROOT = isolatedRoot;
 fs.mkdirSync(path.join(isolatedRoot, 'etc'), { recursive: true });
 fs.writeFileSync(path.join(isolatedRoot, 'etc/services.json'), JSON.stringify({ services: {
-  'environment-bridge': { adapterUrl: 'ws://fixture.invalid/environment' },
+  'environment-bridge': { adapterUrl: 'wss://fixture.invalid/environment' },
 } }));
 globalThis.fetch = async () => { throw new Error('Bridge lifecycle tests prohibit network'); };
 mock.method(Socket.prototype, 'connect', function (this: Socket) {
@@ -37,10 +37,14 @@ let openedUrls: string[] = [];
 class FakeWebSocket extends EventEmitter {
   static OPEN = 1;
   readyState = 1;
-  constructor(_url: string, options: { maxPayload: number }) {
+  constructor(_url: string, options: { maxPayload: number; followRedirects?: boolean }) {
     super();
     openedUrls.push(_url);
-    assert.equal(options.maxPayload, 0, 'The environment connection must not reject observations by total message size');
+    assert.ok(
+      options.maxPayload === 64 * 1024 || options.maxPayload === 16 * 1024 * 1024,
+      `Expected finite bounded maxPayload (64 KiB watch or 16 MiB control), got ${options.maxPayload}`,
+    );
+    assert.equal(options.followRedirects, false, 'WebSocket must not follow redirects');
     fixtureSocket = this; queueMicrotask(() => _url.includes('unavailable.invalid') ? this.emit('error', new Error('unavailable')) : this.emit('open'));
   }
   terminate() { this.close(); }
@@ -89,6 +93,7 @@ class FakeWebSocket extends EventEmitter {
       });
     } else if (message.type === 'environment.cancel') {
       wireCancellations.push(message);
+      callback?.();
     } else if (message.type === 'environment.action') {
       sent++;
       if (scenario === 'send') throw new Error('Fixture action socket send failed');
@@ -117,7 +122,7 @@ const coreMock = mock.module('@metahuman/core', { namedExports: {
   claimRobotSpeech: () => scenario === 'prepare-missing' ? null
     : { id: 'fixture-speech', pcm: Buffer.alloc(640), durationMs: 20 },
 } });
-const { consumeActionStream, runEnvironmentBridgeAgent } = await import('./core.js');
+const { consumeActionStream, readConfig, runEnvironmentBridgeAgent } = await import('./core.js');
 
 const config: BridgeConfig = {
   adapterUrl: 'ws://127.0.0.1:8790/environment',
@@ -161,10 +166,10 @@ test('robotless Body Control reaches Core with computer speaker readiness and on
 test('reconnect backlog preserves every observation while independent feedback is acknowledged', async () => {
   const keys = ['MH_ENVIRONMENT_ADAPTER_URL', 'MH_ENVIRONMENT_ADAPTER_TOKEN', 'MH_ENVIRONMENT_BRIDGE_TOKEN', 'MH_ENVIRONMENT_CORE_URL'];
   const previous = keys.map(key => process.env[key]);
-  process.env.MH_ENVIRONMENT_ADAPTER_URL = 'ws://fixture.invalid/environment';
+  process.env.MH_ENVIRONMENT_ADAPTER_URL = 'wss://fixture.invalid/environment';
   process.env.MH_ENVIRONMENT_ADAPTER_TOKEN = 'fixture-adapter';
   process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = 'fixture-core';
-  process.env.MH_ENVIRONMENT_CORE_URL = 'http://fixture.invalid';
+  process.env.MH_ENVIRONMENT_CORE_URL = 'https://fixture.invalid';
   const originalFetch = globalThis.fetch;
   const controller = new AbortController();
   const delivered: string[] = [];
@@ -542,10 +547,10 @@ test('disconnects and Core failures abort independent receipt delivery without A
 test('the Bridge distinguishes ambiguous delivery from preparation that never sent an action', async () => {
   const envKeys = ['MH_ENVIRONMENT_ADAPTER_URL', 'MH_ENVIRONMENT_ADAPTER_TOKEN', 'MH_ENVIRONMENT_BRIDGE_TOKEN', 'MH_ENVIRONMENT_CORE_URL'];
   const previous = envKeys.map(key => process.env[key]);
-  process.env.MH_ENVIRONMENT_ADAPTER_URL = 'ws://fixture.invalid/environment';
+  process.env.MH_ENVIRONMENT_ADAPTER_URL = 'wss://fixture.invalid/environment';
   process.env.MH_ENVIRONMENT_ADAPTER_TOKEN = 'fixture-adapter';
   process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = 'fixture-core';
-  process.env.MH_ENVIRONMENT_CORE_URL = 'http://fixture.invalid';
+  process.env.MH_ENVIRONMENT_CORE_URL = 'https://fixture.invalid';
   const originalFetch = globalThis.fetch;
   try {
     for (scenario of ['acceptance', 'send', 'speech-send', 'prepare-missing', 'prepare-encode',
@@ -605,10 +610,10 @@ test('the Bridge distinguishes ambiguous delivery from preparation that never se
 test('recognition and locomotion retain their newest evidence without blocking control receipts', async () => {
   const envKeys = ['MH_ENVIRONMENT_ADAPTER_URL', 'MH_ENVIRONMENT_ADAPTER_TOKEN', 'MH_ENVIRONMENT_BRIDGE_TOKEN', 'MH_ENVIRONMENT_CORE_URL'];
   const previous = envKeys.map(key => process.env[key]);
-  process.env.MH_ENVIRONMENT_ADAPTER_URL = 'ws://fixture.invalid/environment';
+  process.env.MH_ENVIRONMENT_ADAPTER_URL = 'wss://fixture.invalid/environment';
   process.env.MH_ENVIRONMENT_ADAPTER_TOKEN = 'fixture-adapter';
   process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = 'fixture-core';
-  process.env.MH_ENVIRONMENT_CORE_URL = 'http://fixture.invalid';
+  process.env.MH_ENVIRONMENT_CORE_URL = 'https://fixture.invalid';
   const originalFetch = globalThis.fetch;
   const controller = new AbortController();
   const delivered: number[] = [];
@@ -683,10 +688,10 @@ test('ongoing updates preserve movement identity and lease while receipts finish
   const keys = ['MH_ENVIRONMENT_ADAPTER_URL', 'MH_ENVIRONMENT_ADAPTER_TOKEN', 'MH_ENVIRONMENT_BRIDGE_TOKEN', 'MH_ENVIRONMENT_CORE_URL'];
   const previous = keys.map(key => process.env[key]);
   const originalFetch = globalThis.fetch;
-  process.env.MH_ENVIRONMENT_ADAPTER_URL = 'ws://fixture.invalid/environment';
+  process.env.MH_ENVIRONMENT_ADAPTER_URL = 'wss://fixture.invalid/environment';
   process.env.MH_ENVIRONMENT_ADAPTER_TOKEN = 'fixture-adapter';
   process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = 'fixture-core';
-  process.env.MH_ENVIRONMENT_CORE_URL = 'http://fixture.invalid';
+  process.env.MH_ENVIRONMENT_CORE_URL = 'https://fixture.invalid';
   try {
     for (scenario of ['update-acknowledged', 'update-unknown', 'update-send', 'update-rejected', 'update-disconnect',
       'update-timeout', 'update-wrong-session', 'update-late', 'update-duplicate']) {
@@ -735,10 +740,10 @@ test('Robot control requests use the authenticated Core API and preserve correla
   const keys = ['MH_ENVIRONMENT_ADAPTER_URL', 'MH_ENVIRONMENT_ADAPTER_TOKEN', 'MH_ENVIRONMENT_BRIDGE_TOKEN', 'MH_ENVIRONMENT_CORE_URL'];
   const previous = keys.map(key => process.env[key]);
   const originalFetch = globalThis.fetch;
-  process.env.MH_ENVIRONMENT_ADAPTER_URL = 'ws://fixture.invalid/environment';
+  process.env.MH_ENVIRONMENT_ADAPTER_URL = 'wss://fixture.invalid/environment';
   process.env.MH_ENVIRONMENT_ADAPTER_TOKEN = 'fixture-adapter';
   process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = 'fixture-core';
-  process.env.MH_ENVIRONMENT_CORE_URL = 'http://fixture.invalid';
+  process.env.MH_ENVIRONMENT_CORE_URL = 'https://fixture.invalid';
   const controller = new AbortController();
   finishFixture = () => controller.abort();
   const forwarded: any[] = [];
@@ -1062,4 +1067,135 @@ test('graceful Environment Bridge shutdown sends environment.cancel for active c
   }
 });
 
-test.after(() => { socketMock.restore(); coreMock.restore(); });
+test.after(() => { socketMock.restore(); coreMock.restore(); fs.rmSync(isolatedRoot, { recursive: true, force: true }); });
+
+test('readConfig enforces TLS on non-loopback endpoints and validates remoteAdapterUrl (H7)', () => {
+  const servicesPath = path.join(isolatedRoot, 'etc/services.json');
+  const savedServices = fs.readFileSync(servicesPath, 'utf8');
+  const envKeys = ['MH_ENVIRONMENT_ADAPTER_TOKEN', 'MH_ENVIRONMENT_BRIDGE_TOKEN', 'MH_ENVIRONMENT_CORE_URL'];
+  const savedEnv = envKeys.map(k => process.env[k]);
+  process.env.MH_ENVIRONMENT_ADAPTER_TOKEN = 'adapter-secret';
+  process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = 'bridge-secret';
+  try {
+    fs.writeFileSync(servicesPath, JSON.stringify({ services: { 'environment-bridge': { adapterUrl: 'ws://remote.example:8790/environment' } } }));
+    process.env.MH_ENVIRONMENT_CORE_URL = 'http://127.0.0.1:4321';
+    assert.throws(() => readConfig(), /wss:\/\/ for non-loopback/);
+
+    fs.writeFileSync(servicesPath, JSON.stringify({ services: { 'environment-bridge': { adapterUrl: 'ws://127.0.0.1:8790/environment' } } }));
+    process.env.MH_ENVIRONMENT_CORE_URL = 'http://remote.example:4321';
+    assert.throws(() => readConfig(), /https:\/\/ for non-loopback/);
+
+    fs.writeFileSync(servicesPath, JSON.stringify({ services: { 'environment-bridge': {
+      adapterUrl: 'ws://127.0.0.1:8790/environment',
+      remoteAdapterUrl: 'ws://remote.example:18790/environment',
+    } } }));
+    process.env.MH_ENVIRONMENT_CORE_URL = 'http://127.0.0.1:4321';
+    assert.throws(() => readConfig(), /wss:\/\/ for non-loopback/);
+
+    fs.writeFileSync(servicesPath, JSON.stringify({ services: { 'environment-bridge': {
+      adapterUrl: 'wss://remote.example/environment',
+      remoteAdapterUrl: 'ws://[::1]:18790/environment',
+    } } }));
+    process.env.MH_ENVIRONMENT_CORE_URL = 'https://core.example';
+    const ok = readConfig();
+    assert.equal(ok.adapterUrl, 'wss://remote.example/environment');
+    assert.equal(ok.remoteAdapterUrl, 'ws://[::1]:18790/environment');
+    assert.equal(ok.coreUrl, 'https://core.example');
+  } finally {
+    fs.writeFileSync(servicesPath, savedServices);
+    envKeys.forEach((k, i) => { if (savedEnv[i] === undefined) delete process.env[k]; else process.env[k] = savedEnv[i]; });
+  }
+});
+
+test('consumeActionStream joins multi-line SSE data blocks and caps unbounded incomplete frames (L2)', async () => {
+  const originalFetch = globalThis.fetch;
+  const receivedActions: Record<string, unknown>[] = [];
+  const multiLineBody = 'event: actions\ndata: {"actions":[\n'
+    + 'data: {"id":"multi-1","type":"stop"}\n'
+    + 'data: ]}\n\n';
+  globalThis.fetch = (async () => new Response(multiLineBody, { headers: { 'Content-Type': 'text/event-stream' } })) as typeof fetch;
+  try {
+    await assert.rejects(
+      consumeActionStream(config, 'robot-session', async action => { receivedActions.push(action); }, new AbortController().signal),
+      /action stream ended unexpectedly/,
+    );
+    assert.deepEqual(receivedActions, [{ id: 'multi-1', type: 'stop' }]);
+
+    const huge = 'data: ' + 'x'.repeat(5 * 1024 * 1024);
+    globalThis.fetch = (async () => new Response(huge, { headers: { 'Content-Type': 'text/event-stream' } })) as typeof fetch;
+    await assert.rejects(
+      consumeActionStream(config, 'robot-session', async () => {}, new AbortController().signal),
+      /exceeded maximum buffer size/,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('concurrent action feedbacks remain correlated per actionId without overwriting each other (M2)', async () => {
+  scenario = 'perception';
+  acknowledgements = [];
+  const originalFetch = globalThis.fetch;
+  const controller = new AbortController();
+  const observations: Record<string, any>[] = [];
+  let streamReady = false;
+  const until = async (predicate: () => boolean) => {
+    const deadline = Date.now() + 2000;
+    while (!conditionCheck(predicate)) {
+      assert.ok(Date.now() < deadline, 'Timed out waiting for concurrent feedback correlation');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+  const conditionCheck = (fn: () => boolean) => fn();
+  globalThis.fetch = async (url, options) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === '/api/environment-bridge/stream') {
+      return new Response(new ReadableStream<Uint8Array>({ start(stream) {
+        options?.signal?.addEventListener('abort', () => stream.close(), { once: true });
+        streamReady = true;
+      } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (pathname === '/api/environment-bridge/observation') {
+      observations.push(JSON.parse(String(options?.body)));
+    } else if (pathname === '/api/environment-bridge/action-result') {
+      const body = JSON.parse(String(options?.body));
+      return Response.json({ success: true, action: { id: body.actionId }, admitted: true });
+    }
+    return Response.json({ success: true });
+  };
+  const running = runEnvironmentBridgeAgent(controller.signal, config);
+  try {
+    await until(() => streamReady);
+    fixtureSocket.emit('message', JSON.stringify({
+      type: 'environment.feedback',
+      feedback: { id: 'fb-a', actionId: 'action-a', type: 'completed', timestamp: new Date().toISOString(), message: 'A done' },
+    }), false);
+    fixtureSocket.emit('message', JSON.stringify({
+      type: 'environment.feedback',
+      feedback: { id: 'fb-b', actionId: 'action-b', type: 'completed', timestamp: new Date().toISOString(), message: 'B done' },
+    }), false);
+    fixtureSocket.emit('message', JSON.stringify({
+      type: 'environment.observation',
+      observation: {
+        id: 'obs-a', environmentId: 'ainekio', adapter: 'ainekio-gateway', sessionId: 'robot-session',
+        timestamp: new Date().toISOString(), capabilities: { actions: [] }, metadata: { actionId: 'action-a' },
+      },
+    }), false);
+    fixtureSocket.emit('message', JSON.stringify({
+      type: 'environment.observation',
+      observation: {
+        id: 'obs-b', environmentId: 'ainekio', adapter: 'ainekio-gateway', sessionId: 'robot-session',
+        timestamp: new Date().toISOString(), capabilities: { actions: [] }, metadata: { actionId: 'action-b' },
+      },
+    }), false);
+    await until(() => observations.some(o => o.id === 'obs-b'));
+    const obsA = observations.find(o => o.id === 'obs-a');
+    const obsB = observations.find(o => o.id === 'obs-b');
+    assert.deepEqual(obsA?.feedback?.map((f: any) => f.id), ['fb-a'], 'Action B feedback must not overwrite Action A pending feedback');
+    assert.deepEqual(obsB?.feedback?.map((f: any) => f.id), ['fb-b']);
+  } finally {
+    controller.abort();
+    await running;
+    globalThis.fetch = originalFetch;
+  }
+});

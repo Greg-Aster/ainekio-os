@@ -12,6 +12,8 @@
 
 import { defineNode, type NodeDefinition } from '../types.js';
 import { audit } from '../../audit.js';
+import { getUserContext } from '../../context.js';
+import { getUser } from '../../users.js';
 import { queueTTS, getTTSQueueState, type TTSQueueItem } from '../../tts/delivery-queue.js';
 import {
   getSpeechOutputSettings,
@@ -157,6 +159,19 @@ export async function deliverTTSOutput(
 // TTS Node Definition
 // ============================================================================
 
+function resolveTargetUsername(context: Record<string, any>): string {
+  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
+  if (fromContext) return fromContext;
+  const fromAls = getUserContext()?.username?.trim() || '';
+  if (fromAls && fromAls !== 'anonymous') return fromAls;
+  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+  if (userId) {
+    const resolved = getUser(userId)?.username?.trim() || '';
+    if (resolved) return resolved;
+  }
+  return '';
+}
+
 export const TTSNode: NodeDefinition = defineNode({
   id: 'tts',
   name: 'TTS Output',
@@ -198,8 +213,8 @@ export const TTSNode: NodeDefinition = defineNode({
   description: 'Delivers text through local playback or the Environment Mode robot speaker.',
 
   execute: async (inputs, context, properties) => {
-    // Use username (human-readable) for profile path resolution, not userId (UUID)
-    const username = context.username || context.userId;
+    // Use profile username (never a raw unmapped userId UUID)
+    const username = resolveTargetUsername(context);
 
     console.log('[TTS Node] Execute called:', {
       username,

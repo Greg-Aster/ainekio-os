@@ -1,8 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { storageClient } from './storage-client.js';
+import { getUserContext } from './context.js';
 import { audit } from './audit.js';
-import { getProfilePaths } from './path-builder.js';
 
 const LOG_PREFIX = '[cognitive-mode]';
 
@@ -28,21 +26,15 @@ export interface CognitiveModeConfig {
   history?: Array<{ mode: CognitiveModeId; changedAt: string; actor?: string }>;
 }
 
-/**
- * Get the path to the cognitive mode config file for the current user context.
- * This must be a function call (not a constant) to resolve user context at runtime.
- * Returns null if the user is anonymous and has no profile.
- */
-function getModeConfigPath(): string | null {
-  const result = storageClient.resolvePath({
-    category: 'config',
-    subcategory: 'persona',
-    relativePath: 'cognitive-mode.json',
-  });
-  if (!result.success || !result.path) {
-    return null; // Anonymous user or no context
+export class CognitiveModeLockedError extends Error {
+  readonly code = 'COGNITIVE_MODE_LOCKED';
+  readonly currentMode: CognitiveModeId;
+
+  constructor(currentMode: CognitiveModeId) {
+    super(`Cognitive mode is locked to ${currentMode} and cannot be changed`);
+    this.name = 'CognitiveModeLockedError';
+    this.currentMode = currentMode;
   }
-  return result.path;
 }
 
 const MODE_DEFINITIONS: Record<CognitiveModeId, CognitiveModeDefinition> = {
@@ -113,70 +105,85 @@ const MODE_DEFINITIONS: Record<CognitiveModeId, CognitiveModeDefinition> = {
   },
 };
 
-function ensureConfig(): CognitiveModeConfig {
-  const configPath = getModeConfigPath();
+function defaultCognitiveModeConfig(): CognitiveModeConfig {
+  const now = new Date().toISOString();
+  return {
+    currentMode: 'dual',
+    lastChanged: now,
+    history: [{ mode: 'dual', changedAt: now, actor: 'system' }],
+  };
+}
 
-  // If path is null (anonymous user), return default config
-  if (!configPath) {
-    return {
-      currentMode: 'dual',
-      lastChanged: new Date().toISOString(),
-      history: [{ mode: 'dual', changedAt: new Date().toISOString(), actor: 'system' }],
-    };
+function cognitiveModeStorageRequest(username: string) {
+  return {
+    username,
+    category: 'config' as const,
+    subcategory: 'persona',
+    relativePath: 'cognitive-mode.json',
+  };
+}
+
+function isNotFoundError(error?: string): boolean {
+  return typeof error === 'string' && error.startsWith('File not found:');
+}
+
+function resolveOptionalUsername(explicitUsername?: string): string | null {
+  if (explicitUsername !== undefined) {
+    const trimmed = explicitUsername.trim();
+    if (!trimmed || trimmed === 'anonymous') {
+      throw new Error('Cognitive mode requires an authenticated profile username');
+    }
+    return trimmed;
+  }
+  const ctx = getUserContext();
+  const ctxUsername = typeof ctx?.username === 'string' ? ctx.username.trim() : '';
+  if (!ctxUsername || ctxUsername === 'anonymous') {
+    return null;
+  }
+  return ctxUsername;
+}
+
+function parseCognitiveModeConfig(raw: string): CognitiveModeConfig {
+  const parsed = JSON.parse(raw) as Partial<CognitiveModeConfig> | null;
+  if (
+    !parsed
+    || typeof parsed !== 'object'
+    || Array.isArray(parsed)
+    || typeof parsed.currentMode !== 'string'
+    || !(parsed.currentMode in MODE_DEFINITIONS)
+  ) {
+    throw new Error('Invalid cognitive mode configuration');
+  }
+  if (parsed.locked !== undefined && typeof parsed.locked !== 'boolean') {
+    throw new Error('Invalid cognitive mode configuration');
+  }
+  return parsed as CognitiveModeConfig;
+}
+
+function readCognitiveModeConfig(username?: string): CognitiveModeConfig {
+  const targetUsername = resolveOptionalUsername(username);
+  if (!targetUsername) {
+    return defaultCognitiveModeConfig();
   }
 
-  if (!fs.existsSync(configPath)) {
-    const fallback: CognitiveModeConfig = {
-      currentMode: 'dual',
-      lastChanged: new Date().toISOString(),
-      history: [{ mode: 'dual', changedAt: new Date().toISOString(), actor: 'system' }],
-    };
+  const read = storageClient.readSync({
+    ...cognitiveModeStorageRequest(targetUsername),
+    encoding: 'utf8',
+  });
 
-    // Ensure parent directory exists
-    const dir = path.dirname(configPath);
-    if (!fs.existsSync(dir)) {
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-      } catch (error) {
-        console.error(`${LOG_PREFIX} Failed to create config directory:`, (error as Error).message);
-        throw error;
-      }
+  if (!read.success) {
+    if (isNotFoundError(read.error)) {
+      return defaultCognitiveModeConfig();
     }
-
-    try {
-      fs.writeFileSync(configPath, JSON.stringify(fallback, null, 2), 'utf-8');
-    } catch (error) {
-      console.error(`${LOG_PREFIX} Failed to write fallback cognitive mode config:`, (error as Error).message);
-      throw error;
-    }
-    return fallback;
+    throw new Error(read.error || 'Failed to read cognitive mode configuration');
   }
 
-  try {
-    const raw = fs.readFileSync(configPath, 'utf-8');
-    const parsed = JSON.parse(raw) as CognitiveModeConfig;
-    if (!parsed.currentMode || !(parsed.currentMode in MODE_DEFINITIONS)) {
-      throw new Error('Invalid cognitive mode configuration');
-    }
-    return parsed;
-  } catch (error) {
-    console.error(`${LOG_PREFIX} Failed to parse cognitive mode config, using fallback:`, (error as Error).message);
-    const fallback: CognitiveModeConfig = {
-      currentMode: 'dual',
-      lastChanged: new Date().toISOString(),
-      history: [{ mode: 'dual', changedAt: new Date().toISOString(), actor: 'system' }],
-    };
-    // Only write if we have a valid path
-    if (configPath) {
-      try {
-        fs.writeFileSync(configPath, JSON.stringify(fallback, null, 2), 'utf-8');
-      } catch (writeError) {
-        console.error(`${LOG_PREFIX} Failed to write fallback config after parse error:`, (writeError as Error).message);
-        // Don't throw here - we can still return the fallback config
-      }
-    }
-    return fallback;
+  const raw = typeof read.data === 'string' ? read.data : read.data?.toString('utf8');
+  if (!raw) {
+    throw new Error('Invalid cognitive mode configuration');
   }
+
+  return parseCognitiveModeConfig(raw);
 }
 
 export function listCognitiveModes(): CognitiveModeDefinition[] {
@@ -189,26 +196,49 @@ export function getModeDefinition(mode: CognitiveModeId): CognitiveModeDefinitio
 
 /** Read admission provenance without creating a setting or assigning a legacy default. */
 export function readRecordedCognitiveMode(username: string): CognitiveModeId | undefined {
-  const file = path.join(getProfilePaths(username).persona, 'cognitive-mode.json');
-  if (!fs.existsSync(file)) return undefined;
-  const config = JSON.parse(fs.readFileSync(file, 'utf8')) as CognitiveModeConfig;
-  return config.currentMode;
+  const targetUsername = resolveOptionalUsername(username);
+  if (!targetUsername) return undefined;
+
+  const read = storageClient.readSync({
+    ...cognitiveModeStorageRequest(targetUsername),
+    encoding: 'utf8',
+  });
+
+  if (!read.success) {
+    if (isNotFoundError(read.error)) {
+      return undefined;
+    }
+    throw new Error(read.error || 'Failed to read cognitive mode configuration');
+  }
+
+  const raw = typeof read.data === 'string' ? read.data : read.data?.toString('utf8');
+  if (!raw) {
+    throw new Error('Invalid cognitive mode configuration');
+  }
+
+  return parseCognitiveModeConfig(raw).currentMode;
 }
 
-export function loadCognitiveMode(): CognitiveModeConfig {
-  // console.log(`${LOG_PREFIX} loadCognitiveMode() called`);
-  return ensureConfig();
+export function loadCognitiveMode(username?: string): CognitiveModeConfig {
+  return readCognitiveModeConfig(username);
 }
 
-export function saveCognitiveMode(nextMode: CognitiveModeId, actor: string = 'system'): CognitiveModeConfig {
+export function saveCognitiveMode(
+  nextMode: CognitiveModeId,
+  actor: string = 'system',
+  username?: string,
+): CognitiveModeConfig {
   console.log(`${LOG_PREFIX} saveCognitiveMode() called with mode: ${nextMode}, actor: ${actor}`);
-  const configPath = getModeConfigPath();
-  const config = ensureConfig();
+  if (!(nextMode in MODE_DEFINITIONS)) {
+    throw new Error(`Invalid cognitive mode: ${String(nextMode)}`);
+  }
 
-  // Anonymous users cannot save mode changes
-  if (!configPath) {
+  const targetUsername = resolveOptionalUsername(username);
+  if (!targetUsername) {
     throw new Error('Cannot save cognitive mode: No authenticated user profile');
   }
+
+  const config = readCognitiveModeConfig(targetUsername);
 
   // Check if mode is locked (e.g., for guest profiles)
   if (config.locked) {
@@ -223,7 +253,7 @@ export function saveCognitiveMode(nextMode: CognitiveModeId, actor: string = 'sy
         attemptedMode: nextMode,
       },
     });
-    throw new Error(`Cognitive mode is locked to ${config.currentMode} and cannot be changed`);
+    throw new CognitiveModeLockedError(config.currentMode);
   }
 
   if (config.currentMode === nextMode) {
@@ -234,18 +264,23 @@ export function saveCognitiveMode(nextMode: CognitiveModeId, actor: string = 'sy
   const updated: CognitiveModeConfig = {
     currentMode: nextMode,
     lastChanged: now,
-    locked: config.locked, // Preserve locked state
+    ...(config.locked !== undefined ? { locked: config.locked } : {}),
     history: [
       ...(config.history ?? []),
       { mode: nextMode, changedAt: now, actor },
     ],
   };
 
-  try {
-    fs.writeFileSync(configPath, JSON.stringify(updated, null, 2), 'utf-8');
-  } catch (error) {
-    console.error(`${LOG_PREFIX} Failed to save cognitive mode config:`, (error as Error).message);
-    throw new Error(`Failed to save cognitive mode configuration: ${(error as Error).message}`);
+  const writeResult = storageClient.writeSync({
+    ...cognitiveModeStorageRequest(targetUsername),
+    data: JSON.stringify(updated, null, 2),
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+
+  if (!writeResult.success) {
+    console.error(`${LOG_PREFIX} Failed to save cognitive mode config:`, writeResult.error);
+    throw new Error(writeResult.error || 'Failed to save cognitive mode configuration');
   }
 
   audit({

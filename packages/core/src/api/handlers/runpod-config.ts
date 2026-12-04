@@ -6,37 +6,42 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
 import { loadRunpodConfig } from '../../runpod-config.js';
+import {
+  mapTrainingHandlerError,
+  requireOwnerTrainingAccess,
+  trainingSuccess,
+} from './training-access.js';
+
+function maskApiKey(apiKey: string | null): string | null {
+  if (!apiKey) return null;
+  const trimmed = apiKey.trim();
+  if (!trimmed) return null;
+  if (trimmed.length <= 4) return '••••';
+  return `••••${trimmed.slice(-4)}`;
+}
 
 /**
- * GET /api/runpod/config - Get RunPod configuration (owner only)
+ * GET /api/runpod/config - Get RunPod configuration metadata without exposing plaintext secrets (owner only)
  */
 export async function handleGetRunpodConfig(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user } = req;
+  const denied = requireOwnerTrainingAccess(req);
+  if (denied) return denied;
 
   try {
-    if (!user.isAuthenticated) {
-      return {
-        status: 401,
-        error: 'Authentication required',
-      };
-    }
+    const config = loadRunpodConfig(req.user.username.trim());
+    const hasApiKey = Boolean(config.apiKey);
 
-    // Only owner can access RunPod config
-    if (user.role !== 'owner') {
-      return {
-        status: 403,
-        error: 'Owner role required',
-      };
-    }
-
-    return successResponse(loadRunpodConfig(user.username));
+    return trainingSuccess({
+      configured: hasApiKey,
+      hasApiKey,
+      apiKeyPreview: maskApiKey(config.apiKey),
+      templateId: config.templateId,
+      gpuType: config.gpuType,
+    });
   } catch (error) {
-    console.error('[runpod-config] GET error:', error);
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
+    return mapTrainingHandlerError(error, 'Failed to load RunPod configuration', {
+      logPrefix: '[runpod-config]',
+    });
   }
 }

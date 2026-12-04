@@ -252,7 +252,7 @@ export const robotStatusOutNode = defineNode({
 })
 
 /** Publish owned action facts without replacing the active executor's task. */
-export function projectRobotStatus(inputs: Record<string, unknown>, context: NodeExecutionContext, task?: ExecutionObjective) {
+function projectRobotStatus(inputs: Record<string, unknown>, context: NodeExecutionContext, task?: ExecutionObjective) {
   const username = cleanText(context.username, 160)
   const previous = loadRobotStatus(username)
   const observation = isRecord(inputs.observation)
@@ -264,6 +264,7 @@ export function projectRobotStatus(inputs: Record<string, unknown>, context: Nod
   const response = cleanText(inputs.response, 1_000)
   const visualObservation = inputs.visualObservation as import('../../visual-observation.js').VisualObservationRecord | null | undefined
   const userInstruction = cleanText(inputs.userInstruction, 500)
+    || (inputs.inputSource === 'user' ? cleanText(inputs.instruction, 500) : '')
   const reportedEnvironment = cleanText(visualObservation?.summary, 1_000)
     || cleanText(decision?.observationSummary, 1_000)
   const reportedSummary = reportedEnvironment

@@ -6,7 +6,7 @@
  */
 
 import { audit, acquireLock, cleanupStaleLocks, initGlobalLogger, purgeOldAuditLogs } from '@metahuman/core';
-import { getAgentStatuses } from '@metahuman/core/agent-monitor';
+import { pruneDeadAgents } from '@metahuman/core/agent-monitor';
 
 const SERVICE_ID = 'maintenance-service';
 const HEALTH_CHECK_INTERVAL_MS = 5 * 60 * 1000;
@@ -27,7 +27,17 @@ function performHealthCheck(): void {
         actor: SERVICE_ID,
       });
     }
-    getAgentStatuses();
+    const prunedAgents = pruneDeadAgents();
+    if (prunedAgents.length > 0) {
+      console.log(`[${SERVICE_ID}] Health check: pruned ${prunedAgents.length} dead agent registry entr${prunedAgents.length === 1 ? 'y' : 'ies'}: ${prunedAgents.join(', ')}`);
+      audit({
+        level: 'info',
+        category: 'system',
+        event: 'health_check_pruned_agents',
+        details: { prunedAgents },
+        actor: SERVICE_ID,
+      });
+    }
   } catch (error) {
     console.error(`[${SERVICE_ID}] Health check error:`, error);
   }

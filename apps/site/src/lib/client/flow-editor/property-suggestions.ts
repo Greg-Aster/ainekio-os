@@ -1,5 +1,5 @@
 import type { PropertySchema } from '@metahuman/core/nodes/types'
-import { apiFetch } from '../api-config'
+import { apiFetch, readJsonSafe } from '../api-config'
 
 export interface PropertySuggestion {
   value: string
@@ -34,24 +34,44 @@ export function parseEnvironmentSessionSuggestions(payload: unknown): PropertySu
 
 export async function loadPropertySuggestions(
   source: NonNullable<PropertySchema['suggestions']>,
+  signal?: AbortSignal,
 ): Promise<PropertySuggestion[]> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+  }
   if (source === 'environment-expressions') {
-    const response = await apiFetch('/api/environment-bridge/status?view=expression-options')
-    if (!response.ok) throw new Error(`Expression library is unavailable (${response.status})`)
-    return parseExpressionSuggestions(await response.json())
+    const response = await apiFetch('/api/environment-bridge/status?view=expression-options', { signal })
+    const payload = await readJsonSafe<{ error?: string }>(response)
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+    }
+    if (!response.ok) {
+      throw new Error(payload?.error || `Expression library is unavailable (${response.status})`)
+    }
+    return parseExpressionSuggestions(payload)
   }
   if (source !== 'environment-sessions') return []
 
-  const response = await apiFetch('/api/environment-bridge/status?view=session-options')
-  if (!response.ok) {
-    throw new Error(`Environment sessions are unavailable (${response.status})`)
+  const response = await apiFetch('/api/environment-bridge/status?view=session-options', { signal })
+  const payload = await readJsonSafe<{ error?: string }>(response)
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
   }
-  return parseEnvironmentSessionSuggestions(await response.json())
+  if (!response.ok) {
+    throw new Error(payload?.error || `Environment sessions are unavailable (${response.status})`)
+  }
+  return parseEnvironmentSessionSuggestions(payload)
 }
 
 export function parseExpressionSuggestions(payload: unknown): PropertySuggestion[] {
-  const library = (payload as { expressionLibrary?: unknown } | null)?.expressionLibrary
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return []
+  const library = (payload as { expressionLibrary?: unknown }).expressionLibrary
   if (!Array.isArray(library)) return []
-  return library.flatMap(entry => typeof entry?.name === 'string' && typeof entry?.label === 'string'
-    ? [{ value: entry.name, label: entry.label }] : [])
+  return library.flatMap((candidate): PropertySuggestion[] => {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return []
+    const entry = candidate as { name?: unknown; label?: unknown }
+    const name = typeof entry.name === 'string' ? entry.name.trim() : ''
+    const label = typeof entry.label === 'string' ? entry.label.trim() : ''
+    return name && label ? [{ value: name, label }] : []
+  })
 }

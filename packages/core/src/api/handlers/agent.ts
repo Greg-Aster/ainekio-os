@@ -5,14 +5,17 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { audit, getAgentMonitorSnapshot, startAgentProcess, stopAllAgents } from '../../index.js';
 import { getAgentCatalogService } from '../../agent-catalog.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { isProfileLockedError } from '../../profile-sync.js';
 import { ensureQueueSystemStarted } from '../../queue/index.js';
+import { storageClient } from '../../storage-client.js';
 import {
   clearAgentFailure,
   isAgentRunning,
   stopAgent,
 } from '../../agent-monitor-registry.js';
 
-type AgentControlAction = 'stop-all' | 'restart-core' | 'stop' | 'restart' | 'clear-failure';
+type AgentControlAction = 'restart-core' | 'stop' | 'restart' | 'clear-failure';
 
 interface RunAgentResponse {
   success: boolean;
@@ -30,6 +33,48 @@ interface RunAgentResponse {
 
 function json(data: Record<string, unknown>, status = 200): UnifiedResponse {
   return { status, data };
+}
+
+function getProfileLockReason(username: string): string | null {
+  const status = storageClient.status(username);
+  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
+    return status.error;
+  }
+  const resolved = storageClient.resolveProfileRoot(username);
+  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
+    return resolved.error;
+  }
+  if (
+    resolved.success
+    && resolved.profileRoot
+    && isProfileEncrypted(resolved.profileRoot)
+    && !isProfileUnlocked(resolved.profileRoot)
+  ) {
+    return 'Profile is locked. Please unlock with your encryption password.';
+  }
+  return null;
+}
+
+function requireOwnerUnlocked(req: UnifiedRequest, useMessageField = false): UnifiedResponse | null {
+  const fail = (status: number, text: string): UnifiedResponse => (
+    useMessageField ? json({ success: false, message: text }, status) : json({ success: false, error: text }, status)
+  );
+  if (
+    !req?.user?.isAuthenticated
+    || (req.user.role as string) === 'anonymous'
+    || typeof req.user.username !== 'string'
+    || !req.user.username.trim()
+  ) {
+    return fail(401, 'Authentication required');
+  }
+  if (req.user.role !== 'owner') {
+    return fail(403, 'Owner permission required');
+  }
+  const lockReason = getProfileLockReason(req.user.username);
+  if (lockReason) {
+    return fail(423, lockReason);
+  }
+  return null;
 }
 
 async function runAllowedService(agentName: string, args: string[], actor: string, triggerUsername?: string): Promise<RunAgentResponse> {
@@ -67,10 +112,11 @@ async function runAllowedService(agentName: string, args: string[], actor: strin
       alreadyRunning: result.alreadyRunning,
     };
   } catch (error) {
+    console.error(`[agent-run] Failed to start service ${agentName}:`, error);
     return {
       success: false,
       agent: agentName,
-      error: (error as Error).message,
+      error: `Failed to start service '${agentName}'`,
     };
   }
 }
@@ -80,14 +126,26 @@ async function runAllowedService(agentName: string, args: string[], actor: strin
  */
 export async function handleAgentsControl(req: UnifiedRequest): Promise<UnifiedResponse> {
   try {
-    const { action, agent } = (req.body || {}) as { action?: AgentControlAction; agent?: string };
+    const denied = requireOwnerUnlocked(req, true);
+    if (denied) return denied;
 
-    if (!action || !['stop-all', 'restart-core', 'stop', 'restart', 'clear-failure'].includes(action)) {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return json({ success: false, message: 'Request body must be an object' }, 400);
+    }
+
+    const { action, agent: rawAgent } = req.body as { action?: unknown; agent?: unknown };
+
+    if (
+      typeof action !== 'string'
+      || !['restart-core', 'stop', 'restart', 'clear-failure'].includes(action)
+    ) {
       return json({ success: false, message: 'Invalid action' }, 400);
     }
 
-    const actor = req.user.isAuthenticated ? req.user.username : 'web_ui';
-    if (action === 'stop' || action === 'restart' || action === 'clear-failure') {
+    const typedAction = action as AgentControlAction;
+    const actor = req.user.username;
+    if (typedAction === 'stop' || typedAction === 'restart' || typedAction === 'clear-failure') {
+      const agent = typeof rawAgent === 'string' ? rawAgent.trim() : '';
       if (!agent) {
         return json({ success: false, message: 'Agent name is required' }, 400);
       }
@@ -96,7 +154,7 @@ export async function handleAgentsControl(req: UnifiedRequest): Promise<UnifiedR
         return json({ success: false, message: `Agent '${agent}' cannot be controlled from the UI` }, 400);
       }
 
-      if (action === 'clear-failure') {
+      if (typedAction === 'clear-failure') {
         clearAgentFailure(agent);
         return json({ success: true, agent, message: `Cleared ${agent} failure` });
       }
@@ -105,7 +163,7 @@ export async function handleAgentsControl(req: UnifiedRequest): Promise<UnifiedR
         return json({ success: false, agent, message: `${agent} is finite work; manage its task through the Work Coordinator` }, 409);
       }
 
-      if (action === 'stop') {
+      if (typedAction === 'stop') {
         const result = await stopAgent(agent);
         return json({ success: result.success, agent, message: result.message, result }, result.success ? 200 : 409);
       }
@@ -136,14 +194,6 @@ export async function handleAgentsControl(req: UnifiedRequest): Promise<UnifiedR
       actor,
     });
 
-    if (action === 'stop-all') {
-      return json({
-        success: stopSummary.failed.length === 0,
-        message: `Stopped ${stopSummary.stopped.length}/${stopSummary.total} agent(s)`,
-        summary: stopSummary,
-      });
-    }
-
     const bootAgents = getAgentMonitorSnapshot().bootAgents
       .filter(agent => agent.enabled && agent.startOnSystemBoot)
       .map(agent => agent.agentId);
@@ -169,7 +219,10 @@ export async function handleAgentsControl(req: UnifiedRequest): Promise<UnifiedR
       failures,
     }, failures.length ? 207 : 200);
   } catch (error) {
-    console.error('[agent-control] Bulk action failed:', error);
+    if (isProfileLockedError(error)) {
+      return json({ success: false, message: (error as Error).message }, 423);
+    }
+    console.error('[agent-control] Action failed:', error);
     return json({ success: false, message: 'Internal error' }, 500);
   }
 }
@@ -179,15 +232,29 @@ export async function handleAgentsControl(req: UnifiedRequest): Promise<UnifiedR
  */
 export async function handleRunAgent(req: UnifiedRequest): Promise<UnifiedResponse> {
   try {
-    if (!req.user.isAuthenticated) {
-      return json({ success: false, error: 'Authentication required' }, 403);
+    const denied = requireOwnerUnlocked(req, false);
+    if (denied) return denied;
+
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return json({ success: false, error: 'Request body must be an object' }, 400);
     }
 
-    const body = (req.body || {}) as { agent?: string; args?: string[] };
-    const { agent, args = [] } = body;
+    const body = req.body as { agent?: unknown; args?: unknown };
+    const agent = typeof body.agent === 'string' ? body.agent.trim() : '';
 
     if (!agent) {
       return json({ success: false, error: 'Agent name is required' }, 400);
+    }
+
+    let args: string[] = [];
+    if (body.args !== undefined) {
+      if (
+        !Array.isArray(body.args)
+        || !body.args.every((item): item is string => typeof item === 'string' && !item.includes('\0'))
+      ) {
+        return json({ success: false, error: 'args must be an array of strings' }, 400);
+      }
+      args = body.args;
     }
 
     const catalogAgent = getAgentCatalogService().getAgent(agent);
@@ -224,6 +291,9 @@ export async function handleRunAgent(req: UnifiedRequest): Promise<UnifiedRespon
       data: result,
     };
   } catch (error) {
+    if (isProfileLockedError(error)) {
+      return json({ success: false, error: (error as Error).message }, 423);
+    }
     console.error('[agent-run] Failed:', error);
     return json({ success: false, error: 'Internal error' }, 500);
   }

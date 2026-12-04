@@ -1,14 +1,13 @@
 /**
  * Desire Updater Node
  *
- * Updates a desire's status and associated data.
+ * Updates a desire's status and associated plan or outcome policy transition.
  *
  * Inputs:
  *   - desire: Desire object
- *   - newStatus: DesireStatus
+ *   - newStatus?: DesireStatus
  *   - plan?: DesirePlan (optional)
- *   - review?: DesireReview (optional)
- *   - rejection?: { reason: string, rejectedBy: string } (optional)
+ *   - outcomeReview?: DesireOutcomeReview (optional, with applyOutcomePolicy)
  *
  * Outputs:
  *   - desire: Updated Desire object
@@ -20,7 +19,6 @@ import type {
   Desire,
   DesireStatus,
   DesirePlan,
-  DesireReview,
   DesireGoalType,
   DesireMilestone,
   DesireGoalProgress,
@@ -31,16 +29,10 @@ import {
   saveDesireProgress,
   loadDesireFromFolder,
   savePlanToFolder,
-  saveDesireReviewToFolder,
   addScratchpadEntryToFolder,
 } from '../../agency/storage.js';
 import { audit } from '../../audit.js';
 import { applyDesireOutcomeReview } from '../../agency/desire-outcome-transition.js';
-
-interface RejectionInput {
-  reason: string;
-  rejectedBy: 'system' | 'user' | 'review';
-}
 
 const execute: NodeExecutor = async (inputs, context, properties) => {
   const desireInput = inputs.desire as Desire | { desire?: Desire } | undefined;
@@ -48,10 +40,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     ? desireInput.desire
     : desireInput as Desire | undefined;
   const plan = inputs.plan as DesirePlan | undefined;
-  const review = inputs.review as DesireReview | undefined;
-  const outcomeReview = (inputs.outcomeReview
-    || (inputs.review as DesireOutcomeReview | undefined)) as DesireOutcomeReview | undefined;
-  const rejection = inputs.rejection as RejectionInput | undefined;
+  const outcomeReview = inputs.outcomeReview as DesireOutcomeReview | undefined;
 
   // Status can come from:
   // 1. properties?.newStatus (set in the graph node definition)
@@ -196,55 +185,6 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       }, username);
     }
 
-    // Attach review if provided
-    if (review) {
-      updatedDesire.review = review;
-      updatedDesire.updatedAt = now;
-
-      // Save review to folder
-      // For outcome reviews, use the outcome review folder function
-      if ('verdict' in review) {
-        await saveDesireReviewToFolder(updatedDesire.id, review as unknown as import('../../agency/types.js').DesireOutcomeReview, username);
-      }
-      await addScratchpadEntryToFolder(updatedDesire.id, {
-        type: 'review_completed',
-        timestamp: now,
-        description: `Review completed with verdict: ${(review as { verdict?: string }).verdict || 'N/A'}`,
-        actor: 'llm',
-        agentName: 'outcome-reviewer',
-        data: {
-          reviewId: review.id,
-          verdict: (review as { verdict?: string }).verdict,
-        },
-      }, username);
-    }
-
-    // Add rejection to history if provided
-    if (rejection) {
-      if (!updatedDesire.rejectionHistory) {
-        updatedDesire.rejectionHistory = [];
-      }
-      updatedDesire.rejectionHistory.push({
-        rejectedAt: now,
-        rejectedBy: rejection.rejectedBy,
-        reason: rejection.reason,
-        canRetry: rejection.rejectedBy === 'review', // Can retry if just review rejection
-      });
-      updatedDesire.updatedAt = now;
-
-      // Add scratchpad entry for rejection
-      await addScratchpadEntryToFolder(updatedDesire.id, {
-        type: 'rejected',
-        timestamp: now,
-        description: `Rejected by ${rejection.rejectedBy}: ${rejection.reason}`,
-        actor: rejection.rejectedBy === 'user' ? 'user' : 'system',
-        data: {
-          rejectedBy: rejection.rejectedBy,
-          reason: rejection.reason,
-        },
-      }, username);
-    }
-
     // Scratchpad writes update the manifest summary as they persist their
     // individual entry files. Preserve that canonical summary when attaching
     // the plan and lifecycle state in the final manifest write.
@@ -266,8 +206,6 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
         oldStatus,
         newStatus: updatedDesire.status,
         hasPlan: !!plan,
-        hasReview: !!review,
-        hasRejection: !!rejection,
         username,
       },
     });
@@ -299,9 +237,7 @@ export const DesireUpdaterNode: NodeDefinition = defineNode({
     { name: 'completionCriteria', type: 'string', optional: true, description: 'Validated completion criteria' },
     { name: 'milestones', type: 'array', optional: true, description: 'Validated long-running milestones' },
     { name: 'goalProgress', type: 'object', optional: true, description: 'Validated long-running goal progress' },
-    { name: 'review', type: 'object', optional: true, description: 'Review to attach' },
     { name: 'outcomeReview', type: 'object', optional: true, description: 'Validated execution outcome review' },
-    { name: 'rejection', type: 'object', optional: true, description: 'Rejection info' },
   ],
   outputs: [
     { name: 'desire', type: 'object', description: 'Updated desire' },

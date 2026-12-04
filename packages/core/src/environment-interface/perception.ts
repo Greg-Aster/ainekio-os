@@ -1,5 +1,7 @@
 import type { EnvironmentObservation, EnvironmentNormalizedBox, EnvironmentVisualFrame } from './types.js';
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export type PersonIdentityEstimate =
   | { trackId: string; state: 'unknown' }
   | { trackId: string; state: 'face_match'; personId: string; name: string; faceAgeMs: number; similarity: number }
@@ -103,7 +105,7 @@ export function normalizeEnvironmentPerception(value: unknown): EnvironmentPerce
   const item = record(value, 'perception');
   const fields = ['version', 'robotId', 'epoch', 'gatewayInstance', 'frameCounter', 'timeBasis',
     'observedAt', 'expiresAt', 'backend', 'model', 'summary', 'objects', 'uncertainties'];
-  if (fields.some(key => !(key in item)) || Object.keys(item).some(key => !fields.includes(key) && key !== 'queryId')
+  if (fields.some(key => !Object.hasOwn(item, key)) || Object.keys(item).some(key => !fields.includes(key) && key !== 'queryId')
     || item.version !== 1 || item.timeBasis !== 'gateway_receipt') {
     throw new Error('unsupported perception contract');
   }
@@ -140,8 +142,12 @@ export function normalizeEnvironmentPerception(value: unknown): EnvironmentPerce
       ...(object.trackId !== undefined ? { trackId: text(object.trackId, 'track id', 80) } : {}),
       ...(identity ? { identity } : {}) };
   });
+  const robotId = text(item.robotId, 'robotId', 160);
+  if (UNSAFE_KEYS.has(robotId)) {
+    throw new Error('robotId is invalid');
+  }
   return {
-    version: 1, timeBasis: 'gateway_receipt', robotId: text(item.robotId, 'robotId', 160),
+    version: 1, timeBasis: 'gateway_receipt', robotId,
     epoch: integer(item.epoch, 'epoch', 1, Number.MAX_SAFE_INTEGER),
     gatewayInstance: text(item.gatewayInstance, 'gatewayInstance', 160),
     frameCounter: integer(item.frameCounter, 'frameCounter', 0, 0xffffffff),
@@ -164,7 +170,10 @@ export function retainedEnvironmentPerception(
   const body = observation?.state?.body as Record<string, unknown> | undefined;
   const gateway = observation?.state?.gateway as { robots?: Record<string, Record<string, unknown>> } | undefined;
   const updates = observation?.state?.activeMovementUpdates as Record<string, unknown> | undefined;
-  const robot = gateway?.robots?.[perception.robotId];
+  const robots = gateway?.robots;
+  const robot = robots && !UNSAFE_KEYS.has(perception.robotId) && Object.hasOwn(robots, perception.robotId)
+    ? robots[perception.robotId]
+    : undefined;
   return body?.authenticated === true && body.cameraReady === true && body.robotId === perception.robotId
     && updates?.gatewayInstance === perception.gatewayInstance && robot?.epoch === perception.epoch
     && robot.connection_state === 'online' && Date.parse(perception.observedAt) <= now

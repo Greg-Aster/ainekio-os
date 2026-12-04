@@ -7,15 +7,121 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { systemPaths } from '../path-builder.js';
 import { audit } from '../audit.js';
-import type { PersistedQueueState, QueueState } from './types.js';
+import { profileDataCodec } from '../storage-client.js';
+import { getProfileStorageConfig } from '../users.js';
+import { isProfileLockedError } from '../profile-sync.js';
+import type { PersistedQueueState, QueueState, QueuedTask } from './types.js';
 import { WorkCommitUncertainError } from './types.js';
 
 const STATE_DIR = path.join(systemPaths.logs, 'run', 'queue');
 const WORK_FILE = path.join(STATE_DIR, 'work-items.sqlite');
 const STATE_VERSION = 2;
+const TERMINAL_STATES = new Set(['completed', 'failed', 'cancelled', 'expired']);
+const SENSITIVE_TASK_FIELDS = ['input', 'result', 'output', 'metadata', 'error', 'admissionIdentity'] as const;
+
+const profileCodecs = new Map<string, ReturnType<typeof profileDataCodec>>();
+
+function codecForProfile(username: string): ReturnType<typeof profileDataCodec> {
+  let codec = profileCodecs.get(username);
+  if (!codec) {
+    codec = profileDataCodec(username);
+    profileCodecs.set(username, codec);
+  }
+  return codec;
+}
+
+function isProfileAesEncrypted(username: string | undefined): boolean {
+  if (!username || username === 'system') return false;
+  return getProfileStorageConfig(username)?.encryption?.type === 'aes256';
+}
+
+function stripSensitiveFields(task: Record<string, any>): Record<string, any> {
+  const envelope: Record<string, any> = {};
+  for (const [key, value] of Object.entries(task)) {
+    if (key === '__encryptedPayload') continue;
+    if ((SENSITIVE_TASK_FIELDS as readonly string[]).includes(key)) continue;
+    envelope[key] = value;
+  }
+  return envelope;
+}
+
+function encodePersistedTask(task: QueuedTask): string {
+  if (typeof task.__encryptedPayload === 'string') {
+    const envelope = stripSensitiveFields(task);
+    return JSON.stringify({ ...envelope, __encryptedPayload: task.__encryptedPayload });
+  }
+  if (!isProfileAesEncrypted(task.username)) {
+    return JSON.stringify(task);
+  }
+  const envelope = stripSensitiveFields(task);
+  const sensitive: Record<string, unknown> = {};
+  const terminal = TERMINAL_STATES.has(task.state);
+  for (const field of SENSITIVE_TASK_FIELDS) {
+    if (field === 'output' && terminal) continue;
+    const value = task[field];
+    if (value !== undefined) sensitive[field] = value;
+  }
+  const encryptedPayload = codecForProfile(task.username).encode(sensitive);
+  return JSON.stringify({ ...envelope, __encryptedPayload: encryptedPayload });
+}
+
+/** Attempt lazy decryption of a locked AES-256 task payload; returns null while the profile stays locked. */
+export function decryptLockedTask(task: QueuedTask): QueuedTask | null {
+  if (typeof task.__encryptedPayload !== 'string') return task;
+  if (!task.username) throw new Error(`Encrypted queue task ${task.id} is missing profile username`);
+  let decrypted: Record<string, unknown>;
+  try {
+    decrypted = codecForProfile(task.username).decode(task.__encryptedPayload) as Record<string, unknown>;
+  } catch (error) {
+    if (isProfileLockedError(error)) return null;
+    throw error;
+  }
+  const { __encryptedPayload: _raw, ...rest } = task;
+  const restored: Record<string, unknown> = {
+    ...rest,
+    ...decrypted,
+    input: (decrypted.input as Record<string, any>) ?? {},
+  };
+  if (rest.error !== undefined && decrypted.error === undefined) {
+    restored.error = rest.error;
+  }
+  return restored as unknown as QueuedTask;
+}
+
+function decodePersistedTask(raw: Record<string, any>): QueuedTask {
+  if (typeof raw.__encryptedPayload !== 'string') return raw as QueuedTask;
+  const decrypted = decryptLockedTask(raw as QueuedTask);
+  if (decrypted) return decrypted;
+  const envelope = stripSensitiveFields(raw);
+  return {
+    ...envelope,
+    input: {},
+    __encryptedPayload: raw.__encryptedPayload,
+  } as QueuedTask;
+}
 
 function ensureStateDir(): void {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
+  fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(STATE_DIR);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Coordinator state directory is invalid: ${STATE_DIR}`);
+  }
+  if ((stat.mode & 0o777) !== 0o700) {
+    fs.chmodSync(STATE_DIR, 0o700);
+  }
+}
+
+function enforceLedgerFilePermissions(): void {
+  for (const file of [WORK_FILE, `${WORK_FILE}-wal`, `${WORK_FILE}-shm`]) {
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isSymbolicLink() && (stat.mode & 0o777) !== 0o600) {
+        fs.chmodSync(file, 0o600);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
 }
 
 export function getQueueStateDir(): string {
@@ -49,6 +155,7 @@ function database(): Database.Database {
   try {
     fs.chmodSync(WORK_FILE, 0o600);
     db.pragma('journal_mode = WAL');
+    enforceLedgerFilePermissions();
     // WAL retains committed work across application crashes without a disk
     // sync per lifecycle transition. Power loss may roll back recent commits.
     db.pragma('synchronous = NORMAL');
@@ -82,6 +189,7 @@ function database(): Database.Database {
         CREATE INDEX IF NOT EXISTS idx_work_items_state_created ON work_items(state, created_at);
         CREATE INDEX IF NOT EXISTS idx_work_items_created_at ON work_items(created_at);`);
     }).immediate();
+    enforceLedgerFilePermissions();
     ledger = db;
     return db;
   } catch (error) {
@@ -98,7 +206,7 @@ export function saveQueueState(state: PersistedQueueState, changedTaskIds?: Read
   const changed = [...tasks].filter(([id]) => !changedTaskIds || changedTaskIds.has(id))
     .map(([id, task]) => [
       id,
-      JSON.stringify(task),
+      encodePersistedTask(task),
       typeof task.handler === 'string' ? task.handler : null,
       typeof task.state === 'string' ? task.state : null,
       typeof task.createdAt === 'string' ? task.createdAt : null,
@@ -125,6 +233,7 @@ export function saveQueueState(state: PersistedQueueState, changedTaskIds?: Read
       for (const { id } of previous) if (!tasks.has(id)) remove.run(id);
       db.prepare('INSERT INTO work_state VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET document=excluded.document').run(document);
     }).immediate();
+    enforceLedgerFilePermissions();
   } catch (error) {
     // A storage I/O error may leave commit durability uncertain. Retain the
     // existing owner's exact-candidate retry contract in that case.
@@ -146,16 +255,18 @@ function restoredDatabase(): Database.Database | null {
 export function readPendingSpeechArtifacts(): Set<string> {
   const db = restoredDatabase();
   if (!db) return new Set();
-  const rows = db.prepare(`SELECT active.value AS id, task.id AS storedId,
-      json_extract(task.document, '$.state') AS state,
-      json_extract(task.document, '$.input.speechArtifactId') AS artifactId
+  const rows = db.prepare(`SELECT active.value AS id, task.id AS storedId, task.document AS document
     FROM work_state AS state, json_each(state.document, '$.items') AS active
     LEFT JOIN work_items AS task ON task.id = active.value
-    WHERE state.id = 1`).all() as Array<{ id: string; storedId: string | null; state: string; artifactId: string | null }>;
+    WHERE state.id = 1`).all() as Array<{ id: string; storedId: string | null; document: string | null }>;
   const artifacts = new Set<string>();
   for (const row of rows) {
-    if (row.storedId === null) throw new Error(`Coordinator ledger is missing work ${row.id}`);
-    if (row.artifactId && !['completed', 'failed', 'cancelled', 'expired'].includes(row.state)) artifacts.add(row.artifactId);
+    if (row.storedId === null || row.document === null) throw new Error(`Coordinator ledger is missing work ${row.id}`);
+    const raw = JSON.parse(row.document) as Record<string, any>;
+    if (TERMINAL_STATES.has(raw.state)) continue;
+    const task = decodePersistedTask(raw);
+    const artifactId = task.input?.speechArtifactId;
+    if (typeof artifactId === 'string' && artifactId) artifacts.add(artifactId);
   }
   return artifacts;
 }
@@ -192,7 +303,7 @@ export function loadQueueState(): PersistedQueueState | null {
     const metadata = JSON.parse(row.document);
     if (metadata.version !== STATE_VERSION) throw new Error(`Unsupported coordinator state version ${metadata.version}`);
     const tasks = new Map((db.prepare('SELECT id, document FROM work_items').all() as Array<{ id: string; document: string }>)
-      .map(task => [task.id, JSON.parse(task.document)]));
+      .map(task => [task.id, decodePersistedTask(JSON.parse(task.document))]));
     const resolve = (ids: string[]) => ids.map(id => {
       if (!tasks.has(id)) throw new Error(`Coordinator ledger is missing work ${id}`);
       return tasks.get(id);
@@ -212,13 +323,14 @@ export function readActiveQueueItems(): NonNullable<QueueState['items']> {
     WHERE state.id = 1`).all() as Array<{ id: string; document: string | null }>;
   return rows.map(row => {
     if (row.document === null) throw new Error(`Coordinator ledger is missing work ${row.id}`);
-    return JSON.parse(row.document);
+    return decodePersistedTask(JSON.parse(row.document));
   });
 }
 
 export function clearQueueState(): void {
   ledger?.close();
   ledger = undefined;
+  profileCodecs.clear();
   for (const file of [WORK_FILE, `${WORK_FILE}-wal`, `${WORK_FILE}-shm`]) {
     fs.rmSync(file, { force: true });
   }

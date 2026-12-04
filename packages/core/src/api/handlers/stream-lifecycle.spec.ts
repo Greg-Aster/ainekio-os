@@ -15,20 +15,50 @@ function load(file: string, names: string[], globals: Record<string, unknown>) {
     (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => names.includes(d.name.getText(ast)))));
   const code = statements.map(node => node.getText(ast).replace(/^export /, '')).join('\n');
   const controller = new EventEmitter();
+  const defaultWatch = (...args: any[]) => (globals.watch as any)?.(...args) ?? Object.assign(new EventEmitter(), { close() {} });
   const context = vm.createContext({ console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
     getModeController: () => controller,
-    getQueueManager: () => ({ addEventListener() {}, removeEventListener() {} }),
-    watch: () => Object.assign(new EventEmitter(), { close() {} }),
+    getQueueManager: () => ({ addEventListener() {}, removeEventListener() {}, getTask: () => undefined }),
+    fs: { existsSync: () => true, watch: defaultWatch },
+    watch: defaultWatch,
     dirname: path.dirname, basename: path.basename,
     ROBOT_OPERATOR_RUNTIME_FILE: '/fixture/run/operator.json', ACTIVE_OPERATOR_CONFIG_FILE: '/fixture/etc/operator.json',
+    SLEEP_RUNTIME_FILE: '/fixture/run/sleep-state.json',
     readActiveOperatorStatus: async () => ({ mode: 'reactive' }),
+    readSleepStatusSnapshot: () => ({
+      status: 'awake', phase: 'awake',
+      config: { enabled: true, window: { start: '23:00', end: '06:30' }, minIdleMins: 15 },
+      currentSession: null, recentSessions: [], configuredStages: [], lastChecked: '2026-12-01T00:00:00Z',
+    }),
     eventBus: { subscribe: () => () => {} },
+    STREAM_HEARTBEAT_MS: 15_000,
+    MONITOR_STREAM_HEARTBEAT_MS: 15_000,
+    validateStreamRequest: (req: any) => ({ ok: true, sessionId: req?.sessionId || req?.user?.sessionId || 'fixture-session' }),
+    checkSessionValidity: () => null,
+    checkMonitorAccess: () => null,
+    getProfileLockReason: () => null,
+    isProfileLockedError: () => false,
+    safeStreamErrorMessage: (_err: unknown, fallback: string) => fallback,
+    validateSession: () => ({ userId: 'fixture-owner', username: 'stream-fixture', role: 'owner' }),
+    isAuthenticatedRequest: (req: any) => Boolean(req?.user?.isAuthenticated && req?.user?.role !== 'anonymous' && req?.user?.username),
+    unauthorizedResponse: (error = 'Authentication required') => ({ status: 401, error }),
+    forbiddenResponse: (error = 'Owner permission required') => ({ status: 403, error }),
+    errorResponse: (error: string, status = 500) => ({ status, error }),
+    canReadTask: () => true,
+    isRobotAutonomyWorkItem: () => false,
+    __dynamicImport: async (specifier: string) => {
+      if (specifier.includes('task-catalog.node')) {
+        return { readActiveOperatorCatalogStatus: async () => ({ operations: [], assessments: [] }) };
+      }
+      throw new Error(`Unexpected dynamic import in stream-lifecycle fixture: ${specifier}`);
+    },
     ...globals });
-  vm.runInContext(ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
-    + `\nglobalThis.exports = { ${names.join(',')} };`, context);
+  const transpiled = ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+    .replace(/\bimport\s*\(/g, '__dynamicImport(');
+  vm.runInContext(transpiled + `\nglobalThis.exports = { ${names.join(',')} };`, context);
   return context.exports;
 }
-const user = { isAuthenticated: true, role: 'owner', username: 'stream-fixture' };
+const user = { isAuthenticated: true, userId: 'fixture-owner', role: 'owner', username: 'stream-fixture', sessionId: 'fixture-session' };
 const streamResponse = (stream: AsyncIterable<string>) => ({ status: 200, stream, headers: {} });
 const parse = (value: string) => JSON.parse(value.slice(value.indexOf('data: ') + 6).trim());
 
@@ -62,7 +92,7 @@ test('Queue observation leaves producers free and builds one snapshot per delive
   fail = true;
   system.emit('queue', { type: 'task_started', taskId: 'next' });
   assert.equal(reads, 2);
-  assert.equal(parse((await iterator.next()).value).error, 'Snapshot unavailable');
+  assert.equal(parse((await iterator.next()).value).error, 'Queue snapshot unavailable');
   assert.equal((await iterator.next()).done, true);
   assert.equal(system.listenerCount('queue'), 0);
   assert.equal(system.triggers.listenerCount('stateChange'), 0);
@@ -286,13 +316,13 @@ test('monitor read and watcher failures are delivered, and disconnect releases s
     subscribeEnvironmentBridgeDiagnostics: () => () => { released++; },
   });
   const abort = new AbortController();
-  const response = await owner.handleMonitorStream({ signal: abort.signal });
+  const response = await owner.handleMonitorStream({ user, sessionId: user.sessionId, signal: abort.signal });
   const iterator = response.stream[Symbol.asyncIterator]();
   await iterator.next();
-  assert.equal(parse((await iterator.next()).value).error, 'Fixture snapshot failed');
+  assert.equal(parse((await iterator.next()).value).error, 'Agent monitor snapshot unavailable');
   const failedWatch = iterator.next();
   io.watchers[0].emit('error', new Error('Fixture watch failed'));
-  assert.equal(parse((await failedWatch).value).error, 'Fixture watch failed');
+  assert.equal(parse((await failedWatch).value).error, 'Agent monitor watcher failed');
   const waiting = iterator.next(); abort.abort(); await waiting;
   assert.equal(released, 2);
   assert.ok(io.watchers.every(watcher => watcher.closed));
@@ -391,32 +421,66 @@ test('editor disconnect ends observation while the admitted graph continues with
   assert.equal(getEventListeners(abort.signal, 'abort').length, 0);
 });
 
-for (const [name, initialFrames] of [['generatePlanStream', 5], ['runDesireStream', 4], ['outcomeReviewStream', 4]] as const) {
-  test(`${name}: disconnect releases observation without cancelling its Coordinator task`, async () => {
+for (const [name, initialFrames] of [['generatePlanStream', 3], ['runDesireStream', 2], ['outcomeReviewStream', 3]] as const) {
+  test(`${name}: disconnect releases observation without cancelling its Coordinator task and emits keepalive / enforces mid-stream revocation`, async () => {
     const events = new EventEmitter();
     let cancels = 0;
+    const timers = new Map<number, () => void>();
+    let timerId = 0;
+    let unrefCount = 0;
+    let streamAccessDenial: { status: 401 | 423; error: string } | null = null;
     const task = { id: 'fixture-task', state: 'leased' };
     const desire = { id: 'fixture-desire', title: 'Fixture', status: 'approved', plan: { steps: [], operatorGoal: 'Fixture' } };
     const manager = { getTask: () => task, getOutput: () => [], cancel() { cancels++; },
       addEventListener: (fn: (...args: any[]) => void) => events.on('queue', fn),
       removeEventListener: (fn: (...args: any[]) => void) => events.off('queue', fn) };
-    const owner = load('./agency-workflows.ts', [name, 'namedSse', 'dataSse', 'requireOwner'], {
+    const owner = load('./agency-workflows.ts', [name, 'waitForEventOrHeartbeat', 'AGENCY_WORKFLOW_HEARTBEAT_MS', 'namedSse', 'dataSse'], {
       getQueueManager: () => manager, submitDesireAgent: async () => task, rejectInlineCritique() {},
       loadPlannableDesire: async () => desire, loadExecutableDesire: async () => desire, loadReviewableDesire: async () => desire,
+      checkLiveStreamAccess: () => streamAccessDenial,
+      safeStreamErrorMessage: (_err: unknown, fallback: string) => fallback,
       RUN_STREAM_LOG_PREFIX: 'fixture', PLAN_STREAM_LOG_PREFIX: 'fixture', OUTCOME_STREAM_LOG_PREFIX: 'fixture',
-      setTimeout() { throw new Error('Task observation must wake on Coordinator events'); },
+      setTimeout: (fn: () => void) => {
+        const id = ++timerId;
+        timers.set(id, fn);
+        return { id, unref() { unrefCount++; } };
+      },
+      clearTimeout: (handle: { id: number }) => { timers.delete(handle.id); },
     });
     const abort = new AbortController();
     const iterator = owner[name]({ user, signal: abort.signal, params: { id: desire.id } });
     for (let i = 0; i < initialFrames; i++) assert.equal((await iterator.next()).done, false);
-    const waiting = iterator.next();
+    const heartbeatWait = iterator.next();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(events.listenerCount('queue'), 1);
+    assert.equal(timers.size, 1);
+    assert.equal(unrefCount, 1);
+    [...timers.values()][0]();
+    assert.equal((await heartbeatWait).value, ': keepalive\n\n');
+
+    const waiting = iterator.next();
+    await new Promise(resolve => setImmediate(resolve));
     abort.abort();
     assert.equal((await waiting).done, true);
     assert.equal(cancels, 0);
+    assert.equal(timers.size, 0);
     assert.equal(events.listenerCount('queue'), 0);
     assert.equal(getEventListeners(abort.signal, 'abort').length, 0);
+
+    // Mid-stream session revocation closes stream cleanly with error frame
+    const revokeAbort = new AbortController();
+    const revIterator = owner[name]({ user, signal: revokeAbort.signal, params: { id: desire.id } });
+    for (let i = 0; i < initialFrames; i++) assert.equal((await revIterator.next()).done, false);
+    const revokeWait = revIterator.next();
+    await new Promise(resolve => setImmediate(resolve));
+    streamAccessDenial = { status: 401, error: 'Session expired or revoked' };
+    [...timers.values()][0]();
+    const errorFrame = await revokeWait;
+    assert.equal(errorFrame.done, false);
+    assert.match(String(errorFrame.value), /Session expired or revoked/);
+    assert.equal((await revIterator.next()).done, true);
+    assert.equal(timers.size, 0);
+    assert.equal(events.listenerCount('queue'), 0);
   });
 }
 
@@ -463,7 +527,7 @@ test('continuous robot telemetry cannot starve readiness updates in the monitor 
     clearTimeout: (timer: number) => timers.delete(timer),
   });
   const abort = new AbortController();
-  const response = await owner.handleMonitorStream({ signal: abort.signal });
+  const response = await owner.handleMonitorStream({ user, sessionId: user.sessionId, signal: abort.signal });
   const iterator = response.stream[Symbol.asyncIterator]();
   await iterator.next(); await iterator.next();
   try {
@@ -495,11 +559,15 @@ test('operator changes share the coordinator stream, observe atomic file replace
   const owner = load('./unified-queue.ts', ['handleQueueStream', 'sse'], {
     getQueueSystem: () => system, getModeController: () => controller,
     ROBOT_OPERATOR_RUNTIME_FILE: runtime, ACTIVE_OPERATOR_CONFIG_FILE: config,
-    watch: (...args: Parameters<typeof fs.watch>) => {
-      const watcher = fs.watch(...args);
-      watcherCount++;
-      watcher.once('close', () => watcherCount--);
-      return watcher;
+    SLEEP_RUNTIME_FILE: path.join(root, 'run', 'sleep-state.json'),
+    fs: {
+      existsSync: (target: string) => fs.existsSync(target),
+      watch: (...args: Parameters<typeof fs.watch>) => {
+        const watcher = fs.watch(...args);
+        watcherCount++;
+        watcher.once('close', () => watcherCount--);
+        return watcher;
+      },
     },
     queueSnapshot: () => ({ tasks: [] }),
     readActiveOperatorStatus: async () => {
@@ -533,7 +601,7 @@ test('operator changes share the coordinator stream, observe atomic file replace
       const error = iterator.next();
       controller.emit('modeChanged', 'reactive');
       const packet = parse((await error).value);
-      assert.equal(packet.snapshot.activeOperatorError, 'Operator history unavailable');
+      assert.equal(packet.snapshot.activeOperatorError, 'Active operator status unavailable');
       assert.deepEqual(packet.snapshot.tasks, [], 'operator read failures must not break queue observation');
       failed = false;
       const recovery = iterator.next();
@@ -552,17 +620,16 @@ test('operator changes share the coordinator stream, observe atomic file replace
 
 test('the shared operator projection preserves owner-only configuration access', async () => {
   const configuration = { autonomyMode: 'semi', semiAssessmentMinutes: 9 };
-  const owner = load('./active-operator.ts', ['readActiveOperatorStatus', 'handleGetActiveOperatorStatus', 'jsonError'], {
+  const owner = load('./active-operator.ts', ['readActiveOperatorStatus'], {
     getModeController: () => ({ getStatus: () => ({ mode: 'semi', health: 'healthy' }) }),
     getQueueManager: () => ({ getAllTasks: () => [], getHistory: () => [] }),
     readRobotOperatorRuntimeState: () => null, loadActiveOperatorConfig: () => configuration,
   });
   for (const role of ['owner', 'standard', 'guest']) {
-    const response = await owner.handleGetActiveOperatorStatus({ user: { role } });
-    assert.equal(response.status, 200);
-    assert.equal(response.data.mode, 'semi');
-    assert.equal(Object.hasOwn(response.data, 'configuration'), role === 'owner');
-    if (role === 'owner') assert.deepEqual(response.data.configuration, configuration);
+    const projection = await owner.readActiveOperatorStatus(`user-${role}`, role === 'owner');
+    assert.equal(projection.mode, 'semi');
+    assert.equal(Object.hasOwn(projection, 'configuration'), role === 'owner');
+    if (role === 'owner') assert.deepEqual(projection.configuration, configuration);
   }
 });
 
@@ -597,8 +664,10 @@ test('Agency emits a profile change only after persistence and preserves history
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agency-change-'));
   const changes: any[] = [];
   let fail = false;
-  const owner = load('../../agency/storage.ts', ['notifyAgencyChange', 'saveDesire', 'deleteDesire', 'ensureDesireFolder', 'getDesireFolderPath'], {
+  const owner = load('../../agency/storage.ts', ['notifyAgencyChange', 'saveDesire', 'writeDesireManifestUnlocked', 'deleteDesire', 'ensureDesireFolder', 'getDesireFolderPath', 'assertValidDesireId'], {
     fs, path, CATEGORY: 'config', SUBCATEGORY: 'desires', FOLDER_BASE: 'folders',
+    DESIRE_ID_RE: /^[a-zA-Z0-9_-]{1,128}$/,
+    withDesireLock: async (_id: string, _user: string | undefined, fn: () => Promise<unknown>) => fn(),
     getUserContext: () => ({ username: 'context-profile' }), randomUUID: () => `revision-${changes.length}`,
     statusToStage: () => 'strengthening', initializeDesireMetrics: () => ({}),
     eventBus: { emit: (_source: string, event: string, data: any) => {
@@ -656,7 +725,7 @@ test('monitor delivers Coordinator lease transitions without rebuilding for toke
     setTimeout: (callback: () => void) => { scheduled = callback; return 1; }, clearTimeout() {},
   });
   const abort = new AbortController();
-  const response = await owner.handleMonitorStream({ signal: abort.signal });
+  const response = await owner.handleMonitorStream({ user, sessionId: user.sessionId, signal: abort.signal });
   const iterator = response.stream[Symbol.asyncIterator]();
   await iterator.next();
   assert.equal(parse((await iterator.next()).value).runningAgents.length, 0);

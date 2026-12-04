@@ -2,12 +2,18 @@ import type { UnifiedQueueManager } from '../queue/unified-queue-manager.js'
 import { submitCoordinatorWork } from '../queue/work-submission.js'
 import type { QueuedTask, TaskInput } from '../queue/types.js'
 import type { ExecutionStore } from './store.js'
-import { ExecutionDeliveryError } from './types.js'
+import { ExecutionBusyError, ExecutionConflictError, ExecutionDeliveryError } from './types.js'
 import { saveRobotStatus, type RobotStatusSituation, type RobotStatusSourceFacts } from '../robot-status.js'
 import type { DispatchRecord } from './types.js'
 import { queueTTS, getTTSQueueState, TTS_DELIVERY_MAX_AGE_MS } from '../tts/delivery-queue.js'
 import { getSpeechOutputSettings } from '../tts/robot-speech.js'
-import { writeBufferEntry, type CanonicalBufferMode, type ConversationMessage } from '../conversation-buffer.js'
+import {
+  attachConversationBufferImages,
+  writeBufferEntry,
+  type CameraObservationAttachment,
+  type CanonicalBufferMode,
+  type ConversationMessage,
+} from '../conversation-buffer.js'
 import { getAuthenticatedRuntimeId, getCurrentlyActiveUser } from '../sessions.js'
 import { eventBus } from '../infrastructure/event-bus/client.js'
 import { queueEnvironmentBridgeText } from '../environment-interface/store.js'
@@ -78,9 +84,20 @@ export async function relayExecutionOutbox(
     store.assertDispatchable(effect.effectId)
     if (input) {
       const target = input.executionId
-      // The graph may have changed since the intent model saw its availability.
-      resolveInputGraph?.(store, target)
-      store.deliverExecutionInput(effect.effectId)
+      try {
+        if (!store.find(target)) {
+          throw new ExecutionConflictError(`Target execution ${target} no longer exists`)
+        }
+        // The graph may have changed since the intent model saw its availability.
+        resolveInputGraph?.(store, target)
+        store.deliverExecutionInput(effect.effectId)
+      } catch (error) {
+        if (error instanceof ExecutionConflictError && !(error instanceof ExecutionBusyError)) {
+          store.rejectExecutionInput(effect.effectId, error.message)
+          continue
+        }
+        throw error
+      }
       await relayExecutionOutbox(store, target, enqueue, stillActive)
       continue
     }
@@ -128,6 +145,42 @@ export async function relayExecutionOutbox(
       }, { requestId: executionId })
       // This is admission to the existing live event transport, not a browser
       // acknowledgement. Conversation history and memory are deliberately untouched.
+      store.completeProjection(effect.effectId)
+      continue
+    }
+    if (effect.kind === 'conversation_image') {
+      const request = effect.payload as {
+        mode?: CanonicalBufferMode
+        idempotencyKey: string
+        content?: string
+        timestamp?: number
+        cognitiveMode?: string
+        cameraObservations: CameraObservationAttachment[]
+      }
+      const mode: CanonicalBufferMode = request.mode ?? 'conversation'
+      const observations = (Array.isArray(request.cameraObservations) ? request.cameraObservations : [])
+        .map(obs => ({ ...obs, executionId: obs.executionId || executionId }))
+      if (!await attachConversationBufferImages(execution.username, mode, request.idempotencyKey, executionId, observations)) {
+        throw new ExecutionDeliveryError('Conversation image attachment was rejected')
+      }
+      if (mode === 'conversation' && observations.length > 0 && request.idempotencyKey) {
+        eventBus.emit('graph', 'conversation.feed', {
+          username: execution.username,
+          message: {
+            role: 'assistant',
+            ...(typeof request.content === 'string' && request.content ? { content: request.content } : {}),
+            timestamp: request.timestamp ?? Date.now(),
+            meta: {
+              liveConversation: true,
+              idempotencyKey: request.idempotencyKey.trim(),
+              executionId,
+              source: 'image_output',
+              cameraObservations: observations,
+              ...(request.cognitiveMode ? { cognitiveMode: request.cognitiveMode } : {}),
+            },
+          },
+        }, { requestId: executionId })
+      }
       store.completeProjection(effect.effectId)
       continue
     }

@@ -1,8 +1,9 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import type { ChatMessage } from '../../../lib/client/composables/useMessages';
-  import { formatTimestamp } from '../message-discriminator';
+  import { formatTimestamp, sanitizeCssColor } from '../message-discriminator';
   import { personaNameStore, userDisplayNameStore } from '../../../stores/navigation';
+  import { canWriteMemory } from '../../../stores/security-policy';
 
   // Props
   export let message: ChatMessage;
@@ -15,6 +16,7 @@
   export let showSpeakButton: boolean = true;
 
   const dispatch = createEventDispatcher();
+  $: safeAccentColor = sanitizeCssColor(accentColor);
 
   // Compute display name based on role
   // IMPORTANT: If roleLabel is explicitly provided (e.g., by ReflectionCard, CuriosityCard),
@@ -67,12 +69,12 @@
 <div class="card-wrapper" class:align-right={message.role === 'user' || message.role === 'thought'}>
   <!-- Header outside card -->
   <div class="card-outer-header" class:align-right={message.role === 'user' || message.role === 'thought'}>
-    <span class="text-[0.8125rem] font-semibold text-gray-900 dark:text-gray-100 flex items-center gap-1" style={accentColor ? `color: ${accentColor}` : ''}>
+    <span class="text-[0.8125rem] font-semibold text-gray-900 dark:text-gray-100 flex items-center gap-1" style={safeAccentColor ? `color: ${safeAccentColor}` : ''}>
       {#if roleIcon}<span class="text-sm">{roleIcon}</span>{/if}
       {displayName}
     </span>
     <span class="text-xs text-gray-500 dark:text-gray-400">{formatTimestamp(message.timestamp)}</span>
-    {#if showActions && message.relPath}
+    {#if showActions && $canWriteMemory && message.relPath}
       <span class="header-actions">
         <button class="action-btn delete" title="Delete" on:click={handleDelete}>−</button>
         <button class="action-btn validate" title="Mark correct" on:click={(e) => handleValidate(e, 'correct')}>+</button>
@@ -84,8 +86,8 @@
   <div
     class="card-base card-{message.role}"
     class:card-selected={isSelected}
-    class:card-accented={!!accentColor}
-    style={accentColor ? `--card-accent: ${accentColor}` : ''}
+    class:card-accented={!!safeAccentColor}
+    style={safeAccentColor ? `--card-accent: ${safeAccentColor}` : ''}
     on:click={handleClick}
     on:keydown={handleKeydown}
     role="button"

@@ -17,8 +17,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { getUserContext } from './context.js';
 import { systemPaths } from './paths.js';
 import { storageClient } from './storage-client.js';
+import { getUserByUsername } from './users.js';
 
 function configStorageRequest(username: string, relativePath: string) {
   return {
@@ -29,15 +31,14 @@ function configStorageRequest(username: string, relativePath: string) {
   };
 }
 
-function enforceSensitiveFileMode(writtenPath: string | undefined): void {
-  if (!writtenPath || process.platform === 'win32') return;
-  try {
-    if (fs.existsSync(writtenPath)) {
-      fs.chmodSync(writtenPath, 0o600);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isGuestOrAnonymousUsername(username: string | undefined): boolean {
+  if (!username || !username.trim()) return true;
+  const lower = username.trim().toLowerCase();
+  return lower === 'guest' || lower === 'anonymous';
 }
 
 function readUserConfigJson<T>(username: string, filename: string): T | null {
@@ -65,11 +66,11 @@ function writeUserConfigJson(username: string, filename: string, data: unknown):
     ...configStorageRequest(username, filename),
     data: JSON.stringify(data, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!result.success || !result.path) {
     throw new Error(result.error || `Failed to save ${filename} for ${username}`);
   }
-  enforceSensitiveFileMode(result.path);
   return result.path;
 }
 
@@ -99,6 +100,7 @@ export interface UserCredentials {
   };
   gemini?: {
     apiKey: string;
+    endpoint?: string;
   };
   /** Remote MetaHuman server (via Cloudflare tunnel, etc.) */
   server?: RemoteServerCredentials;
@@ -136,10 +138,17 @@ export interface SystemCredentials {
   openrouter?: {
     apiKey: string;
   };
+  openai?: {
+    apiKey: string;
+    endpoint?: string;
+  };
   gemini?: {
     apiKey: string;
+    endpoint?: string;
   };
 }
+
+export type CredentialProvider = 'runpod' | 'claude' | 'openrouter' | 'openai' | 'gemini' | 'server';
 
 /**
  * Provider fallback policy set by the system owner.
@@ -210,6 +219,9 @@ export function loadSystemCredentials(): SystemCredentials {
   if (!creds.openrouter && process.env.OPENROUTER_API_KEY) {
     creds.openrouter = { apiKey: process.env.OPENROUTER_API_KEY };
   }
+  if (!creds.openai?.apiKey && process.env.OPENAI_API_KEY) {
+    creds.openai = { apiKey: process.env.OPENAI_API_KEY };
+  }
   const geminiKey = process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY;
   if (!creds.gemini?.apiKey && geminiKey) {
     creds.gemini = { apiKey: geminiKey };
@@ -235,7 +247,16 @@ export function loadProviderPolicy(): ProviderPolicy {
 
   try {
     const raw = fs.readFileSync(policyPath, 'utf-8');
-    return { ...defaults, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return defaults;
+    }
+    return {
+      allowSystemFallback: parsed.allowSystemFallback === true,
+      providerPriority: Array.isArray(parsed.providerPriority)
+        ? parsed.providerPriority.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        : defaults.providerPriority,
+    };
   } catch (e) {
     console.warn('[llm-config] Failed to load llm-provider-policy.json:', e);
     return defaults;
@@ -350,7 +371,8 @@ export function saveRemoteServerCredentials(
 }
 
 /**
- * Delete remote-server credentials (both plaintext and .enc) for a user via storageClient.
+ * Delete remote-server credentials (both plaintext, .enc, and any server entry in llm-credentials.json)
+ * for a user via storageClient.
  * Fails closed (throws) when an AES-256 profile is locked or profile is in read-only fallback mode.
  */
 export async function deleteRemoteServerCredentials(username: string): Promise<boolean> {
@@ -375,7 +397,24 @@ export async function deleteRemoteServerCredentials(username: string): Promise<b
     }
   }
 
-  if (hadPlainOrAesEnc || hadResidualEnc) {
+  // Also clear any server session embedded inside unified llm-credentials.json
+  let hadUnifiedServer = false;
+  const unified = readUserConfigJson<UserCredentials>(username, 'llm-credentials.json');
+  if (unified && Object.prototype.hasOwnProperty.call(unified, 'server') && unified.server !== undefined) {
+    hadUnifiedServer = true;
+    const { server: _removed, ...rest } = unified;
+    if (Object.keys(rest).length > 0) {
+      writeUserConfigJson(username, 'llm-credentials.json', rest);
+    } else {
+      const credsReq = configStorageRequest(username, 'llm-credentials.json');
+      const credsResult = await storageClient.delete(credsReq);
+      if (!credsResult.success) {
+        throw new Error(credsResult.error || `Failed to clear remote-server entry from llm-credentials.json for ${username}`);
+      }
+    }
+  }
+
+  if (hadPlainOrAesEnc || hadResidualEnc || hadUnifiedServer) {
     console.log(`[llm-config] Deleted remote-server credentials for ${username}`);
     return true;
   }
@@ -386,66 +425,144 @@ export async function deleteRemoteServerCredentials(username: string): Promise<b
 // Provider Resolution
 // ============================================================================
 
-/**
- * Resolve which provider/credentials to use for a user
- *
- * Priority:
- * 1. User's own API keys (if configured)
- * 2. System credentials (if the provider policy allows fallback)
- * 3. null (no provider available)
- */
-export function resolveCredentials(
-  username: string,
-  preferredProvider?: string
+const STANDARD_CREDENTIAL_PROVIDERS = new Set<Exclude<CredentialProvider, 'server'>>([
+  'runpod',
+  'claude',
+  'openrouter',
+  'openai',
+  'gemini',
+]);
+
+function isAuthorizedForSystemFallback(
+  username: string | undefined,
+  userCreds: UserCredentials | null,
+  policy: ProviderPolicy,
+  explicitOption?: boolean,
+): boolean {
+  if (policy.allowSystemFallback !== true) {
+    return false;
+  }
+  if (explicitOption === false) {
+    return false;
+  }
+  if (userCreds?.allowSystemFallback === false) {
+    return false;
+  }
+  if (!username || !username.trim()) {
+    return explicitOption === true;
+  }
+  const trimmed = username.trim();
+  if (isGuestOrAnonymousUsername(trimmed)) {
+    return false;
+  }
+  const ctx = getUserContext();
+  if (ctx && ctx.username === trimmed && ctx.role === 'guest') {
+    return false;
+  }
+  const user = getUserByUsername(trimmed);
+  if (user && user.role === 'guest') {
+    return false;
+  }
+  return true;
+}
+
+function resolveSingleProvider(
+  provider: string,
+  userCreds: UserCredentials | null,
+  systemCreds: SystemCredentials | null,
+  canUseSystem: boolean,
 ): ResolvedCredentials | null {
-  const userCreds = loadUserCredentials(username);
-  const systemCreds = loadSystemCredentials();
-  const policy = loadProviderPolicy();
-
-  // Build provider order
-  const providerOrder = preferredProvider
-    ? [preferredProvider, ...policy.providerPriority.filter(p => p !== preferredProvider)]
-    : policy.providerPriority;
-
-  // Try each provider
-  for (const provider of providerOrder) {
-    // Special handling for 'server' (remote-server) provider - different credential structure
-    if (provider === 'server' || provider === 'remote-server') {
-      const serverCreds = userCreds?.server;
-      if (serverCreds?.serverUrl && serverCreds?.sessionId) {
-        return {
-          provider: 'server',
-          apiKey: serverCreds.sessionId,  // sessionId for mh_session cookie
-          endpoint: serverCreds.serverUrl,
-          source: 'user',
-        };
-      }
-      continue; // No system fallback for remote-server (it's user-specific)
-    }
-
-    // Try user credentials first (standard providers)
-    const userProvider = userCreds?.[provider as keyof UserCredentials] as { apiKey?: string; endpointId?: string } | undefined;
-    if (userProvider?.apiKey) {
+  if (provider === 'server' || provider === 'remote-server') {
+    const serverCreds = userCreds?.server;
+    if (isNonEmptyString(serverCreds?.serverUrl) && isNonEmptyString(serverCreds?.sessionId)) {
       return {
-        provider,
-        apiKey: userProvider.apiKey,
-        endpoint: userProvider.endpointId,
+        provider: 'server',
+        apiKey: serverCreds.sessionId, // sessionId for mh_session cookie
+        endpoint: serverCreds.serverUrl,
         source: 'user',
       };
     }
+    return null; // No system fallback for remote-server (it is user-specific)
+  }
 
-    // Try system credentials if allowed
-    const canUseSystem = userCreds?.allowSystemFallback !== false && policy.allowSystemFallback;
-    if (canUseSystem) {
-      const systemProvider = systemCreds[provider as keyof SystemCredentials];
-      if (systemProvider?.apiKey) {
-        return {
-          provider,
-          apiKey: systemProvider.apiKey,
-          endpoint: (systemProvider as any).endpointId,
-          source: 'system',
-        };
-      }
+  if (!STANDARD_CREDENTIAL_PROVIDERS.has(provider as Exclude<CredentialProvider, 'server'>)) {
+    return null;
+  }
+
+  const key = provider as Exclude<CredentialProvider, 'server'>;
+  const userProvider = userCreds?.[key] as { apiKey?: string; endpointId?: string; endpoint?: string } | undefined;
+  if (isNonEmptyString(userProvider?.apiKey)) {
+    return {
+      provider: key,
+      apiKey: userProvider.apiKey,
+      endpoint: userProvider.endpointId ?? userProvider.endpoint,
+      source: 'user',
+    };
+  }
+
+  if (canUseSystem && systemCreds) {
+    const systemProvider = systemCreds[key] as { apiKey?: string; endpointId?: string; endpoint?: string } | undefined;
+    if (isNonEmptyString(systemProvider?.apiKey)) {
+      return {
+        provider: key,
+        apiKey: systemProvider.apiKey,
+        endpoint: systemProvider.endpointId ?? systemProvider.endpoint,
+        source: 'system',
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Strictly resolve credentials for ONE explicit provider.
+ * Never falls through to another provider's API key.
+ */
+export function resolveProviderCredentials(
+  username: string | undefined,
+  provider: CredentialProvider,
+  options?: { allowSystemFallback?: boolean },
+): ResolvedCredentials | null {
+  const userCreds = !isGuestOrAnonymousUsername(username) ? loadUserCredentials(username!.trim()) : null;
+  const policy = loadProviderPolicy();
+  const canUseSystem = provider !== 'server'
+    && isAuthorizedForSystemFallback(username, userCreds, policy, options?.allowSystemFallback);
+  const systemCreds = canUseSystem ? loadSystemCredentials() : null;
+  return resolveSingleProvider(provider, userCreds, systemCreds, canUseSystem);
+}
+
+/**
+ * Resolve which provider/credentials to use for a user.
+ *
+ * Priority:
+ * 1. User's own API keys (if configured)
+ * 2. System credentials (if policy permits and caller is authorized)
+ * 3. null (no provider available)
+ *
+ * When `preferredProvider` is specified, strict isolation defaults to `true` so
+ * explicit provider lookups never fall through to another provider's API key
+ * unless `{ strict: false }` is explicitly passed.
+ */
+export function resolveCredentials(
+  username: string,
+  preferredProvider?: string,
+  options?: { strict?: boolean; allowSystemFallback?: boolean },
+): ResolvedCredentials | null {
+  const userCreds = !isGuestOrAnonymousUsername(username) ? loadUserCredentials(username.trim()) : null;
+  const policy = loadProviderPolicy();
+  const canUseSystem = isAuthorizedForSystemFallback(username, userCreds, policy, options?.allowSystemFallback);
+  const systemCreds = canUseSystem ? loadSystemCredentials() : null;
+  const strict = options?.strict ?? Boolean(preferredProvider);
+
+  const providerOrder = preferredProvider
+    ? (strict ? [preferredProvider] : [preferredProvider, ...policy.providerPriority.filter(p => p !== preferredProvider)])
+    : policy.providerPriority;
+
+  for (const provider of providerOrder) {
+    const resolved = resolveSingleProvider(provider, userCreds, systemCreds, canUseSystem);
+    if (resolved) {
+      return resolved;
     }
   }
 

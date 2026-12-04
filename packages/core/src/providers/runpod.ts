@@ -11,6 +11,11 @@
  * - Error categorization (rate limit, timeout, model error, etc.)
  */
 
+import {
+  RemoteHostNotAllowedError,
+  assertResolvedRemoteHostSafe,
+  validateRemoteServerUrl,
+} from '../network-url-guard.js';
 import type {
   ProviderMessage,
   ProviderOptions,
@@ -19,6 +24,9 @@ import type {
 } from './types.js';
 import { extractRunPodOutput, parseRunPodJobStatus } from './runpod-output.js';
 import { setTimeout as delay } from 'node:timers/promises';
+
+const RUNPOD_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const DEFAULT_RUNPOD_BASE_URL = 'https://api.runpod.ai/v2';
 
 /** Pod transport shared by the maintained training lifecycle and its stop action. */
 export async function callRunpodGraphQL<T>(
@@ -30,11 +38,15 @@ export async function callRunpodGraphQL<T>(
   if (!apiKey.trim()) throw new Error('RunPod API key is required');
   const response = await (options.fetch ?? fetch)('https://api.runpod.io/graphql', {
     method: 'POST',
+    redirect: 'error',
     headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ query, variables }),
     signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
   });
-  if (!response.ok) throw new Error(`RunPod request failed with HTTP ${response.status}`);
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`RunPod request failed with HTTP ${response.status}`);
+  }
   const result = await response.json() as { data?: T; errors?: Array<{ message?: string }> };
   if (result.errors?.length) throw new Error('RunPod rejected the request: ' + result.errors.map(error => error.message ?? 'Unknown error').join('; '));
   if (!result.data) throw new Error('RunPod returned no result');
@@ -136,12 +148,17 @@ export class RunPodServerlessProvider {
   private apiKey: string;
   private endpointId: string;
   private baseUrl: string;
-  private timeout: number;
+  private customBaseUrl: boolean;
+  private timeout?: number;
   private maxRetries: number;
 
   constructor(config: RunPodConfig) {
     if (!config.apiKey?.trim()) throw new TypeError('RunPod API key is required');
     if (!config.endpointId?.trim()) throw new TypeError('RunPod endpoint ID is required');
+    const trimmedEndpointId = config.endpointId.trim();
+    if (!RUNPOD_ID_PATTERN.test(trimmedEndpointId)) {
+      throw new TypeError('RunPod endpoint ID contains invalid characters');
+    }
     if (config.timeout !== undefined && (!Number.isFinite(config.timeout) || config.timeout <= 0)) {
       throw new TypeError('RunPod timeout must be a positive number');
     }
@@ -149,10 +166,21 @@ export class RunPodServerlessProvider {
       throw new TypeError('RunPod maxRetries must be a non-negative integer');
     }
 
+    if (config.baseUrl !== undefined) {
+      const validated = validateRemoteServerUrl(config.baseUrl, { allowPath: true, label: 'RunPod base URL' });
+      if (!validated.ok) {
+        throw new RemoteHostNotAllowedError(validated.error);
+      }
+      this.baseUrl = validated.normalizedUrl;
+      this.customBaseUrl = true;
+    } else {
+      this.baseUrl = DEFAULT_RUNPOD_BASE_URL;
+      this.customBaseUrl = false;
+    }
+
     this.apiKey = config.apiKey.trim();
-    this.endpointId = config.endpointId.trim();
-    this.baseUrl = (config.baseUrl ?? 'https://api.runpod.ai/v2').replace(/\/+$/, '');
-    this.timeout = config.timeout ?? 120000;
+    this.endpointId = trimmedEndpointId;
+    this.timeout = config.timeout;
     this.maxRetries = config.maxRetries ?? 2;
   }
 
@@ -164,12 +192,12 @@ export class RunPodServerlessProvider {
     options: ProviderOptions = {},
     onProgress?: RunPodProgressCallback
   ): Promise<ProviderResponse> {
-    const startTime = Date.now();
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      const attemptStart = Date.now();
       try {
-        return await this.executeRequest(messages, options, onProgress, startTime);
+        return await this.executeRequest(messages, options, onProgress, attemptStart);
       } catch (error) {
         options.signal?.throwIfAborted();
         lastError = error instanceof Error ? error : new Error(String(error));
@@ -189,22 +217,6 @@ export class RunPodServerlessProvider {
     throw lastError || new Error('RunPod request failed after retries');
   }
 
-  /**
-   * Generate a JSON response
-   */
-  async generateJSON<T = unknown>(messages: ProviderMessage[], options: ProviderOptions = {}): Promise<T> {
-    const response = await this.generate(messages, { ...options, format: 'json' });
-
-    try {
-      return JSON.parse(response.content) as T;
-    } catch (error) {
-      throw new RunPodError(
-        `Failed to parse JSON response: ${error instanceof Error ? error.message : String(error)}`,
-        'MODEL_ERROR'
-      );
-    }
-  }
-
   // ============================================================================
   // Private Methods
   // ============================================================================
@@ -216,13 +228,17 @@ export class RunPodServerlessProvider {
     startTime: number = Date.now()
   ): Promise<ProviderResponse> {
     options.signal?.throwIfAborted();
+    if (this.customBaseUrl) {
+      await assertResolvedRemoteHostSafe(this.baseUrl, undefined, { allowPath: true, label: 'RunPod base URL' });
+    }
+
     // Build request input
     const input: RunPodJobInput = {
       messages,
       temperature: options.temperature ?? 0.7,
-      max_tokens: options.maxTokens ?? 512,
-      top_p: options.topP,
-      repeat_penalty: options.repeatPenalty,
+      ...(options.maxTokens !== undefined && options.maxTokens > 0 ? { max_tokens: options.maxTokens } : {}),
+      ...(options.topP !== undefined ? { top_p: options.topP } : {}),
+      ...(options.repeatPenalty !== undefined ? { repeat_penalty: options.repeatPenalty } : {}),
     };
 
     if (options.model) {
@@ -241,7 +257,7 @@ export class RunPodServerlessProvider {
     });
 
     // Use synchronous endpoint for simplicity
-    const url = `${this.baseUrl}/${this.endpointId}/runsync`;
+    const url = `${this.baseUrl}/${encodeURIComponent(this.endpointId)}/runsync`;
 
     const response = await this.fetchWithTimeout(url, {
       signal: options.signal,
@@ -324,11 +340,15 @@ export class RunPodServerlessProvider {
     startTime: number = Date.now(),
     signal?: AbortSignal,
   ): Promise<ProviderResponse> {
-    const statusUrl = `${this.baseUrl}/${this.endpointId}/status/${jobId}`;
+    if (!RUNPOD_ID_PATTERN.test(jobId)) {
+      throw new RunPodError('RunPod returned an invalid job ID', 'MODEL_ERROR');
+    }
+    const statusUrl = `${this.baseUrl}/${encodeURIComponent(this.endpointId)}/status/${encodeURIComponent(jobId)}`;
     const pollInterval = 1000;
     const maxPollTime = this.timeout;
 
-    while (Date.now() - startTime < maxPollTime) {
+    while (maxPollTime === undefined || Date.now() - startTime < maxPollTime) {
+      signal?.throwIfAborted();
       await this.sleep(pollInterval, signal);
 
       const response = await this.fetchWithTimeout(statusUrl, {
@@ -339,7 +359,12 @@ export class RunPodServerlessProvider {
       });
 
       if (!response.ok) {
-        continue; // Retry on HTTP errors during polling
+        if (response.status === 401 || response.status === 403 || response.status === 404) {
+          const errorText = await response.text().catch(() => 'Unknown error');
+          throw this.categorizeHttpError(response.status, errorText);
+        }
+        await response.body?.cancel().catch(() => {});
+        continue; // Retry on transient HTTP errors during polling
       }
 
       const result = parseRunPodJobStatus(await response.json());
@@ -402,22 +427,30 @@ export class RunPodServerlessProvider {
   }
 
   /**
-   * Fetch with timeout
+   * Fetch with caller AbortSignal (and optional explicit timeout if configured).
    */
   private async fetchWithTimeout(url: string, options: RequestInit = {}): Promise<Response> {
     options.signal?.throwIfAborted();
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    let controller: AbortController | undefined;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    if (this.timeout !== undefined) {
+      controller = new AbortController();
+      timeoutId = setTimeout(() => controller!.abort(), this.timeout);
+    }
 
     try {
+      const signal = controller
+        ? (options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal)
+        : options.signal;
       const response = await fetch(url, {
         ...options,
-        signal: options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal,
+        redirect: 'error',
+        signal,
       });
       return response;
     } catch (error) {
       options.signal?.throwIfAborted();
-      if (error instanceof Error && error.name === 'AbortError') {
+      if (controller?.signal.aborted && error instanceof Error && error.name === 'AbortError') {
         throw new RunPodError(
           `Request timeout after ${this.timeout}ms`,
           'TIMEOUT',
@@ -432,7 +465,7 @@ export class RunPodServerlessProvider {
         true
       );
     } finally {
-      clearTimeout(timeoutId);
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
   }
 
@@ -490,15 +523,4 @@ export class RunPodServerlessProvider {
       signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
-}
-
-// ============================================================================
-// Factory Function
-// ============================================================================
-
-/**
- * Create a RunPod provider from configuration
- */
-export function createRunPodProvider(config: RunPodConfig): RunPodServerlessProvider {
-  return new RunPodServerlessProvider(config);
 }

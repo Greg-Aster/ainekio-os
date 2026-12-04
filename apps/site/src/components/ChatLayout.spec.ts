@@ -7,6 +7,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { get, writable } from 'svelte/store';
+import { readJsonSafe } from '../lib/client/api-config.js';
 import { calculateVoiceVolume } from '../lib/client/utils/audio-utils.js';
 
 const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8');
@@ -31,7 +32,7 @@ test('portal mount delivers delayed status once and reuses the authenticated ses
   let mounted!: () => () => void;
   let failStatus = false;
   const state = vm.createContext({
-    statusRead: undefined, modeRead: undefined, systemRead: undefined, closed: false, AbortController, statusStore, statusRefreshTrigger: writable(4), rightSidebarStore: writable(false),
+    statusRead: undefined, modeRead: undefined, systemRead: undefined, closed: false, AbortController, statusStore, statusRefreshTrigger: writable(4), rightSidebarStore: writable(false), readJsonSafe,
     apiFetch: async (url: string) => {
       requests.push(url);
       if (url === '/api/status') {
@@ -255,10 +256,13 @@ test('Flow Editor import failure stays visible without repeated reactive loading
   const loader = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'loadFlowEditor')!;
   const trigger = source.statements.find(node => ts.isLabeledStatement(node) && node.getText(source).includes('$nodeEditorMode'))!;
   let attempts = 0;
-  const context = vm.createContext({ flowEditorLoading: false, flowEditorError: '', FlowEditorLayoutComponent: null, $nodeEditorMode: true,
+  const context = vm.createContext({ flowEditorLoading: false, flowEditorError: '', FlowEditorLayoutComponent: null, $nodeEditorMode: true, $isOwner: false,
     loadModule: async () => { attempts++; throw new Error('Fixture editor chunk unavailable'); },
   });
   vm.runInContext(transpile(loader.getText(source).replace("import('./flow-editor/FlowEditorLayout.svelte')", 'loadModule()')), context);
+  vm.runInContext(transpile(trigger.getText(source)), context);
+  assert.equal(attempts, 0, 'non-owner must never load FlowEditorLayout on ?workspace=graph-editor');
+  context.$isOwner = true;
   await context.loadFlowEditor();
   assert.equal(context.flowEditorError, 'Fixture editor chunk unavailable'); assert.equal(context.flowEditorLoading, false);
   for (let n = 0; n < 3; n++) vm.runInContext(transpile(trigger.getText(source)), context);
@@ -605,7 +609,7 @@ function editorFixture(name: string, fetcher: (url: string, options?: RequestIni
   const events: { name: string; detail: unknown }[] = [];
   const requests: { url: string; options?: RequestInit }[] = [];
   let mounted!: () => unknown;
-  const context = vm.createContext({ AbortController, AbortSignal, Error, console, confirm: () => true,
+  const context = vm.createContext({ AbortController, AbortSignal, Error, console, confirm: () => true, readJsonSafe,
     createEventDispatcher: () => (name: string, detail: unknown) => events.push({ name, detail }),
     onMount: (callback: typeof mounted) => { mounted = callback; }, onDestroy: (callback: () => void) => cleanup.push(callback),
     apiFetch: (url: string, options?: RequestInit) => { requests.push({ url, options }); return fetcher(url, options); },
@@ -731,6 +735,7 @@ for (const file of ['TriggerManagerDashboard', 'TriggerManagerSummary', 'Trigger
       '../lib/stores/trigger-manager': { triggerManagerSnapshot, triggerManagerConnection, triggerManagerError,
         useTriggerManager() {}, patchTriggerConfig() {}, runTriggerNow() {}, reloadTriggerConfig() {}, setTriggerAdmissionPaused() {} },
       '../stores/navigation': { openTriggerManagerDashboard() {}, openTriggerManagerSettings() {}, rightSidebarOpen: writable(false) },
+      '../stores/security-policy': { isOwner: writable(true) },
       '../lib/client/active-operator-modes': componentRequire('../lib/client/active-operator-modes.ts'),
     });
     let html = render(screen).body;
@@ -765,6 +770,7 @@ test('Trigger Manager settings exposes the pause write error beside its control'
       triggerManagerConnection: writable('live'), triggerManagerError: writable(''), useTriggerManager() {},
       patchTriggerConfig() {}, runTriggerNow() {} },
     '../stores/navigation': { openTriggerManagerDashboard() {}, rightSidebarOpen: writable(false) },
+    '../stores/security-policy': { isOwner: writable(true) },
     '../lib/client/active-operator-modes': componentRequire('../lib/client/active-operator-modes.ts'),
   }, {}, { errors: { 'global.pauseAll': 'Fixture pause write failed' } });
   assert.match(render(screen).body, /Fixture pause write failed/);
@@ -914,6 +920,7 @@ test('Agent Catalog renders initial failures without a loading message and expla
   const component = renderedComponent('./AgentCatalogDashboard.svelte', {
     '../lib/stores/agent-catalog': { agentCatalogSnapshot: snapshot, agentCatalogError: error, useAgentCatalog: () => () => {} },
     '../stores/navigation': { openAgentCatalogSettings() {} },
+    '../stores/security-policy': { isOwner: writable(true) },
   });
   const { render } = componentRequire('svelte/server');
   let html = render(component).body;
@@ -964,8 +971,9 @@ test('Catalog Settings retains the embedded Active Operator controls and its err
     '../lib/stores/agent-catalog': { agentCatalogSnapshot: snapshot, agentCatalogError: error,
       agentCatalogConnection: writable('ready'), useAgentCatalog: () => () => {} },
     '../lib/stores/trigger-manager': { patchTriggerConfig() {} },
-    '../lib/client/api-config': { apiFetch() {} },
+    '../lib/client/api-config': { apiFetch() {}, readJsonSafe: async () => null },
     '../stores/navigation': { openTriggerManagerSettings() {} },
+    '../stores/security-policy': { isOwner: writable(true) },
     './ActiveOperatorSettings.svelte': { default: ($$payload: { push: (html: string) => void }) => { $$payload.push('<p>Active Operator controls fixture</p>'); } },
     './MoodAgentSettings.svelte': { default: () => {} },
   });
@@ -1138,13 +1146,15 @@ test('unknown saved and URL views return to Chat; valid history and HMR keep wor
 
 test('final terminal reply renders as Big Brother while ordinary replies retain the persona name', async () => {
   const { render } = await import('svelte/server');
-  const { formatTimestamp, parseThinkBlocks } = await import('./chat/message-discriminator');
+  const { formatTimestamp, parseThinkBlocks, sanitizeCssColor } = await import('./chat/message-discriminator');
   const base = renderedComponent('./chat/cards/BaseMessageCard.svelte', {
     '../../../stores/navigation': { personaNameStore: writable('Fixture Persona'), userDisplayNameStore: writable('Fixture Owner') },
-    '../message-discriminator': { formatTimestamp },
+    '../../../stores/security-policy': { canWriteMemory: writable(true) },
+    '../message-discriminator': { formatTimestamp, sanitizeCssColor },
   });
   const assistant = renderedComponent('./chat/cards/AssistantMessageCard.svelte', {
     './BaseMessageCard.svelte': { default: base },
+    './CameraObservationViewer.svelte': { default: () => {} },
     '../../Thinking.svelte': { default: () => {} },
     '../message-discriminator': { parseThinkBlocks },
   });
@@ -1173,8 +1183,16 @@ test('rendered chat starts with Conversation alone and shows routing choices for
     './ApprovalPrompt.svelte': blank,
     './terminal/TerminalChat.svelte': blank, './chat/MessageList.svelte': blank,
     './chat/InputArea.svelte': { default: (_payload: unknown, props: { readOnly: boolean; composeTarget: string }) => { inputs.push(props); } },
-    '../stores/security-policy': { currentMode: writable('dual'), isOwner: writable(true) },
-    '../stores/navigation': { yoloModeStore: writable(false) },
+    '../stores/security-policy': {
+      canWriteMemory: writable(true),
+      currentMode: writable('dual'),
+      isOwner: writable(true),
+      policyStore: writable({ role: 'owner', mode: 'dual', canWriteMemory: true }),
+    },
+    '../stores/navigation': {
+      currentUserStore: writable({ role: 'owner', username: 'owner' }),
+      yoloModeStore: writable(false),
+    },
     '../lib/client/assistant-speech-preference': speech,
     '../lib/client/composables/useTTS': { useTTS: () => ({ isPlaying: writable(false), isLoading: writable(false) }) },
     '../lib/client/composables/useMicrophone': { useMicrophone: () => ({ isRecording: writable(false), isContinuousMode: writable(false),
@@ -1699,16 +1717,19 @@ test('main-site monitor links override saved sidebar preferences and survive his
 
 test('Active Operator renders the shared status, configuration and stream failures', async () => {
   const { render } = await import('svelte/server');
+  const ownerStore = writable(true);
   const stores = { coordinatorSnapshot: writable<any>(null), coordinatorConnection: writable('connecting'),
     coordinatorError: writable(''), useWorkCoordinator: () => () => {} };
   const settings = renderedComponent('./ActiveOperatorSettings.svelte', {
     '../lib/stores/work-coordinator': stores,
-    '../stores/security-policy': { isOwner: writable(true) },
-    '../lib/client/api-config': { apiFetch() { throw new Error('Rendering must not fetch'); } },
+    '../stores/security-policy': { isOwner: ownerStore },
+    '../lib/client/api-config': { apiFetch() { throw new Error('Rendering must not fetch'); }, readJsonSafe },
     '../lib/client/active-operator-modes': await import('../lib/client/active-operator-modes'),
   });
   const dashboard = renderedComponent('./ActiveOperatorDashboard.svelte', {
-    '../lib/stores/work-coordinator': stores, './ActiveOperatorSettings.svelte': { default: settings },
+    '../lib/stores/work-coordinator': stores,
+    '../stores/security-policy': { isOwner: ownerStore },
+    './ActiveOperatorSettings.svelte': { default: settings },
   });
   assert.match(render(dashboard).body, /Connecting to Active Operator/);
   stores.coordinatorError.set('Connection unavailable');
@@ -1719,14 +1740,21 @@ test('Active Operator renders the shared status, configuration and stream failur
   stores.coordinatorError.set('');
   stores.coordinatorSnapshot.set({ activeOperator: {
     configuration: { autonomyMode: 'semi', semiAssessmentMinutes: 7 }, mode: 'semi', health: 'healthy',
-    operations: [{ id: 'observe', name: 'Look around', activation: 65, description: 'Inspect surroundings',
-      lastAssessment: { assessedAt: '2026-11-04T09:00:00Z', mode: 'semi', reason: 'Recorded assessment', instruction: 'Recorded assessment instruction' },
-      recordedActivity: [] }], assessments: [], queue: { length: 0, tasks: [] },
+    operations: [
+      { id: 'observe', name: 'Look around', activation: 65, description: 'Inspect surroundings',
+        lastAssessment: { assessedAt: '2026-11-04T09:00:00Z', mode: 'semi', reason: 'Recorded assessment', instruction: 'Recorded assessment instruction' },
+        recordedActivity: [] },
+      { id: 'over', name: 'Overflow op', activation: 145, description: 'Clamped upper', lastAssessment: null, recordedActivity: [] },
+      { id: 'under', name: 'Negative op', activation: -20, description: 'Clamped lower', lastAssessment: null, recordedActivity: [] },
+    ], assessments: [], queue: { length: 0, tasks: [] },
     robotOperator: { runtime: { lifecycle: 'running', reason: 'Fixture ready' }, episodes: [] },
   } });
   html = render(dashboard).body;
   assert.match(html, /Look around/);
   assert.match(html, /65%/);
+  assert.match(html, /width:\s*100%/);
+  assert.match(html, /width:\s*0%/);
+  assert.doesNotMatch(html, /width:\s*145%|width:\s*-20%/);
   assert.match(html, /Recorded assessment instruction/);
   assert.match(html, /value="7"/);
   assert.match(html, /Fixture ready/);
@@ -1743,6 +1771,11 @@ test('Active Operator renders the shared status, configuration and stream failur
   assert.match(html, /Execution: waiting/, 'an admission receipt must not be presented as execution completion');
   stores.coordinatorConnection.set('reconnecting');
   assert.match(render(dashboard).body, /displayed status may be out of date/);
+  // Non-owner sees restricted notice instead of infinite Connecting state, and does not mount ActiveOperatorSettings.
+  ownerStore.set(false);
+  const nonOwnerHtml = render(dashboard).body;
+  assert.match(nonOwnerHtml, /Active Operator Access Restricted/);
+  assert.doesNotMatch(nonOwnerHtml, /Connecting to Active Operator|Look around|Emergency stop autonomy/);
 });
 
 
@@ -1871,6 +1904,10 @@ function catalogSettingsHandlers(fetch: (url: string, options?: RequestInit) => 
   let mount!: () => (() => void);
   let users = 0;
   const context = vm.createContext({ AbortController, Error, apiFetch: fetch,
+    readJsonSafe: async (response: Response) => {
+      try { return await response.json(); } catch { return null; }
+    },
+    isOwner: writable(true), $isOwner: true,
     onMount: (callback: typeof mount) => { mount = callback; },
     useAgentCatalog: () => { users++; return () => { users--; }; },
     patchTriggerConfig: async () => { throw new Error('Trigger update failed'); },
@@ -1937,10 +1974,11 @@ test('Catalog Settings keeps the loaded persona value until its save is acknowle
 
 test('retired operator proposal records retain source attribution through the existing read-only reflection renderer', async () => {
   const { render } = await import('svelte/server');
-  const { getCardComponent, formatTimestamp } = await import('./chat/message-discriminator');
+  const { getCardComponent, formatTimestamp, sanitizeCssColor } = await import('./chat/message-discriminator');
   const base = renderedComponent('./chat/cards/BaseMessageCard.svelte', {
     '../../../stores/navigation': { personaNameStore: writable('Fixture Persona'), userDisplayNameStore: writable('Fixture Owner') },
-    '../message-discriminator': { formatTimestamp },
+    '../../../stores/security-policy': { canWriteMemory: writable(true) },
+    '../message-discriminator': { formatTimestamp, sanitizeCssColor },
   });
   const reflection = renderedComponent('./chat/cards/ReflectionCard.svelte', { './BaseMessageCard.svelte': { default: base },
     '../message-discriminator': componentRequire('./chat/message-discriminator.ts') });
@@ -1996,16 +2034,21 @@ test('message card keyboard selection leaves native child controls and editing a
   ]);
 });
 
-test('message list retains filtered indexes and reasoning labels while showing progress once', async () => {
+test('message list tracks stable selection keys and reasoning labels while showing progress once', async () => {
   const { render } = await import('svelte/server');
   const presentation = await import('./chat/message-discriminator');
+  const { getMessageSelectionKey } = await import('../lib/client/composables/useMessages');
   const thinking = renderedComponent('./Thinking.svelte', {});
   const base = renderedComponent('./chat/cards/BaseMessageCard.svelte', {
     '../../../stores/navigation': { personaNameStore: writable('Fixture Persona'), userDisplayNameStore: writable('Fixture Owner') },
+    '../../../stores/security-policy': { canWriteMemory: writable(true) },
     '../message-discriminator': presentation,
   });
   const assistant = renderedComponent('./chat/cards/AssistantMessageCard.svelte', {
-    './BaseMessageCard.svelte': { default: base }, '../../Thinking.svelte': { default: thinking }, '../message-discriminator': presentation,
+    './BaseMessageCard.svelte': { default: base },
+    './CameraObservationViewer.svelte': { default: () => {} },
+    '../../Thinking.svelte': { default: thinking },
+    '../message-discriminator': presentation,
   });
   const reflection = renderedComponent('./chat/cards/ReflectionCard.svelte', { './BaseMessageCard.svelte': { default: base },
     '../message-discriminator': componentRequire('./chat/message-discriminator.ts') });
@@ -2015,33 +2058,33 @@ test('message list retains filtered indexes and reasoning labels while showing p
   });
   const list = renderedComponent('./chat/MessageList.svelte', {
     '../Thinking.svelte': { default: thinking }, '../../stores/navigation': { personaNameStore: writable('Fixture Persona') },
+    '../../lib/client/composables/useMessages': { getMessageSelectionKey },
     './message-discriminator': presentation,
     './cards/index': { cardComponents: { AssistantMessageCard: assistant, ReflectionCard: reflection,
       SystemMessageCard: system, ReasoningCard: reasoning } },
   });
   const messages = [
-    { role: 'reflection', content: 'Inner history', timestamp: 1 },
-    { role: 'assistant', content: 'Conversation history', timestamp: 1 },
-    { role: 'reasoning', content: 'Persisted reasoning', timestamp: 1, meta: { stage: { round: 2, stage: 'plan_review' } } },
+    { role: 'reflection', content: 'Inner history', timestamp: 1, relPath: 'profile:memory/inner.json' },
+    { role: 'assistant', content: 'Conversation history', timestamp: 1, relPath: 'profile:memory/conv.json' },
+    { role: 'reasoning', content: 'Persisted reasoning', timestamp: 1, relPath: 'profile:memory/reason.json', meta: { stage: { round: 2, stage: 'plan_review' } } },
     { role: 'system', content: 'Canonical source history', timestamp: 1, meta: { bufferSource: 'system' } },
   ];
   const html = (props: Record<string, unknown>) => render(list, { props: { messages, ...props } }).body;
-  const conversation = html({ mode: 'conversation', selectedMessageIndex: 1 });
-  assert.match(conversation, /Conversation history/);
-  assert.match(conversation, /card-selected/);
-  assert.doesNotMatch(conversation, /Inner history|Persisted reasoning|Canonical source history/);
-  const inner = html({ mode: 'inner', selectedMessageIndex: 2 });
-  assert.match(inner, /Inner history/);
-  assert.match(inner, /reasoning-card[^\"]*selected/);
-  assert.match(inner, /Round 2: Plan Review/);
-  assert.doesNotMatch(inner, /Conversation history|Canonical source history/);
-  assert.match(html({ mode: 'conversation', showSystemMessages: true }), /System Buffer/);
-  assert.match(html({ mode: 'combined' }), /Inner history[\s\S]*Conversation history[\s\S]*Persisted reasoning[\s\S]*Canonical source history/);
+  const convSelected = html({ selectedMessageKey: getMessageSelectionKey(messages[1] as any) });
+  assert.match(convSelected, /Inner history[\s\S]*Conversation history[\s\S]*Persisted reasoning[\s\S]*Canonical source history/);
+  assert.match(convSelected, /card-selected/);
+  assert.match(convSelected, /Round 2: Plan Review/);
+  assert.match(convSelected, /System Buffer/);
+  // Prepending an earlier message shifts indexes but preserves selection on the exact same message.
+  const prepended = [{ role: 'reflection', content: 'Prepended earlier thought', timestamp: 0, relPath: 'profile:memory/earlier.json' }, ...messages];
+  const afterPrepend = render(list, { props: { messages: prepended, selectedMessageKey: getMessageSelectionKey(messages[2] as any) } }).body;
+  assert.match(afterPrepend, /reasoning-card[^"]*selected/);
+  assert.doesNotMatch(afterPrepend, /card-selected/);
   const stages = [{ round: 3, stage: 'memory_review', content: 'Live stage content', timestamp: 2 }];
   const staged = html({ messages: [], reasoningStages: stages });
   assert.match(staged, /Round 3: Memory Review/);
   assert.match(staged, /Live stage content/);
-  const progress = html({ messages: [], loading: true, showThinkingIndicator: true,
+  const progress = html({ messages: [], showThinkingIndicator: true,
     thinkingSteps: 'Original task progress', thinkingStatusLabel: 'Currently processing' });
   assert.match(progress, /Original task progress/);
   assert.match(progress, /Currently processing/);
@@ -2064,6 +2107,7 @@ test('Agency summaries and legacy notices use the existing read-only renderer wh
   const presentation = await import('./chat/message-discriminator');
   const base = renderedComponent('./chat/cards/BaseMessageCard.svelte', {
     '../../../stores/navigation': { personaNameStore: writable('Fixture Persona'), userDisplayNameStore: writable('Fixture Owner') },
+    '../../../stores/security-policy': { canWriteMemory: writable(true) },
     '../message-discriminator': presentation,
   });
   const reflection = renderedComponent('./chat/cards/ReflectionCard.svelte', {
@@ -2367,7 +2411,7 @@ test('Server Status Local preset, dropdown isolation and speech output sync foll
   ui.run(`availableModels = ${JSON.stringify([local9b, local08b, intentLora, taskLora])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
   assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'environment')"), intentLora.id);
   assert.equal(ui.run("resolveLocalPresetModelId('environmentActionSelector', 'environment')"), taskLora.id);
-  assert.equal(ui.run("resolveLocalPresetModelId('lightweight', 'environment')"), local08b.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('lightweight', 'environment')"), local9b.id);
   assert.equal(ui.run("resolveLocalPresetModelId('autonomy', 'environment')"), local9b.id);
   assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'dual')"), local9b.id);
 
@@ -2386,4 +2430,773 @@ test('Server Status Local preset, dropdown isolation and speech output sync foll
   assert.deepEqual(calls.find(c => c.url === '/api/voice-settings' && c.method === 'POST')?.body, { speechDisabled: true });
   assert.ok(calls.some(c => c.url === '/api/tts-queue-interrupt' && c.body?.reason === 'speech-disabled'));
   assert.deepEqual(JSON.parse(storage.get('chatPrefs')!), { speechDisabled: true });
+});
+
+test('sanitizeCssColor blocks inline CSS injection in BaseMessageCard and CenterContent while permitting safe colors', async () => {
+  const { render } = await import('svelte/server');
+  const { formatTimestamp, sanitizeCssColor } = await import('./chat/message-discriminator');
+
+  // Strict allowlist verification
+  for (const valid of ['#abc', '#abcd', '#10b981', '#8b5cf6cc', 'rgb(16, 185, 129)', 'rgba(16, 185, 129, 0.5)', 'rgb(16 185 129 / 50%)', 'hsl(160, 84%, 39%)', 'hsla(160deg 84% 39% / 0.8)', 'rebeccapurple']) {
+    assert.equal(sanitizeCssColor(valid), valid, `safe CSS color must be preserved: ${valid}`);
+  }
+  for (const malicious of [
+    '#fff; background-image: url(https://evil.example/leak)',
+    'red; position: fixed; inset: 0',
+    'url("https://evil.example/x")',
+    'rgb(1,2,3); --x: 1',
+    'red\ncolor: blue',
+    'var(--secret)',
+    'expression(alert(1))',
+    '"red"',
+    123,
+    null,
+  ]) {
+    assert.equal(sanitizeCssColor(malicious), '', `unsafe CSS payload must be rejected: ${String(malicious)}`);
+  }
+
+  // BaseMessageCard strips injected CSS while allowing safe hex and gates Delete/Validate on canWriteMemory.
+  const canWrite = writable(true);
+  const base = renderedComponent('./chat/cards/BaseMessageCard.svelte', {
+    '../../../stores/navigation': { personaNameStore: writable('Fixture Persona'), userDisplayNameStore: writable('Fixture Owner') },
+    '../../../stores/security-policy': { canWriteMemory: canWrite },
+    '../message-discriminator': { formatTimestamp, sanitizeCssColor },
+  });
+  const msg = { role: 'assistant', content: 'Hello', timestamp: 1, relPath: 'profile:memory/1.json' };
+  const poisonedHtml = render(base, { props: { message: msg, index: 0, accentColor: '#fff; background-image: url(https://evil.example/pwn)' } }).body;
+  assert.doesNotMatch(poisonedHtml, /background-image|evil\.example|--card-accent/);
+  assert.match(poisonedHtml, /title="Delete"/);
+  assert.match(poisonedHtml, /title="Mark correct"/);
+
+  const safeHtml = render(base, { props: { message: msg, index: 0, accentColor: '#10b981' } }).body;
+  assert.match(safeHtml, /color:\s*#10b981/);
+  assert.match(safeHtml, /--card-accent:\s*#10b981/);
+
+  canWrite.set(false);
+  const readOnlyCardHtml = render(base, { props: { message: msg, index: 0, accentColor: '#10b981' } }).body;
+  assert.doesNotMatch(readOnlyCardHtml, /title="Delete"|title="Mark correct"/, 'guests/read-only sessions must not see memory delete/validate controls');
+
+  // CenterContent reflection rendering sanitizes event.metadata.displayColor and omits retired boredom-movement label.
+  const centerSource = read('./CenterContent.svelte');
+  assert.match(centerSource, /const displayColor = sanitizeCssColor\(event\.metadata\?\.displayColor\)/);
+  assert.doesNotMatch(centerSource, /boredom-movement/);
+  assert.doesNotMatch(read('./chat/cards/ReflectionCard.svelte'), /boredom-movement/);
+});
+
+test('ChatLayout gates Graph Editor, cognitive mode switch, handles localStorage denial, and uses readJsonSafe', async () => {
+  const { render } = await import('svelte/server');
+  const isOwnerStore = writable(false);
+  const policy = writable<any>({ mode: 'dual', role: 'standard', canChangeMode: false });
+  const nodeEditor = writable(false);
+  const layout = renderedComponent('./ChatLayout.svelte', {
+    '../stores/navigation': {
+      statusStore: writable({ data: { identity: { name: 'Persona' } }, error: null, receivedAt: 1 }),
+      rightSidebarOpen: writable(false),
+      statusRefreshTrigger: writable(0),
+      nodeEditorMode: nodeEditor,
+      currentUserStore: writable({ role: 'standard', username: 'alice' }),
+      userDisplayNameStore: writable('Alice'),
+      graphEditorHref: () => '?workspace=graph-editor',
+    },
+    '../stores/security-policy': { policyStore: policy, isOwner: isOwnerStore },
+    '../lib/client/api-config': { apiUrl: (url: string) => url, apiFetch() {}, readJsonSafe },
+    './HeadlessClaimBanner.svelte': { default: () => {} },
+    './ThemeToggle.svelte': { default: () => {} },
+    './LeftSidebar.svelte': { default: () => {} },
+    './CenterContent.svelte': { default: () => {} },
+    './RightSidebar.svelte': { default: () => {} },
+    svelte: { ...componentRequire('svelte'), onMount: () => {} },
+  });
+
+  // Non-owner: no Graph Editor link, disabled cognitive mode trigger.
+  const nonOwnerHtml = render(layout).body;
+  assert.doesNotMatch(nonOwnerHtml, /workspace=graph-editor|Open Graph Editor/, 'non-owners must not see Graph Editor link');
+  assert.match(nonOwnerHtml, /class="mode-menu-trigger[^"]*"[^>]*disabled/, 'non-owner mode trigger must be disabled');
+
+  // Non-owner navigating directly to ?workspace=graph-editor gets restricted notice instead of FlowEditor.
+  nodeEditor.set(true);
+  const deniedWorkspaceHtml = render(layout).body;
+  assert.match(deniedWorkspaceHtml, /Graph Editor access is restricted to the installation owner/);
+  assert.doesNotMatch(deniedWorkspaceHtml, /Loading Flow Editor/);
+
+  // Owner sees Graph Editor link and interactive cognitive mode trigger.
+  nodeEditor.set(false);
+  isOwnerStore.set(true);
+  policy.set({ mode: 'dual', role: 'owner', canChangeMode: true });
+  const ownerHtml = render(layout).body;
+  assert.match(ownerHtml, /workspace=graph-editor/);
+  assert.doesNotMatch(ownerHtml.match(/<button[^>]*class="mode-menu-trigger[^"]*"[^>]*>/)![0], /\bdisabled\b/);
+
+  // localStorage SecurityError during mount/toggleLeftSidebar & non-JSON 502 in fetchSystemStatus must not crash.
+  const throwingStorage = {
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('SecurityError'); },
+  };
+  const ui = editorFixture('ChatLayout', async () => new Response('<html>502 Bad Gateway</html>', { status: 502 }), {
+    localStorage: throwingStorage,
+    window: Object.assign(new EventTarget(), { innerHeight: 800 }),
+    document: Object.assign(new EventTarget(), { hidden: false, documentElement: { style: { setProperty() {} } } }),
+    statusStore: writable(null),
+    statusRefreshTrigger: writable(0),
+    rightSidebarStore: writable(false),
+    fetchSecurityPolicy: async () => {},
+    $isOwner: false,
+    $policyStore: { role: 'standard', canChangeMode: false },
+  });
+  ui.mount();
+  ui.run('toggleLeftSidebar()');
+  await ui.run('fetchSystemStatus()');
+  assert.match(ui.run('systemStatusError'), /Failed to load system status \(status 502\)/);
+  // Non-owner changeCognitiveMode guard blocks POST /api/cognitive-mode.
+  const reqCountBefore = ui.requests.length;
+  await ui.run("changeCognitiveMode('agent')");
+  assert.equal(ui.requests.length, reqCountBefore, 'non-owner changeCognitiveMode must not send POST /api/cognitive-mode');
+  ui.unmount();
+});
+
+test('InputArea readOnly guards touch/contextmenu, FeedbackButtons prevents double-submit & handles non-JSON, CuriosityCard handles non-JSON', async () => {
+  // 1. InputArea readOnly blocks touch start/end and contextmenu mic triggers.
+  const timers = new Map<number, () => void>();
+  let nextTimer = 0;
+  const inputUi = editorFixture('chat/InputArea', async () => { throw new Error('No HTTP expected'); }, {
+    afterUpdate() {},
+    setTimeout(cb: () => void) { timers.set(++nextTimer, cb); return nextTimer; },
+    clearTimeout(id: number) { timers.delete(id); },
+    navigator: { vibrate() {} },
+  });
+  inputUi.run('readOnly = true; event = { preventDefault() {}, touches: [{ clientX: 10, clientY: 10 }] }');
+  inputUi.run('handleMicTouchStart(event); handleMicTouchEnd(event); handleMicContextMenu(event); handleMicClick();');
+  assert.equal(timers.size, 0, 'readOnly touchstart must not arm long-press timer');
+  assert.deepEqual(inputUi.events, [], 'readOnly must block touch, click, and contextmenu mic events');
+
+  // 2. FeedbackButtons re-entrancy guard prevents double-submit and survives non-JSON 502 errors.
+  let finishFeedback!: (res: Response) => void;
+  const feedbackUi = editorFixture('chat/FeedbackButtons', () => new Promise(resolve => { finishFeedback = resolve; }), {
+    setTimeout() { return 1; },
+    clearTimeout() {},
+  });
+  feedbackUi.run('handleRatingClick(1)');
+  const firstSubmit = feedbackUi.run('submitFeedback()');
+  await feedbackUi.run('submitFeedback()');
+  assert.equal(feedbackUi.requests.length, 1, 're-entrant submitFeedback must be ignored while submitting');
+  finishFeedback(new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+  await firstSubmit;
+  assert.match(feedbackUi.run('error'), /Could not submit feedback \(502\)/);
+
+  // 3. CuriosityCard handleSkip survives non-JSON 502 errors cleanly via readJsonSafe.
+  const curiosityUi = editorFixture('chat/cards/CuriosityCard', async () => new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+  curiosityUi.run("message = { meta: { questionId: 'q-502' } }; questionId = 'q-502'; hasResponded = false;");
+  await curiosityUi.run('handleSkip()');
+  assert.match(curiosityUi.run('skipError.message'), /Could not skip curiosity question \(502\)/);
+});
+
+test('CameraObservationViewer tolerates duplicate frameIds and malformed/non-finite numeric fields without throwing', async () => {
+  const { render } = await import('svelte/server');
+  const viewer = renderedComponent('./chat/cards/CameraObservationViewer.svelte', {
+    '../../../lib/client/api-config': { apiUrl: (url: string) => url },
+  });
+  const malformedObservations = [
+    {
+      executionId: 'exec-1',
+      frameId: 'dup-frame',
+      timestamp: 'not-a-date',
+      detections: [
+        { label: 'person', score: Number.NaN, status: 'candidate', box: { x: 0.1, y: 0.2, width: 0.3, height: 0.4 } },
+        { label: 'broken-box', score: 0.9, box: { x: Number.NaN, y: 0, width: 1, height: 1 } },
+      ],
+      depth: { rows: 2, columns: 2, values: [Number.NaN, 1.5, Infinity, 2.0], valid: [true, true, true, true], rangeMetres: Number.NaN, clearanceM: 'bad' },
+    },
+    {
+      executionId: 'exec-1',
+      frameId: 'dup-frame',
+      timestamp: '2026-12-01T00:00:00Z',
+      depth: { rows: 1, columns: 1, values: [1.2], valid: [true], rangeMetres: 1.25 },
+    },
+  ];
+  const html = render(viewer, { props: { observations: malformedObservations } }).body;
+  assert.match(html, /obs-strip/);
+  assert.match(html, /1\.25 m/);
+  assert.doesNotMatch(html, /NaN/);
+});
+
+test('ChatInterface renders read-only System empty state cleanly and hides owner-only controls for non-owners', async () => {
+  const { render } = await import('svelte/server');
+  const feed = await import('../lib/client/buffer-feed');
+  const speech = await import('../lib/client/assistant-speech-preference');
+  const modes = await import('../lib/client/active-operator-modes');
+  const transport = await import('../lib/client/conversation-transport');
+  const messageOwner = await import('../lib/client/composables/useMessages');
+  const blank = { default() {} };
+  const nonOwnerChat = renderedComponent('./ChatInterface.svelte', {
+    svelte: { onMount() {}, beforeUpdate() {}, afterUpdate() {}, onDestroy() {} },
+    './ApprovalPrompt.svelte': blank,
+    './terminal/TerminalChat.svelte': blank,
+    './chat/MessageList.svelte': blank,
+    './chat/InputArea.svelte': blank,
+    '../stores/security-policy': {
+      canWriteMemory: writable(false),
+      currentMode: writable('emulation'),
+      isOwner: writable(false),
+      policyStore: writable({ role: 'guest', mode: 'emulation', canWriteMemory: false }),
+    },
+    '../stores/navigation': {
+      currentUserStore: writable({ role: 'guest', username: 'guest' }),
+      yoloModeStore: writable(false),
+    },
+    '../lib/client/assistant-speech-preference': speech,
+    '../lib/client/composables/useTTS': { useTTS: () => ({ isPlaying: writable(false), isLoading: writable(false), cleanup() {} }) },
+    '../lib/client/composables/useMicrophone': { useMicrophone: () => ({ isRecording: writable(false), isContinuousMode: writable(false),
+      interimTranscript: writable(''), isNativeMode: writable(false), isConversationMode: writable(false) }) },
+    '../lib/client/composables/useThinkingTrace': { useThinkingTrace: () => ({ trace: writable([]), statusLabel: writable(''),
+      active: writable(false), steps: writable(''), showIndicator: writable(false) }) },
+    '../lib/client/composables/useMessages': messageOwner,
+    '../lib/client/api-config': { apiFetch() { throw new Error('Render must not fetch'); }, apiEventSource() { throw new Error('Render must not subscribe'); }, readJsonSafe },
+    '../lib/client/active-operator-modes': modes,
+    '../lib/stores/trigger-manager': { setActiveOperatorMode() {}, triggerManagerSnapshot: writable(null), useTriggerManager() {} },
+    '../lib/client/buffer-feed': feed,
+    '../lib/client/conversation-transport': transport,
+  });
+  const html = render(nonOwnerChat).body;
+  assert.doesNotMatch(html, /aria-label="Toggle terminal view"/, 'non-owner must not see Terminal tab');
+  assert.doesNotMatch(html, /active-operator-toggle/, 'non-owner must not see Active Operator toggle');
+  assert.match(html, /aria-label="Speech output:[^"]*"[^>]*disabled/, 'guest speech output toggle must be disabled');
+
+  // Verify empty read-only System view template gates inner-dialogue welcome copy and starter buttons on composeTarget.
+  const chatSource = read('./ChatInterface.svelte');
+  assert.match(chatSource, /System and Robot buffer events will appear here/);
+  assert.match(chatSource, /\{#if composeTarget\}\s*<div class="welcome-suggestions">/);
+});
+
+test('Slice 4 RBAC gating: LeftSidebar, CenterContent, ServerStatus, MoodAgentSettings, ActiveOperatorDashboard and CuriosityCard enforce owner/guest boundaries', async () => {
+  const { render } = await import('svelte/server');
+  const { navigationItems } = componentRequire('../stores/navigation.ts');
+
+  // 1. ActiveOperatorDashboard onMount skips useWorkCoordinator() for non-owners.
+  let coordinatorOpens = 0;
+  const nonOwnerOp = editorFixture('ActiveOperatorDashboard', async () => { throw new Error('no fetch'); }, {
+    isOwner: writable(false),
+    $isOwner: false,
+    useWorkCoordinator: () => { coordinatorOpens++; return () => {}; },
+  });
+  nonOwnerOp.mount();
+  assert.equal(coordinatorOpens, 0, 'non-owner must never open queue-stream via useWorkCoordinator');
+  nonOwnerOp.unmount();
+
+  // 2. LeftSidebar hides Agency for non-owners, disables Trust for non-owners, disables Persona facet for guests.
+  const sidebarOwner = writable(false);
+  const sidebarCanWrite = writable(false);
+  const sidebarScreen = renderedComponent('./LeftSidebar.svelte', {
+    svelte: { ...componentRequire('svelte'), onMount() {}, onDestroy() {} },
+    '../stores/navigation': {
+      activeView: writable('chat'), navigationItems, statusStore: writable({ data: { identity: { trustLevel: 'adaptive_auto' } }, error: null }),
+      statusRefreshTrigger: writable(0), yoloModeStore: writable(false), rightSidebarOpen: writable(false), rightSidebarTab: writable('servers'),
+    },
+    '../stores/security-policy': { isOwner: sidebarOwner, currentMode: writable('dual'), canWriteMemory: sidebarCanWrite },
+    '../lib/client/api-config': { apiFetch() { throw new Error('SSR must not fetch'); }, readJsonSafe },
+    './SyncStatus.svelte': { default: () => {} },
+  }, {}, { loading: false, identity: { trustLevel: 'adaptive_auto' }, activeFacet: 'default', facets: { default: { name: 'Default', enabled: true } } });
+  const guestSidebarHtml = render(sidebarScreen).body;
+  assert.doesNotMatch(guestSidebarHtml, />Agency</, 'non-owners must not see Agency navigation item');
+  assert.match(guestSidebarHtml, /class="trust-badge[^"]*"[^>]*disabled/, 'non-owner trust badge must be disabled');
+  assert.match(guestSidebarHtml, /class="persona-badge[^"]*"[^>]*disabled/, 'guest persona badge must be disabled');
+
+  // Non-owner cycleTrustLevel must not flip yoloModeStore even at adaptive_auto; guest cyclePersonaFacet must not POST.
+  const yolo = writable(false);
+  const sidebarUi = editorFixture('LeftSidebar', async () => { throw new Error('blocked action must not fetch'); }, {
+    $isOwner: false, $currentMode: 'dual', $safeCanWriteMemory: false,
+    yoloModeStore: yolo, yoloMode: false, statusRefreshTrigger: writable(0),
+    get, alert() { throw new Error('non-owner must not trigger YOLO alert'); },
+  });
+  sidebarUi.run("identity = { trustLevel: 'adaptive_auto' }; activeFacet = 'default'; facets = { default: { enabled: true }, poet: { enabled: true } };");
+  await sidebarUi.run('cycleTrustLevel()');
+  await sidebarUi.run('cyclePersonaFacet()');
+  assert.equal(get(yolo), false, 'non-owner click must not enable client YOLO mode');
+  assert.equal(sidebarUi.requests.length, 0);
+
+  sidebarOwner.set(true);
+  sidebarCanWrite.set(true);
+  const ownerSidebarHtml = render(sidebarScreen).body;
+  assert.match(ownerSidebarHtml, />Agency</);
+
+  // 3. CenterContent redirects non-owner from agency -> chat, hides Dashboard agent-catalog/trigger-manager, hides guest Memory write controls.
+  const centerView = writable('agency');
+  const centerDashboardSection = writable('agent-catalog');
+  const centerOwner = writable(false);
+  const centerCanWrite = writable(false);
+  const centerScreen = renderedComponent('./CenterContent.svelte', {
+    svelte: { ...componentRequire('svelte'), onMount() {}, onDestroy() {} },
+    '../stores/navigation': {
+      activeView: centerView, dashboardSection: centerDashboardSection, systemSection: writable('chat'), agencySection: writable('desires'),
+      currentUserStore: writable({ role: 'guest', username: 'guest' }),
+    },
+    '../stores/security-policy': { isOwner: centerOwner, canWriteMemory: centerCanWrite, policyStore: writable({ role: 'guest', canWriteMemory: false }) },
+    '../lib/client/api-config': { apiFetch() { throw new Error('SSR must not fetch'); }, readJsonSafe },
+    './ChatInterface.svelte': { default: () => {} },
+    './TTSQueueConsumer.svelte': { default: () => {} },
+    './chat/message-discriminator': { sanitizeCssColor: () => undefined },
+  }, { AbortController }, {
+    personaTab: 'memory', memoryTab: 'episodic',
+    events: [{ id: 'e1', content: 'Guest memory', timestamp: '2026-01-01T00:00:00Z', relPath: 'profile:memory/1.json' }],
+  });
+  const nonOwnerAgencyHtml = render(centerScreen).body;
+  assert.equal(get(centerView), 'chat', 'non-owner on agency view must redirect to chat');
+  assert.doesNotMatch(nonOwnerAgencyHtml, /Loading desires|Loading Active Operator/);
+
+  centerView.set('dashboard');
+  const nonOwnerDashHtml = render(centerScreen).body;
+  assert.equal(get(centerDashboardSection), 'overview', 'non-owner on owner dashboard section must redirect to overview');
+  assert.doesNotMatch(nonOwnerDashHtml, />Agent Catalog<|>Trigger Manager</);
+
+  centerView.set('persona');
+  const guestMemHtml = render(centerScreen).body;
+  assert.match(guestMemHtml, /Guest memory/);
+  assert.doesNotMatch(guestMemHtml, /title="Edit memory"|title="Mark as correct"|title="Delete memory"/, 'guest must not see Memory write controls');
+
+  centerCanWrite.set(true);
+  const writerMemHtml = render(centerScreen).body;
+  assert.match(writerMemHtml, /title="Edit memory"/);
+  assert.match(writerMemHtml, /title="Mark as correct"/);
+  assert.match(writerMemHtml, /title="Delete memory"/);
+
+  // Guest CenterContent handlers refuse to open editor or send validate/delete mutations.
+  const guestCenterUi = editorFixture('CenterContent', async () => { throw new Error('guest memory write must not fetch'); }, {
+    $activeView: 'persona', window: new EventTarget(), canWriteMemory: writable(false),
+  });
+  const guestItem = { id: 'e1', relPath: 'profile:memory/1.json', content: 'Guest memory', timestamp: '2026-01-01T00:00:00Z' };
+  guestCenterUi.run(`openMemoryEditor(${JSON.stringify(guestItem.relPath)}, 'Memory')`);
+  assert.equal(guestCenterUi.run('editorOpen'), false);
+  await guestCenterUi.run(`setValidation(${JSON.stringify(guestItem)}, 'correct')`);
+  await guestCenterUi.run(`deleteMemory(${JSON.stringify(guestItem)})`);
+  assert.equal(guestCenterUi.requests.length, 0);
+
+  // 4. ServerStatus skips owner-only status fetches for non-owners, hides Graph Editor link, and disables guest write controls.
+  const serverUi = editorFixture('ServerStatus', async (url) => {
+    if (url === '/api/llm-backend/status') {
+      return Response.json({ config: { activeBackend: 'llama-cpp', llamaCpp: { endpoint: '' }, ollama: { endpoint: '' } }, available: { llamaCpp: { configured: true, running: true }, ollama: { installed: false, running: false } } });
+    }
+    return Response.json({ installed: true, running: true, healthy: true });
+  }, {
+    MODEL_ROLE_OPTIONS: [], currentMode: writable('dual'), statusStore: writable(null), statusRefreshTrigger: writable(0),
+    isOwner: writable(false), $isOwner: false, $safeCanWriteMemory: false,
+    DOMException, setTimeout, clearTimeout,
+    buildModelRoleSections: () => [], buildBaseModelChoices: () => [],
+    getRemoteSyncConfig: async () => ({ configured: false }),
+    document: Object.assign(new EventTarget(), { hidden: false }), window: new EventTarget(),
+  });
+  await serverUi.run('fetchServerStatus()');
+  assert.equal(serverUi.requests.some(r => r.url === '/api/big-brother-status'), false, 'non-owner must skip /api/big-brother-status');
+  assert.equal(serverUi.requests.some(r => r.url === '/api/event-bus-status'), false, 'non-owner must skip /api/event-bus-status');
+  assert.equal(Object.keys(serverUi.run('statusErrors')).length, 0);
+
+  const local9b = { id: 'llama-cpp.local', provider: 'llama-cpp', model: 'local-model', adapters: [] };
+  const guestServerScreen = renderedComponent('./ServerStatus.svelte', {
+    '../stores/navigation': { statusStore: writable(null), activeView: writable('chat'), systemSection: writable('settings'), statusRefreshTrigger: writable(0), graphEditorHref: () => '?workspace=graph-editor' },
+    '../stores/security-policy': { currentMode: writable('dual'), isOwner: writable(false), canWriteMemory: writable(false) },
+    '../lib/client/api-config': { apiFetch() { throw new Error('SSR must not fetch'); }, readJsonSafe, getApiBaseUrl: () => '', isHostedUi: () => false, setBackendUrl() {} },
+    '../lib/client/model-role-presentation': componentRequire('../lib/client/model-role-presentation.ts'),
+    '../lib/client/profile-sync': { getRemoteSyncConfig() {}, runProfileSyncAgent() {} },
+    '../lib/client/assistant-speech-preference': { applyAssistantSpeechPreference() {}, speechOutputState: () => 'browser', speechOutputSettings: () => ({}) },
+    '../lib/client/composables/useTTS': { useTTS: () => null },
+  }, {}, {
+    loading: false, hasModelRegistry: true, voicePrefsLoaded: true,
+    servers: [{ name: 'whisper', displayName: 'Whisper STT', endpoint: '/api/whisper-server', status: 'running', healthy: true, installed: true }],
+    modelRoles: { persona: { modelId: local9b.id } }, roleAssignments: { persona: local9b.id },
+    availableModels: [local9b], modelCategories: { local: [local9b], remote: [], bigBrother: [] },
+    profileStorage: { currentPath: '/profiles/guest', defaultPath: '/profiles/guest', usingCustomPath: true, usingFallback: false, storageType: 'internal' },
+    syncConfig: { configured: true, serverUrl: 'https://sync.example' },
+  });
+  const guestServerHtml = render(guestServerScreen).body;
+  assert.doesNotMatch(guestServerHtml, /Inspect workflow roles|workspace=graph-editor/, 'non-owner must not see Graph Editor link');
+  assert.match(guestServerHtml, /<select[^>]*aria-label="Model for [^"]*"[^>]*disabled/, 'guest model-role select must be disabled');
+  assert.match(guestServerHtml, /<button[^>]*disabled[^>]*>\s*Browser\s*<\/button>/, 'guest speech quick-pref must be disabled');
+  assert.match(guestServerHtml, /<button[^>]*disabled[^>]*>\s*↻ Sync Now\s*<\/button>/, 'guest Sync Now must be disabled');
+
+  // 5. MoodAgentSettings gates Graph Editor link on isOwner and handles non-JSON 502 via readJsonSafe.
+  const moodOwner = writable(false);
+  const moodScreen = renderedComponent('./MoodAgentSettings.svelte', {
+    '../lib/client/api-config': { apiFetch() {}, readJsonSafe },
+    '../stores/navigation': { graphEditorHref: () => '?workspace=graph-editor', currentUserStore: writable({ role: 'standard' }) },
+    '../stores/security-policy': { isOwner: moodOwner, policyStore: writable({ role: 'standard' }) },
+  }, {}, { loading: false });
+  assert.doesNotMatch(render(moodScreen).body, /Open Graph Editor|workspace=graph-editor/);
+  moodOwner.set(true);
+  assert.match(render(moodScreen).body, /Open Graph Editor/);
+  const moodUi = editorFixture('MoodAgentSettings', async () => new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+  await moodUi.run('load()');
+  assert.match(moodUi.run('error'), /Failed to load Mood settings \(502\)/);
+
+  // 6. CuriosityCard hides Skip button and blocks handleSkip for guests (!canWriteMemory).
+  const curiosityCanWrite = writable(false);
+  const realCuriosityBase = renderedComponent('./chat/cards/BaseMessageCard.svelte', {
+    '../../../stores/navigation': { personaNameStore: writable('Persona'), userDisplayNameStore: writable('Guest') },
+    '../../../stores/security-policy': { canWriteMemory: curiosityCanWrite },
+    '../message-discriminator': await import('./chat/message-discriminator'),
+  });
+  const realCuriosity = renderedComponent('./chat/cards/CuriosityCard.svelte', {
+    './BaseMessageCard.svelte': { default: realCuriosityBase },
+    '../../../lib/client/api-config': { apiFetch() { throw new Error('SSR must not fetch'); }, readJsonSafe },
+    '../../../stores/security-policy': { canWriteMemory: curiosityCanWrite },
+  });
+  const curiosityMsg = { role: 'curiosity', content: 'What inspires you?', timestamp: 1, meta: { questionId: 'q-guest' } };
+  const guestCuriosityHtml = render(realCuriosity, { props: { message: curiosityMsg, index: 0 } }).body;
+  assert.doesNotMatch(guestCuriosityHtml, /class="skip-btn\b|title="Skip this question"/, 'guest must not see Curiosity Skip button');
+  curiosityCanWrite.set(true);
+  const writerCuriosityHtml = render(realCuriosity, { props: { message: curiosityMsg, index: 0 } }).body;
+  assert.match(writerCuriosityHtml, /class="skip-btn\b/);
+  assert.match(writerCuriosityHtml, /title="Skip this question"/);
+
+  const guestCuriosityUi = editorFixture('chat/cards/CuriosityCard', async () => { throw new Error('guest skip must not fetch'); }, {
+    $canWriteMemory: false,
+  });
+  guestCuriosityUi.run("message = { meta: { questionId: 'q-guest' } }; questionId = 'q-guest'; hasResponded = false;");
+  await guestCuriosityUi.run('handleSkip()');
+  assert.equal(guestCuriosityUi.requests.length, 0);
+});
+
+test('EnvironmentBridgeDiagnostics clamps non-finite/negative telemetry, suppresses invalid suffixes, and surfaces media errors', async () => {
+  const { render } = await import('svelte/server');
+  const deps = { '../lib/client/api-config': { apiUrl: (path: string) => path } };
+  const screen = renderedComponent('./EnvironmentBridgeDiagnostics.svelte', deps);
+  const baseSession = {
+    sessionId: 'session-hardened',
+    updatedAt: '2026-12-01T12:00:00Z',
+    transport: {
+      inboundBytes: -500,
+      outboundBytes: Number.NaN,
+      inboundMessages: -5,
+      outboundMessages: Number.POSITIVE_INFINITY,
+      inboundBytesPerSecond: Number.POSITIVE_INFINITY,
+      outboundBytesPerSecond: -100,
+    },
+    media: {
+      imageFrames: Number.POSITIVE_INFINITY,
+      imageBytes: Number.NaN,
+      audioUtterances: -2,
+      audioBytes: -1024,
+    },
+    microphoneLevel: Number.NaN,
+    pendingAudioUtterances: Number.NaN,
+    latestImage: { id: 'img-1', timestamp: '2026-12-01T12:00:00Z', mimeType: 'image/jpeg', bytes: Number.NaN, available: true },
+    latestAudio: { utteranceId: 'utt-1', timestamp: '2026-12-01T12:00:00Z', bytes: -10, durationMs: Number.NaN, available: true },
+    movementPlan: { actionId: 'plan-1', status: 'running', frameCount: -5, activeFrame: 2, durationMs: Number.NaN, sequence: Number.NaN, updatedAt: '2026-12-01T12:00:00Z' },
+    robotStatus: {
+      state: '',
+      vbat: null,
+      rssi: -58,
+      heap: Number.NaN,
+      uptime: { bad: true },
+      sd: undefined,
+      wake_ready: true,
+      cam_drops: Number.POSITIVE_INFINITY,
+      mic_drops: '',
+    },
+    recentEvents: [
+      { timestamp: '2026-12-01T12:00:00Z', kind: 'frame', bytes: -50 },
+      { timestamp: '2026-12-01T12:00:00Z', kind: 'audio', bytes: Number.NaN },
+    ],
+  };
+
+  const hostileHtml = render(screen, { props: { diagnostics: { updatedAt: baseSession.updatedAt, sessions: [baseSession] } } }).body;
+  assert.doesNotMatch(hostileHtml, /NaN|Infinity|-500 B|-100 B|-50 B|— V|— B|— s|\[object Object\]/);
+  assert.match(hostileHtml, /aria-valuenow="0"/);
+  assert.match(hostileHtml, /style="width:0%"/);
+  assert.doesNotMatch(hostileHtml, /role="progressbar"/, 'negative frameCount must not render a progressbar');
+  assert.match(hostileHtml, /-58 dBm/, 'valid negative Wi-Fi RSSI must be preserved');
+  assert.match(hostileHtml, /duration —/);
+  assert.match(hostileHtml, /seq —/);
+
+  // Microphone overflow (> 1) and negative (< 0) clamp to [0, 100]%
+  const highMicHtml = render(screen, {
+    props: {
+      diagnostics: {
+        updatedAt: baseSession.updatedAt,
+        sessions: [{
+          ...baseSession,
+          microphoneLevel: 2.5,
+          latestAudio: { ...baseSession.latestAudio, durationMs: -1500 },
+          movementPlan: { actionId: 'plan-2', status: 'running', frameCount: 10, activeFrame: 25, durationMs: -2500, sequence: 3, updatedAt: baseSession.updatedAt },
+        }],
+      },
+    },
+  }).body;
+  assert.match(highMicHtml, /aria-label="Robot microphone level"[^>]*aria-valuenow="100"/);
+  assert.match(highMicHtml, /style="width:100%"/);
+  assert.doesNotMatch(highMicHtml, /250%|-1\.5 s|-2\.5 s/);
+  assert.match(highMicHtml, /0\.0 s/);
+  assert.match(highMicHtml, /aria-label="Generated movement frame progress"[^>]*aria-valuemax="10"[^>]*aria-valuenow="10"/);
+
+  const negActiveHtml = render(screen, {
+    props: {
+      diagnostics: {
+        updatedAt: baseSession.updatedAt,
+        sessions: [{
+          ...baseSession,
+          microphoneLevel: -0.4,
+          movementPlan: { actionId: 'plan-3', status: 'running', frameCount: 10, activeFrame: -3, durationMs: 3200, updatedAt: baseSession.updatedAt },
+        }],
+      },
+    },
+  }).body;
+  assert.match(negActiveHtml, /aria-label="Robot microphone level"[^>]*aria-valuenow="0"/);
+  assert.match(negActiveHtml, /aria-label="Generated movement frame progress"[^>]*aria-valuemax="10"[^>]*aria-valuenow="0"/);
+  assert.match(negActiveHtml, /3\.2 s/);
+
+  // Media error fallback states render cleanly and template wires on:error / on:load / on:loadedmetadata
+  const errorScreen = renderedComponent('./EnvironmentBridgeDiagnostics.svelte', deps, {}, { imageError: true, audioError: true });
+  const errorHtml = render(errorScreen, { props: { diagnostics: { updatedAt: baseSession.updatedAt, sessions: [baseSession] } } }).body;
+  assert.match(errorHtml, /Latest diagnostic frame could not be loaded/);
+  assert.match(errorHtml, /Retry frame/);
+  assert.doesNotMatch(errorHtml, /<img\b/, 'failed diagnostic frame must render fallback instead of broken img');
+  assert.match(errorHtml, /Latest diagnostic audio could not be loaded/);
+
+  const diagSource = read('./EnvironmentBridgeDiagnostics.svelte');
+  assert.match(diagSource, /on:error=\{\(\) => \{ imageError = true; \}\}/);
+  assert.match(diagSource, /on:load=\{\(\) => \{ imageError = false; \}\}/);
+  assert.match(diagSource, /on:error=\{\(\) => \{ audioError = true; \}\}/);
+  assert.match(diagSource, /on:loadedmetadata=\{\(\) => \{ audioError = false; \}\}/);
+  assert.doesNotMatch(diagSource, /setInterval|\{@html|innerHTML/);
+});
+
+test('BodyConnectionSelector sanitizes sshGatewayPort, guards busy submit, resets on bridge loss, and keys connections', async () => {
+  const { render } = await import('svelte/server');
+  const submitted: Array<{ agent: string; settings: Record<string, string | number | boolean> }> = [];
+  const componentSource = read('./BodyConnectionSelector.svelte');
+  const script = componentSource.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
+  const ast = ts.createSourceFile('BodyConnectionSelector.ts', script, ts.ScriptTarget.Latest, true);
+  const nonReactive = ast.statements.filter(node => !ts.isImportDeclaration(node) && !ts.isLabeledStatement(node));
+  const reactive = ast.statements.filter(ts.isLabeledStatement);
+  const context = vm.createContext({
+    Number, String, Math, Boolean,
+    __onConnect: async (agent: string, settings: Record<string, string | number | boolean>) => {
+      submitted.push({ agent, settings });
+    },
+  });
+  vm.runInContext(transpile(nonReactive.map(node => node.getText(ast).replace(/^export\s+/, '')).join('\n')), context);
+  const run = (expr: string) => vm.runInContext(expr, context);
+  run('onConnect = __onConnect');
+  const syncReactive = () => vm.runInContext(transpile(reactive.map(node => node.getText(ast)).join('\n')), context);
+
+  // Hydrate with empty/invalid sshGatewayPort while route is local (SSH input unmounted) -> falls back to 8790
+  for (const invalidPort of ['', '   ', 0, -5, Number.NaN, 'invalid', Number.POSITIVE_INFINITY, null, undefined]) {
+    context.__invalidPort = invalidPort;
+    run(`initialized = false; agents = [{
+      id: 'environment-bridge',
+      variables: [
+        { key: 'transport', value: 'local' },
+        { key: 'adapterUrl', value: 'ws://127.0.0.1:8790/environment' },
+        { key: 'sshGatewayPort', value: __invalidPort },
+      ],
+    }]`);
+    syncReactive();
+    assert.equal(run('sshGatewayPort'), 8790, `invalid port ${String(invalidPort)} must hydrate to 8790`);
+    await run('connect()');
+    assert.equal(submitted.at(-1)?.settings.sshGatewayPort, 8790, `invalid port ${String(invalidPort)} must submit 8790`);
+  }
+
+  // Clamping high / fractional ports and direct empty submit coercion
+  run('sshGatewayPort = 70000');
+  await run('connect()');
+  assert.equal(submitted.at(-1)?.settings.sshGatewayPort, 65535);
+
+  run('sshGatewayPort = 9001.9');
+  await run('connect()');
+  assert.equal(submitted.at(-1)?.settings.sshGatewayPort, 9001);
+
+  run("sshGatewayPort = ''");
+  await run('connect()');
+  assert.equal(submitted.at(-1)?.settings.sshGatewayPort, 8790);
+
+  // Busy guard prevents duplicate submissions
+  const countBeforeBusy = submitted.length;
+  run('busy = true');
+  await run('connect()');
+  assert.equal(submitted.length, countBeforeBusy, 'busy=true must block connect()');
+  run('busy = false');
+
+  // Removing environment-bridge resets initialized=false so reconnection re-hydrates fresh values
+  run("localUrl = 'ws://stale-edit/environment'; agents = []");
+  syncReactive();
+  assert.equal(run('initialized'), false, 'losing environment-bridge must reset initialized');
+  const freshAgents = [{
+    id: 'environment-bridge',
+    variables: [
+      { key: 'adapterUrl', value: 'ws://fresh-host:8790/environment' },
+      { key: 'sshGatewayPort', value: 9123 },
+    ],
+  }];
+  context.__freshAgents = freshAgents;
+  run('agents = __freshAgents');
+  syncReactive();
+  assert.equal(run('initialized'), true);
+  assert.equal(run('localUrl'), 'ws://fresh-host:8790/environment');
+  assert.equal(run('sshGatewayPort'), 9123);
+
+  // Verify keyed {#each} and safe SSR rendering when optional connections is omitted
+  assert.match(componentSource, /\{#each connections \?\? \[\] as connection \(connection\.endpoint\)\}/);
+  assert.doesNotMatch(componentSource, /setInterval|\{@html|innerHTML/);
+  const rendered = renderedComponent('./BodyConnectionSelector.svelte', {});
+  const html = render(rendered, { props: { agents: freshAgents, connections: undefined } }).body;
+  assert.match(html, /Body connection/);
+});
+
+test('AgentMonitor clamps formatUptime, guards connectBody against concurrent agent ops, and clears saved fieldDrafts', async () => {
+  let failKey = '';
+  const ui = editorFixture('AgentMonitor', async (url, options) => {
+    const body = options?.body ? JSON.parse(String(options.body)) : {};
+    if (url === '/api/monitor/agent-variable' && failKey && body.key === failKey) {
+      return Response.json({ error: 'Fixture save failed' }, { status: 500 });
+    }
+    return Response.json({ success: true, taskId: 'fixture-task' });
+  });
+
+  // formatUptime handles non-finite, zero, and negative seconds cleanly
+  for (const invalid of ['undefined', '0', '-120', 'Number.NaN', 'Number.POSITIVE_INFINITY', 'Number.NEGATIVE_INFINITY']) {
+    assert.equal(ui.run(`formatUptime(${invalid})`), '0m', `formatUptime(${invalid}) must return 0m`);
+  }
+  assert.equal(ui.run('formatUptime(59)'), '0m');
+  assert.equal(ui.run('formatUptime(60)'), '1m');
+  assert.equal(ui.run('formatUptime(3665)'), '1h 1m');
+
+  // connectBody refuses to run while startingAgent or controllingAgent is active
+  ui.run("startingAgent = 'environment-bridge'");
+  await ui.run("connectBody('environment-bridge', { adapterUrl: 'ws://blocked' })");
+  assert.equal(ui.requests.length, 0, 'startingAgent must guard connectBody');
+  ui.run("startingAgent = ''; controllingAgent = 'environment-bridge'");
+  await ui.run("connectBody('environment-bridge', { adapterUrl: 'ws://blocked' })");
+  assert.equal(ui.requests.length, 0, 'controllingAgent must guard connectBody');
+  ui.run("controllingAgent = ''");
+
+  // connectBody clears matching fieldDrafts keys after persisting and preserves unrelated drafts
+  ui.run("fieldDrafts = { 'environment-bridge.adapterUrl': 'ws://stale', 'environment-bridge.transport': 'ssh', 'curator.interval': 45 }");
+  await ui.run("connectBody('environment-bridge', { adapterUrl: 'ws://saved', transport: 'local' })");
+  assert.deepEqual({ ...ui.run('fieldDrafts') }, { 'curator.interval': 45 });
+
+  // Partial failure clears only the keys that actually persisted
+  ui.run("fieldDrafts = { 'environment-bridge.adapterUrl': 'ws://stale-1', 'environment-bridge.transport': 'ssh' }");
+  failKey = 'transport';
+  await ui.run("connectBody('environment-bridge', { adapterUrl: 'ws://persisted', transport: 'cloudflare' })");
+  assert.deepEqual({ ...ui.run('fieldDrafts') }, { 'environment-bridge.transport': 'ssh' });
+  assert.doesNotMatch(read('./AgentMonitor.svelte'), /setInterval|\{@html|innerHTML/);
+});
+
+test('CameraObservationViewer caps depth grid at 64x64, clamps boxes/groundContact to [0,1], rejects empty IDs, and falls back on error', async () => {
+  const { render } = await import('svelte/server');
+  const source = read('./chat/cards/CameraObservationViewer.svelte');
+  const renderCameraWithState = (initialState: Record<string, unknown> = {}) => {
+    let component = source;
+    if (Object.keys(initialState).length > 0) {
+      const match = component.match(/<script lang="ts">([\s\S]*?)<\/script>/)!;
+      const offset = match.index! + match[0].indexOf('>') + 1;
+      const script = ts.createSourceFile('CameraObservationViewer.ts', match[1], ts.ScriptTarget.Latest, true);
+      const remaining = new Set(Object.keys(initialState));
+      const edits: { start: number; end: number; value: string }[] = [];
+      for (const statement of script.statements.filter(ts.isVariableStatement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          const name = declaration.name.getText(script);
+          if (!remaining.has(name) || !declaration.initializer) continue;
+          edits.push({
+            start: offset + declaration.initializer.getStart(script),
+            end: offset + declaration.initializer.end,
+            value: `__renderState[${JSON.stringify(name)}]`,
+          });
+          remaining.delete(name);
+        }
+      }
+      assert.equal(remaining.size, 0, `Unknown camera render fields: ${[...remaining].join(', ')}`);
+      for (const edit of edits.sort((a, b) => b.start - a.start)) {
+        component = component.slice(0, edit.start) + edit.value + component.slice(edit.end);
+      }
+    }
+    const compiled = compile(component, { filename: './chat/cards/CameraObservationViewer.svelte', generate: 'server' }).js.code;
+    const transpiled = ts.transpileModule(compiled, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    }).outputText;
+    const deps: Record<string, unknown> = { '../../../lib/client/api-config': { apiUrl: (url: string) => url } };
+    const ctx = vm.createContext({
+      __renderState: initialState,
+      exports: {},
+      require: (id: string) => (Object.hasOwn(deps, id) ? deps[id] : componentRequire(id)),
+    });
+    vm.runInContext(transpiled, ctx);
+    return ctx.exports.default;
+  };
+
+  // 1. Empty / whitespace executionId or frameId does not render malformed <img>
+  const baseViewer = renderCameraWithState();
+  const emptyIdHtml = render(baseViewer, {
+    props: {
+      observations: [
+        { executionId: '', frameId: 'f1', timestamp: '2026-12-01T00:00:00Z' },
+        { executionId: 'exec-1', frameId: '   ', timestamp: '2026-12-01T00:00:00Z' },
+      ],
+    },
+  }).body;
+  assert.doesNotMatch(emptyIdHtml, /<img\b|\/api\/executions\/\//);
+  assert.match(emptyIdHtml, /Missing frame reference/);
+
+  // 2. Depth grid > 64 rows or > 64 columns is refused while groundContact and boxes clamp to [0, 1]
+  const hugeValues = Array(65 * 4).fill(1.5);
+  const hugeValid = Array(65 * 4).fill(true);
+  const modalViewer = renderCameraWithState({ activeModalIndex: 0, showDepth: true, showDetections: true });
+  const hugeRowsHtml = render(modalViewer, {
+    props: {
+      observations: [{
+        executionId: 'exec-1',
+        frameId: 'frame-1',
+        timestamp: '2026-12-01T00:00:00Z',
+        detections: [{ label: 'person', score: 0.9, box: { x: -0.25, y: 0.85, width: 1.5, height: 0.5 } }],
+        depth: { rows: 65, columns: 4, values: hugeValues, valid: hugeValid, groundContact: { x: -0.5, y: 1.7 }, rangeMetres: 1.2 },
+      }],
+    },
+  }).body;
+  assert.doesNotMatch(hugeRowsHtml, /1\.5m/, 'depth grid with rows > 64 must not render grid cells');
+  assert.match(hugeRowsHtml, /cx="0"\s+cy="100"/, 'groundContact coordinates must clamp to [0, 1]');
+  assert.match(hugeRowsHtml, /left:0%;top:85%;width:100%;height:15%/, 'detection boxes must clamp to [0, 1]');
+  assert.match(hugeRowsHtml, /x="0"\s+y="85"\s+width="100"\s+height="15"/, 'thumbnail SVG detection box must clamp to [0, 1]');
+
+  const hugeColsHtml = render(modalViewer, {
+    props: {
+      observations: [{
+        executionId: 'exec-1',
+        frameId: 'frame-2',
+        timestamp: '2026-12-01T00:00:00Z',
+        depth: { rows: 4, columns: 65, values: hugeValues, valid: hugeValid },
+      }],
+    },
+  }).body;
+  assert.doesNotMatch(hugeColsHtml, /1\.5m/, 'depth grid with columns > 64 must not render grid cells');
+
+  // Valid bounded depth grid (2x2) still renders depth cells
+  const validGridHtml = render(modalViewer, {
+    props: {
+      observations: [{
+        executionId: 'exec-1',
+        frameId: 'frame-3',
+        timestamp: '2026-12-01T00:00:00Z',
+        depth: { rows: 2, columns: 2, values: [1.1, 1.2, 1.3, 1.4], valid: [true, true, true, true] },
+      }],
+    },
+  }).body;
+  assert.match(validGridHtml, /1\.1m/);
+
+  // 3. on:error fallback state replaces broken <img> in both thumbnail strip and modal
+  const failedViewer = renderCameraWithState({
+    activeModalIndex: 0,
+    failedFrames: { 'exec-1:frame-404': true },
+  });
+  const failedHtml = render(failedViewer, {
+    props: {
+      observations: [{
+        executionId: 'exec-1',
+        frameId: 'frame-404',
+        timestamp: '2026-12-01T00:00:00Z',
+      }],
+    },
+  }).body;
+  assert.doesNotMatch(failedHtml, /<img\b/, 'failed camera frame must render fallback instead of broken img');
+  assert.match(failedHtml, /Frame unavailable/);
+  assert.match(failedHtml, /Camera frame is unavailable \(retired or profile locked\)\./);
+  assert.match(source, /on:error=\{\(\) => markFrameFailed\(item\)\}/);
+  assert.match(source, /on:error=\{\(\) => markFrameFailed\(activeItem\)\}/);
+  assert.doesNotMatch(source, /setInterval|\{@html|innerHTML/);
 });

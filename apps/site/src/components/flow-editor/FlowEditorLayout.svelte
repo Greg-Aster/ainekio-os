@@ -6,6 +6,7 @@
   const componentLifetime = new AbortController();
   onDestroy(() => {
     componentLifetime.abort();
+    savedGraphsRead?.abort();
     graphRead?.abort();
     endExecutionObservation();
     if (saveDialogTimer !== null) clearTimeout(saveDialogTimer);
@@ -16,7 +17,8 @@
   import GraphInspector from './GraphInspector.svelte';
   import EdgeInspector from './EdgeInspector.svelte';
   import ExecutionPanel from './ExecutionPanel.svelte';
-  import { apiFetch } from '../../lib/client/api-config';
+  import { apiFetch, readJsonSafe } from '../../lib/client/api-config';
+  import { isOwner } from '../../stores/security-policy';
   import type { SvelteFlowGraph } from '../../lib/client/flow-editor/template-converter';
   import type { Edge } from '@xyflow/svelte';
   import {
@@ -37,6 +39,7 @@
     type GraphRunStatus,
   } from '../../lib/client/flow-editor/execution-observability';
   import {
+    cognitiveModeGraphName,
     normalizeGraphFileName,
     overwritesDifferentGraph,
     saveDialogFileName,
@@ -64,6 +67,7 @@
   let executionError = $state('');
   let showSaveDialog = $state(false);
   let saveFileName = $state(''); // Filename to save as
+  let isSaving = $state(false);
   let saveError = $state('');
   let saveSuccess = $state(false);
   let saveCreatedBackup = $state(false);
@@ -75,6 +79,11 @@
   let backupGraphs = $state<GraphSummary[]>([]);
   let graphsLoading = $state(false);
   let graphListError = $state('');
+  let savedGraphsRead: AbortController | null = null;
+  let savedGraphsRequestToken = 0;
+  let savedGraphsLoadedForOwner = false;
+  let hasAttemptedInitialLoad = false;
+  let userTouchedDocument = false;
   let graphLoadError = $state('');
   let graphLoading = $state(false);
   let graphRead: AbortController | null = null;
@@ -99,11 +108,49 @@
   $effect(() => {
     const editor = flowEditorRef;
     const mode = cognitiveMode;
-    if (!editor) return;
+    const owner = $isOwner;
+    if (!owner || !editor) return;
     untrack(() => {
-      if (mode) void loadGraph(`${mode}-mode`);
-      else if (!currentGraph) handleGraphChange(editor.getCurrentGraph());
+      if (
+        hasAttemptedInitialLoad
+        || userTouchedDocument
+        || isDirty
+        || (currentGraph?.nodes.length ?? 0) > 0
+      ) {
+        return;
+      }
+      const targetGraph = cognitiveModeGraphName(mode);
+      if (targetGraph) {
+        hasAttemptedInitialLoad = true;
+        void loadGraph(targetGraph);
+      } else if (!currentGraph) {
+        handleGraphChange(editor.getCurrentGraph());
+      }
     });
+  });
+
+  $effect(() => {
+    if ($isOwner) {
+      untrack(() => {
+        if (!savedGraphsLoadedForOwner) {
+          savedGraphsLoadedForOwner = true;
+          void refreshSavedGraphs();
+        }
+      });
+    } else {
+      untrack(() => {
+        savedGraphsLoadedForOwner = false;
+        savedGraphsRead?.abort();
+        savedGraphsRead = null;
+        graphsLoading = false;
+        graphRead?.abort();
+        graphRead = null;
+        graphLoading = false;
+        endExecutionObservation();
+        closeSaveDialog();
+        showLoadMenu = false;
+      });
+    }
   });
 
   function graphSignature(graph: SvelteFlowGraph): string {
@@ -121,41 +168,61 @@
 
   // Load saved graphs list (including backups)
   async function refreshSavedGraphs() {
-    if (componentLifetime.signal.aborted) return;
+    if (componentLifetime.signal.aborted || !$isOwner) {
+      savedGraphsRead?.abort();
+      savedGraphsRead = null;
+      graphsLoading = false;
+      return;
+    }
+    savedGraphsRead?.abort();
+    const request = new AbortController();
+    savedGraphsRead = request;
+    const requestToken = ++savedGraphsRequestToken;
     graphsLoading = true;
     graphListError = '';
     try {
-      const res = await apiFetch('/api/cognitive-graphs?includeBackups=true', { signal: componentLifetime.signal });
-      const data = await res.json();
-      if (componentLifetime.signal.aborted) return;
-      if (!res.ok) throw new Error(data.error || 'Failed to load saved workflows');
+      const res = await apiFetch('/api/cognitive-graphs?includeBackups=true', { signal: request.signal });
+      const data = await readJsonSafe<{ error?: string; graphs?: GraphSummary[]; backups?: GraphSummary[] }>(res);
+      if (request.signal.aborted || componentLifetime.signal.aborted || requestToken !== savedGraphsRequestToken) return;
+      if (!res.ok) throw new Error(data?.error || `Failed to load saved workflows (${res.status})`);
+      if (!data) throw new Error('Invalid response when loading saved workflows');
       // Show all graphs (builtin + custom), exclude the main modes already hardcoded
       const excludeHardcoded = ['dual-mode', 'environment-mode'];
-      const availableGraphs: GraphSummary[] = data.graphs || [];
+      const availableGraphs: GraphSummary[] = Array.isArray(data.graphs) ? data.graphs : [];
       knownGraphFileNames = availableGraphs.map(graph => graph.name);
       savedGraphs = availableGraphs.filter(graph => !excludeHardcoded.includes(graph.name));
-      backupGraphs = data.backups || [];
+      backupGraphs = Array.isArray(data.backups) ? data.backups : [];
     } catch (e) {
-      if (!componentLifetime.signal.aborted) graphListError = (e as Error).message;
+      if (!request.signal.aborted && !componentLifetime.signal.aborted && requestToken === savedGraphsRequestToken) {
+        graphListError = (e as Error).message;
+      }
     } finally {
-      graphsLoading = false;
+      if (requestToken === savedGraphsRequestToken) {
+        if (savedGraphsRead === request) savedGraphsRead = null;
+        graphsLoading = false;
+      }
     }
   }
 
   onMount(() => {
-    void refreshSavedGraphs();
+    if ($isOwner && !savedGraphsLoadedForOwner) {
+      savedGraphsLoadedForOwner = true;
+      void refreshSavedGraphs();
+    }
 
     // Keyboard shortcuts
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
 
       if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+        if (!$isOwner) return;
         e.preventDefault();
-        openSaveDialog();
+        if (!isSaving) openSaveDialog();
       }
       if ((e.ctrlKey || e.metaKey) && e.key === 'e') {
+        if (!$isOwner) return;
         e.preventDefault();
-        executeGraph();
+        void executeGraph();
       }
     };
 
@@ -174,7 +241,10 @@
   });
 
   function newGraph() {
+    if (!$isOwner) return;
     if (!mayDiscardChanges()) return;
+    hasAttemptedInitialLoad = true;
+    userTouchedDocument = true;
     graphRead?.abort();
     graphRead = null;
     graphLoadTarget = null;
@@ -199,6 +269,7 @@
   }
 
   function openSaveDialog() {
+    if (!$isOwner || isSaving) return;
     closeSaveDialog();
     saveRequest = null;
     saveFileName = saveDialogFileName(graphFileName, graphName);
@@ -215,7 +286,7 @@
   }
 
   async function saveGraph() {
-    if (!flowEditorRef || !saveFileName.trim()) return;
+    if (!$isOwner || !flowEditorRef || !saveFileName.trim() || isSaving) return;
 
     saveError = '';
     saveSuccess = false;
@@ -237,6 +308,7 @@
 
     const request = { graphIdentity: flowEditorRef.getGraphIdentity() };
     saveRequest = request;
+    isSaving = true;
     try {
       const authoringGraph = flowEditorRef.getCurrentGraph();
       const blockingIssues = validateAuthoringGraph(authoringGraph).filter(issue => issue.level === 'error');
@@ -254,25 +326,23 @@
         body: JSON.stringify({ name: validFileName, graph }),
       });
 
+      const result = await readJsonSafe<{ error?: string; backupCreated?: string | boolean }>(res);
       if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to save');
+        throw new Error(result?.error || `Failed to save (${res.status})`);
       }
-
-      const result = await res.json();
       if (componentLifetime.signal.aborted || saveRequest !== request || flowEditorRef?.getGraphIdentity() !== request.graphIdentity) {
         await refreshSavedGraphs();
         return;
       }
       graphFileName = validFileName;
       saveSuccess = true;
-      saveCreatedBackup = Boolean(result.backupCreated);
+      saveCreatedBackup = Boolean(result?.backupCreated);
       currentGraph = flowEditorRef.getCurrentGraph();
       cleanGraphSignature = JSON.stringify(graph);
       isDirty = graphSignature(currentGraph) !== cleanGraphSignature;
 
       // Show backup info if one was created
-      if (result.backupCreated) {
+      if (result?.backupCreated) {
         console.log(`[FlowEditorLayout] Backup created: ${result.backupCreated}`);
       }
 
@@ -288,11 +358,16 @@
       }
     } catch (e) {
       if (saveRequest === request) saveError = (e as Error).message;
+    } finally {
+      isSaving = false;
     }
   }
 
   async function loadGraph(name: string, scope?: GraphScope, saveTargetName?: string) {
+    if (!$isOwner) return;
     if (!mayDiscardChanges()) return;
+    hasAttemptedInitialLoad = true;
+    userTouchedDocument = true;
     graphRead?.abort();
     const request = new AbortController();
     graphRead = request;
@@ -304,18 +379,19 @@
         ? `/api/cognitive-graph?name=${encodeURIComponent(name)}&scope=${scope}`
         : `/api/cognitive-graph?name=${encodeURIComponent(name)}`;
       const res = await apiFetch(url, { signal: request.signal });
-      const data = await res.json();
+      const data = await readJsonSafe<{ error?: string; graph?: unknown; name?: string; scope?: GraphScope }>(res);
       if (request.signal.aborted) return;
-      if (!res.ok) throw new Error(data.error || 'Failed to load workflow');
-      if (!data.graph) throw new Error('The response did not contain a graph to load.');
+      if (!res.ok) throw new Error(data?.error || `Failed to load workflow (${res.status})`);
+      if (!data?.graph) throw new Error('The response did not contain a graph to load.');
       await loadSchemas();
       if (request.signal.aborted || !flowEditorRef) return;
       saveRequest = null;
       closeSaveDialog();
       endExecutionObservation();
       const sfGraph = enrichGraphWithSchemas(data.graph);
-      flowEditorRef.loadGraph(sfGraph);
-      graphName = sfGraph.name || name;
+      const resolvedGraphName = sfGraph.name || name || 'Untitled Graph';
+      flowEditorRef.loadGraph({ ...sfGraph, name: resolvedGraphName });
+      graphName = resolvedGraphName;
       const resolvedName = typeof data.name === 'string' ? data.name : name;
       const resolvedScope: GraphScope = data.scope || scope || 'custom';
       graphFileName = resolvedScope === 'backup' ? (saveTargetName || '') : resolvedName;
@@ -342,6 +418,7 @@
   }
 
   function retryGraphLoad() {
+    if (!$isOwner) return;
     if (graphLoadTarget) void loadGraph(graphLoadTarget.name, graphLoadTarget.scope, graphLoadTarget.saveTargetName);
   }
 
@@ -354,7 +431,7 @@
   }
 
   async function executeGraph() {
-    if (!flowEditorRef || isExecuting) return;
+    if (!$isOwner || !flowEditorRef || isExecuting) return;
 
     const graph = flowEditorRef.getCurrentGraph();
     const blockingIssues = validateAuthoringGraph(graph).filter(issue => issue.level === 'error');
@@ -397,9 +474,9 @@
 
       if (!res.ok) {
         executionOutcome = 'failed';
-        const data = await res.json();
+        const data = await readJsonSafe<{ error?: string }>(res);
         if (request.signal.aborted) return;
-        throw new Error(data.error || 'Execution failed');
+        throw new Error(data?.error || `Execution failed (${res.status})`);
       }
 
       let finalResponse = '';
@@ -517,20 +594,21 @@
     if (selectedEdge) {
       selectedEdge = graph.edges.find((edge) => edge.id === selectedEdge?.id) || null;
     }
-    // Update graph name when template loads or graph changes
-    if (graph.name && graph.name !== 'Untitled Graph') {
-      graphName = graph.name;
-    }
+    graphName = graph.name || 'Untitled Graph';
     if (change === 'initial-view' && cleanGraphSignature) {
       const baseline = JSON.parse(cleanGraphSignature);
       cleanGraphSignature = JSON.stringify({ ...baseline, viewport: graph.viewport });
     }
     if (!cleanGraphSignature) markGraphClean(graph);
-    else isDirty = graphSignature(graph) !== cleanGraphSignature;
+    else {
+      isDirty = graphSignature(graph) !== cleanGraphSignature;
+      if (isDirty) userTouchedDocument = true;
+    }
   }
 
   function handleNodeSelected(nodeType: string) {
-    if (!flowEditorRef) return;
+    if (!$isOwner || !flowEditorRef) return;
+    userTouchedDocument = true;
 
     // Find schema for this node
     const schema = getCachedSchema(nodeType);
@@ -561,13 +639,15 @@
   }
 
   function handleUpdateNodeData(nodeId: string, data: Record<string, any>) {
-    if (flowEditorRef) {
-      flowEditorRef.updateNodeData(nodeId, data);
-    }
+    if (!$isOwner || !flowEditorRef) return;
+    userTouchedDocument = true;
+    flowEditorRef.updateNodeData(nodeId, data);
   }
 
   function handleUpdateNodeProperty(nodeId: string, propertyKey: string, value: unknown) {
-    flowEditorRef?.updateNodeProperty(nodeId, propertyKey, value);
+    if (!$isOwner || !flowEditorRef) return;
+    userTouchedDocument = true;
+    flowEditorRef.updateNodeProperty(nodeId, propertyKey, value);
   }
 
   function handleSelectNode(nodeId: string) {
@@ -580,11 +660,15 @@
   }
 
   function handleUpdateEdgeData(edgeId: string, patch: Record<string, unknown>) {
-    flowEditorRef?.updateEdgeData(edgeId, patch);
+    if (!$isOwner || !flowEditorRef) return;
+    userTouchedDocument = true;
+    flowEditorRef.updateEdgeData(edgeId, patch);
   }
 
   function handleUpdateGraph(patch: { name?: string; description?: string; maxLoopIterations?: number; eventInputNodeId?: string }) {
-    flowEditorRef?.updateGraphMetadata(patch);
+    if (!$isOwner || !flowEditorRef) return;
+    userTouchedDocument = true;
+    flowEditorRef.updateGraphMetadata(patch);
   }
 
   function showGraphInspector() {
@@ -611,6 +695,7 @@
       </div>
     </div>
 
+    {#if $isOwner}
     <div class="flex items-center gap-3">
       <button
         class="flex items-center gap-2 px-4 py-2 bg-neutral-800 border border-neutral-600 text-neutral-300 rounded-md cursor-pointer transition-all text-sm hover:bg-neutral-700 hover:border-neutral-500 hover:text-white"
@@ -716,13 +801,14 @@
       </button>
 
       <button
-        class="flex items-center gap-2 px-4 py-2 bg-blue-500 border border-blue-500 text-white rounded-md cursor-pointer transition-all text-sm hover:bg-blue-600"
+        class="flex items-center gap-2 px-4 py-2 bg-blue-500 border border-blue-500 text-white rounded-md cursor-pointer transition-all text-sm hover:bg-blue-600 disabled:opacity-60 disabled:cursor-not-allowed"
+        disabled={isSaving}
         onclick={openSaveDialog}
       >
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" />
         </svg>
-        Save
+        {isSaving ? 'Saving...' : 'Save'}
       </button>
 
       <button
@@ -736,8 +822,19 @@
         Props
       </button>
     </div>
+    {/if}
   </header>
 
+  {#if !$isOwner}
+    <div class="flex flex-1 items-center justify-center p-8 text-center" role="status">
+      <div class="max-w-md rounded-lg border border-neutral-700 bg-[#1a1a1a] p-6">
+        <h2 class="m-0 text-base font-semibold text-white">Owner Access Required</h2>
+        <p class="mb-0 mt-2 text-sm text-neutral-400">
+          Owner access is required to load, edit, save, or execute cognitive workflow graphs.
+        </p>
+      </div>
+    </div>
+  {:else}
   <!-- Error Banner -->
   {#if executionError}
     <div class="flex items-center justify-between px-6 py-3 bg-red-900 border-b border-red-800 text-red-200">
@@ -881,12 +978,13 @@
         {/if}
         <div class="flex gap-3 justify-end">
           <button class="px-5 py-2.5 rounded-md cursor-pointer text-sm border-none bg-neutral-700 text-neutral-300 hover:bg-neutral-600" onclick={closeSaveDialog}>Cancel</button>
-          <button class="px-5 py-2.5 rounded-md cursor-pointer text-sm border-none bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed" onclick={saveGraph} disabled={saveSuccess}>
-            {saveSuccess ? 'Saved!' : 'Save'}
+          <button class="px-5 py-2.5 rounded-md cursor-pointer text-sm border-none bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed" onclick={saveGraph} disabled={isSaving || saveSuccess}>
+            {isSaving ? 'Saving...' : saveSuccess ? 'Saved!' : 'Save'}
           </button>
         </div>
       </div>
     </div>
+  {/if}
   {/if}
 </div>
 

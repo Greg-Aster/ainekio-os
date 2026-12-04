@@ -30,14 +30,37 @@ const DEFAULT_USER_PROMPT_TEMPLATE = `Continue from this thought or memory conte
 
 Autonomy task context, when supplied: {{taskBrief}}`;
 
+function formatRelatedMemory(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed || null;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const content = typeof record.text === 'string'
+    ? record.text.trim()
+    : typeof record.content === 'string'
+      ? record.content.trim()
+      : '';
+  if (!content) return null;
+  return JSON.stringify({
+    ...(typeof record.id === 'string' ? { id: record.id } : {}),
+    ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}),
+    ...(typeof record.memoryType === 'string' ? { type: record.memoryType } : {}),
+    ...(typeof record.role === 'string' ? { role: record.role } : {}),
+    ...(typeof record.source === 'string' ? { source: record.source } : {}),
+    content,
+  });
+}
+
 const execute: NodeExecutor = async (inputs, context, properties) => {
   const input0 = inputs.context || {};
   const username = context.username || context.userId;
 
   const relatedMemories = Array.isArray(input0?.relatedMemories)
     ? input0.relatedMemories
-      .filter((value: unknown): value is string => typeof value === 'string' && Boolean(value.trim()))
-      .map((value: string) => value.trim())
+      .map(formatRelatedMemory)
+      .filter((value: string | null): value is string => Boolean(value))
     : [];
   const directSeed = typeof inputs.seedMemory === 'string' ? inputs.seedMemory.trim() : '';
   const loopSeed = typeof input0?.seedMemory === 'string' ? input0.seedMemory.trim() : '';
@@ -78,6 +101,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     { role: 'user' as const, content: userPrompt },
   ];
 
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
   const response = await callLLM({
     role,
     messages,
@@ -89,6 +113,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       temperature,
       repeatPenalty,
     },
+    signal,
     onProgress: context.emitProgress,
   });
 
@@ -157,7 +182,6 @@ export const ThoughtGeneratorNode: NodeDefinition = defineNode({
     maxTokens: 512,
     repeatPenalty: 1.2,
     role: 'persona',
-    timeout: 300000,
     systemPromptTemplate: DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     userPromptTemplate: DEFAULT_USER_PROMPT_TEMPLATE,
   },
@@ -189,16 +213,6 @@ export const ThoughtGeneratorNode: NodeDefinition = defineNode({
       default: 'persona',
       label: 'LLM Role',
       options: [...MODEL_ROLE_OPTIONS],
-    },
-    timeout: {
-      type: 'number',
-      default: 300000,
-      label: 'Execution Timeout (ms)',
-      description: 'Maximum time allowed for this model node.',
-      min: 1000,
-      max: 900000,
-      step: 1000,
-      advanced: true,
     },
     systemPromptTemplate: {
       type: 'text_multiline',

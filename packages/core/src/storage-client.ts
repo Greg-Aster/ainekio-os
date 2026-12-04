@@ -73,6 +73,8 @@ export interface StorageResponse {
 export interface WriteRequest extends StorageRequest {
   data: Buffer | string
   encoding?: BufferEncoding
+  /** Optional POSIX file mode (e.g. 0o600) applied to the temp file before atomic rename. */
+  mode?: number
 }
 
 /**
@@ -80,6 +82,8 @@ export interface WriteRequest extends StorageRequest {
  */
 export interface ReadRequest extends StorageRequest {
   encoding?: BufferEncoding
+  /** Optional byte limit enforced against fstat(fd) before reading file content into memory. */
+  maxBytes?: number
 }
 
 /**
@@ -99,7 +103,161 @@ export interface ReadResult {
   success: boolean
   data?: Buffer | string
   path?: string
+  mtimeMs?: number
   error?: string
+}
+
+const DEFAULT_FILE_MODE = 0o600
+const DEFAULT_DIR_MODE = 0o700
+
+function resolveCanonicalRoot(profileRoot: string): string {
+  const resolvedRoot = path.resolve(profileRoot)
+  if (fs.existsSync(resolvedRoot)) {
+    return fs.realpathSync(resolvedRoot)
+  }
+  const suffix: string[] = []
+  let cursor = resolvedRoot
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor)
+    if (parent === cursor) return resolvedRoot
+    suffix.unshift(path.basename(cursor))
+    cursor = parent
+  }
+  return path.join(fs.realpathSync(cursor), ...suffix)
+}
+
+function assertPathContained(
+  targetPath: string,
+  profileRoot: string,
+): { ok: true; realRoot: string } | { ok: false; error: string } {
+  if (targetPath.includes('\0') || profileRoot.includes('\0')) {
+    return { ok: false, error: 'Invalid storage path: null byte is not allowed' }
+  }
+  const normalizedRoot = path.resolve(profileRoot)
+  const normalizedTarget = path.resolve(targetPath)
+  if (!isPathWithin(normalizedTarget, normalizedRoot)) {
+    return { ok: false, error: 'Invalid storage path: escapes profile root' }
+  }
+  const realRoot = resolveCanonicalRoot(normalizedRoot)
+  const relative = path.relative(normalizedRoot, normalizedTarget)
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    return { ok: false, error: 'Invalid storage path: escapes profile root' }
+  }
+  const segments = relative ? relative.split(path.sep).filter(Boolean) : []
+  let cursor = realRoot
+  let lastExisting = fs.existsSync(realRoot) ? realRoot : ''
+  for (const segment of segments) {
+    cursor = path.join(cursor, segment)
+    try {
+      const stat = fs.lstatSync(cursor)
+      if (stat.isSymbolicLink()) {
+        return {
+          ok: false,
+          error: `Refusing to follow symbolic link inside profile storage: ${relative}`,
+        }
+      }
+      lastExisting = cursor
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        break
+      }
+      return {
+        ok: false,
+        error: `Failed to verify storage path containment: ${(error as Error).message}`,
+      }
+    }
+  }
+  if (lastExisting) {
+    try {
+      const realExisting = fs.realpathSync(lastExisting)
+      if (!isPathWithin(realExisting, realRoot)) {
+        return {
+          ok: false,
+          error: `Storage path escapes profile root: ${relative}`,
+        }
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        error: `Failed to verify canonical storage path: ${(error as Error).message}`,
+      }
+    }
+  }
+  return { ok: true, realRoot }
+}
+
+function ensureContainedDirectory(dirPath: string, profileRoot: string): void {
+  const normalizedRoot = path.resolve(profileRoot)
+  const normalizedDir = path.resolve(dirPath)
+  if (!isPathWithin(normalizedDir, normalizedRoot)) {
+    throw new Error('Storage directory escapes profile root')
+  }
+  if (!fs.existsSync(normalizedRoot)) {
+    fs.mkdirSync(normalizedRoot, { recursive: true, mode: DEFAULT_DIR_MODE })
+    try { fs.chmodSync(normalizedRoot, DEFAULT_DIR_MODE) } catch {}
+  }
+  const realRoot = fs.realpathSync(normalizedRoot)
+  const relative = path.relative(normalizedRoot, normalizedDir)
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error('Storage directory escapes profile root')
+  }
+  const segments = relative ? relative.split(path.sep).filter(Boolean) : []
+  let cursor = realRoot
+  for (const segment of segments) {
+    cursor = path.join(cursor, segment)
+    try {
+      const stat = fs.lstatSync(cursor)
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing to follow symbolic link inside profile storage: ${relative}`)
+      }
+      if (!stat.isDirectory()) {
+        throw new Error(`Storage parent path is not a directory: ${relative}`)
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      fs.mkdirSync(cursor, { mode: DEFAULT_DIR_MODE })
+      try { fs.chmodSync(cursor, DEFAULT_DIR_MODE) } catch {}
+    }
+  }
+}
+
+function readRegularFileNoFollow(
+  filePath: string,
+  options: { maxBytes?: number; encrypted?: boolean } = {},
+): { buffer: Buffer; mtimeMs: number } {
+  const noFollowFlag = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollowFlag)
+  try {
+    const stat = fs.fstatSync(fd)
+    if (stat.isDirectory()) {
+      const err = new Error(`EISDIR: illegal operation on a directory, read '${filePath}'`) as NodeJS.ErrnoException
+      err.code = 'EISDIR'
+      throw err
+    }
+    if (!stat.isFile()) {
+      throw new Error(`Refusing to read non-regular file: ${filePath}`)
+    }
+    if (options.maxBytes !== undefined) {
+      const maxPhysicalBytes = options.encrypted
+        ? options.maxBytes * 2 + 4096
+        : options.maxBytes
+      if (stat.size > maxPhysicalBytes) {
+        throw new Error(`File exceeds the ${options.maxBytes}-byte limit`)
+      }
+    }
+    return { buffer: fs.readFileSync(fd), mtimeMs: stat.mtimeMs }
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function nonSymlinkExists(filePath: string): boolean {
+  try {
+    return !fs.lstatSync(filePath).isSymbolicLink()
+  } catch {
+    return false
+  }
 }
 
 function isPathWithin(target: string, root: string): boolean {
@@ -108,11 +266,22 @@ function isPathWithin(target: string, root: string): boolean {
   return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(normalizedRoot + path.sep)
 }
 
-function writeAtomically(filePath: string, data: Buffer | string, encoding?: BufferEncoding): void {
+function writeAtomically(
+  filePath: string,
+  data: Buffer | string,
+  encoding?: BufferEncoding,
+  mode?: number,
+): void {
   const temporary = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}`
   try {
-    if (Buffer.isBuffer(data)) fs.writeFileSync(temporary, data)
-    else fs.writeFileSync(temporary, data, encoding ?? 'utf8')
+    if (Buffer.isBuffer(data)) {
+      fs.writeFileSync(temporary, data, mode !== undefined ? { mode } : undefined)
+    } else {
+      fs.writeFileSync(temporary, data, mode !== undefined ? { encoding: encoding ?? 'utf8', mode } : (encoding ?? 'utf8'))
+    }
+    if (mode !== undefined) {
+      try { fs.chmodSync(temporary, mode) } catch {}
+    }
     fs.renameSync(temporary, filePath)
   } catch (error) {
     try { fs.unlinkSync(temporary) } catch {}
@@ -251,6 +420,13 @@ export function resolvePath(request: StorageRequest): StorageResponse {
       }
   }
 
+  if (subcategory?.includes('\0') || relativePath?.includes('\0')) {
+    return {
+      success: false,
+      error: 'Invalid storage path: null byte is not allowed',
+    }
+  }
+
   const resolvedCategoryPath = path.resolve(categoryPath)
   if (!isPathWithin(resolvedCategoryPath, profileRoot)) {
     return {
@@ -264,6 +440,14 @@ export function resolvePath(request: StorageRequest): StorageResponse {
     return {
       success: false,
       error: 'Invalid relativePath: path traversal outside storage category',
+    }
+  }
+
+  const containment = assertPathContained(finalPath, profileRoot)
+  if (!containment.ok) {
+    return {
+      success: false,
+      error: containment.error,
     }
   }
 
@@ -284,6 +468,7 @@ export function resolvePath(request: StorageRequest): StorageResponse {
 export function profileDataCodec(username: string): {
   encode(value: unknown): string
   decode(value: string): unknown
+  digest(value: unknown): string
 } {
   let cachedDbPath: string | undefined
   let cachedStatKey: string | undefined
@@ -331,6 +516,14 @@ export function profileDataCodec(username: string): {
       if (parsed?.encrypted) throw new Error('Encrypted execution data requires the profile key')
       return parsed
     },
+    digest(value) {
+      const key = keyForOperation()
+      const json = JSON.stringify(value)
+      if (json === undefined) throw new TypeError('Profile data must be JSON serializable')
+      return key
+        ? crypto.createHmac('sha256', key).update(json).digest('hex')
+        : crypto.createHash('sha256').update(json).digest('hex')
+    },
   }
 }
 
@@ -338,7 +531,7 @@ export function profileDataCodec(username: string): {
  * Write data to storage.
  */
 export function writeFileSync(request: WriteRequest): WriteResult {
-  const { username, data, encoding = 'utf8' } = request
+  const { username, data, encoding = 'utf8', mode } = request
   const resolvedUsername = resolveUsername(username)
   if (resolvedUsername && (request.category === 'memory'
     || (request.category === 'config' && request.subcategory === 'desires'))) {
@@ -373,18 +566,29 @@ export function writeFileSync(request: WriteRequest): WriteResult {
   }
 
   let filePath = pathResponse.path!
+  const profileRoot = pathResponse.profileRoot!
+  const effectiveMode = mode ?? DEFAULT_FILE_MODE
   const useAesEncryption = Boolean(resolvedUsername && isAesEncryptionEnabled(resolvedUsername, storageConfig))
 
   try {
-    const dir = path.dirname(filePath)
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true })
+    const targetCheck = assertPathContained(filePath, profileRoot)
+    if (!targetCheck.ok) {
+      return { success: false, error: targetCheck.error }
     }
+    if (useAesEncryption) {
+      const encCheck = assertPathContained(filePath + ENCRYPTED_EXTENSION, profileRoot)
+      if (!encCheck.ok) {
+        return { success: false, error: encCheck.error }
+      }
+    }
+
+    const dir = path.dirname(filePath)
+    ensureContainedDirectory(dir, profileRoot)
 
     let bytesWritten: number
 
     if (useAesEncryption) {
-      const key = getCachedKey(pathResponse.profileRoot!)
+      const key = getCachedKey(profileRoot)
       if (!key) {
         return {
           success: false,
@@ -395,12 +599,12 @@ export function writeFileSync(request: WriteRequest): WriteResult {
       const dataBuffer = Buffer.isBuffer(data) ? data : Buffer.from(data, encoding)
       const encrypted = encrypt(dataBuffer, key)
       const encryptedPath = filePath + ENCRYPTED_EXTENSION
-      writeAtomically(encryptedPath, JSON.stringify(encrypted), 'utf8')
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
+      writeAtomically(encryptedPath, JSON.stringify(encrypted), 'utf8', effectiveMode)
+      if (nonSymlinkExists(filePath)) fs.unlinkSync(filePath)
       filePath = encryptedPath
       bytesWritten = dataBuffer.length
     } else {
-      writeAtomically(filePath, data, encoding)
+      writeAtomically(filePath, data, encoding, effectiveMode)
       bytesWritten = Buffer.isBuffer(data) ? data.length : Buffer.byteLength(data, encoding)
     }
 
@@ -477,6 +681,8 @@ export function readFileSync(request: ReadRequest): ReadResult {
   }
 
   const filePath = pathResponse.path!
+  const profileRoot = pathResponse.profileRoot!
+  const { maxBytes } = request
   const useAesEncryption = Boolean(resolvedUsername && isAesEncryptionEnabled(resolvedUsername, storageConfig))
 
   try {
@@ -484,9 +690,13 @@ export function readFileSync(request: ReadRequest): ReadResult {
       const encryptedPath = filePath.endsWith(ENCRYPTED_EXTENSION)
         ? filePath
         : filePath + ENCRYPTED_EXTENSION
+      const encCheck = assertPathContained(encryptedPath, profileRoot)
+      if (!encCheck.ok) {
+        return { success: false, error: encCheck.error }
+      }
 
-      if (fs.existsSync(encryptedPath)) {
-        const key = getCachedKey(pathResponse.profileRoot!)
+      if (nonSymlinkExists(encryptedPath)) {
+        const key = getCachedKey(profileRoot)
         if (!key) {
           return {
             success: false,
@@ -494,31 +704,64 @@ export function readFileSync(request: ReadRequest): ReadResult {
           }
         }
 
-        const encryptedContent = fs.readFileSync(encryptedPath, 'utf8')
-        const encryptedData = JSON.parse(encryptedContent)
+        const { buffer: encryptedBuf, mtimeMs } = readRegularFileNoFollow(encryptedPath, { maxBytes, encrypted: true })
+        const encryptedData = JSON.parse(encryptedBuf.toString('utf8'))
         const decrypted = decrypt(encryptedData, key)
+        if (maxBytes !== undefined && decrypted.byteLength > maxBytes) {
+          return {
+            success: false,
+            error: `File exceeds the ${maxBytes}-byte limit`,
+          }
+        }
 
         return {
           success: true,
           data: encoding ? decrypted.toString(encoding) : decrypted,
           path: encryptedPath,
+          mtimeMs,
         }
       }
     }
 
-    if (!fs.existsSync(filePath)) {
-      return {
-        success: false,
-        error: `File not found: ${filePath}`,
+    const plainCheck = assertPathContained(filePath, profileRoot)
+    if (!plainCheck.ok) {
+      return { success: false, error: plainCheck.error }
+    }
+
+    let opened: { buffer: Buffer; mtimeMs: number }
+    try {
+      opened = readRegularFileNoFollow(filePath, { maxBytes, encrypted: false })
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        return {
+          success: false,
+          error: `File not found: ${filePath}`,
+        }
       }
+      if (code === 'ELOOP') {
+        return {
+          success: false,
+          error: `Refusing to follow symbolic link inside profile storage: ${filePath}`,
+        }
+      }
+      throw error
     }
 
     return {
       success: true,
-      data: encoding ? fs.readFileSync(filePath, encoding) : fs.readFileSync(filePath),
+      data: encoding ? opened.buffer.toString(encoding) : opened.buffer,
       path: filePath,
+      mtimeMs: opened.mtimeMs,
     }
   } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ELOOP') {
+      return {
+        success: false,
+        error: `Refusing to follow symbolic link inside profile storage: ${filePath}`,
+      }
+    }
     return {
       success: false,
       error: `Failed to read file: ${(error as Error).message}`,
@@ -546,9 +789,11 @@ export function exists(request: StorageRequest): boolean {
     const encryptedPath = pathResponse.path.endsWith(ENCRYPTED_EXTENSION)
       ? pathResponse.path
       : pathResponse.path + ENCRYPTED_EXTENSION
-    return fs.existsSync(encryptedPath) || fs.existsSync(pathResponse.path)
+    const encCheck = assertPathContained(encryptedPath, pathResponse.profileRoot!)
+    if (!encCheck.ok) return false
+    return nonSymlinkExists(encryptedPath) || nonSymlinkExists(pathResponse.path)
   }
-  return fs.existsSync(pathResponse.path)
+  return nonSymlinkExists(pathResponse.path)
 }
 
 /**
@@ -589,7 +834,13 @@ export async function deleteFile(request: StorageRequest): Promise<WriteResult> 
     const candidates = resolvedUsername && isAesEncryptionEnabled(resolvedUsername, storageConfig)
       ? [filePath + ENCRYPTED_EXTENSION, filePath]
       : [filePath]
-    const existing = candidates.filter(candidate => fs.existsSync(candidate))
+    for (const candidate of candidates) {
+      const check = assertPathContained(candidate, pathResponse.profileRoot!)
+      if (!check.ok) {
+        return { success: false, error: check.error }
+      }
+    }
+    const existing = candidates.filter(candidate => nonSymlinkExists(candidate))
     if (existing.length === 0) {
       return {
         success: true,
@@ -696,11 +947,32 @@ export async function listFiles(request: StorageRequest): Promise<{
       const readyStatus = isProfileReady(resolvedUsername, storageConfig)
       if (!readyStatus.ready) return { success: false, error: readyStatus.error }
     }
-    if (!fs.existsSync(dirPath)) {
-      return {
-        success: true,
-        files: [],
+    const dirCheck = assertPathContained(dirPath, pathResponse.profileRoot!)
+    if (!dirCheck.ok) {
+      return { success: false, error: dirCheck.error }
+    }
+    try {
+      const dirStat = fs.lstatSync(dirPath)
+      if (dirStat.isSymbolicLink()) {
+        return {
+          success: false,
+          error: `Refusing to follow symbolic link inside profile storage: ${dirPath}`,
+        }
       }
+      if (!dirStat.isDirectory()) {
+        return {
+          success: false,
+          error: `Storage path is not a directory: ${dirPath}`,
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return {
+          success: true,
+          files: [],
+        }
+      }
+      throw error
     }
 
     const useAes = Boolean(resolvedUsername && isAesEncryptionEnabled(resolvedUsername, storageConfig))

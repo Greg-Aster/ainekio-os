@@ -1,6 +1,4 @@
-import fs from 'node:fs'
-import path from 'node:path'
-import { getProfilePaths } from './paths.js'
+import { storageClient } from './storage-client.js'
 import { openExecutionStore } from './durable-execution/storage.js'
 import type { ExecutionStatus } from './durable-execution/types.js'
 import type { EnvironmentVisualFrame } from './environment-interface/types.js'
@@ -166,27 +164,6 @@ export interface RobotStatusSourceFacts {
   activeDesires: RobotStatusDesireSummary[]
 }
 
-export const ROBOT_STATUS_SEMANTIC_JSON_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: [
-    'situationalSummary',
-    'environmentDescription',
-    'userContext',
-    'uncertainties',
-  ],
-  properties: {
-    situationalSummary: { type: 'string', minLength: 1, maxLength: 1_000 },
-    environmentDescription: { type: 'string', minLength: 1, maxLength: 1_000 },
-    userContext: { type: 'string', maxLength: 500 },
-    uncertainties: {
-      type: 'array',
-      maxItems: 6,
-      items: { type: 'string', minLength: 1, maxLength: 300 },
-    },
-  },
-} as const
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
@@ -199,7 +176,7 @@ function cleanText(value: unknown, maxLength: number): string {
 
 function boundedRecord(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) return {}
-  return Object.fromEntries(Object.entries(value).slice(0, 32))
+  return { ...value }
 }
 
 function normalizeMotion(value: unknown): RobotStatusMotion {
@@ -379,7 +356,7 @@ export function parseRobotStatusSituation(value: unknown, allowEmpty = false): R
   ])
   if (
     Object.keys(value).some(key => !allowedFields.has(key))
-    || requiredFields.some(key => !(key in value))
+    || requiredFields.some(key => !Object.hasOwn(value, key))
   ) {
     throw new Error('Robot Status model output must contain only the valid situation fields')
   }
@@ -514,13 +491,29 @@ export function projectRobotStatusContext(value: unknown, includeAgencyPurpose =
 
 
 export function robotStatusPath(username: string): string {
-  return path.join(getProfilePaths(username).state, ROBOT_STATUS_FILE)
+  const resolved = storageClient.resolvePath({
+    username,
+    category: 'state',
+    relativePath: ROBOT_STATUS_FILE,
+  })
+  if (!resolved.success || !resolved.path) {
+    throw new Error(resolved.error || `Failed to resolve Robot Status path for ${username}`)
+  }
+  return resolved.path
 }
 
 function readRobotStatusSnapshot(username: string): RobotStatusSnapshot | null {
-  const filePath = robotStatusPath(username)
-  if (!fs.existsSync(filePath)) return null
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as RobotStatusSnapshot
+  const readResult = storageClient.readSync({
+    username,
+    category: 'state',
+    relativePath: ROBOT_STATUS_FILE,
+    encoding: 'utf8',
+  })
+  if (!readResult.success) {
+    if (readResult.error?.startsWith('File not found:')) return null
+    throw new Error(readResult.error || `Failed to read Robot Status snapshot for ${username}`)
+  }
+  const parsed = JSON.parse(String(readResult.data ?? '')) as RobotStatusSnapshot
   if (parsed.version !== 1 || !parsed.updatedAt || !parsed.situation) {
     throw new Error(`Invalid Robot Status snapshot for ${username}`)
   }
@@ -631,11 +624,17 @@ export function saveRobotStatus(username: string, situation: RobotStatusSituatio
   const previous = readRobotStatusSnapshot(username)
   if (sources.projection && previous?.projection?.effectId === sources.projection.effectId) return previous
   const snapshot = buildRobotStatusProjection(previous, store.projectedTasks(username), situation, sources)
-  const filePath = robotStatusPath(username)
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const temporary = `${filePath}.${process.pid}.tmp`
-  fs.writeFileSync(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
-  fs.renameSync(temporary, filePath)
+  const writeResult = storageClient.writeSync({
+    username,
+    category: 'state',
+    relativePath: ROBOT_STATUS_FILE,
+    data: `${JSON.stringify(snapshot, null, 2)}\n`,
+    encoding: 'utf8',
+    mode: 0o600,
+  })
+  if (!writeResult.success) {
+    throw new Error(writeResult.error || `Failed to write Robot Status snapshot for ${username}`)
+  }
   return snapshot
   }).immediate() } finally { store.close() }
 }

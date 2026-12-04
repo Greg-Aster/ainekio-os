@@ -43,9 +43,19 @@ export function selectedEnvironmentRoutes(
   };
 }
 
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /** Read a source already supplied on this attributed handoff, never an installation-wide cache. */
 export function suppliedContextSource(packet: any, source: string, scope: Record<string, unknown>) {
-  const selected = packet?.sources?.[source];
+  const sources = packet?.sources;
+  const selected = sources
+    && typeof sources === 'object'
+    && typeof source === 'string'
+    && source.length > 0
+    && !FORBIDDEN_OBJECT_KEYS.has(source)
+    && Object.hasOwn(sources, source)
+    ? sources[source]
+    : undefined;
   if (!selected || !Object.prototype.hasOwnProperty.call(selected, 'value')) return undefined;
   const normalize = (value: any): any => Array.isArray(value) ? value.map(normalize)
     : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, normalize(value[key])])) : value;

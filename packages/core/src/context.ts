@@ -41,6 +41,7 @@ const contextStorage = new AsyncLocalStorage<UserContext | undefined>();
  *
  * @param user - User information (userId, username, role)
  * @param fn - Function to run with user context
+ * @param signal - Cancellation signal owned by the caller, when available
  * @returns Promise resolving to function result
  *
  * @example
@@ -57,7 +58,8 @@ const contextStorage = new AsyncLocalStorage<UserContext | undefined>();
  */
 export function withUserContext<T>(
   user: { userId: string; username: string; role: string; activeProfile?: string },
-  fn: () => T | Promise<T>
+  fn: () => T | Promise<T>,
+  signal?: AbortSignal
 ): Promise<T> {
 
   // Safety check: ensure username is defined (all users must be authenticated)
@@ -96,15 +98,24 @@ export function withUserContext<T>(
       const result = await fn();
       return result;
     } catch (error) {
-      console.error(`${LOG_PREFIX} Function execution failed within context:`, error);
+      const cancelled = signal?.aborted && (
+        error === signal.reason
+        || (error instanceof Error && error.name === 'AbortError' && error.cause === signal.reason)
+      );
+      const message = error instanceof Error ? error.message : String(error);
+      if (cancelled) {
+        console.info(`${LOG_PREFIX} Function execution cancelled:`, message);
+      } else {
+        console.error(`${LOG_PREFIX} Function execution failed within context:`, error);
+      }
       audit({
         category: 'system',
-        level: 'error',
-        event: 'context_function_failed',
+        level: cancelled ? 'info' : 'error',
+        event: cancelled ? 'context_function_cancelled' : 'context_function_failed',
         details: { 
           userId: user.userId, 
           username: user.username,
-          error: (error as Error).message
+          ...(cancelled ? { reason: message } : { error: message })
         },
         actor: user.username
       });

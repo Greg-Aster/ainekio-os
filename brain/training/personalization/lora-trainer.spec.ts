@@ -39,6 +39,8 @@ test('allocated price includes both disks and reserves existing termination time
   assert.throws(() => specialistRemoteBudget(.65, job, 1000), /hourly budget/)
   assert.throws(() => specialistRemoteBudget(NaN, job, 1000), /unavailable/)
   assert.throws(() => specialistRemoteBudget(.33, { ...job, maxTotalCost: 0 }, 1000), /Invalid/)
+  const hugeBudget = specialistRemoteBudget(.10, { ...job, maxHourlyCost: .50, maxTotalCost: 100_000 }, 1000)
+  assert.ok(hugeBudget.deadline - 1000 < 2_147_483_647, 'budget duration must stay below 32-bit setTimeout limit')
 })
 
 function options(t: any) {
@@ -102,6 +104,9 @@ test('uncertain creation and failed cleanup preserve the exact recovery identity
   assert.equal(result.training_success, false)
   assert.match(result.termination_error!, /cleanup unavailable/)
   assert.equal(JSON.parse(fs.readFileSync(opts.SUMMARY_FILE, 'utf8')).podName, result.podName)
+  assert.equal(fs.statSync(opts.SUMMARY_FILE).mode & 0o777, 0o600, 'remote training summary must be 0o600')
+  assert.equal(fs.statSync(path.dirname(opts.SUMMARY_FILE)).mode & 0o777, 0o700, 'remote training summary directory must be 0o700')
+  assert.equal(fs.existsSync(path.join(path.dirname(opts.SUMMARY_FILE), '.backups')), false, 'must not create world-readable .backups copies')
 })
 
 test('specialist transport rejects held-out data and incorrect provenance before allocation', async t => {

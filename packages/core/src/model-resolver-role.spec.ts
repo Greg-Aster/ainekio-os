@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MODEL_ROLES, normalizeModelRole, parseModelRegistry, migrateModelRegistry } from './model-resolver.js';
+import {
+  BIG_BROTHER_CODEX_MODEL_ID,
+  MODEL_ROLES,
+  normalizeModelRole,
+  parseModelRegistry,
+  migrateModelRegistry,
+  validateRegistry,
+} from './model-resolver.js';
 
 test('normalizes model roles against the canonical role vocabulary', () => {
   for (const role of MODEL_ROLES) {
@@ -59,4 +66,33 @@ test('separate autonomy assignment preserves prior persona choices and explicit 
   const inherited = migrateModelRegistry(registry).registry;
   assert.equal(Object.hasOwn(inherited.cognitiveModeMappings!.environment, 'autonomy'), false,
     'A later explicit choice to inherit Autonomy must not be replaced by Persona again');
+});
+
+test('validateRegistry accepts Big Brother slots and rejects unsupported providers', () => {
+  const valid = validateRegistry({
+    version: '1.0.0',
+    description: 'Big Brother fixture',
+    defaults: { persona: BIG_BROTHER_CODEX_MODEL_ID },
+    models: {},
+    cognitiveModeMappings: { environment: { persona: BIG_BROTHER_CODEX_MODEL_ID } },
+  });
+  assert.equal(valid.valid, true, valid.errors.join('; '));
+
+  const invalid = validateRegistry({
+    version: '1.0.0',
+    description: 'Broken provider fixture',
+    defaults: { persona: 'broken' },
+    models: {
+      broken: {
+        provider: 'claude-code' as any,
+        model: 'claude',
+        adapters: [],
+        roles: ['persona'],
+        description: 'Broken',
+        options: {},
+      },
+    },
+  });
+  assert.equal(invalid.valid, false);
+  assert.match(invalid.errors.join('\n'), /unsupported provider/);
 });

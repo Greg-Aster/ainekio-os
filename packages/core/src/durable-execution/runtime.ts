@@ -29,12 +29,20 @@ function subprocessWorkScope(): GraphWorkScope | undefined {
   const task = JSON.parse(process.env.MH_GRAPH_WORK) as GraphWorkScope['task']
   processWorkScope = { task, graphIndex: 0, attach: executionId => {
     const requestId = randomUUID()
-    process.send!({ type: 'mh:graph-attach', requestId, executionId })
+    if (process.connected && typeof process.send === 'function') {
+      process.send({ type: 'mh:graph-attach', requestId, executionId })
+    }
     return () => {
-      if (process.connected) process.send?.({ type: 'mh:graph-release', requestId })
+      if (process.connected && typeof process.send === 'function') {
+        process.send({ type: 'mh:graph-release', requestId })
+      }
     }
   } }
   return processWorkScope
+}
+
+export function hasActiveGraphWorkScope(): boolean {
+  return Boolean(workScope.getStore() ?? subprocessWorkScope())
 }
 
 export function withGraphWork<T>(task: QueuedTask, attach: (executionId: string) => void | (() => void), run: () => Promise<T>,
@@ -106,6 +114,7 @@ export async function runDurableGraph(params: GraphRunParams): Promise<GraphExec
   const store = openExecutionStore(username)
   let heartbeat: ReturnType<typeof setInterval> | undefined
   let lease: ReturnType<ExecutionStore['claim']> | undefined
+  let executionIdToRelay: string | undefined
   let releaseWorkExecution: void | (() => void) = undefined
   const controller = new AbortController()
   const signal = params.signal ? AbortSignal.any([params.signal, controller.signal]) : controller.signal
@@ -151,11 +160,15 @@ export async function runDurableGraph(params: GraphRunParams): Promise<GraphExec
       : store.claim(record.executionId, definition, undefined, undefined,
       scope?.task.handler === 'graph.resume' && scope.task.durable
         ? { effectId: scope.task.durable.effectId, workItemId: scope.task.id } : undefined)
+    executionIdToRelay = record.executionId
     const checkInterruption = () => {
       if (!signal.aborted) return
       // Worker interruption parks the objective; committed intents remain for recovery.
-      if (!controller.signal.aborted && !lease!.invocationId) {
-        store.settle(lease!, 'waiting', 'interrupted')
+      if (!controller.signal.aborted && lease && !lease.invocationId) {
+        const activeLease = lease
+        lease = undefined
+        store.settle(activeLease, 'waiting', 'interrupted')
+        store.release(activeLease)
         store.requestRecovery(record.executionId)
       }
       throw executionAbortError(signal.reason)
@@ -196,11 +209,26 @@ export async function runDurableGraph(params: GraphRunParams): Promise<GraphExec
     return result
   } finally {
     if (heartbeat) clearInterval(heartbeat)
+    let releaseError: unknown
     try {
       if (lease) store.release(lease)
-    } finally {
-      try { if (releaseWorkExecution) releaseWorkExecution() }
-      finally { store.close() }
+    } catch (error) {
+      releaseError = error
     }
+    try {
+      if (releaseWorkExecution) releaseWorkExecution()
+    } catch (error) {
+      releaseError ??= error
+    }
+    try {
+      if (executionIdToRelay && store.pendingDispatches(executionIdToRelay).length > 0) {
+        await relayExecutionOutbox(store, executionIdToRelay, scope?.enqueue)
+      }
+    } catch {
+      // Pending dispatches remain durably committed in execution_outbox for recovery.
+    } finally {
+      store.close()
+    }
+    if (releaseError !== undefined) throw releaseError
   }
 }

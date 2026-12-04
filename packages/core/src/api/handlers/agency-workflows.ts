@@ -1,13 +1,13 @@
 /**
  * Agency workflow API handlers.
  *
- * Owns transport, coordinator admission, durable-result verification, and SSE
- * progress for manual Desire workflows. Astro route files only delegate here.
+ * Owns transport, pre-stream owner/lock/input validation, coordinator admission,
+ * durable-result verification, and SSE progress with keepalives and mid-stream
+ * session/lock revocation checks for manual Desire workflows.
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { streamResponse } from '../types.js';
-import { getExposureMode, isOriginAllowed } from '../request-boundary.js';
 import {
   loadDesire,
   type Desire,
@@ -21,6 +21,20 @@ import {
   submitDesireAgent,
   type QueueEvent,
 } from '../../queue/index.js';
+import {
+  AGENCY_SSE_HEADERS,
+  NO_STORE_HEADERS,
+  agencyFailure,
+  checkLiveStreamAccess,
+  isValidDesireId,
+  mapAgencyHandlerError,
+  requireOwnerAgencyAccess,
+  safeStreamErrorMessage,
+  validatePlainObjectBody,
+} from './agency-access.js';
+
+export const AGENCY_WORKFLOW_HEARTBEAT_MS = 15_000;
+
 const PLAN_STREAM_LOG_PREFIX = '[API:agency/generate-plan-stream]';
 const RUN_STREAM_LOG_PREFIX = '[API:agency/run-stream]';
 const OUTCOME_STREAM_LOG_PREFIX = '[API:agency/outcome-review-stream]';
@@ -31,15 +45,7 @@ class WorkflowError extends Error {
   }
 }
 
-function requireOwner(req: UnifiedRequest, action: string): UnifiedResponse | undefined {
-  if (!req.user.isAuthenticated) {
-    return { status: 401, error: `Authentication required to ${action}.` };
-  }
-  if (req.user.role !== 'owner') {
-    return { status: 403, error: `Owner role required to ${action}.` };
-  }
-  return undefined;
-}
+type WaitResult = 'event' | 'heartbeat' | 'aborted';
 
 function namedSse(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -49,9 +55,66 @@ function dataSse(event: {
   type: 'phase' | 'log' | 'result' | 'error' | 'done';
   phase?: string;
   message?: string;
+  status?: number;
   data?: unknown;
 }): string {
   return `data: ${JSON.stringify(event)}\n\n`;
+}
+
+function sseResponse(stream: AsyncIterable<string>): UnifiedResponse {
+  return {
+    ...streamResponse(stream),
+    headers: { ...AGENCY_SSE_HEADERS },
+  };
+}
+
+function waitForEventOrHeartbeat(
+  signal: AbortSignal | undefined,
+  registerWake: (fn: (() => void) | undefined) => void,
+  heartbeatMs = AGENCY_WORKFLOW_HEARTBEAT_MS,
+): Promise<WaitResult> {
+  if (signal?.aborted) return Promise.resolve('aborted');
+  return new Promise<WaitResult>(resolve => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      registerWake(undefined);
+      signal?.removeEventListener('abort', onAbort);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+
+    const settle = (result: WaitResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onAbort = () => settle('aborted');
+
+    registerWake(() => settle('event'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      settle('aborted');
+      return;
+    }
+
+    if (heartbeatMs > 0) {
+      timer = setTimeout(() => settle('heartbeat'), heartbeatMs);
+      (timer as NodeJS.Timeout)?.unref?.();
+    }
+  });
+}
+
+function mapWorkflowError(error: unknown, fallback: string, logPrefix: string): UnifiedResponse {
+  return mapAgencyHandlerError(error, fallback, {
+    logPrefix,
+    classify: err => (err instanceof WorkflowError ? { status: err.status, message: err.message } : null),
+  });
 }
 
 async function loadPlannableDesire(username: string, id: string): Promise<Desire> {
@@ -81,34 +144,55 @@ function rejectInlineCritique(req: UnifiedRequest): void {
 }
 
 export async function handleGenerateDesirePlanStream(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const response = streamResponse(generatePlanStream(req));
-  return {
-    ...response,
-    headers: {
-      ...response.headers,
-      'X-Accel-Buffering': 'no',
-    },
-  };
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to generate plans.',
+    forbiddenMessage: 'Owner role required to generate plans.',
+  });
+  if (denied) return denied;
+
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
+  }
+
+  if (req.body !== undefined) {
+    const parsedBody = validatePlainObjectBody(req.body, 'Plan generation request');
+    if (!parsedBody.ok) return parsedBody.response;
+  }
+
+  const username = req.user.username.trim();
+  let desire: Desire;
+  try {
+    rejectInlineCritique(req);
+    desire = await loadPlannableDesire(username, id);
+  } catch (error) {
+    return mapWorkflowError(error, 'Failed to prepare plan generation', PLAN_STREAM_LOG_PREFIX);
+  }
+
+  if (req.signal?.aborted) {
+    return sseResponse((async function* () {})());
+  }
+
+  return sseResponse(generatePlanStream(req, desire));
 }
 
-async function* generatePlanStream(req: UnifiedRequest): AsyncIterable<string> {
+async function* generatePlanStream(
+  req: UnifiedRequest,
+  preloadedDesire?: Desire,
+  heartbeatMs = AGENCY_WORKFLOW_HEARTBEAT_MS,
+): AsyncIterable<string> {
   const startTime = Date.now();
+  const username = req.user.username.trim();
+  const sessionId = req.sessionId ?? req.user.sessionId;
+  const id = req.params?.id;
+
   try {
-    yield namedSse('phase', { phase: 'authenticating', message: 'Checking authentication...' });
-    const auth = requireOwner(req, 'generate plans');
-    if (auth) {
-      yield namedSse('error', { error: auth.error });
-      return;
-    }
-    const id = req.params?.id;
     if (!id) {
       yield namedSse('error', { error: 'Desire ID is required' });
       return;
     }
 
-    rejectInlineCritique(req);
-    yield namedSse('phase', { phase: 'loading', message: 'Loading desire...' });
-    const desire = await loadPlannableDesire(req.user.username, id);
+    const desire = preloadedDesire ?? await loadPlannableDesire(username, id);
     yield namedSse('desire_loaded', {
       desireId: id,
       title: desire.title,
@@ -118,7 +202,7 @@ async function* generatePlanStream(req: UnifiedRequest): AsyncIterable<string> {
 
     const task = await submitDesireAgent({
       operation: 'plan',
-      username: req.user.username,
+      username,
       desireId: id,
       source: 'user',
       metadata: { producer: 'agency-plan-stream' },
@@ -151,15 +235,23 @@ async function* generatePlanStream(req: UnifiedRequest): AsyncIterable<string> {
         if (req.signal?.aborted) {
           return;
         }
-        if (!changed) await new Promise<void>(resolve => {
-          const finish = () => {
-            req.signal?.removeEventListener('abort', finish);
-            resolve();
-          };
-          wake = finish;
-          req.signal?.addEventListener('abort', finish, { once: true });
-          if (req.signal?.aborted) finish();
-        });
+        const denial = checkLiveStreamAccess(username, req.user.userId, 'owner', sessionId);
+        if (denial) {
+          yield namedSse('error', { status: denial.status, error: denial.error });
+          return;
+        }
+        if (!changed) {
+          const outcome = await waitForEventOrHeartbeat(req.signal, fn => { wake = fn; }, heartbeatMs);
+          if (outcome === 'aborted' || req.signal?.aborted) return;
+          if (outcome === 'heartbeat') {
+            const beatDenial = checkLiveStreamAccess(username, req.user.userId, 'owner', sessionId);
+            if (beatDenial) {
+              yield namedSse('error', { status: beatDenial.status, error: beatDenial.error });
+              return;
+            }
+            yield ': keepalive\n\n';
+          }
+        }
         if (req.signal?.aborted) return;
         changed = false;
         current = manager.getTask(task.id);
@@ -173,7 +265,13 @@ async function* generatePlanStream(req: UnifiedRequest): AsyncIterable<string> {
       manager.removeEventListener(listener);
     }
 
-    const finalDesire = await loadDesire(id, req.user.username);
+    const finalDenial = checkLiveStreamAccess(username, req.user.userId, 'owner', sessionId);
+    if (finalDenial) {
+      yield namedSse('error', { status: finalDenial.status, error: finalDenial.error });
+      return;
+    }
+
+    const finalDesire = await loadDesire(id, username);
     if (!finalDesire) throw new Error('Planned desire could not be reloaded');
     const awaitingQuestions = finalDesire.status === 'questioning'
       && Boolean(finalDesire.clarifyingQuestions);
@@ -198,7 +296,7 @@ async function* generatePlanStream(req: UnifiedRequest): AsyncIterable<string> {
     });
   } catch (error) {
     console.error(`${PLAN_STREAM_LOG_PREFIX} Error:`, error);
-    yield namedSse('error', { error: (error as Error).message });
+    yield namedSse('error', { error: safeStreamErrorMessage(error, 'Plan generation failed') });
   }
 }
 
@@ -214,27 +312,50 @@ async function loadExecutableDesire(username: string, id: string): Promise<Execu
 }
 
 export async function handleRunDesireStream(req: UnifiedRequest): Promise<UnifiedResponse> {
-  return streamResponse(runDesireStream(req));
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to execute desires.',
+    forbiddenMessage: 'Owner role required to execute desires.',
+  });
+  if (denied) return denied;
+
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
+  }
+
+  const username = req.user.username.trim();
+  let desire: ExecutableDesire;
+  try {
+    desire = await loadExecutableDesire(username, id);
+  } catch (error) {
+    return mapWorkflowError(error, 'Failed to prepare desire execution', RUN_STREAM_LOG_PREFIX);
+  }
+
+  if (req.signal?.aborted) {
+    return sseResponse((async function* () {})());
+  }
+
+  return sseResponse(runDesireStream(req, desire));
 }
 
-async function* runDesireStream(req: UnifiedRequest): AsyncIterable<string> {
+async function* runDesireStream(
+  req: UnifiedRequest,
+  preloadedDesire?: ExecutableDesire,
+  heartbeatMs = AGENCY_WORKFLOW_HEARTBEAT_MS,
+): AsyncIterable<string> {
   const startTime = Date.now();
+  const username = req.user.username.trim();
+  const sessionId = req.sessionId ?? req.user.sessionId;
+  const id = req.params?.id;
+
   try {
-    yield namedSse('phase', { phase: 'authenticating', message: 'Checking authentication...' });
-    const auth = requireOwner(req, 'execute desires');
-    if (auth) {
-      yield namedSse('error', { error: auth.error });
-      return;
-    }
-    const id = req.params?.id;
     if (!id) {
       yield namedSse('error', { error: 'Desire ID is required' });
       return;
     }
 
     console.log(`${RUN_STREAM_LOG_PREFIX} 🚀 Stream run requested for: ${id}`);
-    yield namedSse('phase', { phase: 'loading', message: 'Loading desire...' });
-    const desire = await loadExecutableDesire(req.user.username, id);
+    const desire = preloadedDesire ?? await loadExecutableDesire(username, id);
 
     yield namedSse('desire_loaded', {
       desireId: id,
@@ -245,7 +366,7 @@ async function* runDesireStream(req: UnifiedRequest): AsyncIterable<string> {
 
     const task = await submitDesireAgent({
       operation: 'execute',
-      username: req.user.username,
+      username,
       desireId: id,
       source: 'user',
       metadata: { producer: 'agency-run-stream' },
@@ -269,25 +390,38 @@ async function* runDesireStream(req: UnifiedRequest): AsyncIterable<string> {
       if (!current) throw new Error('Queued desire execution is not visible to the coordinator owner');
 
       while (!['completed', 'failed', 'cancelled', 'expired'].includes(current.state)) {
+        const denial = checkLiveStreamAccess(username, req.user.userId, 'owner', sessionId);
+        if (denial) {
+          yield namedSse('error', { status: denial.status, error: denial.error });
+          return;
+        }
         const output = manager.getOutput(task.id);
         for (const chunk of output.slice(outputIndex)) yield chunk;
         outputIndex = output.length;
         if (req.signal?.aborted) {
           return;
         }
-        if (!changed) await new Promise<void>(resolve => {
-          const finish = () => {
-            req.signal?.removeEventListener('abort', finish);
-            resolve();
-          };
-          wake = finish;
-          req.signal?.addEventListener('abort', finish, { once: true });
-          if (req.signal?.aborted) finish();
-        });
+        if (!changed) {
+          const outcome = await waitForEventOrHeartbeat(req.signal, fn => { wake = fn; }, heartbeatMs);
+          if (outcome === 'aborted' || req.signal?.aborted) return;
+          if (outcome === 'heartbeat') {
+            const beatDenial = checkLiveStreamAccess(username, req.user.userId, 'owner', sessionId);
+            if (beatDenial) {
+              yield namedSse('error', { status: beatDenial.status, error: beatDenial.error });
+              return;
+            }
+            yield ': keepalive\n\n';
+          }
+        }
         if (req.signal?.aborted) return;
         changed = false;
         current = manager.getTask(task.id);
         if (!current) throw new Error('Queued desire execution disappeared before completion');
+      }
+      const postWaitDenial = checkLiveStreamAccess(username, req.user.userId, 'owner', sessionId);
+      if (postWaitDenial) {
+        yield namedSse('error', { status: postWaitDenial.status, error: postWaitDenial.error });
+        return;
       }
       const finalOutput = manager.getOutput(task.id);
       for (const chunk of finalOutput.slice(outputIndex)) yield chunk;
@@ -300,7 +434,7 @@ async function* runDesireStream(req: UnifiedRequest): AsyncIterable<string> {
       manager.removeEventListener(listener);
     }
 
-    const finalDesire = await loadDesire(id, req.user.username);
+    const finalDesire = await loadDesire(id, username);
     if (!finalDesire) throw new Error('Executed desire could not be reloaded');
     const execution = finalDesire.execution;
     const executionSucceeded = execution?.status === 'completed';
@@ -312,13 +446,13 @@ async function* runDesireStream(req: UnifiedRequest): AsyncIterable<string> {
       execution,
       message: executionSucceeded
         ? `Execution completed for "${finalDesire.title}".`
-        : `Execution failed for "${finalDesire.title}": ${execution?.error || 'unknown error'}.`,
+        : `Execution failed for "${finalDesire.title}": ${execution?.error ? safeStreamErrorMessage(new Error(execution.error), 'execution error') : 'unknown error'}.`,
       awaitingReview: finalDesire.status === 'awaiting_review',
       durationMs: Date.now() - startTime,
     });
   } catch (error) {
     console.error(`${RUN_STREAM_LOG_PREFIX} ❌ Error:`, error);
-    yield namedSse('error', { error: (error as Error).message });
+    yield namedSse('error', { error: safeStreamErrorMessage(error, 'Desire execution failed') });
   }
 }
 
@@ -337,79 +471,64 @@ async function loadReviewableDesire(username: string, id: string): Promise<Desir
   return desire;
 }
 
-function getRequestHeader(req: UnifiedRequest, name: string): string | undefined {
-  const headers = req.headers || {};
-  const lower = name.toLowerCase();
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === lower) {
-      return value;
-    }
-  }
-  return undefined;
-}
-
-function checkOutcomeReviewGetOrigin(req: UnifiedRequest): UnifiedResponse | undefined {
-  if (req.method !== 'GET') return undefined;
-
-  const mode = getExposureMode();
-  const host = getRequestHeader(req, 'host');
-  const secFetchSite = getRequestHeader(req, 'sec-fetch-site')?.trim().toLowerCase();
-  if (secFetchSite === 'cross-site') {
-    return { status: 403, error: 'Cross-site GET requests are not allowed for outcome review' };
-  }
-
-  const origin = getRequestHeader(req, 'origin')?.trim().replace(/\/+$/, '');
-  if (origin && !isOriginAllowed(origin, host, 'POST', mode)) {
-    return { status: 403, error: 'Origin is not allowed for outcome review' };
-  }
-
-  const referer = getRequestHeader(req, 'referer')?.trim();
-  if (referer) {
-    let refererOrigin: string | undefined;
-    try {
-      refererOrigin = new URL(referer).origin;
-    } catch {
-      return { status: 403, error: 'Referer is not allowed for outcome review' };
-    }
-    if (!isOriginAllowed(refererOrigin, host, 'POST', mode)) {
-      return { status: 403, error: 'Referer is not allowed for outcome review' };
-    }
-  }
-
-  return undefined;
-}
-
 export async function handleOutcomeReviewStream(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const auth = requireOwner(req, 'review outcomes');
-  if (auth) {
-    return auth;
+  if (req.method && req.method !== 'POST') {
+    return {
+      status: 405,
+      error: 'Method not allowed; outcome review requires POST',
+      headers: {
+        ...NO_STORE_HEADERS,
+        Allow: 'POST',
+      },
+    };
   }
-  const csrfRejection = checkOutcomeReviewGetOrigin(req);
-  if (csrfRejection) {
-    return csrfRejection;
+
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to review outcomes.',
+    forbiddenMessage: 'Owner role required to review outcomes.',
+  });
+  if (denied) return denied;
+
+  const id = req.params?.id;
+  if (!isValidDesireId(id)) {
+    return agencyFailure('Invalid or missing desire ID', 400);
   }
-  return streamResponse(outcomeReviewStream(req));
+
+  const username = req.user.username.trim();
+  let desire: Desire;
+  try {
+    desire = await loadReviewableDesire(username, id);
+  } catch (error) {
+    return mapWorkflowError(error, 'Failed to prepare outcome review', OUTCOME_STREAM_LOG_PREFIX);
+  }
+
+  if (req.signal?.aborted) {
+    return sseResponse((async function* () {})());
+  }
+
+  return sseResponse(outcomeReviewStream(req, desire));
 }
 
-async function* outcomeReviewStream(req: UnifiedRequest): AsyncIterable<string> {
+async function* outcomeReviewStream(
+  req: UnifiedRequest,
+  preloadedDesire?: Desire,
+  heartbeatMs = AGENCY_WORKFLOW_HEARTBEAT_MS,
+): AsyncIterable<string> {
+  const username = req.user.username.trim();
+  const sessionId = req.sessionId ?? req.user.sessionId;
+  const id = req.params?.id;
+
   try {
-    const auth = requireOwner(req, 'review outcomes');
-    if (auth) {
-      yield dataSse({ type: 'error', message: auth.error });
-      return;
-    }
-    const id = req.params?.id;
     if (!id) {
       yield dataSse({ type: 'error', message: 'Desire ID is required' });
       return;
     }
 
-    yield dataSse({ type: 'phase', phase: 'Loading desire...' });
-    const desire = await loadReviewableDesire(req.user.username, id);
+    const desire = preloadedDesire ?? await loadReviewableDesire(username, id);
     yield dataSse({ type: 'log', message: `Found: "${desire.title}" (status: ${desire.status})` });
     const task = await submitDesireAgent({
       operation: 'review',
-      username: req.user.username,
+      username,
       desireId: id,
       source: 'user',
       metadata: { producer: 'agency-outcome-review-stream' },
@@ -434,15 +553,23 @@ async function* outcomeReviewStream(req: UnifiedRequest): AsyncIterable<string> 
         if (req.signal?.aborted) {
           return;
         }
-        if (!changed) await new Promise<void>(resolve => {
-          const finish = () => {
-            req.signal?.removeEventListener('abort', finish);
-            resolve();
-          };
-          wake = finish;
-          req.signal?.addEventListener('abort', finish, { once: true });
-          if (req.signal?.aborted) finish();
-        });
+        const denial = checkLiveStreamAccess(username, req.user.userId, 'owner', sessionId);
+        if (denial) {
+          yield dataSse({ type: 'error', status: denial.status, message: denial.error });
+          return;
+        }
+        if (!changed) {
+          const outcome = await waitForEventOrHeartbeat(req.signal, fn => { wake = fn; }, heartbeatMs);
+          if (outcome === 'aborted' || req.signal?.aborted) return;
+          if (outcome === 'heartbeat') {
+            const beatDenial = checkLiveStreamAccess(username, req.user.userId, 'owner', sessionId);
+            if (beatDenial) {
+              yield dataSse({ type: 'error', status: beatDenial.status, message: beatDenial.error });
+              return;
+            }
+            yield ': keepalive\n\n';
+          }
+        }
         if (req.signal?.aborted) return;
         changed = false;
         current = manager.getTask(task.id);
@@ -456,7 +583,13 @@ async function* outcomeReviewStream(req: UnifiedRequest): AsyncIterable<string> 
       manager.removeEventListener(listener);
     }
 
-    const reviewed = await loadDesire(id, req.user.username);
+    const finalDenial = checkLiveStreamAccess(username, req.user.userId, 'owner', sessionId);
+    if (finalDenial) {
+      yield dataSse({ type: 'error', status: finalDenial.status, message: finalDenial.error });
+      return;
+    }
+
+    const reviewed = await loadDesire(id, username);
     if (!reviewed?.outcomeReview) throw new Error('Outcome review completed without a durable review');
     yield dataSse({ type: 'result', data: {
       success: true,
@@ -468,6 +601,6 @@ async function* outcomeReviewStream(req: UnifiedRequest): AsyncIterable<string> 
     yield dataSse({ type: 'done' });
   } catch (error) {
     console.error(`${OUTCOME_STREAM_LOG_PREFIX} Stream error:`, error);
-    yield dataSse({ type: 'error', message: (error as Error).message });
+    yield dataSse({ type: 'error', message: safeStreamErrorMessage(error, 'Outcome review failed') });
   }
 }

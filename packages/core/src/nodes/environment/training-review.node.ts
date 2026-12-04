@@ -45,23 +45,34 @@ export const environmentTrainingReviewInputNode = defineNode({
 export const environmentTrainingReviewSaveNode = defineNode({
   ...environmentTrainingReviewSaveSchema,
   async execute(inputs, context) {
-    const { username } = reviewIdentity(context)
+    const { username, bank: contextBank, candidateId: contextCandidateId } = reviewIdentity(context)
     const bank = inputs.bank as Bank
     const candidateId = String(inputs.candidateId ?? '')
     const sourceDigest = String(inputs.sourceDigest ?? '')
-    const parsed = JSON.parse(String(inputs.response ?? '')) as Record<string, unknown>
-    const correction = parsed.correctedOutput ?? parsed.corrected_output ?? parsed['corrected output']
+    if (bank !== contextBank || candidateId !== contextCandidateId) {
+      throw new Error('Curator proposal identity does not match the requested training review')
+    }
+    const rawParsed: unknown = JSON.parse(String(inputs.response ?? ''))
+    if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+      throw new Error(`Curator returned an incomplete review for ${candidateId}`)
+    }
+    const parsed = rawParsed as Record<string, unknown>
+    const correction = (Object.hasOwn(parsed, 'correctedOutput') ? parsed.correctedOutput : undefined)
+      ?? (Object.hasOwn(parsed, 'corrected_output') ? parsed.corrected_output : undefined)
+      ?? (Object.hasOwn(parsed, 'corrected output') ? parsed['corrected output'] : undefined)
     const correctedOutput = typeof correction === 'string' ? correction
       : correction && typeof correction === 'object' ? JSON.stringify(correction) : undefined
-    if (!['correct', 'incorrect', 'uncertain'].includes(String(parsed.verdict))
-      || typeof parsed.reason !== 'string' || !parsed.reason.trim()
-      || parsed.verdict === 'incorrect' && !correctedOutput?.trim()) {
+    const verdict = Object.hasOwn(parsed, 'verdict') ? parsed.verdict : undefined
+    const reason = Object.hasOwn(parsed, 'reason') ? parsed.reason : undefined
+    if (!['correct', 'incorrect', 'uncertain'].includes(String(verdict))
+      || typeof reason !== 'string' || !reason.trim()
+      || verdict === 'incorrect' && !correctedOutput?.trim()) {
       throw new Error(`Curator returned an incomplete review for ${candidateId}`)
     }
     saveEnvironmentTrainingProposal(username, bank, {
-      candidateId, sourceDigest, verdict: parsed.verdict as 'correct' | 'incorrect' | 'uncertain',
-      reason: parsed.reason, ...(correctedOutput ? { correctedOutput } : {}),
+      candidateId, sourceDigest, verdict: verdict as 'correct' | 'incorrect' | 'uncertain',
+      reason, ...(correctedOutput ? { correctedOutput } : {}),
     })
-    return { saved: true, verdict: parsed.verdict }
+    return { saved: true, verdict }
   },
 })

@@ -67,11 +67,11 @@ function observation(kind: string, sessionId = `body-${kind}`) {
           raw: { unknown_new_sensor: { measured: true, value: 37 } } } } } } satisfies EnvironmentObservation
 }
 
-for (const [kind, measurements, promptProperty] of [
-  ['tipped', { tilt_degrees: 72.5 }, 'tippedPrompt'],
-  ['rapid_movement', { acceleration_change_g: 1.7, rotation_dps: 201.3 }, 'rapidMovementPrompt'],
+for (const [kind, measurements, expectedDetails, promptProperty] of [
+  ['tipped', { tilt_degrees: 72.5 }, { tilt_degrees: 72.5 }, 'tippedPrompt'],
+  ['rapid_movement', { acceleration_change_g: 1.7, rotation_dps: 201.3 }, { acceleration_change_g: 1.7, rotation_dps: 201.3, tilt_degrees: 72.5 }, 'rapidMovementPrompt'],
 ] as const) {
-  test(`${kind} sends only its event kind and selected prompt while preserving complete event evidence`, async () => {
+  test(`${kind} sends compact event measurements and selected prompt while preserving complete event evidence`, async () => {
     const current = observation(kind)
     const originalEvent = JSON.stringify(current.state.bodyEvent)
     const properties = graph.nodes.find(node => node.id === 'event')!.data.properties!
@@ -79,7 +79,7 @@ for (const [kind, measurements, promptProperty] of [
       conversationHistory: ['unrelated-history'], persona: { name: 'unrelated-persona' },
       robotStatus: { unrelated: true }, memories: ['unrelated-memory'] } as any, properties)
     const supplied = JSON.parse(result.messages[1].content)
-    assert.deepEqual(supplied, { eventKind: kind })
+    assert.deepEqual(supplied, { eventKind: kind, ...expectedDetails })
     assert.equal(result.event, current.state.bodyEvent)
     assert.equal(JSON.stringify(result.event), originalEvent)
     assert.equal(JSON.stringify(current.state.bodyEvent), originalEvent)
@@ -113,15 +113,27 @@ for (const [kind, measurements, promptProperty] of [
   }
 }
 
-for (const stallData of [
-  { joints: [{ id: 0, name: 'rear_left_shoulder' }], reason: 'no_position_progress', outputs_released: true },
-  { joints: [{ id: 7, name: 'front_left_carrier' }, { id: 11, name: 'front_right_crank' }],
-    reason: 'no_position_progress', outputs_released: true },
-  { joints: [{ id: 4, name: 'rear_right_carrier' }],
-    outputs_released: false, release_error: 'Body rejected release' },
-  {},
-]) {
-  test(`servo stall preserves reported joint identities and release evidence (${JSON.stringify(stallData)})`, async () => {
+for (const [stallData, expectedExtra] of [
+  [
+    { joints: [{ id: 0, name: 'rear_left_shoulder' }], reason: 'no_position_progress', outputs_released: true },
+    { stalled_joint_names: ['rear left shoulder'], motion_stopped: true },
+  ],
+  [
+    { joints: [{ id: 7, name: 'front_left_carrier' }, { id: 11, name: 'front_right_crank' }],
+      reason: 'no_position_progress', outputs_released: true, motion_stopped: true, stopped_commands: ['walk'] },
+    { stalled_joint_names: ['front left carrier', 'front right crank'], motion_stopped: true, stopped_commands: ['walk'] },
+  ],
+  [
+    { joints: [{ id: 4, name: 'rear_right_carrier' }],
+      outputs_released: false, release_error: 'Body rejected release' },
+    { stalled_joint_names: ['rear right carrier'], motion_stopped: true },
+  ],
+  [
+    {},
+    { motion_stopped: true },
+  ],
+] as const) {
+  test(`servo stall preserves reported joint identities, motion-stopped state, and release evidence (${JSON.stringify(stallData)})`, async () => {
     const current = observation('servo_stall')
     const event = { ...current.state.bodyEvent, data: { kind: 'servo_stall', ...stallData,
       joint_mask: 2048, command_sequence: 27, clock_us: 123456, unrelated_sensor: 'not speech context' } }
@@ -130,12 +142,19 @@ for (const stallData of [
     const result = await fastBodyEventContextNode.execute({}, { environmentObservation: {
       ...current, state: { ...current.state, bodyEvent: event },
     }, persona: 'not supplied', conversationHistory: ['not supplied'] } as any, properties)
-    assert.deepEqual(JSON.parse(result.messages[1].content), { eventKind: 'servo_stall', ...stallData })
+    assert.deepEqual(JSON.parse(result.messages[1].content), { eventKind: 'servo_stall', ...stallData, ...expectedExtra })
     assert.equal(result.messages[0].content, properties.motorStallPrompt)
     assert.equal(result.messages.length, 2)
     assert.equal(result.sessionId, current.sessionId)
     assert.equal(result.event, event)
     assert.equal(JSON.stringify(event), original)
+    const idleEvent = { ...current.state.bodyEvent, data: { kind: 'servo_stall', ...stallData,
+      joint_mask: 2048, command_sequence: 0, clock_us: 123456 } }
+    const idleResult = await fastBodyEventContextNode.execute({}, { environmentObservation: {
+      ...current, state: { ...current.state, bodyEvent: idleEvent },
+    } } as any, properties)
+    const idlePayload = JSON.parse(idleResult.messages[1].content)
+    assert.equal(idlePayload.motion_stopped, (stallData as any).motion_stopped === true ? true : undefined)
     await assert.rejects(() => fastBodyEventContextNode.execute({}, { environmentObservation: {
       ...current, state: { ...current.state, bodyEvent: event },
     } }, { ...properties, motorStallPrompt: '' }), /requires its reaction prompt/)
@@ -149,7 +168,7 @@ test('speech parser retains exact wording and exposes malformed output to the ex
   await assert.rejects(() => fastBodyEventResponseNode.execute({ response: '{"speech":null}' }, {}, {}), /requires speech/)
 })
 
-const committedReactions: Array<{ eventKind: string; speech: string; timestamp: string }> = []
+const committedReactionPhrases: string[] = []
 
 for (const [kind, expression, available, speechMode] of [
   ['tipped', 'confused', true, 'enabled'], ['rapid_movement', 'surprised', true, 'enabled'],
@@ -160,7 +179,7 @@ for (const [kind, expression, available, speechMode] of [
   test(`${kind} ${kind === 'servo_stall' ? 'delivers a help request without selecting a face' : available
     ? 'sets before inference and releases after outputs' : 'reports unavailable face without release'} with ${speechMode} speech`, async () => {
     await withUserContext({ username, userId: user.id, role: 'owner' }, async () => {
-      const expectedRecentReactions = committedReactions.slice(-6)
+      const expectedAvoidPhrases = committedReactionPhrases.slice(-6)
       const utterance = `${spoken} [${kind}:${available}:${speechMode}]`
       generatedSpeech = speechMode === 'empty' ? '' : utterance
       speechDisabled = speechMode === 'disabled'
@@ -239,15 +258,19 @@ for (const [kind, expression, available, speechMode] of [
         assert.equal(request.role, 'lightweight')
         assert.equal(request.options.enableThinking, false)
         assert.equal(request.options.temperature, 0.8)
+        assert.equal(request.options.topK, 40)
         assert.equal(request.options.repeatPenalty, 1.2)
         assert.deepEqual(request.options.jsonSchema.required, ['speech'])
         assert.deepEqual(JSON.parse(request.messages[1].content), { eventKind: kind,
+          ...(kind === 'tipped' ? { tilt_degrees: 72.5 } : {}),
+          ...(kind === 'rapid_movement' ? { acceleration_change_g: 1.7, rotation_dps: 201.3, tilt_degrees: 72.5 } : {}),
           ...(kind === 'servo_stall' ? { joints: current.state.bodyEvent.data.joints,
+            stalled_joint_names: ['rear left shoulder'],
             reason: 'no_position_progress', outputs_released: true } : {}),
-          ...(expectedRecentReactions.length ? { recentReactions: expectedRecentReactions } : {}),
+          ...(expectedAvoidPhrases.length ? { avoidRepeatingPhrases: expectedAvoidPhrases } : {}),
         })
         if (hasFeed) {
-          committedReactions.push({ eventKind: kind, speech: utterance, timestamp: current.timestamp })
+          committedReactionPhrases.push(utterance)
         }
         assert.deepEqual(result.nodes.get('event')?.outputs?.event, current.state.bodyEvent)
         const selectedFace = result.nodes.get(kind === 'tipped' ? 'tipped-face' : 'movement-face')!
@@ -324,7 +347,7 @@ for (const [kind, expression, available, speechMode] of [
 
 after(() => { eventBus.disconnect(); mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }) })
 
-test('recentReactionLimit bounds attributed prior fast reactions and omits history when set to zero', async () => {
+test('recentReactionLimit bounds deduplicated prior fast reactions, collapses duplicate echoes, and omits history when set to zero', async () => {
   const properties = graph.nodes.find(node => node.id === 'event')!.data.properties!
   const current = observation('rapid_movement', 'limit-check')
   const limited = await fastBodyEventContextNode.execute({}, {
@@ -332,12 +355,51 @@ test('recentReactionLimit bounds attributed prior fast reactions and omits histo
   } as any, { ...properties, recentReactionLimit: 2 })
   assert.deepEqual(JSON.parse(limited.messages[1].content), {
     eventKind: 'rapid_movement',
-    recentReactions: committedReactions.slice(-2),
+    acceleration_change_g: 1.7,
+    rotation_dps: 201.3,
+    tilt_degrees: 72.5,
+    avoidRepeatingPhrases: committedReactionPhrases.slice(-2),
   })
+
+  // Commit three identical echoes and verify readRecentFastBodyReactionPhrases collapses them to one slot.
+  await withUserContext({ username, userId: user.id, role: 'owner' }, async () => {
+    const repeatedLine = "I'm trying to keep you steady, but your fear is just a distraction."
+    for (let idx = 0; idx < 3; idx += 1) {
+      generatedSpeech = repeatedLine
+      speechDisabled = true
+      const echoObs = observation('rapid_movement', `echo-dup-${idx}`)
+      const work = manager.enqueue({ type: 'generic', handler: 'graph.resume', source: 'environment',
+        username, input: {}, maxAttempts: 1 })
+      assert.ok(manager.claim(work.id))
+      try {
+        await withGraphWork(work, id => manager.attachExecution(work.id, id),
+          () => runDurableGraph({ graph, context: { username, userId: user.id, cognitiveMode: 'environment',
+            environmentObservation: echoObs, environmentObservationCurrent: true, userMessage: '' } }),
+          async (input: any) => manager.enqueue(input))
+      } finally {
+        if (manager.getTask(work.id)?.state === 'leased') manager.complete(work.id, true)
+        speechDisabled = false
+        generatedSpeech = spoken
+      }
+    }
+  })
+
+  const deduped = await fastBodyEventContextNode.execute({}, {
+    username, environmentObservation: current,
+  } as any, { ...properties, recentReactionLimit: 3 })
+  const dedupedPayload = JSON.parse(deduped.messages[1].content)
+  assert.deepEqual(dedupedPayload.avoidRepeatingPhrases, [
+    ...committedReactionPhrases.slice(-2),
+    "I'm trying to keep you steady, but your fear is just a distraction.",
+  ])
+
   const disabled = await fastBodyEventContextNode.execute({}, {
     username, environmentObservation: current,
   } as any, { ...properties, recentReactionLimit: 0 })
   assert.deepEqual(JSON.parse(disabled.messages[1].content), {
     eventKind: 'rapid_movement',
+    acceleration_change_g: 1.7,
+    rotation_dps: 201.3,
+    tilt_degrees: 72.5,
   })
 })

@@ -1,11 +1,38 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { audit } from './audit.js';
 import { getUserContext } from './context.js';
+import { acquireLock } from './locks.js';
 import { loadModelRegistry } from './model-resolver.js';
 import { systemPaths } from './path-builder.js';
 import { loadPersonaFacetConfig } from './persona-facets.js';
 import { storageClient } from './storage-client.js';
+
+const MOOD_LOCK_WAIT_MS = 2_000;
+const MOOD_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
+function withMoodLock<T>(scope: string, username: string, operation: () => T): T {
+  const hash = createHash('sha256').update(username).digest('hex').slice(0, 16);
+  const lockName = `mood-${scope}-${hash}`;
+  const deadline = Date.now() + MOOD_LOCK_WAIT_MS;
+  while (true) {
+    try {
+      const lock = acquireLock(lockName, { exitOnSignal: false });
+      try {
+        return operation();
+      } finally {
+        lock.release();
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
+        Atomics.wait(MOOD_LOCK_SLEEP, 0, 0, 15);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
 
 export type MoodBufferSource = 'conversation' | 'inner' | 'both';
 
@@ -155,31 +182,34 @@ export function validateMoodSettingsUpdate(username: string, updates: Partial<Mo
 }
 
 export function saveMoodSettings(username: string, updates: Partial<MoodSettings>, actor: string): MoodSettings {
-  const next = validateMoodSettingsUpdate(username, updates);
-  const payload = `${JSON.stringify({
-    version: '1.0.0',
-    lastUpdated: new Date().toISOString(),
-    settings: next,
-  }, null, 2)}\n`;
-  const write = storageClient.writeSync({
-    username,
-    category: 'config',
-    subcategory: 'etc',
-    relativePath: 'mood.json',
-    data: payload,
-    encoding: 'utf8',
+  return withMoodLock('settings', username, () => {
+    const next = validateMoodSettingsUpdate(username, updates);
+    const payload = `${JSON.stringify({
+      version: '1.0.0',
+      lastUpdated: new Date().toISOString(),
+      settings: next,
+    }, null, 2)}\n`;
+    const write = storageClient.writeSync({
+      username,
+      category: 'config',
+      subcategory: 'etc',
+      relativePath: 'mood.json',
+      data: payload,
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    if (!write.success) {
+      throw new Error(write.error || `Cannot persist mood settings for "${username}"`);
+    }
+    audit({
+      level: 'info',
+      category: 'data_change',
+      event: 'mood_settings_updated',
+      actor,
+      details: { username, updates: Object.keys(updates) },
+    });
+    return next;
   });
-  if (!write.success) {
-    throw new Error(write.error || `Cannot persist mood settings for "${username}"`);
-  }
-  audit({
-    level: 'info',
-    category: 'data_change',
-    event: 'mood_settings_updated',
-    actor,
-    details: { username, updates: Object.keys(updates) },
-  });
-  return next;
 }
 
 export function loadMoodState(username: string): MoodState {
@@ -205,19 +235,22 @@ export function loadMoodState(username: string): MoodState {
 }
 
 export function saveMoodState(username: string, patch: MoodState): MoodState {
-  const definedPatch = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
-  const next = { ...loadMoodState(username), ...definedPatch };
-  const write = storageClient.writeSync({
-    username,
-    category: 'state',
-    relativePath: 'mood-state.json',
-    data: `${JSON.stringify(next, null, 2)}\n`,
-    encoding: 'utf8',
+  return withMoodLock('state', username, () => {
+    const definedPatch = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+    const next = { ...loadMoodState(username), ...definedPatch };
+    const write = storageClient.writeSync({
+      username,
+      category: 'state',
+      relativePath: 'mood-state.json',
+      data: `${JSON.stringify(next, null, 2)}\n`,
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    if (!write.success) {
+      throw new Error(write.error || `Cannot persist mood state for "${username}"`);
+    }
+    return next;
   });
-  if (!write.success) {
-    throw new Error(write.error || `Cannot persist mood state for "${username}"`);
-  }
-  return next;
 }
 
 export function isPersonaSummaryGloballyEnabled(username?: string): boolean {

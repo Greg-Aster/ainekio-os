@@ -2,15 +2,35 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
-import {
+import test, { after } from 'node:test';
+
+const previousRoot = process.env.METAHUMAN_ROOT;
+const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-curiosity-root-'));
+process.env.METAHUMAN_ROOT = isolatedRoot;
+
+const { eventBus } = await import('./infrastructure/event-bus/client.js');
+eventBus.disconnect();
+const { setAuditEnabled } = await import('./audit.js');
+setAuditEnabled(false);
+const { registerProfileStorageConfigGetter } = await import('./path-builder.js');
+const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('./users.js');
+registerProfileStorageConfigGetter(getProfileStorageConfig);
+const { initializeEncryption, lockProfile, unlockProfile } = await import('./encryption.js');
+const {
   CuriosityQuestionNotFoundError,
   CuriosityQuestionResolutionConflictError,
   CuriosityQuestionStore,
-} from './curiosity-questions.js';
-import { parseCuriosityConfig } from './config.js';
+} = await import('./curiosity-questions.js');
+const { parseCuriosityConfig } = await import('./config.js');
 
-function temporaryStore(): { root: string; store: CuriosityQuestionStore } {
+after(() => {
+  eventBus.disconnect();
+  fs.rmSync(isolatedRoot, { recursive: true, force: true });
+  if (previousRoot === undefined) delete process.env.METAHUMAN_ROOT;
+  else process.env.METAHUMAN_ROOT = previousRoot;
+});
+
+function temporaryStore() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-curiosity-questions-'));
   return {
     root,
@@ -166,4 +186,64 @@ test('strictly validates new curiosity config while normalizing the legacy profi
     () => parseCuriosityConfig({ ...legacy, maxOpenQuestions: 6 }),
     /between 0 and 5/,
   );
+});
+
+test('AES-256 encrypted profiles persist curiosity questions encrypted with 0o600 and fail closed when locked', async t => {
+  const encUsername = `curiosity-aes-${Date.now()}`;
+  const encPassword = 'curiosity-aes-password';
+  const encUser = createUser(encUsername, 'login-only', 'standard');
+  const encProfileRoot = path.join(isolatedRoot, 'profiles', encUsername);
+  fs.mkdirSync(encProfileRoot, { recursive: true });
+  updateProfileStorage(encUser.id, {
+    path: encProfileRoot,
+    type: 'encrypted',
+    encryption: { type: 'aes256', useLoginPassword: true, unlocked: true },
+  });
+  initializeEncryption(encProfileRoot, encPassword);
+  t.after(() => lockProfile(encProfileRoot));
+
+  const store = new CuriosityQuestionStore();
+  const created = await store.create(encUsername, {
+    id: 'cur-q-aes-1',
+    question: 'What encrypted curiosity topic should we discuss?',
+    askedAt: '2026-09-01T12:00:00.000Z',
+  });
+  assert.equal(created.status, 'pending');
+
+  const pendingPlain = path.join(encProfileRoot, 'state', 'curiosity', 'questions', 'pending', 'cur-q-aes-1.json');
+  const pendingEnc = `${pendingPlain}.enc`;
+  assert.equal(fs.existsSync(pendingPlain), false, 'AES-256 profile must never write plaintext curiosity question');
+  assert.equal(fs.existsSync(pendingEnc), true, 'AES-256 profile must write encrypted .enc curiosity question');
+  assert.equal(fs.statSync(pendingEnc).mode & 0o777, 0o600);
+
+  assert.equal((await store.listPending(encUsername)).length, 1);
+  assert.equal((await store.get(encUsername, 'cur-q-aes-1'))?.question, 'What encrypted curiosity topic should we discuss?');
+
+  // Concurrent createOrGet publishes exactly one durable encrypted question
+  const raced = await Promise.all([
+    store.createOrGet(encUsername, { id: 'cur-q-aes-race', question: 'First encrypted question' }),
+    store.createOrGet(encUsername, { id: 'cur-q-aes-race', question: 'Second encrypted question' }),
+  ]);
+  assert.deepEqual(raced.map(item => item.created).sort(), [false, true]);
+  assert.deepEqual(raced[0].record, raced[1].record);
+
+  // Lock profile -> reads and writes fail closed
+  lockProfile(encProfileRoot);
+  await assert.rejects(() => store.get(encUsername, 'cur-q-aes-1'), /locked/i);
+  await assert.rejects(() => store.listPending(encUsername), /locked/i);
+  await assert.rejects(() => store.create(encUsername, { question: 'Blocked while locked' }), /locked/i);
+  await assert.rejects(() => store.resolve(encUsername, 'cur-q-aes-1', 'answered'), /locked/i);
+
+  // Unlock -> resolve moves encrypted record to answered without plaintext shadow
+  assert.equal(unlockProfile(encProfileRoot, encPassword), true);
+  const resolved = await store.resolve(encUsername, 'cur-q-aes-1', 'answered', '2026-09-01T12:30:00.000Z');
+  assert.equal(resolved.changed, true);
+  assert.equal(resolved.record.status, 'answered');
+
+  const answeredPlain = path.join(encProfileRoot, 'state', 'curiosity', 'questions', 'answered', 'cur-q-aes-1.json');
+  const answeredEnc = `${answeredPlain}.enc`;
+  assert.equal(fs.existsSync(pendingEnc), false);
+  assert.equal(fs.existsSync(answeredPlain), false);
+  assert.equal(fs.existsSync(answeredEnc), true);
+  assert.equal(fs.statSync(answeredEnc).mode & 0o777, 0o600);
 });

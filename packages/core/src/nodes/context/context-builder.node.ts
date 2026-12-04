@@ -197,7 +197,6 @@ export const ContextBuilderNode: NodeDefinition = defineNode({
 
     const historyMessages = Array.isArray(conversationHistory)
       ? conversationHistory
-          .slice(-20)
           .filter((msg: any) => (
             (msg?.role === 'user' || msg?.role === 'assistant')
             && typeof (msg?.content ?? msg?.message) === 'string'

@@ -46,7 +46,7 @@ test('explicit user requests begin low and activate after genuine reinforcement'
     observedAt: '2026-09-04T00:00:00.000Z',
   })
   assert.equal(desire.status, 'nascent')
-  desire.strength += DEFAULT_AGENCY_CONFIG.thresholds.decay.reinforcementBoost
+  desire.strength = desire.threshold
   assert.equal(isAboveThreshold(desire), true)
   assert.equal(isDesireActivationEligible(desire), true)
 })

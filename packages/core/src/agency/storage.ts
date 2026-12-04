@@ -7,9 +7,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { getUserContext } from '../context.js';
 import { audit } from '../audit.js';
+import { acquireLock } from '../locks.js';
+import { isProfileLockedError } from '../profile-sync.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
 import { deleteProfileData, storageClient, validateProfileDeletion } from '../storage-client.js';
 import { ENCRYPTED_EXTENSION } from '../encryption.js';
@@ -26,20 +28,23 @@ import type {
   DesireOutcomeReview,
   DesireExecution,
   DesireMilestone,
-  DesireGoalProgress,
   DesireEvidence,
 } from './types.js';
-import { statusToStage, initializeDesireMetrics } from './types.js';
-import { isDesireActivationEligible } from './desire-strength.js';
+import {
+  statusToStage,
+  initializeDesireMetrics,
+  getScratchpadEntryFilename,
+  updateScratchpadSummary,
+  initializeScratchpadSummary,
+} from './types.js';
 import {
   ACTIVE_DESIRE_STATUSES,
-  NEEDS_ACTION_DESIRE_STATUSES,
   OPEN_DESIRE_STATUSES,
   TERMINAL_DESIRE_STATUSES,
 } from './lifecycle-policy.js';
 
 // ============================================================================
-// Constants
+// Constants & Safety Helpers
 // ============================================================================
 
 // Desires are stored under persona/desires/ (identity-related)
@@ -49,6 +54,104 @@ const SUBCATEGORY = 'desires' as const;
 
 // Folder-based storage: each desire has its own folder at folders/{id}/
 const FOLDER_BASE = 'folders';
+
+const DESIRE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const REVIEW_ID_RE = /^[a-zA-Z0-9_.-]{1,160}$/;
+const SCRATCHPAD_FILENAME_RE = /^[a-zA-Z0-9_-]{1,128}\.json$/;
+const LEGACY_STATUS_DIRS = [
+  'nascent', 'pending', 'evaluating', 'planning', 'questioning', 'reviewing',
+  'approved', 'awaiting_approval', 'executing', 'awaiting_review',
+  'needs_attention', 'paused', 'completed', 'rejected', 'abandoned', 'archived', 'failed', 'active',
+] as const;
+const LEGACY_STATUS_DIR_SET = new Set<string>(LEGACY_STATUS_DIRS);
+
+const inProcessLockQueues = new Map<string, Promise<void>>();
+
+function resolveLockUserKey(username?: string): string {
+  const resolved = username?.trim() || getUserContext()?.username?.trim() || 'default';
+  return resolved;
+}
+
+function agencyLockName(scope: string, key: string): string {
+  return `agency-${scope}-${createHash('sha256').update(key).digest('hex')}`;
+}
+
+async function withAgencyLock<T>(lockName: string, fn: () => Promise<T>): Promise<T> {
+  const previous = inProcessLockQueues.get(lockName) ?? Promise.resolve();
+  let releaseQueue!: () => void;
+  const current = new Promise<void>(resolve => {
+    releaseQueue = resolve;
+  });
+  const chained = previous.then(() => current, () => current);
+  inProcessLockQueues.set(lockName, chained);
+
+  await previous.catch(() => {});
+  let lock: ReturnType<typeof acquireLock> | undefined;
+  try {
+    lock = acquireLock(lockName, { exitOnSignal: false });
+    return await fn();
+  } finally {
+    try {
+      lock?.release();
+    } finally {
+      releaseQueue();
+      if (inProcessLockQueues.get(lockName) === chained) {
+        inProcessLockQueues.delete(lockName);
+      }
+    }
+  }
+}
+
+function withDesireLock<T>(desireId: string, username: string | undefined, fn: () => Promise<T>): Promise<T> {
+  assertValidDesireId(desireId);
+  return withAgencyLock(agencyLockName('desire', `${resolveLockUserKey(username)}:${desireId}`), fn);
+}
+
+function withMetricsLock<T>(username: string | undefined, fn: () => Promise<T>): Promise<T> {
+  return withAgencyLock(agencyLockName('metrics', resolveLockUserKey(username)), fn);
+}
+
+function withGeneratorScratchpadLock<T>(username: string | undefined, fn: () => Promise<T>): Promise<T> {
+  return withAgencyLock(agencyLockName('gen-scratchpad', resolveLockUserKey(username)), fn);
+}
+
+function assertValidDesireId(desireId: string): void {
+  if (typeof desireId !== 'string' || !DESIRE_ID_RE.test(desireId)) {
+    throw new Error('Invalid desire ID');
+  }
+}
+
+function assertValidReviewId(reviewId: string): void {
+  if (
+    typeof reviewId !== 'string'
+    || !REVIEW_ID_RE.test(reviewId)
+    || reviewId.includes('..')
+    || reviewId.startsWith('.')
+    || reviewId.endsWith('.')
+  ) {
+    throw new Error('Invalid review ID');
+  }
+}
+
+function assertValidScratchpadFilename(filename: string): void {
+  if (typeof filename !== 'string' || !SCRATCHPAD_FILENAME_RE.test(filename)) {
+    throw new Error('Invalid scratchpad filename');
+  }
+}
+
+function assertPositiveInteger(value: number, label: string): void {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`Invalid ${label}`);
+  }
+}
+
+function throwIfProfileLocked(errorMessage: string | undefined): void {
+  if (!errorMessage) return;
+  const error = new Error(errorMessage);
+  if (isProfileLockedError(error)) {
+    throw error;
+  }
+}
 
 function notifyAgencyChange(username?: string, desireId?: string): void {
   eventBus.emit('core', 'agency.changed', {
@@ -87,6 +190,7 @@ export function getAgencyHistoryResetPaths(username: string): string[] {
  * Get the folder path for a desire.
  */
 export function getDesireFolderPath(desireId: string): string {
+  assertValidDesireId(desireId);
   return `${FOLDER_BASE}/${desireId}`;
 }
 
@@ -105,16 +209,13 @@ async function ensureDesireFolder(desireId: string, username?: string): Promise<
       relativePath: `${folderPath}/${subdir}/.gitkeep`,
       data: '',
       encoding: 'utf8',
+      mode: 0o600,
     });
     if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
   }
 }
 
-/**
- * Save a desire to storage.
- * Uses folder-based storage: folders/{id}/manifest.json
- */
-export async function saveDesire(desire: Desire, username?: string): Promise<void> {
+async function writeDesireManifestUnlocked(desire: Desire, username?: string): Promise<void> {
   const folderPath = getDesireFolderPath(desire.id);
 
   // Ensure folder exists
@@ -133,9 +234,18 @@ export async function saveDesire(desire: Desire, username?: string): Promise<voi
       metrics: desire.metrics || initializeDesireMetrics(),
     }, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
   notifyAgencyChange(username, desire.id);
+}
+
+/**
+ * Save a desire to storage.
+ * Uses folder-based storage: folders/{id}/manifest.json
+ */
+export async function saveDesire(desire: Desire, username?: string): Promise<void> {
+  await withDesireLock(desire.id, username, () => writeDesireManifestUnlocked(desire, username));
 }
 
 /** Preserve the exact pre-migration manifest in an inert, timestamped backup. */
@@ -145,6 +255,7 @@ export async function saveDesireMigrationBackup(
   username?: string,
 ): Promise<void> {
   if (!/^[a-zA-Z0-9_-]+$/.test(migrationId)) throw new Error('Invalid Agency migration ID');
+  assertValidDesireId(desire.id);
   const written = await storageClient.write({
     username,
     category: CATEGORY,
@@ -152,6 +263,7 @@ export async function saveDesireMigrationBackup(
     relativePath: `migration-backups/${migrationId}/${desire.id}.json`,
     data: JSON.stringify(desire, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
 }
@@ -175,6 +287,7 @@ export async function loadDesire(desireId: string, username?: string): Promise<D
     return JSON.parse(result.data as string) as Desire;
   }
 
+  throwIfProfileLocked(result.error);
   return null;
 }
 
@@ -284,21 +397,6 @@ export async function listActiveDesires(username?: string): Promise<Desire[]> {
   return allDesires.filter(d => ACTIVE_DESIRE_STATUSES.includes(d.status));
 }
 
-export async function listOpenDesires(username?: string): Promise<Desire[]> {
-  const allDesires = await listAllDesires(username);
-  return allDesires.filter(d => OPEN_DESIRE_STATUSES.includes(d.status));
-}
-
-export async function listDesiresNeedingAction(username?: string): Promise<Desire[]> {
-  const allDesires = await listAllDesires(username);
-  return allDesires.filter(d => NEEDS_ACTION_DESIRE_STATUSES.includes(d.status));
-}
-
-export async function listTerminalDesires(username?: string): Promise<Desire[]> {
-  const allDesires = await listAllDesires(username);
-  return allDesires.filter(d => TERMINAL_DESIRE_STATUSES.includes(d.status));
-}
-
 /**
  * List all pending desires (waiting for threshold).
  */
@@ -311,60 +409,6 @@ export async function listPendingDesires(username?: string): Promise<Desire[]> {
  */
 export async function listNascentDesires(username?: string): Promise<Desire[]> {
   return listDesiresByStatus('nascent', username);
-}
-
-/**
- * List all desires awaiting user approval.
- * Uses folder-based storage only.
- */
-export async function listDesiresPendingApproval(username?: string): Promise<Desire[]> {
-  return listDesiresByStatus('awaiting_approval', username);
-}
-
-/**
- * Get count of desires by status.
- */
-export async function getDesireCount(status: DesireStatus, username?: string): Promise<number> {
-  const desires = await listDesiresByStatus(status, username);
-  return desires.length;
-}
-
-// ============================================================================
-// Plan Storage
-// ============================================================================
-
-/**
- * Save a plan to storage.
- */
-export async function savePlan(plan: DesirePlan, username?: string): Promise<void> {
-  const written = await storageClient.write({
-    username,
-    category: CATEGORY,
-    subcategory: SUBCATEGORY,
-    relativePath: `plans/${plan.id}.json`,
-    data: JSON.stringify(plan, null, 2),
-    encoding: 'utf8',
-  });
-  if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
-}
-
-/**
- * Load a plan by ID.
- */
-export async function loadPlan(planId: string, username?: string): Promise<DesirePlan | null> {
-  const result = await storageClient.read({
-    username,
-    category: CATEGORY,
-    subcategory: SUBCATEGORY,
-    relativePath: `plans/${planId}.json`,
-    encoding: 'utf8',
-  });
-
-  if (!result.success || !result.data) {
-    return null;
-  }
-
-  return JSON.parse(result.data as string) as DesirePlan;
 }
 
 // ============================================================================
@@ -411,6 +455,7 @@ export async function saveAgencyConfig(config: AgencyConfig, username?: string):
     relativePath: 'config.json',
     data: JSON.stringify(config, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
   notifyAgencyChange(username, undefined);
@@ -433,6 +478,7 @@ export async function loadMetrics(username?: string): Promise<AgencyMetrics | nu
   });
 
   if (!result.success || !result.data) {
+    throwIfProfileLocked(result.error);
     return null;
   }
 
@@ -440,9 +486,9 @@ export async function loadMetrics(username?: string): Promise<AgencyMetrics | nu
 }
 
 /**
- * Save agency metrics.
+ * Save agency metrics (caller holds metrics lock).
  */
-export async function saveMetrics(metrics: AgencyMetrics, username?: string): Promise<void> {
+async function saveMetricsUnlocked(metrics: AgencyMetrics, username?: string): Promise<void> {
   const written = await storageClient.write({
     username,
     category: CATEGORY,
@@ -450,15 +496,16 @@ export async function saveMetrics(metrics: AgencyMetrics, username?: string): Pr
     relativePath: 'metrics/agency-stats.json',
     data: JSON.stringify(metrics, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
   notifyAgencyChange(username, undefined);
 }
 
 /**
- * Initialize metrics if they don't exist.
+ * Initialize metrics if they don't exist (caller holds metrics lock).
  */
-export async function initializeMetrics(username?: string): Promise<AgencyMetrics> {
+async function initializeMetricsUnlocked(username?: string): Promise<AgencyMetrics> {
   const existing = await loadMetrics(username);
   if (existing) {
     return existing;
@@ -477,32 +524,12 @@ export async function initializeMetrics(username?: string): Promise<AgencyMetric
     updatedAt: new Date().toISOString(),
   };
 
-  await saveMetrics(initial, username);
+  await saveMetricsUnlocked(initial, username);
   return initial;
 }
 
 /** Numeric metric keys for type safety */
 type NumericMetricKey = Exclude<keyof AgencyMetrics, 'updatedAt'>;
-
-/**
- * Update a specific numeric metric.
- */
-export async function updateMetric(
-  key: NumericMetricKey,
-  value: number,
-  username?: string
-): Promise<void> {
-  const metrics = await loadMetrics(username) || await initializeMetrics(username);
-
-  // Create updated metrics object
-  const updated: AgencyMetrics = {
-    ...metrics,
-    [key]: value,
-    updatedAt: new Date().toISOString(),
-  };
-
-  await saveMetrics(updated, username);
-}
 
 /**
  * Increment a counter metric.
@@ -512,32 +539,23 @@ export async function incrementMetric(
   amount: number = 1,
   username?: string
 ): Promise<void> {
-  const metrics = await loadMetrics(username) || await initializeMetrics(username);
+  await withMetricsLock(username, async () => {
+    const metrics = await loadMetrics(username) || await initializeMetricsUnlocked(username);
 
-  const current = metrics[key] || 0;
-  const updated: AgencyMetrics = {
-    ...metrics,
-    [key]: current + amount,
-    updatedAt: new Date().toISOString(),
-  };
+    const current = metrics[key] || 0;
+    const updated: AgencyMetrics = {
+      ...metrics,
+      [key]: current + amount,
+      updatedAt: new Date().toISOString(),
+    };
 
-  await saveMetrics(updated, username);
+    await saveMetricsUnlocked(updated, username);
+  });
 }
 
 // ============================================================================
 // Utility Functions
 // ============================================================================
-
-/**
- * Check if agency storage exists for a user.
- */
-export function agencyStorageExists(username?: string): boolean {
-  return storageClient.exists({
-    username,
-    category: CATEGORY,
-    subcategory: SUBCATEGORY,
-  });
-}
 
 /**
  * Initialize agency storage directories.
@@ -570,6 +588,7 @@ export async function initializeAgencyStorage(username?: string): Promise<void> 
         relativePath: placeholderPath,
         data: '',
         encoding: 'utf8',
+        mode: 0o600,
       });
       if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
     }
@@ -578,7 +597,8 @@ export async function initializeAgencyStorage(username?: string): Promise<void> 
 
 /**
  * Get all desires (across all statuses).
- * Uses folder-based storage with fallback to legacy status directories.
+ * Uses folder-based storage and only probes legacy status directories if any
+ * actually exist at the root of persona/desires/.
  * This read is deliberately side-effect free. Legacy migration is an explicit,
  * dry-run-first owner operation rather than a hidden consequence of listing.
  */
@@ -587,8 +607,25 @@ export async function listAllDesires(username?: string): Promise<Desire[]> {
   const folderDesires = await listDesiresFromFolders(username);
   const folderIds = new Set(folderDesires.map(d => d.id));
 
-  // Then check legacy status directories for any not in folders
-  const legacyDesires = await listDesiresFromLegacyDirectories(username);
+  // Probe the desires root once to check whether any legacy status directories exist
+  const rootListing = await storageClient.list({
+    username,
+    category: CATEGORY,
+    subcategory: SUBCATEGORY,
+  });
+  if (!rootListing.success) {
+    throwIfProfileLocked(rootListing.error);
+    return folderDesires;
+  }
+
+  const rootEntries = rootListing.files ?? [];
+  const presentLegacyDirs = rootEntries.filter(entry => LEGACY_STATUS_DIR_SET.has(entry));
+  const hasNestedLegacyRoot = rootEntries.includes('desires');
+  if (presentLegacyDirs.length === 0 && !hasNestedLegacyRoot) {
+    return folderDesires;
+  }
+
+  const legacyDesires = await listDesiresFromLegacyDirectories(username, presentLegacyDirs, hasNestedLegacyRoot);
   const missingById = new Map<string, Desire>();
   for (const desire of legacyDesires) {
     if (!folderIds.has(desire.id) && !missingById.has(desire.id)) {
@@ -600,30 +637,33 @@ export async function listAllDesires(username?: string): Promise<Desire[]> {
 }
 
 /**
- * List desires from legacy status-based directories.
- * These are the old storage format where desires were stored in directories
- * named after their status (pending/, active/, etc.).
+ * List desires from present legacy status-based directories only.
  */
-async function listDesiresFromLegacyDirectories(username?: string): Promise<Desire[]> {
-  // Note: 'active' is not a valid DesireStatus but exists as a legacy directory
-  const legacyStatuses: string[] = [
-    'nascent', 'pending', 'evaluating', 'planning', 'questioning', 'reviewing',
-    'approved', 'awaiting_approval', 'executing', 'awaiting_review',
-    'needs_attention', 'paused', 'completed', 'rejected', 'abandoned', 'archived', 'failed', 'active',
+async function listDesiresFromLegacyDirectories(
+  username: string | undefined,
+  legacyStatuses: string[],
+  includeNestedPending: boolean,
+): Promise<Desire[]> {
+  const desires: Desire[] = [];
+  const dirsToScan = [
+    ...legacyStatuses,
+    ...(includeNestedPending ? ['desires/pending'] : []),
   ];
 
-  const desires: Desire[] = [];
-
-  for (const status of legacyStatuses) {
+  for (const dir of dirsToScan) {
     try {
       const result = await storageClient.list({
         username,
         category: CATEGORY,
         subcategory: SUBCATEGORY,
-        relativePath: status,
+        relativePath: dir,
       });
 
-      if (!result.success || !result.files) continue;
+      if (!result.success) {
+        throwIfProfileLocked(result.error);
+        continue;
+      }
+      if (!result.files) continue;
 
       for (const file of result.files) {
         if (!file.endsWith('.json')) continue;
@@ -633,56 +673,27 @@ async function listDesiresFromLegacyDirectories(username?: string): Promise<Desi
             username,
             category: CATEGORY,
             subcategory: SUBCATEGORY,
-            relativePath: `${status}/${file}`,
+            relativePath: `${dir}/${file}`,
             encoding: 'utf8',
           });
 
-          if (content.success && content.data) {
+          if (!content.success) {
+            throwIfProfileLocked(content.error);
+            continue;
+          }
+          if (content.data) {
             const desire = JSON.parse(content.data as string) as Desire;
             desires.push(desire);
           }
-        } catch {
+        } catch (error) {
+          if (isProfileLockedError(error)) throw error;
           // Skip malformed files
         }
       }
-    } catch {
+    } catch (error) {
+      if (isProfileLockedError(error)) throw error;
       // Directory might not exist
     }
-  }
-
-  // Also check nested desires/pending directory (known legacy location)
-  try {
-    const nestedResult = await storageClient.list({
-      username,
-      category: CATEGORY,
-      subcategory: SUBCATEGORY,
-      relativePath: 'desires/pending',
-    });
-
-    if (nestedResult.success && nestedResult.files) {
-      for (const file of nestedResult.files) {
-        if (!file.endsWith('.json')) continue;
-
-        try {
-          const content = await storageClient.read({
-            username,
-            category: CATEGORY,
-            subcategory: SUBCATEGORY,
-            relativePath: `desires/pending/${file}`,
-            encoding: 'utf8',
-          });
-
-          if (content.success && content.data) {
-            const desire = JSON.parse(content.data as string) as Desire;
-            desires.push(desire);
-          }
-        } catch {
-          // Skip malformed files
-        }
-      }
-    }
-  } catch {
-    // Nested directory might not exist
   }
 
   return desires;
@@ -706,20 +717,6 @@ async function listDesiresFromLegacyDirectories(username?: string): Promise<Desi
 //       attempt-001.json
 // ============================================================================
 
-import {
-  getScratchpadEntryFilename,
-  updateScratchpadSummary,
-  initializeScratchpadSummary,
-} from './types.js';
-
-/**
- * Create desire folder structure
- */
-export async function createDesireFolder(desireId: string, username?: string): Promise<string> {
-  await ensureDesireFolder(desireId, username);
-  return getDesireFolderPath(desireId);
-}
-
 /**
  * Save desire manifest (core data only, references other files)
  */
@@ -734,20 +731,15 @@ export async function loadDesireFromFolder(desireId: string, username?: string):
   return loadDesire(desireId, username);
 }
 
-/**
- * Add a scratchpad entry to a desire's folder.
- * The explicit Agency migration owns legacy conversion; this writer only
- * appends to an existing canonical folder record.
- */
-export async function addScratchpadEntryToFolder(
+async function addScratchpadEntryUnlocked(
   desireId: string,
   entry: DesireScratchpadEntry,
-  username?: string
+  username?: string,
 ): Promise<DesireScratchpadSummary> {
   const folderPath = getDesireFolderPath(desireId);
 
   // Load current manifest to get scratchpad summary
-  let desire = await loadDesireFromFolder(desireId, username);
+  const desire = await loadDesireFromFolder(desireId, username);
 
   if (!desire) {
     throw new Error(`Canonical desire ${desireId} not found`);
@@ -779,13 +771,27 @@ export async function addScratchpadEntryToFolder(
     relativePath: `${folderPath}/scratchpad/${filename}`,
     data: JSON.stringify(entry, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
 
   // Update manifest with new summary
   desire.scratchpad = updateScratchpadSummary(summary, entry);
-  await saveDesireManifest(desire, username);
+  await writeDesireManifestUnlocked(desire, username);
   return desire.scratchpad;
+}
+
+/**
+ * Add a scratchpad entry to a desire's folder.
+ * The explicit Agency migration owns legacy conversion; this writer only
+ * appends to an existing canonical folder record.
+ */
+export async function addScratchpadEntryToFolder(
+  desireId: string,
+  entry: DesireScratchpadEntry,
+  username?: string
+): Promise<DesireScratchpadSummary> {
+  return withDesireLock(desireId, username, () => addScratchpadEntryUnlocked(desireId, entry, username));
 }
 
 /**
@@ -802,6 +808,7 @@ export async function listScratchpadEntries(desireId: string, username?: string)
   });
 
   if (!result.success || !result.files) {
+    throwIfProfileLocked(result.error);
     return [];
   }
 
@@ -817,6 +824,7 @@ export async function loadScratchpadEntry(
   username?: string
 ): Promise<DesireScratchpadEntry | null> {
   const folderPath = getDesireFolderPath(desireId);
+  assertValidScratchpadFilename(filename);
 
   const result = await storageClient.read({
     username,
@@ -827,6 +835,7 @@ export async function loadScratchpadEntry(
   });
 
   if (!result.success || !result.data) {
+    throwIfProfileLocked(result.error);
     return null;
   }
 
@@ -868,25 +877,29 @@ export async function savePlanToFolder(
   plan: DesirePlan,
   username?: string
 ): Promise<void> {
-  const folderPath = getDesireFolderPath(desireId);
+  assertPositiveInteger(plan.version, 'plan version');
+  await withDesireLock(desireId, username, async () => {
+    const folderPath = getDesireFolderPath(desireId);
 
-  const written = await storageClient.write({
-    username,
-    category: CATEGORY,
-    subcategory: SUBCATEGORY,
-    relativePath: `${folderPath}/plans/v${plan.version}.json`,
-    data: JSON.stringify(plan, null, 2),
-    encoding: 'utf8',
+    const written = await storageClient.write({
+      username,
+      category: CATEGORY,
+      subcategory: SUBCATEGORY,
+      relativePath: `${folderPath}/plans/v${plan.version}.json`,
+      data: JSON.stringify(plan, null, 2),
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
+    notifyAgencyChange(username, desireId);
+
+    // Update manifest metrics
+    const desire = await loadDesireFromFolder(desireId, username);
+    if (desire && desire.metrics) {
+      desire.metrics.planVersionCount++;
+      await writeDesireManifestUnlocked(desire, username);
+    }
   });
-  if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
-  notifyAgencyChange(username, desireId);
-
-  // Update manifest metrics
-  const desire = await loadDesireFromFolder(desireId, username);
-  if (desire && desire.metrics) {
-    desire.metrics.planVersionCount++;
-    await saveDesireManifest(desire, username);
-  }
 }
 
 /**
@@ -903,6 +916,7 @@ export async function listPlanVersions(desireId: string, username?: string): Pro
   });
 
   if (!result.success || !result.files) {
+    throwIfProfileLocked(result.error);
     return [];
   }
 
@@ -918,6 +932,7 @@ export async function loadPlanFromFolder(
   username?: string
 ): Promise<DesirePlan | null> {
   const folderPath = getDesireFolderPath(desireId);
+  assertPositiveInteger(version, 'plan version');
 
   const result = await storageClient.read({
     username,
@@ -928,6 +943,7 @@ export async function loadPlanFromFolder(
   });
 
   if (!result.success || !result.data) {
+    throwIfProfileLocked(result.error);
     return null;
   }
 
@@ -941,6 +957,7 @@ export async function saveDesireReviewToFolder(
   username?: string
 ): Promise<void> {
   const folderPath = getDesireFolderPath(desireId);
+  assertValidReviewId(review.id);
 
   const written = await storageClient.write({
     username,
@@ -949,6 +966,7 @@ export async function saveDesireReviewToFolder(
     relativePath: `${folderPath}/reviews/${review.id}.json`,
     data: JSON.stringify(review, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
   notifyAgencyChange(username, desireId);
@@ -961,6 +979,7 @@ export async function loadDesireReviewFromFolder(
   username?: string,
 ): Promise<DesireReview | DesireOutcomeReview | null> {
   const folderPath = getDesireFolderPath(desireId);
+  assertValidReviewId(reviewId);
   const result = await storageClient.read({
     username,
     category: CATEGORY,
@@ -968,7 +987,10 @@ export async function loadDesireReviewFromFolder(
     relativePath: `${folderPath}/reviews/${reviewId}.json`,
     encoding: 'utf8',
   });
-  if (!result.success || !result.data) return null;
+  if (!result.success || !result.data) {
+    throwIfProfileLocked(result.error);
+    return null;
+  }
   return JSON.parse(result.data as string) as DesireReview | DesireOutcomeReview;
 }
 
@@ -982,6 +1004,7 @@ export async function saveExecutionToFolder(
   username?: string
 ): Promise<void> {
   const folderPath = getDesireFolderPath(desireId);
+  assertPositiveInteger(attemptNumber, 'execution attempt number');
 
   const written = await storageClient.write({
     username,
@@ -990,6 +1013,7 @@ export async function saveExecutionToFolder(
     relativePath: `${folderPath}/executions/attempt-${String(attemptNumber).padStart(3, '0')}.json`,
     data: JSON.stringify(execution, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
   notifyAgencyChange(username, desireId);
@@ -1013,6 +1037,7 @@ export async function loadExecutionAttempts(
   });
 
   if (!result.success || !result.files) {
+    throwIfProfileLocked(result.error);
     return [];
   }
 
@@ -1029,25 +1054,18 @@ export async function loadExecutionAttempts(
       relativePath: `${folderPath}/executions/${file}`,
     });
 
-    if (readResult.success && readResult.data) {
+    if (!readResult.success) {
+      throwIfProfileLocked(readResult.error);
+      continue;
+    }
+
+    if (readResult.data) {
       try {
         const dataStr = typeof readResult.data === 'string' ? readResult.data : readResult.data.toString('utf8');
         const execution = JSON.parse(dataStr);
-
-        // Skip executions with garbage terminal output (escape codes)
-        const hasGarbageContent = execution.stepResults?.some((r: any) => {
-          const response = r.result?.response || r.output || '';
-          return typeof response === 'string' && (
-            response.includes('\u001b[') ||  // ANSI escape codes
-            response.includes('Bypassing Permissions') ||
-            response.includes('Reticulating…')
-          );
-        });
-
-        if (!hasGarbageContent) {
-          executions.push(execution);
-        }
-      } catch {
+        executions.push(execution);
+      } catch (error) {
+        if (isProfileLockedError(error)) throw error;
         // Skip malformed files
       }
     }
@@ -1072,6 +1090,7 @@ export async function loadExecutionAttempt(
   username?: string
 ): Promise<DesireExecution | null> {
   const folderPath = getDesireFolderPath(desireId);
+  assertPositiveInteger(attemptNumber, 'execution attempt number');
 
   const result = await storageClient.read({
     username,
@@ -1081,47 +1100,23 @@ export async function loadExecutionAttempt(
   });
 
   if (!result.success || !result.data) {
+    throwIfProfileLocked(result.error);
     return null;
   }
 
   try {
     const dataStr = typeof result.data === 'string' ? result.data : result.data.toString('utf8');
     return JSON.parse(dataStr);
-  } catch {
+  } catch (error) {
+    if (isProfileLockedError(error)) throw error;
     return null;
   }
 }
 
 /**
- * Get folder size (rough metric of processing effort)
+ * List all desire folders (internal helper).
  */
-export async function getDesireFolderSize(desireId: string, username?: string): Promise<number> {
-  const folderPath = getDesireFolderPath(desireId);
-  let totalSize = 0;
-
-  const subdirs = ['scratchpad', 'plans', 'reviews', 'executions'];
-
-  for (const subdir of subdirs) {
-    const result = await storageClient.list({
-      username,
-      category: CATEGORY,
-      subcategory: SUBCATEGORY,
-      relativePath: `${folderPath}/${subdir}`,
-    });
-
-    if (result.success && result.files) {
-      // Approximate: count files * average size estimate
-      totalSize += result.files.filter(f => f.endsWith('.json')).length * 500; // ~500 bytes per file
-    }
-  }
-
-  return totalSize;
-}
-
-/**
- * List all desire folders
- */
-export async function listDesireFolders(username?: string): Promise<string[]> {
+async function listDesireFolders(username?: string): Promise<string[]> {
   const result = await storageClient.list({
     username,
     category: CATEGORY,
@@ -1130,6 +1125,7 @@ export async function listDesireFolders(username?: string): Promise<string[]> {
   });
 
   if (!result.success || !result.files) {
+    throwIfProfileLocked(result.error);
     return [];
   }
 
@@ -1145,6 +1141,7 @@ export async function listDesiresFromFolders(username?: string): Promise<Desire[
   const desires: Desire[] = [];
 
   for (const folderId of folderIds) {
+    if (!DESIRE_ID_RE.test(folderId)) continue;
     const desire = await loadDesireFromFolder(folderId, username);
     if (desire) {
       desires.push(desire);
@@ -1182,9 +1179,9 @@ interface LegacyGeneratorScratchpad {
 const GENERATOR_SCRATCHPAD_PATH = 'generator-scratchpad.json';
 
 /**
- * Load the generator scratchpad
+ * Load the generator scratchpad (internal helper).
  */
-export async function loadGeneratorScratchpad(username?: string): Promise<GeneratorScratchpad> {
+async function loadGeneratorScratchpad(username?: string): Promise<GeneratorScratchpad> {
   const result = await storageClient.read({
     username,
     category: CATEGORY,
@@ -1203,6 +1200,8 @@ export async function loadGeneratorScratchpad(username?: string): Promise<Genera
     };
   }
 
+  throwIfProfileLocked(result.error);
+
   // Return default scratchpad
   return {
     lastRunAt: new Date().toISOString(),
@@ -1212,12 +1211,9 @@ export async function loadGeneratorScratchpad(username?: string): Promise<Genera
   };
 }
 
-/**
- * Save the generator scratchpad
- */
-export async function saveGeneratorScratchpad(
+async function saveGeneratorScratchpadUnlocked(
   scratchpad: GeneratorScratchpad,
-  username?: string
+  username?: string,
 ): Promise<void> {
   // Trim to max size if needed
   if (scratchpad.analyzedInputTokens.length > scratchpad.maxTrackedIds) {
@@ -1231,8 +1227,19 @@ export async function saveGeneratorScratchpad(
     relativePath: GENERATOR_SCRATCHPAD_PATH,
     data: JSON.stringify(scratchpad, null, 2),
     encoding: 'utf8',
+    mode: 0o600,
   });
   if (!written.success) throw new Error(written.error || 'Failed to persist Agency data');
+}
+
+/**
+ * Save the generator scratchpad
+ */
+export async function saveGeneratorScratchpad(
+  scratchpad: GeneratorScratchpad,
+  username?: string
+): Promise<void> {
+  await withGeneratorScratchpadLock(username, () => saveGeneratorScratchpadUnlocked(scratchpad, username));
 }
 
 /**
@@ -1242,22 +1249,24 @@ export async function markGeneratorInputsAnalyzed(
   inputTokens: string[],
   username?: string
 ): Promise<void> {
-  const scratchpad = await loadGeneratorScratchpad(username);
+  await withGeneratorScratchpadLock(username, async () => {
+    const scratchpad = await loadGeneratorScratchpad(username);
 
-  const existingSet = new Set(scratchpad.analyzedInputTokens);
-  let added = 0;
-  for (const token of inputTokens) {
-    if (!existingSet.has(token)) {
-      scratchpad.analyzedInputTokens.push(token);
-      existingSet.add(token);
-      added++;
+    const existingSet = new Set(scratchpad.analyzedInputTokens);
+    let added = 0;
+    for (const token of inputTokens) {
+      if (!existingSet.has(token)) {
+        scratchpad.analyzedInputTokens.push(token);
+        existingSet.add(token);
+        added++;
+      }
     }
-  }
 
-  scratchpad.totalInputsAnalyzed += added;
-  scratchpad.lastRunAt = new Date().toISOString();
+    scratchpad.totalInputsAnalyzed += added;
+    scratchpad.lastRunAt = new Date().toISOString();
 
-  await saveGeneratorScratchpad(scratchpad, username);
+    await saveGeneratorScratchpadUnlocked(scratchpad, username);
+  });
 }
 
 /**
@@ -1272,71 +1281,6 @@ export async function filterUnanalyzedGeneratorInputs(
   return inputTokens.filter(token => !analyzedSet.has(token));
 }
 
-// ============================================================================
-// Similar Desire Detection
-// ============================================================================
-// Helps detect and upgrade similar desires instead of creating duplicates
-
-/**
- * Calculate simple word overlap similarity between two strings.
- * Returns a score between 0 and 1.
- */
-function calculateSimilarity(text1: string, text2: string): number {
-  const words1 = new Set(text1.toLowerCase().split(/\s+/).filter(w => w.length > 2));
-  const words2 = new Set(text2.toLowerCase().split(/\s+/).filter(w => w.length > 2));
-
-  if (words1.size === 0 || words2.size === 0) return 0;
-
-  let overlap = 0;
-  for (const word of words1) {
-    if (words2.has(word)) overlap++;
-  }
-
-  // Jaccard similarity: intersection / union
-  const union = new Set([...words1, ...words2]).size;
-  return overlap / union;
-}
-
-/**
- * Find existing desires similar to a new potential desire.
- * Used to determine if we should upgrade an existing desire vs create new.
- */
-export async function findSimilarDesires(
-  title: string,
-  description: string,
-  username?: string,
-  options?: {
-    minSimilarity?: number;
-    excludeStatuses?: DesireStatus[];
-    limit?: number;
-  }
-): Promise<Array<{ desire: Desire; similarity: number }>> {
-  const minSimilarity = options?.minSimilarity ?? 0.4;
-  const excludeStatuses = options?.excludeStatuses ?? ['completed', 'rejected', 'abandoned', 'archived', 'failed'];
-  const limit = options?.limit ?? 5;
-
-  const allDesires = await listDesiresFromFolders(username);
-
-  const candidates: Array<{ desire: Desire; similarity: number }> = [];
-  const searchText = `${title} ${description}`.toLowerCase();
-
-  for (const desire of allDesires) {
-    // Skip excluded statuses
-    if (excludeStatuses.includes(desire.status)) continue;
-
-    const desireText = `${desire.title} ${desire.description}`.toLowerCase();
-    const similarity = calculateSimilarity(searchText, desireText);
-
-    if (similarity >= minSimilarity) {
-      candidates.push({ desire, similarity });
-    }
-  }
-
-  // Sort by similarity descending and limit
-  candidates.sort((a, b) => b.similarity - a.similarity);
-  return candidates.slice(0, limit);
-}
-
 /** Apply a model-selected absolute strength once for its attributed evidence. */
 export async function applyDesireRelevance(
   desireId: string,
@@ -1346,146 +1290,73 @@ export async function applyDesireRelevance(
   if (!Number.isFinite(assessment.targetStrength) || assessment.targetStrength < 0 || assessment.targetStrength > 1) {
     throw new Error('Desire target strength must be between zero and one');
   }
-  const desire = await loadDesire(desireId, username);
-  if (!desire || !OPEN_DESIRE_STATUSES.includes(desire.status)
-    || desire.evidence?.some(item => item.id === assessment.evidence.id)) return desire;
-  const now = new Date().toISOString();
-  const previousStrength = desire.strength;
-  const increased = assessment.targetStrength > previousStrength;
-  const decreased = assessment.targetStrength < previousStrength;
-  const metrics = desire.metrics || initializeDesireMetrics();
-  desire.strength = assessment.targetStrength;
-  desire.evidence = [...(desire.evidence || []), assessment.evidence];
-  desire.lastReviewedAt = now;
-  desire.lastDecayAt = now;
-  desire.updatedAt = now;
-  desire.runCount = (desire.runCount || 0) + 1;
-  desire.reinforcements = (desire.reinforcements || 0) + Number(increased);
-  desire.metrics = { ...metrics,
-    reinforcementCount: metrics.reinforcementCount + Number(increased),
-    decayCount: metrics.decayCount + Number(decreased),
-    netReinforcement: metrics.netReinforcement + Number(increased) - Number(decreased),
-    peakStrength: Math.max(metrics.peakStrength, desire.strength),
-    troughStrength: Math.min(metrics.troughStrength, desire.strength),
-    lastActivityAt: now,
-  };
-  if (desire.strength === 0) {
-    desire.status = 'archived';
-    desire.currentStage = 'archived';
-    desire.dispositionReason = assessment.reason;
-    desire.completedAt = now;
-  }
-  await saveDesireManifest(desire, username);
-  await addScratchpadEntryToFolder(desireId, {
-    timestamp: now, type: 'strength_adjusted', actor: 'system',
-    description: assessment.reason,
-    data: { previousStrength, targetStrength: desire.strength, evidenceId: assessment.evidence.id, kind: 'relevance' },
-  }, username);
-  return await loadDesire(desireId, username);
+  return withDesireLock(desireId, username, async () => {
+    const desire = await loadDesire(desireId, username);
+    if (!desire || !OPEN_DESIRE_STATUSES.includes(desire.status)
+      || desire.evidence?.some(item => item.id === assessment.evidence.id)) return desire;
+    const now = new Date().toISOString();
+    const previousStrength = desire.strength;
+    const increased = assessment.targetStrength > previousStrength;
+    const decreased = assessment.targetStrength < previousStrength;
+    const metrics = desire.metrics || initializeDesireMetrics();
+    desire.strength = assessment.targetStrength;
+    desire.evidence = [...(desire.evidence || []), assessment.evidence];
+    desire.lastReviewedAt = now;
+    desire.lastDecayAt = now;
+    desire.updatedAt = now;
+    desire.runCount = (desire.runCount || 0) + 1;
+    desire.reinforcements = (desire.reinforcements || 0) + Number(increased);
+    desire.metrics = { ...metrics,
+      reinforcementCount: metrics.reinforcementCount + Number(increased),
+      decayCount: metrics.decayCount + Number(decreased),
+      netReinforcement: metrics.netReinforcement + Number(increased) - Number(decreased),
+      peakStrength: Math.max(metrics.peakStrength, desire.strength),
+      troughStrength: Math.min(metrics.troughStrength, desire.strength),
+      lastActivityAt: now,
+    };
+    if (desire.strength === 0) {
+      desire.status = 'archived';
+      desire.currentStage = 'archived';
+      desire.dispositionReason = assessment.reason;
+      desire.completedAt = now;
+    }
+    await writeDesireManifestUnlocked(desire, username);
+    await addScratchpadEntryUnlocked(desireId, {
+      timestamp: now, type: 'strength_adjusted', actor: 'system',
+      description: assessment.reason,
+      data: { previousStrength, targetStrength: desire.strength, evidenceId: assessment.evidence.id, kind: 'relevance' },
+    }, username);
+    return await loadDesire(desireId, username);
+  });
 }
 
 /** Persist a worker result without overwriting newer nurturing or archival. */
 export async function saveDesireProgress(desire: Desire, username?: string, writesExecution = false): Promise<void> {
-  const current = await loadDesire(desire.id, username);
-  if (current) {
-    Object.assign(desire, {
-      strength: current.strength, evidence: current.evidence,
-      lastReviewedAt: current.lastReviewedAt, lastDecayAt: current.lastDecayAt,
-      reinforcements: current.reinforcements, runCount: current.runCount,
-      scratchpad: current.scratchpad,
-      ...(current.status === 'archived' && !writesExecution
-        ? { execution: current.execution, executionHistory: current.executionHistory } : {}),
-      metrics: { ...desire.metrics,
-        reinforcementCount: current.metrics.reinforcementCount,
-        decayCount: current.metrics.decayCount,
-        netReinforcement: current.metrics.netReinforcement,
-        peakStrength: current.metrics.peakStrength,
-        troughStrength: current.metrics.troughStrength,
-      },
-      ...(current.status === 'archived' ? {
-        status: current.status, currentStage: current.currentStage,
-        dispositionReason: current.dispositionReason, completedAt: current.completedAt,
-      } : {}),
-    });
-  }
-  await saveDesireManifest(desire, username);
-}
-
-/**
- * Reinforce an existing desire's strength.
- * Called when similar content is detected that supports an existing desire.
- */
-export async function reinforceDesire(
-  desireId: string,
-  reinforcementData: {
-    boost: number;
-    reason: string;
-    sourceInput?: string;
-    evidence?: DesireEvidence;
-    activateWhenThresholdReached?: boolean;
-  },
-  username?: string
-): Promise<Desire | null> {
-  const desire = await loadDesireFromFolder(desireId, username);
-  if (!desire) return null;
-
-  if (reinforcementData.evidence
-    && desire.evidence?.some(item => item.id === reinforcementData.evidence!.id)) {
-    return desire;
-  }
-
-  const now = new Date().toISOString();
-  const oldStrength = desire.strength;
-  const newStrength = Math.min(1.0, desire.strength + reinforcementData.boost);
-
-  // Update desire
-  desire.strength = newStrength;
-  desire.reinforcements = (desire.reinforcements || 0) + 1;
-  desire.runCount = (desire.runCount || 0) + 1;
-  desire.updatedAt = now;
-  desire.lastReviewedAt = now;
-  desire.lastDecayAt = now;
-  desire.evidence = reinforcementData.evidence
-    ? [...(desire.evidence || []), reinforcementData.evidence].slice(-200)
-    : desire.evidence;
-
-  // Update metrics
-  const metrics = desire.metrics || initializeDesireMetrics();
-  desire.metrics = {
-    ...metrics,
-    reinforcementCount: metrics.reinforcementCount + 1,
-    netReinforcement: metrics.netReinforcement + 1,
-    lastActivityAt: now,
-    peakStrength: Math.max(metrics.peakStrength, newStrength),
-  };
-  if (reinforcementData.activateWhenThresholdReached
-    && desire.status === 'nascent'
-    && isDesireActivationEligible(desire)) {
-    desire.status = 'pending';
-    desire.currentStage = 'strengthening';
-    desire.activatedAt = desire.activatedAt || now;
-  }
-
-  // Save manifest
-  await saveDesireManifest(desire, username);
-
-  // Add scratchpad entry
-  await addScratchpadEntryToFolder(desireId, {
-    timestamp: now,
-    type: 'reinforcement',
-    description: `Strength reinforced: ${oldStrength.toFixed(2)} → ${newStrength.toFixed(2)}. ${reinforcementData.reason}`,
-    actor: 'system',
-    data: {
-      oldStrength,
-      newStrength,
-      boost: reinforcementData.boost,
-      reason: reinforcementData.reason,
-      sourceInput: reinforcementData.sourceInput,
-      evidenceId: reinforcementData.evidence?.id,
-    },
-  }, username);
-
-  return desire;
+  await withDesireLock(desire.id, username, async () => {
+    const current = await loadDesire(desire.id, username);
+    if (current) {
+      Object.assign(desire, {
+        strength: current.strength, evidence: current.evidence,
+        lastReviewedAt: current.lastReviewedAt, lastDecayAt: current.lastDecayAt,
+        reinforcements: current.reinforcements, runCount: current.runCount,
+        scratchpad: current.scratchpad,
+        ...(current.status === 'archived' && !writesExecution
+          ? { execution: current.execution, executionHistory: current.executionHistory } : {}),
+        metrics: { ...desire.metrics,
+          reinforcementCount: current.metrics.reinforcementCount,
+          decayCount: current.metrics.decayCount,
+          netReinforcement: current.metrics.netReinforcement,
+          peakStrength: current.metrics.peakStrength,
+          troughStrength: current.metrics.troughStrength,
+        },
+        ...(current.status === 'archived' ? {
+          status: current.status, currentStage: current.currentStage,
+          dispositionReason: current.dispositionReason, completedAt: current.completedAt,
+        } : {}),
+      });
+    }
+    await writeDesireManifestUnlocked(desire, username);
+  });
 }
 
 /**
@@ -1501,94 +1372,65 @@ export async function depreciateDesire(
   },
   username?: string
 ): Promise<Desire | null> {
-  const desire = await loadDesireFromFolder(desireId, username);
-  if (!desire) return null;
+  return withDesireLock(desireId, username, async () => {
+    const desire = await loadDesireFromFolder(desireId, username);
+    if (!desire || desire.status === 'archived') return desire;
 
-  const now = new Date().toISOString();
-  const oldStrength = desire.strength;
-  const newStrength = Math.max(0, desire.strength - depreciationData.reduction);
+    const now = new Date().toISOString();
+    const oldStrength = desire.strength;
+    const newStrength = Math.max(0, desire.strength - depreciationData.reduction);
 
-  // Update desire
-  desire.strength = newStrength;
-  desire.runCount = (desire.runCount || 0) + 1;
-  desire.updatedAt = now;
-  desire.lastReviewedAt = now;
-  desire.lastDecayAt = now;
+    // Update desire
+    desire.strength = newStrength;
+    desire.runCount = (desire.runCount || 0) + 1;
+    desire.updatedAt = now;
+    desire.lastReviewedAt = now;
+    desire.lastDecayAt = now;
 
-  // Update metrics
-  const metrics = desire.metrics || initializeDesireMetrics();
-  desire.metrics = {
-    ...metrics,
-    decayCount: metrics.decayCount + 1,
-    netReinforcement: metrics.netReinforcement - 1,
-    lastActivityAt: now,
-    troughStrength: Math.min(metrics.troughStrength, newStrength),
-  };
+    // Update metrics
+    const metrics = desire.metrics || initializeDesireMetrics();
+    desire.metrics = {
+      ...metrics,
+      decayCount: metrics.decayCount + 1,
+      netReinforcement: metrics.netReinforcement - 1,
+      lastActivityAt: now,
+      troughStrength: Math.min(metrics.troughStrength, newStrength),
+    };
 
-  // Time-based expiry archives the record while preserving its history.
-  if (depreciationData.terminalStatus || newStrength <= 0) {
-    const terminalStatus = depreciationData.terminalStatus || 'archived';
-    desire.status = terminalStatus;
-    desire.currentStage = terminalStatus;
-    desire.dispositionReason = depreciationData.reason;
-    desire.completedAt = now;
-  }
+    // Time-based expiry archives the record while preserving its history.
+    if (depreciationData.terminalStatus || newStrength <= 0) {
+      const terminalStatus = depreciationData.terminalStatus || 'archived';
+      desire.status = terminalStatus;
+      desire.currentStage = terminalStatus;
+      desire.dispositionReason = depreciationData.reason;
+      desire.completedAt = now;
+    }
 
-  // Save manifest
-  await saveDesireManifest(desire, username);
+    // Save manifest
+    await writeDesireManifestUnlocked(desire, username);
 
-  // Add scratchpad entry
-  await addScratchpadEntryToFolder(desireId, {
-    timestamp: now,
-    type: 'decay',
-    description: `Strength depreciated: ${oldStrength.toFixed(2)} → ${newStrength.toFixed(2)}. ${depreciationData.reason}`,
-    actor: 'system',
-    data: {
-      oldStrength,
-      newStrength,
-      reduction: depreciationData.reduction,
-      reason: depreciationData.reason,
-      terminalStatus: depreciationData.terminalStatus || (newStrength <= 0 ? 'archived' : undefined),
-    },
-  }, username);
+    // Add scratchpad entry
+    await addScratchpadEntryUnlocked(desireId, {
+      timestamp: now,
+      type: 'decay',
+      description: `Strength depreciated: ${oldStrength.toFixed(2)} → ${newStrength.toFixed(2)}. ${depreciationData.reason}`,
+      actor: 'system',
+      data: {
+        oldStrength,
+        newStrength,
+        reduction: depreciationData.reduction,
+        reason: depreciationData.reason,
+        terminalStatus: depreciationData.terminalStatus || (newStrength <= 0 ? 'archived' : undefined),
+      },
+    }, username);
 
-  return desire;
+    return desire;
+  });
 }
 
 // ============================================================================
 // Long-Running Goal & Milestone Operations
 // ============================================================================
-
-/**
- * Update milestones for a long-running desire.
- */
-export async function updateDesireMilestones(
-  desireId: string,
-  milestones: DesireMilestone[],
-  username?: string
-): Promise<Desire | null> {
-  const desire = await loadDesireFromFolder(desireId, username);
-  if (!desire) return null;
-
-  const now = new Date().toISOString();
-
-  // Update milestones
-  desire.milestones = milestones;
-  desire.updatedAt = now;
-
-  // Update goal progress
-  if (desire.goalProgress) {
-    const completedCount = milestones.filter(m => m.status === 'completed').length;
-    desire.goalProgress.totalMilestones = milestones.length;
-    desire.goalProgress.completedMilestones = completedCount;
-    desire.goalProgress.progressPercent = milestones.length > 0
-      ? Math.round((completedCount / milestones.length) * 100)
-      : 0;
-  }
-
-  await saveDesireManifest(desire, username);
-  return desire;
-}
 
 /**
  * Advance to the next milestone for a long-running desire.
@@ -1598,58 +1440,60 @@ export async function advanceDesireMilestone(
   desireId: string,
   username?: string
 ): Promise<{ desire: Desire; completedMilestone: DesireMilestone; nextMilestone?: DesireMilestone } | null> {
-  const desire = await loadDesireFromFolder(desireId, username);
-  if (!desire || !desire.milestones || !desire.goalProgress) return null;
+  return withDesireLock(desireId, username, async () => {
+    const desire = await loadDesireFromFolder(desireId, username);
+    if (!desire || desire.status === 'archived' || !desire.milestones || !desire.goalProgress) return null;
 
-  const now = new Date().toISOString();
-  const currentIndex = desire.goalProgress.currentMilestone;
+    const now = new Date().toISOString();
+    const currentIndex = desire.goalProgress.currentMilestone;
 
-  // Validate we have a current milestone
-  if (currentIndex >= desire.milestones.length) {
-    console.warn(`[agency:storage] Cannot advance: current milestone index ${currentIndex} >= total ${desire.milestones.length}`);
-    return null;
-  }
+    // Validate we have a current milestone
+    if (currentIndex >= desire.milestones.length) {
+      console.warn(`[agency:storage] Cannot advance: current milestone index ${currentIndex} >= total ${desire.milestones.length}`);
+      return null;
+    }
 
-  // Mark current milestone as completed
-  const completedMilestone = desire.milestones[currentIndex];
-  completedMilestone.status = 'completed';
-  completedMilestone.completedAt = now;
+    // Mark current milestone as completed
+    const completedMilestone = desire.milestones[currentIndex];
+    completedMilestone.status = 'completed';
+    completedMilestone.completedAt = now;
 
-  // Update progress
-  desire.goalProgress.completedMilestones++;
-  desire.goalProgress.progressPercent = Math.round(
-    (desire.goalProgress.completedMilestones / desire.goalProgress.totalMilestones) * 100
-  );
-  desire.goalProgress.lastCheckinAt = now;
+    // Update progress
+    desire.goalProgress.completedMilestones++;
+    desire.goalProgress.progressPercent = Math.round(
+      (desire.goalProgress.completedMilestones / desire.goalProgress.totalMilestones) * 100
+    );
+    desire.goalProgress.lastCheckinAt = now;
 
-  // Determine next milestone
-  let nextMilestone: DesireMilestone | undefined;
-  if (currentIndex + 1 < desire.milestones.length) {
-    desire.goalProgress.currentMilestone = currentIndex + 1;
-    nextMilestone = desire.milestones[currentIndex + 1];
-    nextMilestone.status = 'in_progress';
-  }
+    // Determine next milestone
+    let nextMilestone: DesireMilestone | undefined;
+    if (currentIndex + 1 < desire.milestones.length) {
+      desire.goalProgress.currentMilestone = currentIndex + 1;
+      nextMilestone = desire.milestones[currentIndex + 1];
+      nextMilestone.status = 'in_progress';
+    }
 
-  desire.updatedAt = now;
+    desire.updatedAt = now;
 
-  // Save manifest
-  await saveDesireManifest(desire, username);
+    // Save manifest
+    await writeDesireManifestUnlocked(desire, username);
 
-  // Add scratchpad entry
-  await addScratchpadEntryToFolder(desireId, {
-    timestamp: now,
-    type: 'status_change',
-    description: `Milestone ${currentIndex + 1} completed: "${completedMilestone.title}". Progress: ${desire.goalProgress.progressPercent}%`,
-    actor: 'system',
-    data: {
-      completedMilestoneId: completedMilestone.id,
-      completedMilestoneOrder: completedMilestone.order,
-      nextMilestoneId: nextMilestone?.id,
-      progressPercent: desire.goalProgress.progressPercent,
-    },
-  }, username);
+    // Add scratchpad entry
+    await addScratchpadEntryUnlocked(desireId, {
+      timestamp: now,
+      type: 'status_change',
+      description: `Milestone ${currentIndex + 1} completed: "${completedMilestone.title}". Progress: ${desire.goalProgress.progressPercent}%`,
+      actor: 'system',
+      data: {
+        completedMilestoneId: completedMilestone.id,
+        completedMilestoneOrder: completedMilestone.order,
+        nextMilestoneId: nextMilestone?.id,
+        progressPercent: desire.goalProgress.progressPercent,
+      },
+    }, username);
 
-  return { desire, completedMilestone, nextMilestone };
+    return { desire, completedMilestone, nextMilestone };
+  });
 }
 
 /**
@@ -1685,65 +1529,39 @@ export async function recordDesireCheckin(
   username?: string,
   notes?: string
 ): Promise<Desire | null> {
-  const desire = await loadDesireFromFolder(desireId, username);
-  if (!desire) return null;
+  return withDesireLock(desireId, username, async () => {
+    const desire = await loadDesireFromFolder(desireId, username);
+    if (!desire || desire.status === 'archived') return null;
 
-  const now = new Date().toISOString();
+    const now = new Date().toISOString();
 
-  // Initialize goalProgress if missing
-  if (!desire.goalProgress) {
-    desire.goalProgress = {
-      currentMilestone: 0,
-      totalMilestones: desire.milestones?.length || 0,
-      completedMilestones: 0,
-      progressPercent: 0,
-    };
-  }
-
-  desire.goalProgress.lastCheckinAt = now;
-  desire.updatedAt = now;
-
-  await saveDesireManifest(desire, username);
-
-  // Add scratchpad entry
-  await addScratchpadEntryToFolder(desireId, {
-    timestamp: now,
-    type: 'note',
-    description: `Check-in recorded${notes ? `: ${notes}` : ''}`,
-    actor: 'system',
-    data: {
-      progressPercent: desire.goalProgress.progressPercent,
-      currentMilestone: desire.goalProgress.currentMilestone,
-    },
-  }, username);
-
-  return desire;
-}
-
-/**
- * Check if a long-running desire has met its completion criteria.
- * Returns true only if all milestones are completed.
- */
-export function isDesireComplete(desire: Desire): boolean {
-  // One-time desires complete when execution finishes (existing behavior)
-  if (!desire.goalType || desire.goalType === 'one_time') {
-    return desire.execution?.status === 'completed';
-  }
-
-  // Recurring desires never complete by definition
-  if (desire.goalType === 'recurring') {
-    return false;
-  }
-
-  // Long-running desires complete when ALL milestones are done
-  if (desire.goalType === 'long_running') {
-    if (!desire.milestones || desire.milestones.length === 0) {
-      // No milestones defined - fall back to execution status
-      return desire.execution?.status === 'completed';
+    // Initialize goalProgress if missing
+    if (!desire.goalProgress) {
+      desire.goalProgress = {
+        currentMilestone: 0,
+        totalMilestones: desire.milestones?.length || 0,
+        completedMilestones: 0,
+        progressPercent: 0,
+      };
     }
 
-    return desire.milestones.every(m => m.status === 'completed');
-  }
+    desire.goalProgress.lastCheckinAt = now;
+    desire.updatedAt = now;
 
-  return false;
+    await writeDesireManifestUnlocked(desire, username);
+
+    // Add scratchpad entry
+    await addScratchpadEntryUnlocked(desireId, {
+      timestamp: now,
+      type: 'note',
+      description: `Check-in recorded${notes ? `: ${notes}` : ''}`,
+      actor: 'system',
+      data: {
+        progressPercent: desire.goalProgress.progressPercent,
+        currentMilestone: desire.goalProgress.currentMilestone,
+      },
+    }, username);
+
+    return desire;
+  });
 }

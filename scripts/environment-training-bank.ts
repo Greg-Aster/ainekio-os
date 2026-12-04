@@ -11,7 +11,12 @@ import { systemPaths } from '../packages/core/src/path-builder.js'
 
 function option(name: string): string | undefined {
   const position = process.argv.indexOf(`--${name}`)
-  return position < 0 ? undefined : process.argv[position + 1]
+  if (position < 0) return undefined
+  const value = process.argv[position + 1]
+  if (value === undefined || value.startsWith('-')) {
+    throw new Error(`Option --${name} requires a value`)
+  }
+  return value
 }
 
 async function main() {
@@ -50,6 +55,7 @@ async function main() {
     }
     const targetFile = option('target-file')
     if (decision === 'correct' && !targetFile) throw new Error('Correction requires --target-file')
+    if (decision !== 'correct' && targetFile) throw new Error('--target-file is only allowed with --decision correct')
     const review = {
       candidateId, decision: decision as 'accept' | 'correct' | 'reject' | 'defer', reason,
       ...(targetFile ? { correctedOutput: fs.readFileSync(targetFile, 'utf8') } : {}),

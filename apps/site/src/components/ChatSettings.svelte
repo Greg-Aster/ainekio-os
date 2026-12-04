@@ -19,15 +19,19 @@
 
   const safePolicyStore = optionalStore(typeof policyStore !== 'undefined' ? policyStore : undefined);
   const safeCurrentUserStore = optionalStore(typeof currentUserStore !== 'undefined' ? currentUserStore : undefined);
+  const hasRoleStores = typeof policyStore !== 'undefined' || typeof currentUserStore !== 'undefined';
 
-  let isReadOnly = false;
+  let isReadOnly = hasRoleStores;
+  let isGuestReadOnly = false;
   $: {
     const role = (typeof $safePolicyStore !== 'undefined' ? $safePolicyStore?.role : undefined)
       ?? (typeof $safeCurrentUserStore !== 'undefined' ? $safeCurrentUserStore?.role : undefined);
-    isReadOnly = role === 'guest' || role === 'anonymous';
+    isGuestReadOnly = role === 'guest' || role === 'anonymous';
+    isReadOnly = role !== undefined ? isGuestReadOnly : hasRoleStores;
   }
 
   let settings: ChatSettings | null = null;
+  let committedSettings: ChatSettings | null = null;
   let scope: { scope: 'user' | 'global'; hasUserOverride: boolean } | null = null;
   let loading = true;
   let inFlightSaves = 0;
@@ -50,6 +54,7 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `Failed to load chat settings (${res.status})`);
       settings = data.settings;
+      committedSettings = data.settings ? { ...data.settings } : null;
       scope = data.scope;
     } catch (cause) {
       console.error('Failed to load chat settings:', cause);
@@ -64,6 +69,7 @@
     inFlightSaves += 1;
     saving = inFlightSaves > 0;
     error = '';
+    let rejectionStatus: number | null = null;
     try {
       const res = await apiFetch('/api/chat-settings', {
         method: 'PUT',
@@ -71,7 +77,15 @@
         body: JSON.stringify({ updates }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `Failed to save settings (${res.status})`);
+      if (!res.ok) {
+        rejectionStatus = res.status;
+        throw new Error(data.error || `Failed to save settings (${res.status})`);
+      }
+      if (committedSettings) {
+        committedSettings = { ...committedSettings, ...updates };
+      } else if (data.settings && typeof data.settings === 'object') {
+        committedSettings = { ...data.settings };
+      }
       if (seq >= latestAppliedSeq) {
         latestAppliedSeq = seq;
         if (data.scope) scope = data.scope;
@@ -79,6 +93,19 @@
       }
     } catch (cause) {
       console.error('Failed to save settings:', cause);
+      if (
+        settings
+        && committedSettings
+        && (rejectionStatus === 401 || rejectionStatus === 403 || rejectionStatus === 423)
+      ) {
+        const rolledBack: ChatSettings = { ...settings };
+        for (const key of Object.keys(updates) as Array<keyof ChatSettings>) {
+          if (rolledBack[key] === updates[key]) {
+            (rolledBack as Record<string, unknown>)[key] = committedSettings[key];
+          }
+        }
+        settings = rolledBack;
+      }
       if (seq >= latestAppliedSeq) {
         latestAppliedSeq = seq;
         error = (cause as Error).message;
@@ -117,6 +144,7 @@
       if (!data.settings || typeof data.settings !== 'object') {
         throw new Error('Failed to apply preset');
       }
+      committedSettings = { ...data.settings };
       settings = {
         ...data.settings,
         ...Object.fromEntries([...edits].map(key => [key, settings![key]])),
@@ -161,7 +189,7 @@
   {#if loading}
     <p class="text-gray-500 text-sm italic">Loading settings...</p>
   {:else if settings}
-    {#if isReadOnly}
+    {#if isGuestReadOnly}
       <div class="mb-4 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200" role="status">
         Guest sessions are read-only. Chat settings cannot be modified.
       </div>

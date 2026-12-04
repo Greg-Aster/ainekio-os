@@ -65,7 +65,6 @@ function generatedState(deduplicated = false): GraphExecutionState {
     node('sample', 'curiosity_weighted_sampler', deduplicated ? 'skipped' : 'completed', {
       count: 1,
     }),
-    node('no-memories', 'inner_curiosity_no_memories', 'skipped'),
     node('complete', 'inner_curiosity_complete', 'completed', {
       outcome: {
         status: 'generated',
@@ -154,7 +153,6 @@ test('completed receipts and empty samples become explicit graph-owned outcomes'
         },
       }),
       node('sample', 'curiosity_weighted_sampler', 'skipped'),
-      node('no-memories', 'inner_curiosity_no_memories', 'skipped'),
       node('complete', 'inner_curiosity_complete', 'skipped'),
     ])
     const result = await executeInnerCuriosityForUser(
@@ -188,7 +186,7 @@ test('completed receipts and empty samples become explicit graph-owned outcomes'
         execution: { username: 'test-user', executionId: 'task-stable' },
       }),
       node('sample', 'curiosity_weighted_sampler', 'completed', { count: 0 }),
-      node('no-memories', 'inner_curiosity_no_memories', 'completed', {
+      node('complete', 'inner_curiosity_complete', 'completed', {
         outcome: {
           status: 'skipped',
           username: 'test-user',
@@ -196,7 +194,6 @@ test('completed receipts and empty samples become explicit graph-owned outcomes'
           reason: 'no-memories',
         },
       }),
-      node('complete', 'inner_curiosity_complete', 'skipped'),
     ])
     const result = await executeInnerCuriosityForUser(
       'test-user',

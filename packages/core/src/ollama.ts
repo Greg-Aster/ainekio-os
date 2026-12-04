@@ -3,15 +3,58 @@
  * Provides commands for model management, chat, and status
  */
 
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { eventBus, EventTypes, generateRequestId } from './infrastructure/event-bus/index.js';
+import { validateRemoteServerUrl } from './network-url-guard.js';
 import { systemPaths } from './path-builder.js';
 import {
   parseProviderImageDataUrl,
   type ProviderImagePolicy,
   type ProviderMessage,
 } from './providers/types.js';
+
+const execFileAsync = promisify(execFile);
+
+function validateOllamaEndpoint(endpoint: string): string {
+  const validated = validateRemoteServerUrl(endpoint, { allowPath: false, label: 'Ollama endpoint' });
+  if (!validated.ok) {
+    throw new Error(validated.error);
+  }
+  return validated.normalizedUrl;
+}
+
+function isLoopbackEndpoint(endpoint: string): boolean {
+  try {
+    const hostname = new URL(endpoint).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function findOllamaBinary(): string | null {
+  const searchDirs = [
+    ...(process.env.PATH || '').split(path.delimiter).filter(Boolean),
+    '/usr/local/bin',
+    '/usr/bin',
+  ];
+  for (const dir of searchDirs) {
+    const candidate = path.join(dir, 'ollama');
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // Continue searching
+    }
+  }
+  return null;
+}
 
 const directServicePidFile = path.join(systemPaths.run, 'ollama-direct.pid');
 
@@ -241,25 +284,32 @@ export interface OllamaEmbeddingsResponse {
  */
 export class OllamaClient {
   private endpoint: string;
+  private startServicePromise: Promise<{ success: boolean; error?: string }> | null = null;
 
   constructor(endpoint = 'http://localhost:11434') {
-    this.endpoint = endpoint.replace(/\/+$/, '');
+    this.endpoint = validateOllamaEndpoint(endpoint);
   }
 
   setEndpoint(endpoint: string): void {
-    this.endpoint = endpoint.replace(/\/+$/, '');
+    this.endpoint = validateOllamaEndpoint(endpoint);
   }
 
   /**
    * Check if Ollama is running
    */
-  async isRunning(): Promise<boolean> {
+  async isRunning(signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
+    const deadline = AbortSignal.timeout(2000);
+    const combinedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     try {
       const response = await fetch(`${this.endpoint}/api/version`, {
-        signal: AbortSignal.timeout(2000),
+        redirect: 'error',
+        signal: combinedSignal,
       });
+      await response.body?.cancel().catch(() => {});
       return response.ok;
     } catch {
+      signal?.throwIfAborted();
       return false;
     }
   }
@@ -267,9 +317,13 @@ export class OllamaClient {
   /**
    * Get Ollama version
    */
-  async version(): Promise<OllamaVersion> {
-    const response = await fetch(`${this.endpoint}/api/version`);
+  async version(signal?: AbortSignal): Promise<OllamaVersion> {
+    const response = await fetch(`${this.endpoint}/api/version`, {
+      redirect: 'error',
+      signal,
+    });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw new Error(`Failed to get version: ${response.status}`);
     }
     return response.json();
@@ -278,9 +332,13 @@ export class OllamaClient {
   /**
    * List installed models
    */
-  async listModels(): Promise<OllamaModel[]> {
-    const response = await fetch(`${this.endpoint}/api/tags`);
+  async listModels(signal?: AbortSignal): Promise<OllamaModel[]> {
+    const response = await fetch(`${this.endpoint}/api/tags`, {
+      redirect: 'error',
+      signal,
+    });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw new Error(`Failed to list models: ${response.status}`);
     }
     const data = await response.json();
@@ -290,15 +348,22 @@ export class OllamaClient {
   /**
    * Pull a model from Ollama library
    */
-  async pullModel(modelName: string, onProgress?: (progress: string) => void): Promise<void> {
+  async pullModel(
+    modelName: string,
+    onProgress?: (progress: string) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const response = await fetch(`${this.endpoint}/api/pull`, {
       method: 'POST',
+      redirect: 'error',
+      signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: modelName, stream: true }),
     });
 
     if (!response.ok) {
-      throw new Error(`Failed to pull model: ${response.status}`);
+      const errorText = await response.text().catch(() => '');
+      throw new Error(`Failed to pull model: ${response.status}${errorText ? ` - ${errorText}` : ''}`);
     }
 
     if (!response.body) {
@@ -307,37 +372,66 @@ export class OllamaClient {
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
+    let buffer = '';
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    const processLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        throw new Error(`Invalid NDJSON frame while pulling model ${modelName}`);
+      }
+      if (typeof data.error === 'string' && data.error.trim()) {
+        throw new Error(`Failed to pull model ${modelName}: ${data.error}`);
+      }
+      if (onProgress && typeof data.status === 'string') {
+        onProgress(data.status);
+      }
+    };
 
-      const chunk = decoder.decode(value);
-      const lines = chunk.split('\n').filter(Boolean);
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
 
-      for (const line of lines) {
-        try {
-          const data = JSON.parse(line);
-          if (onProgress && data.status) {
-            onProgress(data.status);
-          }
-        } catch {
-          // Skip invalid JSON
+        buffer += decoder.decode(value, { stream: true });
+        let newlineIdx: number;
+        while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, newlineIdx);
+          buffer = buffer.slice(newlineIdx + 1);
+          processLine(line);
         }
       }
+
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        processLine(buffer);
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore cancellation errors on already-closed streams
+      }
+      reader.releaseLock();
     }
   }
 
   /**
    * Delete a model
    */
-  async deleteModel(modelName: string): Promise<void> {
+  async deleteModel(modelName: string, signal?: AbortSignal): Promise<void> {
     const response = await fetch(`${this.endpoint}/api/delete`, {
       method: 'DELETE',
+      redirect: 'error',
+      signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: modelName }),
     });
 
+    await response.body?.cancel().catch(() => {});
     if (!response.ok) {
       throw new Error(`Failed to delete model: ${response.status}`);
     }
@@ -346,14 +440,17 @@ export class OllamaClient {
   /**
    * Show model info
    */
-  async showModel(modelName: string): Promise<any> {
+  async showModel(modelName: string, signal?: AbortSignal): Promise<any> {
     const response = await fetch(`${this.endpoint}/api/show`, {
       method: 'POST',
+      redirect: 'error',
+      signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: modelName }),
     });
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw new Error(`Failed to show model: ${response.status}`);
     }
 
@@ -368,6 +465,11 @@ export class OllamaClient {
     messages: OllamaChatMessage[],
     options?: OllamaChatOptions
   ): Promise<OllamaChatResponse> {
+    if (options?.stream === true) {
+      throw new Error('Streaming responses are not supported by OllamaClient.chat()');
+    }
+    options?.signal?.throwIfAborted();
+
     const requestId = generateRequestId();
     const startTime = Date.now();
 
@@ -381,26 +483,28 @@ export class OllamaClient {
 
     const requestBody = buildOllamaChatRequest(model, messages, options);
 
-    // 2 minute timeout for LLM chat (large models can take time)
+    // Inference lifetime belongs to the caller's AbortSignal; no hardcoded wall-clock cutoff.
     const response = await fetch(`${this.endpoint}/api/chat`, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(requestBody),
-      signal: options?.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000),
+      signal: options?.signal,
     });
 
     if (!response.ok) {
       let errorMsg = `Chat request failed: ${response.status}`;
-      try {
-        const errorData = await response.json();
-        if (errorData.error) {
-          errorMsg += ` - ${errorData.error}`;
-        }
-        console.error('[Ollama] Chat error response:', errorData);
-      } catch {
-        // If error response isn't JSON, try text
-        const errorText = await response.text().catch(() => '');
-        if (errorText) {
+      const errorText = await response.text().catch(() => '');
+      if (errorText) {
+        try {
+          const errorData = JSON.parse(errorText) as { error?: unknown };
+          if (typeof errorData?.error === 'string' && errorData.error.trim()) {
+            errorMsg += ` - ${errorData.error}`;
+          } else {
+            errorMsg += ` - ${errorText}`;
+          }
+          console.error('[Ollama] Chat error response:', errorData);
+        } catch {
           errorMsg += ` - ${errorText}`;
           console.error('[Ollama] Chat error text:', errorText);
         }
@@ -435,8 +539,9 @@ export class OllamaClient {
   async generate(
     model: string,
     prompt: string,
-    options?: { temperature?: number }
+    options?: { temperature?: number; signal?: AbortSignal }
   ): Promise<OllamaGenerateResponse> {
+    options?.signal?.throwIfAborted();
     const requestId = generateRequestId();
     const startTime = Date.now();
 
@@ -444,30 +549,33 @@ export class OllamaClient {
     eventBus.emit('ollama', EventTypes.OLLAMA_GENERATE_STARTED, {
       model,
       promptLength: prompt.length,
-      temperature: options?.temperature || 0.7,
+      temperature: options?.temperature ?? 0.7,
     }, { requestId });
 
-    // 2 minute timeout for generation
+    // Inference lifetime belongs to the caller's AbortSignal; no hardcoded wall-clock cutoff.
     const response = await fetch(`${this.endpoint}/api/generate`, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model,
         prompt,
         stream: false,
         options: {
-          temperature: options?.temperature || 0.7,
+          temperature: options?.temperature ?? 0.7,
         },
       }),
-      signal: AbortSignal.timeout(120000),
+      signal: options?.signal,
     });
 
     if (!response.ok) {
+      const errorText = await response.text().catch(() => '');
+      const error = `Generate request failed: ${response.status}${errorText ? ` - ${errorText}` : ''}`;
       eventBus.emit('ollama', EventTypes.OLLAMA_CHAT_FAILED, {
         model,
-        error: `Generate request failed: ${response.status}`,
+        error,
       }, { requestId, level: 'error', durationMs: Date.now() - startTime });
-      throw new Error(`Generate request failed: ${response.status}`);
+      throw new Error(error);
     }
 
     const result = await response.json();
@@ -493,8 +601,9 @@ export class OllamaClient {
   async embeddings(
     model: string,
     prompt: string,
-    options?: { num_gpu?: number }
+    options?: { num_gpu?: number; signal?: AbortSignal }
   ): Promise<OllamaEmbeddingsResponse> {
+    options?.signal?.throwIfAborted();
     const requestId = generateRequestId();
     const startTime = Date.now();
 
@@ -512,12 +621,13 @@ export class OllamaClient {
       body.options = { num_gpu: options.num_gpu };
     }
 
-    // 30 second timeout for embeddings
+    // Inference lifetime belongs to the caller's AbortSignal; no hardcoded wall-clock cutoff.
     const response = await fetch(`${this.endpoint}/api/embeddings`, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(30000),
+      signal: options?.signal,
     });
 
     if (!response.ok) {
@@ -545,7 +655,7 @@ export class OllamaClient {
    * Get currently running/loaded models (equivalent to `ollama ps`)
    * Returns list of models currently loaded in memory with GPU usage info
    */
-  async getRunningModels(): Promise<{
+  async getRunningModels(signal?: AbortSignal): Promise<{
     models: Array<{
       name: string;
       model: string;
@@ -555,31 +665,55 @@ export class OllamaClient {
       expiresAt: string;
     }>;
   }> {
+    signal?.throwIfAborted();
+    const deadline = AbortSignal.timeout(3000);
+    const combinedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const response = await fetch(`${this.endpoint}/api/ps`, {
-      signal: AbortSignal.timeout(3000),
+      redirect: 'error',
+      signal: combinedSignal,
     });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw new Error(`Failed to get running models: ${response.status}`);
     }
-    return response.json();
+    const raw = await response.json() as { models?: Array<Record<string, unknown>> };
+    const models = Array.isArray(raw?.models)
+      ? raw.models.map(entry => ({
+          name: typeof entry?.name === 'string' ? entry.name : '',
+          model: typeof entry?.model === 'string'
+            ? entry.model
+            : (typeof entry?.name === 'string' ? entry.name : ''),
+          size: typeof entry?.size === 'number' && Number.isFinite(entry.size) ? entry.size : 0,
+          sizeVram: typeof entry?.sizeVram === 'number' && Number.isFinite(entry.sizeVram)
+            ? entry.sizeVram
+            : (typeof entry?.size_vram === 'number' && Number.isFinite(entry.size_vram) ? entry.size_vram : 0),
+          digest: typeof entry?.digest === 'string' ? entry.digest : '',
+          expiresAt: typeof entry?.expiresAt === 'string'
+            ? entry.expiresAt
+            : (typeof entry?.expires_at === 'string' ? entry.expires_at : ''),
+        }))
+      : [];
+    return { models };
   }
 
   /**
    * Unload all models from GPU memory
    * Sends a generate request with keep_alive: 0 for each loaded model
    */
-  async unloadAllModels(): Promise<{ unloaded: string[]; errors: string[] }> {
+  async unloadAllModels(signal?: AbortSignal): Promise<{ unloaded: string[]; errors: string[] }> {
     const unloaded: string[] = [];
     const errors: string[] = [];
 
     try {
-      const running = await this.getRunningModels();
+      const running = await this.getRunningModels(signal);
 
       for (const model of running.models) {
         try {
           console.log(`[ollama] Unloading model: ${model.name}`);
           const response = await fetch(`${this.endpoint}/api/generate`, {
             method: 'POST',
+            redirect: 'error',
+            signal,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               model: model.name,
@@ -588,6 +722,7 @@ export class OllamaClient {
             }),
           });
 
+          await response.body?.cancel().catch(() => {});
           if (response.ok) {
             unloaded.push(model.name);
             console.log(`[ollama] Unloaded: ${model.name}`);
@@ -607,7 +742,12 @@ export class OllamaClient {
 
   /** Stop the system service or the exact direct process started by this owner. */
   async stopService(): Promise<{ success: boolean; error?: string }> {
-    const { execSync } = await import('node:child_process');
+    if (!isLoopbackEndpoint(this.endpoint)) {
+      return {
+        success: false,
+        error: `Refusing to control local Ollama service for non-loopback endpoint: ${this.endpoint}`,
+      };
+    }
 
     // First, unload all models to free VRAM
     console.log('[ollama] Unloading models first...');
@@ -619,26 +759,32 @@ export class OllamaClient {
 
     // Try systemctl without sudo first (works on many systems)
     console.log('[ollama] Attempting to stop Ollama service...');
-    try {
-      execSync('systemctl stop ollama', { stdio: 'pipe', timeout: 5000 });
-      await new Promise(r => setTimeout(r, 1000));
+    const tryStopSystemctl = async (cmd: string, args: string[]): Promise<boolean> => {
+      try {
+        await execFileAsync(cmd, args, { timeout: 5000 });
+        await delay(1000);
+        // Verify Ollama actually stopped before assuming systemctl owned the running instance
+        return !(await this.isRunning());
+      } catch {
+        return false;
+      }
+    };
+
+    if (await tryStopSystemctl('systemctl', ['stop', 'ollama'])) {
       console.log('[ollama] Service stopped via systemctl');
       fs.rmSync(directServicePidFile, { force: true });
       eventBus.emit('ollama', EventTypes.OLLAMA_SERVICE_STOPPED, { method: 'systemctl' });
       return { success: true };
-    } catch {
-      // Try with sudo -n (no password prompt)
-      try {
-        execSync('sudo -n systemctl stop ollama', { stdio: 'pipe', timeout: 5000 });
-        await new Promise(r => setTimeout(r, 1000));
-        console.log('[ollama] Service stopped via sudo systemctl');
-        fs.rmSync(directServicePidFile, { force: true });
-        eventBus.emit('ollama', EventTypes.OLLAMA_SERVICE_STOPPED, { method: 'sudo-systemctl' });
-        return { success: true };
-      } catch {
-        console.log('[ollama] systemctl did not stop Ollama; checking direct-process ownership...');
-      }
     }
+
+    if (await tryStopSystemctl('sudo', ['-n', 'systemctl', 'stop', 'ollama'])) {
+      console.log('[ollama] Service stopped via sudo systemctl');
+      fs.rmSync(directServicePidFile, { force: true });
+      eventBus.emit('ollama', EventTypes.OLLAMA_SERVICE_STOPPED, { method: 'sudo-systemctl' });
+      return { success: true };
+    }
+
+    console.log('[ollama] systemctl did not stop Ollama; checking direct-process ownership...');
 
     const ownedPid = readOwnedDirectServicePid();
     if (!ownedPid) {
@@ -663,11 +809,31 @@ export class OllamaClient {
   }
 
   /**
-   * Start the Ollama service
-   * Falls back to direct binary execution if systemctl requires password
+   * Start the Ollama service (serialized behind an in-flight mutex).
+   * Falls back to direct binary execution if systemctl requires password.
    */
   async startService(): Promise<{ success: boolean; error?: string }> {
-    const { execSync, spawn } = await import('node:child_process');
+    if (this.startServicePromise) {
+      return this.startServicePromise;
+    }
+    const run = this.startServiceImpl();
+    this.startServicePromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.startServicePromise === run) {
+        this.startServicePromise = null;
+      }
+    }
+  }
+
+  private async startServiceImpl(): Promise<{ success: boolean; error?: string }> {
+    if (!isLoopbackEndpoint(this.endpoint)) {
+      return {
+        success: false,
+        error: `Refusing to control local Ollama service for non-loopback endpoint: ${this.endpoint}`,
+      };
+    }
 
     if (await this.isRunning()) {
       return { success: true };
@@ -675,29 +841,31 @@ export class OllamaClient {
 
     // Try systemctl without sudo first (works on many systems)
     console.log('[ollama] Attempting to start Ollama service...');
-    const trySystemctl = async (cmd: string): Promise<boolean> => {
+    const trySystemctl = async (cmd: string, args: string[]): Promise<boolean> => {
       try {
-        execSync(cmd, { stdio: 'pipe', timeout: 5000 });
+        await execFileAsync(cmd, args, { timeout: 5000 });
         const maxWait = 10000;
         const start = Date.now();
         while (Date.now() - start < maxWait) {
           if (await this.isRunning()) {
             return true;
           }
-          await new Promise(r => setTimeout(r, 500));
+          await delay(500);
         }
-      } catch { }
+      } catch {
+        // Fall through to next startup strategy
+      }
       return false;
     };
 
-    if (await trySystemctl('systemctl start ollama')) {
+    if (await trySystemctl('systemctl', ['start', 'ollama'])) {
       fs.rmSync(directServicePidFile, { force: true });
       console.log('[ollama] Service started via systemctl');
       eventBus.emit('ollama', EventTypes.OLLAMA_SERVICE_STARTED, { method: 'systemctl' });
       return { success: true };
     }
 
-    if (await trySystemctl('sudo -n systemctl start ollama')) {
+    if (await trySystemctl('sudo', ['-n', 'systemctl', 'start', 'ollama'])) {
       fs.rmSync(directServicePidFile, { force: true });
       console.log('[ollama] Service started via sudo systemctl');
       eventBus.emit('ollama', EventTypes.OLLAMA_SERVICE_STARTED, { method: 'sudo-systemctl' });
@@ -708,13 +876,7 @@ export class OllamaClient {
 
     // Fallback: start ollama serve directly
     try {
-      // Check if ollama binary exists
-      let ollamaPath: string | null = null;
-      try {
-        ollamaPath = execSync('command -v ollama', { encoding: 'utf8', stdio: 'pipe' }).trim();
-      } catch {
-        ollamaPath = ['/usr/local/bin/ollama', '/usr/bin/ollama'].find(candidate => fs.existsSync(candidate)) || null;
-      }
+      const ollamaPath = findOllamaBinary();
       if (!ollamaPath) {
         throw new Error('Ollama executable not found');
       }
@@ -740,7 +902,7 @@ export class OllamaClient {
           eventBus.emit('ollama', EventTypes.OLLAMA_SERVICE_STARTED, { method: 'direct' });
           return { success: true };
         }
-        await new Promise(r => setTimeout(r, 500));
+        await delay(500);
       }
 
       await stopOwnedDirectService(child.pid);
@@ -755,15 +917,17 @@ export class OllamaClient {
   /**
    * Check if a specific model is currently loaded in memory
    */
-  async isModelLoaded(modelName: string): Promise<boolean> {
+  async isModelLoaded(modelName: string, signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
     try {
-      const running = await this.getRunningModels();
+      const running = await this.getRunningModels(signal);
       return running.models.some(m =>
         m.name === modelName ||
         m.name.startsWith(modelName + ':') ||
         m.model === modelName
       );
     } catch {
+      signal?.throwIfAborted();
       return false;
     }
   }
@@ -777,16 +941,19 @@ export class OllamaClient {
     options?: {
       timeoutMs?: number;
       pollIntervalMs?: number;
+      signal?: AbortSignal;
       onWaiting?: (currentModel: string, elapsedMs: number) => void;
     }
   ): Promise<{ ready: boolean; currentModel?: string; waitedMs: number }> {
     const timeoutMs = options?.timeoutMs ?? 30000; // 30 second default
     const pollIntervalMs = options?.pollIntervalMs ?? 1000;
+    const signal = options?.signal;
     const startTime = Date.now();
 
     while (Date.now() - startTime < timeoutMs) {
+      signal?.throwIfAborted();
       try {
-        const running = await this.getRunningModels();
+        const running = await this.getRunningModels(signal);
 
         // No models running - GPU is free
         if (running.models.length === 0) {
@@ -812,10 +979,10 @@ export class OllamaClient {
           options.onWaiting(currentModel, elapsed);
         }
 
-        // Wait before next check
-        await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
-
+        // Wait before next check (abortable via caller signal)
+        await delay(pollIntervalMs, undefined, { signal });
       } catch (error) {
+        signal?.throwIfAborted();
         // If we can't check, assume available and let the actual request fail
         console.warn('[Ollama] Error checking model availability:', error);
         return { ready: true, waitedMs: Date.now() - startTime };
@@ -823,7 +990,7 @@ export class OllamaClient {
     }
 
     // Timed out waiting
-    const running = await this.getRunningModels().catch(() => ({ models: [] }));
+    const running = await this.getRunningModels(signal).catch(() => ({ models: [] }));
     return {
       ready: false,
       currentModel: running.models[0]?.name,
@@ -877,25 +1044,11 @@ export class OllamaClient {
 export const ollama = new OllamaClient();
 
 /**
- * Quick health check for Ollama - returns status object
- * Suitable for use in API endpoints and UI health checks
- */
-export async function checkOllamaHealth(): Promise<{
-  running: boolean;
-  hasModels: boolean;
-  modelCount: number;
-  models: string[];
-  error?: string;
-}> {
-  return ollama.getHealthStatus();
-}
-
-/**
  * Check if Ollama is running
  * Convenience function that uses the singleton OllamaClient instance
  */
-export async function isRunning(): Promise<boolean> {
-  return ollama.isRunning();
+export async function isRunning(signal?: AbortSignal): Promise<boolean> {
+  return ollama.isRunning(signal);
 }
 
 /**

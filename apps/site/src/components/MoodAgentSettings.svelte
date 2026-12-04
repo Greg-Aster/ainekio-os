@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { readable, type Readable } from 'svelte/store';
-  import { apiFetch } from '../lib/client/api-config';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
   import { currentUserStore, graphEditorHref } from '../stores/navigation';
   import { isOwner, policyStore } from '../stores/security-policy';
 
@@ -55,9 +55,9 @@
     error = '';
     try {
       const response = await apiFetch('/api/mood-settings', { cache: 'no-store', signal: current.signal });
-      const body = await response.json().catch(() => ({}));
+      const body = (typeof readJsonSafe === 'function' ? await readJsonSafe<Record<string, any>>(response) : await response.json().catch(() => null)) ?? {};
       if (!mounted || current.signal.aborted) return;
-      if (!response.ok || body.success === false) throw new Error(body.error || `Failed to load Mood settings (${response.status})`);
+      if (!response.ok || body.success === false || !body.settings) throw new Error(body.error || `Failed to load Mood settings (${response.status})`);
       data = body as MoodData;
     } catch (cause) {
       if (mounted && !current.signal.aborted) error = (cause as Error).message;
@@ -94,9 +94,9 @@
         body: JSON.stringify(payload),
         signal: currentWrite.signal,
       });
-      const body = await response.json().catch(() => ({}));
+      const body = (typeof readJsonSafe === 'function' ? await readJsonSafe<Record<string, any>>(response) : await response.json().catch(() => null)) ?? {};
       if (!mounted || currentWrite.signal.aborted) return;
-      if (!response.ok || body.success === false) throw new Error(body.error || `Failed to save Mood settings (${response.status})`);
+      if (!response.ok || body.success === false || !body.settings) throw new Error(body.error || `Failed to save Mood settings (${response.status})`);
       const saved = body as MoodData;
       let newerEdits = false;
       for (const key of Object.keys(settings) as Array<keyof MoodData['settings']>) {
@@ -144,7 +144,9 @@
       <h3 class="font-semibold text-gray-900 dark:text-gray-100">Mood persona routing</h3>
       <p class="mt-1 max-w-3xl text-xs text-gray-500">Mood queues the editable <strong>Mood Persona Review</strong> graph after a message threshold. While Semi mode is active, it returns to the baseline facet after the idle cooldown.</p>
     </div>
-    <a class="rounded border px-3 py-2 text-xs dark:border-gray-700" href={graphEditorHref()} target="_blank" rel="noopener noreferrer">Open Graph Editor</a>
+    {#if ownerAccess}
+      <a class="rounded border px-3 py-2 text-xs dark:border-gray-700" href={graphEditorHref()} target="_blank" rel="noopener noreferrer">Open Graph Editor</a>
+    {/if}
   </div>
 
   {#if isGuest}

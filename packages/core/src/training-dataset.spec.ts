@@ -111,6 +111,10 @@ test('malformed settings and target roles fail before training', () => {
   assert.throws(() => parseTrainingDataSettings({ evaluationPercent: 0 }), /5 to 30/)
   const row = selectPersonalizationDataset(fixture(), parseTrainingDataSettings({ includePersona: false })).train[0]!
   assert.throws(() => validatePersonalizationSample({ ...row, messages: [...row.messages].reverse() }), /target must follow/)
+  assert.throws(() => validatePersonalizationSample({ ...row, metadata: { ...row.metadata, mode: 'invalid' as any } }), /sourceType or mode/)
+  assert.throws(() => validatePersonalizationSample({ ...row, metadata: { ...row.metadata, sourceType: '   ' } }), /sourceType or mode/)
+  assert.throws(() => validatePersonalizationSample({ ...row, metadata: { ...row.metadata, curatedRecordIds: [''] } }), /curatedRecordIds/)
+  assert.throws(() => validatePersonalizationSample({ ...row, metadata: { ...row.metadata, sourceIds: ['toString'] } }), /source identities and hashes/)
 })
 
 test('rolling selection retains recent data and a bounded reproducible sample of older history', () => {

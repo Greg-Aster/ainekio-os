@@ -35,6 +35,7 @@ export type { PsychoanalyzerConfig }
 
 const ANALYSIS_ALGORITHM_VERSION = 'psychoanalyzer-v3'
 const PSYCHOANALYZER_GRAPH_FILE = 'psychoanalyzer.json'
+const SAFE_USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,50}$/
 const psychoanalyzerGraphCache: Record<string, CachedGraphEntry | null> = {}
 
 export interface PsychoanalyzerMemory {
@@ -126,9 +127,11 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
-function extractUserContent(content: string): string {
+function extractUserContent(content: string): { content: string; fromUserSpeakerPrefix: boolean } {
   const speakerPattern = /^(User|Me|Human|Assistant|AI|Bot|System):/im
-  if (!speakerPattern.test(content)) return content.trim()
+  if (!speakerPattern.test(content)) {
+    return { content: content.trim(), fromUserSpeakerPrefix: false }
+  }
 
   const userLines: string[] = []
   let inUserBlock = false
@@ -143,7 +146,7 @@ function extractUserContent(content: string): string {
       userLines.push(line.trim())
     }
   }
-  return userLines.join('\n')
+  return { content: userLines.join('\n'), fromUserSpeakerPrefix: userLines.length > 0 }
 }
 
 function compareMemories(
@@ -191,12 +194,20 @@ export async function selectMemories(
     if (config.memorySelection.excludeTypes.includes(eventType)) continue
     if (Date.parse(event.timestamp) < cutoff) continue
 
-    const role = typeof event.metadata?.role === 'string' ? event.metadata.role : undefined
+    const explicitRole = typeof event.metadata?.role === 'string' ? event.metadata.role : undefined
     const source = typeof event.metadata?.source === 'string' ? event.metadata.source : undefined
-    if (config.memorySelection.userInputOnly && role !== undefined && role !== 'user') continue
-    const content = config.memorySelection.userInputOnly && role === undefined
-      ? extractUserContent(event.content)
-      : event.content.trim()
+    if (config.memorySelection.userInputOnly && explicitRole !== undefined && explicitRole !== 'user') continue
+    let role = explicitRole
+    let content: string
+    if (config.memorySelection.userInputOnly && explicitRole === undefined) {
+      const extracted = extractUserContent(event.content)
+      content = extracted.content
+      if (extracted.fromUserSpeakerPrefix) {
+        role = 'user'
+      }
+    } else {
+      content = event.content.trim()
+    }
     if (!content) continue
 
     selected.push({
@@ -482,19 +493,40 @@ export async function runPsychoanalysis(
   return executePsychoanalysis(target, options)
 }
 
-export function parsePsychoanalyzerArgs(args: string[]): PsychoanalyzerOptions {
-  const options: PsychoanalyzerOptions = {}
+export function parsePsychoanalyzerArgs(
+  args: string[],
+  environmentUsername?: string,
+): PsychoanalyzerOptions {
+  let cliUsername: string | undefined
   for (let index = 0; index < args.length; index++) {
     const argument = args[index]
+    if (argument === '--') continue
     if (argument === '--username') {
-      const username = args[++index]
+      if (cliUsername !== undefined) throw new Error('Duplicate psychoanalyzer option: --username')
+      const username = args[++index]?.trim()
       if (!username || username.startsWith('--')) throw new Error('--username requires a value')
-      options.username = username
+      cliUsername = username
+      continue
+    }
+    if (argument.startsWith('--username=')) {
+      if (cliUsername !== undefined) throw new Error('Duplicate psychoanalyzer option: --username')
+      const username = argument.slice('--username='.length).trim()
+      if (!username || username.startsWith('--')) throw new Error('--username requires a value')
+      cliUsername = username
       continue
     }
     throw new Error(`Unknown psychoanalyzer option: ${argument}`)
   }
-  return options
+
+  const triggeredUsername = environmentUsername?.trim() || undefined
+  if (triggeredUsername && cliUsername && triggeredUsername !== cliUsername) {
+    throw new Error('Psychoanalyzer username conflicts with the triggering user')
+  }
+  const resolvedUsername = triggeredUsername ?? cliUsername
+  if (resolvedUsername !== undefined && !SAFE_USERNAME_PATTERN.test(resolvedUsername)) {
+    throw new Error(`Invalid username format: ${resolvedUsername}`)
+  }
+  return resolvedUsername !== undefined ? { username: resolvedUsername } : {}
 }
 
 export async function runCycle(options: PsychoanalyzerOptions = {}): Promise<PsychoanalyzerResult> {
@@ -525,10 +557,27 @@ export async function runCycle(options: PsychoanalyzerOptions = {}): Promise<Psy
 export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentResult> {
   const startTime = Date.now()
   try {
-    const parsed = parsePsychoanalyzerArgs(input.args ?? [])
-    const optionUsername = typeof input.options?.username === 'string' ? input.options.username : undefined
+    const allowedOptions = new Set(['username'])
+    for (const key of Object.keys(input.options ?? {})) {
+      if (!allowedOptions.has(key)) {
+        throw new Error(`Unknown psychoanalyzer option: ${key}`)
+      }
+    }
+    const rawOptionUsername = input.options?.username
+    if (rawOptionUsername !== undefined && typeof rawOptionUsername !== 'string') {
+      throw new Error('Psychoanalyzer username option must be a string')
+    }
+    const optionUsername = typeof rawOptionUsername === 'string' ? rawOptionUsername.trim() : undefined
+    if (rawOptionUsername !== undefined && !optionUsername) {
+      throw new Error('Psychoanalyzer username option must not be empty')
+    }
+    const contextUsername = ctx.username?.trim() || undefined
+    if (contextUsername && optionUsername && optionUsername !== contextUsername) {
+      throw new Error('Psychoanalyzer structured username conflicts with the triggering user')
+    }
+    const parsed = parsePsychoanalyzerArgs(input.args ?? [], contextUsername ?? optionUsername)
     const result = await runCycle({
-      username: parsed.username ?? optionUsername ?? ctx.username,
+      username: parsed.username,
       signal: ctx.signal,
     })
     return {

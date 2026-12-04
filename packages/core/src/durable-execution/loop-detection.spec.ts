@@ -40,3 +40,95 @@ test('evaluateExecutionLoopGuard blocks repeated identical continuation instruct
   ]
   assert.equal(evaluateExecutionLoopGuard(brokenByProgress, nextCont, 3).blocked, false)
 })
+
+test('evaluateExecutionLoopGuard handles real action_accepted without payload.action and real EnvironmentFeedback progress', () => {
+  // Real action_accepted events carry { feedback } with no payload.action;
+  // hashStepSignature(undefined) must never throw, and missing action payloads must not collide.
+  assert.equal(typeof hashStepSignature(undefined), 'string')
+  const acceptOnlyEvents: any[] = [1, 2, 3].map(seq => ({
+    eventId: `accepted:fb-${seq}`,
+    executionId: 'exec-real-accept-only',
+    sequence: seq,
+    createdAt: seq,
+    kind: 'action_accepted',
+    actionId: `act-${seq}`,
+    payload: { feedback: { id: `fb-${seq}`, actionId: `act-${seq}`, type: 'accepted', timestamp: `2026-12-01T00:00:0${seq}Z`, message: 'Accepted' } },
+  }))
+  assert.equal(evaluateExecutionLoopGuard(acceptOnlyEvents, null, 3).blocked, false)
+
+  // Real production sequence: action_accepted has only { feedback }, physical_result carries { action, feedback }
+  // with distinct per-dispatch id/createdAt/timing fields.
+  const baseMove = {
+    type: 'move',
+    direction: 'forward',
+    gait: 'walk',
+    locomotionGoal: { kind: 'distance', direction: 'forward', metres: 0.5, tolerance: 0.1 },
+  }
+  const stalledRealEvents: any[] = [1, 2, 3].flatMap(seq => ([
+    {
+      eventId: `accepted:fb-${seq}`,
+      executionId: 'exec-real-stalled',
+      sequence: seq * 2 - 1,
+      createdAt: seq,
+      kind: 'action_accepted',
+      actionId: `act-${seq}`,
+      payload: { feedback: { id: `fb-acc-${seq}`, actionId: `act-${seq}`, type: 'accepted', timestamp: `2026-12-01T00:00:0${seq}Z`, message: 'Accepted' } },
+    },
+    {
+      eventId: `fb-res-${seq}`,
+      executionId: 'exec-real-stalled',
+      sequence: seq * 2,
+      createdAt: seq,
+      kind: 'physical_result',
+      actionId: `act-${seq}`,
+      payload: {
+        action: { ...baseMove, id: `act-${seq}`, createdAt: `2026-12-01T00:00:0${seq}Z`, timing: { version: 1, queueEnteredAt: `2026-12-01T00:00:0${seq}Z` } },
+        feedback: {
+          id: `fb-res-${seq}`,
+          actionId: `act-${seq}`,
+          type: 'completed',
+          timestamp: `2026-12-01T00:00:1${seq}Z`,
+          message: 'Finished with zero displacement',
+          data: { progress: { movedMetres: 0.01, stalled: true } },
+        },
+      },
+    },
+  ]))
+  const blocked = evaluateExecutionLoopGuard(stalledRealEvents, null, 3)
+  assert.equal(blocked.blocked, true)
+  assert.equal(blocked.repeatCount, 3)
+  assert.equal(blocked.signature, hashStepSignature(baseMove))
+
+  // Real completed rotation progress in feedback.data.progress.turnedDegrees prevents false blocking.
+  const progressingTurnEvents: any[] = [1, 2, 3].flatMap(seq => ([
+    {
+      eventId: `accepted:turn-${seq}`,
+      executionId: 'exec-real-turn',
+      sequence: seq * 2 - 1,
+      createdAt: seq,
+      kind: 'action_accepted',
+      actionId: `turn-${seq}`,
+      payload: { feedback: { id: `fb-turn-acc-${seq}`, actionId: `turn-${seq}`, type: 'accepted', timestamp: `2026-12-01T00:00:0${seq}Z`, message: 'Accepted' } },
+    },
+    {
+      eventId: `fb-turn-res-${seq}`,
+      executionId: 'exec-real-turn',
+      sequence: seq * 2,
+      createdAt: seq,
+      kind: 'physical_result',
+      actionId: `turn-${seq}`,
+      payload: {
+        action: { type: 'move', id: `turn-${seq}`, createdAt: `2026-12-01T00:00:0${seq}Z`, locomotionGoal: { kind: 'relativeTurn', degrees: 45, tolerance: 5 } },
+        feedback: {
+          id: `fb-turn-res-${seq}`,
+          actionId: `turn-${seq}`,
+          type: 'completed',
+          timestamp: `2026-12-01T00:00:1${seq}Z`,
+          message: 'Turned 45 deg',
+          data: { progress: { turnedDegrees: 44.5 } },
+        },
+      },
+    },
+  ]))
+  assert.equal(evaluateExecutionLoopGuard(progressingTurnEvents, null, 3).blocked, false)
+})

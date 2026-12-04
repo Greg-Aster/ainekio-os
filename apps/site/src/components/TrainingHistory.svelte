@@ -1,7 +1,16 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { apiFetch } from '../lib/client/api-config';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
   import { activeView, systemSection } from '../stores/navigation';
+  import {
+    trainingStreamSnapshot,
+    trainingStreamConnection,
+    trainingStreamError,
+    useTrainingStream,
+    reconnectTrainingStream,
+    type TrainingStreamConnectionState,
+    type TrainingStreamSnapshot,
+  } from '../lib/stores/training-stream';
   import type { TrainingCandidateSummary, TrainingCleanupReceipt, TrainingTarget } from '@metahuman/core/training-schema';
   let candidates: TrainingCandidateSummary[] = [];
   let cleanup: TrainingCleanupReceipt[] = [];
@@ -18,7 +27,7 @@
   function openModels() { systemSection.set('settings'); activeView.set('system'); }
   function openBackend() { systemSection.set('backend'); activeView.set('system'); }
   async function reviewAction(action: 'prepare' | 'test' | 'decide' | 'reopen', decision?: 'accepted' | 'rejected') {
-    if (!candidate) return;
+    if (!candidate || reviewBusy) return;
     historyRead?.abort();
     reviewBusy = true;
     reviewMessage = '';
@@ -28,30 +37,41 @@
           action, runLabel: candidate.runLabel, baselineModel, baselineProvider, prompts: prompts.split('\n').filter(line => line.trim()),
           reviewId: candidate.review?.id, decision, notes, checks,
         }) });
-      const data = await response.json();
-      if (!response.ok || !data.success) throw new Error(data.error || 'Candidate review failed');
+      const data = await readJsonSafe<{ success?: boolean; error?: string; result?: any }>(response);
+      if (!response.ok || !data?.success) throw new Error(data?.error || `Candidate review failed (HTTP ${response.status})`);
+      if (observation.signal.aborted) return;
       reviewMessage = action === 'prepare' ? 'Prepared ' + data.result.model + '. Run the review prompts next.'
         : action === 'test' ? 'Review each comparison below before deciding.'
         : action === 'reopen' ? 'Approval suspended. Prepare the artifact and run a fresh serving comparison.'
         : decision === 'accepted' ? 'Accepted for use. Open Model Settings to assign a role or select a previous model.'
         : 'Candidate rejected.';
       if (action === 'test') checks = data.result.cases.map(() => false);
-    } catch (err) { reviewMessage = (err as Error).message; }
-    finally { reviewBusy = false; await loadTrainingHistory(); }
+    } catch (err) {
+      if (!observation.signal.aborted) reviewMessage = (err as Error).message;
+    } finally {
+      reviewBusy = false;
+      if (!observation.signal.aborted) await loadTrainingHistory();
+    }
   }
 
   async function recoverCleanup(runLabel: string) {
+    if (reviewBusy) return;
     historyRead?.abort();
     reviewBusy = true;
     reviewMessage = '';
     try {
       const response = await apiFetch('/api/training/history', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'recover-cleanup', runLabel }) });
-      const body = await response.json();
-      if (!response.ok || !body.success) throw new Error(body.error || 'Cleanup remains unconfirmed');
+      const body = await readJsonSafe<{ success?: boolean; error?: string; result?: any }>(response);
+      if (!response.ok || !body?.success) throw new Error(body?.error || `Cleanup remains unconfirmed (HTTP ${response.status})`);
+      if (observation.signal.aborted) return;
       reviewMessage = 'RunPod cleanup confirmed at ' + body.result.confirmedAt;
-    } catch (err) { reviewMessage = (err as Error).message; }
-    finally { reviewBusy = false; await loadTrainingHistory(); }
+    } catch (err) {
+      if (!observation.signal.aborted) reviewMessage = (err as Error).message;
+    } finally {
+      reviewBusy = false;
+      if (!observation.signal.aborted) await loadTrainingHistory();
+    }
   }
 
   interface TrainingRun {
@@ -81,15 +101,21 @@
   let pastRuns: TrainingRun[] = [];
   let loading = true;
   let error = '';
+  let streamError = '';
+  let streamConnection: TrainingStreamConnectionState = 'idle';
+  let cancelling = false;
   type TrainingRead = 'status' | 'history' | 'events' | 'console' | 'archive';
   let readErrors: Partial<Record<TrainingRead, string>> = {};
   const observation = new AbortController();
+  let runningRead: AbortController | null = null;
   let historyRead: AbortController | null = null;
+  let eventsRead: AbortController | null = null;
+  let consoleRead: AbortController | null = null;
+  let streamVersion = 0;
 
   // Current run monitoring
   let trainingLogs: Array<{ timestamp: string; event: string; details?: any }> = [];
   let consoleLogs: string[] = [];
-  let logsInterval: number | null = null;
   let consoleScrollContainer: HTMLDivElement | null = null;
   let eventsScrollContainer: HTMLDivElement | null = null;
 
@@ -103,36 +129,129 @@
     return currentRun?.runLabel ?? currentRun?.pid ?? null;
   }
 
+  function applyHistoryData(
+    nextRuns: TrainingRun[],
+    nextCandidates: TrainingCandidateSummary[],
+    nextCleanup: TrainingCleanupReceipt[],
+  ) {
+    const previousReviewId = candidates.find(item => item.runLabel === selectedCandidate)?.review?.id;
+    pastRuns = nextRuns;
+    candidates = nextCandidates;
+    cleanup = nextCleanup;
+    if (previousReviewId !== candidates.find(item => item.runLabel === selectedCandidate)?.review?.id) {
+      checks = [];
+      if (previousReviewId) reviewMessage = 'The serving comparison changed. Review its responses again; your draft notes are preserved.';
+    }
+  }
+
+  function applyStreamSnapshot(snapshot: TrainingStreamSnapshot) {
+    if (observation.signal.aborted) return;
+    streamVersion += 1;
+    runningRead?.abort();
+    runningRead = null;
+    eventsRead?.abort();
+    eventsRead = null;
+    consoleRead?.abort();
+    consoleRead = null;
+    if (!reviewBusy) {
+      historyRead?.abort();
+      historyRead = null;
+    }
+
+    const activeProc = snapshot.running?.isRunning && Array.isArray(snapshot.running.running)
+      ? snapshot.running.running[0] ?? null
+      : null;
+    if (activeProc) {
+      currentRun = {
+        success: true,
+        running: true,
+        pid: activeProc.pid,
+        method: activeProc.method || activeProc.name || '',
+        runLabel: activeProc.runLabel,
+        logFile: activeProc.logFile,
+        cancelling: Boolean(activeProc.cancelling ?? activeProc.cancelRequestedAt),
+      };
+    } else {
+      currentRun = null;
+    }
+
+    if (!reviewBusy && snapshot.history) {
+      const nextRuns = Array.isArray(snapshot.history.runs) ? snapshot.history.runs : [];
+      const nextCandidates = Array.isArray(snapshot.history.candidates) ? snapshot.history.candidates : [];
+      const nextCleanup = Array.isArray(snapshot.running?.unconfirmedCleanup)
+        ? snapshot.running.unconfirmedCleanup
+        : Array.isArray(snapshot.history.cleanup) ? snapshot.history.cleanup : [];
+      applyHistoryData(nextRuns, nextCandidates, nextCleanup);
+    }
+
+    if (snapshot.consoleLogs && Array.isArray(snapshot.consoleLogs.lines)) {
+      consoleLogs = snapshot.consoleLogs.lines;
+      void tick().then(() => {
+        if (!observation.signal.aborted && consoleScrollContainer) {
+          consoleScrollContainer.scrollTop = consoleScrollContainer.scrollHeight;
+        }
+      });
+    }
+
+    if (snapshot.logs && Array.isArray(snapshot.logs.logs)) {
+      trainingLogs = snapshot.logs.logs;
+      void tick().then(() => {
+        if (!observation.signal.aborted && eventsScrollContainer) {
+          eventsScrollContainer.scrollTop = eventsScrollContainer.scrollHeight;
+        }
+      });
+    }
+
+    const nextErrors = { ...readErrors };
+    delete nextErrors.status;
+    delete nextErrors.events;
+    delete nextErrors.console;
+    if (!reviewBusy) delete nextErrors.history;
+    readErrors = nextErrors;
+    loading = false;
+  }
+
   async function readTraining<T extends { success: boolean }>(kind: TrainingRead, url: string, signal = observation.signal): Promise<T | null> {
     if (signal.aborted) return null;
     const liveRead = kind === 'status' || kind === 'events' || kind === 'console';
     const identity = currentRunIdentity();
+    const versionAtStart = streamVersion;
     try {
       const response = await apiFetch(url, { signal });
-      const data = await response.json();
-      if (signal.aborted || (liveRead && currentRunIdentity() !== identity)) return null;
-      if (!response.ok || !data.success) throw new Error(data.error || `Could not read training ${kind}`);
+      const data = await readJsonSafe<T & { error?: string }>(response);
+      if (signal.aborted || (kind !== 'archive' && streamVersion !== versionAtStart) || (liveRead && currentRunIdentity() !== identity)) return null;
+      if (!response.ok || !data?.success) throw new Error(data?.error || `Could not read training ${kind} (HTTP ${response.status})`);
       readErrors = { ...readErrors };
       delete readErrors[kind];
       return data;
     } catch (err) {
-      if (!signal.aborted && (!liveRead || currentRunIdentity() === identity)) readErrors = { ...readErrors, [kind]: (err as Error).message };
+      if (!signal.aborted && (kind === 'archive' || streamVersion === versionAtStart) && (!liveRead || currentRunIdentity() === identity)) {
+        readErrors = { ...readErrors, [kind]: (err as Error).message };
+      }
       return null;
     }
   }
 
   async function loadRunningTraining() {
+    if (observation.signal.aborted) return null;
+    runningRead?.abort();
+    const read = new AbortController();
+    runningRead = read;
+    const signal = AbortSignal.any([observation.signal, read.signal]);
     const identity = currentRunIdentity();
-    const data = await readTraining<CurrentTraining>('status', '/api/training/running');
-    if (!data || currentRunIdentity() !== identity) return null;
-    if (data.running) {
-      currentRun = data;
-      startLogsPolling();
-    } else {
-      currentRun = null;
-      stopLogsPolling();
+    const versionAtStart = streamVersion;
+    try {
+      const data = await readTraining<CurrentTraining>('status', '/api/training/running', signal);
+      if (!data || signal.aborted || streamVersion !== versionAtStart || currentRunIdentity() !== identity) return null;
+      if (data.running) {
+        currentRun = data;
+      } else {
+        currentRun = null;
+      }
+      return data;
+    } finally {
+      if (runningRead === read) runningRead = null;
     }
-    return data;
   }
 
   async function loadPastRuns() {
@@ -141,15 +260,13 @@
     const read = new AbortController();
     historyRead = read;
     const signal = AbortSignal.any([observation.signal, read.signal]);
-    const data = await readTraining<{ success: boolean; runs: TrainingRun[]; candidates: TrainingCandidateSummary[]; cleanup: TrainingCleanupReceipt[] }>('history', '/api/training/history', signal);
-    if (!data || signal.aborted || reviewBusy) return;
-    const previousReviewId = candidates.find(item => item.runLabel === selectedCandidate)?.review?.id;
-    pastRuns = data.runs;
-    candidates = data.candidates;
-    cleanup = data.cleanup;
-    if (previousReviewId !== candidates.find(item => item.runLabel === selectedCandidate)?.review?.id) {
-      checks = [];
-      if (previousReviewId) reviewMessage = 'The serving comparison changed. Review its responses again; your draft notes are preserved.';
+    const versionAtStart = streamVersion;
+    try {
+      const data = await readTraining<{ success: boolean; runs: TrainingRun[]; candidates: TrainingCandidateSummary[]; cleanup: TrainingCleanupReceipt[] }>('history', '/api/training/history', signal);
+      if (!data || signal.aborted || reviewBusy || streamVersion !== versionAtStart) return;
+      applyHistoryData(data.runs, data.candidates, data.cleanup);
+    } finally {
+      if (historyRead === read) historyRead = null;
     }
   }
 
@@ -159,66 +276,69 @@
     try {
       await Promise.all([loadRunningTraining(), loadPastRuns()]);
     } finally {
-      loading = false;
+      if (!observation.signal.aborted) loading = false;
     }
   }
 
   async function loadCurrentLogs() {
+    if (observation.signal.aborted) return;
+    eventsRead?.abort();
+    consoleRead?.abort();
+    const nextEventsRead = new AbortController();
+    const nextConsoleRead = new AbortController();
+    eventsRead = nextEventsRead;
+    consoleRead = nextConsoleRead;
+    const eventsSignal = AbortSignal.any([observation.signal, nextEventsRead.signal]);
+    const consoleSignal = AbortSignal.any([observation.signal, nextConsoleRead.signal]);
     const identity = currentRunIdentity();
+    const versionAtStart = streamVersion;
     await Promise.all([
-      readTraining<{ success: boolean; logs: typeof trainingLogs }>('events', '/api/training/logs?maxLines=50').then(async data => {
-        if (!data || currentRunIdentity() !== identity) return;
+      readTraining<{ success: boolean; logs: typeof trainingLogs }>('events', '/api/training/logs?maxLines=50', eventsSignal).then(async data => {
+        if (!data || eventsSignal.aborted || streamVersion !== versionAtStart || currentRunIdentity() !== identity) return;
         trainingLogs = data.logs;
         await tick();
         if (!observation.signal.aborted && eventsScrollContainer) eventsScrollContainer.scrollTop = eventsScrollContainer.scrollHeight;
+      }).finally(() => {
+        if (eventsRead === nextEventsRead) eventsRead = null;
       }),
-      readTraining<{ success: boolean; logs: string[] }>('console', '/api/training/console-logs?maxLines=200').then(async data => {
-        if (!data || currentRunIdentity() !== identity) return;
+      readTraining<{ success: boolean; logs: string[] }>('console', '/api/training/console-logs?maxLines=200', consoleSignal).then(async data => {
+        if (!data || consoleSignal.aborted || streamVersion !== versionAtStart || currentRunIdentity() !== identity) return;
         consoleLogs = data.logs;
         await tick();
         if (!observation.signal.aborted && consoleScrollContainer) consoleScrollContainer.scrollTop = consoleScrollContainer.scrollHeight;
+      }).finally(() => {
+        if (consoleRead === nextConsoleRead) consoleRead = null;
       }),
     ]);
   }
 
-  async function pollTrainingLogs() {
-    if (!currentRun || observation.signal.aborted) return;
-    await Promise.all([
-      loadCurrentLogs(),
-      loadRunningTraining().then(data => { if (data && !data.running) return loadPastRuns(); }),
-    ]);
-  }
-
-  function startLogsPolling() {
-    if (logsInterval !== null || document.hidden || observation.signal.aborted) return;
-    void loadCurrentLogs();
-    logsInterval = window.setInterval(pollTrainingLogs, 5000);
-  }
-
-  function stopLogsPolling() {
-    if (logsInterval) {
-      clearInterval(logsInterval);
-      logsInterval = null;
+  async function refreshAll() {
+    await loadTrainingHistory();
+    if (currentRun && !observation.signal.aborted) {
+      await loadCurrentLogs();
     }
   }
 
   async function cancelTraining() {
-    if (!currentRun) return;
-
+    if (!currentRun || cancelling || currentRun.cancelling) return;
+    cancelling = true;
+    error = '';
     try {
       const res = await apiFetch('/api/training/cancel', {
         method: 'POST',
       });
 
-      const data = await res.json();
-      if (res.ok && data.success) {
-        await loadTrainingHistory();
+      const data = await readJsonSafe<{ success?: boolean; error?: string }>(res);
+      if (res.ok && data?.success) {
+        if (!observation.signal.aborted) await loadTrainingHistory();
       } else {
-        throw new Error(data.error || 'Cancellation failed');
+        throw new Error(data?.error || `Cancellation failed (HTTP ${res.status})`);
       }
     } catch (err) {
       console.error('[TrainingHistory] Failed to cancel:', err);
-      error = (err as Error).message;
+      if (!observation.signal.aborted) error = (err as Error).message;
+    } finally {
+      if (!observation.signal.aborted) cancelling = false;
     }
   }
 
@@ -244,9 +364,10 @@
         expandedLogs = ['No log file available'];
         return;
       }
-      const data = await readTraining<{ success: boolean; logs: string[] }>('archive', `/api/training/log-file?file=${encodeURIComponent(run.logFile)}`, signal);
+      const data = await readTraining<{ success: boolean; logs: string[] }>('archive', `/api/training/console-logs?file=${encodeURIComponent(run.logFile)}&maxLines=1000`, signal);
       if (data) expandedLogs = data.logs;
     } finally {
+      if (expandedLogRead === read) expandedLogRead = null;
       if (!signal.aborted) loadingLogs = false;
     }
   }
@@ -264,55 +385,41 @@
     incomplete: { color: '#6b7280', icon: '⚠️' },
   };
 
-  let historyInterval: number | null = null;
-
-  function startHistoryPolling() {
-    if (historyInterval || observation.signal.aborted) return;
-    loadTrainingHistory();
-    historyInterval = window.setInterval(loadTrainingHistory, 30000);
-  }
-
-  function stopHistoryPolling() {
-    if (historyInterval) {
-      clearInterval(historyInterval);
-      historyInterval = null;
-    }
-  }
-
-  function handleVisibilityChange() {
-    if (document.hidden) {
-      // Pause all polling when tab hidden
-      stopHistoryPolling();
-      stopLogsPolling();
-    } else {
-      // Resume polling when tab visible
-      startHistoryPolling();
-      // Only resume logs polling if there's a current run
-      if (currentRun) {
-        startLogsPolling();
-      }
-    }
-  }
-
   onMount(() => {
-    // Only poll when tab is visible
-    if (!document.hidden) {
-      startHistoryPolling();
-    }
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const releaseStream = useTrainingStream();
+    const unsubSnapshot = trainingStreamSnapshot.subscribe(snapshot => {
+      if (!snapshot) return;
+      applyStreamSnapshot(snapshot);
+    });
+    const unsubConnection = trainingStreamConnection.subscribe(state => {
+      if (observation.signal.aborted) return;
+      streamConnection = state;
+      if (state === 'error') loading = false;
+    });
+    const unsubError = trainingStreamError.subscribe(err => {
+      if (observation.signal.aborted) return;
+      streamError = err || '';
+      if (streamError) loading = false;
+    });
 
     return () => {
       observation.abort();
-      stopHistoryPolling();
-      stopLogsPolling();
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      runningRead?.abort();
+      historyRead?.abort();
+      eventsRead?.abort();
+      consoleRead?.abort();
+      expandedLogRead?.abort();
+      unsubSnapshot();
+      unsubConnection();
+      unsubError();
+      releaseStream();
     };
   });
 
 </script>
 
 <div class="p-6 max-w-[1400px] mx-auto">
-  {#if loading && !currentRun && pastRuns.length === 0}
+  {#if loading && !currentRun && pastRuns.length === 0 && !streamError && Object.keys(readErrors).length === 0}
     <div class="flex flex-col items-center justify-center py-16 px-8 gap-4">
       <div class="w-10 h-10 border-4 border-gray-200 dark:border-gray-700 border-t-blue-500 rounded-full animate-spin"></div>
       <p>Loading training history...</p>
@@ -321,6 +428,17 @@
     {#if error}
       <div class="bg-red-50 dark:bg-red-950 border border-red-200 dark:border-red-800 rounded-md p-4 mb-6 text-red-700 dark:text-red-400">
         <strong>⚠️ Error:</strong> {error}
+      </div>
+    {/if}
+    {#if streamError}
+      <div class="mb-4 border border-red-800 rounded p-4 text-red-600 dark:text-red-400" role="alert">
+        <p>{streamError}</p>
+        <div class="flex gap-2 mt-2">
+          {#if streamConnection === 'error'}
+            <button type="button" class="btn-secondary" on:click={reconnectTrainingStream}>Reconnect stream</button>
+          {/if}
+          <button type="button" class="btn-secondary" on:click={refreshAll}>Refresh training history</button>
+        </div>
       </div>
     {/if}
     {#if Object.keys(readErrors).length > 0}
@@ -339,7 +457,7 @@
           <p>RunPod cleanup needs confirmation: {receipt.runLabel}. {receipt.error ?? ''}</p>
           <p class="text-sm break-all">{receipt.podName}{receipt.podId ? ' · ' + receipt.podId : ''}</p>
           <button class="px-3 py-2 rounded border border-amber-600 disabled:opacity-50" disabled={reviewBusy || !!currentRun} on:click={() => recoverCleanup(receipt.runLabel)}>Terminate remaining pod and verify cleanup</button>
-          <a class="underline ml-3" href="https://console.runpod.io/pods" target="_blank" rel="noreferrer">Inspect RunPod</a>
+          <a class="underline ml-3" href="https://console.runpod.io/pods" target="_blank" rel="noopener noreferrer">Inspect RunPod</a>
         </div>
       {/each}
       <p class="text-sm text-gray-500">Training saves a candidate. Check it on the serving backend, compare representative prompts, then approve it for model-role assignment. Previous models remain available for rollback in Model Settings.</p>
@@ -425,8 +543,12 @@
       <div class="mb-8">
         <div class="flex justify-between items-center mb-4">
           <h3 class="m-0 text-xl font-semibold">🔥 Current Training Run</h3>
-          <button class="bg-red-500 text-white border-none px-4 py-2 rounded-md cursor-pointer font-medium transition-colors hover:bg-red-600" on:click={cancelTraining}>
-            🛑 Cancel Training
+          <button
+            class="bg-red-500 text-white border-none px-4 py-2 rounded-md cursor-pointer font-medium transition-colors hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed"
+            disabled={cancelling || currentRun.cancelling}
+            on:click={cancelTraining}
+          >
+            {cancelling || currentRun.cancelling ? 'Cancelling…' : '🛑 Cancel Training'}
           </button>
         </div>
 
@@ -435,7 +557,7 @@
             <div class="flex items-center gap-4 mb-4">
               <span class="inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium text-white bg-blue-500">
                 <div class="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
-                <span>Running</span>
+                <span>{currentRun.cancelling ? 'Cancelling' : 'Running'}</span>
               </span>
               {#if currentRun.pid}
                 <span class="font-mono text-sm text-gray-500">PID: {currentRun.pid}</span>
@@ -496,7 +618,10 @@
     <div class="mt-8">
       <div class="flex justify-between items-center mb-4">
         <h3 class="m-0 text-xl font-semibold">📜 Training History</h3>
-        <span class="bg-gray-100 dark:bg-gray-700 px-3 py-1 rounded-xl text-sm font-medium">{pastRuns.length} run{pastRuns.length !== 1 ? 's' : ''}</span>
+        <div class="flex items-center gap-3">
+          <span class="bg-gray-100 dark:bg-gray-700 px-3 py-1 rounded-xl text-sm font-medium">{pastRuns.length} run{pastRuns.length !== 1 ? 's' : ''}</span>
+          <button type="button" class="btn-secondary btn-sm" on:click={refreshAll} disabled={reviewBusy}>↻ Refresh</button>
+        </div>
       </div>
 
       {#if pastRuns.length === 0 && readErrors.history}

@@ -79,6 +79,15 @@ export const modelRouterDefinition: Omit<NodeDefinition, 'execute' | 'color' | '
       max: 2,
       step: 0.05,
     },
+    topK: {
+      type: 'number',
+      default: 40,
+      label: 'Top K',
+      description: 'Optional top-k token sampling override when explicitly set on the node. Leave unset to inherit the selected model configuration.',
+      advanced: true,
+      min: 0,
+      step: 1,
+    },
     format: {
       type: 'select',
       default: 'text',

@@ -13,7 +13,12 @@ import { getSystemStatus } from '../../env-config.js';
  * GET /api/system-status - Get system configuration status
  */
 export async function handleGetSystemStatus(req: UnifiedRequest): Promise<UnifiedResponse> {
-  if (req?.user && !req.user.isAuthenticated) {
+  if (
+    !req?.user?.isAuthenticated
+    || (req.user.role as string) === 'anonymous'
+    || typeof req.user.username !== 'string'
+    || !req.user.username.trim()
+  ) {
     return { status: 401, error: 'Authentication required' };
   }
   try {
@@ -25,6 +30,6 @@ export async function handleGetSystemStatus(req: UnifiedRequest): Promise<Unifie
     });
   } catch (error) {
     console.error('[system-status] GET error:', error);
-    return { status: 500, error: (error as Error).message };
+    return { status: 500, error: 'Failed to read system status' };
   }
 }

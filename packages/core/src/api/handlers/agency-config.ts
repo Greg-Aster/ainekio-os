@@ -1,40 +1,159 @@
 /**
  * Agency Config API Handlers
  *
- * Unified handlers for agency system configuration.
+ * Owner-only unified handlers for agency system configuration.
  * Works for both web (Astro) and mobile (nodejs-mobile).
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
 import { audit } from '../../audit.js';
 import { loadConfig, validateConfig } from '../../agency/config.js';
 import { saveAgencyConfig } from '../../agency/storage.js';
-import type { AgencyConfig } from '../../agency/types.js';
+import { DESIRE_SOURCE_WEIGHTS, type AgencyConfig, type DesireSource } from '../../agency/types.js';
+import { isBackendId } from '../../escalation-constants.js';
+import {
+  agencyFailure,
+  agencySuccess,
+  isPlainObject,
+  mapAgencyHandlerError,
+  rejectUnknownKeys,
+  requireOwnerAgencyAccess,
+  validatePlainObjectBody,
+} from './agency-access.js';
+
+const TOP_LEVEL_KEYS = new Set([
+  'enabled',
+  'mode',
+  'thresholds',
+  'sources',
+  'limits',
+  'riskPolicy',
+  'execution',
+  'logging',
+]);
+const THRESHOLD_KEYS = new Set(['activation', 'autoApprove', 'decay']);
+// Retired dead fields (minStrength, reinforcementBoost, logToTerminal) are explicitly excluded.
+const DECAY_KEYS = new Set(['enabled', 'ratePerDay', 'initialStrength']);
+const SOURCE_ITEM_KEYS = new Set(['enabled', 'weight']);
+const LIMIT_KEYS = new Set(['maxActiveDesires', 'maxPendingDesires', 'maxDailyExecutions', 'retentionDays']);
+const RETENTION_KEYS = new Set(['completed', 'rejected', 'abandoned']);
+const RISK_POLICY_KEYS = new Set([
+  'reviewBypass',
+  'autoApproveRisk',
+  'requireApprovalRisk',
+  'blockRisk',
+  'autoApproveTrustLevel',
+]);
+const EXECUTION_KEYS = new Set([
+  'preferredBackend',
+  'fallbackBackend',
+  'feasibilityCheckEnabled',
+  'maxPlanRetries',
+]);
+const LOGGING_KEYS = new Set(['verbose', 'logToInnerDialogue']);
+
+function validateAgencyConfigPatch(raw: Record<string, unknown>): UnifiedResponse | null {
+  const unknownTop = rejectUnknownKeys(raw, TOP_LEVEL_KEYS, 'agency configuration field');
+  if (unknownTop) return unknownTop;
+
+  if (raw.thresholds !== undefined) {
+    if (!isPlainObject(raw.thresholds)) {
+      return agencyFailure('thresholds must be an object', 400);
+    }
+    const unknownThreshold = rejectUnknownKeys(raw.thresholds, THRESHOLD_KEYS, 'thresholds field');
+    if (unknownThreshold) return unknownThreshold;
+    if (raw.thresholds.decay !== undefined) {
+      if (!isPlainObject(raw.thresholds.decay)) {
+        return agencyFailure('thresholds.decay must be an object', 400);
+      }
+      const unknownDecay = rejectUnknownKeys(raw.thresholds.decay, DECAY_KEYS, 'thresholds.decay field');
+      if (unknownDecay) return unknownDecay;
+    }
+  }
+
+  if (raw.sources !== undefined) {
+    if (!isPlainObject(raw.sources)) {
+      return agencyFailure('sources must be an object', 400);
+    }
+    for (const [sourceKey, sourceVal] of Object.entries(raw.sources)) {
+      if (!Object.prototype.hasOwnProperty.call(DESIRE_SOURCE_WEIGHTS, sourceKey)) {
+        return agencyFailure(`Unsupported desire source: ${sourceKey}`, 400);
+      }
+      if (!isPlainObject(sourceVal)) {
+        return agencyFailure(`sources.${sourceKey} must be an object`, 400);
+      }
+      const unknownSourceField = rejectUnknownKeys(sourceVal, SOURCE_ITEM_KEYS, `sources.${sourceKey} field`);
+      if (unknownSourceField) return unknownSourceField;
+    }
+  }
+
+  if (raw.limits !== undefined) {
+    if (!isPlainObject(raw.limits)) {
+      return agencyFailure('limits must be an object', 400);
+    }
+    const unknownLimit = rejectUnknownKeys(raw.limits, LIMIT_KEYS, 'limits field');
+    if (unknownLimit) return unknownLimit;
+    if (raw.limits.retentionDays !== undefined) {
+      if (!isPlainObject(raw.limits.retentionDays)) {
+        return agencyFailure('limits.retentionDays must be an object', 400);
+      }
+      const unknownRetention = rejectUnknownKeys(raw.limits.retentionDays, RETENTION_KEYS, 'limits.retentionDays field');
+      if (unknownRetention) return unknownRetention;
+    }
+  }
+
+  if (raw.riskPolicy !== undefined) {
+    if (!isPlainObject(raw.riskPolicy)) {
+      return agencyFailure('riskPolicy must be an object', 400);
+    }
+    const unknownRisk = rejectUnknownKeys(raw.riskPolicy, RISK_POLICY_KEYS, 'riskPolicy field');
+    if (unknownRisk) return unknownRisk;
+  }
+
+  if (raw.execution !== undefined) {
+    if (!isPlainObject(raw.execution)) {
+      return agencyFailure('execution must be an object', 400);
+    }
+    const unknownExecution = rejectUnknownKeys(raw.execution, EXECUTION_KEYS, 'execution field');
+    if (unknownExecution) return unknownExecution;
+    if (raw.execution.preferredBackend !== undefined && !isBackendId(raw.execution.preferredBackend)) {
+      return agencyFailure('execution.preferredBackend is not a supported escalation backend', 400);
+    }
+    if (raw.execution.fallbackBackend !== undefined && !isBackendId(raw.execution.fallbackBackend)) {
+      return agencyFailure('execution.fallbackBackend is not a supported escalation backend', 400);
+    }
+  }
+
+  if (raw.logging !== undefined) {
+    if (!isPlainObject(raw.logging)) {
+      return agencyFailure('logging must be an object', 400);
+    }
+    const unknownLogging = rejectUnknownKeys(raw.logging, LOGGING_KEYS, 'logging field');
+    if (unknownLogging) return unknownLogging;
+  }
+
+  return null;
+}
 
 /**
- * GET /api/agency/config - Get agency configuration
+ * GET /api/agency/config - Get agency configuration (owner only)
  */
 export async function handleGetAgencyConfig(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to view agency config.',
+    forbiddenMessage: 'Owner role required to view agency config.',
+  });
+  if (denied) return denied;
+
+  const username = req.user.username.trim();
 
   try {
-    if (!user.isAuthenticated) {
-      return {
-        status: 401,
-        error: 'Authentication required to view agency config.',
-      };
-    }
-
-    const config = await loadConfig(user.username);
-
-    return successResponse({ config });
+    const config = await loadConfig(username);
+    return agencySuccess({ config });
   } catch (error) {
-    console.error('[agency-config] GET error:', error);
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
+    return mapAgencyHandlerError(error, 'Failed to load agency configuration', {
+      logPrefix: '[agency-config] GET',
+    });
   }
 }
 
@@ -43,34 +162,39 @@ export async function handleGetAgencyConfig(req: UnifiedRequest): Promise<Unifie
  * Body: Partial<AgencyConfig>
  */
 export async function handleSetAgencyConfig(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, body } = req;
+  const denied = requireOwnerAgencyAccess(req, {
+    unauthMessage: 'Authentication required to update agency config.',
+    forbiddenMessage: 'Owner role required to update agency config.',
+  });
+  if (denied) return denied;
+
+  const parsedBody = validatePlainObjectBody(req.body, 'Agency configuration');
+  if (!parsedBody.ok) return parsedBody.response;
+
+  const patchError = validateAgencyConfigPatch(parsedBody.value);
+  if (patchError) return patchError;
+
+  const username = req.user.username.trim();
+  const updates = parsedBody.value as Partial<AgencyConfig>;
 
   try {
-    if (!user.isAuthenticated) {
-      return {
-        status: 401,
-        error: 'Authentication required to update agency config.',
-      };
+    const currentConfig = await loadConfig(username);
+
+    const mergedSources: AgencyConfig['sources'] = { ...currentConfig.sources };
+    if (updates.sources) {
+      for (const [key, patch] of Object.entries(updates.sources)) {
+        const sourceKey = key as DesireSource;
+        mergedSources[sourceKey] = {
+          ...currentConfig.sources[sourceKey],
+          ...patch,
+        };
+      }
     }
 
-    // Owner check is handled by router guard, but double-check here
-    if (user.role !== 'owner') {
-      return {
-        status: 403,
-        error: 'Owner role required to update agency config.',
-      };
-    }
-
-    const updates = (body || {}) as Partial<AgencyConfig>;
-
-    // Load current config
-    const currentConfig = await loadConfig(user.username);
-
-    // Merge with updates (deep merge for nested objects)
     const updatedConfig: AgencyConfig = {
       ...currentConfig,
-      ...updates,
-      // Deep merge specific sections
+      ...(updates.enabled !== undefined ? { enabled: updates.enabled } : {}),
+      ...(updates.mode !== undefined ? { mode: updates.mode } : {}),
       thresholds: {
         ...currentConfig.thresholds,
         ...(updates.thresholds || {}),
@@ -79,10 +203,7 @@ export async function handleSetAgencyConfig(req: UnifiedRequest): Promise<Unifie
           ...(updates.thresholds?.decay || {}),
         },
       },
-      sources: {
-        ...currentConfig.sources,
-        ...(updates.sources || {}),
-      },
+      sources: mergedSources,
       limits: {
         ...currentConfig.limits,
         ...(updates.limits || {}),
@@ -107,31 +228,28 @@ export async function handleSetAgencyConfig(req: UnifiedRequest): Promise<Unifie
 
     const validation = validateConfig(updatedConfig);
     if (!validation.valid) {
-      return { status: 400, error: validation.errors.join('; ') };
+      return agencyFailure(validation.errors.join('; '), 400);
     }
 
-    // Save user overrides
-    await saveAgencyConfig(updatedConfig, user.username);
+    await saveAgencyConfig(updatedConfig, username);
 
     audit({
       category: 'agent',
       level: 'info',
       event: 'agency_config_updated',
-      actor: user.username,
+      actor: username,
       details: {
         updates: Object.keys(updates),
       },
     });
 
-    return successResponse({
+    return agencySuccess({
       config: updatedConfig,
       success: true,
     });
   } catch (error) {
-    console.error('[agency-config] PUT error:', error);
-    return {
-      status: 500,
-      error: (error as Error).message,
-    };
+    return mapAgencyHandlerError(error, 'Failed to update agency configuration', {
+      logPrefix: '[agency-config] PUT',
+    });
   }
 }

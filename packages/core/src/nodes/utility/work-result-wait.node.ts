@@ -15,15 +15,30 @@ export const workResultWaitNode = defineNode({
     const recorded = context.graphExecution.events().find((event: { eventId: string; kind: string; payload: unknown }) => event.kind === 'work_result'
       && (event.payload as any).effectId === inputs.work.effectId && !pendingIds.has(event.eventId))
     if (recorded) return { result: recorded.payload }
-    let userInput: Record<string, any> | undefined
+    const steeringInputs: Array<Record<string, any>> = []
     const events = []
     for (;;) {
       const event = context.graphExecution.waitForEvent('agent_result')
       events.push(event)
       const payload = event.payload as Record<string, any>
-      if (event.kind === 'user_steering') userInput = payload
+      if (event.kind === 'user_steering' && payload && typeof payload === 'object') {
+        if (Array.isArray(payload.pendingInstructionTurns) && payload.pendingInstructionTurns.length > 0) {
+          steeringInputs.push(...payload.pendingInstructionTurns)
+        } else {
+          steeringInputs.push(payload)
+        }
+      }
       if (event.kind === 'work_result' && payload.effectId === inputs.work.effectId) {
-        return { result: payload, userInput: userInput ? { ...userInput, executionEvents: events } : undefined }
+        if (steeringInputs.length === 0) {
+          return { result: payload, userInput: undefined }
+        }
+        const latest = steeringInputs[steeringInputs.length - 1]
+        return {
+          result: payload,
+          userInput: steeringInputs.length === 1
+            ? { ...latest, executionEvents: events }
+            : { ...latest, pendingInstructionTurns: steeringInputs, steeringInputs, executionEvents: events },
+        }
       }
     }
   },

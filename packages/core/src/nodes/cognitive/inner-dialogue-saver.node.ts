@@ -5,9 +5,25 @@
  * Persona Memory. Buffer retention and long-term memory remain independent.
  */
 
+import { getUserContext } from '../../context.js';
 import type { ConversationMessage } from '../../conversation-buffer.js';
 import { captureEventWithDetails, type CaptureResult } from '../../memory.js';
+import { recordInnerThoughtInForegroundMind } from '../../subconscious-governor/foreground-mind.js';
+import { getUser } from '../../users.js';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
+
+function resolveTargetUsername(context: Record<string, any>): string {
+  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
+  if (fromContext) return fromContext;
+  const fromAls = getUserContext()?.username?.trim() || '';
+  if (fromAls && fromAls !== 'anonymous') return fromAls;
+  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+  if (userId) {
+    const resolved = getUser(userId)?.username?.trim() || '';
+    if (resolved) return resolved;
+  }
+  return '';
+}
 
 const INNER_ROLES = new Set<ConversationMessage['role']>([
   'thought',
@@ -66,11 +82,7 @@ const execute: NodeExecutor = async (inputs, context, properties = {}) => {
     return { success: false, saved: false, savedCount: 0, entries: [], text: '', eventIds: [], eventPaths: [], results: [], reason: 'No admitted inner-dialogue entries' };
   }
 
-  const username = typeof context.username === 'string'
-    ? context.username.trim()
-    : typeof context.userId === 'string'
-      ? context.userId.trim()
-      : '';
+  const username = resolveTargetUsername(context);
   if (!username || username === 'anonymous') {
     throw new Error('Inner-dialogue memory saving requires an authenticated username');
   }
@@ -100,6 +112,7 @@ const execute: NodeExecutor = async (inputs, context, properties = {}) => {
         ? 'daydream'
         : 'inner_dialogue';
     return captureEventWithDetails(entry.content, {
+      username,
       type,
       tags,
       importance: typeof entry.meta?.importance === 'number' ? entry.meta.importance : undefined,
@@ -117,6 +130,19 @@ const execute: NodeExecutor = async (inputs, context, properties = {}) => {
       },
     });
   });
+
+  for (const entry of selectedEntries) {
+    if (entry.role !== 'reflection' && entry.role !== 'thought') continue;
+    try {
+      recordInnerThoughtInForegroundMind(username, {
+        kind: entry.role === 'thought' ? 'thought' : 'reflection',
+        summary: entry.content,
+        timestamp: timestampForEntry(entry),
+      });
+    } catch {
+      // Best-effort foreground-mind continuity; never fail memory capture.
+    }
+  }
 
   return {
     success: results.length === selectedEntries.length,
@@ -137,6 +163,8 @@ export const InnerDialogueSaverNode: NodeDefinition = defineNode({
   id: 'inner_dialogue_saver',
   name: 'Inner Dialogue Memory Saver',
   category: 'cognitive',
+  color: '#4ade80',
+  bgColor: '#166534',
   inputs: [
     { name: 'entry', type: 'message', optional: true, description: 'One Inner Dialogue Buffer-admitted entry' },
     { name: 'entries', type: 'array', optional: true, description: 'Ordered Inner Dialogue Buffer-admitted entries' },

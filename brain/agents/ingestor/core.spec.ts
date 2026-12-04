@@ -359,3 +359,66 @@ test('ingestor handles AES-256 encrypted inbox uploads, locked profiles, and mem
   assert.equal(lockedResult.success, false)
   assert.match(lockedResult.errors.join('\n'), /locked/i)
 })
+
+test('H1: ingestor rejects symlinked inbox directories, symlinked archive directories, and symlinked inbox files', async t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-ingestor-symlink-'))
+  const profileRoot = path.join(base, 'alice')
+  const outsideDir = path.join(base, 'outside')
+  fs.mkdirSync(path.join(profileRoot, 'memory'), { recursive: true })
+  fs.mkdirSync(outsideDir, { recursive: true })
+  const outsideSecret = path.join(outsideDir, 'secret.txt')
+  fs.writeFileSync(outsideSecret, 'OUTSIDE_SECRET_DATA')
+
+  const username = `ingestor-sym-${process.pid}-${Date.now()}`
+  const prevUsersDb = systemPaths.usersDb
+  const prevRun = systemPaths.run
+  const prevFetch = globalThis.fetch
+  const usersDb = path.join(base, 'users.json')
+  fs.writeFileSync(usersDb, JSON.stringify({
+    version: 1,
+    users: [
+      {
+        id: 'alice-sym-id',
+        username,
+        role: 'owner',
+        createdAt: NOW.toISOString(),
+        metadata: { profileStorage: { path: profileRoot, type: 'internal' } },
+      },
+    ],
+  }))
+  systemPaths.usersDb = usersDb
+  systemPaths.run = path.join(base, 'run')
+  globalThis.fetch = async () => new Response(JSON.stringify({ task: { id: 'idx' } }), { status: 200 })
+  registerProfileStorageConfigGetter(getProfileStorageConfig)
+  t.after(() => {
+    systemPaths.usersDb = prevUsersDb
+    systemPaths.run = prevRun
+    globalThis.fetch = prevFetch
+    fs.rmSync(base, { recursive: true, force: true })
+  })
+
+  // 1. Symlinked inbox directory pointing outside profile root
+  fs.symlinkSync(outsideDir, path.join(profileRoot, 'memory', 'inbox'))
+  const symDirResult = await runIngestor({ username })
+  assert.equal(symDirResult.success, false)
+  assert.match(symDirResult.errors.join('\n'), /symbolic link/i)
+  assert.equal(fs.readFileSync(outsideSecret, 'utf8'), 'OUTSIDE_SECRET_DATA')
+
+  // 2. Real inbox directory containing a symlinked leaf file
+  fs.unlinkSync(path.join(profileRoot, 'memory', 'inbox'))
+  fs.mkdirSync(path.join(profileRoot, 'memory', 'inbox'), { recursive: true })
+  fs.symlinkSync(outsideSecret, path.join(profileRoot, 'memory', 'inbox', 'linked.txt'))
+  const symFileResult = await runIngestor({ username })
+  assert.equal(symFileResult.success, false)
+  assert.match(symFileResult.errors.join('\n'), /symbolic link/i)
+  assert.equal(fs.readFileSync(outsideSecret, 'utf8'), 'OUTSIDE_SECRET_DATA')
+
+  // 3. Symlinked inbox/_archive pointing outside profile root prevents archive write escape
+  fs.unlinkSync(path.join(profileRoot, 'memory', 'inbox', 'linked.txt'))
+  fs.writeFileSync(path.join(profileRoot, 'memory', 'inbox', 'legit.txt'), 'Legit note content')
+  fs.symlinkSync(outsideDir, path.join(profileRoot, 'memory', 'inbox', '_archive'))
+  const symArchiveResult = await runIngestor({ username })
+  assert.equal(symArchiveResult.success, false)
+  assert.match(symArchiveResult.errors.join('\n'), /symbolic link/i)
+  assert.deepEqual(fs.readdirSync(outsideDir), ['secret.txt'])
+})

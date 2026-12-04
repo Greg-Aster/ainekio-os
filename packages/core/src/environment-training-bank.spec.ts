@@ -17,7 +17,21 @@ const { validateSvelteFlowGraph } = await import('./cognitive-graph-schema.js')
 const { ExecutionCheckpointer } = await import('./durable-execution/checkpointer.js')
 const { executionDefinition } = await import('./durable-execution/graph-contract.js')
 const { ExecutionStore } = await import('./durable-execution/store.js')
-const { collectEnvironmentTrainingCandidates, readEnvironmentTrainingEvidence } = await import('./environment-training-bank.js')
+const {
+  collectEnvironmentTrainingCandidates,
+  exportReviewedEnvironmentTraining,
+  readEnvironmentTrainingBank,
+  readEnvironmentTrainingEvidence,
+  readEnvironmentTrainingProposal,
+  readEnvironmentTrainingReviews,
+  refreshEnvironmentTrainingBank,
+  reviewEnvironmentTrainingCandidate,
+  saveEnvironmentTrainingProposal,
+} = await import('./environment-training-bank.js')
+const { compareEnvironmentSpecialistReports } = await import('./environment-training-promotion.js')
+const { initializeEncryption, lockProfile } = await import('./encryption.js')
+const { registerProfileStorageConfigGetter, systemPaths } = await import('./path-builder.js')
+const { getProfileStorageConfig } = await import('./users.js')
 after(() => { eventBus.disconnect(); fs.rmSync(fixtureRoot, { recursive: true, force: true }) })
 
 function record(value: unknown): Record<string, unknown> {
@@ -155,4 +169,210 @@ test('older evidence without admitted input or supplied decision references rema
     assert.deepEqual(evidence.events[0].feedback, { type: 'completed', message: 'Command completed.' })
     assert.equal(evidence.events[0].actionId, 'recorded-action')
   } finally { store.close() }
+})
+
+test('candidateFromNode prefers exact modelMessages over empty-section template fallback', async () => {
+  const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(
+    new URL('../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8')))
+  const definition = executionDefinition(graph)
+  const store = new ExecutionStore(path.join(fixtureRoot, 'model-messages.sqlite'))
+  try {
+    const execution = store.create('training-model-messages', definition)
+    const lease = store.claim(execution.executionId, definition)
+    const saver = new ExecutionCheckpointer(store, lease)
+    const now = Date.now()
+    const exactSystem = 'Exact runtime system prompt with context'
+    const exactUser = 'Recent conversation:\nUser: hello\nCurrent user message: Please wave.'
+    const entries = [
+      ['fast-triage', {
+        nodeId: 'fast-triage',
+        status: 'completed',
+        startTime: now,
+        endTime: now + 1,
+        inputs: { message: 'Please wave.' },
+        outputs: {
+          raw: '{"route":"one_shot_action","needsMemory":false,"needsToolUse":false}',
+          modelMessages: [
+            { role: 'system', content: exactSystem },
+            { role: 'user', content: exactUser },
+          ],
+        },
+      }],
+    ]
+    const config = await saver.put({ configurable: { thread_id: execution.executionId } }, {
+      v: 4, id: randomUUID(), ts: new Date(now).toISOString(),
+      channel_values: { nodeEntries: entries }, channel_versions: {}, versions_seen: {},
+    }, { source: 'loop', step: 0, parents: {} })
+    await saver.putWrites(config, [['nodeEntries', entries], ['counts', { 'fast-triage': 1 }]], 'step-0')
+    const found = await collectEnvironmentTrainingCandidates(store, 'training-model-messages', graph)
+    assert.equal(found.candidates.length, 1)
+    assert.equal(found.candidates[0]!.system, exactSystem)
+    assert.equal(found.candidates[0]!.user, exactUser)
+  } finally { store.close() }
+})
+
+test('durable task checkpoint is collected once, proposed separately, exported only after review, and locked profiles fail closed', async t => {
+  const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(
+    new URL('../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8')))
+  const definition = executionDefinition(graph)
+  const username = 'training-lifecycle-user'
+  const store = new ExecutionStore(path.join(fixtureRoot, 'lifecycle.sqlite'))
+  try {
+    const execution = store.create(username, definition)
+    const lease = store.claim(execution.executionId, definition)
+    const saver = new ExecutionCheckpointer(store, lease)
+    const now = Date.now()
+    const entries = [
+      ['fast-one-shot', {
+        nodeId: 'fast-one-shot',
+        status: 'completed',
+        startTime: now,
+        endTime: now + 1,
+        inputs: {
+          messages: [
+            { role: 'system', content: 'task prompt' },
+            { role: 'user', content: '{"currentInstruction":"Plan the action."}' },
+          ],
+        },
+        outputs: { response: '{"delegatePlanning":true}' },
+      }],
+    ]
+    const config = await saver.put({ configurable: { thread_id: execution.executionId } }, {
+      v: 4, id: randomUUID(), ts: new Date(now).toISOString(),
+      channel_values: { nodeEntries: entries }, channel_versions: {}, versions_seen: {},
+    }, { source: 'loop', step: 0, parents: {} })
+    await saver.putWrites(config, [['nodeEntries', entries], ['counts', { 'fast-one-shot': 1 }]], 'step-0')
+
+    const refreshed = await refreshEnvironmentTrainingBank(store, username, graph)
+    assert.equal(refreshed.total, 1)
+    assert.equal(refreshed.added, 1)
+    assert.equal((await refreshEnvironmentTrainingBank(store, username, graph)).added, 0)
+    const [saved] = readEnvironmentTrainingBank(username).candidates
+    assert.ok(saved)
+    assert.equal(exportReviewedEnvironmentTraining(username).counts.task, 0)
+
+    saveEnvironmentTrainingProposal(username, 'decision', {
+      candidateId: saved.id,
+      sourceDigest: saved.sourceDigest,
+      verdict: 'correct',
+      reason: 'Matches request.',
+    })
+    assert.equal(readEnvironmentTrainingProposal(username, 'decision', saved.id)?.verdict, 'correct')
+    assert.throws(() => readEnvironmentTrainingProposal(username, 'invalid' as any, saved.id), /Invalid training decision bank/)
+    assert.equal(exportReviewedEnvironmentTraining(username).counts.task, 0)
+
+    reviewEnvironmentTrainingCandidate(username, {
+      candidateId: saved.id,
+      decision: 'accept',
+      reason: 'Approved after review.',
+    })
+    const exported = exportReviewedEnvironmentTraining(username)
+    assert.equal(exported.counts.task, 1)
+    const [recordRow] = fs.readFileSync(path.join(exported.directory, 'task.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.equal(recordRow.output, '{"delegatePlanning":true}')
+    assert.equal(recordRow.metadata.recordId, saved.id)
+  } finally { store.close() }
+
+  // Symlink inside candidates directory must fail closed
+  const symlinkUser = 'symlink-bank-user'
+  const candDir = path.join(fixtureRoot, 'profiles', symlinkUser, 'memory', 'training', 'environment-action-selector', 'candidates')
+  fs.mkdirSync(candDir, { recursive: true })
+  const outsideFile = path.join(fixtureRoot, 'outside-candidate.json')
+  fs.writeFileSync(outsideFile, '{}')
+  fs.symlinkSync(outsideFile, path.join(candDir, `${'a'.repeat(32)}.json`))
+  assert.throws(() => readEnvironmentTrainingBank(symlinkUser), /escapes its profile/)
+
+  // Locked AES-256 profile fails closed instead of silently returning empty
+  const encryptedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-bank-enc-'))
+  const previousUsersDb = systemPaths.usersDb
+  t.after(() => {
+    lockProfile(encryptedRoot)
+    systemPaths.usersDb = previousUsersDb
+    fs.rmSync(encryptedRoot, { recursive: true, force: true })
+  })
+  const lockedUser = 'locked-bank-owner'
+  systemPaths.usersDb = path.join(encryptedRoot, 'users.json')
+  fs.writeFileSync(systemPaths.usersDb, JSON.stringify({
+    version: 1,
+    users: [{
+      id: 'enc-u1',
+      username: lockedUser,
+      role: 'owner',
+      metadata: { profileStorage: { path: encryptedRoot, type: 'encrypted', encryption: { type: 'aes256' } } },
+    }],
+  }))
+  registerProfileStorageConfigGetter(getProfileStorageConfig)
+  initializeEncryption(encryptedRoot, 'test-password')
+  lockProfile(encryptedRoot)
+  assert.throws(() => readEnvironmentTrainingBank(lockedUser), /locked/i)
+  assert.throws(() => readEnvironmentTrainingReviews(lockedUser), /locked/i)
+  assert.throws(() => exportReviewedEnvironmentTraining(lockedUser), /locked/i)
+})
+
+test('compareEnvironmentSpecialistReports validates report integrity and gates latency-only promotion on llama-cpp', () => {
+  const baseReport = (overrides: Record<string, unknown> = {}) => ({
+    owner: 'environment-action-selector',
+    specialist: 'task' as const,
+    split: 'evaluation',
+    coverage: { expected: 10, recordsDigest: 'frozen-digest' },
+    providers: ['transformers'],
+    devices: ['cuda:0'],
+    batchSizes: [4],
+    aggregate: {
+      total: 10,
+      coreValid: { count: 9 },
+      acceptableRouting: { count: 8 },
+      missedPhysicalActions: 0,
+      unsafeActionAuthorityErrors: 0,
+      wrongPhysicalActions: 0,
+      falseCompletions: 0,
+      p95LatencyMs: 100,
+    },
+    ...overrides,
+  })
+
+  // Proxy latency improvement without routing gain must NOT promote
+  const proxyFaster = baseReport({ aggregate: { ...baseReport().aggregate, p95LatencyMs: 50 } })
+  const proxyDecision = compareEnvironmentSpecialistReports(baseReport(), proxyFaster)
+  assert.equal(proxyDecision.promote, false)
+  assert.equal(proxyDecision.improves, false)
+
+  // Measured llama-cpp latency improvement without regression DOES promote
+  const servingBase = baseReport({ providers: ['llama-cpp'] })
+  const servingFaster = baseReport({ providers: ['llama-cpp'], aggregate: { ...baseReport().aggregate, p95LatencyMs: 50 } })
+  assert.equal(compareEnvironmentSpecialistReports(servingBase, servingFaster).promote, true)
+
+  // Empty providers, mismatched coverage/total, invalid specialist, or non-positive latency must throw
+  assert.throws(() => compareEnvironmentSpecialistReports(baseReport({ providers: [] }), baseReport({ providers: [] })), /providers/)
+  assert.throws(() => compareEnvironmentSpecialistReports(baseReport({ specialist: 'other' as any }), baseReport({ specialist: 'other' as any })), /specialist/)
+  assert.throws(() => compareEnvironmentSpecialistReports(baseReport({ coverage: { expected: 10, recordsDigest: '' } }), baseReport({ coverage: { expected: 10, recordsDigest: '' } })), /coverage/)
+  assert.throws(() => compareEnvironmentSpecialistReports(baseReport({ coverage: { expected: 9, recordsDigest: 'x' } }), baseReport({ coverage: { expected: 9, recordsDigest: 'x' } })), /aggregate/)
+  assert.throws(() => compareEnvironmentSpecialistReports(baseReport({ aggregate: { ...baseReport().aggregate, p95LatencyMs: 0 } }), baseReport({ aggregate: { ...baseReport().aggregate, p95LatencyMs: 0 } })), /aggregate/)
+})
+
+test('environment-training-bank CLI rejects flag-prefixed option values and --target-file outside --decision correct', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const scriptPath = path.resolve(import.meta.dirname, '../../../scripts/environment-training-bank.ts')
+
+  assert.throws(
+    () => execFileSync(process.execPath, ['--import', 'tsx', scriptPath, 'list', '--username', '--bank'], {
+      env: { ...process.env, METAHUMAN_ROOT: fixtureRoot },
+      stdio: 'pipe',
+    }),
+    /requires a value/,
+  )
+  assert.throws(
+    () => execFileSync(process.execPath, [
+      '--import', 'tsx', scriptPath, 'review',
+      '--username', 'cli-test',
+      '--id', 'a'.repeat(32),
+      '--decision', 'accept',
+      '--reason', 'ok',
+      '--target-file', '/tmp/unused.json',
+    ], {
+      env: { ...process.env, METAHUMAN_ROOT: fixtureRoot },
+      stdio: 'pipe',
+    }),
+    /--target-file is only allowed with --decision correct/,
+  )
 })

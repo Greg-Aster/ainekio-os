@@ -15,8 +15,7 @@ after(() => eventBus.disconnect())
 const { executeGraph } = await import('../graph-executor.js')
 const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js')
 const { defineNode } = await import('../nodes/types.js')
-const { bigBrotherSchema } = await import('../nodes/utility/big-brother.schema.js')
-const { buildBigBrotherDiagnostic } = await import('../nodes/utility/big-brother.node.js')
+const { ROOT, systemPaths } = await import('../path-builder.js')
 
 test('diagnostic packet maps numeric node IDs to named sources and preserves distinct empty inputs', async () => {
   let packet: DiagnosticRequest | undefined
@@ -26,10 +25,39 @@ test('diagnostic packet maps numeric node IDs to named sources and preserves dis
     outputs: [{ name: 'value', type: 'any', description: 'Fixture output evidence' }],
     execute: async (_inputs, context) => ({ value: context.graphNode.id === '23' ? false : '' }),
   })
+  const sinkInputs = Array.from({ length: 8 }, (_, index) => ({
+    name: index === 0 ? 'data' : `data${index + 1}`,
+    type: 'any' as const,
+    optional: index > 0,
+  }))
   const sink = defineNode({
-    ...bigBrotherSchema, id: 'diagnostic_fixture_sink',
-    execute: async (inputs, context, properties) => {
-      packet = buildBigBrotherDiagnostic(inputs, context, properties)
+    id: 'diagnostic_fixture_sink',
+    name: 'Diagnostic Fixture Sink',
+    category: 'utility',
+    description: 'Fixture diagnostic provenance collector',
+    inputs: sinkInputs,
+    outputs: [{ name: 'status', type: 'string' }],
+    execute: async (inputs, context) => {
+      packet = {
+        prompt: 'Fixture diagnostic prompt',
+        reasoning: true,
+        username: context.username,
+        data: Object.fromEntries(sinkInputs.filter(slot => Object.hasOwn(inputs, slot.name)).map(slot => [slot.name, inputs[slot.name]])),
+        source: {
+          graphExecutionId: context.graphExecution?.executionId,
+          occurrenceId: context.graphExecution?.occurrenceId,
+          graphNode: context.graphNode,
+          originalRequest: context.userMessage,
+          originalEntry: context.userMessageEntry,
+          instructionSource: context.instructionSource,
+          sessionId: context.sessionId,
+          locations: {
+            workspace: ROOT,
+            serverLog: path.join(systemPaths.logs, 'server.log'),
+            agentLogs: systemPaths.runAgents,
+          },
+        },
+      }
       return { sessionId: 'fixture', submissionId: 'fixture', status: 'submitted' }
     },
   })
@@ -102,11 +130,4 @@ test('diagnostic packet maps numeric node IDs to named sources and preserves dis
       nodeExecutors.delete(node.id)
     }
   }
-})
-
-test('diagnostic input collection preserves all eight ports including null and false', () => {
-  const inputs = { data: null, data2: false, data3: '', data4: 0, data5: [], data6: {}, data7: 'value', data8: 8 }
-  const packet = buildBigBrotherDiagnostic({ ...inputs, unrelated: 'omit' }, {})
-  assert.deepEqual(packet.data, inputs)
-  assert.equal(packet.reasoning, true)
 })

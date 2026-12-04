@@ -4,6 +4,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { get } from 'svelte/store'
+import { readJsonSafe } from '../lib/client/api-config.js'
 import { projectBufferFeed, receiveLiveConversation, replaceBufferSlice } from '../lib/client/buffer-feed.js'
 import { useMessages } from '../lib/client/composables/useMessages.js'
 import { buildConversationParams, buildResponsePipelineRequestBody, responsePipelineCardTypeForReply, parseConversationStreamEvent } from '../lib/client/conversation-transport.js'
@@ -11,17 +12,45 @@ import { buildConversationParams, buildResponsePipelineRequestBody, responsePipe
 const chat = readFileSync(new URL('./ChatInterface.svelte', import.meta.url), 'utf8')
 const script = ts.createSourceFile('ChatInterface.ts', chat.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1], ts.ScriptTarget.Latest, true)
 const transpile = (code: string) => ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
-const names = ['toggleView', 'connectMultipleBufferStreams', 'disconnectAllBufferStreams', 'sendMessage', 'clearChat', 'enqueueUserMessageTask', 'openChatTaskStream', 'showChatError', 'pushComposedInput', 'pushGeneratedResponse', 'stopRequest']
+const names = [
+  'isGuestOrAnonymousSession',
+  'detachEventSource',
+  'detachAllQueuedChatStreams',
+  'probeSessionAfterBufferClose',
+  'toggleView',
+  'connectMultipleBufferStreams',
+  'disconnectAllBufferStreams',
+  'sendMessage',
+  'submitMessage',
+  'clearChat',
+  'enqueueUserMessageTask',
+  'openChatTaskStream',
+  'showChatError',
+  'pushComposedInput',
+  'pushGeneratedResponse',
+  'stopRequest',
+  'handleValidate',
+  'toggleAssistantSpeech',
+  'cycleActiveOperatorMode',
+]
 const declarations = script.statements.filter(statement => ts.isVariableStatement(statement)
-  && statement.declarationList.declarations.some(declaration => ['selectedViews', 'composeOptions', 'composeTarget'].includes(declaration.name.getText(script))))
+  && statement.declarationList.declarations.some(declaration => ['selectedViews', 'composeOptions', 'composeTarget', 'clearEpochs', 'queuedChatStreamTargets', 'bufferStreamDisconnected', 'bufferStreamError', 'bufferAuthProbeInFlight'].includes(declaration.name.getText(script))))
 const handlers = script.statements.filter(statement => ts.isFunctionDeclaration(statement) && names.includes(statement.name!.text))
 const terminalSelection = script.statements.find(statement => ts.isLabeledStatement(statement)
-  && /^\$:\s*if \(terminalSelected\)/.test(statement.getText(script)))!
+  && /^\$:\s*if \(terminalSelected/.test(statement.getText(script)))!
 const routing = script.statements.filter(statement => ts.isLabeledStatement(statement)
   && /^\$:\s*(availableComposeOptions|showComposeSelector|if \(availableComposeOptions)/.test(statement.getText(script)))
 
-function fixture(terminalSelected = false) {
-  const streams: Array<{ url: string; closed: boolean; close(): void; onmessage?: (message: { data: string }) => void }> = []
+function fixture(terminalSelected = false, overrides: Record<string, any> = {}) {
+  const streams: Array<{
+    url: string
+    closed: boolean
+    readyState: number
+    close(): void
+    onopen?: (() => void) | null
+    onmessage?: ((message: { data: string }) => void) | null
+    onerror?: ((error?: unknown) => void) | null
+  }> = []
   const sent: string[] = []
   const errors: string[] = []
   let state: vm.Context
@@ -29,24 +58,40 @@ function fixture(terminalSelected = false) {
   const messages = messagesApi.messages
   state = vm.createContext({ terminalSelected, bufferStream: null,
     availableComposeOptions: [], showComposeSelector: false, $isOwner: true,
+    $canWriteMemory: true,
+    $policyStore: { role: 'owner', mode: 'dual', canWriteMemory: true },
+    $currentUserStore: { role: 'owner', username: 'owner' },
     document: { hidden: false }, input: '', sendInProgress: false,
     messages, messagesApi, replaceBufferSlice, receiveLiveConversation,
     liveConversationMessages: [], queuedChatStreams: new Map(), activeChatTaskId: null,
     isComponentMounted: true, loading: false, mode: 'conversation',
     $conversationSessionId: 'original-session', $selectedMessage: null, $currentMode: 'dual', $yoloModeStore: false,
-    reasoningDepth: 2, URLSearchParams, EventSource: { CLOSED: 2 },
+    URLSearchParams, EventSource: { CLOSED: 2 }, CustomEvent, readJsonSafe,
     buildConversationParams, buildResponsePipelineRequestBody, responsePipelineCardTypeForReply, parseConversationStreamEvent,
     readLlmOptions: () => ({ temperature: 0.7 }),
     activityApi: { signalActivity() {} }, ttsEnabled: false,
-    ttsApi: { async ensureAudioUnlocked() {}, prefetchVoiceResources() {} },
-    localStorage: { setItem() {} },
+    speechOutput: 'browser', speechPreferenceLoading: false, speechPreferenceError: '',
+    speechPrefSeq: 0, speechPrefRead: null, ignoringSelfVoiceUpdate: false,
+    nextSpeechOutputState: () => 'off', speechOutputSettings: () => ({ speechDisabled: true }),
+    applyAssistantSpeechPreference: () => {}, saveChatPrefs: () => {},
+    activeOperatorLoading: false, autonomyMode: 'reactive',
+    nextAutonomyMode: () => 'semi', setActiveOperatorMode: async () => {},
+    ttsApi: { async ensureAudioUnlocked() { return true }, prefetchVoiceResources() {}, cleanup() {} },
+    localStorage: { setItem() {}, getItem() { return null } },
     thinkingTraceApi: { stop() {}, setActive() {}, setStatusLabel() {}, setTrace() {}, appendTrace() {} }, reasoningStages: [],
-    apiEventSource: (url: string) => { const source = { url, closed: false, close() { this.closed = true } }; streams.push(source); return source },
-    terminalChat: { send: async (message: string) => { sent.push(message) } },
+    apiEventSource: (url: string) => {
+      const source = { url, closed: false, readyState: 1, close() { this.closed = true; this.readyState = 2 } }
+      streams.push(source)
+      return source
+    },
+    terminalChat: { send: async (message: string) => { sent.push(message) }, close: async () => {} },
     showTransientSystemMessage: (message: string) => errors.push(message),
     reportChatError: async () => {},
     interruptAssistantSpeech: () => { assert.fail('terminal input must not enter the persona/TTS admission path') },
+    alert: (message: string) => errors.push(message),
+    confirm: () => true,
     console: { log() {}, error() {}, warn() {} },
+    ...overrides,
   })
   vm.runInContext(transpile([...declarations, ...handlers].map(statement => statement.getText(script)).join('\n')), state)
   const sync = () => vm.runInContext(transpile(routing.map(statement => statement.getText(script)).join('\n')), state)
@@ -194,7 +239,7 @@ for (const route of ['conversation', 'inner', 'focused'] as const) {
     const reply = { role: 'assistant' as const, content: 'Original selected content', timestamp: 1,
       meta: route === 'focused' ? { questionId: 'original-question', isCuriosityQuestion: true } : {} }
     const newerReply = { role: 'assistant' as const, content: 'Newer selected content', timestamp: 2 }
-    f.messagesApi.selectMessage(reply, 0); f.state.$selectedMessage = get(f.messagesApi.selectedMessage)
+    f.messagesApi.selectMessage(reply); f.state.$selectedMessage = get(f.messagesApi.selectedMessage)
     f.state.input = '  Original submitted input  '
     let release!: () => void
     f.state.interruptAssistantSpeech = () => new Promise<void>(resolve => { release = resolve })
@@ -203,7 +248,7 @@ for (const route of ['conversation', 'inner', 'focused'] as const) {
     f.state.input = 'Newer draft'
     f.state.$conversationSessionId = 'newer-session'
     f.state.mode = route === 'inner' ? 'conversation' : 'inner'
-    f.messagesApi.selectMessage(newerReply, 1); f.state.$selectedMessage = get(f.messagesApi.selectedMessage)
+    f.messagesApi.selectMessage(newerReply); f.state.$selectedMessage = get(f.messagesApi.selectedMessage)
     release(); await pending
     const admitted = f.admitted[0].input
     const request = route === 'focused' ? admitted.responsePipeline : admitted.personaChat
@@ -217,7 +262,7 @@ for (const route of ['conversation', 'inner', 'focused'] as const) {
       assert.equal(admitted.kind, 'persona-chat')
       assert.equal(request.mode, route)
       assert.equal(request.replyToContent, 'Original selected content')
-      assert.equal(request.reasoningDepth, '2')
+      assert.equal(request.reasoningDepth, '0')
       assert.deepEqual(JSON.parse(request.llm), { temperature: 0.7 })
     }
     assert.equal(f.state.input, 'Newer draft')
@@ -231,7 +276,7 @@ for (const route of ['conversation', 'inner', 'focused'] as const) {
 test('failed admission retains the submitted draft and selection, surfaces the actual error and allows another Send', async () => {
   const f = chatFixture()
   const reply = { role: 'assistant' as const, content: 'Question', timestamp: 1 }
-  f.messagesApi.selectMessage(reply, 0); f.state.$selectedMessage = get(f.messagesApi.selectedMessage)
+  f.messagesApi.selectMessage(reply); f.state.$selectedMessage = get(f.messagesApi.selectedMessage)
   f.state.input = 'Retained rejected input'
   f.state.apiFetch = async () => Response.json({ error: 'Admission rejected' }, { status: 401 })
   await f.state.sendMessage()
@@ -370,4 +415,244 @@ test('durable multi-step search retains live thinkingTraceApi status across grap
   })
   assert.equal(active, false)
   assert.equal(stopped, 1, 'Terminal activity stops thinkingTraceApi once')
+})
+
+test('non-owners cannot select Terminal or include terminal in /api/buffer-stream, and guests skip /api/buffer-stream entirely', () => {
+  // Standard (non-owner) user: terminal view toggle is ignored and terminal mode is excluded from stream URL.
+  const standard = fixture(true, {
+    $isOwner: false,
+    $policyStore: { role: 'standard', mode: 'dual', canWriteMemory: true },
+    $currentUserStore: { role: 'standard', username: 'alice' },
+  })
+  assert.deepEqual(standard.snapshot().views, ['conversation'], 'terminalSelected prop must not enable Terminal for non-owners')
+  assert.equal(standard.streams.at(-1)!.url, '/api/buffer-stream?mode=conversation')
+  standard.toggle('terminal')
+  assert.deepEqual(standard.snapshot().views, ['conversation'], 'clicking Terminal toggle does nothing for non-owners')
+  // Even if terminal were injected into selectedViews, connectMultipleBufferStreams excludes it.
+  vm.runInContext("selectedViews = new Set(['conversation', 'terminal'])", standard.state)
+  standard.state.connectMultipleBufferStreams()
+  assert.equal(standard.streams.at(-1)!.url, '/api/buffer-stream?mode=conversation', 'non-owner buffer-stream never requests mode=terminal')
+
+  // Guest user: never opens /api/buffer-stream on mount or view toggle.
+  const guest = fixture(false, {
+    $isOwner: false,
+    $policyStore: { role: 'guest', mode: 'emulation', canWriteMemory: false },
+    $currentUserStore: { role: 'guest', username: 'guest' },
+  })
+  assert.equal(guest.streams.length, 0, 'guest session must skip opening /api/buffer-stream')
+  guest.toggle('inner')
+  guest.state.connectMultipleBufferStreams()
+  assert.equal(guest.streams.length, 0, 'guest view toggle/reconnect must never open /api/buffer-stream')
+})
+
+test('buffer stream enforces stale-stream guards and handles permanent EventSource.CLOSED with /api/auth/me probe', async () => {
+  const browserWindow = new EventTarget()
+  const authFailures: Array<{ path: string; status: number }> = []
+  browserWindow.addEventListener('mh:api-auth-failure', event => {
+    authFailures.push((event as CustomEvent).detail)
+  })
+  const probeUrls: string[] = []
+  const f = fixture(false, {
+    window: browserWindow,
+    apiFetch: async (url: string) => {
+      probeUrls.push(url)
+      return new Response(JSON.stringify({ error: 'Session expired' }), { status: 401 })
+    },
+  })
+
+  const first = f.streams[0]!
+  // Replace buffer stream and verify stale handlers on the first source are nulled and ignored.
+  f.state.connectMultipleBufferStreams()
+  assert.equal(first.closed, true)
+  assert.equal(first.onopen, null)
+  assert.equal(first.onmessage, null)
+  assert.equal(first.onerror, null)
+
+  // Stale stream invocation (simulated if browser delivered a queued event after replacement) is ignored.
+  const second = f.streams[1]!
+  const staleOnMessage = second.onmessage!
+  f.state.connectMultipleBufferStreams()
+  const active = f.streams[2]!
+  staleOnMessage({ data: JSON.stringify({ type: 'update', mode: 'conversation', messages: [{ role: 'user', content: 'stale injection', timestamp: 1 }] }) })
+  assert.equal(get(f.messages).length, 0, 'stale stream messages must not mutate live buffer state')
+
+  // Permanent EventSource.CLOSED detaches handlers, nulls bufferStream, sets error notice, and probes /api/auth/me once.
+  active.readyState = 2
+  active.onerror!({})
+  assert.equal(active.onopen, null)
+  assert.equal(active.onmessage, null)
+  assert.equal(active.onerror, null)
+  assert.equal(f.state.bufferStream, null)
+  assert.equal(vm.runInContext('bufferStreamDisconnected', f.state), true)
+  assert.match(vm.runInContext('bufferStreamError', f.state), /disconnected/i)
+
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(probeUrls, ['/api/auth/me'])
+  assert.deepEqual(structuredClone(authFailures), [{ path: '/api/buffer-stream', status: 401 }])
+  assert.match(vm.runInContext('bufferStreamError', f.state), /Session expired/i)
+
+  // Manual reconnect opens a fresh stream and clears disconnected state.
+  f.state.connectMultipleBufferStreams()
+  assert.equal(f.streams.length, 4)
+  assert.equal(vm.runInContext('bufferStreamDisconnected', f.state), false)
+  assert.equal(vm.runInContext('bufferStreamError', f.state), '')
+})
+
+test('clearChat waits for server acknowledgement, surfaces failures, clears selection, and prevents pre-clear task answers from injecting', async () => {
+  // 1. Failed server clear preserves live progress, selection, and surfaces error notice.
+  {
+    const f = chatFixture()
+    let stopCalls = 0
+    f.state.thinkingTraceApi = {
+      setActive() {}, setStatusLabel() {}, setTrace() {}, appendTrace() {},
+      stop() { stopCalls += 1 },
+    }
+    const selected = { role: 'assistant' as const, content: 'Selected reply', timestamp: 1 }
+    f.state.input = 'In-flight question'
+    await f.state.sendMessage()
+    f.messagesApi.selectMessage(selected)
+    f.state.$selectedMessage = selected
+    f.state.activeDurableExecutionId = 'exec-live-1'
+    f.state.reasoningStages = [{ round: 1, stage: 'plan', content: 'Thinking', timestamp: 1 }]
+    assert.equal(f.state.queuedChatStreams.size, 1)
+
+    f.messagesApi.clearServerBuffer = async () => false
+    await f.state.clearChat()
+
+    assert.equal(stopCalls, 0, 'failed clearChat must not wipe live thinkingTraceApi progress')
+    assert.equal(f.state.activeDurableExecutionId, 'exec-live-1')
+    assert.equal(f.state.reasoningStages.length, 1)
+    assert.equal(get(f.messagesApi.selectedMessage), selected, 'failed clearChat retains selection')
+    assert.equal(f.state.queuedChatStreams.size, 1, 'failed clearChat retains in-flight stream')
+    assert.ok(f.errors.some(err => /Failed to clear conversation/i.test(err)), 'failed clearChat surfaces notice')
+  }
+
+  // 2. Acknowledged clearChat bumps epoch, detaches in-flight stream, clears selection, and blocks late stale answers.
+  {
+    const f = chatFixture()
+    const selected = { role: 'assistant' as const, content: 'Old reply', timestamp: 1 }
+    f.messagesApi.selectMessage(selected)
+    f.state.$selectedMessage = selected
+    f.state.input = 'Pre-clear message'
+    await f.state.sendMessage()
+    const preClearTaskStream = f.streams.find(s => s.url.includes('/tasks/accepted-1/stream'))!
+    const cachedOnMessage = preClearTaskStream.onmessage!
+
+    f.messagesApi.clearServerBuffer = async () => true
+    await f.state.clearChat()
+
+    assert.equal(get(f.messagesApi.selectedMessage), null, 'acknowledged clearChat clears message selection')
+    assert.equal(get(f.messagesApi.selectedMessageKey), null)
+    assert.equal(preClearTaskStream.closed, true, 'pre-clear task stream is closed')
+    assert.equal(preClearTaskStream.onmessage, null, 'pre-clear task stream handlers are detached')
+    assert.equal(f.state.queuedChatStreams.size, 0)
+    assert.equal(f.state.loading, false)
+
+    // Even if a queued browser event invokes the cached pre-clear handler, the epoch guard blocks injection.
+    cachedOnMessage({
+      data: JSON.stringify({
+        type: 'answer',
+        data: { response: 'Stale pre-clear answer', responseEntry: { mode: 'conversation', id: 'stale-1' } },
+      }),
+    })
+    assert.equal(f.state.liveConversationMessages.length, 0, 'stale pre-clear answer must not inject after clearChat')
+  }
+
+  // 3. In-flight sendMessage admission resolving after clearChat does not echo or open a task stream into the cleared view.
+  {
+    const f = chatFixture()
+    let finishEnqueue!: (response: Response) => void
+    f.state.apiFetch = () => new Promise<Response>(resolve => { finishEnqueue = resolve })
+    f.state.input = 'Submitted before clear'
+    const pendingSend = f.state.sendMessage()
+    while (!finishEnqueue) await Promise.resolve()
+
+    f.messagesApi.clearServerBuffer = async () => true
+    await f.state.clearChat()
+
+    finishEnqueue(Response.json({ success: true, task: { id: 'stale-admitted-task' } }))
+    await pendingSend
+
+    assert.equal(get(f.messages).length, 0, 'stale admitted message must not echo into freshly cleared chat')
+    assert.equal(f.streams.filter(s => s.url.includes('stale-admitted-task')).length, 0, 'stale admitted task must not open stream into cleared view')
+  }
+})
+
+test('ChatInterface onDestroy calls ttsApi.cleanup() and guards post-await speech toggles and speakMessage', async () => {
+  // Verify onDestroy calls ttsApi.cleanup() directly by running the real onDestroy callback from ChatInterface.svelte.
+  const onDestroyCall = script.statements.find(statement =>
+    ts.isExpressionStatement(statement)
+    && ts.isCallExpression(statement.expression)
+    && statement.expression.expression.getText(script) === 'onDestroy')!
+  let destroyCb!: () => void
+  let ttsCleaned = 0
+  let micCleaned = 0
+  let activityCleared = 0
+  const openStream = { closed: false, onopen: () => {}, onmessage: () => {}, onerror: () => {}, close() { this.closed = true } }
+  const ctx = vm.createContext({
+    onDestroy: (cb: () => void) => { destroyCb = cb },
+    isComponentMounted: true,
+    speechPrefRead: { abort() {} },
+    visibilityCleanup: () => {},
+    queuedChatStreams: new Map([['t1', openStream]]),
+    queuedChatStreamTargets: new Map([['t1', 'conversation']]),
+    bufferStream: openStream,
+    activityApi: { clearActivity() { activityCleared += 1 } },
+    thinkingTraceApi: { stop() {} },
+    releaseTriggerManager: () => {},
+    transientStatusTimer: null,
+    ttsApi: { cleanup() { ttsCleaned += 1 } },
+    mic: { disableMediaSession() {}, cleanup() { micCleaned += 1 } },
+    handleVoiceSettingsUpdate: () => {},
+    window: { removeEventListener() {} },
+  })
+  const cleanupHelpers = script.statements.filter(statement =>
+    ts.isFunctionDeclaration(statement)
+    && ['detachEventSource', 'detachAllQueuedChatStreams', 'disconnectAllBufferStreams'].includes(statement.name!.text))
+  vm.runInContext(transpile([...cleanupHelpers, onDestroyCall].map(s => s.getText(script)).join('\n')), ctx)
+  destroyCb()
+  assert.equal(ctx.isComponentMounted, false)
+  assert.equal(ttsCleaned, 1, 'onDestroy must call ttsApi.cleanup()')
+  assert.equal(micCleaned, 1)
+  assert.equal(activityCleared, 1)
+  assert.equal(openStream.closed, true)
+
+  // Post-await toggleAssistantSpeech guard: unmounting while POST /api/voice-settings is in flight prevents prefetch/dispatch.
+  let finishVoiceSave!: (res: Response) => void
+  let prefetched = 0
+  const f = fixture(false, {
+    apiFetch: () => new Promise<Response>(resolve => { finishVoiceSave = resolve }),
+    interruptAssistantSpeech: async () => {},
+    ttsApi: { ensureAudioUnlocked: async () => true, prefetchVoiceResources() { prefetched += 1 }, cleanup() {} },
+  })
+  const toggling = f.state.toggleAssistantSpeech()
+  f.state.isComponentMounted = false
+  finishVoiceSave(Response.json({ success: true }))
+  await toggling
+  assert.equal(prefetched, 0, 'unmounted toggleAssistantSpeech must not prefetch voice resources')
+  assert.match(chat, /if \(!isComponentMounted\) return;\s*void ttsApi\.speak\(e\.detail\.content\)/,
+    'on:speakMessage must guard ttsApi.speak() after awaits with isComponentMounted')
+})
+
+test('voice direct send preserves unsent draft, terminal send tolerates missing terminalChat, and non-JSON errors use readJsonSafe', async () => {
+  const f = chatFixture()
+  f.state.input = 'Unsent typed draft'
+  await f.state.submitMessage('Spoken voice transcript', true)
+  assert.equal(f.state.input, 'Unsent typed draft', 'direct voice send must preserve unsent typed input')
+  assert.equal(f.admitted[0].input.personaChat.message, 'Spoken voice transcript')
+
+  // Missing terminalChat must not crash when sending to terminal target.
+  const noTerminal = fixture(true, { terminalChat: undefined })
+  vm.runInContext("composeTarget = 'terminal'", noTerminal.state); noTerminal.sync()
+  noTerminal.state.input = 'hello codex'
+  await noTerminal.state.sendMessage()
+  assert.equal(noTerminal.state.input, 'hello codex', 'failed terminal send preserves draft')
+  assert.ok(noTerminal.errors.some(msg => /not ready/i.test(msg)))
+
+  // Non-JSON 502 HTML responses in stopRequest and handleValidate produce clean status errors without SyntaxError.
+  f.state.apiFetch = async () => new Response('<html>502 Bad Gateway</html>', { status: 502 })
+  await f.state.stopRequest()
+  assert.match(get(f.messages).at(-1)!.content, /Could not cancel task \(502\)/)
+  await f.state.handleValidate('profile:memory/1.json', 'correct')
+  assert.ok(f.errors.some(msg => /Failed to validate \(502\)/i.test(msg)))
 })

@@ -26,7 +26,6 @@ Format: {"tags": [...], "entities": [...]}`;
 export interface OrganizerAnalysis {
   tags: string[];
   entities: string[];
-  summary?: string;
 }
 
 const GENERIC_TAGS = new Set(['ingested', 'inbox', 'ai', 'curated']);
@@ -52,7 +51,6 @@ function normalizedValues(value: unknown, label: string): string[] {
 
 export function parseOrganizerAnalysis(
   content: string,
-  options: { includeSummary?: boolean } = {},
 ): OrganizerAnalysis {
   const withoutFence = content.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
   const firstBrace = withoutFence.indexOf('{');
@@ -64,17 +62,10 @@ export function parseOrganizerAnalysis(
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Organizer LLM response must be a JSON object');
   }
-  const result: OrganizerAnalysis = {
+  return {
     tags: normalizedValues(parsed.tags, 'tags'),
     entities: normalizedValues(parsed.entities, 'entities'),
   };
-  if (options.includeSummary) {
-    if (typeof parsed.summary !== 'string' || !parsed.summary.trim()) {
-      throw new Error('Organizer LLM summary must be a non-empty string');
-    }
-    result.summary = parsed.summary.trim().slice(0, 4_000);
-  }
-  return result;
 }
 
 function mergeValues(existing: unknown, additions: string[]): string[] {
@@ -143,7 +134,7 @@ export async function enrichOrganizerMemory(
       { role: 'user', content: prompt },
     ],
     userId: username,
-    cognitiveMode: context.cognitiveMode || 'dual',
+    cognitiveMode: context.cognitiveMode,
     signal,
     options: { enableThinking: properties?.enableThinking === true, maxTokens, repeatPenalty, temperature, format: 'json' },
     keepAlive: 0,

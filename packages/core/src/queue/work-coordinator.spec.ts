@@ -320,7 +320,9 @@ function input(overrides: Record<string, unknown> = {}) {
 
 {
   const manager = new UnifiedQueueManager();
-  const triggers = new TriggerManager(manager, triggerConfig);
+  const triggers = new TriggerManager(manager, triggerConfig, {
+    getActiveUser: () => ({ userId: 'fixture-owner', username: 'fixture', role: 'owner' }),
+  });
 
   assert.deepEqual(triggers.evaluateActivityTriggers(Date.now() + 2_000), [], 'reactive mode must not admit proactive work');
   triggers.start();
@@ -389,6 +391,138 @@ function input(overrides: Record<string, unknown> = {}) {
     releaseRecovery();
     await engine.stop();
   }
+}
+
+{
+  // Phase A: graph.resume shares local-llm capacity (no parallel :8080 stampedes) and respects priority,
+  // while acquireInteractiveLease (chat.persona.stream) holds local-llm and precedes low-priority autonomy.
+  const manager = new UnifiedQueueManager();
+  const executionOrder: string[] = [];
+  let concurrentOnLlm = 0;
+  let maxObservedConcurrent = 0;
+  let releaseFirstResume!: () => void;
+  const firstResumeGate = new Promise<void>(resolve => { releaseFirstResume = resolve; });
+
+  const engine = new ExecutionEngine({ wakeFallbackMs: 50 }, manager);
+  engine.registerHandler('graph.resume', async (task) => {
+    concurrentOnLlm += 1;
+    maxObservedConcurrent = Math.max(maxObservedConcurrent, concurrentOnLlm);
+    executionOrder.push(String(task.input.label));
+    if (task.input.label === 'autonomy-resume-1') {
+      await firstResumeGate;
+    }
+    concurrentOnLlm -= 1;
+    return { resumed: task.input.label };
+  });
+  engine.registerHandler('test.low-autonomy', async () => {
+    concurrentOnLlm += 1;
+    maxObservedConcurrent = Math.max(maxObservedConcurrent, concurrentOnLlm);
+    executionOrder.push('low-autonomy-agent');
+    concurrentOnLlm -= 1;
+    return { ok: true };
+  });
+  engine.start();
+
+  try {
+    const resumeAuto1 = manager.enqueue({
+      type: 'generic',
+      handler: 'graph.resume',
+      resource: 'execution:exec-auto-1',
+      priority: 'low',
+      source: 'system',
+      username: 'owner',
+      input: { executionId: 'exec-auto-1', label: 'autonomy-resume-1' },
+      maxAttempts: 1,
+    });
+    await waitFor(() => manager.getTask(resumeAuto1.id)?.state === 'leased');
+    assert.equal(manager.getLaneStatus('local-llm').canExecute, false, 'leased graph.resume must occupy local-llm capacity');
+
+    // Enqueue a second low-priority resume, a low-priority autonomy agent, a high-priority user resume,
+    // and an interactive critical persona-chat stream lease while exec-auto-1 holds local-llm.
+    const resumeAuto2 = manager.enqueue({
+      type: 'generic',
+      handler: 'graph.resume',
+      resource: 'execution:exec-auto-2',
+      priority: 'low',
+      source: 'system',
+      username: 'owner',
+      input: { executionId: 'exec-auto-2', label: 'autonomy-resume-2' },
+      maxAttempts: 1,
+    });
+    const lowAgent = manager.enqueue({
+      type: 'generic',
+      handler: 'test.low-autonomy',
+      resource: 'local-llm',
+      priority: 'low',
+      source: 'autonomy',
+      username: 'owner',
+      input: {},
+      maxAttempts: 1,
+    });
+    const resumeUser = manager.enqueue({
+      type: 'generic',
+      handler: 'graph.resume',
+      resource: 'execution:exec-user-1',
+      priority: 'high',
+      source: 'system',
+      username: 'owner',
+      input: { executionId: 'exec-user-1', label: 'user-resume-high' },
+      maxAttempts: 1,
+    });
+
+    const interactivePromise = manager.acquireInteractiveLease({
+      username: 'owner',
+      sessionId: 'chat-1',
+      mode: 'conversation',
+    });
+
+    // Neither resumeAuto2 nor resumeUser may start in parallel while resumeAuto1 holds local-llm.
+    assert.equal(manager.getTask(resumeAuto2.id)?.state, 'queued');
+    assert.equal(manager.getTask(resumeUser.id)?.state, 'queued');
+
+    releaseFirstResume();
+
+    // Critical interactive stream lease must claim local-llm BEFORE high/low queued tasks!
+    const interactiveLease = await interactivePromise;
+    assert.equal(interactiveLease.task.state, 'leased');
+    assert.equal(manager.getTask(resumeUser.id)?.state, 'queued', 'high-priority resume waits while critical interactive stream holds local-llm');
+    assert.equal(manager.getTask(lowAgent.id)?.state, 'queued', 'low-priority autonomy waits while critical interactive stream holds local-llm');
+    executionOrder.push('interactive-chat-stream');
+    interactiveLease.release(true);
+
+    await waitFor(() =>
+      manager.getTask(resumeUser.id)?.state === 'completed'
+      && manager.getTask(resumeAuto2.id)?.state === 'completed'
+      && manager.getTask(lowAgent.id)?.state === 'completed',
+    );
+
+    assert.equal(maxObservedConcurrent, 1, 'local-llm concurrency must never exceed 1 across graph.resume and interactive chat');
+    assert.deepEqual(executionOrder, [
+      'autonomy-resume-1',
+      'interactive-chat-stream',
+      'user-resume-high',
+      'autonomy-resume-2',
+      'low-autonomy-agent',
+    ]);
+  } finally {
+    await engine.stop();
+  }
+
+  // Restart recovery cancels stale interactive HTTP stream leases instead of re-queuing dead sockets.
+  const preCrash = new UnifiedQueueManager();
+  const orphanStream = preCrash.enqueue({
+    type: 'user_message',
+    handler: 'chat.persona.stream',
+    priority: 'critical',
+    source: 'user',
+    resource: 'local-llm',
+    username: 'owner',
+    input: {},
+  });
+  const recovered = new UnifiedQueueManager();
+  recovered.importState(JSON.parse(JSON.stringify(preCrash.exportState())));
+  assert.equal(recovered.getTask(orphanStream.id)?.state, 'cancelled');
+  assert.equal(recovered.getLaneStatus('local-llm').canExecute, true);
 }
 
 console.log('work coordinator contract passed');

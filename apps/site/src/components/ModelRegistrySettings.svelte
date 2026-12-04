@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
-  import { apiFetch } from '../lib/client/api-config'
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config'
 
   interface RegistryModel {
     id: string
@@ -52,13 +52,14 @@
     return {
       modelId: selectedModelId, capabilities: imageCapable ? ['text', 'image'] : ['text'],
       options: {
-        maxImageBytes: Number(maxImageMb) * 1024 * 1024,
+        maxImageBytes: Math.round(Number(maxImageMb) * 1024 * 1024),
         allowedImageMimeTypes: [...allowedImageMimeTypes], contextWindow: Number(contextWindow), enableThinking,
       },
     }
   }
 
   async function loadRegistry() {
+    if (!alive) return
     const before = JSON.stringify(selectedOptions())
     registryRead?.abort()
     const controller = new AbortController()
@@ -67,21 +68,26 @@
     clearFeedback()
     try {
       const response = await apiFetch('/api/model-registry', { signal: controller.signal })
-      const data = await response.json()
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Failed to load model registry')
+      const data = await readJsonSafe(response)
+      if (!response.ok || !data?.success) {
+        throw new Error(data?.error || `Failed to load model registry (HTTP ${response.status})`)
       }
 
       controller.signal.throwIfAborted()
-      models = data.availableModels.filter((model: RegistryModel) => model.source === 'user-registry')
+      if (!alive) return
+      models = Array.isArray(data.availableModels)
+        ? data.availableModels.filter((model: RegistryModel) => model.source === 'user-registry')
+        : []
       if (!selectedModelId || !models.some(model => model.id === selectedModelId)) {
         selectedModelId = models[0]?.id || ''
         loadSelectedOptions()
       } else if (JSON.stringify(selectedOptions()) === before) loadSelectedOptions()
     } catch (cause) {
-      if (!controller.signal.aborted) error = (cause as Error).message
+      if (!controller.signal.aborted && alive) {
+        error = cause instanceof Error ? cause.message : String(cause)
+      }
     } finally {
-      if (registryRead === controller) loading = false
+      if (registryRead === controller && alive) loading = false
     }
   }
 
@@ -101,17 +107,17 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(submitted),
       })
-      const data = await response.json()
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Failed to save model input options')
+      const data = await readJsonSafe(response)
+      if (!response.ok || !data?.success) {
+        throw new Error(data?.error || `Failed to save model input options (HTTP ${response.status})`)
       }
       if (!alive) return
       models = models.map(model => model.id === submitted.modelId ? { ...model, ...data.model } : model)
       message = 'Model input options saved through the model registry.'
     } catch (cause) {
-      if (alive) error = (cause as Error).message
+      if (alive) error = cause instanceof Error ? cause.message : String(cause)
     } finally {
-      savingOptions = false
+      if (alive) savingOptions = false
     }
   }
 </script>

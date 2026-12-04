@@ -3,62 +3,33 @@
  * Displays progress and reasoning supplied by the active task stream
  */
 
-import { writable, derived, get } from 'svelte/store';
+import { writable, derived, type Readable } from 'svelte/store';
 
-interface UseThinkingTraceOptions {
+export interface UseThinkingTraceOptions {
   /**
-   * Callback to get current cognitive mode
+   * Reactive count of active reasoning stages (hides generic thinking indicator while stages are shown)
    */
-  getCurrentMode: () => string;
-
-  /**
-   * Callback to get current reasoning depth
-   */
-  getReasoningDepth: () => number;
-
-  /**
-   * Callback to get current reasoning stages count (for conditional display)
-   */
-  getReasoningStagesCount: () => number;
+  reasoningStagesCount?: Readable<number>;
 }
 
 /**
  * Thinking Trace Composable
  * Provides reactive state and methods for thinking trace visualization
  */
-export function useThinkingTrace(options: UseThinkingTraceOptions) {
-  const { getCurrentMode, getReasoningDepth, getReasoningStagesCount } = options;
-
+export function useThinkingTrace(options: UseThinkingTraceOptions = {}) {
   // Svelte stores for reactive state
   const trace = writable<string[]>([]);
   const statusLabel = writable<string>('🤔 Thinking…');
   const active = writable<boolean>(false);
+  const internalReasoningStagesCount = writable<number>(0);
+  const reasoningStagesCount = options.reasoningStagesCount ?? internalReasoningStagesCount;
 
   // Derived stores for computed values
   const steps = derived(trace, $trace => $trace.join('\n\n'));
   const showIndicator = derived(
-    [active, trace],
-    ([$active, $trace]) => $active && getReasoningStagesCount() === 0 && $trace.length > 0
+    [active, trace, reasoningStagesCount],
+    ([$active, $trace, $stagesCount]) => $active && $stagesCount === 0 && $trace.length > 0
   );
-
-  /**
-   * Start thinking trace (called when LLM processing begins)
-   */
-  function start(): void {
-    // Detect cognitive mode to show appropriate status
-    const cogMode = getCurrentMode() || 'dual';
-
-    if (cogMode === 'emulation') {
-      statusLabel.set('🤔 Processing...');
-      trace.set(['Generating response...']);
-    } else {
-      const reasoningDepth = getReasoningDepth();
-      statusLabel.set(reasoningDepth > 0 ? '🧠 Operator planning…' : '🤔 Thinking…');
-      trace.set(['Awaiting operator telemetry…']);
-    }
-
-    active.set(true);
-  }
 
   /**
    * Stop thinking trace (called when LLM processing completes)
@@ -97,10 +68,10 @@ export function useThinkingTrace(options: UseThinkingTraceOptions) {
   }
 
   /**
-   * Get current trace value (for SSE stream handler)
+   * Update the internal reasoning stages count when no external store was supplied
    */
-  function getTrace(): string[] {
-    return get(trace);
+  function setReasoningStagesCount(count: number): void {
+    internalReasoningStagesCount.set(count);
   }
 
   return {
@@ -112,12 +83,11 @@ export function useThinkingTrace(options: UseThinkingTraceOptions) {
     showIndicator,
 
     // Methods
-    start,
     stop,
     setTrace,
     setStatusLabel,
     setActive,
     appendTrace,
-    getTrace,
+    setReasoningStagesCount,
   };
 }

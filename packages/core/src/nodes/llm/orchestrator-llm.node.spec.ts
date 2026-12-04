@@ -107,3 +107,60 @@ test('slim triage routes former operator_eligibility keyword traps semantically 
     assert.equal(parsed.needsToolUse, false, `word "${trapWord}" must not bypass LLM routing`);
   }
 });
+
+test('general orchestrator contract rethrows AbortError instead of fabricating default routing flags', async () => {
+  const { OrchestratorLLMNode } = await import('./orchestrator-llm.node.js');
+  const controller = new AbortController();
+  controller.abort(new DOMException('Caller cancelled orchestrator', 'AbortError'));
+  await assert.rejects(
+    OrchestratorLLMNode.execute(
+      { message: 'Check memory for yesterday' },
+      { username: 'fixture', abortSignal: controller.signal },
+      { outputContract: 'general' },
+    ),
+    /Caller cancelled orchestrator|AbortError/,
+  );
+});
+
+test('M7: general orchestrator rejects invalid JSON without regex fallback, preserves responseLength, and ContextBuilder/ConversationBuffer do not silently drop history/metadata', async () => {
+  const { parseGeneralOrchestratorOutput } = await import('./orchestrator-llm.node.js');
+  const { ContextBuilderNode } = await import('../context/context-builder.node.js');
+  const { prepareConversationEntries } = await import('../output/conversation-buffer.node.js');
+
+  assert.throws(
+    () => parseGeneralOrchestratorOutput('I think needsMemory: true so check memories'),
+    /invalid JSON/i,
+  );
+  assert.throws(
+    () => parseGeneralOrchestratorOutput('["not-an-object"]'),
+    /must be a JSON object/i,
+  );
+  const preserved = parseGeneralOrchestratorOutput(
+    JSON.stringify({ responseLength: 'brief', needsMemory: false, complexity: 0.2 }),
+    { conversationLength: 10 },
+  );
+  assert.equal(preserved.responseLength, 'brief');
+
+  // ContextBuilderNode preserves all supplied conversationHistory messages without .slice(-20)
+  const history = Array.from({ length: 30 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    content: `turn-${i}`,
+  }));
+  const built = await ContextBuilderNode.execute(
+    { query: 'Latest question', conversationHistory: history },
+    {},
+    { includeConversationHistory: true, includeMemories: false, includePersona: false },
+  );
+  const renderedMessages = built.messages.map((m: { content: string }) => m.content);
+  assert.ok(renderedMessages.includes('turn-0'), 'Earliest turn in supplied history must not be silently sliced away');
+  assert.ok(renderedMessages.includes('turn-29'));
+  assert.equal(built.messages.length, 32); // 1 system + 30 history + 1 user
+
+  // ConversationBufferNode retains > 8KB metadata payload without silent drop
+  const largeMeta = { detail: 'x'.repeat(12_000) };
+  const prepared = prepareConversationEntries(
+    { entry: { role: 'assistant', content: 'Detailed reply', meta: largeMeta } },
+    {},
+  );
+  assert.equal(prepared[0].meta.detail, largeMeta.detail);
+});

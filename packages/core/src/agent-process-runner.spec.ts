@@ -150,3 +150,158 @@ test('graceful agent stop retains a process that refuses to exit until force is 
     assert.equal(readRegistry()['fixture-service'], undefined)
   } finally { child.kill('SIGKILL'); await exited }
 })
+
+test('resolveAgentExecutablePath validates kebab-case, enforces brain containment, and honors allowService', async () => {
+  const { resolveAgentExecutablePath } = await import('./agent-executable-resolver.js')
+
+  // Create a valid service and regular agent inside the temp brain dir
+  const serviceFile = path.join(systemPaths.brain, 'services', 'maintenance-service.ts')
+  fs.mkdirSync(path.dirname(serviceFile), { recursive: true })
+  fs.writeFileSync(serviceFile, '// fixture service\n')
+
+  const finiteFile = path.join(systemPaths.brain, 'agents', 'organizer', 'cli.ts')
+  fs.mkdirSync(path.dirname(finiteFile), { recursive: true })
+  fs.writeFileSync(finiteFile, '// fixture organizer\n')
+
+  // Create an outside file and a symlink escaping brain
+  const outsideFile = path.join(root, 'outside-evil.ts')
+  fs.writeFileSync(outsideFile, '// outside\n')
+  const escapeDir = path.join(systemPaths.brain, 'agents', 'symlink-escape')
+  fs.mkdirSync(escapeDir, { recursive: true })
+  fs.symlinkSync(outsideFile, path.join(escapeDir, 'cli.ts'))
+
+  assert.equal(resolveAgentExecutablePath('../escape'), null)
+  assert.equal(resolveAgentExecutablePath('foo/bar'), null)
+  assert.equal(resolveAgentExecutablePath('UpperCase'), null)
+  assert.equal(resolveAgentExecutablePath('toString'), null)
+  assert.equal(resolveAgentExecutablePath('__proto__'), null)
+  assert.equal(resolveAgentExecutablePath('symlink-escape'), null, 'symlink escaping brain root must be rejected')
+
+  assert.equal(resolveAgentExecutablePath('organizer'), finiteFile)
+  assert.equal(resolveAgentExecutablePath('organizer', { allowService: false }), finiteFile)
+  assert.equal(resolveAgentExecutablePath('maintenance-service'), serviceFile)
+  assert.equal(resolveAgentExecutablePath('maintenance-service', { allowService: true }), serviceFile)
+  assert.equal(resolveAgentExecutablePath('maintenance-service', { allowService: false }), null)
+})
+
+test('startAgentProcess sanitizes child env, rejects traversal names, captures detached crash stderr tail, and enforces 0700/0600 log perms', async () => {
+  const repoNodeModules = path.resolve(import.meta.dirname, '../../../node_modules')
+  const fixtureNodeModules = path.join(root, 'node_modules')
+  if (!fs.existsSync(fixtureNodeModules)) {
+    fs.symlinkSync(repoNodeModules, fixtureNodeModules, 'dir')
+  }
+
+  const bad = await startAgentProcess('../escape', { source: 'security-spec', detached: true, useBootstrap: false })
+  assert.equal(bad.started, false)
+  assert.equal(bad.error, 'Invalid agent name')
+
+  const agent = 'fixture-env-and-crash'
+  const dir = path.join(systemPaths.brain, 'agents', agent)
+  fs.mkdirSync(dir, { recursive: true })
+  const entry = path.join(dir, 'cli.ts')
+  fs.writeFileSync(entry, [
+    'console.error("[fixture-env-and-crash] Failed: detached boom");',
+    'console.log(JSON.stringify({',
+    '  unrelatedSecret: process.env.UNRELATED_SECRET_TOKEN ?? null,',
+    '  bridgeToken: process.env.MH_ENVIRONMENT_BRIDGE_TOKEN ?? null,',
+    '  root: process.env.METAHUMAN_ROOT ?? null,',
+    '}));',
+    'process.exit(1);',
+  ].join('\n'))
+
+  const prevSecret = process.env.UNRELATED_SECRET_TOKEN
+  const prevBridge = process.env.MH_ENVIRONMENT_BRIDGE_TOKEN
+  process.env.UNRELATED_SECRET_TOKEN = 'leaked-secret-value'
+  process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = 'bridge-only-secret'
+  try {
+    const result = await startAgentProcess(agent, {
+      source: 'security-spec',
+      detached: true,
+      useBootstrap: false,
+      waitForMs: 5_000,
+    })
+    assert.equal(result.started, false)
+    assert.equal(result.exitCode, 1)
+    assert.match(result.stderr ?? '', /detached boom/, 'detached crash stderr tail must be captured')
+    assert.match(result.error ?? '', /detached boom/)
+
+    const parsedEnv = JSON.parse(result.stdout ?? '{}')
+    assert.equal(parsedEnv.unrelatedSecret, null, 'unrelated secrets must be stripped from child env')
+    assert.equal(parsedEnv.bridgeToken, null, 'bridge tokens must not be passed to non-bridge agents')
+    assert.equal(parsedEnv.root, root)
+
+    const logDir = path.join(systemPaths.logs, 'run', 'agents')
+    assert.equal(fs.statSync(logDir).mode & 0o777, 0o700)
+    assert.equal(fs.statSync(path.join(logDir, `${agent}.log`)).mode & 0o777, 0o600)
+    assert.equal(fs.statSync(path.join(logDir, `${agent}.error.log`)).mode & 0o777, 0o600)
+  } finally {
+    if (prevSecret === undefined) delete process.env.UNRELATED_SECRET_TOKEN
+    else process.env.UNRELATED_SECRET_TOKEN = prevSecret
+    if (prevBridge === undefined) delete process.env.MH_ENVIRONMENT_BRIDGE_TOKEN
+    else process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = prevBridge
+  }
+})
+
+test('agent-monitor status read does not mutate running.json and setAgentVariable validates select, ws url, and number fields', async () => {
+  const { getAgentStatuses, setAgentVariable } = await import('./agent-monitor.js')
+  const runningPath = path.join(systemPaths.logs, 'agents', 'running.json')
+  fs.mkdirSync(path.dirname(runningPath), { recursive: true, mode: 0o700 })
+  const staleRaw = JSON.stringify({ 'stale-fixture': { pid: 999_999_999, startTime: new Date(0).toISOString() } }, null, 2)
+  fs.writeFileSync(runningPath, staleRaw)
+  getAgentStatuses()
+  assert.equal(fs.readFileSync(runningPath, 'utf8'), staleRaw, 'read-only getAgentStatuses must not mutate running.json')
+
+  fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'etc', 'services.json'), JSON.stringify({
+    version: '1.0.0',
+    services: {
+      'environment-bridge': {
+        id: 'environment-bridge',
+        enabled: true,
+        type: 'manual',
+        priority: 'high',
+        agentPath: 'environment-bridge/index.ts',
+        startOnSystemBoot: true,
+        autoRestart: true,
+        maxRetries: 3,
+        transport: 'local',
+        adapterUrl: 'ws://127.0.0.1:8790/environment',
+      },
+    },
+  }, null, 2))
+  fs.writeFileSync(path.join(root, 'etc', 'agents.json'), JSON.stringify({ version: '1.0.0', revision: 1, globalSettings: { pauseAll: false, timezone: 'UTC' }, agents: {} }))
+
+  assert.throws(() => setAgentVariable('environment-bridge', 'transport', 'invalid-route'), /must be one of/)
+  assert.throws(() => setAgentVariable('environment-bridge', 'adapterUrl', 'http://127.0.0.1:8790'), /ws:\/\/ or wss:\/\//)
+  assert.throws(() => setAgentVariable('environment-bridge', 'adapterUrl', 'javascript:alert(1)'), /ws:\/\/ or wss:\/\//)
+  assert.throws(() => setAgentVariable('environment-bridge', 'maxRetries', -1), /non-negative number/)
+  assert.throws(() => setAgentVariable('environment-bridge', 'maxRetries', true), /non-negative number/)
+  assert.throws(() => setAgentVariable('environment-bridge', 'maxRetries', null), /non-negative number/)
+  assert.throws(() => setAgentVariable('environment-bridge', 'maxRetries', ''), /non-negative number/)
+  assert.throws(() => setAgentVariable('environment-bridge', 'maxRetries', Number.NaN), /non-negative number/)
+
+  const ok = setAgentVariable('environment-bridge', 'adapterUrl', 'wss://bridge.example.test/environment')
+  assert.equal(ok.variables.find(v => v.key === 'adapterUrl')?.value, 'wss://bridge.example.test/environment')
+})
+
+test('pruneDeadAgents atomically removes dead PID and recycled procStartTime entries while keeping live agents', async () => {
+  const { pruneDeadAgents, registerAgent, readRegistry } = await import('./agent-monitor-registry.js')
+  const runningPath = path.join(systemPaths.logs, 'agents', 'running.json')
+  fs.mkdirSync(path.dirname(runningPath), { recursive: true, mode: 0o700 })
+  fs.writeFileSync(runningPath, '{}', { mode: 0o600 })
+  registerAgent('live-self', process.pid)
+  const current = readRegistry()
+  current['dead-pid'] = { pid: 999_999_999, startTime: new Date(0).toISOString() }
+  current['recycled-pid'] = { pid: process.pid, procStartTime: '0', startTime: new Date(0).toISOString() }
+  fs.writeFileSync(runningPath, JSON.stringify(current, null, 2), { mode: 0o600 })
+
+  const pruned = pruneDeadAgents().sort()
+  assert.deepEqual(pruned, ['dead-pid', 'recycled-pid'])
+  const remaining = readRegistry()
+  assert.deepEqual(Object.keys(remaining), ['live-self'])
+  assert.equal(remaining['live-self']?.pid, process.pid)
+  assert.equal(fs.statSync(runningPath).mode & 0o777, 0o600)
+
+  // Second call when nothing is stale is a clean no-op.
+  assert.deepEqual(pruneDeadAgents(), [])
+})

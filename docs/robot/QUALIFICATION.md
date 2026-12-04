@@ -44,7 +44,7 @@ passing results or imply complete coverage of a row.
 | Speak and move during the same interaction | Independent speech and movement progress; narration receives the relevant action evidence via `Embodied Tool Wait`; replacement speech uses its existing delivery owner | [Speech progress](../../packages/core/src/nodes/environment/speech-progress.spec.ts), [speech interruption](../../packages/core/src/queue/speech-interruption.spec.ts), [Bridge concurrency](../../brain/agents/environment-bridge/async-control.spec.ts) | Supported physical concurrency, speech timing and loaded motion |
 | Change or stop an active request, including manual takeover, `-> Reactive`, shutdown, or reconnect | Preserve the original instruction, admitted work identity and actual outcomes through Core → gateway → simulated body; distinguish a stop request from original-motion termination; cancel autonomous walks on `-> Reactive`, graceful shutdown, or `> 8.0 s` orphan disconnect while preserving `< 8 s` transient drops | [Paired task/gateway suite](../../packages/core/src/environment-interface/active-task-gateway.spec.ts), [Ainekio harness](../../../Ainekio/tests/program_ownership_harness.py), [Bridge receipt/reconnect suite](../../brain/agents/environment-bridge/core-lifecycle.spec.ts) | Live model routing, network authentication and actual stopping; recovery must not replay a physical action |
 | See something, discuss it, remember it and recall it later | Fresh image/evidence (`RT-DETRv2 + OWLv2` + `MoGe-2` depth) → `Loop Context Init` / `Embodied Tool Wait` → attributed conversation record → retrieval → appropriate later use | [Perception](../../packages/core/src/environment-interface/perception.spec.ts), [visual reads](../../packages/core/src/environment-interface/visual-read.spec.ts), [conversation memory](../../packages/core/src/environment-conversation-memory.spec.ts), [memory attribution](../../packages/core/src/memory-index-attribution.spec.ts) | Camera quality/freshness and useful semantic recall; a saved record alone does not qualify the complete loop |
-| Pursue an autonomous intention and use its outcome | Active Operator runs LLM-assessed `[0, 100]` `Semi` / `Full` `robot-autonomy-controller-mode.json`, logs to `Inner Dialogue Buffer`, and dispatches background agents or `environment-mode.json`; Agency owns desires; actual results and attributed memories inform later assessments | [Locked Golden Qualification](../../tests/qualification/autonomy-and-architecture-gate.spec.ts), [Autonomy continuity](../../packages/core/src/nodes/robot-operator/autonomy-decision-continuity.spec.ts), [autonomy workflow](../../packages/core/src/nodes/robot-operator/autonomy-workflow.spec.ts) | Continuous meaningful self-directed activity, including non-physical work and Sleep; no empty/no-op decisions, boot-connect Semi bypasses, or event-only suspension; embodied performance |
+| Pursue an autonomous intention and modulate continuously in flight | Continuous subconscious neural governor ([golden rule](ROBOT_BIBLE.md#mandatory-agent-brief); transitional scaffold `salience_gru_v2` in `robot-autonomy-controller-mode.json`, `usesLLM: false`) governs `Semi` `[0, 100]` integration and `Full` parallel modulation + deliberative dispatch, logs intentions to `Inner Dialogue Buffer`, coordinates non-blocking social/expressive acknowledgments alongside active motion, cue-recalls Agency desires, and feeds outcomes and memories back into live state | [Locked Golden Qualification](../../tests/qualification/autonomy-and-architecture-gate.spec.ts), [Autonomy continuity](../../packages/core/src/nodes/robot-operator/autonomy-decision-continuity.spec.ts), [autonomy workflow](../../packages/core/src/nodes/robot-operator/autonomy-workflow.spec.ts) | Continuous closed-loop governance, mid-walk person acknowledgment without dropping the active search, cue-triggered desire recall, connected inner-to-embodied chains, and low GPU duty cycle |
 | Sleep, produce inner activity and return to interaction | Existing Sleep owner admits enabled stages, records individual outcomes and handles user activity; dreams retain their attribution for later recall | [Sleep workflow](../../packages/core/src/queue/sleep-workflow.spec.ts), [Dreamer persistence](../../packages/core/src/nodes/dreamer/dreamer-persistence.spec.ts), [Daydreamer contract](../../packages/core/src/nodes/dreamer/daydreamer-contract.spec.ts) | Complete live cycle, recall/use of inner activity and return to awake interaction; body low-power state is separate |
 | Learn from a reviewed experience | Original model input/output and outcome evidence → curation → mode-correct dataset → fitting/evaluation → authorized activation; persona facts retain their subject | [Training review](../../packages/core/src/nodes/environment/training-review.graph.spec.ts), [dataset](../../packages/core/src/training-dataset.spec.ts), [persona learning](../../packages/core/src/persona-learning.spec.ts), [specialist evaluation](../../brain/training/environment-action-selector/README.md) | Better behavior after activation, held-out quality and absence of relevant regressions; a completed fit is insufficient |
 | Receive a body event or use an external tool | Event/tool identity survives admission and result delivery; reaction, memory and speech follow the selected workflow's contract | [Body event routing](../../packages/core/src/environment-interface/body-events.spec.ts), [body-event admission](../../packages/core/src/api/handlers/body-event-admission.spec.ts), [tool use](../../packages/core/src/nodes/environment/tool-use.spec.ts) | Physical event/display behavior and actual tool-result delivery, separately from submission |
@@ -178,12 +178,13 @@ siblings. The [harness](../../../Ainekio/tests/program_ownership_harness.py)
 uses a simulated body and explicit model replies. It does not exercise live model
 interpretation or network authentication.
 
-**Current native tool-loop contract (`environment-mode.json`, 16 nodes):**
+**Current native tool-loop contract (`environment-mode.json`, 17 nodes):**
 Environment Mode executes through `Loop Context Init`, `Embodied Reasoning Loop`
 (`persona` / `autonomy` dynamic 9B LoRA), `Embodied Tool Dispatch`, `Conversation
 TTS Output` (`tts-out`), `Inner Dialogue Buffer`, `Inner Dialogue Memory Saver`
 (`inner-dialogue-saver`), `Speak Thoughts Aloud (Dev) TTS Output`
-(`tts-thinking-out`), and `Embodied Tool Wait` (with `complete_or_park_objective`
+(`tts-thinking-out`), `Embodied Tool Wait`, `Deliver Final Reply`, `Conversation
+Image Output` (`image-out`), and `Robot Status Out` (with `complete_or_park_objective`
 as the sole terminal objective commit, replacing the retired standalone Goal Review
 graph and retired `Task Context Builder` / `Task Decision` stages). When reconciling
 paired harness fixtures (`active-task-gateway.spec.ts`), align expectations to the
@@ -219,7 +220,13 @@ itself establish bounded disk use during a long-running installed workload.
 
 ### Full Auto and Semi-Auto engagement
 
-Use the [Active Operator](COMPANION_BEHAVIOR.md#active-operator-execution-contract)
+For a live Full Auto test, observe whether Ainekio takes meaningful initiative
+as a companion. Without prompting its next step, record what it chose, what it
+had sensed or remembered that made the choice fit the moment, what progress
+you observed, and how the outcome informed its next decision. A prompted
+request such as “please stand” exercises command handling.
+
+Use the [Active Operator and Subconscious Governor](COMPANION_BEHAVIOR.md#active-operator-and-subconscious-governor-contract)
 and [Full Auto](COMPANION_BEHAVIOR.md#full-auto-continuity--owner-contract) contracts.
 Verify all three autonomy modes through the locked qualification gate
 (`pnpm test:qualification`) and unit suites:
@@ -227,17 +234,23 @@ Verify all three autonomy modes through the locked qualification gate
   operations; switching into `Reactive` terminates active autonomous executions
   and stops in-flight autonomous movement.
 - **`Semi-Auto`:** Operations start at `0%` on boot (connecting the body never
-  bypasses `semiAssessmentMinutes`), adjust via signed `delta`s in `[0, 100]`
-  inside `robot-autonomy-controller-mode.json`, and trigger **only** at `100%`.
-- **`Full Auto`:** Establish consecutive meaningful model-selected activities
-  without advancing a configured interval or supplying an external event. Include
-  musing/reasoning, finite agents, embodied companion intentions (`environment-mode.json`
-  via `Loop Context Init`, `Embodied Tool Dispatch`, `Embodied Tool Wait`,
-  `Inner Dialogue Buffer`, and visible `TTS Output`), and an actual Sleep handoff;
-  movement alone is not the whole capability. Existing work must retain its
-  identity and progress independently. An empty decision, all-zero activation or
-  repeated assessment without selected activity is a failure, not successful idle
-  behavior.
+  bypasses `semiAssessmentMinutes`), integrate neural salience smoothly in `[0, 100]`
+  and commit through `robot-autonomy-controller-mode.json` (`usesLLM: false`), triggering **only** at `100%` and resetting the triggered bar to `0%`.
+- **`Full Auto`:** Establish continuous, causally connected companion activity and
+  real-time adaptation without advancing a configured interval or supplying an
+  external prompt:
+  1. *Parallel mid-action responsiveness:* When a recognized person (`Greg`) or new
+     cue appears in Body Control perception while an objective is running (e.g.,
+     walking to find keys), verify the companion can acknowledge/greet or shift
+     expression/gaze without aborting or going blind during the search, and can
+     park and later resume objectives when directly interrupted.
+  2. *Closed cognitive-embodied through-line:* Verify experiences chain across
+     perception, memory, inner dialogue (`reflector`, `train-of-thought`, waking
+     `dreamer`, overnight `sleep` dreams), `mood` shifts, `desire-agent`
+     formation and cue-triggered recall, and embodied action (`environment-mode.json`).
+  3. *Failure disqualifiers:* Completing one scan and sitting idle, going blind to
+     live perception while moving, repeating ungrounded inner rumination, or
+     relying on hardcoded task rotations fails qualification.
 
 Inspect the existing [locked qualification gate](../../tests/qualification/autonomy-and-architecture-gate.spec.ts),
 [service](../../brain/agents/active-operator/index.spec.ts),

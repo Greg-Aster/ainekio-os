@@ -1,62 +1,80 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { apiFetch } from '../lib/client/api-config';
-
-  interface TrainingStage {
-    name: string;
-    status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'skipped';
-    progress?: number;
-    message?: string;
-    error?: string;
-  }
-
-  interface TrainingOperation {
-    operation: string;
-    overallStatus: 'running' | 'completed' | 'failed';
-    overallProgress: number;
-    currentStage: string;
-    stages: TrainingStage[];
-    lastHeartbeat: string;
-    isHung?: boolean;
-    elapsedSeconds?: number;
-    error?: string;
-    metadata?: {
-      pod_id?: string;
-      model?: string;
-      samples?: number;
-    };
-  }
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
+  import {
+    trainingStreamSnapshot,
+    trainingStreamConnection,
+    trainingStreamError,
+    useTrainingStream,
+    reconnectTrainingStream,
+    type TrainingStreamConnectionState,
+    type TrainingStreamOperation as TrainingOperation,
+  } from '../lib/stores/training-stream';
 
   let operations: TrainingOperation[] = [];
   let selectedOperationId: string | null = null;
   $: selectedOperation = operations.find(operation => operation.operation === selectedOperationId) ?? null;
   let loading = true;
   let error = '';
-  const observation = new AbortController();
+  let streamError = '';
+  let streamConnection: TrainingStreamConnectionState = 'idle';
+  let destroyed = false;
+  let statusRead: AbortController | null = null;
+  let streamVersion = 0;
+
+  $: displayError = error || streamError;
+
+  function validProgress(value: unknown): number | null {
+    if (value === null || value === undefined || value === '') return null;
+    const parsed = typeof value === 'number' ? value : Number(value);
+    if (!Number.isFinite(parsed)) return null;
+    return Math.max(0, Math.min(100, parsed));
+  }
+
+  function clampProgress(value: unknown): number {
+    return validProgress(value) ?? 0;
+  }
+
+  function applyOperations(next: TrainingOperation[]) {
+    operations = Array.isArray(next) ? next : [];
+    if (!operations.some(operation => operation.operation === selectedOperationId)) {
+      selectedOperationId = (operations.find(operation => operation.overallStatus === 'running') ?? operations[0])?.operation ?? null;
+    }
+    loading = false;
+  }
 
   async function loadOperations() {
-    if (observation.signal.aborted) return;
+    if (destroyed) return;
+    statusRead?.abort();
+    const read = new AbortController();
+    statusRead = read;
+    const versionAtStart = streamVersion;
     try {
-      const res = await apiFetch('/api/training/status', { signal: observation.signal });
-      const data = await res.json();
-      if (observation.signal.aborted) return;
-      if (!res.ok) throw new Error(data.error || 'Failed to load training operations');
-      operations = data.operations;
-      if (!operations.some(operation => operation.operation === selectedOperationId)) {
-        selectedOperationId = (operations.find(operation => operation.overallStatus === 'running') ?? operations[0])?.operation ?? null;
+      const res = await apiFetch('/api/training/status', { signal: read.signal });
+      const data = await readJsonSafe<{ operations?: TrainingOperation[]; error?: string }>(res);
+      if (destroyed || read.signal.aborted || streamVersion !== versionAtStart) return;
+      if (!res.ok || !data || !Array.isArray(data.operations)) {
+        throw new Error(data?.error || `Failed to load training operations (HTTP ${res.status})`);
       }
+      applyOperations(data.operations);
       error = '';
     } catch (e) {
-      if (!observation.signal.aborted) error = (e as Error).message;
+      if (!destroyed && !read.signal.aborted && streamVersion === versionAtStart) {
+        error = (e as Error).message;
+      }
     } finally {
-      loading = false;
+      if (statusRead === read) {
+        statusRead = null;
+        if (!destroyed) loading = false;
+      }
     }
   }
 
   function formatElapsedTime(seconds: number): string {
-    const hours = Math.floor(seconds / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
-    const secs = seconds % 60;
+    const safeSeconds = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+    const hours = Math.floor(safeSeconds / 3600);
+    const minutes = Math.floor((safeSeconds % 3600) / 60);
+    const secs = safeSeconds % 60;
     if (hours > 0) return `${hours}h ${minutes}m ${secs}s`;
     if (minutes > 0) return `${minutes}m ${secs}s`;
     return `${secs}s`;
@@ -73,30 +91,59 @@
   }
 
   onMount(() => {
-    void loadOperations();
-    const pollInterval = setInterval(loadOperations, 5000);
+    destroyed = false;
+    const releaseStream = useTrainingStream();
+    const unsubSnapshot = trainingStreamSnapshot.subscribe(snapshot => {
+      if (!snapshot || destroyed) return;
+      streamVersion += 1;
+      statusRead?.abort();
+      statusRead = null;
+      applyOperations(snapshot.operations ?? []);
+      error = '';
+    });
+    const unsubConnection = trainingStreamConnection.subscribe(state => {
+      if (destroyed) return;
+      streamConnection = state;
+      if (state === 'error') loading = false;
+    });
+    const unsubError = trainingStreamError.subscribe(err => {
+      if (destroyed) return;
+      streamError = err || '';
+      if (streamError) loading = false;
+    });
     return () => {
-      observation.abort();
-      clearInterval(pollInterval);
+      destroyed = true;
+      statusRead?.abort();
+      statusRead = null;
+      unsubSnapshot();
+      unsubConnection();
+      unsubError();
+      releaseStream();
     };
   });
 </script>
 
 <div class="flex flex-col h-full">
-  {#if error}
+  {#if displayError}
     <div class="p-4 text-red-600 dark:text-red-400" role="alert">
-      <p>{error}</p>
+      <p>{displayError}</p>
       {#if operations.length > 0}<p>Showing the last successful training observations.</p>{/if}
-      <button type="button" class="btn-secondary mt-2" on:click={loadOperations}>Retry training operations</button>
+      <div class="flex gap-2 mt-2">
+        {#if streamConnection === 'error'}
+          <button type="button" class="btn-secondary" on:click={reconnectTrainingStream}>Reconnect stream</button>
+        {/if}
+        <button type="button" class="btn-secondary" on:click={loadOperations}>Retry training operations</button>
+      </div>
     </div>
   {/if}
   {#if loading}
     <div class="flex flex-col items-center justify-center h-full text-gray-500 dark:text-gray-400">Loading training operations...</div>
-  {:else if operations.length === 0 && !error}
+  {:else if operations.length === 0 && !displayError}
     <div class="flex flex-col items-center justify-center h-full text-gray-500 dark:text-gray-400">
       <div class="text-6xl mb-4 opacity-50">🔥</div>
       <div class="text-xl font-semibold mb-2 text-gray-900 dark:text-gray-100">No training operations found</div>
       <div class="text-sm">Training runs will appear here when started</div>
+      <button type="button" class="btn-secondary mt-4" on:click={loadOperations}>Refresh</button>
     </div>
   {:else if operations.length > 0}
     <div class="grid grid-cols-[280px_1fr] gap-6 h-full overflow-hidden">
@@ -104,7 +151,7 @@
       <div class="flex flex-col gap-2 overflow-y-auto p-4 bg-white dark:bg-white/5 rounded-lg border border-black/10 dark:border-white/10">
         <div class="flex justify-between items-center mb-2">
           <h3 class="text-sm font-semibold uppercase text-gray-500 dark:text-gray-400">Recent Operations</h3>
-          <button on:click={loadOperations} class="bg-transparent border-none text-xl cursor-pointer text-gray-500 dark:text-gray-400 p-1 hover:text-violet-600 dark:hover:text-violet-400">↻</button>
+          <button type="button" on:click={loadOperations} class="bg-transparent border-none text-xl cursor-pointer text-gray-500 dark:text-gray-400 p-1 hover:text-violet-600 dark:hover:text-violet-400" title="Refresh training operations">↻</button>
         </div>
         {#each operations as op}
           <button
@@ -115,13 +162,14 @@
             <div class="text-xs uppercase font-semibold {op.overallStatus === 'running' ? 'text-blue-500 dark:text-blue-400' : op.overallStatus === 'completed' ? 'text-green-500 dark:text-green-400' : op.overallStatus === 'failed' ? 'text-red-500 dark:text-red-400' : ''}">
               {op.overallStatus}
             </div>
-            <div class="text-xs font-semibold">{op.overallProgress}%</div>
+            <div class="text-xs font-semibold">{clampProgress(op.overallProgress)}%</div>
           </button>
         {/each}
       </div>
 
       <!-- Operation Details -->
       {#if selectedOperation}
+        {@const overallPercent = clampProgress(selectedOperation.overallProgress)}
         <div class="flex flex-col gap-6 overflow-y-auto p-6 bg-white dark:bg-white/5 rounded-lg border border-black/10 dark:border-white/10">
           <!-- Status Header -->
           <div class="flex justify-between items-center">
@@ -176,12 +224,12 @@
           <div class="flex flex-col gap-2">
             <div class="flex justify-between text-sm font-semibold text-gray-900 dark:text-gray-100">
               <span>Overall Progress</span>
-              <span>{selectedOperation.overallProgress}%</span>
+              <span>{overallPercent}%</span>
             </div>
             <div class="h-6 bg-black/5 dark:bg-white/5 rounded-xl overflow-hidden">
               <div
                 class="h-full bg-violet-600 dark:bg-violet-400 transition-all duration-300"
-                style="width: {selectedOperation.overallProgress}%"
+                style="width: {overallPercent}%"
               ></div>
             </div>
           </div>
@@ -190,23 +238,24 @@
           <div>
             <h3 class="text-base font-semibold mb-4 text-gray-900 dark:text-gray-100">Stages</h3>
             {#each selectedOperation.stages as stage}
+              {@const stageProgress = validProgress(stage.progress)}
               <div class="p-4 border border-black/10 dark:border-white/10 rounded-lg mb-3 {stage.status === 'in_progress' ? 'border-violet-600 dark:border-violet-400 bg-violet-600/5 dark:bg-violet-400/5' : ''}">
                 <div class="flex items-center gap-3 mb-2">
                   <span class="text-xl">{getStageIcon(stage.status)}</span>
                   <span class="flex-1 font-medium capitalize text-gray-900 dark:text-gray-100">{stage.name}</span>
-                  {#if stage.progress !== undefined}
-                    <span class="text-sm font-semibold text-gray-500 dark:text-gray-400">{stage.progress}%</span>
+                  {#if stageProgress !== null}
+                    <span class="text-sm font-semibold text-gray-500 dark:text-gray-400">{stageProgress}%</span>
                   {/if}
                 </div>
                 {#if stage.message}
                   <div class="text-sm text-gray-500 dark:text-gray-400 my-2">{stage.message}</div>
                 {/if}
                 {#if stage.error}<p class="text-sm text-red-600 dark:text-red-400" role="alert">{stage.error}</p>{/if}
-                {#if stage.progress !== undefined}
+                {#if stageProgress !== null}
                   <div class="h-2 bg-black/5 dark:bg-white/5 rounded overflow-hidden">
                     <div
                       class="h-full transition-all duration-300 {stage.status === 'in_progress' ? 'bg-blue-500' : stage.status === 'completed' ? 'bg-green-500' : stage.status === 'failed' ? 'bg-red-500' : 'bg-gray-400 opacity-30'}"
-                      style="width: {stage.progress}%"
+                      style="width: {stageProgress}%"
                     ></div>
                   </div>
                 {/if}

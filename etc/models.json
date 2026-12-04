@@ -16,6 +16,8 @@
   "defaults": {
     "orchestrator": "default.orchestrator",
     "persona": "default.persona",
+    "autonomy": "default.persona",
+    "lightweight": "default.persona",
     "environmentActionSelector": "default.orchestrator",
     "curator": "default.curator",
     "coder": "default.coder",
@@ -32,9 +34,10 @@
       "adapters": [],
       "roles": [
         "orchestrator",
-        "router",
         "planner",
         "persona",
+        "autonomy",
+        "lightweight",
         "curator",
         "psychotherapist",
         "summarizer",
@@ -66,8 +69,12 @@
       "adapters": [],
       "roles": [
         "persona",
-        "conversation",
-        "introspection"
+        "autonomy",
+        "lightweight"
+      ],
+      "capabilities": [
+        "text",
+        "image"
       ],
       "description": "Default persona model for conversational responses",
       "options": {
@@ -89,8 +96,11 @@
       "adapters": [],
       "roles": [
         "curator",
-        "summarizer",
-        "memory-prep"
+        "summarizer"
+      ],
+      "capabilities": [
+        "text",
+        "image"
       ],
       "description": "Mid-size curator model for memory curation and training data preparation",
       "options": {
@@ -113,12 +123,14 @@
       "adapters": [],
       "roles": [
         "coder",
-        "code-generation",
-        "code-review",
         "orchestrator",
         "persona",
         "curator",
         "psychotherapist"
+      ],
+      "capabilities": [
+        "text",
+        "image"
       ],
       "description": "Specialized model for code generation, review, and refactoring",
       "options": {
@@ -141,9 +153,11 @@
       "model": "qwen3.5:9b",
       "adapters": [],
       "roles": [
-        "planner",
-        "strategist",
-        "task-breakdown"
+        "planner"
+      ],
+      "capabilities": [
+        "text",
+        "image"
       ],
       "description": "Strategic planning and task decomposition specialist",
       "options": {
@@ -166,8 +180,11 @@
       "model": "qwen3.5:9b",
       "adapters": [],
       "roles": [
-        "summarizer",
-        "condensation"
+        "summarizer"
+      ],
+      "capabilities": [
+        "text",
+        "image"
       ],
       "description": "Document and conversation summarization specialist",
       "options": {
@@ -190,9 +207,11 @@
       "model": "qwen3.5:9b",
       "adapters": [],
       "roles": [
-        "psychotherapist",
-        "interviewer",
-        "analyzer"
+        "psychotherapist"
+      ],
+      "capabilities": [
+        "text",
+        "image"
       ],
       "description": "Specialized interviewer for persona analysis using motivational interviewing techniques",
       "options": {
@@ -207,108 +226,6 @@
         "estimatedLatency": "medium",
         "sizeGB": 6.6,
         "purpose": "Persona generation and psychological analysis"
-      }
-    },
-    "ollama.qwen3:30b": {
-      "provider": "ollama",
-      "model": "qwen3:30b",
-      "roles": [
-        "psychotherapist",
-        "orchestrator",
-        "persona",
-        "curator"
-      ],
-      "adapters": [],
-      "description": "Imported from Ollama tag qwen3:30b",
-      "options": {
-        "contextWindow": 8192,
-        "temperature": 0.7,
-        "topP": 0.95,
-        "repeatPenalty": 1.5
-      },
-      "metadata": {
-        "source": "ollama-discovery"
-      }
-    },
-    "ollama.gpt-oss:latest": {
-      "provider": "ollama",
-      "model": "gpt-oss:latest",
-      "roles": [
-        "orchestrator",
-        "persona"
-      ],
-      "adapters": [],
-      "description": "Imported from Ollama tag gpt-oss:latest",
-      "options": {},
-      "metadata": {
-        "source": "ollama-discovery"
-      }
-    },
-    "ollama.qwen3:0.6b": {
-      "provider": "ollama",
-      "model": "qwen3:0.6b",
-      "roles": [
-        "orchestrator"
-      ],
-      "adapters": [],
-      "description": "Imported from Ollama tag qwen3:0.6b",
-      "options": {},
-      "metadata": {
-        "source": "ollama-discovery"
-      }
-    },
-    "cloud.qwen3-coder-30b": {
-      "provider": "runpod_serverless",
-      "model": "Qwen3-Coder-30B-A3B-Instruct-AWQ",
-      "adapters": [],
-      "roles": [
-        "coder",
-        "orchestrator",
-        "persona",
-        "planner",
-        "curator",
-        "psychotherapist"
-      ],
-      "description": "Cloud-hosted Qwen3 Coder 30B via RunPod Serverless - high-performance coding and reasoning",
-      "options": {
-        "contextWindow": 8192,
-        "temperature": 0.7,
-        "topP": 0.95,
-        "repeatPenalty": 1.1
-      },
-      "metadata": {
-        "priority": "high",
-        "alwaysLoaded": false,
-        "estimatedLatency": "medium",
-        "source": "runpod-serverless",
-        "endpointTier": "default",
-        "coldStartWarning": "First request may take 30-60s if GPU is cold",
-        "purpose": "Cloud GPU inference for high-capability tasks"
-      }
-    },
-    "big-brother.claude": {
-      "provider": "claude-code",
-      "model": "claude-sonnet-4",
-      "adapters": [],
-      "roles": [
-        "orchestrator",
-        "planner",
-        "coder"
-      ],
-      "description": "Claude Code escalation for complex tasks - use when local models are stuck",
-      "options": {
-        "contextWindow": 200000,
-        "temperature": 0.7,
-        "timeout": 300000
-      },
-      "metadata": {
-        "priority": "low",
-        "alwaysLoaded": false,
-        "estimatedLatency": "slow",
-        "source": "big-brother",
-        "purpose": "Escalation path for operator when local models fail repeatedly",
-        "autoEscalate": true,
-        "escalationThreshold": 3
       }
     },
     "default.embedder": {
@@ -336,8 +253,14 @@
       "roles": [
         "orchestrator",
         "persona",
+        "autonomy",
+        "lightweight",
         "planner",
         "summarizer"
+      ],
+      "capabilities": [
+        "text",
+        "image"
       ],
       "adapters": [],
       "description": "Qwen3.5 9B - maintained local chat model",
@@ -363,41 +286,6 @@
       "metadata": {}
     }
   },
-  "roleHierarchy": {
-    "orchestrator": [
-      "default.orchestrator"
-    ],
-    "persona": [
-      "default.persona",
-      "persona.with-lora"
-    ],
-    "environmentActionSelector": [
-      "default.orchestrator"
-    ],
-    "curator": [
-      "default.curator"
-    ],
-    "coder": [
-      "default.coder"
-    ],
-    "planner": [
-      "default.planner"
-    ],
-    "summarizer": [
-      "default.summarizer",
-      "default.curator"
-    ],
-    "psychotherapist": [
-      "default.psychotherapist",
-      "default.persona"
-    ],
-    "embedder": [
-      "default.embedder"
-    ],
-    "environmentVision": [
-      "default.orchestrator"
-    ]
-  },
   "cognitiveModeMappings": {
     "dual": {
       "persona": "default.orchestrator",
@@ -422,28 +310,6 @@
       "persona": "default.persona",
       "environmentActionSelector": "default.orchestrator",
       "environmentVision": "default.orchestrator"
-    }
-  },
-  "providers": {
-    "ollama": {
-      "baseUrl": "http://localhost:11434",
-      "timeout": 120000,
-      "retries": 2
-    },
-    "openai": {
-      "baseUrl": "https://api.openai.com/v1",
-      "timeout": 60000,
-      "retries": 3
-    },
-    "runpod_serverless": {
-      "baseUrl": "https://api.runpod.ai/v2",
-      "timeout": 120000,
-      "retries": 2
-    },
-    "claude-code": {
-      "baseUrl": "local",
-      "timeout": 300000,
-      "retries": 1
     }
   }
 }

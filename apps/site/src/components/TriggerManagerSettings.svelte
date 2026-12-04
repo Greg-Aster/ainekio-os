@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { openTriggerManagerDashboard, rightSidebarOpen } from '../stores/navigation';
+  import { isOwner } from '../stores/security-policy';
   import { AUTONOMY_MODES, type AutonomyMode } from '../lib/client/active-operator-modes';
   import {
     patchTriggerConfig,
@@ -15,25 +16,33 @@
   let saving = '';
   let feedback = '';
   let errors: Record<string, string> = {};
+  let destroyed = false;
 
-  onMount(useTriggerManager);
+  onMount(() => {
+    const release = useTriggerManager();
+    return () => {
+      destroyed = true;
+      release();
+    };
+  });
 
   function setError(key: string, message = '') {
     errors = { ...errors, [key]: message };
   }
 
   async function save(key: string, patch: Record<string, unknown>, success = 'Applied live') {
-    if (saving) return;
+    if (saving || destroyed) return;
     saving = key;
     feedback = '';
     setError(key);
     try {
       await patchTriggerConfig(patch);
+      if (destroyed) return;
       feedback = success;
     } catch (error) {
-      setError(key, (error as Error).message);
+      if (!destroyed) setError(key, (error as Error).message);
     } finally {
-      saving = '';
+      if (!destroyed) saving = '';
     }
   }
 
@@ -80,17 +89,19 @@
   }
 
   async function runNow(trigger: TriggerView) {
+    if (saving || destroyed) return;
     const key = `${trigger.id}.run`;
     saving = key;
     feedback = '';
     setError(key);
     try {
       const taskId = await runTriggerNow(trigger.id);
+      if (destroyed) return;
       feedback = `${trigger.displayName} queued as ${taskId}`;
     } catch (error) {
-      setError(key, (error as Error).message);
+      if (!destroyed) setError(key, (error as Error).message);
     } finally {
-      saving = '';
+      if (!destroyed) saving = '';
     }
   }
 
@@ -108,16 +119,23 @@
       <h2 class="text-2xl font-semibold text-gray-900 dark:text-gray-100">Trigger Manager Settings</h2>
       <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">One canonical configuration for finite scheduled work. Changes are validated, persisted atomically, and applied live.</p>
     </div>
-    <div class="flex gap-2">
-      <button class="rounded border px-3 py-2 text-sm dark:border-gray-700" on:click={() => rightSidebarOpen.set(true)}>Open Queue</button>
-      <button class="rounded border border-violet-500 px-3 py-2 text-sm text-violet-700 dark:text-violet-300" on:click={openTriggerManagerDashboard}>Runtime dashboard</button>
-    </div>
+    {#if $isOwner}
+      <div class="flex gap-2">
+        <button class="rounded border px-3 py-2 text-sm dark:border-gray-700" on:click={() => rightSidebarOpen.set(true)}>Open Queue</button>
+        <button class="rounded border border-violet-500 px-3 py-2 text-sm text-violet-700 dark:text-violet-300" on:click={openTriggerManagerDashboard}>Runtime dashboard</button>
+      </div>
+    {/if}
   </header>
 
-  {#if feedback}<div class="mb-4 rounded border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-700 dark:text-emerald-300">{feedback}</div>{/if}
-  {#if $triggerManagerError}<div class="mb-4 rounded border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">{$triggerManagerError}</div>{/if}
+  {#if !$isOwner}
+    <div class="rounded border border-gray-200 p-6 text-sm text-gray-500 dark:border-gray-800 dark:text-gray-400">
+      Owner access is required to manage Trigger Manager settings.
+    </div>
+  {:else}
+    {#if feedback}<div class="mb-4 rounded border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-700 dark:text-emerald-300">{feedback}</div>{/if}
+    {#if $triggerManagerError}<div class="mb-4 rounded border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">{$triggerManagerError}</div>{/if}
 
-  {#if !$triggerManagerSnapshot && !$triggerManagerError}
+    {#if !$triggerManagerSnapshot && !$triggerManagerError}
     <div class="py-12 text-center text-gray-500">{$triggerManagerConnection === 'live' ? 'Trigger Manager configuration unavailable.' : 'Loading authoritative Trigger Manager configuration…'}</div>
   {:else if $triggerManagerSnapshot}
     <section class="mb-5 rounded border border-gray-200 p-4 dark:border-gray-800">
@@ -204,5 +222,6 @@
         </section>
       {/each}
     </div>
+    {/if}
   {/if}
 </div>

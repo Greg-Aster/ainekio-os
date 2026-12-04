@@ -1,6 +1,7 @@
 import type { EnvironmentObservation, EnvironmentVisualFrame } from './types.js';
 
 const MAX_DIAGNOSTIC_EVENTS = 40;
+const MAX_DIAGNOSTIC_SESSIONS = 32;
 const MAX_IMAGE_BYTES = 256 * 1024;
 const MAX_AUDIO_BYTES = 512 * 1024;
 
@@ -112,12 +113,15 @@ export function recordEnvironmentBodyConnections(value: unknown): EnvironmentBri
       .map(item => item.sessionId!.trim()),
   );
   const nextByEndpoint = new Map(next.map(item => [item.endpoint, item]));
+  const replacedSessionIds = new Set<string>();
   const staleSessionIds = new Set<string>();
   for (const prior of previous) {
     const priorId = prior.sessionId?.trim();
     if (!priorId || activeSessionIds.has(priorId)) continue;
     const replacement = nextByEndpoint.get(prior.endpoint);
-    if (!replacement || replacement.sessionId?.trim() !== priorId || (!replacement.connected && !replacement.adapterConnected)) {
+    if (replacement && replacement.sessionId?.trim() && replacement.sessionId.trim() !== priorId) {
+      replacedSessionIds.add(priorId);
+    } else if (!replacement || (!replacement.connected && !replacement.adapterConnected)) {
       staleSessionIds.add(priorId);
     }
   }
@@ -128,6 +132,10 @@ export function recordEnvironmentBodyConnections(value: unknown): EnvironmentBri
     }
   }
   connections = next;
+  for (const sessionId of replacedSessionIds) {
+    media.delete(sessionId);
+    sessions.delete(sessionId);
+  }
   for (const sessionId of staleSessionIds) {
     clearDiagnosticMediaWithoutNotify(sessionId);
   }
@@ -173,6 +181,41 @@ interface DiagnosticMedia {
 const sessions = new Map<string, EnvironmentBridgeDiagnosticsSession>();
 const media = new Map<string, DiagnosticMedia>();
 const subscribers = new Set<() => void>();
+
+function touchDiagnosticSession(
+  sessionId: string,
+  next: EnvironmentBridgeDiagnosticsSession,
+): void {
+  sessions.delete(sessionId);
+  sessions.set(sessionId, next);
+  while (sessions.size > MAX_DIAGNOSTIC_SESSIONS) {
+    const oldestKey = sessions.keys().next().value;
+    if (oldestKey === undefined) break;
+    sessions.delete(oldestKey);
+    media.delete(oldestKey);
+  }
+}
+
+function setDiagnosticMedia(
+  sessionId: string,
+  nextMedia: DiagnosticMedia,
+): void {
+  media.delete(sessionId);
+  media.set(sessionId, nextMedia);
+  while (media.size > MAX_DIAGNOSTIC_SESSIONS) {
+    const oldestKey = media.keys().next().value;
+    if (oldestKey === undefined) break;
+    media.delete(oldestKey);
+    const current = sessions.get(oldestKey);
+    if (current && (current.latestImage?.available || current.latestAudio?.available)) {
+      sessions.set(oldestKey, {
+        ...current,
+        ...(current.latestImage ? { latestImage: { ...current.latestImage, available: false } } : {}),
+        ...(current.latestAudio ? { latestAudio: { ...current.latestAudio, available: false } } : {}),
+      });
+    }
+  }
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -326,7 +369,7 @@ export function recordEnvironmentBridgeTelemetry(
       : current.movementPlan,
     recentEvents: boundedEvents(current.recentEvents, update.events),
   };
-  sessions.set(sessionId, next);
+  touchDiagnosticSession(sessionId, next);
   notify();
   return getEnvironmentBridgeDiagnosticsSnapshot();
 }
@@ -350,11 +393,11 @@ export function recordEnvironmentBridgeDiagnosticObservation(
   const timestamp = visual.timestamp || observation.timestamp || nowIso();
   const current = sessions.get(observation.sessionId)
     ?? emptySession(observation.sessionId, timestamp);
-  media.set(observation.sessionId, {
+  setDiagnosticMedia(observation.sessionId, {
     ...media.get(observation.sessionId),
     image: decoded,
   });
-  sessions.set(observation.sessionId, {
+  touchDiagnosticSession(observation.sessionId, {
     ...current,
     updatedAt: timestamp,
     latestImage: {
@@ -403,8 +446,8 @@ export function storeEnvironmentBridgeDiagnosticAudio(
     truncated: metadata.truncated,
     available: true,
   };
-  media.set(sessionId, { ...media.get(sessionId), audio: Buffer.from(audio) });
-  sessions.set(sessionId, { ...current, updatedAt: timestamp, latestAudio });
+  setDiagnosticMedia(sessionId, { ...media.get(sessionId), audio: Buffer.from(audio) });
+  touchDiagnosticSession(sessionId, { ...current, updatedAt: timestamp, latestAudio });
   notify();
   return latestAudio;
 }

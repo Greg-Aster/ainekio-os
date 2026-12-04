@@ -1885,3 +1885,152 @@ test('chunked array storage decodes path projections and full arrays faithfully 
     store.close()
   }
 })
+
+test('AES-256 profileDataCodec.digest deduplicates blobs across checkpoints and idempotent replays write zero orphan blobs', async () => {
+  const { systemPaths, registerProfileStorageConfigGetter } = await import('../path-builder.js')
+  const { getProfileStorageConfig } = await import('../users.js')
+  const { initializeEncryption, lockProfile } = await import('../encryption.js')
+  const { profileDataCodec } = await import('../storage-client.js')
+
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-hmac-dedup-'))
+  const username = 'aes-hmac-owner'
+  const prevUsersDb = systemPaths.usersDb
+  const usersDb = path.join(directory, 'users.json')
+  systemPaths.usersDb = usersDb
+  fs.writeFileSync(usersDb, JSON.stringify({
+    version: 1,
+    users: [{
+      id: 'aes-hmac-id',
+      username,
+      role: 'owner',
+      metadata: { profileStorage: { path: directory, type: 'encrypted', encryption: { type: 'aes256' } } },
+    }],
+  }))
+  registerProfileStorageConfigGetter(getProfileStorageConfig)
+  initializeEncryption(directory, 'synthetic-hmac-password')
+
+  const filename = path.join(directory, 'execution.sqlite')
+  const codec = profileDataCodec(username)
+  const store = new ExecutionStore(filename, codec)
+  try {
+    const execution = store.create(username, definition)
+    const lease = store.claim(execution.executionId, definition)
+    const saver = new ExecutionCheckpointer(store, lease)
+    const sharedLargePayload = 'SECRET_EVIDENCE_' + 'A'.repeat(6000)
+
+    // Keyed HMAC digest must be deterministic for identical content even though AES-256-GCM uses random IVs
+    assert.equal(codec.digest(sharedLargePayload), codec.digest(sharedLargePayload))
+    assert.notEqual(codec.encode(sharedLargePayload), codec.encode(sharedLargePayload))
+
+    const cp1Id = randomUUID()
+    const cp1Config = await saver.put(
+      { configurable: { thread_id: execution.executionId } },
+      { v: 4, id: cp1Id, ts: new Date().toISOString(), channel_values: { evidence: sharedLargePayload, step: 1 }, channel_versions: {}, versions_seen: {} },
+      { source: 'loop', step: 1, parents: {} },
+    )
+    const blobsAfterCp1 = (store.db.prepare('SELECT COUNT(*) AS count FROM execution_blobs').get() as { count: number }).count
+    assert.ok(blobsAfterCp1 >= 1)
+
+    // Second checkpoint with the SAME large string must reuse the existing HMAC-addressed blob
+    const cp2Id = randomUUID()
+    const cp2Ts = new Date().toISOString()
+    const cp2Config = await saver.put(
+      cp1Config,
+      { v: 4, id: cp2Id, ts: cp2Ts, channel_values: { evidence: sharedLargePayload, step: 2 }, channel_versions: {}, versions_seen: {} },
+      { source: 'loop', step: 2, parents: {} },
+    )
+    const blobsAfterCp2 = (store.db.prepare('SELECT COUNT(*) AS count FROM execution_blobs').get() as { count: number }).count
+    assert.equal(blobsAfterCp2, blobsAfterCp1, 'AES-256 random IVs must not defeat blob deduplication across checkpoints')
+
+    // Idempotent replay of cp2 must write zero orphan blobs even with a randomized non-digest codec,
+    // and conflicting reuse of cp2Id with different large state must throw ExecutionConflictError without writing orphan blobs.
+    await saver.put(
+      cp1Config,
+      { v: 4, id: cp2Id, ts: cp2Ts, channel_values: { evidence: sharedLargePayload, step: 2 }, channel_versions: {}, versions_seen: {} },
+      { source: 'loop', step: 2, parents: {} },
+    )
+    assert.equal((store.db.prepare('SELECT COUNT(*) AS count FROM execution_blobs').get() as { count: number }).count, blobsAfterCp1)
+
+    const conflictingLarge = 'DIFFERENT_EVIDENCE_' + 'B'.repeat(6000)
+    await assert.rejects(
+      saver.put(
+        cp1Config,
+        { v: 4, id: cp2Id, ts: cp2Ts, channel_values: { evidence: conflictingLarge, step: 2 }, channel_versions: {}, versions_seen: {} },
+        { source: 'loop', step: 2, parents: {} },
+      ),
+      /Checkpoint ID reused with different state/,
+    )
+    assert.equal(
+      (store.db.prepare('SELECT COUNT(*) AS count FROM execution_blobs').get() as { count: number }).count,
+      blobsAfterCp1,
+      'Rejected conflicting checkpoint must not commit orphan blobs',
+    )
+
+    // Verify putWrites idempotent replay writes zero orphan blobs
+    await saver.putWrites(cp2Config, [['large_output', sharedLargePayload]], 'task-1')
+    const blobsAfterWrite = (store.db.prepare('SELECT COUNT(*) AS count FROM execution_blobs').get() as { count: number }).count
+    await saver.putWrites(cp2Config, [['large_output', sharedLargePayload]], 'task-1')
+    assert.equal((store.db.prepare('SELECT COUNT(*) AS count FROM execution_blobs').get() as { count: number }).count, blobsAfterWrite)
+
+    // Verify raw execution_blobs rows do not contain plaintext
+    const rawBlobs = store.db.prepare('SELECT value FROM execution_blobs').all() as Array<{ value: string }>
+    for (const row of rawBlobs) {
+      assert.doesNotMatch(row.value, /SECRET_EVIDENCE_/)
+    }
+
+    // Verify checkpoint roundtrip decrypts cleanly
+    const tuple = await saver.getTuple(cp2Config)
+    assert.equal(tuple?.checkpoint.channel_values.evidence, sharedLargePayload)
+  } finally {
+    store.close()
+    lockProfile(directory)
+    systemPaths.usersDb = prevUsersDb
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('ExecutionStore rejects future schema versions cleanly and requestRecovery avoids duplicate or stale recovery wakes', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-store-schema-'))
+  const filename = path.join(directory, 'execution.sqlite')
+  try {
+    const futureDb = new Database(filename)
+    futureDb.pragma('user_version = 999')
+    futureDb.close()
+    assert.throws(() => new ExecutionStore(filename), /Unsupported execution store schema version 999/)
+
+    // Fresh store: requestRecovery skips while a live writer holds lease or an active graph_resume exists,
+    // and obsolete recovery:<oldVersion> settles when checkpointVersion advances.
+    const store = new ExecutionStore(':memory:')
+    try {
+      const exec = store.create('owner', definition)
+      const lease = store.claim(exec.executionId, definition)
+      store.requestRecovery(exec.executionId)
+      assert.equal(
+        store.dispatches(exec.executionId).filter(d => d.kind === 'graph_resume').length,
+        0,
+        'requestRecovery must skip while a live writer holds the lease',
+      )
+      store.release(lease)
+      store.requestRecovery(exec.executionId)
+      store.requestRecovery(exec.executionId, 'second-attempt')
+      const recoveries = store.dispatches(exec.executionId).filter(d => d.kind === 'graph_resume')
+      assert.equal(recoveries.length, 1, 'requestRecovery must not insert duplicate recovery rows while one is active')
+      assert.equal(recoveries[0]!.checkpointId, 'recovery:0')
+
+      // Advance checkpointVersion via a new checkpoint -> unstarted recovery:0 settles to completed.
+      const lease2 = store.claim(exec.executionId, definition)
+      const saver = new ExecutionCheckpointer(store, lease2)
+      await saver.put(
+        { configurable: { thread_id: exec.executionId } },
+        { v: 4, id: randomUUID(), ts: new Date().toISOString(), channel_values: {}, channel_versions: {}, versions_seen: {} },
+        { source: 'loop', step: 0, parents: {} },
+      )
+      assert.equal(store.dispatch(recoveries[0]!.effectId).status, 'completed')
+      store.release(lease2)
+    } finally {
+      store.close()
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})

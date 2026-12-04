@@ -179,7 +179,7 @@ assert.match(
 );
 assert.match(
   unifiedQueueHandler,
-  /body\.type === 'user_message'[\s\S]*?beginTTSUserTurn[\s\S]*?ttsGeneration/,
+  /(?:body\.type|workType) === 'user_message'[\s\S]*?beginTTSUserTurn[\s\S]*?ttsGeneration/,
   'the work coordinator must capture a speech generation when it accepts user input',
 );
 assert.match(

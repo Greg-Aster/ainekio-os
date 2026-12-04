@@ -1,58 +1,9 @@
-import { bodyEventContextSchema, bodyEventDecisionSchema, environmentEventRequestSchema } from './body-event.schemas.js'
-import { defineNode, NodeInputValidationError } from '../types.js'
-import { readRobotStatusLive } from '../../robot-status-live.js'
-import { loadRobotStatus, projectRobotStatusContext } from '../../robot-status.js'
-import { loadBufferForUser } from '../../conversation-buffer.js'
+import { environmentEventRequestSchema } from './body-event.schemas.js'
+import { defineNode } from '../types.js'
 import { ConversationBufferNode, prepareConversationEntries } from '../output/conversation-buffer.node.js'
 import { MemoryCaptureNode } from '../output/memory-capture.node.js'
 import { parseRobotObserverCycle } from '../../robot-operator.js'
 import { resolveEnvironmentSessionId } from '../../environment-interface/store.js'
-
-export const bodyEventContextNode = defineNode({
-  ...bodyEventContextSchema,
-  async execute(_inputs, context, properties) {
-    const observation = context.environmentObservation
-    const event = observation?.state?.bodyEvent
-    if (!event) throw new Error('Body Event Context requires an attributed body event')
-    const robotStatus = { saved: projectRobotStatusContext(loadRobotStatus(context.username)),
-      live: await readRobotStatusLive(context.username, observation.sessionId) }
-    // Bounded dialogue slice (<= 6 turns) prevents unbounded conversation buffer dumps.
-    const recentConversation = loadBufferForUser(context.username, 'conversation').messages.slice(-6)
-    return { event, messages: [
-      { role: 'system', content: properties?.systemPrompt || '' },
-      { role: 'user', content: JSON.stringify({ event, sourceObservationAt: observation.timestamp,
-        sessionId: observation.sessionId, robotStatus,
-        executionId: context.graphExecution?.executionId ?? null,
-        currentTask: context.graphExecution?.task() ?? null,
-        activeExecutions: context.graphExecution?.activeExecutions() ?? null,
-        recentConversation }) },
-    ] }
-  },
-})
-
-export const bodyEventDecisionNode = defineNode({
-  ...bodyEventDecisionSchema,
-  async execute(inputs, context) {
-    let decision
-    try { decision = JSON.parse(inputs.response) }
-    catch { throw new NodeInputValidationError('response', 'Event decision must be JSON') }
-    if (!decision || !['delegate', 'none'].includes(decision.decision)
-      || (typeof decision.instruction !== 'string' && !(decision.decision === 'none' && decision.instruction === null))
-      || typeof decision.reason !== 'string'
-      || (decision.decision === 'delegate' && !decision.instruction.trim())) {
-      throw new NodeInputValidationError('response', 'Event decision requires decision, instruction and reason')
-    }
-    const delegate = decision.decision === 'delegate'
-    return { delegate, decision, invocation: delegate ? { graph: 'environment', context: {
-      userMessage: '', userMessageEntry: undefined,
-      robotOperatorContext: undefined,
-      environmentObservation: { ...context.environmentObservation, text: [] },
-      environmentObservationCurrent: true,
-      bodyEventDecision: { ...decision, event: context.environmentObservation?.state?.bodyEvent,
-        sourceObservationAt: context.environmentObservation?.timestamp },
-    } } : null }
-  },
-})
 
 export const environmentEventRequestNode = defineNode({
   ...environmentEventRequestSchema,
@@ -85,10 +36,18 @@ export const environmentEventRequestNode = defineNode({
       responseMetadata: {},
     }
 
+    const plannerDecision = inputs.plannerDecision ?? robotOpCtx?.plannerDecision ?? null
+    const robotObserver = inputs.robotObserver ?? parseRobotObserverCycle(robotOpCtx?.robotObserver)
+
     // 1. Human input retains authority and never inherits previous autonomous/event fields.
     const explicitMessage = typeof inputs.message === 'string' && inputs.message.trim()
       ? inputs.message
-      : (typeof context.userMessage === 'string' && context.userMessage.trim() && !inputs.plannerDecision && context.origin !== 'autonomy')
+      : (typeof context.userMessage === 'string'
+        && context.userMessage.trim()
+        && !plannerDecision
+        && context.autonomy !== true
+        && context.origin !== 'autonomy'
+        && robotObserver?.triggerSource !== 'autonomy')
         ? context.userMessage
         : ''
     if (explicitMessage) {
@@ -117,8 +76,6 @@ export const environmentEventRequestNode = defineNode({
     }
 
     // 2. Autonomy turn (direct from Option B thin robot-autonomy-controller or plannerDecision handoff)
-    const plannerDecision = inputs.plannerDecision ?? robotOpCtx?.plannerDecision ?? null
-    const robotObserver = inputs.robotObserver ?? parseRobotObserverCycle(robotOpCtx?.robotObserver)
     const isAutonomy = Boolean(
       plannerDecision
       || context.origin === 'autonomy'
@@ -126,9 +83,13 @@ export const environmentEventRequestNode = defineNode({
       || robotObserver?.triggerSource === 'autonomy',
     )
     if (isAutonomy) {
-      const autonomyTasks = Array.isArray(context.autonomyTasks) ? context.autonomyTasks : []
-      const activeDesires = Array.isArray(context.activeDesires) ? context.activeDesires : []
-      const activationState = context.activationState ?? null
+      const autonomyTasks = Array.isArray(context.autonomyTasks)
+        ? context.autonomyTasks
+        : (Array.isArray(robotOpCtx?.autonomyTasks) ? robotOpCtx.autonomyTasks : [])
+      const activeDesires = Array.isArray(context.activeDesires)
+        ? context.activeDesires
+        : (Array.isArray(robotOpCtx?.activeDesires) ? robotOpCtx.activeDesires : [])
+      const activationState = context.activationState ?? robotOpCtx?.activationState ?? null
       const defaultAutonomyMessage = 'Autonomous tick: inspect current environment, spatial curiosity sectors, active desires, and available tasks, then select and carry out meaningful activity.'
       const message = typeof (plannerDecision as any)?.instruction === 'string' && (plannerDecision as any).instruction.trim()
         ? (plannerDecision as any).instruction.trim()

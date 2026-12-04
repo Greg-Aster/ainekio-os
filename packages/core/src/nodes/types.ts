@@ -296,6 +296,50 @@ export interface NodeDefinition {
   tags?: string[];
 }
 
+const FORBIDDEN_PROPERTY_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const RGB_COLOR_RE = /^rgba?\([ ]*(?:\d{1,3}(?:\.\d+)?%?|\.\d+%?)[ ]*(?:,[ ]*(?:\d{1,3}(?:\.\d+)?%?|\.\d+%?)[ ]*,[ ]*(?:\d{1,3}(?:\.\d+)?%?|\.\d+%?)(?:[ ]*,[ ]*(?:0|1|0?\.\d+|\d{1,3}(?:\.\d+)?%))?|[ ]+(?:\d{1,3}(?:\.\d+)?%?|\.\d+%?)[ ]+(?:\d{1,3}(?:\.\d+)?%?|\.\d+%?)(?:[ ]*\/[ ]*(?:0|1|0?\.\d+|\d{1,3}(?:\.\d+)?%))?)[ ]*\)$/i;
+const HSL_COLOR_RE = /^hsla?\([ ]*\d{1,3}(?:\.\d+)?(?:deg|rad|grad|turn)?[ ]*(?:,[ ]*\d{1,3}(?:\.\d+)?%[ ]*,[ ]*\d{1,3}(?:\.\d+)?%(?:[ ]*,[ ]*(?:0|1|0?\.\d+|\d{1,3}(?:\.\d+)?%))?|[ ]+\d{1,3}(?:\.\d+)?%[ ]+\d{1,3}(?:\.\d+)?%(?:[ ]*\/[ ]*(?:0|1|0?\.\d+|\d{1,3}(?:\.\d+)?%))?)[ ]*\)$/i;
+const NAMED_COLOR_RE = /^[a-z]{3,20}$/i;
+
+export function isForbiddenPropertyKey(key: string): boolean {
+  return FORBIDDEN_PROPERTY_KEYS.has(key);
+}
+
+export function isSafeCssColor(value: string): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return HEX_COLOR_RE.test(trimmed)
+    || RGB_COLOR_RE.test(trimmed)
+    || HSL_COLOR_RE.test(trimmed)
+    || NAMED_COLOR_RE.test(trimmed);
+}
+
+function setOwnProperty(target: Record<string, any>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function hasForbiddenPrototypeKey(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (!value || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some(item => hasForbiddenPrototypeKey(item, seen));
+  }
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (FORBIDDEN_PROPERTY_KEYS.has(key)) return true;
+    if (hasForbiddenPrototypeKey((value as Record<string, unknown>)[key], seen)) return true;
+  }
+  return false;
+}
+
 function clonePropertyValue<T>(value: T): T {
   if (Array.isArray(value)) {
     return value.map(item => clonePropertyValue(item)) as T;
@@ -304,7 +348,8 @@ function clonePropertyValue<T>(value: T): T {
   if (value && typeof value === 'object') {
     const cloned: Record<string, unknown> = {};
     for (const [key, nestedValue] of Object.entries(value as Record<string, unknown>)) {
-      cloned[key] = clonePropertyValue(nestedValue);
+      if (FORBIDDEN_PROPERTY_KEYS.has(key)) continue;
+      setOwnProperty(cloned, key, clonePropertyValue(nestedValue));
     }
     return cloned as T;
   }
@@ -320,17 +365,20 @@ export function materializeProperties(
   const properties: Record<string, any> = {};
 
   for (const [key, value] of Object.entries(defaults || {})) {
-    properties[key] = clonePropertyValue(value);
+    if (FORBIDDEN_PROPERTY_KEYS.has(key)) continue;
+    setOwnProperty(properties, key, clonePropertyValue(value));
   }
 
   for (const [key, schema] of Object.entries(propertySchemas || {})) {
-    if (!(key in properties) && 'default' in schema) {
-      properties[key] = clonePropertyValue(schema.default);
+    if (FORBIDDEN_PROPERTY_KEYS.has(key)) continue;
+    if (!Object.hasOwn(properties, key) && Object.hasOwn(schema, 'default')) {
+      setOwnProperty(properties, key, clonePropertyValue(schema.default));
     }
   }
 
   for (const [key, value] of Object.entries(overrides || {})) {
-    properties[key] = clonePropertyValue(value);
+    if (FORBIDDEN_PROPERTY_KEYS.has(key)) continue;
+    setOwnProperty(properties, key, clonePropertyValue(value));
   }
 
   return properties;
@@ -379,7 +427,7 @@ export function getNodeFunctionalCategory(node: { id: string; category: NodeCate
   const functionalCategories: Record<string, NodeCategory> = {
     environment_bridge_input: 'input', environment_image_input: 'input', environment_event_request: 'input',
     robot_status: 'input', environment_conversation_result: 'input',
-    persona_loader: 'input', body_event_context: 'context', environment_context_builder: 'context',
+    persona_loader: 'input', environment_context_builder: 'context',
     environment_send_action: 'output', environment_send_text: 'output', environment_conversation_delivery: 'output',
     environment_conversation: 'model', workflow_call: 'control_flow',
   };
@@ -545,6 +593,9 @@ export function validatePropertyValue(value: unknown, schema: PropertySchema): s
   if (stringTypes.includes(schema.type) && typeof value !== 'string') {
     return 'Expected text.';
   }
+  if (schema.type === 'color' && (typeof value !== 'string' || !isSafeCssColor(value))) {
+    return 'Expected a valid CSS color value.';
+  }
   if ((schema.type === 'number' || schema.type === 'slider') && (
     typeof value !== 'number' || !Number.isFinite(value)
   )) {
@@ -563,6 +614,9 @@ export function validatePropertyValue(value: unknown, schema: PropertySchema): s
   }
   if (schema.type === 'json' && (typeof value !== 'object' || value === null)) {
     return 'Expected a JSON object or array.';
+  }
+  if (typeof value === 'object' && value !== null && hasForbiddenPrototypeKey(value)) {
+    return 'Property value contains a forbidden prototype key.';
   }
 
   if (typeof value === 'number') {

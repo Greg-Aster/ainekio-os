@@ -3,7 +3,7 @@ import test from 'node:test'
 import {
   buildEmbodiedNativeTools,
   buildToolLoopInitialUserMessage,
-} from '../../../packages/core/src/environment-interface/tool-loop.js'
+} from '@metahuman/core/environment-interface'
 import { generateToolLoopDataset } from './generate-tool-loop-trajectories.js'
 import {
   EMBODIED_NATIVE_TOOLS,
@@ -69,8 +69,8 @@ true
 
 test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessage schema, covers simultaneous & ordered speech+motion with enableThinking=false, and has zero dev/eval or live-prompt leakage', () => {
   const { development, evaluation } = generateToolLoopDataset()
-  assert.equal(development.length, 1360)
-  assert.equal(evaluation.length, 186)
+  assert.equal(development.length, 1710)
+  assert.equal(evaluation.length, 242)
 
   const seenToolsDev = new Set<string>()
   const seenToolsEval = new Set<string>()
@@ -91,6 +91,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
     'recent_dialogue',
     'recent_inner_dialogue',
     'recalled_memories',
+    'companion',
     'timestamp',
   ])
   const canonicalKeyOrder = [...allowedEnvelopeKeys]
@@ -108,6 +109,10 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
     "execute this motion now: lift your front-right paw off the floor. as you do it, say aloud, 'here comes my right paw.'",
     'lift your front-left paw, recite the first five digits of pi, and dance.',
     'without moving at all, tell me the first five digits of pi.',
+    'take one photo of what’s in front of you, describe what you see, and share the photo with me in chat.',
+    "take one photo of what's in front of you, describe what you see, and share the photo with me in chat.",
+    'please descibe what you see in the scene',
+    'please describe what you see in the scene',
   ])
 
   const checkSplit = (records: typeof development, isDev: boolean) => {
@@ -135,6 +140,13 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
       assert.equal(keys.at(-1), 'timestamp')
       assert.equal(typeof env.robot, 'object')
       assert.equal(env.robot.session_id, 'env_v2_sim')
+      if (env.origin === 'human') {
+        assert.notEqual(
+          String(env.speaker).trim().toLowerCase(),
+          'ainekio',
+          `${rec.id}: human turn must never attribute speaker as "Ainekio"`,
+        )
+      }
       const robotKeys = Object.keys(env.robot)
       const capIdx = robotKeys.indexOf('capabilities')
       const percIdx = robotKeys.indexOf('perception')
@@ -167,6 +179,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
 
       const nonThinkingScenarios = new Set([
         'one_shot_physical',
+        'visual_scene_description_direct',
         'embodied_simultaneous_speech_motion',
         'embodied_ordered_motion_speech',
         'simple_chat_no_tool',
@@ -315,6 +328,9 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   const autonomyPrompts = new Set([
     'full auto curiosity wakeup: choose a meaningful autonomous activity based on spatialcuriosity, desires, and enabled agents.',
     'full auto wakeup: all nearby sectors have been inspected recently; pick a meaningful mental or agent activity.',
+    'full auto curiosity wakeup: continue exploring open sectors while pursuing active search curiosity.',
+    'full auto cue-recall wakeup: live visual scene matched a dormant desire in foregroundmindstate; inspect or advance it appropriately.',
+    'full auto waking continuity tick: recent dream or daydream residue is present in foregroundmindstate on a calm morning; reflect or follow up meaningfully.',
   ])
   for (const req of evalRequests) {
     if (autonomyPrompts.has(req)) continue
@@ -378,11 +394,30 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
     assert.equal(photoCalls.length, 0, `${rec.id}: not-found search must capture zero full camera photos`)
   }
 
-  // Verify face-recognition greetings exist in both dev & eval with zero held-out name leakage
+  // Verify face-recognition greetings and V2 Proving Lab visual elements stay strictly unseen in dev
   const devJsonLower = JSON.stringify(development).toLowerCase()
   assert.equal(devJsonLower.includes('person_jordan'), false)
   assert.equal(devJsonLower.includes('person_clara'), false)
   assert.equal(devJsonLower.includes('yellow duck'), false)
+  assert.equal(devJsonLower.includes('proving lab'), false)
+  assert.equal(devJsonLower.includes('glowing blue'), false)
+
+  // Verify scene-description trajectories cover both enableThinking=true and enableThinking=false,
+  // bind exact evidence_frame_id, and never emit bare caption-only speak_final replies
+  const thinkingSceneRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'visual_scene_description')
+  const directSceneRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'visual_scene_description_direct')
+  assert.equal(thinkingSceneRecs.length, 126)
+  assert.equal(directSceneRecs.length, 82)
+  for (const rec of [...thinkingSceneRecs, ...directSceneRecs]) {
+    const lastAssistant = rec.messages.filter(m => m.role === 'assistant').at(-1)!
+    const termArgs = lastAssistant.tool_calls?.[0]?.function.arguments as Record<string, unknown>
+    assert.equal(lastAssistant.tool_calls?.[0]?.function.name, 'complete_or_park_objective')
+    assert.equal(termArgs.status, 'completed')
+    assert.equal(typeof termArgs.evidence_frame_id, 'string')
+    assert.ok(String(termArgs.evidence_frame_id).startsWith('ainekio-camera-'))
+    const sf = String(termArgs.speak_final ?? '').trim()
+    assert.ok(sf.split(/\s+/).length >= 12, `${rec.id}: speak_final must provide a substantive visual description`)
+  }
 
   // Verify live_user_steering appears strictly inside role: "tool" JSON (Guardrail D3), never mid-loop role: "user"
   const steeringRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'live_user_steering')
@@ -392,5 +427,68 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
     assert.equal(userMsgs.length, 1, 'Guardrail D3: live steering must stay inside role: tool, not a second role: user')
     const hasToolSteering = rec.messages.some(m => m.role === 'tool' && m.content.includes('"live_user_steering"'))
     assert.ok(hasToolSteering, `${rec.id}: missing live_user_steering inside role: tool`)
+  }
+
+  // Verify full_auto_exploration covers all 8 starting sectors, empty-desire and active-desire states,
+  // both empty-sector (detections: []) and object-present outcomes, capture_photo=true, and unvisited_turns parity:
+  assert.deepEqual(runtimeSample.robot.curiosity.unvisited_turns, [{ sector: 1, turn_deg: 45 }])
+  const autoExpRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'full_auto_exploration')
+  const startSectorsSeen = new Set<number>()
+  let emptySectorCount = 0
+  let objectSectorCount = 0
+  let emptyDesireCount = 0
+  for (const rec of autoExpRecs) {
+    const env = JSON.parse(rec.messages[1]!.content)
+    startSectorsSeen.add(env.robot.curiosity.sector)
+    assert.ok(Array.isArray(env.robot.curiosity.unvisited_turns) && env.robot.curiosity.unvisited_turns.length >= 1)
+    if (Array.isArray(env.autonomy?.active_desires) && env.autonomy.active_desires.length === 0) {
+      emptyDesireCount += 1
+    }
+    const senseCall = rec.messages
+      .filter(m => m.role === 'assistant')
+      .flatMap(m => m.tool_calls ?? [])
+      .find(tc => tc.function.name === 'sense_environment')
+    assert.equal(senseCall?.function.arguments.capture_photo, true, `${rec.id}: autonomous exploration must capture a real frame`)
+    const senseReply = JSON.parse(rec.messages[5]!.content)
+    if (Array.isArray(senseReply.detections) && senseReply.detections.length === 0) {
+      emptySectorCount += 1
+      assert.equal(senseCall?.function.arguments.mark_inspected_track_id, undefined)
+    } else {
+      objectSectorCount += 1
+    }
+    const finalCall = rec.messages.at(-1)
+    assert.equal(finalCall?.role, 'assistant')
+    assert.equal(finalCall?.tool_calls?.[0]?.function.name, 'complete_or_park_objective')
+    assert.equal(finalCall?.tool_calls?.[0]?.function.arguments.status, 'completed')
+    assert.ok(String(finalCall?.tool_calls?.[0]?.function.arguments.evidence_frame_id ?? '').startsWith('ainekio-camera-'))
+  }
+  assert.equal(startSectorsSeen.size, 8, 'full_auto_exploration must cover all 8 starting yaw sectors')
+  assert.ok(emptySectorCount >= 35 && objectSectorCount >= 35, 'full_auto_exploration must balance empty-sector and object-present outcomes')
+  assert.ok(emptyDesireCount >= 35, 'full_auto_exploration must cover empty active_desires=[]')
+
+  // Verify new companion trajectory families (subconscious_social_steering, cue_triggered_desire_pursuit, dream_waking_continuity)
+  const subSteerRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'subconscious_social_steering')
+  assert.equal(subSteerRecs.length, 70)
+  for (const rec of subSteerRecs) {
+    const hasSubObs = rec.messages.some(m => m.role === 'tool' && m.content.includes('"subconscious_observations"'))
+    assert.ok(hasSubObs, `${rec.id}: must include subconscious_observations inside role: tool`)
+    const env = JSON.parse(rec.messages[1]!.content)
+    assert.equal(env.companion?.persona_name, 'Ainekio')
+  }
+
+  const cueDesireRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'cue_triggered_desire_pursuit')
+  assert.equal(cueDesireRecs.length, 70)
+  for (const rec of cueDesireRecs) {
+    const env = JSON.parse(rec.messages[1]!.content)
+    assert.ok(Array.isArray(env.companion?.foreground_mind?.cueRecalledDesires))
+    assert.equal(env.companion.foreground_mind.cueRecalledDesires.length, 1)
+  }
+
+  const dreamContRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'dream_waking_continuity')
+  assert.equal(dreamContRecs.length, 58)
+  for (const rec of dreamContRecs) {
+    const env = JSON.parse(rec.messages[1]!.content)
+    const fg = env.companion?.foreground_mind
+    assert.ok(Boolean(fg?.recentOvernightDream || fg?.recentDaydream), `${rec.id}: must carry dream or daydream residue`)
   }
 })

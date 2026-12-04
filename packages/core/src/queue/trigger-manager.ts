@@ -7,14 +7,17 @@ import { readRecordedCognitiveMode } from '../cognitive-mode.js';
  */
 
 import { EventEmitter } from 'node:events';
+import { getAgentCatalogDefinition } from '../agent-catalog-definitions.js';
 import { audit } from '../audit.js';
+import { getCurrentlyActiveUser } from '../sessions.js';
 import {
-  readLastActiveUsername,
   readSystemActivityState,
   recordSystemActivity,
 } from '../system-activity.js';
+import { getUser, getUserByUsername } from '../users.js';
 import { agentHandlerId, agentTaskType, defaultAgentLifecycle } from './agent-work-catalog.js';
 import {
+  isWithinClockWindow,
   priorityForTriggeredWork,
   type AgentTriggerConfig,
   type TriggerConfigRead,
@@ -35,6 +38,7 @@ export type TriggerSuppressionReason =
   | 'global-pause'
   | 'quiet-hours'
   | 'sleep-active'
+  | 'no-active-user'
   | 'condition'
   | 'probability'
   | 'duplicate'
@@ -154,18 +158,36 @@ interface TriggerFireContext {
   idleReset?: boolean;
 }
 
-function createZonedClock(timezone: string): (date: Date) => { hour: number; minute: number } {
-  const formatter = new Intl.DateTimeFormat('en-US', {
+const MAX_EVENT_SUBJECTS = 500;
+
+interface ZonedWallClock {
+  dateKey: string;
+  hour: number;
+  minute: number;
+}
+
+function createZonedClock(timezone: string): (date: Date) => ZonedWallClock {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
     timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
   });
   return date => {
     const parts = formatter.formatToParts(date);
+    const year = parts.find(part => part.type === 'year')?.value ?? '0000';
+    const month = parts.find(part => part.type === 'month')?.value ?? '01';
+    const day = parts.find(part => part.type === 'day')?.value ?? '01';
+    const rawHour = Number(parts.find(part => part.type === 'hour')?.value ?? 0);
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const minute = Number(parts.find(part => part.type === 'minute')?.value ?? 0);
     return {
-      hour: Number(parts.find(part => part.type === 'hour')?.value ?? 0),
-      minute: Number(parts.find(part => part.type === 'minute')?.value ?? 0),
+      dateKey: `${year}-${month}-${day}`,
+      hour,
+      minute,
     };
   };
 }
@@ -173,14 +195,33 @@ function createZonedClock(timezone: string): (date: Date) => { hour: number; min
 function nextTimeOfDay(schedule: string, timezone: string, now = Date.now()): Date | undefined {
   const [targetHour, targetMinute] = schedule.split(':').map(Number);
   if (!Number.isInteger(targetHour) || !Number.isInteger(targetMinute)) return undefined;
+  const targetMinutes = targetHour * 60 + targetMinute;
   const firstMinute = Math.floor(now / 60_000) * 60_000 + 60_000;
   const clockAt = createZonedClock(timezone);
+  let prevClock = clockAt(new Date(firstMinute - 60_000));
   for (let offset = 0; offset < 72 * 60; offset += 1) {
     const candidate = new Date(firstMinute + offset * 60_000);
     const clock = clockAt(candidate);
     if (clock.hour === targetHour && clock.minute === targetMinute) return candidate;
+    // Handle spring-forward DST gaps where wall-clock time jumps strictly across targetMinutes
+    // on the same local date (e.g. 01:59 -> 03:00 skipping 02:00 / 02:30): fire at first valid post-gap minute.
+    const prevMinutes = prevClock.hour * 60 + prevClock.minute;
+    const currMinutes = clock.hour * 60 + clock.minute;
+    if (
+      clock.dateKey === prevClock.dateKey
+      && prevMinutes < targetMinutes
+      && currMinutes > targetMinutes
+      && currMinutes - prevMinutes > 1
+    ) {
+      return candidate;
+    }
+    prevClock = clock;
   }
   return undefined;
+}
+
+export interface TriggerManagerOptions {
+  getActiveUser?: () => { username: string; role: string } | null;
 }
 
 export class TriggerManager extends EventEmitter {
@@ -200,13 +241,16 @@ export class TriggerManager extends EventEmitter {
   private configError?: string;
   private eventSequence = 0;
   private inspectHandler: HandlerInspector = () => ({ registered: true, sourceResolvable: true });
+  private readonly getActiveUser: () => { username: string; role: string } | null;
   private readonly queueListener: (event: QueueEvent) => void;
 
   constructor(
     private readonly queueManager: UnifiedQueueManager,
     config?: TriggerManagerConfig,
+    options: TriggerManagerOptions = {},
   ) {
     super();
+    this.getActiveUser = options.getActiveUser ?? getCurrentlyActiveUser;
     this.config = config ?? {
       version: '1.0.0',
       revision: 0,
@@ -568,6 +612,51 @@ export class TriggerManager extends EventEmitter {
     }
   }
 
+  private resolveTriggerUsername(agentId: string, fireContext: TriggerFireContext): string | null {
+    const explicit = typeof fireContext.username === 'string' ? fireContext.username.trim() : '';
+    if (explicit && explicit !== 'guest') return explicit;
+
+    const definition = getAgentCatalogDefinition(agentId);
+    if (definition?.executionContext === 'system') return 'system';
+
+    let activeUser: { username: string; role: string } | null = null;
+    try {
+      activeUser = this.getActiveUser();
+    } catch {
+      activeUser = null;
+    }
+    if (activeUser && activeUser.role !== 'guest' && activeUser.username?.trim()) {
+      return activeUser.username.trim();
+    }
+    return null;
+  }
+
+  private boundEventSubjectMaps(state: TriggerState, subject: string): void {
+    // Refresh insertion order for LRU eviction.
+    if (state.eventCounts.has(subject)) {
+      const existingCount = state.eventCounts.get(subject)!;
+      state.eventCounts.delete(subject);
+      state.eventCounts.set(subject, existingCount);
+    }
+    if (state.eventSubjects.has(subject)) {
+      const existingSubject = state.eventSubjects.get(subject)!;
+      state.eventSubjects.delete(subject);
+      state.eventSubjects.set(subject, existingSubject);
+    }
+    while (state.eventSubjects.size > MAX_EVENT_SUBJECTS) {
+      const oldest = state.eventSubjects.keys().next().value;
+      if (oldest === undefined) break;
+      state.eventSubjects.delete(oldest);
+      state.eventCounts.delete(oldest);
+    }
+    while (state.eventCounts.size > MAX_EVENT_SUBJECTS) {
+      const oldest = state.eventCounts.keys().next().value;
+      if (oldest === undefined) break;
+      state.eventCounts.delete(oldest);
+      state.eventSubjects.delete(oldest);
+    }
+  }
+
   private fireTrigger(
     agentId: string,
     triggerType: TriggerType,
@@ -616,16 +705,20 @@ export class TriggerManager extends EventEmitter {
       if (state.jitterTimerId) clearTimeout(state.jitterTimerId);
       state.lastOutcome = 'waiting-jitter';
       state.jitterDueKey = dueKey;
+      const jitterContext: TriggerFireContext = { ...fireContext, admissionKey: dueKey };
       state.jitterTimerId = setTimeout(() => {
         state.jitterTimerId = undefined;
         state.jitterDueKey = undefined;
-        this.fireTrigger(agentId, triggerType, true, args, fireContext);
+        this.fireTrigger(agentId, triggerType, true, args, jitterContext);
       }, Math.floor(Math.random() * state.config.jitterMs!));
       state.jitterTimerId.unref?.();
       this.emitState('jitter');
       return null;
     }
-    const username = fireContext.username || this.lastActiveUsername || readLastActiveUsername() || 'system';
+    const username = this.resolveTriggerUsername(agentId, fireContext);
+    if (!username) {
+      return this.suppress(agentId, state, 'no-active-user', dueKey);
+    }
     return this.enqueueAgent(agentId, state, triggerType, username, now, args, fireContext);
   }
 
@@ -642,9 +735,17 @@ export class TriggerManager extends EventEmitter {
       const configuredPattern = state.config.eventPattern;
       const prefix = configuredPattern.endsWith('.*') ? configuredPattern.slice(0, -2) : configuredPattern;
       if (eventName === prefix || eventName.startsWith(`${prefix}.`)) {
-        const username = typeof data?.username === 'string'
-          ? data.username
-          : typeof data?.userId === 'string' ? data.userId : undefined;
+        let username: string | undefined;
+        if (typeof data?.username === 'string' && data.username.trim()) {
+          username = data.username.trim();
+        } else if (typeof data?.userId === 'string' && data.userId.trim()) {
+          try {
+            const resolved = getUser(data.userId.trim());
+            if (resolved?.username) username = resolved.username;
+          } catch {
+            // Unresolvable userId must not leak a raw UUID as username.
+          }
+        }
         const subject = username || 'system';
         const threshold = state.config.eventCountThreshold ?? 1;
         const countField = state.config.eventCountField || 'count';
@@ -661,6 +762,7 @@ export class TriggerManager extends EventEmitter {
         state.eventCounts.set(subject, count);
         const lastEventAt = new Date();
         state.eventSubjects.set(subject, { username, lastEventAt });
+        this.boundEventSubjectMaps(state, subject);
         this.updateEventNextRun(state);
         if (count % threshold !== 0) continue;
         const admissionKey = threshold > 1
@@ -736,37 +838,55 @@ export class TriggerManager extends EventEmitter {
   }
 
   recordActivity(username?: string): void {
+    const trimmed = typeof username === 'string' ? username.trim() : '';
+    if (trimmed === 'guest') return;
+    if (trimmed) {
+      try {
+        const knownUser = getUserByUsername(trimmed);
+        if (knownUser && knownUser.role !== 'owner') return;
+      } catch {
+        // Users DB may not exist in isolated unit tests.
+      }
+      try {
+        const activeUser = this.getActiveUser();
+        if (activeUser && activeUser.username === trimmed && activeUser.role !== 'owner') return;
+      } catch {}
+    } else {
+      try {
+        const activeUser = this.getActiveUser();
+        if (activeUser && activeUser.role !== 'owner') return;
+      } catch {}
+    }
+
     this.lastActivity = new Date();
-    this.lastActiveUsername = username || null;
-    recordSystemActivity(this.lastActivity.getTime(), username);
+    this.lastActiveUsername = trimmed || null;
+    recordSystemActivity(this.lastActivity.getTime(), trimmed || undefined);
     for (const state of this.triggers.values()) {
       if (state.config.type === 'activity' && state.config.inactivityThreshold) {
         state.nextRun = new Date(this.lastActivity.getTime() + state.config.inactivityThreshold * 1_000);
       }
     }
-    this.emit('activity', { timestamp: this.lastActivity, username });
+    this.emit('activity', { timestamp: this.lastActivity, username: trimmed || undefined });
     this.emitState('activity');
   }
 
   private syncLastActivityFromDisk(): void {
     const state = readSystemActivityState();
     if (!state) return;
-    if (Number.isFinite(state.timestamp) && state.timestamp > this.lastActivity.getTime()) {
-      this.lastActivity = new Date(state.timestamp);
+    if (Number.isFinite(state.timestamp) && state.timestamp >= this.lastActivity.getTime()) {
+      if (state.timestamp > this.lastActivity.getTime()) {
+        this.lastActivity = new Date(state.timestamp);
+      }
+      if (state.username && state.username !== 'guest') {
+        this.lastActiveUsername = state.username;
+      }
     }
-    if (state.username) this.lastActiveUsername = state.username;
   }
 
   private isQuietHours(): boolean {
     const quiet = this.config.globalSettings.quietHours;
     if (!quiet?.enabled) return false;
-    const currentClock = createZonedClock(this.config.globalSettings.timezone)(new Date());
-    const current = currentClock.hour * 60 + currentClock.minute;
-    const [startHour, startMinute] = quiet.start.split(':').map(Number);
-    const [endHour, endMinute] = quiet.end.split(':').map(Number);
-    const start = startHour * 60 + startMinute;
-    const end = endHour * 60 + endMinute;
-    return start > end ? current >= start || current < end : current >= start && current < end;
+    return isWithinClockWindow(quiet, this.config.globalSettings.timezone);
   }
 
   private checkConditions(config: AgentTriggerConfig): boolean {

@@ -10,16 +10,33 @@
   $: mode = $triggerManagerSnapshot ? autonomyModeDefinition($triggerManagerSnapshot.autonomyMode) : null;
   onMount(useTriggerManager);
 
-  function absolute(timestamp: string, timezone: string): string {
-    return new Intl.DateTimeFormat(undefined, {
-      timeZone: timezone,
-      dateStyle: 'medium',
-      timeStyle: 'short',
-    }).format(new Date(timestamp));
+  function absolute(timestamp: string, timezone?: string): string {
+    const parsed = Date.parse(timestamp);
+    if (!Number.isFinite(parsed)) return '—';
+    const date = new Date(parsed);
+    if (timezone) {
+      try {
+        return new Intl.DateTimeFormat(undefined, {
+          timeZone: timezone,
+          dateStyle: 'medium',
+          timeStyle: 'short',
+        }).format(date);
+      } catch {
+        // Invalid IANA timezone string: fall back cleanly without crashing render.
+      }
+    }
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      }).format(date);
+    } catch {
+      return date.toISOString();
+    }
   }
 </script>
 
-<button class="card w-full p-5 text-left" on:click={openTriggerManagerDashboard}>
+<button class="card w-full p-5 text-left" disabled={!$isOwner} on:click={() => { if ($isOwner) openTriggerManagerDashboard(); }}>
   <div class="flex items-start justify-between gap-3">
     <div>
       <h3 class="text-lg font-semibold text-gray-900 dark:text-gray-100">⏱️ Trigger Manager</h3>

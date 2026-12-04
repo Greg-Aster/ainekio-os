@@ -189,3 +189,57 @@ test('authoring accepts runtime-owned unbounded loops and rejects out-of-range l
       .some(issue => issue.message.includes('Maximum loop iterations')), true)
   }
 })
+
+test('branch evaluation and property validation use own-property lookups and ignore prototype keys', async () => {
+  const authoringModule = await import('./graph-authoring') as Record<string, unknown>
+  for (const internalHelper of ['slotFor', 'matchesCondition', 'describeCondition', 'edgeLabel']) {
+    assert.equal(Object.hasOwn(authoringModule, internalHelper), false, `${internalHelper} must remain module-internal`)
+  }
+
+  const graph = {
+    version: '1.0',
+    name: 'proto safety',
+    description: '',
+    scheduler: DEFAULT_GRAPH_SCHEDULER,
+    nodes: [node('toString', '', 'output'), node('target', 'input', '')],
+    edges: [
+      {
+        id: 'e-proto-source',
+        source: 'toString',
+        target: 'target',
+        sourceHandle: 'output',
+        targetHandle: 'input',
+        data: { when: { output: 'constructor', truthy: true } },
+      } as Edge,
+      {
+        id: 'e-proto-path',
+        source: 'target',
+        target: 'toString',
+        sourceHandle: 'output',
+        targetHandle: 'input',
+        data: { when: { output: '__proto__.toString', truthy: true } },
+      } as Edge,
+    ],
+  }
+
+  const results = branchResults(graph, { target: { safe: true } })
+  assert.equal(results[0].selected, null, 'inherited Object.prototype.toString must not match edge.source')
+  assert.equal(results[1].selected, null, '__proto__ traversal must not match inherited properties')
+
+  const styled = node('styled', '', '')
+  ;(styled.data.schema as any).propertySchemas = {
+    toString: { type: 'string', default: 'safe-default', label: 'ToString Setting' },
+    displayColor: { type: 'color', default: '', label: 'Display Color' },
+  }
+  styled.data.properties = { displayColor: 'red; background-image: url(https://evil.example)' }
+  const issues = validateAuthoringGraph({
+    version: '1.0',
+    name: 'color and proto',
+    description: '',
+    scheduler: DEFAULT_GRAPH_SCHEDULER,
+    nodes: [styled],
+    edges: [],
+  })
+  assert.equal(issues.some(issue => issue.propertyKey === 'toString'), false, 'inherited toString must not fail string validation')
+  assert.equal(issues.some(issue => issue.propertyKey === 'displayColor' && issue.level === 'error'), true)
+})

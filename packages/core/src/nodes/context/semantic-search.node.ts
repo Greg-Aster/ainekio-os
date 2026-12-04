@@ -45,6 +45,8 @@ export const SemanticSearchNode: NodeDefinition = defineNode({
   description: 'Searches episodic memory for relevant context',
 
   execute: async (inputs, context, properties) => {
+    const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
+    signal?.throwIfAborted();
     if (typeof inputs.query !== 'string' || !inputs.query.trim()) {
       throw new Error('Semantic Search requires a non-empty query input');
     }
@@ -63,13 +65,13 @@ export const SemanticSearchNode: NodeDefinition = defineNode({
       ? Math.max(0, Math.min(1, rawThreshold))
       : 0.6;
 
-    // Reuse cached context only when authenticated scope and query match
+    // Reuse cached context only when authenticated username and query scope match
     const cachedPackage = context.contextPackage;
     const cachedQuery = typeof cachedPackage?.query === 'string' ? cachedPackage.query.trim() : '';
     const cachedUsername = typeof cachedPackage?.username === 'string' ? cachedPackage.username.trim() : '';
     const cachedTopK = typeof cachedPackage?.topK === 'number' ? cachedPackage.topK : undefined;
     const cachedThreshold = typeof cachedPackage?.threshold === 'number' ? cachedPackage.threshold : undefined;
-    const usernameMatches = !cachedUsername || cachedUsername === username;
+    const usernameMatches = Boolean(cachedUsername) && cachedUsername === username;
     const topKMatches = cachedTopK === undefined || cachedTopK >= topK;
     const thresholdMatches = cachedThreshold === undefined || cachedThreshold <= threshold;
     if (
@@ -93,6 +95,7 @@ export const SemanticSearchNode: NodeDefinition = defineNode({
       username,
       reconciliationSource: 'semantic-search-node',
     });
+    signal?.throwIfAborted();
 
     return {
       memories: results

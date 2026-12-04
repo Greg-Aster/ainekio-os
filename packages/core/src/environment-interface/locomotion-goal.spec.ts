@@ -249,3 +249,75 @@ test('approach locomotion steers locally toward openTurnDirection when center ob
   assert.equal(boxedIn.turn, 0)
   assert.match(boxedIn.reason!, /Forward path blocked at 0\.18m/)
 })
+
+test('heading error stays within [-180, 180] across ±180° reverse wrap and ±720° unwrapped headings (H3)', () => {
+  const reverseGoal = normalizeLocomotionGoal({ kind: 'distance', direction: 'back', metres: 1, tolerance: 0.05 })
+  // Robot at heading 355°, moving backward (target bearing -175°): robot drifted +10° to 345° -> headingError should be +10°, not -350°!
+  const reverseStart: EnvironmentLocomotionMeasurement = {
+    position: { ...evidence, xMetres: 0, yMetres: 0, headingDegrees: 355, uncertaintyMetres: 0.02 },
+  }
+  const reverseDrifted: EnvironmentLocomotionMeasurement = {
+    position: { ...evidence, xMetres: 0, yMetres: 0, headingDegrees: 345, uncertaintyMetres: 0.02 },
+  }
+  const revEval = evaluateLocomotionGoal(reverseGoal, reverseDrifted, reverseStart)
+  assert.ok(Math.abs(revEval.turn! - 10) < 1e-6, `Expected gentle +10° correction, got ${revEval.turn}`)
+  assert.ok(revEval.forward! < -90, `Expected reverse forward command near -100, got ${revEval.forward}`)
+
+  // Multi-turn unwrapped IMU headings (+720° and -720°) aligned with target must command ~0 turn and full speed
+  const forwardGoal = normalizeLocomotionGoal({ kind: 'distance', direction: 'forward', metres: 1, tolerance: 0.05 })
+  for (const unwrapped of [720, -720, 1085, -1075]) {
+    const startMulti: EnvironmentLocomotionMeasurement = {
+      position: { ...evidence, xMetres: 0, yMetres: 0, headingDegrees: unwrapped, uncertaintyMetres: 0.02 },
+    }
+    const multiFwd = evaluateLocomotionGoal(forwardGoal, startMulti, startMulti)
+    assert.ok(Math.abs(multiFwd.turn!) < 1e-6, `Expected 0 turn at heading ${unwrapped}°, got ${multiFwd.turn}`)
+    assert.ok(Math.abs(multiFwd.forward! - 100) < 1e-6, `Expected +100 forward at heading ${unwrapped}°, got ${multiFwd.forward}`)
+
+    const multiBack = evaluateLocomotionGoal(reverseGoal, startMulti, startMulti)
+    assert.ok(Math.abs(multiBack.turn!) < 1e-6, `Expected 0 reverse turn at heading ${unwrapped}°, got ${multiBack.turn}`)
+    assert.ok(Math.abs(multiBack.forward! + 100) < 1e-6, `Expected -100 reverse at heading ${unwrapped}°, got ${multiBack.forward}`)
+  }
+})
+
+test('approach locomotion clamps out-of-range horizontalOffset and guards non-finite values (M9)', () => {
+  const goal = normalizeLocomotionGoal({
+    kind: 'approach',
+    target: { frameId: 'f1', frameTimestamp: observedAt, box: { x: 0.4, y: 0.3, width: 0.2, height: 0.2 }, trackId: 'cone-1' },
+    proximity: { kind: 'imageRelative', boxHeight: 0.55, tolerance: 0.04 },
+  })
+  const baseTarget = {
+    available: true,
+    source: 'visual-tracking' as const,
+    robotId: 'robot',
+    referenceId: 'ref',
+    frameId: 'f1',
+    trackId: 'cone-1',
+    observedAt,
+    boxHeight: 0.22,
+    uncertaintyMetres: null,
+  }
+  assert.equal(evaluateLocomotionGoal(goal, { target: { ...baseTarget, horizontalOffset: Number.NaN } }).turn, 0)
+  assert.equal(evaluateLocomotionGoal(goal, { target: { ...baseTarget, horizontalOffset: Number.POSITIVE_INFINITY } }).turn, 0)
+  assert.equal(evaluateLocomotionGoal(goal, { target: { ...baseTarget, horizontalOffset: 2.5 } }).turn, 100)
+  assert.equal(evaluateLocomotionGoal(goal, { target: { ...baseTarget, horizontalOffset: -3.2 } }).turn, -100)
+})
+
+test('selector output preserves full-length model-authored reason and objective without silent truncation (M10)', () => {
+  const longReason = 'R'.repeat(700)
+  const longObjective = 'O'.repeat(1_300)
+  const parsed = validateEnvironmentSelectorOutput(JSON.stringify({
+    response: '',
+    program: null,
+    taskDecision: {
+      objective: longObjective,
+      completionCriteria: 'Verified full text preserved.',
+      outcome: 'observe',
+      reason: longReason,
+      continuationPolicy: 'none',
+      requiredCompletionBasis: 'visual_observation',
+    },
+  }))
+  assert.equal(parsed.valid, true, parsed.errors.join('; '))
+  assert.equal(parsed.value?.taskDecision?.reason, longReason)
+  assert.equal(parsed.value?.taskDecision?.objective, longObjective)
+})

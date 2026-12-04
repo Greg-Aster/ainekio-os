@@ -2,14 +2,42 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DesireQuestionTransitionNode } from '../nodes/agency/desire-question-transition.node.js'
 import { storageClient } from '../storage-client.js'
-import { applyDesireRelevance, pruneExpiredDesires, saveDesireProgress } from './storage.js'
+import {
+  addScratchpadEntryToFolder,
+  advanceDesireMilestone,
+  applyDesireRelevance,
+  getDesireFolderPath,
+  listAllDesires,
+  listDesiresFromFolders,
+  listPlanVersions,
+  listScratchpadEntries,
+  loadDesire,
+  loadDesireReviewFromFolder,
+  loadExecutionAttempt,
+  loadExecutionAttempts,
+  loadMetrics,
+  loadPlanFromFolder,
+  loadScratchpadEntry,
+  pruneExpiredDesires,
+  recordDesireCheckin,
+  saveDesire,
+  saveDesireProgress,
+  saveDesireReviewToFolder,
+} from './storage.js'
 import { DEFAULT_AGENCY_CONFIG } from './config.js'
 import { systemPaths } from '../path-builder.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { archiveDesireWork } from './desire-outcome-service.js'
 import { OPEN_DESIRE_STATUSES } from './lifecycle-policy.js'
-import { initializeDesireMetrics, type Desire, type DesireEvidence } from './types.js'
+import {
+  generateDesireId,
+  generateOutcomeReviewId,
+  getScratchpadEntryFilename,
+  initializeDesireMetrics,
+  type Desire,
+  type DesireEvidence,
+} from './types.js'
 import { buildDesireAgentTaskInput } from '../queue/work-submission.js'
 import type { QueuedTask } from '../queue/types.js'
 
@@ -129,5 +157,176 @@ test('pruneExpiredDesires removes expired terminal folders while retaining open 
     assert.equal(fs.existsSync(path.join(desiresDir, 'folders', 'open-nascent', 'manifest.json')), true)
   } finally {
     fs.rmSync(tmpProfile, { recursive: true, force: true })
+  }
+})
+
+test('storage rejects intra-category path traversal and invalid numeric identifiers (H3)', async () => {
+  assert.throws(() => getDesireFolderPath('../config'), /Invalid desire ID/)
+  assert.throws(() => getDesireFolderPath('desire/nested'), /Invalid desire ID/)
+  assert.throws(() => getDesireFolderPath(''), /Invalid desire ID/)
+
+  await assert.rejects(
+    loadScratchpadEntry('desire-test', '../manifest.json', 'profile-a'),
+    /Invalid scratchpad filename/,
+  )
+  await assert.rejects(
+    loadDesireReviewFromFolder('desire-test', '../../../config', 'profile-a'),
+    /Invalid review ID/,
+  )
+  await assert.rejects(
+    saveDesireReviewToFolder(
+      'desire-test',
+      { id: '../escape' } as any,
+      'profile-a',
+    ),
+    /Invalid review ID/,
+  )
+  await assert.rejects(
+    loadPlanFromFolder('desire-test', 0, 'profile-a'),
+    /Invalid plan version/,
+  )
+  await assert.rejects(
+    loadExecutionAttempt('desire-test', 1.5, 'profile-a'),
+    /Invalid execution attempt number/,
+  )
+  assert.throws(
+    () => getScratchpadEntryFilename(0, 'origin'),
+    /Invalid scratchpad entry number/,
+  )
+  assert.throws(
+    () => getScratchpadEntryFilename(1, '../evil' as any),
+    /Invalid scratchpad entry type/,
+  )
+})
+
+test('storage propagates 423 ProfileLockedError instead of returning null or empty lists (H3/H4)', async t => {
+  const lockedResult = { success: false, error: 'Profile is locked. Please unlock first.' }
+  t.mock.method(storageClient, 'read', async () => lockedResult)
+  t.mock.method(storageClient, 'list', async () => lockedResult)
+
+  await assert.rejects(loadDesire('desire-test', 'profile-a'), /locked/i)
+  await assert.rejects(loadMetrics('profile-a'), /locked/i)
+  await assert.rejects(listScratchpadEntries('desire-test', 'profile-a'), /locked/i)
+  await assert.rejects(listPlanVersions('desire-test', 'profile-a'), /locked/i)
+  await assert.rejects(loadExecutionAttempts('desire-test', 'profile-a'), /locked/i)
+  await assert.rejects(listDesiresFromFolders('profile-a'), /locked/i)
+  await assert.rejects(listAllDesires('profile-a'), /locked/i)
+})
+
+test('storage writes with mode 0o600, serializes concurrent RMW scratchpad entries, and refuses archived milestone/check-in mutations (H2/H4)', async t => {
+  const files = new Map<string, string>([
+    ['folders/desire-lock/manifest.json', JSON.stringify({ ...desire('executing'), id: 'desire-lock' })],
+  ])
+  const writeModes: Array<number | undefined> = []
+  t.mock.method(storageClient, 'read', async (r: { relativePath: string }) => ({
+    success: files.has(r.relativePath),
+    data: files.get(r.relativePath),
+  }))
+  t.mock.method(storageClient, 'write', async (r: { relativePath: string; data: string; mode?: number }) => {
+    writeModes.push(r.mode)
+    await Promise.resolve()
+    files.set(r.relativePath, r.data)
+    return { success: true }
+  })
+
+  await saveDesire({ ...desire('executing'), id: 'desire-lock' }, 'profile-a')
+  const nowIso = '2026-01-01T00:00:00.000Z'
+  const [firstSummary, secondSummary] = await Promise.all([
+    addScratchpadEntryToFolder('desire-lock', {
+      timestamp: nowIso,
+      type: 'plan_generated',
+      actor: 'agent',
+      description: 'First concurrent entry',
+      data: { seq: 1 },
+    }, 'profile-a'),
+    addScratchpadEntryToFolder('desire-lock', {
+      timestamp: nowIso,
+      type: 'review_completed',
+      actor: 'agent',
+      description: 'Second concurrent entry',
+      data: { seq: 2 },
+    }, 'profile-a'),
+  ])
+
+  assert.ok(writeModes.length > 0 && writeModes.every(mode => mode === 0o600), 'all writes use mode 0o600')
+  assert.equal(Math.max(firstSummary.entryCount, secondSummary.entryCount), 2)
+  assert.equal(files.has('folders/desire-lock/scratchpad/0001-plan_generated.json'), true)
+  assert.equal(files.has('folders/desire-lock/scratchpad/0002-review_completed.json'), true)
+
+  const archivedManifest = {
+    ...desire('archived'),
+    id: 'desire-archived-guard',
+    goalType: 'long_running' as const,
+    milestones: [
+      { id: 'm1', order: 1, title: 'First', description: 'Step 1', status: 'in_progress' as const },
+      { id: 'm2', order: 2, title: 'Second', description: 'Step 2', status: 'pending' as const },
+    ],
+    goalProgress: {
+      currentMilestone: 0,
+      totalMilestones: 2,
+      completedMilestones: 0,
+      progressPercent: 0,
+    },
+  }
+  files.set('folders/desire-archived-guard/manifest.json', JSON.stringify(archivedManifest))
+  const milestoneResult = await advanceDesireMilestone('desire-archived-guard', 'profile-a')
+  const checkinResult = await recordDesireCheckin('desire-archived-guard', 'profile-a', 'late checkin')
+  assert.equal(milestoneResult, null)
+  assert.equal(checkinResult, null)
+  assert.equal(JSON.parse(files.get('folders/desire-archived-guard/manifest.json')!).status, 'archived')
+})
+
+test('storage preserves ANSI output in execution attempts, avoids redundant 19-dir legacy scans, and uses cryptographic IDs (M2/L2/L3)', async t => {
+  const ansiExecution = {
+    attemptNumber: 1,
+    startedAt: '2026-01-01T00:00:00Z',
+    completedAt: '2026-01-01T00:01:00Z',
+    status: 'completed',
+    stepsCompleted: 1,
+    stepsTotal: 1,
+    stepResults: [{ order: 1, action: 'test', success: true, result: { response: '\u001b[32mPASS\u001b[0m' } }],
+  }
+  const listedPaths: string[] = []
+  t.mock.method(storageClient, 'list', async (r: { relativePath?: string }) => {
+    listedPaths.push(r.relativePath ?? '')
+    if (r.relativePath === 'folders/desire-ansi/executions') {
+      return { success: true, files: ['attempt-001.json'] }
+    }
+    if (!r.relativePath) {
+      return { success: true, files: ['folders', 'config.json', 'metrics.json'] }
+    }
+    if (r.relativePath === 'folders') {
+      return { success: true, files: ['desire-ansi'] }
+    }
+    return { success: true, files: [] }
+  })
+  t.mock.method(storageClient, 'read', async (r: { relativePath: string }) => {
+    if (r.relativePath === 'folders/desire-ansi/executions/attempt-001.json') {
+      return { success: true, data: JSON.stringify(ansiExecution) }
+    }
+    if (r.relativePath === 'folders/desire-ansi/manifest.json') {
+      return { success: true, data: JSON.stringify({ ...desire('executing'), id: 'desire-ansi' }) }
+    }
+    return { success: false }
+  })
+
+  const attempts = await loadExecutionAttempts('desire-ansi', 'profile-a')
+  assert.equal(attempts.length, 1)
+  assert.match(JSON.stringify(attempts[0]), /\\u001b\[32mPASS/)
+
+  listedPaths.length = 0
+  const all = await listAllDesires('profile-a')
+  assert.equal(all.length, 1)
+  assert.deepEqual(listedPaths, ['folders', ''])
+
+  const desireIds = new Set(Array.from({ length: 20 }, () => generateDesireId()))
+  const reviewIds = new Set(Array.from({ length: 20 }, () => generateOutcomeReviewId('desire-1')))
+  assert.equal(desireIds.size, 20)
+  assert.equal(reviewIds.size, 20)
+  for (const id of desireIds) {
+    assert.match(id, /^desire-\d+-[0-9a-f]{12}$/i)
+  }
+  for (const id of reviewIds) {
+    assert.match(id, /^outcome-review-desire-1-\d+-[0-9a-f]{8}$/i)
   }
 })

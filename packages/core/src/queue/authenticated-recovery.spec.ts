@@ -222,7 +222,7 @@ test('ordinary authenticated requests restore the current profile after restart 
 
   // This is the ordinary authenticated path used by an already-open chat page,
   // not login, auth/me, a profile scan, or a direct session-selection call.
-  const response = await request('/api/active-operator/config', token)
+  const response = await request('/api/storage-status', token)
   assert.equal(response.status, 200, String(response.body))
   assert.equal(activeUsername(), 'profile-a')
   assert.deepEqual(notifications, [{ selected: true, data: undefined }],
@@ -233,13 +233,13 @@ test('ordinary authenticated requests restore the current profile after restart 
   const observer = new Database(systemPaths.sessionsFile)
   try {
     const before = observer.pragma('data_version', { simple: true })
-    assert.equal((await request('/api/active-operator/config', token)).status, 200)
+    assert.equal((await request('/api/storage-status', token)).status, 200)
     assert.equal(observer.pragma('data_version', { simple: true }), before,
       'Repeated authenticated requests do not rewrite an unchanged selection')
   } finally { observer.close() }
   assert.equal(notifications.length, 1, 'Unchanged requests do not rearm autonomous schedules')
   assert.equal((await request('/api/auth/logout', token, {})).status, 200)
-  assert.equal((await request('/api/active-operator/config', token)).status, 401)
+  assert.equal((await request('/api/storage-status', token)).status, 401)
   assert.equal(activeUsername(), null, 'A revoked cookie cannot restore background execution')
   assert.deepEqual(notifications.at(-1), { selected: false, data: undefined })
 })
@@ -251,7 +251,7 @@ test('request restoration preserves explicit authentication changes across async
   const userB = sessions.getSession(tokenB)!.userId
 
   await t.test('an old tab cannot switch away from the selected login', async () => {
-    assert.equal((await request('/api/active-operator/config', tokenA)).status, 200)
+    assert.equal((await request('/api/storage-status', tokenA)).status, 200)
     assert.equal(activeUsername(), 'profile-b')
   })
 
@@ -277,7 +277,7 @@ test('request restoration preserves explicit authentication changes across async
     assert.equal(activeUsername(), null)
     // Storage can still report ready while an asynchronous unmount is pending.
     // A new polling request must not reverse the canonical lock's revocation.
-    assert.equal((await request('/api/active-operator/config', tokenA)).status, 200)
+    assert.equal((await request('/api/storage-status', tokenA)).status, 200)
     assert.equal(activeUsername(), null)
     sessions.selectAuthenticatedSession(null)
     await sessions.restoreAuthenticatedSession(tokenB, userB)
@@ -291,7 +291,7 @@ test('request restoration preserves explicit authentication changes across async
       path: profile, type: 'encrypted', encryption: { type: 'aes256', unlocked: false },
     } })
     try {
-      assert.equal((await request('/api/active-operator/config', tokenA)).status, 200)
+      assert.equal((await request('/api/storage-status', tokenA)).status, 200)
       assert.equal(activeUsername(), null)
     } finally {
       updateUserMetadata(userA, { profileStorage: { path: profile, type: 'internal', encryption: { type: 'none' } } })
@@ -305,7 +305,7 @@ test('request restoration preserves explicit authentication changes across async
     sessions.deleteSession(tokenA)
     await loggedOut
     assert.equal(activeUsername(), null)
-    assert.equal((await request('/api/active-operator/config', tokenA)).status, 401)
+    assert.equal((await request('/api/storage-status', tokenA)).status, 401)
     await sessions.restoreAuthenticatedSession(tokenB, userB)
     assert.equal(activeUsername(), null, 'Logout during restoration does not select a different persisted cookie')
   })
@@ -408,15 +408,30 @@ test('input handoff rechecks authenticated selection after loading the graph and
   sessions.selectAuthenticatedSession(tokenA)
   const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js')
   const { executionDefinition } = await import('../durable-execution/graph-contract.js')
-  const graph = validateSvelteFlowGraph({ version: '1.0', format: 'svelte-flow', name: 'Handoff receiver',
-    scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological',
-      maxLoopIterations: 5, eventInputNodeId: 'receive' },
-    nodes: [{ id: 'receive', type: 'utilityNode', position: { x: 0, y: 0 },
-      data: { nodeType: 'execution_event_wait', label: 'Receive', activation: { mode: 'always' }, properties: { drain: true } } }], edges: [],
+  const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js')
+  const receiverNode = defineNode({
+    id: 'test_handoff_event_receiver',
+    name: 'Test Handoff Receiver',
+    category: 'utility',
+    description: 'Test-only event input receiver for handoff recovery',
+    execution: { eventInput: true },
+    inputs: [],
+    outputs: [{ name: 'invocation', type: 'object' }],
+    properties: { drain: true },
+    propertySchemas: { drain: { type: 'boolean', default: true } },
+    async execute() { return { invocation: null } },
   })
-  const executable = executionDefinition(graph)
+  nodeRegistry.set(receiverNode.id, receiverNode)
+  nodeExecutors.set(receiverNode.id, receiverNode.execute)
   const store = new ExecutionStore(path.join(root, 'steering-recovery.sqlite'), undefined, 'previous-runtime')
   try {
+    const graph = validateSvelteFlowGraph({ version: '1.0', format: 'svelte-flow', name: 'Handoff receiver',
+      scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological',
+        maxLoopIterations: 5, eventInputNodeId: 'receive' },
+      nodes: [{ id: 'receive', type: 'utilityNode', position: { x: 0, y: 0 },
+        data: { nodeType: receiverNode.id, label: 'Receive', activation: { mode: 'always' }, properties: { drain: true } } }], edges: [],
+    })
+    const executable = executionDefinition(graph)
     const target = store.enter('profile-a', executable, randomUUID(), { graph, context: { userMessage: 'Original input' } })
     const lease = store.claim(target.executionId, executable)
     store.settle(lease, 'waiting', 'operator_authorization')
@@ -445,7 +460,11 @@ test('input handoff rechecks authenticated selection after loading the graph and
     assert.equal(store.events(target.executionId).length, 1)
     assert.deepEqual(store.event(target.executionId, effectId).payload, { userMessage })
     assert.equal(manager.getAllTasks().length, 1, 'One committed input schedules one continuation')
-  } finally { store.close() }
+  } finally {
+    nodeRegistry.delete(receiverNode.id)
+    nodeExecutors.delete(receiverNode.id)
+    store.close()
+  }
 })
 
 test('opening a pre-upgrade execution preserves its identity and does not mark it as fresh', () => {

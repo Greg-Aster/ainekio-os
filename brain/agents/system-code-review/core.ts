@@ -19,9 +19,58 @@ function findNodeOutputs(
   return match ? state.nodes.get(match.id)?.outputs : undefined;
 }
 
+const SAFE_USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,50}$/;
+
+function parseTaskPayload(raw?: string): Record<string, unknown> {
+  const trimmed = raw?.trim();
+  if (!trimmed) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new Error('MH_TASK_PAYLOAD must contain valid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('MH_TASK_PAYLOAD must contain a JSON object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+export function parseSystemCodeReviewArgs(
+  args: string[],
+  environment: NodeJS.ProcessEnv = process.env,
+): { username?: string; taskBrief?: string } {
+  const unsupported = args.filter(argument => argument !== '--');
+  if (unsupported.length > 0) {
+    throw new Error(`Unknown system-code-review option: ${unsupported[0]}`);
+  }
+  const username = environment.MH_TRIGGER_USERNAME?.trim() || undefined;
+  if (username && !SAFE_USERNAME_PATTERN.test(username)) {
+    throw new Error(`Invalid username format: ${username}`);
+  }
+  const payload = parseTaskPayload(environment.MH_TASK_PAYLOAD);
+  const graphContext = payload.graphContext && typeof payload.graphContext === 'object' && !Array.isArray(payload.graphContext)
+    ? payload.graphContext as Record<string, unknown>
+    : null;
+  const taskBrief = typeof graphContext?.taskBrief === 'string' && graphContext.taskBrief.trim()
+    ? graphContext.taskBrief.trim()
+    : undefined;
+  return {
+    ...(username ? { username } : {}),
+    ...(taskBrief ? { taskBrief } : {}),
+  };
+}
+
 export async function runCycle(options: { username?: string; signal?: AbortSignal; taskBrief?: string } = {}) {
-  const user = getTargetUser({ username: options.username });
+  const requestedUsername = options.username?.trim() || undefined;
+  if (requestedUsername && !SAFE_USERNAME_PATTERN.test(requestedUsername)) {
+    throw new Error(`Invalid username format: ${requestedUsername}`);
+  }
+  const user = getTargetUser(requestedUsername ? { username: requestedUsername } : undefined);
   if (!user) throw new Error('System Code Review requires an authenticated profile');
+  if (user.role !== 'owner') {
+    throw new Error('System Code Review requires owner role');
+  }
   return withUserContext(user, async () => {
     options.signal?.throwIfAborted();
     const issues = collectSystemReviewIssues(user.username);
@@ -108,10 +157,39 @@ export async function runCycle(options: { username?: string; signal?: AbortSigna
 
 export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentResult> {
   const started = Date.now();
-  const result = await runCycle({
-    username: ctx.username,
-    signal: ctx.signal,
-    taskBrief: typeof input.options?.taskBrief === 'string' ? input.options.taskBrief : undefined,
-  });
-  return { success: result.success, data: result, error: result.error, duration: Date.now() - started };
+  try {
+    const unsupportedArg = (input.args ?? []).find(argument => argument !== '--');
+    if (unsupportedArg) {
+      throw new Error(`Unknown system-code-review option: ${unsupportedArg}`);
+    }
+    const allowedOptions = new Set(['taskBrief', 'username']);
+    for (const key of Object.keys(input.options ?? {})) {
+      if (!allowedOptions.has(key)) {
+        throw new Error(`Unknown system-code-review option: ${key}`);
+      }
+    }
+    if (input.options?.taskBrief !== undefined && typeof input.options.taskBrief !== 'string') {
+      throw new Error('System Code Review taskBrief option must be a string');
+    }
+    if (input.options?.username !== undefined && typeof input.options.username !== 'string') {
+      throw new Error('System Code Review username option must be a string');
+    }
+    const optionUsername = typeof input.options?.username === 'string' ? input.options.username.trim() : undefined;
+    const contextUsername = ctx.username?.trim() || undefined;
+    if (contextUsername && optionUsername && optionUsername !== contextUsername) {
+      throw new Error('System Code Review structured username conflicts with the triggering user');
+    }
+    const result = await runCycle({
+      username: contextUsername ?? optionUsername,
+      signal: ctx.signal,
+      taskBrief: typeof input.options?.taskBrief === 'string' ? input.options.taskBrief : undefined,
+    });
+    return { success: result.success, data: result, error: result.error, duration: Date.now() - started };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+      duration: Date.now() - started,
+    };
+  }
 }

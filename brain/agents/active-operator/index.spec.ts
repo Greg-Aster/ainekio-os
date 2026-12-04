@@ -83,7 +83,10 @@ function emitDomainEvent(event: string, data?: Record<string, unknown>) {
 }
 function setMode(value: typeof mode) {
   mode = value
-  fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ autonomyMode: mode, semiAssessmentMinutes }))
+  fs.writeFileSync(
+    path.join(root, 'logs/run/active-operator-config.json'),
+    JSON.stringify({ autonomyMode: mode, semiAssessmentMinutes }),
+  )
 }
 async function start() {
   const previous = process.listeners('SIGTERM')
@@ -111,10 +114,21 @@ test('Full continuously assesses after empty, failed and cancelled assessments w
     await until(() => admitted === 2)
     assert.notEqual(items[0].idempotencyKey, first.idempotencyKey, 'A fresh assessment is new work, not a replay of its predecessor')
     const independent = { ...items[0], id: 'independent-reflection', handler: 'agent.reflector', input: { agentId: 'reflector' }, metadata: { producer: 'trigger-manager' } }
-    for (const state of ['completed', 'failed', 'cancelled'] as const) {
+    for (const [state, eventType] of [
+      ['completed', 'task_completed'],
+      ['failed', 'task_failed'],
+      ['cancelled', 'task_cancelled'],
+    ] as const) {
       const before = admitted
       items = [{ ...items.at(-1)!, state }, independent]
-      emitDomainEvent('autonomy.goal_settled')
+      emitDomainEvent('queue.task_terminal', {
+        taskId: items[0].id,
+        eventType,
+        handler: 'workflow.robot-autonomy-controller',
+        type: 'generic',
+        state,
+        producer: 'robot-operator',
+      })
       await until(() => admitted === before + 1)
       assert.ok(items.includes(independent), 'Selected tasks remain independent and are not cancelled or replayed')
     }
@@ -403,5 +417,109 @@ test('Semi-Auto cold boot and body connection stay armed on semiAssessmentMinute
     setMode('reactive')
     await stop()
     mock.timers.reset()
+  }
+})
+
+test('C3: Full-Auto admits next assessment immediately on queue.task_terminal even while dispatched TTS, commands, and controller-produced operations are still in flight', async () => {
+  bodyConnected = true
+  semiAssessmentMinutes = 5
+  items = []
+  executions = []
+  const baseline = admitted
+  setMode('full')
+  const stop = await start()
+  try {
+    await until(() => admitted === baseline + 1)
+    const finishedAssessment = items[0]
+    // Simulate active in-flight speech, body command, and controller-spawned background operation
+    const inFlightTts = {
+      ...finishedAssessment,
+      id: 'tts-in-flight',
+      handler: 'tts.robot-speech',
+      state: 'leased' as const,
+      metadata: { producer: 'robot-autonomy-controller' },
+    }
+    const inFlightCommand = {
+      ...finishedAssessment,
+      id: 'cmd-in-flight',
+      handler: 'environment.command',
+      state: 'queued' as const,
+      metadata: { producer: 'robot-autonomy-controller' },
+    }
+    const inFlightAgent = {
+      ...finishedAssessment,
+      id: 'agent-in-flight',
+      handler: 'agent.dreamer',
+      state: 'leased' as const,
+      metadata: { producer: 'robot-autonomy-controller' },
+    }
+    items = [inFlightTts, inFlightCommand, inFlightAgent]
+
+    // Controller assessment completes via queue.task_terminal while all 3 dispatched operations remain active
+    emitDomainEvent('queue.task_terminal', {
+      taskId: finishedAssessment.id,
+      eventType: 'task_completed',
+      handler: 'workflow.robot-autonomy-controller',
+      type: 'generic',
+      state: 'completed',
+      producer: 'robot-operator',
+    })
+    await until(() => admitted === baseline + 2)
+    assert.ok(items.some(task => task.id === 'tts-in-flight'), 'In-flight TTS stays independent')
+    assert.ok(items.some(task => task.id === 'cmd-in-flight'), 'In-flight body command stays independent')
+    assert.ok(items.some(task => task.id === 'agent-in-flight'), 'In-flight background agent stays independent')
+  } finally {
+    setMode('reactive')
+    await stop()
+  }
+})
+
+test('Unified 1 Hz Salience Governor drives both Full Auto gating and Semi-Auto [0..100%] accumulation on resource="system"', async () => {
+  const realModelDir = new URL('../../../out/salience-governor/active', import.meta.url)
+  const testModelDir = path.join(root, 'out/salience-governor/active')
+  fs.mkdirSync(testModelDir, { recursive: true })
+  for (const name of ['salience_gru_v2.manifest.json', 'salience_gru_v2.weights.bin']) {
+    fs.copyFileSync(new URL(name, `${realModelDir.href}/`), path.join(testModelDir, name))
+  }
+  fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
+  fs.copyFileSync(new URL('../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
+
+  bodyConnected = false
+  semiAssessmentMinutes = 1
+  items = []
+  executions = []
+  const baseline = admitted
+  setMode('full')
+  const stop = await start()
+  try {
+    // 1. Full Auto quiet window: GRU holds stay_available on CPU without admitting controller work
+    await until(() => runtime?.salience?.policyId === 'salience_gru_v2')
+    assert.equal(runtime?.lifecycle, 'armed')
+    assert.equal(runtime?.salience?.action, 'stay_available')
+    assert.equal(admitted, baseline, 'Full Auto stay_available must not admit optional controller work')
+
+    // 2. Semi-Auto 1 Hz accumulation: initializes at 0% on mode entry, then integrates to 100% and admits on resource="system"
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: realNow() })
+    setMode('semi')
+    emitDomainEvent('graph.execution.completed')
+    await until(() => runtime?.mode === 'semi' && Boolean(runtime?.salience))
+    assert.equal(admitted, baseline, 'Semi mode entry starts at 0% and does not admit prematurely')
+
+    // Advance 1 Hz ticks until peak salience reaches 100% under semiAssessmentMinutes=1
+    for (let step = 0; step < 420 && admitted === baseline; step += 1) {
+      mock.timers.tick(1_000)
+      await sleep(2)
+    }
+    assert.equal(admitted, baseline + 1, 'Semi-Auto must trigger controller workflow once salience reaches 100%')
+    const semiAdmitted = items.at(-1)!
+    assert.equal(semiAdmitted.handler, 'workflow.robot-autonomy-controller')
+    assert.equal(semiAdmitted.resource, 'system', 'Zero-LLM controller workflow must use resource="system" rather than blocking local-llm')
+    assert.ok(Array.isArray((semiAdmitted.input as any)?.semiTrigger?.triggeredOperationIds))
+    assert.equal((semiAdmitted.input as any).semiTrigger.triggeredOperationIds.length, 1)
+  } finally {
+    mock.timers.reset()
+    setMode('reactive')
+    await stop()
+    fs.rmSync(path.join(root, 'out/salience-governor'), { recursive: true, force: true })
   }
 })

@@ -21,6 +21,7 @@ import {
 import type { AgentContext, AgentInput, AgentResult } from '@metahuman/agent-runtime'
 
 const MAX_EXECUTION_ID_CHARS = 400
+const SAFE_USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,50}$/
 
 export interface ReflectorOptions {
   username?: string
@@ -307,27 +308,39 @@ export function parseReflectorArgs(
   args: string[],
   environment: NodeJS.ProcessEnv = process.env,
 ): ReflectorOptions {
+  const triggeredUsername = environment.MH_TRIGGER_USERNAME?.trim() || undefined
   const options: ReflectorOptions = {
-    username: environment.MH_TRIGGER_USERNAME?.trim() || undefined,
+    username: triggeredUsername,
     executionId: environment.MH_TASK_ID?.trim() || undefined,
     executionTimestamp: environment.MH_TASK_CREATED_AT?.trim() || undefined,
   }
+  let cliUsername: string | undefined
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]
+    if (argument === '--') continue
     if (argument === '--username') {
+      if (cliUsername !== undefined) throw new Error('Duplicate reflector option: --username')
       const username = args[index + 1]?.trim()
-      if (!username) throw new Error('--username requires a value')
-      options.username = username
+      if (!username || username.startsWith('--')) throw new Error('--username requires a value')
+      cliUsername = username
       index += 1
       continue
     }
     if (argument.startsWith('--username=')) {
+      if (cliUsername !== undefined) throw new Error('Duplicate reflector option: --username')
       const username = argument.slice('--username='.length).trim()
-      if (!username) throw new Error('--username requires a value')
-      options.username = username
+      if (!username || username.startsWith('--')) throw new Error('--username requires a value')
+      cliUsername = username
       continue
     }
     throw new Error(`Unknown reflector option: ${argument}`)
+  }
+  if (triggeredUsername && cliUsername && triggeredUsername !== cliUsername) {
+    throw new Error('Reflector username conflicts with the triggering user')
+  }
+  options.username = triggeredUsername ?? cliUsername
+  if (options.username && !SAFE_USERNAME_PATTERN.test(options.username)) {
+    throw new Error(`Invalid username format: ${options.username}`)
   }
   return options
 }
@@ -336,17 +349,32 @@ export function parseReflectorArgs(
 export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentResult> {
   const startedAt = Date.now()
   try {
-    const parsed = parseReflectorArgs(input.args || [], {})
     const allowedOptions = new Set(['username', 'executionId', 'executionTimestamp'])
     for (const key of Object.keys(input.options || {})) {
       if (!allowedOptions.has(key)) throw new Error(`Unknown reflector option: ${key}`)
     }
     const structured = input.options || {}
+    if (structured.username !== undefined && typeof structured.username !== 'string') {
+      throw new Error('Reflector username option must be a string')
+    }
+    const structuredUsername = typeof structured.username === 'string'
+      ? structured.username.trim()
+      : undefined
+    if (structured.username !== undefined && !structuredUsername) {
+      throw new Error('Reflector username option must not be empty')
+    }
+    const contextUsername = ctx.username?.trim() || undefined
+    if (contextUsername && structuredUsername && structuredUsername !== contextUsername) {
+      throw new Error('Reflector structured username conflicts with the triggering user')
+    }
+    const authoritativeUsername = contextUsername ?? structuredUsername
+    const parsed = parseReflectorArgs(
+      input.args || [],
+      authoritativeUsername ? { MH_TRIGGER_USERNAME: authoritativeUsername } : {},
+    )
     const outcome = await runReflector({
       ...parsed,
-      username: typeof structured.username === 'string'
-        ? structured.username
-        : parsed.username || ctx.username,
+      username: parsed.username,
       executionId: typeof structured.executionId === 'string'
         ? structured.executionId
         : parsed.executionId,

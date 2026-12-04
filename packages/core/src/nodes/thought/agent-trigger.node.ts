@@ -54,6 +54,8 @@ export async function executeAgentTrigger(
   properties: Record<string, any> = {},
   dependencies: AgentTriggerDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, any>> {
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
+  signal?.throwIfAborted()
   const seed = resolveSeed(inputs)
   if (!seed) {
     const followOn = { admitted: false, skipped: true, reason: 'empty-seed' }
@@ -92,6 +94,7 @@ export async function executeAgentTrigger(
     return { ...followOn, followOn }
   }
 
+  signal?.throwIfAborted()
   const task: QueuedTask = await dependencies.submit({
     agentId: agentName,
     username,
@@ -102,6 +105,7 @@ export async function executeAgentTrigger(
     parentTaskId: safeIdentityPart(context.parentTaskId) || undefined,
     correlationId: safeIdentityPart(context.correlationId) || undefined,
   })
+  signal?.throwIfAborted()
 
   const followOn = {
     admitted: true,

@@ -28,6 +28,8 @@
  */
 
 import { defineNode, type NodeDefinition } from '../types.js';
+import { getUserContext } from '../../context.js';
+import { getUser, getUserByUsername } from '../../users.js';
 import { saveDesireManifest, addScratchpadEntryToFolder } from '../../agency/storage.js';
 import { curiosityQuestionStore } from '../../curiosity-questions.js';
 import { approveDesireForExecution } from '../../agency/user-approval-transition.js';
@@ -48,8 +50,29 @@ const ACTIONS_BY_CARD_TYPE: Readonly<Record<string, ReadonlySet<string>>> = {
   curiosity_response: new Set(['resolve_answer']),
 };
 
+function resolveVerifiedUserRole(context: Record<string, any>, targetUser: string): string {
+  const alsUser = getUserContext();
+  if (alsUser && alsUser.username && alsUser.username !== 'anonymous') {
+    const registered = getUserByUsername(alsUser.username);
+    if (registered && registered.role !== 'owner') {
+      return registered.role;
+    }
+    return alsUser.role;
+  }
+  const candidate = (typeof context.username === 'string' && context.username.trim()) || targetUser;
+  if (candidate && candidate !== 'anonymous') {
+    const registered = getUserByUsername(candidate) ?? getUser(candidate);
+    if (registered) return registered.role;
+  }
+  // Never blindly trust unverified context.userRole to escalate to owner.
+  const rawRole = typeof context.userRole === 'string' ? context.userRole.trim() : '';
+  return rawRole === 'owner' ? '' : rawRole;
+}
+
 export function validateResponseAction(cardType: string, suggestedAction: string): void {
-  const supportedActions = ACTIONS_BY_CARD_TYPE[cardType];
+  const supportedActions = Object.hasOwn(ACTIONS_BY_CARD_TYPE, cardType)
+    ? ACTIONS_BY_CARD_TYPE[cardType]
+    : undefined;
   if (!supportedActions) throw new Error(`Unsupported response card type: ${cardType}`);
   if (!supportedActions.has(suggestedAction)) {
     throw new Error(`Unsupported ${cardType} action: ${suggestedAction}`);
@@ -94,6 +117,9 @@ export const ResponseActionRouterNode: NodeDefinition = defineNode({
   description: 'Takes action based on LLM suggestion. Updates desires, saves answers, triggers pipelines.',
 
   execute: async (inputs, context) => {
+    const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
+    signal?.throwIfAborted();
+
     const cardType = typeof inputs.cardType === 'string' ? inputs.cardType : '';
     const suggestedAction = typeof inputs.suggestedAction === 'string' ? inputs.suggestedAction : '';
     const actionData = inputs.actionData && typeof inputs.actionData === 'object'
@@ -107,7 +133,7 @@ export const ResponseActionRouterNode: NodeDefinition = defineNode({
       ? inputs.cardData as Record<string, unknown>
       : {};
     const message = typeof inputs.message === 'string' ? inputs.message : '';
-    const userRole = typeof context.userRole === 'string' ? context.userRole : '';
+    const userRole = resolveVerifiedUserRole(context, userId);
 
     console.log(`[response-action-router] Processing action: ${suggestedAction} for ${cardType}`);
     validateResponseAction(cardType, suggestedAction);
@@ -130,7 +156,8 @@ export const ResponseActionRouterNode: NodeDefinition = defineNode({
           userRole,
           message,
           response,
-          responseBuffer
+          responseBuffer,
+          signal,
         ));
         break;
 
@@ -140,9 +167,11 @@ export const ResponseActionRouterNode: NodeDefinition = defineNode({
           actionData,
           desire,
           userId,
+          userRole,
           message,
           response,
-          responseBuffer
+          responseBuffer,
+          signal,
         ));
         break;
 
@@ -155,12 +184,16 @@ export const ResponseActionRouterNode: NodeDefinition = defineNode({
           userRole,
           message,
           response,
-          responseBuffer
+          responseBuffer,
+          signal,
         ));
         break;
 
       case 'curiosity_response': {
+        if (userRole !== 'owner') throw new Error('Owner role required to resolve curiosity questions');
+        signal?.throwIfAborted();
         await resolveCuriosityResponse(cardData, userId);
+        signal?.throwIfAborted();
         actionTaken = 'Curiosity question marked answered';
         break;
       }
@@ -191,7 +224,8 @@ async function handleDesireRejection(
   userRole: string,
   message: string,
   response: string,
-  responseBuffer?: ResponseBuffer
+  responseBuffer?: ResponseBuffer,
+  signal?: AbortSignal,
 ): Promise<{
   actionTaken: string;
   pipelineTriggered: boolean;
@@ -200,6 +234,7 @@ async function handleDesireRejection(
   response: string;
   responseBuffer?: ResponseBuffer;
 }> {
+  signal?.throwIfAborted();
   if (!desire) throw new Error('Desire rejection response requires a loaded desire');
 
   const now = new Date().toISOString();
@@ -219,6 +254,7 @@ async function handleDesireRejection(
     };
   }
   if (userRole !== 'owner') throw new Error('Owner role required to revise rejected desires');
+  signal?.throwIfAborted();
 
   // Accumulate feedback in userCritique
   const existingCritique = desire.userCritique || '';
@@ -303,9 +339,11 @@ async function handleClarifyingQuestion(
   data: Record<string, unknown>,
   desire: Desire | undefined,
   userId: string,
+  userRole: string,
   message: string,
   response: string,
-  responseBuffer?: ResponseBuffer
+  responseBuffer?: ResponseBuffer,
+  signal?: AbortSignal,
 ): Promise<{
   actionTaken: string;
   pipelineTriggered: boolean;
@@ -314,6 +352,7 @@ async function handleClarifyingQuestion(
   response: string;
   responseBuffer?: ResponseBuffer;
 }> {
+  signal?.throwIfAborted();
   if (!desire?.clarifyingQuestions) throw new Error('Clarifying response requires a desire with pending questions');
 
   const now = new Date().toISOString();
@@ -336,6 +375,8 @@ async function handleClarifyingQuestion(
       responseBuffer,
     };
   }
+  if (userRole !== 'owner') throw new Error('Owner role required to answer clarifying questions');
+  signal?.throwIfAborted();
 
   // Save the answer
   const newAnswer: ClarifyingAnswer = {
@@ -421,7 +462,8 @@ async function handleDesirePlan(
   userRole: string,
   message: string,
   response: string,
-  responseBuffer?: ResponseBuffer
+  responseBuffer?: ResponseBuffer,
+  signal?: AbortSignal,
 ): Promise<{
   actionTaken: string;
   pipelineTriggered: boolean;
@@ -430,6 +472,7 @@ async function handleDesirePlan(
   response: string;
   responseBuffer?: ResponseBuffer;
 }> {
+  signal?.throwIfAborted();
   if (!desire) throw new Error('Plan response requires a loaded desire');
 
   const now = new Date().toISOString();

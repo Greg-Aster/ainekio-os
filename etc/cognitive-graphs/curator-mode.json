@@ -50,8 +50,7 @@
         "label": "Curate Memories (LLM)",
         "nodeType": "curator_llm",
         "properties": {
-          "temperature": 0.3,
-          "timeout": 300000
+          "temperature": 0.3
         }
       },
       "width": 220,

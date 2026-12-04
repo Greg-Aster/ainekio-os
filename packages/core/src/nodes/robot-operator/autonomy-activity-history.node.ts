@@ -1,11 +1,8 @@
-import { defineNode } from '../types.js'
-import { getQueueManager } from '../../queue/unified-queue-manager.js'
 import type { QueuedTask, TaskInput } from '../../queue/types.js'
-import { openExecutionStore } from '../../durable-execution/storage.js'
 import type { ExecutionStore } from '../../durable-execution/store.js'
 import { ExecutionCheckpointer } from '../../durable-execution/checkpointer.js'
 import type { DispatchRecord, ExecutionRecord } from '../../durable-execution/types.js'
-import { executionEventContext } from '../utility/execution-context.node.js'
+import { executionEventContext, executionReceiptPayloadContext } from '../../durable-execution/execution-context-helpers.js'
 import { readActivationAssessment, storeCacheIdentity } from '../../active-operator/activation-history.js'
 
 const TERMINAL_EXECUTION_STATUSES = new Set<ExecutionRecord['status']>(['completed', 'failed', 'cancelled'])
@@ -136,6 +133,7 @@ function projectAutonomyActivityOutcomes(history: RobotAutonomyActivityRecord[],
         ...(feedback ? { feedback } : { result: payload?.result }) }
     })
     const projected = { executionId, status: record.status, waitingReason: record.waitingReason,
+      updatedAt: new Date(record.updatedAt).toISOString(),
       objective: task ? { objectiveId: task.objectiveId, instruction: task.instruction, source: task.source,
         updatedAt: task.updatedAt,
         objective: task.objective, completionCriteria: task.completionCriteria, decision: task.decision,
@@ -185,7 +183,7 @@ export async function readRobotAutonomyActivity(store: ExecutionStore, username:
     ])]
     const event = dispatch.workItemId ? store.findEvent(dispatch.executionId, `work:${dispatch.workItemId}:terminal`)
       ?? store.findEvent(dispatch.executionId, `work:${dispatch.workItemId}:undispatched`) : null
-    const payload = event ? executionEventContext([event])[0].payload : null
+    const payload = event ? executionReceiptPayloadContext(event) : null
     const receipt = isRecord(payload) && isRecord(payload.result) ? payload.result : null
     const activity = workActivity({
       id: dispatch.workItemId ?? '', input: input.input, metadata: input.metadata, handler: input.handler!,
@@ -256,23 +254,3 @@ export async function readRobotAutonomyActivity(store: ExecutionStore, username:
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
   return projectAutonomyActivityOutcomes(selected, store)
 }
-
-export const robotAutonomyActivityHistoryNode = defineNode({
-  id: 'robot_autonomy_activity_history', name: 'Recent Autonomy Activity', category: 'operator', inputs: [{ name: 'availableTasks', type: 'array', optional: true, description: 'Catalog-backed operations available to Active Operator' }],
-  outputs: [
-    { name: 'history', type: 'array', description: 'Recent terminal tasks selected by the Full-autonomy Controller' },
-    { name: 'count', type: 'number', description: 'Number of task receipts supplied' },
-  ],
-  properties: { limit: 10 }, propertySchemas: { limit: autonomyActivityLimitSchema },
-  description: 'Reads recorded Full-autonomy decisions and selected-task outcomes from canonical execution and Work Coordinator history. It does not choose a task or schedule work.',
-  async execute(inputs, context, properties) {
-    const username = context.username
-    if (!username) return { history: [], count: 0 }
-    const store = openExecutionStore(username)
-    try {
-      const manager = getQueueManager()
-      const history = await readRobotAutonomyActivity(store, username, [...manager.getAllTasks(), ...manager.getHistory()], autonomyActivityHistoryLimit(properties?.limit), inputs.availableTasks?.map((task: any) => task.id))
-      return { history, count: history.length }
-    } finally { store.close() }
-  },
-})

@@ -76,12 +76,20 @@ export const HelpTicketReviewInputNode = defineNode({
   properties: { prompt: SYSTEM_CODE_REVIEW_PROMPT },
   propertySchemas: { prompt: { type: 'text_multiline', label: 'Review planning prompt', default: SYSTEM_CODE_REVIEW_PROMPT, rows: 12, canvas: 'primary' } },
   async execute(_inputs, context, properties) {
+    const username = typeof context.username === 'string' ? context.username.trim() : '';
+    if (!username || username === 'anonymous') {
+      throw new Error('Help Ticket Review Input requires an authenticated username');
+    }
     const supplied = context.codeReview ?? {};
+    const executionId = supplied.reviewExecutionId || context.graphExecution?.executionId;
+    if (typeof executionId !== 'string' || !executionId.trim()) {
+      throw new Error('Help Ticket Review Input requires reviewExecutionId or durable graph execution context');
+    }
     const issues = Array.isArray(supplied.issueIds)
-      ? supplied.issueIds.map((id: string) => getTicket(context.username!, id)).filter((issue: HelpTicket | null): issue is HelpTicket => Boolean(issue))
-      : collectSystemReviewIssues(context.username!);
-    const authorization = systemCodeReviewAuthorization(context.username!);
-    const review = { issues, authorization, executionId: supplied.reviewExecutionId || context.graphExecution!.executionId, error: supplied.error };
+      ? supplied.issueIds.map((id: string) => getTicket(username, id)).filter((issue: HelpTicket | null): issue is HelpTicket => Boolean(issue))
+      : collectSystemReviewIssues(username);
+    const authorization = systemCodeReviewAuthorization(username);
+    const review = { issues, authorization, executionId, error: supplied.error };
     return { review, selectedContext: { issues }, recoveredWork: supplied.recoveredWork,
       recoveredPrepared: supplied.recoveredPrepared, toolAccess: 'read-only',
       runInvestigation: issues.length > 0 && supplied.reportOnly !== true,
@@ -104,17 +112,21 @@ export const HelpTicketReviewResultNode = defineNode({
     const prepared: PreparedReview = inputs.prepared ?? prepareCodeReviewResult(inputs.review, inputs.toolWork);
     let recorded = false;
     if (properties?.operation === 'record') {
+      const username = typeof context.username === 'string' ? context.username.trim() : '';
+      if (!username || username === 'anonymous') {
+        throw new Error('Help Ticket Review Result requires an authenticated username');
+      }
       const memory = inputs.memory as Array<{ eventId: string; filePath: string }>;
       if (!memory?.length) throw new Error('The review report has not been saved to Persona Memory');
       for (const result of prepared.issues) {
-        const ticket = getTicket(context.username!, result.id);
+        const ticket = getTicket(username, result.id);
         if (!ticket) throw new Error(`Review issue no longer exists: ${result.id}`);
         if (ticket.lastCodeReview?.executionId === prepared.executionId) continue;
-        if (result.outcome === 'duplicate' && (result.duplicateOf === result.id || !getTicket(context.username!, result.duplicateOf!))) {
+        if (result.outcome === 'duplicate' && (!result.duplicateOf || result.duplicateOf === result.id || !getTicket(username, result.duplicateOf))) {
           throw new Error(`Duplicate review has no distinct existing ticket: ${result.duplicateOf}`);
         }
         const status = { resolved: 'resolved', unresolved: 'needs_fix', not_actionable: 'wont_fix', duplicate: 'duplicate' } as const;
-        updateTicket(context.username!, result.id, {
+        updateTicket(username, result.id, {
           status: prepared.failed ? 'investigating' : status[result.outcome], duplicateOf: result.duplicateOf,
           llmAnalysis: { analyzedAt: new Date().toISOString(), summary: result.diagnosis,
             ...(!prepared.failed ? { rootCause: result.diagnosis } : {}),

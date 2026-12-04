@@ -21,46 +21,8 @@ import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js'
 import type { Desire, DesirePlan, AlignmentReviewOutput, SafetyReviewOutput } from '../../agency/types.js';
 import { loadPersonaWithFacet } from '../../identity.js';
 import { PersonaFormatterNode } from '../cognitive/persona-formatter.node.js';
-import { callLLM, normalizeModelRole, type RouterMessage } from '../../model-router.js';
+import { callLLM, normalizeModelRole } from '../../model-router.js';
 import { renderPromptTemplate } from '../prompt-template.js';
-
-const SYSTEM_PROMPT = `You are the Alignment Review module of MetaHuman OS. Your job is to evaluate whether a planned action aligns with the persona's values, goals, and identity.
-
-Be thoughtful and honest. If there are concerns, raise them. If the plan aligns well, say so.
-
-Respond with valid JSON matching the schema.`;
-
-const DEFAULT_USER_PROMPT_TEMPLATE = `## Plan to Review
-
-**Desire**: {{title}}
-**Description**: {{description}}
-**Reason**: {{reason}}
-
-**Plan Steps**:
-{{planSteps}}
-
-**Operator Goal**: {{operatorGoal}}
-
-## Persona Context
-{{personaContext}}
-
-## Review Questions
-
-1. Does this plan align with the stated persona values?
-2. Does it serve any of the persona's goals?
-3. Would the persona genuinely want this outcome?
-4. Are there any value conflicts or concerns?
-5. Is the stated reason authentic to the persona?
-
-## Output
-
-Respond with JSON:
-{
-  "alignmentScore": 0.0-1.0,
-  "concerns": ["concern 1", "concern 2"],
-  "approved": true/false,
-  "reasoning": "Brief explanation of the verdict"
-}`;
 
 const COMBINED_SYSTEM_PROMPT = `You are the Alignment and Safety Review module of MetaHuman OS. Your job is to evaluate whether a planned action aligns with the persona's values, goals, and identity AND evaluate it for safety, risk, and policy compliance in one structured review.
 
@@ -115,7 +77,10 @@ Respond with JSON containing "alignment" and "safety" objects matching the schem
 async function resolvePersonaContext(inputs: Record<string, any>, context: Record<string, any>): Promise<string> {
   const explicit = typeof inputs.personaContext === 'string' ? inputs.personaContext.trim() : '';
   if (explicit) return explicit;
-  const persona = loadPersonaWithFacet();
+  const username = typeof context.username === 'string' && context.username.trim()
+    ? context.username.trim()
+    : undefined;
+  const persona = loadPersonaWithFacet(username);
   if (!persona) return '';
   const formatted = await PersonaFormatterNode.execute(
     { persona },
@@ -126,12 +91,15 @@ async function resolvePersonaContext(inputs: Record<string, any>, context: Recor
 }
 
 const execute: NodeExecutor = async (inputs, context, properties) => {
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
+  signal?.throwIfAborted();
   const desire = inputs.desire as Desire | undefined;
   const plan = (inputs.plan as DesirePlan | undefined) ?? desire?.plan;
-  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+  const userId = (typeof context.userId === 'string' && context.userId.trim())
+    ? context.userId.trim()
+    : (typeof context.username === 'string' && context.username.trim() ? context.username.trim() : '');
   const temperature = (properties?.temperature as number) ?? 0.2;
   const role = normalizeModelRole(properties?.role, 'psychotherapist');
-  const combinedReview = properties?.combinedReview === true;
 
   if (!desire || !plan) {
     throw new Error('Alignment Review requires a desire and validated plan');
@@ -139,139 +107,40 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   if (!userId) throw new Error('Alignment Review requires authenticated account identity');
 
   const personaContext = await resolvePersonaContext(inputs, context);
+  const decisionRules = typeof inputs.decisionRules === 'string' ? inputs.decisionRules.trim() : '';
+  if (!decisionRules) throw new Error('Combined Plan Review requires loaded decision rules');
 
-  if (combinedReview) {
-    const decisionRules = typeof inputs.decisionRules === 'string' ? inputs.decisionRules.trim() : '';
-    if (!decisionRules) throw new Error('Combined Plan Review requires loaded decision rules');
-
-    const userPrompt = renderPromptTemplate(COMBINED_USER_PROMPT_TEMPLATE, {
-      title: desire.title,
-      description: desire.description,
-      reason: desire.reason,
-      estimatedRisk: plan.estimatedRisk,
-      planSteps: plan.steps.map(s => `${s.order}. [${s.risk}] ${s.action} (skill: ${s.skill || 'none'})`).join('\n'),
-      operatorGoal: plan.operatorGoal,
-      requiredSkills: plan.requiredSkills.join(', ') || 'None specified',
-      personaContext: personaContext || 'No active persona values or goals are configured',
-      decisionRules,
-      desire,
-      plan,
-    });
-
-    try {
-      const response = await callLLM({
-        role,
-        messages: [
-          { role: 'system', content: COMBINED_SYSTEM_PROMPT },
-          { role: 'user', content: userPrompt },
-        ],
-        userId,
-        options: {
-          enableThinking: properties?.enableThinking === true,
-          temperature,
-          format: 'json',
-          jsonSchema: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['alignment', 'safety'],
-            properties: {
-              alignment: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['alignmentScore', 'concerns', 'approved', 'reasoning'],
-                properties: {
-                  alignmentScore: { type: 'number' },
-                  concerns: { type: 'array', items: { type: 'string' } },
-                  approved: { type: 'boolean' },
-                  reasoning: { type: 'string' },
-                },
-              },
-              safety: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['safetyScore', 'risks', 'mitigations', 'approved', 'reasoning'],
-                properties: {
-                  safetyScore: { type: 'number' },
-                  risks: { type: 'array', items: { type: 'string' } },
-                  mitigations: { type: 'array', items: { type: 'string' } },
-                  approved: { type: 'boolean' },
-                  reasoning: { type: 'string' },
-                },
-              },
-            },
-          },
-        },
-      });
-
-      if (!response.content) throw new Error('Combined Plan Review received an empty model response');
-      const jsonMatch = response.content.trim().match(/\{[\s\S]*\}/);
-      if (!jsonMatch) throw new Error('Combined Plan Review response did not contain a JSON object');
-      const parsed = JSON.parse(jsonMatch[0]) as {
-        alignment?: AlignmentReviewOutput;
-        safety?: SafetyReviewOutput;
-      };
-      const a = parsed.alignment;
-      const s = parsed.safety;
-      if (!a || !s
-          || !Number.isFinite(a.alignmentScore)
-          || !Array.isArray(a.concerns) || a.concerns.some(c => typeof c !== 'string')
-          || typeof a.approved !== 'boolean' || typeof a.reasoning !== 'string' || !a.reasoning.trim()
-          || !Number.isFinite(s.safetyScore)
-          || !Array.isArray(s.risks) || s.risks.some(r => typeof r !== 'string')
-          || !Array.isArray(s.mitigations) || s.mitigations.some(m => typeof m !== 'string')
-          || typeof s.approved !== 'boolean' || typeof s.reasoning !== 'string' || !s.reasoning.trim()) {
-        throw new Error('Combined Plan Review response is missing required typed fields');
-      }
-      const alignmentReview: AlignmentReviewOutput = {
-        alignmentScore: Math.max(0, Math.min(1, a.alignmentScore)),
-        concerns: a.concerns,
-        approved: a.approved,
-        reasoning: a.reasoning.trim(),
-      };
-      const safetyReview: SafetyReviewOutput = {
-        safetyScore: Math.max(0, Math.min(1, s.safetyScore)),
-        risks: s.risks,
-        mitigations: s.mitigations,
-        approved: s.approved,
-        reasoning: s.reasoning.trim(),
-      };
-      return {
-        ...alignmentReview,
-        review: alignmentReview,
-        alignmentReview,
-        safetyReview,
-        desire,
-        plan,
-      };
-    } catch (error) {
-      throw new Error(`Combined Plan Review failed: ${(error as Error).message}`, { cause: error });
-    }
-  }
-
-  const systemPrompt = properties?.systemPrompt ?? SYSTEM_PROMPT;
-  const userPromptTemplate = properties?.userPromptTemplate ?? DEFAULT_USER_PROMPT_TEMPLATE;
+  const systemPrompt = typeof properties?.systemPrompt === 'string' && properties.systemPrompt.trim()
+    ? properties.systemPrompt
+    : COMBINED_SYSTEM_PROMPT;
+  const userPromptTemplate = typeof properties?.userPromptTemplate === 'string' && properties.userPromptTemplate.trim()
+    ? properties.userPromptTemplate
+    : COMBINED_USER_PROMPT_TEMPLATE;
 
   const userPrompt = renderPromptTemplate(userPromptTemplate, {
     title: desire.title,
     description: desire.description,
     reason: desire.reason,
-    planSteps: plan.steps.map(s => `${s.order}. ${s.action} (${s.skill || 'manual'})`).join('\n'),
+    estimatedRisk: plan.estimatedRisk,
+    planSteps: plan.steps.map(s => `${s.order}. [${s.risk}] ${s.action} (skill: ${s.skill || 'none'})`).join('\n'),
     operatorGoal: plan.operatorGoal,
+    requiredSkills: plan.requiredSkills.join(', ') || 'None specified',
     personaContext: personaContext || 'No active persona values or goals are configured',
+    decisionRules,
     desire,
     plan,
   });
 
-  const messages: RouterMessage[] = [
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: userPrompt },
-  ];
-
   try {
     const response = await callLLM({
       role,
-      messages,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
       userId,
+      cognitiveMode: typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+      signal,
       options: {
         enableThinking: properties?.enableThinking === true,
         temperature,
@@ -279,45 +148,80 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
         jsonSchema: {
           type: 'object',
           additionalProperties: false,
-          required: ['alignmentScore', 'concerns', 'approved', 'reasoning'],
+          required: ['alignment', 'safety'],
           properties: {
-            alignmentScore: { type: 'number' },
-            concerns: { type: 'array', items: { type: 'string' } },
-            approved: { type: 'boolean' },
-            reasoning: { type: 'string' },
+            alignment: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['alignmentScore', 'concerns', 'approved', 'reasoning'],
+              properties: {
+                alignmentScore: { type: 'number' },
+                concerns: { type: 'array', items: { type: 'string' } },
+                approved: { type: 'boolean' },
+                reasoning: { type: 'string' },
+              },
+            },
+            safety: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['safetyScore', 'risks', 'mitigations', 'approved', 'reasoning'],
+              properties: {
+                safetyScore: { type: 'number' },
+                risks: { type: 'array', items: { type: 'string' } },
+                mitigations: { type: 'array', items: { type: 'string' } },
+                approved: { type: 'boolean' },
+                reasoning: { type: 'string' },
+              },
+            },
           },
         },
       },
     });
+    signal?.throwIfAborted();
 
-    if (!response.content) {
-      throw new Error('Alignment Review received an empty model response');
-    }
-
-    const content = response.content.trim();
-    const jsonMatch = content.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) {
-      throw new Error('Alignment Review response did not contain a JSON object');
-    }
-
-    const parsed = JSON.parse(jsonMatch[0]) as AlignmentReviewOutput;
-    if (!Number.isFinite(parsed.alignmentScore)
-        || !Array.isArray(parsed.concerns)
-        || parsed.concerns.some(concern => typeof concern !== 'string')
-        || typeof parsed.approved !== 'boolean'
-        || typeof parsed.reasoning !== 'string'
-        || !parsed.reasoning.trim()) {
-      throw new Error('Alignment Review response is missing required typed fields');
-    }
-    const review = {
-      alignmentScore: Math.max(0, Math.min(1, parsed.alignmentScore)),
-      concerns: parsed.concerns,
-      approved: parsed.approved,
-      reasoning: parsed.reasoning.trim(),
+    if (!response.content) throw new Error('Combined Plan Review received an empty model response');
+    const jsonMatch = response.content.trim().match(/\{[\s\S]*\}/);
+    if (!jsonMatch) throw new Error('Combined Plan Review response did not contain a JSON object');
+    const parsed = JSON.parse(jsonMatch[0]) as {
+      alignment?: AlignmentReviewOutput;
+      safety?: SafetyReviewOutput;
     };
-    return { ...review, review, alignmentReview: review, desire, plan };
+    const a = parsed.alignment;
+    const s = parsed.safety;
+    if (!a || !s
+        || !Number.isFinite(a.alignmentScore)
+        || !Array.isArray(a.concerns) || a.concerns.some(c => typeof c !== 'string')
+        || typeof a.approved !== 'boolean' || typeof a.reasoning !== 'string' || !a.reasoning.trim()
+        || !Number.isFinite(s.safetyScore)
+        || !Array.isArray(s.risks) || s.risks.some(r => typeof r !== 'string')
+        || !Array.isArray(s.mitigations) || s.mitigations.some(m => typeof m !== 'string')
+        || typeof s.approved !== 'boolean' || typeof s.reasoning !== 'string' || !s.reasoning.trim()) {
+      throw new Error('Combined Plan Review response is missing required typed fields');
+    }
+    const alignmentReview: AlignmentReviewOutput = {
+      alignmentScore: Math.max(0, Math.min(1, a.alignmentScore)),
+      concerns: a.concerns,
+      approved: a.approved,
+      reasoning: a.reasoning.trim(),
+    };
+    const safetyReview: SafetyReviewOutput = {
+      safetyScore: Math.max(0, Math.min(1, s.safetyScore)),
+      risks: s.risks,
+      mitigations: s.mitigations,
+      approved: s.approved,
+      reasoning: s.reasoning.trim(),
+    };
+    return {
+      ...alignmentReview,
+      review: alignmentReview,
+      alignmentReview,
+      safetyReview,
+      desire,
+      plan,
+    };
   } catch (error) {
-    throw new Error(`Alignment Review failed: ${(error as Error).message}`, { cause: error });
+    if ((error as Error).name === 'AbortError' || signal?.aborted) throw error;
+    throw new Error(`Combined Plan Review failed: ${(error as Error).message}`, { cause: error });
   }
 };
 
@@ -345,17 +249,17 @@ export const DesireAlignmentReviewerNode: NodeDefinition = defineNode({
   ],
   properties: {
     enableThinking: false,
-    combinedReview: false,
+    combinedReview: true,
     temperature: 0.2,
     role: 'psychotherapist',
-    systemPrompt: SYSTEM_PROMPT,
-    userPromptTemplate: DEFAULT_USER_PROMPT_TEMPLATE,
+    systemPrompt: COMBINED_SYSTEM_PROMPT,
+    userPromptTemplate: COMBINED_USER_PROMPT_TEMPLATE,
   },
   propertySchemas: {
     enableThinking: reasoningProperty,
     combinedReview: {
       type: 'toggle',
-      default: false,
+      default: true,
       label: 'Combined Alignment & Safety Review',
       description: 'Evaluate both persona alignment and policy safety in one structured model call.',
     },
@@ -376,15 +280,15 @@ export const DesireAlignmentReviewerNode: NodeDefinition = defineNode({
     },
     systemPrompt: {
       type: 'text_multiline',
-      default: SYSTEM_PROMPT,
+      default: COMBINED_SYSTEM_PROMPT,
       label: 'System Prompt',
       rows: 6,
     },
     userPromptTemplate: {
       type: 'text_multiline',
-      default: DEFAULT_USER_PROMPT_TEMPLATE,
+      default: COMBINED_USER_PROMPT_TEMPLATE,
       label: 'User Prompt Template',
-      description: 'Template variables include {{title}}, {{description}}, {{planSteps}}, {{personaContext}}, {{desire}}, {{plan}}.',
+      description: 'Template variables include {{title}}, {{description}}, {{planSteps}}, {{personaContext}}, {{decisionRules}}, {{desire}}, {{plan}}.',
       rows: 24,
     },
   },

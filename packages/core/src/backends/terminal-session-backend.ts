@@ -5,22 +5,22 @@ import type {
 } from '../escalation-backend.js'
 import {
   getBigBrotherSessionState,
+  getTerminalState,
   startTerminalService,
   stopBigBrotherSession,
   warmBigBrotherSession,
   executeInBigBrotherSession,
 } from '../terminal/client.js'
-import { isTerminalBigBrotherProviderInstalled, type TerminalBigBrotherProvider } from '../terminal/providers/cli.js'
+import { isTerminalBigBrotherProviderInstalled } from '../terminal/providers/cli.js'
+import type { TerminalProvider } from '../terminal/types.js'
 
 interface TerminalBackendDefinition {
-  id: TerminalBigBrotherProvider
+  id: TerminalProvider
   name: string
   description: string
 }
 
 export function createTerminalSessionBackend(definition: TerminalBackendDefinition): EscalationBackend {
-  let ready = false
-
   return {
     ...definition,
     supportsStreaming: true,
@@ -29,15 +29,14 @@ export function createTerminalSessionBackend(definition: TerminalBackendDefiniti
       return isTerminalBigBrotherProviderInstalled(definition.id)
     },
 
-    isReady(): boolean {
-      return ready
+    async isReady(): Promise<boolean> {
+      return (await getTerminalState()).status === 'running'
     },
 
     async start(): Promise<boolean> {
       if (!await this.isAvailable()) return false
-      await startTerminalService()
-      ready = true
-      return ready
+      const state = await startTerminalService()
+      return state.status === 'running'
     },
 
     async warmup(options?: EscalationOptions): Promise<void> {
@@ -48,7 +47,6 @@ export function createTerminalSessionBackend(definition: TerminalBackendDefiniti
     },
 
     async stop(): Promise<void> {
-      ready = false
       if ((await getBigBrotherSessionState()).provider === definition.id) {
         await stopBigBrotherSession()
       }
@@ -56,15 +54,6 @@ export function createTerminalSessionBackend(definition: TerminalBackendDefiniti
 
     async execute(prompt: string, options?: EscalationOptions): Promise<EscalationResult> {
       return executeInBigBrotherSession(definition.id, prompt, options)
-    },
-
-    async *executeStreaming(
-      prompt: string,
-      options?: EscalationOptions,
-    ): AsyncGenerator<string, EscalationResult, unknown> {
-      const result = await executeInBigBrotherSession(definition.id, prompt, options)
-      if (result.success && result.output) yield result.output
-      return result
     },
   }
 }

@@ -6,7 +6,7 @@
  * In chat: falls back to context.userMessage
  */
 
-import { defineNode, type NodeDefinition } from '../types.js';
+import { defineNode, isForbiddenPropertyKey, type NodeDefinition } from '../types.js';
 
 export const TextInputNode: NodeDefinition = defineNode({
   id: 'text_input',
@@ -44,7 +44,7 @@ export const TextInputNode: NodeDefinition = defineNode({
     const inputKey = typeof properties?.inputKey === 'string'
       ? properties.inputKey.trim()
       : '';
-    const runtimeText = inputKey && typeof context[inputKey] === 'string'
+    const runtimeText = inputKey && !isForbiddenPropertyKey(inputKey) && Object.hasOwn(context, inputKey) && typeof context[inputKey] === 'string'
       ? context[inputKey].trim()
       : '';
     const text = runtimeText || properties?.message || context.userMessage || '';

@@ -6,11 +6,16 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (value === undefined) return 'null'
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
   const entries = Object.keys(value as Record<string, unknown>)
     .sort()
-    .filter(key => !['actionId', 'decidedAt', 'timestamp', 'id', 'requestId', 'observedAt'].includes(key))
+    .filter(key => !['actionId', 'decidedAt', 'timestamp', 'id', 'requestId', 'observedAt', 'createdAt', 'timing'].includes(key))
+    .filter(key => {
+      const entry = (value as Record<string, unknown>)[key]
+      return entry !== undefined && typeof entry !== 'function' && typeof entry !== 'symbol'
+    })
     .map(key => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`)
   return `{${entries.join(',')}}`
 }
@@ -20,6 +25,45 @@ export function hashStepSignature(value: unknown): string {
     ? value.replace(/\s+/g, ' ').trim().toLowerCase()
     : canonicalJson(value)
   return createHash('sha256').update(normalized).digest('hex').slice(0, 16)
+}
+
+function finiteNumber(...candidates: unknown[]): number | null {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) return Math.abs(candidate)
+  }
+  return null
+}
+
+function feedbackProgressed(feedback: Record<string, unknown> | null): boolean {
+  if (!feedback || feedback.type !== 'completed') return false
+  const data = isPlainRecord(feedback.data) ? feedback.data : null
+  const progress = isPlainRecord(data?.progress)
+    ? data.progress
+    : isPlainRecord(feedback.progress)
+      ? feedback.progress
+      : null
+  if (data?.stalled === true || progress?.stalled === true
+    || Boolean(data?.stalledReason || progress?.stalledReason)) {
+    return false
+  }
+  const moved = finiteNumber(
+    feedback.movedMetres,
+    data?.movedMetres,
+    data?.distanceMetres,
+    progress?.movedMetres,
+  )
+  const rotated = finiteNumber(
+    feedback.rotatedDegrees,
+    feedback.turnedDegrees,
+    data?.rotatedDegrees,
+    data?.turnedDegrees,
+    progress?.rotatedDegrees,
+    progress?.turnedDegrees,
+  )
+  if (moved !== null || rotated !== null) {
+    return (moved !== null && moved >= 0.05) || (rotated !== null && rotated >= 5)
+  }
+  return true
 }
 
 export interface LoopGuardAssessment {
@@ -49,21 +93,44 @@ export function evaluateExecutionLoopGuard(
 
   // 1. Check consecutive identical failed/incomplete physical actions in durable history.
   const actionOutcomes = new Map<string, boolean>()
+  const actionsByActionId = new Map<string, unknown>()
   for (const event of events) {
-    if (event.kind === 'physical_result' && event.actionId && isPlainRecord(event.payload)) {
+    if (!isPlainRecord(event.payload)) continue
+    if (event.kind === 'physical_result' && event.actionId) {
       const feedback = isPlainRecord(event.payload.feedback) ? event.payload.feedback : null
-      const moved = typeof feedback?.movedMetres === 'number' ? Math.abs(feedback.movedMetres) : null
-      const progressed = feedback?.type === 'completed' && (moved === null || moved >= 0.05)
-      actionOutcomes.set(event.actionId, progressed)
+      actionOutcomes.set(event.actionId, feedbackProgressed(feedback))
+      if (event.payload.action !== undefined) {
+        actionsByActionId.set(event.actionId, event.payload.action)
+      }
+    } else if (event.kind === 'action_accepted' && event.actionId && event.payload.action !== undefined) {
+      if (!actionsByActionId.has(event.actionId)) {
+        actionsByActionId.set(event.actionId, event.payload.action)
+      }
     }
   }
 
-  const acceptedActions = events.filter(event => event.kind === 'action_accepted' && isPlainRecord(event.payload))
-  if (acceptedActions.length >= maxIdenticalRepeats) {
-    const tail = acceptedActions.slice(-maxIdenticalRepeats)
-    const sigs = tail.map(event => hashStepSignature((event.payload as Record<string, unknown>).action))
+  const actionAttempts: Array<{ actionId?: string; action: unknown }> = []
+  const seenActionIds = new Set<string>()
+  for (const event of events) {
+    if ((event.kind !== 'action_accepted' && event.kind !== 'physical_result') || !isPlainRecord(event.payload)) {
+      continue
+    }
+    if (event.actionId) {
+      if (seenActionIds.has(event.actionId)) continue
+      const action = actionsByActionId.get(event.actionId)
+      if (action === undefined) continue
+      seenActionIds.add(event.actionId)
+      actionAttempts.push({ actionId: event.actionId, action })
+    } else if (event.payload.action !== undefined) {
+      actionAttempts.push({ action: event.payload.action })
+    }
+  }
+
+  if (actionAttempts.length >= maxIdenticalRepeats) {
+    const tail = actionAttempts.slice(-maxIdenticalRepeats)
+    const sigs = tail.map(attempt => hashStepSignature(attempt.action))
     const allSame = sigs.every(sig => sig === sigs[0])
-    const noneProgressed = tail.every(event => !event.actionId || actionOutcomes.get(event.actionId) !== true)
+    const noneProgressed = tail.every(attempt => !attempt.actionId || actionOutcomes.get(attempt.actionId) !== true)
     if (allSame && noneProgressed) {
       return {
         blocked: true,

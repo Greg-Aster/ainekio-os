@@ -4,6 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { derived, get, writable } from 'svelte/store';
+import { readJsonSafe } from '../lib/client/api-config.js';
 
 // Reuse AgencyDashboard.spec.ts's real-handler/lifecycle approach. Only HTTP
 // and the mounted Coordinator consumer are fixtures; no approval is executed.
@@ -24,7 +25,7 @@ function prompt(apiFetch: (url: string, options?: RequestInit) => Promise<Respon
   const connection = writable('live');
   let mounted!: () => () => void;
   let consumers = 0;
-  const state = vm.createContext({ apiFetch, AbortController, encodeURIComponent, console, derived, get,
+  const state = vm.createContext({ apiFetch, readJsonSafe, AbortController, encodeURIComponent, console, derived, get,
     $isOwner: true, isOwner: owner, currentUserStore: user, coordinatorSnapshot: snapshots, coordinatorConnection: connection,
     pendingDesires: [], processingId: null, loadError: '', actionError: '', expanded: false, expandedDesireId: null,
     observation: new AbortController(), listRead: null,
@@ -188,5 +189,44 @@ test('a profile switch does not send remaining approvals using another account',
     finish(Response.json({ success: true })); await batch; await settle();
     assert.equal(mutations, 1);
     assert.equal(view.state.pendingDesires.length, 0);
+  } finally { release(); }
+});
+
+test('ApprovalPrompt uses readJsonSafe for non-JSON proxy errors and blocks concurrent double-clicks', async () => {
+  assert.doesNotMatch(source, /\.json\(/, 'ApprovalPrompt must not invoke raw .json()');
+  assert.doesNotMatch(source, /\bsetInterval\b/, 'ApprovalPrompt must not poll');
+  assert.doesNotMatch(source, /\{@html\b|innerHTML/, 'ApprovalPrompt must not use HTML sinks');
+
+  // 502 HTML on loadPendingDesires reports HTTP status cleanly without SyntaxError.
+  const failingLoad = prompt(async () => new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+  const releaseLoad = failingLoad.mount();
+  await settle();
+  try {
+    assert.match(failingLoad.state.loadError, /502/);
+    assert.doesNotMatch(failingLoad.state.loadError, /Unexpected token|JSON/i);
+  } finally { releaseLoad(); }
+
+  // 502 HTML on approve/reject reports HTTP status cleanly and double-click while in flight sends only one request.
+  let finishDecision!: (res: Response) => void;
+  let postCount = 0;
+  const view = prompt(async (_url, options) => {
+    if (options?.method === 'POST') {
+      postCount++;
+      return new Promise<Response>(resolve => { finishDecision = resolve; });
+    }
+    return Response.json({ desires: [desire('d1')] });
+  });
+  const release = view.mount();
+  await settle();
+  try {
+    const first = view.state.handleDecision('d1', 'approve');
+    await view.state.handleDecision('d1', 'approve');
+    await view.state.handleDecision('d1', 'reject');
+    await view.state.handleApproveAll();
+    assert.equal(postCount, 1, 're-entrant approve/reject clicks while busy must be ignored');
+    finishDecision(new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+    await first;
+    assert.match(view.state.actionError, /Failed to approve desire \(502\)/);
+    assert.equal(view.state.processingId, null);
   } finally { release(); }
 });

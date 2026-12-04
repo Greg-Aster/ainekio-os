@@ -86,7 +86,7 @@ export async function executeInnerCuriosityQuestionGenerator(
     if (memories.length === 0) {
       return { status: 'skipped', reason: 'no-memories', question: '', memoriesConsidered: 0 };
     }
-    const memoriesText = memories.map((m: any, i: number) => `${i + 1}. ${m.content}`).join('\n');
+    const memoriesText = innerCuriosityMemoryContext(memories, 'Outward Curiosity memories');
     const personaInput = inputs.personaPrompt as any;
     const personaPrompt = personaInput?.formatted || personaInput || '';
     const values = { personaPrompt, memoriesText, taskBrief: inputs.taskBrief || '' };
@@ -117,12 +117,14 @@ export async function executeInnerCuriosityQuestionGenerator(
       0,
       2,
     );
+    const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
     const response = await dependencies.callModel({
       role: 'persona',
       messages,
       userId: username,
       cognitiveMode: context.cognitiveMode,
       options: { enableThinking: properties?.enableThinking === true, temperature: outwardTemperature },
+      signal,
       onProgress: context.emitProgress,
     });
     throwIfAborted(context);
@@ -167,12 +169,14 @@ export async function executeInnerCuriosityQuestionGenerator(
   const maxTokens = properties.maxTokens === -1
     ? -1
     : boundedNumber(properties.maxTokens, 192, 'Inner Curiosity question maxTokens', 32, 2_048, true);
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
   const response = await dependencies.callModel({
     role: 'persona',
     messages,
     userId: typeof context.userId === 'string' ? context.userId : context.username,
     cognitiveMode: context.cognitiveMode,
     options: { enableThinking: properties?.enableThinking === true, temperature, maxTokens },
+    signal,
     onProgress: context.emitProgress,
   });
   throwIfAborted(context);
@@ -213,7 +217,6 @@ export const InnerCuriosityQuestionGeneratorNode: NodeDefinition = defineNode({
     temperature: 0.8,
     outwardTemperature: 0.6,
     maxTokens: 192,
-    timeout: 300_000,
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     userPromptTemplate: DEFAULT_USER_PROMPT,
     outwardSystemPrompt: DEFAULT_OUTWARD_SYSTEM_PROMPT,
@@ -224,7 +227,6 @@ export const InnerCuriosityQuestionGeneratorNode: NodeDefinition = defineNode({
     temperature: { type: 'slider', default: 0.8, min: 0, max: 2, step: 0.05, label: 'Inner Temperature' },
     outwardTemperature: { type: 'slider', default: 0.6, min: 0, max: 2, step: 0.05, label: 'Outward Temperature' },
     maxTokens: { type: 'number', default: -1, min: -1, max: 2_048, label: 'Maximum Tokens' },
-    timeout: { type: 'number', default: 300_000, min: 1_000, label: 'Timeout (ms)', advanced: true },
     systemPrompt: {
       type: 'text_multiline',
       default: DEFAULT_SYSTEM_PROMPT,

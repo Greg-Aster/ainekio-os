@@ -16,6 +16,9 @@ export async function executeDesireOutcomeReviewWork(
 ): Promise<DesireOutcomeReviewResult | DesireArchiveResult> {
   const user = getUserByUsername(task.username)
   if (!user) throw new Error(`Desire outcome review user not found: ${task.username}`)
+  if (user.role !== 'owner') {
+    throw new Error(`Desire outcome review requires owner role (user '${user.username}' has role '${user.role}')`)
+  }
   const desireId = typeof task.input.desireId === 'string' && task.input.desireId.trim()
     ? task.input.desireId.trim()
     : undefined

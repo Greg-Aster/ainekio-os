@@ -5,34 +5,43 @@
    * Each message type has its own self-contained card component.
    */
   import Thinking from '../Thinking.svelte';
-  import type { ChatMessage, ReasoningStage } from '../../lib/client/composables/useMessages';
-  import { getCardComponent, isVisibleInMode, formatReasoningLabel } from './message-discriminator';
+  import {
+    getMessageSelectionKey,
+    type ChatMessage,
+    type ReasoningStage,
+  } from '../../lib/client/composables/useMessages';
+  import { getCardComponent, formatReasoningLabel } from './message-discriminator';
   import { cardComponents } from './cards/index';
 
   // Props
   export let messages: ChatMessage[] = [];
-  export let mode: 'conversation' | 'inner' | 'combined' = 'conversation';
-  export let showSystemMessages: boolean = false;
-  export let selectedMessageIndex: number | null = null;
+  export let selectedMessageKey: string | null = null;
   export let reasoningStages: ReasoningStage[] = [];
   export let showThinkingIndicator: boolean = false;
   export let thinkingSteps: string = '';
   export let thinkingStatusLabel: string = '';
 
-  // Filter visible messages based on mode
-  $: visibleMessages = messages
-    .map((msg, originalIndex) => ({ msg, originalIndex }))
-    .filter(({ msg }) => isVisibleInMode(msg, mode, showSystemMessages));
+  // Compute stable selection keys and deduplicated render keys for Svelte #each.
+  $: keyedMessages = (() => {
+    const counts = new Map<string, number>();
+    return messages.map((msg, index) => {
+      const selectionKey = getMessageSelectionKey(msg) ?? `idx:${index}`;
+      const seen = counts.get(selectionKey) ?? 0;
+      counts.set(selectionKey, seen + 1);
+      const renderKey = seen === 0 ? selectionKey : `${selectionKey}#${seen}`;
+      return { msg, index, selectionKey, renderKey };
+    });
+  })();
 </script>
 
 <div class="messages-list">
-  {#each visibleMessages as { msg, originalIndex } (msg.timestamp + '-' + originalIndex)}
+  {#each keyedMessages as { msg, index, selectionKey, renderKey } (renderKey)}
     {@const cardType = getCardComponent(msg)}
     <svelte:component
       this={cardComponents[cardType]}
       message={msg}
-      index={originalIndex}
-      isSelected={selectedMessageIndex === originalIndex}
+      {index}
+      isSelected={selectedMessageKey !== null && selectedMessageKey === selectionKey}
       on:messageClick
       on:deleteMessage
       on:validateMessage

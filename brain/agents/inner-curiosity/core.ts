@@ -188,23 +188,6 @@ function parseOutcome(value: unknown): InnerCuriosityOutcome {
   }
 }
 
-function completedNodeOutput(
-  graphState: GraphExecutionState,
-  nodeType: string,
-): Record<string, unknown> | null {
-  const matches = [...graphState.nodes.values()].filter(node => node.definition?.type === nodeType)
-  if (matches.length === 0) return null
-  if (matches.length !== 1) {
-    throw new Error(`Inner Curiosity graph requires at most one ${nodeType} node; found ${matches.length}`)
-  }
-  const [match] = matches
-  if (match.status === 'skipped') return null
-  if (match.status !== 'completed' || !match.outputs) {
-    throw new Error(`Inner Curiosity graph node ${nodeType} ended with status ${match.status}`)
-  }
-  return match.outputs
-}
-
 function evaluateGraphOutcome(graphState: GraphExecutionState): InnerCuriosityOutcome {
   // A completed finite pass can retain detached robot speech delivery once all
   // graph nodes have finished and recorded endTime.
@@ -221,9 +204,6 @@ function evaluateGraphOutcome(graphState: GraphExecutionState): InnerCuriosityOu
 
   const state = requireGraphNodeOutput(graphState, 'inner_curiosity_state')
   if (state.outcome !== undefined) return parseOutcome(state.outcome)
-
-  const noMemories = completedNodeOutput(graphState, 'inner_curiosity_no_memories')
-  if (noMemories) return parseOutcome(noMemories.outcome)
 
   return parseOutcome(requireGraphNodeOutput(graphState, 'inner_curiosity_complete').outcome)
 }

@@ -13,20 +13,61 @@ import {
   getAuditSettings,
   purgeOldAuditLogs,
 } from '../../audit.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { isProfileLockedError } from '../../profile-sync.js';
+import { storageClient } from '../../storage-client.js';
+
+const MIN_RETENTION_DAYS = 1;
+const MAX_RETENTION_DAYS = 3650;
+
+function getProfileLockReason(username: string): string | null {
+  const status = storageClient.status(username);
+  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
+    return status.error;
+  }
+  const resolved = storageClient.resolveProfileRoot(username);
+  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
+    return resolved.error;
+  }
+  if (
+    resolved.success
+    && resolved.profileRoot
+    && isProfileEncrypted(resolved.profileRoot)
+    && !isProfileUnlocked(resolved.profileRoot)
+  ) {
+    return 'Profile is locked. Please unlock with your encryption password.';
+  }
+  return null;
+}
+
+function requireOwnerUnlocked(req: UnifiedRequest): UnifiedResponse | null {
+  if (
+    !req?.user?.isAuthenticated
+    || (req.user.role as string) === 'anonymous'
+    || typeof req.user.username !== 'string'
+    || !req.user.username.trim()
+  ) {
+    return { status: 401, error: 'Authentication required' };
+  }
+
+  if (req.user.role !== 'owner') {
+    return { status: 403, error: 'Owner role required' };
+  }
+
+  const lockReason = getProfileLockReason(req.user.username);
+  if (lockReason) {
+    return { status: 423, error: lockReason };
+  }
+
+  return null;
+}
 
 /**
  * GET /api/audit-control - Get audit settings (owner only)
  */
 export async function handleGetAuditControl(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user } = req;
-
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required' };
-  }
-
-  if (user.role !== 'owner') {
-    return { status: 403, error: 'Owner role required' };
-  }
+  const denied = requireOwnerUnlocked(req);
+  if (denied) return denied;
 
   try {
     return successResponse({
@@ -34,8 +75,11 @@ export async function handleGetAuditControl(req: UnifiedRequest): Promise<Unifie
       enabled: isAuditEnabled(),
     });
   } catch (error) {
+    if (isProfileLockedError(error)) {
+      return { status: 423, error: (error as Error).message };
+    }
     console.error('[audit-control] GET error:', error);
-    return { status: 500, error: (error as Error).message };
+    return { status: 500, error: 'Failed to read audit settings' };
   }
 }
 
@@ -43,27 +87,44 @@ export async function handleGetAuditControl(req: UnifiedRequest): Promise<Unifie
  * POST /api/audit-control - Update audit settings (owner only)
  */
 export async function handleSetAuditControl(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const { user, body } = req;
+  const denied = requireOwnerUnlocked(req);
+  if (denied) return denied;
 
-  if (!user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required' };
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return { status: 400, error: 'Request body must be an object' };
   }
 
-  if (user.role !== 'owner') {
-    return { status: 403, error: 'Owner role required' };
+  const { enabled, retentionDays, purgeOld } = req.body as Record<string, unknown>;
+  const settings: Parameters<typeof configureAudit>[0] = {};
+
+  if (enabled !== undefined) {
+    if (typeof enabled !== 'boolean') {
+      return { status: 400, error: 'enabled must be a boolean' };
+    }
+    settings.enabled = enabled;
+  }
+
+  if (retentionDays !== undefined) {
+    if (
+      typeof retentionDays !== 'number'
+      || !Number.isSafeInteger(retentionDays)
+      || retentionDays < MIN_RETENTION_DAYS
+      || retentionDays > MAX_RETENTION_DAYS
+    ) {
+      return { status: 400, error: `retentionDays must be an integer between ${MIN_RETENTION_DAYS} and ${MAX_RETENTION_DAYS}` };
+    }
+    settings.retentionDays = retentionDays;
+  }
+
+  if (purgeOld !== undefined && typeof purgeOld !== 'boolean') {
+    return { status: 400, error: 'purgeOld must be a boolean' };
+  }
+
+  if (enabled === undefined && retentionDays === undefined && purgeOld === undefined) {
+    return { status: 400, error: 'At least one of enabled, retentionDays, or purgeOld is required' };
   }
 
   try {
-    const { enabled, retentionDays, purgeOld } = body || {};
-    const settings: Parameters<typeof configureAudit>[0] = {};
-
-    if (typeof enabled === 'boolean') {
-      settings.enabled = enabled;
-    }
-
-    if (typeof retentionDays === 'number' && retentionDays > 0) {
-      settings.retentionDays = retentionDays;
-    }
     if (Object.keys(settings).length) configureAudit(settings);
 
     if (purgeOld === true) {
@@ -76,7 +137,10 @@ export async function handleSetAuditControl(req: UnifiedRequest): Promise<Unifie
       enabled: isAuditEnabled(),
     });
   } catch (error) {
+    if (isProfileLockedError(error)) {
+      return { status: 423, error: (error as Error).message };
+    }
     console.error('[audit-control] POST error:', error);
-    return { status: 500, error: (error as Error).message };
+    return { status: 500, error: 'Failed to update audit settings' };
   }
 }

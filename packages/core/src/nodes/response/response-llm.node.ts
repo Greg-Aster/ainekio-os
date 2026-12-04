@@ -25,9 +25,8 @@ import { reasoningProperty, modelRouterDefinition } from '../llm/model-router.sc
  */
 
 import { defineNode, type NodeDefinition } from '../types.js';
-import { callLLM } from '../../model-router.js';
-import { resolveModelForCognitiveMode } from '../../model-resolver.js';
-import { loadOperatorConfig } from '../../config.js';
+import { callLLM, getContextualCognitiveMode, resolveModelUsername, type ModelProgressEvent } from '../../model-router.js';
+import { resolveModel, resolveModelForCognitiveMode } from '../../model-resolver.js';
 import type { Desire } from '../../agency/types.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
@@ -194,7 +193,7 @@ function buildBigBrotherPrompt(
   properties?: Record<string, any>
 ): string {
   const cardTypeInstructions = properties?.cardTypeInstructions || CARD_TYPE_INSTRUCTIONS;
-  const instructions = cardTypeInstructions[cardType];
+  const instructions = Object.hasOwn(cardTypeInstructions, cardType) ? cardTypeInstructions[cardType] : undefined;
   if (!instructions) throw new Error(`Response LLM has no instructions for card type ${cardType}`);
 
   let desireContext = '';
@@ -251,22 +250,23 @@ function requireResponseOutput(value: unknown, responseText: string): ResponseLL
 
 /** Parse a visible Big Brother response plus its required terminal action block. */
 export function parseBigBrotherResponse(rawResponse: string): ResponseLLMOutput {
-  const jsonMatch = rawResponse.match(/```json\s*\n?([\s\S]*?)\n?```\s*$/);
-  if (jsonMatch) {
+  // Match only the trailing ```json ... ``` fence without crossing an earlier code fence.
+  const jsonMatch = rawResponse.match(/```json[ \t]*\r?\n?((?:(?!```)[\s\S])*?)\r?\n?```\s*$/i);
+  if (jsonMatch && jsonMatch.index !== undefined) {
     try {
       const parsed = JSON.parse(jsonMatch[1]);
-      const response = rawResponse.substring(0, rawResponse.lastIndexOf('```json')).trim();
+      const response = rawResponse.slice(0, jsonMatch.index).trim();
       return requireResponseOutput(parsed, response);
     } catch (error) {
       throw new Error(`Response LLM returned an invalid JSON action block: ${(error as Error).message}`);
     }
   }
 
-  const bareJsonMatch = rawResponse.match(/\{[\s\S]*"suggestedAction"[\s\S]*\}\s*$/);
-  if (bareJsonMatch) {
+  const bareJsonMatch = rawResponse.match(/\{[^{}]*"suggestedAction"[\s\S]*\}\s*$/);
+  if (bareJsonMatch && bareJsonMatch.index !== undefined) {
     try {
       const parsed = JSON.parse(bareJsonMatch[0]);
-      const response = rawResponse.substring(0, rawResponse.lastIndexOf(bareJsonMatch[0])).trim();
+      const response = rawResponse.slice(0, bareJsonMatch.index).trim();
       return requireResponseOutput(parsed, response);
     } catch (error) {
       throw new Error(`Response LLM returned invalid JSON: ${(error as Error).message}`);
@@ -290,15 +290,18 @@ async function callLocalLLM(
   cardType: string,
   cardContext: string,
   message: string,
-  desire?: Desire,
-  properties?: Record<string, any>,
-  signal?: AbortSignal,
+  desire: Desire | undefined,
+  properties: Record<string, any> | undefined,
+  signal: AbortSignal | undefined,
+  username: string,
+  cognitiveMode?: string,
+  onProgress?: (event: ModelProgressEvent) => void,
 ): Promise<ResponseLLMOutput> {
   console.log(`${LOG_PREFIX} Using configured local LLM route`);
   if (signal?.aborted) throw new DOMException('Response LLM cancelled', 'AbortError');
 
   const cardTypeInstructions = properties?.cardTypeInstructions || CARD_TYPE_INSTRUCTIONS;
-  const instructions = cardTypeInstructions[cardType];
+  const instructions = Object.hasOwn(cardTypeInstructions, cardType) ? cardTypeInstructions[cardType] : undefined;
   if (!instructions) throw new Error(`Response LLM has no instructions for card type ${cardType}`);
 
   const systemPrompt = renderPromptTemplate(
@@ -323,6 +326,9 @@ async function callLocalLLM(
 
   const result = await callLLM({
     role: (properties?.role ?? 'persona') as ModelRole,
+    userId: username,
+    cognitiveMode,
+    onProgress,
     signal,
     messages: [
       { role: 'system', content: systemPrompt },
@@ -355,6 +361,8 @@ export const ResponseLLMNode: NodeDefinition = defineNode({
   id: 'response_llm',
   name: 'Response LLM',
   category: 'cognitive',
+  color: '#ef4444',
+  bgColor: '#991b1b',
   inputs: [
     { name: 'cardType', type: 'string', description: 'Type of card' },
     { name: 'cardContext', type: 'string', description: 'Formatted context' },
@@ -374,7 +382,6 @@ export const ResponseLLMNode: NodeDefinition = defineNode({
     temperature: 0.7,
     maxTokens: 1024,
     useBigBrother: true,
-    bigBrotherTimeoutMs: 300000,
     cardTypeInstructions: CARD_TYPE_INSTRUCTIONS,
     bigBrotherPromptTemplate: DEFAULT_BIG_BROTHER_PROMPT_TEMPLATE,
     localSystemPromptTemplate: DEFAULT_LOCAL_SYSTEM_PROMPT_TEMPLATE,
@@ -405,15 +412,6 @@ export const ResponseLLMNode: NodeDefinition = defineNode({
       default: true,
       label: 'Use Big Brother',
       description: 'Route through Big Brother for tool execution and terminal visibility',
-    },
-    bigBrotherTimeoutMs: {
-      type: 'number',
-      default: 300000,
-      min: 30000,
-      max: 900000,
-      step: 10000,
-      label: 'Big Brother Timeout (ms)',
-      description: 'Maximum time to wait for Big Brother backend execution',
     },
     cardTypeInstructions: {
       type: 'json',
@@ -447,7 +445,8 @@ export const ResponseLLMNode: NodeDefinition = defineNode({
     const cardContext = typeof inputs.cardContext === 'string' ? inputs.cardContext : '';
     const message = typeof inputs.message === 'string' ? inputs.message : '';
     const desire = inputs.desire as Desire | undefined;
-    const username = context.username || context.userId;
+    const rawUsername = context.username || context.userId;
+    const username = resolveModelUsername(rawUsername);
     const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
 
     if (!username || username === 'anonymous') throw new Error('Response LLM requires an authenticated user');
@@ -459,28 +458,43 @@ export const ResponseLLMNode: NodeDefinition = defineNode({
     console.log(`${LOG_PREFIX} Card type: ${cardType}`);
     console.log(`${LOG_PREFIX} User: ${username}`);
     console.log(`${LOG_PREFIX} Card context length: ${cardContext.length}`);
-    console.log(`${LOG_PREFIX} Message: "${message.substring(0, 50)}..."`);
+    console.log(`${LOG_PREFIX} Message length: ${message.length}`);
 
-    // The same Persona assignment selects the card response provider.
-    const operatorConfig = username ? loadOperatorConfig(username, true) : null; // Skip cache for fresh config
-    const bigBrotherEnabled = resolveModelForCognitiveMode(context.cognitiveMode || 'dual', 'persona', username).provider === 'big-brother';
+    // Resolve the configured node role (defaulting to persona) using the profile's effective cognitive mode.
+    const role = (properties?.role ?? 'persona') as ModelRole;
+    const effectiveCognitiveMode = getContextualCognitiveMode(context.cognitiveMode, username);
+    const resolvedModel = effectiveCognitiveMode
+      ? resolveModelForCognitiveMode(effectiveCognitiveMode, role, username)
+      : resolveModel(role, undefined, username);
+    const bigBrotherEnabled = resolvedModel.provider === 'big-brother';
     const useBigBrotherProp = properties?.useBigBrother ?? true;
-    const preferredBackend = operatorConfig?.bigBrotherMode?.provider;
+    const preferredBackend = typeof resolvedModel.metadata?.cliProvider === 'string'
+      ? resolvedModel.metadata.cliProvider
+      : undefined;
+    const resolvedModelName = resolvedModel.model || undefined;
+    const reasoningEffort = typeof resolvedModel.metadata?.reasoningEffort === 'string'
+      ? resolvedModel.metadata.reasoningEffort
+      : undefined;
+    const enableThinking = typeof properties?.enableThinking === 'boolean'
+      ? properties.enableThinking
+      : undefined;
 
     console.log(`${LOG_PREFIX} Big Brother config: enabled=${bigBrotherEnabled}, property=${useBigBrotherProp}`);
     console.log(`${LOG_PREFIX} Decision: ${bigBrotherEnabled && useBigBrotherProp ? '→ Using Big Brother' : '→ Using local LLM'}`);
 
     // Use the explicitly configured Big Brother route when enabled.
     if (bigBrotherEnabled && useBigBrotherProp) {
-      console.log(`${LOG_PREFIX} 🤖 Routing to Big Brother for tool execution and terminal visibility`);
+      console.log(`${LOG_PREFIX} Routing to Big Brother for tool execution and terminal visibility`);
 
       const prompt = buildBigBrotherPrompt(cardType, cardContext, message, desire, properties);
       const { escalate } = await import('../../escalation-backend.js');
       console.log(`${LOG_PREFIX} Sending prompt to Big Brother backend (${preferredBackend || 'default'})`);
       const result = await escalate(prompt, {
-        timeout: properties?.bigBrotherTimeoutMs ?? 300000,
         username,
         preferredBackend,
+        ...(resolvedModelName ? { model: resolvedModelName } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(enableThinking !== undefined ? { enableThinking } : {}),
         sessionId: context.sessionId,
         signal,
       });
@@ -492,14 +506,24 @@ export const ResponseLLMNode: NodeDefinition = defineNode({
         response: parsed.response,
         suggestedAction: parsed.suggestedAction,
         actionData: parsed.actionData,
-        rawOutput: { backend: preferredBackend },
+        rawOutput: { backend: preferredBackend, model: resolvedModelName },
         usedBigBrother: true,
       };
     }
 
     // Big Brother not enabled - use local LLM
     console.log(`${LOG_PREFIX} Big Brother not enabled, using local LLM`);
-    const result = await callLocalLLM(cardType, cardContext, message, desire, properties, signal);
+    const result = await callLocalLLM(
+      cardType,
+      cardContext,
+      message,
+      desire,
+      properties,
+      signal,
+      username,
+      context.cognitiveMode,
+      context.emitProgress,
+    );
     return { ...result, usedBigBrother: false };
   },
 });

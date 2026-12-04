@@ -646,3 +646,284 @@ test('trackLocomotionProgress preserves autonomous 4.5s unsnag window and flags 
   tracked = trackLocomotionProgress(goal, sFinal.evalRes.progress, sFinal.measurement, tracked.tracker, sFinal.nowMs)
   assert.match(tracked.stalledReason!, /Locomotion progress stalled \(5 consecutive measurements over 5\.6s without progress.*stalledJointsMask=4/)
 })
+
+test('Conversation Image Output attaches candidate and confirmed exact-frame observations, serves binary frames, and turns off cleanly when removed from graph', async () => {
+  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+    const { loadBufferForUser, getBufferPathForUser } = await import('../conversation-buffer.js')
+    const { routeRequest } = await import('../api/index.js')
+    const f = fixture('image-out-body')
+    try {
+      const candFrameId = 'ainekio-camera-fixture-gateway-fixture-robot-1-77'
+      const confFrameId = 'ainekio-camera-fixture-gateway-fixture-robot-1-78'
+      const nowMs = Date.now()
+      const obsIso = new Date(nowMs).toISOString()
+      const expIso = new Date(nowMs + 10_000).toISOString()
+      const candFrame = {
+        id: candFrameId,
+        mimeType: 'image/jpeg',
+        timestamp: obsIso,
+        dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+      }
+      const confPerception = {
+        version: 1 as const,
+        robotId: 'fixture-robot',
+        gatewayInstance: 'fixture-gateway',
+        epoch: 1,
+        frameCounter: 78,
+        observedAt: obsIso,
+        expiresAt: expIso,
+        timeBasis: 'gateway_receipt' as const,
+        backend: 'owlv2',
+        model: 'owlv2-base',
+        summary: 'Confirmed yellow duck',
+        uncertainties: [],
+        objects: [{
+          label: 'yellow duck',
+          score: 0.91,
+          box: { x: 0.35, y: 0.42, width: 0.22, height: 0.28 },
+          trackId: 'trk-duck-1',
+        }],
+      }
+      const confFrame = {
+        id: confFrameId,
+        mimeType: 'image/jpeg',
+        timestamp: confPerception.observedAt,
+        dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+        metadata: { recognition: confPerception },
+      }
+
+      // Step 1: initial acknowledgement BEFORE seeing anything + stream search (owlv2_queries)
+      replies.push(
+        multiStepRoute,
+        toolCallReply([
+          { id: 'call_sp_1', name: 'speak_aloud', args: { text: 'Scanning for the yellow duck.' } },
+          { id: 'call_se_1', name: 'sense_environment', args: { capture_photo: false, owlv2_queries: ['yellow duck'] } },
+        ]),
+      )
+      const step1 = await f.run(undefined, { userMessage: 'Find the yellow duck.' })
+      assert.equal(step1.status, 'waiting', step1.error?.stack)
+      const execId = step1.executionId!
+
+      const [searchRead] = core.dispatchEnvironmentVisualReads(f.observation.sessionId)
+      assert.ok(searchRead, 'Expected search visual read')
+      core.recordEnvironmentVisualReadResult({
+        ...searchRead,
+        type: 'environment.visual.result',
+        visual: candFrame,
+        vision: {
+          operation: 'search',
+          queryId: 'q-duck',
+          frameId: candFrameId,
+          perception: {
+            version: 1,
+            robotId: 'fixture-robot',
+            gatewayInstance: 'fixture-gateway',
+            epoch: 1,
+            frameCounter: 77,
+            observedAt: candFrame.timestamp,
+            expiresAt: expIso,
+            timeBasis: 'gateway_receipt',
+            backend: 'owlv2',
+            model: 'owlv2-base',
+            summary: 'Candidate yellow duck',
+            uncertainties: [],
+            objects: [{
+              label: 'yellow duck',
+              score: 0.52,
+              box: { x: 0.5, y: 0.55, width: 0.14, height: 0.16 },
+              trackId: 'trk-duck-1',
+            }],
+          },
+        },
+      } as any)
+      await new Promise(resolve => setImmediate(resolve))
+
+      // Step 2: speaks about candidate on frame 77 and captures 960P confirmation photo (frame 78)
+      replies.push(
+        toolCallReply([
+          { id: 'call_sp_2', name: 'speak_aloud', args: { text: 'I spotted a yellow candidate ahead—taking a photo to confirm.' } },
+          { id: 'call_se_2', name: 'sense_environment', args: { capture_photo: true } },
+        ]),
+      )
+      const step2 = await f.run(execId)
+      assert.equal(step2.status, 'waiting', step2.error?.stack)
+
+      const [capCmd] = f.received.splice(0)
+      assert.equal(capCmd.type, 'captureImage')
+      f.complete(capCmd)
+      core.publishEnvironmentObservation({
+        ...f.observation,
+        id: 'conf-obs-78',
+        metadata: { actionId: capCmd.id },
+        visual: { ...confFrame, metadata: { ...confFrame.metadata, actionId: capCmd.id } },
+        state: {
+          ...f.observation.state,
+          locomotionMeasurement: {
+            position: {
+              available: true,
+              source: 'moge2',
+              frameId: confFrameId,
+              observedAt: confFrame.timestamp,
+              depthSpatial: {
+                available: true,
+                schema: 'ainekio-depth-grid-v1',
+                rows: 8,
+                columns: 8,
+                values: new Array(64).fill(1.2),
+                valid: new Array(64).fill(true),
+              },
+            },
+          },
+        },
+      } as any, { username })
+
+      // Step 3: confirms match citing evidence_frame_id=confFrameId
+      replies.push(
+        toolCallReply([{
+          id: 'call_done_duck',
+          name: 'complete_or_park_objective',
+          args: {
+            status: 'completed',
+            summary: 'Confirmed yellow duck.',
+            evidence_frame_id: confFrameId,
+            speak_final: 'Confirmed—it is the yellow duck right ahead!',
+          },
+        }]),
+      )
+      const step3 = await f.run(execId)
+      assert.equal(step3.status, 'completed', step3.error?.stack)
+
+      const rawBufferJson = fs.readFileSync(getBufferPathForUser(username, 'conversation'), 'utf8')
+      assert.equal(rawBufferJson.includes('data:image'), false, 'Zero base64 image bytes may be written to conversation-buffer-conversation.json')
+
+      const convMsgs = loadBufferForUser(username, 'conversation').messages
+      const msg1 = convMsgs.find(m => m.content === 'Scanning for the yellow duck.')!
+      const msg2 = convMsgs.find(m => m.content === 'I spotted a yellow candidate ahead—taking a photo to confirm.')!
+      const msg3 = convMsgs.find(m => m.content === 'Confirmed—it is the yellow duck right ahead!')!
+      assert.ok(msg1 && msg2 && msg3, 'All three spoken steps must be in Conversation Buffer')
+      assert.equal(msg1.meta?.cameraObservations, undefined, 'Pre-scan acknowledgement must not attach an unreferenced frame')
+      assert.equal(msg2.meta?.cameraObservations?.[0]?.frameId, candFrameId)
+      assert.equal(msg2.meta?.cameraObservations?.[0]?.detections?.[0]?.status, 'candidate')
+      assert.equal(msg3.meta?.cameraObservations?.[0]?.frameId, confFrameId)
+      assert.equal(msg3.meta?.cameraObservations?.[0]?.detections?.[0]?.status, 'confirmed')
+      assert.equal(msg3.meta?.cameraObservations?.[0]?.depth?.rows, 8)
+      assert.equal(msg3.meta?.cameraObservations?.[0]?.depth?.clearanceM, 1.2)
+
+      // Binary frame endpoint serves exact saved JPEG to owner, denies guest and other users
+      const okRes = await routeRequest({
+        method: 'GET',
+        path: `/api/executions/${encodeURIComponent(execId)}/frames/${encodeURIComponent(confFrameId)}`,
+        user: { userId: username, username, role: 'owner', isAuthenticated: true },
+      })
+      assert.equal(okRes.status, 200)
+      assert.equal(okRes.contentType, 'image/jpeg')
+      assert.ok(Buffer.isBuffer(okRes.binary) && okRes.binary.length > 0)
+
+      const guestRes = await routeRequest({
+        method: 'GET',
+        path: `/api/executions/${encodeURIComponent(execId)}/frames/${encodeURIComponent(confFrameId)}`,
+        user: { userId: 'g', username: 'guest', role: 'guest', isAuthenticated: true },
+      })
+      assert.equal(guestRes.status, 403)
+
+      const otherUserRes = await routeRequest({
+        method: 'GET',
+        path: `/api/executions/${encodeURIComponent(execId)}/frames/${encodeURIComponent(confFrameId)}`,
+        user: { userId: 'other', username: 'someone-else', role: 'standard', isAuthenticated: true },
+      })
+      assert.equal(otherUserRes.status, 403)
+
+      const freshOwner = 'fresh-owner-no-db'
+      const freshDbPath = path.join(root, 'profiles', freshOwner, 'state', 'sessions', 'executions.sqlite')
+      const missingRes = await routeRequest({
+        method: 'GET',
+        path: `/api/executions/missing-exec/frames/missing-frame`,
+        user: { userId: freshOwner, username: freshOwner, role: 'owner', isAuthenticated: true },
+      })
+      assert.equal(missingRes.status, 404)
+      assert.equal(fs.existsSync(freshDbPath), false, '404 lookup must not create an empty executions.sqlite DB')
+    } finally { f.unsubscribe() }
+
+    // Removing image-out from environment-mode.json disables chat thumbnails cleanly without breaking text replies
+    const envPath = path.join(root, 'etc/cognitive-graphs/environment-mode.json')
+    const savedEnvJson = fs.readFileSync(envPath, 'utf8')
+    const fNoImg = fixture('no-image-out-body')
+    try {
+      const parsedEnv = JSON.parse(savedEnvJson)
+      parsedEnv.nodes = parsedEnv.nodes.filter((n: any) => n.id !== 'image-out')
+      parsedEnv.edges = parsedEnv.edges.filter((e: any) => e.source !== 'image-out' && e.target !== 'image-out')
+      const graphWithoutImageOut = validateSvelteFlowGraph(parsedEnv)
+
+      replies.push(
+        multiStepRoute,
+        toolCallReply([{ id: 'call_noimg_cap', name: 'sense_environment', args: { capture_photo: true } }]),
+      )
+      const work1 = manager.enqueue({ type: 'generic', handler: 'graph.resume', resource: 'local-llm', username, source: 'user', maxAttempts: 1, input: { requestId: randomUUID() } })
+      assert.ok(manager.claim(work1.id))
+      let res = await withGraphWork(work1, id => manager.attachExecution(work1.id, id), () => runDurableGraph({
+        graph: graphWithoutImageOut,
+        context: {
+          username,
+          userId: username,
+          sessionId: fNoImg.observation.sessionId,
+          userMessage: 'Check the desk without image-out.',
+          cognitiveMode: 'environment',
+          environmentObservation: fNoImg.observation,
+          environmentObservationCurrent: true,
+          recordPersonaMemory: false,
+        },
+      }), async input => manager.enqueue(input))
+      manager.complete(work1.id, true, {})
+      assert.equal(res.status, 'waiting', res.error?.stack)
+      const noImgExecId = res.executionId!
+
+      const [capNoImg] = fNoImg.received.splice(0)
+      fNoImg.complete(capNoImg)
+      core.publishEnvironmentObservation({
+        ...fNoImg.observation,
+        id: 'noimg-obs',
+        metadata: { actionId: capNoImg.id },
+        visual: { ...fNoImg.observation.visual!, id: 'noimg-frame', timestamp: new Date().toISOString(), metadata: { actionId: capNoImg.id } },
+      }, { username })
+
+      replies.push(
+        toolCallReply([{
+          id: 'call_noimg_done',
+          name: 'complete_or_park_objective',
+          args: { status: 'completed', summary: 'Checked desk.', evidence_frame_id: 'noimg-frame', speak_final: 'Desk checked without chat thumbnail.' },
+        }]),
+      )
+      const work2 = manager.enqueue({ type: 'generic', handler: 'graph.resume', resource: `execution:${noImgExecId}`, username, source: 'user', maxAttempts: 1, input: { requestId: randomUUID() } })
+      assert.ok(manager.claim(work2.id))
+      res = await withGraphWork(work2, id => manager.attachExecution(work2.id, id), () => runDurableGraph({
+        graph: graphWithoutImageOut,
+        executionId: noImgExecId,
+        context: {
+          username,
+          userId: username,
+          sessionId: fNoImg.observation.sessionId,
+          userMessage: 'Check the desk without image-out.',
+          cognitiveMode: 'environment',
+          environmentObservation: fNoImg.observation,
+          environmentObservationCurrent: true,
+          recordPersonaMemory: false,
+        },
+      }), async input => manager.enqueue(input))
+      manager.complete(work2.id, true, {})
+      assert.equal(res.status, 'completed', res.error?.stack)
+
+      const noImgMsg = loadBufferForUser(username, 'conversation').messages.find(
+        m => m.content === 'Desk checked without chat thumbnail.',
+      )!
+      assert.ok(noImgMsg, 'Text reply must still deliver when image-out node is removed')
+      assert.equal(noImgMsg.meta?.cameraObservations, undefined, 'Removing image-out must disable chat thumbnails')
+      const checkStore = openExecutionStore(username)
+      try {
+        assert.ok(checkStore.frame(noImgExecId, 'noimg-frame')?.dataUrl, 'execution_frames retention stays intact')
+      } finally { checkStore.close() }
+    } finally {
+      fs.writeFileSync(envPath, savedEnvJson)
+      fNoImg.unsubscribe()
+    }
+  })
+})

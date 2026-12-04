@@ -76,31 +76,34 @@ export function getCardComponent(message: ChatMessage): CardComponent {
   return 'AssistantMessageCard';
 }
 
+const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const SAFE_RGB_COMMA_RE = /^rgba?\(\s*\d{1,3}(?:\.\d+)?%?\s*,\s*\d{1,3}(?:\.\d+)?%?\s*,\s*\d{1,3}(?:\.\d+)?%?(?:\s*,\s*(?:\d+(?:\.\d+)?|\.\d+)%?)?\s*\)$/i;
+const SAFE_RGB_SPACE_RE = /^rgba?\(\s*\d{1,3}(?:\.\d+)?%?\s+\d{1,3}(?:\.\d+)?%?\s+\d{1,3}(?:\.\d+)?%?(?:\s*\/\s*(?:\d+(?:\.\d+)?|\.\d+)%?)?\s*\)$/i;
+const SAFE_HSL_COMMA_RE = /^hsla?\(\s*-?\d{1,3}(?:\.\d+)?(?:deg|rad|grad|turn)?\s*,\s*\d{1,3}(?:\.\d+)?%\s*,\s*\d{1,3}(?:\.\d+)?%(?:\s*,\s*(?:\d+(?:\.\d+)?|\.\d+)%?)?\s*\)$/i;
+const SAFE_HSL_SPACE_RE = /^hsla?\(\s*-?\d{1,3}(?:\.\d+)?(?:deg|rad|grad|turn)?\s+\d{1,3}(?:\.\d+)?%\s+\d{1,3}(?:\.\d+)?%(?:\s*\/\s*(?:\d+(?:\.\d+)?|\.\d+)%?)?\s*\)$/i;
+const SAFE_COLOR_KEYWORD_RE = /^[a-zA-Z]{3,20}$/;
+
 /**
- * Check if message should be visible in current mode
+ * Sanitize untrusted CSS color metadata before interpolating into an inline style attribute.
+ * Accepts only hex (#rgb/#rgba/#rrggbb/#rrggbbaa), numeric rgb()/rgba()/hsl()/hsla(),
+ * or safe alphabetic CSS color keywords. Rejects declarations, URLs, quotes, and newlines.
  */
-export function isVisibleInMode(
-  message: ChatMessage,
-  mode: 'conversation' | 'inner' | 'combined',
-  showSystemMessages: boolean = false
-): boolean {
-  if (mode === 'combined') return true;
-
-  const { role } = message;
-  const isInnerContent = role === 'thought' || role === 'reflection' || role === 'dream' || role === 'daydream' || role === 'reasoning';
-  const isSystemContent = role === 'system' || role === 'robot';
-
-  // System messages shown in any mode when showSystemMessages is true
-  if (showSystemMessages && isSystemContent) {
-    return true;
+export function sanitizeCssColor(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64) return '';
+  if (/[;:{}"'\\\r\n]|url\s*\(/i.test(trimmed)) return '';
+  if (
+    SAFE_HEX_COLOR_RE.test(trimmed)
+    || SAFE_RGB_COMMA_RE.test(trimmed)
+    || SAFE_RGB_SPACE_RE.test(trimmed)
+    || SAFE_HSL_COMMA_RE.test(trimmed)
+    || SAFE_HSL_SPACE_RE.test(trimmed)
+    || SAFE_COLOR_KEYWORD_RE.test(trimmed)
+  ) {
+    return trimmed;
   }
-
-  if (mode === 'inner') {
-    return isInnerContent;
-  }
-
-  // conversation mode - show user/assistant, exclude inner content
-  return !isInnerContent && !isSystemContent;
+  return '';
 }
 
 /**

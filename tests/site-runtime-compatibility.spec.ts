@@ -25,7 +25,7 @@ test('compiled startup checker verifies source identity and actual selected node
     const matching = check()
     assert.equal(matching.status, 0, matching.stdout + matching.stderr)
     assert.match(matching.stdout, /Runtime verified: compiled core matches source/)
-    const implementation = path.join(fixture, 'packages/core/src/nodes/utility/execution-context.node.ts')
+    const implementation = path.join(fixture, 'packages/core/src/durable-execution/execution-context-helpers.ts')
     const original = fs.readFileSync(implementation, 'utf8')
     fs.appendFileSync(implementation, '\n// Test deployment has newer source than its compiled runtime.\n')
     const stale = check()

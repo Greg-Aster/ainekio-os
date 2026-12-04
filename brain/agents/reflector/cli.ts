@@ -16,9 +16,9 @@ import { parseReflectorArgs, runReflector } from './core.js'
 
 async function main(): Promise<void> {
   initGlobalLogger('reflector')
-  const options = parseReflectorArgs(process.argv.slice(2))
 
   try {
+    const options = parseReflectorArgs(process.argv.slice(2))
     const outcome = await runReflector(options)
     console.log(
       outcome.status === 'generated'

@@ -1,13 +1,35 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import GPUMonitor from './GPUMonitor.svelte';
   import ActiveOperatorSettings from './ActiveOperatorSettings.svelte';
   import ModelRegistrySettings from './ModelRegistrySettings.svelte';
-  import { apiFetch } from '../lib/client/api-config';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
+  import { statusRefreshTrigger, statusStore } from '../stores/navigation';
+  import { isOwner } from '../stores/security-policy';
 
-  // Model info
-  let modelInfo: any = null;
-  let modelInfoError = '';
+  let mounted = true;
+  let bootRead: AbortController | null = null;
+  let auditRead: AbortController | null = null;
+  let loggingRead: AbortController | null = null;
+  let storageRead: AbortController | null = null;
+  let reflectorRead: AbortController | null = null;
+  let indexRead: AbortController | null = null;
+  let bootManagerSeq = 0;
+  let auditSeq = 0;
+  let loggingSeq = 0;
+  let storageSeq = 0;
+  let reflectorSeq = 0;
+  let indexSeq = 0;
+
+  // Active model info derived from shared statusStore (populated by ChatLayout -> GET /api/status)
+  $: statusLoading = !$statusStore;
+  $: statusError = $statusStore?.error || '';
+  $: statusModel = $statusStore?.data?.model ?? null;
+  $: activePersonaModel = statusModel?.current || $statusStore?.data?.modelRoles?.persona?.model || null;
+  $: activeAdapter = statusModel?.adapter ?? null;
+  $: activeAdapterLabel = activeAdapter
+    ? (activeAdapter.runLabel ?? activeAdapter.dataset ?? activeAdapter.modelName ?? activeAdapter.status ?? null)
+    : null;
 
   // Logging config
   let logLevel = '';
@@ -80,13 +102,22 @@
   let bootManagerFeedback: { type: 'success' | 'error'; text: string } | null = null;
 
   onMount(() => {
-    loadModelInfo();
-    loadLoggingConfig();
-    loadAuditLoggingState();
-    loadStorageStatus();
-    loadReflectorContentMode();
-    loadIndexContentMode();
-    loadBootManager();
+    void loadLoggingConfig();
+    void loadAuditLoggingState();
+    void loadStorageStatus();
+    void loadReflectorContentMode();
+    void loadIndexContentMode();
+    void loadBootManager();
+  });
+
+  onDestroy(() => {
+    mounted = false;
+    bootRead?.abort();
+    auditRead?.abort();
+    loggingRead?.abort();
+    storageRead?.abort();
+    reflectorRead?.abort();
+    indexRead?.abort();
   });
 
   function bootManagerSaveKey(agentId: string, key: string): string {
@@ -109,22 +140,29 @@
   }
 
   async function loadBootManager() {
+    if (!mounted) return false;
+    bootRead?.abort();
+    const controller = new AbortController();
+    bootRead = controller;
+    const seq = ++bootManagerSeq;
     bootManagerLoading = true;
     bootManagerFeedback = null;
     try {
-      const res = await apiFetch('/api/monitor');
-      if (!res.ok) {
-        throw new Error('Failed to load boot manager');
+      const res = await apiFetch('/api/monitor', { signal: controller.signal });
+      const data = await readJsonSafe(res);
+      if (!mounted || seq !== bootManagerSeq || controller.signal.aborted) return false;
+      if (!res.ok || !data || typeof data !== 'object') {
+        throw new Error(data?.error || `Failed to load boot manager (HTTP ${res.status})`);
       }
-      const data = await res.json();
       bootAgents = Array.isArray(data.bootAgents) ? data.bootAgents : [];
       return true;
     } catch (err) {
+      if (!mounted || seq !== bootManagerSeq || controller.signal.aborted) return false;
       console.error('[SystemSettings] Error loading boot manager:', err);
-      bootManagerFeedback = { type: 'error', text: (err as Error).message };
+      bootManagerFeedback = { type: 'error', text: err instanceof Error ? err.message : String(err) };
       return false;
     } finally {
-      bootManagerLoading = false;
+      if (mounted && seq === bootManagerSeq) bootManagerLoading = false;
     }
   }
 
@@ -145,42 +183,57 @@
           value,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || data.success === false) {
-        throw new Error(data.error || 'Failed to save boot setting');
+      const data = await readJsonSafe(res);
+      if (!mounted) return;
+      if (!res.ok || !data || typeof data !== 'object' || data.success === false) {
+        throw new Error(data?.error || `Failed to save boot setting (HTTP ${res.status})`);
       }
-      if (await loadBootManager()) {
+      if (await loadBootManager() && mounted) {
         bootManagerFeedback = { type: 'success', text: `${agent.displayName} boot setting saved` };
       }
     } catch (err) {
       console.error('[SystemSettings] Error saving boot manager setting:', err);
+      if (!mounted) return;
       await loadBootManager();
-      bootManagerFeedback = { type: 'error', text: (err as Error).message };
-    } finally {
-      const current = bootAgents.find(item => item.agentId === agent.agentId) || agent;
-      if (target) {
-        if (key === 'maxRetries') target.value = String(current[key]);
-        else target.checked = current[key];
+      if (mounted) {
+        bootManagerFeedback = { type: 'error', text: err instanceof Error ? err.message : String(err) };
       }
-      bootManagerSaving = '';
+    } finally {
+      if (mounted) {
+        const current = bootAgents.find(item => item.agentId === agent.agentId) || agent;
+        if (target) {
+          if (key === 'maxRetries') target.value = String(current[key]);
+          else target.checked = current[key];
+        }
+        bootManagerSaving = '';
+      }
     }
   }
 
   let auditRetentionDays: number | null = null;
 
   async function loadAuditLoggingState() {
+    if (!mounted) return;
+    auditRead?.abort();
+    const controller = new AbortController();
+    auditRead = controller;
+    const seq = ++auditSeq;
     auditLoggingLoading = true;
     auditError = '';
     try {
-      const res = await apiFetch('/api/audit-control');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load audit logging state');
+      const res = await apiFetch('/api/audit-control', { signal: controller.signal });
+      const data = await readJsonSafe(res);
+      if (!mounted || seq !== auditSeq || controller.signal.aborted) return;
+      if (!res.ok || !data || typeof data !== 'object') {
+        throw new Error(data?.error || `Failed to load audit logging state (HTTP ${res.status})`);
+      }
       auditLoggingEnabled = !!data.enabled;
       auditRetentionDays = data.retentionDays;
     } catch (err) {
-      auditError = (err as Error).message;
+      if (!mounted || seq !== auditSeq || controller.signal.aborted) return;
+      auditError = err instanceof Error ? err.message : String(err);
     } finally {
-      auditLoggingLoading = false;
+      if (mounted && seq === auditSeq) auditLoggingLoading = false;
     }
   }
 
@@ -198,17 +251,19 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: desired })
       });
-      if (!res.ok) {
-        throw new Error('Failed to update audit logging state');
+      const data = await readJsonSafe(res);
+      if (!mounted) return;
+      if (!res.ok || !data || typeof data !== 'object') {
+        throw new Error(data?.error || `Failed to update audit logging state (HTTP ${res.status})`);
       }
-      const data = await res.json();
       auditLoggingEnabled = !!data.enabled;
     } catch (err) {
       console.error('[SystemSettings] Error updating audit logging state:', err);
+      if (!mounted) return;
       if (target) target.checked = auditLoggingEnabled === true;
-      alert(`Failed to update audit logging: ${(err as Error).message}`);
+      alert(`Failed to update audit logging: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      auditLoggingSaving = false;
+      if (mounted) auditLoggingSaving = false;
     }
   }
 
@@ -224,36 +279,37 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ purgeOld: true })
       });
+      const data = await readJsonSafe(res);
+      if (!mounted) return;
       if (!res.ok) {
-        throw new Error('Failed to purge old logs');
+        throw new Error(data?.error || `Failed to purge old logs (HTTP ${res.status})`);
       }
       alert('Old audit logs have been purged successfully');
     } catch (err) {
       console.error('[SystemSettings] Error purging logs:', err);
-      alert(`Failed to purge logs: ${(err as Error).message}`);
-    }
-  }
-
-  async function loadModelInfo() {
-    modelInfoError = '';
-    try {
-      const res = await apiFetch('/api/model-info');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load model information');
-      modelInfo = data;
-    } catch (err) {
-      modelInfoError = (err as Error).message;
+      if (mounted) alert(`Failed to purge logs: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   async function loadLoggingConfig() {
+    if (!mounted) return;
+    loggingRead?.abort();
+    const controller = new AbortController();
+    loggingRead = controller;
+    const seq = ++loggingSeq;
     loggingMessage = '';
     try {
-      const response = await apiFetch('/api/logging-config');
-      const config = await response.json();
-      if (!response.ok) throw new Error(config.error || 'Failed to load logging config');
+      const response = await apiFetch('/api/logging-config', { signal: controller.signal });
+      const config = await readJsonSafe(response);
+      if (!mounted || seq !== loggingSeq || controller.signal.aborted) return;
+      if (!response.ok || !config || typeof config !== 'object') {
+        throw new Error(config?.error || `Failed to load logging config (HTTP ${response.status})`);
+      }
       logLevel = config.level;
-    } catch (err) { loggingMessage = (err as Error).message; }
+    } catch (err) {
+      if (!mounted || seq !== loggingSeq || controller.signal.aborted) return;
+      loggingMessage = err instanceof Error ? err.message : String(err);
+    }
   }
 
   async function saveLoggingConfig() {
@@ -263,40 +319,63 @@
     try {
       const response = await apiFetch('/api/logging-config', { method: 'POST',
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ level: logLevel }) });
-      if (!response.ok) throw new Error('Failed to save logging config');
+      const data = await readJsonSafe(response);
+      if (!mounted) return;
+      if (!response.ok) throw new Error(data?.error || `Failed to save logging config (HTTP ${response.status})`);
       loggingMessage = 'Logging configuration saved.';
-    } catch (err) { loggingMessage = (err as Error).message; }
-    finally { savingLogging = false; }
+    } catch (err) {
+      if (mounted) loggingMessage = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (mounted) savingLogging = false;
+    }
   }
 
   async function loadStorageStatus() {
+    if (!mounted) return;
+    storageRead?.abort();
+    const controller = new AbortController();
+    storageRead = controller;
+    const seq = ++storageSeq;
     storageLoading = true;
     storageError = '';
     try {
-      const res = await apiFetch('/api/storage-status');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load storage status');
+      const res = await apiFetch('/api/storage-status', { signal: controller.signal });
+      const data = await readJsonSafe(res);
+      if (!mounted || seq !== storageSeq || controller.signal.aborted) return;
+      if (!res.ok || !data || typeof data !== 'object') {
+        throw new Error(data?.error || `Failed to load storage status (HTTP ${res.status})`);
+      }
       storageStatus = data;
     } catch (err) {
-      storageError = (err as Error).message;
+      if (!mounted || seq !== storageSeq || controller.signal.aborted) return;
+      storageError = err instanceof Error ? err.message : String(err);
     } finally {
-      storageLoading = false;
+      if (mounted && seq === storageSeq) storageLoading = false;
     }
   }
 
   async function loadReflectorContentMode() {
+    if (!mounted) return;
+    reflectorRead?.abort();
+    const controller = new AbortController();
+    reflectorRead = controller;
+    const seq = ++reflectorSeq;
     reflectorContentModeLoading = true;
     reflectorError = '';
     try {
-      const res = await apiFetch('/api/trigger-manager');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load memory content mode');
+      const res = await apiFetch('/api/trigger-manager', { signal: controller.signal });
+      const data = await readJsonSafe(res);
+      if (!mounted || seq !== reflectorSeq || controller.signal.aborted) return;
+      if (!res.ok || !data || typeof data !== 'object') {
+        throw new Error(data?.error || `Failed to load memory content mode (HTTP ${res.status})`);
+      }
       const mode = data.snapshot?.globalSettings?.memoryContentMode;
       if (mode && ['all', 'user', 'agent'].includes(mode)) reflectorContentMode = mode as ContentMode;
     } catch (err) {
-      reflectorError = (err as Error).message;
+      if (!mounted || seq !== reflectorSeq || controller.signal.aborted) return;
+      reflectorError = err instanceof Error ? err.message : String(err);
     } finally {
-      reflectorContentModeLoading = false;
+      if (mounted && seq === reflectorSeq) reflectorContentModeLoading = false;
     }
   }
 
@@ -318,33 +397,45 @@
         })
       });
 
+      const data = await readJsonSafe(res);
+      if (!mounted) return;
       if (!res.ok) {
-        throw new Error('Failed to update memory content mode');
+        throw new Error(data?.error || `Failed to update memory content mode (HTTP ${res.status})`);
       }
 
       reflectorContentMode = newMode;
     } catch (err) {
       console.error('[SystemSettings] Error updating memory content mode:', err);
+      if (!mounted) return;
       target.value = reflectorContentMode;
-      alert(`Failed to update memory content mode: ${(err as Error).message}`);
+      alert(`Failed to update memory content mode: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      reflectorContentModeSaving = false;
+      if (mounted) reflectorContentModeSaving = false;
     }
   }
 
   async function loadIndexContentMode() {
+    if (!mounted) return;
+    indexRead?.abort();
+    const controller = new AbortController();
+    indexRead = controller;
+    const seq = ++indexSeq;
     indexContentModeLoading = true;
     indexError = '';
     try {
-      const res = await apiFetch('/api/embeddings');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load index content mode');
+      const res = await apiFetch('/api/embeddings', { signal: controller.signal });
+      const data = await readJsonSafe(res);
+      if (!mounted || seq !== indexSeq || controller.signal.aborted) return;
+      if (!res.ok || !data || typeof data !== 'object') {
+        throw new Error(data?.error || `Failed to load index content mode (HTTP ${res.status})`);
+      }
       const mode = data.indexContentMode;
       if (mode && ['all', 'user', 'agent'].includes(mode)) indexContentMode = mode as ContentMode;
     } catch (err) {
-      indexError = (err as Error).message;
+      if (!mounted || seq !== indexSeq || controller.signal.aborted) return;
+      indexError = err instanceof Error ? err.message : String(err);
     } finally {
-      indexContentModeLoading = false;
+      if (mounted && seq === indexSeq) indexContentModeLoading = false;
     }
   }
 
@@ -364,17 +455,20 @@
         })
       });
 
-      if (!res.ok) {
-        throw new Error('Failed to update index content mode');
+      const data = await readJsonSafe(res);
+      if (!mounted) return;
+      if (!res.ok || data?.success === false) {
+        throw new Error(data?.error || `Failed to update index content mode (HTTP ${res.status})`);
       }
 
       indexContentMode = newMode;
     } catch (err) {
       console.error('[SystemSettings] Error updating index content mode:', err);
+      if (!mounted) return;
       target.value = indexContentMode;
-      alert(`Failed to update index content mode: ${(err as Error).message}`);
+      alert(`Failed to update index content mode: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      indexContentModeSaving = false;
+      if (mounted) indexContentModeSaving = false;
     }
   }
 </script>
@@ -555,7 +649,7 @@
         class="select-field"
         value={indexContentMode}
         on:change={handleIndexContentModeChange}
-        disabled={indexContentModeLoading || indexContentModeSaving}
+        disabled={indexContentModeLoading || indexContentModeSaving || !$isOwner}
       >
         <option value="" disabled>Index content mode unavailable</option>
         {#each Object.entries(indexContentModeOptions) as [mode, description]}
@@ -623,41 +717,54 @@
   </div>
 
   <!-- Active Model Info -->
-  {#if modelInfoError}<div class="setting-group text-red-600" role="alert">{modelInfoError} <button class="btn-secondary btn-sm" on:click={loadModelInfo}>Retry</button></div>{/if}
-  {#if modelInfo}
-    <div class="setting-group">
-      <div class="setting-label">Active Model Info</div>
+  <div class="setting-group">
+    <div class="flex items-center justify-between gap-2 mb-2">
+      <div class="setting-label m-0">Active Model Info</div>
+      {#if statusError}
+        <button class="btn-secondary btn-sm" on:click={() => statusRefreshTrigger.update(n => n + 1)}>Retry</button>
+      {/if}
+    </div>
+    {#if statusLoading}
+      <div class="info-grid">
+        <div class="info-item">
+          <span class="info-key">Status:</span>
+          <span class="info-value text-gray-500 dark:text-gray-400">Loading...</span>
+        </div>
+      </div>
+    {:else if statusError && !activePersonaModel}
+      <div class="text-sm text-red-600 dark:text-red-400" role="alert">{statusError}</div>
+    {:else if activePersonaModel || statusModel}
       <div class="info-grid">
         <div class="info-item">
           <span class="info-key">Persona model:</span>
-          <span class="info-value font-mono">{modelInfo.activeModel}</span>
+          <span class="info-value font-mono">{activePersonaModel || 'Unavailable'}</span>
         </div>
-        {#if modelInfo.adapter}
+        {#if statusModel?.base}
           <div class="info-item">
-            <span class="info-key">Training candidate:</span>
-            <span class="info-value text-violet-600 dark:text-violet-400 font-semibold">
-              {modelInfo.adapter.runLabel ?? modelInfo.adapter.dataset}
-            </span>
-          </div>
-        {:else}
-          <div class="info-item">
-            <span class="info-key">Training candidate:</span>
-            <span class="info-value text-gray-400 dark:text-gray-500">None</span>
+            <span class="info-key">Base model:</span>
+            <span class="info-value font-mono">{statusModel.base}</span>
           </div>
         {/if}
+        <div class="info-item">
+          <span class="info-key">Training candidate:</span>
+          {#if activeAdapterLabel}
+            <span class="info-value text-violet-600 dark:text-violet-400 font-semibold">
+              {activeAdapterLabel}
+            </span>
+          {:else}
+            <span class="info-value text-gray-400 dark:text-gray-500">None</span>
+          {/if}
+        </div>
       </div>
-    </div>
-  {:else}
-    <div class="setting-group">
-      <div class="setting-label">Active Model Info</div>
+    {:else}
       <div class="info-grid">
         <div class="info-item">
           <span class="info-key">Status:</span>
           <span class="info-value text-gray-400 dark:text-gray-500">Unavailable</span>
         </div>
       </div>
-    </div>
-  {/if}
+    {/if}
+  </div>
 
   <!-- Logging Configuration -->
   <div class="setting-group">

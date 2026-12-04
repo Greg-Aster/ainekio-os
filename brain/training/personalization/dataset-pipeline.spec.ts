@@ -7,8 +7,14 @@ import { execFileSync } from 'node:child_process'
 import { CURATOR_POLICY_VERSION, episodicSourceHash, setAuditEnabled, selectReviewedPersonalizationDataset,
   type ReviewedPersonalizationDataset, type CuratedMemory, type EpisodicEvent } from '@metahuman/core'
 import { parseTrainingDataSettings } from '@metahuman/core/training-schema'
-import { parsePositiveInteger, parseCognitiveMode, preparePersonalizationDataset, type PersonalizationProgram } from './dataset-pipeline.js'
-import { buildCompanionExamples } from './companion-examples.js'
+import {
+  parsePositiveInteger,
+  parseCognitiveMode,
+  preparePersonalizationDataset,
+  sanitizeSubprocessEnv,
+  type PersonalizationProgram,
+} from './dataset-pipeline.js'
+import { buildCliTrainingConfig, resolveAdmittedTrainingConfigPath } from './full-cycle.js'
 
 const cutoff = '2026-09-09T00:00:00Z'
 setAuditEnabled(false)
@@ -50,36 +56,6 @@ test('reviewed examples retain author and family independence including previous
   assert.throws(() => selectReviewedPersonalizationDataset(sameFamily, settings, cutoff), /share a family/)
   assert.throws(() => selectReviewedPersonalizationDataset(reviewed, settings, cutoff,
     { assignments: { 'group:eval-family': 'train' }, completedSampleIds: [] }), /previously frozen/)
-})
-
-test('companion examples retain runtime instructions and freeze through the existing reviewed-data owner', async t => {
-  const persona = JSON.parse(fs.readFileSync(path.resolve('persona/core.json.template'), 'utf8'))
-  const reviewedDataset = await buildCompanionExamples(persona)
-  const selected = selectReviewedPersonalizationDataset(reviewedDataset, settings, cutoff)
-  assert.equal(selected.train.length, 108)
-  assert.equal(selected.evaluation.length, 36)
-  const environment = JSON.parse(fs.readFileSync(path.resolve('etc/cognitive-graphs/environment-mode.json'), 'utf8'))
-  const wake = JSON.parse(fs.readFileSync(path.resolve('etc/cognitive-graphs/robot-wake-up-mode.json'), 'utf8'))
-  const prompts = new Set([environment.nodes.find((node: any) => node.id === 'conversation-context').data.properties.systemPrompt.trim(),
-    wake.nodes.find((node: any) => node.id === 'context').data.properties.systemPrompt.trim()])
-  for (const row of [...selected.train, ...selected.evaluation]) {
-    assert.ok(prompts.has(row.messages[0]!.content))
-    const payload = JSON.parse(row.messages[1]!.content)
-    assert.equal(row.metadata.targetAuthor, 'assistant')
-    assert.equal(row.metadata.synthetic, true)
-    assert.equal(row.messages.at(-1)!.role, 'assistant')
-    if (row.id.endsWith('-personal-recall')) assert.equal(payload.recentConversation.length, 2)
-    if (row.id.endsWith('-unknown-person-wake')) {
-      assert.deepEqual(payload.recentConversation, [])
-      assert.doesNotMatch(row.messages.at(-1)!.content, /Greg|Avery|Morgan|Casey/)
-    }
-  }
-  const result = await preparePersonalizationDataset({ ...options(t), reviewedDataset }, {
-    settings, inspection: { records: [], sources: [], cutoff, errors: [] },
-    runProgram: async () => { throw new Error('Reviewed examples must retain their exact model context') },
-  })
-  assert.equal(result.sampleCount, selected.train.length)
-  assert.equal(result.evaluationCount, selected.evaluation.length)
 })
 function inputs() {
   const sources: EpisodicEvent[] = Array.from({ length: 40 }, (_, i) => ({
@@ -230,4 +206,162 @@ print(json.dumps(counts))
   const response = execFileSync('python3', ['-c', script, path.resolve(import.meta.dirname, '../../../docker/runpod-trainer/test_train_unsloth.py'),
     result.manifestPath, result.datasetPaths[0]!, result.evaluationPaths[0]!], { encoding: 'utf8' })
   assert.deepEqual(JSON.parse(response), { dual: 20, environment: 40 })
+})
+
+test('sanitizeSubprocessEnv strips RunPod and S3/AWS secret env vars while preserving runtime env', () => {
+  const cleaned = sanitizeSubprocessEnv({
+    PATH: '/usr/bin',
+    HOME: '/home/tester',
+    HF_HUB_OFFLINE: '1',
+    RUNPOD_API_KEY: 'rp-secret',
+    RUNPOD_TEMPLATE_ID: 'tpl-1',
+    AWS_SECRET_ACCESS_KEY: 'aws-secret',
+    AWS_ACCESS_KEY_ID: 'aws-key',
+    AWS_SESSION_TOKEN: 'aws-tok',
+    S3_SECRET_ACCESS_KEY: 's3-secret',
+    S3_ENDPOINT: 'https://s3.example.test',
+  })
+  assert.equal(cleaned.PATH, '/usr/bin')
+  assert.equal(cleaned.HOME, '/home/tester')
+  assert.equal(cleaned.HF_HUB_OFFLINE, '1')
+  for (const key of [
+    'RUNPOD_API_KEY',
+    'RUNPOD_TEMPLATE_ID',
+    'AWS_SECRET_ACCESS_KEY',
+    'AWS_ACCESS_KEY_ID',
+    'AWS_SESSION_TOKEN',
+    'S3_SECRET_ACCESS_KEY',
+    'S3_ENDPOINT',
+  ]) {
+    assert.equal(key in cleaned, false, `${key} must be stripped from local subprocess env`)
+  }
+})
+
+test('full-cycle preserves saved profile mode_filter when CLI --mode is omitted and validates METAHUMAN_TRAINING_CONFIG_PATH containment', t => {
+  const baseConfig = {
+    base_model: 'test-model',
+    num_train_epochs: 2,
+    max_samples: 100,
+    lora_rank: 8,
+    lora_alpha: 16,
+    learning_rate: 0.0001,
+    per_device_train_batch_size: 1,
+    gradient_accumulation_steps: 4,
+    max_seq_length: 2048,
+    quantization: 'Q4_K_M',
+    mode_filter: 'environment' as const,
+  }
+  assert.equal(buildCliTrainingConfig(baseConfig, undefined).mode_filter, 'environment')
+  assert.equal(buildCliTrainingConfig(baseConfig, 'dual').mode_filter, 'dual')
+
+  assert.throws(
+    () => resolveAdmittedTrainingConfigPath('alice', {
+      METAHUMAN_TRAINING_RUN_LABEL: '2026-12-02T10-00-00Z',
+      METAHUMAN_TRAINING_CONFIG_PATH: '/etc/passwd',
+    }),
+    /outside the admitted run/,
+  )
+  assert.throws(
+    () => resolveAdmittedTrainingConfigPath('../escape', {
+      METAHUMAN_TRAINING_RUN_LABEL: '2026-12-02T10-00-00Z',
+      METAHUMAN_TRAINING_CONFIG_PATH: '/tmp/config.json',
+    }),
+    /Invalid training username/,
+  )
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-admitted-cfg-'))
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
+  const outsideFile = path.join(tmpRoot, 'outside.json')
+  fs.writeFileSync(outsideFile, '{"evil":true}')
+  const runLabel = '2026-12-02T10-00-00Z'
+  const workDir = path.join(tmpRoot, 'metahuman-runs', 'alice', '2026-12-02', runLabel)
+  fs.mkdirSync(workDir, { recursive: true })
+  fs.symlinkSync(outsideFile, path.join(workDir, 'config.json'))
+  const checkScript = `
+    import assert from 'node:assert/strict'
+    const { resolveAdmittedTrainingConfigPath } = await import(${JSON.stringify(path.resolve(import.meta.dirname, 'full-cycle.ts'))})
+    assert.throws(() => resolveAdmittedTrainingConfigPath('alice', {
+      METAHUMAN_TRAINING_RUN_LABEL: ${JSON.stringify(runLabel)},
+      METAHUMAN_TRAINING_CONFIG_PATH: ${JSON.stringify(path.join(workDir, 'config.json'))},
+    }), /outside the admitted run/)
+  `
+  execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', checkScript], {
+    env: { ...process.env, METAHUMAN_ROOT: tmpRoot },
+  })
+})
+
+test('AES-256 encrypted profiles persist dataset/manifest as 0o600 ciphertext in 0o700 dirs and wipe ephemeral plaintext staging in finally', t => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-aes-dataset-'))
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
+  const script = `
+    import assert from 'node:assert/strict'
+    import fs from 'node:fs'
+    import path from 'node:path'
+    const core = await import('@metahuman/core')
+    const { parseTrainingDataSettings } = await import('@metahuman/core/training-schema')
+    const pipeline = await import(${JSON.stringify(path.resolve(import.meta.dirname, 'dataset-pipeline.ts'))})
+    core.setAuditEnabled(false)
+    const user = core.createUser('enc-trainer', 'pass-1234', 'owner')
+    const profileRoot = core.getProfilePaths('enc-trainer').root
+    fs.mkdirSync(profileRoot, { recursive: true })
+    core.initializeEncryption(profileRoot, 'enc-pass-123')
+    core.updateUserMetadata(user.id, {
+      profileStorage: { path: profileRoot, type: 'encrypted', encryption: { type: 'aes256', unlocked: true } },
+    })
+    const cutoff = '2026-09-09T00:00:00Z'
+    const settings = parseTrainingDataSettings({ objective: 'assistant-continuation', includePersona: false })
+    const sample = (id) => ({ id, messages: [
+      { role: 'system', content: 'Contract ' + id },
+      { role: 'user', content: 'Private secret turn ' + id },
+      { role: 'assistant', content: 'Private assistant reply ' + id },
+    ], metadata: { sourceIds: [id], sourceHashes: { [id]: 'a'.repeat(64) }, curatedRecordIds: [id],
+      group: id, timestamp: cutoff, sourceType: 'conversation', mode: 'environment',
+      objective: 'assistant-continuation', targetAuthor: 'assistant', synthetic: true } })
+    const reviewedDataset = { review: { reviewer: 'owner', reviewedAt: cutoff, purpose: 'aes256 test' },
+      train: [sample('train-secret')], evaluation: [sample('eval-secret')] }
+    const outDir = path.join(core.getProfilePaths('enc-trainer').out, 'adapters', '2026-09-09', 'run-1')
+
+    // Locked AES-256 profile fails closed
+    core.lockAllProfiles()
+    await assert.rejects(pipeline.preparePersonalizationDataset({
+      actor: 'enc-trainer', baseModel: 'test-model', username: 'enc-trainer', logPrefix: 'test',
+      outputRoot: outDir, datasetPaths: [path.join(outDir, 'train.jsonl')], cutoff, reviewedDataset,
+    }, { settings, inspection: { records: [], sources: [], cutoff, errors: [] } }), /locked/i)
+
+    // Unlocked AES-256 profile encrypts at rest with 0o700 dirs and 0o600 files
+    const unlockResult = await core.unlockProfile(user.id, 'enc-pass-123')
+    assert.equal(unlockResult.success, true)
+    const prepared = await pipeline.preparePersonalizationDataset({
+      actor: 'enc-trainer', baseModel: 'test-model', username: 'enc-trainer', logPrefix: 'test',
+      outputRoot: outDir, datasetPaths: [path.join(outDir, 'train.jsonl')], cutoff, reviewedDataset,
+    }, { settings, inspection: { records: [], sources: [], cutoff, errors: [] } })
+    assert.equal(prepared.encryptedAtRest, true)
+    assert.ok(prepared.datasetPaths[0].endsWith('.enc'))
+    assert.ok(prepared.evaluationPaths[0].endsWith('.enc'))
+    assert.ok(prepared.manifestPath.endsWith('.enc'))
+    assert.equal(fs.existsSync(path.join(outDir, 'train.jsonl')), false, 'plaintext train.jsonl must not exist at rest')
+    assert.equal(fs.existsSync(path.join(outDir, 'train.eval.jsonl')), false, 'plaintext eval.jsonl must not exist at rest')
+    assert.equal(fs.existsSync(path.join(outDir, 'dataset-manifest.json')), false, 'plaintext manifest must not exist at rest')
+    assert.equal(fs.statSync(outDir).mode & 0o777, 0o700)
+    for (const file of [prepared.datasetPaths[0], prepared.evaluationPaths[0], prepared.manifestPath]) {
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+      assert.equal(fs.readFileSync(file, 'utf8').includes('Private secret turn'), false, 'ciphertext must not leak plaintext')
+    }
+
+    // Materialized staging uses 0o700 dir / 0o600 files and cleans up even on error
+    let capturedStagingDir = ''
+    await assert.rejects(pipeline.withMaterializedPersonalizationDataset('enc-trainer', prepared, async ({ trainingPath, evaluationPath, manifestPath }) => {
+      capturedStagingDir = path.dirname(trainingPath)
+      assert.equal(fs.statSync(capturedStagingDir).mode & 0o777, 0o700)
+      for (const f of [trainingPath, evaluationPath, manifestPath]) {
+        assert.equal(fs.statSync(f).mode & 0o777, 0o600)
+      }
+      assert.ok(fs.readFileSync(trainingPath, 'utf8').includes('Private secret turn train-secret'))
+      assert.equal(JSON.parse(fs.readFileSync(manifestPath, 'utf8')).datasetId, prepared.datasetId)
+      throw new Error('simulated trainer crash')
+    }), /simulated trainer crash/)
+    assert.equal(fs.existsSync(capturedStagingDir), false, 'ephemeral staging directory must be wiped in finally')
+  `
+  execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+    env: { ...process.env, METAHUMAN_ROOT: tmpRoot },
+  })
 })

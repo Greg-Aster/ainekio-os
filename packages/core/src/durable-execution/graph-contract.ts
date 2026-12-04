@@ -49,7 +49,9 @@ export function executionDefinition(graph: SvelteFlowGraph): ExecutionDefinition
     edges: graph.edges.map(edge => ({
       id: edge.id, source: edge.source, target: edge.target,
       sourceHandle: edge.sourceHandle, targetHandle: edge.targetHandle,
-      kind: edge.data?.kind ?? 'data', when: edge.data?.when, loop: edge.data?.loop === true,
+      kind: edge.data?.kind ?? 'data', when: edge.data?.when,
+      loop: edge.data?.loop === true,
+      perIteration: edge.data?.perIteration === true,
     })),
   })
   return {

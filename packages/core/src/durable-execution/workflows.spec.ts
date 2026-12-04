@@ -317,20 +317,27 @@ test('Active Operator assesses activation with one LLM call, dispatches autonomo
     const unsubscribe = connectAdapter(current.sessionId!)
     try {
       const beforeControllerCalls = calls.length
-      replies.push({
-        updates: [{
-          operationId: 'robot-autonomy-executor',
-          activation: 100,
-          reason: 'Inspect the room autonomously.',
-          instruction: 'Capture a photo to check the scene.',
-          target: null,
-        }],
-        assessmentReason: 'Room scene needs a fresh autonomous visual check.',
-        memoryRequest: null,
+      const assessed = await run({
+        graph: graph('robot-autonomy-controller'),
+        context: {
+          ...controllerContext(current),
+          robotOperatorContext: {
+            ...controllerContext(current).robotOperatorContext,
+            salienceProposal: {
+              policyId: 'salience_gru_v2',
+              action: 'propose_switch',
+              continueScore: 5,
+              stayAvailableScore: 15,
+              selectedOperationId: 'robot-autonomy-executor',
+              operationScores: { 'robot-autonomy-executor': 100 },
+              reason: 'Inspect the room autonomously.',
+              instruction: 'Capture a photo to check the scene.',
+            },
+          },
+        },
       })
-      const assessed = await run({ graph: graph('robot-autonomy-controller'), context: controllerContext(current) })
       assert.equal(assessed.status, 'completed', assessed.error?.stack)
-      assert.equal(calls.length, beforeControllerCalls + 1, 'Active Operator runs one activation-assessment LLM call')
+      assert.equal(calls.length, beforeControllerCalls, 'Active Operator Salience Governor makes zero LLM calls')
 
       const dispatched = manager.getAllTasks().find(task =>
         task.handler === 'environment.observation'
@@ -577,6 +584,18 @@ test('admitted root and child graphs retain exact prompts while fresh invocation
   await withUserContext(user, async () => {
     const { executionDefinition, resolveExecutionGraph } = await import('./graph-contract.js')
     const { executeGraph } = await import('../graph-executor.js')
+    const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js')
+    const parseNode = defineNode({
+      id: 'test_workflow_json_parse',
+      name: 'Test JSON Parse',
+      category: 'utility',
+      description: 'Test-only JSON parser for immutable prompt test',
+      inputs: [{ name: 'text', type: 'string' }],
+      outputs: [{ name: 'data', type: 'any' }],
+      async execute(inputs) { return { data: JSON.parse(String(inputs.text)) } },
+    })
+    nodeRegistry.set(parseNode.id, parseNode)
+    nodeExecutors.set(parseNode.id, parseNode.execute)
     const oldPrompt = 'Original fixture prompt'
     const newPrompt = 'Edited fixture prompt'
     const makeGraph = (prompt: string) => validateSvelteFlowGraph({
@@ -584,8 +603,8 @@ test('admitted root and child graphs retain exact prompts while fresh invocation
       scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 5 },
       nodes: [
         { id: 'input', type: 'genericNode', position: { x: 0, y: 0 }, data: { nodeType: 'text_input', label: 'Input', properties: { message: JSON.stringify([{ role: 'user', content: prompt }]) } } },
-        { id: 'parse', type: 'genericNode', position: { x: 100, y: 0 }, data: { nodeType: 'json_parser', label: 'Parse', properties: {} } },
-        { id: 'llm', type: 'genericNode', position: { x: 200, y: 0 }, data: { nodeType: 'model_router', label: 'LLM', properties: { role: 'persona' }, schema: { isOutputNode: true } } },
+        { id: 'parse', type: 'genericNode', position: { x: 100, y: 0 }, data: { nodeType: parseNode.id, label: 'Parse', properties: {} } },
+        { id: 'llm', type: 'genericNode', position: { x: 200, y: 0 }, data: { nodeType: 'model_router', label: 'LLM', properties: { role: 'persona' } } },
       ],
       edges: [
         { id: 'a', source: 'input', target: 'parse', sourceHandle: 'text', targetHandle: 'text' },
@@ -650,7 +669,11 @@ test('admitted root and child graphs retain exact prompts while fresh invocation
       assert.equal(retried.status, 'completed', retried.error?.stack)
       assert.equal(calls.length, beforeRetry, 'An admission retry retains its saved graph without repeating inference')
       assert.equal(replies.length, 0)
-    } finally { store.close() }
+    } finally {
+      nodeRegistry.delete(parseNode.id)
+      nodeExecutors.delete(parseNode.id)
+      store.close()
+    }
   })
 })
 
@@ -658,9 +681,23 @@ test('current execution context exposes live peers without enumerating historica
   await withUserContext(user, async () => {
     const { ExecutionStore } = await import('./store.js')
     const { executionDefinition } = await import('./graph-contract.js')
+    const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js')
+    const peerReaderNode = defineNode({
+      id: 'test_workflow_active_executions',
+      name: 'Test Active Executions',
+      category: 'context',
+      description: 'Test-only node reading activeExecutions from graphExecution',
+      inputs: [],
+      outputs: [{ name: 'activeExecutions', type: 'array' }],
+      async execute(_inputs, context) {
+        return { activeExecutions: context.graphExecution?.activeExecutions() ?? [] }
+      },
+    })
+    nodeRegistry.set(peerReaderNode.id, peerReaderNode)
+    nodeExecutors.set(peerReaderNode.id, peerReaderNode.execute)
     const savedGraph = { ...graph('environment'), name: 'Current execution context fixture',
       nodes: [{ id: 'current', type: 'contextNode', position: { x: 0, y: 0 },
-        data: { label: 'Current Execution', nodeType: 'execution_context', properties: {} } }],
+        data: { label: 'Current Execution', nodeType: peerReaderNode.id, properties: {} } }],
       edges: [], scheduler: { ...graph('environment').scheduler, eventInputNodeId: undefined } }
     const definition = executionDefinition(savedGraph)
     const store = openExecutionStore(username)
@@ -688,6 +725,8 @@ test('current execution context exposes live peers without enumerating historica
       assert.equal(waiting.waitingReason, 'user_input')
       assert.equal(waiting.instruction, 'Original waiting instruction')
     } finally {
+      nodeRegistry.delete(peerReaderNode.id)
+      nodeExecutors.delete(peerReaderNode.id)
       for (const id of admitted) store.cancel(id, { eventId: randomUUID(), kind: 'user_cancelled', payload: { reason: 'Fixture cleanup' } })
       store.close()
     }

@@ -16,7 +16,8 @@ test('Environment Mode graph enforces unified 2-speed native tool-loop topology 
   const graph = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8'))
   assert.equal(graph.scheduler.maxLoopIterations, 0, 'Gate 3 forbidden: maxLoopIterations must stay 0 (unbounded)')
   const ttsThinkingOut = graph.nodes.find((node: any) => node.id === 'tts-thinking-out')
-  assert.equal(graph.nodes.length, ttsThinkingOut ? 16 : 15)
+  const imageOut = graph.nodes.find((node: any) => node.id === 'image-out')
+  assert.equal(graph.nodes.length, 15 + (ttsThinkingOut ? 1 : 0) + (imageOut ? 1 : 0))
   const types = new Set(graph.nodes.map((node: any) => node.data.nodeType))
   for (const expected of [
     'environment_event_request',
@@ -52,21 +53,15 @@ test('Environment Mode graph enforces unified 2-speed native tool-loop topology 
   )
 })
 
-test('Active Operator graph uses compact single-LLM activation assessment and dispatches selected operations', () => {
+test('Active Operator graph uses zero-LLM Salience Governor node and dispatches selected operations', () => {
   const graph = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/robot-autonomy-controller-mode.json', import.meta.url), 'utf8'))
   const nodeTypes = graph.nodes.map((node: any) => node.data.nodeType)
-  assert.equal(nodeTypes.filter((type: string) => type === 'model_router').length, 1, 'Active Operator must run one activation-assessment LLM')
+  assert.equal(nodeTypes.includes('model_router'), false, 'Active Operator controller must not run a selector LLM')
   assert.equal(nodeTypes.includes('orchestrator_llm'), false, 'Active Operator must not reintroduce legacy 0.8B pre-router bloat')
-  assert.equal(nodeTypes.includes('robot_autonomy_controller_parser'), true)
+  assert.equal(nodeTypes.includes('salience_governor'), true)
   assert.equal(nodeTypes.includes('active_operator_dispatch'), true)
   assert.equal(nodeTypes.includes('inner_dialogue_buffer'), true)
   assert.equal(nodeTypes.includes('tts'), true)
-  const llmNode = graph.nodes.find((node: any) => node.id === 'llm')
-  assert.equal(llmNode?.data?.properties?.enableThinking, false, 'Active Operator llm must keep enableThinking=false by default')
-  assert.equal(
-    graph.edges.some((edge: any) => edge.source === 'context' && edge.sourceHandle === 'fullMode' && edge.target === 'llm' && edge.targetHandle === 'enableThinking'),
-    true,
-  )
   assert.equal(fs.existsSync(new URL('../../../../../etc/cognitive-graphs/robot-goal-review-mode.json', import.meta.url)), false)
   assert.equal(fs.existsSync(new URL('../../../../../etc/cognitive-graphs/robot-status-mode.json', import.meta.url)), false)
 })

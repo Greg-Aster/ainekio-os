@@ -131,3 +131,28 @@ test('Big Brother TTS admits Body Control computer speech with no physical robot
     assert.equal(loadBufferForUser(username, 'terminal').messages.at(-1)!.content, original.result.output)
   })
 })
+
+test('failed turn preserves both partial output and failure reason and guards malformed receivedAt', async () => {
+  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+    fs.writeFileSync(profile.voiceConfig, JSON.stringify({ tts: { outputTarget: 'local', speechDisabled: true } }))
+    const beforeTime = Date.now()
+    const original = turn('partial-failure')
+    original.receivedAt = 'not-a-valid-date'
+    original.result = {
+      ...original.result,
+      success: false,
+      output: 'Partial diagnostic progress before crash',
+      error: 'Codex exited with code 1',
+    }
+    const id = await admitTerminalResponse(original)
+    await deliver(id)
+    const afterTime = Date.now()
+    const entries = loadBufferForUser(username, 'terminal').messages.filter(entry => entry.meta.submissionId === 'partial-failure')
+    assert.equal(entries.length, 2)
+    const timestamp = entries[0].timestamp
+    assert.ok(typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp >= beforeTime && timestamp <= afterTime)
+    assert.equal(entries[1].content, 'Partial diagnostic progress before crash\n\nCodex exited with code 1')
+    assert.equal(entries[1].meta.success, false)
+    assert.equal(entries[1].meta.error, 'Codex exited with code 1')
+  })
+})

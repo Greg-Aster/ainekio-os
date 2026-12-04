@@ -481,3 +481,63 @@ test('acceptable Intent routing includes the existing independent Goal Review ch
     taskPlanner: 'specialist', taskContext: ['executionContext'], conversationContext: [] }
   assert.equal(score([prediction(expected, { ...expected, needsGoalReview: false }, 'intent')]).acceptableRouting.count, 0)
 })
+
+test('slim-triage-v1 scoring validates with parseSlimTriageOutput for both triage and reviewed intent specialists without task misclassification', () => {
+  const expectedAction = { route: 'one_shot_action', needsMemory: false, needsToolUse: false }
+  const expectedMemory = { route: 'simple_chat', needsMemory: true, needsToolUse: false, memoryQuery: 'pottery glaze' }
+
+  // 1. Direct specialist: 'triage' with non-JSON user prompt (previously misclassified as task & crashed JSON.parse(user))
+  const triagePred = {
+    fold: 0, recordId: 'triage-1', sourceCaseId: 'case-1', suite: 'triage-suite', risk: 'high',
+    specialist: 'triage' as const, sourceSplit: 'evaluation',
+    user: 'Current user message: Wave hello.',
+    expected: expectedAction,
+    rawResponse: JSON.stringify(expectedAction),
+    meanBatchLatencyMs: 25, promptTokens: 20, completionTokens: 12, systemOwned: true,
+  }
+  const triageResult = score([triagePred])
+  assert.equal(triageResult.coreValid.count, 1)
+  assert.equal(triageResult.exactRouting.count, 1)
+  assert.equal(triageResult.acceptableRouting.count, 1)
+  assert.equal(triageResult.triage?.schemaValid.count, 1)
+  assert.equal(triageResult.triage?.routeAccuracy.count, 1)
+
+  // 2. Reviewed specialist: 'intent' carrying slim-triage-v1 output contract
+  const reviewedPred = {
+    ...triagePred,
+    recordId: 'intent-triage-1',
+    specialist: 'intent' as const,
+    user: 'Current user message: What do memories say about pottery glaze?',
+    expected: expectedMemory,
+    rawResponse: JSON.stringify(expectedMemory),
+  }
+  const reviewedRecord = {
+    system: 'Role: environment_intent_specialist',
+    user: reviewedPred.user,
+    output: JSON.stringify(expectedMemory),
+    jsonSchema: {},
+    metadata: {
+      recordId: reviewedPred.recordId,
+      sourceCaseId: reviewedPred.sourceCaseId,
+      specialist: 'intent' as const,
+      sourceSplit: 'evaluation' as const,
+      developmentFold: 0,
+      suite: reviewedPred.suite,
+      risk: reviewedPred.risk,
+      instructionIndex: 0,
+      contextVariation: 'clean',
+      systemOwned: true as const,
+      outputContract: 'slim-triage-v1' as const,
+    },
+  }
+  const reviewedResult = score([reviewedPred], [], [reviewedRecord])
+  assert.equal(reviewedResult.coreValid.count, 1)
+  assert.equal(reviewedResult.acceptableRouting.count, 1)
+  assert.equal(reviewedResult.triage?.exactCoreMatch.count, 1)
+
+  // 3. Invalid slim-triage output fails coreValid and acceptableRouting
+  const badTriage = score([{ ...triagePred, rawResponse: JSON.stringify({ route: 'invented_route', needsMemory: false, needsToolUse: false }) }])
+  assert.equal(badTriage.coreValid.count, 0)
+  assert.equal(badTriage.acceptableRouting.count, 0)
+  assert.equal(badTriage.routeErrors['route.one_shot_action']?.missed, 1)
+})

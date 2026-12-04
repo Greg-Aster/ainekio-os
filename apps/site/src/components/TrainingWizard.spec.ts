@@ -5,8 +5,10 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { compile, parse } from 'svelte/compiler'
+import { writable } from 'svelte/store'
 import { parseTrainingDataSettings } from '@metahuman/core/training-schema'
-import { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL } from '../lib/client/model-defaults.js'
+import { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL } from '@metahuman/core/model-defaults'
+import { readJsonSafe } from '../lib/client/api-config.js'
 
 const component = readFileSync(new URL('./TrainingWizard.svelte', import.meta.url), 'utf8')
 const scriptText = component.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1]
@@ -17,30 +19,70 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 const stats = { totalMemories: 10, selection: { trainingSamples: 4, evaluationSamples: 1 } }
 type Call = { url: string; options?: RequestInit }
 
+function makeStreamSnapshot(overrides: Record<string, unknown> = {}) {
+  return {
+    type: 'snapshot',
+    timestamp: '2026-12-02T12:00:00Z',
+    running: { isRunning: false, running: [], unconfirmedCleanup: [] },
+    operations: [],
+    history: { runs: [], candidates: [] },
+    consoleLogs: { available: false, file: null, lines: [] },
+    logs: { logs: [] },
+    ...overrides,
+  }
+}
+
 function fixture(respond: (call: Call) => Response | Promise<Response> = call => {
   if (call.url.startsWith('/api/training/dataset-stats')) return json(stats)
   return json({ success: true, config: parseTrainingDataSettings() })
 }) {
   const calls: Call[] = []
-  const timers = new Map<number, () => void>()
+  const consoleErrors: unknown[][] = []
+  const streamSnapshot = writable<any>(null)
+  const streamConnection = writable<'idle' | 'loading' | 'ready' | 'reconnecting' | 'error'>('idle')
+  const streamError = writable<string | null>(null)
+  let streamUsers = 0
+  let reconnectCalls = 0
   let mount!: () => () => void
-  let timerId = 0
+  const forbidPolling = () => { throw new Error('TrainingWizard must not poll with setInterval') }
+  const useTrainingStream = () => {
+    streamUsers += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      streamUsers = Math.max(0, streamUsers - 1)
+    }
+  }
   const context = vm.createContext({ parseTrainingDataSettings, DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL,
-    AbortController, AbortSignal, URLSearchParams, onMount: (callback: typeof mount) => { mount = callback },
-    createEventDispatcher: () => () => {}, console: { error() {}, warn() {} },
+    AbortController, AbortSignal, URLSearchParams, readJsonSafe,
+    currentUserStore: writable({ id: 'u1', username: 'fixture-user', role: 'owner' }),
+    trainingStreamSnapshot: streamSnapshot,
+    trainingStreamConnection: streamConnection,
+    trainingStreamError: streamError,
+    useTrainingStream,
+    reconnectTrainingStream: () => { reconnectCalls += 1 },
+    onMount: (callback: typeof mount) => { mount = callback },
+    createEventDispatcher: () => () => {},
+    console: { error: (...args: unknown[]) => consoleErrors.push(args), warn() {} },
     apiFetch: async (url: string, options?: RequestInit) => { const call = { url, options }; calls.push(call); return respond(call) },
-    window: { setInterval: (callback: () => void) => { timers.set(++timerId, callback); return timerId } },
-    clearInterval: (id: number) => timers.delete(id), requestAnimationFrame: (callback: () => void) => callback(),
-    confirm: () => false, alert() {},
+    window: { setInterval: forbidPolling }, setInterval: forbidPolling, clearInterval: () => {},
+    requestAnimationFrame: (callback: () => void) => callback(),
+    confirm: () => false, alert() { throw new Error('TrainingWizard should not call blocking alert()') },
+    navigator: undefined,
   })
   vm.runInContext(transpile(script.statements.filter(node => !ts.isImportDeclaration(node) && !ts.isLabeledStatement(node))
     .map(node => node.getText(script)).join('\n')), context)
-  return { calls, context, timers, mount: () => mount(), run: (expression: string) => vm.runInContext(expression, context),
+  return { calls, context, consoleErrors, streamSnapshot, streamConnection, streamError,
+    get streamUsers() { return streamUsers },
+    get reconnectCalls() { return reconnectCalls },
+    mount: () => mount(), run: (expression: string) => vm.runInContext(expression, context),
     snapshot: (expression: string) => JSON.parse(vm.runInContext(`JSON.stringify(${expression})`, context)) }
 }
 
 function renderWizard(values: Record<string, unknown> = { currentStep: 2, selectedMethod: 'remote-lora' },
-  respond: () => Response = () => { assert.fail('rendering must not request training services') }): string {
+  respond: () => Response = () => { assert.fail('rendering must not request training services') },
+  currentUser: { id: string; username: string; role: string } | null = { id: 'u1', username: 'fixture-user', role: 'owner' }): string {
   let source = component
   const offset = component.indexOf(scriptText)
   const declarations = script.statements.filter(ts.isVariableStatement).flatMap(node => [...node.declarationList.declarations])
@@ -52,9 +94,17 @@ function renderWizard(values: Record<string, unknown> = { currentStep: 2, select
   const code = ts.transpileModule(compile(source, { filename: 'TrainingWizard.svelte', generate: 'server' }).js.code,
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
   const context = vm.createContext({ exports: {}, AbortController, AbortSignal, URLSearchParams, require: (id: string) => id === 'svelte' ? { onMount() {}, createEventDispatcher: () => () => {} }
-    : id === '../lib/client/api-config' ? { apiFetch: respond }
+    : id === '../lib/client/api-config' ? { apiFetch: respond, readJsonSafe }
+    : id === '../stores/navigation' ? { currentUserStore: writable(currentUser) }
+    : id === '../lib/stores/training-stream' ? {
+      trainingStreamSnapshot: writable(null),
+      trainingStreamConnection: writable('idle'),
+      trainingStreamError: writable(null),
+      useTrainingStream: () => () => {},
+      reconnectTrainingStream: () => {},
+    }
     : id === '@metahuman/core/training-schema' ? { parseTrainingDataSettings }
-    : id === '../lib/client/model-defaults' ? { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL }
+    : id === '@metahuman/core/model-defaults' ? { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL }
     : id === './TrainingDataControls.svelte' ? { default() { assert.fail('the data-controls child is not mounted at the RunPod step') } }
     : componentRequire(id) })
   vm.runInContext(code, context)
@@ -150,12 +200,12 @@ test('failed composition saves retain their draft and error; successful saves re
   assert.match(f.calls.at(-1)!.url, /maxSamples=3000&recentDays=30&olderSamples=3000/)
 })
 
-test('all training methods retain their launch payloads and navigation semantics without starting a real job', async () => {
+test('all training methods retain their launch payloads and navigation semantics without starting a real job or polling', async () => {
   for (const method of ['local-lora', 'remote-lora', 'fine-tune']) {
     const f = fixture(() => json({ success: true, pid: 4321, runLabel: 'fixture-run' }))
     f.run(`selectedMethod = '${method}'; trainingDataConfigLoaded = true; trainingTarget = 'ollama'; hasS3Configured = true;
       trainingConfig.base_model = 'retained-custom-model'; trainingConfig.num_train_epochs = 4;
-      useCustomGpu = true; customGpuType = 'fixture-gpu'; startLogsPolling = () => {}`)
+      useCustomGpu = true; customGpuType = 'fixture-gpu'`)
     await f.run('launchTraining()')
     assert.equal(f.calls.length, 1)
     assert.equal(f.calls[0].url, '/api/training/launch')
@@ -168,21 +218,45 @@ test('all training methods retain their launch payloads and navigation semantics
     assert.deepEqual(body.advancedSettings, { enableS3Upload: true, enablePreprocessing: true })
     assert.equal(body.runpodConfig?.gpuType, method === 'local-lora' ? undefined : 'fixture-gpu')
     assert.equal(f.snapshot('trainingRunLabel'), 'fixture-run')
-    f.run("canProceed = true; currentStep = 1; nextStep()")
+    f.run('canProceed = true; currentStep = 1; nextStep()')
     assert.equal(f.snapshot('currentStep'), method === 'local-lora' ? 3 : 2)
     f.run('currentStep = 3; prevStep()')
     assert.equal(f.snapshot('currentStep'), method === 'local-lora' ? 1 : 2)
   }
 })
 
-test('monitoring uses the matching saved terminal receipt; a stopped PID alone is not successful training', async () => {
+test('SSE monitoring and manual refreshMonitoring use matching terminal receipts; stopped PID alone is not successful training', async () => {
   for (const status of ['completed', 'failed', 'missing']) {
+    // 1. Live SSE snapshot path
+    const sse = fixture()
+    const cleanup = sse.mount()
+    sse.streamSnapshot.set(makeStreamSnapshot({
+      running: { isRunning: true, running: [{ pid: 4321, name: 'full-cycle-local', runLabel: 'fixture-run' }], unconfirmedCleanup: [] },
+      consoleLogs: { available: true, file: 'run.log', lines: ['[ProgressTracker] stage started'] },
+      logs: { logs: [{ timestamp: '2026-12-02T12:00:00Z', event: 'training_started' }] },
+    }))
+    assert.equal(sse.snapshot('currentStep'), 5)
+    assert.equal(sse.snapshot('trainingPid'), 4321)
+    assert.equal(sse.snapshot('trainingRunLabel'), 'fixture-run')
+    assert.deepEqual(sse.snapshot('consoleLogs'), ['[ProgressTracker] stage started'])
+
+    sse.streamSnapshot.set(makeStreamSnapshot({
+      running: { isRunning: false, running: [], unconfirmedCleanup: [] },
+      history: { runs: status === 'missing' ? [] : [{ runLabel: 'fixture-run', status, error: 'Worker failed' }], candidates: [] },
+    }))
+    assert.equal(sse.snapshot('trainingComplete'), true)
+    assert.equal(sse.snapshot('trainingFailed'), status !== 'completed')
+    assert.equal(sse.snapshot('trainingPid'), null)
+    if (status !== 'completed') assert.notEqual(sse.snapshot('failureReason'), '')
+    cleanup()
+
+    // 2. Manual refreshMonitoring path
     const f = fixture(call => json(call.url.includes('/console-logs') ? { success: true, logs: ['fixture output'] }
       : call.url.includes('/running') ? { success: true, running: false }
       : call.url.includes('/history') ? { success: true, runs: status === 'missing' ? [] : [{ runLabel: 'fixture-run', status, error: 'Worker failed' }] }
       : { success: true, logs: [] }))
     f.run("trainingRunLabel = 'fixture-run'; trainingPid = 4321")
-    await f.run('pollTrainingLogs()')
+    await f.run('refreshMonitoring()')
     assert.equal(f.snapshot('trainingComplete'), true)
     assert.equal(f.snapshot('trainingFailed'), status !== 'completed')
     assert.equal(f.snapshot('trainingPid'), null)
@@ -190,36 +264,55 @@ test('monitoring uses the matching saved terminal receipt; a stopped PID alone i
   }
 })
 
-test('RunPod settings retain predefined and custom GPU identities without unsupported hourly prices', async () => {
+test('RunPod settings use hasApiKey/apiKeyPreview without plaintext apiKey and retain predefined/custom GPUs', async () => {
   for (const gpuType of ['NVIDIA H100 PCIe', 'fixture custom GPU']) {
-    const f = fixture(() => json({ apiKey: 'fixture-key', templateId: 'fixture-template', gpuType }))
+    const f = fixture(() => json({ hasApiKey: true, apiKeyPreview: '••••9999', templateId: 'fixture-template', gpuType }))
     await f.run('loadRunpodConfig()')
     assert.equal(f.snapshot('runpodConfig.gpuType'), gpuType)
     assert.equal(f.snapshot('useCustomGpu'), gpuType === 'fixture custom GPU')
     assert.equal(f.snapshot('runpodConfigLoaded'), true)
+    assert.equal(f.snapshot('savedRunpodKeyPreview'), '••••9999')
+    assert.equal(f.snapshot('runpodConfig.apiKey'), '', 'saved key must stay masked and never populate plaintext apiKey')
   }
+  // Dead plaintext data.apiKey branch is removed and ignored.
+  const plaintext = fixture(() => json({ apiKey: 'should-be-ignored', hasApiKey: false, templateId: 't1', gpuType: 'NVIDIA H100 PCIe' }))
+  await plaintext.run('loadRunpodConfig()')
+  assert.equal(plaintext.snapshot('runpodConfig.apiKey'), '')
+  assert.equal(plaintext.snapshot('runpodConfigLoaded'), false)
+
   const html = renderWizard()
   for (const gpu of ['NVIDIA GeForce RTX 5090', 'NVIDIA GeForce RTX 4090', 'NVIDIA A100-PCIE-40GB', 'NVIDIA A100 80GB PCIe', 'NVIDIA H100 PCIe', 'NVIDIA H100 80GB HBM3']) assert.match(html, new RegExp(`value="${gpu}"`))
   assert.doesNotMatch(html, /\$[\d.]+\/hr/)
+  // All 3 external RunPod links carry rel="noopener noreferrer".
+  const runpodLinks = html.match(/<a\b[^>]*href="https:\/\/(?:www\.|docs\.)?runpod\.io[^"]*"[^>]*>/g) ?? []
+  assert.equal(runpodLinks.length, 3)
+  for (const link of runpodLinks) {
+    assert.match(link, /rel="noopener noreferrer"/)
+  }
 })
 
-test('navigation releases initial observations and a late running-status response cannot restart monitoring', async () => {
+test('navigation releases initial observations and shared stream without /api/auth/me or expected abort error logs', async () => {
   const replies: Array<(response: Response) => void> = []
   const f = fixture(() => new Promise(resolve => replies.push(resolve)))
   const cleanup = f.mount()
-  assert.equal(f.calls.length, 6)
+  assert.equal(f.streamUsers, 1, 'mount subscribes to shared training-stream')
+  assert.deepEqual(f.calls.map(call => call.url).sort(), [
+    '/api/runpod/config',
+    '/api/system/gpu-info',
+    '/api/training-config',
+    '/api/training-data',
+  ], 'mount reads only wizard config/capabilities and omits redundant /api/auth/me and /api/training/running')
   cleanup()
+  assert.equal(f.streamUsers, 0, 'unmount releases shared training-stream')
   assert.ok(f.calls.every(call => call.options?.signal?.aborted))
   for (let index = 0; index < replies.length; index++) {
     const url = f.calls[index].url
     replies[index](json(url.endsWith('/training-data') ? { success: true, config: parseTrainingDataSettings() }
-      : url.endsWith('/running') ? { success: true, running: true, pid: 4321, runLabel: 'fixture-run' }
-      : url.endsWith('/auth/me') ? { success: true, user: { username: 'fixture-user' } }
       : url.endsWith('/training-config') ? f.snapshot('trainingConfig') : {}))
   }
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(f.calls.length, 6)
-  assert.equal(f.timers.size, 0)
+  assert.equal(f.calls.length, 4)
+  assert.equal(f.consoleErrors.length, 0, 'expected aborts must not log console.error')
 })
 
 test('newer dataset previews supersede earlier reads without replacing their result or loading state', async () => {
@@ -229,12 +322,12 @@ test('newer dataset previews supersede earlier reads without replacing their res
   const second = f.run('loadDatasetStats()')
   replies[0](json({ ...stats, totalMemories: 1 }))
   await first
-  assert.equal(f.snapshot('loading'), true)
+  assert.equal(f.snapshot('loadingDataset'), true)
   assert.equal(f.snapshot('datasetStats'), null)
   replies[1](json({ ...stats, totalMemories: 20 }))
   await second
   assert.equal(f.snapshot('datasetStats.totalMemories'), 20)
-  assert.equal(f.snapshot('loading'), false)
+  assert.equal(f.snapshot('loadingDataset'), false)
   assert.equal(f.calls[0].options?.signal?.aborted, true)
 })
 
@@ -254,8 +347,60 @@ test('navigation does not cancel or repeat submitted writes or launches, or star
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(submitted.options?.signal, undefined)
     assert.equal(f.calls.length, count)
-    assert.equal(f.timers.size, 0)
+    assert.equal(f.streamUsers, 0)
   }
+})
+
+test('dedicated busy flags isolate detectCapabilities from launchTraining and block re-entrant launch, save, validate, and cancel calls', async () => {
+  let resolveLaunch!: (response: Response) => void
+  let resolveCap!: (response: Response) => void
+  let resolvePrefs!: (response: Response) => void
+  let resolveCancel!: (response: Response) => void
+  const f = fixture(call => {
+    if (call.url === '/api/training/launch') return new Promise(resolve => { resolveLaunch = resolve })
+    if (call.url === '/api/system/gpu-info') return new Promise(resolve => { resolveCap = resolve })
+    if (call.url === '/api/training-config') return new Promise(resolve => { resolvePrefs = resolve })
+    if (call.url === '/api/training/cancel') return new Promise(resolve => { resolveCancel = resolve })
+    return json({ success: true })
+  })
+  f.run("trainingDataConfigLoaded = true; selectedMethod = 'local-lora'")
+
+  // detectCapabilities completing while launchTraining is pending must NOT clear launching or unlock Start Training.
+  const launch1 = f.run('launchTraining()')
+  const launch2 = f.run('launchTraining()')
+  assert.equal(f.calls.filter(c => c.url === '/api/training/launch').length, 1, 're-entrant launchTraining blocked')
+  const cap = f.run('detectCapabilities()')
+  resolveCap(json({ hasLocalGPU: true, gpuModel: 'Fixture GPU', vramGB: 24, freeVramGB: 20, hasUnsloth: true, hasRunpodKey: false }))
+  await cap
+  assert.equal(f.snapshot('detectingCapabilities'), false)
+  assert.equal(f.snapshot('launching'), true, 'detectCapabilities must never clear launching')
+  const launch3 = f.run('launchTraining()')
+  assert.equal(f.calls.filter(c => c.url === '/api/training/launch').length, 1)
+  resolveLaunch(json({ success: true, pid: 4321, runLabel: 'run-1' }))
+  await Promise.all([launch1, launch2, launch3])
+  assert.equal(f.snapshot('launching'), false)
+  assert.equal(f.snapshot('trainingPid'), 4321)
+
+  // With active trainingPid, launchTraining stays blocked.
+  await f.run('launchTraining()')
+  assert.equal(f.calls.filter(c => c.url === '/api/training/launch').length, 1)
+
+  // saveTrainingPreferences blocks re-entrancy via savingPrefs.
+  const pref1 = f.run('saveTrainingPreferences()')
+  const pref2 = f.run('saveTrainingPreferences()')
+  assert.equal(f.calls.filter(c => c.url === '/api/training-config').length, 1)
+  resolvePrefs(json({ success: true }))
+  await Promise.all([pref1, pref2])
+  assert.equal(f.snapshot('savingPrefs'), false)
+
+  // cancelTraining blocks re-entrancy via cancelling.
+  f.context.confirm = () => true
+  const cancel1 = f.run('cancelTraining()')
+  const cancel2 = f.run('cancelTraining()')
+  assert.equal(f.calls.filter(c => c.url === '/api/training/cancel').length, 1)
+  resolveCancel(json({ success: true }))
+  await Promise.all([cancel1, cancel2])
+  assert.equal(f.snapshot('cancelling'), false)
 })
 
 test('saved preferences and cancellation keep their existing request and confirmation contracts', async () => {
@@ -268,7 +413,6 @@ test('saved preferences and cancellation keep their existing request and confirm
   await f.run('cancelTraining()')
   assert.equal(f.calls.length, 1, 'declining confirmation must not cancel training')
   f.context.confirm = () => true
-  f.run('pollTrainingLogs = async () => {}')
   await f.run('cancelTraining()')
   assert.equal(f.calls[1].url, '/api/training/cancel')
   assert.equal(f.calls[1].options?.method, 'POST')
@@ -294,7 +438,7 @@ test('failed capability discovery remains unknown, exposes the backend cause and
   await f.run('detectCapabilities()')
   assert.equal(f.run('systemCapabilities'), null)
   assert.equal(f.run('capabilityError'), 'GPU inspection unavailable')
-  assert.equal(f.run('loading'), false)
+  assert.equal(f.run('detectingCapabilities'), false)
   const html = renderWizard({ currentStep: 1, systemCapabilities: null, capabilityError: 'GPU inspection unavailable' })
   assert.match(html, /GPU inspection unavailable/)
   assert.match(html, /Retry capability check/)
@@ -309,10 +453,10 @@ test('failed capability discovery remains unknown, exposes the backend cause and
   assert.equal(f.run('systemCapabilities.hasLocalGPU'), true, 'failed refresh must not invent missing hardware')
 })
 
-test('RunPod configuration read failures are visible, retain manual inputs and support retry', async () => {
+test('RunPod configuration read failures are visible, retain manual inputs and support retry with masked preview', async () => {
   let fail = true
   const f = fixture(() => fail ? json({ error: 'RunPod saved configuration unavailable' }, 503)
-    : json({ apiKey: 'saved-fixture-key', templateId: 'saved-fixture-template', gpuType: 'NVIDIA H100 PCIe' }))
+    : json({ hasApiKey: true, apiKeyPreview: '••••5678', templateId: 'saved-fixture-template', gpuType: 'NVIDIA H100 PCIe' }))
   f.run("runpodConfig.apiKey = 'manual-fixture-key'; runpodConfig.templateId = 'manual-fixture-template'")
   await f.run('loadRunpodConfig()')
   assert.equal(f.run('runpodConfig.apiKey'), 'manual-fixture-key')
@@ -325,10 +469,11 @@ test('RunPod configuration read failures are visible, retain manual inputs and s
   await f.run('loadRunpodConfig()')
   assert.equal(f.run('runpodConfigError'), '')
   assert.equal(f.run('runpodConfigLoaded'), true)
-  assert.equal(f.run('runpodConfig.apiKey'), 'saved-fixture-key')
+  assert.equal(f.run('savedRunpodKeyPreview'), '••••5678')
+  assert.equal(f.run('runpodConfig.apiKey'), 'manual-fixture-key', 'masked config never overwrites entered apiKey')
 })
 
-test('RunPod validation preserves the provider rejection reason and permits retry', async () => {
+test('RunPod validation preserves rejection reason, blocks duplicates, and protects validatingRunpod against superseded finally clears', async () => {
   let valid = false
   const f = fixture(() => json(valid ? { valid: true } : { valid: false, error: 'Provider rejected this fixture key' }))
   f.run("runpodConfig.apiKey = 'fixture-key'")
@@ -340,6 +485,28 @@ test('RunPod validation preserves the provider rejection reason and permits retr
   await f.run('validateRunpod()')
   assert.equal(f.run('runpodValid'), true)
   assert.equal(f.run('error'), '')
+
+  // Superseded validation finally must NOT clear validatingRunpod for the newer validation.
+  const replies: Array<(response: Response) => void> = []
+  const racing = fixture(() => new Promise(resolve => replies.push(resolve)))
+  racing.run("runpodConfig.apiKey = 'first-key'")
+  const first = racing.run('validateRunpod()')
+  const duplicate = racing.run('validateRunpod()')
+  assert.equal(racing.calls.length, 1, 'duplicate validateRunpod while busy is blocked')
+  racing.run("runpodConfig.apiKey = 'second-key'")
+  racing.run(inputHandler('apiKey'))
+  assert.equal(racing.calls[0].options?.signal?.aborted, true)
+  const second = racing.run('validateRunpod()')
+  assert.equal(racing.calls.length, 2)
+  assert.equal(racing.snapshot('validatingRunpod'), true)
+  replies[0](json({ valid: true }))
+  await Promise.all([first, duplicate])
+  assert.equal(racing.snapshot('validatingRunpod'), true, 'superseded validation finally must not clear newer validatingRunpod')
+  assert.equal(racing.snapshot('runpodValid'), false)
+  replies[1](json({ valid: true }))
+  await second
+  assert.equal(racing.snapshot('validatingRunpod'), false)
+  assert.equal(racing.snapshot('runpodValid'), true)
 })
 
 test('a pending RunPod read preserves manual field edits while still loading untouched fields', async () => {
@@ -355,7 +522,7 @@ test('a pending RunPod read preserves manual field edits while still loading unt
     }
     f.run("customGpuType = 'manual-gpu'; useCustomGpu = true")
     f.run(inputHandler('customGpuType'))
-    finish(json({ apiKey: 'saved-key', templateId: 'saved-template', gpuType: 'NVIDIA H100 PCIe' }))
+    finish(json({ hasApiKey: true, apiKeyPreview: '••••1234', templateId: 'saved-template', gpuType: 'NVIDIA H100 PCIe' }))
     await read
     assert.equal(f.run('runpodConfig.apiKey'), clearKey ? '' : 'manual-key')
     assert.equal(f.run('runpodConfig.templateId'), 'saved-template')
@@ -383,7 +550,7 @@ test('RunPod key edits invalidate earlier validation, including a late response 
 
 test('retrying a saved predefined GPU clears the earlier custom-GPU selection', async () => {
   let gpuType = 'fixture custom GPU'
-  const f = fixture(() => json({ apiKey: 'fixture-key', gpuType }))
+  const f = fixture(() => json({ hasApiKey: true, apiKeyPreview: '••••1234', gpuType }))
   await f.run('loadRunpodConfig()')
   assert.equal(f.run('useCustomGpu'), true)
   gpuType = 'NVIDIA H100 PCIe'
@@ -396,7 +563,7 @@ test('an initial dataset failure exposes retry and composition recovery before a
   let fail = true
   const f = fixture(() => fail ? json({ error: 'Dataset preview unavailable' }, 503) : json(stats))
   await f.run('loadDatasetStats()')
-  assert.equal(f.run('loading'), false)
+  assert.equal(f.run('loadingDataset'), false)
   assert.equal(f.run('datasetStats'), null)
   const html = renderWizard({ currentStep: 3, datasetStats: null, trainingDataLoadAttempted: true,
     trainingDataConfigLoaded: false, trainingDataError: 'Composition unavailable' }, () => { throw new Error('Dataset preview unavailable') })
@@ -408,6 +575,44 @@ test('an initial dataset failure exposes retry and composition recovery before a
   await f.run(inputHandler('Retry dataset preview', 'click'))
   assert.deepEqual(f.snapshot('datasetStats'), stats)
   assert.equal(f.run('error'), '')
+})
+
+test('Step 3 dataset window toggles refresh datasetStats and Step 5 renders customGpuType, store username, and safe clipboard copy', async () => {
+  const f = fixture(() => json(stats))
+  for (const id of ['monthlyTraining', 'daysRecent', 'oldSamples']) {
+    const before = f.calls.length
+    await f.run(inputHandler(id, 'change'))
+    assert.equal(f.calls.length, before + 1, `${id} change must refresh datasetStats`)
+    assert.ok(f.calls.at(-1)!.url.startsWith('/api/training/dataset-stats?'))
+  }
+
+  // Step 5 renders customGpuType when useCustomGpu is true, uses currentUserStore username, and omits dead unreachable UI.
+  const html = renderWizard({
+    currentStep: 5,
+    selectedMethod: 'remote-lora',
+    useCustomGpu: true,
+    customGpuType: 'NVIDIA L40S Custom',
+    runpodConfig: { apiKey: '', templateId: 'metahuman-runpod-trainer', gpuType: 'custom' },
+  }, undefined, { id: 'u1', username: 'owner-from-store', role: 'owner' })
+  assert.match(html, /NVIDIA L40S Custom/)
+  assert.match(html, /--username owner-from-store/)
+  assert.doesNotMatch(component, /filteredBaseModels|No active training/)
+
+  // Safe clipboard helper: missing clipboard API reports fallback notice cleanly.
+  await f.run("copyTerminalCommand('pnpm exec tsx fixture')")
+  assert.match(f.snapshot('copyNotice'), /unavailable|manually/i)
+
+  // Working clipboard API awaits writeText and reports success without alert().
+  const copied: string[] = []
+  f.context.navigator = { clipboard: { writeText: async (text: string) => { copied.push(text) } } }
+  await f.run("copyTerminalCommand('pnpm exec tsx fixture')")
+  assert.deepEqual(copied, ['pnpm exec tsx fixture'])
+  assert.match(f.snapshot('copyNotice'), /copied/i)
+
+  // Non-JSON 502 error surfaces cleanly via readJsonSafe.
+  const htmlErr = fixture(() => new Response('<html>502 Bad Gateway</html>', { status: 502 }))
+  await htmlErr.run('loadDatasetStats()')
+  assert.match(htmlErr.snapshot('error'), /HTTP 502/)
 })
 
 test('failed initial settings and catalog reads expose recovery without replacing a selected target or newer settings', async () => {
@@ -455,14 +660,14 @@ test('a terminal-history read failure remains an observation error until its sav
     : json({ success: true, runs: [{ runLabel: 'fixture-run', status: 'completed' }] }))
     : json(call.url.includes('/running') ? { success: true, running: false } : { success: true, logs: [] }))
   f.run("trainingRunLabel = 'fixture-run'; trainingPid = 4321")
-  await f.run('pollTrainingLogs()')
+  await f.run('refreshMonitoring()')
   assert.equal(f.run('monitoringErrors.history'), 'Terminal history unavailable')
   assert.equal(f.run('trainingComplete || trainingFailed'), false)
   const html = renderWizard({ currentStep: 5, trainingRunLabel: 'fixture-run', monitoringErrors: { history: 'Terminal history unavailable' } })
   assert.match(html, /Terminal result not yet verified/)
   assert.doesNotMatch(html, /Ready to Start Training\?/)
   fail = false
-  await f.run('pollTrainingLogs()')
+  await f.run('refreshMonitoring()')
   assert.equal(f.run('trainingComplete'), true)
   assert.equal(f.run('trainingFailed'), false)
   assert.deepEqual(f.snapshot('monitoringErrors'), {})
@@ -482,7 +687,7 @@ test('monitoring read failures stay scoped and do not prevent independent reads 
         : { success: true, logs: [{ event: 'training_started' }] })
       })
       f.run("trainingRunLabel = 'fixture-run'; trainingPid = 4321")
-      await f.run('pollTrainingLogs()')
+      await f.run('refreshMonitoring()')
       const html = renderWizard({ currentStep: 5, trainingPid: 4321, monitoringErrors: { [key]: `${key} read unavailable` } })
       assert.match(html, new RegExp(`${key} read unavailable`))
       assert.match(html, /Retry monitoring reads/)
@@ -497,17 +702,14 @@ test('monitoring read failures stay scoped and do not prevent independent reads 
   }
 })
 
-test('an initial running-status failure is visible without fabricating a running or completed job', async () => {
+test('an explicit running-status check failure is visible without fabricating a running or completed job', async () => {
   let fail = true
   const f = fixture(call => call.url === '/api/training/running' ? (fail ? json({ error: 'Running status unavailable' }, 503) : json({ success: true, running: false, pid: null }))
-    : call.url === '/api/training-models' ? json({ success: true, models: [] })
     : json({ success: true, config: parseTrainingDataSettings() }))
-  const cleanup = f.mount()
-  await new Promise(resolve => setImmediate(resolve))
+  await f.run('checkRunningTraining()')
   assert.equal(f.run('monitoringErrors.status'), 'Running status unavailable')
   assert.equal(f.run('trainingPid'), null)
   assert.equal(f.run('trainingComplete'), false)
-  assert.equal(f.timers.size, 0)
   const html = renderWizard({ currentStep: 1, monitoringErrors: { status: 'Running status unavailable' } })
   assert.match(html, /Running status unavailable/)
   assert.match(html, /Retry monitoring reads/)
@@ -515,8 +717,6 @@ test('an initial running-status failure is visible without fabricating a running
   await f.run(inputHandler('Retry monitoring reads', 'click'))
   assert.deepEqual(f.snapshot('monitoringErrors'), {})
   assert.equal(f.run('trainingComplete'), false)
-  assert.equal(f.timers.size, 0)
-  cleanup()
 })
 
 test('current worker progress lines remain visible in the console without synthesizing attempt percentages', () => {
@@ -536,16 +736,14 @@ test('old running-status and terminal-history replies cannot finish a newly laun
     const f = fixture(call => call.url.endsWith(delayedPath) ? new Promise(resolve => { finish = resolve })
       : json(call.url.endsWith('/running') ? { success: true, running: false, pid: null } : { success: true, logs: [] }))
     f.run("trainingRunLabel = 'old-run'; trainingPid = 4321")
-    const reading = f.run('pollTrainingLogs()')
+    const reading = f.run('refreshMonitoring()')
     await new Promise(resolve => setImmediate(resolve))
-    f.run("trainingRunLabel = 'new-run'; trainingPid = 5678; trainingComplete = false; trainingFailed = false; logsInterval = 99")
-    f.timers.set(99, () => {})
+    f.run("trainingRunLabel = 'new-run'; trainingPid = 5678; trainingComplete = false; trainingFailed = false")
     finish(json(delayedPath === '/running' ? { success: true, running: false, pid: null }
       : { success: true, runs: [{ runLabel: 'old-run', status: 'completed' }] }))
     await reading
     assert.equal(f.run('trainingPid'), 5678)
     assert.equal(f.run('trainingComplete || trainingFailed'), false)
-    assert.equal(f.timers.has(99), true, 'an old observation must not stop the new run monitoring timer')
     assert.deepEqual(f.snapshot('monitoringErrors'), {})
   }
 })

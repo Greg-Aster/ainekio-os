@@ -9,17 +9,8 @@ import { createHash } from 'node:crypto';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { callLLM, type RouterMessage } from '../../model-router.js';
 import { audit } from '../../audit.js';
-import { recordSystemActivity } from '../../system-activity.js';
 import { parseThinkingBlocks } from '../output/thinking-stripper.node.js';
 import { renderPromptTemplate } from '../prompt-template.js';
-
-function markBackgroundActivity() {
-  try {
-    recordSystemActivity();
-  } catch (error) {
-    console.warn('[DreamerContinuation] Could not record background activity:', (error as Error).message);
-  }
-}
 
 interface DreamContinuation {
   dream: string;
@@ -28,7 +19,6 @@ interface DreamContinuation {
 }
 
 const MAX_CONTINUATIONS = 20;
-const MAX_DELAY_SECONDS = 3_600;
 const MAX_TOKENS = 32_768;
 
 function numberProperty(
@@ -120,13 +110,6 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     0,
     1,
   );
-  numberProperty(
-    properties?.delaySeconds,
-    60,
-    'Dreamer delaySeconds',
-    0,
-    MAX_DELAY_SECONDS,
-  );
   const maxContinuations = context.mode === 'daydream'
     ? 0
     : resolveContinuationLimit(properties?.maxContinuations, context.maxDreams);
@@ -157,16 +140,15 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     };
   }
 
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
   const dreams: DreamContinuation[] = [];
   let continuationIndex = 0;
 
   while (continuationIndex < maxContinuations) {
-    throwIfAborted(context.signal);
+    throwIfAborted(signal);
     const roll = resolveContinuationRoll(context.idempotencyKey, continuationIndex + 1);
 
     if (roll >= continuationChance) break;
-
-    markBackgroundActivity();
 
     const userPrompt = renderPromptTemplate(userPromptTemplate, { lastDream });
 
@@ -180,9 +162,10 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       messages,
       userId: username,
       options: { enableThinking: properties?.enableThinking === true, temperature, maxTokens },
+      signal,
     });
 
-    throwIfAborted(context.signal);
+    throwIfAborted(signal);
     const rawContinuation = response.content.trim();
     if (!rawContinuation) throw new Error('LLM returned an empty dream continuation');
 
@@ -233,10 +216,8 @@ export const DreamerContinuationGeneratorNode: NodeDefinition = defineNode({
     temperature: 1.0,
     continuationChance: 0.75,
     maxContinuations: 4,
-    delaySeconds: 60,
     maxTokens: 800,
     role: 'persona',
-    timeout: 300000,
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     userPromptTemplate: DEFAULT_USER_PROMPT_TEMPLATE,
   },
@@ -267,14 +248,6 @@ export const DreamerContinuationGeneratorNode: NodeDefinition = defineNode({
       max: MAX_CONTINUATIONS,
       step: 1,
     },
-    delaySeconds: {
-      type: 'number',
-      default: 60,
-      label: 'Delay (seconds)',
-      min: 0,
-      max: MAX_DELAY_SECONDS,
-      step: 1,
-    },
     maxTokens: {
       type: 'number',
       default: 800,
@@ -289,16 +262,6 @@ export const DreamerContinuationGeneratorNode: NodeDefinition = defineNode({
       default: 'persona',
       label: 'LLM Role',
       options: [...MODEL_ROLE_OPTIONS],
-    },
-    timeout: {
-      type: 'number',
-      default: 300000,
-      label: 'Execution Timeout (ms)',
-      description: 'Maximum time allowed for this model node.',
-      min: 1000,
-      max: 900000,
-      step: 1000,
-      advanced: true,
     },
     systemPrompt: {
       type: 'text_multiline',

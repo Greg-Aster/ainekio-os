@@ -1,14 +1,14 @@
 <script lang="ts">
   import { onMount, beforeUpdate, afterUpdate, onDestroy } from 'svelte';
-  import { get } from 'svelte/store';
+  import { get, writable } from 'svelte/store';
   import type { ResponseEntryReference } from '@metahuman/core/cognitive-graph-contract';
   import TerminalChat from './terminal/TerminalChat.svelte';
   import { reportChatError } from '../lib/client/system-errors';
   import InputArea from './chat/InputArea.svelte';
   import MessageList from './chat/MessageList.svelte';
   import ApprovalPrompt from './ApprovalPrompt.svelte';
-  import { currentMode, isOwner } from '../stores/security-policy';
-  import { yoloModeStore } from '../stores/navigation';
+  import { canWriteMemory, currentMode, isOwner, policyStore } from '../stores/security-policy';
+  import { currentUserStore, yoloModeStore } from '../stores/navigation';
   import {
     applyAssistantSpeechPreference,
     nextSpeechOutputState,
@@ -19,8 +19,14 @@
   import { useTTS } from '../lib/client/composables/useTTS';
   import { useMicrophone } from '../lib/client/composables/useMicrophone';
   import { useThinkingTrace } from '../lib/client/composables/useThinkingTrace';
-  import { useMessages, useActivityTracking, type ChatMessage, type ReasoningStage } from '../lib/client/composables/useMessages';
-  import { apiEventSource, apiFetch } from '../lib/client/api-config';
+  import {
+    getMessageSelectionKey,
+    useMessages,
+    useActivityTracking,
+    type ChatMessage,
+    type ReasoningStage,
+  } from '../lib/client/composables/useMessages';
+  import { apiEventSource, apiFetch, readJsonSafe } from '../lib/client/api-config';
   import {
     buildConversationParams,
     buildResponsePipelineRequestBody,
@@ -33,24 +39,53 @@
   import { projectBufferFeed, receiveLiveConversation, reconcileLivePresentations, replaceBufferSlice, type BufferView } from '../lib/client/buffer-feed';
 
   export let terminalSelected = false;
-  let terminalChat: TerminalChat;
+  let terminalChat: TerminalChat | undefined;
   let terminalRunning = false;
 
   // Component state
   let input = '';
   let loading = false;
   let reasoningStages: ReasoningStage[] = [];
-  let reasoningDepth: number = 0;
-  const reasoningLabels = ['Off', 'Quick', 'Focused', 'Deep'];
-  const clampReasoningDepth = (value: number) => Math.max(0, Math.min(reasoningLabels.length - 1, Math.round(value)));
+  const reasoningStagesCount = writable(0);
+  $: reasoningStagesCount.set(reasoningStages.length);
   let activeChatTaskId: string | null = null;
   let queuedChatStreams = new Map<string, EventSource>();
+  let queuedChatStreamTargets = new Map<string, 'conversation' | 'inner'>();
+  let clearEpochs: Record<'conversation' | 'inner' | 'terminal', number> = {
+    conversation: 0,
+    inner: 0,
+    terminal: 0,
+  };
   let bufferStream: EventSource | null = null;
+  let bufferStreamDisconnected = false;
+  let bufferStreamError = '';
+  let bufferAuthProbeInFlight = false;
   // Live workflow replies are local view state, never a conversation buffer or cache.
   let liveConversationMessages: ChatMessage[] = [];
   // One selection owns all persistent feeds, including Terminal.
   let selectedViews = new Set<BufferView>(['conversation']), activeDurableExecutionId: string | null = null;
-  $: if (terminalSelected) toggleView('terminal', true);
+
+  function isGuestOrAnonymousSession(): boolean {
+    const role = (typeof $policyStore !== 'undefined' ? $policyStore?.role : undefined)
+      ?? (typeof $currentUserStore !== 'undefined' ? $currentUserStore?.role : undefined);
+    return role === 'guest' || role === 'anonymous';
+  }
+
+  $: isGuestSession = ($policyStore?.role ?? $currentUserStore?.role) === 'guest'
+    || ($policyStore?.role ?? $currentUserStore?.role) === 'anonymous';
+  $: if (terminalSelected && $isOwner) toggleView('terminal', true);
+  $: if (!$isOwner && selectedViews.has('terminal')) {
+    const next = new Set(selectedViews);
+    next.delete('terminal');
+    if (next.size === 0) next.add('conversation');
+    selectedViews = next;
+    if (bufferStream) connectMultipleBufferStreams();
+  }
+  $: if (isGuestSession && bufferStream) {
+    disconnectAllBufferStreams();
+    bufferStreamDisconnected = false;
+    bufferStreamError = '';
+  }
 
   const composeOptions = [
     { target: 'conversation', label: '💬 Conversation', title: 'Voiced conversation input' },
@@ -100,7 +135,7 @@
   const {
     messages,
     selectedMessage,
-    selectedMessageIndex,
+    selectedMessageKey,
     conversationSessionId
   } = messagesApi;
 
@@ -151,30 +186,46 @@
     });
   }
 
-  // Initialize Activity Tracking
-  const activityApi = useActivityTracking();
+  // Initialize Activity Tracking (skips guest and unauthenticated sessions)
+  const activityApi = useActivityTracking({
+    shouldPing: () => {
+      const role = $policyStore?.role ?? $currentUserStore?.role;
+      return Boolean(role && role !== 'guest' && role !== 'anonymous');
+    },
+  });
 
   // Initialize Microphone composable
   const mic = useMicrophone({
     getTTSPlaying: () => get(ttsIsPlaying),
     onTranscript: (transcript: string) => {
+      const trimmed = transcript.trim();
+      if (!trimmed) return;
       // Auto-send in continuous mode (desktop) or conversation mode (mobile)
       const autoSend = get(mic.isContinuousMode) || get(mic.isConversationMode);
 
       if (autoSend) {
-        console.log('[chat-mic] Transcribed & sending:', transcript.substring(0, 50) + (transcript.length > 50 ? '...' : ''));
-        input = transcript;
-        void sendMessage();
+        if (!composeTarget) {
+          showTransientSystemMessage('The selected view is read-only. Switch to Conversation or Inner Dialogue to send voice input.');
+          return;
+        }
+        console.log('[chat-mic] Transcribed & sending:', trimmed.substring(0, 50) + (trimmed.length > 50 ? '...' : ''));
+        if (sendInProgress) {
+          input = input.trim() ? `${input.trim()} ${trimmed}` : trimmed;
+          showTransientSystemMessage('A message is already being submitted. Your voice transcript was placed in the input box.');
+          return;
+        }
+        // Send voice transcript directly so any unsent typed draft in `input` is preserved.
+        void submitMessage(trimmed, true);
       } else {
         // Single input mode: put transcript in input field for user to review/edit
         // APPEND to existing input if there's already text (allows multiple voice inputs)
-        console.log('[chat-mic] Transcribed:', transcript.substring(0, 50) + (transcript.length > 50 ? '...' : ''));
+        console.log('[chat-mic] Transcribed:', trimmed.substring(0, 50) + (trimmed.length > 50 ? '...' : ''));
         if (input.trim()) {
           // Append with a space separator
-          input = input.trim() + ' ' + transcript;
+          input = input.trim() + ' ' + trimmed;
           console.log('[chat-mic] Appended to existing input, total length:', input.length);
         } else {
-          input = transcript;
+          input = trimmed;
         }
         // Do NOT auto-send - let user review and edit before manually sending
       }
@@ -204,9 +255,7 @@
 
   // Initialize Thinking Trace composable
   const thinkingTraceApi = useThinkingTrace({
-    getCurrentMode: () => $currentMode || 'dual',
-    getReasoningDepth: () => reasoningDepth,
-    getReasoningStagesCount: () => reasoningStages.length,
+    reasoningStagesCount,
   });
   const {
     statusLabel: thinkingStatusLabel,
@@ -230,7 +279,7 @@
     try {
       const response = await apiFetch('/api/voice-settings', { signal: controller.signal });
       if (!response.ok) throw new Error(`Unable to load speech settings (${response.status})`);
-      const settings = await response.json().catch(() => null);
+      const settings = await readJsonSafe<Record<string, any>>(response);
       if (seq !== speechPrefSeq || controller.signal.aborted || !isComponentMounted) return;
       if (!settings || typeof settings !== 'object') {
         throw new Error('Unable to parse speech settings response');
@@ -267,12 +316,7 @@
       // ttsEnabled=false value is not authoritative because older builds wrote
       // it automatically even when the user never pressed the speech button.
       ttsEnabled = p.speechDisabled !== true;
-      if (typeof p.reasoningDepth === 'number') {
-        reasoningDepth = clampReasoningDepth(p.reasoningDepth);
-      } else if (typeof p.reasoningEnabled === 'boolean') {
-        reasoningDepth = p.reasoningEnabled ? 2 : 0;
-      }
-      console.log('[chat-prefs] Loaded:', { ttsEnabled, reasoningDepth });
+      console.log('[chat-prefs] Loaded:', { ttsEnabled });
     } catch (e) {
       console.error('[chat-prefs] Error loading:', e);
       ttsEnabled = true;
@@ -285,14 +329,13 @@
       delete prefs.ttsEnabled;
       Object.assign(prefs, {
         speechDisabled: !ttsEnabled,
-        reasoningDepth,
-        reasoningEnabled: reasoningDepth > 0,
       });
       localStorage.setItem('chatPrefs', JSON.stringify(prefs));
     } catch {}
   }
 
   async function toggleAssistantSpeech(): Promise<void> {
+    if (isGuestOrAnonymousSession()) return;
     const previous = speechOutput;
     const next = nextSpeechOutputState(previous);
     speechPrefSeq += 1;
@@ -300,41 +343,48 @@
     speechPrefRead = null;
     speechPreferenceLoading = true;
     try {
-      const payload = speechOutputSettings(next);
       const response = await apiFetch('/api/voice-settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(speechOutputSettings(next)),
       });
+      if (!isComponentMounted) return;
       if (!response.ok) throw new Error(`Unable to save speech output (${response.status})`);
       speechOutput = next;
       ttsEnabled = next !== 'off';
       speechPreferenceError = '';
       saveChatPrefs();
       if (typeof applyAssistantSpeechPreference === 'function') {
-        applyAssistantSpeechPreference(payload);
+        applyAssistantSpeechPreference(speechOutputSettings(next));
       }
       if (next === 'off') {
         await interruptAssistantSpeech('speech-disabled');
+        if (!isComponentMounted) return;
       } else if (previous === 'browser' && next === 'body-control') {
         await interruptAssistantSpeech('speech-disabled');
+        if (!isComponentMounted) return;
         ttsApi.prefetchVoiceResources();
       } else if (previous === 'body-control' && next === 'browser') {
         await interruptAssistantSpeech('manual-stop');
+        if (!isComponentMounted) return;
         ttsApi.prefetchVoiceResources();
       } else {
         ttsApi.prefetchVoiceResources();
       }
       ignoringSelfVoiceUpdate = true;
       try {
-        window.dispatchEvent(new CustomEvent('voice-settings-updated', { detail: payload }));
+        window.dispatchEvent(new CustomEvent('voice-settings-updated', { detail: speechOutputSettings(next) }));
       } finally {
         ignoringSelfVoiceUpdate = false;
       }
     } catch (error) {
-      speechPreferenceError = (error as Error).message;
+      if (isComponentMounted) {
+        speechPreferenceError = (error as Error).message;
+      }
     } finally {
-      speechPreferenceLoading = false;
+      if (isComponentMounted) {
+        speechPreferenceLoading = false;
+      }
     }
   }
 
@@ -366,7 +416,10 @@
 
     // Enable hardware button capture only if user opted in via Voice Settings
     // This creates a background audio session for earbud/headphone button support
-    const hardwareButtonsEnabled = localStorage.getItem('mh-hardware-buttons') === 'true';
+    let hardwareButtonsEnabled = false;
+    try {
+      hardwareButtonsEnabled = localStorage.getItem('mh-hardware-buttons') === 'true';
+    } catch {}
     if (hardwareButtonsEnabled) {
       console.log('[chat] Hardware button capture enabled by user preference');
       mic.setupMediaSession();
@@ -399,9 +452,14 @@
         return;
       }
 
+      if (isGuestOrAnonymousSession()) return;
+
       if (selectedViews.size > 0) {
         // Check if any streams need reconnection
-        const needsReconnect = !bufferStream || bufferStream.readyState === EventSource.CLOSED;
+        const closedState = typeof EventSource !== 'undefined' && typeof EventSource.CLOSED === 'number'
+          ? EventSource.CLOSED
+          : 2;
+        const needsReconnect = !bufferStream || bufferStream.readyState === closedState;
 
         if (needsReconnect) {
           console.log('[chat] Tab visible, reconnecting buffer streams');
@@ -426,8 +484,7 @@
     // This ensures EventSource connections are closed even if Svelte cleanup doesn't run
     const aggressiveCleanup = () => {
       console.log('[chat] Page unload - force closing ALL connections');
-      queuedChatStreams.forEach(stream => stream.close());
-      queuedChatStreams.clear();
+      detachAllQueuedChatStreams();
       disconnectAllBufferStreams();
     };
     window.addEventListener('beforeunload', aggressiveCleanup);
@@ -454,21 +511,34 @@
     void loadSpeechPreference();
   }
 
+  function detachEventSource(target: EventSource | null) {
+    if (!target) return;
+    target.onopen = null;
+    target.onmessage = null;
+    target.onerror = null;
+    target.close();
+  }
+
+  function detachAllQueuedChatStreams() {
+    queuedChatStreams.forEach(stream => detachEventSource(stream));
+    queuedChatStreams.clear();
+    queuedChatStreamTargets.clear();
+  }
+
   function disconnectAllBufferStreams() {
-    bufferStream?.close();
+    detachEventSource(bufferStream);
     bufferStream = null;
   }
 
   onDestroy(() => {
-    // Mark component as unmounted to stop animation loops
+    // Mark component as unmounted to stop animation loops and post-await side effects
     isComponentMounted = false;
     speechPrefRead?.abort();
     speechPrefRead = null;
 
     // Clean up event listeners and streams
     visibilityCleanup?.();
-    queuedChatStreams.forEach(stream => stream.close());
-    queuedChatStreams.clear();
+    detachAllQueuedChatStreams();
     disconnectAllBufferStreams();
     activityApi.clearActivity();
     thinkingTraceApi.stop();
@@ -480,7 +550,8 @@
       window.removeEventListener('voice-settings-updated', handleVoiceSettingsUpdate);
     }
 
-    // Clean up mic resources
+    // Clean up TTS & mic resources
+    ttsApi.cleanup();
     mic.disableMediaSession();
     mic.cleanup();
   });
@@ -509,11 +580,11 @@
         input,
       }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.success) {
-      throw new Error(data.error || `Failed to enqueue message (${res.status})`);
+    const data = await readJsonSafe<{ success?: boolean; error?: string; task?: { id: string } }>(res);
+    if (!res.ok || !data?.success || !data.task) {
+      throw new Error(data?.error || `Failed to enqueue message (${res.status})`);
     }
-    return data.task as { id: string };
+    return data.task;
   }
 
   // All accepted chat work uses the same replayable task stream. EventSource
@@ -524,14 +595,26 @@
     card?: { type: string; data: Record<string, any> },
   ) {
     if (!isComponentMounted) return;
+    const streamEpoch = clearEpochs[target] ?? 0;
     const stream = apiEventSource(`/api/unified-queue/tasks/${encodeURIComponent(taskId)}/stream`);
     queuedChatStreams.set(taskId, stream);
+    queuedChatStreamTargets.set(taskId, target);
     activeChatTaskId = taskId;
     loading = true;
 
+    const isStale = () => !isComponentMounted
+      || queuedChatStreams.get(taskId) !== stream
+      || (clearEpochs[target] ?? 0) !== streamEpoch;
+
     const close = () => {
+      stream.onopen = null;
+      stream.onmessage = null;
+      stream.onerror = null;
       stream.close();
-      queuedChatStreams.delete(taskId);
+      if (queuedChatStreams.get(taskId) === stream) {
+        queuedChatStreams.delete(taskId);
+        queuedChatStreamTargets.delete(taskId);
+      }
       loading = queuedChatStreams.size > 0;
       if (activeChatTaskId === taskId) {
         activeChatTaskId = [...queuedChatStreams.keys()].at(-1) ?? null;
@@ -543,6 +626,10 @@
     };
 
     stream.onopen = () => {
+      if (isStale()) {
+        close();
+        return;
+      }
       if (activeChatTaskId === taskId) {
         reasoningStages = [];
         thinkingTraceApi.setActive(true);
@@ -551,6 +638,10 @@
       }
     };
     stream.onmessage = (event) => {
+      if (isStale()) {
+        close();
+        return;
+      }
       try {
         const { type, data } = parseConversationStreamEvent(event.data);
         if (type === 'queued_task_started') {
@@ -614,7 +705,14 @@
       }
     };
     stream.onerror = () => {
-      if (stream.readyState === EventSource.CLOSED) {
+      if (isStale()) {
+        close();
+        return;
+      }
+      const closedState = typeof EventSource !== 'undefined' && typeof EventSource.CLOSED === 'number'
+        ? EventSource.CLOSED
+        : 2;
+      if (stream.readyState === closedState) {
         showChatError(`The live reader for accepted task ${taskId} closed. The server task has not been cancelled.`);
         close();
       } else if (activeChatTaskId === taskId) {
@@ -625,25 +723,33 @@
   }
 
   async function sendMessage() {
-    if (!input.trim()) return;
+    return submitMessage(input, false);
+  }
+
+  async function submitMessage(submittedInput: string, isDirectText: boolean) {
+    if (!submittedInput.trim()) return;
     if (!composeTarget) { showTransientSystemMessage('The selected view is read-only.'); return; }
     if (sendInProgress) return;
 
     if (composeTarget === 'terminal') {
       if (!$isOwner) { showTransientSystemMessage('Terminal access is restricted to the installation owner.'); return; }
+      if (!terminalChat?.send) {
+        showTransientSystemMessage('Terminal session is not ready yet.');
+        return;
+      }
       sendInProgress = true;
-      const message = input;
+      const message = submittedInput;
       try {
         await terminalChat.send(message);
-        if (input === message) input = '';
+        if (!isDirectText && input === message) input = '';
       } catch (error) { showTransientSystemMessage((error as Error).message); void reportChatError(error).catch(failure => console.error('[chat] Error evidence was not recorded:', failure)); }
       finally { sendInProgress = false; }
       return;
     }
 
-    const submittedInput = input;
     const message = submittedInput.trim();
     const target = mode;
+    const startEpoch = clearEpochs[target] ?? 0;
     const sessionId = $conversationSessionId;
     const submittedReply = $selectedMessage;
     const replyTo = messagesApi.getReplyToMetadata();
@@ -673,7 +779,7 @@
         message,
         mode: target,
         sessionId,
-        reasoningDepth,
+        reasoningDepth: 0,
         yoloMode: $yoloModeStore,
         llmOptions: readLlmOptions(),
         replyTo: {
@@ -688,7 +794,9 @@
     sendInProgress = true;
     try {
       await interruptAssistantSpeech('user-input');
+      if (!isComponentMounted) return;
       await ttsApi.ensureAudioUnlocked();
+      if (!isComponentMounted) return;
       if (ttsEnabled) ttsApi.prefetchVoiceResources();
       activityApi.signalActivity();
       if (!loading) {
@@ -698,9 +806,10 @@
         thinkingTraceApi.setTrace(['Submitting message to Work Coordinator']);
       }
       const task = await enqueueUserMessageTask(taskInput);
-      if (input === submittedInput) input = '';
+      if (!isDirectText && input === submittedInput) input = '';
       if ($selectedMessage === submittedReply) messagesApi.clearSelection();
       if (!isComponentMounted) return;
+      if ((clearEpochs[target] ?? 0) !== startEpoch) return;
       pushComposedInput(message, target);
       openChatTaskStream(task.id, target, card);
     } catch (error) {
@@ -717,8 +826,8 @@
     try {
       const response = await apiFetch(`/api/unified-queue/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
       if (!response.ok && response.status !== 409) {
-        const data = await response.json();
-        throw new Error(data.error || `Could not cancel task (${response.status})`);
+        const data = await readJsonSafe<{ error?: string }>(response);
+        throw new Error(data?.error || `Could not cancel task (${response.status})`);
       }
     } catch (error) {
       showChatError(error);
@@ -738,6 +847,7 @@
   }
 
   async function handleDelete(relPath: string) {
+    if (!$canWriteMemory) return;
     const success = await messagesApi.deleteMessage(relPath);
     if (!success) {
       alert('Failed to delete message');
@@ -745,6 +855,7 @@
   }
 
   function toggleView(view: BufferView, include = false) {
+    if (view === 'terminal' && !$isOwner) return;
     const newSet = new Set(selectedViews);
 
     if (newSet.has(view)) {
@@ -760,19 +871,60 @@
     selectedViews = newSet;
 
     // Initial selection is read on mount; later changes replace the same reader.
-    if (bufferStream) connectMultipleBufferStreams();
+    if (bufferStream || bufferStreamDisconnected) connectMultipleBufferStreams();
+  }
+
+  function probeSessionAfterBufferClose() {
+    if (bufferAuthProbeInFlight || typeof apiFetch !== 'function') return;
+    bufferAuthProbeInFlight = true;
+    void apiFetch('/api/auth/me', { cache: 'no-store' })
+      .then(response => {
+        if (!isComponentMounted) return;
+        if (response.status === 401) {
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('mh:api-auth-failure', {
+              detail: { path: '/api/buffer-stream', status: 401 },
+            }));
+          }
+          if (bufferStream === null) {
+            bufferStreamError = 'Session expired. Please sign in again to restore live chat updates.';
+          }
+        } else if (response.status === 423) {
+          if (bufferStream === null) {
+            bufferStreamError = 'Profile is locked. Unlock your profile to restore live chat updates.';
+          }
+        }
+      })
+      .catch(() => {
+        // Closed stream notice already communicates reachability failure.
+      })
+      .finally(() => {
+        bufferAuthProbeInFlight = false;
+      });
   }
 
   // One transport preserves the separate canonical buffer projections.
   function connectMultipleBufferStreams() {
     disconnectAllBufferStreams();
+    if (!isComponentMounted) return;
     if (typeof document !== 'undefined' && document.hidden) return;
-    const modes: string[] = [...selectedViews];
+    if (isGuestOrAnonymousSession()) return;
+    const modes: string[] = [...selectedViews].filter(view => view !== 'terminal' || $isOwner);
     if (selectedViews.has('system')) modes.push('robot');
     if (!modes.length) return;
+    bufferStreamDisconnected = false;
+    bufferStreamError = '';
     const source = apiEventSource(`/api/buffer-stream?mode=${modes.join(',')}`);
     bufferStream = source;
+    source.onopen = () => {
+      if (bufferStream !== source || !isComponentMounted) return;
+      bufferStreamDisconnected = false;
+      bufferStreamError = '';
+    };
     source.onmessage = (event) => {
+      if (bufferStream !== source || !isComponentMounted) return;
+      bufferStreamDisconnected = false;
+      bufferStreamError = '';
       try {
         const data = JSON.parse(event.data);
         if (data.type === 'error') {
@@ -814,12 +966,24 @@
       }
     };
     source.onerror = (error) => {
+      if (bufferStream !== source || !isComponentMounted) return;
+      const closedState = typeof EventSource !== 'undefined' && typeof EventSource.CLOSED === 'number'
+        ? EventSource.CLOSED
+        : 2;
+      if (source.readyState === closedState) {
+        detachEventSource(source);
+        bufferStream = null;
+        bufferStreamDisconnected = true;
+        bufferStreamError = 'Live buffer stream disconnected. Reconnect or sign in again.';
+        probeSessionAfterBufferClose();
+        return;
+      }
       console.error('[chat] Buffer stream disconnected; reconnecting', error);
     };
   }
 
   async function cycleActiveOperatorMode() {
-    if (activeOperatorLoading) return;
+    if (!$isOwner || activeOperatorLoading) return;
     const nextMode = nextAutonomyMode(autonomyMode);
     if (nextMode === 'full' && !confirm('Enable fully autonomous mode? Active Operator may admit completion-driven robot workflow chains.')) return;
     activeOperatorLoading = true;
@@ -835,48 +999,74 @@
   }
 
   async function handleValidate(relPath: string, status: 'correct' | 'incorrect') {
+    if (!$canWriteMemory) return;
     try {
       const res = await apiFetch('/api/memories/validate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ relPath, status }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to validate');
+      const data = await readJsonSafe<{ success?: boolean; error?: string }>(res);
+      if (!res.ok || !data?.success) throw new Error(data?.error || `Failed to validate (${res.status})`);
     } catch (e) {
       alert((e as Error).message);
     }
   }
 
   async function clearChat() {
-    activeDurableExecutionId = null;
-    reasoningStages = [];
-    thinkingTraceApi.stop();
-
     const target = composeTarget;
-    if (!target) return;
+    if (!target || isGuestOrAnonymousSession()) return;
 
     // Clear only the explicit compose target. Read-tab selection never decides
     // which canonical buffer is mutated.
-    const serverCleared = await messagesApi.clearServerBuffer();
-    if (serverCleared) {
-      liveConversationMessages = liveConversationMessages.filter(message =>
-        (message.responseEntry?.mode ?? message.meta?.bufferSource ?? (message.meta?.liveConversation ? 'conversation' : undefined)) !== target);
-      // Terminal history has its own session identity, owned by the terminal service.
-      if (target !== 'terminal') {
-        try {
-          const newId = messagesApi.generateSessionId();
-          localStorage.setItem('mh_conversation_session_id', newId);
-        } catch {
-          messagesApi.generateSessionId();
-        }
-      }
-
-      messages.update(current => replaceBufferSlice(current, target, []));
-      console.log(`[ChatInterface] ${target} buffer cleared successfully`);
-    } else {
+    const serverCleared = await messagesApi.clearServerBuffer(target);
+    if (!isComponentMounted) return;
+    if (!serverCleared) {
+      showTransientSystemMessage(`Failed to clear ${target} history. Existing messages were kept.`);
       console.warn(`[ChatInterface] Failed to clear ${target} buffer`);
+      return;
     }
+
+    clearEpochs = { ...clearEpochs, [target]: (clearEpochs[target] ?? 0) + 1 };
+
+    // Detach any in-flight task streams for the cleared target so stale answers
+    // started before clearChat() cannot inject into the freshly cleared view.
+    for (const [taskId, stream] of [...queuedChatStreams.entries()]) {
+      const streamTarget = queuedChatStreamTargets.get(taskId);
+      if (!streamTarget || streamTarget === target) {
+        detachEventSource(stream);
+        queuedChatStreams.delete(taskId);
+        queuedChatStreamTargets.delete(taskId);
+      }
+    }
+    loading = queuedChatStreams.size > 0;
+    if (activeChatTaskId && !queuedChatStreams.has(activeChatTaskId)) {
+      activeChatTaskId = [...queuedChatStreams.keys()].at(-1) ?? null;
+    }
+    if (target === 'conversation' || !queuedChatStreams.size) {
+      activeDurableExecutionId = null;
+    }
+    if (!activeChatTaskId && !activeDurableExecutionId) {
+      reasoningStages = [];
+      thinkingTraceApi.stop();
+    }
+
+    messagesApi.clearSelection();
+
+    liveConversationMessages = liveConversationMessages.filter(message =>
+      (message.responseEntry?.mode ?? message.meta?.bufferSource ?? (message.meta?.liveConversation ? 'conversation' : undefined)) !== target);
+    // Terminal history has its own session identity, owned by the terminal service.
+    if (target !== 'terminal') {
+      try {
+        const newId = messagesApi.generateSessionId();
+        localStorage.setItem('mh_conversation_session_id', newId);
+      } catch {
+        messagesApi.generateSessionId();
+      }
+    }
+
+    messages.update(current => replaceBufferSlice(current, target, []));
+    console.log(`[ChatInterface] ${target} buffer cleared successfully`);
   }
 
 </script>
@@ -916,38 +1106,44 @@
         <span class="mode-icon" aria-hidden="true">💻</span>
         <span class="mode-label">System</span>
       </button>
-      <button
-        class="mode-btn {selectedViews.has('terminal') ? 'active' : ''}"
-        on:click={() => toggleView('terminal')}
-        aria-pressed={selectedViews.has('terminal')}
-        aria-label="Toggle terminal view"
-        title="Toggle Terminal buffer (can combine with other views)"
-      >
-        <span class="mode-icon" aria-hidden="true">⌨️</span>
-        <span class="mode-label">Terminal</span>
-      </button>
+      {#if $isOwner}
+        <button
+          class="mode-btn {selectedViews.has('terminal') ? 'active' : ''}"
+          on:click={() => toggleView('terminal')}
+          aria-pressed={selectedViews.has('terminal')}
+          aria-label="Toggle terminal view"
+          title="Toggle Terminal buffer (can combine with other views)"
+        >
+          <span class="mode-icon" aria-hidden="true">⌨️</span>
+          <span class="mode-label">Terminal</span>
+        </button>
+      {/if}
     </div>
 
-    <!-- Active Operator Toggle -->
-    <button
-      class="active-operator-toggle {activeOperatorMode.buttonClass}"
-      class:loading={activeOperatorLoading}
-      title={`${activeOperatorMode.label}: ${activeOperatorMode.description} Click to advance mode.`}
-      aria-label={`Active Operator ${activeOperatorMode.label}. ${activeOperatorMode.description}`}
-      on:click={cycleActiveOperatorMode}
-      disabled={activeOperatorLoading}
-    >
-      <span class="active-operator-icon">⚡</span>
-      <span class="active-operator-badge">{activeOperatorMode.badge}</span>
-    </button>
+    <!-- Active Operator Toggle (owner only) -->
+    {#if $isOwner}
+      <button
+        class="active-operator-toggle {activeOperatorMode.buttonClass}"
+        class:loading={activeOperatorLoading}
+        title={`${activeOperatorMode.label}: ${activeOperatorMode.description} Click to advance mode.`}
+        aria-label={`Active Operator ${activeOperatorMode.label}. ${activeOperatorMode.description}`}
+        on:click={cycleActiveOperatorMode}
+        disabled={activeOperatorLoading}
+      >
+        <span class="active-operator-icon">⚡</span>
+        <span class="active-operator-badge">{activeOperatorMode.badge}</span>
+      </button>
+    {/if}
 
     <!-- Speech admission and destination use the saved Voice Settings. -->
     <div class="quick-audio">
       <button
         class="icon-btn {ttsEnabled ? 'tts-active' : ''}"
-        title={`Speech: ${speechOutputLabel}. Click to switch to ${nextSpeechOutputState(speechOutput) === 'off' ? 'Off' : nextSpeechOutputState(speechOutput) === 'browser' ? 'Browser' : 'Body Control'}.`}
+        title={isGuestSession
+          ? `Speech: ${speechOutputLabel} (Read-only in guest sessions)`
+          : `Speech: ${speechOutputLabel}. Click to switch to ${nextSpeechOutputState(speechOutput) === 'off' ? 'Off' : nextSpeechOutputState(speechOutput) === 'browser' ? 'Browser' : 'Body Control'}.`}
         aria-label={`Speech output: ${speechOutputLabel}`}
-        disabled={speechPreferenceLoading}
+        disabled={speechPreferenceLoading || isGuestSession}
         on:click={toggleAssistantSpeech}>
         <!-- Speaker icon -->
         <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M3 10v4h4l5 5V5L7 10H3zM16.5 12a4.5 4.5 0 00-1.5-3.356V15.356A4.5 4.5 0 0016.5 12z"></path></svg>
@@ -956,13 +1152,22 @@
       {#if speechPreferenceError}<span role="alert">{speechPreferenceError}</span>{/if}
     </div>
 
-    {#if composeTarget && displayMessages.length > 0}
+    {#if composeTarget && displayMessages.length > 0 && !isGuestSession}
       <button class="clear-btn" on:click={clearChat} title="Clear chat history">
         <span class="clear-icon" aria-hidden="true">🗑️</span>
         <span class="clear-text">Clear</span>
       </button>
     {/if}
   </div>
+
+  {#if bufferStreamDisconnected}
+    <div class="buffer-disconnected-banner" role="alert">
+      <span>{bufferStreamError || 'Live buffer stream disconnected.'}</span>
+      <button type="button" class="reconnect-btn" on:click={() => connectMultipleBufferStreams()}>
+        Reconnect
+      </button>
+    </div>
+  {/if}
 
 
   <!-- Messages Area -->
@@ -981,7 +1186,9 @@
             <div class="welcome-icon">🧠 => 💻</div>
             <h2 class="welcome-title">Ainekio OS</h2>
             <p class="welcome-subtitle">
-              {#if selectedViews.has('conversation') && selectedViews.has('inner')}
+              {#if !composeTarget && selectedViews.has('system')}
+                System and Robot buffer events will appear here
+              {:else if selectedViews.has('conversation') && selectedViews.has('inner')}
                 View combined conversation and inner dialogue
               {:else if selectedViews.has('conversation')}
                 Start a conversation with your digital personality extension
@@ -989,33 +1196,34 @@
                 Explore your Ainekio OS's inner dialogue
               {/if}
             </p>
-            <div class="welcome-suggestions">
-              <button class="suggestion" on:click={() => { input = "Tell me how you will take over the world?"; sendMessage(); }}>
-                Tell me how you will take over the world?
-              </button>
-              <button class="suggestion" on:click={() => { input = "Wimmy wham wham wozzle!?"; sendMessage(); }}>
-                Wimmy wham wham wozzle!?
-              </button>
-              <button class="suggestion" on:click={() => { input = "Tell me about yourself in the most technical way possible"; sendMessage(); }}>
-                Tell me about yourself in the most technical way possible.
-              </button>
-            </div>
+            {#if composeTarget}
+              <div class="welcome-suggestions">
+                <button class="suggestion" on:click={() => { input = "Tell me how you will take over the world?"; sendMessage(); }}>
+                  Tell me how you will take over the world?
+                </button>
+                <button class="suggestion" on:click={() => { input = "Wimmy wham wham wozzle!?"; sendMessage(); }}>
+                  Wimmy wham wham wozzle!?
+                </button>
+                <button class="suggestion" on:click={() => { input = "Tell me about yourself in the most technical way possible"; sendMessage(); }}>
+                  Tell me about yourself in the most technical way possible.
+                </button>
+              </div>
+            {/if}
           </div>
         {:else}
           <MessageList
             messages={displayMessages}
-            mode="combined"
-            showSystemMessages={true}
-            selectedMessageIndex={$selectedMessageIndex}
+            selectedMessageKey={$selectedMessageKey}
             {reasoningStages}
             showThinkingIndicator={$showThinkingIndicator}
             thinkingSteps={$thinkingSteps}
             thinkingStatusLabel={$thinkingStatusLabel}
             on:messageClick={(e) => {
-              if ($selectedMessageIndex === e.detail.index) {
+              const clickedKey = getMessageSelectionKey(e.detail.message);
+              if (clickedKey && $selectedMessageKey === clickedKey) {
                 messagesApi.clearSelection();
               } else {
-                messagesApi.selectMessage(e.detail.message, e.detail.index);
+                messagesApi.selectMessage(e.detail.message);
               }
             }}
             on:deleteMessage={(e) => handleDelete(e.detail.relPath)}
@@ -1027,11 +1235,13 @@
                 return;
               }
               const unlocked = await ttsApi.ensureAudioUnlocked();
+              if (!isComponentMounted) return;
               if (!unlocked) {
                 showTransientSystemMessage('Browser audio could not start. Click Speak again.');
                 return;
               }
               await interruptAssistantSpeech('manual-stop');
+              if (!isComponentMounted) return;
               void ttsApi.speak(e.detail.content);
             }}
           />
@@ -1073,7 +1283,7 @@
       ttsIsPlaying={$ttsIsPlaying}
       interimTranscript={$micInterimTranscript}
       on:send={sendMessage}
-      on:stop={() => { if (composeTarget === 'terminal') void terminalChat.close().catch(error => showTransientSystemMessage(error.message)); else void stopRequest(); }}
+      on:stop={() => { if (composeTarget === 'terminal') void terminalChat?.close()?.catch(error => showTransientSystemMessage(error.message)); else void stopRequest(); }}
       on:keypress={(e) => handleKeyPress(e.detail.event)}
       on:micClick={() => {
         // Tap on mic: stop any active listening mode first
@@ -1433,5 +1643,33 @@
     color: #fcd34d;
     font-size: 0.78rem;
     white-space: pre-wrap;
+  }
+
+  .buffer-disconnected-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.5rem 1rem;
+    border-bottom: 1px solid rgba(239, 68, 68, 0.35);
+    background: rgba(239, 68, 68, 0.1);
+    color: #fca5a5;
+    font-size: 0.8125rem;
+    flex-shrink: 0;
+  }
+
+  .reconnect-btn {
+    padding: 0.25rem 0.65rem;
+    border: 1px solid rgba(252, 165, 165, 0.5);
+    border-radius: 0.375rem;
+    background: transparent;
+    color: inherit;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .reconnect-btn:hover {
+    background: rgba(239, 68, 68, 0.2);
   }
 </style>

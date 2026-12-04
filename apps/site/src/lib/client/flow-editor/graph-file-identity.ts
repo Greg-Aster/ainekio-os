@@ -19,3 +19,11 @@ export function overwritesDifferentGraph(
 ): boolean {
   return targetFileName !== currentFileName && knownFileNames.includes(targetFileName)
 }
+
+export function cognitiveModeGraphName(mode: string | null | undefined): string | null {
+  if (typeof mode !== 'string') return null
+  const normalized = mode.trim().toLowerCase()
+  if (normalized === 'environment') return 'environment-mode'
+  if (normalized === 'dual' || normalized === 'agent' || normalized === 'emulation') return 'dual-mode'
+  return null
+}

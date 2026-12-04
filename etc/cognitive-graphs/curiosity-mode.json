@@ -88,11 +88,10 @@
         "properties": {
           "temperature": 0.8,
           "outwardTemperature": 0.6,
-          "maxTokens": -1,
-          "timeout": 300000
+          "maxTokens": -1
         },
-        "schema": {
-          "isOutputNode": true
+        "activation": {
+          "when": [{ "nodeId": "sample", "output": "hasMemories", "equals": true }]
         }
       }
     },
@@ -148,16 +147,12 @@
         "properties": {
           "temperature": 0.7,
           "maxTokens": -1,
-          "timeout": 300000,
           "maxTerms": 3,
           "resultsPerTerm": 3,
           "maxResults": 9
         },
         "activation": {
           "when": [{ "nodeId": "state", "output": "shouldGenerate", "equals": true }]
-        },
-        "schema": {
-          "isOutputNode": true
         }
       }
     },
@@ -272,9 +267,6 @@
         "activation": {
           "mode": "always",
           "when": [{ "nodeId": "state", "output": "shouldResearch", "equals": true }]
-        },
-        "schema": {
-          "isOutputNode": true
         }
       }
     }

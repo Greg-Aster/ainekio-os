@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { systemPaths } from './path-builder.js';
 
 const activityDir = path.join(systemPaths.logs, 'run');
@@ -13,17 +14,25 @@ export interface SystemActivityState {
 }
 
 export function recordSystemActivity(timestamp: number = Date.now(), username?: string): number {
+  const tmpFile = `${activityFile}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    if (!fs.existsSync(activityDir)) {
-      fs.mkdirSync(activityDir, { recursive: true });
+    fs.mkdirSync(activityDir, { recursive: true, mode: 0o700 });
+    const dirStat = fs.lstatSync(activityDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`Activity directory is not a regular directory: ${activityDir}`);
     }
+    fs.chmodSync(activityDir, 0o700);
     const state: SystemActivityState = { timestamp };
     if (username) {
       state.username = username;
     }
-    fs.writeFileSync(activityFile, JSON.stringify(state, null, 2));
+    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), { mode: 0o600 });
+    fs.chmodSync(tmpFile, 0o600);
+    fs.renameSync(tmpFile, activityFile);
   } catch (error) {
     console.warn('[system-activity] Failed to record activity:', error);
+  } finally {
+    try { fs.rmSync(tmpFile, { force: true }); } catch {}
   }
   return timestamp;
 }

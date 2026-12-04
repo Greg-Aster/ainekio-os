@@ -20,6 +20,7 @@ export interface BridgeEndpoint { url: string; remote?: boolean }
 const DEFAULT_RECONNECT_BASE_MS = 1000;
 const DEFAULT_LOCAL_UNCONNECTED_MAX_MS = 2500;
 const DEFAULT_RECONNECT_MAX_MS = 60_000;
+const WATCH_SOCKET_MAX_PAYLOAD = 64 * 1024;
 
 function backoffDelayMs(failures: number, baseMs: number, maxMs: number): number {
   const exponent = Math.max(0, failures - 1);
@@ -68,6 +69,7 @@ export async function runBodyConnection(options: {
   let lastAvailabilityError: string | undefined;
   let hasActiveRobot = false;
   const wakeWatchers = new Set<() => void>();
+  const deferredForwarders = new Set<ReturnType<typeof startRemoteForwarder>>();
   const report = createCoalescedTaskRunner(async () => {
     try {
       await options.changed(states.map(state => ({ ...state })));
@@ -102,51 +104,55 @@ export async function runBodyConnection(options: {
   const reconcile = () => {
     // Body Control owns robot changes within its stream. Host changes retire it.
     selection = selection.then(async () => {
-      const selected = choose();
-      const identity = selected && `${selected.endpoint}\n${selected.gatewayInstance}`;
-      if (active?.identity === identity) { notifyRobotAvailability(); return; }
-      if (active) { active.controller.abort(); await active.done; active = undefined; }
-      for (const state of states) { state.active = false; state.ready = false; }
-      const next = choose();
-      if (next) {
-        next.active = true;
-        const controller = new AbortController();
-        let lastConnectionError: string | undefined;
-        let consecutiveConnectionFailures = 0;
-        const done = (async () => {
-          while (!controller.signal.aborted) {
-            try {
-              await options.connect(next.endpoint, controller.signal, () => {
-                if (controller.signal.aborted) return;
-                lastConnectionError = undefined;
+      try {
+        const selected = choose();
+        const identity = selected && `${selected.endpoint}\n${selected.gatewayInstance}`;
+        if (active?.identity === identity) { notifyRobotAvailability(); return; }
+        if (active) { active.controller.abort(); await active.done; active = undefined; }
+        for (const state of states) { state.active = false; state.ready = false; }
+        const next = choose();
+        if (next) {
+          next.active = true;
+          const controller = new AbortController();
+          let lastConnectionError: string | undefined;
+          let consecutiveConnectionFailures = 0;
+          const done = (async () => {
+            while (!controller.signal.aborted) {
+              try {
+                await options.connect(next.endpoint, controller.signal, () => {
+                  if (controller.signal.aborted) return;
+                  lastConnectionError = undefined;
+                  consecutiveConnectionFailures = 0;
+                  next.ready = true;
+                  next.error = undefined;
+                  publish();
+                });
                 consecutiveConnectionFailures = 0;
-                next.ready = true;
-                next.error = undefined;
-                publish();
-              });
-              consecutiveConnectionFailures = 0;
-            }
-            catch (error) {
-              consecutiveConnectionFailures += 1;
-              if (!controller.signal.aborted) {
-                next.error = (error as Error).message;
-                if (next.error !== lastConnectionError) {
-                  lastConnectionError = next.error;
-                  console.error(`[environment-bridge] connection failed: ${next.error}`);
+              }
+              catch (error) {
+                consecutiveConnectionFailures += 1;
+                if (!controller.signal.aborted) {
+                  next.error = (error as Error).message;
+                  if (next.error !== lastConnectionError) {
+                    lastConnectionError = next.error;
+                    console.error(`[environment-bridge] connection failed: ${next.error}`);
+                  }
                 }
               }
+              next.ready = false;
+              publish();
+              if (!controller.signal.aborted) {
+                const delayMs = backoffDelayMs(Math.max(1, consecutiveConnectionFailures), reconnectBaseMs, reconnectMaxMs);
+                await reconnect(controller.signal, delayMs);
+              }
             }
-            next.ready = false;
-            publish();
-            if (!controller.signal.aborted) {
-              const delayMs = backoffDelayMs(Math.max(1, consecutiveConnectionFailures), reconnectBaseMs, reconnectMaxMs);
-              await reconnect(controller.signal, delayMs);
-            }
-          }
-        })();
-        active = { identity: `${next.endpoint}\n${next.gatewayInstance}`, controller, done };
+          })();
+          active = { identity: `${next.endpoint}\n${next.gatewayInstance}`, controller, done };
+        }
+        notifyRobotAvailability();
+      } catch (error) {
+        console.error(`[environment-bridge] connection selection failed: ${(error as Error)?.message ?? String(error)}`);
       }
-      notifyRobotAvailability();
     });
   };
   const stop = () => { active?.controller.abort(); reconcile(); };
@@ -168,7 +174,11 @@ export async function runBodyConnection(options: {
             forwarder.clearDetail();
           }
           await new Promise<void>((resolve, reject) => {
-            socket = new WebSocket(endpoint.url, { maxPayload: 0, perMessageDeflate: false });
+            socket = new WebSocket(endpoint.url, {
+              maxPayload: WATCH_SOCKET_MAX_PAYLOAD,
+              perMessageDeflate: false,
+              followRedirects: false,
+            });
             connectionSignal.addEventListener('abort', close, { once: true });
             socket.on('error', reject);
             socket.once('close', (code, reason) => {
@@ -208,7 +218,7 @@ export async function runBodyConnection(options: {
           state.connected = false;
           state.ready = false;
           reconcile();
-          if (forwarder?.signal.aborted) { await forwarder.stop(); forwarder = undefined; }
+          if (forwarder?.signal.aborted && !signal.aborted) { await forwarder.stop(); forwarder = undefined; }
         }
         if (!signal.aborted) {
           const watchedForwarder = forwarder;
@@ -229,10 +239,18 @@ export async function runBodyConnection(options: {
           } finally {
             watchedForwarder?.signal.removeEventListener('abort', onForwarderAbort);
           }
-          if (forwarder?.signal.aborted) { await forwarder.stop(); forwarder = undefined; }
+          if (forwarder?.signal.aborted && !signal.aborted) { await forwarder.stop(); forwarder = undefined; }
         }
       }
-    } finally { await forwarder?.stop(); }
+    } finally {
+      if (forwarder) {
+        if (signal.aborted) {
+          deferredForwarders.add(forwarder);
+        } else {
+          await forwarder.stop();
+        }
+      }
+    }
   }
   try {
     await Promise.all(options.endpoints.map((endpoint, index) => watch(endpoint, states[index])));
@@ -241,6 +259,8 @@ export async function runBodyConnection(options: {
     active?.controller.abort();
     reconcile();
     await selection;
+    await Promise.allSettled([...deferredForwarders].map(fwd => fwd.stop()));
+    deferredForwarders.clear();
     await publication;
   }
 }

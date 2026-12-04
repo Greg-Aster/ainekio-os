@@ -756,14 +756,12 @@ export const environmentActiveTaskWaitNode = defineNode({
       // Build this only at the handoff, after phase advancement or termination
       // reconciliation. An arrival-time snapshot could resurrect the old gait.
       state.userInput.activeTaskContinuation = { program, decision: execution.task()?.decision ?? context.activeTaskDecision,
-        state: { ...state, userInput: undefined, interpretation: undefined, interpretationResult: undefined, interpretationError: undefined } }
+        state: { ...state, userInput: undefined, interpretationError: undefined } }
       return true
     }
     const enteringRevision = state.instructionRevision
     if (routeInput()) return { state, continue: false }
     if (state.instructionRevision !== enteringRevision) return { state, continue: true }
-    if (state.userInput && state.interpretation && (state.interpretation.motionId !== state.motionId
-      || state.interpretation.stepIndex !== state.stepIndex)) return { state, continue: true }
     if ((state.done || state.planningRequired) && !state.userInput) return { state, continue: false }
     const advance = (evidence: string) => {
       settleAction(state, context)
@@ -815,9 +813,8 @@ export const environmentActiveTaskWaitNode = defineNode({
         state.evidence.push(`Operator selected candidate person in ${loss.candidateFrame}; identity continuity is unverified`)
         // Invalidate pre-loss image/completion evidence. The next step admits a
         // new action identity; it never adopts or replays the cancelled gait.
-        if (state.interpretation) cancelOwnedWork(context, { interpretationEffectId: state.interpretation.effectId, reason: 'Operator selected a new candidate' })
         settleAction(state, context)
-        for (const field of ['personLoss', 'identificationError', 'failure', 'done', 'interpretation', 'interpretationResult', 'interpretationError', 'visualCompletionSatisfied'] as const) delete state[field]
+        for (const field of ['personLoss', 'identificationError', 'failure', 'done', 'interpretationError', 'visualCompletionSatisfied'] as const) delete state[field]
         state.objectiveComplete = false
         return { state, continue: true }
       }
@@ -829,16 +826,6 @@ export const environmentActiveTaskWaitNode = defineNode({
         bufferInput(event)
         routeInput() // Drain the currently queued turns into one ordered request.
         return { state, continue: true }
-      }
-      if (event.kind === 'work_result' && payload.effectId === state.interpretation?.effectId) {
-        const result = payload.result
-        if (result.state === 'completed') {
-          const identity = state.interpretation!
-          const fields = ['executionId', 'sessionId', 'revision', 'motionId', 'stepIndex', 'body'] as const
-          if (fields.every(field => result.result?.[field] === identity[field])) state.interpretationResult = result.result
-          else state.interpretationError = 'Instruction interpretation returned a mismatched execution, session or revision'
-        } else state.interpretationError = result.error?.message ?? 'Instruction interpretation failed; pending instructions were not applied'
-        return { state, continue: !routeInput() }
       }
       if (event.kind === 'observation_received' && state.action?.locomotionGoal && payload.environmentObservation?.state?.locomotionMeasurement) {
         state.observation = observationReference(payload.environmentObservation); return { state, continue: true }

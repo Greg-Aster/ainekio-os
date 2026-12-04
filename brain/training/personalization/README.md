@@ -41,15 +41,13 @@ conversation pair or rerun preprocessing over reviewed inputs. Reviews retain
 their author, timestamp and purpose. This input is not automatic approval of raw
 memories and does not change the specialist 0.8B training path.
 
-`companion-examples.ts` builds a reviewed example set using the current graph
-prompts, the existing Persona Formatter and Context Builder, and the supplied
-persona without editing it. Its 108 training and 36 evaluation examples cover
-recent personal facts, speaker attribution, corrected assumptions, invited
-company, requested quiet and startup greetings. Subjects and biographies are
-synthetic; subject groups remain separate across the two splits. These examples
-enter the same reviewed-dataset launcher and artifact/serving review as other
-personalization runs. The set does not establish live companion behavior or
-authorize role assignment by itself.
+For AES-256 encrypted profiles, `dataset-pipeline.ts` persists dataset splits
+and manifests encrypted at rest (`0o600` inside `0o700` directories, failing
+closed when locked), and `full-cycle.ts` materializes ephemeral plaintext inputs
+for local or remote trainer runs only inside a `0o700` temporary directory wiped
+in `finally`. Local preprocessing (`organizer`, `curator`) and local
+`train_unsloth.py` subprocesses strip RunPod and S3/AWS secret environment
+variables before spawning.
 
 Remote workers install the uploaded `docker/runpod-trainer/requirements.txt`
 into the template's existing training environment before checking its imports

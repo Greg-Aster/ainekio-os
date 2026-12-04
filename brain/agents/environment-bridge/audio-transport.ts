@@ -49,7 +49,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function boundedString(value: unknown, name: string, maximum = 160): string {
-  if (typeof value !== 'string' || !value.trim() || value.length > maximum) {
+  if (
+    typeof value !== 'string'
+    || !value.trim()
+    || value.length > maximum
+    || /[\x00-\x1f\x7f]/.test(value)
+  ) {
     throw new Error(`Audio utterance ${name} is invalid`);
   }
   return value;

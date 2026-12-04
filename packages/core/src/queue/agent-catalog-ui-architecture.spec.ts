@@ -31,9 +31,9 @@ assert.ok(settings.includes('never deletes agent source or history'), 'removal s
 const moodSettings = read('apps/site/src/components/MoodAgentSettings.svelte');
 assert.ok(moodSettings.includes('Enable automatic Mood reviews'), 'Mood settings must expose an explicit opt-in trigger control');
 
-for (const endpoint of ['/api/agent-catalog', '/api/agent-catalog/control']) {
-  assert.ok(read('packages/core/src/api/router.ts').includes(`pattern: '${endpoint}'`), `Core must register ${endpoint}`);
-}
+const routerSource = read('packages/core/src/api/router.ts');
+assert.ok(routerSource.includes("pattern: '/api/agent-catalog/control'"), 'Core must register /api/agent-catalog/control');
+assert.ok(!routerSource.includes("pattern: '/api/agent-catalog'"), 'Retired GET /api/agent-catalog must not remain registered');
 const transport = read('apps/site/src/pages/api/[...path].ts');
 assert.match(transport, /export const ALL = astroHandler/);
 assert.ok(!transport.includes('node:fs'), 'Site transport must not own catalog persistence');

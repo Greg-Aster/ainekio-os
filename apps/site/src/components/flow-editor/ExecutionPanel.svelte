@@ -1,7 +1,8 @@
 <script lang="ts">
   import type { EditorNode as Node } from '../../lib/client/flow-editor/template-converter'
-  import { onMount } from 'svelte'
-  import { apiFetch } from '../../lib/client/api-config'
+  import { onMount, untrack } from 'svelte'
+  import { apiFetch, readJsonSafe } from '../../lib/client/api-config'
+  import { isOwner } from '../../stores/security-policy'
   import type { SvelteFlowGraph } from '../../lib/client/flow-editor/template-converter'
   import { branchResults } from '../../lib/client/flow-editor/graph-authoring'
   import {
@@ -36,38 +37,92 @@
   let traceError = $state('')
   let tracesLoading = $state(true)
   let traceRead: AbortController | null = null
+  let traceRequestToken = 0
+  let loadedForOwner = false
+  let previousStatus: GraphRunStatus = untrack(() => status)
   const branches = $derived(graph ? branchResults(graph, nodeOutputs) : [])
 
   function nodeName(nodeId: string): string {
     const node = graph?.nodes.find((candidate: Node) => candidate.id === nodeId)
-    return String(node?.data?.title || node?.data?.schema?.name || nodeId)
+    return String(node?.data?.title || node?.data?.label || node?.data?.schema?.name || nodeId)
   }
 
   async function refreshTraces(): Promise<void> {
+    if (!$isOwner) {
+      traceRead?.abort()
+      traceRead = null
+      traces = []
+      traceError = ''
+      tracesLoading = false
+      return
+    }
     traceRead?.abort()
     const read = new AbortController()
     traceRead = read
+    const token = ++traceRequestToken
     tracesLoading = true
     traceError = ''
     try {
       const response = await apiFetch('/api/graph-traces?limit=12', { signal: read.signal })
-      const body = await response.json()
-      if (read.signal.aborted) return
-      if (!response.ok) throw new Error(body.error || `Trace request failed: ${response.status}`)
+      const body = await readJsonSafe<{ error?: string; traces?: GraphTrace[] }>(response)
+      if (read.signal.aborted || token !== traceRequestToken) return
+      if (!response.ok) throw new Error(body?.error || `Trace request failed: ${response.status}`)
+      if (!body) throw new Error(`Invalid trace response: ${response.status}`)
       traces = Array.isArray(body.traces) ? body.traces : []
     } catch (error) {
-      if (!read.signal.aborted) traceError = error instanceof Error ? error.message : String(error)
+      if (!read.signal.aborted && token === traceRequestToken) {
+        traceError = error instanceof Error ? error.message : String(error)
+      }
     } finally {
-      if (!read.signal.aborted) tracesLoading = false
+      if (!read.signal.aborted && token === traceRequestToken) {
+        if (traceRead === read) traceRead = null
+        tracesLoading = false
+      }
     }
   }
 
+  $effect(() => {
+    const currentStatus = status
+    const owner = $isOwner
+    untrack(() => {
+      if (!owner) {
+        loadedForOwner = false
+        previousStatus = currentStatus
+        traceRead?.abort()
+        traceRead = null
+        traces = []
+        traceError = ''
+        tracesLoading = false
+        return
+      }
+      const finishedRun = previousStatus === 'running' && currentStatus !== 'running'
+      previousStatus = currentStatus
+      if (!loadedForOwner || finishedRun) {
+        loadedForOwner = true
+        void refreshTraces()
+      }
+    })
+  })
+
   onMount(() => {
-    void refreshTraces()
-    return () => traceRead?.abort()
+    if ($isOwner && !loadedForOwner) {
+      loadedForOwner = true
+      void refreshTraces()
+    } else if (!$isOwner) {
+      tracesLoading = false
+    }
+    return () => {
+      traceRead?.abort()
+      traceRead = null
+    }
   })
 </script>
 
+{#if !$isOwner}
+  <div class="execution-panel-locked" role="status">
+    Owner access is required to view execution controls and graph traces.
+  </div>
+{:else}
 <div class="execution-panel">
   <section class="timeline-section">
     <div class="panel-heading">
@@ -84,7 +139,7 @@
             <span>{entry.durationMs !== undefined ? `${entry.durationMs} ms` : ''}</span>
             {#if entry.steps?.length}<small>{entry.steps.join(' → ')}</small>{/if}
             {#if entry.reason || entry.error}<small>{entry.reason || entry.error}</small>{/if}
-            {#if entry.nodeId in nodeOutputs}<code>{safeOutputPreview(nodeOutputs[entry.nodeId], 260)}</code>{/if}
+            {#if Object.hasOwn(nodeOutputs, entry.nodeId)}<code>{safeOutputPreview(nodeOutputs[entry.nodeId], 260)}</code>{/if}
           </button>
         {/each}
       </div>
@@ -121,8 +176,10 @@
     {:else if !traceError}<p class="empty">No persisted graph traces are available.</p>{/if}
   </section>
 </div>
+{/if}
 
 <style>
+  .execution-panel-locked { @apply flex h-full items-center justify-center border-t border-neutral-700 bg-[#101010] p-4 text-xs text-neutral-400; }
   .execution-panel { @apply grid h-full grid-cols-[2fr_1fr_1fr] overflow-hidden border-t border-neutral-700 bg-[#101010] text-xs text-neutral-300; }
   section { @apply min-w-0 overflow-auto border-r border-neutral-800 p-3 last:border-r-0; }
   h3 { @apply m-0 text-[11px] font-semibold uppercase tracking-wide text-neutral-400; }

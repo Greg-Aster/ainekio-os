@@ -1,6 +1,7 @@
 /** Transport for an externally managed llama-server. Process ownership stays with its launcher. */
 import { request as requestHttp } from 'node:http'
 import { request as requestHttps } from 'node:https'
+import { assertResolvedRemoteHostSafe, validateRemoteServerUrl } from '../network-url-guard.js'
 import {
   inspectProviderMessages,
   providerImagePolicyFromOptions,
@@ -13,7 +14,8 @@ import {
   type ProviderToolCall,
 } from './types.js'
 
-const LLAMA_CPP_CACHE_TTL_MS = 5 * 60_000
+const LLAMA_CPP_ALIAS_CACHE_TTL_MS = 5 * 60_000
+const LLAMA_CPP_ADAPTER_CACHE_TTL_MS = 10_000
 const adapterCache = new Map<string, { adapters: Array<{ id: number; path: string; scale: number }>; cachedAt: number }>()
 const verifiedAliasCache = new Map<string, number>()
 
@@ -126,12 +128,48 @@ export const DEFAULT_LLAMA_CPP_CONFIG: LlamaCppConfig = {
   capabilities: ['text'],
 }
 
-export function validateLlamaCppConfig(config: LlamaCppConfig): void {
-  const url = new URL(config.endpoint)
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-    throw new Error('llama.cpp endpoint must be an HTTP(S) server URL without credentials, query or fragment')
+function validateLlamaCppEndpoint(endpoint: string): void {
+  const validated = validateRemoteServerUrl(endpoint, { allowPath: false, label: 'llama.cpp endpoint' })
+  if (!validated.ok) {
+    if (validated.error.includes('non-root path')) {
+      throw new Error('llama.cpp endpoint must be the server root URL (without /v1)')
+    }
+    if (
+      validated.error.includes('http or https')
+      || validated.error.includes('embedded credentials')
+      || validated.error.includes('query parameters')
+    ) {
+      throw new Error('llama.cpp endpoint must be an HTTP(S) server URL without credentials, query or fragment')
+    }
+    throw new Error(validated.error)
   }
-  if (url.pathname !== '/' && url.pathname !== '') throw new Error('llama.cpp endpoint must be the server root URL (without /v1)')
+}
+
+function validateLoadedAdapters(raw: unknown): Array<{ id: number; path: string; scale: number }> {
+  if (!Array.isArray(raw)) {
+    throw new Error('llama.cpp /lora-adapters returned a non-array response')
+  }
+  const adapters: Array<{ id: number; path: string; scale: number }> = []
+  for (const item of raw) {
+    const entry = item as Record<string, unknown> | null | undefined
+    if (
+      !entry
+      || typeof entry !== 'object'
+      || !Number.isInteger(entry.id)
+      || typeof entry.path !== 'string'
+      || !entry.path.length
+      || typeof entry.scale !== 'number'
+      || !Number.isFinite(entry.scale)
+    ) {
+      throw new Error('llama.cpp /lora-adapters returned an invalid adapter entry')
+    }
+    adapters.push({ id: entry.id as number, path: entry.path, scale: entry.scale })
+  }
+  return adapters
+}
+
+export function validateLlamaCppConfig(config: LlamaCppConfig): void {
+  validateLlamaCppEndpoint(config.endpoint)
   if (typeof config.model !== 'string' || !config.model.trim() || config.model.length > 256) {
     throw new Error('llama.cpp model must be a non-empty served model name')
   }
@@ -157,11 +195,12 @@ async function requestJson(endpoint: string, route: string, init: {
 }, timeoutMs?: number): Promise<any> {
   // Inference lifetime belongs to its caller. Health/discovery retain their own deadlines.
   // Native HTTP avoids fetch's independent response-header deadline during long prefill.
+  const safeBase = await assertResolvedRemoteHostSafe(endpoint, undefined, { allowPath: false, label: 'llama.cpp endpoint' })
   const deadline = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs)
   const signal = deadline && init.signal ? AbortSignal.any([init.signal, deadline]) : deadline ?? init.signal ?? undefined
   try {
     signal?.throwIfAborted()
-    const url = new URL(`${endpoint.replace(/\/$/, '')}${route}`)
+    const url = new URL(`${safeBase}${route}`)
     const text = await new Promise<string>((resolve, reject) => {
       const request = (url.protocol === 'https:' ? requestHttps : requestHttp)(url, {
         // Native router responses finish a proxied connection. Use a dedicated
@@ -200,20 +239,26 @@ export async function getLlamaCppStatus(config: LlamaCppConfig): Promise<{ runni
     }
     return { running: true }
   } catch (error) {
+    if (typeof config?.endpoint === 'string') {
+      clearLlamaCppCaches(config.endpoint)
+    }
     return { running: false, error: (error as Error).message }
   }
 }
 
 export async function getLlamaCppAdapters(config: LlamaCppConfig, signal?: AbortSignal): Promise<Array<{ id: number; path: string; scale: number }>> {
+  validateLlamaCppConfig(config)
   // Adapter discovery on an inference path may cold-load the model. Its caller
   // owns cancellation; the ordinary health-check deadline does not apply.
-  return requestJson(config.endpoint, `/lora-adapters?model=${encodeURIComponent(config.model)}`, { signal })
+  const raw = await requestJson(config.endpoint, `/lora-adapters?model=${encodeURIComponent(config.model)}`, { signal })
+  return validateLoadedAdapters(raw)
 }
 
 /** Serving identity for explicit training review; never starts or configures a server. */
 export async function getLlamaCppProperties(config: LlamaCppConfig, signal?: AbortSignal): Promise<{
   model_path: string; model_alias: string; chat_template: string; default_generation_settings: unknown
 }> {
+  validateLlamaCppConfig(config)
   return requestJson(config.endpoint, `/props?model=${encodeURIComponent(config.model)}`, { signal })
 }
 
@@ -227,6 +272,7 @@ export async function getLoadedLlamaCppContextSize(
   signal?: AbortSignal,
 ): Promise<number | null> {
   if (!endpoint?.trim() || !model?.trim()) return null
+  validateLlamaCppEndpoint(endpoint)
   try {
     const inventory = await requestJson(endpoint, '/v1/models', { signal }, 2000)
     const entries = Array.isArray(inventory?.data) ? inventory.data : []
@@ -257,13 +303,21 @@ export async function embedWithLlamaCpp(
   config: Pick<LlamaCppConfig, 'endpoint' | 'model'>,
   signal?: AbortSignal,
 ): Promise<number[]> {
+  validateLlamaCppEndpoint(config.endpoint)
+  if (typeof config.model !== 'string' || !config.model.trim() || config.model.length > 256) {
+    throw new Error('llama.cpp model must be a non-empty served model name')
+  }
   const result = await requestJson(config.endpoint, '/v1/embeddings', {
     signal,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: config.model, input: text, encoding_format: 'float' }),
   })
-  return result.data[0].embedding
+  const embedding = result?.data?.[0]?.embedding
+  if (!Array.isArray(embedding) || embedding.length === 0 || !embedding.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))) {
+    throw new Error('llama.cpp /v1/embeddings returned an invalid embedding vector')
+  }
+  return embedding
 }
 
 export async function callLlamaCpp(
@@ -296,13 +350,17 @@ export async function callLlamaCpp(
     const cached = adapterCache.get(key)
     if (
       cached
-      && Date.now() - cached.cachedAt < LLAMA_CPP_CACHE_TTL_MS
+      && Array.isArray(cached.adapters)
+      && Date.now() - cached.cachedAt < LLAMA_CPP_ADAPTER_CACHE_TTL_MS
       && requestedPaths.every(adapterPath => cached.adapters.some(loaded => loaded.path === adapterPath))
     ) {
       loadedAdapters = cached.adapters
     } else {
       try {
         loadedAdapters = await getLlamaCppAdapters(config, options.signal)
+        if (!Array.isArray(loadedAdapters)) {
+          throw new Error('llama.cpp /lora-adapters returned a non-array response')
+        }
         adapterCache.set(key, { adapters: loadedAdapters, cachedAt: Date.now() })
       } catch (error) {
         adapterCache.delete(key)
@@ -372,7 +430,7 @@ export async function callLlamaCpp(
     // Verify once against /v1/models and cache the confirmed alias pair.
     const key = aliasCacheKey(config.endpoint, response.model, config.model)
     const cachedAt = verifiedAliasCache.get(key)
-    if (cachedAt === undefined || Date.now() - cachedAt >= LLAMA_CPP_CACHE_TTL_MS) {
+    if (cachedAt === undefined || Date.now() - cachedAt >= LLAMA_CPP_ALIAS_CACHE_TTL_MS) {
       const inventory = await requestJson(config.endpoint, '/v1/models', { signal: options.signal })
       const expectedLower = config.model.toLowerCase()
       const matches = Array.isArray(inventory?.data) && inventory.data.some((model: { id?: string; aliases?: string[] }) => {
@@ -382,6 +440,7 @@ export async function callLlamaCpp(
           typeof alias === 'string' && (alias === config.model || alias.toLowerCase() === expectedLower))
       })
       if (!matches) {
+        invalidateEndpointModelCaches(config.endpoint, config.model)
         verifiedAliasCache.delete(key)
         throw new Error('llama.cpp returned a different model than requested')
       }

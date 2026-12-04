@@ -239,10 +239,124 @@ test('submitCoordinatorWork surfaces clean HTTP error on non-JSON startup respon
     await assert.rejects(() => submitCoordinatorWork(input), /Coordinator busy/)
 
     const expectedTask = { id: 'task-1', ...input, state: 'queued', createdAt: new Date().toISOString(), attempt: 0 }
+    let capturedInit: RequestInit | undefined
     nextResponse = () => new Response(JSON.stringify({ task: expectedTask }), { status: 200, headers: { 'content-type': 'application/json' } })
+    globalThis.fetch = async (_url, init) => {
+      capturedInit = init
+      return nextResponse()
+    }
     const admitted = await submitCoordinatorWork(input)
     assert.deepEqual(admitted, expectedTask)
+    assert.equal(capturedInit?.redirect, 'error', 'Coordinator service token requests must forbid HTTP redirects')
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test('getWorkCoordinatorUrl restricts URL to http:// loopback origins and validates PORT integer bounds', async () => {
+  const { getWorkCoordinatorUrl } = await import('./work-coordinator-ownership.js')
+  const prevUrl = process.env.MH_WORK_COORDINATOR_URL
+  const prevPort = process.env.PORT
+  try {
+    delete process.env.MH_WORK_COORDINATOR_URL
+    process.env.PORT = '4321'
+    assert.equal(getWorkCoordinatorUrl(), 'http://127.0.0.1:4321')
+
+    for (const badPort of ['4321@attacker.com', '0', '65536', '-1', '04321', 'abc']) {
+      process.env.PORT = badPort
+      assert.throws(() => getWorkCoordinatorUrl(), /Invalid work coordinator PORT/, `PORT=${badPort} must be rejected`)
+    }
+
+    process.env.PORT = '4321'
+    for (const goodUrl of [
+      ['http://127.0.0.1:4321', 'http://127.0.0.1:4321'],
+      ['http://localhost:8080/', 'http://localhost:8080'],
+      ['http://[::1]:4321', 'http://[::1]:4321'],
+    ] as const) {
+      process.env.MH_WORK_COORDINATOR_URL = goodUrl[0]
+      assert.equal(getWorkCoordinatorUrl(), goodUrl[1])
+    }
+
+    for (const badUrl of [
+      'https://127.0.0.1:4321',
+      'http://attacker.example:4321',
+      'http://127.0.0.1@attacker.example:4321',
+      'http://user:pass@127.0.0.1:4321',
+      'http://127.0.0.1:4321/api',
+      'http://127.0.0.1:4321/?x=1',
+      'http://127.0.0.1:4321/#frag',
+      'not-a-url',
+    ]) {
+      process.env.MH_WORK_COORDINATOR_URL = badUrl
+      assert.throws(() => getWorkCoordinatorUrl(), /MH_WORK_COORDINATOR_URL/, `URL=${badUrl} must be rejected`)
+    }
+  } finally {
+    if (prevUrl === undefined) delete process.env.MH_WORK_COORDINATOR_URL
+    else process.env.MH_WORK_COORDINATOR_URL = prevUrl
+    if (prevPort === undefined) delete process.env.PORT
+    else process.env.PORT = prevPort
+  }
+})
+
+test('claimWorkCoordinatorOwnership rotates service token per boot with 0o700 dir, 0o600 file, and rejects symlinks', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const bootRoot = fs.mkdtempSync(path.join(root, 'boot-token-'))
+  const tokenDir = path.join(bootRoot, 'logs', 'run', 'queue')
+  const tokenFile = path.join(tokenDir, 'service-token')
+  const ownershipUrl = JSON.stringify(new URL('./work-coordinator-ownership.ts', import.meta.url).href)
+  try {
+    fs.mkdirSync(tokenDir, { recursive: true, mode: 0o755 })
+    fs.writeFileSync(tokenFile, 'stale-preexisting-token\n', { mode: 0o644 })
+
+    const runBoot = () => spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import { claimWorkCoordinatorOwnership, authorizeWorkSubmission, getWorkCoordinatorToken } from ${ownershipUrl};
+      claimWorkCoordinatorOwnership();
+      const token = getWorkCoordinatorToken();
+      console.log('BOOT:' + JSON.stringify({
+        token,
+        acceptsFresh: authorizeWorkSubmission('Bearer ' + token),
+        acceptsStale: authorizeWorkSubmission('Bearer stale-preexisting-token'),
+      }));
+    `], { env: { ...process.env, METAHUMAN_ROOT: bootRoot }, encoding: 'utf8' })
+
+    const first = runBoot()
+    assert.equal(first.status, 0, first.stderr)
+    const firstResult = JSON.parse(first.stdout.split('BOOT:')[1]!.trim())
+    assert.match(firstResult.token, /^[0-9a-f]{64}$/)
+    assert.equal(firstResult.acceptsFresh, true)
+    assert.equal(firstResult.acceptsStale, false)
+    assert.equal(fs.lstatSync(tokenDir).mode & 0o777, 0o700)
+    assert.equal(fs.lstatSync(tokenFile).mode & 0o777, 0o600)
+
+    const second = runBoot()
+    assert.equal(second.status, 0, second.stderr)
+    const secondResult = JSON.parse(second.stdout.split('BOOT:')[1]!.trim())
+    assert.match(secondResult.token, /^[0-9a-f]{64}$/)
+    assert.notEqual(secondResult.token, firstResult.token, 'Each coordinator boot must rotate to a fresh service token')
+
+    // Symlink at token path must be rejected
+    fs.rmSync(tokenFile, { force: true })
+    const victim = path.join(bootRoot, 'victim.txt')
+    fs.writeFileSync(victim, 'untouched')
+    fs.symlinkSync(victim, tokenFile)
+    const symlinkAttempt = runBoot()
+    assert.notEqual(symlinkAttempt.status, 0, 'Symlink at service-token path must fail closed')
+    assert.equal(fs.readFileSync(victim, 'utf8'), 'untouched')
+  } finally {
+    fs.rmSync(bootRoot, { recursive: true, force: true })
+  }
+})
+
+test('buildAgentFollowOnTaskInput rejects persistent service agents', () => {
+  assert.throws(
+    () => buildAgentFollowOnTaskInput({
+      agentId: 'environment-bridge',
+      username: 'test-user',
+      seed: 'Seed.',
+      sourceAgent: 'reflector',
+      executionId: 'execution-1',
+      idempotencyKey: 'follow-on-svc',
+    }),
+    /No maintained executable/,
+  )
 })

@@ -1,8 +1,10 @@
 import type {
+  Desire,
   DesireGoalProgress,
   DesireGoalType,
   DesireMilestone,
   DesirePlan,
+  DesireReview,
   DesireRisk,
 } from './types.js';
 import type { TrustLevel } from '../skills.js';
@@ -16,19 +18,52 @@ const RISK_ORDER: Record<DesireRisk, number> = {
   critical: 4,
 }
 
+function riskOrder(risk: DesireRisk): number {
+  return Object.hasOwn(RISK_ORDER, risk) ? RISK_ORDER[risk] : -1
+}
+
 export function highestPlanStepRisk(plan: DesirePlan): DesireRisk {
   return plan.steps.reduce<DesireRisk>(
-    (highest, step) => RISK_ORDER[step.risk] > RISK_ORDER[highest] ? step.risk : highest,
+    (highest, step) => riskOrder(step.risk) > riskOrder(highest) ? step.risk : highest,
     'none',
   )
 }
 
 export function planRiskCoversEveryStep(plan: DesirePlan): boolean {
+  if (!Object.hasOwn(RISK_ORDER, plan.estimatedRisk)) return false
+  if (plan.steps.some(step => !Object.hasOwn(RISK_ORDER, step.risk))) return false
   return RISK_ORDER[plan.estimatedRisk] >= RISK_ORDER[highestPlanStepRisk(plan)]
 }
 
 export function planRequiresManualApproval(plan: DesirePlan): boolean {
   return plan.steps.some(step => step.requiresApproval)
+}
+
+export type ExecutableDesire = Desire & { plan: DesirePlan; review: DesireReview }
+
+export function assertDesireExecutable(
+  desire: Desire,
+  allowAutoApprovedManualSteps = false,
+): asserts desire is ExecutableDesire {
+  if (desire.status !== 'approved') {
+    throw new Error(`Cannot execute desire ${desire.id} in '${desire.status}' status; expected 'approved'`)
+  }
+  if (!desire.plan?.steps?.length) {
+    throw new Error(`Cannot execute desire ${desire.id} without an approved plan`)
+  }
+  const errors = desirePlanExecutionErrors(desire.plan)
+  if (errors.length) throw new Error(`Cannot execute desire ${desire.id}: ${errors.join('; ')}`)
+  if (!desire.review
+    || desire.review.planId !== desire.plan.id
+    || desire.review.planVersion !== desire.plan.version
+    || desire.review.verdict !== 'approve') {
+    throw new Error(`Cannot execute desire ${desire.id} without a matching plan-version review`)
+  }
+  if (planRequiresManualApproval(desire.plan)
+    && desire.review.autoApprove === true
+    && !allowAutoApprovedManualSteps) {
+    throw new Error(`Cannot execute desire ${desire.id} because a step requiring user approval was auto-approved`)
+  }
 }
 
 const DESIRE_RISKS = new Set<DesireRisk>(['none', 'low', 'medium', 'high', 'critical']);

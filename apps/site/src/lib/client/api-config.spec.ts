@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { apiEventSource, apiFetch, apiUrl, getApiBaseUrl, isHostedUi, isReactNativeWebView, isSessionAuthenticationFailure, normalizeUrl, setBackendUrl } from './api-config.js';
+import { apiEventSource, apiFetch, apiUrl, getApiBaseUrl, isHostedUi, isReactNativeWebView, isSessionAuthenticationFailure, normalizeUrl, readJsonSafe, setBackendUrl } from './api-config.js';
 
 assert.equal(
   isSessionAuthenticationFailure(401),
@@ -226,4 +226,40 @@ test('addon installation progress owns completion notices while transport preser
       else Reflect.deleteProperty(globalThis, key);
     }
   }
+});
+
+test('POST /api/llm/chat is exempt from generic action toasts and readJsonSafe handles non-JSON proxy errors', async () => {
+  const keys = ['window', 'fetch', '__METAHUMAN_STATIC_UI__'] as const;
+  const original = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const windowFixture = new EventTarget();
+  const actionPaths: string[] = [];
+  windowFixture.addEventListener('mh:api-action', event => actionPaths.push((event as CustomEvent).detail.path));
+
+  try {
+    Object.assign(globalThis, {
+      window: windowFixture,
+      __METAHUMAN_STATIC_UI__: false,
+      fetch: async () => new Response('{"ok":true}', { status: 200 }),
+    });
+
+    await apiFetch('/api/llm/chat', { method: 'POST', body: '{}' });
+    assert.deepEqual(actionPaths, [], '/api/llm/chat must not emit generic mh:api-action notices');
+
+    await apiFetch('/api/llm-proxy', { method: 'POST', body: '{}' });
+    assert.deepEqual(actionPaths, ['/api/llm-proxy', '/api/llm-proxy'], 'stale /api/llm-proxy path is no longer exempted');
+
+    await apiFetch('/api/persona_chat', { method: 'POST', body: '{}' });
+    assert.deepEqual(actionPaths.slice(-2), ['/api/persona_chat', '/api/persona_chat'], 'retired /api/persona_chat path is no longer exempted');
+  } finally {
+    for (const key of keys) {
+      const descriptor = original.get(key);
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+
+  assert.deepEqual(await readJsonSafe(new Response('{"success":true}')), { success: true });
+  assert.equal(await readJsonSafe(new Response('<html>502 Bad Gateway</html>', { status: 502 })), null);
+  assert.equal(await readJsonSafe(new Response(null, { status: 204 })), null);
+  assert.equal(await readJsonSafe(new Response('{invalid json', { status: 500 })), null);
 });

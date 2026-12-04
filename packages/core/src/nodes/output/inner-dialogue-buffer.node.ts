@@ -14,7 +14,7 @@ import {
   type ConversationMessage,
 } from '../../conversation-buffer.js';
 import { getUser } from '../../users.js';
-import { defineNode, type NodeExecutor } from '../types.js';
+import { defineNode, isSafeCssColor, type NodeExecutor } from '../types.js';
 
 function resolveNodeBufferUsername(context: Record<string, any>): string {
   const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
@@ -106,7 +106,10 @@ const admitSingle: NodeExecutor = async (inputs, context, properties) => {
     };
   }
 
-  const displayColor = inputs.displayColor || properties?.displayColor || metadataInput.displayColor || explicitRecord?.meta?.displayColor || '';
+  const rawDisplayColor = inputs.displayColor || properties?.displayColor || metadataInput.displayColor || explicitRecord?.meta?.displayColor || '';
+  const displayColor = typeof rawDisplayColor === 'string' && isSafeCssColor(rawDisplayColor)
+    ? rawDisplayColor.trim()
+    : '';
   const dialogueSource = properties?.dialogueSource || metadataInput.dialogueSource || explicitRecord?.meta?.dialogueSource || '';
   const configuredTags = metadataInput.tags
     ?? explicitRecord?.meta?.tags
@@ -126,11 +129,15 @@ const admitSingle: NodeExecutor = async (inputs, context, properties) => {
     || (typeof context.idempotencyKey === 'string' ? context.idempotencyKey.trim() : '');
   const idempotencyKey = explicitIdempotencyKey
     || (executionIdempotencyKey ? `${executionIdempotencyKey}:${role}:${inputs.entryIndex ?? 0}` : '');
+  const { displayColor: _explicitDisplayColor, ...sanitizedExplicitMeta } = (
+    explicitRecord?.meta && typeof explicitRecord.meta === 'object' ? explicitRecord.meta : {}
+  ) as Record<string, any>;
+  const { displayColor: _inputDisplayColor, ...sanitizedMetadataInput } = metadataInput;
   const meta = {
     type: role,
     source: role === 'thought' ? 'user' : 'agent',
-    ...(explicitRecord?.meta && typeof explicitRecord.meta === 'object' ? explicitRecord.meta : {}),
-    ...metadataInput,
+    ...sanitizedExplicitMeta,
+    ...sanitizedMetadataInput,
     tags,
     ...(dialogueSource ? { dialogueSource } : {}),
     ...(displayColor ? { displayColor } : {}),

@@ -98,7 +98,6 @@ export {
 } from './tts/delivery-queue.js';
 export { parseThinkingBlocks } from './nodes/output/thinking-stripper.node.js';
 export * from './stt';
-export * from './autonomy';
 export * from './environment-interface';
 export { collectSystemReviewIssues, systemCodeReviewAuthorization } from './help-tickets/code-review.js';
 // Cognitive mode - primary source for canWriteMemory
@@ -148,14 +147,6 @@ export {
 } from './buffer-admission.js';
 export * from './response-buffer';
 
-// Response pipeline handlers
-export {
-  handleResponsePipeline,
-  streamResponsePipeline,
-  type ResponsePipelineRequest,
-  type ResponsePipelineResult,
-} from './api/handlers/response-pipeline.js';
-
 export * from './progress-tracker';
 export * from './curiosity-memory-sampling.js';
 
@@ -173,7 +164,7 @@ export {
   parseStoredCuratedMemory,
   CURATOR_POLICY_VERSION,
 } from './nodes/curator/contracts.js';
-export { scanCuratedMemories, readCuratedMemory, sourceCurationStatus } from './nodes/curator/curated-store.js';
+export { scanCuratedMemories, sourceCurationStatus } from './nodes/curator/curated-store.js';
 export type { CuratedMemoryScanOutcome } from './nodes/curator/curated-store.js';
 
 export * from './system-activity';
@@ -325,7 +316,6 @@ export type { EncryptionStatus, UnlockResult, EncryptionCapabilities } from './e
 
 // Big Brother Mode - Escalation Backend Abstraction
 export { getBigBrotherSessionState, stopBigBrotherSession, executeInBigBrotherSession } from './terminal/client.js';
-export { parseBigBrotherTerminalEvent } from './terminal/providers/cli.js';
 export {
   type EscalationOptions,
   type EscalationResult,
@@ -335,17 +325,11 @@ export {
   getBackend,
   getActiveBackend as getActiveEscalationBackend,
   listBackends,
-  getBackendStatuses,
   escalate,
-  isEscalationAvailable,
-  isEscalationReady,
   BACKEND_IDS,
   type BackendId,
   ensureBackendsInitialized,
 } from './escalation-backend';
-// Export backends (auto-register on import)
-export * from './backends/claude-code-backend';
-export * from './backends/codex-backend';
 
 // Node Editor - Graph Execution
 export * from './cognitive-graph-schema';
@@ -367,7 +351,6 @@ export {
   QueueSystem,
   ensureQueueSystemStarted,
   getQueueSystem,
-  resetQueueSystem,
   // Components
   UnifiedQueueManager,
   getQueueManager,
@@ -425,7 +408,41 @@ export {
   getOperatorMode,
   // Activation policy
   resolveActivationBaseline,
+  // Salience Governor (Layer A deterministic shell + Layer B 1 Hz GRU)
+  evaluateAutonomyGovernorGate,
+  buildSalienceDecisionTrace,
+  isAutonomyAgentInFlight,
+  collectInFlightAutonomyOperations,
+  measureLatestExternalEvidenceMs,
+  SALIENCE_FEATURE_SPEC_V1,
+  SALIENCE_FEATURE_COUNT,
+  extractSalienceObservationVector,
+  projectObservationToSalienceBodyFields,
+  extractCompactTurnSignals,
+  scoreRollingNoveltyAndRumination,
+  loadSessionTimelineFromProfile,
+  runSalienceReplay,
+  defaultSaliencePolicyEvaluator,
+  SalienceGruModel,
+  loadSalienceGruModelFromDir,
+  getDefaultSalienceGruModel,
+  createSalienceGruPolicyEvaluator,
+  evaluateLiveSalienceGovernor,
+  resetLiveSalienceGovernorState,
+  type AutonomyGovernorEvaluation,
+  type SalienceGovernorRecommendation,
+  type SalienceDecisionTrace,
+  type SalienceObservationVector,
+  type SalienceTickInput,
+  type SalienceReplayTimeline,
+  type SalienceReplayReport,
+  type SalienceReplayOpportunity,
+  type SalienceOpportunitySummary,
+  type SalienceGruManifest,
 } from './active-operator/index.js';
+
+// Generation 5 Continuous Subconscious Neural Governor (`SubconsciousCore`)
+export * from './subconscious-governor/index.js';
 
 // Escalation backends (Big Brother mode - external LLM tool executors)
 export * from './tool-executor-config.js';

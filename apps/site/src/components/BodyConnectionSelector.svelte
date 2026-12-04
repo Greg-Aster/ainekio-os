@@ -10,13 +10,15 @@
   export let reveal = false;
   export let onConnect: (agent: string, settings: Record<string, string | number | boolean>) => Promise<void>;
 
+  const DEFAULT_SSH_GATEWAY_PORT = 8790;
+
   let route = 'local';
   let followRobot = false;
   let initialized = false;
   let localUrl = '';
   let remoteUrl = '';
   let sshTarget = '';
-  let sshGatewayPort = 8790;
+  let sshGatewayPort = DEFAULT_SSH_GATEWAY_PORT;
   let cloudflareHostname = '';
   let accessEnvFile = '';
 
@@ -24,11 +26,29 @@
     return agents.find(agent => agent.id === id)?.variables.find(variable => variable.key === key)?.value;
   }
 
-  $: if (!initialized && agents.some(agent => agent.id === 'environment-bridge')) {
+  function parseSshGatewayPort(raw: unknown): number {
+    if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') {
+      return DEFAULT_SSH_GATEWAY_PORT;
+    }
+    const parsed = typeof raw === 'number' ? raw : Number(String(raw).trim());
+    if (!Number.isFinite(parsed)) {
+      return DEFAULT_SSH_GATEWAY_PORT;
+    }
+    const integer = Math.trunc(parsed);
+    if (integer < 1) {
+      return DEFAULT_SSH_GATEWAY_PORT;
+    }
+    return Math.min(65535, integer);
+  }
+
+  $: hasBridgeAgent = agents.some(agent => agent.id === 'environment-bridge');
+  $: if (!hasBridgeAgent) {
+    initialized = false;
+  } else if (!initialized) {
     localUrl = String(value('environment-bridge', 'adapterUrl') || 'ws://127.0.0.1:8790/environment');
     remoteUrl = String(value('environment-bridge', 'remoteAdapterUrl') || '');
     sshTarget = String(value('environment-bridge', 'sshTarget') || '');
-    sshGatewayPort = Number(value('environment-bridge', 'sshGatewayPort') ?? 8790);
+    sshGatewayPort = parseSshGatewayPort(value('environment-bridge', 'sshGatewayPort'));
     cloudflareHostname = String(value('environment-bridge', 'cloudflareHostname') || '');
     accessEnvFile = String(value('environment-bridge', 'accessEnvFile') || '');
     route = String(value('environment-bridge', 'transport') || 'local');
@@ -37,8 +57,11 @@
   }
 
   async function connect() {
+    if (busy) return;
+    const normalizedPort = parseSshGatewayPort(sshGatewayPort);
+    sshGatewayPort = normalizedPort;
     await onConnect('environment-bridge', { adapterUrl: localUrl, remoteAdapterUrl: remoteUrl,
-      followRobot, transport: route, sshTarget, sshGatewayPort, cloudflareHostname, accessEnvFile });
+      followRobot, transport: route, sshTarget, sshGatewayPort: normalizedPort, cloudflareHostname, accessEnvFile });
   }
 
   function revealSection(node: HTMLFormElement, requested: boolean) {
@@ -64,7 +87,7 @@
           <option value="cloudflare">Remote — Cloudflare Access</option>
         </select>
       </label>
-      {#each connections as connection}
+      {#each connections ?? [] as connection (connection.endpoint)}
         <p class="break-all text-xs">{connection.endpoint} · Body Control: {connection.adapterConnected ? 'connected' : 'disconnected'} · Robot: {connection.connected ? connection.robotId || 'connected' : 'disconnected'} · Bridge: {connection.ready ? 'ready' : connection.active ? 'connecting' : 'not selected'}{connection.error ? ` — ${connection.error}` : ''}</p>
       {/each}
       <p class="text-xs text-gray-500">{followRobot ? 'The local host and saved remote route are watched. Body Control owns robot selection and reports the active robot automatically.' : 'Only the selected connection runs. Body Control must be running on that computer.'}</p>

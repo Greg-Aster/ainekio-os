@@ -1,82 +1,29 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { apiEventSource, apiFetch } from '../lib/client/api-config';
-  import { get } from 'svelte/store';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
+  import {
+    monitorConnection,
+    monitorError,
+    monitorSnapshot,
+    useMonitorStream,
+    type MonitorAgentCard as AgentCard,
+    type MonitorAgentDataPanel as AgentDataPanel,
+    type MonitorAgentDescriptor as AgentDescriptor,
+    type MonitorAgentStatus as AgentStatus,
+    type MonitorAgentVariable as AgentVariable,
+    type MonitorAgentVariableApplyMode as AgentVariableApplyMode,
+    type MonitorSnapshot,
+  } from '../lib/stores/agent-catalog';
   import { isOwner } from '../stores/security-policy';
   import { rightSidebarSection } from '../stores/navigation';
   import BodyConnectionSelector from './BodyConnectionSelector.svelte';
   import EnvironmentBridgeDiagnostics from './EnvironmentBridgeDiagnostics.svelte';
-  import type { EnvironmentBridgeDiagnosticsSnapshot } from '../lib/client/environment-bridge-diagnostics-types';
-
-  type AgentKind = 'service' | 'scheduled' | 'manual' | 'connection' | 'one-shot';
-  type AgentStatus = 'running' | 'stopped' | 'error';
-  type AgentVariableType = 'text' | 'number' | 'port' | 'url' | 'select' | 'multiselect' | 'toggle' | 'secretRef' | 'readonly';
-  type AgentVariableApplyMode = 'live' | 'restart' | 'nextBoot' | 'readonly';
-
-  interface AgentError {
-    timestamp: string;
-    agent: string;
-    message: string;
-    source?: string;
-    pid?: number;
-    exitCode?: number | null;
-    stderr?: string;
-    stdout?: string;
-  }
-
-  interface AgentVariable {
-    key: string;
-    label: string;
-    type: AgentVariableType;
-    value: string | number | boolean | string[] | null;
-    applyMode: AgentVariableApplyMode;
-    writable: boolean;
-    description?: string;
-    options?: string[];
-  }
-
-  interface AgentDescriptor {
-    id: string;
-    name: string;
-    description: string;
-    kind: AgentKind;
-    startable: boolean;
-    bootEligible: boolean;
-    variables: AgentVariable[];
-  }
-
-  interface AgentCard {
-    name: string;
-    displayName: string;
-    description: string;
-    kind: AgentKind;
-    status: AgentStatus;
-    pid?: number;
-    uptime?: number;
-    startedAt?: string;
-    lastActivity?: string;
-    errors: string[];
-  }
-
-  interface AgentDataPanel {
-    agentId: string;
-    displayName: string;
-    description: string;
-    kind: AgentKind;
-    lifecycle: AgentStatus;
-    pid?: number;
-    uptime?: number;
-    readiness: 'ready' | 'not-ready' | 'failed' | 'unknown';
-    dependencyHealth: 'ok' | 'configured' | 'connecting' | 'missing' | 'unavailable' | 'failed' | 'unknown';
-    latestTask?: string;
-    variables: AgentVariable[];
-    errors: AgentError[];
-    diagnostics?: EnvironmentBridgeDiagnosticsSnapshot;
-  }
 
   let connected = false;
   let streamError = '';
   let snapshotRead: AbortController | undefined;
+  let connectBodyAbort: AbortController | undefined;
+  let destroyed = false;
   let hasSnapshot = false;
   let runningAgents: AgentCard[] = [];
   let recentFailures: AgentCard[] = [];
@@ -108,7 +55,7 @@
   }
 
   function formatUptime(seconds?: number): string {
-    if (!seconds) return '0m';
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '0m';
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor((seconds % 3600) / 60);
     if (hours > 0) return `${hours}h ${minutes}m`;
@@ -129,6 +76,15 @@
       ...fieldDrafts,
       [fieldKey(agentId, variable.key)]: value,
     };
+  }
+
+  function parseVariableInput(variable: AgentVariable, raw: string): string | number {
+    if (variable.type === 'number' || variable.type === 'port') {
+      if (raw.trim() === '') return '';
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) ? parsed : raw;
+    }
+    return raw;
   }
 
   function applyModeLabel(mode: AgentVariableApplyMode): string {
@@ -179,25 +135,45 @@
     hasSnapshot = true;
   }
 
+  function isCompleteMonitorPayload(data: MonitorSnapshot | Record<string, any> | null): data is MonitorSnapshot {
+    return Boolean(
+      data
+      && Array.isArray(data.runningAgents)
+      && Array.isArray(data.recentFailures)
+      && Array.isArray(data.startableAgents)
+      && data.agentData
+      && typeof data.agentData === 'object'
+      && data.catalog
+      && Array.isArray(data.catalog.agents),
+    );
+  }
+
   async function refreshNow() {
+    if (destroyed) return;
     snapshotRead?.abort();
     const current = new AbortController();
     snapshotRead = current;
     refreshing = true;
     try {
       const response = await apiFetch('/api/monitor', { signal: current.signal });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Failed to refresh Agent Monitor');
-      if (!current.signal.aborted) applyPayload(data);
+      const data = await readJsonSafe<Record<string, any>>(response);
+      if (destroyed || current.signal.aborted) return;
+      if (!response.ok || !isCompleteMonitorPayload(data)) {
+        throw new Error(data?.error || (response.ok ? 'Monitor refresh returned an invalid response' : `Failed to refresh Agent Monitor (${response.status})`));
+      }
+      applyPayload(data);
     } catch (err) {
-      if (!current.signal.aborted) showFeedback('error', err instanceof Error ? err.message : 'Monitor refresh failed');
+      if (!destroyed && !current.signal.aborted) showFeedback('error', err instanceof Error ? err.message : 'Monitor refresh failed');
     } finally {
-      if (snapshotRead === current) { snapshotRead = undefined; refreshing = false; }
+      if (snapshotRead === current) {
+        snapshotRead = undefined;
+        if (!destroyed) refreshing = false;
+      }
     }
   }
 
   async function runAgent(agentName = selectedStartAgent) {
-    if (!agentName) return;
+    if (!agentName || startingAgent || destroyed) return;
     startingAgent = agentName;
     showFeedback('info', `Starting ${agentName}...`);
     try {
@@ -206,9 +182,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agent: agentName }),
       });
-      const data = await res.json();
-      if (!res.ok || data.success === false) {
-        throw new Error(data.error || data.message || 'Failed to run agent');
+      const data = await readJsonSafe<Record<string, any>>(res);
+      if (destroyed) return;
+      if (!res.ok || !data || data.success === false) {
+        throw new Error(data?.error || data?.message || (res.ok ? 'Agent start returned an invalid response' : `Failed to run agent (${res.status})`));
       }
       selectedAgentName = agentName;
       showFeedback('success', data.taskId
@@ -217,13 +194,14 @@
           ? `${agentName} started with PID ${data.pid}`
           : `${agentName} start requested`);
     } catch (err) {
-      showFeedback('error', err instanceof Error ? err.message : 'Agent start failed');
+      if (!destroyed) showFeedback('error', err instanceof Error ? err.message : 'Agent start failed');
     } finally {
-      startingAgent = '';
+      if (!destroyed) startingAgent = '';
     }
   }
 
   async function controlAgent(action: 'stop' | 'restart' | 'clear-failure', agentName: string) {
+    if (controllingAgent || destroyed) return;
     controllingAgent = agentName;
     feedback = null;
     try {
@@ -232,30 +210,51 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, agent: agentName }),
       });
-      const data = await res.json();
-      if (!res.ok || data.success === false) {
-        throw new Error(data.message || data.error || `Failed to ${action} ${agentName}`);
+      const data = await readJsonSafe<Record<string, any>>(res);
+      if (destroyed) return;
+      if (!res.ok || !data || data.success === false) {
+        throw new Error(data?.message || data?.error || (res.ok ? `Agent ${action} returned an invalid response` : `Failed to ${action} ${agentName} (${res.status})`));
       }
       showFeedback('success', data.message || `${agentName} ${action} complete`);
     } catch (err) {
-      showFeedback('error', err instanceof Error ? err.message : `Failed to ${action} agent`);
+      if (!destroyed) showFeedback('error', err instanceof Error ? err.message : `Failed to ${action} agent`);
     } finally {
-      controllingAgent = '';
+      if (!destroyed) controllingAgent = '';
     }
   }
 
   async function connectBody(agent: string, settings: Record<string, string | number | boolean>) {
+    if (connectingBody || startingAgent || controllingAgent || destroyed) return;
+    connectBodyAbort?.abort();
+    const current = new AbortController();
+    connectBodyAbort = current;
     connectingBody = true;
     feedback = null;
+    const savedKeys: string[] = [];
+    let currentKey = '';
     try {
       for (const [key, value] of Object.entries(settings)) {
+        if (destroyed || current.signal.aborted) return;
+        currentKey = key;
         const res = await apiFetch('/api/monitor/agent-variable', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ agent, key, value }),
+          signal: current.signal,
         });
-        const data = await res.json();
-        if (!res.ok || data.success === false) throw new Error(data.error || `Could not save ${key}`);
+        const data = await readJsonSafe<Record<string, any>>(res);
+        if (destroyed || current.signal.aborted) return;
+        if (!res.ok || !data || data.success === false) {
+          throw new Error(data?.error || (res.ok ? `Could not read save confirmation for ${key}` : `Could not save ${key} (${res.status})`));
+        }
+        savedKeys.push(key);
+        const draftKey = fieldKey(agent, key);
+        if (Object.hasOwn(fieldDrafts, draftKey)) {
+          const { [draftKey]: _cleared, ...remaining } = fieldDrafts;
+          fieldDrafts = remaining;
+        }
       }
+      if (destroyed || current.signal.aborted) return;
       selectedAgentName = agent;
       if (runningAgents.some(item => item.name === agent)) {
         await controlAgent('restart', agent);
@@ -263,17 +262,30 @@
         await runAgent(agent);
       }
     } catch (err) {
-      showFeedback('error', `Connection settings were not fully saved; no connection switch requested. ${err instanceof Error ? err.message : err}`);
+      if (destroyed || current.signal.aborted) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      const partial = savedKeys.length > 0
+        ? ` Saved ${savedKeys.join(', ')} before failing on ${currentKey}.`
+        : currentKey
+          ? ` Failed on ${currentKey}.`
+          : '';
+      showFeedback('error', `Connection settings were not fully saved; no connection switch requested.${partial} ${detail}`);
     } finally {
-      connectingBody = false;
+      if (connectBodyAbort === current) connectBodyAbort = undefined;
+      if (!destroyed) connectingBody = false;
     }
   }
 
   async function saveVariable(panel: AgentDataPanel, variable: AgentVariable) {
-    if (!variable.writable) return;
+    if (!variable.writable || destroyed) return;
     const key = fieldKey(panel.agentId, variable.key);
-    savingFields = new Set(savingFields).add(key);
+    if (savingFields.has(key)) return;
     const value = draftValue(panel.agentId, variable);
+    if ((variable.type === 'number' || variable.type === 'port') && (value === '' || typeof value !== 'number' || !Number.isFinite(value))) {
+      showFeedback('error', `${variable.label} must be a valid number`);
+      return;
+    }
+    savingFields = new Set(savingFields).add(key);
     feedback = null;
 
     try {
@@ -286,9 +298,10 @@
           value,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || data.success === false) {
-        throw new Error(data.error || 'Failed to save variable');
+      const data = await readJsonSafe<Record<string, any>>(res);
+      if (destroyed) return;
+      if (!res.ok || !data || data.success === false) {
+        throw new Error(data?.error || (res.ok ? 'Variable save returned an invalid response' : `Failed to save variable (${res.status})`));
       }
       if (data.agentData && agentData[panel.agentId] === panel) {
         agentData = {
@@ -302,15 +315,18 @@
       }
       showFeedback('success', `${variable.label} saved (${applyModeLabel(variable.applyMode)})`);
     } catch (err) {
-      showFeedback('error', err instanceof Error ? err.message : 'Variable save failed');
+      if (!destroyed) showFeedback('error', err instanceof Error ? err.message : 'Variable save failed');
     } finally {
-      const remaining = new Set(savingFields);
-      remaining.delete(key);
-      savingFields = remaining;
+      if (!destroyed) {
+        const remaining = new Set(savingFields);
+        remaining.delete(key);
+        savingFields = remaining;
+      }
     }
   }
 
   async function restartBootAgents() {
+    if (restartingBootAgents || destroyed) return;
     restartingBootAgents = true;
     feedback = null;
 
@@ -320,46 +336,61 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'restart-core' }),
       });
-      const result = await res.json();
-      if (!res.ok || result.success === false) throw new Error(result.message || 'Bulk action failed');
+      const result = await readJsonSafe<Record<string, any>>(res);
+      if (destroyed) return;
+      if (!res.ok || !result || result.success === false) {
+        throw new Error(result?.message || result?.error || (res.ok ? 'Bulk action returned an invalid response' : `Bulk action failed (${res.status})`));
+      }
       showFeedback('success', result.message || 'Boot agent restart requested');
     } catch (err) {
-      showFeedback('error', err instanceof Error ? err.message : 'Action failed');
+      if (!destroyed) showFeedback('error', err instanceof Error ? err.message : 'Action failed');
     } finally {
-      restartingBootAgents = false;
+      if (!destroyed) restartingBootAgents = false;
     }
   }
 
   onMount(() => {
-    if (!get(isOwner)) return;
-    const source = apiEventSource('/api/monitor/stream');
-    source.onopen = () => { connected = true; };
-    source.onmessage = event => {
-      try {
-        const data = JSON.parse(event.data);
-        if (data.type === 'error') {
-          streamError = data.error;
-        } else if (data.type === 'snapshot') {
-          snapshotRead?.abort();
-          applyPayload(data);
-          streamError = '';
-        }
-      } catch (err) {
-        streamError = err instanceof Error ? err.message : 'Monitor update could not be read';
+    let sawSnapshot = false;
+    const unsubscribeSnapshot = monitorSnapshot.subscribe(data => {
+      if (destroyed) return;
+      if (isCompleteMonitorPayload(data)) {
+        sawSnapshot = true;
+        snapshotRead?.abort();
+        applyPayload(data);
+      } else if (!data && sawSnapshot) {
+        sawSnapshot = false;
+        hasSnapshot = false;
+        runningAgents = [];
+        recentFailures = [];
+        startableAgents = [];
+        agentData = {};
+        registeredServices = new Set();
       }
-    };
-    source.onerror = () => {
-      connected = false;
-      streamError = 'Agent Monitor connection interrupted. Reconnecting…';
-    };
+    });
+    const unsubscribeConnection = monitorConnection.subscribe(state => {
+      if (!destroyed) connected = state === 'ready';
+    });
+    const unsubscribeError = monitorError.subscribe(err => {
+      if (!destroyed) streamError = err ?? '';
+    });
+    const releaseStream = useMonitorStream();
     return () => {
+      destroyed = true;
       snapshotRead?.abort();
-      source.onopen = source.onmessage = source.onerror = null;
-      source.close();
+      connectBodyAbort?.abort();
+      unsubscribeSnapshot();
+      unsubscribeConnection();
+      unsubscribeError();
+      releaseStream();
     };
   });
 </script>
 
+{#if !$isOwner}
+  <div class="rounded border border-gray-200 p-4 text-sm text-gray-500 dark:border-gray-800 dark:text-gray-400">
+    Owner access is required to inspect or control Services & Agents.
+  </div>
+{:else}
 <div class="flex h-full min-h-0 flex-col gap-3 text-gray-900 dark:text-gray-100">
     <div class="shrink-0 border-b border-gray-200 pb-3 dark:border-gray-800">
       <div class="flex items-start justify-between gap-3">
@@ -618,7 +649,7 @@
                           <input
                             type={variable.type === 'number' || variable.type === 'port' ? 'number' : variable.type === 'url' ? 'url' : 'text'}
                             value={String(draftValue(selectedAgent.agentId, variable) ?? '')}
-                            on:input={(event) => setDraftValue(selectedAgent.agentId, variable, variable.type === 'number' || variable.type === 'port' ? Number(event.currentTarget.value) : event.currentTarget.value)}
+                            on:input={(event) => setDraftValue(selectedAgent.agentId, variable, parseVariableInput(variable, event.currentTarget.value))}
                             class="mt-1 w-full rounded border border-gray-300 bg-white px-2 py-1.5 text-xs text-gray-900 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-100"
                           />
                         {/if}
@@ -659,3 +690,4 @@
       </section>
     </div>
 </div>
+{/if}

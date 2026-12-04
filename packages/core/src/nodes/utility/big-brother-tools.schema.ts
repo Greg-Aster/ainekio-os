@@ -5,6 +5,7 @@ const selectedContext = { name: 'selectedContext', type: 'object' as const, desc
 const work = { name: 'toolWork', type: 'object' as const, description: TOOL_WORK_DESCRIPTION }
 export const bigBrotherToolRequestSchema = {
   id: 'big_brother_tool_request', name: 'Big Brother Tool Request', category: 'utility' as const,
+  color: '#fb923c', bgColor: '#9a3412',
   description: 'Admits delegated computer work through the Work Coordinator and returns its admission without waiting for completion.',
   inputs: [request, selectedContext, { ...selectedContext, name: 'responseContext', optional: true }], outputs: [work],
   properties: { prompt: BIG_BROTHER_TOOL_PROMPT, model: '', reasoning: true },
@@ -19,6 +20,7 @@ export const bigBrotherToolRequestSchema = {
 }
 export const bigBrotherToolExecutionSchema = {
   id: 'big_brother_tool_execution', name: 'Big Brother Tool Execution', category: 'utility' as const,
+  color: '#fb923c', bgColor: '#9a3412',
   description: "Runs an admitted request through the Terminal owner's Codex session and returns its attributed result.",
   inputs: [{ ...request, optional: true }, { ...selectedContext, optional: true }],
   outputs: [request, selectedContext, work],

@@ -17,6 +17,8 @@
  *   --cutoff <timestamp> Freeze the source window for this run
  */
 
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { initGlobalLogger, audit } from '@metahuman/core';
 import { parseCuratorArgs, runCycle } from './core.js';
 
@@ -59,4 +61,6 @@ async function main(): Promise<void> {
   }
 }
 
-main();
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main();
+}

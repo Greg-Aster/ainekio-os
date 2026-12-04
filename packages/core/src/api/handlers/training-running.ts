@@ -6,18 +6,25 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
 import { listTrainingProcesses } from '../../training-process.js';
+import {
+  mapTrainingHandlerError,
+  requireOwnerTrainingAccess,
+  trainingSuccess,
+} from './training-access.js';
 
 /**
  * GET /api/training/running - Check if any training is running
  */
 export async function handleGetTrainingRunning(req: UnifiedRequest): Promise<UnifiedResponse> {
+  const denied = requireOwnerTrainingAccess(req);
+  if (denied) return denied;
+
+  const username = req.user.username.trim();
   try {
-    if (!req.user.isAuthenticated) return { status: 401, error: 'Authentication required' };
-    const running = listTrainingProcesses().find(item => item.username === req.user.username);
+    const running = listTrainingProcesses().find(item => item.username === username);
     if (running) {
-      return successResponse({
+      return trainingSuccess({
         success: true,
         running: true,
         pid: running.pid,
@@ -28,17 +35,14 @@ export async function handleGetTrainingRunning(req: UnifiedRequest): Promise<Uni
       });
     }
 
-    // No running training found
-    return successResponse({
+    return trainingSuccess({
       success: true,
       running: false,
       pid: null,
     });
   } catch (error) {
-    console.error('[training-running] GET failed:', error);
-    return {
-      status: 500,
-      error: (error as Error)?.message || 'Failed to check training status',
-    };
+    return mapTrainingHandlerError(error, 'Failed to check training status', {
+      logPrefix: '[training-running]',
+    });
   }
 }

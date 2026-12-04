@@ -376,7 +376,14 @@ test('post-login GET endpoints require authentication while public routes stay r
     '/api/embeddings',
     '/api/system-status',
     '/api/node-schemas',
-    '/api/agency/desires/desire-1/outcome-review-stream',
+    '/api/agency/desires',
+    '/api/agency/config',
+    '/api/agency/metrics',
+    '/api/agency/plans',
+    '/api/agency/scratchpad',
+    '/api/environment-bridge/status',
+    '/api/environment-bridge/diagnostics/media',
+    '/api/executions/exec-1/frames/frame-1',
     '/api/buffer-stream?mode=conversation',
     '/api/persona-facet',
     '/api/persona-core-manage',
@@ -559,38 +566,21 @@ test('reserved usernames, password reset validation, SSRF, and outcome-review CS
     assert.equal(res.status, 400, `Expected 400 for SSRF url=${badUrl}, got ${res.status}`);
   }
 
-  // Outcome-review stream: real HTTP 401/403, POST supported, GET CSRF blocked
+  // Outcome-review stream: POST-only (GET retired), real HTTP 401/403/404 before streaming
   const stdAuth = { userId: resetUser.id, username: resetUser.username, role: 'standard' as const, isAuthenticated: true };
-  for (const method of ['GET', 'POST'] as const) {
-    assert.equal((await routeRequest({ method, path: '/api/agency/desires/d1/outcome-review-stream', user: { userId: '', username: '', role: 'guest', isAuthenticated: false } })).status, 401);
-    assert.equal((await routeRequest({ method, path: '/api/agency/desires/d1/outcome-review-stream', user: stdAuth })).status, 403);
-  }
-  assert.equal((await routeRequest({
-    method: 'GET',
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/agency/desires/d1/outcome-review-stream', user: ownerAuth })).status, 404);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/agency/desires/d1/outcome-review-stream', user: { userId: '', username: '', role: 'guest', isAuthenticated: false } })).status, 401);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/agency/desires/d1/outcome-review-stream', user: stdAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/agency/desires/d1/outcome-review-stream', user: guestAuth })).status, 403);
+  const missingOutcomeStream = await routeRequest({
+    method: 'POST',
     path: '/api/agency/desires/d1/outcome-review-stream',
-    headers: { host: 'localhost:4321', 'sec-fetch-site': 'cross-site' },
-    user: ownerAuth,
-  })).status, 403);
-  assert.equal((await routeRequest({
-    method: 'GET',
-    path: '/api/agency/desires/d1/outcome-review-stream',
-    headers: { host: 'localhost:4321', origin: 'https://evil.example' },
-    user: ownerAuth,
-  })).status, 403);
-  assert.equal((await routeRequest({
-    method: 'GET',
-    path: '/api/agency/desires/d1/outcome-review-stream',
-    headers: { host: 'localhost:4321', referer: 'https://evil.example/attack' },
-    user: ownerAuth,
-  })).status, 403);
-  const sameOriginStream = await routeRequest({
-    method: 'GET',
-    path: '/api/agency/desires/d1/outcome-review-stream',
-    headers: { host: 'localhost:4321', 'sec-fetch-site': 'same-origin', referer: 'http://localhost:4321/' },
+    headers: { host: 'localhost:4321', origin: 'http://localhost:4321' },
     user: ownerAuth,
   });
-  assert.equal(sameOriginStream.status, 200);
-  assert.ok(sameOriginStream.stream);
+  assert.equal(missingOutcomeStream.status, 404);
+  assert.equal(missingOutcomeStream.stream, undefined);
+  assert.equal(missingOutcomeStream.headers?.['Cache-Control'], 'no-store');
 });
 
 test('profiles, sleep-status, voice-models, gpu-status, and storage handlers enforce role, cookie, and encryption contracts', async () => {
@@ -734,16 +724,17 @@ test('server auth gates protect execute-graph-stream, conversation-buffer, queue
   assert.equal((await routeRequest({ method: 'POST', path: '/api/execute-graph-stream', body: {}, user: guestAuth })).status, 403);
   assert.equal((await routeRequest({ method: 'POST', path: '/api/execute-graph-stream', body: {}, user: stdAuth })).status, 403);
 
-  // GET /api/conversation-buffer, GET /api/unified-queue/tasks/:id/stream, GET /api/training/:id require auth (and owner for training/:id)
+  // GET /api/conversation-buffer and GET /api/unified-queue/tasks/:id/stream require auth; retired /api/training/:id is 404
   assert.equal((await routeRequest({ method: 'GET', path: '/api/conversation-buffer', user: unauthUser })).status, 401);
   assert.equal((await routeRequest({ method: 'GET', path: '/api/unified-queue/tasks/task-1/stream', user: unauthUser })).status, 401);
-  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/op-1', user: unauthUser })).status, 401);
-  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/op-1', user: stdAuth })).status, 403);
-  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/op-1', user: guestAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/op-1', user: unauthUser })).status, 404);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/op-1', user: stdAuth })).status, 404);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/op-1', user: guestAuth })).status, 404);
 
-  // Guests cannot trigger profile-sync or environment-training-trainer
+  // Guests cannot trigger profile-sync or environment-training-trainer; standard users cannot trigger environment-training-trainer
   assert.equal((await routeRequest({ method: 'POST', path: '/api/unified-queue/trigger/profile-sync', body: {}, user: guestAuth })).status, 403);
   assert.equal((await routeRequest({ method: 'POST', path: '/api/unified-queue/trigger/environment-training-trainer', body: {}, user: guestAuth })).status, 403);
+  assert.equal((await routeRequest({ method: 'POST', path: '/api/unified-queue/trigger/environment-training-trainer', body: {}, user: stdAuth })).status, 403);
 
   // Profile encrypt/decrypt wrong-password 401s include non-session-expiry metadata via HTTP adapter
   const sendAsStd = (endpoint: string, body: unknown) => withUserContext(stdAuth, () => {
@@ -799,14 +790,26 @@ test('server auth gates protect execute-graph-stream, conversation-buffer, queue
     assert.equal((await unauthRes.json()).sessionExpired, undefined);
   }
 
-  // Retired persona-toggle handler and routes are completely removed
+  // Retired persona-toggle, model-info, ollama-loras, and training-log-file/operation routes are completely removed
   assert.equal(fs.existsSync(new URL('./handlers/persona-toggle.ts', import.meta.url)), false);
+  assert.equal(fs.existsSync(new URL('./handlers/model-info.ts', import.meta.url)), false);
+  assert.equal(fs.existsSync(new URL('./handlers/ollama-loras.ts', import.meta.url)), false);
+  assert.equal(fs.existsSync(new URL('./handlers/training-log-file.ts', import.meta.url)), false);
   assert.equal(listRoutes().some(route => route.pattern === '/api/persona-toggle'), false);
+  assert.equal(listRoutes().some(route => route.pattern === '/api/model-info'), false);
+  assert.equal(listRoutes().some(route => route.pattern === '/api/ollama/loras'), false);
+  assert.equal(listRoutes().some(route => route.pattern === '/api/training/log-file'), false);
+  assert.equal(listRoutes().some(route => route.pattern.includes('/api/training/(?<id>')), false);
   assert.equal((await routeRequest({ method: 'GET', path: '/api/persona-toggle', user: { ...user, isAuthenticated: true } })).status, 404);
   assert.equal((await routeRequest({ method: 'POST', path: '/api/persona-toggle', body: { enabled: false }, user: { ...user, isAuthenticated: true } })).status, 404);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/model-info', user: { ...user, isAuthenticated: true } })).status, 404);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/ollama/loras', user: { ...user, isAuthenticated: true } })).status, 404);
+  assert.equal((await routeRequest({ method: 'PUT', path: '/api/ollama/loras', body: {}, user: { ...user, isAuthenticated: true } })).status, 404);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/log-file', user: { ...user, isAuthenticated: true } })).status, 404);
+  assert.equal((await routeRequest({ method: 'GET', path: '/api/training/op-1', user: { ...user, isAuthenticated: true } })).status, 404);
 
   // Owner-only guards on psychoanalyzer-config GET, destructive persona-generator actions,
-  // server-info, addons, and all remote-server endpoints
+  // server-info, addons, remote-server, and model/backend/GPU/Big-Brother/RunPod/Training endpoints
   for (const [method, endpoint] of [
     ['GET', '/api/psychoanalyzer-config'],
     ['POST', '/api/persona/generator/reset-persona'],
@@ -819,6 +822,37 @@ test('server auth gates protect execute-graph-stream, conversation-buffer, queue
     ['DELETE', '/api/remote-server/disconnect'],
     ['POST', '/api/kokoro-server'],
     ['POST', '/api/whisper-server'],
+    ['POST', '/api/llm/chat'],
+    ['GET', '/api/gpu-status'],
+    ['GET', '/api/system/gpu-info'],
+    ['GET', '/api/training-models'],
+    ['GET', '/api/training-data'],
+    ['GET', '/api/training/dataset-stats'],
+    ['GET', '/api/training/stream'],
+    ['GET', '/api/environment-training'],
+    ['POST', '/api/environment-training/review'],
+    ['GET', '/api/big-brother-config'],
+    ['POST', '/api/big-brother-config'],
+    ['GET', '/api/big-brother-status'],
+    ['POST', '/api/big-brother-status'],
+    ['GET', '/api/llm-backend/config'],
+    ['PUT', '/api/llm-backend/config'],
+    ['POST', '/api/llm-backend/ollama'],
+    ['GET', '/api/runpod/config'],
+    ['POST', '/api/runpod/validate'],
+    ['GET', '/api/agency/desires'],
+    ['POST', '/api/agency/desires'],
+    ['GET', '/api/agency/config'],
+    ['PUT', '/api/agency/config'],
+    ['GET', '/api/agency/metrics'],
+    ['GET', '/api/agency/plans'],
+    ['GET', '/api/agency/scratchpad'],
+    ['POST', '/api/agency/desires/d1/generate-plan-stream'],
+    ['POST', '/api/agency/desires/d1/run-stream'],
+    ['POST', '/api/agency/desires/d1/outcome-review-stream'],
+    ['GET', '/api/environment-bridge/status'],
+    ['GET', '/api/environment-bridge/diagnostics/media'],
+    ['GET', '/api/executions/exec-1/frames/frame-1'],
   ] as const) {
     assert.equal((await routeRequest({ method, path: endpoint, body: {}, user: unauthUser })).status, 401, `${method} ${endpoint} unauth`);
     assert.equal((await routeRequest({ method, path: endpoint, body: {}, user: guestAuth })).status, 403, `${method} ${endpoint} guest`);

@@ -15,8 +15,13 @@ import {
   type TrainingMethod,
   type TrainingTarget,
 } from './training-launch.js'
-import { listTrainingProcesses, readTrainingHistoryForUser, type TrackedTrainingProcess } from './training-process.js'
-import { isTrainingTarget } from './training-schema.js'
+import {
+  listTrainingProcesses,
+  listUnconfirmedTrainingCleanup,
+  readTrainingHistoryForUser,
+  type TrackedTrainingProcess,
+} from './training-process.js'
+import { isTrainingTarget, type TrainingCleanupReceipt } from './training-schema.js'
 
 export interface AutomaticTrainingConfig {
   version: 1
@@ -114,7 +119,7 @@ function requireInteger(
 }
 
 function requireString(value: unknown, field: string, maximumLength: number): string {
-  if (typeof value !== 'string' || !value.trim() || value.length > maximumLength) {
+  if (typeof value !== 'string' || !value.trim() || value.length > maximumLength || /[\x00-\x1f\x7f]/.test(value)) {
     throw new Error(`${field} must be a non-empty string no longer than ${maximumLength} characters`)
   }
   return value.trim()
@@ -122,7 +127,6 @@ function requireString(value: unknown, field: string, maximumLength: number): st
 
 function trainingConfigFromAutomatic(
   candidate: AutomaticTrainingConfig | Record<string, unknown>,
-  trainingTarget: TrainingTarget,
 ): TrainingLaunchConfig {
   const trainingConfig = {
     base_model: candidate.baseModel,
@@ -178,10 +182,16 @@ export function parseAutomaticTrainingConfig(
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('automatic training configuration must be an object')
   }
+  const inputRecord = value as Record<string, unknown>
+  for (const key of Object.getOwnPropertyNames(inputRecord)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new Error(`automatic training configuration contains disallowed key: ${key}`)
+    }
+  }
 
   const candidate: Record<string, unknown> = {
     ...defaults,
-    ...(value as Record<string, unknown>),
+    ...inputRecord,
   }
   if (candidate.version !== 1) throw new Error('automatic training configuration version must be 1')
   if (typeof candidate.enabled !== 'boolean') throw new Error('enabled must be a boolean')
@@ -193,7 +203,7 @@ export function parseAutomaticTrainingConfig(
   }
   const method = candidate.method as TrainingMethod
   const trainingTarget = candidate.trainingTarget as TrainingTarget
-  const trainingConfig = trainingConfigFromAutomatic(candidate, trainingTarget)
+  const trainingConfig = trainingConfigFromAutomatic(candidate)
   if (method !== 'fine-tune' && (trainingConfig.lora_rank < 1 || trainingConfig.lora_alpha < 1)) {
     throw new Error('LoRA training requires loraRank and loraAlpha to be at least 1')
   }
@@ -235,7 +245,7 @@ export function parseAutomaticTrainingConfig(
   }
 }
 
-export function readAutomaticTrainingConfig(username: string): AutomaticTrainingConfig {
+function readAutomaticTrainingConfig(username: string): AutomaticTrainingConfig {
   return parseAutomaticTrainingConfig(
     readProfileTrainingConfig(username).automatic,
     automaticDefaultsForProfile(username),
@@ -253,6 +263,20 @@ export function saveAutomaticTrainingConfig(
   return config
 }
 
+function parseTimestampMs(value: string | undefined): number | null {
+  if (typeof value !== 'string' || !value.trim()) return null
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function runTimestamp(run: AutomaticTrainingRun): { iso: string; ms: number } | null {
+  const endMs = parseTimestampMs(run.endTime)
+  if (endMs !== null && run.endTime) return { iso: run.endTime, ms: endMs }
+  const startMs = parseTimestampMs(run.startTime)
+  if (startMs !== null) return { iso: run.startTime, ms: startMs }
+  return null
+}
+
 export function evaluateAutomaticTrainingReadiness(
   config: AutomaticTrainingConfig,
   selection: { train: ReadonlyArray<{ id: string }>; evaluation: ReadonlyArray<{ id: string }> },
@@ -261,23 +285,33 @@ export function evaluateAutomaticTrainingReadiness(
   remoteCredentialsConfigured: boolean,
   now = Date.now(),
   history: TrainingDatasetHistory = { assignments: {}, completedSampleIds: [] },
+  unconfirmedCleanup: TrainingCleanupReceipt[] = [],
 ): AutomaticTrainingReadiness {
-  const ordered = [...runs].sort((a, b) => Date.parse(b.endTime || b.startTime) - Date.parse(a.endTime || a.startTime))
-  const lastCompleted = ordered.find(run => run.status === 'completed')
-  const lastCompletedAt = lastCompleted?.endTime || lastCompleted?.startTime || null
+  const ordered = runs
+    .map(run => ({ run, timestamp: runTimestamp(run) }))
+    .filter((entry): entry is { run: AutomaticTrainingRun; timestamp: { iso: string; ms: number } } => entry.timestamp !== null)
+    .sort((a, b) => b.timestamp.ms - a.timestamp.ms)
+  const lastCompleted = ordered.find(entry => entry.run.status === 'completed')
+  const lastCompletedAt = lastCompleted?.timestamp.iso ?? null
   const previousSamples = new Set(history.completedSampleIds)
   const newSamplesSinceLastRun = selection.train.filter(row => !previousSamples.has(row.id)).length
   // Failed attempts also consume the cooldown; unavailable infrastructure must not cause nightly retry storms.
   const lastAttempt = ordered[0]
-  const cooldownEndsAt = lastAttempt ? new Date(Date.parse(lastAttempt.endTime || lastAttempt.startTime) + config.cooldownHours * 3_600_000).toISOString() : null
+  const cooldownEndMs = lastAttempt ? lastAttempt.timestamp.ms + config.cooldownHours * 3_600_000 : null
+  const cooldownEndsAt = cooldownEndMs !== null && Number.isFinite(cooldownEndMs)
+    ? new Date(cooldownEndMs).toISOString()
+    : null
   const runningProcess = runningProcesses[0] ?? null
   const blockers: string[] = []
   if (!config.enabled) blockers.push('Automatic training is disabled')
   if (runningProcess) blockers.push(runningProcess.name + ' is already running')
+  if (unconfirmedCleanup.length > 0) {
+    blockers.push('Resolve unconfirmed RunPod cleanup in Training History before another launch')
+  }
   if (selection.train.length < config.minimumTrainableSamples) blockers.push('Need ' + (config.minimumTrainableSamples - selection.train.length) + ' more eligible training samples')
   if (!selection.evaluation.length) blockers.push('An independent evaluation group is required')
   if (newSamplesSinceLastRun < config.minimumNewSamples) blockers.push('Need ' + (config.minimumNewSamples - newSamplesSinceLastRun) + ' more new samples')
-  if (cooldownEndsAt && now < Date.parse(cooldownEndsAt)) blockers.push('Cooldown remains active until ' + cooldownEndsAt)
+  if (cooldownEndsAt && Number.isFinite(now) && now < Date.parse(cooldownEndsAt)) blockers.push('Cooldown remains active until ' + cooldownEndsAt)
   if (config.method !== 'local-lora' && !remoteCredentialsConfigured) blockers.push('Complete RunPod credentials are required for the selected method')
   return { eligible: blockers.length === 0, blockers, trainableSamples: selection.train.length,
     newSamplesSinceLastRun, lastCompletedAt, cooldownEndsAt, runningProcess, remoteCredentialsConfigured }
@@ -299,7 +333,7 @@ export function automaticTrainingLaunchRequest(
     method: config.method,
     trainingTarget: config.trainingTarget,
     ...(runpodConfig ? { runpodConfig } : {}),
-    trainingConfig: trainingConfigFromAutomatic(config, config.trainingTarget),
+    trainingConfig: trainingConfigFromAutomatic(config),
     advancedSettings: {
       enablePreprocessing: false, // Sleep already completed the canonical refinement stages.
       enableS3Upload: config.enableS3Upload,
@@ -307,7 +341,7 @@ export function automaticTrainingLaunchRequest(
   }
 }
 
-export function automaticTrainingRuntimeInputs(username: string, cutoff = Date.now()) {
+function automaticTrainingRuntimeInputs(username: string, cutoff = Date.now()) {
   const config = readAutomaticTrainingConfig(username)
   const inspection = inspectTrainingDataset(username, cutoff)
   const settings = readTrainingDataSettings(username)
@@ -320,15 +354,32 @@ export function automaticTrainingRuntimeInputs(username: string, cutoff = Date.n
       'assistant-continuation': trainingPersonaContext(username, settings, 'assistant-continuation'),
     }, history,
   })
-  return { config, inspection, selection, history, runs: readTrainingHistoryForUser(username),
-    runningProcesses: listTrainingProcesses(), remoteCredentialsConfigured: Boolean(loadRunpodConfig(username).apiKey) }
+  return {
+    config,
+    inspection,
+    selection,
+    history,
+    runs: readTrainingHistoryForUser(username),
+    runningProcesses: listTrainingProcesses(),
+    remoteCredentialsConfigured: Boolean(loadRunpodConfig(username).apiKey),
+    unconfirmedCleanup: listUnconfirmedTrainingCleanup(username),
+  }
 }
 
 export function getAutomaticTrainingStatus(username: string, cutoff = Date.now()): AutomaticTrainingStatus {
   const input = automaticTrainingRuntimeInputs(username, cutoff)
   return {
     config: input.config, dataset: input.inspection.stats,
-    readiness: evaluateAutomaticTrainingReadiness(input.config, input.selection, input.runs, input.runningProcesses, input.remoteCredentialsConfigured, Date.now(), input.history),
+    readiness: evaluateAutomaticTrainingReadiness(
+      input.config,
+      input.selection,
+      input.runs,
+      input.runningProcesses,
+      input.remoteCredentialsConfigured,
+      cutoff,
+      input.history,
+      input.unconfirmedCleanup,
+    ),
     integration: { owner: 'sleep-workflow', triggerInstalled: true,
       message: 'Sleep runs one bounded training job after successful Organizer and Curator stages. New activity cancels the job. Candidates require review before activation.' },
   }
@@ -353,7 +404,16 @@ export async function runAutomaticTrainingForSleep(username: string, sessionId: 
   signal.throwIfAborted()
   const now = (dependencies.now ?? Date.now)()
   const input = (dependencies.runtime ?? automaticTrainingRuntimeInputs)(username, Date.parse(session.startedAt))
-  const readiness = evaluateAutomaticTrainingReadiness(input.config, input.selection, input.runs, input.runningProcesses, input.remoteCredentialsConfigured, now, input.history)
+  const readiness = evaluateAutomaticTrainingReadiness(
+    input.config,
+    input.selection,
+    input.runs,
+    input.runningProcesses,
+    input.remoteCredentialsConfigured,
+    now,
+    input.history,
+    input.unconfirmedCleanup ?? [],
+  )
   if (!readiness.eligible) return { skipped: true, reason: readiness.blockers.join('; '), readiness }
   const automatic = { sessionId, cutoff: session.startedAt, deadline: new Date(now + input.config.maxRuntimeMinutes * 60_000).toISOString() }
   const launched = (dependencies.launch ?? launchTrainingJob)(username, automaticTrainingLaunchRequest(username, input.config), automatic)

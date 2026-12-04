@@ -494,15 +494,11 @@ test('deployment config falls back empty local.storagePath to ROOT, validates mo
       },
       server: {
         llmProvider: 'runpod_serverless',
-        storagePath: '/runpod-volume/metahuman',
+        storagePath: '/runpod-volume/${AWS_S3_BUCKET}',
         runpod: {
           apiKey: '${RUNPOD_API_KEY}',
           customEndpoint: '${UNALLOWED_SECRET_TOKEN}',
           endpoints: { default: '${RUNPOD_ENDPOINT_ID}' },
-        },
-        huggingface: {
-          apiKey: '${HF_API_KEY}',
-          endpointUrl: '${AWS_S3_BUCKET}',
         },
       },
     }));
@@ -515,11 +511,10 @@ test('deployment config falls back empty local.storagePath to ROOT, validates mo
       assert.equal(first.mode, 'local', 'invalid mode must fall back to local');
       assert.equal(first.local.storagePath, process.env.METAHUMAN_ROOT);
       assert.equal(first.local.ollamaEndpoint, 'http://127.0.0.1:11434');
+      assert.equal(first.server.storagePath, '/runpod-volume/my-aws-bucket');
       assert.equal(first.server.runpod.apiKey, 'rp-test-key');
       assert.equal(first.server.runpod.endpoints.default, 'ep-default');
       assert.equal(first.server.runpod.customEndpoint, '', 'non-allowlisted env var must not be expanded');
-      assert.equal(first.server.huggingface.apiKey, 'hf-test-key');
-      assert.equal(first.server.huggingface.endpointUrl, 'my-aws-bucket');
 
       // Mutating returned object must not mutate cached singleton
       first.mode = 'server';
@@ -535,7 +530,6 @@ test('deployment config falls back empty local.storagePath to ROOT, validates mo
       OLLAMA_ENDPOINT: 'http://127.0.0.1:11434',
       RUNPOD_API_KEY: 'rp-test-key',
       RUNPOD_ENDPOINT_ID: 'ep-default',
-      HF_API_KEY: 'hf-test-key',
       AWS_S3_BUCKET: 'my-aws-bucket',
       UNALLOWED_SECRET_TOKEN: 'super-secret-must-not-leak',
     });

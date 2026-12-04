@@ -23,12 +23,6 @@ const GENERATED_INNER_TYPES = new Set([
   'reflection_summary',
 ])
 
-const TECHNICAL_KEYWORDS = [
-  'metahuman', 'ai agent', 'organizer', 'reflector', 'boredom-service',
-  'llm', 'ollama', 'typescript', 'package.json', 'astro', 'dev server',
-  'audit', 'persona', 'memory system', 'cli', 'codebase', 'development',
-]
-
 export interface CuriosityMemoryEvidence {
   __memoryId: string
   id: string
@@ -126,10 +120,7 @@ export function selectCuriosityMemories(
   while (remaining.length > 0 && selected.length < sampleSize) {
     const weights = remaining.map(memory => {
       const ageDays = Math.max(0, now - Date.parse(memory.timestamp)) / 86_400_000
-      let weight = Math.exp(-ageDays / decayDays)
-      const content = memory.content.toLowerCase()
-      if (TECHNICAL_KEYWORDS.some(keyword => content.includes(keyword))) weight *= 0.3
-      return weight
+      return Math.exp(-ageDays / decayDays)
     })
     const index = weightedIndex(weights, random)
     if (index < 0) break

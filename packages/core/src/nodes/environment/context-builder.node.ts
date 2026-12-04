@@ -1,11 +1,23 @@
 import { compactLiveRobotStatusForModel, projectRobotStatusContext } from '../../robot-status.js';
 import { readRobotStatusLive } from '../../robot-status-live.js';
 import { serializeContext } from '../../context-serialization.js';
-import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../model-resolver.js';
+import {
+  resolveBigBrotherDelegationModel,
+  resolveModel,
+  resolveModelForCognitiveMode,
+  type ModelRole,
+} from '../../model-resolver.js';
 import { selectedEnvironmentRoutes } from './context-routing.js';
 import { resolveMemoryWork } from '../memory/memory-router.node.js';
-import { compactLocomotionMeasurement, filterExecutionLoopChurn } from '../utility/execution-context.node.js';
+import { compactLocomotionMeasurement, filterExecutionLoopChurn } from '../../durable-execution/execution-context-helpers.js';
 import { defineNode } from '../types.js';
+import { getActiveFacet, loadPersonaCore, type PersonaCore } from '../../identity.js';
+import { storageClient } from '../../storage-client.js';
+import {
+  buildSubconsciousCompanionContext,
+  DEFAULT_HOMEOSTATIC_AFFECT,
+} from '../../subconscious-governor/foreground-mind.js';
+import { getUser } from '../../users.js';
 import { withVisualObservationSchema } from '../../visual-observation.js';
 import type { EnvironmentObservation, EnvironmentVisualFrame } from '../../environment-interface/index.js';
 import {
@@ -37,6 +49,232 @@ export const PROMPT_DISTILLED_SPECIALIST_HEADERS = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function resolveProfileUsername(context: { username?: string; userId?: string }): string | undefined {
+  const direct = typeof context.username === 'string' ? context.username.trim() : '';
+  if (direct) return direct;
+  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
+  if (!userId) return undefined;
+  try {
+    return getUser(userId)?.username || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const MAX_COMPANION_CONTEXT_CHARS = 600;
+const TERMINAL_GOAL_STATUSES = new Set(['completed', 'archived', 'rejected', 'abandoned']);
+
+function compactFactualSlice(raw: unknown, maxChars: number): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
+}
+
+function buildCompactToolLoopCompanionContext(params: {
+  owner?: string;
+  personaInput?: unknown;
+  robotOperatorContext?: unknown;
+}): Record<string, unknown> | null {
+  const owner = params.owner && params.owner !== 'anonymous' ? params.owner : undefined;
+  let persona: PersonaCore | null = null;
+  if (isRecord(params.personaInput) && isRecord(params.personaInput.identity)) {
+    persona = params.personaInput as unknown as PersonaCore;
+  } else if (owner) {
+    try {
+      const hasCoreFile = storageClient.exists({
+        username: owner,
+        category: 'config',
+        subcategory: 'persona',
+        relativePath: 'core.json',
+      });
+      if (hasCoreFile) {
+        persona = loadPersonaCore(owner);
+      }
+    } catch {
+      persona = null;
+    }
+  }
+
+  let explicitFacet = '';
+  let hasFacetsConfig = false;
+  if (owner) {
+    try {
+      hasFacetsConfig = storageClient.exists({
+        username: owner,
+        category: 'config',
+        subcategory: 'persona',
+        relativePath: 'facets.json',
+      });
+      if (hasFacetsConfig) {
+        explicitFacet = getActiveFacet(owner).trim();
+      }
+    } catch {
+      explicitFacet = '';
+    }
+  }
+
+  const subCtx = owner ? (() => {
+    try {
+      return buildSubconsciousCompanionContext(owner);
+    } catch {
+      return null;
+    }
+  })() : null;
+
+  const resolvedFacet = explicitFacet
+    || (subCtx?.activeFacet && subCtx.activeFacet !== 'default' ? subCtx.activeFacet.trim() : '');
+  const includeFacet = Boolean(
+    resolvedFacet
+    && resolvedFacet !== 'inactive'
+    && (resolvedFacet !== 'default' || hasFacetsConfig),
+  );
+
+  const rawGoals = [
+    ...(Array.isArray(persona?.goals?.shortTerm) ? persona!.goals.shortTerm : []),
+    ...(Array.isArray(persona?.goals?.midTerm) ? persona!.goals.midTerm : []),
+  ].filter(entry =>
+    entry
+    && typeof entry.goal === 'string'
+    && Boolean(entry.goal.trim())
+    && !TERMINAL_GOAL_STATUSES.has(String(entry.status ?? '').toLowerCase()),
+  );
+
+  const opCtx = isRecord(params.robotOperatorContext) ? params.robotOperatorContext : null;
+  const hasDesireStep = opCtx?.desireStepReview === true;
+  const rawStep = hasDesireStep && isRecord(opCtx?.desireStep) ? opCtx.desireStep : null;
+  const plannerDec = hasDesireStep && isRecord(opCtx?.plannerDecision) ? opCtx.plannerDecision : null;
+
+  const affectModified = Boolean(
+    subCtx && (
+      Math.abs(subCtx.affect.valence - DEFAULT_HOMEOSTATIC_AFFECT.valence) > 1e-3
+      || Math.abs(subCtx.affect.arousal - DEFAULT_HOMEOSTATIC_AFFECT.arousal) > 1e-3
+      || Math.abs(subCtx.affect.socialWarmth - DEFAULT_HOMEOSTATIC_AFFECT.socialWarmth) > 1e-3
+      || Math.abs(subCtx.affect.curiosityDrive - DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive) > 1e-3
+      || Math.abs(subCtx.affect.restlessness - DEFAULT_HOMEOSTATIC_AFFECT.restlessness) > 1e-3
+      || Math.abs(subCtx.affect.cognitiveLoad - DEFAULT_HOMEOSTATIC_AFFECT.cognitiveLoad) > 1e-3
+    ),
+  );
+
+  const hasNonEmptyMind = Boolean(
+    subCtx && (
+      Boolean(subCtx.activeInnerThread)
+      || Boolean(subCtx.recentOvernightDream?.summary)
+      || Boolean(subCtx.recentDaydream?.summary)
+      || subCtx.cueRecalledDesires.length > 0
+      || Boolean(subCtx.parkedObjective)
+      || affectModified
+    ),
+  );
+
+  const assemble = (budget: {
+    goalCount: number;
+    goalChars: number;
+    textChars: number;
+    seedChars: number;
+    desireCount: number;
+    includeRole: boolean;
+    includeAffect: boolean;
+    includeDreamsWhenBusy: boolean;
+  }): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    const personaName = compactFactualSlice(persona?.identity?.name, 40);
+    const personaRole = budget.includeRole ? compactFactualSlice(persona?.identity?.role, budget.textChars) : '';
+    if (personaName) out.persona_name = personaName;
+    if (personaRole) out.role = personaRole;
+    if (includeFacet) out.active_facet = compactFactualSlice(resolvedFacet, 32);
+
+    const standingGoals = rawGoals
+      .slice(0, budget.goalCount)
+      .map(g => compactFactualSlice(g.goal, budget.goalChars))
+      .filter(Boolean);
+    if (standingGoals.length > 0) {
+      out.standing_goals = standingGoals;
+    }
+
+    if (subCtx && (hasNonEmptyMind || Boolean(personaName) || includeFacet)) {
+      const fg: Record<string, unknown> = {};
+      const dreamSum = subCtx.recentOvernightDream?.summary ?? '';
+      const daydreamSum = subCtx.recentDaydream?.summary ?? '';
+      const desireSeed = subCtx.recentDaydream?.desireSeed ?? '';
+      const threadIsDuplicate = Boolean(
+        subCtx.activeInnerThread
+        && (subCtx.activeInnerThread === dreamSum || subCtx.activeInnerThread === daydreamSum),
+      );
+      if (subCtx.activeInnerThread && !threadIsDuplicate) {
+        fg.activeInnerThread = compactFactualSlice(subCtx.activeInnerThread, budget.textChars);
+      }
+      if (budget.includeAffect && (affectModified || hasNonEmptyMind || Boolean(personaName))) {
+        fg.affect = subCtx.affect;
+      }
+      const busyWithStepAndCues = hasDesireStep && subCtx.cueRecalledDesires.length > 0;
+      if (dreamSum && (budget.includeDreamsWhenBusy || !busyWithStepAndCues)) {
+        fg.recentOvernightDream = compactFactualSlice(dreamSum, budget.textChars);
+      }
+      if (daydreamSum && (budget.includeDreamsWhenBusy || !busyWithStepAndCues)) {
+        const strippedDaydream = desireSeed && daydreamSum.includes(desireSeed)
+          ? daydreamSum.replace(desireSeed, '').trim() || daydreamSum
+          : daydreamSum;
+        fg.recentDaydream = compactFactualSlice(strippedDaydream, budget.textChars);
+        if (desireSeed) {
+          fg.daydreamDesireSeed = compactFactualSlice(desireSeed, budget.seedChars);
+        }
+      }
+      if (subCtx.cueRecalledDesires.length > 0 && budget.desireCount > 0) {
+        fg.cueRecalledDesires = subCtx.cueRecalledDesires.slice(0, budget.desireCount).map(d => ({
+          desireId: d.desireId,
+          title: compactFactualSlice(d.title, budget.goalChars),
+          status: d.status,
+          resonanceScore: d.resonanceScore,
+          ...(budget.includeRole ? { cueSource: compactFactualSlice(d.cueSource, 32) } : {}),
+        }));
+      }
+      if (subCtx.parkedObjective) {
+        fg.parkedObjective = {
+          objectiveId: subCtx.parkedObjective.objectiveId,
+          objective: compactFactualSlice(subCtx.parkedObjective.objective, budget.goalChars),
+          reason: compactFactualSlice(subCtx.parkedObjective.reason, 36),
+        };
+      }
+      if (Object.keys(fg).length > 0) {
+        out.foreground_mind = fg;
+      }
+    }
+
+    if (hasDesireStep) {
+      const action = compactFactualSlice(rawStep?.action ?? plannerDec?.instruction, budget.textChars);
+      const instruction = compactFactualSlice(plannerDec?.instruction ?? rawStep?.action, budget.textChars);
+      const expectedOutcome = compactFactualSlice(rawStep?.expectedOutcome, budget.goalChars);
+      const reason = compactFactualSlice(plannerDec?.reason, budget.textChars);
+      out.desire_step = {
+        ...(typeof rawStep?.desireId === 'string' && rawStep.desireId && budget.includeRole ? { desire_id: rawStep.desireId } : {}),
+        ...(typeof rawStep?.stepOrder === 'number' && budget.includeRole ? { step_order: rawStep.stepOrder } : {}),
+        ...(action ? { action } : {}),
+        ...(instruction && instruction !== action ? { instruction } : {}),
+        ...(expectedOutcome ? { expected_outcome: expectedOutcome } : (reason ? { reason } : {})),
+        ...(reason && !expectedOutcome ? {} : (reason && budget.includeRole ? { reason } : {})),
+        requires_evidence_frame_id: true,
+      };
+    }
+
+    return out;
+  };
+
+  const budgets = [
+    { goalCount: 4, goalChars: 56, textChars: 96, seedChars: 88, desireCount: 2, includeRole: true, includeAffect: true, includeDreamsWhenBusy: true },
+    { goalCount: 4, goalChars: 52, textChars: 72, seedChars: 76, desireCount: 1, includeRole: false, includeAffect: true, includeDreamsWhenBusy: false },
+    { goalCount: 4, goalChars: 48, textChars: 44, seedChars: 68, desireCount: 1, includeRole: false, includeAffect: false, includeDreamsWhenBusy: false },
+    { goalCount: 3, goalChars: 42, textChars: 36, seedChars: 52, desireCount: 1, includeRole: false, includeAffect: false, includeDreamsWhenBusy: false },
+  ];
+  let candidate = assemble(budgets[0]!);
+  if (Object.keys(candidate).length === 0) return null;
+  for (let i = 1; i < budgets.length && JSON.stringify(candidate).length > MAX_COMPANION_CONTEXT_CHARS; i += 1) {
+    candidate = assemble(budgets[i]!);
+  }
+  return Object.keys(candidate).length > 0 ? candidate : null;
 }
 
 function conversationMessages(
@@ -279,6 +517,7 @@ export const environmentContextBuilderNode = defineNode({
   },
   description: 'Builds independently selected task or conversation context from shared sources and correlated recall. Conversation includes the validated selection and returned evidence.',
   async execute(inputs, context, properties) {
+    context.abortSignal?.throwIfAborted();
     // ------------------------------------------------------------------------
     // Gate 1 Native Tool-Loop Init (`purpose: 'tool_loop'`)
     // ------------------------------------------------------------------------
@@ -307,11 +546,10 @@ export const environmentContextBuilderNode = defineNode({
       const recalled = inputs.memoryWork
         ? await resolveMemoryWork(inputs.memoryWork, context)
         : undefined;
-      const memoryItems = relevantMemoryItems(recalled?.memories ?? inputs.memories).slice(0, 3);
+      const memoryItems = relevantMemoryItems(recalled?.memories ?? inputs.memories);
       const suppliedHistory = projectEnvironmentHistory(inputs.conversationHistory);
-      const recentDialogue = conversationMessages(suppliedHistory.conversation, true, rawInstruction).slice(-6);
+      const recentDialogue = conversationMessages(suppliedHistory.conversation, true, rawInstruction);
       const recentInnerDialogue = suppliedHistory.innerDialogue
-        .slice(-6)
         .map(entry => ({
           ...(typeof entry.type === 'string' && entry.type ? { type: entry.type } : {}),
           content: typeof entry.content === 'string' ? compactInnerDialogueProjection(entry.content) : '',
@@ -323,7 +561,7 @@ export const environmentContextBuilderNode = defineNode({
       const quietHours = readFactualQuietHours();
 
       let modelRole: ModelRole = origin === 'autonomy' ? 'autonomy' : 'persona';
-      const owner = context.username || context.userId;
+      const owner = resolveProfileUsername(context);
       let loopPromptDistilled = (context as Record<string, unknown>).promptDistilledToolLoop === true;
       let supportsImages = false;
       if (owner || context.cognitiveMode) {
@@ -354,7 +592,13 @@ export const environmentContextBuilderNode = defineNode({
         }
       }
 
-      const tools = buildEmbodiedNativeTools(observation?.capabilities ?? null);
+      const allowBigBrother = loopPromptDistilled
+        ? true
+        : (!owner ? true : Boolean(resolveBigBrotherDelegationModel(owner, context.cognitiveMode ?? 'environment')));
+      const tools = buildEmbodiedNativeTools(
+        observation?.capabilities ?? null,
+        loopPromptDistilled ? undefined : { allowBigBrother },
+      );
       const systemContent = buildToolLoopSystemPrompt({
         promptDistilled: loopPromptDistilled,
         personaSummary: personaText || undefined,
@@ -389,16 +633,22 @@ export const environmentContextBuilderNode = defineNode({
               : {}),
             ...(activeDesires.length
               ? {
-                  active_desires: activeDesires.slice(0, 5).map((d: any) => ({
+                  active_desires: activeDesires.map((d: any) => ({
                     id: d.id,
                     title: d.title,
                     status: d.status,
-                    ...(d.description ? { description: String(d.description).slice(0, 200) } : {}),
+                    ...(d.description ? { description: String(d.description) } : {}),
                   })),
                 }
               : {}),
           }
         : null;
+
+      const companionContext = buildCompactToolLoopCompanionContext({
+        owner,
+        personaInput: inputs.persona,
+        robotOperatorContext: (context as Record<string, unknown>).robotOperatorContext,
+      });
 
       const userContent = buildToolLoopInitialUserMessage({
         origin,
@@ -413,6 +663,7 @@ export const environmentContextBuilderNode = defineNode({
         recentDialogue,
         recentInnerDialogue,
         recalledMemories: memoryItems,
+        companionContext,
         quietHours,
         timestamp: typeof context.currentTime === 'string' ? context.currentTime : new Date().toISOString(),
       });
@@ -841,7 +1092,7 @@ export const environmentContextBuilderNode = defineNode({
       (context as Record<string, unknown>).promptDistilledSpecialist === true
       || (() => {
         try {
-          const owner = context.username || context.userId;
+          const owner = resolveProfileUsername(context);
           if (!owner && !context.cognitiveMode) return false;
           const resolved = context.cognitiveMode
             ? resolveModelForCognitiveMode(context.cognitiveMode, 'environmentActionSelector', owner)

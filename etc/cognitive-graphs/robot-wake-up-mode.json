@@ -215,6 +215,24 @@
         "properties": {},
         "comment": "Returns the admitted greeting to the interface; buffer admission owns feed publication."
       }
+    },
+    {
+      "id": "image-out",
+      "type": "outputNode",
+      "position": {
+        "x": 2820,
+        "y": 640
+      },
+      "width": 300,
+      "data": {
+        "label": "Conversation Image Output",
+        "nodeType": "image_output",
+        "properties": {
+          "showDetections": true,
+          "showDepth": true
+        },
+        "comment": "Attaches the startup camera frame and exact-frame detections to the wake-up greeting in Conversation chat."
+      }
     }
   ],
   "edges": [
@@ -422,6 +440,28 @@
       "sourceHandle": "passthrough",
       "target": "feed",
       "targetHandle": "response",
+      "type": "default",
+      "data": {
+        "kind": "data"
+      }
+    },
+    {
+      "id": "photo-frames-image-out",
+      "source": "photo",
+      "sourceHandle": "frames",
+      "target": "image-out",
+      "targetHandle": "frames",
+      "type": "default",
+      "data": {
+        "kind": "data"
+      }
+    },
+    {
+      "id": "buffer-entry-image-out",
+      "source": "buffer",
+      "sourceHandle": "entry",
+      "target": "image-out",
+      "targetHandle": "entry",
       "type": "default",
       "data": {
         "kind": "data"

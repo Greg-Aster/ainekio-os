@@ -20,23 +20,24 @@
  * MULTI-USER: Processes only logged-in users (active sessions) with isolated contexts.
  */
 
-import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 
 import type { AgentContext, AgentInput, AgentResult } from '@metahuman/agent-runtime';
 import {
   audit,
   acquireLock,
+  assertAgencyOwner,
   cognitiveGraphPath,
   getFirstFailedNode,
   getTargetUser,
+  getUserByUsername,
   withUserContext,
   submitInnerReflection,
   loadPersonaCore,
   readDesireOperationalContext,
   getStandingPersonaGoals,
   listActiveTasks,
-  listEpisodicFiles,
+  scanEpisodicMemoryRecords,
   getActiveBackend,
   loadGraphFile,
   requireGraphNodeOutput,
@@ -103,6 +104,24 @@ const LOG_PREFIX = '[desire-agent]';
 const GRAPH_FILE = 'desire-generator.json';
 const graphCache: Record<string, CachedGraphEntry | null> = {};
 const MAX_USER_REQUESTS = 20;
+const USERNAME_RE = /^[a-zA-Z0-9_-]{1,50}$/;
+
+function assertValidGeneratorUsername(username: string, label = 'username'): string {
+  const trimmed = username.trim();
+  if (!USERNAME_RE.test(trimmed)) {
+    throw new Error(`Invalid ${label} format: ${username}`);
+  }
+  return trimmed;
+}
+
+function assertMatchesTriggerLock(username: string | undefined, environment: NodeJS.ProcessEnv = process.env): string | undefined {
+  const lockedUsername = environment.MH_TRIGGER_USERNAME?.trim() || undefined;
+  if (lockedUsername) assertValidGeneratorUsername(lockedUsername, 'MH_TRIGGER_USERNAME');
+  if (username && lockedUsername && username !== lockedUsername) {
+    throw new Error('--username cannot override the Work Coordinator user');
+  }
+  return lockedUsername;
+}
 
 /** Equivalent outcomes share one intention even when their titles differ. */
 export function selectUniqueDesireCandidates(candidates: DesireCandidate[], existing: DesireSummary[]): DesireCandidate[] {
@@ -251,8 +270,8 @@ function selectFreshPersonaGoals(persona: Awaited<ReturnType<typeof loadPersonaC
     return goals;
 }
 
-async function loadPersonaGoalContext(): Promise<{ fresh: PersonaGoal[]; standing: PersonaGoal[] }> {
-  const persona = await loadPersonaCore();
+async function loadPersonaGoalContext(username: string): Promise<{ fresh: PersonaGoal[]; standing: PersonaGoal[] }> {
+  const persona = await loadPersonaCore(username);
   const fresh = selectFreshPersonaGoals(persona);
   const priorities = { shortTerm: 'short', midTerm: 'mid', longTerm: 'long' } as const;
   const standing = getStandingPersonaGoals(persona).map((goal, index) => {
@@ -266,8 +285,18 @@ async function loadPersonaGoalContext(): Promise<{ fresh: PersonaGoal[]; standin
 /**
  * Load active tasks, separating urgent from regular
  */
-async function loadTasks(): Promise<{ urgent: TaskSummary[]; regular: TaskSummary[] }> {
-    const tasks = await listActiveTasks();
+async function loadTasks(username: string): Promise<{ urgent: TaskSummary[]; regular: TaskSummary[] }> {
+    const activeContext = getUserContext();
+    const tasks = activeContext?.username === username
+      ? await listActiveTasks()
+      : await withUserContext(
+          {
+            userId: getUserByUsername(username)?.id ?? username,
+            username,
+            role: getUserByUsername(username)?.role ?? 'owner',
+          },
+          () => listActiveTasks(),
+        );
 
     const urgent: TaskSummary[] = [];
     const regular: TaskSummary[] = [];
@@ -293,28 +322,30 @@ async function loadTasks(): Promise<{ urgent: TaskSummary[]; regular: TaskSummar
 }
 
 /**
- * Load recent memories (last 7 days)
+ * Load episodic documents once via canonical encryption-aware scanner.
+ * Fails closed when any record cannot be decrypted or read (e.g. locked profile).
  */
 interface EpisodicDocument extends Record<string, unknown> {
   __file: string;
 }
 
-async function loadEpisodicDocuments(): Promise<EpisodicDocument[]> {
-  return Promise.all(listEpisodicFiles().map(async file => {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await fs.readFile(file, 'utf-8'));
-    } catch (error) {
-      throw new Error(`Invalid episodic memory JSON at ${file}: ${(error as Error).message}`);
+function loadEpisodicDocuments(username: string): EpisodicDocument[] {
+  const documents: EpisodicDocument[] = [];
+  for (const outcome of scanEpisodicMemoryRecords(username)) {
+    if (outcome.status === 'failed') {
+      throw new Error(`Failed to read episodic memory '${outcome.relativePath}': ${outcome.error}`);
     }
-    if (!isRecord(parsed)) throw new Error(`Episodic memory must be an object: ${file}`);
-    return { ...parsed, __file: file };
-  }));
+    const event = outcome.record.event;
+    if (!isRecord(event)) {
+      throw new Error(`Episodic memory must be an object: ${outcome.record.relativePath}`);
+    }
+    documents.push({ ...event, __file: outcome.record.relativePath });
+  }
+  return documents;
 }
 
-async function loadRecentMemories(days: number = 7): Promise<MemorySummary[]> {
+function extractRecentMemories(documents: EpisodicDocument[], days: number = 7): MemorySummary[] {
   const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
-  const documents = await loadEpisodicDocuments();
   return documents.flatMap(document => {
     if (['inner_dialogue', 'reflection', 'dream'].includes(String(document.type))) return [];
     const timestamp = typeof document.timestamp === 'string' ? Date.parse(document.timestamp) : NaN;
@@ -508,9 +539,7 @@ function detectTimePatterns(
 /**
  * Load pending curiosity questions
  */
-async function loadCuriosityQuestions(): Promise<CuriosityQuestion[]> {
-  const username = getUserContext()?.username;
-  if (!username) throw new Error('Curiosity desire input requires an authenticated user context');
+async function loadCuriosityQuestions(username: string): Promise<CuriosityQuestion[]> {
   return (await curiosityQuestionStore.listPending(username)).map(record => ({
     id: record.id,
     question: record.question,
@@ -519,10 +548,9 @@ async function loadCuriosityQuestions(): Promise<CuriosityQuestion[]> {
 }
 
 /**
- * Load recent reflections
+ * Extract recent reflections from the single episodic scan and inner buffer
  */
-async function loadReflections(count: number = 8): Promise<ReflectionSummary[]> {
-  const documents = await loadEpisodicDocuments();
+function extractReflections(documents: EpisodicDocument[], username: string, count: number = 8): ReflectionSummary[] {
   const allowedTags = new Set(['idle-thought', 'train-of-thought', 'inner-curiosity', 'daydream']);
   const episodicItems: ReflectionSummary[] = documents.flatMap(document => {
     const tags = Array.isArray(document.tags)
@@ -543,27 +571,24 @@ async function loadReflections(count: number = 8): Promise<ReflectionSummary[]> 
     }];
   });
 
-  const username = getUserContext()?.username;
-  const bufferItems: ReflectionSummary[] = username
-    ? loadBufferForUser(username, 'inner').messages.flatMap((msg, idx) => {
-        const content = typeof msg.content === 'string' ? msg.content.trim() : '';
-        if (!content) return [];
-        const tags = isRecord(msg.meta) && Array.isArray(msg.meta.tags)
-          ? msg.meta.tags.filter((t: unknown): t is string => typeof t === 'string')
-          : [];
-        if (!tags.some(tag => allowedTags.has(tag)) || tags.includes('autonomy-intention')) return [];
-        const tsIso = typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
-          ? new Date(msg.timestamp).toISOString()
-          : typeof msg.timestamp === 'string' && Number.isFinite(Date.parse(msg.timestamp))
-            ? new Date(msg.timestamp).toISOString()
-            : null;
-        if (!tsIso) return [];
-        const rawKey = isRecord(msg.meta) && typeof msg.meta.idempotencyKey === 'string' && msg.meta.idempotencyKey.trim()
-          ? msg.meta.idempotencyKey.trim()
-          : `inner-buffer:${createHash('sha256').update(`${idx}\n${tsIso}\n${content}`).digest('hex').slice(0, 20)}`;
-        return [{ id: rawKey, content, timestamp: tsIso, tags }];
-      })
-    : [];
+  const bufferItems: ReflectionSummary[] = loadBufferForUser(username, 'inner').messages.flatMap((msg, idx) => {
+    const content = typeof msg.content === 'string' ? msg.content.trim() : '';
+    if (!content) return [];
+    const tags = isRecord(msg.meta) && Array.isArray(msg.meta.tags)
+      ? msg.meta.tags.filter((t: unknown): t is string => typeof t === 'string')
+      : [];
+    if (!tags.some(tag => allowedTags.has(tag)) || tags.includes('autonomy-intention')) return [];
+    const tsIso = typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
+      ? new Date(msg.timestamp).toISOString()
+      : typeof msg.timestamp === 'string' && Number.isFinite(Date.parse(msg.timestamp))
+        ? new Date(msg.timestamp).toISOString()
+        : null;
+    if (!tsIso) return [];
+    const rawKey = isRecord(msg.meta) && typeof msg.meta.idempotencyKey === 'string' && msg.meta.idempotencyKey.trim()
+      ? msg.meta.idempotencyKey.trim()
+      : `inner-buffer:${createHash('sha256').update(`${idx}\n${tsIso}\n${content}`).digest('hex').slice(0, 20)}`;
+    return [{ id: rawKey, content, timestamp: tsIso, tags }];
+  });
 
   const seenIds = new Set<string>();
   return [...bufferItems, ...episodicItems]
@@ -577,10 +602,9 @@ async function loadReflections(count: number = 8): Promise<ReflectionSummary[]> 
 }
 
 /**
- * Load recent dreams
+ * Extract recent dreams from the single episodic scan
  */
-async function loadDreams(count: number = 3): Promise<DreamSummary[]> {
-  const documents = await loadEpisodicDocuments();
+function extractDreams(documents: EpisodicDocument[], count: number = 3): DreamSummary[] {
   return documents.flatMap(document => {
     if (document.type !== 'dream') return [];
     if (typeof document.timestamp !== 'string' || !Number.isFinite(Date.parse(document.timestamp))) {
@@ -631,22 +655,22 @@ export function selectRecentUserRequests(
     });
 }
 
-function loadRecentUserRequests(): DesireGeneratorInputs['userRequests'] {
-  const username = getUserContext()?.username;
-  if (!username) throw new Error('Conversation desire input requires an authenticated user context');
+function loadRecentUserRequests(username: string): DesireGeneratorInputs['userRequests'] {
   return selectRecentUserRequests(loadBufferForUser(username, 'conversation').messages);
 }
 
 /**
  * Load existing desires for duplicate checking
  */
-async function loadExistingDesires(): Promise<{
+async function loadExistingDesires(username: string): Promise<{
   active: DesireSummary[];
   rejected: DesireSummary[];
 }> {
-    const active = await listActiveDesires();
-    const nascent = await listNascentDesires();
-    const rejected = await listDesiresByStatus('rejected');
+    const [active, nascent, rejected] = await Promise.all([
+      listActiveDesires(username),
+      listNascentDesires(username),
+      listDesiresByStatus('rejected', username),
+    ]);
 
     const activeSummaries: DesireSummary[] = [...active, ...nascent].map(d => ({
       id: d.id,
@@ -672,38 +696,55 @@ async function loadExistingDesires(): Promise<{
 }
 
 /**
- * Gather all inputs for desire generation
+ * Gather all inputs for desire generation for an explicit target username.
  */
-export async function gatherInputs(enabledSources: DesireSource[]): Promise<DesireGeneratorInputs> {
-  console.log(`${LOG_PREFIX} Gathering inputs from enabled sources:`, enabledSources);
+export async function gatherInputs(
+  username: string,
+  enabledSources: DesireSource[],
+): Promise<DesireGeneratorInputs> {
+  const targetUsername = assertValidGeneratorUsername(username);
+  assertMatchesTriggerLock(targetUsername);
+  console.log(`${LOG_PREFIX} Gathering inputs for ${targetUsername} from enabled sources:`, enabledSources);
+
+  const needsEpisodicScan = enabledSources.includes('memory_pattern')
+    || enabledSources.includes('reflection')
+    || enabledSources.includes('dream');
+  const episodicDocuments = needsEpisodicScan ? loadEpisodicDocuments(targetUsername) : [];
 
   const [
     goalContext,
     tasks,
-    recentMemories,
     curiosityQuestions,
-    reflections,
-    dreams,
-    userRequests,
     existingDesires,
   ] = await Promise.all([
-    enabledSources.includes('persona_goal') ? loadPersonaGoalContext() : Promise.resolve({ fresh: [], standing: [] }),
+    enabledSources.includes('persona_goal')
+      ? loadPersonaGoalContext(targetUsername)
+      : Promise.resolve({ fresh: [], standing: [] }),
     enabledSources.includes('urgent_task') || enabledSources.includes('task')
-      ? loadTasks()
+      ? loadTasks(targetUsername)
       : Promise.resolve({ urgent: [], regular: [] }),
-    enabledSources.includes('memory_pattern') ? loadRecentMemories(7) : Promise.resolve([]),
-    enabledSources.includes('curiosity') ? loadCuriosityQuestions() : Promise.resolve([]),
-    enabledSources.includes('reflection') ? loadReflections(5) : Promise.resolve([]),
-    enabledSources.includes('dream') ? loadDreams(3) : Promise.resolve([]),
-    enabledSources.includes('user_request') ? Promise.resolve(loadRecentUserRequests()) : Promise.resolve([]),
-    loadExistingDesires(),
+    enabledSources.includes('curiosity')
+      ? loadCuriosityQuestions(targetUsername)
+      : Promise.resolve([]),
+    loadExistingDesires(targetUsername),
   ]);
 
-  const target = getTargetUser()
-  if (!target) throw new Error('Desire context requires an authenticated profile')
-  const operationalContext = await readDesireOperationalContext(target.username, {
+  const recentMemories = enabledSources.includes('memory_pattern')
+    ? extractRecentMemories(episodicDocuments, 7)
+    : [];
+  const reflections = enabledSources.includes('reflection')
+    ? extractReflections(episodicDocuments, targetUsername, 5)
+    : [];
+  const dreams = enabledSources.includes('dream')
+    ? extractDreams(episodicDocuments, 3)
+    : [];
+  const userRequests = enabledSources.includes('user_request')
+    ? loadRecentUserRequests(targetUsername)
+    : [];
+
+  const operationalContext = await readDesireOperationalContext(targetUsername, {
     executionIds: [...new Set(recentMemories.flatMap(memory => memory.attribution?.executionId ? [memory.attribution.executionId] : []))],
-  })
+  });
 
   // Detect patterns from loaded memories
   const memoryPatterns = enabledSources.includes('memory_pattern')
@@ -722,7 +763,7 @@ export async function gatherInputs(enabledSources: DesireSource[]): Promise<Desi
     pendingCuriosityQuestions: curiosityQuestions,
     recentReflections: reflections,
     recentDreams: dreams,
-    currentTrustLevel: loadTrustLevel(),
+    currentTrustLevel: loadTrustLevel({ username: targetUsername }),
     recentlyRejected: existingDesires.rejected,
     activeDesires: existingDesires.active,
   };
@@ -732,12 +773,13 @@ async function runDesireGenerationGraph(
   operation: 'generate' | 'reinforce' | 'cycle',
   inputs: DesireGeneratorInputs,
   existingDesires: Desire[] = [],
+  target: { username: string; userId: string },
   signal?: AbortSignal,
   taskBrief?: string,
   extraInput: Record<string, unknown> = {},
 ): Promise<Record<string, unknown>> {
-  const target = getTargetUser()
-  if (!target) throw new Error('Desire Generator graph requires an authenticated user context')
+  const username = assertValidGeneratorUsername(target.username);
+  assertMatchesTriggerLock(username);
   const loaded = await loadGraphFile(cognitiveGraphPath(GRAPH_FILE), {
     cache: graphCache,
     cacheKey: GRAPH_FILE,
@@ -748,7 +790,7 @@ async function runDesireGenerationGraph(
     graph: loaded.graph,
     signal,
     context: {
-      username: target.username,
+      username,
       userId: target.userId,
       cognitiveMode: 'agent',
       desireGeneratorInput: { operation, inputs, existingDesires, ...extraInput },
@@ -803,21 +845,6 @@ function readModelCallReport(
   }
 }
 
-export async function identifyDesires(
-  inputs: DesireGeneratorInputs,
-  signal?: AbortSignal,
-  taskBrief?: string,
-): Promise<{ candidates: DesireCandidate[]; modelCall: AgencyModelCallReport | null }> {
-  const output = await runDesireGenerationGraph('generate', inputs, [], signal, taskBrief)
-  if (!Array.isArray(output.candidates)) {
-    throw new Error('Desire Generator graph returned invalid candidates')
-  }
-  return {
-    candidates: output.candidates as DesireCandidate[],
-    modelCall: readModelCallReport(output, 'generate'),
-  }
-}
-
 // ============================================================================
 // Desire Nurturing System (Run-Based)
 // ============================================================================
@@ -863,6 +890,7 @@ async function runDesireGenerationCycle(
   existingDesires: Desire[],
   inputs: DesireGeneratorInputs,
   options: {
+    target: { username: string; userId: string }
     shouldReinforce: boolean
     hasGenerationInputs: boolean
     cycleCapacity: {
@@ -884,11 +912,19 @@ async function runDesireGenerationCycle(
   canGenerate: boolean
   projectedOpenCount: number
 }> {
-  const output = await runDesireGenerationGraph('cycle', inputs, existingDesires, options.signal, options.taskBrief, {
-    shouldReinforce: options.shouldReinforce,
-    hasGenerationInputs: options.hasGenerationInputs,
-    cycleCapacity: options.cycleCapacity,
-  })
+  const output = await runDesireGenerationGraph(
+    'cycle',
+    inputs,
+    existingDesires,
+    options.target,
+    options.signal,
+    options.taskBrief,
+    {
+      shouldReinforce: options.shouldReinforce,
+      hasGenerationInputs: options.hasGenerationInputs,
+      cycleCapacity: options.cycleCapacity,
+    },
+  )
   const reinforcements = options.shouldReinforce && existingDesires.length > 0
     ? validateReinforcementsOutput(output.reinforcements, existingDesires)
     : new Map<string, DesireReinforcementDecision>()
@@ -1246,7 +1282,22 @@ export function formatAgencyReview(report: AgencyReviewReport): string {
 /**
  * Generate desires for a single user
  */
-export async function generateDesiresForUser(username: string, signal?: AbortSignal, taskBrief?: string): Promise<number> {
+export async function generateDesiresForUser(
+  rawUsername: string,
+  signal?: AbortSignal,
+  taskBrief?: string,
+  userId?: string,
+): Promise<number> {
+  const username = assertValidGeneratorUsername(rawUsername);
+  assertMatchesTriggerLock(username);
+  assertAgencyOwner(username, 'Desire generation');
+  const activeContext = getUserContext();
+  const resolvedUserId = (typeof userId === 'string' && userId.trim())
+    ? userId.trim()
+    : (activeContext?.username === username && activeContext.userId)
+      ? activeContext.userId
+      : (getUserByUsername(username)?.id ?? username);
+
   console.log(`${LOG_PREFIX} Processing user: ${username}`);
 
   // Check if agency is enabled
@@ -1272,7 +1323,7 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
   }
 
   // Gather inputs
-  const gatheredInputs = await gatherInputs(enabledSources);
+  const gatheredInputs = await gatherInputs(username, enabledSources);
   const fresh = await filterFreshGeneratorInputs(username, gatheredInputs)
   const inputs = fresh.inputs
 
@@ -1307,6 +1358,7 @@ export async function generateDesiresForUser(username: string, signal?: AbortSig
   const shouldRunCycleGraph = shouldReinforce || (hasGenerationInputs && baselineProjectedOpenCount < maxOpenDesires)
   const cycleDecision = shouldRunCycleGraph
     ? await runDesireGenerationCycle(desiresToReinforce, inputs, {
+      target: { username, userId: resolvedUserId },
       shouldReinforce,
       hasGenerationInputs,
       cycleCapacity: {
@@ -1543,7 +1595,13 @@ export async function runCycle(options: DesireGeneratorOptions = {}): Promise<De
       console.log(`${LOG_PREFIX} Using model router (backend auto-selected)`);
     }
 
-    const user = getTargetUser({ username: options.username });
+    const requestedUsername = options.username !== undefined
+      ? assertValidGeneratorUsername(options.username)
+      : undefined;
+    const lockedUsername = assertMatchesTriggerLock(requestedUsername);
+    const effectiveUsername = lockedUsername ?? requestedUsername;
+
+    const user = getTargetUser(effectiveUsername ? { username: effectiveUsername } : {});
 
     if (!user) {
       result.success = false;
@@ -1551,6 +1609,13 @@ export async function runCycle(options: DesireGeneratorOptions = {}): Promise<De
       auditCycleOutcome(result)
       return result;
     }
+    if (lockedUsername && user.username !== lockedUsername) {
+      throw new Error('--username cannot override the Work Coordinator user');
+    }
+    if (user.role !== 'owner') {
+      throw new Error(`Desire generation requires owner role (user '${user.username}' has role '${user.role}')`);
+    }
+    assertAgencyOwner(user.username, 'Desire generation');
 
     console.log(`${LOG_PREFIX} Processing user: ${user.username}`);
 
@@ -1560,7 +1625,7 @@ export async function runCycle(options: DesireGeneratorOptions = {}): Promise<De
         { userId: user.userId, username: user.username, role: user.role },
         async () => {
           if (options.signal?.aborted) throw options.signal.reason || new DOMException('Desire generation cancelled', 'AbortError');
-          return generateDesiresForUser(user!.username, options.signal, options.taskBrief);
+          return generateDesiresForUser(user!.username, options.signal, options.taskBrief, user!.userId);
         }
       );
 
@@ -1636,27 +1701,54 @@ export async function runCycle(options: DesireGeneratorOptions = {}): Promise<De
  */
 export async function run(ctx: AgentContext, input: AgentInput): Promise<AgentResult> {
   const startTime = Date.now();
-  const args = input.args || [];
-  const opts = input.options || {};
+  try {
+    const args = input.args || [];
+    const opts = input.options || {};
 
-  const parsed = parseDesireGeneratorArgs(args);
-  const options: DesireGeneratorOptions = {
-    username: typeof opts.username === 'string' ? opts.username : parsed.username || ctx.username,
-    signal: ctx.signal,
-  };
+    const parsed = parseDesireGeneratorArgs(args);
+    const contextUsername = typeof ctx.username === 'string' && ctx.username.trim()
+      ? assertValidGeneratorUsername(ctx.username, 'context username')
+      : undefined;
+    const optionUsername = typeof opts.username === 'string' && opts.username.trim()
+      ? assertValidGeneratorUsername(opts.username)
+      : undefined;
+    if (contextUsername && optionUsername && optionUsername !== contextUsername) {
+      throw new Error('options.username cannot override agent context user');
+    }
+    if (contextUsername && parsed.username && parsed.username !== contextUsername) {
+      throw new Error('--username cannot override agent context user');
+    }
+    if (optionUsername && parsed.username && optionUsername !== parsed.username) {
+      throw new Error('Conflicting username selectors supplied to Desire Generator');
+    }
+    const resolvedUsername = contextUsername ?? optionUsername ?? parsed.username;
+    assertMatchesTriggerLock(resolvedUsername);
 
-  const result = await runCycle(options);
+    const options: DesireGeneratorOptions = {
+      username: resolvedUsername,
+      taskBrief: parsed.taskBrief,
+      signal: ctx.signal,
+    };
 
-  return {
-    success: result.success,
-    data: {
-      usersProcessed: result.usersProcessed,
-      totalGenerated: result.totalGenerated,
-      stats: result.stats,
-    },
-    errors: result.errors.length > 0 ? result.errors : undefined,
-    durationMs: Date.now() - startTime,
-  };
+    const result = await runCycle(options);
+
+    return {
+      success: result.success,
+      data: {
+        usersProcessed: result.usersProcessed,
+        totalGenerated: result.totalGenerated,
+        stats: result.stats,
+      },
+      errors: result.errors.length > 0 ? result.errors : undefined,
+      durationMs: Date.now() - startTime,
+    };
+  } catch (error) {
+    return {
+      success: false,
+      errors: [(error as Error).message],
+      durationMs: Date.now() - startTime,
+    };
+  }
 }
 
 function readTaskBriefFromEnv(environment: NodeJS.ProcessEnv): string | undefined {
@@ -1682,9 +1774,28 @@ export function parseDesireGeneratorArgs(
   environment: NodeJS.ProcessEnv = process.env,
 ): DesireGeneratorOptions {
   const taskBrief = readTaskBriefFromEnv(environment);
-  if (args.length === 0) return taskBrief ? { taskBrief } : {};
-  if (args.length !== 2 || args[0] !== '--username' || !args[1]?.trim()) {
-    throw new Error('Desire Generator accepts only --username <profile>');
+  let parsedUsername: string | undefined;
+
+  for (let index = 0; index < args.length; index += 2) {
+    const flag = args[index];
+    if (flag !== '--username') {
+      throw new Error('Desire Generator accepts only --username <profile>');
+    }
+    const value = args[index + 1]?.trim();
+    if (!value || value.startsWith('--')) {
+      throw new Error('Desire Generator accepts only --username <profile>');
+    }
+    if (parsedUsername) {
+      throw new Error('Desire Generator received duplicate --username');
+    }
+    parsedUsername = assertValidGeneratorUsername(value);
   }
-  return { username: args[1].trim(), ...(taskBrief ? { taskBrief } : {}) };
+
+  const lockedUsername = assertMatchesTriggerLock(parsedUsername, environment);
+  const username = parsedUsername ?? lockedUsername;
+
+  return {
+    ...(username ? { username } : {}),
+    ...(taskBrief ? { taskBrief } : {}),
+  };
 }

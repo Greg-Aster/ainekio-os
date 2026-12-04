@@ -1,12 +1,15 @@
 import { createHash } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 
 import { audit } from '../../audit.js';
 import { loadCuriosityConfig, type CuriosityConfig } from '../../config.js';
+import {
+  curiosityQuestionStore,
+  evaluateQuestionAdmission,
+  type CuriosityQuestionRecord,
+} from '../../curiosity-questions.js';
 import type { CuriosityMemorySample } from '../../curiosity-memory-sampling.js';
-import { getProfilePaths } from '../../path-builder.js';
-import { safeReadJSON, safeWriteJSON } from '../../safe-file.js';
+import { loadTrustLevel } from '../../skills.js';
+import { storageClient } from '../../storage-client.js';
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js';
 
 const RECEIPT_SCHEMA_VERSION = 1;
@@ -76,10 +79,13 @@ export type InnerCuriosityReceipt = PreparedInnerCuriosityReceipt | CompletedInn
 export interface InnerCuriosityStateDependencies {
   loadConfig: (username: string) => CuriosityConfig;
   loadReceipt: (username: string, idempotencyKey: string) => InnerCuriosityReceipt | null;
+  getQuestion?: (username: string, id: string) => Promise<CuriosityQuestionRecord | null>;
+  countPendingQuestions?: (username: string) => Promise<number>;
+  loadTrust?: () => string;
 }
 
 export interface InnerCuriosityPrepareDependencies {
-  saveReceipt: (receipt: InnerCuriosityReceipt) => void;
+  saveReceipt: (receipt: InnerCuriosityReceipt) => void | Promise<void>;
   now: () => Date;
 }
 
@@ -138,9 +144,9 @@ function executionIdentity(context: NodeExecutionContext): InnerCuriosityExecuti
   };
 }
 
-function receiptFile(username: string, idempotencyKey: string): string {
+function receiptRelativePath(idempotencyKey: string): string {
   const digest = createHash('sha256').update(idempotencyKey).digest('hex');
-  return path.join(getProfilePaths(username).state, 'inner-curiosity', `${digest}.json`);
+  return `${digest}.json`;
 }
 
 function requireStringArray(value: unknown, field: string): string[] {
@@ -246,43 +252,90 @@ function parseReceipt(value: unknown): InnerCuriosityReceipt {
 }
 
 function loadReceipt(username: string, idempotencyKey: string): InnerCuriosityReceipt | null {
-  const file = receiptFile(username, idempotencyKey);
-  if (!fs.existsSync(file)) return null;
-  const receipt = parseReceipt(safeReadJSON<unknown>(file));
+  const read = storageClient.readSync({
+    username,
+    category: 'state',
+    subcategory: 'inner-curiosity',
+    relativePath: receiptRelativePath(idempotencyKey),
+    encoding: 'utf8',
+  });
+  if (!read.success) {
+    if (read.error?.startsWith('File not found:')) return null;
+    throw new Error(read.error || 'Cannot read Inner Curiosity receipt');
+  }
+  const raw = typeof read.data === 'string' ? read.data : read.data?.toString('utf8') ?? '';
+  const receipt = parseReceipt(JSON.parse(raw));
   if (receipt.username !== username || receipt.idempotencyKey !== idempotencyKey) {
     throw new Error('Inner Curiosity receipt identity does not match the requested execution');
   }
   return receipt;
 }
 
-function pruneReceipts(username: string): void {
-  const directory = path.join(getProfilePaths(username).state, 'inner-curiosity');
-  if (!fs.existsSync(directory)) return;
-  const receipts = fs.readdirSync(directory)
-    .filter(name => name.endsWith('.json'))
-    .map(name => ({ name, mtime: fs.statSync(path.join(directory, name)).mtimeMs }))
-    .sort((left, right) => right.mtime - left.mtime);
-  let excess = receipts.length - MAX_RECEIPTS;
-  for (const receipt of receipts.slice().reverse()) {
+async function pruneReceipts(username: string): Promise<void> {
+  const listed = await storageClient.list({
+    username,
+    category: 'state',
+    subcategory: 'inner-curiosity',
+  });
+  if (!listed.success) return;
+  const filenames = (listed.files ?? []).filter(name => name.endsWith('.json'));
+  if (filenames.length <= MAX_RECEIPTS) return;
+
+  const entries: Array<{ name: string; sortMs: number; completed: boolean }> = [];
+  for (const name of filenames) {
+    const read = storageClient.readSync({
+      username,
+      category: 'state',
+      subcategory: 'inner-curiosity',
+      relativePath: name,
+      encoding: 'utf8',
+    });
+    if (!read.success) continue;
+    try {
+      const raw = typeof read.data === 'string' ? read.data : read.data?.toString('utf8') ?? '';
+      const parsed = parseReceipt(JSON.parse(raw));
+      const timestamp = parsed.status === 'completed' ? parsed.completedAt : parsed.preparedAt;
+      const sortMs = Date.parse(timestamp);
+      entries.push({
+        name,
+        sortMs: Number.isFinite(sortMs) ? sortMs : (read.mtimeMs ?? 0),
+        completed: parsed.status === 'completed',
+      });
+    } catch {
+      continue;
+    }
+  }
+  entries.sort((left, right) => left.sortMs - right.sortMs);
+  let excess = entries.length - MAX_RECEIPTS;
+  for (const entry of entries) {
     if (excess <= 0) break;
-    const file = path.join(directory, receipt.name);
-    const parsed = parseReceipt(safeReadJSON<unknown>(file));
-    if (parsed.status !== 'completed') continue;
-    fs.unlinkSync(file);
-    excess -= 1;
-    const backupDirectory = path.join(directory, '.backups');
-    if (!fs.existsSync(backupDirectory)) continue;
-    for (const backup of fs.readdirSync(backupDirectory)) {
-      if (backup.startsWith(`${receipt.name}.`) && backup.endsWith('.bak')) {
-        fs.unlinkSync(path.join(backupDirectory, backup));
-      }
+    if (!entry.completed) continue;
+    const deleted = await storageClient.delete({
+      username,
+      category: 'state',
+      subcategory: 'inner-curiosity',
+      relativePath: entry.name,
+    });
+    if (deleted.success) {
+      excess -= 1;
     }
   }
 }
 
-function saveReceipt(receipt: InnerCuriosityReceipt): void {
-  safeWriteJSON(receiptFile(receipt.username, receipt.idempotencyKey), receipt);
-  if (receipt.status === 'completed') pruneReceipts(receipt.username);
+async function saveReceipt(receipt: InnerCuriosityReceipt): Promise<void> {
+  const write = storageClient.writeSync({
+    username: receipt.username,
+    category: 'state',
+    subcategory: 'inner-curiosity',
+    relativePath: receiptRelativePath(receipt.idempotencyKey),
+    data: `${JSON.stringify(receipt, null, 2)}\n`,
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  if (!write.success) {
+    throw new Error(write.error || 'Failed to persist Inner Curiosity receipt');
+  }
+  if (receipt.status === 'completed') await pruneReceipts(receipt.username);
 }
 
 function auditGenerated(receipt: CompletedInnerCuriosityReceipt, deduplicated: boolean): void {
@@ -349,10 +402,82 @@ export async function executeInnerCuriosityState(
   throwIfAborted(context);
   const mode = resolveCuriosityMode(context);
   if (mode === 'outward') {
-    usernameFromContext(context);
+    const username = usernameFromContext(context);
+    const stableQuestionId = typeof context.curiosityQuestionId === 'string' && context.curiosityQuestionId.trim()
+      ? context.curiosityQuestionId.trim()
+      : undefined;
+    const getQuestion = dependencies.getQuestion ?? ((u, id) => curiosityQuestionStore.get(u, id));
+    const countPending = dependencies.countPendingQuestions ?? (u => curiosityQuestionStore.countPending(u));
+    const readTrust = dependencies.loadTrust ?? (() => loadTrustLevel({ strict: true, username }));
+
+    const existingQuestion = stableQuestionId
+      ? await getQuestion(username, stableQuestionId)
+      : null;
+    const openQuestions = await countPending(username);
+    if (existingQuestion && existingQuestion.status !== 'pending') {
+      return {
+        mode,
+        status: 'completed',
+        outcome: {
+          status: 'generated',
+          questionId: existingQuestion.id,
+          memoriesConsidered: existingQuestion.seedMemories.length,
+          openQuestionsBefore: openQuestions,
+        },
+        shouldSample: false,
+        shouldGenerate: false,
+        shouldGenerateOutward: false,
+        shouldResearch: false,
+        deduplicated: true,
+      };
+    }
+
+    const config = dependencies.loadConfig(username);
+    if (config.maxOpenQuestions === 0) {
+      return {
+        mode,
+        status: 'skipped',
+        reason: 'disabled',
+        outcome: { status: 'skipped', reason: 'disabled', openQuestionsBefore: openQuestions },
+        shouldSample: false,
+        shouldGenerate: false,
+        shouldGenerateOutward: false,
+        shouldResearch: false,
+        deduplicated: false,
+      };
+    }
+
+    const trust = readTrust();
+    const skipReason = evaluateQuestionAdmission({
+      maxOpenQuestions: config.maxOpenQuestions,
+      openQuestions: existingQuestion?.status === 'pending'
+        ? Math.max(0, openQuestions - 1)
+        : openQuestions,
+      currentTrust: trust,
+      requiredTrust: config.minTrustLevel,
+    });
+    if (skipReason) {
+      return {
+        mode,
+        status: 'skipped',
+        reason: skipReason,
+        outcome: { status: 'skipped', reason: skipReason, openQuestionsBefore: openQuestions },
+        shouldSample: false,
+        shouldGenerate: false,
+        shouldGenerateOutward: false,
+        shouldResearch: false,
+        deduplicated: false,
+      };
+    }
+
     return {
       mode,
       status: 'outward',
+      outcome: {
+        openQuestionsBefore: openQuestions,
+        existingSeedCount: existingQuestion?.seedMemories.length ?? 0,
+        trust,
+      },
       shouldSample: true,
       shouldGenerate: false,
       shouldGenerateOutward: true,
@@ -538,7 +663,7 @@ export async function executeInnerCuriosityPrepare(
     sampling: parseSamplingDiagnostics(inputs.sampling),
     preparedAt: dependencies.now().toISOString(),
   };
-  dependencies.saveReceipt(prepared);
+  await dependencies.saveReceipt(prepared);
   throwIfAborted(context);
   return {
     prepared,
@@ -552,18 +677,6 @@ function requiredPreparedReceipt(value: unknown): PreparedInnerCuriosityReceipt 
   const parsed = parseReceipt(value);
   if (parsed.status !== 'prepared') throw new Error('Inner Curiosity requires a prepared receipt');
   return parsed;
-}
-
-export async function executeInnerCuriosityEntry(
-  inputs: Record<string, unknown>,
-  context: NodeExecutionContext,
-): Promise<Record<string, unknown>> {
-  throwIfAborted(context);
-  const prepared = requiredPreparedReceipt(inputs.prepared);
-  return {
-    prepared,
-    entry: buildInnerCuriosityEntry(prepared),
-  };
 }
 
 export async function executeInnerCuriosityNoMemories(
@@ -640,7 +753,7 @@ export async function executeInnerCuriosityComplete(
     completedAt: dependencies.now().toISOString(),
     followOn,
   };
-  dependencies.saveReceipt(completed);
+  await dependencies.saveReceipt(completed);
   const deduplicated = inputs.deduplicated === true;
   dependencies.auditGenerated(completed, deduplicated);
   const outcome: InnerCuriosityOutcome = {
@@ -700,40 +813,6 @@ export const InnerCuriosityPrepareNode: NodeDefinition = defineNode({
   properties: {},
   description: 'Durably checkpoints the exact generated question and answer (or reuses a prepared retry) and builds its private inner-dialogue entry.',
   execute: executeInnerCuriosityPrepare,
-});
-
-export const InnerCuriosityEntryNode: NodeDefinition = defineNode({
-  id: 'inner_curiosity_entry',
-  name: 'Build Inner Curiosity Entry',
-  category: 'curiosity',
-  inputs: [{ name: 'prepared', type: 'object' }],
-  outputs: [
-    { name: 'entry', type: 'message' },
-    { name: 'prepared', type: 'object' },
-  ],
-  properties: {},
-  description: 'Builds the typed private inner-dialogue entry from one durable prepared result.',
-  execute: executeInnerCuriosityEntry,
-});
-
-export const InnerCuriosityNoMemoriesNode: NodeDefinition = defineNode({
-  id: 'inner_curiosity_no_memories',
-  name: 'Skip Inner Curiosity Without Memories',
-  category: 'curiosity',
-  inputs: [
-    { name: 'execution', type: 'object' },
-    { name: 'memoryCount', type: 'number' },
-  ],
-  outputs: [
-    { name: 'status', type: 'string' },
-    { name: 'username', type: 'string' },
-    { name: 'executionId', type: 'string' },
-    { name: 'reason', type: 'string' },
-    { name: 'outcome', type: 'object' },
-  ],
-  properties: {},
-  description: 'Returns the explicit no-memories outcome selected by the graph sampling branch.',
-  execute: executeInnerCuriosityNoMemories,
 });
 
 export const InnerCuriosityCompleteNode: NodeDefinition = defineNode({

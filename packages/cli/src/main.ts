@@ -183,7 +183,6 @@ function init(): void {
     // etc/ config templates (system-level)
     { template: systemPaths.etc + '/sleep.json.template', target: systemPaths.etc + '/sleep.json' },
     { template: systemPaths.etc + '/voice.json.template', target: systemPaths.etc + '/voice.json' },
-    { template: systemPaths.etc + '/autonomy.json.template', target: systemPaths.etc + '/autonomy.json' },
     { template: systemPaths.etc + '/logging.json.template', target: systemPaths.etc + '/logging.json' },
   ];
 

@@ -96,10 +96,12 @@ function enqueueStage(
 
 function catalogStageEnabled(): SleepStageEnabled {
   const agents = getTriggerConfigService().load(false).config.agents
-  const psychoanalyzer = agents.psychoanalyzer
+  const psychoanalyzer = Object.hasOwn(agents, 'psychoanalyzer') ? agents.psychoanalyzer : undefined
   if (!psychoanalyzer) throw new Error('Sleep Workflow Psychoanalyzer stage has no Agent Catalog entry')
   return stage => {
-    if (stage.agentId === 'environment-training-curator') return agents[stage.agentId].enabled
+    if (stage.agentId === 'environment-training-curator') {
+      return Object.hasOwn(agents, stage.agentId) ? Boolean(agents[stage.agentId]?.enabled) : false
+    }
     if (stage.agentId !== 'psychoanalyzer') return true
     return psychoanalyzer.enabled
   }
@@ -176,8 +178,9 @@ export function advanceSleepWorkflow(
 ): QueuedTask | null {
   const marker = markerFor(task)
   if (!marker) return null
-  const session = readSleepRuntimeState().currentSession
-  if (!session || session.id !== marker.sessionId || session.state !== 'running') return null
+  const runtime = readSleepRuntimeState()
+  const session = runtime.currentSession
+  if (runtime.phase !== 'sleeping' || !session || session.id !== marker.sessionId || session.state !== 'running') return null
   const stageEnabled = isStageEnabled ?? catalogStageEnabled()
   const result = manager.getTask(task.id)?.result
   updateSleepStage(marker.sessionId, marker.stageId, {

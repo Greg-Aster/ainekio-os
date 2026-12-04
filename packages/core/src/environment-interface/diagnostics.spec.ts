@@ -226,3 +226,50 @@ test('partial sensing updates do not erase measured transport rates', () => {
   assert.equal(idle.transport.inboundBytesPerSecond, 0);
   assert.equal(idle.transport.outboundBytesPerSecond, 0);
 });
+
+test('caps diagnostic sessions and media at 32 with LRU eviction and evicts replaced sessions', () => {
+  const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  const dataUrl = `data:image/jpeg;base64,${image.toString('base64')}`;
+  for (let i = 0; i < 40; i += 1) {
+    const sessionId = `session-${i}`;
+    recordEnvironmentBridgeTelemetry({
+      sessionId,
+      timestamp: new Date(Date.parse('2026-10-30T00:00:00Z') + i * 1000).toISOString(),
+      inboundBytes: 100,
+    });
+    recordEnvironmentBridgeDiagnosticObservation({
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      sessionId,
+      timestamp: new Date(Date.parse('2026-10-30T00:00:00Z') + i * 1000).toISOString(),
+      capabilities: { actions: [] },
+      visual: { id: `frame-${i}`, timestamp: new Date(Date.parse('2026-10-30T00:00:00Z') + i * 1000).toISOString(), mimeType: 'image/jpeg', dataUrl },
+    });
+  }
+  const snapshot = getEnvironmentBridgeDiagnosticsSnapshot();
+  assert.equal(snapshot.sessions.length, 32);
+  assert.equal(getEnvironmentBridgeDiagnosticMedia('session-0', 'image'), undefined);
+  assert.equal(getEnvironmentBridgeDiagnosticMedia('session-7', 'image'), undefined);
+  assert.ok(getEnvironmentBridgeDiagnosticMedia('session-8', 'image'));
+  assert.ok(getEnvironmentBridgeDiagnosticMedia('session-39', 'image'));
+
+  // Endpoint session replacement evicts the replaced session and its media
+  recordEnvironmentBodyConnections([{
+    endpoint: 'ws://127.0.0.1:8790/environment',
+    sessionId: 'session-39',
+    adapterConnected: true,
+    connected: true,
+    active: true,
+    ready: true,
+  }]);
+  recordEnvironmentBodyConnections([{
+    endpoint: 'ws://127.0.0.1:8790/environment',
+    sessionId: 'session-40',
+    adapterConnected: true,
+    connected: true,
+    active: true,
+    ready: true,
+  }]);
+  assert.equal(getEnvironmentBridgeDiagnosticMedia('session-39', 'image'), undefined);
+  assert.equal(getEnvironmentBridgeDiagnosticsSnapshot().sessions.some(s => s.sessionId === 'session-39'), false);
+});

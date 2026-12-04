@@ -1,10 +1,10 @@
-import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { access, readFile, readdir, stat, writeFile } from 'node:fs/promises'
-import { resolve, sep } from 'node:path'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
-import { REPOSITORY_ROOT } from './corpus.js'
+import { REPOSITORY_ROOT, assertContainedPath, runChildProcess, withProcessAbortSignal } from './corpus.js'
 
 const OUTPUT_ROOT = resolve(REPOSITORY_ROOT, 'out/environment-action-selector/training')
 const PYTHON_PATH = resolve(REPOSITORY_ROOT, 'venv/bin/python')
@@ -45,34 +45,76 @@ async function fileDigest(path: string): Promise<string> {
   return hash.digest('hex')
 }
 
-async function runExporter(adapterPath: string, outputPath: string, loraOnly = false): Promise<void> {
-  const child = spawn(PYTHON_PATH, [
-    EXPORTER_PATH,
-    '--adapter', adapterPath,
-    '--output', outputPath,
-    ...(loraOnly ? ['--lora-only'] : []),
-  ], {
-    cwd: REPOSITORY_ROOT,
-    env: process.env,
-    stdio: 'inherit',
-  })
-  const exitCode = await new Promise<number>((resolveExit, reject) => {
-    child.once('error', reject)
-    child.once('exit', code => resolveExit(code ?? 1))
-  })
-  if (exitCode !== 0) throw new Error(`Merged GGUF exporter exited with code ${exitCode}`)
+function positiveInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
 }
 
-export async function main(arguments_: string[] = process.argv.slice(2)): Promise<void> {
-  const { root, loraOnly, stage } = parseOptions(arguments_)
-  if (!root.startsWith(`${OUTPUT_ROOT}${sep}`)) {
-    throw new Error(`Export root must remain under ${OUTPUT_ROOT}`)
+async function resolveModelfileContextLength(
+  trainingConfig: Record<string, unknown>,
+  adapterPath: string,
+  outputPath: string,
+): Promise<number> {
+  const fromConfig = positiveInteger(trainingConfig.max_seq_length)
+  if (fromConfig !== undefined) return fromConfig
+  try {
+    const result = JSON.parse(await readFile(resolve(adapterPath, 'training-result.json'), 'utf8')) as Record<string, unknown>
+    const fromReceipt = positiveInteger(result.maxSequenceTokens) ?? positiveInteger(result.maxSeqLength)
+    if (fromReceipt !== undefined) return fromReceipt
+  } catch {
+    // training-result.json may not exist for older checkpoints
   }
-  const finalPath = resolve(root, stage)
-  const adapterPath = resolve(finalPath, 'adapter')
-  const outputPath = resolve(finalPath, 'merged-gguf')
-  const trainingConfig = JSON.parse(await readFile(resolve(finalPath, 'training-config.json'), 'utf8'))
-  const provenance = JSON.parse(await readFile(resolve(finalPath, 'run-provenance.json'), 'utf8')) as FinalProvenance
+  try {
+    const mergedConfig = JSON.parse(await readFile(resolve(outputPath, 'config.json'), 'utf8')) as Record<string, unknown>
+    const fromModel = positiveInteger(mergedConfig.max_position_embeddings)
+    if (fromModel !== undefined) return Math.min(fromModel, 8192)
+  } catch {
+    // Fall back to the exporter's default context length below
+  }
+  return 4096
+}
+
+function resolveModelfileNumPredict(
+  trainingConfig: Record<string, unknown>,
+  specialist?: 'intent' | 'task' | 'triage',
+): number {
+  const fromConfig = positiveInteger(trainingConfig.generation_max_new_tokens)
+  if (fromConfig !== undefined) return fromConfig
+  if (specialist === 'task') return 768
+  if (specialist === 'triage') return 128
+  return 384
+}
+
+async function runExporter(
+  adapterPath: string,
+  outputPath: string,
+  loraOnly = false,
+  signal?: AbortSignal,
+): Promise<void> {
+  await runChildProcess({
+    command: PYTHON_PATH,
+    args: [
+      EXPORTER_PATH,
+      '--adapter', adapterPath,
+      '--output', outputPath,
+      ...(loraOnly ? ['--lora-only'] : []),
+    ],
+    cwd: REPOSITORY_ROOT,
+    env: process.env,
+    label: 'Merged GGUF exporter',
+    signal,
+  })
+}
+
+export async function main(arguments_: string[] = process.argv.slice(2), externalSignal?: AbortSignal): Promise<void> {
+  const { root, loraOnly, stage } = parseOptions(arguments_)
+  const safeRoot = await assertContainedPath(root, OUTPUT_ROOT, 'Export root')
+  const finalPath = await assertContainedPath(resolve(safeRoot, stage), safeRoot, 'Export stage directory')
+  const adapterPath = await assertContainedPath(resolve(finalPath, 'adapter'), finalPath, 'Export adapter directory')
+  const outputPath = await assertContainedPath(resolve(finalPath, 'merged-gguf'), finalPath, 'Export output directory')
+  const trainingConfigPath = await assertContainedPath(resolve(finalPath, 'training-config.json'), finalPath, 'Training config')
+  const provenancePath = await assertContainedPath(resolve(finalPath, 'run-provenance.json'), finalPath, 'Run provenance')
+  const trainingConfig = JSON.parse(await readFile(trainingConfigPath, 'utf8')) as Record<string, unknown>
+  const provenance = JSON.parse(await readFile(provenancePath, 'utf8')) as FinalProvenance
   if (
     provenance.owner !== 'environment-action-selector'
     || (stage === 'reviewed' ? provenance.mode !== 'reviewed-training' : !['final-development-training', 'reused-development-settings-training'].includes(provenance.mode ?? ''))
@@ -87,7 +129,9 @@ export async function main(arguments_: string[] = process.argv.slice(2)): Promis
     access(PYTHON_PATH),
     access(EXPORTER_PATH),
   ])
-  await runExporter(adapterPath, outputPath, loraOnly)
+  await withProcessAbortSignal(externalSignal, async signal => {
+    await runExporter(adapterPath, outputPath, loraOnly, signal)
+  })
 
   if (loraOnly) {
     const loraDirectory = resolve(outputPath, 'adapter-gguf')
@@ -118,6 +162,8 @@ export async function main(arguments_: string[] = process.argv.slice(2)): Promis
   const artifact = deployable[0]!
   const artifactPath = resolve(outputPath, artifact)
   const artifactStat = await stat(artifactPath)
+  const numCtx = await resolveModelfileContextLength(trainingConfig, adapterPath, outputPath)
+  const numPredict = resolveModelfileNumPredict(trainingConfig, provenance.specialist)
   await Promise.all([
     writeFile(resolve(outputPath, 'export-provenance.json'), `${JSON.stringify({
       version: 1,
@@ -146,8 +192,8 @@ export async function main(arguments_: string[] = process.argv.slice(2)): Promis
       'TEMPLATE {{ .Prompt }}',
       'RENDERER qwen3.5',
       'PARSER qwen3.5',
-      `PARAMETER num_ctx ${trainingConfig.max_seq_length}`,
-      `PARAMETER num_predict ${trainingConfig.generation_max_new_tokens}`,
+      `PARAMETER num_ctx ${numCtx}`,
+      `PARAMETER num_predict ${numPredict}`,
       'PARAMETER temperature 0',
       '',
     ].join('\n')),
@@ -155,7 +201,7 @@ export async function main(arguments_: string[] = process.argv.slice(2)): Promis
   console.log(`Merged action-selector GGUF: ${artifactPath}`)
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   main().catch(error => {
     console.error(error instanceof Error ? error.message : error)
     process.exitCode = 1

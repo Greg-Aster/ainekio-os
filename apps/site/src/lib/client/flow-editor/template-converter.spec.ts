@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   enrichGraphWithSchemas,
+  loadSchemas,
+  materializeSchemaProperties,
   serializeGraphForPersistence,
 } from './template-converter.js'
 
@@ -121,4 +123,91 @@ test('group frames retain height and child containment while regular node height
   assert.equal(serialized.nodes[1].parentId, 'frame-1')
   assert.equal(serialized.nodes[1].extent, 'parent')
   assert.equal(serialized.nodes[1].expandParent, true)
+  assert.equal(serialized.nodes[1].zIndex, 1)
+})
+
+test('cognitiveMode, version, and custom edge types survive enrich and serialize round-trip', () => {
+  const stored = storedGraph() as any
+  stored.version = '2.3'
+  stored.cognitiveMode = 'environment'
+  stored.edges = [
+    {
+      id: 'e-custom',
+      source: 'node-1',
+      target: 'node-1',
+      sourceHandle: 'out',
+      targetHandle: 'in',
+      type: 'smoothstep',
+      data: { kind: 'data' },
+    },
+    {
+      id: 'e-default',
+      source: 'node-1',
+      target: 'node-1',
+      sourceHandle: 'out2',
+      targetHandle: 'in2',
+      data: { kind: 'control' },
+    },
+  ]
+
+  const enriched = enrichGraphWithSchemas(stored)
+  assert.equal(enriched.version, '2.3')
+  assert.equal(enriched.cognitiveMode, 'environment')
+  assert.equal(enriched.edges[0].type, 'smoothstep')
+  assert.equal(enriched.edges[1].type, 'default')
+
+  const serialized = serializeGraphForPersistence(enriched)
+  assert.equal(serialized.version, '2.3')
+  assert.equal(serialized.cognitiveMode, 'environment')
+  assert.equal(serialized.edges[0].type, 'smoothstep')
+  assert.equal(serialized.edges[1].type, 'default')
+})
+
+test('property materialization and cloning use Object.hasOwn and drop prototype-polluting keys', () => {
+  const taintedOverrides = JSON.parse(
+    '{"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":"nope","nested":{"__proto__":{"deep":true},"ok":42}}',
+  )
+  const schema = {
+    properties: JSON.parse('{"__proto__":{"fromDefaults":true},"base":"v"}'),
+    propertySchemas: {
+      toString: { type: 'string' as const, default: 'schema-default' },
+      prototype: { type: 'string' as const, default: 'ignored' },
+    },
+  }
+
+  const materialized = materializeSchemaProperties(schema, taintedOverrides)
+  assert.equal(materialized.base, 'v')
+  assert.equal(materialized.toString, 'schema-default', 'inherited Object.prototype.toString must not suppress schema default')
+  assert.deepEqual(materialized.nested, { ok: 42 })
+  assert.equal(Object.hasOwn(materialized, '__proto__'), false)
+  assert.equal(Object.hasOwn(materialized, 'constructor'), false)
+  assert.equal(Object.hasOwn(materialized, 'prototype'), false)
+  assert.equal(({} as Record<string, unknown>).polluted, undefined)
+  assert.equal(({} as Record<string, unknown>).deep, undefined)
+
+  const stored = storedGraph() as any
+  stored.nodes[0].data.properties = taintedOverrides
+  const roundTripped = serializeGraphForPersistence(enrichGraphWithSchemas(stored))
+  const props = (roundTripped.nodes[0].data as any).properties
+  assert.equal(Object.hasOwn(props, '__proto__'), false)
+  assert.equal(Object.hasOwn(props, 'constructor'), false)
+  assert.equal(Object.hasOwn(props, 'prototype'), false)
+  assert.deepEqual(props.nested, { ok: 42 })
+})
+
+test('loadSchemas handles non-JSON 502 responses cleanly via readJsonSafe', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response('<html>502 Bad Gateway</html>', {
+    status: 502,
+    statusText: 'Bad Gateway',
+    headers: { 'Content-Type': 'text/html' },
+  })) as typeof fetch
+  try {
+    await assert.rejects(
+      () => loadSchemas(),
+      /Failed to load node schemas: 502 Bad Gateway/,
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

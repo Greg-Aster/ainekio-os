@@ -14,6 +14,16 @@ fi
 
 hostname="$1"
 local_port="${2:-18790}"
+
+if [[ "$hostname" == -* || "$hostname" == *".."* || ! "$hostname" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]]; then
+  echo "Invalid Cloudflare hostname: $hostname" >&2
+  exit 2
+fi
+if [[ ! "$local_port" =~ ^[1-9][0-9]*$ ]] || (( local_port < 1 || local_port > 65535 )); then
+  echo "LOCAL_PORT must be an integer between 1 and 65535" >&2
+  exit 2
+fi
+
 echo "Environment Bridge adapter URL: ws://127.0.0.1:${local_port}/environment"
 if [[ -n "${TUNNEL_SERVICE_TOKEN_ID:-}" && -n "${TUNNEL_SERVICE_TOKEN_SECRET:-}" ]]; then
   echo "Cloudflare Access uses the configured service token."

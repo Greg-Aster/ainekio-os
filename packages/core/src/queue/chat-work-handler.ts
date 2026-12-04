@@ -1,5 +1,6 @@
 import type { UnifiedRequest, UnifiedResponse, UnifiedUser } from '../api/types.js';
 import { withUserContext } from '../context.js';
+import { getUserByUsername } from '../users.js';
 import type { WorkHandlerContext } from './execution-engine.js';
 import type { QueuedTask } from './types.js';
 
@@ -9,17 +10,16 @@ function sse(type: string, data: Record<string, any>): string {
   return `data: ${JSON.stringify({ type, data })}\n\n`;
 }
 
-function streamError(chunk: string): string | undefined {
-  for (const line of chunk.split('\n')) {
-    if (!line.startsWith('data:')) continue;
-    try {
-      const event = JSON.parse(line.slice(5).trim());
-      if (event?.type === 'error') {
-        return String(event?.data?.message || event?.error || 'Chat work failed');
-      }
-    } catch {
-      // A later chunk may finish a split event.
+function extractSseLineError(line: string): string | undefined {
+  const trimmed = line.replace(/\r$/, '');
+  if (!trimmed.startsWith('data:')) return undefined;
+  try {
+    const event = JSON.parse(trimmed.slice(5).trim());
+    if (event?.type === 'error') {
+      return String(event?.data?.message || event?.error || 'Chat work failed');
     }
+  } catch {
+    // Ignore non-JSON data payloads.
   }
   return undefined;
 }
@@ -29,12 +29,19 @@ function requestFor(
   body: Record<string, any>,
   signal: AbortSignal,
 ): UnifiedRequest {
-  const storedUser = task.metadata?.requestUser as UnifiedUser | undefined;
-  const user: UnifiedUser = storedUser || {
-    userId: task.username,
-    id: task.username,
-    username: task.username,
-    role: 'standard',
+  const liveUser = getUserByUsername(task.username);
+  if (!liveUser) {
+    throw new Error(`Chat work user does not exist: ${task.username}`);
+  }
+  const storedUser = task.metadata?.requestUser as Partial<UnifiedUser> | undefined;
+  if (storedUser?.username && storedUser.username !== liveUser.username) {
+    throw new Error(`Chat work requestUser mismatch: ${storedUser.username} !== ${liveUser.username}`);
+  }
+  const user: UnifiedUser = {
+    userId: liveUser.id,
+    id: liveUser.id,
+    username: liveUser.username,
+    role: liveUser.role,
     isAuthenticated: true,
   };
   return {
@@ -54,10 +61,21 @@ async function drainResponse(
 ): Promise<Record<string, any>> {
   let emittedError: string | undefined;
   if (response.stream) {
+    let lineBuffer = '';
     for await (const chunk of response.stream) {
       if (context.signal.aborted) throw new DOMException('Chat work cancelled', 'AbortError');
-      emittedError ||= streamError(chunk);
+      lineBuffer += chunk;
+      let newlineIndex = lineBuffer.indexOf('\n');
+      while (newlineIndex !== -1) {
+        const line = lineBuffer.slice(0, newlineIndex);
+        lineBuffer = lineBuffer.slice(newlineIndex + 1);
+        emittedError ||= extractSseLineError(line);
+        newlineIndex = lineBuffer.indexOf('\n');
+      }
       context.emit(chunk);
+    }
+    if (lineBuffer.length > 0) {
+      emittedError ||= extractSseLineError(lineBuffer);
     }
   } else if (response.status >= 400 || response.error || response.data?.error) {
     throw new Error(response.error || String(response.data?.error || `Chat work failed (${response.status})`));
@@ -73,18 +91,6 @@ export async function executeChatWork(
   task: QueuedTask,
   context: WorkHandlerContext,
 ): Promise<Record<string, any>> {
-  const sessionId = String(
-    kind === 'response-pipeline'
-      ? task.input.responsePipeline?.sessionId || ''
-      : task.input.personaChat?.sessionId || '',
-  );
-  const abort = async () => {
-    if (!sessionId) return;
-    const { requestCancellation } = await import('../graph-streaming.js');
-    requestCancellation(sessionId, 'Coordinator work cancelled');
-  };
-  context.signal.addEventListener('abort', () => { void abort(); }, { once: true });
-
   const request = requestFor(
     task,
     kind === 'response-pipeline'
@@ -93,7 +99,7 @@ export async function executeChatWork(
     context.signal,
   );
 
-  return withUserContext(
+  return await withUserContext(
     {
       userId: request.user.userId,
       username: request.user.username,

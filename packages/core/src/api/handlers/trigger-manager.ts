@@ -1,9 +1,12 @@
 import { audit } from '../../audit.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { isProfileLockedError } from '../../profile-sync.js';
 import {
   ensureQueueSystemStarted,
   getTriggerConfigService,
   type TriggerConfigPatch,
 } from '../../queue/index.js';
+import { storageClient } from '../../storage-client.js';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 
 function success(data: Record<string, unknown>, status = 200): UnifiedResponse {
@@ -14,29 +17,65 @@ function failure(error: string, status = 500): UnifiedResponse {
   return { status, data: { success: false, error } };
 }
 
-function requireOwner(req: UnifiedRequest): UnifiedResponse | null {
-  if (!req.user.isAuthenticated) return failure('Authentication required', 401);
+function getProfileLockReason(username: string): string | null {
+  const status = storageClient.status(username);
+  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
+    return status.error;
+  }
+  const resolved = storageClient.resolveProfileRoot(username);
+  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
+    return resolved.error;
+  }
+  if (
+    resolved.success
+    && resolved.profileRoot
+    && isProfileEncrypted(resolved.profileRoot)
+    && !isProfileUnlocked(resolved.profileRoot)
+  ) {
+    return 'Profile is locked. Please unlock with your encryption password.';
+  }
+  return null;
+}
+
+function requireOwnerUnlocked(req: UnifiedRequest): UnifiedResponse | null {
+  if (
+    !req?.user?.isAuthenticated
+    || (req.user.role as string) === 'anonymous'
+    || typeof req.user.username !== 'string'
+    || !req.user.username.trim()
+  ) {
+    return failure('Authentication required', 401);
+  }
   if (req.user.role !== 'owner') return failure('Owner permission required', 403);
+  const lockReason = getProfileLockReason(req.user.username);
+  if (lockReason) return failure(lockReason, 423);
   return null;
 }
 
 export async function handleGetTriggerManager(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const authError = requireOwner(req);
+  const authError = requireOwnerUnlocked(req);
   if (authError) return authError;
   try {
     const system = await ensureQueueSystemStarted();
     return success({ snapshot: system.triggers.getSnapshot() });
   } catch (error) {
-    return failure((error as Error).message, 503);
+    if (isProfileLockedError(error)) {
+      return failure((error as Error).message, 423);
+    }
+    console.error('[trigger-manager] GET error:', error);
+    return failure('Trigger Manager is unavailable', 503);
   }
 }
 
 export async function handlePatchTriggerManagerConfig(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const authError = requireOwner(req);
+  const authError = requireOwnerUnlocked(req);
   if (authError) return authError;
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return failure('Request body must be an object', 400);
+  }
   try {
     const system = await ensureQueueSystemStarted();
-    const patch = (req.body || {}) as TriggerConfigPatch;
+    const patch = req.body as TriggerConfigPatch;
     const applied = getTriggerConfigService().update(patch, req.user.username);
     return success({
       applied: {
@@ -47,15 +86,33 @@ export async function handlePatchTriggerManagerConfig(req: UnifiedRequest): Prom
       snapshot: system.triggers.getSnapshot(),
     });
   } catch (error) {
-    return failure((error as Error).message, 400);
+    if (isProfileLockedError(error)) {
+      return failure((error as Error).message, 423);
+    }
+    const err = error as NodeJS.ErrnoException;
+    const message = err?.message || '';
+    if (!err?.code && message && !/[\\/]/.test(message)) {
+      return failure(message, 400);
+    }
+    console.error('[trigger-manager] PATCH error:', error);
+    return failure('Failed to update Trigger Manager config', 500);
   }
 }
 
 export async function handleTriggerManagerControl(req: UnifiedRequest): Promise<UnifiedResponse> {
-  const authError = requireOwner(req);
+  const authError = requireOwnerUnlocked(req);
   if (authError) return authError;
-  const action = req.body?.action as 'pause-admission' | 'resume-admission' | 'reload-config' | 'run-now' | undefined;
-  if (!action || !['pause-admission', 'resume-admission', 'reload-config', 'run-now'].includes(action)) {
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return failure('Request body must be an object', 400);
+  }
+  const body = req.body as Record<string, unknown>;
+  const action = body.action;
+  if (
+    action !== 'pause-admission'
+    && action !== 'resume-admission'
+    && action !== 'reload-config'
+    && action !== 'run-now'
+  ) {
     return failure('Unknown Trigger Manager action', 400);
   }
   try {
@@ -68,16 +125,20 @@ export async function handleTriggerManagerControl(req: UnifiedRequest): Promise<
     } else if (action === 'reload-config') {
       getTriggerConfigService().reload();
     } else {
-      const triggerId = req.body?.triggerId;
-      if (typeof triggerId !== 'string' || !triggerId.trim()) return failure('triggerId is required', 400);
+      const triggerId = typeof body.triggerId === 'string' ? body.triggerId.trim() : '';
+      if (!triggerId) return failure('triggerId is required', 400);
+      if (
+        body.args !== undefined
+        && (!Array.isArray(body.args) || !body.args.every((value): value is string => typeof value === 'string' && !value.includes('\0')))
+      ) {
+        return failure('args must be an array of strings', 400);
+      }
       const state = system.triggers.getTriggerState(triggerId);
       if (!state) return failure(`Unknown trigger: ${triggerId}`, 404);
       if (state.config.lifecycle === 'service') {
         return failure(`${triggerId} is a persistent service and must be controlled from Agent Monitor`, 409);
       }
-      const args = Array.isArray(req.body?.args)
-        ? req.body.args.filter((value: unknown): value is string => typeof value === 'string')
-        : [];
+      const args = (body.args as string[] | undefined) ?? [];
       taskId = system.triggerAgent(triggerId, req.user.username, args) ?? undefined;
       if (!taskId) return failure(`Trigger ${triggerId} did not admit work`, 409);
     }
@@ -90,6 +151,10 @@ export async function handleTriggerManagerControl(req: UnifiedRequest): Promise<
     });
     return success({ action, taskId, snapshot: system.triggers.getSnapshot() });
   } catch (error) {
-    return failure((error as Error).message, 500);
+    if (isProfileLockedError(error)) {
+      return failure((error as Error).message, 423);
+    }
+    console.error('[trigger-manager] Control error:', error);
+    return failure('Trigger Manager action failed', 500);
   }
 }

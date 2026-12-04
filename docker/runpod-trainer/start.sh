@@ -17,8 +17,18 @@ chmod 600 "$USER_HOME/.ssh/authorized_keys"
 chown -R "$USER_NAME:$USER_NAME" "$USER_HOME/.ssh"
 
 if [[ -n "${SSH_PUBLIC_KEY:-}" ]]; then
-  if ! grep -qxF "$SSH_PUBLIC_KEY" "$USER_HOME/.ssh/authorized_keys"; then
-    echo "$SSH_PUBLIC_KEY" >> "$USER_HOME/.ssh/authorized_keys"
+  # Reject multiline input, leading options (e.g. command=...), or invalid key types.
+  if [[ "$SSH_PUBLIC_KEY" == *$'\n'* || "$SSH_PUBLIC_KEY" == *$'\r'* ]]; then
+    echo "[start] ERROR: SSH_PUBLIC_KEY must be a single line"
+    exit 1
+  fi
+  if [[ ! "$SSH_PUBLIC_KEY" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]][A-Za-z0-9+/=]+([[:space:]][^[:cntrl:]]*)?$ ]]; then
+    echo "[start] ERROR: SSH_PUBLIC_KEY is not a valid OpenSSH public key"
+    exit 1
+  fi
+  if ! grep -qxF -- "$SSH_PUBLIC_KEY" "$USER_HOME/.ssh/authorized_keys"; then
+    printf '%s\n' "$SSH_PUBLIC_KEY" >> "$USER_HOME/.ssh/authorized_keys"
+    chmod 600 "$USER_HOME/.ssh/authorized_keys"
     echo "[start] Added SSH public key for $USER_NAME"
   else
     echo "[start] SSH public key already present"
@@ -27,14 +37,12 @@ else
   echo "[start] WARNING: SSH_PUBLIC_KEY env not provided; key-only login may fail."
 fi
 
-# Ensure output and input dirs exist
+# Ensure output and input dirs exist with owner-only permissions
 mkdir -p /output/adapter /workspace/input
+chmod 700 /output /output/adapter /workspace/input
 
-# Generate SSH host keys if they don't exist
-if [ ! -f /etc/ssh/ssh_host_rsa_key ]; then
-  echo "[start] Generating SSH host keys..."
-  ssh-keygen -A
-fi
+# Generate any missing SSH host keys (idempotent)
+ssh-keygen -A
 
 echo "[start] Starting sshd..."
 exec /usr/sbin/sshd -D -e

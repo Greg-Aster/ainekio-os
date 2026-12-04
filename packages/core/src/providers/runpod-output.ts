@@ -93,7 +93,7 @@ export function extractRunPodOutput(output: unknown): ParsedRunPodOutput {
     const message = asRecord(choice?.message);
     const tokens = choice?.tokens;
     const tokenText = Array.isArray(tokens) && tokens.every(token => typeof token === 'string')
-      ? tokens.join('')
+      ? stringValue(tokens.join(''))
       : stringValue(tokens);
 
     return parsedOutput(

@@ -98,9 +98,11 @@ export function normalizeDesireForMigration(
   let safeToApply = true
 
   const rawSource = String(desire.source)
-  const normalizedSource = rawSource in DESIRE_SOURCE_WEIGHTS
+  const normalizedSource = Object.hasOwn(DESIRE_SOURCE_WEIGHTS, rawSource)
     ? rawSource as DesireSource
-    : LEGACY_SOURCE_MAP[rawSource]
+    : Object.hasOwn(LEGACY_SOURCE_MAP, rawSource)
+      ? LEGACY_SOURCE_MAP[rawSource]
+      : undefined
   if (!normalizedSource) {
     warnings.push(`Unknown desire source '${rawSource}'`)
     safeToApply = false
@@ -112,7 +114,9 @@ export function normalizeDesireForMigration(
   const rawStatus = String(desire.status)
   const normalizedStatus = isDesireStatus(rawStatus)
     ? rawStatus
-    : LEGACY_STATUS_MAP[rawStatus]
+    : Object.hasOwn(LEGACY_STATUS_MAP, rawStatus)
+      ? LEGACY_STATUS_MAP[rawStatus]
+      : undefined
   if (!normalizedStatus) {
     warnings.push(`Unknown desire status '${rawStatus}'`)
     safeToApply = false
@@ -135,7 +139,7 @@ export function normalizeDesireForMigration(
     changes.push('currentStage')
   }
 
-  const sourceConfig = config.sources[desire.source]
+  const sourceConfig = Object.hasOwn(config.sources, desire.source) ? config.sources[desire.source] : undefined
   if (!Number.isFinite(desire.baseWeight) || desire.baseWeight < 0 || desire.baseWeight > 1) {
     desire.baseWeight = sourceConfig?.weight ?? DESIRE_SOURCE_WEIGHTS[desire.source]
     changes.push('baseWeight')

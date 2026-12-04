@@ -77,7 +77,14 @@ export async function executeLoopMemorySearch(
     topK: Math.min(15, maxResults * 3),
     username,
   });
-  const memories: string[] = [];
+  const memories: Array<{
+    id: string;
+    timestamp?: string;
+    memoryType?: string;
+    role?: string;
+    source?: string;
+    text: string;
+  }> = [];
   const memoryIds: string[] = [];
 
   for (const match of matches) {
@@ -88,7 +95,14 @@ export async function executeLoopMemorySearch(
     if (excludeSeen && seenIds.has(item.id)) continue;
     const text = item.text.trim();
     if (!text) continue;
-    memories.push(text.slice(0, 1_200));
+    memories.push({
+      id: item.id,
+      ...(typeof item.timestamp === 'string' && item.timestamp.trim() ? { timestamp: item.timestamp } : {}),
+      ...(memoryType ? { memoryType } : {}),
+      ...(typeof item.role === 'string' && item.role.trim() ? { role: item.role } : {}),
+      ...(typeof item.source === 'string' && item.source.trim() ? { source: item.source } : {}),
+      text,
+    });
     memoryIds.push(item.id);
     seenIds.add(item.id);
   }

@@ -2,6 +2,8 @@
 
 import type { Priority, QueuedTask, TaskInput, WorkSource } from './types.js';
 import { resolveAgentExecutablePath } from '../agent-executable-resolver.js';
+import { canonicalAgentIdForSource } from '../agent-catalog-definitions.js';
+import { isPersistentService } from './agent-work-catalog.js';
 import { ensureQueueSystemStarted } from './queue-system.js';
 import {
   getWorkCoordinatorToken,
@@ -27,6 +29,7 @@ export async function submitCoordinatorWork(input: TaskInput): Promise<QueuedTas
   if (!token) throw new Error('Server-owned work coordinator is not available');
   const response = await fetch(`${getWorkCoordinatorUrl()}${SUBMISSION_PATH}`, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       authorization: `Bearer ${token}`,
       'content-type': 'application/json',
@@ -111,7 +114,8 @@ export function buildAgentFollowOnTaskInput(input: AgentFollowOnSubmission): Tas
   if (!executionId) throw new Error('Follow-on executionId is required');
   if (!idempotencyKey) throw new Error('Follow-on idempotencyKey is required');
   if (!seed) throw new Error('Follow-on seed is required');
-  if (!resolveAgentExecutablePath(agentId)) {
+  if (isPersistentService(agentId) || isPersistentService(canonicalAgentIdForSource(agentId))
+    || !resolveAgentExecutablePath(agentId, { allowService: false })) {
     throw new Error(`No maintained executable for follow-on agent: ${agentId}`);
   }
 

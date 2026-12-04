@@ -1086,3 +1086,238 @@ for (const format of ['result-only', 'confirmation-and-result', 'unsettled'] as 
     } finally { store.close() }
   })
 }
+
+test('pre-dispatch cancelled and expired move environment_command receipts unblock waiting parent executions', async () => {
+  for (const terminalKind of ['cancelled', 'expired'] as const) {
+    const username = `pre-dispatch-move-${terminalKind}`
+    authenticate(username)
+    const manager = new UnifiedQueueManager()
+    const entry = await fixture(username, 'environment.command', true, { type: 'move', direction: 'forward' })
+    const store = openExecutionStore(username)
+    try {
+      const lease = store.claim(entry.executionId, definition)
+      store.settle(lease, 'waiting', 'physical_result')
+      store.release(lease)
+
+      const task = manager.enqueue(executionWorkInput(store, store.dispatch(entry.effectId)))
+      store.acknowledgeAdmission(entry.effectId, task.id)
+      if (terminalKind === 'cancelled') {
+        manager.cancel(task.id, 'Superseded by semantic stop')
+      } else {
+        manager.expire(task.id)
+      }
+
+      await deliverDurableWorkReceipt(manager.getTask(task.id)!, manager, store)
+      assert.equal(store.dispatch(entry.effectId).status, 'completed')
+      const physical = store.events(entry.executionId).find(e => e.kind === 'physical_result')
+      assert.ok(physical, `Pre-dispatch ${terminalKind} move must record a physical_result to wake its waiting parent`)
+      const fb = (physical.payload as any).feedback
+      assert.equal(fb.type, terminalKind)
+      assert.equal(fb.data.delivery.outcome, 'not_sent')
+      assert.equal(
+        manager.getAllTasks().filter(work => work.handler === 'graph.resume' && work.durable?.executionId === entry.executionId).length,
+        1,
+        'Waiting parent must receive a graph.resume wake instead of deadlocking',
+      )
+    } finally {
+      store.close()
+    }
+  }
+})
+
+test('terminal execution_event conflict marks outbox rejected/cancelled, unblocks later dispatches, and allows pruning', async () => {
+  const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js')
+  const { executionDefinition } = await import('./graph-contract.js')
+  const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js')
+  const conflictReceiver = defineNode({
+    id: 'test_conflict_event_receiver',
+    name: 'Test Conflict Receiver',
+    category: 'utility',
+    description: 'Test-only event input receiver for conflict recovery',
+    execution: { eventInput: true },
+    inputs: [],
+    outputs: [{ name: 'invocation', type: 'object' }],
+    properties: { drain: true },
+    propertySchemas: { drain: { type: 'boolean', default: true } },
+    async execute() { return { invocation: null } },
+  })
+  nodeRegistry.set(conflictReceiver.id, conflictReceiver)
+  nodeExecutors.set(conflictReceiver.id, conflictReceiver.execute)
+  const username = 'execution-event-conflict'
+  authenticate(username)
+  const store = openExecutionStore(username)
+  const manager = new UnifiedQueueManager()
+  try {
+    const handoffGraph = validateSvelteFlowGraph({
+      version: '1.0',
+      format: 'svelte-flow',
+      name: 'Handoff conflict receiver',
+      scheduler: {
+        version: 1,
+        activation: 'demand',
+        skippedState: 'explicit',
+        sideEffectOrder: 'serial-topological',
+        maxLoopIterations: 5,
+        eventInputNodeId: 'receive',
+      },
+      nodes: [{
+        id: 'receive',
+        type: 'utilityNode',
+        position: { x: 0, y: 0 },
+        data: {
+          nodeType: conflictReceiver.id,
+          label: 'Receive',
+          activation: { mode: 'always' },
+          properties: { drain: true },
+        },
+      }],
+      edges: [],
+    })
+    const handoffDef = executionDefinition(handoffGraph)
+    // Target execution completes before sender's execution_event is relayed.
+    const target = store.enter(username, handoffDef, `target-${randomUUID()}`, {
+      graph: handoffGraph,
+      context: {},
+    })
+    const targetLease = store.claim(target.executionId, handoffDef)
+    store.settle(targetLease, 'completed')
+    store.release(targetLease)
+
+    const sender = store.create(username, definition)
+    const senderLease = store.claim(sender.executionId, definition)
+    const eventEffectId = `handoff-${randomUUID()}`
+    const followUpEffectId = `followup-${randomUUID()}`
+    const saver = new ExecutionCheckpointer(store, senderLease)
+    await saver.put(
+      { configurable: { thread_id: sender.executionId } },
+      {
+        v: 4, id: randomUUID(), ts: new Date().toISOString(),
+        channel_values: {
+          queue: [],
+          executionTransition: {
+            transitionId: randomUUID(),
+            dispatches: [
+              {
+                effectId: eventEffectId,
+                kind: 'execution_event',
+                payload: { executionId: target.executionId, kind: 'user_steering', context: { userMessage: 'too late' } },
+              },
+              {
+                effectId: followUpEffectId,
+                kind: 'coordinator_work',
+                payload: { type: 'generic', handler: 'fixture.after', resource: 'local-llm', source: 'system', username, input: {} },
+              },
+            ],
+          },
+        },
+        channel_versions: {}, versions_seen: {},
+      },
+      { source: 'loop', step: 0, parents: {} },
+    )
+    store.settle(senderLease, 'completed')
+    store.release(senderLease)
+
+    // Relaying must not fail head-of-line on the terminal conflict; it must reject the dead
+    // execution_event and proceed to admit the subsequent coordinator_work dispatch.
+    await relayExecutionOutbox(store, sender.executionId, async input => manager.enqueue(input))
+    assert.equal(store.dispatch(eventEffectId).status, 'cancelled')
+    assert.equal(store.dispatch(followUpEffectId).status, 'admitted')
+    const rejectedEvent = store.events(sender.executionId).find(e => e.kind === 'execution_event_rejected')
+    assert.ok(rejectedEvent)
+    assert.equal((rejectedEvent.payload as any).targetExecutionId, target.executionId)
+
+    // Once follow-up completes, sender can be pruned (not blocked forever by a pending execution_event).
+    const followUpWorkId = store.dispatch(followUpEffectId).workItemId!
+    manager.claim(followUpWorkId)
+    manager.complete(followUpWorkId, true, {})
+    await deliverDurableWorkReceipt(manager.getTask(followUpWorkId)!, manager, store)
+    assert.equal(store.get(sender.executionId).status, 'completed')
+    await saver.deleteThread(sender.executionId)
+    assert.equal(store.find(sender.executionId), null)
+  } finally {
+    nodeRegistry.delete(conflictReceiver.id)
+    nodeExecutors.delete(conflictReceiver.id)
+    store.close()
+  }
+})
+
+test('independent child cancelTask does not cancel parent execution, and cancelTask succeeds even if execution storage is locked', async () => {
+  const { QueueSystem } = await import('../queue/queue-system.js')
+  const username = 'independent-child-cancel'
+  authenticate(username)
+  const store = openExecutionStore(username)
+  const manager = new UnifiedQueueManager()
+  try {
+    const parent = store.create(username, definition)
+    const childExec = store.create(username, definition)
+    const independentTask = manager.enqueue({
+      type: 'generic',
+      handler: 'agent.reflector',
+      resource: 'local-llm',
+      source: 'system',
+      username,
+      input: {},
+      durable: {
+        executionId: parent.executionId,
+        effectId: 'independent-child-effect',
+        scope: 'independent',
+        recovery: 'reconcile',
+      },
+    })
+    assert.ok(manager.claim(independentTask.id))
+    manager.attachExecution(independentTask.id, childExec.executionId)
+
+    const system = Object.assign(Object.create(QueueSystem.prototype), {
+      queueManager: manager,
+      emit: () => true,
+    }) as InstanceType<typeof QueueSystem>
+
+    const cancelled = system.cancelTask(independentTask.id, 'Cancel independent child')
+    assert.ok(cancelled?.cancellationRequestedAt)
+    assert.equal(store.get(childExec.executionId).status, 'cancelled', 'Child execution itself must be cancelled')
+    assert.equal(store.get(parent.executionId).status, 'running', 'Parent execution must NOT be cancelled when an independent child task is cancelled')
+
+    // Even when execution storage fails/is locked, cancelTask still cancels the queue task itself.
+    const lockedTask = manager.enqueue({
+      type: 'generic',
+      handler: 'fixture.locked-cancel',
+      resource: 'local-llm',
+      source: 'system',
+      username,
+      input: {},
+      durable: {
+        executionId: 'missing-or-retired-execution',
+        effectId: 'missing-effect',
+        recovery: 'resume',
+      },
+    })
+    const cancelledDespiteError = system.cancelTask(lockedTask.id, 'Operator cancel')
+    assert.equal(cancelledDespiteError?.state, 'cancelled')
+  } finally {
+    store.close()
+  }
+})
+
+test('recovery treats queued graph.resume tasks as claimed and avoids duplicate recovery dispatches', async () => {
+  const username = 'queued-resume-claimed'
+  authenticate(username)
+  const store = openExecutionStore(username)
+  const manager = new UnifiedQueueManager()
+  try {
+    const exec = store.create(username, definition)
+    store.requestRecovery(exec.executionId)
+    const [initial] = store.pendingDispatches(exec.executionId)
+    const task = manager.enqueue(executionWorkInput(store, initial))
+    store.acknowledgeAdmission(initial.effectId, task.id)
+
+    await recoverDurableExecutions(manager, 30)
+    await recoverDurableExecutions(manager, 30)
+    assert.equal(
+      store.dispatches(exec.executionId).filter(d => d.kind === 'graph_resume').length,
+      1,
+      'Queued graph.resume targeting execution must be recognized as claimed without creating duplicate recovery rows',
+    )
+  } finally {
+    store.close()
+  }
+})

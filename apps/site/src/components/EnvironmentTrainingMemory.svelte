@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
-  import { apiFetch } from '../lib/client/api-config'
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config'
 
   type Bank = 'decision'
   type Decision = 'accept' | 'correct' | 'reject' | 'defer'
@@ -32,16 +32,22 @@
     error = ''
     try {
       const response = await apiFetch('/api/environment-training', { signal: read.signal })
-      const data = await response.json()
-      if (read.signal.aborted) return
-      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
+      const data = await readJsonSafe<{ items?: Item[]; error?: string }>(response)
+      if (!active || read.signal.aborted) return
+      if (!response.ok || !data) throw new Error(data?.error || `HTTP ${response.status}`)
       items = data.items ?? []
     } catch (cause) {
-      if (!read.signal.aborted) error = cause instanceof Error ? cause.message : String(cause)
-    } finally { if (!read.signal.aborted) loading = false }
+      if (active && !read.signal.aborted) error = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      if (listRead === read) {
+        listRead = null
+        if (active && !read.signal.aborted) loading = false
+      }
+    }
   }
 
   async function select(item: Item) {
+    if (!active) return
     detailRead?.abort()
     const read = new AbortController()
     detailRead = read
@@ -49,10 +55,10 @@
     detail = null
     error = ''
     try {
-      const response = await apiFetch(`/api/environment-training?bank=${item.bank}&id=${encodeURIComponent(item.id)}`, { signal: read.signal })
-      const data = await response.json()
-      if (read.signal.aborted) return
-      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
+      const response = await apiFetch(`/api/environment-training?id=${encodeURIComponent(item.id)}`, { signal: read.signal })
+      const data = await readJsonSafe<Detail & { error?: string }>(response)
+      if (!active || read.signal.aborted) return
+      if (!response.ok || !data) throw new Error(data?.error || `HTTP ${response.status}`)
       detail = data
       decision = (detail?.review?.decision as Decision) || 'accept'
       reason = detail?.review?.reason || ''
@@ -64,12 +70,14 @@
         correctedOutput = detail.proposal.correctedOutput || ''
       }
     } catch (cause) {
-      if (!read.signal.aborted) error = cause instanceof Error ? cause.message : String(cause)
+      if (active && !read.signal.aborted) error = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      if (detailRead === read) detailRead = null
     }
   }
 
   async function submitReview() {
-    if (!selected || !reason.trim() || decision === 'correct' && !correctedOutput.trim()) return
+    if (saving || !selected || !reason.trim() || decision === 'correct' && !correctedOutput.trim()) return
     saving = true
     error = ''
     try {
@@ -78,10 +86,14 @@
         body: JSON.stringify({ bank: selected.bank, id: selected.id, decision, reason,
           ...(decision === 'correct' ? { correctedOutput } : {}) }),
       })
-      if (!response.ok) throw new Error((await response.json()).error || `HTTP ${response.status}`)
-      await load()
-    } catch (cause) { error = cause instanceof Error ? cause.message : String(cause) }
-    finally { saving = false }
+      const data = await readJsonSafe<{ error?: string }>(response)
+      if (!response.ok) throw new Error(data?.error || `HTTP ${response.status}`)
+      if (active) await load()
+    } catch (cause) {
+      if (active) error = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      if (active) saving = false
+    }
   }
 
   onMount(() => { void load() })

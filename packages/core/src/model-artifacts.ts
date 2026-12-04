@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export type LocalModelProvider = 'ollama' | 'llama-cpp';
-export type LocalModelArtifactFormat = 'gguf' | 'safetensors';
+export type LocalModelArtifactFormat = 'gguf';
 
 export interface LocalModelArtifact {
   id: string;
@@ -53,8 +53,44 @@ export function getOllamaModelsDir(): string {
 }
 
 
+const OLLAMA_DIGEST_PATTERN = /^[a-z0-9]+:[a-f0-9]{16,128}$/i;
+
+function isPathWithin(target: string, root: string): boolean {
+  const rel = path.relative(root, target);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
 function blobPathForDigest(modelsDir: string, digest: string): string {
-  return path.join(modelsDir, 'blobs', digest.replace(':', '-'));
+  if (typeof digest !== 'string' || !OLLAMA_DIGEST_PATTERN.test(digest)) {
+    throw new Error(`Invalid Ollama blob digest: ${String(digest)}`);
+  }
+  const blobsDir = path.resolve(modelsDir, 'blobs');
+  const candidate = path.resolve(blobsDir, digest.replace(':', '-'));
+  if (path.dirname(candidate) !== blobsDir) {
+    throw new Error(`Ollama blob path escapes blobs directory: ${digest}`);
+  }
+  if (fs.existsSync(blobsDir)) {
+    const realBlobsDir = fs.realpathSync(blobsDir);
+    try {
+      const lstat = fs.lstatSync(candidate);
+      if (lstat.isSymbolicLink() && !fs.existsSync(candidate)) {
+        throw new Error(`Ollama blob symlink target is missing: ${digest}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (fs.existsSync(candidate)) {
+      const realCandidate = fs.realpathSync(candidate);
+      if (!isPathWithin(realCandidate, realBlobsDir) || realCandidate === realBlobsDir) {
+        throw new Error(`Ollama blob target escapes blobs directory: ${digest}`);
+      }
+      if (!fs.statSync(realCandidate).isFile()) {
+        throw new Error(`Ollama blob target is not a regular file: ${digest}`);
+      }
+      return realCandidate;
+    }
+  }
+  return candidate;
 }
 
 function getManifestDisplayName(manifestPath: string, manifestsRoot: string): string {
@@ -76,14 +112,26 @@ function extractQuantization(displayName: string): string | undefined {
 }
 
 function isGGUFFile(filePath: string): boolean {
+  let fd: number | undefined;
   try {
-    const fd = fs.openSync(filePath, 'r');
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 4) {
+      return false;
+    }
+    fd = fs.openSync(filePath, 'r');
     const buffer = Buffer.alloc(4);
-    fs.readSync(fd, buffer, 0, 4, 0);
-    fs.closeSync(fd);
-    return buffer.toString('utf-8') === 'GGUF';
+    const bytesRead = fs.readSync(fd, buffer, 0, 4, 0);
+    return bytesRead === 4 && buffer.toString('utf-8') === 'GGUF';
   } catch {
     return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
   }
 }
 
@@ -94,7 +142,8 @@ function readOllamaModelMetadata(
   if (!digest) return {};
 
   try {
-    const config = JSON.parse(fs.readFileSync(blobPathForDigest(modelsDir, digest), 'utf-8')) as {
+    const configPath = blobPathForDigest(modelsDir, digest);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as {
       model_family?: string;
       model_type?: string;
       file_type?: string;
@@ -114,9 +163,11 @@ function listOllamaModelArtifacts(modelsDir: string): LocalModelArtifact[] {
   if (!fs.existsSync(manifestsRoot)) {
     return [];
   }
+  const realManifestsRoot = fs.realpathSync(manifestsRoot);
+  const visitedDirs = new Set<string>([realManifestsRoot]);
 
   const artifacts: LocalModelArtifact[] = [];
-  const stack = [manifestsRoot];
+  const stack = [realManifestsRoot];
 
   while (stack.length > 0) {
     const current = stack.pop()!;
@@ -129,13 +180,31 @@ function listOllamaModelArtifacts(modelsDir: string): LocalModelArtifact[] {
 
     for (const entry of entries) {
       const entryPath = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
       if (entry.isDirectory()) {
-        stack.push(entryPath);
+        try {
+          const realSubdir = fs.realpathSync(entryPath);
+          if (isPathWithin(realSubdir, realManifestsRoot) && !visitedDirs.has(realSubdir)) {
+            visitedDirs.add(realSubdir);
+            stack.push(realSubdir);
+          }
+        } catch {
+          // Ignore inaccessible subdirectories
+        }
+        continue;
+      }
+      if (!entry.isFile()) {
         continue;
       }
 
       try {
-        const manifest = JSON.parse(fs.readFileSync(entryPath, 'utf-8')) as {
+        const realEntryPath = fs.realpathSync(entryPath);
+        if (!isPathWithin(realEntryPath, realManifestsRoot) || realEntryPath === realManifestsRoot) {
+          continue;
+        }
+        const manifest = JSON.parse(fs.readFileSync(realEntryPath, 'utf-8')) as {
           config?: { digest?: string };
           layers?: Array<{ mediaType?: string; digest?: string; size?: number }>;
         };
@@ -146,7 +215,7 @@ function listOllamaModelArtifacts(modelsDir: string): LocalModelArtifact[] {
 
         const artifactPath = blobPathForDigest(modelsDir, modelLayer.digest);
         const installed = fs.existsSync(artifactPath);
-        const displayName = getManifestDisplayName(entryPath, manifestsRoot);
+        const displayName = getManifestDisplayName(realEntryPath, realManifestsRoot);
         const name = displayName.replace(/:latest$/, '');
         const tag = displayName.includes(':') ? displayName.split(':').pop() || 'latest' : 'latest';
         const isGGUF = installed && isGGUFFile(artifactPath);
@@ -167,12 +236,12 @@ function listOllamaModelArtifacts(modelsDir: string): LocalModelArtifact[] {
           digest: modelLayer.digest,
           sizeBytes: modelLayer.size,
           path: artifactPath,
-          manifestPath: entryPath,
+          manifestPath: realEntryPath,
           installed,
           error: installed ? undefined : `Missing Ollama blob for ${modelLayer.digest}`,
         });
       } catch {
-        // Ignore malformed manifests; the status surface reports usable artifacts.
+        // Ignore malformed or unsafe manifests; the status surface reports usable artifacts.
       }
     }
   }

@@ -118,20 +118,36 @@ export function parseStoredCuratedMemory(value: unknown, source = 'Curator recor
     : [storedString(record, 'id', source)];
   let provenance: CuratorProvenance | undefined;
   if (record.provenance !== undefined) {
-    const p = record.provenance as CuratorProvenance;
+    const p = record.provenance as Record<string, unknown>;
+    const rawHashes = p && typeof p === 'object' && !Array.isArray(p) ? p.sourceHashes : undefined;
     if (!p || typeof p !== 'object' || Array.isArray(p)
-        || !Number.isSafeInteger(p.policyVersion) || p.policyVersion < 1
-        || !['recorded-exchange', 'synthetic-exchange'].includes(p.kind)
-        || !p.sourceHashes || typeof p.sourceHashes !== 'object' || Array.isArray(p.sourceHashes)
-        || Object.keys(p.sourceHashes).length !== sourceMemoryIds.length
-        || sourceMemoryIds.some(id => typeof p.sourceHashes[id] !== 'string' || !/^[a-f0-9]{64}$/.test(p.sourceHashes[id]!))
+        || !Number.isSafeInteger(p.policyVersion) || (p.policyVersion as number) < 1
+        || !['recorded-exchange', 'synthetic-exchange'].includes(String(p.kind))
+        || !rawHashes || typeof rawHashes !== 'object' || Array.isArray(rawHashes)
+        || Object.keys(rawHashes).length !== sourceMemoryIds.length
         || (p.sessionId !== undefined && (typeof p.sessionId !== 'string' || !p.sessionId.trim()))
-        || (p.reinforcementSignal !== undefined && ![-1, 0, 1].includes(p.reinforcementSignal))
+        || (p.reinforcementSignal !== undefined && (typeof p.reinforcementSignal !== 'number' || ![-1, 0, 1].includes(p.reinforcementSignal)))
         || (p.model !== undefined && (typeof p.model !== 'string' || !p.model.trim()))
-        || (p.promptHash !== undefined && !/^[a-f0-9]{64}$/.test(p.promptHash))) {
+        || (p.promptHash !== undefined && (typeof p.promptHash !== 'string' || !/^[a-f0-9]{64}$/.test(p.promptHash)))) {
       throw new Error(`${source} has invalid provenance`);
     }
-    provenance = { ...p, sourceHashes: { ...p.sourceHashes } };
+    const hashesRecord = rawHashes as Record<string, unknown>;
+    const sourceHashes: Record<string, string> = {};
+    for (const id of sourceMemoryIds) {
+      if (!Object.hasOwn(hashesRecord, id) || typeof hashesRecord[id] !== 'string' || !/^[a-f0-9]{64}$/.test(hashesRecord[id] as string)) {
+        throw new Error(`${source} has invalid provenance`);
+      }
+      sourceHashes[id] = hashesRecord[id] as string;
+    }
+    provenance = {
+      policyVersion: p.policyVersion as number,
+      sourceHashes,
+      kind: p.kind as CuratorProvenance['kind'],
+      ...(typeof p.sessionId === 'string' ? { sessionId: p.sessionId.trim() } : {}),
+      ...(typeof p.reinforcementSignal === 'number' ? { reinforcementSignal: p.reinforcementSignal } : {}),
+      ...(typeof p.model === 'string' ? { model: p.model.trim() } : {}),
+      ...(typeof p.promptHash === 'string' ? { promptHash: p.promptHash } : {}),
+    };
   }
 
   return {

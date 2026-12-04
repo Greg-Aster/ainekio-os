@@ -8,8 +8,6 @@
     "decay": {
       "enabled": true,
       "ratePerDay": 0.03,
-      "minStrength": 0.05,
-      "reinforcementBoost": 0.08,
       "initialStrength": 0.15
     }
   },
@@ -47,15 +45,14 @@
   },
 
   "execution": {
-    "preferredBackend": "claude-code",
-    "fallbackBackend": "codex",
+    "preferredBackend": "codex",
+    "fallbackBackend": "gemini",
     "feasibilityCheckEnabled": true,
     "maxPlanRetries": 3
   },
 
   "logging": {
     "verbose": true,
-    "logToTerminal": true,
     "logToInnerDialogue": true
   }
 }

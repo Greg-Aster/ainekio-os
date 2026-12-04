@@ -8,6 +8,12 @@ import {
   readTrainingHistory,
   readTrainingHistoryForUser,
 } from '../../training-process.js';
+import {
+  handleGetTrainingHistory,
+  handleReviewTrainingCandidate,
+  sanitizeTrainingCandidateReview,
+  sanitizeTrainingCandidateSummary,
+} from './training-history.js';
 
 const MODIFIED_AT = new Date('2026-01-01T00:10:00.000Z');
 
@@ -130,4 +136,100 @@ test('profile history excludes runs belonging to another profile', () => {
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('candidate sanitization strips absolute host paths from candidateDirectory and servingConfiguration.lora', () => {
+  const runLabel = '2026-09-09T01-02-03-000Z';
+  const sanitized = sanitizeTrainingCandidateSummary({
+    runLabel,
+    status: 'candidate',
+    method: 'local-lora',
+    target: 'llama-cpp',
+    baseModel: 'fixture/base',
+    candidateDirectory: `/home/host-user/metahuman/profiles/alice/out/adapters/2026-09-09/${runLabel}/adapter`,
+    review: {
+      id: 'review-1',
+      runLabel,
+      datasetId: 'ds-1',
+      provider: 'llama-cpp',
+      model: 'fixture-base',
+      baselineModel: 'fixture-base',
+      baselineProvider: 'llama-cpp',
+      servingIdentity: 'id-1',
+      servingConfiguration: {
+        endpoint: 'http://127.0.0.1:8080',
+        model: 'fixture-base',
+        lora: [
+          {
+            path: `/home/host-user/metahuman/profiles/alice/out/adapters/2026-09-09/${runLabel}/adapter/adapter.gguf`,
+            scale: 1,
+          },
+        ],
+      },
+      artifactReceiptHash: 'hash-1',
+      createdAt: '2026-09-09T01:10:00.000Z',
+      cases: [],
+    },
+  });
+
+  assert.equal(sanitized.candidateDirectory, `out/adapters/2026-09-09/${runLabel}/adapter`);
+  assert.equal(sanitized.candidateDirectory.startsWith('/'), false);
+  assert.equal(sanitized.candidateDirectory.includes('/home/host-user'), false);
+  assert.equal(
+    sanitized.review?.servingConfiguration?.lora[0].path,
+    `out/adapters/2026-09-09/${runLabel}/adapter/adapter.gguf`,
+  );
+  assert.equal(sanitized.review?.servingConfiguration?.lora[0].path.startsWith('/'), false);
+
+  const sanitizedReview = sanitizeTrainingCandidateReview({
+    id: 'review-2',
+    runLabel,
+    datasetId: 'ds-1',
+    provider: 'llama-cpp',
+    model: 'fixture-base',
+    baselineModel: 'fixture-base',
+    baselineProvider: 'llama-cpp',
+    servingIdentity: 'id-2',
+    servingConfiguration: {
+      endpoint: 'http://127.0.0.1:8080',
+      model: 'fixture-base',
+      lora: [{ path: 'C:\\secret\\host\\adapter.gguf', scale: 1 }],
+    },
+    artifactReceiptHash: 'hash-2',
+    createdAt: '2026-09-09T01:10:00.000Z',
+    cases: [],
+  });
+  assert.equal(sanitizedReview.servingConfiguration?.lora[0].path, 'adapter.gguf');
+});
+
+test('training history handlers reject unauthenticated, non-owner, array, and prototype-pollution payloads with no-store', async () => {
+  const unauth = { userId: '', username: '', role: 'guest' as const, isAuthenticated: false };
+  const std = { userId: 'std-1', username: 'std', role: 'standard' as const, isAuthenticated: true };
+  const owner = { userId: 'owner-1', username: 'owner', role: 'owner' as const, isAuthenticated: true };
+
+  const getUnauth = await handleGetTrainingHistory({ method: 'GET', path: '/api/training/history', user: unauth });
+  assert.equal(getUnauth.status, 401);
+  assert.equal(getUnauth.headers?.['Cache-Control'], 'no-store');
+
+  const getStd = await handleGetTrainingHistory({ method: 'GET', path: '/api/training/history', user: std });
+  assert.equal(getStd.status, 403);
+  assert.equal(getStd.headers?.['Cache-Control'], 'no-store');
+
+  const postArr = await handleReviewTrainingCandidate({
+    method: 'POST',
+    path: '/api/training/history',
+    user: owner,
+    body: ['not-an-object'],
+  });
+  assert.equal(postArr.status, 400);
+  assert.equal(postArr.headers?.['Cache-Control'], 'no-store');
+
+  const postProto = await handleReviewTrainingCandidate({
+    method: 'POST',
+    path: '/api/training/history',
+    user: owner,
+    body: JSON.parse('{"action":"prepare","runLabel":"2026-09-09T01-02-03-000Z","__proto__":{"polluted":true}}'),
+  });
+  assert.equal(postProto.status, 400);
+  assert.equal(postProto.headers?.['Cache-Control'], 'no-store');
 });

@@ -47,8 +47,10 @@ test('outcome review parsing fails closed instead of fabricating repair work', (
   )
 })
 
-test('desire outcome review routes its model call through the graph cognitive mode', async () => {
+test('desire outcome review routes through graph cognitive mode, forwards AbortSignal, and preserves full step results without silent truncation', async () => {
   let request: RouterCallOptions | undefined
+  const controller = new AbortController()
+  const longMarker = `TAIL_MARKER_${'z'.repeat(260)}_END`
   const call = async (input: RouterCallOptions): Promise<RouterResponse> => {
     request = input
     return {
@@ -71,17 +73,25 @@ test('desire outcome review routes its model call through the graph cognitive mo
     status: 'completed',
     stepsCompleted: 1,
     stepsTotal: 1,
-    stepResults: [],
+    stepResults: [{
+      stepOrder: 1,
+      success: true,
+      result: longMarker,
+      completedAt: '2026-09-04T00:00:10.000Z',
+    }],
   } as DesireExecution
 
-  await runDesireOutcomeReview(
+  const review = await runDesireOutcomeReview(
     desire,
     execution,
     'profile-user-id',
-    { cognitiveMode: 'agent' },
+    { cognitiveMode: 'agent', signal: controller.signal },
     call,
   )
 
+  assert.equal(review.verdict, valid.verdict)
   assert.equal(request?.cognitiveMode, 'agent')
   assert.equal(request?.userId, 'profile-user-id')
+  assert.equal(request?.signal, controller.signal)
+  assert.match(String(request?.messages[1]?.content), new RegExp(longMarker))
 })

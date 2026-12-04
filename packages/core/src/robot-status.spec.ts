@@ -21,10 +21,8 @@ const {
   robotStatusPath,
   saveRobotStatus,
 } = await import('./robot-status.js')
-const { robotStatusContextBuilderNode } = await import('./nodes/robot-status/context-builder.node.js')
 const { robotStatusNode } = await import('./nodes/robot-status/status.node.js')
 const { robotStatusOutNode } = await import('./nodes/robot-status/out.node.js')
-const { robotStatusWriterNode } = await import('./nodes/robot-status/writer.node.js')
 const { buildEnvironmentSelectorEnvelope } = await import('./environment-interface/task-selection.js')
 const { runDurableGraph } = await import('./durable-execution/runtime.js')
 const { openExecutionStore } = await import('./durable-execution/storage.js')
@@ -33,45 +31,62 @@ const { validateSvelteFlowGraph, DEFAULT_GRAPH_SCHEDULER } = await import('./cog
 
 // Literal fixture inputs use the existing Text Input/JSON Parser contracts. The
 // real output nodes commit through the canonical graph saver and projection relay.
-async function statusGraph(username: string, steps: Array<{ type?: 'robot_status_out' | 'robot_status_writer'; inputs: Record<string, unknown> }>) {
-  const graph: SvelteFlowGraph = { name: 'Robot Status owner fixture', version: '1.0', format: 'svelte-flow',
-    scheduler: DEFAULT_GRAPH_SCHEDULER, nodes: [], edges: [] }
-  const addNode = (id: string, nodeType: string, properties: Record<string, unknown> = {}) => {
-    graph.nodes.push({ id, type: 'genericNode', position: { x: graph.nodes.length * 100, y: 0 },
-      data: { label: id, nodeType, properties } })
-  }
-  for (const [index, step] of steps.entries()) {
-    const id = `status-${index}`
-    addNode(id, step.type ?? 'robot_status_out')
-    for (const [field, value] of Object.entries(step.inputs)) {
-      const input = `${id}-${field}`
-      const parsed = `${input}-json`
-      const isText = typeof value === 'string'
-      addNode(input, 'text_input', { message: isText ? value : JSON.stringify(value) })
-      if (!isText) {
-        addNode(parsed, 'json_parser')
-        graph.edges.push({ id: `${input}-parse`, source: input, sourceHandle: 'text', target: parsed, targetHandle: 'text' })
-      }
-      graph.edges.push({ id: `${input}-out`, source: isText ? input : parsed,
-        sourceHandle: isText ? 'text' : 'data', target: id, targetHandle: field })
-    }
-    if (index) graph.edges.push({ id: `${id}-ordered`, source: `status-${index - 1}`, sourceHandle: 'status',
-      target: id, targetHandle: '', data: { kind: 'control' } })
-  }
-  const result = await runDurableGraph({ graph: validateSvelteFlowGraph(graph),
-    context: { username, userId: username, requestId: randomUUID(), environment: 'server' } })
-  assert.equal(result.status, 'completed', result.error?.stack)
-  const outputs = steps.map((_, index) => {
-    const node = result.nodes.get(`status-${index}`)
-    assert.equal(node?.status, 'completed')
-    return node!.outputs!
+async function statusGraph(username: string, steps: Array<{ type?: 'robot_status_out'; inputs: Record<string, unknown> }>) {
+  const { defineNode, nodeExecutors, nodeRegistry } = await import('./nodes/index.js')
+  const jsonParser = defineNode({
+    id: 'test_robot_status_json_parser',
+    name: 'Test JSON Parser',
+    category: 'utility',
+    description: 'Test-only JSON parser for robot status owner fixtures',
+    inputs: [{ name: 'text', type: 'string' }],
+    outputs: [{ name: 'data', type: 'any' }],
+    async execute(inputs) { return { data: JSON.parse(String(inputs.text)) } },
   })
-  const store = openExecutionStore(username)
+  nodeRegistry.set(jsonParser.id, jsonParser)
+  nodeExecutors.set(jsonParser.id, jsonParser.execute)
   try {
-    assert.equal(store.pendingDispatches().filter(dispatch => dispatch.executionId === result.executionId).length, 0,
-      'Every status projection must have a committed delivery receipt')
-  } finally { store.close() }
-  return { executionId: result.executionId!, outputs }
+    const graph: SvelteFlowGraph = { name: 'Robot Status owner fixture', version: '1.0', format: 'svelte-flow',
+      scheduler: DEFAULT_GRAPH_SCHEDULER, nodes: [], edges: [] }
+    const addNode = (id: string, nodeType: string, properties: Record<string, unknown> = {}) => {
+      graph.nodes.push({ id, type: 'genericNode', position: { x: graph.nodes.length * 100, y: 0 },
+        data: { label: id, nodeType, properties } })
+    }
+    for (const [index, step] of steps.entries()) {
+      const id = `status-${index}`
+      addNode(id, step.type ?? 'robot_status_out')
+      for (const [field, value] of Object.entries(step.inputs)) {
+        const input = `${id}-${field}`
+        const parsed = `${input}-json`
+        const isText = typeof value === 'string'
+        addNode(input, 'text_input', { message: isText ? value : JSON.stringify(value) })
+        if (!isText) {
+          addNode(parsed, jsonParser.id)
+          graph.edges.push({ id: `${input}-parse`, source: input, sourceHandle: 'text', target: parsed, targetHandle: 'text' })
+        }
+        graph.edges.push({ id: `${input}-out`, source: isText ? input : parsed,
+          sourceHandle: isText ? 'text' : 'data', target: id, targetHandle: field })
+      }
+      if (index) graph.edges.push({ id: `${id}-ordered`, source: `status-${index - 1}`, sourceHandle: 'status',
+        target: id, targetHandle: '', data: { kind: 'control' } })
+    }
+    const result = await runDurableGraph({ graph: validateSvelteFlowGraph(graph),
+      context: { username, userId: username, requestId: randomUUID(), environment: 'server' } })
+    assert.equal(result.status, 'completed', result.error?.stack)
+    const outputs = steps.map((_, index) => {
+      const node = result.nodes.get(`status-${index}`)
+      assert.equal(node?.status, 'completed')
+      return node!.outputs!
+    })
+    const store = openExecutionStore(username)
+    try {
+      assert.equal(store.pendingDispatches().filter(dispatch => dispatch.executionId === result.executionId).length, 0,
+        'Every status projection must have a committed delivery receipt')
+    } finally { store.close() }
+    return { executionId: result.executionId!, outputs }
+  } finally {
+    nodeRegistry.delete(jsonParser.id)
+    nodeExecutors.delete(jsonParser.id)
+  }
 }
 
 after(() => {
@@ -132,23 +147,6 @@ const sources = {
     updatedAt: '2026-08-27T18:00:04.000Z',
   }],
 }
-
-test('body activity keeps its telemetry time when a newer observation arrives', async () => {
-  const telemetryAt = '2026-10-28T18:00:00.000Z'
-  const observationAt = '2026-10-29T19:59:12.000Z'
-  const result = await robotStatusContextBuilderNode.execute!({
-    instruction: 'Report the recorded body state.',
-    environmentSummary: { sessions: [{ sessionId: 'robot-1', environmentId: 'ainekio',
-      status: 'connected', latestObservation: { timestamp: observationAt,
-        state: { body: { motionAvailable: true } }, capabilities: {} } }] },
-    robotTelemetry: [{ sessionId: 'robot-1', updatedAt: telemetryAt,
-      robotStatus: { state: 'active', vbat: 7.4 } }],
-  }, {})
-  assert.equal(result.sourceFacts.body.observationAt, observationAt)
-  assert.equal(result.sourceFacts.body.telemetryAt, telemetryAt)
-  assert.deepEqual(result.sourceFacts.body.motion,
-    { available: true, activity: 'active', observedAt: telemetryAt })
-})
 
 test('observation-only status projections do not renew carried activity evidence', async () => {
   const username = 'status-carried-activity'
@@ -241,10 +239,8 @@ test('Robot Status strictly validates semantic model output', () => {
   )
 })
 
-test('Robot Status output nodes require the checkpoint owner rather than writing tasks independently', async () => {
+test('Robot Status output node requires the checkpoint owner rather than writing tasks independently', async () => {
   await assert.rejects(robotStatusOutNode.execute!({ taskDecision: { objective: 'An unowned task.' } },
-    { username: 'unowned-status-output' }), /requires checkpointed execution/)
-  await assert.rejects(robotStatusWriterNode.execute!({ response: JSON.stringify(situation), sourceFacts: sources },
     { username: 'unowned-status-output' }), /requires checkpointed execution/)
   assert.equal(loadRobotStatus('unowned-status-output'), null)
 })
@@ -401,141 +397,26 @@ test('out-of-order projections retain facts together with their independent sour
   assert.equal(updated.sourceUpdatedAt.telemetry, time(25))
 })
 
-test('Robot Status context separates current facts from bounded narrative context', async () => {
-  const result = await robotStatusContextBuilderNode.execute!({
-    instruction: 'Return the compact status JSON.',
-    environmentSummary: {
-      sessions: [{
-        sessionId: 'robot-1',
-        environmentId: 'ainekio',
-        status: 'connected',
-        lastSeenAt: '2026-08-27T18:00:00.000Z',
-        latestObservation: {
-          timestamp: '2026-08-27T18:00:00.000Z',
-          state: { posture: 'standing', body: { motionAvailable: true } },
-          location: { label: 'work area' },
-          visual: {
-            id: 'frame-1',
-            timestamp: '2026-08-27T18:00:00.000Z',
-            source: 'robot-camera',
-            dataUrl: 'data:image/jpeg;base64,secret-image-data',
-          },
-          capabilities: {
-            actions: ['requestMotion'],
-            movement: true,
-            visual: true,
-          },
-        },
-      }],
-    },
-    robotTelemetry: [{
-      sessionId: 'robot-1',
-      updatedAt: '2026-08-27T18:00:01.000Z',
-      robotStatus: { vbat: 7.4, state: 'idle' },
-    }],
-    conversationHistory: [{
-      role: 'user',
-      content: 'Please keep looking for the cat.',
-      timestamp: '2026-08-27T18:00:02.000Z',
-    }],
-    robotHistory: [{
-      role: 'robot',
-      timestamp: '2026-08-27T18:00:03.000Z',
-      meta: {
-        bridgeRecord: {
-          direction: 'inbound',
-          status: 'completed',
-          actionId: 'action-1',
-          message: 'Wave completed.',
-          action: { id: 'action-1', type: 'requestMotion', description: 'wave' },
-        },
-      },
-    }],
-    activeDesires: sources.activeDesires,
-    previousStatus: { situation, history: [{ currentGoal: 'Find the cat' }] },
-  }, {})
-
-  assert.equal(result.sourceFacts.body.telemetry.vbat, 7.4)
-  assert.deepEqual(result.sourceFacts.body.battery, {
-    voltage: 7.4,
-    observedAt: '2026-08-27T18:00:01.000Z',
-  })
-  assert.deepEqual(result.sourceFacts.body.motion, {
-    available: true,
-    activity: 'idle',
-    observedAt: '2026-08-27T18:00:01.000Z',
-  })
-  assert.equal(result.sourceFacts.lastAction.description, 'wave')
-  assert.equal(result.sourceFacts.lastAction.status, 'completed')
-  assert.equal(result.sourceFacts.activeDesires[0].title, 'Find the cat')
-  assert.deepEqual(result.sourceFacts.body.capabilities.actions, ['requestMotion'])
-  assert.equal(result.context.environmentEvidence.location.label, 'work area')
-  assert.equal(JSON.stringify(result.context).includes('secret-image-data'), false)
-  assert.equal(result.messages.length, 2)
-})
-
-test('Robot Status retains the semantic description of the last generated movement', async () => {
-  const result = await robotStatusContextBuilderNode.execute!({
-    instruction: 'Return the compact status JSON.',
-    robotHistory: [{
-      role: 'robot',
-      timestamp: '2026-08-27T18:00:03.000Z',
-      meta: {
-        bridgeRecord: {
-          direction: 'inbound',
-          status: 'completed',
-          actionId: 'motion-1',
-          message: 'done',
-          action: {
-            id: 'motion-1',
-            type: 'requestMotion',
-            description: 'Raised both front legs, paused, then returned to standing.',
-          },
-        },
-      },
-    }],
-  }, {})
-
-  assert.equal(
-    result.sourceFacts.lastAction.description,
-    'Raised both front legs, paused, then returned to standing.',
-  )
-})
-
-test('Robot Status writer and reusable input node share the same canonical snapshot', async () => {
+test('Robot Status snapshot and reusable input node share the same canonical projection', async () => {
   const username = 'robot-status-writer-owner'
-  const { executionId, outputs: [, written] } = await statusGraph(username, [
-    { inputs: { taskDecision: { objective: situation.currentGoal, outcome: 'act', objectiveComplete: false,
-      reason: 'Inspect the work area.', requiredCompletionBasis: 'visual_observation' } } },
-    { type: 'robot_status_writer', inputs: {
-      response: JSON.stringify({ ...situation, currentGoal: 'A different objective suggested by status prose.' }),
-      sourceFacts: { ...sources, body: { ...sources.body, state: {
+  const writtenStatus = saveRobotStatus(username, situation, {
+    ...sources,
+    body: {
+      ...sources.body,
+      state: {
         body: { robotId: 'selected-body' },
         gateway: { robots: { 'selected-body': { model: 'v2-12servo' } } },
-      } } },
-    } },
+      },
+    },
+  })
+  const { executionId } = await statusGraph(username, [
+    { inputs: { taskDecision: { objective: situation.currentGoal, outcome: 'act', objectiveComplete: false,
+      reason: 'Inspect the work area.', requiredCompletionBasis: 'visual_observation' } } },
   ])
-  assert.equal(written.persisted, true)
-  assert.equal(written.event.meta.type, 'robot_status')
-  assert.match(written.event.content, /^Robot Status saved\.\n/)
-  assert.match(written.event.content, /Robot: selected-body \(v2-12servo\)/)
-  assert.match(written.event.content, /Bridge session: robot-1 \(connected\)/)
-  assert.match(written.event.content, /Observation time: 2026-08-27T18:00:00.000Z/)
-  assert.match(written.event.content, /Telemetry time: 2026-08-27T18:00:01.000Z/)
-  assert.match(written.event.content, /Battery: 7\.4 V/)
-  assert.match(written.event.content, /Motion: available\nBody state: idle/)
-  assert.match(written.event.content, /Last action: Wave\. — completed/)
-  assert.match(written.event.content, /Environment: A dim work area is the latest supported environment context\./)
-  assert.match(written.event.content, /Goal: Continue inspecting the work area\./)
-  assert.match(written.event.content, /Intent: Inspect the work area\./)
-  assert.match(written.event.content, /User context: The user is working nearby\./)
-  assert.match(written.event.content, /Active desires: Find the cat \(planning\)/)
-  assert.match(written.event.content, /Uncertainties: No fresh image was supplied to this status update\./)
-  assert.equal(written.event.content.includes(situation.situationalSummary), false)
 
   const read = await robotStatusNode.execute!({}, { username }, { historyLimit: 3 })
   assert.equal(read.found, true)
-  assert.equal(read.status.updatedAt, written.status.updatedAt)
+  assert.ok(read.status.updatedAt >= writtenStatus.updatedAt)
   assert.equal(read.context.situation.currentGoal, '', 'The fixture graph ended; its saved objective is historical')
   assert.equal(read.task, null)
   assert.equal(read.context.body.battery.voltage, 7.4)
@@ -890,10 +771,10 @@ test('Robot Status Out projects the correlated LLM completion decision from the 
 
 test('Environment selector receives the decision-bearing Robot Status fields', async () => {
   const username = 'robot-status-environment-owner'
+  saveRobotStatus(username, situation, sources)
   await statusGraph(username, [
     { inputs: { taskDecision: { objective: situation.currentGoal, outcome: 'act', objectiveComplete: false,
       reason: 'Inspect the work area.', requiredCompletionBasis: 'visual_observation' } } },
-    { type: 'robot_status_writer', inputs: { response: JSON.stringify(situation), sourceFacts: sources } },
   ])
   const read = await robotStatusNode.execute!({}, { username }, { historyLimit: 3 })
   const envelope = JSON.parse(buildEnvironmentSelectorEnvelope({
@@ -1007,7 +888,7 @@ test('reading a legacy snapshot removes stale current intent without deleting it
     && entry.currentIntent === legacy.situation.currentIntent))
 })
 
-test('Robot Status context builder and writer deliver delegated JPEG and matching recognition without retired standalone graph', async () => {
+test('Environment selector preserves matching recognition on delegated frames without retired standalone status graph', async () => {
   assert.equal(
     fs.existsSync(new URL('../../../etc/cognitive-graphs/robot-status-mode.json', import.meta.url)),
     false,
@@ -1042,28 +923,6 @@ test('Robot Status context builder and writer deliver delegated JPEG and matchin
         },
       },
     }
-    const built = await robotStatusContextBuilderNode.execute({
-      instruction: 'Refresh robot status.',
-      sessionId: 'selected-body',
-      environmentSummary: {
-        sessions: [
-          { sessionId: 'another-body', status: 'connected', lastSeenAt: '2099-01-01T00:00:00Z' },
-          { sessionId: 'selected-body', environmentId: 'ainekio', status: 'connected', latestObservation: {
-            timestamp: at, state: { body: { robotId: 'p4' } }, capabilities: {},
-          } },
-        ],
-      },
-      frames: [expected],
-      images: [{ type: 'image_url', image_url: { url: expected.dataUrl } }],
-      plannerDecision: { observed: 'Frame 43 selected', instruction: 'Update the situation from this frame.', reason: 'New camera evidence', decidedAt: at },
-    }, { robotOperatorContext: { sessionId: 'selected-body' } } as any, {})
-    const parts = built.messages[1].content
-    assert.equal(parts[1].image_url.url, expected.dataUrl)
-    const data = JSON.parse(parts[0].text)
-    assert.equal(data.sourceFacts.body.sessionId, 'selected-body')
-    assert.deepEqual(data.sourceFacts.visualFrames[0].recognition, expected.metadata.recognition)
-    assert.equal(data.sourceFacts.visualFrames[0].timestamp, at)
-    assert.ok(!parts[0].text.includes('base64'))
     const envelope = JSON.parse(buildEnvironmentSelectorEnvelope({ observation: { sessionId: 'selected-body', capabilities: { actions: [] } }, visualFrames: [expected] } as any))
     assert.ok(JSON.stringify(envelope).includes(JSON.stringify(expected.metadata.recognition)))
   }
@@ -1096,17 +955,6 @@ test('legacy prose without recorded evidence remains unknown after a new status 
   assert.equal(projected.recordedSituation.evidence.userContext, null)
   assert.equal(projected.recordedSituation.updatedAt, undefined)
   assert.equal(projected.recordedSituation.userContext, situation.userContext)
-})
-
-test('a new semantic review records fresh provenance even when its text is unchanged', async () => {
-  const { outputs } = await statusGraph('review-prose-evidence', [{ type: 'robot_status_writer', inputs: {
-    response: JSON.stringify(situation), sourceFacts: sources,
-  } }])
-  const saved = loadRobotStatus('review-prose-evidence')!
-  for (const field of ['situationalSummary', 'environmentDescription', 'userContext', 'uncertainties'] as const) {
-    assert.equal(saved.situationEvidence?.[field]?.recordedAt, outputs[0].status.updatedAt)
-    assert.deepEqual(saved.situationEvidence?.[field]?.sourceUpdatedAt, sources.sourceUpdatedAt)
-  }
 })
 
 test('receipt-only updates without new prose preserve every recorded field date', async () => {
@@ -1196,4 +1044,104 @@ test('receipt status tokens never overwrite situationalSummary and fresh connect
   const afterFreshObs = loadRobotStatus(username)!
   assert.equal(afterFreshObs.situation.situationalSummary, 'Clear view of the cyan floor lines and fiducial marker.')
   assert.deepEqual(afterFreshObs.situation.uncertainties, [], 'stale disconnect uncertainties clear on fresh connected visual observation')
+})
+
+test('C1: saveRobotStatus and loadRobotStatus enforce AES-256 encryption, 0o600 permissions, and fail-closed lock propagation', async t => {
+  const { initializeEncryption, lockProfile, unlockProfile } = await import('./encryption.js')
+  const { registerProfileStorageConfigGetter, systemPaths } = await import('./path-builder.js')
+  const { getProfileStorageConfig } = await import('./users.js')
+  const { isProfileLockedError } = await import('./profile-sync.js')
+
+  const encRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-robot-status-enc-'))
+  const profileDir = path.join(encRoot, 'profile')
+  fs.mkdirSync(profileDir, { recursive: true })
+  const username = `status-enc-${randomUUID().slice(0, 8)}`
+  const origUsersDb = systemPaths.usersDb
+  const origRun = systemPaths.run
+  systemPaths.usersDb = path.join(encRoot, 'users.json')
+  systemPaths.run = path.join(encRoot, 'run')
+
+  fs.writeFileSync(
+    systemPaths.usersDb,
+    JSON.stringify({
+      version: 1,
+      users: [{
+        id: `uid-${username}`,
+        username,
+        role: 'owner',
+        metadata: {
+          profileStorage: {
+            path: profileDir,
+            type: 'encrypted',
+            encryption: { type: 'aes256' },
+          },
+        },
+      }],
+    }),
+  )
+  registerProfileStorageConfigGetter(getProfileStorageConfig)
+  initializeEncryption(profileDir, 'status-secret-pass')
+
+  t.after(() => {
+    lockProfile(profileDir)
+    systemPaths.usersDb = origUsersDb
+    systemPaths.run = origRun
+    fs.rmSync(encRoot, { recursive: true, force: true })
+  })
+
+  const saved = saveRobotStatus(username, situation, sources)
+  assert.equal(saved.situation.situationalSummary, situation.situationalSummary)
+
+  const plainPath = path.join(profileDir, 'state', 'robot-status.json')
+  const encPath = `${plainPath}.enc`
+  assert.equal(fs.existsSync(plainPath), false, 'Encrypted profile must never leave a plaintext robot-status.json on disk')
+  assert.equal(fs.existsSync(encPath), true, 'Encrypted profile must persist state/robot-status.json.enc')
+  assert.equal(fs.statSync(encPath).mode & 0o777, 0o600, 'Encrypted robot-status.json.enc must enforce 0o600 permissions')
+  assert.equal(fs.readFileSync(encPath, 'utf8').includes(situation.situationalSummary), false, 'Ciphertext must not leak plaintext summary')
+
+  const loadedUnlocked = loadRobotStatus(username)
+  assert.equal(loadedUnlocked?.situation.situationalSummary, situation.situationalSummary)
+
+  lockProfile(profileDir)
+  assert.throws(
+    () => loadRobotStatus(username),
+    (error: unknown) => isProfileLockedError(error),
+    'Locked profile must propagate Profile is locked error instead of returning null',
+  )
+  assert.throws(
+    () => saveRobotStatus(username, situation, sources),
+    (error: unknown) => isProfileLockedError(error),
+    'Locked profile must reject writes with Profile is locked error',
+  )
+
+  unlockProfile(profileDir, 'status-secret-pass')
+  assert.equal(loadRobotStatus(username)?.situation.situationalSummary, situation.situationalSummary)
+
+  // Standard profile also enforces 0o600 permissions and preserves >32 keys in body records
+  const plainUser = `status-plain-${randomUUID().slice(0, 8)}`
+  const wideState = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`key_${i}`, i]))
+  saveRobotStatus(plainUser, situation, {
+    ...sources,
+    body: { ...sources.body, state: wideState },
+  })
+  assert.equal(fs.statSync(robotStatusPath(plainUser)).mode & 0o777, 0o600)
+  assert.equal(Object.keys(loadRobotStatus(plainUser)?.body?.state ?? {}).length, 40)
+})
+
+test('H5 + H6: robotStatusOut falls back to instruction on user turns and parseRobotStatusSituation checks own properties', async () => {
+  const username = `status-user-context-${randomUUID().slice(0, 8)}`
+  const { outputs: [humanOut, autoOut] } = await statusGraph(username, [
+    { inputs: { instruction: 'Check under the desk for my mug.', inputSource: 'user', response: 'Looking now.' } },
+    { inputs: { instruction: 'Autonomous curiosity check.', inputSource: 'autonomy', response: '' } },
+  ])
+  assert.equal(humanOut.status.situation.userContext, 'Check under the desk for my mug.')
+  assert.equal(autoOut.status.situation.userContext, 'Check under the desk for my mug.')
+
+  const inherited = Object.create({
+    situationalSummary: 'Inherited summary',
+    environmentDescription: 'Inherited env',
+    userContext: 'Inherited user',
+    uncertainties: [],
+  })
+  assert.throws(() => parseRobotStatusSituation(inherited), /valid situation fields/)
 })

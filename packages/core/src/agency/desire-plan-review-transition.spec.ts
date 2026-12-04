@@ -74,8 +74,10 @@ function review(verdict: DesireReview['verdict'] = 'approve'): DesireReview {
 function dependencies(
   saved: Desire[],
   entries: DesireScratchpadEntry[] = [],
+  persisted: Desire | null = null,
 ): Partial<DesirePlanReviewTransitionDependencies> {
   return {
+    loadDesire: async () => persisted,
     now: () => '2026-09-02T00:02:00.000Z',
     addScratchpadEntry: async (_id, entry) => {
       entries.push(entry)
@@ -179,9 +181,45 @@ test('review recording rejects receipts for a different persisted plan version',
 test('review recording exposes durable-storage failure and does not fabricate a receipt', async () => {
   await assert.rejects(
     recordDesirePlanReview(desire(), review(), true, 'profile-a', {
+      loadDesire: async () => null,
       loadReview: async () => null,
       saveReview: async () => { throw new Error('review storage unavailable') },
     }),
     /review storage unavailable/,
+  )
+})
+
+test('late plan review refuses to reopen a desire archived while review was in flight', async () => {
+  const saved: Desire[] = []
+  const entries: DesireScratchpadEntry[] = []
+  const archivedDesire: Desire = {
+    ...desire(),
+    status: 'archived',
+    currentStage: 'archived',
+    strength: 0,
+    dispositionReason: 'Relevance reached zero',
+  }
+
+  const applied = await applyDesirePlanReview(
+    desire(),
+    review(),
+    true,
+    'profile-a',
+    dependencies(saved, entries, archivedDesire),
+  )
+
+  assert.equal(applied.action, 'archived')
+  assert.equal(applied.desire.status, 'archived')
+  assert.equal(applied.desire.strength, 0)
+  assert.equal(saved.length, 0)
+  assert.equal(entries.length, 0)
+
+  await assert.rejects(
+    recordDesirePlanReview(desire(), review(), true, 'profile-a', {
+      loadDesire: async () => archivedDesire,
+      loadReview: async () => null,
+      saveReview: async () => undefined,
+    }),
+    /archived desire/,
   )
 })

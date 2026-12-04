@@ -3,32 +3,48 @@
  * Validate all cognitive graphs
  *
  * This script validates all .json files in etc/cognitive-graphs/
- * to ensure they conform to the schema and have valid cognitiveMode values.
+ * (and etc/cognitive-graphs/custom/ when present) to ensure they
+ * conform to the schema and have valid cognitiveMode values.
  *
  * Run: pnpm tsx scripts/validate-graphs.ts
  */
 
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { validateSvelteFlowGraph } from '../packages/core/src/cognitive-graph-schema.js';
 
-const GRAPHS_DIR = 'etc/cognitive-graphs';
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const GRAPHS_DIR = path.join(REPO_ROOT, 'etc', 'cognitive-graphs');
 const VALID_MODES = ['dual', 'agent', 'emulation', 'environment'];
 
 console.log('🔍 Validating cognitive graphs...\n');
 
 let totalGraphs = 0;
 let validGraphs = 0;
-let errors: Array<{ file: string; errors: string[] }> = [];
+const errors: Array<{ file: string; errors: string[] }> = [];
 
-// Get all .json files (excluding backups directory)
-const files = readdirSync(GRAPHS_DIR, { withFileTypes: true })
-  .filter(dirent => dirent.isFile() && dirent.name.endsWith('.json'))
-  .map(dirent => dirent.name);
+function collectGraphFiles(dir: string, prefix = ''): Array<{ display: string; fullPath: string }> {
+  if (!existsSync(dir)) return [];
+  const results: Array<{ display: string; fullPath: string }> = [];
+  for (const dirent of readdirSync(dir, { withFileTypes: true })) {
+    if (dirent.isFile() && dirent.name.endsWith('.json')) {
+      results.push({
+        display: prefix ? `${prefix}/${dirent.name}` : dirent.name,
+        fullPath: path.join(dir, dirent.name),
+      });
+    }
+  }
+  return results.sort((a, b) => a.display.localeCompare(b.display));
+}
 
-for (const file of files) {
+const files = [
+  ...collectGraphFiles(GRAPHS_DIR),
+  ...collectGraphFiles(path.join(GRAPHS_DIR, 'custom'), 'custom'),
+];
+
+for (const { display: file, fullPath: filePath } of files) {
   totalGraphs++;
-  const filePath = join(GRAPHS_DIR, file);
   console.log(`Validating: ${file}`);
 
   try {

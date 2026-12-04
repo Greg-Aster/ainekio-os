@@ -445,7 +445,7 @@ test('move_body(approach) returns target_not_visible without starting blind walk
   setEnvironmentBridgeEnabled(true)
   const now = new Date().toISOString()
   const frame = {
-    id: 'approach-frame-1',
+    id: 'ainekio-camera-gw-1-ainekio-v2-1-1',
     timestamp: now,
     mimeType: 'image/jpeg',
     dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
@@ -528,7 +528,15 @@ test('move_body(approach) returns target_not_visible without starting blind walk
     }, execCtx, {})
     assert.equal(visibleRes.dispatchState.pendingItems[0].kind, 'active_task')
     assert.equal(visibleRes.dispatchState.pendingItems[0].activeTaskProgram.steps[0].action.locomotionGoal.kind, 'approach')
-    assert.equal(recordedFrames.some(f => f.id === 'approach-frame-1'), true, 'Visible approach must record visualFrame on graphExecution')
+    assert.equal(
+      visibleRes.dispatchState.pendingItems[0].activeTaskProgram.steps[0].action.locomotionGoal.target.frameId,
+      'ainekio-camera-gw-1-ainekio-v2-1-1',
+    )
+    assert.equal(
+      recordedFrames.some(f => f.id === 'ainekio-camera-gw-1-ainekio-v2-1-1'),
+      true,
+      'Visible approach must record matching perception visualFrame on graphExecution',
+    )
 
     // Verify formatSpeakableThought cleans markdown/JSON and bounds at sentence boundary <= 320 chars
     const longThought = '**Step 1**: Let me look near the desk. {"mode":"walk","meters":0.5} '

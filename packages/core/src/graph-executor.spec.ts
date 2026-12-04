@@ -20,12 +20,36 @@ const { nodeExecutors, nodeRegistry } = await import('./nodes/index.js')
 const { defineNode, NodeInputValidationError } = await import('./nodes/types.js')
 const { ExecutionCheckpointer } = await import('./durable-execution/checkpointer.js')
 const { ExecutionStore } = await import('./durable-execution/store.js')
-const { executionDefinition } = await import('./durable-execution/graph-contract.js')
+const { executionAbortError, executionDefinition } = await import('./durable-execution/graph-contract.js')
 const { runGraph } = await import('./graph-runtime.js')
 const { openExecutionStore } = await import('./durable-execution/storage.js')
 const { withGraphWork } = await import('./durable-execution/runtime.js')
 const { getQueueManager } = await import('./queue/unified-queue-manager.js')
 after(() => eventBus.disconnect())
+
+test('work cancellation logs a notice and rethrows the original reason', async (t) => {
+  const { withUserContext } = await import('./context.js')
+  const user = { userId: 'cancel-log-fixture', username: 'cancel-log-fixture', role: 'owner' }
+  const info = t.mock.method(console, 'info', () => {})
+  const errors = t.mock.method(console, 'error', () => {})
+  const reason = 'Cancelled by owner'
+  const signal = AbortSignal.abort(reason)
+  const wrapped = executionAbortError(reason)
+  const failure = new Error('Workflow failed during cancellation')
+
+  for (const error of [reason, wrapped, failure]) {
+    await assert.rejects(() => withUserContext(user, async () => { throw error }, signal),
+      caught => caught === error)
+  }
+
+  assert.deepEqual(info.mock.calls.map(call => call.arguments), [
+    ['[context] Function execution cancelled:', reason],
+    ['[context] Function execution cancelled:', reason],
+  ])
+  assert.deepEqual(errors.mock.calls.map(call => call.arguments), [
+    ['[context] Function execution failed within context:', failure],
+  ])
+})
 
 function testNode(
   id: string,
@@ -299,13 +323,39 @@ test('input admitted at finalization resumes only the graph-declared input tail,
     decisions++
     return { ready: true }
   })
+  const receive = defineNode({
+    id: 'test_input_tail_receive',
+    name: 'Test Input Tail Receive',
+    category: 'utility',
+    description: 'Test-only event input receiver for late-input tail tests',
+    execution: { eventInput: true },
+    inputs: [],
+    outputs: [{ name: 'invocation', type: 'object' }],
+    properties: { drain: true, userGraph: 'environment' },
+    propertySchemas: {
+      drain: { type: 'boolean', default: true },
+      userGraph: { type: 'string', default: 'environment' },
+    },
+    async execute(_inputs, context, properties) {
+      const pending = context.graphExecution?.pendingEvents?.() ?? []
+      if (!pending.length) return { invocation: null }
+      const event = context.graphExecution?.waitForEvent?.('pending_input')
+      if (!event) return { invocation: null }
+      return {
+        invocation: {
+          graph: properties?.userGraph ?? 'environment',
+          context: event.payload,
+        },
+      }
+    },
+  })
   const handle = testNode('test_input_tail_handle', [{ name: 'invocation', type: 'object' }], [], async inputs => {
     handled.push(inputs.invocation.context.userMessage)
     return {}
   })
-  await withTestNodes([plan, handle], async () => {
+  await withTestNodes([plan, receive, handle], async () => {
     const workflow = graph([{ id: 'plan', nodeType: plan.id },
-      { id: 'receive', nodeType: 'execution_event_wait', activation: { mode: 'always' } },
+      { id: 'receive', nodeType: receive.id, activation: { mode: 'always' } },
       { id: 'handle', nodeType: handle.id }], [
       { id: 'order', source: 'plan', sourceHandle: 'ready', target: 'receive', targetHandle: 'control',
         data: { kind: 'control', when: { output: 'ready', truthy: true } } },
@@ -1366,4 +1416,210 @@ test('runGraph supports durable: false for stateless 1-pass enrichers and source
   const secondHash = sourceExecutableHash(repoRoot)
   assert.equal(firstHash, secondHash)
   assert.equal(firstHash.length, 64)
+})
+
+test('H1 + L1: pre-aborted AbortSignal causes zero UnhandledPromiseRejection, non-Error throws format cleanly, and trace log enforces permissions/redaction/rotation', async () => {
+  const { executeNodeByType } = await import('./graph-executor.js')
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const slow = testNode('test_h1_preaborted', [], [{ name: 'ok', type: 'boolean' }], async () => ({ ok: true }))
+    const stringThrower = testNode('test_l1_string_throw', [], [{ name: 'ok', type: 'boolean' }], async () => {
+      throw 'raw string failure inside /home/alice/profiles/alice/secret.json'
+    })
+    await withTestNodes([slow, stringThrower], async () => {
+      const controller = new AbortController()
+      controller.abort(new DOMException('Already cancelled', 'AbortError'))
+      await assert.rejects(
+        () => executeNodeByType(
+          { id: 'h1', type: 'genericNode', position: { x: 0, y: 0 }, data: { label: 'H1', nodeType: slow.id, properties: {} } },
+          {},
+          { abortSignal: controller.signal },
+        ),
+        /Already cancelled|AbortError/,
+      )
+      // Give the microtask queue a tick to surface any stray unhandled rejection
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(unhandled.length, 0, 'Pre-aborted AbortSignal must not trigger UnhandledPromiseRejection')
+
+      // L1 + H1 trace permissions/redaction/rotation
+      const tracePath = path.join(isolatedRoot, 'logs', 'graph-traces.ndjson')
+      fs.mkdirSync(path.dirname(tracePath), { recursive: true })
+      // Pre-seed > 2 MiB to verify rotation/trimming on next write
+      fs.writeFileSync(tracePath, `${'{"old":true}\n'.repeat(180_000)}`, { mode: 0o644 })
+      const failingGraph = graph([{ id: 'boom', nodeType: stringThrower.id }], [])
+      const failed = await executeGraph(failingGraph, {})
+      assert.equal(failed.status, 'failed')
+      assert.equal(failed.error?.message, 'raw string failure inside /home/alice/profiles/alice/secret.json')
+
+      const dirStat = fs.statSync(path.dirname(tracePath))
+      const fileStat = fs.statSync(tracePath)
+      assert.equal(dirStat.mode & 0o777, 0o700, 'Trace log directory must enforce 0700 permissions')
+      assert.equal(fileStat.mode & 0o777, 0o600, 'Trace log file must enforce 0600 permissions')
+      assert.ok(fileStat.size <= 2 * 1024 * 1024, `Trace file must be rotated/bounded under 2 MiB (got ${fileStat.size})`)
+      const lines = fs.readFileSync(tracePath, 'utf8').trim().split('\n')
+      const lastTrace = JSON.parse(lines.at(-1)!)
+      assert.equal(lastTrace.status, 'failed')
+      assert.equal(lastTrace.error.includes('/home/alice/profiles/alice/secret.json'), false, 'Absolute profile paths must be redacted from global trace log')
+      assert.ok(lastTrace.error.includes('[redacted-path]'))
+    })
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})
+
+test('M1: Option A loop scoping excludes post-loop sinks fed by loop nodes, honors activation.when dependencies, and marks deferred outputs skipped when loopSource is skipped', async () => {
+  // 1. Post-loop sink fed by BOTH a loop-body node AND loopSourceId must run ONCE after loop exit,
+  //    while non-output loop-body side-effect descendants still run on every iteration (ROBOT_BIBLE inner-dialogue contract).
+  {
+    let step = 0
+    const innerRuns: number[] = []
+    const sinkRuns: number[] = []
+    const model = testNode('test_m1_model', [{ name: 'state', type: 'number', optional: true }], [
+      { name: 'thought', type: 'number' },
+      { name: 'payload', type: 'number' },
+    ], async () => {
+      step += 1
+      return { thought: step, payload: step * 10 }
+    })
+    const innerOut = testNode('test_m1_inner', [{ name: 'thought', type: 'number' }], [{ name: 'logged', type: 'boolean' }], async inputs => {
+      innerRuns.push(inputs.thought)
+      return { logged: true }
+    })
+    const gate = testNode('test_m1_gate', [{ name: 'payload', type: 'number' }], [
+      { name: 'state', type: 'number' },
+      { name: 'more', type: 'boolean' },
+      { name: 'done', type: 'boolean' },
+    ], async inputs => ({
+      state: inputs.payload,
+      more: inputs.payload < 30,
+      done: inputs.payload >= 30,
+    }))
+    const finalSink = testNode('test_m1_sink', [
+      { name: 'payload', type: 'number' },
+      { name: 'state', type: 'number' },
+    ], [{ name: 'ok', type: 'boolean' }], async inputs => {
+      sinkRuns.push(inputs.payload)
+      return { ok: true }
+    })
+    await withTestNodes([model, innerOut, gate, finalSink], async () => {
+      const workflow = graph([
+        { id: 'model', nodeType: model.id, activation: { mode: 'always' } },
+        { id: 'inner', nodeType: innerOut.id },
+        { id: 'gate', nodeType: gate.id },
+        { id: 'sink', nodeType: finalSink.id },
+      ], [
+        { id: 'm-inner', source: 'model', sourceHandle: 'thought', target: 'inner', targetHandle: 'thought' },
+        { id: 'm-gate', source: 'model', sourceHandle: 'payload', target: 'gate', targetHandle: 'payload' },
+        { id: 'g-m', source: 'gate', sourceHandle: 'state', target: 'model', targetHandle: 'state', data: { loop: true, when: { output: 'more', equals: true } } },
+        // Post-loop sink fed by BOTH loop-body `model` and loop-source `gate`
+        { id: 'm-sink', source: 'model', sourceHandle: 'payload', target: 'sink', targetHandle: 'payload' },
+        { id: 'g-sink', source: 'gate', sourceHandle: 'state', target: 'sink', targetHandle: 'state', data: { when: { output: 'done', equals: true } } },
+      ])
+      const result = await executeGraph(workflow, {})
+      assert.equal(result.status, 'completed', result.error?.stack)
+      assert.deepEqual(innerRuns, [1, 2, 3], 'Loop-body inner-dialogue descendant must still run on every iteration')
+      assert.deepEqual(sinkRuns, [30], 'Post-loop output sink fed by both loop node and loopSource must run only once after loop exits')
+    })
+  }
+
+  // 2. activation.when dependency on loopSourceId defers output node until loop finishes AND marks it skipped if loopSourceId is skipped
+  {
+    const postRuns: number[] = []
+    let iter = 0
+    const start = testNode('test_m1_when_start', [{ name: 'next', type: 'number', optional: true }], [{ name: 'val', type: 'number' }], async () => {
+      iter += 1
+      return { val: iter }
+    })
+    const branch = testNode('test_m1_when_branch', [{ name: 'val', type: 'number' }], [
+      { name: 'goGate', type: 'boolean' },
+      { name: 'val', type: 'number' },
+    ], async inputs => ({
+      goGate: inputs.val === 1,
+      val: inputs.val,
+    }))
+    const loopGate = testNode('test_m1_when_gate', [{ name: 'val', type: 'number' }], [
+      { name: 'next', type: 'number' },
+      { name: 'again', type: 'boolean' },
+      { name: 'finished', type: 'boolean' },
+    ], async inputs => ({
+      next: inputs.val,
+      again: inputs.val === 1,
+      finished: inputs.val > 1,
+    }))
+    const postWhenOnly = testNode('test_m1_when_post', [], [{ name: 'ran', type: 'boolean' }], async () => {
+      postRuns.push(1)
+      return { ran: true }
+    })
+    await withTestNodes([start, branch, loopGate, postWhenOnly], async () => {
+      const workflow = graph([
+        { id: 'start', nodeType: start.id, activation: { mode: 'always' } },
+        { id: 'branch', nodeType: branch.id },
+        { id: 'gate', nodeType: loopGate.id },
+        {
+          id: 'post',
+          nodeType: postWhenOnly.id,
+          activation: {
+            mode: 'always',
+            when: [{ nodeId: 'gate', output: 'finished', equals: true }],
+          },
+        },
+      ], [
+        { id: 's-b', source: 'start', sourceHandle: 'val', target: 'branch', targetHandle: 'val' },
+        { id: 'b-g', source: 'branch', sourceHandle: 'val', target: 'gate', targetHandle: 'val', data: { when: { output: 'goGate', equals: true } } },
+        { id: 'g-s', source: 'gate', sourceHandle: 'next', target: 'start', targetHandle: 'next', data: { loop: true, when: { output: 'again', equals: true } } },
+      ])
+      const result = await executeGraph(workflow, {})
+      assert.equal(result.status, 'completed', result.error?.stack)
+      assert.deepEqual(postRuns, [])
+      assert.equal(result.nodes.get('gate')?.status, 'skipped')
+      assert.equal(result.nodes.get('post')?.status, 'skipped', 'Deferred output node must be explicitly marked skipped when loopSource is skipped')
+    })
+  }
+})
+
+test('M2 + L3 + L5: executeGraph blocks recursive callStack cycles, work_result_wait preserves all user_steering events, and InnerDialogueSaver has green palette', async () => {
+  const { workResultWaitNode } = await import('./nodes/utility/work-result-wait.node.js')
+  const { InnerDialogueSaverNode } = await import('./nodes/cognitive/inner-dialogue-saver.node.js')
+
+  // L5: InnerDialogueSaverNode uses Green output/memory-saver palette
+  assert.equal(InnerDialogueSaverNode.color, '#4ade80')
+  assert.equal(InnerDialogueSaverNode.bgColor, '#166534')
+
+  // M2: Recursive callStack cycle detection inside executeGraph
+  let recursiveWorkflow: any
+  const recurse = testNode('test_m2_recurse', [], [{ name: 'ok', type: 'boolean' }], async () => {
+    const nested = await executeGraph(recursiveWorkflow, {})
+    if (nested.status === 'failed' && nested.error) throw nested.error
+    return { ok: true }
+  })
+  await withTestNodes([recurse], async () => {
+    recursiveWorkflow = graph([{ id: 'n', nodeType: recurse.id }], [])
+    recursiveWorkflow.name = 'cycle-graph'
+    const result = await executeGraph(recursiveWorkflow, {})
+    assert.equal(result.status, 'failed')
+    assert.match(result.error?.message ?? '', /Recursive workflow_call cycle detected/i)
+  })
+
+  // L3: work_result_wait retains all queued user_steering turns instead of overwriting earlier ones
+  const events: any[] = [
+    { kind: 'user_steering', payload: { userMessage: 'First turn', timestamp: 1 } },
+    { kind: 'user_steering', payload: { userMessage: 'Second turn', timestamp: 2 } },
+    { kind: 'work_result', workItemId: 'w-1', payload: { effectId: 'eff-1', result: { state: 'completed', result: { answer: 'done' } } } },
+  ]
+  const out = await workResultWaitNode.execute(
+    { work: { effectId: 'eff-1' } },
+    {
+      graphExecution: {
+        events: () => [],
+        pendingEvents: () => events,
+        waitForEvent: () => events.shift(),
+      } as any,
+    },
+    {},
+  )
+  assert.deepEqual(out.userInput.steeringInputs.map((s: any) => s.userMessage), ['First turn', 'Second turn'])
+  assert.equal(out.userInput.userMessage, 'Second turn')
+  assert.deepEqual(out.userInput.pendingInstructionTurns.map((s: any) => s.userMessage), ['First turn', 'Second turn'])
 })

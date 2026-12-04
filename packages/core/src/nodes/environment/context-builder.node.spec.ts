@@ -1,6 +1,6 @@
 import { projectRobotStatusContext } from '../../robot-status.js'
 import { parseContext } from '../../context-serialization.js'
-import { executionEventContext } from '../utility/execution-context.node.js'
+import { executionEventContext } from '../../durable-execution/execution-context-helpers.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -1198,19 +1198,43 @@ test('tool_loop purpose builds immutable timestamp-free messages[0], 6 compact t
 
   const userPayload = JSON.parse(String(t1.messages[1].content))
   assert.equal(userPayload.origin, 'human')
-  assert.equal(userPayload.recent_dialogue.length, 6, 'Tool loop bounds baseline dialogue to <= 6 turns')
-  assert.equal(userPayload.recent_inner_dialogue.length, 6, 'Tool loop bounds recent inner dialogue to <= 6 thoughts')
-  assert.equal(userPayload.recent_inner_dialogue[0].content, '[Inner thought - reasoning]: thought-2')
-  assert.equal(userPayload.recent_inner_dialogue[5].content, '[Inner thought - reasoning]: thought-7')
+  assert.equal(userPayload.recent_dialogue.length, 10, 'Tool loop preserves all dialogue turns supplied by Conversation History without silent truncation')
+  assert.equal(userPayload.recent_inner_dialogue.length, 8, 'Tool loop preserves all inner dialogue entries supplied by Conversation History without silent truncation')
+  assert.equal(userPayload.recent_inner_dialogue[0].content, '[Inner thought - reasoning]: thought-0')
+  assert.equal(userPayload.recent_inner_dialogue[7].content, '[Inner thought - reasoning]: thought-7')
   assert.equal(Object.keys(userPayload).at(-1), 'timestamp', 'Mutable timestamp stays at the tail of messages[1]')
   assert.equal(typeof userPayload.quiet_hours?.active, 'boolean', 'Quiet hours is exposed factually without silent suppression')
 
+  const longDesireDescription = 'D'.repeat(260)
   const autoTurn = await environmentContextBuilderNode.execute(
-    { origin: 'autonomy', instruction: 'Explore the room', observation: v2Obs },
+    {
+      origin: 'autonomy',
+      instruction: 'Explore the room',
+      observation: {
+        ...v2Obs,
+        state: {
+          ...v2Obs.state,
+          gateway: { robots: { v2: { status: { vbat: 8.15, state: 'standing' } } } },
+        },
+      },
+      memories: Array.from({ length: 5 }, (_, i) => `memory-${i}`),
+      activeDesires: Array.from({ length: 7 }, (_, i) => ({
+        id: `d-${i}`,
+        title: `Desire ${i}`,
+        status: 'active',
+        description: i === 0 ? longDesireDescription : `desc-${i}`,
+      })),
+    },
     { currentTime: '2026-11-27T21:00:01Z' },
     { purpose: 'tool_loop' },
   )
   assert.equal(autoTurn.modelRole, 'autonomy', 'Autonomous tool-loop turns resolve to autonomy role')
+  const autoPayload = JSON.parse(String(autoTurn.messages[1].content))
+  assert.equal(autoPayload.recalled_memories.length, 5, 'Tool loop preserves all recalled memories supplied by upstream')
+  assert.equal(autoPayload.autonomy.active_desires.length, 7, 'Tool loop preserves all active desires without 5-desire cap')
+  assert.equal(autoPayload.autonomy.active_desires[0].description, longDesireDescription, 'Desire descriptions are not truncated at 200 chars')
+  assert.equal(autoPayload.robot.battery_v, 8.15, 'compactRobotBaseline falls back to gateway robot status vbat when batteryVoltage input is omitted')
+  assert.equal(autoPayload.robot.body_state, 'standing', 'compactRobotBaseline falls back to gateway robot status state when bodyState input is omitted')
 
   const distilled = await environmentContextBuilderNode.execute(
     { origin: 'human', instruction: 'Find my keys', triageRoute: 'multi_step_loop', observation: v2Obs },
@@ -1218,4 +1242,55 @@ test('tool_loop purpose builds immutable timestamp-free messages[0], 6 compact t
     { purpose: 'tool_loop' },
   )
   assert.equal(distilled.messages[0].content, 'Role: embodied_tool_loop_specialist')
+})
+
+test('M10 + L12 + H6: autonomy-vs-human precedence, cyclic send-text guard, and prototype-key rejection', async () => {
+  const { environmentEventRequestNode } = await import('./body-event.node.js')
+  const { environmentSendTextNode } = await import('./send-text.node.js')
+  const { suppliedContextSource } = await import('./context-routing.js')
+  const { compactRobotBaseline, describePendingToolActivity } = await import('../../environment-interface/tool-loop.js')
+
+  // M10: stale context.userMessage must not hijack an autonomous turn with context.autonomy or robotOperatorContext.plannerDecision
+  const autoWithStaleMsg = await environmentEventRequestNode.execute(
+    {},
+    {
+      userMessage: 'Stale earlier human message',
+      autonomy: true,
+      robotOperatorContext: { plannerDecision: { instruction: 'Inspect corner', reason: 'Curiosity' } },
+    } as any,
+    {},
+  )
+  assert.equal(autoWithStaleMsg.origin, 'autonomy')
+  assert.equal(autoWithStaleMsg.isHuman, false)
+  assert.equal(autoWithStaleMsg.message, 'Inspect corner')
+
+  // L12: cyclic input objects in environment_send_text do not cause stack overflow
+  const cyclic: Record<string, unknown> = {}
+  cyclic.message = cyclic
+  const sendRes = await environmentSendTextNode.execute({ text: cyclic }, {}, {})
+  assert.equal(sendRes.sent, false)
+  assert.equal(sendRes.status, 'empty')
+
+  // L13: describePendingToolActivity recognizes sense_environment(depth: true)
+  assert.match(
+    describePendingToolActivity([{
+      toolCallId: 'c1',
+      toolName: 'sense_environment',
+      canonicalKey: 'sense_environment:{"depth":true}',
+      args: { depth: true },
+      kind: 'visual_read',
+    }], 1),
+    /Checking depth clearance/,
+  )
+
+  // H6: suppliedContextSource and compactRobotBaseline reject prototype keys
+  assert.equal(suppliedContextSource({ sources: {} }, 'toString', {}), undefined)
+  assert.equal(suppliedContextSource({ sources: {} }, '__proto__', {}), undefined)
+  const protoObs = {
+    ...observation(),
+    state: { body: { robotId: 'constructor' }, gateway: { robots: {} } },
+  }
+  const protoBaseline = compactRobotBaseline(protoObs) as any
+  assert.equal(protoBaseline.battery_v, undefined)
+  assert.equal(protoBaseline.body_state, undefined)
 })

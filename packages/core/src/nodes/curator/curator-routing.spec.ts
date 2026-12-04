@@ -40,3 +40,19 @@ test('Curator requests provider JSON mode and retains standalone-source validati
   assert.equal(valid.curatedMemories[0].curated.provenance.kind, 'synthetic-exchange')
   assert.equal(valid.curatedMemories[0].curated.userMessage, response.userMessage)
 })
+
+test('Curator LLM validates role and rejects specialist environmentActionSelector and embedder roles', async () => {
+  const roleOptions = (CuratorLLMNode.propertySchemas?.role as any)?.options?.map((o: any) => o.value) ?? []
+  assert.equal(roleOptions.includes('environmentActionSelector'), false)
+  assert.equal(roleOptions.includes('embedder'), false)
+  for (const badRole of ['environmentActionSelector', 'embedder', 'nonexistentRole']) {
+    await assert.rejects(
+      CuratorLLMNode.execute(
+        { memories: [], personaSummary: 'Synthetic persona' },
+        { userId: 'synthetic-owner' },
+        { role: badRole },
+      ),
+      /Invalid Curator LLM role/,
+    )
+  }
+})

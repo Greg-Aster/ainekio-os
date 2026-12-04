@@ -50,9 +50,6 @@ import * as inputNodes from './input/index.js';
 // Output nodes
 import * as outputNodes from './output/index.js';
 
-// Routing nodes
-import * as routingNodes from './routing/index.js';
-
 // Context nodes
 import * as contextNodes from './context/index.js';
 
@@ -64,9 +61,6 @@ import * as llmNodes from './llm/index.js';
 
 // Control flow nodes
 import * as controlFlowNodes from './control-flow/index.js';
-
-// Operator nodes
-import * as operatorNodes from './operator/index.js';
 
 // Agent nodes
 import * as agentNodes from './agent/index.js';
@@ -132,12 +126,10 @@ function collectNodes(...modules: Record<string, unknown>[]): NodeDefinition[] {
 export const allNodes: NodeDefinition[] = collectNodes(
   inputNodes,
   outputNodes,
-  routingNodes,
   contextNodes,
   environmentNodes,
   llmNodes,
   controlFlowNodes,
-  operatorNodes,
   agentNodes,
   utilityNodes,
   personaNodes,

@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { graphEditorHref, statusStore, statusRefreshTrigger, nodeEditorMode, rightSidebarOpen as rightSidebarStore, currentUserStore, userDisplayNameStore } from '../stores/navigation';
   import { clearSecurityPolicy, fetchSecurityPolicy, policyStore, isOwner } from '../stores/security-policy';
-  import { apiFetch, apiUrl } from '../lib/client/api-config';
+  import { apiFetch, apiUrl, readJsonSafe } from '../lib/client/api-config';
   import HeadlessClaimBanner from './HeadlessClaimBanner.svelte';
   import ThemeToggle from './ThemeToggle.svelte';
   import LeftSidebar from './LeftSidebar.svelte';
@@ -39,6 +39,8 @@
 
   let cognitiveModes: ModeDefinition[] = [];
   $: cognitiveMode = $policyStore ? cognitiveModes.find(mode => mode.id === $policyStore.mode) ?? null : null;
+  $: canSwitchCognitiveMode = Boolean($isOwner && ($policyStore?.canChangeMode ?? true));
+  $: if (!canSwitchCognitiveMode && modeMenuOpen) modeMenuOpen = false;
   let modeMenuOpen = false;
   let modeLoading = false;
   let modeSaving = false;
@@ -128,8 +130,10 @@
     try {
       const res = await apiFetch('/api/status', { cache: 'no-store', signal: controller.signal });
       if (!res.ok) throw new Error(`Failed to load portal status (status ${res.status})`);
-      const data = await res.json();
-      if (!controller.signal.aborted) statusStore.set({ data, error: null, receivedAt: Date.now() });
+      const data = await readJsonSafe<any>(res);
+      if (controller.signal.aborted) return;
+      if (!data || typeof data !== 'object') throw new Error('Invalid portal status response');
+      statusStore.set({ data, error: null, receivedAt: Date.now() });
     } catch (error) {
       if (!controller.signal.aborted) statusStore.update(current => ({ ...current, data: current?.data ?? null, error: (error as Error).message }));
     }
@@ -143,9 +147,10 @@
     try {
       const res = await apiFetch('/api/cognitive-mode', { cache: 'no-store', signal: current.signal });
       if (!res.ok) throw new Error(`Failed to load cognitive mode (status ${res.status})`);
-      const data = await res.json();
+      const data = await readJsonSafe<any>(res);
       if (current.signal.aborted) return;
-      cognitiveModes = Array.isArray(data?.modes) ? data.modes : [];
+      if (!data || typeof data !== 'object') throw new Error('Invalid cognitive mode response');
+      cognitiveModes = Array.isArray(data.modes) ? data.modes : [];
       modeError = '';
     } catch (error) {
       if (!current.signal.aborted) modeError = (error as Error).message;
@@ -159,6 +164,7 @@
 
   async function changeCognitiveMode(nextMode: ModeDefinition['id']) {
     if (modeLoading) return;
+    if (typeof $policyStore !== 'undefined' && $policyStore && (!$isOwner || $policyStore.canChangeMode === false)) return;
     modeSaving = true;
     modeLoading = true;
     try {
@@ -169,8 +175,8 @@
       });
 
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || `Failed to update cognitive mode (status ${res.status})`);
+        const data = await readJsonSafe<{ error?: string }>(res);
+        throw new Error(data?.error || `Failed to update cognitive mode (status ${res.status})`);
       }
 
       if (closed) return;
@@ -199,9 +205,9 @@
     const current = systemRead = new AbortController();
     try {
       const res = await apiFetch('/api/system-status', { signal: current.signal });
-      const data = await res.json();
+      const data = await readJsonSafe<any>(res);
       if (current.signal.aborted) return;
-      if (!res.ok || !data.success) throw new Error(data.error || `Failed to load system status (status ${res.status})`);
+      if (!res.ok || !data?.success) throw new Error(data?.error || `Failed to load system status (status ${res.status})`);
       systemStatus = data;
       allowedModes = data.allowedModes || [];
       systemStatusError = '';
@@ -215,8 +221,8 @@
     try {
       const response = await apiFetch('/api/auth/logout', { method: 'POST' });
       if (!response.ok) {
-        const result = await response.json().catch(() => ({}));
-        throw new Error(result.error || `Logout failed (status ${response.status})`);
+        const result = await readJsonSafe<{ error?: string }>(response);
+        throw new Error(result?.error || `Logout failed (status ${response.status})`);
       }
       clearSecurityPolicy();
       currentUserStore.set(null);
@@ -251,12 +257,18 @@
     // On desktop, default to open; on mobile, default to closed
     const defaultLeft = !isMobile;
 
-    const savedLeft = localStorage.getItem('leftSidebarOpen');
+    let savedLeft: string | null = null;
+    try {
+      savedLeft = localStorage.getItem('leftSidebarOpen');
+    } catch {}
     leftSidebarOpen = savedLeft !== null ? savedLeft === 'true' : defaultLeft;
 
     // Right sidebar: if no saved preference exists, default to open on desktop
     // Store handles persistence; we just set the initial default
-    const savedRight = localStorage.getItem('rightSidebarOpen');
+    let savedRight: string | null = null;
+    try {
+      savedRight = localStorage.getItem('rightSidebarOpen');
+    } catch {}
     if (savedRight === null && !isMobile) {
       rightSidebarStore.set(true);
     }
@@ -319,9 +331,9 @@
     };
   });
 
-  // Dynamically load FlowEditorLayout when node editor mode is activated
+  // Dynamically load FlowEditorLayout when node editor mode is activated by the owner
   // This prevents @xyflow/svelte from being bundled into the main client bundle
-  $: if ($nodeEditorMode && !FlowEditorLayoutComponent && !flowEditorLoading && !flowEditorError) {
+  $: if ($nodeEditorMode && $isOwner && !FlowEditorLayoutComponent && !flowEditorLoading && !flowEditorError) {
     void loadFlowEditor();
   }
 
@@ -341,7 +353,9 @@
   // Toggle functions with persistence
   function toggleLeftSidebar() {
     leftSidebarOpen = !leftSidebarOpen;
-    localStorage.setItem('leftSidebarOpen', String(leftSidebarOpen));
+    try {
+      localStorage.setItem('leftSidebarOpen', String(leftSidebarOpen));
+    } catch {}
   }
 
   function toggleRightSidebar() {
@@ -414,7 +428,7 @@
   }
 </script>
 
-{#if $nodeEditorMode}
+{#if $nodeEditorMode && $isOwner}
   {#if flowEditorLoading}
     <div class="flex items-center justify-center h-screen bg-white dark:bg-slate-950">
       <div class="text-center">
@@ -431,6 +445,11 @@
       <button class="underline ml-4" on:click={() => nodeEditorMode.set(false)}>Return to site</button>
     </div>
   {/if}
+{:else if $nodeEditorMode && $policyStore && !$isOwner}
+  <div class="p-6 bg-white dark:bg-slate-950 text-gray-900 dark:text-gray-100 h-screen">
+    <p role="alert">Graph Editor access is restricted to the installation owner.</p>
+    <button class="underline mt-2" on:click={() => nodeEditorMode.set(false)}>Return to site</button>
+  </div>
 {:else}
 <div class="flex flex-col app-root w-screen overflow-hidden bg-white dark:bg-slate-950">
   <!-- Header Bar -->
@@ -518,18 +537,21 @@
         <button
           class={`mode-menu-trigger ${modeMenuOpen ? 'active' : ''}`}
           style={`--mode-accent:${modeVisual.color}; --mode-glow:${modeVisual.glow}`}
-          on:click={() => { modeMenuOpen = !modeMenuOpen; }}
-          aria-haspopup="listbox"
-          aria-expanded={modeMenuOpen}
-          title={cognitiveMode?.label ?? 'Mode'}
+          on:click={() => { if (canSwitchCognitiveMode) modeMenuOpen = !modeMenuOpen; }}
+          disabled={!canSwitchCognitiveMode}
+          aria-haspopup={canSwitchCognitiveMode ? 'listbox' : undefined}
+          aria-expanded={canSwitchCognitiveMode ? modeMenuOpen : undefined}
+          title={canSwitchCognitiveMode ? (cognitiveMode?.label ?? 'Mode') : `${cognitiveMode?.label ?? 'Mode'} (Owner only)`}
         >
           <span class="mode-dot" style={`background:${modeVisual.color}`}></span>
           <span class="mode-text hidden sm:inline">{modeLoading ? 'Loading…' : cognitiveMode?.label ?? 'Mode unavailable'}</span>
-          <svg class="w-4 h-4 text-gray-400 hidden sm:block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/>
-          </svg>
+          {#if canSwitchCognitiveMode}
+            <svg class="w-4 h-4 text-gray-400 hidden sm:block" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/>
+            </svg>
+          {/if}
         </button>
-        {#if modeMenuOpen}
+        {#if modeMenuOpen && canSwitchCognitiveMode}
           <div class="absolute right-0 mt-2 w-72 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg z-40">
             <div class="py-2">
               {#if cognitiveModes.length === 0}
@@ -574,18 +596,20 @@
           </div>
         {/if}
       </div>
-      <a
-        href={graphEditorHref()}
-        target="_blank"
-        rel="noopener noreferrer"
-        class="flex items-center justify-center p-2 border-0 bg-transparent cursor-pointer rounded-md transition-all text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/10"
-        aria-label="Open Graph Editor in a new tab"
-        title="Open Graph Editor in a new tab"
-      >
-        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4"/>
-        </svg>
-      </a>
+      {#if $isOwner}
+        <a
+          href={graphEditorHref()}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="flex items-center justify-center p-2 border-0 bg-transparent cursor-pointer rounded-md transition-all text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/10"
+          aria-label="Open Graph Editor in a new tab"
+          title="Open Graph Editor in a new tab"
+        >
+          <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4"/>
+          </svg>
+        </a>
+      {/if}
       <button
         on:click={toggleRightSidebar}
         class="flex items-center justify-center p-2 border-0 bg-transparent text-purple-600 dark:text-purple-400 cursor-pointer rounded-md transition-all hover:bg-gray-100 dark:hover:bg-white/10"

@@ -145,7 +145,7 @@ export async function handleLogin(req: UnifiedRequest): Promise<UnifiedResponse>
       userId: user.id,
       username: user.username,
       role: user.role,
-      sessionId: session.id,
+      sessionIdPrefix: session.id.slice(0, 8),
       encryptionUnlocked,
       encryptionError,
     },
@@ -238,7 +238,7 @@ export async function handleLogout(req: UnifiedRequest): Promise<UnifiedResponse
         level: 'info',
         category: 'security',
         event: 'user_logged_out',
-        details: { sessionId, userId, username },
+        details: { sessionIdPrefix: sessionId.slice(0, 8), userId, username },
         actor: userId || 'user',
       });
     }
@@ -479,7 +479,7 @@ export async function handleRegister(req: UnifiedRequest): Promise<UnifiedRespon
       userId: user.id,
       username: user.username,
       role: user.role,
-      sessionId: session.id,
+      sessionIdPrefix: session.id.slice(0, 8),
     },
     actor: user.id,
   });
@@ -713,7 +713,7 @@ export async function handleGuest(_req: UnifiedRequest): Promise<UnifiedResponse
     category: 'security',
     event: 'guest_session_created',
     actor: guestUser.id,
-    details: { sessionId: session.id },
+    details: { sessionIdPrefix: session.id.slice(0, 8) },
   });
 
   return {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { apiFetch } from '../lib/client/api-config';
-  import { DEFAULT_OLLAMA_CHAT_MODEL } from '../lib/client/model-defaults';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
+  import { DEFAULT_OLLAMA_CHAT_MODEL } from '@metahuman/core/model-defaults';
   import { statusRefreshTrigger } from '../stores/navigation';
 
   type DefaultBackend = 'auto' | 'ollama' | 'llama-cpp';
@@ -16,33 +16,15 @@
   interface LocalModelArtifact {
     id: string;
     displayName: string;
-    source: 'ollama-store' | 'huggingface-cache';
+    source: 'ollama-store';
     compatibleProviders: string[];
     format: string;
     architecture?: string;
     modelType?: string;
     quantization?: string;
     sizeBytes: number;
-    path: string;
     installed: boolean;
     error?: string;
-  }
-
-  interface SourceLoraAdapter {
-    name: string;
-    path: string;
-    createdAt: string;
-    valid: boolean;
-    baseModel?: string;
-    loraRank?: number;
-    sizeBytes?: number;
-    compatibleWithTarget?: boolean;
-  }
-
-  interface OllamaLoraAdapter extends SourceLoraAdapter {
-    compatibleWithTarget: boolean;
-    supportedByOllama: boolean;
-    unavailableReason?: string;
   }
 
   interface BigBrotherConfig {
@@ -63,21 +45,27 @@
     { value: 'gemini', label: 'Gemini (Antigravity)', description: 'Runs Gemini Flash in the visible Big Brother terminal' },
   ];
 
+  const BIG_BROTHER_REASONING_EFFORTS: Record<string, readonly string[]> = {
+    codex: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+    gemini: ['low', 'medium', 'high', 'xhigh', 'max'],
+    'claude-code': [],
+  };
+
   let mounted = true;
   let configLoaded = false;
   let configError: string | null = null;
   let configRead: AbortController | null = null;
   let statusRead: AbortController | null = null;
-  let loraRead: AbortController | null = null;
   let bigBrotherRead: AbortController | null = null;
-  let loraError: string | null = null;
+  let remoteTestRead: AbortController | null = null;
+  let remoteConnectRead: AbortController | null = null;
   let bigBrotherError: string | null = null;
   let connectedRemoteUrl = '';
   let loading = true;
   let error: string | null = null;
   let savedNotice: string | null = null;
 
-  let activeBackend: DefaultBackend = 'auto';
+  let activeBackend: DefaultBackend | null = null;
   let configuredActiveBackend = 'auto';
   let preferredLocalBackend: 'ollama' | 'llama-cpp' = 'ollama';
   let resolvedBackend: ResolvedBackend | null = null;
@@ -112,10 +100,6 @@
   let ollamaKeepAlive = '5m';
   let ollamaEnableThinking = false;
   let showOllamaAdvanced = false;
-  let showOllamaLoras = false;
-  let ollamaLoraAdapters: OllamaLoraAdapter[] = [];
-  let loadingOllamaLoras = false;
-  let buildingOllamaLora: string | null = null;
   $: ollamaArtifacts = sharedArtifacts.filter(artifact =>
     artifact.installed &&
     artifact.source === 'ollama-store' &&
@@ -156,11 +140,28 @@
 
   onDestroy(() => {
     mounted = false;
-    configRead?.abort(); statusRead?.abort(); loraRead?.abort(); bigBrotherRead?.abort();
+    configRead?.abort();
+    statusRead?.abort();
+    bigBrotherRead?.abort();
+    remoteTestRead?.abort();
+    remoteConnectRead?.abort();
   });
 
   function isDefaultBackend(value: string): value is DefaultBackend {
     return value === 'auto' || value === 'ollama' || value === 'llama-cpp';
+  }
+
+  function validReasoningEffortsForProvider(provider: string): readonly string[] {
+    return BIG_BROTHER_REASONING_EFFORTS[provider] ?? [];
+  }
+
+  function handleBigBrotherProviderChange() {
+    bigBrotherModel = '';
+    const allowed = validReasoningEffortsForProvider(bigBrotherProvider);
+    if (!allowed.includes(bigBrotherReasoningEffort)) {
+      bigBrotherReasoningEffort = '';
+    }
+    void saveBigBrotherConfig();
   }
 
   function restartNotice(label = 'Backend configuration saved'): string {
@@ -192,16 +193,14 @@
     const artifact = ollamaArtifacts.find(candidate => candidate.id === ollamaModelSelection);
     if (!artifact) {
       ollamaModel = '';
-      void loadOllamaLoras('');
       return;
     }
     ollamaModel = artifact.displayName;
-    void loadOllamaLoras(ollamaModel);
   }
 
   function applyBackendConfig(config: any) {
     configuredActiveBackend = config.activeBackend || 'auto';
-    activeBackend = isDefaultBackend(configuredActiveBackend) ? configuredActiveBackend : 'auto';
+    activeBackend = isDefaultBackend(configuredActiveBackend) ? configuredActiveBackend : null;
     preferredLocalBackend = config.preferredLocalBackend === 'llama-cpp' ? 'llama-cpp' : 'ollama';
     llamaEndpoint = config.llamaCpp?.endpoint ?? 'http://127.0.0.1:8080';
     llamaModel = config.llamaCpp?.model ?? '';
@@ -233,67 +232,6 @@
     syncOllamaModelSelection();
   }
 
-  async function loadOllamaLoras(targetModel = ollamaModel) {
-    if (!mounted) return;
-    loraRead?.abort();
-    const controller = new AbortController();
-    loraRead = controller;
-    loraError = null;
-    if (!targetModel.trim()) {
-      ollamaLoraAdapters = [];
-      loadingOllamaLoras = false;
-      return;
-    }
-    loadingOllamaLoras = true;
-    try {
-      const res = await apiFetch(`/api/ollama/loras?model=${encodeURIComponent(targetModel.trim())}`, {
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || `Ollama LoRA settings returned ${res.status}`);
-      }
-      controller.signal.throwIfAborted();
-      ollamaLoraAdapters = data.available;
-    } catch (err) {
-      if (!controller.signal.aborted) loraError = err instanceof Error ? err.message : String(err);
-    } finally {
-      if (loraRead === controller) loadingOllamaLoras = false;
-    }
-  }
-
-  async function buildOllamaLora(adapter: OllamaLoraAdapter) {
-    if (adapter.unavailableReason || !ollamaModel.trim()) return;
-    const baseModel = ollamaModel.trim();
-    buildingOllamaLora = adapter.name;
-    clearMessages();
-    try {
-      const res = await apiFetch('/api/ollama/loras', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          adapterName: adapter.name,
-          baseModel,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        error = data.error || 'Failed to create Ollama model from the selected LoRA';
-        return;
-      }
-      if (!mounted) return;
-      if (ollamaModel.trim() === baseModel) ollamaModel = data.modelName;
-      savedNotice = `${data.modelName} was created and saved as the Ollama default.`;
-      await loadStatus();
-      await loadOllamaLoras(ollamaModel);
-      statusRefreshTrigger.update(n => n + 1);
-    } catch {
-      error = 'Failed to create Ollama model from the selected LoRA';
-    } finally {
-      buildingOllamaLora = null;
-    }
-  }
-
   async function loadBackendSettings() {
     if (!mounted) return;
     configRead?.abort();
@@ -306,18 +244,20 @@
       const res = await apiFetch('/api/llm-backend/config', {
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
       });
-      if (!res.ok) {
-        throw new Error(`Backend configuration returned ${res.status}`);
+      const config = await readJsonSafe(res);
+      if (!res.ok || !config) {
+        throw new Error(config?.error || `HTTP ${res.status}`);
       }
-      const config = await res.json();
       controller.signal.throwIfAborted();
+      if (!mounted) return;
       applyBackendConfig(config);
       configLoaded = true;
-      void loadOllamaLoras();
     } catch (err) {
-      if (!controller.signal.aborted) configError = 'Failed to load saved backend configuration';
+      if (!controller.signal.aborted && mounted) {
+        configError = err instanceof Error ? err.message : 'Failed to load saved backend configuration';
+      }
     } finally {
-      if (configRead === controller) loading = false;
+      if (configRead === controller && mounted) loading = false;
     }
   }
 
@@ -332,22 +272,26 @@
       const res = await apiFetch('/api/llm-backend/status', {
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
       });
-      if (!res.ok) {
-        throw new Error(`Backend status returned ${res.status}`);
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
       }
 
-      const data = await res.json();
       controller.signal.throwIfAborted();
+      if (!mounted) return false;
       available = data.available;
       resolvedBackend = data.active?.resolvedBackend || null;
       sharedArtifacts = data.sharedArtifacts || data.available?.sharedArtifacts || [];
       syncOllamaModelSelection();
       return true;
     } catch (err) {
-      if (!controller.signal.aborted) statusWarning = 'Live service status is unavailable. Saved settings are still editable.';
+      if (!controller.signal.aborted && mounted) {
+        const reason = err instanceof Error ? err.message : String(err);
+        statusWarning = `Live service status is unavailable (${reason}). Saved settings are still editable.`;
+      }
       return false;
     } finally {
-      if (statusRead === controller) statusLoading = false;
+      if (statusRead === controller && mounted) statusLoading = false;
     }
   }
 
@@ -373,22 +317,24 @@
         body: JSON.stringify(updates),
       });
 
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        error = data.error || 'Failed to save default backend';
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data?.success) {
+        if (mounted) error = data?.error || `HTTP ${res.status}`;
         return;
       }
 
+      if (!mounted) return;
       configuredActiveBackend = to;
       activeBackend = to;
       savedNotice = to === 'llama-cpp' ? 'Default chat backend saved as llama.cpp.' : restartNotice(`Default chat backend saved as ${getBackendLabel(to)}`);
       await loadStatus();
+      if (!mounted) return;
       window.dispatchEvent(new CustomEvent('backend-changed', { detail: { backend: to, requiresRestart: to !== 'llama-cpp' } }));
       statusRefreshTrigger.update(n => n + 1);
     } catch (err) {
-      error = 'Failed to save default backend';
+      if (mounted) error = err instanceof Error ? err.message : 'Failed to save default backend';
     } finally {
-      savingDefault = false;
+      if (mounted) savingDefault = false;
     }
   }
 
@@ -404,17 +350,22 @@
           enableThinking: llamaThinking, capabilities: llamaImages ? ['text', 'image'] : ['text'],
         } }),
       });
-      const data = await response.json();
-      if (!response.ok || !data.success) throw new Error(data.error || 'Could not save llama.cpp settings');
+      const data = await readJsonSafe(response);
+      if (!response.ok || !data?.success) throw new Error(data?.error || `HTTP ${response.status}`);
+      if (!mounted) return;
       configuredActiveBackend = 'llama-cpp';
       activeBackend = 'llama-cpp';
       preferredLocalBackend = 'llama-cpp';
       await loadStatus();
+      if (!mounted) return;
       savedNotice = 'llama.cpp settings saved and selected.';
       window.dispatchEvent(new CustomEvent('backend-changed', { detail: { backend: 'llama-cpp', requiresRestart: false } }));
       statusRefreshTrigger.update(n => n + 1);
-    } catch (err) { error = err instanceof Error ? err.message : 'Could not save llama.cpp settings'; }
-    finally { savingLlama = false; }
+    } catch (err) {
+      if (mounted) error = err instanceof Error ? err.message : 'Could not save llama.cpp settings';
+    } finally {
+      if (mounted) savingLlama = false;
+    }
   }
 
   async function saveOllamaConfig() {
@@ -447,24 +398,25 @@
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        error = data.error || 'Failed to save Ollama config';
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data?.success) {
+        if (mounted) error = data?.error || `HTTP ${res.status}`;
         return;
       }
 
+      if (!mounted) return;
       savedNotice = 'Ollama configuration saved. New requests will use these backend defaults unless a model or graph overrides them.';
       await loadStatus();
-      await loadOllamaLoras(ollamaModel);
+      if (!mounted) return;
       statusRefreshTrigger.update(n => n + 1);
     } catch (err) {
-      error = 'Failed to save Ollama config';
+      if (mounted) error = err instanceof Error ? err.message : 'Failed to save Ollama config';
     } finally {
-      savingOllamaConfig = false;
+      if (mounted) savingOllamaConfig = false;
     }
   }
 
-  async function controlLLMBackend(backend: 'ollama', action: 'start' | 'stop' | 'restart') {
+  async function controlLLMBackend(backend: 'ollama', action: 'start' | 'stop') {
     actionInProgress = `${backend}-${action}`;
     clearMessages();
 
@@ -475,16 +427,17 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        error = data.error || `Failed to ${action} ${getBackendLabel(backend)}`;
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data?.success) {
+        if (mounted) error = data?.error || `HTTP ${res.status}`;
         return;
       }
+      if (!mounted) return;
       await loadStatus();
     } catch (err) {
-      error = `Failed to ${action} ${getBackendLabel(backend)}`;
+      if (mounted) error = err instanceof Error ? err.message : `Failed to ${action} ${getBackendLabel(backend)}`;
     } finally {
-      actionInProgress = null;
+      if (mounted) actionInProgress = null;
     }
   }
 
@@ -497,9 +450,10 @@
     bigBrotherError = null;
     try {
       const res = await apiFetch('/api/big-brother-config', { signal: controller.signal });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load Big Brother configuration');
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data?.config) throw new Error(data?.error || `HTTP ${res.status}`);
       controller.signal.throwIfAborted();
+      if (!mounted) return;
       bigBrotherConfig = data.config;
       if (JSON.stringify([bigBrotherProvider, bigBrotherModel, bigBrotherReasoningEffort]) === draft) {
         bigBrotherModel = data.config?.model || '';
@@ -507,13 +461,18 @@
         bigBrotherProvider = data.config?.provider || 'claude-code';
       }
     } catch (err) {
-      if (!controller.signal.aborted) bigBrotherError = err instanceof Error ? err.message : String(err);
+      if (!controller.signal.aborted && mounted) {
+        bigBrotherError = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
   async function saveBigBrotherConfig() {
-    const submitted = { model: bigBrotherModel, reasoningEffort: bigBrotherReasoningEffort, provider: bigBrotherProvider };
-    const stillSubmitted = () => bigBrotherModel === submitted.model && bigBrotherReasoningEffort === submitted.reasoningEffort && bigBrotherProvider === submitted.provider;
+    const allowedEfforts = validReasoningEffortsForProvider(bigBrotherProvider);
+    const normalizedEffort = allowedEfforts.includes(bigBrotherReasoningEffort) ? bigBrotherReasoningEffort : '';
+    const draft = { model: bigBrotherModel, reasoningEffort: bigBrotherReasoningEffort, provider: bigBrotherProvider };
+    const submitted = { model: bigBrotherModel, reasoningEffort: normalizedEffort, provider: bigBrotherProvider };
+    const stillSubmitted = () => bigBrotherModel === draft.model && bigBrotherReasoningEffort === draft.reasoningEffort && bigBrotherProvider === draft.provider;
     savingBigBrother = true;
     clearMessages();
 
@@ -524,8 +483,8 @@
         body: JSON.stringify(submitted),
       });
 
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save Big Brother settings');
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data?.success) throw new Error(data?.error || `HTTP ${res.status}`);
       if (!mounted) return;
       bigBrotherConfig = data.config;
       if (stillSubmitted()) {
@@ -543,7 +502,7 @@
         bigBrotherReasoningEffort = bigBrotherConfig.reasoningEffort || '';
       }
     } finally {
-      savingBigBrother = false;
+      if (mounted) savingBigBrother = false;
     }
   }
 
@@ -553,6 +512,9 @@
       return;
     }
 
+    remoteTestRead?.abort();
+    const controller = new AbortController();
+    remoteTestRead = controller;
     testingRemoteServer = true;
     remoteServerTestResult = null;
     clearMessages();
@@ -568,14 +530,20 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
 
-      const data = await res.json();
-      remoteServerTestResult = res.ok ? data : { success: false, error: data.error || 'Test failed' };
+      const data = await readJsonSafe(res);
+      if (controller.signal.aborted || !mounted) return;
+      remoteServerTestResult = res.ok && data
+        ? data
+        : { success: false, error: data?.error || `HTTP ${res.status}` };
     } catch (err) {
-      remoteServerTestResult = { success: false, error: 'Failed to test connection' };
+      if (!controller.signal.aborted && mounted) {
+        remoteServerTestResult = { success: false, error: err instanceof Error ? err.message : 'Failed to test connection' };
+      }
     } finally {
-      testingRemoteServer = false;
+      if (remoteTestRead === controller && mounted) testingRemoteServer = false;
     }
   }
 
@@ -585,6 +553,9 @@
       return;
     }
 
+    remoteConnectRead?.abort();
+    const controller = new AbortController();
+    remoteConnectRead = controller;
     savingRemoteConfig = true;
     clearMessages();
 
@@ -600,11 +571,12 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
 
-      const data = await res.json();
-      if (res.ok && data.success) {
-        if (!mounted) return;
+      const data = await readJsonSafe(res);
+      if (controller.signal.aborted || !mounted) return;
+      if (res.ok && data?.success) {
         connectedRemoteUrl = data.sessionSaved ? data.serverUrl : connectedRemoteUrl;
         remoteServerTestResult = {
           success: true,
@@ -613,14 +585,17 @@
           models: data.models,
         };
         await loadStatus();
+        if (!mounted) return;
         statusRefreshTrigger.update(n => n + 1);
       } else {
-        remoteServerTestResult = { success: false, error: data.error || 'Connection failed' };
+        remoteServerTestResult = { success: false, error: data?.error || `HTTP ${res.status}` };
       }
     } catch (err) {
-      error = 'Failed to connect to server';
+      if (!controller.signal.aborted && mounted) {
+        error = err instanceof Error ? err.message : 'Failed to connect to server';
+      }
     } finally {
-      savingRemoteConfig = false;
+      if (remoteConnectRead === controller && mounted) savingRemoteConfig = false;
     }
   }
 
@@ -630,20 +605,22 @@
 
     try {
       const res = await apiFetch('/api/remote-server/disconnect', { method: 'DELETE' });
-      if (res.ok) {
+      const data = await readJsonSafe(res);
+      if (!mounted) return;
+      if (res.ok && data?.success !== false) {
         remoteServerUrl = '';
         connectedRemoteUrl = '';
         remoteServerTestResult = null;
         await loadStatus();
+        if (!mounted) return;
         statusRefreshTrigger.update(n => n + 1);
       } else {
-        const data = await res.json();
-        error = data.error || 'Failed to disconnect';
+        error = data?.error || `HTTP ${res.status}`;
       }
     } catch (err) {
-      error = 'Failed to disconnect';
+      if (mounted) error = err instanceof Error ? err.message : 'Failed to disconnect';
     } finally {
-      savingRemoteConfig = false;
+      if (mounted) savingRemoteConfig = false;
     }
   }
 
@@ -806,7 +783,7 @@
             {:else}
               <label class="block text-sm">
                 <span class="block font-medium text-gray-700 dark:text-gray-300 mb-1">Custom model name</span>
-                <input class="input-field font-mono" bind:value={ollamaModel} on:input={() => { loraRead?.abort(); ollamaLoraAdapters = []; }} on:change={() => loadOllamaLoras()} placeholder="model:tag" />
+                <input class="input-field font-mono" bind:value={ollamaModel} placeholder="model:tag" />
                 <span class="block mt-1 text-xs text-gray-500 dark:text-gray-400">The model must already exist in the configured Ollama service.</span>
               </label>
             {/if}
@@ -879,69 +856,6 @@
                 </label>
               </div>
             {/if}
-
-            <div class="rounded-lg border border-gray-200 dark:border-gray-700 p-3">
-              <button
-                type="button"
-                class="w-full flex items-center justify-between text-left text-sm font-medium text-gray-800 dark:text-gray-200"
-                on:click={() => showOllamaLoras = !showOllamaLoras}
-              >
-                <span>LoRA and fine-tuned models</span>
-                <span aria-hidden="true">{showOllamaLoras ? '−' : '+'}</span>
-              </button>
-
-              {#if showOllamaLoras}
-                <div class="mt-3 space-y-3">
-                  <p class="m-0 text-xs text-gray-500 dark:text-gray-400">
-                    Ollama packages a compatible LoRA with its exact base as a derived model. Already merged or previously created models appear in the main model dropdown above.
-                  </p>
-                  {#if loadingOllamaLoras}
-                    <div class="text-xs text-gray-500">Loading profile adapters…</div>
-                  {:else if loraError}
-                    <div class="banner banner-error">{loraError}<button class="btn-secondary btn-sm" on:click={() => loadOllamaLoras()}>Reload adapters</button></div>
-                  {:else if ollamaLoraAdapters.length === 0}
-                    <div class="rounded-md bg-gray-50 dark:bg-gray-800 p-2 text-xs text-gray-500 dark:text-gray-400">
-                      No profile LoRA directories containing adapter_model.safetensors and adapter_config.json were found.
-                    </div>
-                  {:else}
-                    <div class="space-y-2">
-                      {#each ollamaLoraAdapters as adapter}
-                        <div class="rounded-md border border-gray-200 dark:border-gray-700 p-2 text-sm">
-                          <div class="flex items-start gap-2">
-                            <div class="min-w-0 flex-1">
-                              <div class="font-medium text-gray-800 dark:text-gray-200">
-                                {adapter.name}
-                                {#if adapter.compatibleWithTarget && adapter.supportedByOllama}
-                                  <span class="ml-1 text-xs text-green-600 dark:text-green-400">Compatible</span>
-                                {:else if adapter.compatibleWithTarget === false}
-                                  <span class="ml-1 text-xs text-amber-600 dark:text-amber-400">Different base model</span>
-                                {:else}
-                                  <span class="ml-1 text-xs text-amber-600 dark:text-amber-400">Unavailable for Ollama</span>
-                                {/if}
-                              </div>
-                              <div class="mt-1 text-xs text-gray-500 dark:text-gray-400 break-all">
-                                {adapter.baseModel || 'Unknown base model'}{adapter.loraRank ? ` · rank ${adapter.loraRank}` : ''}{adapter.sizeBytes ? ` · ${formatArtifactSize(adapter.sizeBytes)}` : ''}
-                              </div>
-                              {#if adapter.unavailableReason}
-                                <div class="mt-1 text-xs text-amber-700 dark:text-amber-300">{adapter.unavailableReason}</div>
-                              {/if}
-                            </div>
-                            <button
-                              type="button"
-                              class="btn-secondary btn-sm shrink-0"
-                              on:click={() => buildOllamaLora(adapter)}
-                              disabled={Boolean(adapter.unavailableReason) || buildingOllamaLora !== null}
-                            >
-                              {buildingOllamaLora === adapter.name ? 'Building…' : 'Build & use'}
-                            </button>
-                          </div>
-                        </div>
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
-              {/if}
-            </div>
 
             <p class="m-0 text-xs text-gray-500 dark:text-gray-400">
               Starts automatically with Ainekio OS when selected as the default backend.
@@ -1057,7 +971,7 @@
       {#if bigBrotherError}<div class="banner banner-error">{bigBrotherError}<button class="btn-secondary" on:click={loadBigBrotherConfig}>Reload Big Brother settings</button></div>{/if}
       {#if bigBrotherConfig}
       <label for="big-brother-provider" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Provider</label>
-      <select id="big-brother-provider" bind:value={bigBrotherProvider} on:change={() => { bigBrotherModel = ''; saveBigBrotherConfig(); }} disabled={savingBigBrother} class="select-field w-full mb-3">
+      <select id="big-brother-provider" bind:value={bigBrotherProvider} on:change={handleBigBrotherProviderChange} disabled={savingBigBrother} class="select-field w-full mb-3">
         {#if !bigBrotherProviderOptions.some(option => option.value === bigBrotherProvider)}
           <option value={bigBrotherProvider} disabled>Unavailable provider — choose a replacement</option>
         {/if}
@@ -1074,7 +988,7 @@
         <label for="big-brother-reasoning" class="block text-sm font-medium mb-1">Reasoning effort</label>
         <select id="big-brother-reasoning" class="select-field w-full mb-3" bind:value={bigBrotherReasoningEffort} on:change={saveBigBrotherConfig} disabled={savingBigBrother}>
           <option value="">CLI backend setting</option>
-          {#each (bigBrotherProvider === 'gemini' ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['none', 'low', 'medium', 'high', 'xhigh', 'max']) as effort}
+          {#each validReasoningEffortsForProvider(bigBrotherProvider) as effort}
             <option value={effort}>{effort}</option>
           {/each}
         </select>

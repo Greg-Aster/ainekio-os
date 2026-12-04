@@ -59,12 +59,13 @@ export async function handleGetEmbeddingsConfig(req?: UnifiedRequest): Promise<U
   try {
     return successResponse(readExistingConfigStrict());
   } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Failed to load embeddings configuration', 500);
+    console.error('[embeddings] GET error:', error);
+    return errorResponse('Failed to load embeddings configuration', 500);
   }
 }
 
 export async function handleUpdateEmbeddingsConfig(req: UnifiedRequest): Promise<UnifiedResponse> {
-  if (!req.user.isAuthenticated) {
+  if (!req?.user?.isAuthenticated) {
     return unauthorizedResponse('Authentication required');
   }
   if (req.user.role !== 'owner') {
@@ -106,6 +107,7 @@ export async function handleUpdateEmbeddingsConfig(req: UnifiedRequest): Promise
       config: updatedConfig,
     });
   } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Failed to update embeddings configuration', 500);
+    console.error('[embeddings] POST error:', error);
+    return errorResponse('Failed to update embeddings configuration', 500);
   }
 }

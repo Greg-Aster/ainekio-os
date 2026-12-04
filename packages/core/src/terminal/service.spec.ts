@@ -72,7 +72,10 @@ process.stdin.on('end', () => {
 const desktopBin = path.join(root, 'desktop-bin')
 fs.mkdirSync(desktopBin)
 fs.writeFileSync(path.join(desktopBin, 'x-terminal-emulator'), `#!/usr/bin/env node
-require('fs').appendFileSync(${JSON.stringify(path.join(root, 'desktop-calls.jsonl'))}, JSON.stringify(process.argv.slice(2))+'\\n');
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(path.join(root, 'desktop-calls.jsonl'))}, JSON.stringify(process.argv.slice(2))+'\\n');
+fs.appendFileSync(${JSON.stringify(path.join(root, 'desktop-tokens.jsonl'))}, JSON.stringify({ id: process.argv[process.argv.length - 1], token: process.env.MH_TERMINAL_VIEWER_TOKEN || null })+'\\n');
+if (fs.existsSync(${JSON.stringify(path.join(root, 'desktop-exit-zero.flag'))})) process.exit(0);
 process.on('SIGUSR1', () => { process.stderr.write('fixture desktop failed\\n'); process.exit(23); });
 setInterval(() => {}, 1000);
 `, { mode: 0o700 })
@@ -90,7 +93,7 @@ fs.symlinkSync(path.join(repo, 'node_modules'), path.join(root, 'node_modules'),
 const client = await import('./client.js')
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { terminalSocket, terminalReceipts } = await import('./paths.js')
+const { terminalDirectory, terminalServiceToken, terminalSocket, terminalReceipts } = await import('./paths.js')
 const { defaultAgentCatalogEntry } = await import('../agent-monitor-descriptors.js')
 const script = path.join(root, 'run.mjs')
 fs.writeFileSync(script, `import { eventBus } from ${JSON.stringify(new URL('../infrastructure/event-bus/client.ts', import.meta.url).href)}; eventBus.disconnect(); const { runTerminalService } = await import(${JSON.stringify(new URL('./service.ts', import.meta.url).href)}); await runTerminalService();`)
@@ -136,7 +139,9 @@ test('service is off on import and catalog registration is on-demand', async () 
 
 test('private service retains Codex chat across stream disconnects and preserves screen order', async () => {
   await launch()
+  assert.equal(fs.statSync(terminalDirectory).mode & 0o777, 0o700)
   assert.equal(fs.statSync(terminalSocket).mode & 0o777, 0o600)
+  assert.equal(fs.statSync(terminalServiceToken).mode & 0o777, 0o600)
   assert.deepEqual((await client.getTerminalState()).sessions, [])
   const session = await client.terminalCall<{ sessionId: string }>('/message', { message: 'reconnected-screen', username: 'chat-fixture' })
   const first = await client.terminalRequest(`/events?id=${session.sessionId}`)
@@ -205,7 +210,7 @@ test('stream authentication is revoked after logout without terminating the Code
   const { createSession, deleteSession } = await import('../sessions.js')
   const { handleTerminalEvents } = await import('../api/handlers/terminal.js')
   const auth = createSession('terminal-test-owner', 'owner')
-  const terminal = await client.terminalCall<{ sessionId: string }>('/message', { message: 'reconnected-screen', username: 'chat-fixture' })
+  const terminal = await client.terminalCall<{ sessionId: string }>('/message', { message: 'reconnected-screen', username: 'terminal-test-owner' })
   const abort = new AbortController()
   const response = await handleTerminalEvents({ path: '/api/terminal/events', method: 'GET',
     user: { userId: auth.userId, username: 'terminal-test-owner', role: 'owner', isAuthenticated: true },
@@ -214,7 +219,7 @@ test('stream authentication is revoked after logout without terminating the Code
   const iterator = response.stream![Symbol.asyncIterator]()
   await iterator.next()
   deleteSession(auth.id)
-  await client.terminalCall('/message', { message: 'revoked-session-check', username: 'chat-fixture' })
+  await client.terminalCall('/message', { message: 'revoked-session-check', username: 'terminal-test-owner' })
   const next = await iterator.next()
   assert.match(next.value || '', /access expired/)
   assert.equal((await iterator.next()).done, true)
@@ -250,6 +255,7 @@ test('SIGTERM stops children, restart starts empty, and explicit stop exits', as
   await client.stopTerminalService()
   await waitForExit()
   assert.equal(fs.existsSync(terminalSocket), false)
+  assert.equal(fs.existsSync(terminalServiceToken), false)
 })
 
 test('offline stop recovers the saved sessions after the agent is killed', async () => {
@@ -261,6 +267,7 @@ test('offline stop recovers the saved sessions after the agent is killed', async
   await client.stopTerminalService()
   assert.deepEqual(fs.readdirSync(terminalReceipts), [])
   assert.equal(fs.existsSync(terminalSocket), false)
+  assert.equal(fs.existsSync(terminalServiceToken), false)
 })
 
 test('missing provider executable returns a failure and releases admission without an unhandled error', async () => {
@@ -301,71 +308,6 @@ test('Big Brother starts the canonical service on demand and works again after a
   assert.equal((await client.getTerminalState()).status, 'stopped');
 });
 
-test('diagnostic node opens one desktop, queues reports, resumes the exact thread and keeps chat separate', async t => {
-  await launch()
-  t.after(async () => { await client.stopTerminalService(); await waitForExit() })
-  const previousDesktops = fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
-  const previousCalls = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
-  const { bigBrotherNode } = await import('../nodes/utility/big-brother.node.js')
-  const first = await bigBrotherNode.execute({ data: { error: 'first diagnostic' }, data2: false },
-    { username: 'fixture', userMessage: 'fixture request',
-      graphNode: { id: '31', inputs: [{ source: { id: '17', label: 'User Input' } }] } },
-    { model: 'fixture-model' })
-  const second = await client.submitBigBrotherDiagnostic({ prompt: 'fixture', data: 'second diagnostic', username: 'fixture', reasoning: false, model: 'fixture-model-2' })
-  assert.equal(first.sessionId, second.sessionId)
-  assert.equal(first.status, 'submitted')
-  await eventually(async () => {
-    const session = (await client.getTerminalState()).sessions.find(s => s.id === first.sessionId)
-    return session?.phase === 'completed' && session.diagnostic?.submissionId === second.submissionId && session.diagnostic.pending === 0
-  })
-  const calls = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').slice(previousCalls).map(line => JSON.parse(line))
-  assert.equal(calls.length, 2)
-  assert.match(calls[0].prompt, /"data2": false/)
-  assert.match(calls[0].prompt, /"label": "User Input"/)
-  assert.match(calls[0].prompt, /"originalRequest": "fixture request"/)
-  assert.match(calls[0].prompt, /graph-traces\.ndjson/)
-  assert.ok(calls[0].args.includes('model_reasoning_effort="high"'), 'node defaults to high reasoning')
-  assert.ok(calls[0].args.includes('--dangerously-bypass-approvals-and-sandbox'))
-  assert.equal(calls[0].args[calls[0].args.indexOf('--model') + 1], 'fixture-model')
-  assert.ok(calls[1].args.includes('resume'))
-  assert.equal(calls[1].args[calls[1].args.indexOf('resume') + 1], 'fixture-diagnostic-thread')
-  assert.equal(calls[1].args.includes('--last'), false)
-  assert.equal(calls[1].args.includes('model_reasoning_effort="high"'), false)
-  assert.equal(calls[1].args[calls[1].args.indexOf('--model') + 1], 'fixture-model-2')
-  const desktopCalls = fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8').trim().split('\n').slice(previousDesktops)
-  assert.equal(desktopCalls.length, 1)
-  assert.ok(desktopCalls[0].includes('terminal'))
-  const state = (await client.getTerminalState()).sessions.find(s => s.id === first.sessionId)!
-  const log = fs.readFileSync(state.diagnostic!.repairLog, 'utf8')
-  assert.ok(log.includes(first.submissionId))
-  assert.ok(log.includes(second.submissionId))
-  assert.match(log, /diagnostic fixture result/)
-  assert.equal(log.includes('\x1b['), false, 'Terminal styling must not enter saved agent results')
-  const screen = await client.terminalRequest(`/events?id=${first.sessionId}`)
-  screen.setEncoding('utf8')
-  let frames = ''
-  try {
-    for await (const chunk of screen) {
-      frames += chunk
-      if (frames.includes('"type":"screen"') && frames.endsWith('\n\n')) break
-    }
-  } finally { screen.destroy() }
-  const snapshot = frames.split('\n\n').filter(frame => frame.startsWith('data: '))
-    .map(frame => JSON.parse(frame.slice(6))).find(event => event.type === 'screen')
-  assert.match(snapshot.data, /\x1b\[/, 'Connected viewers receive styled output')
-  assert.match(snapshot.data, /diagnostic fixture result/)
-  const chat = await client.executeInBigBrotherSession('claude-code', 'complete')
-  assert.equal(chat.success, true)
-  await client.stopBigBrotherSession()
-  assert.ok((await client.getTerminalState()).sessions.some(s => s.id === first.sessionId))
-  await client.terminalCall('/diagnostic-input', { id: first.sessionId, message: 'operator followup' })
-  await eventually(async () => (await client.getTerminalState()).sessions.find(s => s.id === first.sessionId)?.phase === 'completed')
-  await client.terminalCall('/close', { id: first.sessionId })
-  assert.deepEqual(fs.readdirSync(terminalReceipts), [])
-  await client.stopTerminalService()
-  await waitForExit()
-})
-
 test('code review resolves current trust at the Terminal owner and leaves manual sessions independent', async t => {
   await launch()
   t.after(async () => { await client.stopTerminalService(); await waitForExit() })
@@ -395,53 +337,57 @@ test('code review resolves current trust at the Terminal owner and leaves manual
   }
 })
 
-test('diagnostic failures remain visible, new reports resume, and closing cancels active and pending work', async t => {
-  await launch()
-  t.after(async () => { await client.stopTerminalService(); await waitForExit() })
-  const request = { prompt: 'fixture', data: 'fail-diagnostic', reasoning: true }
-  const first = await client.submitBigBrotherDiagnostic(request)
-  await eventually(async () => (await client.getTerminalState()).sessions.find(s => s.id === first.sessionId)?.phase === 'failed')
-  const failed = (await client.getTerminalState()).sessions.find(s => s.id === first.sessionId)!
-  assert.match(failed.error || '', /code 1/)
-  const second = await client.submitBigBrotherDiagnostic({ ...request, data: 'hold-diagnostic' })
-  await eventually(async () => (await client.getTerminalState()).sessions.find(s => s.id === first.sessionId)?.phase === 'running')
-  const ordinary = await client.executeInBigBrotherSession('claude-code', 'complete')
-  assert.equal(ordinary.success, true, 'model calls do not wait for an independent diagnostic thread')
-  await client.stopBigBrotherSession()
-  assert.equal((await client.getTerminalState()).sessions.find(s => s.id === first.sessionId)?.phase, 'running')
-  const pending = await client.submitBigBrotherDiagnostic({ ...request, data: 'pending-diagnostic' })
-  assert.equal(second.sessionId, first.sessionId)
-  await client.terminalCall('/close', { id: first.sessionId })
-  const log = fs.readFileSync(failed.diagnostic!.repairLog, 'utf8')
-  assert.match(log, /agent turn failed/)
-  assert.ok(log.includes(`${pending.submissionId} · cancelled`))
-  assert.deepEqual((await client.getTerminalState()).sessions, [])
-  assert.deepEqual(fs.readdirSync(terminalReceipts), [])
-  await client.stopTerminalService()
-  await waitForExit()
-})
-
-test('tool work returns Codex output through a desktop session separate from diagnostics', async t => {
+test('tool work returns Codex output through a desktop session separate from chat, retains styled snapshots and supports operator follow-ups', async t => {
   await launch()
   t.after(async () => { await client.stopTerminalService(); await waitForExit() })
   for (const session of (await client.getTerminalState()).sessions) await client.terminalCall('/close', { id: session.id })
-  const diagnostic = await client.submitBigBrotherDiagnostic({ prompt: 'fixture diagnostic', data: 'original repair', reasoning: true, username: 'fixture' })
+  const chat = await client.terminalCall<{ sessionId: string }>('/message', { message: 'chat baseline', username: 'fixture' })
+  await eventually(async () => (await client.getTerminalState()).sessions.find(s => s.id === chat.sessionId)?.phase === 'completed')
   const first = await client.executeBigBrotherTool({ prompt: 'fixture tool', data: { request: 'Inspect the fixture' },
     username: 'fixture', toolTaskId: 'tool-one', model: 'fixture-tool-model', reasoning: true })
   assert.equal(first.success, true)
   assert.equal(first.output, 'diagnostic fixture result')
   const state = await client.getTerminalState()
-  assert.ok(state.sessions.find(s => s.id === diagnostic.sessionId))
-  const tool = state.sessions.find(s => s.title === 'Big Brother Tools')!
+  const chatSession = state.sessions.find(s => s.id === chat.sessionId)!
+  assert.equal(chatSession.mode, 'chat')
+  assert.equal(chatSession.username, 'fixture')
+  const tool = state.sessions.find(s => s.mode === 'tool' && s.title === 'Big Brother Tools')!
   assert.ok(tool)
-  assert.notEqual(tool.id, diagnostic.sessionId)
+  assert.notEqual(tool.id, chat.sessionId)
+  assert.equal(tool.username, 'fixture')
   const calls = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
   const execution = calls.slice().reverse().find(call => call.prompt.includes('tool-one'))
-  assert.equal(execution.args.includes('resume'), false, 'Tool work cannot inherit an unrelated diagnostic thread')
+  assert.equal(execution.args.includes('resume'), false, 'Tool work cannot inherit an unrelated chat thread')
   assert.ok(execution.args.includes('--dangerously-bypass-approvals-and-sandbox'))
   assert.ok(execution.args.includes('model_reasoning_effort="high"'))
   assert.equal(execution.args[execution.args.indexOf('--model') + 1], 'fixture-tool-model')
   assert.equal(execution.prompt.includes('repairLog'), false)
+
+  // Verify styled snapshot and operator follow-up on the tool session resume the exact thread.
+  const screen = await client.terminalRequest(`/events?id=${tool.id}`)
+  screen.setEncoding('utf8')
+  let frames = ''
+  try {
+    for await (const chunk of screen) {
+      frames += chunk
+      if (frames.includes('"type":"screen"') && frames.endsWith('\n\n')) break
+    }
+  } finally { screen.destroy() }
+  const snapshot = frames.split('\n\n').filter(frame => frame.startsWith('data: '))
+    .map(frame => JSON.parse(frame.slice(6))).find(event => event.type === 'screen')
+  assert.match(snapshot.data, /\x1b\[/, 'Connected viewers receive styled output')
+  assert.match(snapshot.data, /diagnostic fixture result/)
+
+  const followup = await client.terminalCall<{ submissionId: string }>('/diagnostic-input', { id: tool.id, message: 'operator followup' })
+  await eventually(async () => {
+    const current = (await client.getTerminalState()).sessions.find(s => s.id === tool.id)
+    return current?.phase === 'completed' && current.diagnostic?.submissionId === followup.submissionId
+  })
+  const latestCall = JSON.parse(fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').at(-1)!)
+  assert.ok(latestCall.args.includes('resume'))
+  assert.equal(latestCall.args[latestCall.args.indexOf('resume') + 1], 'fixture-diagnostic-thread')
+  assert.match(latestCall.prompt, /operator followup/)
+
   const failed = await client.executeBigBrotherTool({ prompt: 'fixture tool', data: 'fail-diagnostic', reasoning: false, toolTaskId: 'tool-two' })
   assert.equal(failed.success, false)
   assert.ok(failed.error)
@@ -653,20 +599,305 @@ test('chat admission initializes once with approved context and reuses Big Broth
   assert.doesNotMatch(screen.text, /\x1b/)
   // Reopening the view observes work; it must not execute any message again.
   assert.equal(fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').length, before + 2)
-  for (const operation of ['create', 'input', 'resize']) await assert.rejects(client.terminalCall(`/${operation}`, { kind: 'shell' }), /Unknown terminal operation/)
+  for (const operation of ['create', 'input', 'resize', 'diagnostic']) await assert.rejects(client.terminalCall(`/${operation}`, { kind: 'shell' }), /Unknown terminal operation/)
   const { handleTerminalState } = await import('../api/handlers/terminal.js')
   assert.equal((await handleTerminalState({ path: '/api/terminal/state', method: 'GET', user })).data.chatSessionId, first.data.sessionId)
   assert.equal((await handleTerminalState({ path: '/api/terminal/state', method: 'GET', user: { ...user, username: 'another-owner' } })).data.chatSessionId, undefined)
-  const diagnostic = await client.submitBigBrotherDiagnostic({ username, prompt: 'fixture diagnostic', data: 'hold-diagnostic', reasoning: false })
-  assert.notEqual(diagnostic.sessionId, first.data.sessionId)
-  // A held diagnostic does not block an independent chat thread.
-  const third = await send('chat alongside diagnostic')
+  const heldTool = client.executeBigBrotherTool({ username, prompt: 'fixture tool', data: 'hold-diagnostic', reasoning: false, toolTaskId: 'alongside-chat' })
+  await eventually(async () => (await client.getTerminalState()).sessions.some(s => s.mode === 'tool' && s.phase === 'running'))
+  const toolSession = (await client.getTerminalState()).sessions.find(s => s.mode === 'tool')!
+  assert.notEqual(toolSession.id, first.data.sessionId)
+  // A held tool session does not block an independent chat thread.
+  const third = await send('chat alongside tool')
   await eventually(async () => (await client.getTerminalState()).sessions.find(s => s.id === third.data.sessionId)?.diagnostic?.submissionId === third.data.submissionId
     && (await client.getTerminalState()).sessions.find(s => s.id === third.data.sessionId)?.phase === 'completed')
-  await client.terminalCall('/close', { id: diagnostic.sessionId })
+  await client.terminalCall('/close', { id: toolSession.id })
+  assert.equal((await heldTool).success, false)
   await client.terminalCall('/close', { id: first.data.sessionId })
   const reopened = await send('new chat after explicit close')
   assert.notEqual(reopened.data.sessionId, first.data.sessionId)
   await client.terminalCall('/close', { id: reopened.data.sessionId })
   assert.deepEqual(fs.readdirSync(terminalReceipts), [])
+})
+
+async function rawSocketRequest(
+  reqPath: string,
+  options: { method?: 'GET' | 'POST'; token?: string; body?: unknown } = {},
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const method = options.method ?? (options.body === undefined ? 'GET' : 'POST')
+    const headers: http.OutgoingHttpHeaders = {
+      'Content-Type': 'application/json',
+      ...(options.token !== undefined ? { 'x-terminal-token': options.token } : {}),
+    }
+    const req = http.request({ socketPath: terminalSocket, path: reqPath, method, agent: false, headers }, res => {
+      res.setEncoding('utf8')
+      let data = ''
+      res.on('data', chunk => { data += chunk })
+      res.on('end', () => resolve({ status: res.statusCode || 0, body: data }))
+    })
+    req.once('error', reject)
+    req.end(options.body === undefined ? undefined : JSON.stringify(options.body))
+  })
+}
+
+test('Unix socket rejects missing or invalid tokens with 401 and restricts scoped viewer tokens with 403', async t => {
+  await launch()
+  t.after(async () => { await client.stopTerminalService(); await waitForExit() })
+
+  const missingToken = await rawSocketRequest('/state')
+  assert.equal(missingToken.status, 401)
+  assert.match(missingToken.body, /Unauthorized/)
+
+  const wrongTokenGet = await rawSocketRequest('/state', { token: '0'.repeat(64) })
+  assert.equal(wrongTokenGet.status, 401)
+
+  const wrongTokenPost = await rawSocketRequest('/tool', { token: 'bad-token', body: { prompt: 'x', reasoning: false, toolTaskId: 'unauth' } })
+  assert.equal(wrongTokenPost.status, 401)
+
+  // Spawn an interactive tool session and capture the per-session viewer token passed via env (never CLI argv).
+  const work = client.executeBigBrotherTool({ prompt: 'fixture tool', data: 'hold-diagnostic', reasoning: false, toolTaskId: 'scoped-viewer-auth', username: 'fixture' })
+  await eventually(async () => (await client.getTerminalState()).sessions.some(s => s.mode === 'tool' && s.phase === 'running'))
+  const session = (await client.getTerminalState()).sessions.find(s => s.mode === 'tool')!
+  const desktopTokensPath = path.join(root, 'desktop-tokens.jsonl')
+  await eventually(() => fs.existsSync(desktopTokensPath) && fs.readFileSync(desktopTokensPath, 'utf8').includes(session.id))
+  const tokenRecords = fs.readFileSync(desktopTokensPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const viewerEntry = tokenRecords.slice().reverse().find(entry => entry.id === session.id)
+  assert.ok(viewerEntry?.token && typeof viewerEntry.token === 'string' && viewerEntry.token.length >= 64)
+  const viewerToken: string = viewerEntry.token
+  const desktopArgvText = fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8')
+  assert.equal(desktopArgvText.includes(viewerToken), false, 'viewer token must never be passed on CLI argv')
+
+  // Scoped viewer token must be rejected with 403 on all non-viewer routes and other session IDs.
+  assert.equal((await rawSocketRequest('/state', { token: viewerToken })).status, 403)
+  assert.equal((await rawSocketRequest('/events', { token: viewerToken })).status, 403)
+  assert.equal((await rawSocketRequest('/events?id=other-session', { token: viewerToken })).status, 403)
+  assert.equal((await rawSocketRequest('/tool', { token: viewerToken, body: { prompt: 'x', reasoning: false, toolTaskId: 't' } })).status, 403)
+  assert.equal((await rawSocketRequest('/execute', { token: viewerToken, body: { provider: 'claude-code', prompt: 'x' } })).status, 403)
+  assert.equal((await rawSocketRequest('/message', { token: viewerToken, body: { message: 'hi', username: 'fixture' } })).status, 403)
+  assert.equal((await rawSocketRequest('/warmup', { token: viewerToken, body: { provider: 'gemini' } })).status, 403)
+  assert.equal((await rawSocketRequest('/stop', { token: viewerToken, body: {} })).status, 403)
+  assert.equal((await rawSocketRequest('/close', { token: viewerToken, body: { id: 'other-session' } })).status, 403)
+  assert.equal((await rawSocketRequest('/diagnostic-input', { token: viewerToken, body: { id: 'other-session', message: 'hi' } })).status, 403)
+
+  // Scoped viewer token IS allowed on GET /events?id=<S>, POST /diagnostic-input (id=<S>), and POST /close (id=<S>).
+  const eventsRes = await new Promise<http.IncomingMessage>((resolve, reject) => {
+    const req = http.request({ socketPath: terminalSocket, path: `/events?id=${encodeURIComponent(session.id)}`, method: 'GET', agent: false,
+      headers: { 'x-terminal-token': viewerToken } }, resolve)
+    req.once('error', reject)
+    req.end()
+  })
+  assert.equal(eventsRes.statusCode, 200)
+  eventsRes.setEncoding('utf8')
+  let firstChunk = ''
+  for await (const chunk of eventsRes) {
+    firstChunk += chunk
+    if (firstChunk.includes('"type":"screen"')) break
+  }
+  eventsRes.destroy()
+  assert.match(firstChunk, /"type":"state"/)
+
+  const inputRes = await rawSocketRequest('/diagnostic-input', { token: viewerToken, body: { id: session.id, message: 'viewer input ok' } })
+  assert.equal(inputRes.status, 200)
+
+  const closeRes = await rawSocketRequest('/close', { token: viewerToken, body: { id: session.id } })
+  assert.equal(closeRes.status, 200)
+  assert.equal((await work).success, false)
+
+  // Viewer token must be revoked once its session closes.
+  assert.equal((await rawSocketRequest(`/events?id=${encodeURIComponent(session.id)}`, { token: viewerToken })).status, 401)
+})
+
+test('POST /tool requires toolTaskId, strips chat smuggling, rejects route field smuggling, and propagates access: read-only end-to-end', async t => {
+  await launch()
+  t.after(async () => { await client.stopTerminalService(); await waitForExit() })
+
+  await assert.rejects(
+    client.executeBigBrotherTool({ prompt: 'missing task id', data: {}, reasoning: false, username: 'fixture' }),
+    (error: any) => error?.status === 400 && /toolTaskId/.test(error?.message || ''),
+  )
+  await assert.rejects(
+    client.executeBigBrotherTool({ prompt: 'blank task id', data: {}, reasoning: false, username: 'fixture', toolTaskId: '   ' }),
+    (error: any) => error?.status === 400 && /toolTaskId/.test(error?.message || ''),
+  )
+  await assert.rejects(
+    client.executeBigBrotherTool({ prompt: 'bad access', data: {}, reasoning: false, username: 'fixture', toolTaskId: 'bad-acc', access: 'admin' as any }),
+    (error: any) => error?.status === 400 && /access/i.test(error?.message || ''),
+  )
+  await assert.rejects(
+    client.terminalCall('/message', { message: 'escape', username: '../etc' }),
+    (error: any) => error?.status === 400,
+  )
+  await assert.rejects(
+    client.executeInBigBrotherSession('claude-code', 'smuggled', { diagnostic: { reasoning: true, access: 'repair' } } as any),
+    (error: any) => error?.status === 400 && /Unexpected provider option/.test(error?.message || ''),
+  )
+
+  const previousCalls = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
+  const result = await client.executeBigBrotherTool({
+    chat: true,
+    prompt: 'Read-only research tool',
+    data: { question: 'What is here?' },
+    reasoning: false,
+    username: 'fixture',
+    toolTaskId: 'readonly-stripped-chat',
+    access: 'read-only',
+  })
+  assert.equal(result.success, true)
+  const sessions = (await client.getTerminalState()).sessions
+  const created = sessions.find(s => s.mode === 'tool')
+  assert.ok(created, 'chat: true on /tool must be stripped so the session stays in tool mode')
+  assert.equal(created.chat, undefined)
+  const call = JSON.parse(fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').slice(previousCalls).at(-1)!)
+  assert.equal(call.args.includes('--dangerously-bypass-approvals-and-sandbox'), false)
+  assert.equal(call.args[call.args.indexOf('--sandbox') + 1], 'read-only')
+  await client.terminalCall('/close', { id: created.id })
+})
+
+test('12 consecutive completed Big Brother tool runs reap oldest completed tool sessions without hitting the 10-session 409 cap', async t => {
+  await launch()
+  t.after(async () => { await client.stopTerminalService(); await waitForExit() })
+
+  const chat = await client.terminalCall<{ sessionId: string }>('/message', { message: 'keep chat open', username: 'chat-owner' })
+  await eventually(async () => (await client.getTerminalState()).sessions.find(s => s.id === chat.sessionId)?.phase === 'completed')
+
+  for (let index = 1; index <= 12; index++) {
+    const result = await client.executeBigBrotherTool({
+      prompt: 'fixture tool',
+      data: { iteration: index },
+      reasoning: false,
+      username: 'chat-owner',
+      toolTaskId: `consecutive-tool-${index}`,
+    })
+    assert.equal(result.success, true, `Tool run ${index} failed: ${result.error}`)
+  }
+
+  const state = await client.getTerminalState()
+  assert.ok(state.sessions.length <= 10)
+  assert.ok(state.sessions.some(s => s.id === chat.sessionId && s.mode === 'chat'), 'reaping completed tool sessions must preserve active chat sessions')
+  for (const session of state.sessions) await client.terminalCall('/close', { id: session.id })
+  assert.deepEqual(fs.readdirSync(terminalReceipts), [])
+})
+
+test('/stop cleanly shuts down the daemon even when the caller aborts immediately after sending /stop', async () => {
+  await launch()
+  const work = client.executeBigBrotherTool({ prompt: 'fixture tool', data: 'hold-diagnostic', reasoning: false, toolTaskId: 'stop-abort-test' })
+  await eventually(async () => (await client.getTerminalState()).sessions.some(s => s.mode === 'tool' && s.phase === 'running'))
+  const serviceToken = fs.readFileSync(terminalServiceToken, 'utf8').trim()
+
+  await new Promise<void>((resolve, reject) => {
+    const req = http.request({
+      socketPath: terminalSocket,
+      path: '/stop',
+      method: 'POST',
+      agent: false,
+      headers: { 'Content-Type': 'application/json', 'x-terminal-token': serviceToken },
+    })
+    req.on('error', () => {})
+    req.end('{}', () => {
+      // Abort the caller socket immediately while the daemon is still closing child processes.
+      req.destroy()
+      resolve()
+    })
+    req.once('close', () => resolve())
+    setTimeout(() => reject(new Error('failed to flush /stop request')), 3000).unref()
+  })
+
+  await waitForExit()
+  assert.equal(service?.exitCode, 0)
+  assert.equal(fs.existsSync(terminalSocket), false)
+  assert.equal(fs.existsSync(terminalServiceToken), false)
+  assert.deepEqual(fs.readdirSync(terminalReceipts), [])
+  await work.catch(() => {})
+})
+
+test('single-instance desktop wrapper exiting with code 0 keeps tool work alive', async t => {
+  await launch()
+  const flagPath = path.join(root, 'desktop-exit-zero.flag')
+  fs.writeFileSync(flagPath, '1')
+  t.after(async () => {
+    fs.rmSync(flagPath, { force: true })
+    await client.stopTerminalService()
+    await waitForExit()
+  })
+
+  const result = await client.executeBigBrotherTool({
+    prompt: 'fixture tool',
+    data: { check: 'wrapper-exit-0' },
+    reasoning: false,
+    username: 'fixture',
+    toolTaskId: 'single-instance-wrapper',
+  })
+  assert.equal(result.success, true, result.error)
+  assert.equal(result.output, 'diagnostic fixture result')
+})
+
+test('H2: /tool accepts valid provider, rejects invalid provider with 400, and rejects non-owners before starting terminal daemon', async t => {
+  // 1. Non-owner rejected BEFORE spawning terminal daemon (while stopped)
+  assert.equal((await client.getTerminalState()).status, 'stopped')
+  const { systemPaths } = await import('../path-builder.js')
+  const prevUsersDb = systemPaths.usersDb
+  const usersDb = path.join(root, 'h2-users.json')
+  fs.writeFileSync(usersDb, JSON.stringify({
+    version: 1,
+    users: [{ id: 'u-non-owner', username: 'non-owner-h2', role: 'standard' }],
+  }))
+  systemPaths.usersDb = usersDb
+  t.after(() => { systemPaths.usersDb = prevUsersDb })
+
+  await assert.rejects(
+    client.executeBigBrotherTool({
+      provider: 'codex',
+      prompt: 'unauthorized tool call',
+      data: {},
+      reasoning: false,
+      username: 'non-owner-h2',
+      toolTaskId: 'h2-non-owner',
+    }),
+    /requires owner role/i,
+  )
+  assert.equal((await client.getTerminalState()).status, 'stopped', 'Non-owner must not cold-start terminal daemon')
+
+  await assert.rejects(
+    client.executeBigBrotherTool({
+      provider: 'codex',
+      prompt: 'guest tool call',
+      data: {},
+      reasoning: false,
+      username: 'guest',
+      toolTaskId: 'h2-guest',
+    }),
+    /requires owner role/i,
+  )
+  assert.equal((await client.getTerminalState()).status, 'stopped', 'Guest must not cold-start terminal daemon')
+
+  // 2. When running, /tool accepts valid provider and rejects invalid provider with HTTP 400
+  await launch()
+  t.after(async () => {
+    await client.stopTerminalService()
+    await waitForExit()
+  })
+
+  const withProvider = await client.executeBigBrotherTool({
+    provider: 'codex',
+    prompt: 'fixture tool with explicit provider',
+    data: { check: 'provider-forward' },
+    reasoning: false,
+    username: 'fixture',
+    toolTaskId: 'h2-valid-provider',
+  })
+  assert.equal(withProvider.success, true, withProvider.error)
+  assert.equal(withProvider.output, 'diagnostic fixture result')
+
+  await assert.rejects(
+    client.executeBigBrotherTool({
+      provider: 'invalid-provider' as any,
+      prompt: 'fixture tool with bad provider',
+      data: {},
+      reasoning: false,
+      username: 'fixture',
+      toolTaskId: 'h2-bad-provider',
+    }),
+    /Invalid provider request/i,
+  )
 })

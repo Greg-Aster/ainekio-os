@@ -116,7 +116,11 @@ test('Face Expression node delivers one display command and preserves recorded p
       manager.complete(next.id, true)
 
     } finally { store.close() }
-    const response = await handleEnvironmentBridgeStatus({ query: { view: 'expression-options' } } as any)
+    const response = await handleEnvironmentBridgeStatus({
+      query: { view: 'expression-options' },
+      user: { isAuthenticated: true, userId: 'fixture', username: 'fixture', role: 'owner' },
+    } as any)
+    assert.equal(response.status, 200)
     assert.deepEqual((response.data as any).expressionLibrary, library)
   } finally { unsubscribe() }
 })
@@ -261,6 +265,18 @@ test('Face expression background/release dispatches do not block or trigger spur
         capabilities: { actions: ['faceExpression'], expressionLibrary: [{ name: 'thinking', label: 'Thinking' }] },
         state: { body: { authenticated: true } } } },
   } })
+  const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js')
+  const jsonNode = defineNode({
+    id: 'test_expr_json_parser',
+    name: 'Test JSON Parser',
+    category: 'utility',
+    description: 'Test-only JSON parser for expression lifecycle fixture',
+    inputs: [{ name: 'text', type: 'string' }],
+    outputs: [{ name: 'data', type: 'any' }],
+    async execute(inputs) { return { data: JSON.parse(String(inputs.text)) } },
+  })
+  nodeRegistry.set(jsonNode.id, jsonNode)
+  nodeExecutors.set(jsonNode.id, jsonNode.execute)
   const unsubscribe = subscribeEnvironmentActions('body', () => {})
   try {
     const graph = validateSvelteFlowGraph({ name: 'Environment expression lifecycle fixture', version: '1.0', format: 'svelte-flow',
@@ -269,7 +285,7 @@ test('Face expression background/release dispatches do not block or trigger spur
         { id: 'input', type: 'inputNode', position: { x: 0, y: 0 }, data: { nodeType: 'user_input', properties: {} } },
         { id: 'thinking-out', type: 'environmentNode', position: { x: 2, y: 0 },
           data: { nodeType: 'environment_face_expression', properties: { operation: 'set', expression: 'thinking', timeoutMs: 60000, background: true, sessionId: 'body' } } },
-        { id: 'json', type: 'utilityNode', position: { x: 3, y: 0 }, data: { nodeType: 'json_parser', properties: {} } },
+        { id: 'json', type: 'utilityNode', position: { x: 3, y: 0 }, data: { nodeType: jsonNode.id, properties: {} } },
         { id: 'wait', type: 'utilityNode', position: { x: 4, y: 0 }, data: { nodeType: 'work_result_wait', properties: {} } },
         { id: 'response-thinking-out', type: 'environmentNode', position: { x: 6, y: 0 },
           data: { nodeType: 'environment_face_expression', properties: { operation: 'set', expression: 'thinking', timeoutMs: 60000, background: true, sessionId: 'body' },
@@ -356,5 +372,9 @@ test('Face expression background/release dispatches do not block or trigger spur
         'only the work-1-done resume may be scheduled; display accepted/observation/completed/work_result must enqueue zero graph_resume dispatches',
       )
     } finally { store2.close() }
-  } finally { unsubscribe() }
+  } finally {
+    nodeRegistry.delete(jsonNode.id)
+    nodeExecutors.delete(jsonNode.id)
+    unsubscribe()
+  }
 })

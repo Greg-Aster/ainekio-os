@@ -10,6 +10,7 @@ import {
   buildDreamerGraphContext,
   evaluateDreamerGraph,
   parseDreamerArgs,
+  resolveDreamerRunMode,
   run,
   taskTriggerKind,
 } from './core.js'
@@ -175,4 +176,46 @@ test('Dreamer preserves the admitted Sleep session without consulting a later cu
   const context = buildDreamerGraphContext('test-profile', 3, args)
   assert.equal(context.sleepSessionId, 'admitted-sleep-session')
   assert.equal(context.memoryTimestamp, '2026-10-14T01:00:00.000Z')
+})
+
+test('M3 & C2: waking robot-autonomy-controller trigger runs dreamer in daydream mode with taskBrief and validates args/payload', () => {
+  // Waking autonomy dispatch while overnight Sleep is inactive -> daydream mode with forceRun
+  assert.deepEqual(
+    resolveDreamerRunMode({}, 'robot-autonomy-controller', false),
+    { mode: 'daydream', forceRun: true },
+  )
+  // While overnight Sleep IS active -> remains dream mode
+  assert.deepEqual(
+    resolveDreamerRunMode({}, 'robot-autonomy-controller', true),
+    { mode: 'dream', forceRun: false },
+  )
+  // Parses graphContext.taskBrief from MH_TASK_PAYLOAD and carries it into daydream context
+  const parsed = parseDreamerArgs([], {
+    MH_TRIGGER_USERNAME: 'owner-user',
+    MH_TASK_ID: 'auto-daydream-1',
+    MH_TASK_CREATED_AT: '2026-10-14T15:00:00.000Z',
+    MH_TASK_PAYLOAD: JSON.stringify({
+      triggeredBy: 'robot-autonomy-controller',
+      graphContext: { taskBrief: '{"instruction":"Daydream about the proving lab"}' },
+    }),
+  })
+  assert.equal(parsed.taskBrief, '{"instruction":"Daydream about the proving lab"}')
+  const daydreamCtx = buildDreamerGraphContext('owner-user', 5, { ...parsed, mode: 'daydream' })
+  assert.equal(daydreamCtx.mode, 'daydream')
+  assert.equal(daydreamCtx.maxDreams, 1)
+  assert.equal(daydreamCtx.taskBrief, '{"instruction":"Daydream about the proving lab"}')
+
+  // Evaluate daydream graph output checking roleCounts.daydream
+  const daydreamState = graphState({
+    dreamer_continuation_generator: { count: 0, dreams: [] },
+    dreamer_dream_saver: { saved: true, savedCount: 1, bufferEntries: [{ role: 'daydream' }] },
+    inner_dialogue_buffer: { saved: true, savedCount: 1, roleCounts: { daydream: 1 } },
+  })
+  assert.equal(evaluateDreamerGraph(graph, daydreamState, 1, 'daydream').dreamsGenerated, 1)
+
+  // Rejects duplicate --force, invalid username, and non-object JSON payloads
+  assert.throws(() => parseDreamerArgs(['--force', '--force'], {}), /Duplicate dreamer option/i)
+  assert.throws(() => parseDreamerArgs([], { MH_TRIGGER_USERNAME: '../evil' }), /Invalid username format/i)
+  assert.throws(() => parseDreamerArgs([], { MH_TASK_PAYLOAD: 'null' }), /JSON object/i)
+  assert.throws(() => parseDreamerArgs([], { MH_TASK_PAYLOAD: '[]' }), /JSON object/i)
 })

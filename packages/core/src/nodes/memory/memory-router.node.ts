@@ -43,6 +43,8 @@ export async function resolveMemoryWork(work: Record<string, any>, context: Para
 }
 
 const execute: NodeExecutor = async (inputs, context, properties) => {
+  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
+  signal?.throwIfAborted();
   if (context.environmentInterpretation?.memory) return context.environmentInterpretation.memory;
   // Extract inputs
   const orchestratorHints = inputs.orchestratorHints ?? inputs[0] ?? {};
@@ -147,6 +149,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       return { work: { effectId: work.effectId, memoryOrder,
         ...(selectedSleepCycle !== undefined ? { selectedSleepCycle } : {}) }, query, searchPerformed: false };
     }
+    signal?.throwIfAborted();
     const results = memorySleepCycle === 'latest' && !selectedSleepCycle ? [] : await queryIndexWithReconciliation(query, {
       topK: searchTopK,
       username,
@@ -157,6 +160,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       currentMemoryId,
       reconciliationSource: 'memory-router',
     });
+    signal?.throwIfAborted();
 
     const memories = formatMemoryResults(results, memoryOrder);
 

@@ -175,6 +175,7 @@ export const DEFAULT_TOOL_LOOP_SYSTEM_PROMPT = [
  */
 export function buildEmbodiedNativeTools(
   capabilities?: EnvironmentCapabilities | null,
+  options?: { allowBigBrother?: boolean },
 ): ProviderToolDefinition[] {
   const cloned = structuredClone(EMBODIED_NATIVE_TOOLS) as ProviderToolDefinition[];
   const supportsHeadPanTilt = !capabilities || capabilities.actions.includes('look');
@@ -183,6 +184,13 @@ export function buildEmbodiedNativeTools(
     const props = postureTool?.function.parameters?.properties as Record<string, Record<string, unknown>> | undefined;
     if (props?.kind && Array.isArray(props.kind.enum)) {
       props.kind.enum = props.kind.enum.filter(item => item !== 'head_pan_tilt');
+    }
+  }
+  if (options?.allowBigBrother === false) {
+    const delegateTool = cloned.find(t => t.function.name === 'delegate_operator');
+    const props = delegateTool?.function.parameters?.properties as Record<string, Record<string, unknown>> | undefined;
+    if (props?.target && Array.isArray(props.target.enum)) {
+      props.target.enum = props.target.enum.filter(item => item !== 'big_brother_tool');
     }
   }
   return cloned;
@@ -252,8 +260,22 @@ export function readFactualQuietHours(now = new Date()): FactualQuietHoursState 
   }
 }
 
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeObjectKey(key: unknown): key is string {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_OBJECT_KEYS.has(key);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function wrapSignedYawDeg(deg: number): number {
+  let d = deg % 360;
+  if (d > 180) d -= 360;
+  if (d <= -180) d += 360;
+  const rounded = Math.round(d);
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 export function compactSpatialCuriosity(spatialCuriosity: unknown): Record<string, unknown> | undefined {
@@ -273,17 +295,37 @@ export function compactSpatialCuriosity(spatialCuriosity: unknown): Record<strin
         .map(s => s.sector)
         .filter((s): s is number => typeof s === 'number')
     : [];
-  const affordances = Array.isArray(projected.affordances) ? projected.affordances : [];
+  const rawAffordances = Array.isArray(projected.affordances)
+    ? projected.affordances.filter(isRecord)
+    : [];
+  // Unvisited sectors are already enumerated in `unvisited` (with exact relative
+  // turn angles in `unvisited_turns`). Keep `top_affordance` strictly for uninspected
+  // object affordances so a shifting `explore_sector` entry never pulls the model
+  // away from inspecting the sector it just turned to face or spins when `unvisited` is `[]`.
+  const objectAffordances = rawAffordances.filter(
+    aff => aff.kind !== 'explore_sector' && aff.inspected !== true,
+  );
   const tracked = Array.isArray(projected.uninspectedObjects) ? projected.uninspectedObjects : [];
+  const yawDeg = typeof projected.headingDeg === 'number' && Number.isFinite(projected.headingDeg)
+    ? wrapSignedYawDeg(projected.headingDeg)
+    : undefined;
+  const blockedSet = new Set(blocked);
+  const unvisitedTurns = yawDeg !== undefined
+    ? unvisited
+        .filter(s => !blockedSet.has(s))
+        .map(s => ({ sector: s, turn_deg: wrapSignedYawDeg(s * 45 - yawDeg) }))
+        .sort((a, b) => Math.abs(a.turn_deg) - Math.abs(b.turn_deg) || a.sector - b.sector)
+    : [];
   return {
-    ...(typeof projected.headingDeg === 'number' ? { yaw_deg: Math.round(projected.headingDeg) } : {}),
+    ...(yawDeg !== undefined ? { yaw_deg: yawDeg } : {}),
     ...(typeof projected.currentSector === 'number' ? { sector: projected.currentSector } : {}),
     ...(typeof projected.secondsStationary === 'number' ? { seconds_stationary: Math.round(projected.secondsStationary) } : {}),
     unvisited,
+    ...(unvisitedTurns.length ? { unvisited_turns: unvisitedTurns } : {}),
     blocked,
     ...(open.length ? { open } : {}),
-    ...(affordances.length ? { top_affordance: affordances[0] } : {}),
-    ...(tracked.length ? { uninspected_objects: tracked.slice(0, 6) } : {}),
+    ...(objectAffordances.length ? { top_affordance: objectAffordances[0] } : {}),
+    ...(tracked.length ? { uninspected_objects: tracked } : {}),
   };
 }
 
@@ -291,7 +333,7 @@ export function perceptionFrameId(perception: Pick<EnvironmentPerception, 'gatew
   return `ainekio-camera-${perception.gatewayInstance}-${perception.robotId}-${perception.epoch}-${perception.frameCounter}`;
 }
 
-export function estimateHorizontalBearingDeg(
+function estimateHorizontalBearingDeg(
   box?: EnvironmentNormalizedBox,
   hfovDeg = 62,
 ): number | undefined {
@@ -325,7 +367,7 @@ export function compactPerceptionObject(
   };
 }
 
-export function compactLivePerception(
+function compactLivePerception(
   perception?: EnvironmentPerception | null,
 ): Record<string, unknown> | undefined {
   if (!perception) return undefined;
@@ -334,7 +376,7 @@ export function compactLivePerception(
     observed_at: perception.observedAt,
     ...(perception.queryId ? { query_id: perception.queryId } : {}),
     ...(perception.summary ? { summary: perception.summary } : {}),
-    objects: perception.objects.slice(0, 12).map(compactPerceptionObject),
+    objects: perception.objects.slice(0, 32).map(compactPerceptionObject),
   };
 }
 
@@ -347,10 +389,23 @@ export function compactRobotBaseline(
   if (!observation) return null;
   const state = isRecord(observation.state) ? observation.state : {};
   const body = isRecord(state.body) ? state.body : {};
+  const gateway = isRecord(state.gateway) ? state.gateway : null;
+  const robots = isRecord(gateway?.robots) ? gateway.robots : null;
+  const robotId = typeof body.robotId === 'string' ? body.robotId : '';
+  const selectedRobot = robots && isSafeObjectKey(robotId) && Object.hasOwn(robots, robotId) && isRecord(robots[robotId])
+    ? robots[robotId] as Record<string, unknown>
+    : null;
+  const robotStatus = isRecord(selectedRobot?.status) ? selectedRobot.status : null;
+  const resolvedBatteryVoltage = typeof batteryVoltage === 'number' && Number.isFinite(batteryVoltage)
+    ? batteryVoltage
+    : (typeof robotStatus?.vbat === 'number' && Number.isFinite(robotStatus.vbat) ? robotStatus.vbat : null);
+  const resolvedBodyState = (typeof bodyState === 'string' && bodyState.trim())
+    ? bodyState.trim()
+    : (typeof robotStatus?.state === 'string' && robotStatus.state.trim() ? robotStatus.state.trim() : '');
   const curiosity = compactSpatialCuriosity(state.spatialCuriosity);
   const recognition = isRecord(state.recognition) ? state.recognition : null;
   const visionOps = Array.isArray(recognition?.visionOperations) ? recognition.visionOperations : undefined;
-  const expressions = observation.capabilities.expressionLibrary?.map(e => e.name).slice(0, 16);
+  const expressions = observation.capabilities.expressionLibrary?.map(e => e.name);
   let livePerception: EnvironmentPerception | null = null;
   try {
     livePerception = currentEnvironmentPerception(
@@ -365,12 +420,12 @@ export function compactRobotBaseline(
   return {
     session_id: observation.sessionId,
     connected: body.authenticated !== false && state.adapterConnected !== false,
-    ...(typeof batteryVoltage === 'number' && Number.isFinite(batteryVoltage) ? { battery_v: batteryVoltage } : {}),
-    ...(bodyState ? { body_state: bodyState } : {}),
+    ...(resolvedBatteryVoltage !== null ? { battery_v: resolvedBatteryVoltage } : {}),
+    ...(resolvedBodyState ? { body_state: resolvedBodyState } : {}),
     ...(typeof body.cameraReady === 'boolean' ? { camera_ready: body.cameraReady } : {}),
     ...(typeof body.motionAvailable === 'boolean' ? { motion_available: body.motionAvailable } : {}),
     capabilities: {
-      actions: observation.capabilities.actions,
+      actions: observation.capabilities.actions.filter(action => action !== 'sendText'),
       ...(observation.capabilities.locomotion ? {
         locomotion: {
           goalKinds: observation.capabilities.locomotion.goalKinds,
@@ -398,6 +453,7 @@ export interface ToolLoopInitialEnvelopeInput {
   recentDialogue?: Array<{ role: string; content: string; timestamp?: string | number }>;
   recentInnerDialogue?: Array<{ type?: string; content: string; source?: string; timestamp?: string }>;
   recalledMemories?: Array<string | Record<string, unknown>>;
+  companionContext?: Record<string, unknown> | null;
   quietHours?: FactualQuietHoursState;
   timestamp: string;
 }
@@ -454,12 +510,11 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
     input.bodyState,
     Number.isFinite(parsedTurnMs) ? parsedTurnMs : undefined,
   );
-  const recent = (input.recentDialogue ?? []).slice(-6).map(m => ({
+  const recent = (input.recentDialogue ?? []).map(m => ({
     role: m.role === 'assistant' ? 'assistant' : 'user',
     content: m.content,
   }));
   const innerThoughts = (input.recentInnerDialogue ?? [])
-    .slice(-6)
     .map(entry => ({
       ...(typeof entry.type === 'string' && entry.type ? { type: entry.type } : {}),
       content: typeof entry.content === 'string' ? compactInnerDialogueProjection(entry.content) : '',
@@ -467,7 +522,13 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
       ...(typeof entry.timestamp === 'string' && entry.timestamp ? { timestamp: entry.timestamp } : {}),
     }))
     .filter(entry => entry.content.length > 0);
-  const memories = (input.recalledMemories ?? []).slice(0, 3);
+  const memories = input.recalledMemories ?? [];
+  const hasCompanion = Boolean(
+    input.companionContext
+    && typeof input.companionContext === 'object'
+    && !Array.isArray(input.companionContext)
+    && Object.keys(input.companionContext).length > 0,
+  );
   const envelope: Record<string, unknown> = {
     origin: input.origin,
     ...(input.speaker ? { speaker: input.speaker } : {}),
@@ -480,6 +541,7 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
     ...(recent.length ? { recent_dialogue: recent } : {}),
     ...(innerThoughts.length ? { recent_inner_dialogue: innerThoughts } : {}),
     ...(memories.length ? { recalled_memories: memories } : {}),
+    ...(hasCompanion ? { companion: input.companionContext } : {}),
     timestamp: input.timestamp,
   };
   return JSON.stringify(envelope);
@@ -584,6 +646,32 @@ export interface EmbodiedTerminalObjective {
   speak_final?: string;
 }
 
+export interface RetainedObservationEvidence {
+  frameId: string;
+  timestamp: string;
+  capturedPhoto: boolean;
+  detections: Array<{
+    label: string;
+    score: number;
+    box: { x: number; y: number; width: number; height: number };
+    trackId?: string;
+    identity?: {
+      state: 'face_match' | 'tracked';
+      name: string;
+      similarity?: number;
+    };
+  }>;
+  depth?: {
+    rows: number;
+    columns: number;
+    values: number[];
+    valid: boolean[];
+    clearanceM?: number;
+    rangeMetres?: number;
+    groundContact?: { x: number; y: number };
+  };
+}
+
 export interface EmbodiedToolLoopState {
   messages: ProviderMessage[];
   callHistory: Record<string, ToolCallHistoryEntry>;
@@ -600,8 +688,14 @@ export interface EmbodiedToolLoopState {
   spokenConversationParts?: string[];
   /** Count of `spokenConversationParts` already persisted to Conversation Buffer via `deliver-reply`. */
   deliveredConversationCount?: number;
+  /** Most recent assistant delivery idempotencyKey persisted during this loop. */
+  lastDeliveredKey?: string;
   /** ISO timestamp when the most recent locomotion or body movement completed in this loop. */
   lastMotionCompletedAt?: string | null;
+  /** Retained exact-frame observation evidence keyed by frameId for the active goal. */
+  observedFramesById?: Record<string, RetainedObservationEvidence>;
+  /** Frame ID observed on an earlier step and awaiting outward spoken commentary. */
+  pendingVisualReferentFrameId?: string | null;
 }
 
 export interface EmbodiedToolDispatchState extends EmbodiedToolLoopState {
@@ -647,7 +741,7 @@ export function describePendingToolActivity(
         parts.push('Capturing camera photo');
       } else if (queries.length > 0) {
         parts.push(`Searching for ${queries.join(', ')}`);
-      } else if (item.args.depth_clearance === true) {
+      } else if (item.args.depth === true) {
         parts.push('Checking depth clearance');
       } else if (item.args.curiosity_sectors === true) {
         parts.push('Reading spatial curiosity');

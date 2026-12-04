@@ -10,7 +10,7 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { successResponse } from '../types.js';
+import { errorResponse, notFoundResponse, successResponse, unauthorizedResponse } from '../types.js';
 
 import {
   getNodeSchema as getSchemaById,
@@ -24,9 +24,16 @@ import {
  *   - category: string (optional) - Get schemas by category
  */
 export async function handleGetNodeSchemas(req: UnifiedRequest): Promise<UnifiedResponse> {
-  if (req?.user && !req.user.isAuthenticated) {
-    return { status: 401, error: 'Authentication required' };
+  if (
+    !req?.user?.isAuthenticated
+    || (req.user.role as string) === 'anonymous'
+    || typeof req.user.username !== 'string'
+    || !req.user.username.trim()
+    || req.user.username.trim() === 'anonymous'
+  ) {
+    return unauthorizedResponse('Authentication required');
   }
+
   try {
     const { id, category } = req.query || {};
 
@@ -34,7 +41,7 @@ export async function handleGetNodeSchemas(req: UnifiedRequest): Promise<Unified
       // Get single schema by ID
       const schema = getSchemaById(id);
       if (!schema) {
-        return { status: 404, error: `Node schema not found: ${id}` };
+        return notFoundResponse(`Node schema not found: ${id}`);
       }
       return successResponse(schema);
     }
@@ -49,6 +56,6 @@ export async function handleGetNodeSchemas(req: UnifiedRequest): Promise<Unified
     return successResponse(getAllSchemas());
   } catch (error) {
     console.error('[node-schemas API] Error:', error);
-    return { status: 500, error: (error as Error).message };
+    return errorResponse('Failed to load node schemas', 500);
   }
 }

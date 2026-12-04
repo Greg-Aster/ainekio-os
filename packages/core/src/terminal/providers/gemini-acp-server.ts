@@ -1,8 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
-import { createInterface } from 'node:readline'
+import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
 import { loadFreshOperatorConfig } from '../../config.js'
 import type { EscalationOptions } from '../../escalation-backend.js'
 import {
@@ -15,7 +14,10 @@ import { terminalJobs } from '../paths.js'
 import { formatProviderDisplay, terminalHeading } from '../presentation.js'
 import { TerminalProcess } from '../process.js'
 import {
+  buildSanitizedChildEnv,
+  prepareIsolatedGeminiHome,
   providerLabel,
+  validateCliToken,
   type BigBrotherSessionResult,
   type ParsedBigBrotherEvent,
 } from './cli.js'
@@ -25,13 +27,16 @@ const WARM_SESSION_POOL_SIZE = 2
 const ACP_INITIALIZE_TIMEOUT_MS = 30_000
 const ACP_SESSION_CLOSE_TIMEOUT_MS = 3_000
 const RM_RETRY_OPTIONS = { maxRetries: 5, retryDelay: 50 } as const
+const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/
+
+type AcpTrustMode = 'pure' | 'read-only' | 'full'
 
 interface AcpRpcMessage {
   id?: number | string
   method?: string
   params?: Record<string, any>
-  result?: Record<string, any>
-  error?: { code: number; message: string; data?: unknown }
+  result?: unknown
+  error?: { code?: number; message?: string; data?: unknown }
 }
 
 interface WarmAcpSession {
@@ -40,8 +45,12 @@ interface WarmAcpSession {
 }
 
 interface ActiveAcpDaemon {
+  key: string
   command: string
+  trustMode: AcpTrustMode
+  allowSkipPermissions: boolean
   child: ChildProcessWithoutNullStreams
+  reader: ReadlineInterface
   owned: TerminalProcess
   tempRoot: string
   isolatedAgyDir: string
@@ -49,10 +58,35 @@ interface ActiveAcpDaemon {
   closed: boolean
   sequence: number
   pending: Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>
-  sessionListeners: Map<string, (update: Record<string, any>) => Promise<void> | void>
+  sessionListeners: Map<string, (update: Record<string, any>) => void>
   warmSessions: WarmAcpSession[]
   lastModelId: string
   teardown?: Promise<void>
+}
+
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('Big Brother cancelled')
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(abortReason(signal))
+  }
+  let onAbort!: () => void
+  const abortPromise = new Promise<never>((_, reject) => {
+    onAbort = () => reject(abortReason(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  promise.catch(() => {})
+  return Promise.race([promise, abortPromise]).finally(() => {
+    signal.removeEventListener('abort', onAbort)
+  })
 }
 
 function messageParts(message: ProviderMessage) {
@@ -60,6 +94,16 @@ function messageParts(message: ProviderMessage) {
   return typeof message.content === 'string'
     ? [{ type: 'text' as const, text: message.content }]
     : message.content
+}
+
+function formatRolePrefix(message: ProviderMessage): string {
+  if (message.role === 'system') return '[System]: '
+  if (message.role === 'assistant') return '[Assistant]: '
+  if (message.role === 'tool') {
+    const meta = [message.name, message.tool_call_id ? `id=${message.tool_call_id}` : ''].filter(Boolean).join(' ')
+    return meta ? `[Tool (${meta})]: ` : '[Tool]: '
+  }
+  return '[User]: '
 }
 
 function firstTopLevelJsonEnd(text: string): number {
@@ -105,7 +149,7 @@ function containsJsonStart(text: string): boolean {
   return text.includes('{') || text.includes('[')
 }
 
-export function extractSingleJsonText(raw: string): string | null {
+function extractSingleJsonText(raw: string): string | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
   if (parseValidJson(trimmed)) return trimmed
@@ -178,21 +222,60 @@ function removePathBestEffort(targetPath: string, recursive = false): void {
   }
 }
 
+function validateAcpSessionId(sessionId: unknown): string {
+  if (
+    typeof sessionId !== 'string'
+    || !sessionId
+    || sessionId === '.'
+    || sessionId === '..'
+    || !SAFE_SESSION_ID.test(sessionId)
+  ) {
+    throw new Error('Invalid Gemini ACP sessionId')
+  }
+  return sessionId
+}
+
+function assertStrictlyInside(parentDir: string, targetPath: string): string {
+  const resolvedParent = path.resolve(parentDir)
+  const resolvedTarget = path.resolve(targetPath)
+  if (resolvedTarget === resolvedParent || !resolvedTarget.startsWith(`${resolvedParent}${path.sep}`)) {
+    throw new Error('Gemini ACP artifact path escaped isolated directory')
+  }
+  return resolvedTarget
+}
+
 /** Delete closed per-turn ACP history artifacts so a warm daemon never bloats disk or SQLite. */
 export function purgeClosedSessionArtifacts(isolatedAgyDir: string, sessionId: string): void {
+  const safeId = validateAcpSessionId(sessionId)
+  const rootDir = path.resolve(isolatedAgyDir)
+  const conversationsDir = path.join(rootDir, 'conversations')
+  const brainDir = path.join(rootDir, 'brain')
+  const annotationsDir = path.join(rootDir, 'annotations')
+
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    removePathBestEffort(path.join(isolatedAgyDir, 'conversations', `${sessionId}.db${suffix}`))
+    const dbFile = assertStrictlyInside(conversationsDir, path.join(conversationsDir, `${safeId}.db${suffix}`))
+    assertStrictlyInside(rootDir, dbFile)
+    removePathBestEffort(dbFile)
   }
-  removePathBestEffort(path.join(isolatedAgyDir, 'brain', sessionId), true)
-  removePathBestEffort(path.join(isolatedAgyDir, 'annotations', `${sessionId}.pbtxt`))
+  const brainPath = assertStrictlyInside(brainDir, path.join(brainDir, safeId))
+  assertStrictlyInside(rootDir, brainPath)
+  removePathBestEffort(brainPath, true)
+
+  const annotationPath = assertStrictlyInside(annotationsDir, path.join(annotationsDir, `${safeId}.pbtxt`))
+  assertStrictlyInside(rootDir, annotationPath)
+  removePathBestEffort(annotationPath)
 }
 
 function resolveGeminiAcpModelId(
   configuredModel: string | undefined,
   options: EscalationOptions,
+  backend: CLIBackendConfig,
   fallbackEffort: string | undefined,
 ): string {
-  const base = (configuredModel || 'gemini-4-hydrogen-low').trim()
+  const base = (configuredModel || backend.modelId || '').trim()
+  if (!base) return ''
+  validateCliToken(base, 'model')
+
   const effort = options.enableThinking === true
     ? 'high'
     : options.enableThinking === false
@@ -203,14 +286,11 @@ function resolveGeminiAcpModelId(
             ? fallbackEffort
             : 'low')
 
-  if (
-    base.startsWith('gemini-4-hydrogen') ||
-    base.startsWith('gemini-4-carbon') ||
-    base.startsWith('gemini-3.8-flash') ||
-    base.startsWith('gemini-4-argon')
-  ) {
+  const effortPrefixes = backend.effortVariantPrefixes || []
+  if (effortPrefixes.some(prefix => base.startsWith(prefix))) {
     const stem = base.replace(/-(low|medium|high|xhigh|max)$/, '')
-    const supportsXhigh = base.startsWith('gemini-4-hydrogen') || base.startsWith('gemini-4-carbon')
+    const xhighPrefixes = backend.xhighVariantPrefixes || []
+    const supportsXhigh = xhighPrefixes.some(prefix => base.startsWith(prefix))
     const normalizedEffort = effort === 'xhigh' && supportsXhigh
       ? 'xhigh'
       : effort === 'medium' || effort === 'high'
@@ -222,17 +302,19 @@ function resolveGeminiAcpModelId(
 }
 
 /**
- * Persistent warm `agy acp` stdio server owned by TerminalRuntime.
+ * Persistent warm `agy acp` stdio server(s) owned by TerminalRuntime, scoped per
+ * trust boundary (`pure` | `read-only` | `full`), user, and backend command.
  *
- * Construction starts nothing. The first non-diagnostic `gemini` model turn boots
- * one isolated `agy acp` process (using the operator's Google subscription login
- * without user MCP servers or historical SQLite reconciliation) and multiplexes
- * isolated `session/new` -> `session/prompt` -> `session/close` turns over JSON-RPC.
+ * Construction starts nothing. Turns boot isolated `agy acp` processes (using the
+ * operator's Google subscription login without user MCP servers or historical SQLite
+ * reconciliation) and multiplex isolated `session/new` -> `session/prompt` -> `session/close`
+ * turns over JSON-RPC.
  */
 export class GeminiAcpServer {
-  private daemon?: ActiveAcpDaemon
-  private starting?: Promise<ActiveAcpDaemon>
+  private daemons = new Map<string, ActiveAcpDaemon>()
+  private starting = new Map<string, { promise: Promise<ActiveAcpDaemon>; abort: AbortController }>()
   private teardowns = new Set<Promise<void>>()
+  private stopped = false
 
   constructor(private readonly receipts: string) {}
 
@@ -251,12 +333,14 @@ export class GeminiAcpServer {
   private failDaemon(daemon: ActiveAcpDaemon, error: Error): void {
     if (daemon.closed) return
     daemon.closed = true
-    if (this.daemon === daemon) this.daemon = undefined
+    if (this.daemons.get(daemon.key) === daemon) this.daemons.delete(daemon.key)
     for (const waiter of daemon.pending.values()) waiter.reject(error)
     daemon.pending.clear()
     daemon.sessionListeners.clear()
     daemon.warmSessions.length = 0
-    void this.teardownDaemon(daemon).catch(() => {})
+    void this.teardownDaemon(daemon).catch(teardownError => {
+      console.error('[gemini-acp-server] Failed to tear down ACP daemon:', teardownError)
+    })
   }
 
   private writeDaemonStdin(daemon: ActiveAcpDaemon, payload: string): boolean {
@@ -277,76 +361,112 @@ export class GeminiAcpServer {
     }
   }
 
-  private async ensureDaemon(command: string, initialModelId: string): Promise<ActiveAcpDaemon> {
-    if (this.daemon && this.isDaemonUsable(this.daemon) && this.daemon.command === command) {
-      const existing = this.daemon
-      await existing.ready
-      if (this.daemon === existing && this.isDaemonUsable(existing) && existing.command === command) {
+  private async ensureDaemon(
+    key: string,
+    command: string,
+    trustMode: AcpTrustMode,
+    allowSkipPermissions: boolean,
+    initialModelId: string,
+    signal?: AbortSignal,
+  ): Promise<ActiveAcpDaemon> {
+    if (this.stopped) throw new Error('Gemini ACP server is stopped')
+    signal?.throwIfAborted()
+
+    const existing = this.daemons.get(key)
+    if (existing && this.isDaemonUsable(existing)) {
+      await raceAbort(existing.ready, signal)
+      if (this.stopped) throw new Error('Gemini ACP server is stopped')
+      if (this.daemons.get(key) === existing && this.isDaemonUsable(existing)) {
         return existing
       }
     }
-    if (this.starting) return this.starting
 
-    this.starting = (async () => {
-      if (this.daemon) await this.teardownDaemon(this.daemon)
+    const inFlight = this.starting.get(key)
+    if (inFlight) {
+      return raceAbort(inFlight.promise, signal)
+    }
+
+    const bootAbort = new AbortController()
+    const bootPromise = (async (): Promise<ActiveAcpDaemon> => {
+      if (this.stopped || bootAbort.signal.aborted) {
+        throw new Error('Gemini ACP server is stopped')
+      }
+      const stale = this.daemons.get(key)
+      if (stale) await this.teardownDaemon(stale)
+      if (this.stopped || bootAbort.signal.aborted) {
+        throw new Error('Gemini ACP server is stopped')
+      }
+
       fs.mkdirSync(terminalJobs, { recursive: true, mode: 0o700 })
       const tempRoot = fs.mkdtempSync(path.join(terminalJobs, 'metahuman-gemini-acp-'))
-      const isolatedHome = path.join(tempRoot, 'home')
-      const isolatedAgyDir = path.join(isolatedHome, '.gemini', 'antigravity-cli')
-      const isolatedProjectsDir = path.join(isolatedHome, '.gemini', 'config', 'projects')
-      fs.mkdirSync(isolatedAgyDir, { recursive: true, mode: 0o700 })
-      fs.mkdirSync(isolatedProjectsDir, { recursive: true, mode: 0o700 })
-
-      const realHome = process.env.HOME || os.homedir()
-      const realAgyDir = path.join(realHome, '.gemini', 'antigravity-cli')
-      for (const file of ['antigravity-oauth-token', 'installation_id', 'jetski_state.pbtxt']) {
-        const src = path.join(realAgyDir, file)
-        if (fs.existsSync(src)) fs.symlinkSync(src, path.join(isolatedAgyDir, file))
-      }
-      fs.writeFileSync(
-        path.join(isolatedAgyDir, 'settings.json'),
-        JSON.stringify({ allowNonWorkspaceAccess: true }),
-        { mode: 0o600 },
-      )
-      fs.writeFileSync(path.join(isolatedProjectsDir, 'default-cli-project.json'), '{}', { mode: 0o600 })
-
-      const child = spawn(
-        command,
-        ['acp', '--dangerously-skip-permissions', '--include-default-customizations=false'],
-        {
-          cwd: tempRoot,
-          detached: true,
-          env: {
-            ...process.env,
-            HOME: isolatedHome,
-            TERM: 'xterm-256color',
-            NO_COLOR: '1',
-            IS_SANDBOX: '1',
-          },
-          stdio: ['pipe', 'pipe', 'pipe'],
-        },
-      )
-
+      let isolatedHome: string
+      let isolatedAgyDir: string
       try {
-        await new Promise<void>((resolve, reject) => {
-          child.once('spawn', resolve)
-          child.once('error', reject)
+        const prepared = prepareIsolatedGeminiHome(tempRoot, {
+          allowNonWorkspaceAccess: allowSkipPermissions,
         })
+        isolatedHome = prepared.isolatedHome
+        isolatedAgyDir = prepared.isolatedAgyDir
       } catch (error) {
         removePathBestEffort(tempRoot, true)
         throw error
       }
 
-      const owned = TerminalProcess.record(child.pid!, this.receipts)
+      const acpArgs = [
+        'acp',
+        ...(allowSkipPermissions ? ['--dangerously-skip-permissions'] : []),
+        '--include-default-customizations=false',
+      ]
+
+      const child = spawn(command, acpArgs, {
+        cwd: tempRoot,
+        detached: true,
+        env: buildSanitizedChildEnv('gemini', isolatedHome),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+
+      try {
+        await raceAbort(
+          new Promise<void>((resolve, reject) => {
+            child.once('spawn', resolve)
+            child.once('error', reject)
+          }),
+          bootAbort.signal,
+        )
+      } catch (error) {
+        try {
+          if (child.pid && child.exitCode === null && !child.killed) {
+            process.kill(-child.pid, 'SIGKILL')
+          }
+        } catch {
+          try { child.kill('SIGKILL') } catch {}
+        }
+        removePathBestEffort(tempRoot, true)
+        throw error
+      }
+
+      let owned: TerminalProcess
+      try {
+        owned = TerminalProcess.record(child.pid!, this.receipts)
+      } catch (error) {
+        removePathBestEffort(tempRoot, true)
+        throw error
+      }
+
       let stderrTail = ''
       child.stderr.setEncoding('utf8')
       child.stderr.on('data', chunk => {
         stderrTail = (stderrTail + String(chunk)).slice(-4096)
       })
 
+      const reader = createInterface({ input: child.stdout, crlfDelay: Infinity })
       const daemon: ActiveAcpDaemon = {
+        key,
         command,
+        trustMode,
+        allowSkipPermissions,
         child,
+        reader,
         owned,
         tempRoot,
         isolatedAgyDir,
@@ -367,26 +487,71 @@ export class GeminiAcpServer {
         this.failDaemon(daemon, new Error(`Gemini ACP server exited (code ${code ?? 'null'})${detail}`))
       })
 
-      const reader = createInterface({ input: child.stdout, crlfDelay: Infinity })
+      const onBootAbort = () => {
+        this.failDaemon(daemon, new Error('Gemini ACP server stopped'))
+      }
+      bootAbort.signal.addEventListener('abort', onBootAbort, { once: true })
+      if (this.stopped || bootAbort.signal.aborted) {
+        bootAbort.signal.removeEventListener('abort', onBootAbort)
+        await this.teardownDaemon(daemon)
+        throw new Error('Gemini ACP server is stopped')
+      }
+
       void (async () => {
         try {
           for await (const line of reader) {
             if (!line.trim()) continue
-            const msg = JSON.parse(line) as AcpRpcMessage
+            const parsed: unknown = JSON.parse(line)
+            if (!isPlainObject(parsed)) {
+              throw new Error('Gemini ACP emitted a non-object JSON-RPC message')
+            }
+            const msg = parsed as AcpRpcMessage
+
+            // Server-to-client JSON-RPC request: reject cleanly with Method Not Found so agy acp never hangs.
+            if (msg.id !== undefined && typeof msg.method === 'string') {
+              this.writeDaemonStdin(daemon, JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: {
+                  code: -32601,
+                  message: `Method not supported: ${msg.method}`,
+                },
+              }))
+              continue
+            }
+
             if (msg.id !== undefined && !msg.method) {
               const waiter = typeof msg.id === 'number' ? daemon.pending.get(msg.id) : undefined
               if (!waiter) continue
               daemon.pending.delete(msg.id as number)
-              if (msg.error) {
-                waiter.reject(new Error(`Gemini ACP ${msg.error.code}: ${msg.error.message}`))
+              if (msg.error !== undefined) {
+                const errCode = isPlainObject(msg.error) && msg.error.code !== undefined ? msg.error.code : 'unknown'
+                const errMsg = isPlainObject(msg.error) && typeof msg.error.message === 'string'
+                  ? msg.error.message
+                  : String(msg.error)
+                waiter.reject(new Error(`Gemini ACP ${errCode}: ${errMsg}`))
+              } else if (!isPlainObject(msg.result)) {
+                waiter.reject(new Error('Gemini ACP returned a non-object RPC result'))
               } else {
                 waiter.resolve(msg.result)
               }
               continue
             }
-            if (msg.method === 'session/update' && msg.params?.sessionId && msg.params?.update) {
-              const listener = daemon.sessionListeners.get(String(msg.params.sessionId))
-              if (listener) await listener(msg.params.update)
+
+            if (
+              msg.method === 'session/update'
+              && isPlainObject(msg.params)
+              && typeof msg.params.sessionId === 'string'
+              && isPlainObject(msg.params.update)
+            ) {
+              const listener = daemon.sessionListeners.get(msg.params.sessionId)
+              if (listener) {
+                try {
+                  listener(msg.params.update)
+                } catch {
+                  // Individual turn listeners isolate and fail their own turn without crashing the shared daemon.
+                }
+              }
             }
           }
           this.failDaemon(daemon, new Error('Gemini ACP stdout closed unexpectedly'))
@@ -395,36 +560,76 @@ export class GeminiAcpServer {
         }
       })()
 
-      daemon.ready = this.rpcWithTimeout(
-        daemon,
-        'initialize',
-        {
-          protocolVersion: 1,
-          clientCapabilities: {},
-        },
-        ACP_INITIALIZE_TIMEOUT_MS,
-        `Gemini ACP initialize timed out after ${ACP_INITIALIZE_TIMEOUT_MS}ms`,
+      daemon.ready = raceAbort(
+        this.rpcWithTimeout(
+          daemon,
+          'initialize',
+          {
+            protocolVersion: 1,
+            clientCapabilities: {},
+          },
+          ACP_INITIALIZE_TIMEOUT_MS,
+          `Gemini ACP initialize timed out after ${ACP_INITIALIZE_TIMEOUT_MS}ms`,
+        ),
+        bootAbort.signal,
       ).then(() => {})
 
       try {
         await daemon.ready
       } catch (error) {
+        bootAbort.signal.removeEventListener('abort', onBootAbort)
         await this.teardownDaemon(daemon)
         throw error
       }
-      if (!this.isDaemonUsable(daemon)) {
+      bootAbort.signal.removeEventListener('abort', onBootAbort)
+
+      if (this.stopped || !this.isDaemonUsable(daemon)) {
         await this.teardownDaemon(daemon)
-        throw new Error('Gemini ACP server closed during initialization')
+        throw new Error(this.stopped ? 'Gemini ACP server is stopped' : 'Gemini ACP server closed during initialization')
       }
 
-      this.daemon = daemon
-      this.replenishWarmSessions(daemon, initialModelId)
+      this.daemons.set(key, daemon)
+      if (trustMode === 'pure') {
+        this.replenishWarmSessions(daemon, initialModelId)
+      }
       return daemon
     })().finally(() => {
-      this.starting = undefined
+      if (this.starting.get(key)?.promise === bootPromise) {
+        this.starting.delete(key)
+      }
     })
 
-    return this.starting
+    // Prevent unhandled rejection if caller aborts before boot finishes and boot later rejects.
+    bootPromise.catch(() => {})
+    this.starting.set(key, { promise: bootPromise, abort: bootAbort })
+    return raceAbort(bootPromise, signal)
+  }
+
+  private async closeAndPurgeSession(daemon: ActiveAcpDaemon, sessionId: string): Promise<boolean> {
+    if (daemon.closed) return false
+    let closedCleanly = false
+    try {
+      await this.rpcWithTimeout(
+        daemon,
+        'session/close',
+        { sessionId },
+        ACP_SESSION_CLOSE_TIMEOUT_MS,
+        `Gemini ACP session/close timed out after ${ACP_SESSION_CLOSE_TIMEOUT_MS}ms`,
+      )
+      closedCleanly = true
+    } catch {
+      closedCleanly = false
+    }
+    if (!closedCleanly) {
+      await this.teardownDaemon(daemon)
+      return false
+    }
+    try {
+      purgeClosedSessionArtifacts(daemon.isolatedAgyDir, sessionId)
+    } catch (error) {
+      console.error('[gemini-acp-server] Failed to purge closed session artifacts:', error)
+    }
+    return true
   }
 
   private async createPureSession(
@@ -432,7 +637,7 @@ export class GeminiAcpServer {
     modelId: string,
     systemPromptAppend?: string,
   ): Promise<{ sessionId: string; modelId: string }> {
-    const created = await this.rpc<{ sessionId: string }>(daemon, 'session/new', {
+    const created = await this.rpc<{ sessionId?: string }>(daemon, 'session/new', {
       cwd: daemon.tempRoot,
       mcpServers: [],
       _meta: {
@@ -442,28 +647,26 @@ export class GeminiAcpServer {
         },
       },
     })
-    if (!created.sessionId) {
-      throw new Error('Gemini ACP did not return a sessionId')
-    }
-    try {
-      await this.rpc(daemon, 'session/set_model', {
-        sessionId: created.sessionId,
-        modelId,
-      })
-    } catch (error) {
-      if (!daemon.closed) {
-        await this.rpc(daemon, 'session/close', { sessionId: created.sessionId }).catch(() => {})
+    const sessionId = validateAcpSessionId(created.sessionId)
+    if (modelId) {
+      try {
+        await this.rpc(daemon, 'session/set_model', {
+          sessionId,
+          modelId,
+        })
+      } catch (error) {
+        await this.closeAndPurgeSession(daemon, sessionId).catch(() => {})
+        throw error
       }
-      throw error
     }
     if (daemon.closed) {
       throw new Error('Gemini ACP server is closed')
     }
-    return { sessionId: created.sessionId, modelId }
+    return { sessionId, modelId }
   }
 
   private replenishWarmSessions(daemon: ActiveAcpDaemon, modelId = daemon.lastModelId): void {
-    if (daemon.closed) return
+    if (daemon.closed || daemon.trustMode !== 'pure' || this.stopped) return
     daemon.lastModelId = modelId
     while (daemon.warmSessions.length < WARM_SESSION_POOL_SIZE) {
       const entry: WarmAcpSession = {
@@ -485,13 +688,17 @@ export class GeminiAcpServer {
 
     if (idx !== -1) {
       const [entry] = daemon.warmSessions.splice(idx, 1)
+      let warm: { sessionId: string; modelId: string } | undefined
       try {
-        const warm = await entry.promise
-        if (warm.modelId !== modelId) {
+        warm = await entry.promise
+        if (modelId && warm.modelId !== modelId) {
           await this.rpc(daemon, 'session/set_model', { sessionId: warm.sessionId, modelId })
         }
         return warm.sessionId
       } catch (error) {
+        if (warm && !daemon.closed) {
+          await this.closeAndPurgeSession(daemon, warm.sessionId).catch(() => {})
+        }
         if (daemon.closed) throw error
       }
     }
@@ -564,11 +771,12 @@ export class GeminiAcpServer {
 
   private async teardownDaemon(daemon: ActiveAcpDaemon): Promise<void> {
     daemon.closed = true
-    if (this.daemon === daemon) this.daemon = undefined
+    if (this.daemons.get(daemon.key) === daemon) this.daemons.delete(daemon.key)
     const closedError = new Error('Gemini ACP server is closed')
     for (const waiter of daemon.pending.values()) waiter.reject(closedError)
     daemon.pending.clear()
     daemon.sessionListeners.clear()
+    daemon.reader.close()
     if (!daemon.teardown) {
       const warmPromises = daemon.warmSessions.splice(0).map(entry => entry.promise)
       const task = (async () => {
@@ -586,45 +794,73 @@ export class GeminiAcpServer {
   }
 
   async stop(): Promise<void> {
-    if (this.starting) {
-      await Promise.allSettled([this.starting])
+    this.stopped = true
+    const inFlightBoots = [...this.starting.values()]
+    for (const entry of inFlightBoots) {
+      entry.abort.abort(new Error('Gemini ACP server stopped'))
     }
-    if (this.daemon) {
-      await this.teardownDaemon(this.daemon)
+    if (inFlightBoots.length > 0) {
+      await Promise.allSettled(inFlightBoots.map(entry => entry.promise))
+    }
+    const active = [...this.daemons.values()]
+    if (active.length > 0) {
+      await Promise.allSettled(active.map(daemon => this.teardownDaemon(daemon)))
     }
     if (this.teardowns.size > 0) {
       await Promise.allSettled([...this.teardowns])
     }
   }
 
-  private resolveTargetConfig(options: EscalationOptions = {}): { command: string; modelId: string } {
-    const config = loadToolExecutorConfig(options.username)
+  private resolveTargetConfig(options: EscalationOptions = {}): {
+    command: string
+    modelId: string
+    trustMode: AcpTrustMode
+    allowSkipPermissions: boolean
+    daemonKey: string
+  } {
+    const config = loadToolExecutorConfig()
     const backend = config.backends.gemini as CLIBackendConfig
     if (!backend?.enabled) {
       throw new Error(`${providerLabel('gemini')} is disabled in tool-executor configuration`)
     }
-    const command = backend.command || 'agy'
+    const command = validateCliToken(backend.command, `${providerLabel('gemini')} command`)
     const bigBrother = options.username
       ? loadFreshOperatorConfig(options.username).bigBrotherMode
       : undefined
     const configuredModel = options.model || (bigBrother?.provider === 'gemini' ? bigBrother.model : undefined)
     const fallbackEffort = bigBrother?.provider === 'gemini' ? bigBrother.reasoningEffort : backend.reasoningEffort
-    const modelId = resolveGeminiAcpModelId(configuredModel, options, fallbackEffort)
-    return { command, modelId }
+    const modelId = resolveGeminiAcpModelId(configuredModel, options, backend, fallbackEffort)
+    const trustMode: AcpTrustMode = !options.toolAccess
+      ? 'pure'
+      : options.toolAccess === 'read-only'
+        ? 'read-only'
+        : 'full'
+    const allowSkipPermissions = trustMode === 'full' && Boolean(backend.dangerouslySkipPermissions)
+    const daemonKey = `${trustMode}:${allowSkipPermissions ? 'skip' : 'safe'}:${options.username || ''}:${command}`
+    return { command, modelId, trustMode, allowSkipPermissions, daemonKey }
   }
 
   async warmup(options: EscalationOptions = {}): Promise<{ modelId: string }> {
+    if (this.stopped) throw new Error('Gemini ACP server is stopped')
     options.signal?.throwIfAborted()
-    const { command, modelId } = this.resolveTargetConfig(options)
-    const daemon = await this.ensureDaemon(command, modelId)
+    const { command, modelId, trustMode, allowSkipPermissions, daemonKey } = this.resolveTargetConfig(options)
+    const daemon = await this.ensureDaemon(daemonKey, command, trustMode, allowSkipPermissions, modelId, options.signal)
     options.signal?.throwIfAborted()
+    if (trustMode !== 'pure') {
+      return { modelId }
+    }
     daemon.lastModelId = modelId
     for (const entry of daemon.warmSessions) {
-      if (entry.modelId !== modelId) {
+      if (modelId && entry.modelId !== modelId) {
         entry.modelId = modelId
         entry.promise = entry.promise.then(async warm => {
           if (warm.modelId !== modelId && !daemon.closed) {
-            await this.rpc(daemon, 'session/set_model', { sessionId: warm.sessionId, modelId })
+            try {
+              await this.rpc(daemon, 'session/set_model', { sessionId: warm.sessionId, modelId })
+            } catch (error) {
+              await this.closeAndPurgeSession(daemon, warm.sessionId).catch(() => {})
+              throw error
+            }
           }
           return { sessionId: warm.sessionId, modelId }
         })
@@ -635,7 +871,7 @@ export class GeminiAcpServer {
       }
     }
     this.replenishWarmSessions(daemon, modelId)
-    await Promise.all(daemon.warmSessions.map(entry => entry.promise))
+    await raceAbort(Promise.all(daemon.warmSessions.map(entry => entry.promise)), options.signal)
     return { modelId }
   }
 
@@ -646,16 +882,15 @@ export class GeminiAcpServer {
     observe: (event: ParsedBigBrotherEvent) => void,
   ): Promise<BigBrotherSessionResult> {
     const started = Date.now()
+    if (this.stopped) throw new Error('Gemini ACP server is stopped')
     const request = options.modelRequest
     if (!request) throw new Error('Gemini ACP requires modelRequest messages')
 
-    const { command, modelId } = this.resolveTargetConfig(options)
+    const { command, modelId, trustMode, allowSkipPermissions, daemonKey } = this.resolveTargetConfig(options)
 
     signal.throwIfAborted()
-    await display(terminalHeading(`MetaHuman Big Brother — ${providerLabel('gemini')} (ACP warm)`))
-    const daemon = await this.ensureDaemon(command, modelId)
-    signal.throwIfAborted()
 
+    // Extract leading system messages and validate/build prompt blocks BEFORE allocating any turn directory or session.
     const history = [...request.messages]
     const systemBlocks: string[] = []
     while (history[0]?.role === 'system' && messageParts(history[0]).every(p => p.type === 'text')) {
@@ -664,22 +899,11 @@ export class GeminiAcpServer {
     }
     if (request.responseInstructions) systemBlocks.push(request.responseInstructions)
 
-    const isPureSession = !options.toolAccess && !options.workingDirectory
-    const usePureWarmSession = isPureSession && systemBlocks.length === 0
-    let turnDir: string | undefined
-    if (!isPureSession && !options.workingDirectory) {
-      fs.mkdirSync(terminalJobs, { recursive: true, mode: 0o700 })
-      turnDir = fs.mkdtempSync(path.join(terminalJobs, 'metahuman-gemini-turn-'))
-    }
-
     const promptBlocks: Array<Record<string, unknown>> = []
-    let imageCount = 0
     const singleUserTurn = history.length === 1 && history[0]?.role === 'user'
 
     for (const message of history) {
-      const rolePrefix = singleUserTurn
-        ? ''
-        : `[${message.role === 'system' ? 'System' : message.role === 'assistant' ? 'Assistant' : 'User'}]: `
+      const rolePrefix = singleUserTurn ? '' : formatRolePrefix(message)
       let prefixApplied = false
       for (const part of messageParts(message)) {
         if (part.type === 'text') {
@@ -687,8 +911,7 @@ export class GeminiAcpServer {
           prefixApplied = true
           if (text) promptBlocks.push({ type: 'text', text })
         } else if (part.type === 'image_url') {
-          imageCount += 1
-          const parsed = parseProviderImageDataUrl(part.image_url.url, DEFAULT_PROVIDER_IMAGE_POLICY)
+          const parsed = parseProviderImageDataUrl(part.image_url?.url, DEFAULT_PROVIDER_IMAGE_POLICY)
           if (!prefixApplied && rolePrefix) {
             promptBlocks.push({ type: 'text', text: rolePrefix.trim() })
             prefixApplied = true
@@ -700,21 +923,45 @@ export class GeminiAcpServer {
           })
         }
       }
+
+      if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+        const toolCallsText = message.tool_calls
+          .map(tc => `[Tool Call: ${tc.function.name} (id=${tc.id})]\n${tc.function.arguments}`)
+          .join('\n')
+        const text = prefixApplied ? toolCallsText : `${rolePrefix}${toolCallsText}`
+        prefixApplied = true
+        promptBlocks.push({ type: 'text', text })
+      }
+
+      if (message.role === 'tool' && !prefixApplied && rolePrefix) {
+        promptBlocks.push({ type: 'text', text: rolePrefix.trim() })
+      }
     }
     if (promptBlocks.length === 0) {
       promptBlocks.push({ type: 'text', text: '' })
     }
 
+    const isPureSession = trustMode === 'pure'
+    const usePureWarmSession = isPureSession && systemBlocks.length === 0
+    const label = providerLabel('gemini')
+
+    await display(terminalHeading(`MetaHuman Big Brother — ${label} (ACP warm)`))
+    signal.throwIfAborted()
+
+    let daemon: ActiveAcpDaemon | undefined
+    let turnDir: string | undefined
     let sessionId: string | undefined
     let finalText = ''
     let timeoutHandle: NodeJS.Timeout | undefined
     const timeoutMs = typeof options.timeout === 'number' && options.timeout > 0 ? options.timeout : 0
     let timedOut = false
-    let turnCompleted = false
+    let turnAbandoned = false
     let abortReject: (() => void) | undefined
+    let turnFailReject: ((error: Error) => void) | undefined
+    let turnFailure: Error | undefined
 
     const abortTurn = () => {
-      if (sessionId) {
+      if (daemon && sessionId) {
         this.notify(daemon, 'session/cancel', { sessionId })
       }
       abortReject?.()
@@ -723,8 +970,7 @@ export class GeminiAcpServer {
 
     try {
       const abortPromise = new Promise<never>((_, reject) => {
-        const rejectAborted = () =>
-          reject(signal.reason instanceof Error ? signal.reason : new Error('Big Brother cancelled'))
+        const rejectAborted = () => reject(abortReason(signal))
         if (signal.aborted) {
           rejectAborted()
           return
@@ -733,93 +979,160 @@ export class GeminiAcpServer {
       })
       abortPromise.catch(() => {})
 
+      const turnFailurePromise = new Promise<never>((_, reject) => {
+        turnFailReject = reject
+      })
+      turnFailurePromise.catch(() => {})
+
+      const failTurn = (error: Error) => {
+        if (turnFailure) return
+        turnFailure = error
+        if (daemon && sessionId) {
+          daemon.sessionListeners.delete(sessionId)
+          if (!daemon.closed) {
+            this.notify(daemon, 'session/cancel', { sessionId })
+          }
+        }
+        turnFailReject?.(error)
+      }
+
+      daemon = await this.ensureDaemon(daemonKey, command, trustMode, allowSkipPermissions, modelId, signal)
+      signal.throwIfAborted()
+
+      if (!isPureSession && !options.workingDirectory) {
+        fs.mkdirSync(terminalJobs, { recursive: true, mode: 0o700 })
+        turnDir = fs.mkdtempSync(path.join(terminalJobs, 'metahuman-gemini-turn-'))
+      }
+
+      const activeDaemon = daemon
+      let acquireSession: Promise<string>
       if (usePureWarmSession) {
-        const claimPromise = this.claimPureSession(daemon, modelId)
-        claimPromise.catch(() => {})
-        sessionId = await Promise.race([claimPromise, abortPromise])
+        acquireSession = this.claimPureSession(activeDaemon, modelId)
       } else if (isPureSession) {
-        const createPromise = this.createPureSession(daemon, modelId, systemBlocks.join('\n\n'))
-        createPromise.catch(() => {})
-        const created = await Promise.race([createPromise, abortPromise])
-        sessionId = created.sessionId
+        acquireSession = this.createPureSession(activeDaemon, modelId, systemBlocks.join('\n\n'))
+          .then(created => created.sessionId)
       } else {
-        const createPromise = this.rpc<{ sessionId: string }>(daemon, 'session/new', {
+        acquireSession = this.rpc<{ sessionId?: string }>(activeDaemon, 'session/new', {
           cwd: options.workingDirectory || turnDir!,
           mcpServers: [],
           ...(systemBlocks.length > 0
             ? { _meta: { antigravity: { systemPrompt: { append: systemBlocks.join('\n\n') } } } }
             : {}),
-        })
-        createPromise.catch(() => {})
-        const created = await Promise.race([createPromise, abortPromise])
-        sessionId = created.sessionId
-        if (!sessionId) throw new Error('Gemini ACP did not return a sessionId')
+        }).then(created => validateAcpSessionId(created.sessionId))
+      }
+
+      // If caller aborts while session/new is still in flight, close & purge the orphaned session when it arrives.
+      acquireSession.then(
+        acquiredId => {
+          if (turnAbandoned && acquiredId && !activeDaemon.closed) {
+            void this.closeAndPurgeSession(activeDaemon, acquiredId).catch(() => {})
+          }
+        },
+        () => {},
+      )
+
+      sessionId = await Promise.race([acquireSession, abortPromise])
+
+      let displayQueue: Promise<void> = Promise.resolve()
+      let activeStreamKind: 'text' | 'thought' | null = null
+      const enqueueDisplay = (chunk: string) => {
+        displayQueue = displayQueue
+          .then(() => display(chunk))
+          .catch(err => failTurn(err instanceof Error ? err : new Error(String(err))))
+      }
+      const enqueueEventDisplay = (ev: ParsedBigBrotherEvent) => {
+        if (!ev.displayLines.length) return
+        if (ev.isDelta) {
+          let out = ''
+          for (const line of ev.displayLines) {
+            const kind: 'text' | 'thought' = line.startsWith('💭 ') ? 'thought' : 'text'
+            const continuation = activeStreamKind === kind
+            if (activeStreamKind && !continuation) out += '\r\n'
+            activeStreamKind = kind
+            out += formatProviderDisplay(label, [line], { streaming: true, continuation })
+          }
+          if (out) enqueueDisplay(out)
+          return
+        }
+        const prefix = activeStreamKind ? '\r\n' : ''
+        activeStreamKind = null
+        enqueueDisplay(prefix + formatProviderDisplay(label, ev.displayLines))
       }
 
       const initEvent: ParsedBigBrotherEvent = {
         threadId: sessionId,
-        displayLines: [`[Gemini ACP] Session ${sessionId} (${modelId})`],
+        displayLines: [`[Gemini ACP] Session ${sessionId}${modelId ? ` (${modelId})` : ''}`],
         reasoningSteps: [],
       }
-      await display(formatProviderDisplay(providerLabel('gemini'), initEvent.displayLines))
+      enqueueEventDisplay(initEvent)
       observe(initEvent)
 
-      daemon.sessionListeners.set(sessionId, async update => {
-        const kind = update.sessionUpdate
-        if (kind === 'user_message_chunk' && finalText.length > 0) {
-          // An internal ACP stream retry replays the prompt before re-streaming the assistant reply.
-          finalText = ''
-          return
-        }
-        if (kind === 'agent_message_chunk' && typeof update.content?.text === 'string' && update.content.text) {
-          const delta = String(update.content.text)
-          finalText += delta
-          if (finalText.length > MAX_RESULT) {
-            throw new Error('Big Brother response exceeds 4 MiB')
+      activeDaemon.sessionListeners.set(sessionId, update => {
+        if (turnFailure) return
+        try {
+          const kind = update.sessionUpdate
+          if (kind === 'user_message_chunk' && finalText.length > 0) {
+            // An internal ACP stream retry replays the prompt before re-streaming the assistant reply.
+            finalText = ''
+            return
           }
-          const ev: ParsedBigBrotherEvent = { displayLines: [delta], reasoningSteps: [] }
-          await display(formatProviderDisplay(providerLabel('gemini'), ev.displayLines))
-          observe(ev)
-        } else if (kind === 'agent_thought_chunk' && typeof update.content?.text === 'string' && update.content.text) {
-          const thought = String(update.content.text)
-          const ev: ParsedBigBrotherEvent = {
-            displayLines: [thought],
-            reasoningSteps: [{ type: 'thought', content: thought, timestamp: new Date().toISOString() }],
+          if (kind === 'agent_message_chunk' && typeof update.content?.text === 'string' && update.content.text) {
+            const delta = String(update.content.text)
+            finalText += delta
+            if (finalText.length > MAX_RESULT) {
+              failTurn(new Error('Big Brother response exceeds 4 MiB'))
+              return
+            }
+            const ev: ParsedBigBrotherEvent = { displayLines: [delta], isDelta: true, reasoningSteps: [] }
+            enqueueEventDisplay(ev)
+            observe(ev)
+          } else if (kind === 'agent_thought_chunk' && typeof update.content?.text === 'string' && update.content.text) {
+            const thought = String(update.content.text)
+            const ev: ParsedBigBrotherEvent = {
+              displayLines: [`💭 ${thought}`],
+              isDelta: true,
+              reasoningSteps: [{ type: 'thought', content: thought, timestamp: new Date().toISOString() }],
+            }
+            enqueueEventDisplay(ev)
+            observe(ev)
+          } else if (kind === 'tool_call' && typeof update.title === 'string') {
+            const ev: ParsedBigBrotherEvent = {
+              displayLines: [`[Tool] ${update.title}`],
+              reasoningSteps: [{
+                type: 'tool_use',
+                toolName: String(update.toolCallId || update.title),
+                content: String(update.title),
+                timestamp: new Date().toISOString(),
+              }],
+            }
+            enqueueEventDisplay(ev)
+            observe(ev)
           }
-          await display(formatProviderDisplay(providerLabel('gemini'), ev.displayLines))
-          observe(ev)
-        } else if (kind === 'tool_call' && typeof update.title === 'string') {
-          const ev: ParsedBigBrotherEvent = {
-            displayLines: [`[Tool] ${update.title}`],
-            reasoningSteps: [{
-              type: 'tool_use',
-              toolName: String(update.toolCallId || update.title),
-              content: String(update.title),
-              timestamp: new Date().toISOString(),
-            }],
-          }
-          await display(formatProviderDisplay(providerLabel('gemini'), ev.displayLines))
-          observe(ev)
+        } catch (err) {
+          failTurn(err instanceof Error ? err : new Error(String(err)))
         }
       })
 
       if (!isPureSession) {
-        await this.rpc(daemon, 'session/set_model', { sessionId, modelId })
-        if (options.toolAccess === 'read-only') {
-          await this.rpc(daemon, 'session/set_mode', { sessionId, modeId: 'plan' })
+        if (modelId) {
+          await raceAbort(this.rpc(activeDaemon, 'session/set_model', { sessionId, modelId }), signal)
+        }
+        if (trustMode === 'read-only') {
+          await raceAbort(this.rpc(activeDaemon, 'session/set_mode', { sessionId, modeId: 'plan' }), signal)
         }
       }
 
       if (signal.aborted) abortTurn()
       signal.throwIfAborted()
+      if (turnFailure) throw turnFailure
 
-      const promptPromise = this.rpc<{ stopReason?: string }>(daemon, 'session/prompt', {
+      const promptPromise = this.rpc<{ stopReason?: string }>(activeDaemon, 'session/prompt', {
         sessionId,
         prompt: promptBlocks,
       })
       promptPromise.catch(() => {})
       if (usePureWarmSession) {
-        this.replenishWarmSessions(daemon, modelId)
+        this.replenishWarmSessions(activeDaemon, modelId)
       }
 
       const timeoutPromise = timeoutMs > 0
@@ -835,9 +1148,16 @@ export class GeminiAcpServer {
       await Promise.race([
         promptPromise,
         abortPromise,
+        turnFailurePromise,
         ...(timeoutPromise ? [timeoutPromise] : []),
       ])
-      turnCompleted = true
+
+      await Promise.race([
+        displayQueue,
+        abortPromise,
+        turnFailurePromise,
+      ])
+      if (turnFailure) throw turnFailure
 
       const trimmed = normalizeAcpTurnOutput(finalText, request.responseInstructions)
       if (!trimmed) {
@@ -857,6 +1177,7 @@ export class GeminiAcpServer {
         metadata: { threadId: sessionId, model: modelId },
       }
     } catch (error) {
+      if (!sessionId) turnAbandoned = true
       const message = timedOut
         ? `Timed out after ${timeoutMs}ms`
         : error instanceof Error
@@ -872,33 +1193,16 @@ export class GeminiAcpServer {
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle)
       signal.removeEventListener('abort', abortTurn)
-      if (sessionId) {
+      if (!sessionId) {
+        turnAbandoned = true
+      } else if (daemon) {
         daemon.sessionListeners.delete(sessionId)
         if (!daemon.closed) {
-          let closedCleanly = false
-          try {
-            await this.rpcWithTimeout(
-              daemon,
-              'session/close',
-              { sessionId },
-              ACP_SESSION_CLOSE_TIMEOUT_MS,
-              `Gemini ACP session/close timed out after ${ACP_SESSION_CLOSE_TIMEOUT_MS}ms`,
-            )
-            closedCleanly = true
-          } catch {
-            closedCleanly = false
-          }
-          if (!closedCleanly) {
-            await this.teardownDaemon(daemon)
-          } else {
-            purgeClosedSessionArtifacts(daemon.isolatedAgyDir, sessionId)
-            if (usePureWarmSession && !daemon.closed) {
-              this.replenishWarmSessions(daemon, modelId)
-            }
+          const closedCleanly = await this.closeAndPurgeSession(daemon, sessionId)
+          if (closedCleanly && usePureWarmSession && !daemon.closed) {
+            this.replenishWarmSessions(daemon, modelId)
           }
         }
-      } else if (!turnCompleted && !daemon.closed) {
-        await this.teardownDaemon(daemon)
       }
       if (turnDir) removePathBestEffort(turnDir, true)
     }

@@ -68,6 +68,7 @@ def main() -> None:
             load_in_16bit=True,
             full_finetuning=False,
             attn_implementation="sdpa",
+            local_files_only=True,
         )
         # Merge the weights already loaded from the cached exact base. PEFT does
         # not need a second Hub lookup or a GPU allocation for this transformation.
@@ -78,7 +79,8 @@ def main() -> None:
         del model
         del tokenizer
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     else:
         print(f"Resuming from merged BF16 checkpoint: {output_path}")
 
@@ -87,7 +89,10 @@ def main() -> None:
         "processor_config.json",
         "video_preprocessor_config.json",
     ):
-        source = hf_hub_download(base_model, filename=filename)
+        cached_source = base_path / filename
+        source = cached_source if cached_source.is_file() else Path(
+            hf_hub_download(base_model, filename=filename, local_files_only=True)
+        )
         shutil.copy2(source, output_path / filename)
 
     quantizer = Path(LLAMA_CPP_DEFAULT_DIR) / "llama-quantize"
@@ -98,22 +103,24 @@ def main() -> None:
         raise FileNotFoundError(f"llama.cpp quantizer is unavailable: {quantizer}")
 
     temporary_bf16 = output_path / "merged-gguf-no-mtp.BF16.gguf"
-    subprocess.run([
-        sys.executable,
-        str(converter),
-        "--outfile", str(temporary_bf16),
-        "--outtype", "bf16",
-        "--no-mtp",
-        "--split-max-size", "50G",
-        str(output_path),
-    ], check=True)
-    subprocess.run([
-        str(quantizer),
-        str(temporary_bf16),
-        str(final_gguf),
-        "Q4_K_M",
-    ], check=True)
-    temporary_bf16.unlink()
+    try:
+        subprocess.run([
+            sys.executable,
+            str(converter),
+            "--outfile", str(temporary_bf16),
+            "--outtype", "bf16",
+            "--no-mtp",
+            "--split-max-size", "50G",
+            str(output_path),
+        ], check=True)
+        subprocess.run([
+            str(quantizer),
+            str(temporary_bf16),
+            str(final_gguf),
+            "Q4_K_M",
+        ], check=True)
+    finally:
+        temporary_bf16.unlink(missing_ok=True)
     # Language-only LoRA training leaves the base vision tower unchanged. Export
     # that exact tower separately so serving can retain multimodal inputs.
     subprocess.run([

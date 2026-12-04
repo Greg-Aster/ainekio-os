@@ -1,8 +1,18 @@
 <script lang="ts">
   import { onMount, createEventDispatcher } from 'svelte';
   const dispatch = createEventDispatcher<{ history: void }>();
-  import { apiFetch } from '../lib/client/api-config';
-  import { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL } from '../lib/client/model-defaults';
+  import { apiFetch, readJsonSafe } from '../lib/client/api-config';
+  import { currentUserStore } from '../stores/navigation';
+  import {
+    trainingStreamSnapshot,
+    trainingStreamConnection,
+    trainingStreamError,
+    useTrainingStream,
+    reconnectTrainingStream,
+    type TrainingStreamConnectionState,
+    type TrainingStreamSnapshot,
+  } from '../lib/stores/training-stream';
+  import { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL } from '@metahuman/core/model-defaults';
   import TrainingDataControls from './TrainingDataControls.svelte';
   import { parseTrainingDataSettings, type TrainingDataSettings, type TrainingTarget } from '@metahuman/core/training-schema';
 
@@ -77,7 +87,6 @@
   interface BaseModelOption {
     value: string;
     label: string;
-    targets: TrainingTarget[];
     description: string;
   }
 
@@ -107,8 +116,6 @@
     quantization: 'Q4_K_M',
     skipGguf: false
   };
-
-
 
   const fineTuneConfigPreset: TrainingConfig = {
     base_model: DEFAULT_FULL_TRAINING_MODEL,
@@ -143,29 +150,41 @@
   let datasetStats: DatasetStats | null = null;
   let trainingConfig: TrainingConfig = { ...loraConfigPreset };
 
-  // Loading states
-  let loading = false;
-  let error = '';
+  // Dedicated busy & error states
+  let detectingCapabilities = false;
+  let loadingDataset = false;
+  let launching = false;
+  let savingPrefs = false;
   let validatingRunpod = false;
+  let cancelling = false;
+  let error = '';
+  let copyNotice = '';
   let runpodValid = false;
   let runpodConfigLoaded = false;
+  let savedRunpodKeyPreview = '';
   let runpodConfigRead: Set<keyof RunpodConfig> | null = null;
   let capabilityError = '';
   let runpodConfigError = '';
 
-  // Current user
+  // Current user (from shared session store)
   let username = '';
+  $: username = $currentUserStore?.username || '';
 
   // Advanced settings
   let enableS3Upload = true;
   let enablePreprocessing = true;
   let hasS3Configured = false;
 
-  // Training data configuration
+  // Training data configuration & request controllers
   let dataSettings = parseTrainingDataSettings();
   let trainingDataSaving: { submitted: string } | null = null;
+  let preferencesRead: AbortController | null = null;
+  let capabilitiesRead: AbortController | null = null;
+  let runpodRead: AbortController | null = null;
+  let runpodValidateRead: AbortController | null = null;
   let trainingDataRead: AbortController | null = null;
   let datasetRead: AbortController | null = null;
+  let monitoringRead: AbortController | null = null;
   const observation = new AbortController();
   let trainingDataError = '';
   let trainingDataLoadAttempted = false;
@@ -179,6 +198,9 @@
   let settingsMessage = '';
   type MonitoringRead = 'events' | 'console' | 'status' | 'history';
   let monitoringErrors: Partial<Record<MonitoringRead, string>> = {};
+  let streamError = '';
+  let streamConnection: TrainingStreamConnectionState = 'idle';
+  let streamVersion = 0;
   interface RunningTraining {
     success: boolean;
     running: boolean;
@@ -187,10 +209,8 @@
   }
   let trainingLogs: Array<{ timestamp: string; event: string; details?: any }> = [];
   let consoleLogs: string[] = [];
-  let logsInterval: number | null = null;
   let consoleScrollContainer: HTMLDivElement | null = null;
   let eventsScrollContainer: HTMLDivElement | null = null;
-  let cancelling = false;
   let trainingComplete = false;
   let trainingFailed = false;
   let failureReason = '';
@@ -224,18 +244,25 @@
   }
 
   async function loadTrainingPreferences() {
+    if (observation.signal.aborted) return;
+    preferencesRead?.abort();
+    const read = new AbortController();
+    preferencesRead = read;
+    const signal = AbortSignal.any([observation.signal, read.signal]);
     preferencesError = '';
     const draft = { ...trainingConfig };
     try {
-      const response = await apiFetch('/api/training-config', { signal: observation.signal });
-      const saved = await response.json();
-      if (observation.signal.aborted) return;
-      if (!response.ok) throw new Error(saved.error || 'Could not load saved training settings');
-      const catalog = await apiFetch('/api/training-models', { signal: observation.signal });
-      const models = await catalog.json();
-      if (observation.signal.aborted) return;
-      if (!catalog.ok || !models.success) throw new Error(models.error || 'Could not load training base models');
-      baseModelOptions = models.models.map((model: any) => ({ value: model.id, label: model.name, description: model.description, targets: ['llama-cpp', 'ollama'] }));
+      const response = await apiFetch('/api/training-config', { signal });
+      const saved = await readJsonSafe<Record<string, any>>(response);
+      if (signal.aborted) return;
+      if (!response.ok || !saved) throw new Error(saved?.error || `Could not load saved training settings (HTTP ${response.status})`);
+      const catalog = await apiFetch('/api/training-models', { signal });
+      const models = await readJsonSafe<{ success?: boolean; models?: any[]; error?: string }>(catalog);
+      if (signal.aborted) return;
+      if (!catalog.ok || !models?.success || !Array.isArray(models.models)) {
+        throw new Error(models?.error || `Could not load training base models (HTTP ${catalog.status})`);
+      }
+      baseModelOptions = models.models.map((model: any) => ({ value: model.id, label: model.name, description: model.description }));
       for (const key of Object.keys(trainingConfig)) {
         if (saved[key] !== undefined && (trainingConfig as any)[key] === (draft as any)[key]) {
           (trainingConfig as any)[key] = saved[key];
@@ -245,33 +272,46 @@
       trainingConfig = { ...trainingConfig };
       if (!trainingTargetEdited) trainingTarget = saved.trainingTarget || 'llama-cpp';
       preferencesLoaded = true;
-    } catch (err) { if (!observation.signal.aborted) preferencesError = (err as Error).message; }
+    } catch (err) {
+      if (!signal.aborted) preferencesError = (err as Error).message;
+    } finally {
+      if (preferencesRead === read) preferencesRead = null;
+    }
   }
 
   async function saveTrainingPreferences() {
+    if (savingPrefs) return;
+    savingPrefs = true;
     settingsMessage = '';
     try {
       const response = await apiFetch('/api/training-config', { method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...trainingConfig, trainingTarget }) });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Could not save training settings');
-      settingsMessage = 'Training settings saved for the wizard and CLI.';
-    } catch (err) { settingsMessage = (err as Error).message; }
+      const data = await readJsonSafe<{ error?: string }>(response);
+      if (!response.ok) throw new Error(data?.error || `Could not save training settings (HTTP ${response.status})`);
+      if (!observation.signal.aborted) settingsMessage = 'Training settings saved for the wizard and CLI.';
+    } catch (err) {
+      if (!observation.signal.aborted) settingsMessage = (err as Error).message;
+    } finally {
+      if (!observation.signal.aborted) savingPrefs = false;
+    }
   }
-
-  $: filteredBaseModels = baseModelOptions.filter(opt => opt.targets.includes(trainingTarget));
 
   $: usesLoRA = selectedMethod === 'local-lora' || selectedMethod === 'remote-lora';
 
   async function detectCapabilities() {
-    loading = true;
+    if (observation.signal.aborted) return;
+    capabilitiesRead?.abort();
+    const read = new AbortController();
+    capabilitiesRead = read;
+    const signal = AbortSignal.any([observation.signal, read.signal]);
+    detectingCapabilities = true;
     capabilityError = '';
     try {
-      const res = await apiFetch('/api/system/gpu-info', { signal: observation.signal });
-      const data = await res.json();
-      if (observation.signal.aborted) return;
-      if (!res.ok) throw new Error(data.error || 'Failed to detect system capabilities');
+      const res = await apiFetch('/api/system/gpu-info', { signal });
+      const data = await readJsonSafe<Record<string, any>>(res);
+      if (signal.aborted) return;
+      if (!res.ok || !data) throw new Error(data?.error || `Failed to detect system capabilities (HTTP ${res.status})`);
       systemCapabilities = {
         hasLocalGPU: data.hasLocalGPU || false,
         gpuModel: data.gpuModel || null,
@@ -283,26 +323,41 @@
       };
       hasS3Configured = data.hasS3Configured || false;
     } catch (err) {
-      console.error('[TrainingWizard] Failed to detect capabilities:', err);
-      if (!observation.signal.aborted) capabilityError = (err as Error).message;
+      if (!signal.aborted) {
+        console.error('[TrainingWizard] Failed to detect capabilities:', err);
+        capabilityError = (err as Error).message;
+      }
     } finally {
-      loading = false;
+      if (capabilitiesRead === read) {
+        capabilitiesRead = null;
+        if (!observation.signal.aborted) detectingCapabilities = false;
+      }
     }
   }
 
   async function loadRunpodConfig() {
+    if (observation.signal.aborted) return;
+    runpodRead?.abort();
+    const read = new AbortController();
+    runpodRead = read;
+    const signal = AbortSignal.any([observation.signal, read.signal]);
     const edits = new Set<keyof RunpodConfig>();
     runpodConfigRead = edits;
     runpodConfigError = '';
     try {
-      const res = await apiFetch('/api/runpod/config', { signal: observation.signal });
-      const data = await res.json();
-      if (observation.signal.aborted || runpodConfigRead !== edits) return;
-      if (!res.ok) throw new Error(data.error || 'Failed to load saved RunPod configuration');
-      if (data.apiKey && !edits.has('apiKey')) {
-        if (data.apiKey !== runpodConfig.apiKey) runpodValid = false;
-        runpodConfig.apiKey = data.apiKey;
-        runpodConfigLoaded = true;
+      const res = await apiFetch('/api/runpod/config', { signal });
+      const data = await readJsonSafe<Record<string, any>>(res);
+      if (signal.aborted || runpodConfigRead !== edits) return;
+      if (!res.ok || !data) throw new Error(data?.error || `Failed to load saved RunPod configuration (HTTP ${res.status})`);
+      if (!edits.has('apiKey')) {
+        if (data.hasApiKey) {
+          if (!runpodConfigLoaded) runpodValid = false;
+          runpodConfigLoaded = true;
+          savedRunpodKeyPreview = typeof data.apiKeyPreview === 'string' ? data.apiKeyPreview : '';
+        } else {
+          runpodConfigLoaded = false;
+          savedRunpodKeyPreview = '';
+        }
       }
       if (data.templateId && !edits.has('templateId')) {
         runpodConfig.templateId = data.templateId;
@@ -318,10 +373,13 @@
         }
       }
     } catch (err) {
-      console.error('[TrainingWizard] Failed to load RunPod config:', err);
-      if (!observation.signal.aborted && runpodConfigRead === edits) runpodConfigError = (err as Error).message;
+      if (!signal.aborted && runpodConfigRead === edits) {
+        console.error('[TrainingWizard] Failed to load RunPod config:', err);
+        runpodConfigError = (err as Error).message;
+      }
     } finally {
       if (runpodConfigRead === edits) runpodConfigRead = null;
+      if (runpodRead === read) runpodRead = null;
     }
   }
 
@@ -354,7 +412,7 @@
     const read = new AbortController();
     datasetRead = read;
     const signal = AbortSignal.any([observation.signal, read.signal]);
-    loading = true;
+    loadingDataset = true;
     error = '';
     try {
       const query = new URLSearchParams();
@@ -364,19 +422,25 @@
         query.set('olderSamples', String(trainingConfig.old_samples));
       }
       const res = await apiFetch('/api/training/dataset-stats?' + query.toString(), { signal });
-      const data = await res.json();
+      const data = await readJsonSafe<DatasetStats & { error?: string }>(res);
       if (signal.aborted) return;
-      if (!res.ok) throw new Error(data.error || 'Failed to load dataset stats');
+      if (!res.ok || !data) throw new Error(data?.error || `Failed to load dataset stats (HTTP ${res.status})`);
       datasetStats = data;
     } catch (err) {
-      console.error('[TrainingWizard] Failed to load dataset stats:', err);
-      if (!signal.aborted) error = (err as Error).message;
+      if (!signal.aborted) {
+        console.error('[TrainingWizard] Failed to load dataset stats:', err);
+        error = (err as Error).message;
+      }
     } finally {
-      if (!signal.aborted) loading = false;
+      if (datasetRead === read) {
+        datasetRead = null;
+        if (!signal.aborted) loadingDataset = false;
+      }
     }
   }
 
   async function loadTrainingDataConfig() {
+    if (observation.signal.aborted) return;
     trainingDataRead?.abort();
     const read = new AbortController();
     trainingDataRead = read;
@@ -385,15 +449,17 @@
     trainingDataError = '';
     try {
       const res = await apiFetch('/api/training-data', { signal });
-      const data = await res.json();
+      const data = await readJsonSafe<{ success?: boolean; config?: unknown; error?: string }>(res);
       if (signal.aborted) return;
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load training data settings');
+      if (!res.ok || !data?.success) throw new Error(data?.error || `Failed to load training data settings (HTTP ${res.status})`);
       dataSettings = parseTrainingDataSettings(data.config);
       trainingDataConfigLoaded = true;
     } catch (err) {
       if (signal.aborted) return;
       trainingDataError = (err as Error).message;
       trainingDataConfigLoaded = false;
+    } finally {
+      if (trainingDataRead === read) trainingDataRead = null;
     }
   }
 
@@ -407,9 +473,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: save.submitted,
       });
-      const data = await res.json();
+      const data = await readJsonSafe<{ success?: boolean; config?: unknown; error?: string }>(res);
       if (observation.signal.aborted || trainingDataSaving !== save) return;
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save training data settings');
+      if (!res.ok || !data?.success) throw new Error(data?.error || `Failed to save training data settings (HTTP ${res.status})`);
       if (JSON.stringify(dataSettings) === save.submitted) dataSettings = parseTrainingDataSettings(data.config);
       trainingDataConfigLoaded = true;
       await loadDatasetStats();
@@ -428,11 +494,25 @@
     void saveTrainingDataConfig();
   }
 
+  function handleRunpodApiKeyInput() {
+    runpodConfigRead?.add('apiKey');
+    runpodValid = false;
+    runpodValidateRead?.abort();
+    runpodValidateRead = null;
+    validatingRunpod = false;
+  }
+
   async function validateRunpod() {
-    if (!runpodConfig.apiKey) {
+    if (validatingRunpod || observation.signal.aborted) return;
+    const useSavedKey = !runpodConfig.apiKey && runpodConfigLoaded;
+    if (!runpodConfig.apiKey && !useSavedKey) {
       error = 'Please enter your RunPod API key';
       return;
     }
+    runpodValidateRead?.abort();
+    const read = new AbortController();
+    runpodValidateRead = read;
+    const signal = AbortSignal.any([observation.signal, read.signal]);
     validatingRunpod = true;
     const apiKey = runpodConfig.apiKey;
     error = '';
@@ -440,19 +520,23 @@
       const res = await apiFetch('/api/runpod/validate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey })
+        body: JSON.stringify(useSavedKey ? { useSavedKey: true } : { apiKey }),
+        signal,
       });
-      const data = await res.json();
-      if (observation.signal.aborted || runpodConfig.apiKey !== apiKey) return;
-      if (!res.ok || !data.valid) throw new Error(data.error || 'Invalid RunPod API key');
+      const data = await readJsonSafe<{ valid?: boolean; error?: string }>(res);
+      if (signal.aborted || runpodValidateRead !== read || runpodConfig.apiKey !== apiKey) return;
+      if (!res.ok || !data?.valid) throw new Error(data?.error || `Invalid RunPod API key (HTTP ${res.status})`);
       runpodValid = data.valid;
     } catch (err) {
-      if (observation.signal.aborted || runpodConfig.apiKey !== apiKey) return;
+      if (signal.aborted || runpodValidateRead !== read || runpodConfig.apiKey !== apiKey) return;
       console.error('[TrainingWizard] RunPod validation failed:', err);
       error = (err as Error).message;
       runpodValid = false;
     } finally {
-      validatingRunpod = false;
+      if (runpodValidateRead === read) {
+        runpodValidateRead = null;
+        if (!observation.signal.aborted) validatingRunpod = false;
+      }
     }
   }
 
@@ -460,62 +544,138 @@
     return line.includes('[ProgressTracker]');
   }
 
-  async function readMonitoring<T extends { success: boolean }>(kind: MonitoringRead, url: string): Promise<T | null> {
-    if (observation.signal.aborted) return null;
+  function applyTrainingStreamSnapshot(snapshot: TrainingStreamSnapshot) {
+    if (observation.signal.aborted) return;
+    streamVersion += 1;
+    monitoringRead?.abort();
+    monitoringRead = null;
+
+    const activeRun = snapshot.running?.isRunning && Array.isArray(snapshot.running.running)
+      ? snapshot.running.running[0] ?? null
+      : null;
+
+    const trackingActiveOrCurrent = Boolean(activeRun || trainingPid || trainingRunLabel);
+    if (trackingActiveOrCurrent) {
+      if (Array.isArray(snapshot.logs?.logs)) {
+        trainingLogs = snapshot.logs.logs;
+        requestAnimationFrame(() => scrollLogsIfNeeded('events'));
+      }
+      if (Array.isArray(snapshot.consoleLogs?.lines)) {
+        consoleLogs = snapshot.consoleLogs.lines;
+        requestAnimationFrame(() => scrollLogsIfNeeded('console'));
+      }
+    }
+
+    monitoringErrors = {};
+
+    if (activeRun) {
+      const activeLabel = activeRun.runLabel || '';
+      if (!trainingRunLabel || activeLabel === trainingRunLabel) {
+        trainingPid = activeRun.pid ?? null;
+        if (activeLabel) trainingRunLabel = activeLabel;
+        trainingComplete = false;
+        trainingFailed = false;
+        failureReason = '';
+        currentStep = 5;
+      }
+      return;
+    }
+
+    const previousRunLabel = trainingRunLabel;
+    const wasTrackingRun = Boolean(trainingPid || previousRunLabel);
+    trainingPid = null;
+    if (wasTrackingRun && previousRunLabel && !trainingComplete) {
+      const runs = Array.isArray(snapshot.history?.runs) ? snapshot.history.runs : null;
+      if (!runs) {
+        monitoringErrors = { ...monitoringErrors, history: 'Terminal history unavailable' };
+        return;
+      }
+      const run = runs.find(item => item.runLabel === previousRunLabel);
+      trainingComplete = true;
+      trainingFailed = !run || run.status !== 'completed';
+      failureReason = trainingFailed
+        ? (run?.error || 'No successful terminal receipt was found. Check Training History.')
+        : '';
+    }
+  }
+
+  async function readMonitoring<T extends { success: boolean }>(kind: MonitoringRead, url: string, signal = observation.signal): Promise<T | null> {
+    if (signal.aborted) return null;
     const runLabel = trainingRunLabel;
+    const versionAtStart = streamVersion;
     try {
-      const response = await apiFetch(url, { signal: observation.signal });
-      const data = await response.json();
-      if (observation.signal.aborted || trainingRunLabel !== runLabel) return null;
-      if (!response.ok || !data.success) throw new Error(data.error || `Could not read training ${kind}`);
+      const response = await apiFetch(url, { signal });
+      const data = await readJsonSafe<T & { error?: string }>(response);
+      if (signal.aborted || streamVersion !== versionAtStart || trainingRunLabel !== runLabel) return null;
+      if (!response.ok || !data?.success) throw new Error(data?.error || `Could not read training ${kind} (HTTP ${response.status})`);
       monitoringErrors = { ...monitoringErrors };
       delete monitoringErrors[kind];
       return data;
     } catch (err) {
-      if (!observation.signal.aborted && trainingRunLabel === runLabel) monitoringErrors = { ...monitoringErrors, [kind]: (err as Error).message };
+      if (!signal.aborted && streamVersion === versionAtStart && trainingRunLabel === runLabel) {
+        monitoringErrors = { ...monitoringErrors, [kind]: (err as Error).message };
+      }
       return null;
     }
   }
 
   async function checkRunningTraining() {
+    if (observation.signal.aborted) return;
+    monitoringRead?.abort();
+    const read = new AbortController();
+    monitoringRead = read;
+    const signal = AbortSignal.any([observation.signal, read.signal]);
     const runLabel = trainingRunLabel;
-    const data = await readMonitoring<RunningTraining>('status', '/api/training/running');
-    if (trainingRunLabel !== runLabel) return;
-    if (data?.running) {
-      trainingPid = data.pid;
-      trainingRunLabel = data.runLabel || '';
-      currentStep = 5;
-      startLogsPolling();
+    const versionAtStart = streamVersion;
+    try {
+      const data = await readMonitoring<RunningTraining>('status', '/api/training/running', signal);
+      if (signal.aborted || streamVersion !== versionAtStart || trainingRunLabel !== runLabel) return;
+      if (data?.running) {
+        trainingPid = data.pid;
+        trainingRunLabel = data.runLabel || '';
+        currentStep = 5;
+      }
+    } finally {
+      if (monitoringRead === read) monitoringRead = null;
     }
   }
 
-  async function pollTrainingLogs() {
+  async function refreshMonitoring() {
+    if (observation.signal.aborted) return;
+    monitoringRead?.abort();
+    const read = new AbortController();
+    monitoringRead = read;
+    const signal = AbortSignal.any([observation.signal, read.signal]);
     const runLabel = trainingRunLabel;
-    const logs = await readMonitoring<{ success: boolean; logs: typeof trainingLogs }>('events', '/api/training/logs?maxLines=30');
-    if (trainingRunLabel !== runLabel) return;
-    if (logs) {
-      trainingLogs = logs.logs;
-      requestAnimationFrame(() => scrollLogsIfNeeded('events'));
-    }
-    const output = await readMonitoring<{ success: boolean; logs: string[] }>('console', '/api/training/console-logs?maxLines=200');
-    if (trainingRunLabel !== runLabel) return;
-    if (output) {
-      consoleLogs = output.logs;
-      requestAnimationFrame(() => scrollLogsIfNeeded('console'));
-    }
-    const status = await readMonitoring<RunningTraining>('status', '/api/training/running');
-    if (trainingRunLabel !== runLabel) return;
-    if (status) {
-      trainingPid = status.running ? status.pid : null;
-      if (!status.running && !trainingComplete) {
-        const history = await readMonitoring<{ success: boolean; runs: Array<{ runLabel: string; status: string; error?: string }> }>('history', '/api/training/history');
-        if (!history || trainingRunLabel !== runLabel) return;
-        const run = history.runs.find(item => item.runLabel === runLabel);
-        trainingComplete = true;
-        trainingFailed = !run || run.status !== 'completed';
-        failureReason = trainingFailed ? (run?.error || 'No successful terminal receipt was found. Check Training History.') : '';
-        stopLogsPolling();
+    const versionAtStart = streamVersion;
+    try {
+      const logs = await readMonitoring<{ success: boolean; logs: typeof trainingLogs }>('events', '/api/training/logs?maxLines=30', signal);
+      if (signal.aborted || streamVersion !== versionAtStart || trainingRunLabel !== runLabel) return;
+      if (logs) {
+        trainingLogs = logs.logs;
+        requestAnimationFrame(() => scrollLogsIfNeeded('events'));
       }
+      const output = await readMonitoring<{ success: boolean; logs: string[] }>('console', '/api/training/console-logs?maxLines=200', signal);
+      if (signal.aborted || streamVersion !== versionAtStart || trainingRunLabel !== runLabel) return;
+      if (output) {
+        consoleLogs = output.logs;
+        requestAnimationFrame(() => scrollLogsIfNeeded('console'));
+      }
+      const status = await readMonitoring<RunningTraining>('status', '/api/training/running', signal);
+      if (signal.aborted || streamVersion !== versionAtStart || trainingRunLabel !== runLabel) return;
+      if (status) {
+        trainingPid = status.running ? status.pid : null;
+        if (!status.running && !trainingComplete) {
+          const history = await readMonitoring<{ success: boolean; runs: Array<{ runLabel: string; status: string; error?: string }> }>('history', '/api/training/history', signal);
+          if (!history || signal.aborted || streamVersion !== versionAtStart || trainingRunLabel !== runLabel) return;
+          const run = history.runs.find(item => item.runLabel === runLabel);
+          trainingComplete = true;
+          trainingFailed = !run || run.status !== 'completed';
+          failureReason = trainingFailed ? (run?.error || 'No successful terminal receipt was found. Check Training History.') : '';
+        }
+      }
+    } finally {
+      if (monitoringRead === read) monitoringRead = null;
     }
   }
 
@@ -528,23 +688,23 @@
     }
   }
 
-  function startLogsPolling() {
-    if (observation.signal.aborted) return;
-    if (logsInterval) {
-      clearInterval(logsInterval);
-    }
-    pollTrainingLogs();
-    logsInterval = window.setInterval(pollTrainingLogs, 10000);
-  }
-
-  function stopLogsPolling() {
-    if (logsInterval) {
-      clearInterval(logsInterval);
-      logsInterval = null;
+  async function copyTerminalCommand(command: string) {
+    copyNotice = '';
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        throw new Error('Clipboard access is unavailable in this browser context. Select and copy the command manually.');
+      }
+      await navigator.clipboard.writeText(command);
+      copyNotice = 'Command copied to clipboard.';
+    } catch (err) {
+      copyNotice = err instanceof Error && err.message
+        ? err.message
+        : 'Could not copy to clipboard. Select and copy the command manually.';
     }
   }
 
   async function cancelTraining() {
+    if (cancelling) return;
     if (!confirm('Cancel the training cycle? This will stop all in-progress work.')) {
       return;
     }
@@ -553,25 +713,27 @@
       const res = await apiFetch('/api/training/cancel', {
         method: 'POST',
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to cancel training');
+      const data = await readJsonSafe<{ success?: boolean; error?: string }>(res);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `Failed to cancel training (HTTP ${res.status})`);
       }
-      settingsMessage = 'Cancellation requested. Waiting for worker and provider cleanup.';
-      await pollTrainingLogs();
+      if (!observation.signal.aborted) {
+        settingsMessage = 'Cancellation requested. Waiting for worker and provider cleanup.';
+      }
     } catch (err) {
-      alert((err as Error).message);
+      if (!observation.signal.aborted) error = (err as Error).message;
     } finally {
-      cancelling = false;
+      if (!observation.signal.aborted) cancelling = false;
     }
   }
 
   async function launchTraining() {
+    if (launching || trainingPid) return;
     if (!trainingDataConfigLoaded || trainingDataSaving || trainingDataError) {
       error = 'Load and save valid training data settings before launching.';
       return;
     }
-    loading = true;
+    launching = true;
     error = '';
     try {
       const payload: any = {
@@ -598,25 +760,29 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Training launch failed');
+      const data = await readJsonSafe<{ success?: boolean; pid?: number; runLabel?: string; error?: string }>(res);
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `Training launch failed (HTTP ${res.status})`);
       }
+      if (observation.signal.aborted) return;
       trainingComplete = false;
       trainingPid = data.pid || null;
-      trainingRunLabel = data.runLabel;
+      trainingRunLabel = data.runLabel || '';
       trainingFailed = false;
-      startLogsPolling();
+      failureReason = '';
     } catch (err) {
-      console.error('[TrainingWizard] Failed to launch training:', err);
-      error = (err as Error).message;
+      if (!observation.signal.aborted) {
+        console.error('[TrainingWizard] Failed to launch training:', err);
+        error = (err as Error).message;
+      }
     } finally {
-      loading = false;
+      if (!observation.signal.aborted) launching = false;
     }
   }
 
   function resetTrainingResult() {
-    stopLogsPolling();
+    monitoringRead?.abort();
+    monitoringRead = null;
     trainingPid = null;
     trainingRunLabel = '';
     trainingComplete = false;
@@ -630,28 +796,42 @@
   }
 
   async function retryTraining() {
+    if (launching || trainingPid) return;
     resetTrainingResult();
     await launchTraining();
   }
 
   onMount(() => {
-    detectCapabilities();
+    void detectCapabilities();
     void loadTrainingPreferences();
     void loadTrainingDataConfig();
-    loadRunpodConfig();
-    apiFetch('/api/auth/me', { signal: observation.signal })
-      .then(res => res.json())
-      .then(data => {
-        if (observation.signal.aborted) return;
-        if (data.success && data.user?.username) {
-          username = data.user.username;
-        }
-      })
-      .catch(err => console.error('[TrainingWizard] Failed to fetch session:', err));
-    void checkRunningTraining();
+    void loadRunpodConfig();
+    const releaseStream = useTrainingStream();
+    const unsubSnapshot = trainingStreamSnapshot.subscribe(snapshot => {
+      if (!snapshot) return;
+      applyTrainingStreamSnapshot(snapshot);
+    });
+    const unsubConnection = trainingStreamConnection.subscribe(state => {
+      if (observation.signal.aborted) return;
+      streamConnection = state;
+    });
+    const unsubError = trainingStreamError.subscribe(err => {
+      if (observation.signal.aborted) return;
+      streamError = err || '';
+    });
     return () => {
       observation.abort();
-      stopLogsPolling();
+      preferencesRead?.abort();
+      capabilitiesRead?.abort();
+      runpodRead?.abort();
+      runpodValidateRead?.abort();
+      trainingDataRead?.abort();
+      datasetRead?.abort();
+      monitoringRead?.abort();
+      unsubSnapshot();
+      unsubConnection();
+      unsubError();
+      releaseStream();
     };
   });
 
@@ -702,13 +882,25 @@
     </div>
   {/if}
 
+  {#if streamError}
+    <div class="banner banner-error mb-6" role="alert">
+      <p>{streamError}</p>
+      <div class="flex gap-2 mt-2">
+        {#if streamConnection === 'error'}
+          <button type="button" class="btn-secondary" on:click={reconnectTrainingStream}>Reconnect stream</button>
+        {/if}
+        <button type="button" class="btn-secondary" on:click={() => trainingRunLabel || trainingPid ? refreshMonitoring() : checkRunningTraining()}>Refresh monitoring</button>
+      </div>
+    </div>
+  {/if}
+
   {#if Object.keys(monitoringErrors).length > 0}
     <div class="banner banner-error mb-6" role="alert">
       <p>Some training observations could not be refreshed. Displayed observations may be from the last successful read.</p>
       {#each Object.entries(monitoringErrors) as [kind, message]}
         <p>{kind}: {message}</p>
       {/each}
-      <button type="button" class="btn-secondary mt-2" on:click={() => trainingRunLabel || trainingPid ? pollTrainingLogs() : checkRunningTraining()}>Retry monitoring reads</button>
+      <button type="button" class="btn-secondary mt-2" on:click={() => trainingRunLabel || trainingPid ? refreshMonitoring() : checkRunningTraining()}>Retry monitoring reads</button>
     </div>
   {/if}
 
@@ -881,7 +1073,7 @@
       <div>
         <p class="text-base text-gray-500 mb-8 text-center">
           Configure your RunPod credentials for cloud training. Don't have an account?
-          <a href="https://runpod.io" target="_blank" rel="noopener" class="text-emerald-500 hover:underline">Sign up here</a>
+          <a href="https://runpod.io" target="_blank" rel="noopener noreferrer" class="text-emerald-500 hover:underline">Sign up here</a>
         </p>
         {#if runpodConfigError}
           <div class="banner banner-error mb-6" role="alert">
@@ -905,11 +1097,13 @@
               id="apiKey"
               class="input-field"
               bind:value={runpodConfig.apiKey}
-              on:input={() => { runpodConfigRead?.add('apiKey'); runpodValid = false; }}
-              placeholder="Enter your RunPod API key"
-              required
+              on:input={handleRunpodApiKeyInput}
+              placeholder={runpodConfigLoaded
+                ? (savedRunpodKeyPreview ? `Saved key (${savedRunpodKeyPreview}) — leave blank to reuse` : 'Saved RunPod key on server — leave blank to reuse')
+                : 'Enter your RunPod API key'}
+              required={!runpodConfigLoaded}
             />
-            <small class="block mt-2 text-sm text-gray-500">Get your API key from the <a href="https://www.runpod.io/console/user/settings" target="_blank" class="text-emerald-500 hover:underline">RunPod Dashboard</a></small>
+            <small class="block mt-2 text-sm text-gray-500">Get your API key from the <a href="https://www.runpod.io/console/user/settings" target="_blank" rel="noopener noreferrer" class="text-emerald-500 hover:underline">RunPod Dashboard</a></small>
           </div>
 
           <div class="form-group">
@@ -933,7 +1127,7 @@
               {/each}
               <option value="custom">Custom GPU Type...</option>
             </select>
-            <small class="block mt-2 text-sm text-gray-500">Higher-end GPUs are faster but more expensive. <a href="https://docs.runpod.io/references/gpu-types" target="_blank" class="text-emerald-500 hover:underline">View all GPU types</a></small>
+            <small class="block mt-2 text-sm text-gray-500">Higher-end GPUs are faster but more expensive. <a href="https://docs.runpod.io/references/gpu-types" target="_blank" rel="noopener noreferrer" class="text-emerald-500 hover:underline">View all GPU types</a></small>
           </div>
 
           {#if useCustomGpu}
@@ -951,7 +1145,7 @@
             </div>
           {/if}
 
-          <button type="submit" class="btn-primary w-full py-4 text-base" disabled={validatingRunpod || !runpodConfig.apiKey}>
+          <button type="submit" class="btn-primary w-full py-4 text-base" disabled={validatingRunpod || (!runpodConfig.apiKey && !runpodConfigLoaded)}>
             {#if validatingRunpod}
               Validating...
             {:else if runpodValid}
@@ -966,7 +1160,7 @@
     {:else if currentStep === 3}
       <!-- Step 3: Dataset Review -->
       <div>
-        {#if loading}
+        {#if loadingDataset}
           <div class="flex flex-col items-center gap-4 p-12">
             <div class="w-12 h-12 border-3 border-gray-700 border-t-emerald-500 rounded-full animate-spin"></div>
             <p class="text-gray-400">Loading dataset statistics...</p>
@@ -1084,7 +1278,7 @@
             <div class="mt-8">
               <h4 class="text-lg mb-4 text-gray-100">Training Dataset Window</h4>
               <label class="flex items-center gap-3 cursor-pointer text-sm">
-                <input type="checkbox" class="w-5 h-5 cursor-pointer accent-emerald-600" bind:checked={trainingConfig.monthly_training} />
+                <input id="monthlyTraining" type="checkbox" class="w-5 h-5 cursor-pointer accent-emerald-600" bind:checked={trainingConfig.monthly_training} on:change={loadDatasetStats} />
                 <span>Use a recent-data window plus a sample of older records</span>
               </label>
 
@@ -1092,11 +1286,11 @@
                 <div class="grid grid-cols-2 gap-4 mt-4 pl-8">
                   <div class="form-group">
                     <label class="form-label" for="daysRecent">Recent Days</label>
-                    <input type="number" id="daysRecent" class="input-field" bind:value={trainingConfig.days_recent} min="1" max="365" />
+                    <input type="number" id="daysRecent" class="input-field" bind:value={trainingConfig.days_recent} min="1" max="365" on:change={loadDatasetStats} />
                   </div>
                   <div class="form-group">
                     <label class="form-label" for="oldSamples">Old Samples</label>
-                    <input type="number" id="oldSamples" class="input-field" bind:value={trainingConfig.old_samples} min="0" max="10000" />
+                    <input type="number" id="oldSamples" class="input-field" bind:value={trainingConfig.old_samples} min="0" max="10000" on:change={loadDatasetStats} />
                   </div>
                 </div>
               {/if}
@@ -1109,7 +1303,7 @@
             </p>
             <TrainingDataControls
               settings={dataSettings}
-              disabled={loading || trainingDataSaving !== null}
+              disabled={loadingDataset || trainingDataSaving !== null}
               on:settingsChange={handleDataSettingsChange}
             />
           </div>
@@ -1127,7 +1321,9 @@
       <div class="max-w-[600px] mx-auto">
         <div class="flex gap-3 mb-4">
           <button class="btn-secondary" on:click={applyPreset}>Apply recommended preset</button>
-          <button class="btn-secondary" on:click={saveTrainingPreferences}>Save training settings</button>
+          <button class="btn-secondary" on:click={saveTrainingPreferences} disabled={savingPrefs}>
+            {savingPrefs ? 'Saving...' : 'Save training settings'}
+          </button>
         </div>
         {#if settingsMessage}<p role="status" class="mb-4">{settingsMessage}</p>{/if}
         <div class="p-6 rounded-xl mb-8 flex items-start gap-4 border-2
@@ -1150,10 +1346,10 @@
           <div class="form-group">
             <label class="form-label" for="baseModel">Base Model</label>
             <select id="baseModel" class="select-field w-full" bind:value={trainingConfig.base_model}>
-              {#if !filteredBaseModels.some(model => model.value === trainingConfig.base_model)}
+              {#if !baseModelOptions.some(model => model.value === trainingConfig.base_model)}
                 <option value={trainingConfig.base_model}>{trainingConfig.base_model} (custom)</option>
               {/if}
-              {#each filteredBaseModels as model}
+              {#each baseModelOptions as model}
                 <option value={model.value}>{model.label}</option>
               {/each}
             </select>
@@ -1344,7 +1540,7 @@
               {#if selectedMethod !== 'local-lora'}
                 <div class="flex justify-between p-3 bg-gray-950 rounded-lg">
                   <span class="font-semibold text-gray-100">GPU:</span>
-                  <span class="text-gray-400">{runpodConfig.gpuType}</span>
+                  <span class="text-gray-400">{useCustomGpu ? customGpuType : runpodConfig.gpuType}</span>
                 </div>
 
                 <p class="text-sm text-gray-500">Time and RunPod charges depend on the selected model, GPU, context and dataset. Review the provider rate before launching.</p>
@@ -1355,8 +1551,8 @@
               <button class="btn-secondary flex-1 py-4" on:click={prevStep}>
                 ← Back to Config
               </button>
-              <button class="btn-primary flex-1 py-4 bg-emerald-600 hover:bg-emerald-700" on:click={launchTraining} disabled={loading}>
-                {#if loading}
+              <button class="btn-primary flex-1 py-4 bg-emerald-600 hover:bg-emerald-700" on:click={launchTraining} disabled={launching || Boolean(trainingPid)}>
+                {#if launching}
                   🚀 Launching...
                 {:else}
                   🚀 Start Training
@@ -1376,31 +1572,26 @@
                 <p class="text-sm text-gray-500 m-0 mb-2">Complete LoRA training on RunPod cloud GPU. Best for full training runs.</p>
                 <div class="flex items-center gap-3 bg-black border border-gray-700 rounded-lg p-3 mb-3">
                   <code class="flex-1 font-mono text-sm text-green-400 break-all">pnpm exec tsx brain/training/personalization/full-cycle.ts --username {username || 'YOUR_USERNAME'}</code>
-                  <button class="btn-primary btn-sm whitespace-nowrap" on:click={() => {
-                    navigator.clipboard.writeText(`pnpm exec tsx brain/training/personalization/full-cycle.ts --username ${username || 'YOUR_USERNAME'}`);
-                    alert('Command copied to clipboard!');
-                  }}>📋 Copy</button>
+                  <button type="button" class="btn-primary btn-sm whitespace-nowrap" on:click={() => copyTerminalCommand(`pnpm exec tsx brain/training/personalization/full-cycle.ts --username ${username || 'YOUR_USERNAME'}`)}>📋 Copy</button>
                 </div>
 
                 <h4 class="text-base font-semibold text-gray-100 mt-5 mb-1">🖥️ Full Cycle Local (Local GPU)</h4>
                 <p class="text-sm text-gray-500 m-0 mb-2">Complete LoRA training on your local GPU. Requires CUDA-capable GPU.</p>
                 <div class="flex items-center gap-3 bg-black border border-gray-700 rounded-lg p-3 mb-3">
                   <code class="flex-1 font-mono text-sm text-green-400 break-all">pnpm exec tsx brain/training/personalization/full-cycle-local.ts --username {username || 'YOUR_USERNAME'}</code>
-                  <button class="btn-primary btn-sm whitespace-nowrap" on:click={() => {
-                    navigator.clipboard.writeText(`pnpm exec tsx brain/training/personalization/full-cycle-local.ts --username ${username || 'YOUR_USERNAME'}`);
-                    alert('Command copied to clipboard!');
-                  }}>📋 Copy</button>
+                  <button type="button" class="btn-primary btn-sm whitespace-nowrap" on:click={() => copyTerminalCommand(`pnpm exec tsx brain/training/personalization/full-cycle-local.ts --username ${username || 'YOUR_USERNAME'}`)}>📋 Copy</button>
                 </div>
 
                 <h4 class="text-base font-semibold text-gray-100 mt-5 mb-1">🔧 Full Fine-Tune Cycle</h4>
                 <p class="text-sm text-gray-500 m-0 mb-2">Fine-tune the saved training base through the shared remote workflow.</p>
                 <div class="flex items-center gap-3 bg-black border border-gray-700 rounded-lg p-3 mb-3">
                   <code class="flex-1 font-mono text-sm text-green-400 break-all">pnpm exec tsx brain/training/personalization/fine-tune-cycle.ts --username {username || 'YOUR_USERNAME'}</code>
-                  <button class="btn-primary btn-sm whitespace-nowrap" on:click={() => {
-                    navigator.clipboard.writeText(`pnpm exec tsx brain/training/personalization/fine-tune-cycle.ts --username ${username || 'YOUR_USERNAME'}`);
-                    alert('Command copied to clipboard!');
-                  }}>📋 Copy</button>
+                  <button type="button" class="btn-primary btn-sm whitespace-nowrap" on:click={() => copyTerminalCommand(`pnpm exec tsx brain/training/personalization/fine-tune-cycle.ts --username ${username || 'YOUR_USERNAME'}`)}>📋 Copy</button>
                 </div>
+
+                {#if copyNotice}
+                  <p role="status" class="text-sm text-emerald-400 mt-3">{copyNotice}</p>
+                {/if}
 
                 <p class="text-sm text-gray-500 m-0 mt-4 p-3 bg-emerald-600/10 rounded">
                   <strong>Tip:</strong> Running from a terminal exposes the complete live output. Keep one training job active at a time.
@@ -1422,19 +1613,19 @@
               </button>
             {:else if !trainingComplete}
               <p role="status">Terminal result not yet verified.</p>
-            {:else if trainingComplete && trainingFailed}
+            {:else if trainingFailed}
               <div class="flex items-center gap-3 px-4 py-2 rounded-md font-semibold bg-red-500/10 text-red-500 border border-red-500/30">
                 <span>❌ Training Failed</span>
               </div>
               <div class="flex gap-3 flex-wrap">
-                <button class="btn-sm px-4 py-2 rounded-md font-semibold cursor-pointer transition-all bg-gradient-to-br from-yellow-500 to-orange-500 text-white hover:from-yellow-600 hover:to-orange-600" on:click={retryTraining} disabled={loading}>
-                  {loading ? 'Starting...' : '🔄 Retry Training'}
+                <button class="btn-sm px-4 py-2 rounded-md font-semibold cursor-pointer transition-all bg-gradient-to-br from-yellow-500 to-orange-500 text-white hover:from-yellow-600 hover:to-orange-600" on:click={retryTraining} disabled={launching || Boolean(trainingPid)}>
+                  {launching ? 'Starting...' : '🔄 Retry Training'}
                 </button>
                 <button class="btn-secondary btn-sm" on:click={() => { resetTrainingResult(); currentStep = 1; }}>
                   ⚙️ Change Settings
                 </button>
               </div>
-            {:else if trainingComplete}
+            {:else}
               <div class="flex items-center gap-3 px-4 py-2 rounded-md font-semibold bg-green-500/10 text-green-500 border border-green-500/30">
                 <span>✅ Training Complete!</span>
               </div>
@@ -1443,10 +1634,6 @@
                 <button class="btn-ghost btn-sm border border-gray-700" on:click={() => { resetTrainingResult(); currentStep = 1; }}>
                   🔄 New Training
                 </button>
-              </div>
-            {:else}
-              <div class="flex items-center gap-3 px-4 py-2 rounded-md font-semibold bg-gray-500/10 text-gray-500 border border-gray-500/30">
-                <span>No active training</span>
               </div>
             {/if}
           </div>
@@ -1516,8 +1703,8 @@
       <button class="btn-secondary px-8 py-3" on:click={prevStep} disabled={currentStep === 1}>
         ← Back
       </button>
-      <button class="btn-primary px-8 py-3 bg-emerald-600 hover:bg-emerald-700" on:click={nextStep} disabled={!canProceed || loading}>
-        {#if loading}
+      <button class="btn-primary px-8 py-3 bg-emerald-600 hover:bg-emerald-700" on:click={nextStep} disabled={!canProceed || (currentStep === 3 && loadingDataset)}>
+        {#if currentStep === 3 && loadingDataset}
           Loading...
         {:else}
           {currentStep === 4 ? 'Review' : 'Continue'} →

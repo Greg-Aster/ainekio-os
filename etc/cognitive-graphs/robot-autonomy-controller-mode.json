@@ -2,7 +2,7 @@
   "version": "1.0",
   "format": "svelte-flow",
   "name": "Active Operator",
-  "description": "Single-LLM activation assessment controller for Semi-Auto ([0, 100] signed deltas triggering at 100) and Full Auto (highest positive activation). Dispatches selected catalog operations and embodied companion intentions independently through Work Coordinator.",
+  "description": "5 Hz Multimodal Subconscious Neural Governor controller (`SubconsciousCore`, `usesLLM: false`) for Semi-Auto (`[0, 100]` smooth drive integration triggering at `100%`) and Full Auto (`continue` / `stay_available` / `propose_switch` plus parallel social reflexes and live objective modulation). Delegates selected catalog operations and embodied companion intentions independently through Work Coordinator without running a pre-dispatch selector LLM.",
   "cognitiveMode": "environment",
   "scheduler": {
     "version": 1,
@@ -121,71 +121,16 @@
       }
     },
     {
-      "id": "policy",
-      "type": "inputNode",
-      "position": {
-        "x": 40,
-        "y": -180
-      },
-      "width": 260,
-      "data": {
-        "label": "Activation Assessment Contract",
-        "nodeType": "text_input",
-        "properties": {
-          "message": "You are the autonomous decision-maker for a self-directed robot companion. Assess the available operations using the supplied context, desires, recent conversation, inner dialogue, environment state, and prior activity.\n\nMode rules:\n- Semi Auto (mode=\"semi\"): Operations start at 0 and accumulate across periodic assessments. Return one or more updates with {operationId, delta, reason, instruction} where delta is a signed, nonzero number added to the operation's current level and clamped to [0, 100]. Operations omitted from updates keep their current level. Only operations whose resulting activation reaches 100 trigger through Work Coordinator (and reset to 0 for the next cycle). Adjusting levels without reaching 100 is valid.\n- Full Auto (mode=\"full\"): Select meaningful companion activity to pursue or continue. Return {updates, assessmentReason, memoryRequest} where each update has {operationId, activation, reason, instruction, target}. activation is an absolute level in [0, 100]; the highest positive activation triggers (returned order breaks ties). target is null for a new operation, {kind:\"execution\", executionId} to continue a recorded robot-autonomy-executor execution, or {kind:\"desire\", desireId, operation} (plan|execute|review|checkin) on desire-agent. memoryRequest is null or memory query fields for the next assessment.\n\nCompanion agency:\nDraw freely from your whole companion repertoire—musing or speaking aloud in persona, reflecting (reflector), daydreaming or dreaming (dreamer), asking or exploring curiosity (curiosity), following associative trains of thought (train-of-thought), nurturing or progressing desires (desire-agent), checking mood (mood), expressive Freestyle gestures or postures, wandering and exploring with intent, or inspecting surroundings (robot-autonomy-executor). Physical movement is an option when desired, never forced. Use activitySummary so you stay varied rather than repeating one routine.\n\nEvidence discipline:\nTreat user messages as user requests and assistant messages as your own statements. Distinguish an intended outcome from verified completion; current-world claims require supplied observation evidence at its recorded acquisition time.",
-          "inputKey": ""
-        }
-      }
-    },
-    {
-      "id": "context",
+      "id": "salience-governor",
       "type": "operatorNode",
       "position": {
-        "x": 440,
-        "y": 420
+        "x": 520,
+        "y": 460
       },
       "width": 280,
       "data": {
-        "label": "Build Assessment Context",
-        "nodeType": "robot_autonomy_controller_context",
-        "properties": {
-          "contextPurpose": "assessment"
-        }
-      }
-    },
-    {
-      "id": "llm",
-      "type": "llmNode",
-      "position": {
-        "x": 820,
-        "y": 420
-      },
-      "width": 280,
-      "data": {
-        "label": "Assess Operation Activation",
-        "nodeType": "model_router",
-        "properties": {
-          "role": "autonomy",
-          "format": "json",
-          "enableThinking": false,
-          "temperature": 0.7,
-          "repeatPenalty": 1.1,
-          "maxTokens": -1,
-          "cachePrompt": true
-        }
-      }
-    },
-    {
-      "id": "parser",
-      "type": "operatorNode",
-      "position": {
-        "x": 1200,
-        "y": 420
-      },
-      "width": 280,
-      "data": {
-        "label": "Read Activation Assessment",
-        "nodeType": "robot_autonomy_controller_parser",
+        "label": "Salience Governor",
+        "nodeType": "salience_governor",
         "properties": {}
       }
     },
@@ -193,8 +138,8 @@
       "id": "activation-dispatch",
       "type": "operatorNode",
       "position": {
-        "x": 1580,
-        "y": 420
+        "x": 960,
+        "y": 460
       },
       "width": 280,
       "data": {
@@ -207,8 +152,8 @@
       "id": "autonomy-inner-output",
       "type": "outputNode",
       "position": {
-        "x": 1960,
-        "y": 420
+        "x": 1380,
+        "y": 460
       },
       "width": 280,
       "data": {
@@ -234,8 +179,8 @@
       "id": "autonomy-intention-memory",
       "type": "outputNode",
       "position": {
-        "x": 2340,
-        "y": 300
+        "x": 1780,
+        "y": 340
       },
       "width": 280,
       "data": {
@@ -263,8 +208,8 @@
       "id": "tts-thinking-out",
       "type": "outputNode",
       "position": {
-        "x": 2340,
-        "y": 540
+        "x": 1780,
+        "y": 580
       },
       "width": 280,
       "data": {
@@ -296,43 +241,32 @@
       }
     },
     {
-      "id": "e-policy-context",
-      "source": "policy",
-      "sourceHandle": "text",
-      "target": "context",
-      "targetHandle": "instruction",
+      "id": "e-task-catalog-governor-tasks",
+      "source": "task-catalog",
+      "sourceHandle": "tasks",
+      "target": "salience-governor",
+      "targetHandle": "availableTasks",
       "type": "default",
       "data": {
-        "type": "string"
+        "type": "array"
       }
     },
     {
-      "id": "e-robot-input-context",
-      "source": "robot-input",
-      "sourceHandle": "robotObserver",
-      "target": "context",
-      "targetHandle": "robotObserver",
+      "id": "e-task-catalog-governor-state",
+      "source": "task-catalog",
+      "sourceHandle": "activationState",
+      "target": "salience-governor",
+      "targetHandle": "activationState",
       "type": "default",
       "data": {
         "type": "object"
       }
     },
     {
-      "id": "e-source-time-context",
-      "source": "robot-input",
-      "sourceHandle": "sourceObservationAt",
-      "target": "context",
-      "targetHandle": "sourceObservationAt",
-      "type": "default",
-      "data": {
-        "type": "string"
-      }
-    },
-    {
-      "id": "e-observation-context",
+      "id": "e-observation-governor",
       "source": "observation",
       "sourceHandle": "observation",
-      "target": "context",
+      "target": "salience-governor",
       "targetHandle": "observation",
       "type": "default",
       "data": {
@@ -340,43 +274,10 @@
       }
     },
     {
-      "id": "e-bridge-summary-context",
-      "source": "observation",
-      "sourceHandle": "bridgeSummary",
-      "target": "context",
-      "targetHandle": "bridgeSummary",
-      "type": "default",
-      "data": {
-        "type": "object"
-      }
-    },
-    {
-      "id": "e-task-catalog-context-tasks",
-      "source": "task-catalog",
-      "sourceHandle": "tasks",
-      "target": "context",
-      "targetHandle": "availableTasks",
-      "type": "default",
-      "data": {
-        "type": "array"
-      }
-    },
-    {
-      "id": "e-task-catalog-context-state",
-      "source": "task-catalog",
-      "sourceHandle": "activationState",
-      "target": "context",
-      "targetHandle": "activationState",
-      "type": "default",
-      "data": {
-        "type": "object"
-      }
-    },
-    {
-      "id": "e-desires-context",
+      "id": "e-desires-governor",
       "source": "active-desires",
       "sourceHandle": "desires",
-      "target": "context",
+      "target": "salience-governor",
       "targetHandle": "activeDesires",
       "type": "default",
       "data": {
@@ -384,10 +285,10 @@
       }
     },
     {
-      "id": "e-conversation-context",
+      "id": "e-conversation-governor",
       "source": "conversation-history",
       "sourceHandle": "history",
-      "target": "context",
+      "target": "salience-governor",
       "targetHandle": "conversationHistory",
       "type": "default",
       "data": {
@@ -395,10 +296,10 @@
       }
     },
     {
-      "id": "e-inner-context",
+      "id": "e-inner-governor",
       "source": "inner-history",
       "sourceHandle": "history",
-      "target": "context",
+      "target": "salience-governor",
       "targetHandle": "innerHistory",
       "type": "default",
       "data": {
@@ -406,77 +307,22 @@
       }
     },
     {
-      "id": "e-context-llm-messages",
-      "source": "context",
-      "sourceHandle": "messages",
-      "target": "llm",
-      "targetHandle": "messages",
-      "type": "default",
-      "data": {
-        "type": "array"
-      }
-    },
-    {
-      "id": "e-context-llm-schema",
-      "source": "context",
-      "sourceHandle": "jsonSchema",
-      "target": "llm",
-      "targetHandle": "jsonSchema",
-      "type": "default",
-      "data": {
-        "type": "object"
-      }
-    },
-    {
-      "id": "e-mode-thinking",
-      "source": "context",
-      "sourceHandle": "fullMode",
-      "target": "llm",
-      "targetHandle": "enableThinking",
-      "type": "default",
-      "data": {
-        "type": "boolean"
-      }
-    },
-    {
-      "id": "e-llm-parser",
-      "source": "llm",
-      "sourceHandle": "response",
-      "target": "parser",
-      "targetHandle": "response",
-      "type": "default",
-      "data": {
-        "type": "llm_response"
-      }
-    },
-    {
-      "id": "e-task-catalog-parser-tasks",
-      "source": "task-catalog",
-      "sourceHandle": "tasks",
-      "target": "parser",
-      "targetHandle": "availableTasks",
-      "type": "default",
-      "data": {
-        "type": "array"
-      }
-    },
-    {
-      "id": "e-task-catalog-parser-state",
-      "source": "task-catalog",
-      "sourceHandle": "activationState",
-      "target": "parser",
-      "targetHandle": "activationState",
-      "type": "default",
-      "data": {
-        "type": "object"
-      }
-    },
-    {
-      "id": "e-parser-dispatch-assessment",
-      "source": "parser",
+      "id": "e-governor-dispatch-assessment",
+      "source": "salience-governor",
       "sourceHandle": "assessment",
       "target": "activation-dispatch",
       "targetHandle": "assessment",
+      "type": "default",
+      "data": {
+        "type": "object"
+      }
+    },
+    {
+      "id": "e-governor-dispatch-salience",
+      "source": "salience-governor",
+      "sourceHandle": "salience",
+      "target": "activation-dispatch",
+      "targetHandle": "salience",
       "type": "default",
       "data": {
         "type": "object"
@@ -488,6 +334,28 @@
       "sourceHandle": "tasks",
       "target": "activation-dispatch",
       "targetHandle": "availableTasks",
+      "type": "default",
+      "data": {
+        "type": "array"
+      }
+    },
+    {
+      "id": "e-task-catalog-dispatch-state",
+      "source": "task-catalog",
+      "sourceHandle": "activationState",
+      "target": "activation-dispatch",
+      "targetHandle": "activationState",
+      "type": "default",
+      "data": {
+        "type": "object"
+      }
+    },
+    {
+      "id": "e-desires-dispatch",
+      "source": "active-desires",
+      "sourceHandle": "desires",
+      "target": "activation-dispatch",
+      "targetHandle": "activeDesires",
       "type": "default",
       "data": {
         "type": "array"
@@ -524,17 +392,6 @@
       "type": "default",
       "data": {
         "type": "boolean"
-      }
-    },
-    {
-      "id": "e-context-dispatch-selected",
-      "source": "context",
-      "sourceHandle": "selectedContext",
-      "target": "activation-dispatch",
-      "targetHandle": "selectedContext",
-      "type": "default",
-      "data": {
-        "type": "object"
       }
     },
     {

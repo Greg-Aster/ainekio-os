@@ -11,6 +11,7 @@
 
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   findMissingExecutors,
   validateSvelteFlowGraph,
@@ -25,7 +26,8 @@ interface GraphCoverage {
 }
 
 const failOnMissing = process.argv.includes('--fail-on-missing')
-const graphsRoot = path.join(process.cwd(), 'etc', 'cognitive-graphs')
+const repoRoot = fileURLToPath(new URL('..', import.meta.url))
+const graphsRoot = path.join(repoRoot, 'etc', 'cognitive-graphs')
 
 function collectGraphFiles(dir: string): string[] {
   const entries = readdirSync(dir, { withFileTypes: true })
@@ -57,7 +59,7 @@ const reports: GraphCoverage[] = []
 let invalidCount = 0
 
 for (const file of files) {
-  const relative = path.relative(process.cwd(), file)
+  const relative = path.relative(repoRoot, file)
   try {
     const graph = loadGraph(file)
     reports.push({

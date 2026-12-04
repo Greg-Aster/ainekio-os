@@ -47,3 +47,61 @@ test('already-aborted reads and early consumer exits release transport ownership
     assert.equal(response.body!.locked, false);
   }
 });
+
+test('EOF flushes TextDecoder buffered trailing data and releases the reader lock', async () => {
+  const OriginalTextDecoder = globalThis.TextDecoder;
+  let flushCalls = 0;
+  class FlushingTextDecoder extends OriginalTextDecoder {
+    override decode(input?: BufferSource, options?: TextDecodeOptions): string {
+      if (!options?.stream) {
+        flushCalls++;
+        return 'data: flushed-tail\n\n';
+      }
+      return super.decode(input, options);
+    }
+  }
+  globalThis.TextDecoder = FlushingTextDecoder as unknown as typeof TextDecoder;
+  try {
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: first\n\n'));
+        controller.close();
+      },
+    }));
+    const received = [];
+    for await (const event of readServerEvents(response)) received.push(event);
+    assert.equal(flushCalls, 1);
+    assert.deepEqual(received, [
+      { event: 'message', data: 'first' },
+      { event: 'message', data: 'flushed-tail' },
+    ]);
+    assert.equal(response.body!.locked, false);
+  } finally {
+    globalThis.TextDecoder = OriginalTextDecoder;
+  }
+});
+
+test('reader.cancel failures in finally never mask an already-thrown abort or read error', async () => {
+  // 1. Abort error must not be masked by a rejecting cancel().
+  const abortStream = new Response(new ReadableStream({
+    cancel() { return Promise.reject(new Error('cancel explosion')); },
+  }));
+  const abort = new AbortController();
+  const abortIter = readServerEvents(abortStream, abort.signal);
+  const pendingAbort = abortIter.next();
+  abort.abort(new Error('explicit abort reason'));
+  await assert.rejects(pendingAbort, /explicit abort reason/);
+  assert.equal(abortStream.body!.locked, false);
+
+  // 2. Transport read error must not be masked by a rejecting cancel().
+  const readErrorStream = new Response(new ReadableStream({
+    pull(controller) { controller.error(new Error('transport read failure')); },
+    cancel() { return Promise.reject(new Error('secondary cancel failure')); },
+  }));
+  await assert.rejects(async () => {
+    for await (const _event of readServerEvents(readErrorStream)) {
+      // no-op
+    }
+  }, /transport read failure/);
+  assert.equal(readErrorStream.body!.locked, false);
+});

@@ -6,11 +6,28 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { systemPaths, ProgressTracker, loadRunpodConfig, safeWriteJSON, parseTrainingCandidateResult } from '@metahuman/core'
+import { systemPaths, ProgressTracker, loadRunpodConfig, parseTrainingCandidateResult } from '@metahuman/core'
 import { callRunpodGraphQL, terminateTrainingPod } from '@metahuman/core/providers'
 import { loadS3ConfigFromEnv, uploadDirectoryToS3 } from '@metahuman/core/s3-upload'
+
+const MAX_BUDGET_TIMEOUT_MS = 2_147_483_000
+
+function writePrivateJsonAtomically(filePath: string, value: unknown): void {
+  const dir = path.dirname(filePath)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  fs.chmodSync(dir, 0o700)
+  const tempPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`
+  try {
+    fs.writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    fs.chmodSync(tempPath, 0o600)
+    fs.renameSync(tempPath, filePath)
+  } catch (error) {
+    try { fs.unlinkSync(tempPath) } catch {}
+    throw error
+  }
+}
 
 export interface RunRemoteTrainingOptions {
   DATE_STR: string
@@ -161,7 +178,8 @@ function specialistBudgetDuration(job: NonNullable<RunRemoteTrainingOptions['spe
     || !job.gpuType.trim() || job.maxTotalCost / job.maxHourlyCost * 3_600_000 <= 90_000) {
     throw new Error('Invalid specialist pod budget')
   }
-  return job.maxTotalCost / job.maxHourlyCost * 3_600_000 - 90_000
+  const duration = job.maxTotalCost / job.maxHourlyCost * 3_600_000 - 90_000
+  return Math.min(duration, MAX_BUDGET_TIMEOUT_MS)
 }
 
 export function specialistRemoteBudget(gpuHourly: number, job: NonNullable<RunRemoteTrainingOptions['specialistJob']>, startedAt: number) {
@@ -200,6 +218,9 @@ export async function runRemoteTraining(opts: RunRemoteTrainingOptions): Promise
     if (!fs.statSync(file).isFile()) throw new Error('Training input is not a file: ' + file)
   }
   fs.mkdirSync(opts.FINAL_ADAPTER_DIR, { recursive: true, mode: 0o700 })
+  fs.chmodSync(opts.FINAL_ADAPTER_DIR, 0o700)
+  fs.mkdirSync(opts.WORK_LOCAL, { recursive: true, mode: 0o700 })
+  fs.chmodSync(opts.WORK_LOCAL, 0o700)
   if (fs.readdirSync(opts.FINAL_ADAPTER_DIR).length) throw new Error('Candidate output directory must be empty')
   const tracker = new ProgressTracker('lora-training-' + opts.RUN_LABEL, [
     'initialization', 'pod_creation', 'ssh_connection', 'file_upload', 'training', 'adapter_download', 'pod_termination',
@@ -209,16 +230,20 @@ export async function runRemoteTraining(opts: RunRemoteTrainingOptions): Promise
     pod_id: null, podName: 'metahuman-training-' + opts.username + '-' + opts.RUN_LABEL,
     ssh_user: null, ssh_host: null, training_success: false, terminated: false,
   }
-  const saveSummary = () => safeWriteJSON(opts.SUMMARY_FILE, {
+  const saveSummary = () => writePrivateJsonAtomically(opts.SUMMARY_FILE, {
     ...summary, username: opts.username, runLabel: opts.RUN_LABEL, datasetId: manifest.datasetId,
     baseModel: cfg.base_model, candidateDirectory: opts.FINAL_ADAPTER_DIR,
     ...(job ? { specialistJob: job } : {}),
   })
   const controller = new AbortController()
   let budgetTimer: ReturnType<typeof setTimeout> | undefined
-  const cancel = () => controller.abort(new Error('Remote training was cancelled'))
-  process.once('SIGTERM', cancel)
-  process.once('SIGINT', cancel)
+  const cancel = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(new Error('Remote training was cancelled'))
+    }
+  }
+  process.on('SIGTERM', cancel)
+  process.on('SIGINT', cancel)
   opts.signal?.addEventListener('abort', cancel, { once: true })
   tracker.startStage('initialization', 'Validated configuration and frozen inputs')
   tracker.completeStage('initialization')
@@ -339,7 +364,7 @@ export async function runRemoteTraining(opts: RunRemoteTrainingOptions): Promise
       if (await sha256File(localFile) !== expected) throw new Error('Downloaded checksum mismatch: ' + name)
     }
     // Publish the candidate receipt only after every declared file is verified.
-    safeWriteJSON(path.join(opts.FINAL_ADAPTER_DIR, 'training-result.json'), result)
+    writePrivateJsonAtomically(path.join(opts.FINAL_ADAPTER_DIR, 'training-result.json'), result)
     summary.training_success = true
     if (result.artifacts[ggufName]) summary.gguf_path = path.join(opts.FINAL_ADAPTER_DIR, ggufName)
     saveSummary()
