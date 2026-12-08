@@ -10,6 +10,7 @@ import {
   compactSpatialCuriosity,
   emitConversationLoopActivity,
   evictCompletedGoalImages,
+  measuredRobotBatteryVoltage,
   perceptionFrameId,
   wrapSignedYawDeg,
   type EmbodiedTerminalObjective,
@@ -19,6 +20,7 @@ import {
   type RetainedObservationEvidence,
 } from '../../environment-interface/tool-loop.js';
 import {
+  applyInspectedTracksToSpatialCuriosity,
   normalizeEnvironmentPerception,
   type EnvironmentPerception,
 } from '../../environment-interface/perception.js';
@@ -29,10 +31,21 @@ import {
   type EnvironmentVisualFrame,
 } from '../../environment-interface/types.js';
 import { validEnvironmentJpegDataUrl } from '../../environment-interface/visual-correlation.js';
+import {
+  computeVisualFrameChange,
+  parseImagePointQueries,
+  projectPointsFromDepthSpatial,
+  projectVlmJpegDataUrl,
+  type ImagePointQuery,
+} from '../../environment-interface/vlm-image.js';
 import { summarizeDepthSpatialClearance, type ActiveTaskState } from '../../environment-interface/active-task.js';
 import { loadGraphForMode } from '../../graph-streaming.js';
 import { requireGraphNodeOutput } from '../../graph-runtime.js';
 import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../model-resolver.js';
+import {
+  recordShortTermGoalOutcomeInForegroundMind,
+  resolveObservationRobotId,
+} from '../../subconscious-governor/foreground-mind.js';
 import type { ProviderContentPart, ProviderMessage } from '../../providers/types.js';
 import type { ExecutionEvent, ExecutionObjective } from '../../durable-execution/types.js';
 
@@ -192,7 +205,7 @@ function extractSubconsciousSteer(event: ExecutionEvent): SubconsciousSteerNotic
       parts.push(
         spokenUtterance
           ? `parallel greeting ('${spokenUtterance}') was already spoken aloud`
-          : 'parallel greeting was already spoken aloud',
+          : 'parallel social greeting queued via Environment Conversation',
       );
     }
     if (cueDesireTitle) {
@@ -309,7 +322,11 @@ function summarizeActiveTaskDelta(
     ? robots[body.robotId] as Record<string, unknown>
     : null;
   const robotStatus = isRecord(selectedRobot?.status) ? selectedRobot.status : null;
-  const batteryV = typeof robotStatus?.vbat === 'number' ? robotStatus.vbat : undefined;
+  const topRobotStatus = isRecord(obsState.robotStatus) ? obsState.robotStatus : null;
+  const batteryV = measuredRobotBatteryVoltage(
+    robotStatus?.vbat ?? topRobotStatus?.vbat,
+    robotStatus?.power_monitor_ready ?? topRobotStatus?.power_monitor_ready,
+  ) ?? undefined;
   const stallMask = isRecord(feedback?.data) && feedback.data.stall_mask !== undefined
     ? feedback.data.stall_mask
     : (isRecord(feedback?.data) && feedback.data.stallMask !== undefined ? feedback.data.stallMask : undefined);
@@ -355,11 +372,14 @@ function summarizeSenseDelta(
   capturedFrame: EnvironmentVisualFrame | null,
   workResults: Array<Record<string, unknown>>,
   feedback?: EnvironmentFeedback,
+  requestedPoints?: ImagePointQuery[],
 ): Record<string, unknown> {
   const latestObs = sessionId ? (getLatestEnvironmentObservation(sessionId) ?? null) : null;
   let inlinePerception: EnvironmentPerception | null = null;
+  let inlineSpatialCuriosity: Record<string, unknown> | null = null;
   let depthClearanceM: number | undefined;
-  const visionOps: unknown[] = [];
+  let gatewayProjectedPoints: Array<Record<string, unknown>> | undefined;
+  const inspectedTrackIds: string[] = [];
   for (const res of workResults) {
     if (isRecord(res.vision)) {
       if (isRecord(res.vision.perception)) {
@@ -369,8 +389,22 @@ function summarizeSenseDelta(
           // Keep null if invalid.
         }
       }
-      const { perception: _omitInlinePerception, ...restVision } = res.vision;
-      visionOps.push(restVision);
+      if (isRecord(res.vision.spatialCuriosity)) {
+        inlineSpatialCuriosity = res.vision.spatialCuriosity;
+      }
+      if (res.vision.operation === 'markInspected') {
+        const rawMarked = Array.isArray(res.vision.markedTrackIds)
+          ? res.vision.markedTrackIds
+          : (Array.isArray(res.vision.inspected) ? res.vision.inspected : []);
+        for (const tid of rawMarked) {
+          if (typeof tid === 'string' && tid.trim() && !inspectedTrackIds.includes(tid.trim())) {
+            inspectedTrackIds.push(tid.trim());
+          }
+        }
+      }
+      if (res.vision.operation === 'pointRanges' && Array.isArray(res.vision.points)) {
+        gatewayProjectedPoints = res.vision.points.filter(isRecord);
+      }
       const pos = isRecord(res.vision.locomotionMeasurement) && isRecord(res.vision.locomotionMeasurement.position)
         ? res.vision.locomotionMeasurement.position
         : null;
@@ -384,8 +418,12 @@ function summarizeSenseDelta(
   }
   const perception = inlinePerception ?? (sessionId ? getEnvironmentPerception(sessionId) : null);
   const obsState = isRecord(latestObs?.state) ? latestObs.state : {};
-  const curiosity = compactSpatialCuriosity(obsState.spatialCuriosity);
-  const measurement = isRecord(obsState.locomotionMeasurement) ? obsState.locomotionMeasurement : null;
+  const rawCuriositySource = inlineSpatialCuriosity ?? obsState.spatialCuriosity;
+  const effectiveCuriositySource = inspectedTrackIds.length > 0
+    ? applyInspectedTracksToSpatialCuriosity(rawCuriositySource, inspectedTrackIds)
+    : rawCuriositySource;
+  const curiosity = compactSpatialCuriosity(effectiveCuriositySource);
+  const measurement = isRecord(obsState.locomotionMeasurement) ? stateMeasurementOrNull(obsState.locomotionMeasurement) : null;
   if (depthClearanceM === undefined && isRecord(measurement?.position)) {
     const fallbackClearance = summarizeDepthSpatialClearance(measurement.position as any);
     if (fallbackClearance) {
@@ -402,6 +440,17 @@ function summarizeSenseDelta(
 
   const detections = (perception?.objects ?? []).slice(0, 12).map(compactPerceptionObject);
 
+  let projectedPoints: unknown[] | undefined = gatewayProjectedPoints;
+  const gatewayHasAvailablePoint = Boolean(
+    gatewayProjectedPoints?.some(entry => entry.available === true),
+  );
+  if (requestedPoints && requestedPoints.length > 0 && !gatewayHasAvailablePoint) {
+    const fallbackPoints = projectPointsFromDepthSpatial(requestedPoints, latestObs);
+    if (fallbackPoints.some(entry => entry.available === true) || !gatewayProjectedPoints) {
+      projectedPoints = fallbackPoints;
+    }
+  }
+
   const frameId = capturedFrame?.id
     ?? (perception ? perceptionFrameId(perception) : (latestObs?.visual?.id ?? latestObs?.visuals?.at(-1)?.id ?? null));
   const failed = feedback && ['failed', 'rejected', 'cancelled', 'expired', 'outcome_unknown'].includes(feedback.type);
@@ -412,11 +461,16 @@ function summarizeSenseDelta(
     ...(yaw !== undefined ? { yaw_deg: yaw } : {}),
     ...(typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
     detections,
+    ...(inspectedTrackIds.length > 0 ? { inspected: inspectedTrackIds } : {}),
     ...(curiosity ? { curiosity } : {}),
     ...(depthClearanceM !== undefined ? { depth_clearance_m: depthClearanceM } : {}),
-    ...(visionOps.length ? { vision_operations: visionOps } : {}),
+    ...(projectedPoints && projectedPoints.length > 0 ? { projected_points: projectedPoints } : {}),
     ...(failed && feedback?.message ? { error: feedback.message } : {}),
   };
+}
+
+function stateMeasurementOrNull(value: unknown): Record<string, unknown> | null {
+  return isRecord(value) ? value : null;
 }
 
 function mapExactFrameDetections(perception: EnvironmentPerception): RetainedObservationEvidence['detections'] {
@@ -648,7 +702,8 @@ export const embodiedToolWaitNode = defineNode({
     const execution = context.graphExecution;
     const messages: ProviderMessage[] = Array.isArray(state.messages) ? state.messages : [];
     const callHistory = state.callHistory ?? {};
-    let lastFrameId = state.lastFrameId ?? null;
+    const priorStepFrameId = state.lastFrameId ?? null;
+    let lastFrameId = priorStepFrameId;
     let latestObservation: EnvironmentObservation | null = state.sessionId
       ? getLatestEnvironmentObservation(state.sessionId) ?? null
       : null;
@@ -908,6 +963,11 @@ export const embodiedToolWaitNode = defineNode({
         });
         continue;
       }
+      const preMoveFrame = [
+        priorStepFrameId && typeof execution.frame === 'function' ? execution.frame(priorStepFrameId) : undefined,
+        latestObservation?.visual,
+        latestObservation?.visuals?.at(-1),
+      ].find((f): f is EnvironmentVisualFrame => Boolean(f?.dataUrl && validEnvironmentJpegDataUrl(f.dataUrl)));
       const loaded = await loadGraphForMode('robot-active-task', context.username);
       const child = await execution.callGraph(loaded.graph, {
         ...context,
@@ -928,6 +988,17 @@ export const embodiedToolWaitNode = defineNode({
         item.sessionId || state.sessionId,
         typeof item.args.mode === 'string' ? item.args.mode : undefined,
       );
+      const postMoveFrame = [
+        summary.observation?.visual,
+        summary.observation?.visuals?.at(-1),
+      ].find((f): f is EnvironmentVisualFrame => Boolean(f?.dataUrl && validEnvironmentJpegDataUrl(f.dataUrl)));
+      if (preMoveFrame?.dataUrl && postMoveFrame?.dataUrl && preMoveFrame.id !== postMoveFrame.id) {
+        const visualChange = await computeVisualFrameChange(preMoveFrame.dataUrl, postMoveFrame.dataUrl);
+        if (visualChange) {
+          summary.delta.visual_change_mad = visualChange.visual_change_mad;
+          summary.delta.visual_change_ncc = visualChange.visual_change_ncc;
+        }
+      }
       lastMotionCompletedAt = summary.motionCompletedAt;
       if (summary.observation) latestObservation = summary.observation;
       if (summary.feedback) latestFeedback = summary.feedback;
@@ -1212,28 +1283,54 @@ export const embodiedToolWaitNode = defineNode({
 
       if (item.kind === 'capture_photo' || item.kind === 'visual_read') {
         const extraResults: Array<Record<string, unknown>> = [];
+        let workVisualFrame: EnvironmentVisualFrame | null = null;
         for (const eid of [item.effectId, ...(item.extraEffectIds ?? [])]) {
           if (!eid) continue;
           const rec = workResultByEffectId.get(eid);
           if (rec?.state === 'completed' && isRecord(rec.result)) {
             extraResults.push(rec.result);
+            if (!workVisualFrame && isRecord(rec.result.visual)) {
+              const vis = rec.result.visual as unknown as EnvironmentVisualFrame;
+              if (typeof vis.id === 'string' && validEnvironmentJpegDataUrl(vis.dataUrl)) {
+                workVisualFrame = vis;
+              }
+            }
           }
         }
         const fb = item.actionId ? feedbackByActionId.get(item.actionId) : undefined;
-        const frame = (item.actionId ? capturedFramesByActionId.get(item.actionId) : undefined) ?? item.immediateFrame ?? null;
+        const frame = (item.actionId ? capturedFramesByActionId.get(item.actionId) : undefined)
+          ?? workVisualFrame
+          ?? item.immediateFrame
+          ?? null;
         if (frame?.id) {
           lastFrameId = frame.id;
         }
+        const requestedPoints = parseImagePointQueries(item.args.points);
         const missingCapturedFrame = Boolean(
           item.kind === 'capture_photo' && item.actionId && missingCaptureFrameActionIds.has(item.actionId) && !frame,
         );
-        const delta = missingCapturedFrame
+        const delta: Record<string, unknown> = missingCapturedFrame
           ? {
-              ...summarizeSenseDelta(item.sessionId || state.sessionId, null, extraResults, fb),
+              ...summarizeSenseDelta(item.sessionId || state.sessionId, null, extraResults, fb, requestedPoints),
               status: 'missing_frame',
               error: 'Correlated camera observation arrived without a valid JPEG frame.',
             }
-          : summarizeSenseDelta(item.sessionId || state.sessionId, frame, extraResults, fb);
+          : summarizeSenseDelta(item.sessionId || state.sessionId, frame, extraResults, fb, requestedPoints);
+        if (
+          frame?.dataUrl
+          && priorStepFrameId
+          && priorStepFrameId !== frame.id
+          && typeof execution?.frame === 'function'
+        ) {
+          const priorFrame = execution.frame(priorStepFrameId);
+          if (priorFrame?.dataUrl && validEnvironmentJpegDataUrl(priorFrame.dataUrl)) {
+            const visualChange = await computeVisualFrameChange(priorFrame.dataUrl, frame.dataUrl);
+            if (visualChange) {
+              delta.visual_change_mad = visualChange.visual_change_mad;
+              delta.visual_change_ncc = visualChange.visual_change_ncc;
+            }
+          }
+        }
         const senseFrameId = typeof delta.frame_id === 'string' && delta.frame_id ? delta.frame_id : (frame?.id ?? null);
         const retainedSenseFrame = senseFrameId && typeof execution?.frame === 'function'
           ? (execution.frame(senseFrameId) ?? frame)
@@ -1242,7 +1339,7 @@ export const embodiedToolWaitNode = defineNode({
           const senseEv = buildSenseEvidence(
             item.sessionId || state.sessionId,
             retainedSenseFrame,
-            Boolean(item.attachImage),
+            item.kind === 'capture_photo',
             extraResults,
           );
           if (isSafeObjectKey(retainedSenseFrame.id)) {
@@ -1350,10 +1447,11 @@ export const embodiedToolWaitNode = defineNode({
           state.supportsImages && frame?.dataUrl && validEnvironmentJpegDataUrl(frame.dataUrl),
         );
         if (canAttachJpeg) attachedNewImage = true;
+        const vlmDataUrl = canAttachJpeg ? await projectVlmJpegDataUrl(frame!.dataUrl!) : '';
         const content: string | ProviderContentPart[] = canAttachJpeg
           ? [
               { type: 'text', text: JSON.stringify(enrichedDelta) },
-              { type: 'image_url', image_url: { url: frame!.dataUrl! } },
+              { type: 'image_url', image_url: { url: vlmDataUrl } },
             ]
           : JSON.stringify(enrichedDelta);
 
@@ -1428,8 +1526,8 @@ export const embodiedToolWaitNode = defineNode({
       : undefined;
     const isTerminal = Boolean(terminal) || state.oneShotMode;
     if (!isTerminal) {
-      const inProgressPrev = execution?.task() ?? null;
-      if (execution && (resumedObjective || inProgressPrev)) {
+      const inProgressPrev = typeof execution?.task === 'function' ? execution.task() : null;
+      if (execution && typeof execution.recordTask === 'function' && (resumedObjective || inProgressPrev)) {
         const now = new Date().toISOString();
         const resolvedObjectiveText = inProgressPrev?.desireId
           ? inProgressPrev.objective
@@ -1627,7 +1725,7 @@ export const embodiedToolWaitNode = defineNode({
       ...(effectiveTerminal.next_hint ? { nextInstruction: effectiveTerminal.next_hint } : {}),
     };
 
-    const previousTask = execution?.task() ?? null;
+    const previousTask = typeof execution?.task === 'function' ? execution.task() : null;
     const hasActionOrGoal = Boolean(
       previousTask
       || resumedObjective
@@ -1637,7 +1735,7 @@ export const embodiedToolWaitNode = defineNode({
       || effectiveTerminal.status !== 'completed',
     );
 
-    if (execution && hasActionOrGoal) {
+    if (execution && typeof execution.recordTask === 'function' && hasActionOrGoal) {
       const previous = previousTask;
       const now = new Date().toISOString();
       const nextTask: ExecutionObjective = {
@@ -1671,6 +1769,28 @@ export const embodiedToolWaitNode = defineNode({
         updatedAt: now,
       };
       execution.recordTask(nextTask);
+      if (
+        !isParkedOutcome
+        && !nextTask.desireId
+        && typeof context.username === 'string'
+        && context.username.trim()
+        && context.username.trim() !== 'anonymous'
+      ) {
+        try {
+          recordShortTermGoalOutcomeInForegroundMind(context.username.trim(), {
+            objectiveId: nextTask.objectiveId,
+            executionId: nextTask.executionId,
+            objective: nextTask.objective,
+            status: effectiveTerminal.status === 'failed' ? 'failed' : 'completed',
+            summary: effectiveTerminal.summary,
+            sessionId: state.sessionId || null,
+            robotId: resolveObservationRobotId(latestObservation),
+            completedAt: now,
+          });
+        } catch {
+          // Foreground mind recording is best-effort on locked profiles.
+        }
+      }
     }
 
     const deliveryMetadata = {

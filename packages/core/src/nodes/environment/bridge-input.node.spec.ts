@@ -381,3 +381,45 @@ test('disconnected camera availability stays separate from retained diagnostics 
   assert.equal(currentEpoch.capabilities.visual, true);
   assert.deepEqual(currentEpoch.capabilities.actions, ['sendText', 'captureImage']);
 });
+
+test('Environment Bridge Input omits batteryVoltage when physical power monitor is unattached (power_monitor_ready: false, vbat: 0)', async () => {
+  const timestamp = '2026-12-06T21:00:44.717Z';
+  const unattachedObs: EnvironmentObservation = {
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId: 'ainekio-physical-01',
+    timestamp,
+    capabilities: { actions: ['move', 'stop', 'captureImage'] },
+    state: {
+      body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5' },
+      gateway: {
+        robots: {
+          'ainekio-p4-e6ebe5': {
+            epoch: 2,
+            status: { vbat: 0, power_monitor_ready: false, state: 'active' },
+          },
+        },
+      },
+    },
+  };
+  const unattached = await environmentBridgeInputNode.execute({}, { environmentObservation: unattachedObs }, {});
+  assert.equal(unattached.batteryVoltage, undefined, 'unready power monitor (0V) must not expose a 0V battery reading');
+  assert.equal(unattached.bodyState, 'active');
+
+  const attachedObs: EnvironmentObservation = {
+    ...unattachedObs,
+    state: {
+      body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5' },
+      gateway: {
+        robots: {
+          'ainekio-p4-e6ebe5': {
+            epoch: 2,
+            status: { vbat: 7.9, power_monitor_ready: true, state: 'active' },
+          },
+        },
+      },
+    },
+  };
+  const attached = await environmentBridgeInputNode.execute({}, { environmentObservation: attachedObs }, {});
+  assert.equal(attached.batteryVoltage, 7.9, 'attached power monitor reports real voltage');
+});

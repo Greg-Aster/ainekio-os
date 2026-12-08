@@ -692,12 +692,12 @@ test('Conversation Image Output attaches candidate and confirmed exact-frame obs
         metadata: { recognition: confPerception },
       }
 
-      // Step 1: initial acknowledgement BEFORE seeing anything + stream search (owlv2_queries)
+      // Step 1: initial acknowledgement BEFORE seeing anything + live preview inspection (inspect_frame=true)
       replies.push(
         multiStepRoute,
         toolCallReply([
           { id: 'call_sp_1', name: 'speak_aloud', args: { text: 'Scanning for the yellow duck.' } },
-          { id: 'call_se_1', name: 'sense_environment', args: { capture_photo: false, owlv2_queries: ['yellow duck'] } },
+          { id: 'call_se_1', name: 'sense_environment', args: { inspect_frame: true } },
         ]),
       )
       const step1 = await f.run(undefined, { userMessage: 'Find the yellow duck.' })
@@ -705,14 +705,15 @@ test('Conversation Image Output attaches candidate and confirmed exact-frame obs
       const execId = step1.executionId!
 
       const [searchRead] = core.dispatchEnvironmentVisualReads(f.observation.sessionId)
-      assert.ok(searchRead, 'Expected search visual read')
+      assert.ok(searchRead, 'Expected freshPerception visual read')
+      assert.equal(searchRead.operation, 'freshPerception')
+      assert.equal(searchRead.includeVisual, true)
       core.recordEnvironmentVisualReadResult({
         ...searchRead,
         type: 'environment.visual.result',
         visual: candFrame,
         vision: {
-          operation: 'search',
-          queryId: 'q-duck',
+          operation: 'freshPerception',
           frameId: candFrameId,
           perception: {
             version: 1,
@@ -723,8 +724,8 @@ test('Conversation Image Output attaches candidate and confirmed exact-frame obs
             observedAt: candFrame.timestamp,
             expiresAt: expIso,
             timeBasis: 'gateway_receipt',
-            backend: 'owlv2',
-            model: 'owlv2-base',
+            backend: 'rtdetrv2',
+            model: 'rtdetrv2_r18vd',
             summary: 'Candidate yellow duck',
             uncertainties: [],
             objects: [{

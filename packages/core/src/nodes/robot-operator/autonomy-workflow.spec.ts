@@ -761,7 +761,7 @@ test('Active Operator Full Auto Salience Governor holds cleanly on continue and 
             robotOperatorContext: {
               robotObserver,
               salienceProposal: {
-                policyId: 'salience_gru_v2',
+                policyId: 'subconscious_core_v1',
                 action: holdAction,
                 continueScore: 80,
                 stayAvailableScore: 20,
@@ -788,7 +788,7 @@ test('Active Operator Full Auto Salience Governor holds cleanly on continue and 
           robotOperatorContext: {
             robotObserver,
             salienceProposal: {
-              policyId: 'salience_gru_v2',
+              policyId: 'subconscious_core_v1',
               action: 'propose_switch',
               continueScore: 5,
               stayAvailableScore: 15,

@@ -6,6 +6,7 @@ import {
   canOwnerResetDesireTo,
   IN_PROGRESS_DESIRE_STATUSES,
   NEEDS_ACTION_DESIRE_STATUSES,
+  recommendedOperationForStatus,
   TERMINAL_DESIRE_STATUSES,
   validateDesireForUserApproval,
   statusesForDesireGroup,
@@ -129,6 +130,17 @@ test('Robot Status awareness strips full desires, strength, and behavioral text 
   assert.equal(withOps[0]?.recommendedOperation, 'nurture')
   assert.equal(withOps[1]?.recommendedOperation, 'review')
   assert.equal(withOps[2]?.recommendedOperation, null)
+  assert.equal(recommendedOperationForStatus('nascent'), 'nurture')
+  assert.equal(recommendedOperationForStatus('evaluating'), 'nurture')
+  assert.equal(recommendedOperationForStatus('pending'), 'plan')
+  assert.equal(recommendedOperationForStatus('planning'), 'plan')
+  assert.equal(recommendedOperationForStatus('reviewing'), 'plan')
+  assert.equal(recommendedOperationForStatus('approved'), 'execute')
+  assert.equal(recommendedOperationForStatus('awaiting_review'), 'review')
+  assert.equal(recommendedOperationForStatus('paused'), null)
+  assert.equal(recommendedOperationForStatus('questioning'), null)
+  assert.equal(recommendedOperationForStatus('awaiting_approval'), null)
+  assert.equal(recommendedOperationForStatus('completed'), null)
 })
 
 test('reduced inhibition does not bypass finite plan eligibility', () => {

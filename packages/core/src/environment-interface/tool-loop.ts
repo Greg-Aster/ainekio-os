@@ -43,15 +43,26 @@ export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
     type: 'function',
     function: {
       name: 'sense_environment',
-      description: 'Read camera frame, run/release OWLv2 search, check depth clearance, read 8-sector curiosity, or mark track inspected.',
+      description: 'Inspect live camera frame, capture high-res photo, project 2D [x,y] [0..1000] image points to MoGe-2 metric range/bearing, check depth clearance, read 8-sector curiosity, or mark track inspected.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: [],
         properties: {
+          inspect_frame: { type: 'boolean' },
           capture_photo: { type: 'boolean' },
-          owlv2_queries: { type: 'array', items: { type: 'string' } },
-          release_search: { type: 'boolean' },
+          points: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['label', 'point'],
+              properties: {
+                label: { type: 'string' },
+                point: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
+              },
+            },
+          },
           depth: { type: 'boolean' },
           curiosity_sectors: { type: 'boolean' },
           mark_inspected_track_id: { type: 'string' },
@@ -63,7 +74,7 @@ export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
     type: 'function',
     function: {
       name: 'move_body',
-      description: 'Move body via IMU relative_turn (+left/-right deg), metric walk, target approach, or stop/release.',
+      description: 'Move body via IMU relative_turn (+left/-right deg), metric walk, approach a 2D [x,y] [0..1000] image point or visible track, or stop/release.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -73,6 +84,7 @@ export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
           direction: { type: 'string', enum: ['forward', 'backward', 'left', 'right'] },
           degrees: { type: 'number' },
           meters: { type: 'number' },
+          target_point: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
           target_label_or_id: { type: 'string' },
           stop_meters: { type: 'number' },
           speed: { type: 'number' },
@@ -159,8 +171,8 @@ export const DEFAULT_TOOL_LOOP_SYSTEM_PROMPT = [
   'You are Ainekio, a self-directed embodied quadruped companion, friend, and familiar — not a silent task appliance.',
   'Talk, comment, greet, and mutter aloud naturally with speak_aloud as a companion would while observing, wandering, thinking things over, or interacting.',
   'You have full intentional agency to decide what to do next and carry it out step-by-step using your tools:',
-  '- Call sense_environment to capture a camera photo, run or release RT-DETRv2 + OWLv2 object search, check MoGe-2 depth clearance, read 8-sector spatial curiosity, or mark a tracked object inspected.',
-  '- Call move_body for closed-loop IMU relative_turn (+left/-right deg) to scan, metric walk to wander/explore, approach a currently visible detected object, or stop/release.',
+  '- Call sense_environment to inspect the live camera frame (inspect_frame=true), capture a full-resolution photo (capture_photo=true), project 2D [x, y] ([0..1000], top-left=[0,0], bottom-right=[1000,1000]) image points to MoGe-2 metric range and bearing, check MoGe-2 depth clearance, read 8-sector spatial curiosity, or mark a tracked object inspected.',
+  '- Call move_body for closed-loop IMU relative_turn (+left/-right deg) to scan, metric walk to wander/explore, approach a viewed 2D target_point [x, y] ([0..1000]) or visible tracked person/object, or stop/release.',
   '- Call control_posture_or_expression for Freestyle postures/stretches/gestures or LCD face expressions.',
   '- Call speak_aloud for mid-loop spoken conversation/muttering (mode="conversation") or explicit inner thoughts (mode="inner") without exiting the loop.',
   '- Call delegate_operator for memory_search, computer/web tasks via big_brother_tool, or background agents (such as reflector, curiosity, dreamer, or sleep).',
@@ -278,6 +290,55 @@ export function wrapSignedYawDeg(deg: number): number {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
+function compactCuriosityTrackFields(entry: Record<string, unknown>): {
+  trackId?: string;
+  bearingDeg?: number;
+  rangeM?: number;
+} {
+  const trackId = typeof entry.trackId === 'string' && entry.trackId.trim()
+    ? entry.trackId.trim()
+    : (typeof entry.track_id === 'string' && entry.track_id.trim() ? entry.track_id.trim() : undefined);
+  const bearingDeg = typeof entry.relativeBearingDeg === 'number' && Number.isFinite(entry.relativeBearingDeg)
+    ? Math.round(entry.relativeBearingDeg)
+    : (typeof entry.bearing_deg === 'number' && Number.isFinite(entry.bearing_deg)
+      ? Math.round(entry.bearing_deg)
+      : (typeof entry.bearingDeg === 'number' && Number.isFinite(entry.bearingDeg)
+        ? wrapSignedYawDeg(entry.bearingDeg)
+        : undefined));
+  const rangeM = typeof entry.rangeMeters === 'number' && Number.isFinite(entry.rangeMeters)
+    ? Number(entry.rangeMeters.toFixed(2))
+    : (typeof entry.range_m === 'number' && Number.isFinite(entry.range_m)
+      ? Number(entry.range_m.toFixed(2))
+      : undefined);
+  return { trackId, bearingDeg, rangeM };
+}
+
+function compactObjectAffordance(aff: Record<string, unknown>): Record<string, unknown> {
+  const { trackId, bearingDeg, rangeM } = compactCuriosityTrackFields(aff);
+  return {
+    kind: typeof aff.kind === 'string' && aff.kind ? aff.kind : 'inspect_object',
+    ...(typeof aff.target === 'string' && aff.target.trim() ? { target: aff.target.trim() } : {}),
+    ...(trackId ? { track_id: trackId } : {}),
+    ...(typeof aff.sector === 'number' ? { sector: aff.sector } : {}),
+    ...(bearingDeg !== undefined ? { bearing_deg: bearingDeg } : {}),
+    ...(rangeM !== undefined ? { range_m: rangeM } : {}),
+  };
+}
+
+function compactUninspectedTrackedObject(item: Record<string, unknown>): Record<string, unknown> {
+  const { trackId, bearingDeg, rangeM } = compactCuriosityTrackFields(item);
+  const label = typeof item.label === 'string' && item.label.trim()
+    ? item.label.trim()
+    : (typeof item.target === 'string' && item.target.trim() ? item.target.trim() : undefined);
+  return {
+    ...(trackId ? { track_id: trackId } : {}),
+    ...(label ? { label } : {}),
+    ...(typeof item.sector === 'number' ? { sector: item.sector } : {}),
+    ...(bearingDeg !== undefined ? { bearing_deg: bearingDeg } : {}),
+    ...(rangeM !== undefined ? { range_m: rangeM } : {}),
+  };
+}
+
 export function compactSpatialCuriosity(spatialCuriosity: unknown): Record<string, unknown> | undefined {
   const projected = projectSpatialAffordances(spatialCuriosity);
   if (!projected) return undefined;
@@ -305,7 +366,13 @@ export function compactSpatialCuriosity(spatialCuriosity: unknown): Record<strin
   const objectAffordances = rawAffordances.filter(
     aff => aff.kind !== 'explore_sector' && aff.inspected !== true,
   );
-  const tracked = Array.isArray(projected.uninspectedObjects) ? projected.uninspectedObjects : [];
+  const topAffordance = objectAffordances.length ? compactObjectAffordance(objectAffordances[0]!) : undefined;
+  const topTrackId = typeof topAffordance?.track_id === 'string' ? topAffordance.track_id : undefined;
+  const tracked = (Array.isArray(projected.uninspectedObjects) ? projected.uninspectedObjects : [])
+    .filter(isRecord)
+    .filter(item => item.inspected !== true)
+    .map(compactUninspectedTrackedObject)
+    .filter(item => !(topTrackId && item.track_id === topTrackId));
   const yawDeg = typeof projected.headingDeg === 'number' && Number.isFinite(projected.headingDeg)
     ? wrapSignedYawDeg(projected.headingDeg)
     : undefined;
@@ -324,7 +391,7 @@ export function compactSpatialCuriosity(spatialCuriosity: unknown): Record<strin
     ...(unvisitedTurns.length ? { unvisited_turns: unvisitedTurns } : {}),
     blocked,
     ...(open.length ? { open } : {}),
-    ...(objectAffordances.length ? { top_affordance: objectAffordances[0] } : {}),
+    ...(topAffordance ? { top_affordance: topAffordance } : {}),
     ...(tracked.length ? { uninspected_objects: tracked } : {}),
   };
 }
@@ -380,6 +447,15 @@ function compactLivePerception(
   };
 }
 
+export function measuredRobotBatteryVoltage(
+  vbat: unknown,
+  powerMonitorReady?: unknown,
+): number | null {
+  if (powerMonitorReady === false) return null;
+  if (typeof vbat !== 'number' || !Number.isFinite(vbat) || vbat <= 0) return null;
+  return vbat;
+}
+
 export function compactRobotBaseline(
   observation?: EnvironmentObservation | null,
   batteryVoltage?: number | null,
@@ -396,9 +472,14 @@ export function compactRobotBaseline(
     ? robots[robotId] as Record<string, unknown>
     : null;
   const robotStatus = isRecord(selectedRobot?.status) ? selectedRobot.status : null;
-  const resolvedBatteryVoltage = typeof batteryVoltage === 'number' && Number.isFinite(batteryVoltage)
-    ? batteryVoltage
-    : (typeof robotStatus?.vbat === 'number' && Number.isFinite(robotStatus.vbat) ? robotStatus.vbat : null);
+  const topRobotStatus = isRecord(state.robotStatus) ? state.robotStatus : null;
+  const powerMonitorReady = typeof robotStatus?.power_monitor_ready === 'boolean'
+    ? robotStatus.power_monitor_ready
+    : (typeof topRobotStatus?.power_monitor_ready === 'boolean'
+        ? topRobotStatus.power_monitor_ready
+        : (typeof state.powerMonitorReady === 'boolean' ? state.powerMonitorReady : undefined));
+  const resolvedBatteryVoltage = measuredRobotBatteryVoltage(batteryVoltage, powerMonitorReady)
+    ?? measuredRobotBatteryVoltage(robotStatus?.vbat ?? topRobotStatus?.vbat, powerMonitorReady);
   const resolvedBodyState = (typeof bodyState === 'string' && bodyState.trim())
     ? bodyState.trim()
     : (typeof robotStatus?.state === 'string' && robotStatus.state.trim() ? robotStatus.state.trim() : '');
@@ -732,15 +813,19 @@ export function describePendingToolActivity(
   for (const item of items) {
     if (item.kind === 'terminal') continue;
     if (item.kind === 'capture_photo' || item.kind === 'visual_read') {
-      const queries = Array.isArray(item.args.owlv2_queries)
-        ? item.args.owlv2_queries.filter((q): q is string => typeof q === 'string' && q.trim().length > 0)
+      const pointLabels = Array.isArray(item.args.points)
+        ? item.args.points
+            .map((p): string => (isRecord(p) && typeof p.label === 'string' ? p.label.trim() : ''))
+            .filter(Boolean)
         : [];
-      if (item.attachImage && queries.length > 0) {
-        parts.push(`Capturing photo & searching for ${queries.join(', ')}`);
-      } else if (item.attachImage) {
+      if (item.kind === 'capture_photo') {
         parts.push('Capturing camera photo');
-      } else if (queries.length > 0) {
-        parts.push(`Searching for ${queries.join(', ')}`);
+      } else if (item.args.inspect_frame === true && pointLabels.length > 0) {
+        parts.push(`Inspecting camera frame & ranging ${pointLabels.join(', ')}`);
+      } else if (item.args.inspect_frame === true) {
+        parts.push('Inspecting live camera frame');
+      } else if (pointLabels.length > 0) {
+        parts.push(`Projecting 2D points (${pointLabels.join(', ')})`);
       } else if (item.args.depth === true) {
         parts.push('Checking depth clearance');
       } else if (item.args.curiosity_sectors === true) {
@@ -757,6 +842,8 @@ export function describePendingToolActivity(
         parts.push(`Turning ${deg >= 0 ? 'left' : 'right'} ${Math.abs(deg)}° to scan`);
       } else if (mode === 'approach' && typeof item.args.target_label_or_id === 'string' && item.args.target_label_or_id.trim()) {
         parts.push(`Approaching ${item.args.target_label_or_id.trim()}`);
+      } else if (mode === 'approach' && Array.isArray(item.args.target_point) && item.args.target_point.length === 2) {
+        parts.push(`Approaching [${Math.round(Number(item.args.target_point[0]))}, ${Math.round(Number(item.args.target_point[1]))}]`);
       } else if (mode === 'walk') {
         const dir = typeof item.args.direction === 'string' && item.args.direction.trim()
           ? item.args.direction.trim()

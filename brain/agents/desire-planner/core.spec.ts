@@ -365,6 +365,17 @@ test('feasibility parser fails closed on missing or malformed model decisions', 
   assert.equal(accepted.confidence, 0.92);
   assert.deepEqual(accepted.blockers, ['Missing authorization']);
 
+  const withNullOptionals = parseFeasibilityResponse(JSON.stringify({
+    feasible: true,
+    confidence: 0.88,
+    reasoning: 'Supported through canonical research and planning tools.',
+    suggestedApproach: null,
+    blockers: null,
+  }));
+  assert.equal(withNullOptionals.feasible, true);
+  assert.equal(withNullOptionals.suggestedApproach, undefined);
+  assert.equal(withNullOptionals.blockers, undefined);
+
   assert.throws(
     () => parseFeasibilityResponse('No structured assessment was returned.'),
     /did not contain a JSON object/,
@@ -377,4 +388,34 @@ test('feasibility parser fails closed on missing or malformed model decisions', 
     () => parseFeasibilityResponse('{"feasible":true,"confidence":1.2,"reasoning":"Certain"}'),
     /missing required typed fields/,
   );
+});
+
+test('desire_updater refuses reviewing transition without a plan and desire-planner.json gates downstream review nodes', async () => {
+  const updater = getNode('desire_updater')!;
+  const unvalidated = { ...desire('planning'), plan: undefined };
+  const rejectedUpdate = await updater.execute(
+    { desire: unvalidated },
+    { username: 'profile-a' },
+    { newStatus: 'reviewing' },
+  );
+  assert.equal(rejectedUpdate.success, false);
+  assert.match(String(rejectedUpdate.error), /without a validated plan/i);
+
+  const rawGraph = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'etc', 'cognitive-graphs', 'desire-planner.json'), 'utf8'),
+  ) as {
+    nodes: Array<{ id: string; data: { nodeType: string; activation?: Record<string, unknown> } }>;
+  };
+  const byId = new Map(rawGraph.nodes.map(node => [node.id, node]));
+  assert.deepEqual(byId.get('6')?.data.activation, {
+    mode: 'required-inputs',
+    requiredInputs: ['plan'],
+  });
+  assert.deepEqual(byId.get('7')?.data.activation, {
+    when: [{ nodeId: '6', output: 'valid', equals: true }],
+  });
+  assert.deepEqual(byId.get('verdict')?.data.activation, {
+    mode: 'required-inputs',
+    requiredInputs: ['desire', 'alignmentReview', 'safetyReview', 'trustLevel'],
+  });
 });

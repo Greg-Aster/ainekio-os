@@ -66,6 +66,13 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       error: 'Refusing to persist an invalid desire plan',
     };
   }
+  if (newStatus === 'reviewing' && !plan && !desire.plan) {
+    return {
+      desire: null,
+      success: false,
+      error: 'Refusing to transition desire to reviewing without a validated plan',
+    };
+  }
 
   if (properties?.applyOutcomePolicy === true) {
     if (!outcomeReview) {

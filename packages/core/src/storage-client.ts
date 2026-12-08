@@ -23,7 +23,7 @@ import {
   resolveProfileRoot as pathBuilderResolveProfileRoot,
   systemPaths,
 } from './path-builder.js'
-import { getProfileStorageConfig, listUsers, type ProfileStorageConfig } from './users.js'
+import { getProfileStorageConfig, getUsersMutationEpoch, listUsers, type ProfileStorageConfig } from './users.js'
 import { assertProfileMemoryAvailable } from './locks.js'
 
 /**
@@ -472,13 +472,22 @@ export function profileDataCodec(username: string): {
 } {
   let cachedDbPath: string | undefined
   let cachedStatKey: string | undefined
+  let cachedUsersEpoch = -1
+  let lastStatCheckMs = -Infinity
   let cachedStorageConfig: ProfileStorageConfig | undefined
   let cachedAesRoot: string | undefined
 
   const getAesRoot = (): string | null => {
     const dbPath = systemPaths.usersDb
+    const currentEpoch = getUsersMutationEpoch()
+    const now = performance.now()
+    if (dbPath === cachedDbPath && currentEpoch === cachedUsersEpoch && now - lastStatCheckMs < 50) {
+      return cachedAesRoot ?? null
+    }
     const stat = fs.statSync(dbPath, { bigint: true, throwIfNoEntry: false })
     const statKey = stat ? `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}` : 'missing'
+    lastStatCheckMs = now
+    cachedUsersEpoch = currentEpoch
     if (dbPath !== cachedDbPath || statKey !== cachedStatKey) {
       cachedDbPath = dbPath
       cachedStatKey = statKey

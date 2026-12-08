@@ -1,6 +1,12 @@
 # Agency
 
-Agency turns a desire into reviewed, bounded work. It is not a second task queue: desire planning, approval, execution, and outcome review submit through the existing Work Coordinator and operator path.
+Agency turns a **long-horizon desire** (days to weeks) into reviewed, bounded work. It is not a second task queue or a short-term room-curiosity tracker: desire planning, approval, execution, and outcome review submit through the existing Work Coordinator and operator path, while immediate room exploration, spotting objects (such as boxes in a room), playful movement, and casual companion conversation belong to short-term embodied goals in Environment Mode.
+
+## What Belongs in Agency Desires vs. Short-Term Embodied Goals
+
+- **Long-horizon Agency desires (days to weeks):** Recurring themes noticed across conversations, memories, reflections, and dreams—primarily fulfilling the owner's longer-term needs or projects, alongside genuine companion development. Examples include helping ease loneliness or build happier routines (researching local groups or regular check-ins), planning a replacement computer purchase when an old machine keeps struggling, or finding ways to make the owner's cat happier. Some desires are concrete (`one_time` or `long_running` with milestones); others are ongoing aspirational care (`recurring`).
+- **Short-term embodied goals (seconds to minutes, outside Agency):** Looking around a room, investigating boxes or a novel object, stretching, or asking the owner about a new environment. These run directly in Environment Mode, adapt or retire when the environment changes, and should never be stored as Agency desires.
+- **Learned model judgment over attributed evidence:** Neural networks and language models evaluate whether recurring human/experiential evidence warrants forming, strengthening, downgrading, or archiving a desire. Self-generated autonomous retries and assistant speech are never counted as external reinforcement of the robot's own desires, and unapproved desires (`nascent`, `pending`, `planning`, `reviewing`, `questioning`, `awaiting_approval`) are never executed in Environment Mode.
 
 ## Open Agency
 

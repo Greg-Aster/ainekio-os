@@ -118,11 +118,15 @@ const {
   recordSocialEncounterInForegroundMind,
   recordCueRecalledDesires,
   recordParkedObjectiveInForegroundMind,
+  observeEnvironmentInForegroundMind,
+  recordShortTermGoalOutcomeInForegroundMind,
   evolveHomeostaticAffect,
   isPersonGreetedRecently,
+  isOperationalStatusInnerEntry,
   buildSubconsciousCompanionContext,
   resetForegroundMindCache,
 } = await import('./foreground-mind.js');
+const { InnerDialogueSaverNode } = await import('../nodes/cognitive/inner-dialogue-saver.node.js');
 
 const {
   assembleStateTokenSet,
@@ -993,4 +997,267 @@ test('token-bus: 2s TTL cache achieves < 2.0 ms median warm-tick latency across 
   assert.ok(Math.abs(updatedTok!.strength - 0.91) < 1e-4);
 });
 
+test('foreground-mind & token-bus: switching physical body to simulator clears stale cueRecalledDesires, records environment transition, and scopes short-term goals', async () => {
+  const envUser = createUser('env-transition-user', 'fixture-password-123', 'standard');
+  resetForegroundMindCache(envUser.username);
+  const tPhysical = Date.parse('2026-12-07T09:00:00.000Z');
 
+  // 1. Physical body `ainekio-p4-e6ebe5` in attic recalls a visual desire cue and completes a short-term room inspection
+  const physicalObs: any = {
+    id: 'obs-phys-1',
+    sessionId: 'ainekio-01',
+    timestamp: new Date(tPhysical).toISOString(),
+    state: {
+      body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5' },
+      perception: {
+        objects: [{ trackId: 'trk-box-1', label: 'cardboard box', score: 0.92 }],
+      },
+    },
+  };
+  const firstObs = observeEnvironmentInForegroundMind(envUser.username, physicalObs, {
+    sessionId: 'ainekio-01',
+    nowMs: tPhysical,
+    persistToDisk: true,
+  });
+  assert.equal(firstObs.transitioned, false);
+  assert.equal(firstObs.state.environmentContext?.robotId, 'ainekio-p4-e6ebe5');
+  assert.equal(firstObs.state.environmentContext?.isSimulated, false);
+
+  recordCueRecalledDesires(envUser.username, [{
+    desireId: 'desire-attic-1',
+    title: 'Inspect attic storage corner',
+    status: 'approved',
+    resonanceScore: 0.88,
+    cueSource: 'scene:cardboard box',
+    recalledAt: new Date(tPhysical + 1_000).toISOString(),
+  }]);
+  recordShortTermGoalOutcomeInForegroundMind(envUser.username, {
+    objectiveId: 'obj-attic-boxes',
+    executionId: 'exec-attic-1',
+    objective: 'Check cardboard boxes under sloped attic ceiling',
+    status: 'completed',
+    summary: 'Inspected two cardboard boxes near the attic wall.',
+    sessionId: 'ainekio-01',
+    robotId: 'ainekio-p4-e6ebe5',
+    completedAt: new Date(tPhysical + 15_000).toISOString(),
+  });
+
+  const physicalCompanion = buildSubconsciousCompanionContext(envUser.username, {
+    sessionId: 'ainekio-01',
+    robotId: 'ainekio-p4-e6ebe5',
+  });
+  assert.equal(physicalCompanion.cueRecalledDesires.length, 1);
+  assert.equal(physicalCompanion.recentShortTermOutcomes?.length, 1);
+
+  // 2. Switch live body on shared `sessionId: "ainekio-01"` to virtual simulator `ainekio-v2-sim`
+  const tSim = tPhysical + 45_000;
+  const simObs: any = {
+    id: 'obs-sim-1',
+    sessionId: 'ainekio-01',
+    timestamp: new Date(tSim).toISOString(),
+    state: {
+      body: { authenticated: true, robotId: 'ainekio-v2-sim' },
+      perception: {
+        objects: [{ trackId: 'trk-pillar-1', label: 'blue walkway pillar', score: 0.9 }],
+      },
+    },
+  };
+  const simTransition = observeEnvironmentInForegroundMind(envUser.username, simObs, {
+    sessionId: 'ainekio-01',
+    nowMs: tSim,
+  });
+  assert.equal(simTransition.transitioned, true);
+  assert.equal(simTransition.state.environmentContext?.robotId, 'ainekio-v2-sim');
+  assert.equal(simTransition.state.environmentContext?.isSimulated, true);
+  assert.equal(simTransition.state.environmentContext?.previousRobotId, 'ainekio-p4-e6ebe5');
+  assert.equal(
+    simTransition.state.cueRecalledDesires.length,
+    0,
+    'Prior-environment cueRecalledDesires must clear when transitioning to a new body/environment',
+  );
+
+  // Short-term goals from `ainekio-p4-e6ebe5` do not leak into `ainekio-v2-sim` scope
+  const simCompanion = buildSubconsciousCompanionContext(envUser.username, {
+    sessionId: 'ainekio-01',
+    robotId: 'ainekio-v2-sim',
+  });
+  assert.equal(simCompanion.cueRecalledDesires.length, 0);
+  assert.equal(simCompanion.recentShortTermOutcomes ?? undefined, undefined);
+  assert.equal(simCompanion.environmentContext?.previousRobotId, 'ainekio-p4-e6ebe5');
+
+  // Multimodal token-bus surfaces the factual environment transition in `foreground-mind-state` without leaking attic goals
+  const simTokens = await assembleStateTokenSet({
+    username: envUser.username,
+    sessionId: 'ainekio-01',
+    bodyConnected: true,
+    observation: simObs,
+    nowMs: tSim + 2_000,
+    triggerEmbeddingWarm: false,
+  });
+  const fgStreamTok = simTokens.streamMemories.find(m => m.sourceKind === 'foreground_mind');
+  assert.ok(fgStreamTok, 'Expected foreground_mind stream token');
+  assert.match(fgStreamTok!.text, /entered simulated environment \(ainekio-v2-sim\) from ainekio-p4-e6ebe5/i);
+  assert.doesNotMatch(fgStreamTok!.text, /cardboard boxes/i);
+});
+
+test('working-memory hygiene: ignores orphaned parkedObjectiveSummary, excludes >2h stale transcripts, and keeps controller/Agency bookkeeping out of cognitive reflections', async () => {
+  const hygieneUser = createUser('wm-hygiene-user', 'fixture-password-123', 'standard', {
+    displayName: 'Greg',
+  });
+  const nowMs = Date.parse('2026-12-08T02:10:00.000Z');
+
+  // 1. Seed a genuine cognitive reflection first, then run InnerDialogueSaverNode with controller & Agency bookkeeping
+  recordInnerThoughtInForegroundMind(hygieneUser.username, {
+    kind: 'reflection',
+    summary: 'Quiet evening in the studio after finishing our prototype notes.',
+    timestamp: new Date(nowMs - 300_000).toISOString(),
+  });
+
+  assert.equal(
+    isOperationalStatusInnerEntry({
+      dialogueSource: 'robot-autonomy-controller',
+      tags: ['autonomy', 'autonomy-intention', 'inner'],
+    }),
+    true,
+  );
+  assert.equal(
+    isOperationalStatusInnerEntry({
+      dialogueSource: 'agency-system',
+      type: 'desire_generation',
+      agency: true,
+    }),
+    true,
+  );
+  assert.equal(
+    isOperationalStatusInnerEntry({
+      dialogueSource: 'reflector',
+      type: 'reflection',
+    }),
+    false,
+  );
+
+  await InnerDialogueSaverNode.execute(
+    {
+      entries: [
+        {
+          role: 'reflection',
+          content: 'Nurture and evaluate desire "Reinforce Safe Movement & Balance Awareness" against current context.',
+          timestamp: nowMs - 60_000,
+          meta: {
+            source: 'autonomy',
+            dialogueSource: 'robot-autonomy-controller',
+            agentId: 'robot-autonomy-controller',
+            tags: ['autonomy', 'autonomy-intention', 'inner'],
+            plannerDecision: { instruction: 'Nurture desire' },
+          },
+        },
+        {
+          role: 'reflection',
+          content: 'Desire Agent reviewed 28 new evidence items: 0 new, 0 reinforced, 0 ready for planning, 0 archived.',
+          timestamp: nowMs - 30_000,
+          meta: {
+            source: 'agent',
+            dialogueSource: 'agency-system',
+            type: 'desire_generation',
+            tags: ['agency', 'desire-generation', 'inner'],
+            agency: true,
+          },
+        },
+      ],
+    },
+    {
+      username: hygieneUser.username,
+      userId: hygieneUser.id,
+      recordPersonaMemory: true,
+    } as any,
+    { roles: ['reflection'] },
+  );
+
+  // Genuine reflection in ForegroundMindState must NOT be overwritten by operational controller/Agency logs
+  const fgAfterBookkeeping = readForegroundMindState(hygieneUser.username);
+  assert.equal(
+    fgAfterBookkeeping.recentReflection?.summary,
+    'Quiet evening in the studio after finishing our prototype notes.',
+  );
+
+  // 2. Seed an orphaned 25h-old `parkedObjectiveSummary` with zero live ExecutionStore parkedGoals
+  recordParkedObjectiveInForegroundMind(hygieneUser.username, {
+    objectiveId: 'orphaned-obj-boxes',
+    executionId: 'orphaned-exec-boxes',
+    objective: 'Pursue cue-recalled desire "Investigate Scattered Boxes in Attic"',
+    parkedAt: new Date(nowMs - 25 * 3_600_000).toISOString(),
+    reason: 'park_objective',
+  });
+
+  // 3. Seed >2h stale buffer messages + fresh operational logs + 1 fresh genuine chat turn + 6h overnight dream
+  appendTestBufferMessage(hygieneUser.username, 'conversation', {
+    role: 'assistant',
+    content: 'Found your scattered cardboard boxes right ahead in the attic storage area!',
+    timestamp: nowMs - 9 * 3_600_000,
+  });
+  appendTestBufferMessage(hygieneUser.username, 'conversation', {
+    role: 'user',
+    content: 'How does the new simulator room look?',
+    timestamp: nowMs - 45_000,
+  });
+  appendTestBufferMessage(hygieneUser.username, 'inner', {
+    role: 'reflection',
+    content: 'Intention: Pursue cue-recalled desire "Reinforce Safe Movement & Balance Awareness"',
+    timestamp: nowMs - 20_000,
+    meta: {
+      dialogueSource: 'robot-autonomy-controller',
+      tags: ['autonomy', 'autonomy-intention', 'inner'],
+    },
+  });
+  appendTestBufferMessage(hygieneUser.username, 'inner', {
+    role: 'dream',
+    content: 'Gliding over blue glass bridges beneath starry observatory domes.',
+    timestamp: nowMs - 6 * 3_600_000,
+    meta: { type: 'dream', dialogueSource: 'dreamer' },
+  });
+
+  const tokens = await assembleStateTokenSet({
+    username: hygieneUser.username,
+    sessionId: 'ainekio-01',
+    bodyConnected: true,
+    desires: [
+      {
+        id: 'desire-balance-1',
+        title: 'Reinforce Safe Movement & Balance Awareness',
+        description: 'Improve balance awareness during locomotion',
+        reason: 'Reflection theme',
+        status: 'nascent',
+        strength: 0.35,
+        baseWeight: 0.35,
+        threshold: 0.7,
+        decayRate: 0.03,
+        createdAt: new Date(nowMs - 86_400_000).toISOString(),
+        updatedAt: new Date(nowMs - 3_600_000).toISOString(),
+        source: 'reflection',
+        risk: 'low',
+        requiredTrustLevel: 'suggest',
+        reinforcements: 0,
+        runCount: 1,
+      } as any,
+    ],
+    nowMs,
+    triggerEmbeddingWarm: false,
+  });
+
+  // Orphaned parkedObjectiveSummary must NOT synthesize a parked_objective token or set hasParkedObj
+  assert.equal(tokens.personaAffect.scalars[12], 0, 'hasParkedObjective must be 0 without a live ExecutionStore parked goal');
+  assert.equal(tokens.goalsDesiresObjectives.some(g => g.kind === 'parked_objective'), false);
+
+  // 9h stale attic turn and fresh operational controller log must be absent, while fresh user turn, genuine reflection, and 6h dream remain
+  const streamTexts = tokens.streamMemories.map(m => `${m.sourceKind}:${m.text}`);
+  assert.equal(streamTexts.some(t => t.includes('cardboard boxes')), false, '9h stale chat turn must not enter working memory');
+  assert.equal(streamTexts.some(t => t.includes('Reinforce Safe Movement')), false, 'Operational controller intention must not enter cognitive streamMemories');
+  assert.equal(streamTexts.some(t => t.includes('How does the new simulator room look?')), true);
+  assert.equal(streamTexts.some(t => t.includes('Quiet evening in the studio')), true);
+  assert.equal(streamTexts.some(t => t.includes('blue glass bridges')), true);
+
+  // Operational controller log must NOT inflate desire cue_resonance_prior
+  const balanceTok = tokens.goalsDesiresObjectives.find(g => g.desireId === 'desire-balance-1');
+  assert.ok(balanceTok);
+  assert.ok((balanceTok!.scalars[13] ?? 0) < 0.25, `Expected low cue_resonance_prior without real cue, got ${balanceTok!.scalars[13]}`);
+});

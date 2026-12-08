@@ -18,6 +18,7 @@ import { queueTTS, getTTSQueueState, type TTSQueueItem } from '../../tts/deliver
 import {
   getSpeechOutputSettings,
   getRobotSpeakerSession,
+  normalizeRobotSpeechText,
   renderRobotSpeech,
   type RobotSpeechDelivery,
   type SpeechOutputSettings,
@@ -65,6 +66,15 @@ export async function deliverTTSOutput(
   const dependencies = { ...defaultTTSOutputDependencies, ...dependencyOverrides };
   const settings = dependencies.getSettings(request.username);
   const route = settings.outputTarget;
+
+  if (!normalizeRobotSpeechText(request.text)) {
+    return {
+      accepted: false,
+      deliveryId: '',
+      route,
+      reason: 'Speech contains no speakable text',
+    };
+  }
 
   if (settings.speechDisabled) {
     return {

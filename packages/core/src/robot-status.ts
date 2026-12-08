@@ -393,6 +393,13 @@ export function compactLiveRobotStatusForModel(value: unknown): unknown {
     }
     next.movement = movement
   }
+  if (isRecord(next.power)) {
+    const power: Record<string, unknown> = { ...next.power }
+    if (power.monitorReady === false || (typeof power.voltage === 'number' && power.voltage <= 0)) {
+      power.voltage = null
+    }
+    next.power = power
+  }
   if (isRecord(next.sensing)) {
     const sensing: Record<string, unknown> = { ...next.sensing }
     if (isRecord(sensing.distance) && sensing.distance.available === false) {

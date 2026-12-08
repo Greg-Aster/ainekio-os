@@ -17,6 +17,7 @@ import { eventBus, EventTypes, generateRequestId } from '../../infrastructure/ev
 import { getCachedAudio, cacheAudio, getCacheStats, clearCache } from '../cache.js';
 import type { ITextToSpeechService, TTSSynthesizeOptions, TTSStatus, KokoroConfig, CacheConfig } from '../interface.js';
 import { splitSpeechText } from '../speech-chunks.js';
+import { normalizeSpeechText } from '../text-normalizer.js';
 import type { PiperService } from './piper-service.js';
 
 export interface KokoroStreamChunk {
@@ -67,7 +68,9 @@ export class KokoroService implements ITextToSpeechService {
   ) {}
 
   async synthesize(text: string, options?: TTSSynthesizeOptions): Promise<Buffer> {
-    const result = await this.synthesizeWithMetadata(text, options);
+    const cleaned = normalizeSpeechText(text);
+    if (!cleaned) throw new Error('No speakable text to synthesize');
+    const result = await this.synthesizeWithMetadata(cleaned, options);
     return result.audio;
   }
 
@@ -75,7 +78,8 @@ export class KokoroService implements ITextToSpeechService {
     text: string,
     options: TTSSynthesizeOptions = {},
   ): AsyncGenerator<KokoroStreamChunk> {
-    const chunks = splitSpeechText(text, options.chunkPolicy);
+    const cleaned = normalizeSpeechText(text);
+    const chunks = splitSpeechText(cleaned, options.chunkPolicy);
     if (chunks.length === 0) throw new Error('No speakable text to synthesize');
 
     const requestId = options.requestId || generateRequestId();

@@ -47,8 +47,14 @@ import { peekTTSQueue } from '../tts/delivery-queue.js';
 import { getUserByUsername } from '../users.js';
 import {
   DEFAULT_SOCIAL_GREETING_COOLDOWN_MS,
+  ENVIRONMENT_TRANSITION_WINDOW_MS,
+  type EmbodiedExecutionScope,
+  isOperationalStatusInnerEntry,
   isPersonGreetedRecently,
+  matchesEmbodiedScope,
   readForegroundMindState,
+  resolveExecutionEmbodiedScope,
+  resolveObservationRobotId,
 } from './foreground-mind.js';
 import {
   cosineSimilarityFloat32,
@@ -79,6 +85,7 @@ const JUST_APPEARED_WINDOW_MS = 2_500;
 const ENTITY_TRACK_STALE_MS = 30_000;
 const OVERNIGHT_DREAM_RESIDUE_MS = 18 * 3_600_000;
 const DAYDREAM_RESIDUE_MS = 4 * 3_600_000;
+const STREAM_WORKING_MEMORY_MAX_AGE_MS = 2 * 3_600_000;
 const COMPANION_STATE_TTL_MS = 2_000;
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -116,6 +123,11 @@ interface CachedPersonaHintsEntry {
   configuredMode: AutonomyMode;
 }
 
+interface ScopedParkedGoal {
+  goal: ExecutionObjective;
+  scope: EmbodiedExecutionScope;
+}
+
 interface CachedProjectedTasksEntry {
   wallFetchedAtMs: number;
   simNowMs: number;
@@ -123,7 +135,7 @@ interface CachedProjectedTasksEntry {
   dbStatSig: string | null;
   walStatSig: string | null;
   currentTask: ExecutionObjective | null;
-  parkedGoals: ExecutionObjective[];
+  parkedGoals: ScopedParkedGoal[];
 }
 
 interface CachedBuffersEntry {
@@ -233,6 +245,8 @@ export interface AssembleStateTokenSetParams {
   greetingCooldownMs?: number;
   lastEscalationAtMs?: number | null;
   triggerEmbeddingWarm?: boolean;
+  conversationMessages?: Array<{ role: string; content: string; timestamp?: number; meta?: Record<string, unknown> }>;
+  innerMessages?: Array<{ role: string; content: string; timestamp?: number; meta?: Record<string, unknown> }>;
 }
 
 function clamp(val: number, min: number, max: number): number {
@@ -658,7 +672,11 @@ function resolveInFlightEnvironmentObjectiveFallback(
   return null;
 }
 
-function loadProjectedTasksCached(username: string, nowMs: number): {
+function loadProjectedTasksCached(
+  username: string,
+  nowMs: number,
+  currentScope: EmbodiedExecutionScope,
+): {
   currentTask: ExecutionObjective | null;
   parkedGoals: ExecutionObjective[];
 } {
@@ -673,7 +691,9 @@ function loadProjectedTasksCached(username: string, nowMs: number): {
     if (dbSig !== null && dbSig === cached.dbStatSig && walSig === cached.walStatSig) {
       return {
         currentTask: cached.currentTask,
-        parkedGoals: cached.parkedGoals,
+        parkedGoals: cached.parkedGoals
+          .filter(entry => matchesEmbodiedScope(entry.scope, currentScope))
+          .map(entry => entry.goal),
       };
     }
   }
@@ -700,13 +720,16 @@ function loadProjectedTasksCached(username: string, nowMs: number): {
   }
 
   let currentTask: ExecutionObjective | null = null;
-  let parkedGoals: ExecutionObjective[] = [];
+  let parkedGoals: ScopedParkedGoal[] = [];
   let ownStore: ExecutionStore | null = null;
   try {
     ownStore = openExecutionStore(username);
     const projected = ownStore.projectedTasks(username);
     currentTask = projected.currentTask ?? resolveInFlightEnvironmentObjectiveFallback(ownStore, username, nowMs);
-    parkedGoals = projected.parkedGoals;
+    parkedGoals = projected.parkedGoals.map(goal => ({
+      goal,
+      scope: resolveExecutionEmbodiedScope(ownStore, goal.executionId),
+    }));
   } catch {
     currentTask = null;
     parkedGoals = [];
@@ -723,7 +746,12 @@ function loadProjectedTasksCached(username: string, nowMs: number): {
     currentTask,
     parkedGoals,
   });
-  return { currentTask, parkedGoals };
+  return {
+    currentTask,
+    parkedGoals: parkedGoals
+      .filter(entry => matchesEmbodiedScope(entry.scope, currentScope))
+      .map(entry => entry.goal),
+  };
 }
 
 function estimateHorizontalBearingDegFromBox(
@@ -1131,8 +1159,12 @@ function detectActiveTtsSpeaking(username: string, nowMs: number): boolean {
   try {
     const items = peekTTSQueue(username);
     speaking = items.some(
-      item => (item.lease && item.lease.expiresAt > nowMs)
-        || nowMs - item.timestamp < 8_000,
+      item =>
+        item.mode !== 'inner'
+        && (
+          (item.lease && item.lease.expiresAt > nowMs && item.lease.expiresAt - nowMs <= 60_000)
+          || (nowMs >= item.timestamp && nowMs - item.timestamp < 8_000)
+        ),
     );
   } catch {
     speaking = false;
@@ -1421,9 +1453,24 @@ function assembleBodyAndComputeToken(params: {
   let latestEscalationMs: number | null = params.lastEscalationAtMs ?? null;
 
   for (const item of params.activity) {
-    const completedMs = parseTsMs(item.completedAt);
     const createdMs = parseTsMs(item.createdAt);
-    const itemMs = completedMs ?? createdMs;
+    const admitCompletedMs = parseTsMs(item.completedAt);
+    const execs = Array.isArray((item.result as any)?.executions) ? (item.result as any).executions : [];
+    let durableEndMs: number | null = parseTsMs((item.result as any)?.updatedAt);
+    for (const ex of execs) {
+      const exUpd = parseTsMs(ex?.updatedAt);
+      if (exUpd !== null && (durableEndMs === null || exUpd > durableEndMs)) durableEndMs = exUpd;
+      if (Array.isArray(ex?.results)) {
+        for (const r of ex.results) {
+          const rMs = parseTsMs(r?.receivedAt);
+          if (rMs !== null && (durableEndMs === null || rMs > durableEndMs)) durableEndMs = rMs;
+        }
+      }
+    }
+    const effectiveEndMs = durableEndMs !== null && (admitCompletedMs === null || durableEndMs > admitCompletedMs)
+      ? durableEndMs
+      : admitCompletedMs;
+    const itemMs = effectiveEndMs ?? createdMs;
     if (itemMs !== null && (latestEscalationMs === null || itemMs > latestEscalationMs)) {
       latestEscalationMs = itemMs;
     }
@@ -1434,9 +1481,9 @@ function assembleBodyAndComputeToken(params: {
       continue;
     }
     if (item.state === 'cancelled') continue;
-    if (lastLatencySec === null && createdMs !== null && completedMs !== null && completedMs >= createdMs) {
-      if (params.nowMs - completedMs <= 120_000) {
-        lastLatencySec = (completedMs - createdMs) / 1000;
+    if (lastLatencySec === null && createdMs !== null && admitCompletedMs !== null && admitCompletedMs >= createdMs) {
+      if (params.nowMs - (effectiveEndMs ?? admitCompletedMs) <= 120_000) {
+        lastLatencySec = (admitCompletedMs - createdMs) / 1000;
       }
     }
   }
@@ -1625,6 +1672,12 @@ function assembleStreamMemoryTokens(params: {
 }): StreamMemoryToken[] {
   const candidates: RawStreamItem[] = [];
   const seenTextsByKind = new Set<string>();
+  const operationalStatusSummaries = new Set<string>();
+
+  const isWithinWindow = (tsMs: number, maxAgeMs: number): boolean => {
+    const ageMs = params.nowMs - tsMs;
+    return ageMs >= -60_000 && ageMs <= maxAgeMs;
+  };
 
   const recordCandidate = (item: RawStreamItem) => {
     const cleanText = compactText(item.text, 320);
@@ -1635,11 +1688,12 @@ function assembleStreamMemoryTokens(params: {
     candidates.push({ ...item, text: cleanText });
   };
 
-  // 1. Conversation buffer entries (human_turn, assistant_turn, agent_output)
+  // 1. Conversation buffer entries within active working-memory recency (human_turn, assistant_turn, agent_output)
   for (let idx = 0; idx < params.conversationMessages.length; idx += 1) {
     const msg = params.conversationMessages[idx]!;
     if (!msg || typeof msg.content !== 'string' || !msg.content.trim()) continue;
     const tsMs = parseTsMs(msg.timestamp) ?? params.nowMs;
+    if (!isWithinWindow(tsMs, STREAM_WORKING_MEMORY_MAX_AGE_MS)) continue;
     const role = (msg.role || '').toLowerCase();
     if (role === 'user') {
       const speaker = typeof msg.meta?.speaker === 'string' && msg.meta.speaker.trim()
@@ -1674,26 +1728,35 @@ function assembleStreamMemoryTokens(params: {
     }
   }
 
-  // 2. Inner dialogue buffer entries (reflection, thought, daydream, overnight_dream, agent_output)
+  // 2. Cognitive inner dialogue buffer entries (excluding operational controller/Agency status bookkeeping)
   for (let idx = 0; idx < params.innerMessages.length; idx += 1) {
     const msg = params.innerMessages[idx]!;
     if (!msg || typeof msg.content !== 'string' || !msg.content.trim()) continue;
     const role = (msg.role || '').toLowerCase();
     if (!role || role === 'reasoning') continue;
+    if (isOperationalStatusInnerEntry(msg.meta)) {
+      const cleanOp = compactText(msg.content, 320).toLowerCase();
+      if (cleanOp) operationalStatusSummaries.add(cleanOp);
+      continue;
+    }
     const tsMs = parseTsMs(msg.timestamp) ?? params.nowMs;
     const metaType = typeof msg.meta?.type === 'string' ? msg.meta.type.toLowerCase() : '';
     const dialogueSource = typeof msg.meta?.dialogueSource === 'string' ? msg.meta.dialogueSource.toLowerCase() : '';
 
     let sourceKind: StreamMemorySourceKind = 'agent_output';
+    let maxAgeMs = STREAM_WORKING_MEMORY_MAX_AGE_MS;
     if (role === 'dream' || metaType === 'dream' || dialogueSource === 'dreamer') {
       sourceKind = 'overnight_dream';
+      maxAgeMs = OVERNIGHT_DREAM_RESIDUE_MS;
     } else if (role === 'daydream' || metaType === 'daydream' || dialogueSource === 'daydreamer') {
       sourceKind = 'daydream';
+      maxAgeMs = DAYDREAM_RESIDUE_MS;
     } else if (role === 'reflection' || metaType === 'reflection' || dialogueSource === 'reflector') {
       sourceKind = 'reflection';
     } else if (role === 'thought' || metaType === 'thought' || dialogueSource === 'train-of-thought') {
       sourceKind = 'thought';
     }
+    if (!isWithinWindow(tsMs, maxAgeMs)) continue;
 
     recordCandidate({
       id: typeof msg.meta?.idempotencyKey === 'string' ? msg.meta.idempotencyKey : `inner-${sourceKind}-${idx}-${tsMs}`,
@@ -1705,58 +1768,84 @@ function assembleStreamMemoryTokens(params: {
     });
   }
 
-  // 3. Ensure `ForegroundMindState` dream / daydream / reflection continuity survives buffer rollover
+  // 3. Ensure `ForegroundMindState` dream / daydream / reflection continuity survives buffer rollover within residue windows
   if (params.foregroundMind.recentOvernightDream?.summary) {
     const dreamTs = parseTsMs(params.foregroundMind.recentOvernightDream.recordedAt) ?? params.nowMs;
-    recordCandidate({
-      id: `fg-overnight-dream-${dreamTs}`,
-      sourceKind: 'overnight_dream',
-      speaker: params.personaName,
-      text: params.foregroundMind.recentOvernightDream.summary,
-      timestampMs: dreamTs,
-      importance: 0.75,
-    });
+    if (isWithinWindow(dreamTs, OVERNIGHT_DREAM_RESIDUE_MS)) {
+      recordCandidate({
+        id: `fg-overnight-dream-${dreamTs}`,
+        sourceKind: 'overnight_dream',
+        speaker: params.personaName,
+        text: params.foregroundMind.recentOvernightDream.summary,
+        timestampMs: dreamTs,
+        importance: 0.75,
+      });
+    }
   }
   if (params.foregroundMind.recentDaydream?.summary) {
     const ddTs = parseTsMs(params.foregroundMind.recentDaydream.recordedAt) ?? params.nowMs;
-    recordCandidate({
-      id: `fg-daydream-${ddTs}`,
-      sourceKind: 'daydream',
-      speaker: params.personaName,
-      text: params.foregroundMind.recentDaydream.desireSeed
-        ? `${params.foregroundMind.recentDaydream.summary} (seed: ${params.foregroundMind.recentDaydream.desireSeed})`
-        : params.foregroundMind.recentDaydream.summary,
-      timestampMs: ddTs,
-      importance: 0.72,
-      hasDesireSeed: Boolean(params.foregroundMind.recentDaydream.desireSeed),
-    });
+    if (isWithinWindow(ddTs, DAYDREAM_RESIDUE_MS)) {
+      recordCandidate({
+        id: `fg-daydream-${ddTs}`,
+        sourceKind: 'daydream',
+        speaker: params.personaName,
+        text: params.foregroundMind.recentDaydream.desireSeed
+          ? `${params.foregroundMind.recentDaydream.summary} (seed: ${params.foregroundMind.recentDaydream.desireSeed})`
+          : params.foregroundMind.recentDaydream.summary,
+        timestampMs: ddTs,
+        importance: 0.72,
+        hasDesireSeed: Boolean(params.foregroundMind.recentDaydream.desireSeed),
+      });
+    }
   }
   if (params.foregroundMind.recentReflection?.summary) {
     const refTs = parseTsMs(params.foregroundMind.recentReflection.recordedAt) ?? params.nowMs;
-    recordCandidate({
-      id: `fg-reflection-${refTs}`,
-      sourceKind: 'reflection',
-      speaker: params.personaName,
-      text: params.foregroundMind.recentReflection.summary,
-      timestampMs: refTs,
-      importance: 0.68,
-    });
+    const cleanRef = compactText(params.foregroundMind.recentReflection.summary, 320).toLowerCase();
+    if (
+      isWithinWindow(refTs, STREAM_WORKING_MEMORY_MAX_AGE_MS)
+      && !operationalStatusSummaries.has(cleanRef)
+    ) {
+      recordCandidate({
+        id: `fg-reflection-${refTs}`,
+        sourceKind: 'reflection',
+        speaker: params.personaName,
+        text: params.foregroundMind.recentReflection.summary,
+        timestampMs: refTs,
+        importance: 0.68,
+      });
+    }
   }
 
   // Sort chronological candidates and retain newest slots while preserving dream/daydream anchors
   candidates.sort((a, b) => a.timestampMs - b.timestampMs);
 
   const fgSummaryParts: string[] = [];
-  if (params.foregroundMind.activeInnerThread) {
-    fgSummaryParts.push(params.foregroundMind.activeInnerThread);
+  const envCtx = params.foregroundMind.environmentContext;
+  if (envCtx?.transitionedAt) {
+    const transMs = parseTsMs(envCtx.transitionedAt);
+    if (transMs !== null && Math.abs(params.nowMs - transMs) <= ENVIRONMENT_TRANSITION_WINDOW_MS) {
+      const targetBody = envCtx.robotId || envCtx.environmentId || envCtx.sessionId || 'new environment';
+      const prevBody = envCtx.previousRobotId || envCtx.previousEnvironmentId || 'previous environment';
+      fgSummaryParts.push(
+        `entered ${envCtx.isSimulated ? 'simulated' : 'physical'} environment (${targetBody}) from ${prevBody}`,
+      );
+    }
   }
-  if (params.foregroundMind.cueRecalledDesires.length > 0) {
-    fgSummaryParts.push(
-      `recalled desires: ${params.foregroundMind.cueRecalledDesires.slice(0, 2).map(d => d.title).join('; ')}`,
-    );
+  if (params.foregroundMind.activeInnerThread) {
+    const cleanThread = compactText(params.foregroundMind.activeInnerThread, 320).toLowerCase();
+    if (!operationalStatusSummaries.has(cleanThread)) {
+      fgSummaryParts.push(params.foregroundMind.activeInnerThread);
+    }
   }
   if (params.foregroundMind.parkedObjectiveSummary) {
     fgSummaryParts.push(`parked: ${params.foregroundMind.parkedObjectiveSummary.objective}`);
+  }
+  if (Array.isArray(params.foregroundMind.recentShortTermOutcomes) && params.foregroundMind.recentShortTermOutcomes.length > 0) {
+    const latestOutcome = params.foregroundMind.recentShortTermOutcomes[0]!;
+    const completedMs = parseTsMs(latestOutcome.completedAt);
+    if (completedMs !== null && Math.abs(params.nowMs - completedMs) <= 600_000) {
+      fgSummaryParts.push(`recent goal (${latestOutcome.status}): ${latestOutcome.objective}`);
+    }
   }
   const fgText = compactText(
     fgSummaryParts.join(' | ') || `facet:${params.foregroundMind.activeFacet}`,
@@ -1880,6 +1969,7 @@ function computeCueResonancePrior(
   streamMemories: StreamMemoryToken[],
   username: string,
   triggerEmbeddingWarm: boolean,
+  excludeSelfEchoStreamMemories = false,
 ): number {
   let maxSim = 0;
 
@@ -1899,8 +1989,11 @@ function computeCueResonancePrior(
     }
   }
 
-  // Compare against newest non-foreground stream memories (up to 8 newest)
-  const nonFgMemories = streamMemories.filter(m => m.sourceKind !== 'foreground_mind');
+  // Compare against newest non-foreground stream memories (excluding self-echo assistant turns and agent status outputs on desires)
+  const nonFgMemories = streamMemories.filter(
+    m => m.sourceKind !== 'foreground_mind'
+      && (!excludeSelfEchoStreamMemories || (m.sourceKind !== 'assistant_turn' && m.sourceKind !== 'agent_output')),
+  );
   for (const mem of nonFgMemories.slice(-8)) {
     const sim = cosineSimilarityFloat32(targetEmbedding, mem.semanticEmbedding);
     if (sim > maxSim) maxSim = sim;
@@ -1919,6 +2012,7 @@ function assembleGoalDesireObjectiveTokens(params: {
   sceneEntities: SceneEntityToken[];
   streamMemories: StreamMemoryToken[];
   bodyConnected: boolean;
+  openUserRequest: boolean;
   nowMs: number;
   triggerEmbeddingWarm: boolean;
 }): GoalDesireObjectiveToken[] {
@@ -1957,6 +2051,7 @@ function assembleGoalDesireObjectiveTokens(params: {
       params.streamMemories,
       params.username,
       params.triggerEmbeddingWarm,
+      spec.kind === 'desire',
     );
 
     const scalars = new Float32Array(GOAL_OBJECTIVE_SCALAR_DIM);
@@ -2034,7 +2129,7 @@ function assembleGoalDesireObjectiveTokens(params: {
       stalled,
       steerable: true,
       ageSeconds: ageSec,
-      interruptedByUser: false,
+      interruptedByUser: params.openUserRequest,
       actionableNow: true,
       semanticText,
       baseOrderBonus: 100,
@@ -2202,15 +2297,15 @@ function assembleGoalDesireObjectiveTokens(params: {
           status: entry.status || 'active',
           strength: tier.priority,
           isDormant,
-          isNascent: stLower === 'proposed',
-          isActiveReady: stLower === 'active',
-          isEmbodied: EMBODIED_TEXT_HINT_RE.test(semanticText),
+          isNascent: false,
+          isActiveReady: false,
+          isEmbodied: false,
           progressNorm: 0,
           stalled: false,
           steerable: false,
           ageSeconds: ageSec,
           interruptedByUser: false,
-          actionableNow: !isDormant,
+          actionableNow: false,
           semanticText,
           baseOrderBonus: 20,
         });
@@ -2281,8 +2376,15 @@ export async function assembleStateTokenSet(
     || foregroundMind.activeFacet
     || 'default';
 
-  // 3. Read-only conversation & inner dialogue buffers (statSignature + 2_000 ms TTL cached)
-  const { convMessages, innerMessages } = loadBuffersCached(username, nowMs);
+  // 3. Read-only conversation & inner dialogue buffers (statSignature + 2_000 ms TTL cached, or explicit replay messages)
+  const { convMessages, innerMessages } = (
+    params.conversationMessages !== undefined || params.innerMessages !== undefined
+  )
+    ? {
+        convMessages: params.conversationMessages ?? [],
+        innerMessages: params.innerMessages ?? [],
+      }
+    : loadBuffersCached(username, nowMs);
 
   let latestUserTs: number | null = null;
   let latestAssistantTs: number | null = null;
@@ -2319,6 +2421,10 @@ export async function assembleStateTokenSet(
     ? Math.max(0, (nowMs - latestUserTs) / 1000)
     : null;
 
+  const currentScope: EmbodiedExecutionScope = {
+    sessionId: sessionId ? sessionId.trim() || null : null,
+    robotId: resolveObservationRobotId(observation),
+  };
   let currentTask: ExecutionObjective | null = null;
   let parkedGoals: ExecutionObjective[] = [];
   if (username !== 'anonymous') {
@@ -2327,14 +2433,16 @@ export async function assembleStateTokenSet(
         try {
           const projected = params.store.projectedTasks(username);
           currentTask = projected.currentTask ?? resolveInFlightEnvironmentObjectiveFallback(params.store, username, nowMs);
-          parkedGoals = projected.parkedGoals;
+          parkedGoals = projected.parkedGoals.filter(goal =>
+            matchesEmbodiedScope(resolveExecutionEmbodiedScope(params.store, goal.executionId), currentScope),
+          );
         } catch {
           currentTask = null;
           parkedGoals = [];
         }
       }
     } else {
-      const projected = loadProjectedTasksCached(username, nowMs);
+      const projected = loadProjectedTasksCached(username, nowMs, currentScope);
       currentTask = projected.currentTask;
       parkedGoals = projected.parkedGoals;
     }
@@ -2378,12 +2486,45 @@ export async function assembleStateTokenSet(
     lastEscalationAtMs: params.lastEscalationAtMs,
   });
 
-  // 8. Assemble Token Group 5: StreamMemoryTokens (computed before Group 4 so `cue_resonance_prior` sees newest stream memories!)
+  // 8. Scope ForegroundMindState to current `(sessionId, robotId)` and require a live ExecutionStore parked goal
+  const hasAuthoritativeExecutionStore = username !== 'anonymous' && params.store !== null;
+  const fgParkedBackedByStore = !hasAuthoritativeExecutionStore
+    || parkedGoals.some(
+      goal =>
+        goal.executionId === foregroundMind.parkedObjectiveSummary?.executionId
+        || goal.objectiveId === foregroundMind.parkedObjectiveSummary?.objectiveId,
+    );
+  const fgParkedInScope = foregroundMind.parkedObjectiveSummary
+    && fgParkedBackedByStore
+    && matchesEmbodiedScope(
+      {
+        sessionId: foregroundMind.parkedObjectiveSummary.sessionId ?? null,
+        robotId: foregroundMind.parkedObjectiveSummary.robotId ?? null,
+      },
+      currentScope,
+    )
+    ? foregroundMind.parkedObjectiveSummary
+    : null;
+  const fgOutcomesInScope = (foregroundMind.recentShortTermOutcomes ?? []).filter(item =>
+    matchesEmbodiedScope({ sessionId: item.sessionId, robotId: item.robotId }, currentScope),
+  );
+  const scopedForegroundMind: ForegroundMindState = (
+    fgParkedInScope === foregroundMind.parkedObjectiveSummary
+    && fgOutcomesInScope.length === (foregroundMind.recentShortTermOutcomes?.length ?? 0)
+  )
+    ? foregroundMind
+    : {
+        ...foregroundMind,
+        parkedObjectiveSummary: fgParkedInScope,
+        recentShortTermOutcomes: fgOutcomesInScope,
+      };
+
+  // Assemble Token Group 5: StreamMemoryTokens (computed before Group 4 so `cue_resonance_prior` sees newest stream memories!)
   const personaName = persona?.identity?.name?.trim() || 'MetaHuman';
   const streamMemories = assembleStreamMemoryTokens({
     username,
     personaName,
-    foregroundMind,
+    foregroundMind: scopedForegroundMind,
     conversationMessages: convMessages,
     innerMessages,
     openUserRequest,
@@ -2398,16 +2539,17 @@ export async function assembleStateTokenSet(
     desires,
     currentTask,
     parkedGoals,
-    foregroundMind,
+    foregroundMind: scopedForegroundMind,
     sceneEntities,
     streamMemories,
     bodyConnected: bodyConn.connected,
+    openUserRequest,
     nowMs,
     triggerEmbeddingWarm,
   });
 
   // 10. Assemble Token Group 3: PersonaAffectToken
-  const hasParkedObjective = parkedGoals.length > 0 || foregroundMind.parkedObjectiveSummary !== null;
+  const hasParkedObjective = parkedGoals.length > 0 || fgParkedInScope !== null;
   const ownerPresent = sceneEntities.some(e => e.relationship === 'owner');
   const personaAffect = assemblePersonaAffectToken({
     username,

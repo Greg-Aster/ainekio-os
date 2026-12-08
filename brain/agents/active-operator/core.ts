@@ -7,7 +7,7 @@ import {
   readActiveQueueItems, loadRobotOperatorConfig, onAuthenticatedSessionChange, robotOperatorChildGraph,
   loadGraphForMode, SLEEP_RUNTIME_FILE, systemPaths, writeRobotOperatorRuntimeState,
   loadActiveOperatorConfig, updateActiveOperatorConfig, readRobotOperatorBodyConnection,
-  getDefaultSalienceGruModel, getDefaultSubconsciousCoreModel, summarizeEnvironmentBridgeState,
+  getDefaultSubconsciousCoreModel, summarizeEnvironmentBridgeState,
   evaluateLiveSalienceGovernor, resetLiveSalienceGovernorState,
   type LiveSalienceRuntimeSnapshot, type RobotOperatorChildRuntimeState, type RobotOperatorStimulusAgent,
 } from '@metahuman/core'
@@ -18,7 +18,6 @@ const SERVICE_ID = 'robot-operator'
 const CONTROLLER = 'robot-autonomy-controller'
 const CHILDREN: RobotOperatorStimulusAgent[] = [CONTROLLER]
 export const SUBCONSCIOUS_TICK_MS = 200
-const LEGACY_SALIENCE_TICK_MS = 1_000
 const BRIDGE_PERCEPTION_DEBOUNCE_MS = 80
 
 function extractPerceptionChangeSignature(sessionId?: string | null): string {
@@ -60,17 +59,16 @@ export async function run(): Promise<void> {
   let pending = false
   let lastTaskId: string | undefined
   let lastAdmittedAt: string | undefined
-  let semiAssessmentSince = Date.now()
   let previousMode: ReturnType<typeof getOperatorMode> | undefined
   let lastModeUpdatedAt: string | undefined
-  let assessmentWasActive = false
-  let assessmentTimer: ReturnType<typeof setTimeout> | undefined
   let salienceTickTimer: ReturnType<typeof setTimeout> | undefined
+  let salienceGridOriginMs: number | undefined
   let bridgeDebounceTimer: ReturnType<typeof setTimeout> | undefined
   let lastBridgeWakeMs = 0
   let lastPublishedKey: string | undefined
   let lastSaliencePublishMs = 0
   let lastSalienceActionKey: string | undefined
+  let lastSalienceSnapshot: LiveSalienceRuntimeSnapshot | undefined
   let lastBodyConnected: boolean | undefined
   let lastPerceptionSignature: string | undefined
 
@@ -85,13 +83,17 @@ export async function run(): Promise<void> {
       console.error(`[${SERVICE_ID}] Failed to refresh activation baseline on startup:`, error)
     }
   }
-  const clearAssessmentTimer = () => {
-    if (assessmentTimer) clearTimeout(assessmentTimer)
-    assessmentTimer = undefined
-  }
   const clearSalienceTickTimer = () => {
     if (salienceTickTimer) clearTimeout(salienceTickTimer)
     salienceTickTimer = undefined
+  }
+  const scheduleNextSalienceTick = () => {
+    const now = Date.now()
+    salienceGridOriginMs ??= now
+    const elapsed = Math.max(0, now - salienceGridOriginMs)
+    const remainder = elapsed % SUBCONSCIOUS_TICK_MS
+    const delayMs = remainder === 0 ? SUBCONSCIOUS_TICK_MS : SUBCONSCIOUS_TICK_MS - remainder
+    salienceTickTimer = setTimeout(() => { salienceTickTimer = undefined; void assess() }, delayMs)
   }
   const clearBridgeDebounceTimer = () => {
     if (bridgeDebounceTimer) clearTimeout(bridgeDebounceTimer)
@@ -120,7 +122,7 @@ export async function run(): Promise<void> {
     const key = JSON.stringify(payload)
     if (key === lastPublishedKey) return
     if (salience && lifecycle === 'armed') {
-      const actionKey = `${mode}:${lifecycle}:${salience.action}:${salience.selectedOperationId ?? ''}:${reflexTransitionSig ?? ''}`
+      const actionKey = `${mode}:${lifecycle}:${reason}:${salience.action}:${salience.selectedOperationId ?? ''}:${reflexTransitionSig ?? ''}`
       const now = Date.now()
       if (actionKey === lastSalienceActionKey && now - lastSaliencePublishMs < 2_000) {
         return
@@ -133,23 +135,10 @@ export async function run(): Promise<void> {
     lastPublishedKey = key
     writeRobotOperatorRuntimeState(payload)
   }
-  const waitForSemiAssessment = () => {
-    const mode = getOperatorMode()
-    if (mode !== 'semi') return false
-    const minutes = loadActiveOperatorConfig().semiAssessmentMinutes
-    const due = semiAssessmentSince + minutes * 60_000
-    const remaining = due - Date.now()
-    if (remaining <= 0) return false
-    clearAssessmentTimer()
-    assessmentTimer = setTimeout(() => { assessmentTimer = undefined; void assess() }, Math.min(remaining, 2_147_483_647))
-    publish('armed', `Periodic Semi assessment every ${minutes} minutes; next assessment at ${new Date(due).toISOString()}`)
-    return true
-  }
   async function assess(): Promise<void> {
     if (stopped) return
     if (checking) { pending = true; return }
     checking = true
-    clearAssessmentTimer()
     clearSalienceTickTimer()
     try {
       const config = loadRobotOperatorConfig()
@@ -159,21 +148,23 @@ export async function run(): Promise<void> {
       if (mode !== previousMode || (modeUpdatedAt && modeUpdatedAt !== lastModeUpdatedAt)) {
         previousMode = mode
         lastModeUpdatedAt = modeUpdatedAt
-        semiAssessmentSince = Date.now()
+        salienceGridOriginMs = Date.now()
       }
       if (!config.enabled || mode === 'reactive' || isSleepRuntimeActive() || !isRobotOperatorChildEnabled(CONTROLLER)) {
-        semiAssessmentSince = Date.now()
         previousMode = mode
         lastModeUpdatedAt = modeUpdatedAt
+        salienceGridOriginMs = undefined
         clearBridgeDebounceTimer()
+        lastSalienceSnapshot = undefined
         resetLiveSalienceGovernorState()
         publish('dormant', mode === 'reactive' ? 'Reactive mode' : 'Active Operator is inactive')
         return
       }
       const user = getCurrentlyActiveUser()
       if (!user || user.role !== 'owner') {
-        semiAssessmentSince = Date.now()
+        salienceGridOriginMs = undefined
         clearBridgeDebounceTimer()
+        lastSalienceSnapshot = undefined
         resetLiveSalienceGovernorState()
         publish('dormant', 'No active installation owner')
         return
@@ -181,9 +172,10 @@ export async function run(): Promise<void> {
       const connection = readRobotOperatorBodyConnection(config.sessionId)
       lastBodyConnected = connection.connected
       const hasSubconsciousModel = getDefaultSubconsciousCoreModel() !== null
-      if (hasSubconsciousModel) {
-        lastPerceptionSignature = extractPerceptionChangeSignature(connection.sessionId)
+      if (!hasSubconsciousModel) {
+        throw new Error('SubconsciousCore model bundle (subconscious_core_v1) is unavailable')
       }
+      lastPerceptionSignature = extractPerceptionChangeSignature(connection.sessionId)
       const queue = readActiveQueueItems()
       const evaluating = queue.some(task => task.username === user.username && task.handler === `workflow.${CONTROLLER}`
         && ['queued', 'leased', 'waiting'].includes(task.state))
@@ -191,108 +183,101 @@ export async function run(): Promise<void> {
           execution => execution.stimulusAgent === CONTROLLER
             && (execution.waitingReason !== 'user_or_autonomy' || execution.resumePending)
         )
-      if (evaluating) { assessmentWasActive = true; publish('armed', 'Assessing operation activation'); return }
-      if (assessmentWasActive) { assessmentWasActive = false; semiAssessmentSince = Date.now() }
+      if (evaluating) { publish('armed', 'Assessing operation activation', lastSalienceSnapshot); return }
 
-      // Unified 5 Hz (`200 ms`) SubconsciousCore loop (or 1 Hz `salience_gru_v2` fallback) for
-      // BOTH Semi-Auto and Full Auto:
+      // Unified 5 Hz (`200 ms`) SubconsciousCore (`subconscious_core_v1`) loop for BOTH Semi-Auto and Full Auto:
       // - Semi-Auto integrates drives into [0..100%] bars scaled by `semiAssessmentMinutes`,
       //   triggering `workflow.robot-autonomy-controller` only when an operation hits 100% and resetting it to 0%.
       // - Full Auto executes parallel System-1 reflexes/modulations non-blockingly and gates System-2
       //   admission between `continue`, `stay_available`, and `propose_switch`.
-      const hasSalienceModel = hasSubconsciousModel || getDefaultSalienceGruModel() !== null
-      const tickIntervalMs = hasSubconsciousModel ? SUBCONSCIOUS_TICK_MS : LEGACY_SALIENCE_TICK_MS
       const shadowMode = activeOperatorConfig.salienceShadowMode === true
       let salienceProposal: Record<string, unknown> | undefined
       let semiTrigger: Record<string, unknown> | undefined
       let liveSalienceSnapshot: LiveSalienceRuntimeSnapshot | undefined
 
-      if (hasSalienceModel && (mode === 'semi' || mode === 'full')) {
-        const live = await evaluateLiveSalienceGovernor({
-          username: user.username,
-          mode,
-          semiAssessmentMinutes: activeOperatorConfig.semiAssessmentMinutes,
-          modeUpdatedAt,
-          sessionId: connection.sessionId ?? undefined,
-          bodyConnected: connection.connected,
-          queueItems: queue,
-        })
+      const live = await evaluateLiveSalienceGovernor({
+        username: user.username,
+        mode,
+        semiAssessmentMinutes: activeOperatorConfig.semiAssessmentMinutes,
+        modeUpdatedAt,
+        sessionId: connection.sessionId ?? undefined,
+        bodyConnected: connection.connected,
+        queueItems: queue,
+        enqueueWork: submitCoordinatorWork,
+      })
 
-        const rr = live.salience.parallelReflexResult
-        const reflexTransitionSig = rr && (rr.faceDispatched || rr.speechDelivered || rr.modulationApplied !== 'maintain')
-          ? `${rr.mappedExpression ?? ''}:${rr.speechExecutionId ?? ''}:${rr.modulationApplied}`
-          : ''
+      const rr = live.salience.parallelReflexResult
+      const reflexTransitionSig = rr && (rr.faceDispatched || rr.speechQueued || rr.speechDelivered || rr.modulationApplied !== 'maintain')
+        ? `${rr.mappedExpression ?? ''}:${rr.speechExecutionId ?? ''}:${rr.modulationApplied}`
+        : ''
 
-        if (mode === 'semi' && live.semiAccumulation) {
-          const triggered = live.semiAccumulation.triggeredOperationIds
-          liveSalienceSnapshot = {
-            policyId: live.salience.policyId,
-            action: triggered.length > 0 ? 'propose_switch' : live.salience.action,
-            continueScore: live.salience.continueScore,
-            stayAvailableScore: live.salience.stayAvailableScore,
-            selectedOperationId: triggered[0] ?? null,
-            reason: triggered.length > 0
-              ? `Semi salience reached 100% for ${triggered[0]}`
-              : `Semi accumulating salience (${activeOperatorConfig.semiAssessmentMinutes}m pace) — ${live.salience.reason}`,
-            levels: triggered.length > 0 ? live.semiAccumulation.levelsAfterReset : live.semiAccumulation.levelsBeforeReset,
-            gatedOperations: live.gate.gatedOperations,
-            ...(modeUpdatedAt ? { modeUpdatedAt } : {}),
-          }
-          if (triggered.length === 0) {
-            publish(
-              'armed',
-              `Salience Governor (${live.salience.policyId}, Semi ${activeOperatorConfig.semiAssessmentMinutes}m): accumulating`,
-              liveSalienceSnapshot,
-              reflexTransitionSig,
-            )
-            salienceTickTimer = setTimeout(() => { salienceTickTimer = undefined; void assess() }, tickIntervalMs)
-            return
-          }
-          salienceProposal = {
-            ...live.salience,
-            action: 'propose_switch',
-            selectedOperationId: triggered[0],
-            shadowMode,
-          }
-          semiTrigger = { ...live.semiAccumulation }
-        } else {
-          const roundedLevels: Record<string, number> = {}
-          for (const [k, v] of Object.entries(live.salience.operationScores)) {
-            roundedLevels[k] = Math.max(0, Math.min(100, Math.round(v)))
-          }
-          liveSalienceSnapshot = {
-            policyId: live.salience.policyId,
-            action: live.salience.action,
-            continueScore: live.salience.continueScore,
-            stayAvailableScore: live.salience.stayAvailableScore,
-            selectedOperationId: live.salience.selectedOperationId,
-            reason: live.salience.reason,
-            levels: roundedLevels,
-            gatedOperations: live.gate.gatedOperations,
-            ...(modeUpdatedAt ? { modeUpdatedAt } : {}),
-          }
-          salienceProposal = { ...live.salience, shadowMode }
-          if (!shadowMode && live.salience.action !== 'propose_switch') {
-            publish(
-              'armed',
-              `Salience Governor (${live.salience.policyId}): ${live.salience.action} — ${live.salience.reason}`,
-              liveSalienceSnapshot,
-              reflexTransitionSig,
-            )
-            salienceTickTimer = setTimeout(() => { salienceTickTimer = undefined; void assess() }, tickIntervalMs)
-            return
-          }
+      if (mode === 'semi' && live.semiAccumulation) {
+        const triggered = live.semiAccumulation.triggeredOperationIds
+        liveSalienceSnapshot = {
+          policyId: live.salience.policyId,
+          action: triggered.length > 0 ? 'propose_switch' : live.salience.action,
+          continueScore: live.salience.continueScore,
+          stayAvailableScore: live.salience.stayAvailableScore,
+          selectedOperationId: triggered[0] ?? null,
+          reason: triggered.length > 0
+            ? `Semi salience reached 100% for ${triggered[0]}`
+            : `Semi accumulating salience (${activeOperatorConfig.semiAssessmentMinutes}m pace) — ${live.salience.reason}`,
+          levels: triggered.length > 0 ? live.semiAccumulation.levelsAfterReset : live.semiAccumulation.levelsBeforeReset,
+          gatedOperations: live.gate.gatedOperations,
+          ...(modeUpdatedAt ? { modeUpdatedAt } : {}),
         }
-      } else if (waitForSemiAssessment()) {
-        return
+        if (triggered.length === 0) {
+          publish(
+            'armed',
+            `Salience Governor (${live.salience.policyId}, Semi ${activeOperatorConfig.semiAssessmentMinutes}m): accumulating`,
+            liveSalienceSnapshot,
+            reflexTransitionSig,
+          )
+          scheduleNextSalienceTick()
+          return
+        }
+        salienceProposal = {
+          ...live.salience,
+          action: 'propose_switch',
+          selectedOperationId: triggered[0],
+          shadowMode,
+        }
+        semiTrigger = { ...live.semiAccumulation }
+      } else {
+        const roundedLevels: Record<string, number> = {}
+        for (const [k, v] of Object.entries(live.salience.operationScores)) {
+          roundedLevels[k] = Math.max(0, Math.min(100, Math.round(v)))
+        }
+        liveSalienceSnapshot = {
+          policyId: live.salience.policyId,
+          action: live.salience.action,
+          continueScore: live.salience.continueScore,
+          stayAvailableScore: live.salience.stayAvailableScore,
+          selectedOperationId: live.salience.selectedOperationId,
+          reason: live.salience.reason,
+          levels: roundedLevels,
+          gatedOperations: live.gate.gatedOperations,
+          ...(modeUpdatedAt ? { modeUpdatedAt } : {}),
+        }
+        salienceProposal = { ...live.salience, shadowMode }
+        if (!shadowMode && live.salience.action !== 'propose_switch') {
+          publish(
+            'armed',
+            `Salience Governor (${live.salience.policyId}): ${live.salience.action} — ${live.salience.reason}`,
+            liveSalienceSnapshot,
+            reflexTransitionSig,
+          )
+          scheduleNextSalienceTick()
+          return
+        }
       }
 
+      salienceGridOriginMs = undefined
+      lastSalienceSnapshot = liveSalienceSnapshot
       await loadGraphForMode(config.robotAutonomyControllerGraph, user.username)
       // Re-read mode after asynchronous graph loading; Mode Controller owns admission.
       if (stopped || getOperatorMode() === 'reactive') return
       const currentConnection = readRobotOperatorBodyConnection(connection.sessionId ?? undefined)
-      if (!hasSalienceModel && waitForSemiAssessment()) return
-      semiAssessmentSince = Date.now()
       const cycleId = randomUUID()
       publish('admitting', 'Activation assessment', liveSalienceSnapshot)
       const task = await submitCoordinatorWork({ type: 'generic', handler: `workflow.${CONTROLLER}`,
@@ -314,7 +299,6 @@ export async function run(): Promise<void> {
         } })
       lastTaskId = task.id
       lastAdmittedAt = new Date().toISOString()
-      assessmentWasActive = true
       publish('armed', 'Assessing operation activation', liveSalienceSnapshot)
     } catch (error) {
       console.error(`[${SERVICE_ID}] Activation assessment admission failed:`, error)
@@ -440,7 +424,6 @@ export async function run(): Promise<void> {
   const ended = new Promise<void>(resolve => { finish = resolve })
   const shutdown = () => {
     stopped = true
-    clearAssessmentTimer()
     clearSalienceTickTimer()
     clearBridgeDebounceTimer()
     publish('stopped', 'Shutdown')

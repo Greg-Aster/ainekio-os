@@ -60,6 +60,10 @@ const HANDLER_TO_OPERATION_ID: Record<string, string> = {
   'agent.daydreamer': 'daydreamer',
   'agent.dreamer': 'dreamer',
   'agent.desire-generator': 'desire-agent',
+  'agent.desire-planner': 'desire-agent',
+  'agency.desire-execute': 'desire-agent',
+  'agency.desire-outcome-review': 'desire-agent',
+  'agency.desire-checkin': 'desire-agent',
   'agent.mood': 'mood',
   'workflow.sleep': 'sleep-workflow',
 }
@@ -190,11 +194,26 @@ export function collectInFlightAutonomyOperations(
   const inMemoryTasks = options?.queueItems ? null : getQueueManager().getAllTasks()
   const tasks = options?.queueItems ?? (inMemoryTasks && inMemoryTasks.length > 0 ? inMemoryTasks : readActiveQueueItems())
   const inFlightOps = new Set<string>()
+  const activeTaskExecutionIds = new Set<string>()
   let localLlmInFlightCount = 0
   let autonomousInFlightCount = 0
 
   for (const task of tasks) {
     if (!['queued', 'leased', 'waiting'].includes(task.state)) continue
+    if (typeof task.activeGraphExecutionId === 'string' && task.activeGraphExecutionId.trim()) {
+      activeTaskExecutionIds.add(task.activeGraphExecutionId.trim())
+    }
+    if (Array.isArray(task.graphExecutions)) {
+      for (const id of task.graphExecutions) {
+        if (typeof id === 'string' && id.trim()) activeTaskExecutionIds.add(id.trim())
+      }
+    }
+    if (typeof task.durable?.executionId === 'string' && task.durable.executionId.trim()) {
+      activeTaskExecutionIds.add(task.durable.executionId.trim())
+    }
+    if (typeof task.input?.executionId === 'string' && task.input.executionId.trim()) {
+      activeTaskExecutionIds.add(task.input.executionId.trim())
+    }
     // Exclude Active Operator's own assessment wrapper so inside-assessment and
     // pre-assessment snapshots report identical workload and child-operation counts.
     if (task.handler === 'workflow.robot-autonomy-controller') continue
@@ -220,12 +239,23 @@ export function collectInFlightAutonomyOperations(
 
   const activeExecutionIds: string[] = []
   const steerableExecutionIds: string[] = []
+  const nowMs = Date.now()
   const ownStore = options?.store ? null : openExecutionStore(normalizedUser)
   const store = options?.store ?? ownStore
   try {
     if (store) {
       for (const record of store.active(normalizedUser)) {
         if (!['running', 'waiting'].includes(record.status)) continue
+        if (record.status === 'waiting' && record.waitingReason === 'attempt_failed') {
+          const hasActiveLease = Boolean(
+            record.owner
+            && typeof record.leaseUntil === 'number'
+            && record.leaseUntil > nowMs,
+          )
+          if (!hasActiveLease && !activeTaskExecutionIds.has(record.executionId)) {
+            continue
+          }
+        }
         const mapped = mapGraphIdToOperationId(record.definition?.graphId, store, record.executionId)
         if (mapped && NON_STEERABLE_AUTONOMY_OPERATIONS.has(mapped)) {
           inFlightOps.add(mapped)
@@ -269,14 +299,62 @@ export function isAutonomyAgentInFlight(
   return snapshot.inFlightOperationIds.includes(operationId)
 }
 
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isAutonomousConversationBufferEntry(entry: { role?: string; meta?: unknown } | undefined): boolean {
+  if (!entry || entry.role !== 'assistant') return false
+  if (!isRecordObject(entry.meta)) return false
+  const meta = entry.meta
+  if (meta.origin === 'autonomy' || meta.autonomy === true) return true
+  if (meta.source === 'autonomy' || meta.source === 'parallel-reflex') return true
+  if (meta.dialogueSource === 'robot-autonomy-controller' || meta.dialogueSource === 'robot-wake-up') return true
+  if (isRecordObject(meta.taskLifecycle) && meta.taskLifecycle.source === 'autonomy') return true
+  return false
+}
+
+function isSelfGeneratedRobotBufferEntry(entry: { meta?: unknown } | undefined): boolean {
+  const meta = isRecordObject(entry?.meta) ? entry.meta : undefined
+  const bridgeRecord = isRecordObject(meta?.bridgeRecord) ? meta.bridgeRecord : undefined
+  const action = isRecordObject(bridgeRecord?.action) ? bridgeRecord.action : undefined
+  if (isInnerMonologueSpeechAction(action)) return true
+  if (action?.type === 'speak' || action?.type === 'faceExpression') return true
+  if (bridgeRecord?.origin === 'autonomy') return true
+  if (bridgeRecord?.source === 'autonomy' || bridgeRecord?.source === 'system') return true
+  if (bridgeRecord?.commandSource === 'autonomy' || bridgeRecord?.commandSource === 'system') return true
+  if (isRecordObject(action?.metadata)) {
+    const actionSource = action.metadata.source ?? action.metadata.commandSource
+    if (actionSource === 'autonomy' || actionSource === 'system') return true
+  }
+  const candidateTaskIds = [
+    typeof action?.workItemId === 'string' ? action.workItemId : '',
+    typeof bridgeRecord?.actionId === 'string' ? bridgeRecord.actionId : '',
+    typeof meta?.actionId === 'string' ? meta.actionId : '',
+  ].filter(Boolean)
+  if (candidateTaskIds.length > 0) {
+    try {
+      const queue = getQueueManager()
+      for (const taskId of candidateTaskIds) {
+        const task = queue.getTask(taskId)
+        if (task && (task.source === 'autonomy' || task.source === 'system')) return true
+      }
+    } catch {
+      // Ignore queue lookup failures in isolated unit fixtures
+    }
+  }
+  return false
+}
+
 /**
- * Computes the most recent external or embodied evidence timestamp (ms):
- * - Outward `conversation` buffer turns (`user` or `assistant` replies),
- * - Physical `robot` action buffer entries,
- * - Physical `bodyEvent` timestamp or `secondsSinceHumanActivity` from Bridge observation.
+ * Computes the most recent external or user-initiated embodied evidence timestamp (ms):
+ * - Human `conversation` buffer turns and non-autonomous companion replies,
+ * - User-initiated `robot` action buffer entries (excluding self-generated autonomous/system commands, TTS, and expressions),
+ * - Physical `bodyEvent` timestamp from Bridge observation.
  *
- * Excludes `inner` buffer entries so internal reflections/thoughts never advance
- * their own external-evidence watermark.
+ * Excludes `inner` buffer entries and autonomous self-generated outputs so internal
+ * reflections, parallel reflexes, and autonomous motor receipts never advance their
+ * own external-evidence watermark or reset quiet-idle pacing.
  */
 export function measureLatestExternalEvidenceMs(
   username: string | undefined,
@@ -291,15 +369,10 @@ export function measureLatestExternalEvidenceMs(
         const messages = loadBufferForUser(normalizedUser, mode).messages
         for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
           const entry = messages[idx]
-          if (mode === 'robot') {
-            const bridgeRecord = (entry?.meta as Record<string, unknown> | undefined)?.bridgeRecord
-            const action = bridgeRecord && typeof bridgeRecord === 'object' && !Array.isArray(bridgeRecord)
-              ? (bridgeRecord as Record<string, unknown>).action
-              : undefined
-            if (isInnerMonologueSpeechAction(action)) continue
-          }
+          if (mode === 'conversation' && isAutonomousConversationBufferEntry(entry)) continue
+          if (mode === 'robot' && isSelfGeneratedRobotBufferEntry(entry)) continue
           const ts = parseTimestampMs(entry?.timestamp)
-          if (ts !== null) {
+          if (ts !== null && ts <= nowMs + 5_000) {
             candidates.push(ts)
             break
           }
@@ -313,7 +386,7 @@ export function measureLatestExternalEvidenceMs(
   const bodyEventTs = parseTimestampMs(
     (observation?.state?.bodyEvent as Record<string, unknown> | undefined)?.timestamp,
   )
-  if (bodyEventTs !== null) candidates.push(bodyEventTs)
+  if (bodyEventTs !== null && bodyEventTs <= nowMs + 5_000) candidates.push(bodyEventTs)
 
   return candidates.length > 0 ? Math.max(...candidates) : null
 }
@@ -324,6 +397,7 @@ function collectRecentCompletedInnerRuns(
   activity: RobotAutonomyActivityRecord[],
   sinceMs: number,
   candidateTaskIds?: ReadonlySet<string>,
+  nowMs = Date.now(),
 ): Map<string, { count: number; latestAtMs: number }> {
   const stats = new Map<string, { count: number; latestAtMs: number }>()
   const recordRun = (opId: string, atMs: number) => {
@@ -338,21 +412,21 @@ function collectRecentCompletedInnerRuns(
   }
 
   for (const item of activity) {
-    if (item.state === 'failed' || item.state === 'cancelled') continue
+    if (item.state !== 'completed' && item.state !== 'failed') continue
     const atMs = parseTimestampMs(item.completedAt ?? item.createdAt)
-    if (atMs !== null) recordRun(item.capabilityId, atMs)
+    if (atMs !== null && atMs <= nowMs + 5_000) recordRun(item.capabilityId, atMs)
   }
 
-  // Also inspect durable graph completions (e.g. Reflector-chained Train of Thought)
+  // Also inspect durable graph completions/failures (e.g. Reflector-chained Train of Thought)
   // that were not directly listed as top-level Coordinator tasks.
   if (store && username) {
     try {
       const rows = store.stmt(
         `SELECT execution_id, definition, status, updated_at
          FROM executions
-         WHERE username = ? AND status = 'completed' AND updated_at > ?
+         WHERE username = ? AND status IN ('completed', 'failed') AND updated_at > ? AND updated_at <= ?
          ORDER BY updated_at DESC LIMIT 24`,
-      ).all(username, sinceMs) as Array<{
+      ).all(username, sinceMs, nowMs + 5_000) as Array<{
         execution_id: string
         definition: string
         status: string
@@ -462,6 +536,7 @@ export interface AutonomyGovernorEvaluation {
   localLlmInFlightCount: number
   autonomousInFlightCount: number
   latestExternalEvidenceAt: string | null
+  latestDesireAttemptAt?: string | null
   salience?: SalienceGovernorRecommendation
 }
 
@@ -492,6 +567,7 @@ export function evaluateAutonomyGovernorGate(params: {
       localLlmInFlightCount: 0,
       autonomousInFlightCount: 0,
       latestExternalEvidenceAt: null,
+      latestDesireAttemptAt: null,
     }
   }
 
@@ -512,6 +588,7 @@ export function evaluateAutonomyGovernorGate(params: {
       params.activity ?? [],
       baselineFloorMs,
       candidateSet,
+      nowMs,
     )
     let latestInnerAtMs = 0
     for (const stat of innerRuns.values()) {
@@ -519,10 +596,41 @@ export function evaluateAutonomyGovernorGate(params: {
     }
     let latestDesireRunAtMs: number | null = null
     for (const item of params.activity ?? []) {
-      if (item.capabilityId !== 'desire-agent' || item.state === 'failed' || item.state === 'cancelled') continue
+      if (item.capabilityId !== 'desire-agent') continue
+      if (item.state !== 'completed' && item.state !== 'failed') continue
       const atMs = parseTimestampMs(item.completedAt ?? item.createdAt)
-      if (atMs !== null && (latestDesireRunAtMs === null || atMs > latestDesireRunAtMs)) {
+      if (atMs !== null && atMs <= nowMs + 5_000 && (latestDesireRunAtMs === null || atMs > latestDesireRunAtMs)) {
         latestDesireRunAtMs = atMs
+      }
+    }
+    if (store && normalizedUser) {
+      try {
+        const desireRows = store.stmt(
+          `SELECT execution_id, definition, status, updated_at
+           FROM executions
+           WHERE username = ? AND status IN ('completed', 'failed') AND updated_at > ? AND updated_at <= ?
+           ORDER BY updated_at DESC LIMIT 24`,
+        ).all(normalizedUser, nowMs - quietReentryMs, nowMs + 5_000) as Array<{
+          execution_id: string
+          definition: string
+          status: string
+          updated_at: number
+        }>
+        for (const row of desireRows) {
+          let graphId: string | undefined
+          try {
+            graphId = (JSON.parse(row.definition) as { graphId?: string })?.graphId
+          } catch {
+            graphId = undefined
+          }
+          if (mapGraphIdToOperationId(graphId, store, row.execution_id) === 'desire-agent') {
+            if (latestDesireRunAtMs === null || row.updated_at > latestDesireRunAtMs) {
+              latestDesireRunAtMs = row.updated_at
+            }
+          }
+        }
+      } catch {
+        // Ignore schema/mock differences in minimal unit fixtures
       }
     }
 
@@ -585,6 +693,7 @@ export function evaluateAutonomyGovernorGate(params: {
       localLlmInFlightCount: inFlight.localLlmInFlightCount,
       autonomousInFlightCount: inFlight.autonomousInFlightCount,
       latestExternalEvidenceAt: latestExternalMs !== null ? new Date(latestExternalMs).toISOString() : null,
+      latestDesireAttemptAt: latestDesireRunAtMs !== null ? new Date(latestDesireRunAtMs).toISOString() : null,
     }
   } finally {
     ownStore?.close()

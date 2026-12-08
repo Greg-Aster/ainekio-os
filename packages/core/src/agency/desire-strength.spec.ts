@@ -46,6 +46,14 @@ test('explicit user requests begin low and activate after genuine reinforcement'
     observedAt: '2026-09-04T00:00:00.000Z',
   })
   assert.equal(desire.status, 'nascent')
+  assert.equal(desire.strength, DEFAULT_AGENCY_CONFIG.thresholds.decay.initialStrength)
+  for (const source of Object.keys(DEFAULT_AGENCY_CONFIG.sources) as DesireSource[]) {
+    const created = createDesireFromCandidate(candidate(source), DEFAULT_AGENCY_CONFIG)
+    assert.ok(
+      created.strength > 0 && created.strength <= DEFAULT_AGENCY_CONFIG.thresholds.decay.initialStrength,
+      `Expected ${source} initial strength in (0, ${DEFAULT_AGENCY_CONFIG.thresholds.decay.initialStrength}], got ${created.strength}`,
+    )
+  }
   desire.strength = desire.threshold
   assert.equal(isAboveThreshold(desire), true)
   assert.equal(isDesireActivationEligible(desire), true)

@@ -84,9 +84,9 @@ export interface DesireAwareness {
   updatedAt: string
 }
 
-function recommendedOperationForStatus(status: DesireStatus): DesireRecommendedOperation {
-  if (status === 'nascent') return 'nurture'
-  if (['pending', 'paused', 'evaluating', 'planning', 'reviewing'].includes(status)) return 'plan'
+export function recommendedOperationForStatus(status: DesireStatus): DesireRecommendedOperation {
+  if (status === 'nascent' || status === 'evaluating') return 'nurture'
+  if (status === 'pending' || status === 'planning' || status === 'reviewing') return 'plan'
   if (status === 'approved') return 'execute'
   if (status === 'awaiting_review') return 'review'
   return null

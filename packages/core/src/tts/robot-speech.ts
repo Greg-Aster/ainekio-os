@@ -14,6 +14,7 @@ import {
 } from './robot-audio.js';
 import { ROBOT_SPEECH_CHUNK_POLICY } from './speech-chunks.js';
 import { createKokoroTTSService } from '../tts.js';
+import { normalizeSpeechText } from './text-normalizer.js';
 import type { EnvironmentAction } from '../environment-interface/types.js';
 
 export interface SpeechOutputSettings {
@@ -141,22 +142,7 @@ function getRobotVolumePercent(username: string): number | undefined {
 }
 
 export function normalizeRobotSpeechText(text: string): string {
-  return text
-    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[*_]{1,3}([^*_]+)[*_]{1,3}/g, '$1')
-    .replace(/^#{1,6}\s*/gm, '')
-    .replace(/^\s*[-+*]\s+/gm, '')
-    .replace(/<\/?[^>]+>/g, ' ')
-    .replace(/[*/]{2,}/g, ' ')
-    .replace(/\r\n?/g, '\n')
-    .replace(/[ \t\f\v]+/g, ' ')
-    .replace(/ *\n */g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return normalizeSpeechText(text);
 }
 
 /** Each synthesized chunk is admitted while subsequent audio is still rendering. */

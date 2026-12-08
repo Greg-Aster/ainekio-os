@@ -119,14 +119,17 @@ export function prepareConversationEntries(inputs: Record<string, any>, context:
     entries.push(userEntry);
   }
   if (explicitEntry && typeof explicitEntry === 'object') {
+    const explicitMeta = explicitEntry.meta && typeof explicitEntry.meta === 'object'
+      ? (explicitEntry.meta as Record<string, unknown>)
+      : {};
+    const autonomyOrigin = context.autonomy === true && explicitMeta.origin === undefined && assistantMetadata.origin === undefined;
     entries.push({
       ...explicitEntry,
-      ...(explicitEntry.role === 'assistant' && (taskLifecycle || Object.keys(assistantMetadata).length > 0)
+      ...(explicitEntry.role === 'assistant' && (taskLifecycle || autonomyOrigin || Object.keys(assistantMetadata).length > 0)
         ? {
             meta: {
-              ...(explicitEntry.meta && typeof explicitEntry.meta === 'object'
-                ? explicitEntry.meta
-                : {}),
+              ...explicitMeta,
+              ...(autonomyOrigin ? { origin: 'autonomy' } : {}),
               ...assistantMetadata,
               ...(taskLifecycle ? { taskLifecycle } : {}),
             },
@@ -160,6 +163,7 @@ export function prepareConversationEntries(inputs: Record<string, any>, context:
           ...(context.replyToDesireTitle ? { replyToDesireTitle: context.replyToDesireTitle } : {}),
           ...(context.cognitiveMode ? { cognitiveMode: context.cognitiveMode } : {}),
           ...(context.sessionId ? { sessionId: context.sessionId } : {}),
+          ...(context.autonomy === true && assistantMetadata.origin === undefined ? { origin: 'autonomy' } : {}),
           ...assistantMetadata,
           ...(taskLifecycle ? { taskLifecycle } : {}),
         },

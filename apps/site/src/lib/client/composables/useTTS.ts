@@ -109,43 +109,36 @@ export function createTTSPlaybackRequestTracker() {
 const VOICE_MODELS_CACHE_TTL = 60_000; // 1 minute
 const VOICE_PROVIDER_CACHE_TTL = 30_000; // 30 seconds
 
+const EMOJI_SEQUENCE_RE =
+  /(?:[\u{1F1E6}-\u{1F1FF}]{2}|\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\uFE0F|\u200D\p{Extended_Pictographic})*|[#*0-9]\uFE0F?\u20E3|[\uFE0E\uFE0F\u200D])/gu;
+
 /**
- * Normalize text for speech synthesis
- * Removes markdown formatting, code blocks, thinking blocks, and other non-speakable content
+ * Normalize text for speech synthesis.
+ * Removes markdown formatting, code blocks, thinking blocks, and non-phonemic emojis
+ * while preserving paragraph boundaries, numbers, and multi-word snake_case tokens.
  */
 export function normalizeTextForSpeech(text: string): string {
   if (!text) return '';
-  let output = text;
-
-  // Remove <think>...</think> blocks (model reasoning - should not be spoken)
-  output = output.replace(/<think>[\s\S]*?<\/think>/gi, ' ');
-
-  // Remove code blocks entirely
-  output = output.replace(/```[\s\S]*?```/g, ' ');
-  // Inline code: keep content
-  output = output.replace(/`([^`]+)`/g, '$1');
-  // Image markdown
-  output = output.replace(/!\[[^\]]*\]\([^)]+\)/g, ' ');
-  // Links: keep the readable label
-  output = output.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1');
-  // Remove emphasis markers like **bold**, _italic_
-  output = output.replace(/[*_]{1,3}([^*_]+)[*_]{1,3}/g, '$1');
-  // Strip remaining markdown bullets and headings
-  output = output.replace(/^#{1,6}\s*/gm, '');
-  output = output.replace(/^\s*[-+*]\s+/gm, '');
-  // Remove HTML tags
-  output = output.replace(/<\/?[^>]+>/g, ' ');
-  // Replace multiple punctuation markers such as asterisks or slashes used decoratively
-  output = output.replace(/[*/]{2,}/g, ' ');
-  // Preserve paragraph boundaries for low-latency phrase synthesis.
-  output = output
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+    .replace(/\*{1,3}([^*]+)\*{1,3}/g, '$1')
+    .replace(/(^|[^\p{L}\p{N}])_{1,3}([^_\n]+?)_{1,3}(?=$|[^\p{L}\p{N}])/gu, '$1$2')
+    .replace(/([\p{L}\p{N}])_+([\p{L}\p{N}])/gu, '$1 $2')
+    .replace(/^#{1,6}\s*/gm, '')
+    .replace(/^\s*[-+*]\s+/gm, '')
+    .replace(/<\/?[^>]+>/g, ' ')
+    .replace(/[*/]{2,}/g, ' ')
+    .replace(EMOJI_SEQUENCE_RE, ' ')
     .replace(/\r\n?/g, '\n')
     .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/ +([.,!?;:])/g, '$1')
     .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
-
-  return output;
 }
 
 /**

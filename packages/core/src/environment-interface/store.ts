@@ -38,7 +38,7 @@ import {
   immutableEnvironmentVisualFrame,
   withoutEnvironmentDeliveryTiming,
 } from './timing.js';
-import { currentEnvironmentPerception, normalizeEnvironmentPerception, projectCurrentEnvironmentPerception, retainedEnvironmentPerception } from './perception.js';
+import { applyInspectedTracksToSpatialCuriosity, currentEnvironmentPerception, normalizeEnvironmentPerception, projectCurrentEnvironmentPerception, retainedEnvironmentPerception } from './perception.js';
 import {
   clearEnvironmentBridgeDiagnosticMedia,
   evictEnvironmentBridgeDiagnosticSession,
@@ -1767,6 +1767,42 @@ export function recordEnvironmentVisualReadResult(result: Record<string, unknown
       // Ignore invalid inline perception; telemetry channel remains authoritative.
     }
   }
+  if (
+    result.error === undefined
+    && (task.input.vision?.operation === 'markInspected' || (isRecord(result.vision) && result.vision.operation === 'markInspected'))
+  ) {
+    withBridgeStateLock(() => {
+      const state = readEnvironmentBridgeState();
+      const session = getOwnRecordValue(state.sessions, sessionId);
+      if (!session?.latestObservation) return;
+      const vision = isRecord(result.vision) ? result.vision : undefined;
+      let nextSpatialCuriosity: unknown;
+      if (isRecord(vision?.spatialCuriosity)) {
+        nextSpatialCuriosity = cloneBridgeJson(vision.spatialCuriosity);
+      } else {
+        const rawMarked = Array.isArray(vision?.markedTrackIds)
+          ? vision.markedTrackIds
+          : (Array.isArray(task.input.vision?.trackIds) ? task.input.vision.trackIds : []);
+        const markedIds = rawMarked.filter((id: unknown): id is string => typeof id === 'string' && Boolean(id.trim()));
+        if (markedIds.length > 0 && isRecord(session.latestObservation.state?.spatialCuriosity)) {
+          nextSpatialCuriosity = applyInspectedTracksToSpatialCuriosity(
+            session.latestObservation.state.spatialCuriosity,
+            markedIds,
+          );
+        }
+      }
+      if (isRecord(nextSpatialCuriosity)) {
+        session.latestObservation = {
+          ...session.latestObservation,
+          state: {
+            ...(session.latestObservation.state ?? {}),
+            spatialCuriosity: nextSpatialCuriosity as any,
+          },
+        };
+        writeEnvironmentBridgeState(state);
+      }
+    });
+  }
   if (result.error !== undefined) {
     manager.complete(task.id, false, { code: 'camera_read_failed', message: String(result.error), retryable: false });
   } else if (task.input.vision) {
@@ -1871,6 +1907,7 @@ export interface RecordedEnvironmentActionResult {
   action: EnvironmentCommandWork;
   feedback: EnvironmentFeedback;
   username: string;
+  commandSource?: string;
   /** Permission for an adapter's pre-wire acceptance handshake, not a historical receipt. */
   admitted?: boolean;
 }
@@ -1955,6 +1992,7 @@ export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): Re
     action: commandView(current),
     feedback,
     username: current.username,
+    commandSource: current.source,
     ...(feedback.type === 'accepted' ? { admitted } : {}),
   };
   return recorded;

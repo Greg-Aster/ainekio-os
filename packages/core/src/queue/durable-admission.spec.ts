@@ -12,7 +12,13 @@ const action = (): TaskInput => ({
 })
 
 test('feedback resumes wait for the current graph owner while inference and body work remain independent', () => {
-  const manager = new UnifiedQueueManager()
+  const manager = new UnifiedQueueManager({
+    lanes: {
+      'local-llm': { maxConcurrent: 3, cooldownMs: 0 },
+      'vector-index': { maxConcurrent: 1, cooldownMs: 0 },
+      'remote-llm': { maxConcurrent: 2, cooldownMs: 0 },
+    },
+  })
   const initial = manager.enqueue({ type: 'generic', handler: 'environment.observation',
     resource: 'local-llm', source: 'environment', username: 'fixture', input: {} })
   assert.ok(manager.claim(initial.id))
@@ -36,6 +42,29 @@ test('feedback resumes wait for the current graph owner while inference and body
   assert.ok(manager.claim(result.id), 'The saved answer does not wait for a lease deadline')
   assert.equal(result.notBefore, undefined)
   assert.equal(result.wakeAt, undefined)
+
+  // Default single-slot local-llm serializes environment.conversation alongside graph.resume and local-llm tasks
+  const serialManager = new UnifiedQueueManager()
+  const activeConversation = serialManager.enqueue({
+    type: 'generic',
+    handler: 'environment.conversation',
+    resource: 'environment-conversation',
+    source: 'environment',
+    username: 'fixture',
+    input: {},
+  })
+  const queuedResume = serialManager.enqueue({
+    type: 'generic',
+    handler: 'graph.resume',
+    resource: 'execution:other',
+    source: 'system',
+    username: 'fixture',
+    input: { executionId: 'other' },
+  })
+  assert.ok(serialManager.claim(activeConversation.id))
+  assert.equal(serialManager.claim(queuedResume.id), null, 'environment.conversation occupies single-slot local-llm capacity')
+  serialManager.complete(activeConversation.id, true, {})
+  assert.ok(serialManager.claim(queuedResume.id), 'Completing environment.conversation releases local-llm for graph.resume')
 })
 
 test('interrupted display delivery settles across restart while movement and speech retain ownership', () => {

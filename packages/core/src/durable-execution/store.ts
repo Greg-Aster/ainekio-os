@@ -161,6 +161,8 @@ export class ExecutionStore {
   readonly db: Database.Database
   readonly hasCheckpointSchema: boolean
   private readonly statements = new Map<string, Database.Statement>()
+  private readonly frozenObjects = new WeakMap<object, { out: { val: any; len: number }; rawBlobs: Array<[string, unknown]> }>()
+  private readonly definitionDecodeCache = new Map<string, ExecutionDefinition>()
   private readScope: { envelopes: Map<string, any>; blobs: Map<string, any> } | null = null
 
   constructor(
@@ -440,15 +442,90 @@ export class ExecutionStore {
   enter(username: string, definition: ExecutionDefinition, admissionKey: string, bootstrap: unknown, priority?: Priority): ExecutionRecord {
     return this.db.transaction(() => {
       const key = `${username}:${admissionKey}`
-      const previous = this.db.prepare('SELECT execution_id FROM execution_entries WHERE admission_key = ?').get(key) as any
+      const previous = this.stmt('SELECT execution_id FROM execution_entries WHERE admission_key = ?').get(key) as any
       if (previous) {
         this.assertDefinition(previous.execution_id, definition)
         return this.get(previous.execution_id)
       }
       const record = this.create(username, definition, undefined, priority)
-      this.db.prepare('INSERT INTO execution_entries VALUES (?, ?, ?)')
+      this.stmt('INSERT INTO execution_entries VALUES (?, ?, ?)')
         .run(record.executionId, key, this.encodeDocument(record.executionId, bootstrap))
       return record
+    }).immediate()
+  }
+
+  /** Atomically admit a fresh waiting execution with an initial coordinator_work dispatch. */
+  enterWaitingWork(params: {
+    username: string
+    definition: ExecutionDefinition
+    admissionKey: string
+    bootstrap: unknown
+    priority?: Priority
+    transitionId: string
+    effectId: string
+    payload: unknown
+    waitingReason?: string
+    afterEnter?: () => void
+  }): ExecutionRecord {
+    const { username, definition, admissionKey, bootstrap, priority, transitionId, effectId, payload } = params
+    const waitingReason = params.waitingReason ?? 'agent_result'
+    if (!username.trim() || !definition.graphId || !definition.graphHash || !definition.runtimeVersion
+      || !Number.isInteger(definition.checkpointSchemaVersion)) throw new Error('Incomplete execution identity')
+    const stagedBootstrap = this.stageDocument(bootstrap)
+    const stagedPayload = this.stageDocument(payload)
+    const transitionIdentity = contentHash({
+      transitionId,
+      dispatches: [{ effectId, kind: 'coordinator_work', payload }],
+    })
+    const executionId = randomUUID()
+    const dispatchIdentity = contentHash({ executionId, effectId, kind: 'coordinator_work', payload })
+    const source = payload as { metadata?: { producer?: unknown; requestedBy?: unknown }; input?: { triggeredBy?: unknown } } | null
+    const origins = [source?.metadata?.producer, source?.metadata?.requestedBy, source?.input?.triggeredBy]
+      .map(value => typeof value === 'string' ? value : null)
+    const encodedDef = this.codec.encode(definition)
+
+    return this.db.transaction(() => {
+      const key = `${username}:${admissionKey}`
+      const previous = this.stmt('SELECT execution_id FROM execution_entries WHERE admission_key = ?').get(key) as { execution_id: string } | undefined
+      if (previous) {
+        this.assertDefinition(previous.execution_id, definition)
+        return this.get(previous.execution_id)
+      }
+      const now = Date.now()
+      this.stmt(`INSERT INTO executions
+        (execution_id, username, definition, status, owner_generation, created_at, updated_at, origin_runtime_id, priority)
+        VALUES (?, ?, ?, 'waiting', 1, ?, ?, ?, ?)`)
+        .run(executionId, username, encodedDef, now, now, this.originRuntimeId ?? null, priority ?? null)
+      this.indexExecutionNodes(executionId, username, definition, now)
+      this.commitDocument(executionId, stagedBootstrap)
+      this.stmt('INSERT INTO execution_entries VALUES (?, ?, ?)').run(executionId, key, stagedBootstrap.encoded)
+      this.stmt('INSERT INTO execution_waits VALUES (?, ?)').run(executionId, waitingReason)
+      this.commitDocument(executionId, stagedPayload)
+      this.stmt(`INSERT INTO execution_outbox
+        (effect_id, execution_id, checkpoint_id, kind, payload, identity, action_id, attempt_generation, producer, requested_by, triggered_by)
+        VALUES (?, ?, 'bootstrap', 'coordinator_work', ?, ?, NULL, NULL, ?, ?, ?)`)
+        .run(effectId, executionId, stagedPayload.encoded, dispatchIdentity, ...origins)
+      this.stmt('INSERT INTO execution_transitions VALUES (?, ?, ?)').run(executionId, transitionId, transitionIdentity)
+      this.noteWaitStateChange()
+      params.afterEnter?.()
+      return {
+        executionId,
+        username,
+        definition,
+        ...(this.originRuntimeId ? { originRuntimeId: this.originRuntimeId } : {}),
+        ...(priority ? { priority } : {}),
+        status: 'waiting' as const,
+        waitingReason,
+        checkpointVersion: 0,
+        lastSequence: 0,
+        lastProcessedSequence: 0,
+        createdAt: now,
+        updatedAt: now,
+        cancelledAt: null,
+        owner: null,
+        ownerGeneration: 1,
+        leaseUntil: null,
+      }
     }).immediate()
   }
 
@@ -623,14 +700,14 @@ export class ExecutionStore {
       const hasDeferredResume = this.hasDeferredResume(lease.executionId)
       const nextStatus = status === 'completed' && (pendingForCompleted || pendingInput) ? 'waiting'
         : status === 'waiting' && waitingReason === 'user_or_autonomy' && !pendingForIdle && !pendingInput && !hasDeferredResume ? 'idle' : status
-      this.db.prepare('UPDATE executions SET status = ?, updated_at = ? WHERE execution_id = ?')
+      this.stmt('UPDATE executions SET status = ?, updated_at = ? WHERE execution_id = ?')
         .run(nextStatus, Date.now(), lease.executionId)
       if (['waiting', 'idle'].includes(nextStatus)) {
-        this.db.prepare('INSERT INTO execution_waits VALUES (?, ?) ON CONFLICT(execution_id) DO UPDATE SET reason=excluded.reason')
+        this.stmt('INSERT INTO execution_waits VALUES (?, ?) ON CONFLICT(execution_id) DO UPDATE SET reason=excluded.reason')
           .run(lease.executionId, waitingReason ?? (pendingInput ? 'pending_input' : 'effect_delivery'))
         this.flushDeferredResume(lease.executionId)
       } else {
-        this.db.prepare('DELETE FROM execution_waits WHERE execution_id=?').run(lease.executionId)
+        this.stmt('DELETE FROM execution_waits WHERE execution_id=?').run(lease.executionId)
         this.clearDeferredResume(lease.executionId)
       }
       this.noteWaitStateChange()
@@ -643,7 +720,7 @@ export class ExecutionStore {
       || !Number.isInteger(definition.checkpointSchemaVersion)) throw new Error('Incomplete execution identity')
     return this.db.transaction(() => {
       const now = Date.now()
-      this.db.prepare(`INSERT INTO executions
+      this.stmt(`INSERT INTO executions
         (execution_id, username, definition, status, created_at, updated_at, origin_runtime_id, priority) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)`)
         .run(executionId, username, this.codec.encode(definition), now, now, this.originRuntimeId ?? null, priority ?? null)
       this.indexExecutionNodes(executionId, username, definition, now)
@@ -652,7 +729,7 @@ export class ExecutionStore {
   }
 
   private indexExecutionNodes(executionId: string, username: string, definition: ExecutionDefinition, createdAt: number): void {
-    const insert = this.db.prepare('INSERT INTO execution_nodes (execution_id, username, node_type, created_at) VALUES (?, ?, ?, ?)')
+    const insert = this.stmt('INSERT INTO execution_nodes (execution_id, username, node_type, created_at) VALUES (?, ?, ?, ?)')
     for (const nodeType of Object.keys(definition.nodeVersions)) insert.run(executionId, username, nodeType, createdAt)
   }
 
@@ -668,8 +745,20 @@ export class ExecutionStore {
   }
 
   private executionRecord(row: any): ExecutionRecord {
+    const rawDef = String(row.definition)
+    let definition: ExecutionDefinition | undefined
+    if (!rawDef.startsWith('{"encrypted":')) {
+      definition = this.definitionDecodeCache.get(rawDef)
+      if (!definition) {
+        definition = this.codec.decode(rawDef)
+        if (this.definitionDecodeCache.size >= 128) this.definitionDecodeCache.clear()
+        this.definitionDecodeCache.set(rawDef, definition!)
+      }
+    } else {
+      definition = this.codec.decode(rawDef)
+    }
     return {
-      executionId: row.execution_id, username: row.username, definition: this.codec.decode(row.definition),
+      executionId: row.execution_id, username: row.username, definition: definition!,
       originRuntimeId: row.origin_runtime_id ?? undefined,
       ...(row.priority ? { priority: row.priority as Priority } : {}),
       status: row.status, waitingReason: row.waiting_reason ?? undefined, checkpointVersion: row.checkpoint_version, lastSequence: row.last_sequence,
@@ -844,7 +933,7 @@ export class ExecutionStore {
       const now = Date.now()
       if (state.owner && state.leaseUntil! > now) throw new ExecutionBusyError(state.leaseUntil!)
       const generation = state.ownerGeneration + 1
-      this.db.prepare('UPDATE executions SET owner = ?, owner_generation = ?, lease_until = ? WHERE execution_id = ?')
+      this.stmt('UPDATE executions SET owner = ?, owner_generation = ?, lease_until = ? WHERE execution_id = ?')
         .run(owner, generation, now + leaseMs, executionId)
       if (resumeAttempt) {
         const dispatch = this.dispatch(resumeAttempt.effectId)
@@ -916,7 +1005,7 @@ export class ExecutionStore {
   release(lease: ExecutionLease): void {
     this.db.transaction(() => {
       const writer = this.writerLocation(lease)
-      this.db.prepare(`UPDATE ${writer.table} SET owner=NULL, lease_until=NULL
+      this.stmt(`UPDATE ${writer.table} SET owner=NULL, lease_until=NULL
         WHERE ${writer.where} AND owner=? AND owner_generation=?`)
         .run(...writer.keys, lease.owner, lease.generation)
       if (!lease.invocationId) this.flushDeferredResume(lease.executionId)
@@ -938,16 +1027,16 @@ export class ExecutionStore {
   private insertEvent(executionId: string, event: NewExecutionEvent): ExecutionEvent {
     if (!event.eventId || !event.kind) throw new Error('Execution event needs an identity and kind')
     const identity = contentHash(event)
-    const previous = this.db.prepare('SELECT identity FROM execution_events WHERE execution_id = ? AND event_id = ?')
+    const previous = this.stmt('SELECT identity FROM execution_events WHERE execution_id = ? AND event_id = ?')
       .get(executionId, event.eventId) as { identity: string } | undefined
     if (previous) {
       if (previous.identity !== identity) throw new ExecutionConflictError('Event ID reused with different content')
       return this.event(executionId, event.eventId)
     }
-    const row = this.db.prepare(`UPDATE executions SET last_sequence = last_sequence + 1, updated_at = ?
+    const row = this.stmt(`UPDATE executions SET last_sequence = last_sequence + 1, updated_at = ?
       WHERE execution_id = ? RETURNING last_sequence`).get(Date.now(), executionId) as any
     if (!row) throw new Error(`Unknown execution ${executionId}`)
-    this.db.prepare(`INSERT INTO execution_events
+    this.stmt(`INSERT INTO execution_events
       (execution_id, event_id, sequence, kind, payload, identity, parent_event_id, action_id, work_item_id, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(executionId, event.eventId, row.last_sequence, event.kind, this.encodeDocument(executionId, event.payload), identity,
@@ -956,7 +1045,7 @@ export class ExecutionStore {
   }
 
   findEvent(executionId: string, eventId: string): ExecutionEvent | null {
-    const row = this.db.prepare('SELECT * FROM execution_events WHERE execution_id = ? AND event_id = ?')
+    const row = this.stmt('SELECT * FROM execution_events WHERE execution_id = ? AND event_id = ?')
       .get(executionId, eventId) as any
     return row ? this.readEvent(row) : null
   }
@@ -978,7 +1067,7 @@ export class ExecutionStore {
   }
 
   events(executionId: string, afterSequence = 0): ExecutionEvent[] {
-    return (this.db.prepare('SELECT * FROM execution_events WHERE execution_id = ? AND sequence > ? ORDER BY sequence')
+    return (this.stmt('SELECT * FROM execution_events WHERE execution_id = ? AND sequence > ? ORDER BY sequence')
       .all(executionId, afterSequence) as any[]).map(row => this.readEvent(row))
   }
 
@@ -996,7 +1085,7 @@ export class ExecutionStore {
   commitTransition(executionId: string, checkpointId: string, transition: CheckpointTransition): void {
     if (!this.db.inTransaction) throw new Error('Checkpoint transition requires the checkpoint transaction')
     const identity = contentHash(transition)
-    const previous = this.db.prepare('SELECT identity FROM execution_transitions WHERE execution_id = ? AND transition_id = ?')
+    const previous = this.stmt('SELECT identity FROM execution_transitions WHERE execution_id = ? AND transition_id = ?')
       .get(executionId, transition.transitionId) as any
     if (previous) {
       if (previous.identity !== identity) throw new ExecutionConflictError('Transition ID reused with different content')
@@ -1066,19 +1155,19 @@ export class ExecutionStore {
       }
       for (const dispatch of transition.dispatches ?? []) this.insertDispatch(executionId, checkpointId, dispatch)
     } else if (transition.dispatches?.length) throw new ExecutionCancelledError(executionId)
-    this.db.prepare(`UPDATE executions SET processed_sequence = ?, status = ?, updated_at = ?,
+    this.stmt(`UPDATE executions SET processed_sequence = ?, status = ?, updated_at = ?,
       deferred_resume_sequence = CASE WHEN deferred_resume_sequence <= ? THEN 0 ELSE deferred_resume_sequence END,
       deferred_resume_event_id = CASE WHEN deferred_resume_sequence <= ? THEN NULL ELSE deferred_resume_event_id END
       WHERE execution_id = ?`)
       .run(sequence, state.cancelledAt !== null ? 'cancelled' : transition.status ?? state.status, Date.now(), sequence, sequence, executionId)
     this.noteWaitStateChange()
     this.settleFinishedDispatches(executionId)
-    this.db.prepare('INSERT INTO execution_transitions VALUES (?, ?, ?)').run(executionId, transition.transitionId, identity)
+    this.stmt('INSERT INTO execution_transitions VALUES (?, ?, ?)').run(executionId, transition.transitionId, identity)
   }
 
   private insertDispatch(executionId: string, checkpointId: string, intent: DispatchIntent): void {
     const identity = contentHash({ executionId, ...intent })
-    const previous = this.db.prepare('SELECT identity FROM execution_outbox WHERE effect_id = ?').get(intent.effectId) as any
+    const previous = this.stmt('SELECT identity FROM execution_outbox WHERE effect_id = ?').get(intent.effectId) as any
     if (previous) {
       if (previous.identity !== identity) throw new ExecutionConflictError('Effect ID reused with different content')
       return
@@ -1086,7 +1175,7 @@ export class ExecutionStore {
     const source = intent.payload as { metadata?: { producer?: unknown; requestedBy?: unknown }; input?: { triggeredBy?: unknown } } | null
     const origins = [source?.metadata?.producer, source?.metadata?.requestedBy, source?.input?.triggeredBy]
       .map(value => typeof value === 'string' ? value : null)
-    this.db.prepare(`INSERT INTO execution_outbox
+    this.stmt(`INSERT INTO execution_outbox
       (effect_id, execution_id, checkpoint_id, kind, payload, identity, action_id, attempt_generation, producer, requested_by, triggered_by)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(intent.effectId, executionId, checkpointId, intent.kind, this.encodeDocument(executionId, intent.payload), identity,
@@ -1160,7 +1249,7 @@ export class ExecutionStore {
   }
 
   pendingDispatches(executionId?: string): DispatchRecord[] {
-    return (this.db.prepare(`SELECT o.effect_id FROM execution_outbox o JOIN executions e USING(execution_id)
+    return (this.stmt(`SELECT o.effect_id FROM execution_outbox o JOIN executions e USING(execution_id)
       WHERE o.status = 'pending' AND e.cancelled_at IS NULL AND e.status IN ('running', 'waiting', 'idle')
         ${executionId === undefined ? '' : 'AND o.execution_id=?'}`)
       .all(...(executionId === undefined ? [] : [executionId])) as any[])
@@ -1185,7 +1274,7 @@ export class ExecutionStore {
       const dispatch = this.dispatch(effectId)
       if (dispatch.workItemId && dispatch.workItemId !== workItemId) throw new ExecutionConflictError('Conflicting Coordinator receipt')
       // A cancellation during cross-store relay keeps the receipt but never revives work.
-      this.db.prepare(`UPDATE execution_outbox SET work_item_id = ?, status = CASE
+      this.stmt(`UPDATE execution_outbox SET work_item_id = ?, status = CASE
         WHEN status = 'pending' THEN 'admitted' ELSE status END
         WHERE effect_id = ? AND (work_item_id IS NOT ? OR status = 'pending')`).run(workItemId, effectId, workItemId)
       this.settleEffectDelivery(dispatch.executionId)
@@ -1438,6 +1527,9 @@ export class ExecutionStore {
   settleEffectDelivery(executionId: string): boolean {
     return this.db.transaction(() => {
       const record = this.get(executionId)
+      if (record.status !== 'waiting' || (record.waitingReason !== 'effect_delivery' && record.waitingReason !== 'user_or_autonomy')) {
+        return false
+      }
       if (this.hasPendingInput(executionId) || (record.owner && (record.leaseUntil ?? 0) > Date.now())) return false
       if (this.finishedEffectDelivery(executionId)) {
         if (this.hasPendingEffectDelivery(executionId, false)) return false
@@ -1543,7 +1635,7 @@ export class ExecutionStore {
 
   /** One unstarted wake covers the pending event range; the event log retains every input. */
   private coalescePendingEventResumes(executionId: string, throughSequence = 0): boolean {
-    const pending = this.db.prepare(`SELECT effect_id, checkpoint_id FROM execution_outbox
+    const pending = this.stmt(`SELECT effect_id, checkpoint_id FROM execution_outbox
       WHERE execution_id=? AND kind='graph_resume' AND status IN ('pending','admitted')
         AND checkpoint_id LIKE 'event:%' ORDER BY rowid`)
       .all(executionId) as { effect_id: string; checkpoint_id: string }[]
@@ -1572,7 +1664,7 @@ export class ExecutionStore {
         AND status = 'pending' AND kind IN ('buffer_entry', 'conversation_feed', 'conversation_image', 'environment_text_stream', 'robot_status', 'local_tts', 'execution_event')`)
         .run(executionId)
     }
-    const rows = this.db.prepare(`SELECT effect_id FROM execution_outbox WHERE execution_id = ?
+    const rows = this.stmt(`SELECT effect_id FROM execution_outbox WHERE execution_id = ?
       AND kind = 'graph_resume' AND status IN ('pending', 'admitted', 'accepted')`).all(executionId) as { effect_id: string }[]
     for (const row of rows) {
       const effect = this.dispatch(row.effect_id)
@@ -1749,6 +1841,7 @@ export class ExecutionStore {
   /** Content-addressed values retain complete evidence without copying it into every checkpoint/write. */
   stageDocument(value: unknown): { encoded: string; blobs: Map<string, string> } {
     const blobs = new Map<string, string>()
+    let frozenCapture: Array<[string, unknown]> | null = null
     // Repeated Bridge fields and node inputs can reference the same evidence.
     // Share its encoding within this document without caching mutable values
     // across checkpoints or changing the independent values returned on read.
@@ -1758,11 +1851,13 @@ export class ExecutionStore {
       if (this.codec.digest) {
         const hash = this.codec.digest(item)
         if (!blobs.has(hash)) blobs.set(hash, this.codec.encode(item))
+        frozenCapture?.push([hash, item])
         return `${BLOB_REF_PREFIX}${hash}`
       }
       const encoded = this.codec.encode(item)
       const hash = createHash('sha256').update(encoded).digest('hex')
       if (!blobs.has(hash)) blobs.set(hash, encoded)
+      frozenCapture?.push([hash, item])
       return `${BLOB_REF_PREFIX}${hash}`
     }
     const packNode = (item: any): { val: any; len: number } => {
@@ -1787,6 +1882,18 @@ export class ExecutionStore {
       if (kind === 'object') {
         const cached = objects.get(item)
         if (cached) return cached
+        const isTopFrozen = Object.isFrozen(item) && frozenCapture === null
+        if (isTopFrozen) {
+          const cachedFrozen = this.frozenObjects.get(item)
+          if (cachedFrozen) {
+            for (const [hash, rawItem] of cachedFrozen.rawBlobs) {
+              if (!blobs.has(hash)) blobs.set(hash, this.codec.encode(rawItem))
+            }
+            objects.set(item, cachedFrozen.out)
+            return cachedFrozen.out
+          }
+          frozenCapture = []
+        }
         let packed: any
         let totalLen: number
         if (Array.isArray(item)) {
@@ -1843,6 +1950,10 @@ export class ExecutionStore {
                 chunks: chunksVal,
               }
               const out = { val: descriptor, len: 64 + chunksEncodedLen }
+              if (isTopFrozen && frozenCapture) {
+                this.frozenObjects.set(item, { out, rawBlobs: frozenCapture })
+                frozenCapture = null
+              }
               objects.set(item, out)
               return out
             }
@@ -1873,6 +1984,10 @@ export class ExecutionStore {
         const out = totalLen > 4096
           ? { val: reference(packed), len: BLOB_REF_JSON_LEN }
           : { val: packed, len: totalLen }
+        if (isTopFrozen && frozenCapture) {
+          this.frozenObjects.set(item, { out, rawBlobs: frozenCapture })
+          frozenCapture = null
+        }
         objects.set(item, out)
         return out
       }
@@ -1887,11 +2002,10 @@ export class ExecutionStore {
     if (document.blobs.size === 0) return
     const hasBlob = this.stmt('SELECT 1 FROM execution_blobs WHERE hash = ?')
     const insertBlob = this.stmt('INSERT INTO execution_blobs VALUES (?, ?)')
-    const hasRef = this.stmt('SELECT 1 FROM execution_blob_refs WHERE execution_id = ? AND hash = ?')
-    const insertRef = this.stmt('INSERT INTO execution_blob_refs VALUES (?, ?)')
+    const insertRef = this.stmt('INSERT OR IGNORE INTO execution_blob_refs VALUES (?, ?)')
     for (const [hash, value] of document.blobs) {
       if (!hasBlob.get(hash)) insertBlob.run(hash, value)
-      if (!hasRef.get(executionId, hash)) insertRef.run(executionId, hash)
+      insertRef.run(executionId, hash)
     }
   }
 

@@ -324,7 +324,7 @@ test('Active Operator assesses activation with one LLM call, dispatches autonomo
           robotOperatorContext: {
             ...controllerContext(current).robotOperatorContext,
             salienceProposal: {
-              policyId: 'salience_gru_v2',
+              policyId: 'subconscious_core_v1',
               action: 'propose_switch',
               continueScore: 5,
               stayAvailableScore: 15,

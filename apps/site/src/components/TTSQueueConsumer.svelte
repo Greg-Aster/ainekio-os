@@ -10,7 +10,7 @@
     userKeyForSpeechPreference,
   } from '../lib/client/assistant-speech-preference';
   import { currentUserStore } from '../stores/navigation';
-  import { useTTS, type PreparedSpeech } from '../lib/client/composables/useTTS';
+  import { normalizeTextForSpeech, useTTS, type PreparedSpeech } from '../lib/client/composables/useTTS';
 
   type TTSQueueItem = {
     id?: string;
@@ -96,6 +96,7 @@
     }
     for (const item of items) {
       if (!item.id || !item.text || preparations.has(item.id)) continue;
+      if (!normalizeTextForSpeech(item.text)) continue;
       if (!readAssistantSpeechEnabled()) continue;
       if (typeof item.generation === 'number' && item.generation < queueGeneration) continue;
       preparations.set(item.id, ttsApi.prepareSpeech(item.text, {
@@ -115,6 +116,11 @@
 
     if (!mounted || !text || !item.id || !item.leaseToken) {
       console.warn(`[tts-queue] Cannot play an invalid or unmounted delivery from ${source}`);
+      return;
+    }
+
+    if (!normalizeTextForSpeech(text)) {
+      await updateDelivery(item, 'complete');
       return;
     }
 

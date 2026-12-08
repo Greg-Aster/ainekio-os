@@ -31,6 +31,42 @@ import { callLLM, normalizeModelRole } from '../../model-router.js';
 import { audit } from '../../audit.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
+export const CLARIFYING_QUESTIONS_JSON_SCHEMA = {
+  type: 'array',
+  minItems: 1,
+  maxItems: 4,
+  items: {
+    anyOf: [
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['text', 'type', 'required'],
+        properties: {
+          text: { type: 'string', minLength: 1 },
+          type: { type: 'string', enum: ['free_text', 'yes_no'] },
+          required: { type: 'boolean' },
+        },
+      },
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['text', 'type', 'required', 'options'],
+        properties: {
+          text: { type: 'string', minLength: 1 },
+          type: { type: 'string', enum: ['choice'] },
+          required: { type: 'boolean' },
+          options: {
+            type: 'array',
+            minItems: 2,
+            maxItems: 8,
+            items: { type: 'string', minLength: 1 },
+          },
+        },
+      },
+    ],
+  },
+} as const;
+
 const execute: NodeExecutor = async (inputs, context, properties) => {
   const slot0 = (inputs.desire || inputs.slot_0 || inputs[0]) as { desire?: Desire; found?: boolean } | Desire | undefined;
 
@@ -99,6 +135,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     options: {
       enableThinking: properties?.enableThinking === true,
       temperature: properties?.temperature ?? 0.5,
+      jsonSchema: CLARIFYING_QUESTIONS_JSON_SCHEMA as unknown as Record<string, unknown>,
     },
   });
   signal?.throwIfAborted();

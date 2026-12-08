@@ -135,7 +135,11 @@
       "data": {
         "label": "Validate Plan",
         "nodeType": "plan_validator",
-        "properties": { "checkSkillAvailability": true, "checkTrustLevel": true }
+        "properties": { "checkSkillAvailability": true, "checkTrustLevel": true },
+        "activation": {
+          "mode": "required-inputs",
+          "requiredInputs": ["plan"]
+        }
       },
       "width": 200,
       "height": 100
@@ -147,7 +151,12 @@
       "data": {
         "label": "Persist Validated Plan",
         "nodeType": "desire_updater",
-        "properties": { "newStatus": "reviewing" }
+        "properties": { "newStatus": "reviewing" },
+        "activation": {
+          "when": [
+            { "nodeId": "6", "output": "valid", "equals": true }
+          ]
+        }
       },
       "width": 220,
       "height": 100
@@ -175,7 +184,11 @@
       "data": {
         "label": "Synthesize & Record Verdict",
         "nodeType": "desire_verdict",
-        "properties": { "recordReview": true }
+        "properties": { "recordReview": true },
+        "activation": {
+          "mode": "required-inputs",
+          "requiredInputs": ["desire", "alignmentReview", "safetyReview", "trustLevel"]
+        }
       },
       "width": 230,
       "height": 110

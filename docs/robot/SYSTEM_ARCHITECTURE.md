@@ -487,10 +487,15 @@ changes.
 ### A request to move
 
 1. Human input, non-fast body events (`origin: "body_event"`), and embodied
-   autonomous intentions selected by the 11-node Salience Governor
+   autonomous intentions selected by the `5 Hz` (`200 ms`) `SubconsciousCore`
+   neural governor ([`packages/core/src/subconscious-governor/`](../../packages/core/src/subconscious-governor/),
+   `out/subconscious-governor/active/subconscious_core_v1.*`, and
+   [`parallel-reflex.ts`](../../packages/core/src/environment-interface/parallel-reflex.ts))
+   via the 11-node Salience Governor
    [`robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
    (`origin: "autonomy"`, `usesLLM: false`, integrating `[0, 100]` salience to `100%` in `Semi` and
-   gating `continue` / `stay_available` / `propose_switch` in `Full`) all enter the unified 17-node
+   coordinating parallel System-1 reflexes/modulations + `continue` / `stay_available` / `propose_switch`
+   escalations in `Full`) all enter the unified 17-node
    [`environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)
    at `Turn Input` (`environment_event_request`).
 2. Human turns pass through 0.8B `Fast Triage` (`orchestrator_llm` with
@@ -638,6 +643,8 @@ Paths below are implementation owners, not proposed replacement services.
 | Task-selection schema, validation, context and planning-delegation contract | Core [`environment-interface/task-selection.ts`](../../packages/core/src/environment-interface/task-selection.ts); graph nodes and training-evidence readers consume this domain contract |
 | Cognitive composition and node behavior | [`etc/cognitive-graphs/`](../../etc/cognitive-graphs/README.md) connects registered [`Core nodes`](../../packages/core/src/nodes/); graph JSON is composition, not a second implementation |
 | Model role resolution and transport | Core [`model-router.ts`](../../packages/core/src/model-router.ts), `model-roles.ts`, `llm-backend.ts`, [`providers/bridge.ts`](../../packages/core/src/providers/bridge.ts) |
+| Subconscious neural governance, multimodal state tokens and learned pacing | Core [`subconscious-governor/`](../../packages/core/src/subconscious-governor/) (`token-bus.ts`, `foreground-mind.ts`, `live-runtime.ts`, `neural-kernel.ts`) and training pipeline [`brain/training/subconscious-governor/`](../../brain/training/subconscious-governor/); behavioral choice and pacing defects belong in token attribution or neural/LoRA training data rather than hardcoded TypeScript gates |
+| Short-term embodied objectives vs. long-horizon Agency desires | Short-term room pursuits and environment transitions: [`ForegroundMindState`](../../packages/core/src/subconscious-governor/foreground-mind.ts) and [`durable-execution/`](../../packages/core/src/durable-execution/) (`ExecutionObjective`); multi-day recurring desires, planning, review and approval: Core [`agency/`](../../packages/core/src/agency/) and [`brain/agents/desire-generator/`](../../brain/agents/desire-generator/) + [`desire-planner/`](../../brain/agents/desire-planner/) |
 | Agent registration and process lifecycle | Core [`Agent Catalog`](../../packages/core/src/agent-catalog-definitions.ts), `agent-process-runner.ts`; [`brain/agents/`](../../brain/agents/README.md) supplies adapters |
 
 Site and CLI remain interfaces over Core.
@@ -666,11 +673,13 @@ through normal consumption rather than compensated for with a separate cleanup
 sweep.
 
 Autonomy, Desire, reflection and sleep initiate work through the Coordinator and
-graph owners. Active Operator currently executes the transitional 11-node CPU
-Salience Governor `robot-autonomy-controller-mode.json` (`usesLLM: false`,
-`salience_gru_v2`) while evolving toward the full Continuous Subconscious Neural
-Governor specified in the [Robot Bible](ROBOT_BIBLE.md#mandatory-agent-brief) and
-[autonomy overhaul plan](../investigations/salience-governor-overhaul-scratchpad.md); Desire owns
+graph owners. Active Operator runs the `5 Hz` (`200 ms`) `15.05M`-parameter
+`SubconsciousCore` neural governor ([`packages/core/src/subconscious-governor/`](../../packages/core/src/subconscious-governor/),
+`out/subconscious-governor/active/subconscious_core_v1.*`, and
+[`packages/core/src/environment-interface/parallel-reflex.ts`](../../packages/core/src/environment-interface/parallel-reflex.ts))
+and triggers the 11-node zero-LLM
+[`robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
+(`usesLLM: false`) per the [Robot Bible](ROBOT_BIBLE.md#mandatory-agent-brief); Desire owns
 reviewed multi-step plans, and Active Task executes body programs. Dynamic
 `Qwen3.5-9B` Persona LoRA routing (`persona` / `autonomy`), Inner Dialogue
 continuity, and context reuse across Active Operator and Environment Mode follow

@@ -982,6 +982,8 @@ test('compactSpatialCuriosity and embodiedToolWaitNode wrap cumulative IMU yaw, 
     { sector: 1, turn_deg: 147 },
   ])
   assert.equal((curiosityWithUnvisited.top_affordance as any)?.kind, 'inspect_object')
+  assert.equal((curiosityWithUnvisited.top_affordance as any)?.id, undefined, 'top_affordance must omit internal inspect:... id')
+  assert.equal((curiosityWithUnvisited.top_affordance as any)?.track_id, 'trk_mug')
 
   // 2. Once all 8 sectors have been visited (unvisited: []), explore_sector affordances are completely absent:
   const curiosityAllVisited = compactSpatialCuriosity({
@@ -1064,4 +1066,298 @@ test('compactSpatialCuriosity and embodiedToolWaitNode wrap cumulative IMU yaw, 
   )
   const senseDelta = JSON.parse((waitOut.messages as any[]).find(m => m.role === 'tool').content)
   assert.equal(senseDelta.yaw_deg, -103, 'Cumulative unwrapped IMU yaw (977°) must wrap into [-180, 180]')
+})
+
+test('sense_environment point-query inspection auto-marks matching uninspected SpatialCuriosity track, clears top_affordance, and omits raw vision_operations bloat', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+  const {
+    recordEnvironmentObservation,
+    setEnvironmentBridgeEnabled,
+    subscribeEnvironmentActions,
+  } = await import('../../environment-interface/store.js')
+
+  const sessionId = 'sim-sense-auto-mark-1'
+  setEnvironmentBridgeEnabled(true)
+  const unsubscribe = subscribeEnvironmentActions(sessionId, () => {})
+  try {
+    const nowIso = new Date().toISOString()
+    const expiresIso = new Date(Date.now() + 20_000).toISOString()
+    const obsWithClock: any = {
+      environmentId: 'sim',
+      adapter: 'ainekio-gateway',
+      sessionId,
+      timestamp: nowIso,
+      capabilities: { actions: ['move', 'stop', 'captureImage'], visual: true },
+      state: {
+        adapterConnected: true,
+        body: {
+          authenticated: true,
+          cameraReady: true,
+          robotId: 'ainekio-v2-sim',
+        },
+        activeMovementUpdates: { gatewayInstance: 'fce62945' },
+        gateway: {
+          robots: {
+            'ainekio-v2-sim': { epoch: 1, connection_state: 'online' },
+          },
+        },
+        perception: {
+          version: 1,
+          gatewayInstance: 'fce62945',
+          robotId: 'ainekio-v2-sim',
+          epoch: 1,
+          frameCounter: 101,
+          timeBasis: 'gateway_receipt',
+          observedAt: nowIso,
+          expiresAt: expiresIso,
+          backend: 'rtdetrv2',
+          model: 'rtdetr_v2_r18vd',
+          summary: 'clock (0.72)',
+          uncertainties: [],
+          objects: [
+            {
+              label: 'clock',
+              score: 0.72,
+              trackId: '27016f:4',
+              box: { x: 0.48, y: 0.64, width: 0.09, height: 0.12 },
+            },
+          ],
+        },
+        spatialCuriosity: {
+          headingDeg: 1.2,
+          currentSector: 0,
+          secondsStationary: 4.1,
+          sectors: [
+            { sector: 0, lastSeenSecAgo: 0.4, freeFloorMeters: 1.12, objects: ['clock'] },
+            { sector: 1, lastSeenSecAgo: null },
+            { sector: 2, lastSeenSecAgo: null },
+            { sector: 3, lastSeenSecAgo: null },
+            { sector: 4, lastSeenSecAgo: null },
+            { sector: 5, lastSeenSecAgo: null },
+            { sector: 6, lastSeenSecAgo: null },
+            { sector: 7, lastSeenSecAgo: null },
+          ],
+          trackedObjects: [
+            {
+              trackId: '27016f:4',
+              label: 'clock',
+              sector: 0,
+              inspected: false,
+              lastSeenSecAgo: 0.4,
+              bearingDeg: 20.2,
+              relativeBearingDeg: 21,
+              rangeMeters: 7.2,
+            },
+          ],
+          affordances: [
+            {
+              id: 'inspect:27016f:4',
+              kind: 'inspect_object',
+              target: 'clock',
+              trackId: '27016f:4',
+              sector: 0,
+              inspected: false,
+              bearingDeg: 20.2,
+              relativeBearingDeg: 21,
+              rangeMeters: 7.2,
+              clearanceMeters: 1.12,
+              noveltyScore: 0.85,
+            },
+          ],
+          blockedSectors: [],
+          openSectors: [{ sector: 0, observed: true, freeFloorMeters: 1.12 }],
+        },
+      },
+    }
+    recordEnvironmentObservation(obsWithClock)
+
+    const dispatches: any[] = []
+    const fakeExec: any = {
+      executionId: 'exec-auto-mark-1',
+      occurrenceId: 'occ-auto-mark-1',
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: () => {},
+      frame: () => null,
+      dispatch: (intent: any) => {
+        const effectId = `eff_am_${dispatches.length + 1}`
+        dispatches.push({ effectId, ...intent })
+        return { effectId }
+      },
+    }
+
+    const disp = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [
+          { role: 'system', content: 'Role: embodied_tool_loop_specialist' },
+          { role: 'user', content: '{}' },
+        ],
+        toolCalls: [{
+          id: 'call_clock_1',
+          type: 'function',
+          function: {
+            name: 'sense_environment',
+            arguments: JSON.stringify({
+              capture_photo: true,
+              points: [{ label: 'clock', point: [534, 701] }],
+            }),
+          },
+        }],
+        supportsImages: false,
+        sessionId,
+        observation: obsWithClock,
+        origin: 'autonomy',
+      },
+      { username: 'h3-user', sessionId, graphExecution: fakeExec } as any,
+      {},
+    )
+
+    const markDispatch = dispatches.find(d => d.payload?.input?.vision?.operation === 'markInspected')
+    assert.ok(markDispatch, 'sense_environment point query on uninspected track must dispatch markInspected')
+    assert.deepEqual(markDispatch.payload.input.vision.trackIds, ['27016f:4'])
+    assert.equal(markDispatch.payload.executionScope, undefined, 'markInspected must run in invocation scope so embodiedToolWaitNode awaits its receipt')
+
+    const captureDispatch = dispatches.find(d => d.actionId)
+    assert.ok(captureDispatch, 'capture_photo must dispatch captureImage command')
+
+    const validTinyJpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA='
+    const waitExec: any = {
+      ...fakeExec,
+      pendingEvents: () => [],
+      waitForEvent: () => { throw new Error('unexpected wait') },
+      events: () => [
+        ...dispatches
+          .filter(d => !d.actionId)
+          .map(d => {
+            const op = d.payload?.input?.vision?.operation
+            if (op === 'markInspected') {
+              return {
+                eventId: `ev_${d.effectId}`,
+                kind: 'work_result',
+                payload: {
+                  effectId: d.effectId,
+                  result: {
+                    state: 'completed',
+                    result: {
+                      vision: {
+                        operation: 'markInspected',
+                        markedTrackIds: ['27016f:4'],
+                      },
+                    },
+                  },
+                },
+              }
+            }
+            if (op === 'depthDemand') {
+              return {
+                eventId: `ev_${d.effectId}`,
+                kind: 'work_result',
+                payload: {
+                  effectId: d.effectId,
+                  result: {
+                    state: 'completed',
+                    result: {
+                      vision: {
+                        operation: 'depthDemand',
+                        enabled: true,
+                        locomotionMeasurement: {
+                          position: {
+                            depthSpatial: {
+                              available: true,
+                              centerMetres: 1.12,
+                              rows: 7,
+                              columns: 8,
+                              values: Array.from({ length: 56 }, () => 1.12),
+                              valid: Array.from({ length: 56 }, () => true),
+                            },
+                            joint_feedback: Array.from({ length: 12 }, (_, idx) => ({ id: idx + 1, raw_adc: 2048 })),
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              }
+            }
+            if (op === 'pointRanges') {
+              return {
+                eventId: `ev_${d.effectId}`,
+                kind: 'work_result',
+                payload: {
+                  effectId: d.effectId,
+                  result: {
+                    state: 'completed',
+                    result: {
+                      vision: {
+                        operation: 'pointRanges',
+                        points: [{
+                          label: 'clock',
+                          point: [534, 701],
+                          available: true,
+                          range_m: 7.21,
+                          bearing_deg: -2.1,
+                          frame_id: 'ainekio-camera-fce62945-ainekio-v2-sim-1-102',
+                        }],
+                      },
+                    },
+                  },
+                },
+              }
+            }
+            return {
+              eventId: `ev_${d.effectId}`,
+              kind: 'work_result',
+              payload: { effectId: d.effectId, result: { state: 'completed', result: {} } },
+            }
+          }),
+        {
+          eventId: 'ev_obs_cap',
+          kind: 'observation_received',
+          actionId: captureDispatch.actionId,
+          payload: {
+            environmentObservation: {
+              ...obsWithClock,
+              visual: {
+                id: 'ainekio-camera-fce62945-ainekio-v2-sim-1-102',
+                timestamp: nowIso,
+                mimeType: 'image/jpeg',
+                dataUrl: validTinyJpeg,
+                metadata: { actionId: captureDispatch.actionId },
+              },
+            },
+          },
+        },
+        {
+          eventId: 'ev_fb_cap',
+          kind: 'physical_result',
+          actionId: captureDispatch.actionId,
+          payload: {
+            feedback: {
+              actionId: captureDispatch.actionId,
+              type: 'completed',
+              timestamp: nowIso,
+            },
+          },
+        },
+      ],
+    }
+
+    const waited = await embodiedToolWaitNode.execute(
+      { dispatchState: disp.dispatchState },
+      { username: 'h3-user', sessionId, graphExecution: waitExec } as any,
+      {},
+    )
+    const toolMsg = (waited.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === 'call_clock_1')
+    assert.ok(toolMsg)
+    const delta = JSON.parse(toolMsg.content)
+    assert.equal(delta.vision_operations, undefined, '8.5 KB depthDemand/locomotionMeasurement must never leak into role: tool')
+    assert.equal(delta.depth_clearance_m, 1.12)
+    assert.deepEqual(delta.inspected, ['27016f:4'])
+    assert.equal(delta.projected_points?.[0]?.range_m, 7.21)
+    assert.equal(delta.curiosity?.top_affordance, undefined, 'Inspected track must immediately clear from curiosity.top_affordance')
+    assert.equal(delta.curiosity?.uninspected_objects, undefined, 'Inspected track must immediately clear from curiosity.uninspected_objects')
+  } finally {
+    unsubscribe()
+  }
 })

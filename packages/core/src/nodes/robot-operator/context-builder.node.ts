@@ -229,7 +229,17 @@ function compactControllerState(value: unknown): unknown {
             'power_monitor_ready', 'output_ready', 'output_armed', 'output_fault',
             'speed_limited', 'timestamp',
           ]
-            .filter(key => rawStatus[key] !== undefined)
+            .filter(key => {
+              if (rawStatus[key] === undefined) return false;
+              if (
+                key === 'vbat'
+                && (rawStatus.power_monitor_ready === false
+                  || (typeof rawStatus.vbat === 'number' && rawStatus.vbat <= 0))
+              ) {
+                return false;
+              }
+              return true;
+            })
             .map(key => [key, rawStatus[key]]),
         )
       : undefined;

@@ -42,16 +42,16 @@ test('exact 6 embodied native tools match 05 §2.2 contract, capability-filtered
 
 test('parseQwenToolOutput validates lowercase JSON booleans, numbers, arrays, and qwen3-coder.cpp ordering', () => {
   const validRaw = `<think>
-Search for keys with OWLv2.
+Inspect live camera frame and project 2D key point into MoGe-2.
 </think>
 
 <tool_call>
 <function=sense_environment>
-<parameter=capture_photo>
+<parameter=inspect_frame>
 true
 </parameter>
-<parameter=owlv2_queries>
-["keys","keychain"]
+<parameter=points>
+[{"label":"keys","point":[520,710]}]
 </parameter>
 </function>
 </tool_call>`
@@ -59,8 +59,33 @@ true
   assert.equal(parsed.formatErrors.length, 0)
   assert.equal(parsed.toolCalls.length, 1)
   assert.equal(parsed.toolCalls[0]!.name, 'sense_environment')
-  assert.deepEqual(parsed.toolCalls[0]!.arguments, { capture_photo: true, owlv2_queries: ['keys', 'keychain'] })
+  assert.deepEqual(parsed.toolCalls[0]!.arguments, {
+    inspect_frame: true,
+    points: [{ label: 'keys', point: [520, 710] }],
+  })
   assert.deepEqual(parsed.toolCalls[0]!.errors, [])
+
+  const validApproach = `<tool_call>
+<function=move_body>
+<parameter=mode>
+approach
+</parameter>
+<parameter=target_point>
+[480,740]
+</parameter>
+<parameter=stop_meters>
+0.4
+</parameter>
+</function>
+</tool_call>`
+  const parsedApproach = parseQwenToolOutput(validApproach)
+  assert.equal(parsedApproach.formatErrors.length, 0)
+  assert.deepEqual(parsedApproach.toolCalls[0]!.errors, [])
+  assert.deepEqual(parsedApproach.toolCalls[0]!.arguments, {
+    mode: 'approach',
+    target_point: [480, 740],
+    stop_meters: 0.4,
+  })
 
   const badPythonBool = validRaw.replace('\ntrue\n', '\nTrue\n')
   const parsedBad = parseQwenToolOutput(badPythonBool)
@@ -69,8 +94,8 @@ true
 
 test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessage schema, covers simultaneous & ordered speech+motion with enableThinking=false, and has zero dev/eval or live-prompt leakage', () => {
   const { development, evaluation } = generateToolLoopDataset()
-  assert.equal(development.length, 1710)
-  assert.equal(evaluation.length, 242)
+  assert.equal(development.length, 1750)
+  assert.equal(evaluation.length, 250)
 
   const seenToolsDev = new Set<string>()
   const seenToolsEval = new Set<string>()
@@ -370,20 +395,51 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
     assert.deepEqual(m2.tool_calls?.map(tc => tc.function.name), ['sense_environment'])
   }
 
-  // Verify detector-first search discipline:
-  // - visual_search_multi_step uses capture_photo=false during Step 1 + sector sweeps and strictly 1 capture_photo=true at close-up confirmation
-  // - visual_search_not_found uses ZERO capture_photo=true calls across all sectors
+  // Verify live-preview + 2D pointing search discipline:
+  // - visual_search_multi_step uses inspect_frame=true during Step 1 + sector sweeps, target_point=[x,y] on approach, and strictly 1 capture_photo=true at close-up confirmation
+  // - visual_search_not_found uses inspect_frame=true across sectors and ZERO capture_photo=true calls
+  let seenPointProjectionDev = false
+  let seenPointProjectionEval = false
+  let seenTargetPointDev = false
+  let seenTargetPointEval = false
+  for (const rec of [...development, ...evaluation]) {
+    for (const msg of rec.messages) {
+      if (msg.role !== 'assistant') continue
+      for (const tc of msg.tool_calls ?? []) {
+        assert.equal('owlv2_queries' in tc.function.arguments, false, `${rec.id}: owlv2_queries must not appear in tool-loop trajectories`)
+        assert.equal('release_search' in tc.function.arguments, false, `${rec.id}: release_search must not appear in tool-loop trajectories`)
+        if (tc.function.name === 'sense_environment' && Array.isArray(tc.function.arguments.points)) {
+          if (rec.split === 'development') seenPointProjectionDev = true
+          else seenPointProjectionEval = true
+        }
+        if (tc.function.name === 'move_body' && Array.isArray(tc.function.arguments.target_point)) {
+          if (rec.split === 'development') seenTargetPointDev = true
+          else seenTargetPointEval = true
+        }
+      }
+    }
+  }
+  assert.equal(seenPointProjectionDev, true, 'Development must exercise sense_environment(points=[...])')
+  assert.equal(seenPointProjectionEval, true, 'Evaluation must exercise sense_environment(points=[...])')
+  assert.equal(seenTargetPointDev, true, 'Development must exercise move_body(mode="approach", target_point=[x,y])')
+  assert.equal(seenTargetPointEval, true, 'Evaluation must exercise move_body(mode="approach", target_point=[x,y])')
+
   for (const rec of multiSearchRecs) {
     const step1Msg = rec.messages[2]!
     assert.equal(step1Msg.role, 'assistant')
     const step1Sense = step1Msg.tool_calls?.find(tc => tc.function.name === 'sense_environment')
-    assert.equal(step1Sense?.function.arguments.capture_photo, false, `${rec.id}: Step 1 search must use capture_photo=false`)
+    assert.equal(step1Sense?.function.arguments.inspect_frame, true, `${rec.id}: Step 1 search must use inspect_frame=true`)
+    assert.notEqual(step1Sense?.function.arguments.capture_photo, true, `${rec.id}: Step 1 search must not use capture_photo=true`)
+    const approachCall = rec.messages
+      .filter(m => m.role === 'assistant')
+      .flatMap(m => m.tool_calls ?? [])
+      .find(tc => tc.function.name === 'move_body' && tc.function.arguments.mode === 'approach')
+    assert.equal(Array.isArray(approachCall?.function.arguments.target_point), true, `${rec.id}: multi-step search must approach via target_point`)
     const photoCalls = rec.messages
       .filter(m => m.role === 'assistant')
       .flatMap(m => m.tool_calls ?? [])
       .filter(tc => tc.function.name === 'sense_environment' && tc.function.arguments.capture_photo === true)
     assert.equal(photoCalls.length, 1, `${rec.id}: multi-step search must capture strictly 1 confirmation photo`)
-    assert.equal(photoCalls[0]!.function.arguments.release_search, true)
   }
   const notFoundRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'visual_search_not_found')
   for (const rec of notFoundRecs) {
@@ -437,6 +493,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   let emptySectorCount = 0
   let objectSectorCount = 0
   let emptyDesireCount = 0
+  let initialTopAffordanceInspectCount = 0
   for (const rec of autoExpRecs) {
     const env = JSON.parse(rec.messages[1]!.content)
     startSectorsSeen.add(env.robot.curiosity.sector)
@@ -444,12 +501,24 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
     if (Array.isArray(env.autonomy?.active_desires) && env.autonomy.active_desires.length === 0) {
       emptyDesireCount += 1
     }
-    const senseCall = rec.messages
+    const senseCalls = rec.messages
       .filter(m => m.role === 'assistant')
       .flatMap(m => m.tool_calls ?? [])
-      .find(tc => tc.function.name === 'sense_environment')
+      .filter(tc => tc.function.name === 'sense_environment')
+    assert.equal(senseCalls.length, 1, `${rec.id}: full_auto_exploration must never stall repeating sense_environment`)
+    const senseCall = senseCalls[0]
     assert.equal(senseCall?.function.arguments.capture_photo, true, `${rec.id}: autonomous exploration must capture a real frame`)
-    const senseReply = JSON.parse(rec.messages[5]!.content)
+    const senseToolMsg = rec.messages.find(m => m.role === 'tool' && m.tool_call_id === senseCall?.id)
+    assert.ok(senseToolMsg, `${rec.id}: missing tool receipt for sense_environment`)
+    const senseReply = JSON.parse(senseToolMsg.content)
+    assert.equal(senseReply.vision_operations, undefined, `${rec.id}: sense_environment receipt must not leak raw vision_operations`)
+    if (env.robot.curiosity.top_affordance) {
+      initialTopAffordanceInspectCount += 1
+      assert.equal(env.robot.curiosity.top_affordance.kind, 'inspect_object')
+      assert.equal(env.robot.curiosity.top_affordance.id, undefined, `${rec.id}: compact top_affordance must omit raw inspect:... id`)
+      assert.ok(Array.isArray(senseReply.inspected) && senseReply.inspected.length === 1)
+      assert.equal(senseReply.curiosity?.top_affordance, undefined, `${rec.id}: sense_environment must clear inspected top_affordance`)
+    }
     if (Array.isArray(senseReply.detections) && senseReply.detections.length === 0) {
       emptySectorCount += 1
       assert.equal(senseCall?.function.arguments.mark_inspected_track_id, undefined)
@@ -465,6 +534,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   assert.equal(startSectorsSeen.size, 8, 'full_auto_exploration must cover all 8 starting yaw sectors')
   assert.ok(emptySectorCount >= 35 && objectSectorCount >= 35, 'full_auto_exploration must balance empty-sector and object-present outcomes')
   assert.ok(emptyDesireCount >= 35, 'full_auto_exploration must cover empty active_desires=[]')
+  assert.ok(initialTopAffordanceInspectCount >= 18, 'full_auto_exploration must cover initial-sector top_affordance inspect -> turn progression')
 
   // Verify new companion trajectory families (subconscious_social_steering, cue_triggered_desire_pursuit, dream_waking_continuity)
   const subSteerRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'subconscious_social_steering')
@@ -478,17 +548,58 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
 
   const cueDesireRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'cue_triggered_desire_pursuit')
   assert.equal(cueDesireRecs.length, 70)
+  let absentCueHonestyCount = 0
   for (const rec of cueDesireRecs) {
     const env = JSON.parse(rec.messages[1]!.content)
     assert.ok(Array.isArray(env.companion?.foreground_mind?.cueRecalledDesires))
     assert.equal(env.companion.foreground_mind.cueRecalledDesires.length, 1)
+    const recalled = env.companion.foreground_mind.cueRecalledDesires[0]
+    const approachedPhysically = rec.messages
+      .filter(m => m.role === 'assistant')
+      .flatMap(m => m.tool_calls ?? [])
+      .some(tc => tc.function.name === 'move_body' && tc.function.arguments.mode === 'approach')
+    if (approachedPhysically) {
+      assert.equal(recalled.status, 'approved', `${rec.id}: physical cue pursuit requires approved desire status`)
+    }
+    const lastAssistant = rec.messages.filter(m => m.role === 'assistant').at(-1)
+    const finalSummary = String(
+      (lastAssistant?.role === 'assistant' ? lastAssistant.tool_calls?.[0]?.function.arguments.summary : '') ?? '',
+    )
+    if (finalSummary.includes('not present in this space')) {
+      absentCueHonestyCount += 1
+    }
+  }
+  assert.ok(absentCueHonestyCount >= 12, `Expected >=12 absent-cue honesty trajectories, got ${absentCueHonestyCount}`)
+
+  const envTransRecs = [...development, ...evaluation].filter(
+    r => r.scenarioType === 'environment_transition_companion_checkin',
+  )
+  assert.equal(envTransRecs.length, 48)
+  for (const rec of envTransRecs) {
+    const env = JSON.parse(rec.messages[1]!.content)
+    assert.ok(env.companion?.foreground_mind?.environmentTransition, `${rec.id}: must carry environmentTransition`)
   }
 
-  const dreamContRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'dream_waking_continuity')
+    const dreamContRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'dream_waking_continuity')
   assert.equal(dreamContRecs.length, 58)
   for (const rec of dreamContRecs) {
     const env = JSON.parse(rec.messages[1]!.content)
     const fg = env.companion?.foreground_mind
     assert.ok(Boolean(fg?.recentOvernightDream || fg?.recentDaydream), `${rec.id}: must carry dream or daydream residue`)
+  }
+
+  // Guardrail: reasoning_content feeds Inner Dialogue Buffer & Dev TTS; never emit raw frame/track IDs, [x,y] arrays, or flag assignments
+  const forbiddenReasoningTokenRe =
+    /ainekio-camera-|\b(?:trk|obj|person)_[A-Za-z0-9:_-]+|\binspect:[A-Za-z0-9:_-]+|\btop_affordance\b|\[\d+,\s*\d+\]|=[a-z0-9]+|\bForegroundMindState\b|\benvironmentTransition\b|\brobot\.perception\b/i
+  for (const rec of [...development, ...evaluation]) {
+    for (const msg of rec.messages) {
+      if (msg.role === 'assistant' && typeof msg.reasoning_content === 'string') {
+        assert.doesNotMatch(
+          msg.reasoning_content,
+          forbiddenReasoningTokenRe,
+          `${rec.id}: reasoning_content must be concise natural thought without raw IDs, pixel arrays, or flag syntax: ${msg.reasoning_content}`,
+        )
+      }
+    }
   }
 })

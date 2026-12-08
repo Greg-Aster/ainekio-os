@@ -8,7 +8,10 @@
 import { getUserContext } from '../../context.js';
 import type { ConversationMessage } from '../../conversation-buffer.js';
 import { captureEventWithDetails, type CaptureResult } from '../../memory.js';
-import { recordInnerThoughtInForegroundMind } from '../../subconscious-governor/foreground-mind.js';
+import {
+  isOperationalStatusInnerEntry,
+  recordInnerThoughtInForegroundMind,
+} from '../../subconscious-governor/foreground-mind.js';
 import { getUser } from '../../users.js';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 
@@ -133,6 +136,7 @@ const execute: NodeExecutor = async (inputs, context, properties = {}) => {
 
   for (const entry of selectedEntries) {
     if (entry.role !== 'reflection' && entry.role !== 'thought') continue;
+    if (isOperationalStatusInnerEntry(entry.meta)) continue;
     try {
       recordInnerThoughtInForegroundMind(username, {
         kind: entry.role === 'thought' ? 'thought' : 'reflection',

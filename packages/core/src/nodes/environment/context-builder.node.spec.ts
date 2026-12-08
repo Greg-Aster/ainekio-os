@@ -1293,4 +1293,41 @@ test('M10 + L12 + H6: autonomy-vs-human precedence, cyclic send-text guard, and 
   const protoBaseline = compactRobotBaseline(protoObs) as any
   assert.equal(protoBaseline.battery_v, undefined)
   assert.equal(protoBaseline.body_state, undefined)
+
+  // Unattached physical battery monitor (`power_monitor_ready: false, vbat: 0`) must omit `battery_v`
+  // rather than reporting `battery_v: 0` (which caused tool-loop to park for a drained 0V battery).
+  const unattachedBatteryObs = {
+    ...observation(),
+    state: {
+      body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', cameraReady: true, motionAvailable: true },
+      robotStatus: { robot_id: 'ainekio-p4-e6ebe5', vbat: 0, power_monitor_ready: false, state: 'active' },
+      gateway: {
+        robots: {
+          'ainekio-p4-e6ebe5': {
+            status: { vbat: 0, power_monitor_ready: false, state: 'active' },
+          },
+        },
+      },
+    },
+  }
+  const unattachedBaseline = compactRobotBaseline(unattachedBatteryObs as any, 0, 'active') as any
+  assert.equal(unattachedBaseline.battery_v, undefined, 'unready power monitor must omit battery_v even if batteryVoltage=0 is passed')
+  assert.equal(unattachedBaseline.body_state, 'active')
+
+  const attachedBatteryObs = {
+    ...unattachedBatteryObs,
+    state: {
+      ...unattachedBatteryObs.state,
+      robotStatus: { robot_id: 'ainekio-p4-e6ebe5', vbat: 7.85, power_monitor_ready: true, state: 'active' },
+      gateway: {
+        robots: {
+          'ainekio-p4-e6ebe5': {
+            status: { vbat: 7.85, power_monitor_ready: true, state: 'active' },
+          },
+        },
+      },
+    },
+  }
+  const attachedBaseline = compactRobotBaseline(attachedBatteryObs as any, null, 'active') as any
+  assert.equal(attachedBaseline.battery_v, 7.85, 'ready power monitor reports measured vbat')
 })

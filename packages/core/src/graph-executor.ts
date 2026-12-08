@@ -1443,11 +1443,12 @@ export async function executeGraph(
 
     const { finished, savedWaiting } = await invocationStorage.run(invocation, async () => {
       const previous = ownsInvocation && (durable.resume || durable.resumeEventId) ? await program.getState(config) : undefined;
+      const hasSavedCheckpoint = Boolean(previous?.config?.configurable?.checkpoint_id);
       // A queue receipt wakes an execution; its event may already have been read
       // by this waiting node. The saved interrupt identifies the next event needed.
       let resultState = previous?.tasks.some(task => task.interrupts?.length)
         ? previous.values as typeof Schedule.State
-        : await program.invoke(durable?.resume || durable?.resumeEventId ? null : {
+        : await program.invoke((durable?.resume || durable?.resumeEventId) && hasSavedCheckpoint ? null : {
         queue: executionOrder, counts: {}, nodeEntries: [], modelFeedback: {}, contextSnapshot: durable ? graphContextSnapshot(contextData) : {},
         startedAt: graphState.startTime, executionTransition: durable?.initialTransition,
       }, config);

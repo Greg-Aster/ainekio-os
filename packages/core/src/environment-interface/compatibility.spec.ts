@@ -751,6 +751,53 @@ try {
     'an initial Robot Observer capture failure must return to the correlated workflow for revision',
   );
 
+  for (const standaloneAction of [
+    { type: 'faceExpression' as const, expression: 'curious', sessionId: 'robot-1' },
+    { type: 'stop' as const, sessionId: 'robot-1' },
+  ]) {
+    const standaloneCmd = enqueueEnvironmentAction(standaloneAction, {
+      username: 'robot-owner',
+      source: 'autonomy',
+      originatingInstruction: `Parallel reflex ${standaloneAction.type}`,
+    });
+    const standaloneReceiptObs: EnvironmentObservation = {
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      sessionId: 'robot-1',
+      timestamp: new Date().toISOString(),
+      capabilities: { actions: ['faceExpression', 'stop'] },
+      feedback: [{
+        id: `standalone-${standaloneAction.type}-done`,
+        timestamp: new Date().toISOString(),
+        type: 'completed',
+        message: 'done',
+        actionId: standaloneCmd.id,
+        data: { command: standaloneAction.type === 'faceExpression' ? 'face' : 'stop' },
+      }],
+    };
+    assert.equal(
+      environmentObservationNeedsCognition(sanitizeEnvironmentBridgeObservation(standaloneReceiptObs)),
+      false,
+      `standalone non-durable ${standaloneAction.type} receipt must remain state-only`,
+    );
+    const standaloneResponse = await handleEnvironmentBridgeObservation(bridgeRequest({
+      Authorization: 'Bearer bridge-secret',
+    }, standaloneReceiptObs as unknown as Record<string, unknown>), () => 'robot-owner');
+    assert.equal(standaloneResponse.status, 200);
+    assert.equal(standaloneResponse.data.graphQueued, false);
+    assert.equal(standaloneResponse.data.reason, 'state_only_observation');
+    assert.equal(
+      manager.getAllTasks().filter(task => task.type === 'environment_observation').length,
+      1,
+      `standalone non-durable ${standaloneAction.type} receipt must not enqueue an Environment Mode turn`,
+    );
+    assert.equal(
+      readEnvironmentBridgeState().feedback.some(item => item.id === `standalone-${standaloneAction.type}-done`),
+      true,
+      `standalone non-durable ${standaloneAction.type} receipt must still persist in Bridge feedback state`,
+    );
+  }
+
   const rejectedPersistence = await handleEnvironmentBridgeActionResult(bridgeRequest({
     Authorization: 'Bearer bridge-secret',
   }, {

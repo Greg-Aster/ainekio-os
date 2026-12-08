@@ -137,6 +137,13 @@ function getUsersFilePath(): string {
   return systemPaths.usersDb;
 }
 
+let cachedUsersSnapshot: { filePath: string; statKey: string; store: UserStore } | null = null;
+let usersMutationEpoch = 0;
+
+export function getUsersMutationEpoch(): number {
+  return usersMutationEpoch;
+}
+
 /**
  * Load users from file.
  * Returns an empty store only when the database file does not exist yet;
@@ -145,8 +152,14 @@ function getUsersFilePath(): string {
  */
 function loadUsers(): UserStore {
   const usersFile = getUsersFilePath();
-  if (!fs.existsSync(usersFile)) {
+  const stat = fs.statSync(usersFile, { bigint: true, throwIfNoEntry: false });
+  if (!stat) {
+    cachedUsersSnapshot = null;
     return { users: [], version: 1 };
+  }
+  const statKey = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+  if (cachedUsersSnapshot && cachedUsersSnapshot.filePath === usersFile && cachedUsersSnapshot.statKey === statKey) {
+    return structuredClone(cachedUsersSnapshot.store);
   }
 
   const raw = fs.readFileSync(usersFile, 'utf-8');
@@ -154,13 +167,16 @@ function loadUsers(): UserStore {
   if (!parsed || !Array.isArray(parsed.users)) {
     throw new Error(`Invalid users database format in ${usersFile}`);
   }
-  return parsed;
+  cachedUsersSnapshot = { filePath: usersFile, statKey, store: parsed };
+  return structuredClone(parsed);
 }
 
 /**
  * Save users to file atomically (temp file + rename) with 0600 permissions.
  */
 function saveUsers(store: UserStore): void {
+  usersMutationEpoch += 1;
+  cachedUsersSnapshot = null;
   const usersFile = getUsersFilePath();
   const usersDir = path.dirname(usersFile);
   if (!fs.existsSync(usersDir)) {

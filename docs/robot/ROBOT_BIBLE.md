@@ -45,14 +45,19 @@ Read this section before editing cognitive graphs, autonomy, model roles/LoRAs,
 TTS/inner dialogue, or body capabilities. These six architectural contracts are
 owner-confirmed and non-negotiable:
 
-1. **Companion first — unrestricted intentional self-direction:** Ainekio is a
-   companion, friend, familiar, and assistant, not a walking appliance. We do not
-   add artificial limits on what the companion chooses to do. Talking, muttering
-   aloud, wandering when bored or curious, stretching or gesturing via Freestyle,
-   inspecting objects (`RT-DETRv2 + OWLv2` + `MoGe-2` metric depth + `Qwen3.5-9B`
-   multimodal vision), reflecting, daydreaming, or running Sleep are all valid
-   companion activities — always initiated **with intent** and evaluated
-   step-by-step in the continuous reasoning loop
+1. **Companion first — learned autonomous self-direction, never scripted behavior:**
+   Ainekio is a companion, friend, familiar, and assistant, not a walking appliance
+   or a state machine simulating companionship. Neural networks, LoRAs, and models
+   make all behavioral decisions dynamically from learned weights and accurate live
+   state; we **do not** code the behaviors or action sequences the robot chooses,
+   and we **do not** add hardcoded gates, timers, or artificial limits onto runtime
+   code. Talking and checking in with its owner, muttering aloud, wandering when
+   bored or curious, stretching or gesturing via Freestyle, inspecting objects
+   (`448×336` `Qwen3.5-9B` multimodal vision + 2D `[x, y]` pointing into `MoGe-2`
+   metric depth + `RT-DETRv2 + SFace` ambient tracking), reflecting, daydreaming,
+   resting watchfully, or running Sleep are all valid model-selected companion
+   activities — always initiated **with intent** and evaluated step-by-step in the
+   continuous reasoning loop
    ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)).
 2. **Persona as a dynamic `Qwen3.5-9B` LoRA (not prompt stuffing):** Persona
    identity and voice are served by a GGUF LoRA adapter loaded dynamically
@@ -101,49 +106,74 @@ owner-confirmed and non-negotiable:
      reaching `100%` (`selectActivatedOperations`), and reset the triggered bar
      to `0%`.
    - **`Full Auto`:** Continuous subconscious neural governance across live body
-     perception, conversation, persona/mood, goals, desires, inner life
-     (`reflector`, `curiosity`, `dreamer`, `train-of-thought`, `desire-agent`,
-     `mood`, `sleep`), and embodied action
+     perception, environment/body identity, conversation, persona/mood, standing
+     persona goals, multi-day Agency desires, environment-scoped short-term goals,
+     inner life (`reflector`, `curiosity`, `dreamer`, `train-of-thought`,
+     `desire-agent`, `mood`, `sleep`), and embodied action
      ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)),
-     coordinating parallel reflexive/social responses alongside ongoing
-     deliberative objectives without pegging the GPU.
-6. **Golden rule of autonomy — continuous subconscious neural governance (never scalar timers, single-track locks, or hardcoded scripts):**
+     coordinating parallel reflexive/social responses alongside deliberative
+     objectives on a **learned watchful companion duty-cycle** (`5 Hz` CPU
+     awareness with `0%` GPU idle rest between bounded System-2 episodes — never
+     pegging the GPU with nonstop back-to-back 9B loops).
+6. **Golden rule of autonomy — continuous subconscious neural governance and distinct goal horizons (never scalar timers, hardcoded gates, or scripted behaviors):**
    - **What qualifies as robot autonomy:** Just as the 50 Hz `NeuralPose` policy
      maintains closed-loop sensorimotor plasticity (recovering from trips, floor
      friction, and disturbances in real time without stopping to re-prompt an LLM),
      Ainekio's behavioral autonomy must be driven by a **continuous, stateful
      subconscious neural governor** that ingests *all* available live streams —
-     Body Control person/object tracks and identities (`RT-DETRv2 + OWLv2 + SFace`),
-     depth and proprioception (`MoGe-2`, IMU, joint feedback, battery), user voice
-     and text, persona and mood facets, standing persona goals, active and dormant
-     desires, recent conversation, inner dialogue/dreams/reflections, agent
-     outputs, and compute/queue load — continuously upgrading, downgrading, and
-     modulating priorities and actions in near real time.
+     Body Control person/object tracks and identities (`RT-DETRv2 + SFace`),
+     depth and proprioception (`MoGe-2`, IMU, joint feedback, battery), active
+     body/environment identity (`robotId`, virtual vs. physical), user voice
+     and text, persona and mood facets, standing persona goals, long-horizon
+     Agency desires, environment-scoped short-term goals, recent conversation,
+     inner dialogue/dreams/reflections, agent outputs, and compute/queue load —
+     continuously upgrading, downgrading, resting, and modulating priorities and
+     actions from learned weights rather than hardcoded rules.
+   - **Three distinct intent horizons (never conflate short-term room curiosity with long-horizon Agency desires):**
+     1. *Standing Persona Goals (`core.json`):* Identity-level developmental and
+        relational values edited only by `psychoanalyzer`.
+     2. *Long-Horizon Agency Desires (`state/agency/`, days to weeks):* Deeper
+        recurring themes noticed across conversations, memories, reflections, and
+        dreams — primarily fulfilling the owner's longer-term wellbeing or projects
+        (for example, easing loneliness, researching a replacement computer, or
+        making a pet happier) alongside genuine companion growth. A desire enters
+        `nascent`, strengthens or weakens gradually over days/weeks of attributed
+        human and experiential evidence (never from transient room props or the
+        robot's own autonomous retries), and progresses through `planning`,
+        `reviewing`, `awaiting_approval` / `approved`, `executing`, and outcome
+        review. Unapproved desires are never executed as room-search loops.
+     3. *Short-Term Embodied Goals & Situational Curiosities (seconds to minutes):*
+        Immediate model-chosen pursuits in the current space — spotting boxes and
+        checking them out, exploring an unvisited sector, playing or stretching, or
+        initiating a natural conversation with the owner. Short-term goals belong to
+        the environment where they formed: when the robot enters a new environment
+        (such as switching between the physical world and a simulator), its models
+        recognize from live visual and body-identity state that prior room goals no
+        longer apply, let them age out or replace them, or ask the owner about the
+        new space.
    - **Parallel responsiveness and live goal modulation during active work:**
      Pursuing an objective (for example, walking through a room searching for keys)
      must **never** blind the companion to new sensory or social evidence or force
      an all-or-nothing choice between ignoring the world and aborting the task.
      When live Body Control telemetry reports a recognized person (`Greg`), a
      relevant object, or a situational change mid-action, the subconscious governor
-     must be able to emit **concurrent non-blocking adjustments** — acknowledging
-     and greeting the person, shifting face expression or gaze, activating a
-     cue-matched desire, or steering/parking-and-resuming the active objective —
-     without requiring an unprompted heavy VLM image-capture cycle first.
+     emits **concurrent non-blocking adjustments** — acknowledging and greeting the
+     person, shifting face expression or gaze, steering, or parking-and-resuming the
+     active objective — without requiring an unprompted heavy VLM image-capture cycle.
    - **Closed causal through-line across mind and body:** Perceptions, human
-     exchanges, daydreams, overnight dreams, waking reflections, associative
-     trains of thought, mood shifts, desire formation, cue-triggered desire
-     recall (e.g., seeing dishes and recalling an unfinished desire to clean them),
-     and physical actions must form one connected causal loop through shared
-     working and persistent memory — never isolated fire-and-forget batch scripts.
+     exchanges, environment transitions, daydreams, overnight dreams, waking
+     reflections, associative trains of thought, mood shifts, long-horizon desire
+     nurturing, approved-desire cue recall, and physical/social actions form one
+     connected causal loop through shared working and persistent memory — never
+     isolated fire-and-forget batch scripts.
    - **Explicit non-qualification guard for all agents:** A scalar-only gate
-     blind to semantic identities/goals (such as the transitional 44-float
-     `salience_gru_v2` scaffold), a single-track `continue` hold that ignores
-     new cues while moving, hardcoded reaction rules, fixed task rotations, or
-     prompt-stripped tool wrappers that hide Ainekio's persona and goals **do not
-     qualify as companion autonomy**. Future work on autonomy must advance this
-     continuous neural governor architecture rather than layering patches, timers,
-     or scripted heuristics onto narrow triggers. See the
-     [autonomy architecture overhaul plan](../investigations/salience-governor-overhaul-scratchpad.md).
+     blind to semantic identities/goals, a single-track `continue` hold that ignores
+     new cues while moving, hardcoded behavioral gates or cooldown timers, fixed task
+     rotations, or prompt-stripped tool wrappers that hide Ainekio's persona and
+     hallucinate unverified objects **do not qualify as companion autonomy**. When
+     autonomous behavior misbehaves, fix the state attribution or retrain the neural
+     governor and LoRA datasets rather than piling hardcoded rules onto TypeScript.
+     See the [autonomy architecture overhaul plan](../investigations/salience-governor-overhaul-scratchpad.md).
 
 ## Robot functions
 
@@ -170,17 +200,20 @@ function has been demonstrated on the current installation.
 - Speech, sensing, movement and independent work can overlap where the body and
   providers support it. Requested ordering and actual data dependencies remain
   meaningful; a reply about an action needs that action's evidence.
-- **Full Auto continuously governs, modulates, and carries out meaningful
-  self-directed activity while enabled.** Driven by the continuous subconscious
-  neural governor alongside deliberative Persona/Planner workflows, it perceives
-  live Body Control streams, acknowledges people and environmental cues in parallel
-  with ongoing motion or search, muses, reflects on dreams and experiences, forms
-  and recalls desires from situational cues, shifts mood when warranted, delegates
-  agents, moves, or runs the Sleep workflow. Doing nothing after a single task,
-  going blind to live social/sensor cues while an action is running, returning no
-  operation, repeatedly assessing without activity, or waiting for an external
-  event to resume are not valid Full Auto behavior; substituting hardcoded task
-  rotations or scripted triggers is equally invalid. See the
+- **Full Auto continuously governs, modulates, rests watchfully, and carries out
+  meaningful self-directed activity from learned weights while enabled.** Driven by
+  the `5 Hz` CPU `SubconsciousCore` neural governor alongside deliberative
+  Persona/Planner workflows, it perceives live Body Control streams, notices
+  environment transitions and talks naturally with its owner, acknowledges people
+  and cues in parallel with ongoing motion, pursues environment-scoped short-term
+  curiosities, muses, reflects on dreams and experiences, nurtures multi-day Agency
+  desires over time, shifts mood when warranted, or runs the Sleep workflow.
+  Watchful `5 Hz` CPU presence (`hold_subconscious`, `0%` GPU idle) between bounded
+  System-2 episodes is healthy learned companion pacing: pegging the GPU with
+  nonstop back-to-back 9B loops, obsessing over an unachievable goal from a prior
+  environment, going permanently dormant and blind after a single task, or
+  substituting hardcoded gates, timers, or task rotations are all invalid Full Auto
+  behavior. See the
   [Full Auto contract](COMPANION_BEHAVIOR.md#full-auto-continuity--owner-contract).
 - Conversation can be valuable without creating a physical task or a durable goal.
 - Persona, recent buffers, persistent memories and learned parameters have distinct

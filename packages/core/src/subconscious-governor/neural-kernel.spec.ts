@@ -262,6 +262,8 @@ function makeStreamToken(opts: {
   isCommand?: boolean;
   isWish?: boolean;
   unanswered?: boolean;
+  valence?: number;
+  importance?: number;
   vividness?: number;
 }): StreamMemoryToken {
   const kindMap: Record<StreamMemorySourceKind, number> = {
@@ -280,8 +282,8 @@ function makeStreamToken(opts: {
   s[9] = opts.isQuestion ? 1 : 0;
   s[10] = opts.isCommand ? 1 : 0;
   s[11] = opts.isWish ? 1 : 0;
-  s[12] = 0.2;
-  s[13] = opts.isCommand ? 0.95 : 0.5;
+  s[12] = opts.valence ?? 0.2;
+  s[13] = opts.importance ?? (opts.isCommand ? 0.95 : 0.5);
   s[14] = opts.unanswered ? 1 : 0;
   s[15] = opts.vividness ?? 0;
 
@@ -656,101 +658,107 @@ test('Scenario (b): Seeing "dirty dishes in sink" spikes MemoryDesireResonanceHe
   const model = loadSubconsciousCoreFromDir();
 
   const runCueCheck = (embedFn: (text: string) => Float32Array, label: string) => {
-    const session = new SubconsciousGovernorSession(model);
-    const tokens = makeTokenSet({
-      sceneEntities: [
-        makeSceneEntity({
-          trackId: 'counter-1',
-          label: 'counter',
-          semanticText: 'kitchen counter',
-          embedding: embedFn('kitchen counter'),
-          bearingDeg: -22,
-          rangeMeters: 2.3,
-          inspected: true,
-          ageSeconds: 40,
-        }),
-        makeSceneEntity({
-          trackId: 'dishes-1',
-          label: 'dirty dishes',
-          semanticText: 'dirty dishes in sink',
-          embedding: embedFn('dirty dishes in sink'),
-          bearingDeg: 14,
-          rangeMeters: 1.5,
-          novelty: 0.6,
-          justAppeared: true,
-          inspected: false,
-          ageSeconds: 0.4,
-        }),
-      ],
-      bodyAndCompute: makeBodyToken({ walking: false, activeEmbodiedExec: false }),
-      goalsDesiresObjectives: [
-        makeGoalToken({
-          id: 'stand-1',
-          kind: 'standing_goal',
-          title: 'Standing goal: Notice subtle social cues and keep shared promises and unfinished tasks',
-          embedding: embedFn('Standing goal: Notice subtle social cues and keep shared promises and unfinished tasks'),
-        }),
-        makeGoalToken({
-          id: 'des-plants',
-          desireId: 'des-plants',
-          kind: 'desire',
-          title: 'Water the indoor plants before the soil dries out',
-          embedding: embedFn('Water the indoor plants before the soil dries out'),
-          isDormant: true,
-        }),
-        makeGoalToken({
-          id: 'des-dishes',
-          desireId: 'des-dishes',
-          kind: 'desire',
-          title: 'Wash the dishes',
-          embedding: embedFn('Wash the dishes'),
-          isDormant: true,
-        }),
-        makeGoalToken({
-          id: 'des-books',
-          desireId: 'des-books',
-          kind: 'desire',
-          title: 'Organize the scattered books back onto the bookshelf',
-          embedding: embedFn('Organize the scattered books back onto the bookshelf'),
-          isDormant: true,
-        }),
-        makeGoalToken({
-          id: 'des-guitar',
-          desireId: 'des-guitar',
-          kind: 'desire',
-          title: 'Practice a fingerstyle melody on the guitar',
-          embedding: embedFn('Practice a fingerstyle melody on the guitar'),
-          isDormant: true,
-        }),
-      ],
-      streamMemories: [
-        makeStreamToken({
-          id: 'fg-idle',
-          sourceKind: 'foreground_mind',
-          speaker: 'self',
-          text: 'Foreground mind: quiet idle readiness in studio, watching surroundings',
-          ageSeconds: 2.0,
-        }),
-      ],
-    });
+    for (const approved of [true, false]) {
+      const session = new SubconsciousGovernorSession(model);
+      const tokens = makeTokenSet({
+        sceneEntities: [
+          makeSceneEntity({
+            trackId: 'counter-1',
+            label: 'counter',
+            semanticText: 'kitchen counter',
+            embedding: embedFn('kitchen counter'),
+            bearingDeg: -22,
+            rangeMeters: 2.3,
+            inspected: true,
+            ageSeconds: 40,
+          }),
+          makeSceneEntity({
+            trackId: 'dishes-1',
+            label: 'dirty dishes',
+            semanticText: 'dirty dishes in sink',
+            embedding: embedFn('dirty dishes in sink'),
+            bearingDeg: 14,
+            rangeMeters: 1.5,
+            novelty: 0.6,
+            justAppeared: true,
+            inspected: false,
+            ageSeconds: 0.4,
+          }),
+        ],
+        bodyAndCompute: makeBodyToken({ walking: false, activeEmbodiedExec: false }),
+        goalsDesiresObjectives: [
+          makeGoalToken({
+            id: 'stand-1',
+            kind: 'standing_goal',
+            title: 'Standing goal: Notice subtle social cues and keep shared promises and unfinished tasks',
+            embedding: embedFn('Standing goal: Notice subtle social cues and keep shared promises and unfinished tasks'),
+          }),
+          makeGoalToken({
+            id: 'des-plants',
+            desireId: 'des-plants',
+            kind: 'desire',
+            title: 'Water the indoor plants before the soil dries out',
+            embedding: embedFn('Water the indoor plants before the soil dries out'),
+            isDormant: true,
+          }),
+          makeGoalToken({
+            id: 'des-dishes',
+            desireId: 'des-dishes',
+            kind: 'desire',
+            title: 'Wash the dishes',
+            embedding: embedFn('Wash the dishes'),
+            isDormant: !approved,
+            isActiveReady: approved,
+          }),
+          makeGoalToken({
+            id: 'des-books',
+            desireId: 'des-books',
+            kind: 'desire',
+            title: 'Organize the scattered books back onto the bookshelf',
+            embedding: embedFn('Organize the scattered books back onto the bookshelf'),
+            isDormant: true,
+          }),
+          makeGoalToken({
+            id: 'des-guitar',
+            desireId: 'des-guitar',
+            kind: 'desire',
+            title: 'Practice a fingerstyle melody on the guitar',
+            embedding: embedFn('Practice a fingerstyle melody on the guitar'),
+            isDormant: true,
+          }),
+        ],
+        streamMemories: [
+          makeStreamToken({
+            id: 'fg-idle',
+            sourceKind: 'foreground_mind',
+            speaker: 'self',
+            text: 'Foreground mind: quiet idle readiness in studio, watching surroundings',
+            ageSeconds: 2.0,
+          }),
+        ],
+      });
 
-    const out = session.step(tokens);
-    const byId = new Map(out.memoryResonance.desireResonanceScores.map((d) => [d.desireId, d.score]));
-    const dishesScore = byId.get('des-dishes') ?? 0;
-    const plantsScore = byId.get('des-plants') ?? 1;
-    const booksScore = byId.get('des-books') ?? 1;
-    const guitarScore = byId.get('des-guitar') ?? 1;
+      const out = session.step(tokens);
+      const byId = new Map(out.memoryResonance.desireResonanceScores.map((d) => [d.desireId, d.score]));
+      const dishesScore = byId.get('des-dishes') ?? 0;
+      const plantsScore = byId.get('des-plants') ?? 1;
+      const booksScore = byId.get('des-books') ?? 1;
+      const guitarScore = byId.get('des-guitar') ?? 1;
 
-    console.log(
-      `[SubconsciousCore][${label}] desire resonance: dishes=${dishesScore.toFixed(3)} | distractors=[${plantsScore.toFixed(3)}, ${booksScore.toFixed(3)}, ${guitarScore.toFixed(3)}]`,
-    );
+      console.log(
+        `[SubconsciousCore][${label}][approved=${approved}] desire resonance: dishes=${dishesScore.toFixed(3)} | distractors=[${plantsScore.toFixed(3)}, ${booksScore.toFixed(3)}, ${guitarScore.toFixed(3)}] -> ${out.cortexEscalation.action}`,
+      );
 
-    assert.ok(dishesScore > 0.7, `[${label}] Expected "Wash the dishes" resonance > 0.7, got ${dishesScore}`);
-    assert.ok(plantsScore < 0.2, `[${label}] Expected unrelated plants desire < 0.2, got ${plantsScore}`);
-    assert.ok(booksScore < 0.2, `[${label}] Expected unrelated books desire < 0.2, got ${booksScore}`);
-    assert.ok(guitarScore < 0.2, `[${label}] Expected unrelated guitar desire < 0.2, got ${guitarScore}`);
-    assert.equal(out.cortexEscalation.action, 'escalate_embodied_loop');
-    assert.equal(out.cortexEscalation.targetTokenIndex, 2);
+      assert.ok(dishesScore > 0.7, `[${label}] Expected "Wash the dishes" resonance > 0.7, got ${dishesScore}`);
+      assert.ok(plantsScore < 0.2, `[${label}] Expected unrelated plants desire < 0.2, got ${plantsScore}`);
+      assert.ok(booksScore < 0.2, `[${label}] Expected unrelated books desire < 0.2, got ${booksScore}`);
+      assert.ok(guitarScore < 0.2, `[${label}] Expected unrelated guitar desire < 0.2, got ${guitarScore}`);
+      assert.equal(
+        out.cortexEscalation.action,
+        approved ? 'escalate_embodied_loop' : 'dispatch_desire_agent',
+      );
+      assert.equal(out.cortexEscalation.targetTokenIndex, 2);
+    }
   };
 
   // 1. Cold-tick / offline hash space
@@ -1068,4 +1076,101 @@ test('Scenario (e): Overnight dream triggers morning reflector, sleep window tri
   assert.equal(overloadOut.cortexEscalation.action, 'hold_subconscious');
   assert.equal(overloadOut.parallelReflex.faceExpression, 'overwhelmed');
   assert.equal(overloadOut.parallelReflex.fastSocialSpeech, 'silent');
+});
+
+test('Scenario (f): Watchful post-activity idle holds subconscious (0% GPU), while fresh environment transition escalates embodied loop', () => {
+  const model = loadSubconsciousCoreFromDir();
+
+  // 1. Settled room right after completing an exploration scan -> hold_subconscious (0% GPU cost)
+  const watchfulBody = makeBodyToken({ unexploredRatio: 0.02, secSinceHumanSpeech: 940 });
+  watchfulBody.scalars[31] = logNorm(18, 1800); // 18s since last completed escalation
+  const watchfulOut = new SubconsciousGovernorSession(model).step(
+    makeTokenSet({
+      sceneEntities: [
+        makeSceneEntity({
+          trackId: 'desk-settled',
+          label: 'desk',
+          semanticText: 'wooden office desk',
+          bearingDeg: 0,
+          rangeMeters: 2.4,
+          novelty: 0.03,
+          inspected: true,
+          ageSeconds: 55,
+        }),
+      ],
+      bodyAndCompute: watchfulBody,
+      personaAffect: makePersonaToken({ localHour: 14.5 }),
+      goalsDesiresObjectives: [
+        makeGoalToken({
+          id: 'stand-1',
+          kind: 'standing_goal',
+          title: 'Standing goal: Be a perceptive, warm, genuine embodied companion with Greg',
+        }),
+      ],
+      streamMemories: [
+        makeStreamToken({
+          id: 'done-1',
+          sourceKind: 'assistant_turn',
+          speaker: 'self',
+          text: 'I explored every direction around me and noticed a variety of objects along the way!',
+          ageSeconds: 18,
+          valence: 0.25,
+        }),
+        makeStreamToken({
+          id: 'fg-done-1',
+          sourceKind: 'foreground_mind',
+          speaker: 'self',
+          text: 'recent goal (completed): Explore nearby open room sectors',
+          ageSeconds: 2,
+          importance: 0.85,
+        }),
+      ],
+    }),
+  );
+  assert.equal(watchfulOut.cortexEscalation.action, 'hold_subconscious');
+  assert.equal(watchfulOut.cortexEscalation.selectedOperationId, null);
+  assert.equal(watchfulOut.parallelReflex.fastSocialSpeech, 'silent');
+
+  // 2. Fresh environment transition into simulated arena -> escalate_embodied_loop + curious face
+  const transBody = makeBodyToken({ unexploredRatio: 0.65, secSinceHumanSpeech: 210 });
+  transBody.scalars[31] = logNorm(75, 1800);
+  const transOut = new SubconsciousGovernorSession(model).step(
+    makeTokenSet({
+      sceneEntities: [
+        makeSceneEntity({
+          trackId: 'sim-obj-1',
+          label: 'desk',
+          semanticText: 'wooden office desk',
+          bearingDeg: 8,
+          rangeMeters: 2.2,
+          novelty: 0.55,
+          justAppeared: true,
+          inspected: false,
+          ageSeconds: 2,
+        }),
+      ],
+      bodyAndCompute: transBody,
+      personaAffect: makePersonaToken({ localHour: 14.5 }),
+      goalsDesiresObjectives: [
+        makeGoalToken({
+          id: 'stand-1',
+          kind: 'standing_goal',
+          title: 'Standing goal: Be a perceptive, warm, genuine embodied companion with Greg',
+        }),
+      ],
+      streamMemories: [
+        makeStreamToken({
+          id: 'fg-trans-1',
+          sourceKind: 'foreground_mind',
+          speaker: 'self',
+          text: 'entered simulated environment (ainekio-v2-sim) from ainekio-p4-e6ebe5',
+          ageSeconds: 1,
+          importance: 0.88,
+        }),
+      ],
+    }),
+  );
+  assert.equal(transOut.cortexEscalation.action, 'escalate_embodied_loop');
+  assert.equal(transOut.cortexEscalation.selectedOperationId, 'robot-autonomy-executor');
+  assert.equal(transOut.parallelReflex.faceExpression, 'curious');
 });

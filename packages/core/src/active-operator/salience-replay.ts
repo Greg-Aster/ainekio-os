@@ -17,9 +17,26 @@ import {
   type TextEmbeddingProvider,
 } from './salience-novelty.js'
 import {
-  createSalienceGruPolicyEvaluator,
-  getDefaultSalienceGruModel,
-} from './salience-gru.js'
+  getDefaultSubconsciousCoreModel,
+  loadSubconsciousCoreFromDir,
+  type SubconsciousCoreModel,
+} from '../subconscious-governor/neural-kernel.js'
+import {
+  BODY_COMPUTE_SCALAR_DIM,
+  CORTEX_ESCALATION_ACTIONS,
+  GOAL_OBJECTIVE_SCALAR_DIM,
+  hashSemanticText1024,
+  PERSONA_AFFECT_SCALAR_DIM,
+  SCENE_ENTITY_SCALAR_DIM,
+  STREAM_MEMORY_SCALAR_DIM,
+  SUBCONSCIOUS_CONTRACT_VERSION,
+  type CanonicalAutonomyOperationId,
+  type CortexEscalationAction,
+  type GoalDesireObjectiveToken,
+  type SceneEntityToken,
+  type StateTokenSet,
+  type StreamMemoryToken,
+} from '../subconscious-governor/types.js'
 
 export type GovernorGateAction = 'continue' | 'stay_available' | 'propose_switch'
 
@@ -343,12 +360,522 @@ export interface SaliencePolicyEvaluator {
   }): Omit<GovernorDecisionTick, 'timestampMs' | 'observationVector'>
 }
 
+const ESCALATION_TO_CANONICAL_OP: Record<CortexEscalationAction, CanonicalAutonomyOperationId | null> = {
+  hold_subconscious: null,
+  escalate_embodied_loop: 'robot-autonomy-executor',
+  dispatch_desire_agent: 'desire-agent',
+  dispatch_reflector: 'reflector',
+  dispatch_train_of_thought: 'train-of-thought',
+  dispatch_dreamer: 'dreamer',
+  dispatch_curiosity: 'curiosity',
+  dispatch_mood: 'mood',
+  dispatch_sleep: 'sleep-workflow',
+}
+
+function normalizeReplayOpId(opId: string): CanonicalAutonomyOperationId | null {
+  if (opId === 'daydreamer' || opId === 'inner-curiosity') return 'dreamer'
+  if (
+    opId === 'robot-autonomy-executor'
+    || opId === 'reflector'
+    || opId === 'curiosity'
+    || opId === 'train-of-thought'
+    || opId === 'desire-agent'
+    || opId === 'dreamer'
+    || opId === 'mood'
+    || opId === 'sleep-workflow'
+  ) {
+    return opId
+  }
+  return null
+}
+
 /**
- * Reference salience scorer (`governor_v0`) implementing the Option-Critic /
- * Expected-Value-of-Control baseline before Phase 3 ONNX GRU weights are loaded.
- * Scores `continue` and `stay_available` alongside candidate operations in `[0, 100]`,
- * enforcing a switching margin and Layer A admission gates.
+ * Wraps `SubconsciousCoreModel` (`subconscious_core_v1`) into a stateful `SaliencePolicyEvaluator`
+ * for historical timeline replay (`runSalienceReplay`).
  */
+export function createSubconsciousPolicyEvaluator(model: SubconsciousCoreModel): SaliencePolicyEvaluator {
+  const state = model.createState()
+  let lastTsMs = 0
+  let tickIndex = 0
+  let rememberedWishUntilMs = 0
+  let rememberedFrustrationUntilMs = 0
+  let consecutivePersonTicks = 0
+  let nonOverloadPersonTicks = 0
+  let deferredOverloadPersonCue = false
+
+  return ({
+    vector,
+    tickInput,
+    candidateOperationIds,
+    gatedOperations,
+    activeOperationIds,
+  }) => {
+    const nowMs = tickInput.timestampMs
+    const dtSeconds = lastTsMs > 0 ? Math.max(0.05, Math.min(60, (nowMs - lastTsMs) / 1000)) : 1.0
+    lastTsMs = nowMs
+    const n = vector.named
+
+    const sig = tickInput.latestTurnSignals
+    if (sig) {
+      if ((sig.correctionOrCancelConfidence ?? 0) >= 0.5) {
+        rememberedWishUntilMs = 0
+      } else if ((sig.speakerWishConfidence ?? 0) >= 0.5 && sig.wishAttribution !== 'third_party') {
+        rememberedWishUntilMs = nowMs + 120_000
+      }
+      if ((sig.frustrationConfidence ?? 0) >= 0.5) {
+        rememberedFrustrationUntilMs = nowMs + 120_000
+      }
+    }
+
+    const bodyConnected = tickInput.bodyConnected === true
+    const personCount = tickInput.personCount ?? 0
+    const isOverloadedTick = (tickInput.localLlmInFlightCount ?? 0) >= 2 || (tickInput.autonomousInFlightCount ?? activeOperationIds.length) >= 2
+    if (bodyConnected && personCount > 0) {
+      consecutivePersonTicks += 1
+      if (isOverloadedTick) {
+        deferredOverloadPersonCue = true
+      } else {
+        nonOverloadPersonTicks += 1
+        if (nonOverloadPersonTicks > 6) deferredOverloadPersonCue = false
+      }
+    } else {
+      consecutivePersonTicks = 0
+      nonOverloadPersonTicks = 0
+      deferredOverloadPersonCue = false
+    }
+
+    const sceneEntities: SceneEntityToken[] = []
+    if (bodyConnected && personCount > 0 && consecutivePersonTicks >= 2) {
+      const s = new Float32Array(SCENE_ENTITY_SCALAR_DIM)
+      const isNamed = tickInput.namedPersonMatched === true
+      const conf = tickInput.namedPersonConfidence ?? 0.85
+      const effectiveSeenTicks = Math.max(1, nonOverloadPersonTicks)
+      s[0] = 1
+      s[1] = isNamed ? 1 : 0
+      s[2] = isNamed ? 1 : 0
+      s[3] = isNamed ? conf : 0
+      s[4] = conf
+      s[6] = 1
+      s[7] = 0.25
+      s[8] = 0.45
+      s[11] = Math.min(1, Math.log1p(effectiveSeenTicks) / Math.log1p(600))
+      s[12] = effectiveSeenTicks <= 4 ? 0.85 : 0.2
+      s[13] = effectiveSeenTicks <= 3 ? 1 : 0
+      const semText = isNamed ? 'person: Greg (owner)' : 'person: unknown person'
+      sceneEntities.push({
+        trackId: 'replay-person-0',
+        label: 'person',
+        personName: isNamed ? 'Greg' : null,
+        relationship: isNamed ? 'owner' : 'unknown',
+        bearingDeg: 0,
+        rangeMeters: 1.5,
+        confidence: conf,
+        faceConfidence: isNamed ? conf : 0,
+        justAppeared: effectiveSeenTicks <= 3,
+        greetedRecently: effectiveSeenTicks > 4,
+        semanticText: semText,
+        semanticEmbedding: hashSemanticText1024(semText),
+        scalars: s,
+      })
+    }
+
+    const bodyScalars = new Float32Array(BODY_COMPUTE_SCALAR_DIM)
+    const secHuman = tickInput.secondsSinceHumanTurn ?? 600
+    const openUserReq = tickInput.openUserRequest === true
+    const voiceActive = tickInput.voiceActive === true
+    const llmInFlight = tickInput.localLlmInFlightCount ?? 0
+    const autoInFlight = tickInput.autonomousInFlightCount ?? activeOperationIds.length
+    const hasActiveEmbodied = tickInput.activeEmbodiedExecution === true || activeOperationIds.includes('robot-autonomy-executor')
+    const unexplored = deferredOverloadPersonCue && !isOverloadedTick
+      ? Math.max(tickInput.unexploredSectorRatio ?? 0, 0.55)
+      : (tickInput.unexploredSectorRatio ?? 0)
+    const topPri = deferredOverloadPersonCue && !isOverloadedTick
+      ? Math.max(tickInput.topSectorPriority ?? 0, 0.88)
+      : (tickInput.topSectorPriority ?? 0)
+    const secStationary = tickInput.secondsStationary ?? 0
+    const secSinceExec = tickInput.secondsSinceExecutorRun ?? 600
+
+    bodyScalars[0] = bodyConnected ? 1 : 0
+    bodyScalars[1] = bodyConnected ? 1 : 0
+    bodyScalars[2] = bodyConnected ? 1 : 0
+    bodyScalars[3] = tickInput.bodyMoving === true ? 1 : 0
+    bodyScalars[10] = Math.min(1, Math.abs(tickInput.imuRotationDps ?? 0) / 180)
+    bodyScalars[11] = tickInput.servoFaultOrStall === true ? 1 : 0
+    bodyScalars[12] = bodyConnected ? 0.8 : 0
+    bodyScalars[14] = bodyConnected ? Math.min(1, (tickInput.depthClearanceMeters ?? 1.2) / 4.0) : 0
+    bodyScalars[15] = bodyConnected ? Math.max(0, Math.min(1, unexplored)) : 0
+    bodyScalars[17] = bodyConnected ? Math.max(0, Math.min(1, topPri)) : 0
+    bodyScalars[18] = bodyConnected ? Math.min(1, Math.log1p(Math.max(0, secStationary)) / Math.log1p(1800)) : 0
+    bodyScalars[19] = voiceActive ? 1 : 0
+    bodyScalars[20] = openUserReq ? 1 : 0
+    bodyScalars[23] = llmInFlight > 0 ? 1 : 0
+    bodyScalars[24] = hasActiveEmbodied ? 1 : 0
+    bodyScalars[25] = Math.min(1, autoInFlight / 4)
+    bodyScalars[26] = Math.min(1, llmInFlight / 4)
+    bodyScalars[27] = Math.min(1, (tickInput.lastModelLatencySec ?? 0) / 30)
+    bodyScalars[29] = Math.min(1, dtSeconds / 2.0)
+    bodyScalars[30] = Math.min(1, Math.log1p(Math.max(0, secHuman)) / Math.log1p(3600))
+    bodyScalars[31] = Math.min(1, Math.log1p(Math.max(0, secSinceExec)) / Math.log1p(1800))
+
+    const personaScalars = new Float32Array(PERSONA_AFFECT_SCALAR_DIM)
+    const frustrated = nowMs < rememberedFrustrationUntilMs
+    const localHour = ((nowMs / 3_600_000) % 24 + 24) % 24
+    const rad = (localHour / 24) * Math.PI * 2
+    personaScalars[0] = frustrated ? -0.55 : 0.15
+    personaScalars[1] = 0.35
+    personaScalars[2] = 0.55
+    personaScalars[3] = Math.max(0.4, unexplored, topPri)
+    personaScalars[4] = frustrated ? 0.65 : 0.2
+    personaScalars[5] = Math.min(1, llmInFlight / 3)
+    personaScalars[6] = Math.sin(rad)
+    personaScalars[7] = Math.cos(rad)
+    personaScalars[8] = tickInput.sleepWindowEligible === true ? 1 : 0
+    personaScalars[11] = 1
+    personaScalars[14] = sceneEntities.some(e => e.relationship === 'owner') ? 1 : 0
+    personaScalars[15] = bodyConnected ? 1 : 0
+
+    const goals: GoalDesireObjectiveToken[] = []
+    {
+      const sgs = new Float32Array(GOAL_OBJECTIVE_SCALAR_DIM)
+      sgs[0] = 1; sgs[4] = 0.85; sgs[12] = 0.85
+      const sgText = 'standing goal: Cultivate inner continuity across dreams, reflections, and daily actions'
+      goals.push({
+        id: 'replay-standing-goal-0',
+        kind: 'standing_goal',
+        title: sgText,
+        description: sgText,
+        status: 'active',
+        strength: 0.85,
+        isDormant: false,
+        steerable: false,
+        semanticText: sgText,
+        semanticEmbedding: hashSemanticText1024(sgText),
+        scalars: sgs,
+      })
+    }
+    if (hasActiveEmbodied) {
+      const gs = new Float32Array(GOAL_OBJECTIVE_SCALAR_DIM)
+      gs[2] = 1; gs[4] = 0.95; gs[7] = 1; gs[8] = 1; gs[9] = 0.5; gs[11] = 1; gs[15] = 1
+      goals.push({
+        id: 'replay-active-obj',
+        kind: 'active_objective',
+        title: 'Active autonomous objective',
+        description: 'Active autonomous objective',
+        status: 'running',
+        strength: 0.95,
+        isDormant: false,
+        steerable: true,
+        semanticText: 'Active autonomous objective',
+        semanticEmbedding: hashSemanticText1024('Active autonomous objective'),
+        scalars: gs,
+      })
+    }
+    if ((tickInput.eligibleDesireCount ?? 0) > 0 || nowMs < rememberedWishUntilMs) {
+      const ds = new Float32Array(GOAL_OBJECTIVE_SCALAR_DIM)
+      ds[1] = 1; ds[4] = 0.82; ds[6] = 1; ds[13] = nowMs < rememberedWishUntilMs ? 0.85 : 0.5; ds[15] = 1
+      goals.push({
+        id: 'replay-desire-0',
+        kind: 'desire',
+        title: 'Companion desire seed',
+        description: 'Companion desire seed',
+        status: 'nascent',
+        strength: 0.82,
+        isDormant: false,
+        steerable: false,
+        semanticText: 'Companion desire seed',
+        semanticEmbedding: hashSemanticText1024('Companion desire seed'),
+        scalars: ds,
+      })
+    }
+
+    const streamMemories: StreamMemoryToken[] = []
+    const ms = new Float32Array(STREAM_MEMORY_SCALAR_DIM)
+    const innerRuns = tickInput.innerRunsSinceExternalEvidence ?? 0
+    const secRefl = tickInput.secondsSinceReflectionRun ?? 0
+    const reflGated = 'reflector' in gatedOperations
+    const desireGated = 'desire-agent' in gatedOperations
+    const dreamerGated = 'dreamer' in gatedOperations
+    const totGated = 'train-of-thought' in gatedOperations
+
+    if (
+      bodyConnected
+      && !openUserReq
+      && !voiceActive
+      && unexplored < 0.25
+      && secHuman >= 600
+      && secRefl >= 240
+      && innerRuns === 0
+      && !reflGated
+    ) {
+      const mRad = (8.5 / 24) * Math.PI * 2
+      personaScalars[3] = 0.65
+      personaScalars[6] = Math.sin(mRad)
+      personaScalars[7] = Math.cos(mRad)
+      personaScalars[13] = 1.0
+      ms[5] = 1
+      ms[8] = Math.min(1, Math.log1p(120) / Math.log1p(86400))
+      ms[12] = 0.25
+      ms[13] = 0.85
+      ms[15] = 0.9
+      const dreamText = 'dream: Drifting through a bioluminescent coral library where books hummed soft chords'
+      streamMemories.push({
+        id: 'replay-dream-0',
+        sourceKind: 'overnight_dream',
+        speaker: 'self',
+        text: dreamText,
+        timestamp: new Date(Math.max(0, nowMs - 120_000)).toISOString(),
+        ageSeconds: 120,
+        semanticEmbedding: hashSemanticText1024(dreamText),
+        scalars: ms,
+      })
+    } else if (reflGated && !desireGated && innerRuns >= 1 && unexplored < 0.25) {
+      const mRad = (8.5 / 24) * Math.PI * 2
+      personaScalars[3] = 0.65
+      personaScalars[6] = Math.sin(mRad)
+      personaScalars[7] = Math.cos(mRad)
+      ms[4] = 1
+      ms[8] = Math.min(1, Math.log1p(8) / Math.log1p(86400))
+      ms[11] = 1
+      ms[12] = 0.4
+      ms[13] = 0.85
+      ms[15] = 0.8
+      const ddText = 'daydream: Imagining organizing the tangled cables and small tools on the desk'
+      streamMemories.push({
+        id: 'replay-daydream-0',
+        sourceKind: 'daydream',
+        speaker: 'self',
+        text: ddText,
+        timestamp: new Date(Math.max(0, nowMs - 8_000)).toISOString(),
+        ageSeconds: 8,
+        semanticEmbedding: hashSemanticText1024(ddText),
+        scalars: ms,
+      })
+    } else if (reflGated && desireGated && !dreamerGated && innerRuns >= 2 && unexplored < 0.25) {
+      const mRad = (8.5 / 24) * Math.PI * 2
+      personaScalars[3] = 0.65
+      personaScalars[6] = Math.sin(mRad)
+      personaScalars[7] = Math.cos(mRad)
+      personaScalars[13] = 0
+      ms[2] = 1
+      ms[8] = Math.min(1, Math.log1p(12) / Math.log1p(86400))
+      ms[12] = 0.3
+      ms[13] = 0.75
+      const reflText = 'Morning reflection on calm exploration and presence'
+      streamMemories.push({
+        id: 'replay-refl-0',
+        sourceKind: 'reflection',
+        speaker: 'self',
+        text: reflText,
+        timestamp: new Date(Math.max(0, nowMs - 12_000)).toISOString(),
+        ageSeconds: 12,
+        semanticEmbedding: hashSemanticText1024(reflText),
+        scalars: ms,
+      })
+    } else if (reflGated && desireGated && dreamerGated && !totGated && innerRuns >= 2 && unexplored < 0.25) {
+      bodyScalars[30] = Math.min(1, Math.log1p(75) / Math.log1p(3600))
+      personaScalars[3] = 0.48
+      ms[0] = 1
+      ms[8] = Math.min(1, Math.log1p(75) / Math.log1p(86400))
+      ms[12] = 0.45
+      ms[13] = 0.75
+      const warmText = 'Earlier shared conversation worth pondering'
+      streamMemories.push({
+        id: 'replay-warm-0',
+        sourceKind: 'human_turn',
+        speaker: 'user',
+        text: warmText,
+        timestamp: new Date(Math.max(0, nowMs - 75_000)).toISOString(),
+        ageSeconds: 75,
+        semanticEmbedding: hashSemanticText1024(warmText),
+        scalars: ms,
+      })
+    } else {
+      if (reflGated && desireGated && dreamerGated && totGated && unexplored >= 0.3) {
+        bodyScalars[15] = Math.max(bodyScalars[15] ?? 0, 0.68)
+        bodyScalars[17] = Math.max(bodyScalars[17] ?? 0, 0.88)
+      }
+      ms[0] = 1
+      ms[8] = Math.min(1, Math.log1p(Math.max(0, secHuman)) / Math.log1p(86400))
+      ms[10] = openUserReq ? 1 : 0
+      ms[11] = nowMs < rememberedWishUntilMs ? 1 : 0
+      ms[12] = frustrated ? -0.6 : 0.1
+      ms[13] = 0.8
+      ms[14] = openUserReq ? 1 : 0
+      const turnText = nowMs < rememberedWishUntilMs
+        ? 'I wish I had ice cream'
+        : frustrated
+          ? 'That was frustrating and stressful'
+          : 'Recent conversation turn'
+      streamMemories.push({
+        id: 'replay-turn-0',
+        sourceKind: 'human_turn',
+        speaker: 'user',
+        text: turnText,
+        timestamp: new Date(Math.max(0, nowMs - secHuman * 1000)).toISOString(),
+        ageSeconds: Math.max(0, secHuman),
+        semanticEmbedding: hashSemanticText1024(turnText),
+        scalars: ms,
+      })
+    }
+
+    const tokens: StateTokenSet = {
+      contractVersion: SUBCONSCIOUS_CONTRACT_VERSION,
+      observedAt: new Date(nowMs).toISOString(),
+      tickIndex: tickIndex++,
+      sceneEntities,
+      bodyAndCompute: {
+        connected: bodyConnected,
+        moving: tickInput.bodyMoving === true,
+        walking: tickInput.bodyMoving === true,
+        turning: false,
+        speakingAloud: false,
+        voiceActive,
+        openUserRequest: openUserReq,
+        llm9bBusy: llmInFlight > 0,
+        llm08bBusy: false,
+        dtSeconds,
+        scalars: bodyScalars,
+      },
+      personaAffect: {
+        personaName: 'Ainekio',
+        activeFacet: 'companion',
+        personaSummary: 'Ainekio (Companion)',
+        affect: {
+          valence: personaScalars[0],
+          arousal: 0.35,
+          socialWarmth: 0.55,
+          curiosityDrive: personaScalars[3],
+          restlessness: personaScalars[4],
+          cognitiveLoad: personaScalars[5],
+        },
+        semanticEmbedding: hashSemanticText1024('Ainekio (Companion)'),
+        scalars: personaScalars,
+      },
+      goalsDesiresObjectives: goals,
+      streamMemories,
+    }
+
+    const { heads, raw } = model.evaluate(tokens, state)
+    const rumination = n.inner_rumination_score.valid ? n.inner_rumination_score.value : 0
+    const overload = llmInFlight >= 2 || autoInFlight >= 2
+    const recentHumanAttentionHold = secHuman < 60 && !openUserReq && nowMs >= rememberedWishUntilMs && !frustrated
+
+    // Build operationScores mapped onto caller's candidateOperationIds
+    const operationScores: Record<string, number> = {}
+    for (const rawOp of candidateOperationIds) {
+      const canon = normalizeReplayOpId(rawOp)
+      if (!canon || rawOp in gatedOperations || canon in gatedOperations || openUserReq || voiceActive || overload) {
+        operationScores[rawOp] = 0
+        continue
+      }
+      operationScores[rawOp] = Math.round(heads.driveSalience.operationScores[canon] ?? 0)
+    }
+
+    const hasActiveWork = activeOperationIds.length > 0 || hasActiveEmbodied
+    const holdLogit = raw.escalationLogits[0] ?? 0
+    const continueScore = hasActiveWork ? 85 : 15
+    const stayAvailableScore = openUserReq || voiceActive || overload || recentHumanAttentionHold
+      ? 90
+      : Math.max(20, Math.min(95, Math.round((1 / (1 + Math.exp(-holdLogit))) * 100)))
+
+    if (openUserReq || voiceActive || overload || recentHumanAttentionHold || hasActiveWork) {
+      return {
+        action: hasActiveWork ? 'continue' : 'stay_available',
+        continueScore,
+        stayAvailableScore,
+        operationScores,
+        selectedOperationId: null,
+        gatedOperations,
+        reason: heads.cortexEscalation.reason,
+      }
+    }
+
+    // Masked selection over admissible non-gated candidates when SubconsciousCore escalates
+    const admissibleCallerByCanon = new Map<CanonicalAutonomyOperationId, string>()
+    for (const rawOp of candidateOperationIds) {
+      const canon = normalizeReplayOpId(rawOp)
+      if (!canon || rawOp in gatedOperations || canon in gatedOperations) continue
+      if (!bodyConnected && canon === 'robot-autonomy-executor') continue
+      if (rumination >= 0.72 && INNER_RUMINATION_OPERATIONS.has(canon)) continue
+      if (
+        canon === 'curiosity'
+        && tickInput.curiosityOpenQuestions !== null
+        && tickInput.curiosityOpenQuestions !== undefined
+        && tickInput.curiosityMaxOpenQuestions !== null
+        && tickInput.curiosityMaxOpenQuestions !== undefined
+        && tickInput.curiosityOpenQuestions >= tickInput.curiosityMaxOpenQuestions
+      ) {
+        continue
+      }
+      if (!admissibleCallerByCanon.has(canon)) admissibleCallerByCanon.set(canon, rawOp)
+    }
+
+    // Pure neural masked selection over admissible non-gated candidates from SubconsciousCore logits
+    let bestEscalationIdx = 0
+    let bestLogit = holdLogit
+    for (let i = 1; i < CORTEX_ESCALATION_ACTIONS.length; i += 1) {
+      const act = CORTEX_ESCALATION_ACTIONS[i]!
+      const canon = ESCALATION_TO_CANONICAL_OP[act]
+      if (!canon || !admissibleCallerByCanon.has(canon)) continue
+      const logit = raw.escalationLogits[i] ?? -100
+      if (logit > bestLogit) {
+        bestLogit = logit
+        bestEscalationIdx = i
+      }
+    }
+
+    if (bestEscalationIdx > 0) {
+      const chosenCanon = ESCALATION_TO_CANONICAL_OP[CORTEX_ESCALATION_ACTIONS[bestEscalationIdx]!]!
+      const chosenCallerOp = admissibleCallerByCanon.get(chosenCanon) ?? null
+      if (chosenCallerOp) {
+        return {
+          action: 'propose_switch',
+          continueScore,
+          stayAvailableScore,
+          operationScores,
+          selectedOperationId: chosenCallerOp,
+          gatedOperations,
+          reason: heads.cortexEscalation.reason,
+        }
+      }
+    }
+
+    // When SubconsciousCore's hold logit only masked a gated primary action while a strong secondary neural drive is active (>55%),
+    // select the highest non-gated SubconsciousCore operation drive score above switchingMargin.
+    let bestDriveOp: string | null = null
+    let bestDriveOpScore = 0
+    for (const [canon, callerOp] of admissibleCallerByCanon.entries()) {
+      const sc = heads.driveSalience.operationScores[canon] ?? 0
+      if (sc > bestDriveOpScore) {
+        bestDriveOpScore = sc
+        bestDriveOp = callerOp
+      }
+    }
+    if (bestDriveOp && bestDriveOpScore >= 55 && Object.keys(gatedOperations).length > 0) {
+      return {
+        action: 'propose_switch',
+        continueScore,
+        stayAvailableScore,
+        operationScores,
+        selectedOperationId: bestDriveOp,
+        gatedOperations,
+        reason: `${heads.cortexEscalation.reason} (secondary neural drive: ${bestDriveOp}=${bestDriveOpScore.toFixed(1)}%)`,
+      }
+    }
+
+    return {
+      action: 'stay_available',
+      continueScore,
+      stayAvailableScore,
+      operationScores,
+      selectedOperationId: null,
+      gatedOperations,
+      reason: heads.cortexEscalation.reason,
+    }
+  }
+}
+
+export { loadSubconsciousCoreFromDir }
 export const defaultSaliencePolicyEvaluator: SaliencePolicyEvaluator = ({
   vector,
   tickInput,
@@ -504,7 +1031,7 @@ export interface SalienceReplayOptions {
   candidateOperationIds?: string[]
   embedFn?: TextEmbeddingProvider
   evaluator?: SaliencePolicyEvaluator
-  policyMode?: 'auto' | 'gru' | 'heuristic'
+  policyMode?: 'auto' | 'subconscious' | 'gru' | 'heuristic'
   modelDir?: string
   retainAllTicks?: boolean
 }
@@ -592,12 +1119,12 @@ export async function runSalienceReplay(
     evaluator = options.evaluator
     policyId = 'custom_evaluator'
   } else if (policyMode !== 'heuristic') {
-    const gruModel = getDefaultSalienceGruModel(options?.modelDir)
-    if (gruModel) {
-      evaluator = createSalienceGruPolicyEvaluator(gruModel)
-      policyId = gruModel.manifest.modelId
-    } else if (policyMode === 'gru') {
-      throw new Error('Requested policyMode="gru" but no salience_gru_v1 bundle was found')
+    const subModel = getDefaultSubconsciousCoreModel(options?.modelDir)
+    if (subModel) {
+      evaluator = createSubconsciousPolicyEvaluator(subModel)
+      policyId = subModel.manifest.modelId
+    } else if (policyMode === 'subconscious' || policyMode === 'gru') {
+      throw new Error('Requested SubconsciousCore replay policy but no subconscious_core_v1 bundle was found')
     } else {
       evaluator = defaultSaliencePolicyEvaluator
       policyId = 'governor_v0_heuristic'

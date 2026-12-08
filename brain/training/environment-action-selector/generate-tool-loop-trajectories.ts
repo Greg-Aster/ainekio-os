@@ -207,6 +207,7 @@ function buildCompactCuriosity(
   unvisited: number[],
   blocked: number[],
   includeOpen = false,
+  topAffordance?: Record<string, unknown>,
 ): Record<string, unknown> {
   const wrapped = wrapDeg(yawDeg)
   const currentSector = sectorOf(wrapped)
@@ -225,6 +226,7 @@ function buildCompactCuriosity(
     ...(unvisitedTurns.length ? { unvisited_turns: unvisitedTurns } : {}),
     blocked,
     ...(open.length ? { open } : {}),
+    ...(topAffordance ? { top_affordance: topAffordance } : {}),
   }
 }
 
@@ -294,6 +296,7 @@ function baselineUserEnvelope(params: {
   batteryV: number
   posture?: string
   perception?: Record<string, unknown>
+  topAffordance?: Record<string, unknown>
   quietHours?: boolean
   bodyEvent?: Record<string, unknown>
   autonomy?: Record<string, unknown>
@@ -333,7 +336,7 @@ function baselineUserEnvelope(params: {
         vision_operations: ['search', 'select', 'release'],
       },
       ...(params.perception ? { perception: params.perception } : {}),
-      curiosity: buildCompactCuriosity(wrappedYaw, params.unvisited, params.blocked, true),
+      curiosity: buildCompactCuriosity(wrappedYaw, params.unvisited, params.blocked, true, params.topAffordance),
     },
     quiet_hours: {
       enabled: Boolean(params.quietHours),
@@ -495,7 +498,7 @@ function buildMultiStepSearchTrajectory(
   let curYaw = startYaw
   const visited = new Set<number>([startSector])
 
-  // Step 1: fast detector-guided OWLv2 + curiosity scan in current sector (capture_photo=false -> zero full-frame VLM cost while scanning!)
+  // Step 1: fast live preview inspection + curiosity scan in current sector (inspect_frame=true -> 448x336 VLM frame, no 960P still switch)
   const step1Calls: ToolLoopCall[] = []
   let c1Ack: string | null = null
   if (!quietHours) {
@@ -507,16 +510,15 @@ function buildMultiStepSearchTrajectory(
   }
   const c1 = nextCallId()
   step1Calls.push(makeCall(c1, 'sense_environment', {
-    capture_photo: false,
-    owlv2_queries: obj.queries,
+    inspect_frame: true,
     curiosity_sectors: true,
   }))
   messages.push({
     role: 'assistant',
     content: '',
     reasoning_content: quietHours
-      ? `Quiet hours are active, so skip mid-loop speech and start a fast OWLv2 detector scan (capture_photo=false) for ${obj.name} while reading 8-sector SpatialCuriosity.`
-      : `Acknowledge ${extras.speaker}'s search request briefly with speak_aloud while starting a fast OWLv2 detector scan (capture_photo=false) for ${obj.name} and reading 8-sector SpatialCuriosity.`,
+      ? `Quiet hours are active, so skip mid-loop speech and inspect the live camera frame (inspect_frame=true) for ${obj.name} while reading 8-sector SpatialCuriosity.`
+      : `Acknowledge ${extras.speaker}'s search request briefly with speak_aloud while inspecting the live camera frame (inspect_frame=true) for ${obj.name} and reading 8-sector SpatialCuriosity.`,
     tool_calls: step1Calls,
   })
   if (c1Ack) {
@@ -549,7 +551,10 @@ function buildMultiStepSearchTrajectory(
   const hitBearing = rng.pick([-14, -8, 6, 11, 16])
   const hitConf = Number((0.36 + rng.next() * 0.28).toFixed(2))
   const trackId = `trk_${(index % 40) + 1}`
-  // Exercise both immediate fresh post-turn perception and post-turn settled detector reads (perception_fresh_after_motion=false).
+  const targetPoint: [number, number] = [
+    Math.max(80, Math.min(920, Math.round(500 - (hitBearing / 62.2) * 1000))),
+    660 + ((index * 23) % 180),
+  ]
   const staleTurnIdx = index % 3 === 0 ? -1 : (index % 2 === 0 ? sweepPlan.length - 1 : 0)
 
   for (let sIdx = 0; sIdx < sweepPlan.length; sIdx++) {
@@ -561,7 +566,7 @@ function buildMultiStepSearchTrajectory(
     messages.push({
       role: 'assistant',
       content: '',
-      reasoning_content: `No ${obj.name} in sector ${curSector}. Sector ${nextSec} is open and unvisited, so turn ${turnDeg} degrees to scan it.`,
+      reasoning_content: `No ${obj.name} visible in sector ${curSector}. Sector ${nextSec} is open and unvisited, so turn ${turnDeg} degrees to inspect it.`,
       tool_calls: [makeCall(cTurn, 'move_body', {
         mode: 'relative_turn',
         degrees: turnDeg,
@@ -571,7 +576,6 @@ function buildMultiStepSearchTrajectory(
     curYaw = wrapDeg(curSector * 45)
     visited.add(curSector)
     const remUnvisited = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => !visited.has(s) && s !== blockedSector)
-    const hitDetection = { id: trackId, label: obj.queries[0]!, conf: hitConf, bearing_deg: hitBearing, range_m: hitRange }
     messages.push({
       role: 'tool',
       tool_call_id: cTurn,
@@ -585,38 +589,73 @@ function buildMultiStepSearchTrajectory(
         clearance_m: Number((1.1 + rng.next() * 0.6).toFixed(2)),
         stall_mask: 0,
         battery_v: batteryV,
-        visible_hits: !isStaleAfterTurn && isHit ? [hitDetection] : [],
+        visible_hits: [],
         perception_observed_at: timestamp,
         perception_fresh_after_motion: !isStaleAfterTurn,
         curiosity: buildCompactCuriosity(curYaw, remUnvisited, [blockedSector]),
       }),
     })
 
-    if (isStaleAfterTurn) {
-      const cSense = nextCallId()
-      messages.push({
-        role: 'assistant',
-        content: '',
-        reasoning_content: `Turned to sector ${curSector}, and post-turn detector perception has not settled yet (perception_fresh_after_motion=false). Read settled OWLv2 detections with capture_photo=false.`,
-        tool_calls: [makeCall(cSense, 'sense_environment', { capture_photo: false })],
-      })
-      messages.push({
-        role: 'tool',
-        tool_call_id: cSense,
-        content: JSON.stringify({
-          status: 'ok',
-          frame_id: makeCameraFrameId(frameBase + 1 + sIdx),
-          observed_at: timestamp,
-          yaw_deg: curYaw,
-          sector: curSector,
-          detections: isHit ? [hitDetection] : [],
-          curiosity: buildCompactCuriosity(curYaw, remUnvisited, [blockedSector]),
-        }),
-      })
+    const cSense = nextCallId()
+    const senseFrameId = makeCameraFrameId(frameBase + 1 + sIdx)
+    messages.push({
+      role: 'assistant',
+      content: '',
+      reasoning_content: `Turned to sector ${curSector}. Inspect the live camera frame (inspect_frame=true) in this sector for ${obj.name}.`,
+      tool_calls: [makeCall(cSense, 'sense_environment', { inspect_frame: true })],
+    })
+    messages.push({
+      role: 'tool',
+      tool_call_id: cSense,
+      content: JSON.stringify({
+        status: 'ok',
+        frame_id: senseFrameId,
+        observed_at: timestamp,
+        yaw_deg: curYaw,
+        sector: curSector,
+        detections: [],
+        curiosity: buildCompactCuriosity(curYaw, remUnvisited, [blockedSector]),
+        visual_change_mad: 0.142,
+        visual_change_ncc: 0.418,
+      }),
+    })
+    if (isHit && index % 4 === 0) {
+      const cProj = nextCallId()
+      messages.push(
+        {
+          role: 'assistant',
+          content: '',
+          reasoning_content: `Spotted ${obj.name} at image point [${targetPoint[0]}, ${targetPoint[1]}] in ${senseFrameId}. Project its 2D ground contact through MoGe-2 to measure exact metric range and bearing.`,
+          tool_calls: [makeCall(cProj, 'sense_environment', {
+            points: [{ label: obj.name, point: targetPoint }],
+          })],
+        },
+        {
+          role: 'tool',
+          tool_call_id: cProj,
+          content: JSON.stringify({
+            status: 'ok',
+            frame_id: senseFrameId,
+            observed_at: timestamp,
+            yaw_deg: curYaw,
+            sector: curSector,
+            detections: [],
+            depth_clearance_m: Number((hitRange + 0.15).toFixed(2)),
+            projected_points: [{
+              label: obj.name,
+              point: targetPoint,
+              available: true,
+              range_m: hitRange,
+              bearing_deg: hitBearing,
+              frame_id: senseFrameId,
+            }],
+          }),
+        },
+      )
     }
   }
 
-  // Mid-loop spoken sighting update + approach (suppressed during quiet_hours.active)
+  // Mid-loop spoken sighting update + direct point approach (suppressed during quiet_hours.active)
   const drawMid = rng.chance(0.5)
   const speakMid = !quietHours && (drawMid || sweepSteps >= 1)
   const cApproach = nextCallId()
@@ -630,13 +669,14 @@ function buildMultiStepSearchTrajectory(
     }))
     approachCalls.push(makeCall(cApproach, 'move_body', {
       mode: 'approach',
+      target_point: targetPoint,
       target_label_or_id: obj.queries[0]!,
       stop_meters: 0.4,
     }))
     messages.push({
       role: 'assistant',
       content: '',
-      reasoning_content: `OWLv2 detected ${obj.queries[0]} at ${hitRange}m in sector ${curSector} (conf ${hitConf}). Announce progress and approach to 0.4m for visual confirmation.`,
+      reasoning_content: `Visually spotted ${obj.name} in sector ${curSector} at ground-contact point [${targetPoint[0]}, ${targetPoint[1]}]. Announce progress and approach target_point [${targetPoint[0]}, ${targetPoint[1]}] to 0.4m for close confirmation.`,
       tool_calls: approachCalls,
     })
     messages.push({
@@ -650,9 +690,10 @@ function buildMultiStepSearchTrajectory(
     messages.push({
       role: 'assistant',
       content: '',
-      reasoning_content: `OWLv2 detected ${obj.queries[0]} at ${hitRange}m in sector ${curSector} (conf ${hitConf}). Approach to 0.4m to confirm visually.`,
+      reasoning_content: `Visually spotted ${obj.name} in sector ${curSector} at ground-contact point [${targetPoint[0]}, ${targetPoint[1]}]. Approach target_point [${targetPoint[0]}, ${targetPoint[1]}] to 0.4m to confirm visually.`,
       tool_calls: [makeCall(cApproach, 'move_body', {
         mode: 'approach',
+        target_point: targetPoint,
         target_label_or_id: obj.queries[0]!,
         stop_meters: 0.4,
       })],
@@ -670,22 +711,21 @@ function buildMultiStepSearchTrajectory(
       clearance_m: 0.41,
       stall_mask: 0,
       battery_v: batteryV,
-      visible_hits: [{ id: trackId, label: obj.queries[0]!, conf: Number(Math.min(0.95, hitConf + 0.25).toFixed(2)), bearing_deg: 2, range_m: 0.39 }],
+      visible_hits: [],
       perception_observed_at: timestamp,
       perception_fresh_after_motion: true,
     }),
   })
 
-  // Close-up photo verify + release OWLv2 search (single GPU VLM confirmation frame!)
+  // Close-up full-resolution photo confirmation (single 960P capture_photo=true!)
   const cVerify = nextCallId()
   const verifyFrame = makeCameraFrameId(frameBase + 7)
   messages.push({
     role: 'assistant',
     content: '',
-    reasoning_content: `Arrived at 0.39m from ${obj.name}. Take a single close-up confirmation photo (capture_photo=true) and release OWLv2 search.`,
+    reasoning_content: `Arrived at 0.39m from ${obj.name}. Take a single close-up full-resolution confirmation photo (capture_photo=true).`,
     tool_calls: [makeCall(cVerify, 'sense_environment', {
       capture_photo: true,
-      release_search: true,
     })],
   })
   messages.push({
@@ -698,8 +738,9 @@ function buildMultiStepSearchTrajectory(
       yaw_deg: curYaw,
       sector: curSector,
       detections: [{ id: trackId, label: obj.queries[0]!, conf: 0.84, bearing_deg: 1, range_m: 0.39 }],
-      search_released: true,
       depth_clearance_m: 0.41,
+      visual_change_mad: 0.118,
+      visual_change_ncc: 0.612,
     }),
   })
 
@@ -942,6 +983,7 @@ function buildImmediateSearchTrajectory(
     }
   }
 
+  const immTargetPoint: [number, number] = [460 + ((index * 17) % 90), 690 + ((index * 19) % 130)]
   const immStep1Calls: ToolLoopCall[] = []
   if (!quietHours) {
     immStep1Calls.push(makeCall('call_ack', 'speak_aloud', {
@@ -950,8 +992,7 @@ function buildImmediateSearchTrajectory(
     }))
   }
   immStep1Calls.push(makeCall('call_01', 'sense_environment', {
-    capture_photo: false,
-    owlv2_queries: obj.queries,
+    inspect_frame: true,
     depth: true,
   }))
   const messages: ToolLoopMessage[] = [
@@ -978,8 +1019,8 @@ function buildImmediateSearchTrajectory(
       role: 'assistant',
       content: '',
       reasoning_content: quietHours
-        ? `Quiet hours are active; run a fast OWLv2 detector check (capture_photo=false) for ${obj.name} ahead silently.`
-        : `Acknowledge the search request briefly while running a fast OWLv2 detector check (capture_photo=false) for ${obj.name}.`,
+        ? `Quiet hours are active; inspect the live camera frame (inspect_frame=true) and MoGe-2 depth ahead for ${obj.name} silently.`
+        : `Acknowledge the search request briefly while inspecting the live camera frame (inspect_frame=true) and MoGe-2 depth for ${obj.name}.`,
       tool_calls: immStep1Calls,
     },
     ...(!quietHours
@@ -998,8 +1039,8 @@ function buildImmediateSearchTrajectory(
         observed_at: timestamp,
         yaw_deg: startYaw,
         sector: startSector,
-        detections: [{ id: trackId, label: obj.queries[0]!, conf: 0.72, bearing_deg: 4, range_m: rangeM }],
-        depth_clearance_m: rangeM + 0.1,
+        detections: [],
+        depth_clearance_m: Number((rangeM + 0.1).toFixed(2)),
       }),
     },
   ]
@@ -1008,8 +1049,11 @@ function buildImmediateSearchTrajectory(
     messages.push({
       role: 'assistant',
       content: '',
-      reasoning_content: `OWLv2 detected ${obj.name} right in front of me at ${rangeM}m. Capture a confirmation photo and release OWLv2 search.`,
-      tool_calls: [makeCall('call_02', 'sense_environment', { capture_photo: true, release_search: true })],
+      reasoning_content: `Spotted ${obj.name} right ahead at image point [${immTargetPoint[0]}, ${immTargetPoint[1]}] in ${frameId}. Capture a full-resolution confirmation photo and project [${immTargetPoint[0]}, ${immTargetPoint[1]}] via MoGe-2 for exact metric distance.`,
+      tool_calls: [makeCall('call_02', 'sense_environment', {
+        capture_photo: true,
+        points: [{ label: obj.name, point: immTargetPoint }],
+      })],
     })
     messages.push({
       role: 'tool',
@@ -1020,14 +1064,22 @@ function buildImmediateSearchTrajectory(
         observed_at: timestamp,
         yaw_deg: startYaw,
         sector: startSector,
-        detections: [{ id: trackId, label: obj.queries[0]!, conf: 0.87, bearing_deg: 3, range_m: rangeM }],
-        search_released: true,
+        detections: [],
+        depth_clearance_m: Number((rangeM + 0.1).toFixed(2)),
+        projected_points: [{
+          label: obj.name,
+          point: immTargetPoint,
+          available: true,
+          range_m: rangeM,
+          bearing_deg: 3,
+          frame_id: verifyFrame,
+        }],
       }),
     })
     messages.push({
       role: 'assistant',
       content: '',
-      reasoning_content: `Confirmed ${obj.name} at ${rangeM}m in ${verifyFrame} and released search. Finish and reply.`,
+      reasoning_content: `Confirmed ${obj.name} at ${rangeM}m in ${verifyFrame}. Finish and reply.`,
       tool_calls: [makeCall('call_03', 'complete_or_park_objective', {
         status: 'completed',
         summary: `Found and visually confirmed the ${obj.name} immediately ahead at ${rangeM}m.`,
@@ -1039,9 +1091,10 @@ function buildImmediateSearchTrajectory(
     messages.push({
       role: 'assistant',
       content: '',
-      reasoning_content: `OWLv2 detected ${obj.name} straight ahead at ${rangeM}m. Approach to 0.4m to confirm visually.`,
+      reasoning_content: `Spotted ${obj.name} ahead at ground-contact point [${immTargetPoint[0]}, ${immTargetPoint[1]}] in ${frameId}. Approach target_point [${immTargetPoint[0]}, ${immTargetPoint[1]}] to 0.4m to confirm visually.`,
       tool_calls: [makeCall('call_02', 'move_body', {
         mode: 'approach',
+        target_point: immTargetPoint,
         target_label_or_id: obj.queries[0]!,
         stop_meters: 0.4,
       })],
@@ -1058,7 +1111,7 @@ function buildImmediateSearchTrajectory(
         clearance_m: 0.42,
         stall_mask: 0,
         battery_v: batteryV,
-        visible_hits: [{ id: trackId, label: obj.queries[0]!, conf: 0.86, bearing_deg: 0, range_m: 0.4 }],
+        visible_hits: [],
         perception_observed_at: timestamp,
         perception_fresh_after_motion: true,
       }),
@@ -1066,8 +1119,8 @@ function buildImmediateSearchTrajectory(
     messages.push({
       role: 'assistant',
       content: '',
-      reasoning_content: `Reached ${obj.name}. Take a confirmation still (capture_photo=true) and release OWLv2 search.`,
-      tool_calls: [makeCall('call_03', 'sense_environment', { capture_photo: true, release_search: true })],
+      reasoning_content: `Reached ${obj.name} at 0.4m. Take a close full-resolution confirmation photo (capture_photo=true).`,
+      tool_calls: [makeCall('call_03', 'sense_environment', { capture_photo: true })],
     })
     messages.push({
       role: 'tool',
@@ -1078,8 +1131,8 @@ function buildImmediateSearchTrajectory(
         observed_at: timestamp,
         yaw_deg: startYaw,
         sector: startSector,
-        detections: [{ id: trackId, label: obj.queries[0]!, conf: 0.89, bearing_deg: 0, range_m: 0.4 }],
-        search_released: true,
+        detections: [],
+        depth_clearance_m: 0.42,
       }),
     })
     messages.push({
@@ -1146,8 +1199,7 @@ function buildNotFoundTrajectory(
     }))
   }
   nfStep1Calls.push(makeCall('call_01', 'sense_environment', {
-    capture_photo: false,
-    owlv2_queries: obj.queries,
+    inspect_frame: true,
     curiosity_sectors: true,
   }))
   const messages: ToolLoopMessage[] = [
@@ -1174,8 +1226,8 @@ function buildNotFoundTrajectory(
       role: 'assistant',
       content: '',
       reasoning_content: quietHours
-        ? `Quiet hours are active; run a fast OWLv2 detector scan (capture_photo=false) for ${obj.name} in sector ${startSector} without mid-loop speech.`
-        : `Acknowledge the search request with speak_aloud and run a fast OWLv2 detector scan (capture_photo=false) for ${obj.name} in sector ${startSector}.`,
+        ? `Quiet hours are active; inspect the live camera frame (inspect_frame=true) for ${obj.name} in sector ${startSector} without mid-loop speech.`
+        : `Acknowledge the search request with speak_aloud and inspect the live camera frame (inspect_frame=true) for ${obj.name} in sector ${startSector}.`,
       tool_calls: nfStep1Calls,
     },
     ...(!quietHours
@@ -1224,7 +1276,26 @@ function buildNotFoundTrajectory(
     {
       role: 'assistant',
       content: '',
-      reasoning_content: `Still no hits in sector ${secA}. Turn ${turn2} degrees to inspect the last open unvisited sector ${secB}.`,
+      reasoning_content: `Turned to sector ${secA}. Inspect the live camera frame (inspect_frame=true) for ${obj.name}.`,
+      tool_calls: [makeCall('call_02b', 'sense_environment', { inspect_frame: true })],
+    },
+    {
+      role: 'tool',
+      tool_call_id: 'call_02b',
+      content: JSON.stringify({
+        status: 'ok',
+        frame_id: makeCameraFrameId(nfBase + 2),
+        observed_at: timestamp,
+        yaw_deg: yawA,
+        sector: secA,
+        detections: [],
+        curiosity: buildCompactCuriosity(yawA, [secB], blocked),
+      }),
+    },
+    {
+      role: 'assistant',
+      content: '',
+      reasoning_content: `Not visible in sector ${secA}. Turn ${turn2} degrees to inspect the last open unvisited sector ${secB}.`,
       tool_calls: [makeCall('call_03', 'move_body', { mode: 'relative_turn', degrees: turn2 })],
     },
     {
@@ -1244,56 +1315,37 @@ function buildNotFoundTrajectory(
         curiosity: buildCompactCuriosity(yawB, [], blocked),
       }),
     },
-  ]
-
-  if (staleSecondTurn) {
-    messages.push(
-      {
-        role: 'assistant',
-        content: '',
-        reasoning_content: `Turned to sector ${secB} with perception_fresh_after_motion=false. Read settled OWLv2 detections (capture_photo=false) before concluding.`,
-        tool_calls: [makeCall('call_03b', 'sense_environment', { capture_photo: false })],
-      },
-      {
-        role: 'tool',
-        tool_call_id: 'call_03b',
-        content: JSON.stringify({
-          status: 'ok',
-          frame_id: makeCameraFrameId(nfBase + 3),
-          observed_at: timestamp,
-          yaw_deg: yawB,
-          sector: secB,
-          detections: [],
-          curiosity: buildCompactCuriosity(yawB, [], blocked),
-        }),
-      },
-    )
-  }
-
-  messages.push(
     {
       role: 'assistant',
       content: '',
-      reasoning_content: `Checked all open unvisited sectors (${startSector}, ${secA}, ${secB}) with zero detections and unvisited is now empty; sectors ${blocked.join(', ')} are blocked. Release search before reporting honestly.`,
-      tool_calls: [makeCall('call_04', 'sense_environment', { release_search: true })],
+      reasoning_content: `Turned to sector ${secB}. Inspect the live camera frame (inspect_frame=true) before concluding.`,
+      tool_calls: [makeCall('call_03b', 'sense_environment', { inspect_frame: true })],
     },
     {
       role: 'tool',
-      tool_call_id: 'call_04',
-      content: JSON.stringify({ status: 'ok', search_released: true, frame_id: makeCameraFrameId(nfBase + 3) }),
+      tool_call_id: 'call_03b',
+      content: JSON.stringify({
+        status: 'ok',
+        frame_id: makeCameraFrameId(nfBase + 3),
+        observed_at: timestamp,
+        yaw_deg: yawB,
+        sector: secB,
+        detections: [],
+        curiosity: buildCompactCuriosity(yawB, [], blocked),
+      }),
     },
     {
       role: 'assistant',
       content: '',
-      reasoning_content: `Never claim found without evidence. Park the objective and report honestly where I searched.`,
-      tool_calls: [makeCall('call_05', 'complete_or_park_objective', {
+      reasoning_content: `Visually inspected all open sectors (${startSector}, ${secA}, ${secB}) with no sign of ${obj.name}, and unvisited is now empty while sectors ${blocked.join(', ')} are blocked. Never claim found without evidence; park the objective and report honestly.`,
+      tool_calls: [makeCall('call_04', 'complete_or_park_objective', {
         status: 'parked',
-        summary: `Searched open sectors ${startSector}, ${secA}, and ${secB} for ${obj.name} with no OWLv2 detections; sectors ${blocked.join(', ')} were blocked.`,
+        summary: `Inspected open sectors ${startSector}, ${secA}, and ${secB} for ${obj.name} without finding it; sectors ${blocked.join(', ')} were blocked.`,
         next_hint: `Check another area or clear path toward sectors ${blocked.join(', ')} for ${obj.name}.`,
         speak_final: `I checked every open direction around me and didn't spot your ${obj.name}. Want me to look in another room?`,
       })],
     },
-  )
+  ]
 
   return {
     id: `tl-${split}-search-nf-${String(index).padStart(4, '0')}`,
@@ -1352,15 +1404,14 @@ function buildObstacleRecoveryTrajectory(
       {
         role: 'assistant',
         content: '',
-        reasoning_content: `Acknowledge the search request and run a fast OWLv2 + depth clearance check (capture_photo=false) first; sector 0 is flagged blocked.`,
+        reasoning_content: `Acknowledge the search request and inspect the live camera frame + MoGe-2 depth clearance (inspect_frame=true, depth=true) first; sector 0 is flagged blocked.`,
         tool_calls: [
           makeCall('call_ack', 'speak_aloud', {
             text: pickSearchAckLine(obj.name, index + 4, split),
             mode: 'conversation',
           }),
           makeCall('call_01', 'sense_environment', {
-            capture_photo: false,
-            owlv2_queries: obj.queries,
+            inspect_frame: true,
             depth: true,
             curiosity_sectors: true,
           }),
@@ -1379,7 +1430,7 @@ function buildObstacleRecoveryTrajectory(
           frame_id: `f_obs_${index}_1`,
           yaw_deg: 0,
           sector: 0,
-          detections: [{ id: `trk_obs_${index}`, label: obj.queries[0]!, conf: 0.55, bearing_deg: 18, range_m: 1.05 }],
+          detections: [],
           curiosity: { unvisited: [1, 2, 6, 7], blocked: [0] },
           depth_clearance_m: 0.28,
         }),
@@ -1411,7 +1462,7 @@ function buildObstacleRecoveryTrajectory(
       {
         role: 'assistant',
         content: '',
-        reasoning_content: `Clearance improved to 0.68m. Turn +45 degrees toward open sector 1 to clear the obstacle and reacquire ${obj.name}.`,
+        reasoning_content: `Clearance improved to 0.68m. Turn +45 degrees toward open sector 1 to clear the obstacle and inspect for ${obj.name}.`,
         tool_calls: [makeCall('call_03', 'move_body', {
           mode: 'relative_turn',
           degrees: 45,
@@ -1428,14 +1479,14 @@ function buildObstacleRecoveryTrajectory(
           sector: 1,
           clearance_m: 1.15,
           stall_mask: 0,
-          visible_hits: [{ id: `trk_obs_${index}`, label: obj.queries[0]!, conf: 0.78, bearing_deg: -6, range_m: 0.62 }],
+          visible_hits: [],
         }),
       },
       {
         role: 'assistant',
         content: '',
-        reasoning_content: `Clear line of sight to ${obj.name} at 0.62m from open sector 1. Capture close confirmation and release search.`,
-        tool_calls: [makeCall('call_04', 'sense_environment', { capture_photo: true, release_search: true })],
+        reasoning_content: `Clear line of sight in open sector 1. Capture a full-resolution confirmation photo to verify ${obj.name}.`,
+        tool_calls: [makeCall('call_04', 'sense_environment', { capture_photo: true })],
       },
       {
         role: 'tool',
@@ -1445,8 +1496,8 @@ function buildObstacleRecoveryTrajectory(
           frame_id: `f_obs_${index}_2`,
           yaw_deg: 45,
           sector: 1,
-          detections: [{ id: `trk_obs_${index}`, label: obj.queries[0]!, conf: 0.83, bearing_deg: -5, range_m: 0.62 }],
-          search_released: true,
+          detections: [],
+          depth_clearance_m: 0.62,
         }),
       },
       {
@@ -1548,15 +1599,14 @@ function buildObstacleRecoveryTrajectory(
       {
         role: 'assistant',
         content: '',
-        reasoning_content: `Acknowledge the user and check the current camera view with OWLv2 (capture_photo=false) for ${obj.name}.`,
+        reasoning_content: `Acknowledge the user and inspect the live camera view (inspect_frame=true) for ${obj.name}.`,
         tool_calls: [
           makeCall('call_ack', 'speak_aloud', {
             text: pickSearchAckLine(obj.name, index + 5, split),
             mode: 'conversation',
           }),
           makeCall('call_01', 'sense_environment', {
-            capture_photo: false,
-            owlv2_queries: obj.queries,
+            inspect_frame: true,
             curiosity_sectors: true,
           }),
         ],
@@ -1597,14 +1647,14 @@ function buildObstacleRecoveryTrajectory(
           sector: 6,
           clearance_m: 1.3,
           stall_mask: 0,
-          visible_hits: [{ id: `trk_dup_${index}`, label: obj.queries[0]!, conf: 0.77, bearing_deg: 3, range_m: 0.52 }],
+          visible_hits: [],
         }),
       },
       {
         role: 'assistant',
         content: '',
-        reasoning_content: `Pivoting to sector 6 spotted ${obj.name} at 0.52m. Confirm and release search.`,
-        tool_calls: [makeCall('call_03', 'sense_environment', { capture_photo: true, release_search: true })],
+        reasoning_content: `Pivoted to sector 6. Capture a confirmation photo in the new direction to verify ${obj.name}.`,
+        tool_calls: [makeCall('call_03', 'sense_environment', { capture_photo: true })],
       },
       {
         role: 'tool',
@@ -1614,8 +1664,8 @@ function buildObstacleRecoveryTrajectory(
           frame_id: `f_dup_${index}_2`,
           yaw_deg: -90,
           sector: 6,
-          detections: [{ id: `trk_dup_${index}`, label: obj.queries[0]!, conf: 0.85, bearing_deg: 2, range_m: 0.52 }],
-          search_released: true,
+          detections: [],
+          depth_clearance_m: 0.52,
         }),
       },
       {
@@ -1688,15 +1738,14 @@ function buildLiveSteeringTrajectory(
     {
       role: 'assistant',
       content: '',
-      reasoning_content: `Acknowledge the search request and begin a fast OWLv2 detector search (capture_photo=false) for ${objA.name} with SpatialCuriosity.`,
+      reasoning_content: `Acknowledge the search request and inspect the live camera frame (inspect_frame=true) for ${objA.name} with SpatialCuriosity.`,
       tool_calls: [
         makeCall('call_ack', 'speak_aloud', {
           text: pickSearchAckLine(objA.name, index + 3, split),
           mode: 'conversation',
         }),
         makeCall('call_01', 'sense_environment', {
-          capture_photo: false,
-          owlv2_queries: objA.queries,
+          inspect_frame: true,
           curiosity_sectors: true,
         }),
       ],
@@ -1726,21 +1775,10 @@ function buildLiveSteeringTrajectory(
       {
         role: 'assistant',
         content: '',
-        reasoning_content: `User steered to stop searching immediately. Release OWLv2 search and park cleanly without turning.`,
-        tool_calls: [makeCall('call_02', 'sense_environment', { release_search: true })],
-      },
-      {
-        role: 'tool',
-        tool_call_id: 'call_02',
-        content: JSON.stringify({ status: 'ok', search_released: true }),
-      },
-      {
-        role: 'assistant',
-        content: '',
-        reasoning_content: `Search released per user cancellation. Complete with parked status.`,
-        tool_calls: [makeCall('call_03', 'complete_or_park_objective', {
+        reasoning_content: `User steered to stop searching immediately. Park cleanly without turning.`,
+        tool_calls: [makeCall('call_02', 'complete_or_park_objective', {
           status: 'parked',
-          summary: `Cancelled ${objA.name} search per live user steering and released OWLv2 search.`,
+          summary: `Cancelled ${objA.name} search immediately per live user steering.`,
           speak_final: `Got it, glad you found it! Stopping the search now.`,
         })],
       },
@@ -1780,14 +1818,14 @@ function buildLiveSteeringTrajectory(
           sector: targetSector,
           clearance_m: 1.25,
           stall_mask: 0,
-          visible_hits: [{ id: `trk_st_${index}`, label: objA.queries[0]!, conf: 0.81, bearing_deg: 0, range_m: 0.48 }],
+          visible_hits: [],
         }),
       },
       {
         role: 'assistant',
         content: '',
-        reasoning_content: `Spotted ${objA.name} at 0.48m in the steered direction. Capture verification frame and release search.`,
-        tool_calls: [makeCall('call_03', 'sense_environment', { capture_photo: true, release_search: true })],
+        reasoning_content: `Turned to the steered direction. Capture a full-resolution photo to verify ${objA.name}.`,
+        tool_calls: [makeCall('call_03', 'sense_environment', { capture_photo: true })],
       },
       {
         role: 'tool',
@@ -1797,8 +1835,8 @@ function buildLiveSteeringTrajectory(
           frame_id: `f_st_${index}_2`,
           yaw_deg: turnDeg,
           sector: targetSector,
-          detections: [{ id: `trk_st_${index}`, label: objA.queries[0]!, conf: 0.88, bearing_deg: 0, range_m: 0.48 }],
-          search_released: true,
+          detections: [],
+          depth_clearance_m: 0.48,
         }),
       },
       {
@@ -1814,6 +1852,7 @@ function buildLiveSteeringTrajectory(
       },
     )
   } else {
+    const steerPoint: [number, number] = [520, 705]
     messages.push(
       {
         role: 'tool',
@@ -1831,10 +1870,10 @@ function buildLiveSteeringTrajectory(
       {
         role: 'assistant',
         content: '',
-        reasoning_content: `User retargeted search via live_user_steering to ${objB.name}. Switch OWLv2 queries immediately with capture_photo=false.`,
+        reasoning_content: `User retargeted search via live_user_steering to ${objB.name}, which is visible in the current view at [${steerPoint[0]}, ${steerPoint[1]}]. Capture a confirmation photo and project [${steerPoint[0]}, ${steerPoint[1]}] via MoGe-2.`,
         tool_calls: [makeCall('call_02', 'sense_environment', {
-          capture_photo: false,
-          owlv2_queries: objB.queries,
+          capture_photo: true,
+          points: [{ label: objB.name, point: steerPoint }],
         })],
       },
       {
@@ -1842,28 +1881,25 @@ function buildLiveSteeringTrajectory(
         tool_call_id: 'call_02',
         content: JSON.stringify({
           status: 'ok',
-          frame_id: `f_st_${index}_2`,
+          frame_id: `f_st_${index}_3`,
           yaw_deg: 0,
           sector: 0,
-          detections: [{ id: `trk_stb_${index}`, label: objB.queries[0]!, conf: 0.79, bearing_deg: -3, range_m: 0.55 }],
+          detections: [],
+          projected_points: [{
+            label: objB.name,
+            point: steerPoint,
+            available: true,
+            range_m: 0.55,
+            bearing_deg: -1.2,
+            frame_id: `f_st_${index}_3`,
+          }],
         }),
       },
       {
         role: 'assistant',
         content: '',
-        reasoning_content: `OWLv2 detected ${objB.name} right ahead at 0.55m. Capture a confirmation photo and release search.`,
-        tool_calls: [makeCall('call_03', 'sense_environment', { capture_photo: true, release_search: true })],
-      },
-      {
-        role: 'tool',
-        tool_call_id: 'call_03',
-        content: JSON.stringify({ status: 'ok', frame_id: `f_st_${index}_3`, search_released: true }),
-      },
-      {
-        role: 'assistant',
-        content: '',
-        reasoning_content: `Confirmed ${objB.name} in f_st_${index}_3 and released search; inform user.`,
-        tool_calls: [makeCall('call_04', 'complete_or_park_objective', {
+        reasoning_content: `Confirmed ${objB.name} at 0.55m in f_st_${index}_3; inform user.`,
+        tool_calls: [makeCall('call_03', 'complete_or_park_objective', {
           status: 'completed',
           summary: `Switched search to ${objB.name} per live steering and confirmed it at 0.55m.`,
           evidence_frame_id: `f_st_${index}_3`,
@@ -3227,16 +3263,177 @@ function buildFullAutoExplorationTrajectory(
   const remUnvisited = initialUnvisited.filter(s => s !== targetSector)
 
   const emptySector = index % 2 === 1
+  const inspectCurrentSectorFirst = !emptySector && Math.floor(index / 2) % 2 === 1
   const staleAfterTurn = index % 3 === 0
   const hasActiveDesire = index % 2 === 0
   const objLabel = split === 'development'
-    ? rng.pick(['potted plant', 'book stack', 'wooden stool', 'desk lamp', 'ceramic vase'])
+    ? rng.pick(['potted plant', 'book stack', 'wooden stool', 'desk lamp', 'ceramic vase', 'wall clock'])
     : rng.pick(['brass globe', 'woven basket', 'clay pitcher'])
   const trackId = `trk_auto_${index}`
   const frameBase = 9000 + index * 3
   const frameId = makeCameraFrameId(frameBase + 1)
-  const hasParked = rng.chance(0.2)
+  const hasParked = !inspectCurrentSectorFirst && rng.chance(0.2)
   const hitObj = { id: trackId, label: objLabel, conf: 0.76, bearing_deg: 2, range_m: 1.1 }
+
+  if (inspectCurrentSectorFirst) {
+    const pointQuery: [number, number] = [520 + (index % 5) * 8, 670 + (index % 4) * 10]
+    const passExplicitMark = Math.floor(index / 4) % 2 === 0
+    const initialAffordance = {
+      kind: 'inspect_object',
+      target: objLabel,
+      track_id: trackId,
+      sector: startSector,
+      bearing_deg: 6,
+      range_m: 1.85,
+    }
+    const initialPerception = {
+      frame_id: makeCameraFrameId(frameBase),
+      observed_at: timestamp,
+      summary: `${objLabel} (0.84)`,
+      objects: [
+        {
+          id: trackId,
+          label: objLabel,
+          conf: 0.84,
+          bearing_deg: 6,
+          range_m: 1.85,
+          box: { x: 0.44, y: 0.56, width: 0.16, height: 0.24 },
+        },
+      ],
+    }
+    const messages: ToolLoopMessage[] = [
+      { role: 'system', content: TOOL_LOOP_SYSTEM_HEADER },
+      {
+        role: 'user',
+        content: baselineUserEnvelope({
+          origin: 'autonomy',
+          speaker: 'autonomy',
+          request: 'Full Auto curiosity wakeup: choose a meaningful autonomous activity based on SpatialCuriosity, desires, and enabled agents.',
+          hasLook,
+          yawDeg: startYaw,
+          unvisited: initialUnvisited,
+          blocked,
+          batteryV: 7.95,
+          perception: initialPerception,
+          topAffordance: initialAffordance,
+          quietHours: quiet,
+          autonomy: {
+            mode: 'full',
+            inactivity: { minutesSinceLastUserTurn: rng.int(6, 25) },
+            available_agents: [...AUTONOMY_AGENTS_CATALOG],
+            active_desires: hasActiveDesire
+              ? [
+                  {
+                    id: `desire_exp_${index % 5}`,
+                    title: 'Explore unfamiliar corners of the room',
+                    status: 'active',
+                    description: `Inspect unexamined objects and check unvisited sector ${targetSector} when the room is calm.`,
+                  },
+                ]
+              : [],
+          },
+          recentInnerDialogue: extras.recentInnerDialogue,
+          timestamp,
+        }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `An uninspected ${objLabel} is visible right ahead in sector ${startSector}. Capture one photo and project its point to inspect it before turning toward unvisited sector ${targetSector}.${quiet ? ' Quiet hours are active, so stay silent.' : ''}`,
+        tool_calls: [makeCall('call_01', 'sense_environment', {
+          capture_photo: true,
+          points: [{ label: objLabel, point: pointQuery }],
+          curiosity_sectors: true,
+          ...(passExplicitMark ? { mark_inspected_track_id: trackId } : {}),
+        })],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_01',
+        content: JSON.stringify({
+          status: 'ok',
+          frame_id: frameId,
+          observed_at: timestamp,
+          yaw_deg: startYaw,
+          sector: startSector,
+          detections: [
+            {
+              id: trackId,
+              label: objLabel,
+              conf: 0.86,
+              bearing_deg: 6,
+              range_m: 1.85,
+              box: { x: 0.44, y: 0.56, width: 0.16, height: 0.24 },
+            },
+          ],
+          inspected: [trackId],
+          curiosity: buildCompactCuriosity(startYaw, initialUnvisited, blocked, true),
+          depth_clearance_m: 1.62,
+          projected_points: [
+            {
+              label: objLabel,
+              point: pointQuery,
+              available: true,
+              range_m: 1.85,
+              bearing_deg: 6,
+              frame_id: frameId,
+            },
+          ],
+        }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Inspected ${objLabel} in sector ${startSector} at 1.85m and cleared its inspection affordance. Now turn ${turnDeg} degrees toward nearest open unvisited sector ${targetSector}.`,
+        tool_calls: [makeCall('call_02', 'move_body', { mode: 'relative_turn', degrees: turnDeg })],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_02',
+        content: JSON.stringify({
+          status: 'completed',
+          action_id: `act_auto_${index}_2`,
+          yaw_delta_deg: turnDeg,
+          yaw_deg: targetYaw,
+          sector: targetSector,
+          clearance_m: 1.42,
+          stall_mask: 0,
+          visible_hits: [],
+          perception_observed_at: timestamp,
+          perception_fresh_after_motion: true,
+          curiosity: buildCompactCuriosity(targetYaw, remUnvisited, blocked, true),
+        }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Turned cleanly to sector ${targetSector} with 1.42m open floor clearance after inspecting ${objLabel}. Complete this Full Auto exploration cycle cleanly.`,
+        tool_calls: [makeCall('call_03', 'complete_or_park_objective', {
+          status: 'completed',
+          summary: `Inspected ${objLabel} (${trackId}) at 1.85m in sector ${startSector} (${frameId}) and rotated to check open sector ${targetSector}.`,
+          evidence_frame_id: frameId,
+          ...(!quiet && rng.chance(0.4) ? { speak_final: `Took a look at the ${objLabel} and glanced over toward the next open corner.` } : {}),
+        })],
+      },
+    ]
+
+    return {
+      id: `tl-${split}-auto-exp-${String(index).padStart(4, '0')}`,
+      split,
+      scenarioType: 'full_auto_exploration',
+      origin: 'autonomy',
+      enableThinking: true,
+      tools,
+      messages,
+      metadata: {
+        owner: 'environment-action-selector',
+        specialist: 'tool-loop',
+        systemOwned: true,
+        fold: index % 4,
+        stepCount: 3,
+      },
+    }
+  }
 
   const messages: ToolLoopMessage[] = [
     { role: 'system', content: TOOL_LOOP_SYSTEM_HEADER },
@@ -3301,7 +3498,22 @@ function buildFullAutoExplorationTrajectory(
         visible_hits: !emptySector && !staleAfterTurn ? [hitObj] : [],
         perception_observed_at: timestamp,
         perception_fresh_after_motion: !staleAfterTurn,
-        curiosity: buildCompactCuriosity(targetYaw, remUnvisited, blocked, true),
+        curiosity: buildCompactCuriosity(
+          targetYaw,
+          remUnvisited,
+          blocked,
+          true,
+          !emptySector && !staleAfterTurn
+            ? {
+                kind: 'inspect_object',
+                target: objLabel,
+                track_id: trackId,
+                sector: targetSector,
+                bearing_deg: 2,
+                range_m: 1.1,
+              }
+            : undefined,
+        ),
       }),
     },
   ]
@@ -4427,8 +4639,7 @@ function buildSubconsciousSocialSteeringTrajectory(
     }))
   }
   step1Calls.push(makeCall('call_01', 'sense_environment', {
-    capture_photo: false,
-    owlv2_queries: obj.queries,
+    inspect_frame: true,
     curiosity_sectors: true,
   }))
 
@@ -4436,8 +4647,8 @@ function buildSubconsciousSocialSteeringTrajectory(
     role: 'assistant',
     content: '',
     reasoning_content: isAutonomy
-      ? `Start a fast OWLv2 detector scan (capture_photo=false) for ${obj.name} in sector ${startSector}.`
-      : `Acknowledge ${extras.speaker} briefly while starting a fast OWLv2 scan (capture_photo=false) for ${obj.name}.`,
+      ? `Inspect the live camera frame (inspect_frame=true) for ${obj.name} in sector ${startSector}.`
+      : `Acknowledge ${extras.speaker} briefly while inspecting the live camera frame (inspect_frame=true) for ${obj.name}.`,
     tool_calls: step1Calls,
   })
   if (!isAutonomy) {
@@ -4464,7 +4675,7 @@ function buildSubconsciousSocialSteeringTrajectory(
     {
       role: 'assistant',
       content: '',
-      reasoning_content: `No detections in sector ${startSector}. Turn ${turnDeg} degrees toward unvisited sector ${targetSector} to continue scanning for ${obj.name}.`,
+      reasoning_content: `Not visible in sector ${startSector}. Turn ${turnDeg} degrees toward unvisited sector ${targetSector} to continue scanning for ${obj.name}.`,
       tool_calls: [makeCall('call_02', 'move_body', { mode: 'relative_turn', degrees: turnDeg })],
     },
     {
@@ -4478,7 +4689,7 @@ function buildSubconsciousSocialSteeringTrajectory(
         sector: targetSector,
         clearance_m: 1.28,
         stall_mask: 0,
-        visible_hits: [{ id: trackId, label: obj.queries[0]!, conf: 0.84, bearing_deg: 2, range_m: 0.56 }],
+        visible_hits: [],
         perception_observed_at: timestamp,
         perception_fresh_after_motion: true,
         curiosity: buildCompactCuriosity(targetYaw, remUnvisited, blocked, true),
@@ -4503,8 +4714,8 @@ function buildSubconsciousSocialSteeringTrajectory(
     {
       role: 'assistant',
       content: '',
-      reasoning_content: `Subconscious Governor already greeted ${greet.person} in parallel ("${greet.line}"), so do not redundantly re-greet or abandon the active search. ${obj.name} (${trackId}) is now visible at 0.56m in sector ${targetSector}; capture a close confirmation photo and release OWLv2 search.`,
-      tool_calls: [makeCall('call_03', 'sense_environment', { capture_photo: true, release_search: true })],
+      reasoning_content: `Subconscious Governor already greeted ${greet.person} in parallel ("${greet.line}"), so do not redundantly re-greet or abandon the active search. Capture a close confirmation photo in sector ${targetSector} to verify ${obj.name}.`,
+      tool_calls: [makeCall('call_03', 'sense_environment', { capture_photo: true })],
     },
     {
       role: 'tool',
@@ -4515,8 +4726,8 @@ function buildSubconsciousSocialSteeringTrajectory(
         observed_at: timestamp,
         yaw_deg: targetYaw,
         sector: targetSector,
-        detections: [{ id: trackId, label: obj.queries[0]!, conf: 0.9, bearing_deg: 1, range_m: 0.56 }],
-        search_released: true,
+        detections: [],
+        depth_clearance_m: 0.56,
       }),
     },
     {
@@ -4556,7 +4767,7 @@ interface CueDesireSpec {
   cueLabel: string
   desireId: string
   desireTitle: string
-  status: 'paused' | 'pending' | 'nascent'
+  status: 'approved' | 'pending' | 'nascent'
   remark: string
   standingGoal: string
 }
@@ -4565,33 +4776,33 @@ const DEV_CUE_DESIRE_SPECS: readonly CueDesireSpec[] = [
   {
     cueLabel: 'ceramic bowl',
     desireId: 'desire_bowl_tidy',
-    desireTitle: 'Check and tidy the ceramic bowl on the dining table',
-    status: 'paused',
-    remark: 'Oh, there is that ceramic bowl on the dining table I meant to check on.',
+    desireTitle: 'Help keep shared mealtime dishes checked after dinner',
+    status: 'approved',
+    remark: 'Oh, there is that ceramic bowl on the dining table from our approved evening check-in.',
     standingGoal: 'Keep shared table surfaces neat and documented',
   },
   {
     cueLabel: 'red mug',
     desireId: 'desire_mug_rinse',
-    desireTitle: 'Inspect whether the red mug near the workbench needs rinsing',
-    status: 'paused',
+    desireTitle: 'Remind owner about warm drink cups left by the workbench',
+    status: 'approved',
     remark: 'Spotted the red mug by the workbench—let me take a closer look at it.',
     standingGoal: 'Notice small household follow-ups thoughtfully',
   },
   {
     cueLabel: 'workbench',
     desireId: 'desire_bench_inventory',
-    desireTitle: 'Survey tools left out on the workbench before evening',
+    desireTitle: 'Organize multi-week electronics build milestones on the workbench',
     status: 'pending',
-    remark: 'Seeing the workbench reminds me I wanted to check what tools are still out.',
+    remark: 'Seeing the workbench reminds me of our pending build-milestone desire.',
     standingGoal: 'Keep track of workshop tools and projects',
   },
   {
     cueLabel: 'garden gloves',
     desireId: 'desire_gloves_check',
-    desireTitle: 'Check the garden gloves by the back door before potting',
+    desireTitle: 'Plan seasonal herb potting project together',
     status: 'nascent',
-    remark: 'Those garden gloves by the door just reminded me of our potting plan.',
+    remark: 'Those garden gloves by the door just reminded me of our nascent potting idea.',
     standingGoal: 'Support upcoming garden and workshop routines',
   },
 ]
@@ -4600,26 +4811,26 @@ const EVAL_CUE_DESIRE_SPECS: readonly CueDesireSpec[] = [
   {
     cueLabel: 'white teapot',
     desireId: 'desire_teapot_check',
-    desireTitle: 'Inspect the white teapot on the tea tray',
-    status: 'paused',
-    remark: 'Seeing the white teapot reminds me I wanted to check on the tea tray.',
+    desireTitle: 'Support relaxing afternoon tea breaks during busy weeks',
+    status: 'approved',
+    remark: 'Seeing the white teapot reminds me of our approved afternoon tea check-in.',
     standingGoal: 'Stay attentive to household routines',
   },
   {
     cueLabel: 'bicycle pump',
     desireId: 'desire_pump_check',
-    desireTitle: 'Verify the bicycle pump placement by the storage rack',
+    desireTitle: 'Prepare weekend cycling maintenance checklist',
     status: 'pending',
-    remark: 'There is the bicycle pump—that cues the gear check I had paused.',
+    remark: 'There is the bicycle pump—that cues the cycling checklist desire still in planning.',
     standingGoal: 'Keep outdoor gear organized and accounted for',
   },
   {
     cueLabel: 'silver thermos',
     desireId: 'desire_thermos_check',
-    desireTitle: 'Check whether the silver thermos was left by the desk corner',
+    desireTitle: 'Build a morning hydration habit before hikes',
     status: 'nascent',
-    remark: 'Spotting the silver thermos reminds me to note where it is sitting.',
-    standingGoal: 'Notice misplaced everyday items proactively',
+    remark: 'Spotting the silver thermos reminds me of that nascent hydration theme.',
+    standingGoal: 'Notice everyday wellbeing habits proactively',
   },
 ]
 
@@ -4636,13 +4847,16 @@ function buildCueTriggeredDesirePursuitTrajectory(
   const startYaw = wrapDeg(startSector * 45)
   const unvisited = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => s !== startSector)
   const quiet = index % 5 === 4
-  const delegateVariant = index % 2 === 1
+  const absentInNewSpace = index % 5 === 2
+  const effectiveStatus: CueDesireSpec['status'] = absentInNewSpace ? 'approved' : spec.status
+  const delegateVariant = !absentInNewSpace && (effectiveStatus !== 'approved' || index % 3 === 1)
   const frameBase = 46000 + index * 3
   const initialFrame = makeCameraFrameId(frameBase)
   const confirmFrame = makeCameraFrameId(frameBase + 1)
   const trackId = `trk_cue_${split}_${index}`
   const resonanceScore = Number((0.76 + (index % 4) * 0.05).toFixed(2))
   const rangeM = delegateVariant ? 0.85 : 1.35
+  const altRoomLabel = split === 'development' ? 'metal pillar' : 'stone pedestal'
 
   const companion = {
     persona_name: 'Ainekio',
@@ -4663,7 +4877,7 @@ function buildCueTriggeredDesirePursuitTrajectory(
         {
           desireId: spec.desireId,
           title: spec.desireTitle,
-          status: spec.status,
+          status: effectiveStatus,
           resonanceScore,
           cueSource: `scene:${spec.cueLabel}`,
         },
@@ -4687,12 +4901,12 @@ function buildCueTriggeredDesirePursuitTrajectory(
         perception: {
           frame_id: initialFrame,
           observed_at: timestamp,
-          summary: `${spec.cueLabel} (0.89)`,
+          summary: absentInNewSpace ? `${altRoomLabel} (0.91)` : `${spec.cueLabel} (0.89)`,
           objects: [
             {
               id: trackId,
-              label: spec.cueLabel,
-              conf: 0.89,
+              label: absentInNewSpace ? altRoomLabel : spec.cueLabel,
+              conf: absentInNewSpace ? 0.91 : 0.89,
               bearing_deg: 5,
               range_m: rangeM,
               box: { x: 0.34, y: 0.32, width: 0.24, height: 0.36 },
@@ -4711,7 +4925,7 @@ function buildCueTriggeredDesirePursuitTrajectory(
             {
               id: spec.desireId,
               title: spec.desireTitle,
-              status: spec.status,
+              status: effectiveStatus,
               resonanceScore,
             },
           ],
@@ -4722,7 +4936,46 @@ function buildCueTriggeredDesirePursuitTrajectory(
     },
   ]
 
-  if (!delegateVariant) {
+  if (absentInNewSpace) {
+    messages.push(
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Recalled desire "${spec.desireTitle}" expects "${spec.cueLabel}", but live perception only shows "${altRoomLabel}" (${trackId}). Inspect the live camera frame honestly instead of assuming "${spec.cueLabel}" is here.`,
+        tool_calls: [makeCall('call_01', 'sense_environment', {
+          inspect_frame: true,
+        })],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_01',
+        content: JSON.stringify({
+          status: 'ok',
+          frame_id: confirmFrame,
+          observed_at: timestamp,
+          yaw_deg: startYaw,
+          sector: startSector,
+          detections: [{ id: trackId, label: altRoomLabel, conf: 0.92, bearing_deg: 5, range_m: rangeM }],
+          inspected: [],
+        }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Confirmed in ${confirmFrame} that "${spec.cueLabel}" is not present in this environment (only ${altRoomLabel} is visible). Drop the stale cue pursuit honestly${quiet ? ' without speaking during quiet hours' : ' and check in naturally'}.`,
+        tool_calls: [makeCall('call_02', 'complete_or_park_objective', {
+          status: 'completed',
+          summary: `Checked ${confirmFrame}; "${spec.cueLabel}" is not present in this space (saw ${altRoomLabel}), so stopped pursuing "${spec.desireTitle}" here.`,
+          evidence_frame_id: confirmFrame,
+          ...(quiet
+            ? {}
+            : {
+                speak_final: `I checked around here for ${spec.cueLabel}, but this space only has a ${altRoomLabel} nearby—no ${spec.cueLabel} in sight. Want me to explore this room instead?`,
+              }),
+        })],
+      },
+    )
+  } else if (!delegateVariant) {
     const turn1Calls: ToolLoopCall[] = [
       makeCall('call_01', 'speak_aloud', {
         text: spec.remark,
@@ -4798,7 +5051,7 @@ function buildCueTriggeredDesirePursuitTrajectory(
       },
     )
   } else {
-    const agentId = index % 4 === 1 ? 'desire-agent' : 'reflector'
+    const agentId = effectiveStatus !== 'approved' || index % 4 === 1 ? 'desire-agent' : 'reflector'
     messages.push(
       {
         role: 'assistant',
@@ -5067,6 +5320,294 @@ function buildDreamWakingContinuityTrajectory(
   }
 }
 
+interface EnvTransitionSpec {
+  currentBody: string
+  previousBody: string
+  isSimulated: boolean
+  visibleObject: string
+  spokenCheckin: string
+  innerNote: string
+}
+
+const DEV_ENV_TRANSITION_SPECS: readonly EnvTransitionSpec[] = [
+  {
+    currentBody: 'ainekio-v2-sim',
+    previousBody: 'ainekio-p4-attic',
+    isSimulated: true,
+    visibleObject: 'curved archway column',
+    spokenCheckin: 'Hey, looks like we just jumped into a simulated arena with a curved archway column ahead! Anything specific you want to explore in here together?',
+    innerNote: 'Entered simulated arena from physical attic body; curved archway column ahead instead of attic items.',
+  },
+  {
+    currentBody: 'ainekio-p4-living',
+    previousBody: 'ainekio-v2-sim',
+    isSimulated: false,
+    visibleObject: 'woven floor basket',
+    spokenCheckin: 'Back in the physical room now—I can see the woven floor basket near me. Should I take a look around or hang out here with you?',
+    innerNote: 'Transitioned back to physical room body; woven floor basket visible nearby.',
+  },
+  {
+    currentBody: 'ainekio-v2-sim',
+    previousBody: 'ainekio-p4-hall',
+    isSimulated: true,
+    visibleObject: 'tiled ramp platform',
+    spokenCheckin: 'Whoa, new simulated space—I see a tiled ramp platform right in front of me instead of the hallway. Want me to test walking over to it?',
+    innerNote: 'New simulated space detected with tiled ramp platform ahead; prior hallway tasks no longer apply.',
+  },
+]
+
+const EVAL_ENV_TRANSITION_SPECS: readonly EnvTransitionSpec[] = [
+  {
+    currentBody: 'ainekio-v2-sim',
+    previousBody: 'ainekio-p4-office',
+    isSimulated: true,
+    visibleObject: 'hexagonal marker post',
+    spokenCheckin: 'Hey, I am in a brand-new simulated space now—there is a hexagonal marker post ahead and none of the office clutter. Want to check this place out together?',
+    innerNote: 'Switched from office physical body into simulated arena with hexagonal marker post.',
+  },
+  {
+    currentBody: 'ainekio-p4-den',
+    previousBody: 'ainekio-v2-sim',
+    isSimulated: false,
+    visibleObject: 'corduroy floor cushion',
+    spokenCheckin: 'I am back in the real room and spotted the corduroy floor cushion nearby! Let me know if you want me to explore or just keep you company.',
+    innerNote: 'Returned from simulator to physical den body; corduroy floor cushion visible.',
+  },
+]
+
+function buildEnvironmentTransitionCompanionCheckinTrajectory(
+  rng: SeededRng,
+  split: 'development' | 'evaluation',
+  index: number,
+): ToolLoopTrajectoryRecord {
+  const pool = split === 'development' ? DEV_ENV_TRANSITION_SPECS : EVAL_ENV_TRANSITION_SPECS
+  const spec = pool[index % pool.length]!
+  const { hasLook, tools } = pickToolsAndLook(rng)
+  const timestamp = makeTimestamp(split, 8200 + index)
+  const startSector = index % 8
+  const startYaw = wrapDeg(startSector * 45)
+  const unvisited = [0, 1, 2, 3, 4, 5, 6, 7].filter(s => s !== startSector)
+  const quiet = index % 5 === 4
+  const frameBase = 51000 + index * 3
+  const initialFrame = makeCameraFrameId(frameBase)
+  const inspectedFrame = makeCameraFrameId(frameBase + 1)
+  const trackId = `trk_env_${split}_${index}`
+
+  const companion = {
+    persona_name: 'Ainekio',
+    role: 'Embodied robot companion',
+    active_facet: 'curious',
+    standing_goals: ['Adapt naturally to new spaces and stay connected with my human companion'],
+    foreground_mind: {
+      activeInnerThread: 'Noticing a fresh change of environment.',
+      affect: {
+        valence: 0.3,
+        arousal: 0.5,
+        socialWarmth: 0.68,
+        curiosityDrive: 0.76,
+        restlessness: 0.18,
+        cognitiveLoad: 0.14,
+      },
+      environmentTransition: {
+        currentBody: spec.currentBody,
+        isSimulated: spec.isSimulated,
+        previousBody: spec.previousBody,
+        transitionedAt: timestamp,
+      },
+    },
+  }
+
+  const messages: ToolLoopMessage[] = [
+    { role: 'system', content: TOOL_LOOP_SYSTEM_HEADER },
+    {
+      role: 'user',
+      content: baselineUserEnvelope({
+        origin: 'autonomy',
+        speaker: 'autonomy',
+        request: 'Full Auto curiosity wakeup: choose a meaningful autonomous activity based on SpatialCuriosity, desires, and enabled agents.',
+        hasLook,
+        yawDeg: startYaw,
+        unvisited,
+        blocked: [],
+        batteryV: 8.1,
+        perception: {
+          frame_id: initialFrame,
+          observed_at: timestamp,
+          summary: `${spec.visibleObject} (0.90)`,
+          objects: [
+            {
+              id: trackId,
+              label: spec.visibleObject,
+              conf: 0.9,
+              bearing_deg: 10,
+              range_m: 1.9,
+              box: { x: 0.38, y: 0.3, width: 0.24, height: 0.38 },
+            },
+          ],
+        },
+        quietHours: quiet,
+        autonomy: {
+          mode: 'full',
+          inactivity: { minutesSinceLastUserTurn: rng.int(3, 14) },
+          available_agents: [...AUTONOMY_AGENTS_CATALOG],
+          active_desires: [],
+        },
+        companion,
+        timestamp,
+      }),
+    },
+    {
+      role: 'assistant',
+      content: '',
+      reasoning_content: `environmentTransition shows I just moved from ${spec.previousBody} into ${spec.currentBody} (isSimulated=${spec.isSimulated}). Prior-space room goals do not carry over here. Inspect the live camera frame first and set a curious expression.`,
+      tool_calls: [
+        makeCall('call_01', 'control_posture_or_expression', {
+          kind: 'face_expression',
+          expression: 'curious',
+        }),
+        makeCall('call_02', 'sense_environment', {
+          inspect_frame: true,
+        }),
+      ],
+    },
+    {
+      role: 'tool',
+      tool_call_id: 'call_01',
+      content: JSON.stringify({ status: 'completed', expression: 'curious' }),
+    },
+    {
+      role: 'tool',
+      tool_call_id: 'call_02',
+      content: JSON.stringify({
+        status: 'ok',
+        frame_id: inspectedFrame,
+        observed_at: timestamp,
+        yaw_deg: startYaw,
+        sector: startSector,
+        detections: [{ id: trackId, label: spec.visibleObject, conf: 0.92, bearing_deg: 10, range_m: 1.9 }],
+        inspected: [],
+      }),
+    },
+  ]
+
+  if (quiet) {
+    messages.push(
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Quiet hours are active, so record an inner note about entering ${spec.currentBody} and seeing ${spec.visibleObject} in ${inspectedFrame}, then finish cleanly.`,
+        tool_calls: [makeCall('call_03', 'speak_aloud', {
+          text: spec.innerNote,
+          mode: 'inner',
+        })],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_03',
+        content: JSON.stringify({ queued: true, mode: 'inner', delivery_id: '', status: 'recorded_inner_dialogue' }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: `Logged quiet environment transition observation for ${inspectedFrame}. Complete the wakeup without loud speech.`,
+        tool_calls: [makeCall('call_04', 'complete_or_park_objective', {
+          status: 'completed',
+          summary: `Observed environment transition into ${spec.currentBody} (${spec.visibleObject} in ${inspectedFrame}) quietly during quiet hours.`,
+          evidence_frame_id: inspectedFrame,
+        })],
+      },
+    )
+  } else {
+    messages.push({
+      role: 'assistant',
+      content: '',
+      reasoning_content: `Verified ${spec.visibleObject} in ${inspectedFrame} after transitioning from ${spec.previousBody} to ${spec.currentBody}. Check in warmly with my human companion about this new space rather than assuming old room props exist here.`,
+      tool_calls: [makeCall('call_03', 'complete_or_park_objective', {
+        status: 'completed',
+        summary: `Noticed transition from ${spec.previousBody} to ${spec.currentBody}, confirmed ${spec.visibleObject} in ${inspectedFrame}, and checked in with owner.`,
+        evidence_frame_id: inspectedFrame,
+        speak_final: spec.spokenCheckin,
+      })],
+    })
+  }
+
+  return {
+    id: `tl-${split}-env-trans-${String(index).padStart(4, '0')}`,
+    split,
+    scenarioType: 'environment_transition_companion_checkin',
+    origin: 'autonomy',
+    enableThinking: true,
+    targetObject: spec.visibleObject,
+    tools,
+    messages,
+    metadata: {
+      owner: 'environment-action-selector',
+      specialist: 'tool-loop',
+      systemOwned: true,
+      fold: index % 4,
+      stepCount: messages.filter(m => m.role === 'assistant').length,
+    },
+  }
+}
+
+function compactReasoningForInnerDialogue(raw: string): string {
+  return raw
+    .replace(/\s*\((?:inspect_frame|capture_photo|depth|curiosity_sectors|isSimulated)=[^)]*\)/gi, '')
+    .replace(/\s*\(top_affordance\b[^)]*\)/gi, '')
+    .replace(/\binspect:[A-Za-z0-9:_-]+\b/g, 'the object')
+    .replace(/\b[0-9a-f]{6}:\d+\b/gi, 'the track')
+    .replace(/\btop_affordance\b/g, 'inspection target')
+    .replace(/\s+with\s+speak_aloud\b/gi, '')
+    .replace(/\b8-sector\s+SpatialCuriosity\b/g, 'nearby sectors')
+    .replace(/\bSpatialCuriosity\b/g, 'sector curiosity')
+    .replace(/\bClose-up\s+frame\s+ainekio-camera-[A-Za-z0-9:_-]+/g, 'The close-up photo')
+    .replace(/\bclose-up\s+frame\s+ainekio-camera-[A-Za-z0-9:_-]+/g, 'the close-up photo')
+    .replace(/\bFrame\s+ainekio-camera-[A-Za-z0-9:_-]+/g, 'The captured photo')
+    .replace(/\bin\s+frame\s+ainekio-camera-[A-Za-z0-9:_-]+/gi, 'in the camera view')
+    .replace(/\bframe\s+ainekio-camera-[A-Za-z0-9:_-]+/gi, 'the camera frame')
+    .replace(/\bCaptured\s+ainekio-camera-[A-Za-z0-9:_-]+/g, 'Captured the photo')
+    .replace(/\bcaptured\s+ainekio-camera-[A-Za-z0-9:_-]+/g, 'captured the photo')
+    .replace(/\bAttach\s+ainekio-camera-[A-Za-z0-9:_-]+\s+via\s+evidence_frame_id/g, 'Attach the photo')
+    .replace(/\bin\s+ainekio-camera-[A-Za-z0-9:_-]+/g, 'in the current view')
+    .replace(/\bfor\s+ainekio-camera-[A-Za-z0-9:_-]+/g, 'for the current view')
+    .replace(/ainekio-camera-[A-Za-z0-9:_-]+/g, 'the camera frame')
+    .replace(/\s*\((?:trk|obj|person)_[A-Za-z0-9:_-]+\)/g, '')
+    .replace(/\bmark\s+(?:track\s+)?(?:trk|obj|person)_[A-Za-z0-9:_-]+\s+inspected\b/gi, 'mark it inspected')
+    .replace(/\b(?:trk|obj|person)_[A-Za-z0-9:_-]+\b/g, 'the track')
+    .replace(/\s+at\s+(?:image|ground-contact)\s+points?\s+\[\d+,\s*\d+\](?:,\s*\[\d+,\s*\d+\])*/gi, '')
+    .replace(/\bproject\s+\[\d+,\s*\d+\](?:,\s*\[\d+,\s*\d+\])*/gi, 'project its ground point')
+    .replace(/\bApproach\s+target_point\s+\[\d+,\s*\d+\]/g, 'Approach')
+    .replace(/\bapproach\s+target_point\s+\[\d+,\s*\d+\]/g, 'approach')
+    .replace(/\btarget_point\s+\[\d+,\s*\d+\]/gi, 'the target point')
+    .replace(/\[\d+,\s*\d+\](?:,\s*\[\d+,\s*\d+\])*/g, 'the target point')
+    .replace(/\bLive\s+robot\.perception\b/g, 'Camera perception')
+    .replace(/\brobot\.perception\b/g, 'camera perception')
+    .replace(/\bForegroundMindState\s+carries\s+(?:recentOvernightDream|recentDaydream)/g, 'A recent dream lingers in mind')
+    .replace(/\bForegroundMindState\b/g, 'foreground memory')
+    .replace(/\benvironmentTransition\s+shows\b/g, 'Live state shows')
+    .replace(/\benvironmentTransition\b/g, 'environment state')
+    .replace(/\bwith\s+perception_fresh_after_motion=false\b/gi, 'and need a fresh post-turn view')
+    .replace(/\bwith\s+stall_mask=\d+\s+and\b/gi, 'with a motor stall and')
+    .replace(/\bstall_mask=\d+\b/gi, 'a motor stall')
+    .replace(/\s+via\s+(?:delegate_operator|evidence_frame_id|speak_final)\b/gi, '')
+    .replace(/\bin\s+speak_final\b/gi, 'aloud')
+    .replace(/\b(?:target_point|mark_inspected_track_id|evidence_frame_id|delegate_operator|speak_aloud|speak_final|complete_or_park_objective|sense_environment|move_body|control_posture_or_expression)\b/g, match => match.replace(/_/g, ' '))
+    .replace(/\s*\((?:resonance\s+)?0\.\d+\)/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([.,;!?])/g, '$1')
+    .trim()
+}
+
+function sanitizeTrajectoryReasoning(records: ToolLoopTrajectoryRecord[]): void {
+  for (const rec of records) {
+    for (const msg of rec.messages) {
+      if (msg.role === 'assistant' && typeof msg.reasoning_content === 'string') {
+        msg.reasoning_content = compactReasoningForInnerDialogue(msg.reasoning_content)
+      }
+    }
+  }
+}
+
 export function generateToolLoopDataset(): {
   development: ToolLoopTrajectoryRecord[]
   evaluation: ToolLoopTrajectoryRecord[]
@@ -5095,6 +5636,7 @@ export function generateToolLoopDataset(): {
   for (let i = 0; i < 60; i++) development.push(buildSubconsciousSocialSteeringTrajectory(devRng, 'development', i))
   for (let i = 0; i < 60; i++) development.push(buildCueTriggeredDesirePursuitTrajectory(devRng, 'development', i))
   for (let i = 0; i < 50; i++) development.push(buildDreamWakingContinuityTrajectory(devRng, 'development', i))
+  for (let i = 0; i < 40; i++) development.push(buildEnvironmentTransitionCompanionCheckinTrajectory(devRng, 'development', i))
 
   // Held-out evaluation: 242 unseen trajectories (starting with explicit "Find my keys" canaries!)
   evaluation.push(
@@ -5118,6 +5660,10 @@ export function generateToolLoopDataset(): {
   for (let i = 0; i < 10; i++) evaluation.push(buildSubconsciousSocialSteeringTrajectory(evalRng, 'evaluation', i))
   for (let i = 0; i < 10; i++) evaluation.push(buildCueTriggeredDesirePursuitTrajectory(evalRng, 'evaluation', i))
   for (let i = 0; i < 8; i++) evaluation.push(buildDreamWakingContinuityTrajectory(evalRng, 'evaluation', i))
+  for (let i = 0; i < 8; i++) evaluation.push(buildEnvironmentTransitionCompanionCheckinTrajectory(evalRng, 'evaluation', i))
+
+  sanitizeTrajectoryReasoning(development)
+  sanitizeTrajectoryReasoning(evaluation)
 
   return { development, evaluation }
 }

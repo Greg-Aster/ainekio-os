@@ -352,6 +352,36 @@ function findAdmittedBodyEventExecutionId(
   }
 }
 
+function observationFeedbackNeedsCognition(
+  observation: EnvironmentObservation,
+  explicitActionId?: unknown,
+): boolean {
+  if (!observation.feedback?.length) return false;
+  if (isPlainObject(observation.metadata?.robotObserver)) return true;
+  const actionIds = new Set<string>();
+  if (typeof explicitActionId === 'string' && explicitActionId.trim()) {
+    actionIds.add(explicitActionId.trim());
+  }
+  for (const item of observation.feedback) {
+    if (typeof item?.actionId === 'string' && item.actionId.trim()) {
+      actionIds.add(item.actionId.trim());
+    }
+  }
+  if (actionIds.size === 0) return true;
+  const queueManager = getQueueManager();
+  for (const candidateActionId of actionIds) {
+    const parentWork = queueManager.findTask(task => task.type === 'environment_command'
+      && (task.input.id === candidateActionId || (!task.input.id && task.id === candidateActionId)));
+    if (!parentWork) return true;
+    if (parentWork.durable) return true;
+    const inputMetadata = isPlainObject(parentWork.input?.metadata)
+      ? parentWork.input.metadata as Record<string, unknown>
+      : null;
+    if (inputMetadata && isPlainObject(inputMetadata.robotObserver)) return true;
+  }
+  return false;
+}
+
 export function environmentObservationNeedsCognition(
   observation: EnvironmentObservation,
 ): boolean {
@@ -362,6 +392,7 @@ export function environmentObservationNeedsCognition(
   // already been admitted. Retain that image as context, not a second turn.
   const actionId = observation.metadata?.actionId ?? observation.visual?.metadata?.actionId;
   if (observation.metadata?.audioUtteranceId && !hasText && !hasFeedback && !actionId) return false;
+  const feedbackNeedsCognition = observationFeedbackNeedsCognition(observation, actionId);
   const perceptionEvent = observation.metadata?.perceptionEvent;
   const bodyEvent = observation.state?.bodyEvent as { data?: { kind?: unknown } } | undefined;
   const feedbackHealth = perceptionEvent === 'body_event'
@@ -369,7 +400,7 @@ export function environmentObservationNeedsCognition(
   // Feedback health remains recorded state and body-owned recovery evidence.
   // A health change alone is not a separate conversational invocation.
   const hasPerceptionMetadata = Boolean(perceptionEvent) && !feedbackHealth;
-  if (hasText || hasVisual || hasFeedback || hasPerceptionMetadata) {
+  if (hasText || hasVisual || feedbackNeedsCognition || hasPerceptionMetadata) {
     return true;
   }
   return false;
@@ -1041,6 +1072,7 @@ export async function handleEnvironmentBridgeActionResult(
     commandCount: 1,
     success: feedback.type === 'completed' || feedback.type === 'status',
     source: 'environment-bridge',
+    ...(result.commandSource ? { commandSource: result.commandSource } : {}),
     correlationId: result.action.correlationId ?? null,
   };
 

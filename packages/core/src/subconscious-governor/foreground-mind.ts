@@ -15,19 +15,154 @@ import { eventBus } from '../infrastructure/event-bus/client.js';
 import { scanEpisodicMemoryRecords } from '../memory.js';
 import { getProfilePaths } from '../paths.js';
 import { storageClient } from '../storage-client.js';
+import type { ExecutionStore } from '../durable-execution/store.js';
+import type { EnvironmentObservation } from '../environment-interface/types.js';
 import type {
   CueRecalledDesire,
+  ForegroundEnvironmentContext,
   ForegroundMindState,
+  ForegroundShortTermGoalOutcome,
   ForegroundSocialEncounter,
   HomeostaticAffectState,
 } from './types.js';
+
+export interface EmbodiedExecutionScope {
+  sessionId: string | null;
+  robotId: string | null;
+}
+
+export function resolveObservationRobotId(
+  observation?: Pick<EnvironmentObservation, 'state'> | null,
+): string | null {
+  const body = observation?.state?.body;
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const raw = (body as Record<string, unknown>).robotId;
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  }
+  const gateway = (observation?.state as Record<string, unknown> | undefined)?.gateway;
+  if (gateway && typeof gateway === 'object' && !Array.isArray(gateway)) {
+    const robots = (gateway as Record<string, unknown>).robots;
+    if (robots && typeof robots === 'object' && !Array.isArray(robots)) {
+      const entries = Object.entries(robots as Record<string, unknown>).filter(
+        ([k]) => Boolean(k.trim()) && !UNSAFE_KEYS.has(k),
+      );
+      const online = entries.filter(([, v]) =>
+        Boolean(v && typeof v === 'object' && (v as Record<string, unknown>).connection_state === 'online'),
+      );
+      if (online.length === 1) return online[0]![0].trim();
+      if (entries.length === 1) return entries[0]![0].trim();
+    }
+  }
+  return null;
+}
+
+export function resolveExecutionEmbodiedScope(
+  store: Pick<ExecutionStore, 'entryOrNull'> | null | undefined,
+  executionId?: string | null,
+): EmbodiedExecutionScope {
+  const execId = typeof executionId === 'string' ? executionId.trim() : '';
+  if (!store || !execId) return { sessionId: null, robotId: null };
+  try {
+    const rawSession = store.entryOrNull(execId, ['context', 'sessionId'])
+      ?? store.entryOrNull(execId, ['context', 'robotOperatorContext', 'sessionId'])
+      ?? store.entryOrNull(execId, ['context', 'environmentObservation', 'sessionId']);
+    const rawRobotId = store.entryOrNull(execId, ['context', 'environmentObservation', 'state', 'body', 'robotId']);
+    return {
+      sessionId: typeof rawSession === 'string' && rawSession.trim() ? rawSession.trim() : null,
+      robotId: typeof rawRobotId === 'string' && rawRobotId.trim() ? rawRobotId.trim() : null,
+    };
+  } catch {
+    return { sessionId: null, robotId: null };
+  }
+}
+
+export function matchesEmbodiedScope(
+  target: EmbodiedExecutionScope,
+  current: EmbodiedExecutionScope,
+): boolean {
+  if (target.sessionId && current.sessionId && target.sessionId !== current.sessionId) {
+    return false;
+  }
+  if (target.robotId && current.robotId && target.robotId !== current.robotId) {
+    return false;
+  }
+  return true;
+}
+
+const OPERATIONAL_STATUS_DIALOGUE_SOURCES = new Set([
+  'robot-autonomy-controller',
+  'agency-system',
+  'desire-planner',
+  'desire-executor',
+  'desire-thought',
+]);
+
+const OPERATIONAL_STATUS_AGENT_IDS = new Set([
+  'robot-autonomy-controller',
+  'desire-generator',
+  'desire-planner',
+  'desire-executor',
+]);
+
+const OPERATIONAL_STATUS_META_TYPES = new Set([
+  'desire_generation',
+  'desire_plan_review',
+  'desire_checkin_start',
+  'desire_checkin',
+  'desire_outcome_review',
+  'desire_thought',
+  'autonomy_intention',
+]);
+
+const OPERATIONAL_STATUS_TAGS = new Set([
+  'autonomy-intention',
+  'agency',
+  'desire-generation',
+  'desire-thought',
+]);
+
+/**
+ * Identifies operational controller dispatch logs and Agency lifecycle audit summaries
+ * using their structured producer metadata so they remain in audit/UI feeds without
+ * masquerading as cognitive companion reflections in `ForegroundMindState` or `StateTokenSet`.
+ */
+export function isOperationalStatusInnerEntry(
+  meta?: Record<string, unknown> | null,
+): boolean {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false;
+  if (meta.agency === true) return true;
+  if (meta.plannerDecision !== undefined || meta.salienceTrace !== undefined) return true;
+
+  const dialogueSource = typeof meta.dialogueSource === 'string' ? meta.dialogueSource.trim().toLowerCase() : '';
+  if (dialogueSource && OPERATIONAL_STATUS_DIALOGUE_SOURCES.has(dialogueSource)) return true;
+
+  const agentId = typeof meta.agentId === 'string' ? meta.agentId.trim().toLowerCase() : '';
+  if (agentId && OPERATIONAL_STATUS_AGENT_IDS.has(agentId)) return true;
+
+  const source = typeof meta.source === 'string' ? meta.source.trim().toLowerCase() : '';
+  if (source && OPERATIONAL_STATUS_AGENT_IDS.has(source)) return true;
+
+  const metaType = typeof meta.type === 'string' ? meta.type.trim().toLowerCase() : '';
+  if (metaType && OPERATIONAL_STATUS_META_TYPES.has(metaType)) return true;
+
+  if (Array.isArray(meta.tags)) {
+    for (const rawTag of meta.tags) {
+      if (typeof rawTag === 'string' && OPERATIONAL_STATUS_TAGS.has(rawTag.trim().toLowerCase())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 const FOREGROUND_MIND_FILENAME = 'foreground-mind.json';
 const HOMEOSTATIC_TAU_SECONDS = 300; // 5-minute smooth relaxation horizon toward calm baseline
 const MAX_RECENT_ENCOUNTERS = 32;
 const MAX_CUE_RECALLED_DESIRES = 12;
+const MAX_RECENT_SHORT_TERM_OUTCOMES = 6;
 const MAX_SUMMARY_CHARS = 480;
 export const DEFAULT_SOCIAL_GREETING_COOLDOWN_MS = 180_000;
+export const ENVIRONMENT_TRANSITION_WINDOW_MS = 300_000;
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -46,6 +181,32 @@ interface CachedForegroundMindEntry {
 }
 
 const foregroundMindCache = new Map<string, CachedForegroundMindEntry>();
+const pendingDiskFlushes = new Map<string, NodeJS.Immediate>();
+
+function flushForegroundMindToDisk(key: string): void {
+  pendingDiskFlushes.delete(key);
+  if (key === 'anonymous') return;
+  const current = foregroundMindCache.get(key);
+  if (!current) return;
+  try {
+    const writeResult = storageClient.writeSync({
+      username: key,
+      category: 'state',
+      relativePath: FOREGROUND_MIND_FILENAME,
+      data: JSON.stringify(current.state, null, 2),
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    if (writeResult.success && writeResult.path) {
+      const latest = foregroundMindCache.get(key);
+      if (latest) {
+        latest.diskMtimeMs = fs.statSync(writeResult.path, { throwIfNoEntry: false })?.mtimeMs;
+      }
+    }
+  } catch {
+    // Fall back gracefully to in-memory cache when profile is locked or read-only.
+  }
+}
 
 function clamp(val: number, min: number, max: number): number {
   if (!Number.isFinite(val)) return min;
@@ -128,6 +289,18 @@ function cloneForegroundMindState(state: ForegroundMindState): ForegroundMindSta
     parkedObjectiveSummary: state.parkedObjectiveSummary
       ? { ...state.parkedObjectiveSummary }
       : null,
+    ...(state.environmentContext !== undefined
+      ? {
+          environmentContext: state.environmentContext
+            ? { ...state.environmentContext }
+            : null,
+        }
+      : {}),
+    ...(state.recentShortTermOutcomes !== undefined
+      ? {
+          recentShortTermOutcomes: state.recentShortTermOutcomes.map(item => ({ ...item })),
+        }
+      : {}),
     affect: { ...state.affect },
     activeFacet: state.activeFacet,
   };
@@ -268,8 +441,61 @@ function normalizeLoadedState(raw: unknown, fallbackFacet: string): ForegroundMi
         objective: compactSummary(rawParked.objective, 280),
         parkedAt: normalizeIsoTimestamp(rawParked.parkedAt as string | undefined),
         reason: typeof rawParked.reason === 'string' ? compactSummary(rawParked.reason, 240) : 'interrupted',
+        ...(typeof rawParked.sessionId === 'string' && rawParked.sessionId.trim()
+          ? { sessionId: rawParked.sessionId.trim() }
+          : {}),
+        ...(typeof rawParked.robotId === 'string' && rawParked.robotId.trim()
+          ? { robotId: rawParked.robotId.trim() }
+          : {}),
       }
     : null;
+
+  const rawEnv = obj.environmentContext && typeof obj.environmentContext === 'object' && !Array.isArray(obj.environmentContext)
+    ? (obj.environmentContext as Record<string, unknown>)
+    : null;
+  const environmentContext: ForegroundEnvironmentContext | null = rawEnv
+    ? {
+        sessionId: typeof rawEnv.sessionId === 'string' && rawEnv.sessionId.trim() ? rawEnv.sessionId.trim() : null,
+        robotId: typeof rawEnv.robotId === 'string' && rawEnv.robotId.trim() ? rawEnv.robotId.trim() : null,
+        environmentId: typeof rawEnv.environmentId === 'string' && rawEnv.environmentId.trim() ? rawEnv.environmentId.trim() : null,
+        isSimulated: rawEnv.isSimulated === true,
+        enteredAt: normalizeIsoTimestamp(rawEnv.enteredAt as string | undefined),
+        lastObservedAt: normalizeIsoTimestamp(rawEnv.lastObservedAt as string | undefined),
+        ...(typeof rawEnv.previousRobotId === 'string' && rawEnv.previousRobotId.trim()
+          ? { previousRobotId: rawEnv.previousRobotId.trim() }
+          : {}),
+        ...(typeof rawEnv.previousEnvironmentId === 'string' && rawEnv.previousEnvironmentId.trim()
+          ? { previousEnvironmentId: rawEnv.previousEnvironmentId.trim() }
+          : {}),
+        ...(typeof rawEnv.transitionedAt === 'string' && rawEnv.transitionedAt.trim()
+          ? { transitionedAt: normalizeIsoTimestamp(rawEnv.transitionedAt) }
+          : {}),
+        ...(typeof rawEnv.sceneSummary === 'string' && rawEnv.sceneSummary.trim()
+          ? { sceneSummary: compactSummary(rawEnv.sceneSummary, 200) }
+          : {}),
+      }
+    : null;
+
+  const recentShortTermOutcomes: ForegroundShortTermGoalOutcome[] = [];
+  if (Array.isArray(obj.recentShortTermOutcomes)) {
+    for (const item of obj.recentShortTermOutcomes) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.objectiveId !== 'string' || !rec.objectiveId.trim()) continue;
+      if (typeof rec.objective !== 'string' || !rec.objective.trim()) continue;
+      recentShortTermOutcomes.push({
+        objectiveId: rec.objectiveId.trim(),
+        executionId: typeof rec.executionId === 'string' && rec.executionId.trim() ? rec.executionId.trim() : rec.objectiveId.trim(),
+        objective: compactSummary(rec.objective, 200),
+        status: rec.status === 'failed' ? 'failed' : 'completed',
+        summary: compactSummary(rec.summary || rec.objective, 240),
+        sessionId: typeof rec.sessionId === 'string' && rec.sessionId.trim() ? rec.sessionId.trim() : null,
+        robotId: typeof rec.robotId === 'string' && rec.robotId.trim() ? rec.robotId.trim() : null,
+        completedAt: normalizeIsoTimestamp(rec.completedAt as string | undefined),
+      });
+      if (recentShortTermOutcomes.length >= MAX_RECENT_SHORT_TERM_OUTCOMES) break;
+    }
+  }
 
   return {
     version: 1,
@@ -281,6 +507,8 @@ function normalizeLoadedState(raw: unknown, fallbackFacet: string): ForegroundMi
     cueRecalledDesires,
     recentEncounters,
     parkedObjectiveSummary,
+    ...(environmentContext ? { environmentContext } : {}),
+    ...(recentShortTermOutcomes.length > 0 ? { recentShortTermOutcomes } : {}),
     affect: sanitizeAffect(obj.affect as Partial<HomeostaticAffectState> | undefined),
     activeFacet: typeof obj.activeFacet === 'string' && obj.activeFacet.trim() ? obj.activeFacet.trim() : fallbackFacet,
   };
@@ -307,6 +535,7 @@ function buildColdBootForegroundMindState(username: string): ForegroundMindState
       for (let i = innerBuf.messages.length - 1; i >= 0; i -= 1) {
         const msg = innerBuf.messages[i];
         if (!msg || msg.role === 'reasoning') continue;
+        if (isOperationalStatusInnerEntry(msg.meta as Record<string, unknown> | undefined)) continue;
         const summary = compactSummary(msg.content);
         if (!summary) continue;
         const tsMs = typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
@@ -339,6 +568,7 @@ function buildColdBootForegroundMindState(username: string): ForegroundMindState
       for (const outcome of scanEpisodicMemoryRecords(username, { newestFirst: true, maxFiles: 32 })) {
         if (outcome.status !== 'record') continue;
         const ev = outcome.record.event;
+        if (isOperationalStatusInnerEntry(ev.metadata as Record<string, unknown> | undefined)) continue;
         const evType = typeof ev.type === 'string' ? ev.type.toLowerCase() : '';
         const dialogueSource = typeof ev.metadata?.dialogueSource === 'string'
           ? ev.metadata.dialogueSource.toLowerCase()
@@ -413,30 +643,33 @@ function buildColdBootForegroundMindState(username: string): ForegroundMindState
   };
 }
 
-function persistAndEmitForegroundMind(username: string, next: ForegroundMindState): ForegroundMindState {
+function persistAndEmitForegroundMind(
+  username: string,
+  next: ForegroundMindState,
+  options?: { deferDiskWrite?: boolean },
+): ForegroundMindState {
   const key = username.trim() || 'anonymous';
-  let diskMtimeMs: number | undefined;
-
-  if (key !== 'anonymous') {
-    try {
-      const writeResult = storageClient.writeSync({
-        username: key,
-        category: 'state',
-        relativePath: FOREGROUND_MIND_FILENAME,
-        data: JSON.stringify(next, null, 2),
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-      if (writeResult.success) {
-        diskMtimeMs = statForegroundMindDiskMtimeMs(key);
-      }
-    } catch {
-      // Fall back gracefully to in-memory cache when profile is locked or read-only.
-    }
-  }
+  let diskMtimeMs = foregroundMindCache.get(key)?.diskMtimeMs;
 
   const storedCopy = cloneForegroundMindState(next);
   foregroundMindCache.set(key, { state: storedCopy, diskMtimeMs });
+
+  if (key !== 'anonymous') {
+    if (options?.deferDiskWrite) {
+      if (!pendingDiskFlushes.has(key)) {
+        const handle = setImmediate(() => flushForegroundMindToDisk(key));
+        handle.unref?.();
+        pendingDiskFlushes.set(key, handle);
+      }
+    } else {
+      const pending = pendingDiskFlushes.get(key);
+      if (pending) {
+        clearImmediate(pending);
+        pendingDiskFlushes.delete(key);
+      }
+      flushForegroundMindToDisk(key);
+    }
+  }
 
   try {
     eventBus.emit('core', 'subconscious.foreground_mind_updated', {
@@ -604,6 +837,7 @@ export function recordSocialEncounterInForegroundMind(
     greeted?: boolean;
     timestamp?: string;
   },
+  options?: { deferDiskWrite?: boolean },
 ): ForegroundMindState {
   const current = readForegroundMindState(username);
   const cleanName = encounter.personName.trim();
@@ -642,7 +876,7 @@ export function recordSocialEncounterInForegroundMind(
   }
 
   current.updatedAt = ts;
-  return persistAndEmitForegroundMind(username, current);
+  return persistAndEmitForegroundMind(username, current, options);
 }
 
 export function isPersonGreetedRecently(
@@ -711,6 +945,12 @@ export function recordParkedObjectiveInForegroundMind(
         objective: compactSummary(parked.objective, 280),
         parkedAt: normalizeIsoTimestamp(parked.parkedAt || nowIso),
         reason: compactSummary(parked.reason || 'interrupted', 240),
+        ...(typeof parked.sessionId === 'string' && parked.sessionId.trim()
+          ? { sessionId: parked.sessionId.trim() }
+          : {}),
+        ...(typeof parked.robotId === 'string' && parked.robotId.trim()
+          ? { robotId: parked.robotId.trim() }
+          : {}),
       }
     : null;
   current.updatedAt = nowIso;
@@ -787,6 +1027,191 @@ export interface SubconsciousCompanionContextSummary {
   recentDaydream: ForegroundMindState['recentDaydream'];
   cueRecalledDesires: CueRecalledDesire[];
   parkedObjective: ForegroundMindState['parkedObjectiveSummary'];
+  environmentContext?: ForegroundEnvironmentContext | null;
+  recentShortTermOutcomes?: ForegroundShortTermGoalOutcome[];
+}
+
+export function resolveObservationEnvironmentIdentity(
+  observation?: EnvironmentObservation | null,
+  fallbackSessionId?: string | null,
+): {
+  sessionId: string | null;
+  robotId: string | null;
+  environmentId: string | null;
+  isSimulated: boolean;
+  sceneSummary: string;
+} {
+  const sessionId = (typeof observation?.sessionId === 'string' && observation.sessionId.trim())
+    ? observation.sessionId.trim()
+    : (typeof fallbackSessionId === 'string' && fallbackSessionId.trim() ? fallbackSessionId.trim() : null);
+  const robotId = resolveObservationRobotId(observation);
+  const rawEnvId = (observation as Record<string, unknown> | null | undefined)?.environmentId
+    ?? (observation?.state as Record<string, unknown> | undefined)?.environmentId;
+  const environmentId = typeof rawEnvId === 'string' && rawEnvId.trim() ? rawEnvId.trim() : null;
+  const bodyObj = observation?.state?.body && typeof observation.state.body === 'object' && !Array.isArray(observation.state.body)
+    ? (observation.state.body as Record<string, unknown>)
+    : null;
+  const simPattern = /(?:^|[-_])(sim|simulator|virtual)(?:$|[-_0-9])/i;
+  const isSimulated = Boolean(
+    bodyObj?.simulated === true
+    || bodyObj?.virtual === true
+    || (robotId && simPattern.test(robotId))
+    || (environmentId && simPattern.test(environmentId)),
+  );
+  const perception = (observation?.state as Record<string, unknown> | undefined)?.perception;
+  const rawObjects = perception && typeof perception === 'object' && Array.isArray((perception as Record<string, unknown>).objects)
+    ? ((perception as Record<string, unknown>).objects as Array<Record<string, unknown>>)
+    : [];
+  const labels: string[] = [];
+  for (const obj of rawObjects) {
+    const label = typeof obj?.personName === 'string' && obj.personName.trim()
+      ? obj.personName.trim()
+      : (typeof obj?.label === 'string' && obj.label.trim() ? obj.label.trim() : '');
+    if (label && !labels.includes(label)) {
+      labels.push(label);
+      if (labels.length >= 5) break;
+    }
+  }
+  return {
+    sessionId,
+    robotId,
+    environmentId,
+    isSimulated,
+    sceneSummary: labels.join(', '),
+  };
+}
+
+/**
+ * Records factual embodied environment provenance on `ForegroundMindState`.
+ * When `robotId`, `environmentId`, or `isSimulated` changes across a live body/environment
+ * switch (e.g. physical robot -> virtual simulator), records the transition timestamp
+ * and clears stale prior-environment `cueRecalledDesires`.
+ */
+export function observeEnvironmentInForegroundMind(
+  username: string,
+  observation: EnvironmentObservation | null | undefined,
+  options?: {
+    sessionId?: string | null;
+    nowMs?: number;
+    persistToDisk?: boolean;
+  },
+): { state: ForegroundMindState; transitioned: boolean } {
+  const current = readForegroundMindState(username);
+  if (!observation) return { state: current, transitioned: false };
+  const identity = resolveObservationEnvironmentIdentity(observation, options?.sessionId);
+  if (!identity.sessionId && !identity.robotId && !identity.environmentId) {
+    return { state: current, transitioned: false };
+  }
+
+  const nowMsVal = options?.nowMs ?? Date.now();
+  const nowIso = new Date(nowMsVal).toISOString();
+  const prev = current.environmentContext ?? null;
+  const prevObsMs = prev?.lastObservedAt ? Date.parse(prev.lastObservedAt) : NaN;
+  const clockWentBackwards = Number.isFinite(prevObsMs) && nowMsVal < prevObsMs - 5_000;
+  const sameSessionOrUnspecified = !prev?.sessionId || !identity.sessionId || prev.sessionId === identity.sessionId;
+  const robotChanged = Boolean(prev?.robotId && identity.robotId && prev.robotId !== identity.robotId);
+  const envIdChanged = Boolean(
+    sameSessionOrUnspecified
+    && prev?.environmentId
+    && identity.environmentId
+    && prev.environmentId !== identity.environmentId,
+  );
+  const simModeChanged = Boolean(prev && (prev.robotId || identity.robotId) && prev.isSimulated !== identity.isSimulated);
+  const transitioned = !clockWentBackwards && (robotChanged || envIdChanged || simModeChanged);
+
+  if (transitioned) {
+    current.cueRecalledDesires = [];
+    if (current.parkedObjectiveSummary) {
+      const parkedRobot = current.parkedObjectiveSummary.robotId ?? null;
+      const parkedSession = current.parkedObjectiveSummary.sessionId ?? null;
+      const belongsToNewBody = Boolean(
+        (!identity.robotId || parkedRobot === identity.robotId)
+        && (!identity.sessionId || !parkedSession || parkedSession === identity.sessionId),
+      );
+      if (!belongsToNewBody) {
+        current.parkedObjectiveSummary = null;
+      }
+    }
+    current.environmentContext = {
+      sessionId: identity.sessionId ?? prev?.sessionId ?? null,
+      robotId: identity.robotId,
+      environmentId: identity.environmentId,
+      isSimulated: identity.isSimulated,
+      enteredAt: nowIso,
+      lastObservedAt: nowIso,
+      ...(prev?.robotId ? { previousRobotId: prev.robotId } : {}),
+      ...(prev?.environmentId ? { previousEnvironmentId: prev.environmentId } : {}),
+      transitionedAt: nowIso,
+      ...(identity.sceneSummary ? { sceneSummary: identity.sceneSummary } : {}),
+    };
+    current.updatedAt = nowIso;
+    return {
+      state: persistAndEmitForegroundMind(username, current),
+      transitioned: true,
+    };
+  }
+
+  if (clockWentBackwards) {
+    current.environmentContext = {
+      sessionId: identity.sessionId,
+      robotId: identity.robotId,
+      environmentId: identity.environmentId,
+      isSimulated: identity.isSimulated,
+      enteredAt: nowIso,
+      lastObservedAt: nowIso,
+      ...(identity.sceneSummary ? { sceneSummary: identity.sceneSummary } : {}),
+    };
+  } else {
+    current.environmentContext = {
+      sessionId: identity.sessionId ?? prev?.sessionId ?? null,
+      robotId: identity.robotId ?? prev?.robotId ?? null,
+      environmentId: identity.environmentId ?? prev?.environmentId ?? null,
+      isSimulated: identity.robotId || identity.environmentId ? identity.isSimulated : (prev?.isSimulated ?? false),
+      enteredAt: prev?.enteredAt ?? nowIso,
+      lastObservedAt: nowIso,
+      ...(prev?.previousRobotId ? { previousRobotId: prev.previousRobotId } : {}),
+      ...(prev?.previousEnvironmentId ? { previousEnvironmentId: prev.previousEnvironmentId } : {}),
+      ...(prev?.transitionedAt ? { transitionedAt: prev.transitionedAt } : {}),
+      ...(identity.sceneSummary
+        ? { sceneSummary: identity.sceneSummary }
+        : (prev?.sceneSummary ? { sceneSummary: prev.sceneSummary } : {})),
+    };
+  }
+
+  if (options?.persistToDisk === true) {
+    current.updatedAt = nowIso;
+    return { state: persistAndEmitForegroundMind(username, current), transitioned: false };
+  }
+
+  const key = username.trim() || 'anonymous';
+  const existing = foregroundMindCache.get(key);
+  const storedCopy = cloneForegroundMindState(current);
+  foregroundMindCache.set(key, { state: storedCopy, diskMtimeMs: existing?.diskMtimeMs });
+  return { state: cloneForegroundMindState(storedCopy), transitioned: false };
+}
+
+export function recordShortTermGoalOutcomeInForegroundMind(
+  username: string,
+  outcome: ForegroundShortTermGoalOutcome,
+): ForegroundMindState {
+  const current = readForegroundMindState(username);
+  const nowIso = normalizeIsoTimestamp(outcome.completedAt);
+  const normalized: ForegroundShortTermGoalOutcome = {
+    objectiveId: outcome.objectiveId.trim(),
+    executionId: outcome.executionId.trim() || outcome.objectiveId.trim(),
+    objective: compactSummary(outcome.objective, 200),
+    status: outcome.status === 'failed' ? 'failed' : 'completed',
+    summary: compactSummary(outcome.summary || outcome.objective, 240),
+    sessionId: typeof outcome.sessionId === 'string' && outcome.sessionId.trim() ? outcome.sessionId.trim() : null,
+    robotId: typeof outcome.robotId === 'string' && outcome.robotId.trim() ? outcome.robotId.trim() : null,
+    completedAt: nowIso,
+  };
+  const retained = (current.recentShortTermOutcomes ?? []).filter(
+    item => item.objectiveId !== normalized.objectiveId && item.executionId !== normalized.executionId,
+  );
+  current.recentShortTermOutcomes = [normalized, ...retained].slice(0, MAX_RECENT_SHORT_TERM_OUTCOMES);
+  current.updatedAt = nowIso;
+  return persistAndEmitForegroundMind(username, current);
 }
 
 /**
@@ -794,8 +1219,26 @@ export interface SubconsciousCompanionContextSummary {
  * companion's ongoing working mind for `Environment Mode` `messages[1]`,
  * `Reflector`, and `Desire Agent`.
  */
-export function buildSubconsciousCompanionContext(username: string): SubconsciousCompanionContextSummary {
+export function buildSubconsciousCompanionContext(
+  username: string,
+  currentScope?: EmbodiedExecutionScope,
+): SubconsciousCompanionContextSummary {
   const state = readForegroundMindState(username);
+  const scopedParked = state.parkedObjectiveSummary
+    && (!currentScope
+      || matchesEmbodiedScope(
+        {
+          sessionId: state.parkedObjectiveSummary.sessionId ?? null,
+          robotId: state.parkedObjectiveSummary.robotId ?? null,
+        },
+        currentScope,
+      ))
+    ? state.parkedObjectiveSummary
+    : null;
+  const scopedOutcomes = (state.recentShortTermOutcomes ?? []).filter(item =>
+    !currentScope
+    || matchesEmbodiedScope({ sessionId: item.sessionId, robotId: item.robotId }, currentScope),
+  );
   return {
     activeInnerThread: state.activeInnerThread,
     affect: {
@@ -813,17 +1256,45 @@ export function buildSubconsciousCompanionContext(username: string): Subconsciou
       ...d,
       resonanceScore: Number(d.resonanceScore.toFixed(3)),
     })),
-    parkedObjective: state.parkedObjectiveSummary,
+    parkedObjective: scopedParked,
+    ...(state.environmentContext ? { environmentContext: { ...state.environmentContext } } : {}),
+    ...(scopedOutcomes.length > 0 ? { recentShortTermOutcomes: scopedOutcomes.map(item => ({ ...item })) } : {}),
   };
 }
 
 /**
  * Clears the in-memory `ForegroundMindState` cache (for process-restart tests or profile switch).
  */
+export function clearForegroundEnvironmentContext(username?: string): void {
+  if (username !== undefined) {
+    const key = username.trim() || 'anonymous';
+    const entry = foregroundMindCache.get(key);
+    if (entry?.state.environmentContext) {
+      delete entry.state.environmentContext;
+    }
+    return;
+  }
+  for (const entry of foregroundMindCache.values()) {
+    if (entry.state.environmentContext) {
+      delete entry.state.environmentContext;
+    }
+  }
+}
+
 export function resetForegroundMindCache(username?: string): void {
   if (username !== undefined) {
-    foregroundMindCache.delete(username.trim() || 'anonymous');
+    const key = username.trim() || 'anonymous';
+    const pending = pendingDiskFlushes.get(key);
+    if (pending) {
+      clearImmediate(pending);
+      pendingDiskFlushes.delete(key);
+    }
+    foregroundMindCache.delete(key);
   } else {
+    for (const handle of pendingDiskFlushes.values()) {
+      clearImmediate(handle);
+    }
+    pendingDiskFlushes.clear();
     foregroundMindCache.clear();
   }
 }

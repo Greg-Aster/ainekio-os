@@ -232,11 +232,27 @@ test('Body Control failure is reported without falling back to browser playback'
   assert.equal(result.reason, 'Body Control disconnected');
 });
 
-test('server-owned robot speech strips non-speakable model formatting', () => {
+test('server-owned robot speech strips non-speakable model formatting, emojis, and preserves snake_case words', async () => {
   assert.equal(
-    normalizeRobotSpeechText('<think>hidden</think> **Hello** [friend](https://example.com).'),
-    'Hello friend.',
+    normalizeRobotSpeechText('<think>hidden</think> **Hello** _dear_ [friend](https://example.com) 😊🤖!'),
+    'Hello dear friend!',
   );
+  assert.equal(
+    normalizeRobotSpeechText('Check inspect_frame and target_point within 3 meters at 45 degrees 👍🏽.'),
+    'Check inspect frame and target point within 3 meters at 45 degrees.',
+  );
+  assert.equal(normalizeRobotSpeechText('🤖 👍🏽 🇺🇸 1️⃣'), '');
+
+  const emojiOnly = await deliverTTSOutput({
+    ...request,
+    text: '🤖 👍🏽 🎉',
+    mode: 'conversation',
+  }, {
+    getSettings: () => ({ provider: 'kokoro', outputTarget: 'local', speechDisabled: false }),
+    queue: () => { throw new Error('Emoji-only text must not enqueue TTS synthesis'); },
+  });
+  assert.equal(emojiOnly.accepted, false);
+  assert.equal(emojiOnly.reason, 'Speech contains no speakable text');
 });
 
 test('Web Chat sessionId resolves to connected Environment Bridge speaker session in deliverTTSOutput and prepareRobotSpeechChunks', async () => {

@@ -339,9 +339,19 @@ def compute_multitask_loss(
 
     m_pred = preds["motion_mod"][valid]
     m_gt = t_motion[valid]
+    loss_motion_active = (
+        F.smooth_l1_loss(
+            preds["motion_mod"][ent_m][:, 1] / 45.0,
+            t_motion[ent_m][:, 1] / 45.0,
+            beta=0.12,
+        )
+        if ent_m.any()
+        else torch.tensor(0.0, device=device)
+    )
     loss_motion = (
         F.smooth_l1_loss(m_pred[:, 0], m_gt[:, 0])
-        + F.smooth_l1_loss(m_pred[:, 1] / 45.0, m_gt[:, 1] / 45.0)
+        + 2.0 * F.smooth_l1_loss(m_pred[:, 1] / 45.0, m_gt[:, 1] / 45.0, beta=0.12)
+        + 1.2 * loss_motion_active
         + 0.5 * F.binary_cross_entropy_with_logits(m_pred[:, 2], m_gt[:, 2])
     )
 
@@ -362,7 +372,7 @@ def compute_multitask_loss(
     )
 
     valid_goal_slots = valid.unsqueeze(-1) & (goal_mask > 0.5)
-    pos_w = torch.tensor(2.5, dtype=torch.float32, device=device)
+    pos_w = torch.tensor(3.5, dtype=torch.float32, device=device)
     loss_desire_cue = F.binary_cross_entropy_with_logits(
         preds["desire_cue_logits"][valid_goal_slots],
         t_des_cue[valid_goal_slots],
@@ -390,7 +400,7 @@ def compute_multitask_loss(
         + 1.5 * loss_obj_act
         + 1.2 * loss_obj_ptr
         + 1.1 * loss_cue_ent
-        + 2.0 * loss_desire_cue
+        + 2.3 * loss_desire_cue
         + 1.0 * loss_affect
         + 1.8 * loss_esc
         + 0.8 * loss_evc
@@ -898,6 +908,7 @@ def main() -> None:
                 f"[subconscious-core] === Entering Stage 2: Closed-Loop Recurrent Fine-Tuning "
                 f"(epochs {epoch}..{total_epochs}) ==="
             )
+            best_score = -1.0
             for pg in optimizer.param_groups:
                 pg["lr"] = min(pg["lr"], 3.5e-4)
 

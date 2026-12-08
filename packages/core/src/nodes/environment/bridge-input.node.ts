@@ -13,6 +13,7 @@ import type {
   EnvironmentBridgeDiagnosticsSession,
   EnvironmentObservation,
 } from '../../environment-interface/index.js';
+import { measuredRobotBatteryVoltage } from '../../environment-interface/tool-loop.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -289,7 +290,10 @@ export const environmentBridgeInputNode = defineNode({
       bodyAuthenticated: optionalBoolean(body?.authenticated),
       bodyState: optionalString(bodyStatus?.state),
       bodyStatusTimestamp: optionalString(bodyStatus?.timestamp),
-      batteryVoltage: optionalNumber(bodyStatus?.vbat),
+      batteryVoltage: measuredRobotBatteryVoltage(
+        bodyStatus?.vbat,
+        bodyStatus?.power_monitor_ready ?? nestedBodyStatus?.power_monitor_ready,
+      ) ?? undefined,
       wifiRssi: optionalNumber(bodyStatus?.rssi),
       uptimeSeconds: optionalNumber(bodyStatus?.uptime),
       freeHeapBytes: optionalNumber(bodyStatus?.heap),

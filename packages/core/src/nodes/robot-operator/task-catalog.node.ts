@@ -6,8 +6,14 @@ import { openExecutionStore } from '../../durable-execution/storage.js'
 import { autonomyActivityLimitSchema, autonomyActivityHistoryLimit, readRobotAutonomyActivity, type RobotAutonomyActivityRecord } from './autonomy-activity-history.node.js'
 import { readActivationAssessmentsFromStore } from '../../active-operator/activation-history.js'
 import { resolveActivationBaseline, type ActivationAssessment } from '../../active-operator/activation.js'
-import type { AutonomyGovernorEvaluation } from '../../active-operator/governor.js'
+import {
+  evaluateAutonomyGovernorGate,
+  type AutonomyGovernorEvaluation,
+  type SalienceGovernorRecommendation,
+} from '../../active-operator/governor.js'
+import { extractObservationSalienceEvidence } from '../../active-operator/salience-features.js'
 import { evaluateLiveSalienceGovernor } from '../../active-operator/salience-live.js'
+import { getDefaultSubconsciousCoreModel } from '../../subconscious-governor/neural-kernel.js'
 import { loadConfig as loadActiveOperatorConfig } from '../../active-operator/state-persister.js'
 import { loadCuriosityConfig } from '../../config.js'
 import { loadBufferForUser } from '../../conversation-buffer.js'
@@ -85,7 +91,7 @@ async function resolveAvailableAutonomyTasks(
       tasks.push({
         id,
         name: 'Robot Autonomy Executor',
-        description: 'Executes an already-chosen intention through the Environment workflow, including conversation, delegated computer tool use, physical actions, sensing and ongoing visual tracking. It can acquire a target from an image, configure object search, select or release a visual target, and observe tracking updates while stationary. It may also use an advertised action or generate an off-script movement. Results return through the existing task workflow; it does not decide which autonomy agent is needed.',
+        description: 'Execute embodied sensing, movement, conversation, and delegated computer tool use in Environment Mode.',
         kind: 'environment-executor',
         handler: 'environment.observation',
         taskType: 'environment_observation',
@@ -428,23 +434,55 @@ export const robotAutonomyTaskCatalogNode = defineNode({
           activity = await readRobotAutonomyActivity(store, context.username, work,
             autonomyActivityHistoryLimit(properties?.limit), catalogTasks.map(task => task.id))
         }
-        const liveGov = await evaluateLiveSalienceGovernor({
-          username: context.username,
-          mode,
-          semiAssessmentMinutes: activeOperatorConfig.semiAssessmentMinutes,
-          modeUpdatedAt: activeOperatorConfig.modeUpdatedAt,
-          candidateTaskIds: catalogTasks.map(task => task.id),
-          sessionId: bodyConnection.sessionId ?? undefined,
-          bodyConnected: bodyConnection.connected,
-          observation,
-          activity,
-          queueItems: allQueueTasks,
-          store,
-          dryRun: true,
-        })
-        governor = liveGov.gate
-        salienceEvidence = liveGov.evidenceSummary
-        semiAccumulation = liveGov.semiAccumulation
+        const suppliedProposal = (
+          context.robotOperatorContext
+          && typeof context.robotOperatorContext === 'object'
+          && (context.robotOperatorContext as Record<string, unknown>).salienceProposal
+          && typeof (context.robotOperatorContext as Record<string, unknown>).salienceProposal === 'object'
+        )
+          ? ((context.robotOperatorContext as Record<string, unknown>).salienceProposal as Record<string, unknown>)
+          : null
+        const suppliedSemiTrigger = (
+          context.robotOperatorContext
+          && typeof context.robotOperatorContext === 'object'
+          && (context.robotOperatorContext as Record<string, unknown>).semiTrigger
+        )
+          ? (context.robotOperatorContext as Record<string, unknown>).semiTrigger
+          : undefined
+
+        if (suppliedProposal || getDefaultSubconsciousCoreModel() === null) {
+          governor = evaluateAutonomyGovernorGate({
+            username: context.username,
+            candidateTaskIds: catalogTasks.map(task => task.id),
+            observation,
+            activity,
+            queueItems: allQueueTasks,
+            store,
+          })
+          if (suppliedProposal && typeof suppliedProposal.action === 'string') {
+            governor.salience = suppliedProposal as unknown as SalienceGovernorRecommendation
+          }
+          salienceEvidence = extractObservationSalienceEvidence(observation, bodyConnection.connected)
+          semiAccumulation = suppliedSemiTrigger
+        } else {
+          const liveGov = await evaluateLiveSalienceGovernor({
+            username: context.username,
+            mode,
+            semiAssessmentMinutes: activeOperatorConfig.semiAssessmentMinutes,
+            modeUpdatedAt: activeOperatorConfig.modeUpdatedAt,
+            candidateTaskIds: catalogTasks.map(task => task.id),
+            sessionId: bodyConnection.sessionId ?? undefined,
+            bodyConnected: bodyConnection.connected,
+            observation,
+            activity,
+            queueItems: allQueueTasks,
+            store,
+            dryRun: true,
+          })
+          governor = liveGov.gate
+          salienceEvidence = liveGov.evidenceSummary
+          semiAccumulation = liveGov.semiAccumulation
+        }
         const admittedSet = new Set(governor.admittedTaskIds)
         tasks = catalogTasks.filter(task => admittedSet.has(task.id))
         for (const task of catalogTasks) {

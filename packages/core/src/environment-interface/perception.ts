@@ -201,3 +201,59 @@ export function projectCurrentEnvironmentPerception(
   if (perception) state.perception = perception;
   return { ...observation, state };
 }
+
+/**
+ * Pure projection applying `markInspected` track IDs onto a SpatialCuriosity snapshot
+ * so cached bridge state and tool deltas immediately reflect completed visual inspection.
+ */
+export function applyInspectedTracksToSpatialCuriosity(
+  spatialCuriosity: unknown,
+  trackIds: readonly string[],
+): unknown {
+  if (!spatialCuriosity || typeof spatialCuriosity !== 'object' || Array.isArray(spatialCuriosity)) {
+    return spatialCuriosity;
+  }
+  const markedSet = new Set(
+    trackIds
+      .filter((id): id is string => typeof id === 'string')
+      .map(id => id.trim())
+      .filter(Boolean),
+  );
+  if (markedSet.size === 0) return spatialCuriosity;
+
+  const rec = spatialCuriosity as Record<string, unknown>;
+  const readTrackId = (entry: Record<string, unknown>): string => {
+    if (typeof entry.trackId === 'string' && entry.trackId.trim()) return entry.trackId.trim();
+    if (typeof entry.track_id === 'string' && entry.track_id.trim()) return entry.track_id.trim();
+    return '';
+  };
+
+  const next: Record<string, unknown> = { ...rec };
+  if (Array.isArray(rec.trackedObjects)) {
+    next.trackedObjects = rec.trackedObjects.map(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+      const entry = item as Record<string, unknown>;
+      const tid = readTrackId(entry);
+      return tid && markedSet.has(tid) ? { ...entry, inspected: true } : item;
+    });
+  }
+  if (Array.isArray(rec.uninspectedObjects)) {
+    next.uninspectedObjects = rec.uninspectedObjects.filter(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return true;
+      const tid = readTrackId(item as Record<string, unknown>);
+      return !(tid && markedSet.has(tid));
+    });
+  }
+  if (Array.isArray(rec.affordances)) {
+    next.affordances = rec.affordances.map(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+      const entry = item as Record<string, unknown>;
+      const tid = readTrackId(entry);
+      if (tid && markedSet.has(tid)) {
+        return { ...entry, inspected: true, noveltyScore: 0.15 };
+      }
+      return item;
+    });
+  }
+  return next;
+}

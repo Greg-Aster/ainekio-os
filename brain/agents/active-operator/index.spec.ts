@@ -31,6 +31,9 @@ let admitted = 0
 let semiAssessmentMinutes = 5
 let bodyConnected = true
 let submitWorkImpl: ((input: any) => Promise<any>) | undefined
+let useRealSubconsciousGovernor = false
+let mockSemiOriginMs: number | null = null
+let mockSemiLastMinutes = 5
 const configuration = { ...core.loadRobotOperatorConfig(), enabled: true }
 const coreMock = mock.module('@metahuman/core', { namedExports: {
   ...core, acquireLock: () => ({ release() {} }), initGlobalLogger: () => {},
@@ -43,6 +46,64 @@ const coreMock = mock.module('@metahuman/core', { namedExports: {
   loadRobotOperatorConfig: () => ({ ...configuration, robotAutonomyControllerGraph: 'controller' }),
   readActiveQueueItems: () => items, activeRobotExecutions: () => executions,
   onAuthenticatedSessionChange: () => () => {},
+  getDefaultSubconsciousCoreModel: (overrideDir?: string) =>
+    useRealSubconsciousGovernor
+      ? core.getDefaultSubconsciousCoreModel(overrideDir)
+      : ({ manifest: { modelId: 'subconscious_core_v1' } } as any),
+  resetLiveSalienceGovernorState: (username?: string) => {
+    mockSemiOriginMs = null
+    core.resetLiveSalienceGovernorState(username)
+  },
+  evaluateLiveSalienceGovernor: async (params: any) => {
+    if (useRealSubconsciousGovernor) {
+      return core.evaluateLiveSalienceGovernor(params)
+    }
+    if (params.mode === 'semi') {
+      const mins = params.semiAssessmentMinutes ?? 5
+      const now = Date.now()
+      if (mockSemiOriginMs === null || mins !== mockSemiLastMinutes) {
+        mockSemiOriginMs = now
+        mockSemiLastMinutes = mins
+      }
+      const pct = Math.min(100, ((now - mockSemiOriginMs) / (mins * 60_000)) * 100)
+      const triggered = pct >= 100 ? ['robot-autonomy-executor'] : []
+      if (triggered.length > 0) mockSemiOriginMs = null
+      return {
+        gate: { admittedTaskIds: ['robot-autonomy-executor'], gatedOperations: {}, steerableExecutionIds: [] },
+        salience: {
+          policyId: 'subconscious_core_v1',
+          action: triggered.length > 0 ? 'propose_switch' : 'stay_available',
+          continueScore: 0,
+          stayAvailableScore: 80,
+          selectedOperationId: triggered[0] ?? null,
+          operationScores: { 'robot-autonomy-executor': pct },
+          reason: 'Fixture Semi SubconsciousCore',
+        },
+        vector: {} as any,
+        evidenceSummary: {} as any,
+        semiAccumulation: {
+          levelsBeforeReset: { 'robot-autonomy-executor': Math.round(pct) },
+          levelsAfterReset: { 'robot-autonomy-executor': triggered.length > 0 ? 0 : Math.round(pct) },
+          triggeredOperationIds: triggered,
+        },
+      } as any
+    }
+    mockSemiOriginMs = null
+    return {
+      gate: { admittedTaskIds: ['robot-autonomy-executor'], gatedOperations: {}, steerableExecutionIds: [] },
+      salience: {
+        policyId: 'subconscious_core_v1',
+        action: 'propose_switch',
+        continueScore: 5,
+        stayAvailableScore: 15,
+        selectedOperationId: 'robot-autonomy-executor',
+        operationScores: { 'robot-autonomy-executor': 90 },
+        reason: 'Fixture Full SubconsciousCore',
+      },
+      vector: {} as any,
+      evidenceSummary: {} as any,
+    } as any
+  },
   writeRobotOperatorRuntimeState: (value: Omit<RobotOperatorRuntimeState, 'version' | 'serviceId' | 'updatedAt'>) => {
     runtimeWrites += 1
     runtime = core.writeRobotOperatorRuntimeState(value)
@@ -76,6 +137,15 @@ const { run } = await import('./index.js')
 async function until(predicate: () => boolean) {
   const deadline = realNow() + 3_000
   while (!predicate()) { assert.ok(realNow() < deadline, `Active Operator did not reach expected state: ${runtime?.reason}`); await sleep(10) }
+}
+async function advanceMockTime(totalMs: number) {
+  let remaining = totalMs
+  while (remaining > 0) {
+    const step = Math.min(remaining, 200)
+    mock.timers.tick(step)
+    remaining -= step
+    for (let i = 0; i < 6; i += 1) await Promise.resolve()
+  }
 }
 function wakeQueue() { core.persistQueueState({ items, history: [], lastUpdated: new Date().toISOString() }) }
 function emitDomainEvent(event: string, data?: Record<string, unknown>) {
@@ -160,22 +230,22 @@ test('Full continuously assesses after empty, failed and cancelled assessments w
     const semiBaseline = admitted
     mock.timers.enable({ apis: ['Date', 'setTimeout'], now: realNow() })
     setMode('semi')
-    await until(() => runtime?.reason.startsWith('Periodic Semi assessment every 5 minutes') === true)
-    mock.timers.tick(299_999); emitDomainEvent('graph.execution.completed'); await sleep(30)
+    await until(() => runtime?.reason === 'Salience Governor (subconscious_core_v1, Semi 5m): accumulating')
+    await advanceMockTime(299_999); emitDomainEvent('graph.execution.completed'); await sleep(30)
     assert.equal(admitted, semiBaseline)
-    mock.timers.tick(1); await until(() => admitted === semiBaseline + 1)
+    await advanceMockTime(1); await until(() => admitted === semiBaseline + 1)
     items = []; emitDomainEvent('graph.execution.completed')
-    await until(() => runtime?.reason.startsWith('Periodic Semi assessment every 5 minutes') === true)
-    mock.timers.tick(299_999); await sleep(30)
+    await until(() => runtime?.reason === 'Salience Governor (subconscious_core_v1, Semi 5m): accumulating')
+    await advanceMockTime(299_999); await sleep(30)
     assert.equal(admitted, semiBaseline + 1)
-    mock.timers.tick(1); await until(() => admitted === semiBaseline + 2)
+    await advanceMockTime(1); await until(() => admitted === semiBaseline + 2)
     items = []; emitDomainEvent('graph.execution.completed')
-    await until(() => runtime?.reason.startsWith('Periodic Semi assessment every 5 minutes') === true)
+    await until(() => runtime?.reason === 'Salience Governor (subconscious_core_v1, Semi 5m): accumulating')
     semiAssessmentMinutes = 1; setMode('semi')
-    await until(() => runtime?.reason.startsWith('Periodic Semi assessment every 1 minutes') === true)
-    mock.timers.tick(60_000); await until(() => admitted === semiBaseline + 3)
+    await until(() => runtime?.reason === 'Salience Governor (subconscious_core_v1, Semi 1m): accumulating')
+    await advanceMockTime(60_000); await until(() => admitted === semiBaseline + 3)
     setMode('reactive'); await until(() => runtime?.lifecycle === 'dormant')
-    mock.timers.tick(600_000); await sleep(30)
+    await advanceMockTime(600_000); await sleep(30)
     assert.equal(admitted, semiBaseline + 3)
     mock.timers.reset()
     items = []
@@ -374,7 +444,7 @@ test('Semi-Auto cold boot and body connection stay armed on semiAssessmentMinute
   setMode('semi')
   const stop = await start()
   try {
-    await until(() => runtime?.lifecycle === 'armed' && runtime?.reason.startsWith('Periodic Semi assessment every 5 minutes') === true)
+    await until(() => runtime?.lifecycle === 'armed' && runtime?.reason === 'Salience Governor (subconscious_core_v1, Semi 5m): accumulating')
     assert.equal(admitted, baseline, 'Cold boot in Semi-Auto must not admit immediately')
 
     // Body connects on startup — must update baseline without triggering an immediate Semi assessment.
@@ -394,23 +464,23 @@ test('Semi-Auto cold boot and body connection stay armed on semiAssessmentMinute
         },
       },
     }))
-    // Cold-boot startup buffer notification must respect semiAssessmentSince.
+    // Cold-boot startup buffer notification must respect Semi accumulation pace.
     fs.writeFileSync(path.join(root, 'logs/run/buffer-notifications/fixture-owner-inner.notify'), new Date().toISOString())
     await sleep(40)
-    assert.equal(admitted, baseline, 'Body connection and startup buffer writes must not bypass Semi-Auto periodic timer')
+    assert.equal(admitted, baseline, 'Body connection and startup buffer writes must not bypass Semi-Auto accumulation')
 
-    // Mid-interval conversation and inner buffer writes must neither bypass nor reset the Semi timer.
-    mock.timers.tick(60_000)
+    // Mid-interval conversation and inner buffer writes must neither bypass nor reset Semi accumulation.
+    await advanceMockTime(60_000)
     fs.writeFileSync(path.join(root, 'logs/run/buffer-notifications/fixture-owner-conversation.notify'), new Date().toISOString())
     fs.writeFileSync(path.join(root, 'logs/run/buffer-notifications/fixture-owner-inner.notify'), new Date().toISOString())
     await sleep(40)
-    assert.equal(admitted, baseline, 'Conversation and inner buffer writes in Semi-Auto must not bypass waitForSemiAssessment()')
+    assert.equal(admitted, baseline, 'Conversation and inner buffer writes in Semi-Auto must not bypass Semi accumulation')
 
-    mock.timers.tick(239_999)
+    await advanceMockTime(239_999)
     await sleep(30)
     assert.equal(admitted, baseline, 'Semi-Auto stays armed until the original semiAssessmentMinutes elapses')
 
-    mock.timers.tick(1)
+    await advanceMockTime(1)
     await until(() => admitted === baseline + 1)
   } finally {
     bodyConnected = true
@@ -474,13 +544,8 @@ test('C3: Full-Auto admits next assessment immediately on queue.task_terminal ev
   }
 })
 
-test('Unified 1 Hz Salience Governor drives both Full Auto gating and Semi-Auto [0..100%] accumulation on resource="system"', async () => {
-  const realModelDir = new URL('../../../out/salience-governor/active', import.meta.url)
-  const testModelDir = path.join(root, 'out/salience-governor/active')
-  fs.mkdirSync(testModelDir, { recursive: true })
-  for (const name of ['salience_gru_v2.manifest.json', 'salience_gru_v2.weights.bin']) {
-    fs.copyFileSync(new URL(name, `${realModelDir.href}/`), path.join(testModelDir, name))
-  }
+test('Unified 5 Hz SubconsciousCore (subconscious_core_v1) fails explicitly when missing and drives both Full Auto gating and Semi-Auto [0..100%] accumulation on resource="system"', async () => {
+  useRealSubconsciousGovernor = true
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
   fs.copyFileSync(new URL('../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
 
@@ -492,22 +557,33 @@ test('Unified 1 Hz Salience Governor drives both Full Auto gating and Semi-Auto 
   setMode('full')
   const stop = await start()
   try {
-    // 1. Full Auto quiet window: GRU holds stay_available on CPU without admitting controller work
-    await until(() => runtime?.salience?.policyId === 'salience_gru_v2')
+    // 0. Missing subconscious_core_v1 bundle must fail explicitly rather than falling back silently
+    await until(() => runtime?.lifecycle === 'failed')
+    assert.equal(runtime?.reason, 'SubconsciousCore model bundle (subconscious_core_v1) is unavailable')
+    assert.equal(admitted, baseline)
+
+    // Install real subconscious_core_v1 bundle and wake daemon
+    const realSubconsciousDir = path.resolve(new URL('../../../out/subconscious-governor', import.meta.url).pathname)
+    fs.mkdirSync(path.join(root, 'out'), { recursive: true })
+    fs.symlinkSync(realSubconsciousDir, path.join(root, 'out/subconscious-governor'), 'dir')
+    emitDomainEvent('graph.execution.completed')
+
+    // 1. Full Auto quiet window: 5 Hz SubconsciousCore holds stay_available on CPU without admitting controller work
+    await until(() => runtime?.salience?.policyId === 'subconscious_core_v1')
     assert.equal(runtime?.lifecycle, 'armed')
     assert.equal(runtime?.salience?.action, 'stay_available')
     assert.equal(admitted, baseline, 'Full Auto stay_available must not admit optional controller work')
 
-    // 2. Semi-Auto 1 Hz accumulation: initializes at 0% on mode entry, then integrates to 100% and admits on resource="system"
+    // 2. Semi-Auto 5 Hz (200 ms) accumulation: initializes at 0% on mode entry, then integrates to 100% and admits on resource="system"
     mock.timers.enable({ apis: ['Date', 'setTimeout'], now: realNow() })
     setMode('semi')
     emitDomainEvent('graph.execution.completed')
     await until(() => runtime?.mode === 'semi' && Boolean(runtime?.salience))
     assert.equal(admitted, baseline, 'Semi mode entry starts at 0% and does not admit prematurely')
 
-    // Advance 1 Hz ticks until peak salience reaches 100% under semiAssessmentMinutes=1
-    for (let step = 0; step < 420 && admitted === baseline; step += 1) {
-      mock.timers.tick(1_000)
+    // Advance 5 Hz (200 ms) ticks until peak salience reaches 100% under semiAssessmentMinutes=1
+    for (let step = 0; step < 2_000 && admitted === baseline; step += 1) {
+      mock.timers.tick(200)
       await sleep(2)
     }
     assert.equal(admitted, baseline + 1, 'Semi-Auto must trigger controller workflow once salience reaches 100%')
@@ -517,9 +593,10 @@ test('Unified 1 Hz Salience Governor drives both Full Auto gating and Semi-Auto 
     assert.ok(Array.isArray((semiAdmitted.input as any)?.semiTrigger?.triggeredOperationIds))
     assert.equal((semiAdmitted.input as any).semiTrigger.triggeredOperationIds.length, 1)
   } finally {
+    useRealSubconsciousGovernor = false
     mock.timers.reset()
     setMode('reactive')
     await stop()
-    fs.rmSync(path.join(root, 'out/salience-governor'), { recursive: true, force: true })
+    fs.rmSync(path.join(root, 'out/subconscious-governor'), { recursive: true, force: true })
   }
 })

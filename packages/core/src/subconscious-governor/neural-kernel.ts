@@ -2056,6 +2056,23 @@ export class SubconsciousCoreModel {
     let topDesireTitle: string | null = null;
     let topDesireScore = 0;
 
+    const cosineUnit = (a: Float32Array, b: Float32Array): number => {
+      const len = Math.min(a.length, b.length);
+      if (len === 0) return 0;
+      let dot = 0;
+      let normA = 0;
+      let normB = 0;
+      for (let i = 0; i < len; i += 1) {
+        const va = a[i]!;
+        const vb = b[i]!;
+        dot += va * vb;
+        normA += va * va;
+        normB += vb * vb;
+      }
+      const denom = Math.sqrt(normA) * Math.sqrt(normB);
+      return Number.isFinite(denom) && denom > 1e-12 ? Math.max(-1, Math.min(1, dot / denom)) : 0;
+    };
+
     for (let g = 0; g < nGoals; g += 1) {
       const gTok = tokens.goalsDesiresObjectives[g]!;
       const isDesire = gTok.kind === 'desire' || (gTok.scalars[1] ?? 0) >= 0.5;
@@ -2065,7 +2082,29 @@ export class SubconsciousCoreModel {
         topDesireScore = sc;
         topDesireTitle = gTok.title;
       }
-      const bestCueLabel = cueEnt ? (cueEnt.personName ?? cueEnt.label) : 'contextual memory';
+      let bestCueLabel = 'contextual memory';
+      let bestCueSim = -1;
+      for (const entity of tokens.sceneEntities) {
+        const sim = cosineUnit(gTok.semanticEmbedding, entity.semanticEmbedding);
+        if (sim > bestCueSim) {
+          bestCueSim = sim;
+          bestCueLabel = entity.personName ?? entity.label;
+        }
+      }
+      for (const mem of tokens.streamMemories) {
+        if (
+          mem.sourceKind === 'foreground_mind'
+          || mem.sourceKind === 'assistant_turn'
+          || mem.sourceKind === 'agent_output'
+        ) {
+          continue;
+        }
+        const sim = cosineUnit(gTok.semanticEmbedding, mem.semanticEmbedding);
+        if (sim > bestCueSim) {
+          bestCueSim = sim;
+          bestCueLabel = `memory (${mem.sourceKind})`;
+        }
+      }
       desireResonanceScores.push({
         tokenIndex: g,
         desireId: gTok.desireId ?? gTok.id,

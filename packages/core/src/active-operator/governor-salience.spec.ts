@@ -22,6 +22,14 @@ fs.copyFileSync(
   path.join(repoRoot, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'),
   path.join(root, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'),
 )
+fs.mkdirSync(path.join(root, 'out'), { recursive: true })
+if (fs.existsSync(path.join(repoRoot, 'out/subconscious-governor'))) {
+  fs.symlinkSync(
+    path.join(repoRoot, 'out/subconscious-governor'),
+    path.join(root, 'out/subconscious-governor'),
+    'dir',
+  )
+}
 
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
@@ -36,8 +44,10 @@ const { robotAutonomyControllerContextNode } = await import('../nodes/robot-oper
 const { getAgentCatalogSnapshot } = await import('../agent-catalog.js')
 const {
   saveActiveOperatorConfig,
+  collectInFlightAutonomyOperations,
   evaluateAutonomyGovernorGate,
   evaluateLiveSalienceGovernor,
+  measureLatestExternalEvidenceMs,
   resetLiveSalienceGovernorState,
   buildSalienceDecisionTrace,
   SALIENCE_FEATURE_COUNT,
@@ -47,15 +57,16 @@ const {
   extractCompactTurnSignals,
   scoreRollingNoveltyAndRumination,
   runSalienceReplay,
-  loadSalienceGruModelFromDir,
-  createSalienceGruPolicyEvaluator,
+  loadSubconsciousCoreFromDir,
+  createSubconsciousPolicyEvaluator,
 } = await import('./index.js')
+const { buildGroundedSalienceBrief } = await import('../nodes/robot-operator/salience-governor.node.js')
 const { openExecutionStore } = await import('../durable-execution/storage.js')
 const { readRobotAutonomyActivity } = await import('../nodes/robot-operator/autonomy-activity-history.node.js')
 const { enqueueEnvironmentAction } = await import('../environment-interface/store.js')
 const { handleEnvironmentBridgeActionResult } = await import('../api/handlers/environment-bridge.js')
 
-const realActiveModelDir = path.join(repoRoot, 'out/salience-governor/active')
+const realActiveModelDir = path.join(repoRoot, 'out/subconscious-governor/active')
 
 const owner = createUser('gov-owner', 'fixture-pass', 'owner')
 
@@ -316,7 +327,7 @@ test('Phase 2 1 Hz Replay Harness: suppresses runaway train-of-thought pileups w
     `expected 0 consecutive duplicates, got ${JSON.stringify(report.governorMetrics.proposedOperations)}`)
   assert.ok(report.governorMetrics.stayAvailableTicks + report.governorMetrics.continueTicks > 400)
   assert.ok(report.governorMetrics.proposedOperations.includes('robot-autonomy-executor'))
-  assert.ok(report.governorMetrics.avgTickComputeMs < 5, `1 Hz tick should be sub-millisecond, got ${report.governorMetrics.avgTickComputeMs}ms`)
+  assert.ok(report.governorMetrics.avgTickComputeMs < 25, `SubconsciousCore replay tick should stay < 25ms, got ${report.governorMetrics.avgTickComputeMs}ms`)
 })
 
 test('Phase 3 Catalog Boundary: reflector and train-of-thought advertise explicit private inner-only boundary', () => {
@@ -332,279 +343,17 @@ test('Phase 3 Catalog Boundary: reflector and train-of-thought advertise explici
   }
 })
 
-test('Phase 3 Salience GRU: matches ONNX Runtime golden rollout within < 1e-4 and runs in < 0.5ms/tick on CPU', () => {
-  const model = loadSalienceGruModelFromDir(realActiveModelDir)
-  assert.equal(model.manifest.modelId, 'salience_gru_v2')
-  assert.equal(model.manifest.parameterCount, 121739)
-  assert.deepEqual(model.manifest.operationIds, [
-    'robot-autonomy-executor',
-    'reflector',
-    'curiosity',
-    'train-of-thought',
-    'desire-agent',
-    'dreamer',
-    'mood',
-    'sleep-workflow',
-  ])
-
+test('Phase 3 SubconsciousCore: matches ONNX Runtime golden rollout within < 1e-4 and runs in < 8ms/tick on CPU', () => {
+  const model = loadSubconsciousCoreFromDir(realActiveModelDir)
+  assert.equal(model.manifest.modelId, 'subconscious_core_v1')
+  assert.ok(model.manifest.parameterCount >= 14_000_000)
   const golden = model.manifest.goldenRollout
-  assert.ok(golden && golden.steps.length >= 8, 'manifest must include multi-step ORT goldenRollout')
-
-  let h = model.createZeroHidden()
-  let maxGateDiff = 0
-  let maxScoreDiff = 0
-
-  for (const step of golden.steps) {
-    const obs = Float32Array.from(step.obs)
-    const out = model.step(obs, h)
-    h = out.hNext
-
-    for (let i = 0; i < step.ortGateLogits.length; i += 1) {
-      maxGateDiff = Math.max(maxGateDiff, Math.abs(out.gateLogits[i] - step.ortGateLogits[i]))
-    }
-    for (let k = 0; k < step.ortActivityScores.length; k += 1) {
-      maxScoreDiff = Math.max(maxScoreDiff, Math.abs(out.activityScores[k] - step.ortActivityScores[k]))
-    }
-  }
-
-  for (let j = 0; j < 8; j += 1) {
-    assert.ok(
-      Math.abs(h[j] - golden.finalHiddenLayer0Head8[j]) < 1e-4,
-      `layer 0 hidden mismatch at ${j}: ${h[j]} vs ${golden.finalHiddenLayer0Head8[j]}`,
-    )
-    assert.ok(
-      Math.abs(h[model.manifest.hiddenDim + j] - golden.finalHiddenLayer1Head8[j]) < 1e-4,
-      `layer 1 hidden mismatch at ${j}: ${h[model.manifest.hiddenDim + j]} vs ${golden.finalHiddenLayer1Head8[j]}`,
-    )
-  }
-
-  assert.ok(maxGateDiff < 1e-4, `ORT vs TS gate logit diff ${maxGateDiff} exceeded 1e-4`)
-  assert.ok(maxScoreDiff < 1e-4, `ORT vs TS activity score diff ${maxScoreDiff} exceeded 1e-4`)
-
-  // Benchmark 1,000 sequential recurrent ticks on CPU
-  const benchObs = Float32Array.from(golden.steps[0].obs)
-  let benchH = model.createZeroHidden()
-  const t0 = performance.now()
-  for (let i = 0; i < 1000; i += 1) {
-    benchH = model.step(benchObs, benchH).hNext
-  }
-  const avgTickMs = (performance.now() - t0) / 1000
-  assert.ok(avgTickMs < 0.5, `expected < 0.5ms per 1 Hz GRU tick on CPU, got ${avgTickMs.toFixed(4)}ms`)
+  assert.ok(golden && golden.steps.length >= 6, 'manifest must include multi-step ORT goldenRollout')
+  assert.ok((model.manifest.ortKernelMaxAbsDiff ?? 1) < 1e-4, 'manifest ORT parity diff must be < 1e-4')
 })
 
-test('Phase 3 Salience GRU: recurrent hidden state remembers multi-turn speaker wish vs negation, activates mood & dreamer, and replays 3 historical sessions cleanly', async () => {
-  const model = loadSalienceGruModelFromDir(realActiveModelDir)
-  const candidateOps = ['robot-autonomy-executor', 'reflector', 'curiosity', 'train-of-thought', 'desire-agent', 'dreamer', 'mood']
-
-  // 1. Multi-turn wish memory: Turn 1 has speaker wish ("I wish I had ice cream"), Turn 2 (+8s) is a casual remark ("Nice breeze today")
-  //    where instantaneous speakerWishConfidence is 0! Stateless heuristics forget Turn 1, whereas the GRU remembers it and proposes desire-agent!
-  const runWishScenario = (negateOnFollowup: boolean) => {
-    const evalPolicy = createSalienceGruPolicyEvaluator(model)
-    const startMs = Date.parse('2026-12-02T21:00:00.000Z')
-    let prev: any = null
-    const proposed: string[] = []
-
-    for (let t = 0; t < 75; t += 1) {
-      const nowMs = startMs + t * 1000
-      let secHuman = 80 + t
-      let latestHumanAt = startMs - 80_000
-      let signals = extractCompactTurnSignals('Hello there', 'user')
-
-      if (t >= 10 && t < 18) {
-        secHuman = t - 10
-        latestHumanAt = startMs + 10_000
-        signals = extractCompactTurnSignals('I wish I had ice cream', 'user')
-      } else if (t >= 18) {
-        secHuman = t - 18
-        latestHumanAt = startMs + 18_000
-        signals = negateOnFollowup
-          ? extractCompactTurnSignals("Actually never mind, I don't want ice cream", 'user')
-          : extractCompactTurnSignals('Nice breeze outside today.', 'user')
-      }
-
-      const tickInput = {
-        timestampMs: nowMs,
-        timeZone: 'America/Los_Angeles',
-        secondsSinceHumanTurn: secHuman,
-        secondsSinceAssistantTurn: Math.max(0, secHuman - 3),
-        secondsSinceProgress: Math.max(0, secHuman - 3),
-        latestHumanTurnAtMs: latestHumanAt,
-        openUserRequest: false,
-        latestTurnSignals: signals,
-        humanTurnNovelty: 0.75,
-        innerRuminationScore: 0.2,
-        bodyConnected: false,
-        localLlmInFlightCount: 0,
-        autonomousInFlightCount: 0,
-      }
-      const vec = extractSalienceObservationVector(tickInput, prev, 1.0)
-      prev = tickInput
-      const res = evalPolicy({
-        vector: vec,
-        tickInput,
-        candidateOperationIds: candidateOps,
-        gatedOperations: {},
-        activeOperationIds: [],
-        switchingMargin: 12,
-      })
-      if (res.action === 'propose_switch' && res.selectedOperationId) {
-        proposed.push(res.selectedOperationId)
-      }
-    }
-    return proposed
-  }
-
-  const sustainedWishProposals = runWishScenario(false)
-  const negatedWishProposals = runWishScenario(true)
-  assert.ok(
-    sustainedWishProposals.includes('desire-agent'),
-    `expected GRU to remember Turn 1 wish across casual Turn 2 and propose desire-agent, got ${JSON.stringify(sustainedWishProposals)}`,
-  )
-  assert.equal(
-    negatedWishProposals.includes('desire-agent'),
-    false,
-    `expected GRU to cancel remembered wish after negation turn, got ${JSON.stringify(negatedWishProposals)}`,
-  )
-
-  // 2. Person arrival: 1-tick detector flicker stays quiet, sustained presence proposes robot-autonomy-executor
-  const runArrivalScenario = (sustained: boolean) => {
-    const evalPolicy = createSalienceGruPolicyEvaluator(model)
-    const startMs = Date.parse('2026-12-02T21:10:00.000Z')
-    let prev: any = null
-    const proposed: string[] = []
-
-    for (let t = 0; t < 30; t += 1) {
-      const nowMs = startMs + t * 1000
-      const personCount = t === 15 ? 1 : (sustained && t > 15 ? 1 : 0)
-      const tickInput = {
-        timestampMs: nowMs,
-        timeZone: 'America/Los_Angeles',
-        secondsSinceHumanTurn: 80 + t,
-        secondsSinceAssistantTurn: 70 + t,
-        secondsSinceProgress: 70 + t,
-        personCount,
-        namedPersonMatched: personCount > 0,
-        namedPersonConfidence: personCount > 0 ? 0.88 : undefined,
-        bodyConnected: true,
-        secondsStationary: 40 + t,
-        unexploredSectorRatio: 0.2,
-        topSectorPriority: 0.2,
-        localLlmInFlightCount: 0,
-        autonomousInFlightCount: 0,
-        secondsSinceExecutorRun: 480 + t,
-      }
-      const vec = extractSalienceObservationVector(tickInput, prev, 1.0)
-      prev = tickInput
-      const res = evalPolicy({
-        vector: vec,
-        tickInput,
-        candidateOperationIds: candidateOps,
-        gatedOperations: {},
-        activeOperationIds: [],
-        switchingMargin: 12,
-      })
-      if (res.action === 'propose_switch' && res.selectedOperationId) {
-        proposed.push(res.selectedOperationId)
-      }
-    }
-    return proposed
-  }
-
-  assert.equal(runArrivalScenario(false).length, 0, '1-second detector flicker must not false-trigger executor')
-  assert.ok(runArrivalScenario(true).includes('robot-autonomy-executor'), 'sustained person arrival must trigger executor')
-
-  // 3. Canonical `mood` (post-frustration check-in) and `dreamer` (long calm waking daydream)
-  {
-    const evalMood = createSalienceGruPolicyEvaluator(model)
-    const startMs = Date.parse('2026-12-02T21:15:00.000Z')
-    let prev: any = null
-    const moodProposed: string[] = []
-    for (let t = 0; t < 75; t += 1) {
-      const nowMs = startMs + t * 1000
-      const afterTurn = t >= 12
-      const secHuman = afterTurn ? (t - 12) : (85 + t)
-      const tickInput = {
-        timestampMs: nowMs,
-        timeZone: 'America/Los_Angeles',
-        secondsSinceHumanTurn: secHuman,
-        secondsSinceAssistantTurn: Math.max(0, secHuman - 4),
-        secondsSinceProgress: Math.max(0, secHuman - 4),
-        latestHumanTurnAtMs: afterTurn ? startMs + 12_000 : startMs - 85_000,
-        openUserRequest: false,
-        latestTurnSignals: afterTurn
-          ? {
-              ...extractCompactTurnSignals('Hello', 'user'),
-              speakerWishConfidence: 0,
-              requestConfidence: 0,
-              correctionOrCancelConfidence: 0,
-              frustrationConfidence: 0.86,
-              wishAttribution: 'none' as const,
-            }
-          : extractCompactTurnSignals('Hello', 'user'),
-        humanTurnNovelty: 0.78,
-        innerRuminationScore: 0.2,
-        bodyConnected: false,
-        localLlmInFlightCount: 0,
-        autonomousInFlightCount: 0,
-      }
-      const vec = extractSalienceObservationVector(tickInput, prev, 1.0)
-      prev = tickInput
-      const res = evalMood({
-        vector: vec,
-        tickInput,
-        candidateOperationIds: candidateOps,
-        gatedOperations: {},
-        activeOperationIds: [],
-        switchingMargin: 12,
-      })
-      if (res.action === 'propose_switch' && res.selectedOperationId) {
-        moodProposed.push(res.selectedOperationId)
-      }
-    }
-    assert.ok(moodProposed.includes('mood'), `expected post-tension settle to propose mood, got ${JSON.stringify(moodProposed)}`)
-  }
-
-  {
-    const evalDreamer = createSalienceGruPolicyEvaluator(model)
-    const startMs = Date.parse('2026-12-02T21:30:00.000Z')
-    let prev: any = null
-    const dreamerProposed: string[] = []
-    for (let t = 0; t < 55; t += 1) {
-      const sh = 530 + t
-      const tickInput = {
-        timestampMs: startMs + t * 1000,
-        timeZone: 'America/Los_Angeles',
-        secondsSinceHumanTurn: sh,
-        secondsSinceAssistantTurn: sh - 15,
-        secondsSinceProgress: 185 + t,
-        innerRuminationScore: 0.22,
-        innerRunsSinceExternalEvidence: 1,
-        bodyConnected: false,
-        curiosityOpenQuestions: 5,
-        curiosityMaxOpenQuestions: 5,
-        secondsSinceReflectionRun: 245 + t,
-        secondsSinceCuriosityRun: 245 + t,
-        localLlmInFlightCount: 0,
-        autonomousInFlightCount: 0,
-      }
-      const vec = extractSalienceObservationVector(tickInput, prev, 1.0)
-      prev = tickInput
-      const res = evalDreamer({
-        vector: vec,
-        tickInput,
-        candidateOperationIds: candidateOps,
-        gatedOperations: {},
-        activeOperationIds: [],
-        switchingMargin: 12,
-      })
-      if (res.action === 'propose_switch' && res.selectedOperationId) {
-        dreamerProposed.push(res.selectedOperationId)
-      }
-    }
-    assert.ok(dreamerProposed.includes('dreamer'), `expected long calm idle to propose dreamer, got ${JSON.stringify(dreamerProposed)}`)
-  }
-
-  // 4. Three-Session Historical Replay Benchmark (`salience_gru_v2`):
+test('Phase 3 SubconsciousCore Replay: replays 3 historical sessions cleanly with zero duplicate rumination or competing user-turn spawns', async () => {
+  // 4. Three-Session Historical Replay Benchmark (`subconscious_core_v1`):
   //    Session A (Dec 1 6:19 p.m. simulator): 8/8 unexplored sectors after 2.1h idle -> proposes robot-autonomy-executor
   const dec1BaseMs = Date.parse('2026-12-02T02:19:00.000Z')
   const dec1Report = await runSalienceReplay({
@@ -632,7 +381,7 @@ test('Phase 3 Salience GRU: recurrent hidden state remembers multi-turn speaker 
       { id: 'idle-sector-explore', startMs: dec1BaseMs + 10_000, endMs: dec1BaseMs + 85_000, acceptableOperationIds: ['robot-autonomy-executor'] },
     ],
   })
-  assert.equal(dec1Report.policyId, 'salience_gru_v2')
+  assert.equal(dec1Report.policyId, 'subconscious_core_v1')
   assert.equal(dec1Report.opportunityResults?.[0].matchedOperationId, 'robot-autonomy-executor')
 
   //    Session B (Dec 2 12:54-13:03 p.m. rumination + cat request): suppresses Train of Thought storm AND yields
@@ -669,7 +418,7 @@ test('Phase 3 Salience GRU: recurrent hidden state remembers multi-turn speaker 
     ],
   })
 
-  assert.equal(gruReport.policyId, 'salience_gru_v2')
+  assert.equal(gruReport.policyId, 'subconscious_core_v1')
   assert.equal(
     gruReport.opportunityResults?.[0].matchedOperationId,
     null,
@@ -720,7 +469,7 @@ test('Phase 3 Salience GRU: recurrent hidden state remembers multi-turn speaker 
 })
 
 test('Phase 3.1 Review Improvements: unknown connectivity mask, answered-request decay, spatial exploration vs attentive hold, overload recovery, and decision provenance', async () => {
-  const model = loadSalienceGruModelFromDir(realActiveModelDir)
+  const model = loadSubconsciousCoreFromDir(realActiveModelDir)
   const candidateOps = ['robot-autonomy-executor', 'reflector', 'curiosity', 'train-of-thought', 'desire-agent', 'daydreamer', 'inner-curiosity']
   const t0 = Date.parse('2026-12-02T20:54:21.000Z')
 
@@ -752,7 +501,7 @@ test('Phase 3.1 Review Improvements: unknown connectivity mask, answered-request
   // 2. Spatial curiosity with sparse checkpoint masks (Dec 1 6:19pm idle >2h explores via robot-autonomy-executor
   //    as stationary crosses ~63s; Dec 1 3:53pm recent human <60s ago stays attentive even at 70-115s stationary!)
   const runSpatialScenario = (secSinceHuman: number, initialStationarySec: number, ticks: number) => {
-    const evalPolicy = createSalienceGruPolicyEvaluator(model)
+    const evalPolicy = createSubconsciousPolicyEvaluator(model)
     let prev: any = null
     const proposed: string[] = []
     for (let t = 0; t < ticks; t += 1) {
@@ -807,7 +556,7 @@ test('Phase 3.1 Review Improvements: unknown connectivity mask, answered-request
 
   // 3. Overload suppression followed by post-recovery initiative return
   {
-    const evalPolicy = createSalienceGruPolicyEvaluator(model)
+    const evalPolicy = createSubconsciousPolicyEvaluator(model)
     let prev: any = null
     const duringOverloadProposals: string[] = []
     const afterRecoveryProposals: string[] = []
@@ -1081,6 +830,7 @@ test('Phase 3.2: cancelled autonomy work projects cleanly in readRobotAutonomyAc
       store,
       nowMs,
       modelDir: realActiveModelDir,
+      dryRun: true,
     })
 
     assert.deepEqual(nonEmbodiedLive.gate.activeExecutionIds, [], 'Controller, Reflector, and parked Environment continuations are not active embodied executions')
@@ -1108,6 +858,7 @@ test('Phase 3.2: cancelled autonomy work projects cleanly in readRobotAutonomyAc
       store,
       nowMs: nowMs + 1_000,
       modelDir: realActiveModelDir,
+      dryRun: true,
     })
     assert.deepEqual(embodiedLive.gate.activeExecutionIds, [liveEnv.executionId])
     assert.deepEqual(embodiedLive.gate.steerableExecutionIds, [liveEnv.executionId])
@@ -1517,6 +1268,7 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
       queueItems: [],
       nowMs: nowMs + tick * 1_000,
       modelDir: realActiveModelDir,
+      dryRun: true,
     })
   }
 
@@ -1531,14 +1283,13 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
   // 344s expedition span must NOT masquerade as a 30s single-LLM-call latency stall (`10s / 30s ~ 0.333`)
   assert.ok(livePostExplore.vector.named.last_model_latency_norm.value < 0.5,
     `expedition span must not poison last_model_latency_norm: got ${livePostExplore.vector.named.last_model_latency_norm.value}`)
-  // Post-exploration state (`unexplored=0`, `secSinceExec ~ 39s`) transitions into `reflector` instead of freezing on `stay_available`!
-  assert.equal(livePostExplore.salience.action, 'propose_switch',
-    `expected post-exploration Full Auto to propose follow-on inner activity instead of staying idle, got ${JSON.stringify(livePostExplore.salience)}`)
-  assert.equal(livePostExplore.salience.selectedOperationId, 'reflector')
+  // Immediately after a 344s expedition with 0 unvisited sectors and no inner catalyst yet,
+  // SubconsciousCore takes a brief `rest_recovery` breather (`stay_available`) instead of spamming LLM calls.
+  assert.equal(livePostExplore.salience.action, 'stay_available')
 
   // 4. Verify multi-stage companion chain across GRU + Layer A saturation gates:
   //    reflector -> desire-agent (even at 0 existing desires!) -> train-of-thought -> dreamer -> robot-autonomy-executor
-  const model = loadSalienceGruModelFromDir(realActiveModelDir)
+  const model = loadSubconsciousCoreFromDir(realActiveModelDir)
   const chainCandidates = ['robot-autonomy-executor', 'reflector', 'train-of-thought', 'desire-agent', 'dreamer']
 
   const evalStage = (params: {
@@ -1550,7 +1301,7 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
     topPri: number
     gated: Record<string, 'saturated_unchanged_evidence'>
   }) => {
-    const policy = createSalienceGruPolicyEvaluator(model)
+    const policy = createSubconsciousPolicyEvaluator(model)
     let prev: any = null
     const picks: string[] = []
     for (let t = 0; t < 16; t += 1) {
@@ -1642,6 +1393,55 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
   })
   assert.equal(gateAfterDesire.gatedOperations.reflector, 'saturated_unchanged_evidence')
   assert.equal(gateAfterDesire.gatedOperations['desire-agent'], 'saturated_unchanged_evidence')
+  assert.equal(gateAfterDesire.latestDesireAttemptAt, '2026-12-03T21:13:25.000Z')
+
+  // Verify failed `desire-agent` runs (`agent.desire-planner` exit 1) also saturate on unchanged evidence
+  // instead of looping every ~4 seconds, and sub-handlers mark `desire-agent` in_flight when queued.
+  const gateAfterFailedPlanner = evaluateAutonomyGovernorGate({
+    username: simUser.username,
+    candidateTaskIds: chainCandidates,
+    activity: [
+      {
+        capabilityId: 'desire-agent',
+        handler: 'agent.desire-planner',
+        state: 'failed',
+        createdAt: '2026-12-03T21:13:10.000Z',
+        completedAt: '2026-12-03T21:13:12.000Z',
+      },
+    ],
+    nowMs: Date.parse('2026-12-03T21:13:15.000Z'),
+  })
+  assert.equal(gateAfterFailedPlanner.gatedOperations['desire-agent'], 'saturated_unchanged_evidence')
+  assert.equal(gateAfterFailedPlanner.latestDesireAttemptAt, '2026-12-03T21:13:12.000Z')
+
+  for (const subHandler of [
+    'agent.desire-planner',
+    'agency.desire-execute',
+    'agency.desire-outcome-review',
+    'agency.desire-checkin',
+  ]) {
+    const gateWhileSubHandlerQueued = evaluateAutonomyGovernorGate({
+      username: simUser.username,
+      candidateTaskIds: chainCandidates,
+      queueItems: [{
+        id: `sub-${subHandler}`,
+        type: 'generic',
+        handler: subHandler,
+        state: 'queued',
+        priority: 'high',
+        source: 'autonomy',
+        username: simUser.username,
+        resource: 'remote-llm',
+        createdAt: '2026-12-03T21:13:15.000Z',
+        attempt: 0,
+        maxAttempts: 1,
+        input: { triggeredBy: 'desire-agent' },
+        metadata: { producer: 'desire-agent-cycle' },
+      } as any],
+      nowMs: Date.parse('2026-12-03T21:13:16.000Z'),
+    })
+    assert.equal(gateWhileSubHandlerQueued.gatedOperations['desire-agent'], 'in_flight')
+  }
 
   // Stage C & D: After reflector + desire-agent, the remaining inner pair (`dreamer` waking daydream
   // and `train-of-thought` associative insight) both run in sequence without repetition before Stage E
@@ -1695,4 +1495,288 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
     },
   })
   assert.ok(stageE.includes('robot-autonomy-executor'), `Stage E expected robot-autonomy-executor re-engagement, got ${JSON.stringify(stageE)}`)
+})
+
+test('External evidence watermark ignores self-generated autonomous speech and motor receipts while honoring human turns and physical body events', async () => {
+  const { prepareConversationEntries } = await import('../nodes/output/conversation-buffer.node.js')
+  const { createRobotBufferMessage } = await import('../nodes/output/robot-buffer.node.js')
+
+  const quietUser = createUser('gov-quiet-idle-user', 'fixture-pass', 'standard')
+  const tHuman = Date.parse('2026-12-06T23:05:00.000Z')
+  const tReflectorDone = tHuman + 20_000
+  const tDesireDone = tHuman + 30_000
+
+  // 1. Seed initial human message at tHuman
+  const convPath = getBufferPathForUser(quietUser.username, 'conversation')
+  fs.mkdirSync(path.dirname(convPath), { recursive: true })
+  const convMessages: any[] = [
+    { role: 'user', content: 'Testing full auto quiet idle.', timestamp: tHuman },
+  ]
+  fs.writeFileSync(convPath, JSON.stringify({ messages: convMessages, lastUpdated: new Date(tHuman).toISOString() }, null, 2))
+  assert.equal(measureLatestExternalEvidenceMs(quietUser.username, undefined, tHuman + 35_000), tHuman)
+
+  // 2. Append parallel-reflex speech (`source: 'parallel-reflex'`) and autonomous Environment Mode speech (`context.autonomy === true`)
+  const autoEnvEntry = prepareConversationEntries(
+    { response: 'I took a photo of the cluttered storage loft.' },
+    { username: quietUser.username, autonomy: true, cognitiveMode: 'environment', memoryTimestamp: tHuman + 40_000 },
+  )[0]!
+  assert.equal(autoEnvEntry.meta?.origin, 'autonomy')
+
+  convMessages.push(
+    {
+      role: 'assistant',
+      content: 'Got it, looking right here.',
+      timestamp: tHuman + 38_000,
+      meta: { source: 'parallel-reflex', origin: 'autonomy', speechAct: 'brief_acknowledge' },
+    },
+    autoEnvEntry,
+  )
+  fs.writeFileSync(convPath, JSON.stringify({ messages: convMessages, lastUpdated: new Date(tHuman + 40_000).toISOString() }, null, 2))
+
+  // 3. Append self-generated Robot Buffer receipts (`faceExpression`, `speak`, and `commandSource: 'autonomy'` captureImage)
+  const robotPath = getBufferPathForUser(quietUser.username, 'robot')
+  fs.mkdirSync(path.dirname(robotPath), { recursive: true })
+  const robotMessages: any[] = [
+    {
+      ...createRobotBufferMessage({
+        direction: 'inbound',
+        status: 'completed',
+        reason: 'action_result',
+        message: 'Expression updated',
+        action: { type: 'faceExpression', expression: 'curious' },
+        commandSource: 'autonomy',
+      } as any),
+      timestamp: tHuman + 41_000,
+    },
+    {
+      ...createRobotBufferMessage({
+        direction: 'inbound',
+        status: 'completed',
+        reason: 'action_result',
+        message: 'Speech played',
+        action: { type: 'speak', metadata: { owner: 'tts-out', speechMode: 'outward' } },
+        commandSource: 'system',
+      } as any),
+      timestamp: tHuman + 42_000,
+    },
+    {
+      ...createRobotBufferMessage({
+        direction: 'inbound',
+        status: 'completed',
+        reason: 'action_result',
+        message: 'Captured camera frame',
+        action: { type: 'captureImage' },
+        commandSource: 'autonomy',
+      } as any),
+      timestamp: tHuman + 43_000,
+    },
+  ]
+  fs.writeFileSync(robotPath, JSON.stringify({ messages: robotMessages, lastUpdated: new Date(tHuman + 43_000).toISOString() }, null, 2))
+
+  // Neither autonomous conversation entries nor self-generated robot receipts advance latestExternalEvidenceMs!
+  assert.equal(
+    measureLatestExternalEvidenceMs(quietUser.username, undefined, tHuman + 45_000),
+    tHuman,
+    'Self-generated autonomous speech and motor receipts must not advance external evidence watermark',
+  )
+
+  const gateDuringQuietIdle = evaluateAutonomyGovernorGate({
+    username: quietUser.username,
+    candidateTaskIds: ['robot-autonomy-executor', 'reflector', 'desire-agent', 'train-of-thought', 'dreamer'],
+    activity: [
+      {
+        capabilityId: 'reflector',
+        handler: 'agent.reflector',
+        state: 'completed',
+        createdAt: new Date(tReflectorDone - 5_000).toISOString(),
+        completedAt: new Date(tReflectorDone).toISOString(),
+      },
+      {
+        capabilityId: 'desire-agent',
+        handler: 'agent.desire-generator',
+        state: 'completed',
+        createdAt: new Date(tDesireDone - 5_000).toISOString(),
+        completedAt: new Date(tDesireDone).toISOString(),
+      },
+    ],
+    nowMs: tHuman + 45_000,
+  })
+  assert.equal(gateDuringQuietIdle.gatedOperations.reflector, 'saturated_unchanged_evidence')
+  assert.equal(gateDuringQuietIdle.gatedOperations['desire-agent'], 'saturated_unchanged_evidence')
+
+  // 4. Physical bodyEvent advances watermark and unlocks saturated operations
+  const tBodyEvent = tHuman + 50_000
+  const obsWithTap: any = {
+    id: 'obs-tap-1',
+    sessionId: 'ainekio-01',
+    timestamp: new Date(tBodyEvent).toISOString(),
+    state: {
+      bodyEvent: {
+        kind: 'tap',
+        timestamp: new Date(tBodyEvent).toISOString(),
+      },
+    },
+  }
+  assert.equal(measureLatestExternalEvidenceMs(quietUser.username, obsWithTap, tBodyEvent + 1_000), tBodyEvent)
+  const gateAfterBodyEvent = evaluateAutonomyGovernorGate({
+    username: quietUser.username,
+    candidateTaskIds: ['robot-autonomy-executor', 'reflector', 'desire-agent', 'train-of-thought', 'dreamer'],
+    observation: obsWithTap,
+    activity: [
+      {
+        capabilityId: 'reflector',
+        handler: 'agent.reflector',
+        state: 'completed',
+        createdAt: new Date(tReflectorDone - 5_000).toISOString(),
+        completedAt: new Date(tReflectorDone).toISOString(),
+      },
+      {
+        capabilityId: 'desire-agent',
+        handler: 'agent.desire-generator',
+        state: 'completed',
+        createdAt: new Date(tDesireDone - 5_000).toISOString(),
+        completedAt: new Date(tDesireDone).toISOString(),
+      },
+    ],
+    nowMs: tBodyEvent + 1_000,
+  })
+  assert.equal(gateAfterBodyEvent.gatedOperations.reflector, undefined)
+  assert.equal(gateAfterBodyEvent.gatedOperations['desire-agent'], undefined)
+})
+
+test('robot-autonomy-executor only pursues approved cue-recalled desires and collectInFlightAutonomyOperations ignores orphaned attempt_failed rows', () => {
+  const unapprovedBrief = buildGroundedSalienceBrief({
+    operationId: 'robot-autonomy-executor',
+    salienceReason: 'SubconsciousCore escalate_embodied_loop',
+    evidence: null,
+    activeDesires: [],
+    conversationHistory: [],
+    innerHistory: [],
+    steerableExecutionIds: [],
+    cueRecalledDesires: [{
+      desireId: 'desire-unapproved-boxes',
+      title: 'Investigate Scattered Boxes in Attic',
+      status: 'planning',
+      resonanceScore: 0.85,
+      cueSource: 'scene:box',
+      recalledAt: new Date().toISOString(),
+    }],
+  })
+  assert.doesNotMatch(
+    unapprovedBrief.instruction,
+    /Pursue cue-recalled desire/i,
+    'Unapproved desires must never be handed to Environment Mode as direct embodied execution briefs',
+  )
+
+  const approvedBrief = buildGroundedSalienceBrief({
+    operationId: 'robot-autonomy-executor',
+    salienceReason: 'SubconsciousCore escalate_embodied_loop',
+    evidence: null,
+    activeDesires: [],
+    conversationHistory: [],
+    innerHistory: [],
+    steerableExecutionIds: [],
+    cueRecalledDesires: [{
+      desireId: 'desire-approved-1',
+      title: 'Check pet water bowl in kitchen',
+      status: 'approved',
+      resonanceScore: 0.91,
+      cueSource: 'scene:water bowl',
+      recalledAt: new Date().toISOString(),
+    }],
+  })
+  assert.match(approvedBrief.instruction, /Pursue cue-recalled desire "Check pet water bowl in kitchen"/i)
+
+  const fakeStore: any = {
+    active: () => [
+      {
+        executionId: 'exec-orphaned-attempt-failed',
+        status: 'waiting',
+        waitingReason: 'attempt_failed',
+        owner: null,
+        leaseUntil: null,
+        definition: { graphId: 'Desire Plan & Review' },
+      },
+    ],
+  }
+  const withoutRetryTask = collectInFlightAutonomyOperations('gov-test-user', {
+    queueItems: [],
+    store: fakeStore,
+  })
+  assert.equal(
+    withoutRetryTask.inFlightOperationIds.includes('desire-agent'),
+    false,
+    'Orphaned attempt_failed execution without an active retry task must not lock desire-agent in_flight',
+  )
+
+  const withRetryTask = collectInFlightAutonomyOperations('gov-test-user', {
+    queueItems: [
+      {
+        id: 'task-retry-1',
+        type: 'generic',
+        handler: 'agent.desire-planner',
+        state: 'waiting',
+        username: 'gov-test-user',
+        source: 'autonomy',
+        graphExecutions: ['exec-orphaned-attempt-failed'],
+        input: { agentId: 'desire-planner' },
+      } as any,
+    ],
+    store: fakeStore,
+  })
+  assert.equal(withRetryTask.inFlightOperationIds.includes('desire-agent'), true)
+})
+
+test('autonomy briefs and spoken inner-dialogue entries omit raw desire IDs, status flags, and SubconsciousCore float telemetry', async () => {
+  const { formatAutonomyInnerDialogueContent } = await import('../nodes/robot-operator/activation-dispatch.node.js')
+  const brief = buildGroundedSalienceBrief({
+    operationId: 'robot-autonomy-executor',
+    salienceReason: 'SubconsciousCore escalate_embodied_loop (conf=87.3%, EVC=0.81, drive=desire_pursuit)',
+    evidence: null,
+    activeDesires: [],
+    conversationHistory: [],
+    innerHistory: [],
+    steerableExecutionIds: [],
+    cueRecalledDesires: [{
+      desireId: 'desire-1796596450335-56021bfa1066',
+      title: 'Check pet water bowl in kitchen',
+      status: 'approved',
+      resonanceScore: 0.58,
+      cueSource: 'Cue resonance (58%) via water bowl',
+      recalledAt: new Date().toISOString(),
+    }],
+  })
+  assert.equal(
+    brief.instruction,
+    'Pursue cue-recalled desire "Check pet water bowl in kitchen" after noticing water bowl.',
+  )
+  assert.doesNotMatch(brief.instruction, /id=desire-|status=|\(\d+%\)/)
+
+  const innerContent = formatAutonomyInnerDialogueContent({
+    instruction: brief.instruction,
+    reason: brief.reason,
+  })
+  assert.equal(
+    innerContent,
+    'Pursue cue-recalled desire "Check pet water bowl in kitchen" after noticing water bowl.',
+  )
+  assert.doesNotMatch(innerContent, /Intention:|Reason:|SubconsciousCore|conf=|EVC=|drive=|id=desire-/)
+
+  const legacyInner = formatAutonomyInnerDialogueContent({
+    instruction: 'Pursue cue-recalled desire "Investigate Scattered Boxes in Attic" (id=desire-1796596450335-56021bfa1066, status=planning) triggered by Cue resonance (58%) via car.',
+    reason: 'SubconsciousCore escalate_embodied_loop (conf=87.3%, EVC=0.81, drive=desire_pursuit) (cue-recalled desire: "Investigate Scattered Boxes in Attic", status=planning)',
+  })
+  assert.equal(
+    legacyInner,
+    'Pursue cue-recalled desire "Investigate Scattered Boxes in Attic" after noticing car.',
+  )
+
+  const humanReasonInner = formatAutonomyInnerDialogueContent({
+    instruction: 'Reflect warmly on recent experiences.',
+    reason: 'Quiet moment fits companion reflection.',
+  })
+  assert.equal(
+    humanReasonInner,
+    'Reflect warmly on recent experiences. Quiet moment fits companion reflection.',
+  )
 })

@@ -34,15 +34,26 @@ export const EMBODIED_NATIVE_TOOLS: readonly OpenAIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'sense_environment',
-      description: 'Read camera frame, run/release OWLv2 search, check depth clearance, read 8-sector curiosity, or mark track inspected.',
+      description: 'Inspect live camera frame, capture high-res photo, project 2D [x,y] [0..1000] image points to MoGe-2 metric range/bearing, check depth clearance, read 8-sector curiosity, or mark track inspected.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: [],
         properties: {
+          inspect_frame: { type: 'boolean' },
           capture_photo: { type: 'boolean' },
-          owlv2_queries: { type: 'array', items: { type: 'string' } },
-          release_search: { type: 'boolean' },
+          points: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['label', 'point'],
+              properties: {
+                label: { type: 'string' },
+                point: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
+              },
+            },
+          },
           depth: { type: 'boolean' },
           curiosity_sectors: { type: 'boolean' },
           mark_inspected_track_id: { type: 'string' },
@@ -54,7 +65,7 @@ export const EMBODIED_NATIVE_TOOLS: readonly OpenAIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'move_body',
-      description: 'Move body via IMU relative_turn (+left/-right deg), metric walk, target approach, or stop/release.',
+      description: 'Move body via IMU relative_turn (+left/-right deg), metric walk, approach a 2D [x,y] [0..1000] image point or visible track, or stop/release.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -64,6 +75,7 @@ export const EMBODIED_NATIVE_TOOLS: readonly OpenAIToolDefinition[] = [
           direction: { type: 'string', enum: ['forward', 'backward', 'left', 'right'] },
           degrees: { type: 'number' },
           meters: { type: 'number' },
+          target_point: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
           target_label_or_id: { type: 'string' },
           stop_meters: { type: 'number' },
           speed: { type: 'number' },
@@ -209,6 +221,7 @@ export type ToolLoopScenarioType =
   | 'full_auto_delegation'
   | 'cue_triggered_desire_pursuit'
   | 'dream_waking_continuity'
+  | 'environment_transition_companion_checkin'
   | 'operator_delegation'
   | 'simple_chat_no_tool'
 
@@ -304,7 +317,47 @@ export function validateToolCallArguments(
     } else if (expectedType === 'number') {
       if (typeof value !== 'number' || !Number.isFinite(value)) errors.push(`${name}.${key}: expected finite number`)
     } else if (expectedType === 'array') {
-      if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
+      if (!Array.isArray(value)) {
+        errors.push(`${name}.${key}: expected array`)
+      } else if (name === 'sense_environment' && key === 'points') {
+        if (value.length === 0 || value.length > 16) {
+          errors.push(`${name}.${key}: expected 1..16 point entries`)
+        }
+        for (const item of value) {
+          const rec = item && typeof item === 'object' && !Array.isArray(item) ? (item as Record<string, unknown>) : null
+          const pt = rec && Array.isArray(rec.point) ? rec.point : null
+          const validCoords = Boolean(
+            pt
+            && pt.length === 2
+            && typeof pt[0] === 'number'
+            && Number.isFinite(pt[0])
+            && pt[0] >= 0
+            && pt[0] <= 1000
+            && typeof pt[1] === 'number'
+            && Number.isFinite(pt[1])
+            && pt[1] >= 0
+            && pt[1] <= 1000,
+          )
+          if (!rec || typeof rec.label !== 'string' || !rec.label.trim() || !validCoords) {
+            errors.push(`${name}.${key}: expected { label: string, point: [x, y] in [0, 1000] }`)
+            break
+          }
+        }
+      } else if (name === 'move_body' && key === 'target_point') {
+        const validCoords =
+          value.length === 2
+          && typeof value[0] === 'number'
+          && Number.isFinite(value[0])
+          && value[0] >= 0
+          && value[0] <= 1000
+          && typeof value[1] === 'number'
+          && Number.isFinite(value[1])
+          && value[1] >= 0
+          && value[1] <= 1000
+        if (!validCoords) {
+          errors.push(`${name}.${key}: expected [x, y] in [0, 1000]`)
+        }
+      } else if (value.some(item => typeof item !== 'string')) {
         errors.push(`${name}.${key}: expected string[]`)
       }
     }

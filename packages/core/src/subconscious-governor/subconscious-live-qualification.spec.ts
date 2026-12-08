@@ -421,7 +421,13 @@ async function runDurableGraphWithQueue(
 async function drainQueuedGraphResumes(targetExecutionId?: string): Promise<number> {
   let count = 0;
   while (true) {
-    const nextTask = manager.getAllTasks().find(
+    const nextConv = manager.getAllTasks().find(
+      task =>
+        task.handler === 'environment.conversation'
+        && task.state === 'queued'
+        && (targetExecutionId === undefined || task.durable?.executionId === targetExecutionId),
+    );
+    const nextTask = nextConv ?? manager.getAllTasks().find(
       task =>
         task.handler === 'graph.resume'
         && task.state === 'queued'
@@ -628,11 +634,19 @@ test('Scenario 1: Mid-walk key search + Greg enters view -> parallel greeting + 
   assert.equal(tick2.heads.cortexEscalation.action, 'hold_subconscious');
   assert.equal(tick2.salience.action, 'continue', 'System 2 remains on hold while active search continues');
 
+  assert.equal(
+    llmCalls.length,
+    0,
+    'evaluateLiveSubconsciousGovernor 5 Hz tick must NEVER invoke callLLM synchronously on robot-operator stack',
+  );
   assert.ok(tick2.reflexResult, 'Expected ParallelReflexExecutionResult on Tick 2');
   assert.equal(tick2.reflexResult!.faceDispatched, true);
   assert.equal(tick2.reflexResult!.mappedExpression, 'happy');
-  assert.equal(tick2.reflexResult!.speechDelivered, true);
-  assert.match(tick2.reflexResult!.spokenUtterance ?? '', /Greg/);
+  assert.equal(tick2.reflexResult!.speechQueued, true);
+  assert.equal(tick2.reflexResult!.speechDelivered, false);
+  assert.equal(tick2.reflexResult!.spokenUtterance, null);
+  assert.ok(tick2.reflexResult!.speechExecutionId);
+  assert.ok(tick2.reflexResult!.speechWorkItemId);
   assert.ok(tick2.reflexResult!.steerEventId, 'Expected subconscious_steer event recorded on active execution');
   assert.equal(tick2.reflexResult!.stopWorkItemId, null, 'Parallel greeting must never stop active walk');
 
@@ -719,6 +733,7 @@ test('Scenario 1: Mid-walk key search + Greg enters view -> parallel greeting + 
   assert.equal(gregEntityTick3!.scalars[15], 1, 'greeted_recently_flag must be 1 on Tick 3');
   assert.equal(tick3.heads.parallelReflex.fastSocialSpeech, 'silent', 'Must output silent on Tick 3');
   assert.equal(tick3.heads.objectiveModulation.action, 'maintain', 'Must output maintain on Tick 3');
+  assert.equal(tick3.reflexResult?.speechQueued ?? false, false, 'Zero repeated greetings queued on Tick 3');
   assert.equal(tick3.reflexResult?.speechDelivered ?? false, false, 'Zero repeated greetings on Tick 3');
   assert.equal(llmCalls.length, llmCountAfterTick2, 'Zero new LLM calls on Tick 3');
 });
@@ -745,7 +760,7 @@ test('Scenario 2: Seeing dirty dishes wakes dormant paused desire and dispatches
     runCount: 0,
     risk: 'low' as const,
     requiredTrustLevel: 'supervised_auto' as const,
-    status: 'paused' as const,
+    status: 'approved' as const,
     createdAt: seededIso,
     updatedAt: seededIso,
   };
@@ -849,12 +864,9 @@ test('Scenario 2: Seeing dirty dishes wakes dormant paused desire and dispatches
 
     const fg = readForegroundMindState(username);
     assert.equal(fg.cueRecalledDesires[0]?.desireId, 'desire-wash-dishes');
-    assert.equal(fg.cueRecalledDesires[0]?.status, 'paused');
+    assert.equal(fg.cueRecalledDesires[0]?.status, 'approved');
     assert.equal(liveEval.salience.action, 'propose_switch');
-    assert.ok(
-      liveEval.salience.selectedOperationId === 'robot-autonomy-executor'
-        || liveEval.salience.selectedOperationId === 'desire-agent',
-    );
+    assert.equal(liveEval.salience.selectedOperationId, 'robot-autonomy-executor');
 
     // Execute real `robot-autonomy-controller-mode.json` and verify dispatched coordinator work
     await withUserContext({ userId: owner.id, username, role: 'owner' }, async () => {
@@ -1014,6 +1026,69 @@ test('Scenario 3: Idle -> Daydream wish seed dispatches desire-agent grounded in
       desireId: 'desire-bookshelf-approved',
       operation: 'plan',
     });
+
+    // Nascent desires (including cue-recalled nascent desires) route to `target: null` (`agent.desire-generator` nurturing),
+    // never `operation: 'plan'` (`agent.desire-planner`).
+    const nascentOut = await salienceGovernorNode.execute!(
+      {
+        availableTasks: [{ id: 'desire-agent', name: 'Desire Agent', kind: 'agent', handler: 'agent.desire-generator', taskType: 'generic', priority: 'low', tags: [] }],
+        activationState: { mode: 'full' },
+        activeDesires: [{ id: 'desire-attic-boxes', title: 'Investigate Scattered Boxes in Attic', status: 'nascent', strength: 0.42 }],
+        salienceOverride: {
+          action: 'propose_switch',
+          selectedOperationId: 'desire-agent',
+          operationScores: { 'desire-agent': 88 },
+          reason: 'Cue-recalled nascent desire',
+          cueRecalledDesires: [{
+            desireId: 'desire-attic-boxes',
+            title: 'Investigate Scattered Boxes in Attic',
+            status: 'nascent',
+            resonanceScore: 0.84,
+            cueSource: 'Cue resonance (84%) via contextual memory',
+            recalledAt: iso,
+          }],
+        },
+      },
+      { username } as any,
+      {},
+    );
+    assert.equal(nascentOut.assessment.selected[0]?.target ?? null, null);
+    assert.match(String(nascentOut.assessment.selected[0]?.instruction ?? ''), /Nurture and evaluate desire "Investigate Scattered Boxes in Attic" against current context\./);
+
+    // Once `desire-agent` has completed or failed after both the daydream catalyst (`t0 - 8s`) and the
+    // initial cue recall of `desire-bookshelf-approved` (`t0 + 3s`), `hasFreshDesireCatalyst` preserves the
+    // original `recalledAt` (`t0 + 3s`) and keeps `saturated_unchanged_evidence` intact at `t0 + 5s`.
+    await withUserContext({ userId: owner.id, username, role: 'owner' }, () =>
+      evaluateLiveSubconsciousGovernor({
+        username,
+        mode: 'full',
+        sessionId,
+        bodyConnected: true,
+        observation: obsIdle as any,
+        nowMs: t0 + 3_000,
+        triggerEmbeddingWarm: false,
+      }),
+    );
+    const gatedAfterAttempt = await withUserContext({ userId: owner.id, username, role: 'owner' }, () =>
+      evaluateLiveSubconsciousGovernor({
+        username,
+        mode: 'full',
+        sessionId,
+        bodyConnected: true,
+        observation: obsIdle as any,
+        activity: [{
+          capabilityId: 'desire-agent',
+          handler: 'agent.desire-planner',
+          state: 'failed',
+          createdAt: new Date(t0 + 3_500).toISOString(),
+          completedAt: new Date(t0 + 4_000).toISOString(),
+        }],
+        nowMs: t0 + 5_000,
+        triggerEmbeddingWarm: false,
+      }),
+    );
+    assert.equal(gatedAfterAttempt.gate.gatedOperations['desire-agent'], 'saturated_unchanged_evidence');
+    assert.notEqual(gatedAfterAttempt.salience.selectedOperationId, 'desire-agent');
 
     // Also run full `robot-autonomy-controller-mode.json` with the approved desire in Agency storage!
     await withUserContext({ userId: owner.id, username, role: 'owner' }, async () => {

@@ -344,10 +344,44 @@ function loadEpisodicDocuments(username: string): EpisodicDocument[] {
   return documents;
 }
 
+const AUTONOMOUS_MEMORY_SOURCES = new Set([
+  'autonomy',
+  'parallel-reflex',
+  'robot-wake-up',
+  'robot-autonomy-controller',
+]);
+
+const AUTONOMOUS_MEMORY_TAGS = new Set([
+  'autonomy-trigger',
+  'autonomy-intention',
+  'parallel-reflex',
+  'robot-wake-up',
+  'robot-autonomy-controller',
+]);
+
+function isSelfGeneratedAutonomyOrAssistantMemory(document: EpisodicDocument): boolean {
+  const docTags = Array.isArray(document.tags)
+    ? document.tags.filter((tag): tag is string => typeof tag === 'string')
+    : [];
+  if (docTags.some(tag => AUTONOMOUS_MEMORY_TAGS.has(tag))) return true;
+
+  if (!isRecord(document.metadata)) return false;
+  const meta = document.metadata;
+  if (meta.role === 'assistant') return true;
+  if (meta.origin === 'autonomy' || meta.progressUpdate === true) return true;
+  if (typeof meta.source === 'string' && AUTONOMOUS_MEMORY_SOURCES.has(meta.source)) return true;
+  if (typeof meta.dialogueSource === 'string' && AUTONOMOUS_MEMORY_SOURCES.has(meta.dialogueSource)) return true;
+  if (Array.isArray(meta.tags) && meta.tags.some(tag => typeof tag === 'string' && AUTONOMOUS_MEMORY_TAGS.has(tag))) {
+    return true;
+  }
+  return false;
+}
+
 function extractRecentMemories(documents: EpisodicDocument[], days: number = 7): MemorySummary[] {
   const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
   return documents.flatMap(document => {
     if (['inner_dialogue', 'reflection', 'dream'].includes(String(document.type))) return [];
+    if (isSelfGeneratedAutonomyOrAssistantMemory(document)) return [];
     const timestamp = typeof document.timestamp === 'string' ? Date.parse(document.timestamp) : NaN;
     if (!Number.isFinite(timestamp) || timestamp < cutoff) return [];
     const attribution: NonNullable<MemorySummary['attribution']> = {};
@@ -633,7 +667,14 @@ export function selectRecentUserRequests(
 ): DesireGeneratorInputs['userRequests'] {
   return messages
     .map((message, index) => ({ message, index }))
-    .filter(({ message }) => message.role === 'user' && message.content.trim().length > 0)
+    .filter(({ message }) => {
+      if (message.role !== 'user' || message.content.trim().length === 0) return false;
+      if (isRecord(message.meta)) {
+        if (message.meta.origin === 'autonomy') return false;
+        if (typeof message.meta.source === 'string' && AUTONOMOUS_MEMORY_SOURCES.has(message.meta.source)) return false;
+      }
+      return true;
+    })
     .slice(-Math.max(1, limit))
     .map(({ message, index }) => {
       const content = message.content.trim();
@@ -954,11 +995,31 @@ function inputEvidenceToken(prefix: string, item: { id: string; attribution?: Me
   return `${prefix}:${item.id}:${contentHash}`
 }
 
+type OperationalExecutionEntry = NonNullable<DesireGeneratorInputs['operationalContext']>['executions'][number]
+
+function isSelfInitiatedAutonomousExecution(execution: OperationalExecutionEntry): boolean {
+  const hasUserMessage = typeof execution.admittedInput?.userMessage === 'string'
+    && execution.admittedInput.userMessage.trim().length > 0
+  if (hasUserMessage) return false
+  const hasUserInstruction = Array.isArray(execution.instructions)
+    && execution.instructions.some(inst => inst.nodeType === 'user_input')
+  if (hasUserInstruction) return false
+  if (Boolean(execution.admittedInput?.autonomyDecision)) return true
+  if (Array.isArray(execution.instructions) && execution.instructions.length > 0) {
+    return execution.instructions.every(inst => {
+      const decision = isRecord(inst.plannerDecision) ? inst.plannerDecision : null
+      return decision?.source === 'autonomy'
+    })
+  }
+  return false
+}
+
 function operationalEvidenceTokens(
   inputs: DesireGeneratorInputs,
 ): Array<{ executionId: string; reference: string; token: string }> {
   return (inputs.operationalContext?.executions ?? []).flatMap(execution => {
     if (!execution.task?.objectiveId) return []
+    if (isSelfInitiatedAutonomousExecution(execution)) return []
     return execution.events.filter(event => event.kind === 'physical_result' || event.kind === 'action_accepted').map(event => {
       const reference = `operational:execution:${execution.executionId}:event:${event.eventId}`
       return {
@@ -1012,7 +1073,8 @@ export async function filterFreshGeneratorInputs(
             operationalContext: {
               ...inputs.operationalContext,
               executions: inputs.operationalContext.executions.filter(
-                execution => retainedExecutionIds.has(execution.executionId),
+                execution => retainedExecutionIds.has(execution.executionId)
+                  && !isSelfInitiatedAutonomousExecution(execution),
               ),
               freshEventReferences: freshOperational.map(item => item.reference),
             },

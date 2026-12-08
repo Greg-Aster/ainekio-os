@@ -16,6 +16,8 @@ import { storageClient } from '../../storage-client.js';
 import {
   buildSubconsciousCompanionContext,
   DEFAULT_HOMEOSTATIC_AFFECT,
+  ENVIRONMENT_TRANSITION_WINDOW_MS,
+  resolveObservationRobotId,
 } from '../../subconscious-governor/foreground-mind.js';
 import { getUser } from '../../users.js';
 import { withVisualObservationSchema } from '../../visual-observation.js';
@@ -78,6 +80,9 @@ function buildCompactToolLoopCompanionContext(params: {
   owner?: string;
   personaInput?: unknown;
   robotOperatorContext?: unknown;
+  observation?: EnvironmentObservation | null;
+  sessionId?: string | null;
+  referenceTime?: string;
 }): Record<string, unknown> | null {
   const owner = params.owner && params.owner !== 'anonymous' ? params.owner : undefined;
   let persona: PersonaCore | null = null;
@@ -117,9 +122,16 @@ function buildCompactToolLoopCompanionContext(params: {
     }
   }
 
+  const currentScope = {
+    sessionId: (typeof params.observation?.sessionId === 'string' && params.observation.sessionId.trim())
+      ? params.observation.sessionId.trim()
+      : (typeof params.sessionId === 'string' && params.sessionId.trim() ? params.sessionId.trim() : null),
+    robotId: resolveObservationRobotId(params.observation),
+  };
+
   const subCtx = owner ? (() => {
     try {
-      return buildSubconsciousCompanionContext(owner);
+      return buildSubconsciousCompanionContext(owner, currentScope);
     } catch {
       return null;
     }
@@ -159,6 +171,25 @@ function buildCompactToolLoopCompanionContext(params: {
     ),
   );
 
+  const refNowMs = typeof params.referenceTime === 'string' && Number.isFinite(Date.parse(params.referenceTime))
+    ? Date.parse(params.referenceTime)
+    : Date.now();
+  const envCtx = subCtx?.environmentContext ?? null;
+  const recentEnvTransition = (() => {
+    if (!envCtx?.transitionedAt) return null;
+    const transMs = Date.parse(envCtx.transitionedAt);
+    if (!Number.isFinite(transMs) || Math.abs(refNowMs - transMs) > ENVIRONMENT_TRANSITION_WINDOW_MS) return null;
+    return {
+      currentBody: envCtx.robotId || envCtx.environmentId || envCtx.sessionId || 'new',
+      isSimulated: envCtx.isSimulated,
+      ...(envCtx.previousRobotId || envCtx.previousEnvironmentId
+        ? { previousBody: envCtx.previousRobotId || envCtx.previousEnvironmentId }
+        : {}),
+      transitionedAt: envCtx.transitionedAt,
+    };
+  })();
+  const recentShortTermGoals = (subCtx?.recentShortTermOutcomes ?? []).slice(0, 2);
+
   const hasNonEmptyMind = Boolean(
     subCtx && (
       Boolean(subCtx.activeInnerThread)
@@ -166,6 +197,8 @@ function buildCompactToolLoopCompanionContext(params: {
       || Boolean(subCtx.recentDaydream?.summary)
       || subCtx.cueRecalledDesires.length > 0
       || Boolean(subCtx.parkedObjective)
+      || Boolean(recentEnvTransition)
+      || recentShortTermGoals.length > 0
       || affectModified
     ),
   );
@@ -238,6 +271,16 @@ function buildCompactToolLoopCompanionContext(params: {
           objective: compactFactualSlice(subCtx.parkedObjective.objective, budget.goalChars),
           reason: compactFactualSlice(subCtx.parkedObjective.reason, 36),
         };
+      }
+      if (recentEnvTransition) {
+        fg.environmentTransition = recentEnvTransition;
+      }
+      if (recentShortTermGoals.length > 0 && budget.includeRole) {
+        fg.recentShortTermGoals = recentShortTermGoals.map(item => ({
+          objective: compactFactualSlice(item.objective, budget.goalChars),
+          status: item.status,
+          summary: compactFactualSlice(item.summary, budget.textChars),
+        }));
       }
       if (Object.keys(fg).length > 0) {
         out.foreground_mind = fg;
@@ -644,10 +687,14 @@ export const environmentContextBuilderNode = defineNode({
           }
         : null;
 
+      const turnTimestamp = typeof context.currentTime === 'string' ? context.currentTime : new Date().toISOString();
       const companionContext = buildCompactToolLoopCompanionContext({
         owner,
         personaInput: inputs.persona,
         robotOperatorContext: (context as Record<string, unknown>).robotOperatorContext,
+        observation,
+        sessionId: typeof context.sessionId === 'string' ? context.sessionId : null,
+        referenceTime: turnTimestamp,
       });
 
       const userContent = buildToolLoopInitialUserMessage({
@@ -665,7 +712,7 @@ export const environmentContextBuilderNode = defineNode({
         recalledMemories: memoryItems,
         companionContext,
         quietHours,
-        timestamp: typeof context.currentTime === 'string' ? context.currentTime : new Date().toISOString(),
+        timestamp: turnTimestamp,
       });
 
       const loopMessages = [

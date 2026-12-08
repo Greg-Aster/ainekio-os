@@ -848,16 +848,31 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
     assert.deepEqual(turnDelta.visible_hits, []);
     assert.equal(turnDelta.clearance_m, 1.5);
 
-    // 3. sense_environment(capture_photo=false, owlv2_queries=["yellow duck"]) awaits fresh analysis,
-    //    records matched visual in execution_frames, and does NOT attach image_url to LLM messages.
+    // 3. sense_environment(inspect_frame=true) reads freshPerception with includeVisual=true,
+    //    retains matched preview visual in execution_frames, and attaches image_url to LLM messages;
+    //    meanwhile post-motion sense_environment() without inspect_frame/capture_photo refreshes metadata only.
     dispatches.length = 0;
     const senseDispatch = await embodiedToolDispatchNode.execute(
       {
         initialMessages: [{ role: 'system', content: 'Role: embodied_tool_loop_specialist' }, { role: 'user', content: '{}' }],
+        loopState: {
+          messages: [{ role: 'system', content: 'Role: embodied_tool_loop_specialist' }, { role: 'user', content: '{}' }],
+          callHistory: {},
+          lastFrameId: null,
+          stepCount: 1,
+          sessionId,
+          origin: 'human',
+          instruction: 'Check ahead',
+          supportsImages: true,
+          responseMetadata: {},
+          enableThinking: true,
+          spokenConversationParts: [],
+          lastMotionCompletedAt: new Date(Date.now() + 10_000).toISOString(),
+        },
         toolCalls: [{
           id: 'call_sense',
           type: 'function',
-          function: { name: 'sense_environment', arguments: JSON.stringify({ capture_photo: false, owlv2_queries: ['yellow duck'] }) },
+          function: { name: 'sense_environment', arguments: JSON.stringify({}) },
         }],
         supportsImages: true,
         sessionId,
@@ -867,8 +882,9 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
       { username, sessionId, graphExecution: fakeGraphExecution } as any,
       {},
     );
-    assert.equal(dispatches[0].payload.input.vision.awaitFreshAnalysis, true);
+    assert.equal(dispatches[0].payload.input.vision.operation, 'freshPerception');
     assert.equal(dispatches[0].payload.input.vision.includeMatchedVisual, true);
+    assert.equal(dispatches[0].payload.input.vision.includeVisual, undefined);
 
     const matchedPreviewFrame = {
       id: 'ainekio-camera-gw1-bot1-2-10764',
@@ -880,6 +896,8 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
     const nextPerception = { ...livePerception, frameCounter: 10764, objects: [livePerception.objects[1]] };
     const waitExec: any = {
       executionId: 'exec-sense-1',
+      task: () => null,
+      recordTask: () => {},
       events: () => [{
         kind: 'work_result',
         payload: {
@@ -887,7 +905,7 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
           result: {
             state: 'completed',
             result: {
-              vision: { operation: 'search', queryId: 'q-duck', frameId: matchedPreviewFrame.id, perception: nextPerception },
+              vision: { operation: 'freshPerception', frameId: matchedPreviewFrame.id, perception: nextPerception },
               visual: matchedPreviewFrame,
             },
           },
@@ -903,7 +921,7 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
     );
     assert.equal(recordedFrames.some(f => f.id === 'ainekio-camera-gw1-bot1-2-10764'), true, 'Matched preview frame must be retained in execution_frames');
     const toolMsg = (waitOut.messages as any[]).find(m => m.role === 'tool');
-    assert.equal(typeof toolMsg.content, 'string', 'capture_photo=false must not attach image_url content parts to LLM messages');
+    assert.equal(typeof toolMsg.content, 'string', 'Metadata-only sense_environment() must not attach image_url content parts to LLM messages');
     const parsedDelta = JSON.parse(toolMsg.content);
     assert.equal(parsedDelta.frame_id, 'ainekio-camera-gw1-bot1-2-10764');
     assert.equal(parsedDelta.detections[0].label, 'yellow duck');

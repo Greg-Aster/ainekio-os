@@ -222,8 +222,8 @@ function feasibilityFromOutput(value: unknown): DesireFeasibilityResult {
     || typeof value.confidence !== 'number' || !Number.isFinite(value.confidence)
     || value.confidence < 0 || value.confidence > 1
     || typeof value.reasoning !== 'string' || !value.reasoning.trim()
-    || (value.suggestedApproach !== undefined && typeof value.suggestedApproach !== 'string')
-    || (value.blockers !== undefined
+    || (value.suggestedApproach !== undefined && value.suggestedApproach !== null && typeof value.suggestedApproach !== 'string')
+    || (value.blockers !== undefined && value.blockers !== null
       && (!Array.isArray(value.blockers) || value.blockers.some(blocker => typeof blocker !== 'string')))) {
     throw new Error('Desire feasibility node returned an invalid result')
   }
@@ -724,7 +724,7 @@ export async function processPlanningDesires(
   }
   if (desireId
     && candidateDesires[0].status !== 'planning'
-    && !isReviewResumeCandidate(candidateDesires[0])) {
+    && candidateDesires[0].status !== 'reviewing') {
     throw new Error(
       `Target desire ${desireId} is in '${candidateDesires[0].status}' status, not planning or resumable review`,
     );
@@ -760,8 +760,23 @@ export async function processPlanningDesires(
         result = { success: false, outcome: 'failed', error: (error as Error).message };
       }
     } else {
+      let planningCandidate = desire;
+      if (desire.status === 'reviewing' && !desire.plan) {
+        const repairedAt = new Date().toISOString();
+        planningCandidate = {
+          ...desire,
+          status: 'planning',
+          currentStage: 'planning',
+          completedAt: undefined,
+          updatedAt: repairedAt,
+        };
+        await saveDesireProgress(planningCandidate, username);
+        if (planningCandidate.status === 'archived') {
+          continue;
+        }
+      }
       result = await processDesire(
-        desire,
+        planningCandidate,
         plannerGraph,
         username,
         signal,
@@ -847,13 +862,11 @@ async function prepareTargetDesire(username: string, desireId: string): Promise<
   const desire = await loadDesire(desireId, username);
   if (!desire) throw new Error(`Target desire not found: ${desireId}`);
   if (desire.status === 'planning' || isReviewResumeCandidate(desire)) return desire;
-  if (desire.status === 'reviewing') {
-    throw new Error(`Cannot resume review for desire ${desireId} without a persisted plan`);
-  }
 
   const canPromotePending = desire.status === 'pending';
   const canRepairApprovedWithoutPlan = desire.status === 'approved' && !desire.plan;
-  if (!canPromotePending && !canRepairApprovedWithoutPlan) {
+  const canRepairReviewingWithoutPlan = desire.status === 'reviewing' && !desire.plan;
+  if (!canPromotePending && !canRepairApprovedWithoutPlan && !canRepairReviewingWithoutPlan) {
     throw new Error(
       `Cannot generate a plan for desire ${desireId} in '${desire.status}' status; reset or revise it to planning first`,
     );

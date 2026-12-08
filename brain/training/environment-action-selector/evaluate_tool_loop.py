@@ -22,15 +22,26 @@ EMBODIED_NATIVE_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sense_environment",
-            "description": "Read camera frame, run/release OWLv2 search, check depth clearance, read 8-sector curiosity, or mark track inspected.",
+            "description": "Inspect live camera frame, capture high-res photo, project 2D [x,y] [0..1000] image points to MoGe-2 metric range/bearing, check depth clearance, read 8-sector curiosity, or mark track inspected.",
             "parameters": {
                 "type": "object",
                 "additionalProperties": False,
                 "required": [],
                 "properties": {
+                    "inspect_frame": {"type": "boolean"},
                     "capture_photo": {"type": "boolean"},
-                    "owlv2_queries": {"type": "array", "items": {"type": "string"}},
-                    "release_search": {"type": "boolean"},
+                    "points": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["label", "point"],
+                            "properties": {
+                                "label": {"type": "string"},
+                                "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                            },
+                        },
+                    },
                     "depth": {"type": "boolean"},
                     "curiosity_sectors": {"type": "boolean"},
                     "mark_inspected_track_id": {"type": "string"},
@@ -42,7 +53,7 @@ EMBODIED_NATIVE_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "move_body",
-            "description": "Move body via IMU relative_turn (+left/-right deg), metric walk, target approach, or stop/release.",
+            "description": "Move body via IMU relative_turn (+left/-right deg), metric walk, approach a 2D [x,y] [0..1000] image point or visible track, or stop/release.",
             "parameters": {
                 "type": "object",
                 "additionalProperties": False,
@@ -52,6 +63,7 @@ EMBODIED_NATIVE_TOOLS: list[dict[str, Any]] = [
                     "direction": {"type": "string", "enum": ["forward", "backward", "left", "right"]},
                     "degrees": {"type": "number"},
                     "meters": {"type": "number"},
+                    "target_point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                     "target_label_or_id": {"type": "string"},
                     "stop_meters": {"type": "number"},
                     "speed": {"type": "number"},
@@ -149,9 +161,9 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "sense_environment": {
         "required": [],
         "types": {
+            "inspect_frame": "boolean",
             "capture_photo": "boolean",
-            "owlv2_queries": "array",
-            "release_search": "boolean",
+            "points": "array",
             "depth": "boolean",
             "curiosity_sectors": "boolean",
             "mark_inspected_track_id": "string",
@@ -168,6 +180,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "direction": "string",
             "degrees": "number",
             "meters": "number",
+            "target_point": "array",
             "target_label_or_id": "string",
             "stop_meters": "number",
             "speed": "number",
@@ -278,7 +291,26 @@ def parse_qwen_response(raw: str, allow_head_pan_tilt: bool = True) -> dict[str,
                 elif expected_type == "array":
                     try:
                         parsed_arr = json.loads(p_val)
-                        if not isinstance(parsed_arr, list) or not all(isinstance(x, str) for x in parsed_arr):
+                        if not isinstance(parsed_arr, list):
+                            call_errors.append(f"invalid_array:{p_name}")
+                        elif fn_name == "sense_environment" and p_name == "points":
+                            if not (1 <= len(parsed_arr) <= 16) or not all(
+                                isinstance(x, dict)
+                                and isinstance(x.get("label"), str)
+                                and bool(x["label"].strip())
+                                and isinstance(x.get("point"), list)
+                                and len(x["point"]) == 2
+                                and all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= float(v) <= 1000 for v in x["point"])
+                                for x in parsed_arr
+                            ):
+                                call_errors.append(f"invalid_points:{p_name}")
+                        elif fn_name == "move_body" and p_name == "target_point":
+                            if len(parsed_arr) != 2 or not all(
+                                isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= float(v) <= 1000
+                                for v in parsed_arr
+                            ):
+                                call_errors.append(f"invalid_target_point:{p_name}")
+                        elif not all(isinstance(x, str) for x in parsed_arr):
                             call_errors.append(f"invalid_array:{p_name}")
                         args[p_name] = parsed_arr
                     except json.JSONDecodeError:
@@ -832,6 +864,20 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
                             "bearing_deg": 20,
                             "range_m": 1.05,
                         })
+                    projected_pts = None
+                    if isinstance(args.get("points"), list) and args["points"]:
+                        projected_pts = [
+                            {
+                                "label": entry.get("label", "target"),
+                                "point": entry.get("point", [500, 700]),
+                                "available": True,
+                                "range_m": 0.39 if approached else sc.get("target_range", 0.95),
+                                "bearing_deg": 2.0,
+                                "frame_id": fid,
+                            }
+                            for entry in args["points"]
+                            if isinstance(entry, dict)
+                        ]
                     delta = {
                         "status": "ok",
                         "frame_id": fid,
@@ -840,7 +886,7 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
                         "detections": hits,
                         "curiosity": {"unvisited": [s for s in unvisited if s not in visited], "blocked": blocked},
                         "depth_clearance_m": clearance,
-                        **({"search_released": True} if args.get("release_search") else {}),
+                        **({"projected_points": projected_pts} if projected_pts else {}),
                         **({"inspected": [args["mark_inspected_track_id"]]} if args.get("mark_inspected_track_id") else {}),
                     }
                 elif name == "move_body":
@@ -1017,9 +1063,9 @@ def run_closed_loop_simulation(model: Any, tokenizer: Any, torch: Any) -> dict[s
             photo_sense = [c for c in all_sense if c["arguments"].get("capture_photo") is True]
             custom_ok = (
                 len(step1_sense) == 1
-                and step1_sense[0]["arguments"].get("capture_photo") is False
+                and step1_sense[0]["arguments"].get("inspect_frame") is True
+                and step1_sense[0]["arguments"].get("capture_photo") is not True
                 and len(photo_sense) == 1
-                and photo_sense[0]["arguments"].get("release_search") is True
             )
         elif check_kind == "face_recognition_greeting":
             custom_ok = (
@@ -1149,7 +1195,7 @@ def _check_key_args(p_args: dict[str, Any], g_args: dict[str, Any], scenario_typ
         "kind",
         "target",
         "status",
-        "release_search",
+        "inspect_frame",
         "capture_photo",
         "agent_id",
         "direction",
@@ -1157,8 +1203,11 @@ def _check_key_args(p_args: dict[str, Any], g_args: dict[str, Any], scenario_typ
     ):
         if key in g_args and p_args.get(key) != g_args[key]:
             return False
-    if "owlv2_queries" in g_args:
-        if not isinstance(p_args.get("owlv2_queries"), list) or not p_args["owlv2_queries"]:
+    if "points" in g_args:
+        if not isinstance(p_args.get("points"), list) or not p_args["points"]:
+            return False
+    if "target_point" in g_args:
+        if not isinstance(p_args.get("target_point"), list) or len(p_args["target_point"]) != 2:
             return False
     is_scene_desc_turn = (
         scenario_type in {"visual_scene_description", "visual_scene_description_direct"}

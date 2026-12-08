@@ -36,9 +36,12 @@ export function createDesireFromCandidate(
   if (!sourceConfig?.enabled) {
     throw new Error(`Desire source '${candidate.source}' is not enabled in Agency configuration`)
   }
-  const initialStrength = Math.min(
-    0.8,
-    config.thresholds.decay.initialStrength + sourceConfig.weight * 0.5,
+  const rawWeight = Number.isFinite(sourceConfig.weight)
+    ? Math.max(0, Math.min(1, sourceConfig.weight))
+    : 0.5
+  const initialStrength = Math.max(
+    0,
+    Math.min(1, Number((config.thresholds.decay.initialStrength * (0.5 + 0.5 * rawWeight)).toFixed(4))),
   )
   const desire: Desire = {
     id: generateDesireId(),

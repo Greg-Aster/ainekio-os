@@ -23,6 +23,14 @@ import {
   type ToolCallHistoryEntry,
 } from '../../environment-interface/tool-loop.js';
 import { validEnvironmentJpegDataUrl } from '../../environment-interface/visual-correlation.js';
+import type { EnvironmentPerception } from '../../environment-interface/perception.js';
+import {
+  buildPointTargetGeometry,
+  parseImagePointPair,
+  parseImagePointQueries,
+  projectPointsFromDepthSpatial,
+  type ImagePointQuery,
+} from '../../environment-interface/vlm-image.js';
 import type {
   EnvironmentAction,
   EnvironmentCapabilities,
@@ -336,6 +344,8 @@ function buildMoveActiveTaskProgram(
   observation: EnvironmentObservation | null,
   sessionId: string,
   instruction: string,
+  retainedLastFrame?: EnvironmentVisualFrame,
+  fallbackFrameRef?: { frameId: string; timestamp: string },
 ): {
   program?: EnvironmentTaskProgram;
   decision?: EnvironmentTaskDecision;
@@ -424,15 +434,93 @@ function buildMoveActiveTaskProgram(
   }
 
   if (mode === 'approach') {
+    const hasTargetPointArg = args.target_point !== undefined;
+    const targetPoint = parseImagePointPair(args.target_point);
+    if (hasTargetPointArg && !targetPoint) {
+      return {
+        error: 'move_body(mode="approach") target_point must be [x, y] with numeric coordinates in [0, 1000]',
+      };
+    }
     const target = typeof args.target_label_or_id === 'string' ? args.target_label_or_id.trim() : '';
-    if (!target) return { error: 'move_body(mode="approach") requires target_label_or_id' };
+    if (!targetPoint && !target) {
+      return { error: 'move_body(mode="approach") requires target_point [x, y] or target_label_or_id' };
+    }
     const stopMeters = typeof args.stop_meters === 'number' && Number.isFinite(args.stop_meters) && args.stop_meters > 0
       ? args.stop_meters
       : 0.45;
     const perception = sessionId ? getEnvironmentPerception(sessionId) : null;
-    const matchedObj = perception?.objects.find(obj =>
-      obj.trackId === target || obj.label.toLowerCase() === target.toLowerCase(),
-    );
+    const matchedObj = target
+      ? perception?.objects.find(obj =>
+          obj.trackId === target
+          || obj.label.toLowerCase() === target.toLowerCase()
+          || (obj.identity && 'name' in obj.identity && typeof obj.identity.name === 'string' && obj.identity.name.toLowerCase() === target.toLowerCase()),
+        )
+      : undefined;
+
+    if (targetPoint) {
+      const exactPerceptionFrameId = perception ? perceptionFrameId(perception) : undefined;
+      const matchedVisualFrame = retainedLastFrame
+        ?? selectApproachVisualFrame(observation, sessionId, fallbackFrameRef?.frameId)
+        ?? selectApproachVisualFrame(observation, sessionId, exactPerceptionFrameId);
+      const targetFrameId = matchedVisualFrame?.id ?? fallbackFrameRef?.frameId ?? exactPerceptionFrameId;
+      const targetFrameTimestamp = matchedVisualFrame?.timestamp ?? fallbackFrameRef?.timestamp ?? perception?.observedAt;
+      if (!targetFrameId || !targetFrameTimestamp) {
+        return {
+          targetNotVisible: {
+            status: 'target_not_visible',
+            ...(target ? { target } : {}),
+            target_point: targetPoint,
+            visible_detections: (perception?.objects ?? []).slice(0, 10).map(compactPerceptionObject),
+            hint: 'No camera frame is available to anchor target_point. Call sense_environment(inspect_frame=true) first, then pass target_point=[x, y].',
+          },
+        };
+      }
+      const { groundContact, box } = buildPointTargetGeometry(targetPoint);
+      const targetDesc = target || `[${Math.round(targetPoint[0])}, ${Math.round(targetPoint[1])}]`;
+      const locomotionGoal: EnvironmentLocomotionGoal = {
+        kind: 'approach',
+        target: {
+          frameId: targetFrameId,
+          frameTimestamp: targetFrameTimestamp,
+          box,
+          groundContact,
+          ...(matchedObj?.trackId ? { trackId: matchedObj.trackId } : {}),
+          ...(perception?.queryId && matchedObj?.trackId ? { queryId: perception.queryId } : {}),
+        },
+        proximity: {
+          kind: 'metric',
+          metres: stopMeters,
+          tolerance: Math.min(0.15, Math.max(0.05, stopMeters * 0.25)),
+        },
+      };
+      return {
+        visualFrame: matchedVisualFrame,
+        approachFrameId: targetFrameId,
+        program: {
+          steps: [{
+            kind: 'action',
+            action: {
+              type: 'move',
+              direction: 'forward',
+              continuous: true,
+              durationMs: 0,
+              ...(speed !== undefined ? { speed } : {}),
+              locomotionGoal,
+            },
+          }],
+        },
+        decision: {
+          outcome: 'act',
+          objective: instruction || `Approach ${targetDesc}`,
+          completionCriteria: `Reach within ${stopMeters}m of ${targetDesc}.`,
+          reason: `Embodied tool call move_body(approach, ${targetDesc}, point=[${Math.round(targetPoint[0])},${Math.round(targetPoint[1])}], stop=${stopMeters}m)`,
+          objectiveComplete: false,
+          continuationPolicy: 'bounded',
+          requiredCompletionBasis: 'visual_observation',
+        },
+      };
+    }
+
     const exactFrameId = perception ? perceptionFrameId(perception) : undefined;
     const matchedVisualFrame = selectApproachVisualFrame(observation, sessionId, exactFrameId);
     const targetFrameId = exactFrameId ?? matchedVisualFrame?.id;
@@ -443,7 +531,7 @@ function buildMoveActiveTaskProgram(
           status: 'target_not_visible',
           target,
           visible_detections: (perception?.objects ?? []).slice(0, 10).map(compactPerceptionObject),
-          hint: 'Target is not currently visible in camera detections. Use sense_environment(owlv2_queries=[...]) to detect it first, or use move_body(mode="relative_turn" or "walk") to look around / wander.',
+          hint: 'Named target is not currently visible in camera detections. Use sense_environment(inspect_frame=true) to view the scene and pass target_point=[x, y] to move_body(mode="approach"), or use move_body(mode="relative_turn" or "walk") to look around.',
         },
       };
     }
@@ -498,9 +586,88 @@ function buildMoveActiveTaskProgram(
   return { error: `Unsupported move_body mode: "${mode}"` };
 }
 
+function resolveSenseInspectedTrackIds(params: {
+  explicitTrackId: string;
+  pointQueries: ImagePointQuery[];
+  observation: EnvironmentObservation | null;
+  perception: EnvironmentPerception | null;
+}): string[] {
+  const resolved: string[] = [];
+  const addId = (raw: string | undefined) => {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (trimmed && !resolved.includes(trimmed)) resolved.push(trimmed);
+  };
+  if (params.explicitTrackId) {
+    addId(params.explicitTrackId);
+  }
+  if (params.pointQueries.length === 0) {
+    return resolved;
+  }
+  const obsState = isRecord(params.observation?.state) ? params.observation.state : null;
+  const spatial = isRecord(obsState?.spatialCuriosity) ? obsState.spatialCuriosity : null;
+  const rawTracked = [
+    ...(Array.isArray(spatial?.trackedObjects) ? spatial.trackedObjects : []),
+    ...(Array.isArray(spatial?.uninspectedObjects) ? spatial.uninspectedObjects : []),
+    ...(Array.isArray(spatial?.affordances)
+      ? spatial.affordances.filter(a => isRecord(a) && a.kind === 'inspect_object')
+      : []),
+  ].filter(isRecord);
+  if (rawTracked.length === 0) {
+    return resolved;
+  }
+  const perceptionObjects = Array.isArray(params.perception?.objects) ? params.perception.objects : [];
+  for (const query of params.pointQueries) {
+    const qTrim = query.label.trim();
+    const qLower = qTrim.toLowerCase();
+    const qTokens = qLower.split(/[^a-z0-9]+/).filter(Boolean);
+    const px = query.point[0] / 1000;
+    const py = query.point[1] / 1000;
+    const perceptionMatchedTrackIds = new Set<string>();
+    for (const obj of perceptionObjects) {
+      if (!obj.trackId) continue;
+      const objLower = obj.label.trim().toLowerCase();
+      if (obj.trackId === qTrim || objLower === qLower || (objLower.length >= 3 && qTokens.includes(objLower))) {
+        perceptionMatchedTrackIds.add(obj.trackId);
+        continue;
+      }
+      if (obj.box && Number.isFinite(obj.box.x) && Number.isFinite(obj.box.y)) {
+        const pad = 0.04;
+        if (
+          px >= obj.box.x - pad
+          && px <= obj.box.x + obj.box.width + pad
+          && py >= obj.box.y - pad
+          && py <= obj.box.y + obj.box.height + pad
+        ) {
+          perceptionMatchedTrackIds.add(obj.trackId);
+        }
+      }
+    }
+    for (const item of rawTracked) {
+      if (item.inspected === true) continue;
+      const tid = typeof item.trackId === 'string' && item.trackId.trim()
+        ? item.trackId.trim()
+        : (typeof item.track_id === 'string' && item.track_id.trim() ? item.track_id.trim() : '');
+      if (!tid) continue;
+      const rawLabel = typeof item.label === 'string'
+        ? item.label
+        : (typeof item.target === 'string' ? item.target : '');
+      const itemLower = rawLabel.trim().toLowerCase();
+      if (
+        tid === qTrim
+        || (itemLower && (itemLower === qLower || (itemLower.length >= 3 && qTokens.includes(itemLower))))
+        || perceptionMatchedTrackIds.has(tid)
+      ) {
+        addId(tid);
+      }
+    }
+  }
+  return resolved;
+}
+
 function buildImmediateSenseSnapshot(
   sessionId: string,
   observation: EnvironmentObservation | null,
+  pointQueries?: ImagePointQuery[],
 ): Record<string, unknown> {
   const latestObs = (sessionId ? getLatestEnvironmentObservation(sessionId) : null) ?? observation;
   const perception = sessionId ? getEnvironmentPerception(sessionId) : null;
@@ -522,6 +689,9 @@ function buildImmediateSenseSnapshot(
     ? perceptionFrameId(perception)
     : (latestObs?.visual?.id ?? latestObs?.visuals?.at(-1)?.id ?? null);
   const detections = (perception?.objects ?? []).slice(0, 12).map(compactPerceptionObject);
+  const projectedPoints = pointQueries && pointQueries.length > 0
+    ? projectPointsFromDepthSpatial(pointQueries, latestObs)
+    : undefined;
   return {
     status: 'ok',
     frame_id: frameId,
@@ -531,6 +701,7 @@ function buildImmediateSenseSnapshot(
     detections,
     ...(curiosity ? { curiosity } : {}),
     ...(depthClearanceM !== undefined ? { depth_clearance_m: depthClearanceM } : {}),
+    ...(projectedPoints ? { projected_points: projectedPoints } : {}),
   };
 }
 
@@ -1082,25 +1253,54 @@ export const embodiedToolDispatchNode = defineNode({
 
       // 3. sense_environment
       if (toolName === 'sense_environment') {
+        const wantsInspectFrame = args.inspect_frame === true;
         const wantsPhoto = args.capture_photo === true;
-        const queries = Array.isArray(args.owlv2_queries)
-          ? args.owlv2_queries.filter((q): q is string => typeof q === 'string' && q.trim().length > 0).map(q => q.trim())
-          : [];
-        const releaseSearch = args.release_search === true;
-        const wantsDepth = args.depth === true;
+        if (
+          args.points !== undefined
+          && (
+            !Array.isArray(args.points)
+            || args.points.length > 16
+            || (args.points.length > 0 && parseImagePointQueries(args.points).length !== args.points.length)
+          )
+        ) {
+          pendingItems.push({
+            toolCallId: callId,
+            toolName,
+            canonicalKey,
+            args,
+            duplicateMeta,
+            kind: 'immediate',
+            immediateResult: {
+              ...buildImmediateSenseSnapshot(sessionId, observation),
+              status: 'invalid_arguments',
+              reason: 'invalid_arguments',
+              error: 'sense_environment points must be 1..16 { label, point: [x, y] } entries with coordinates in [0, 1000]',
+            },
+          });
+          continue;
+        }
+        const pointQueries = parseImagePointQueries(args.points);
+        const wantsDepth = args.depth === true || pointQueries.length > 0;
         const markTrackId = typeof args.mark_inspected_track_id === 'string' ? args.mark_inspected_track_id.trim() : '';
         const includeCuriosity = true;
 
         const currentPerception = sessionId ? getEnvironmentPerception(sessionId) : null;
+        const latestSenseObservation = (sessionId ? getLatestEnvironmentObservation(sessionId) : null) ?? observation;
+        const markTrackIds = resolveSenseInspectedTrackIds({
+          explicitTrackId: markTrackId,
+          pointQueries,
+          observation: latestSenseObservation,
+          perception: currentPerception,
+        });
         const perceptionStaleAfterMotion = Boolean(
           prior?.lastMotionCompletedAt
           && (!currentPerception || Date.parse(currentPerception.observedAt) < Date.parse(prior.lastMotionCompletedAt)),
         );
         const needsFreshPerceptionRead = !wantsPhoto
-          && queries.length === 0
-          && !releaseSearch
+          && !wantsInspectFrame
+          && pointQueries.length === 0
           && !wantsDepth
-          && !markTrackId
+          && markTrackIds.length === 0
           && Boolean(
             context.graphExecution
             && bodyInfo.bridgeEnabled
@@ -1110,7 +1310,12 @@ export const embodiedToolDispatchNode = defineNode({
             && (perceptionStaleAfterMotion || !currentPerception),
           );
 
-        const needsBridgeWork = wantsPhoto || queries.length > 0 || releaseSearch || wantsDepth || Boolean(markTrackId) || needsFreshPerceptionRead;
+        const needsBridgeWork = wantsInspectFrame
+          || wantsPhoto
+          || pointQueries.length > 0
+          || wantsDepth
+          || markTrackIds.length > 0
+          || needsFreshPerceptionRead;
         if (!needsBridgeWork) {
           pendingItems.push({
             toolCallId: callId,
@@ -1119,7 +1324,7 @@ export const embodiedToolDispatchNode = defineNode({
             args,
             duplicateMeta,
             kind: 'immediate',
-            immediateResult: buildImmediateSenseSnapshot(sessionId, observation),
+            immediateResult: buildImmediateSenseSnapshot(sessionId, observation, pointQueries),
           });
           continue;
         }
@@ -1138,7 +1343,7 @@ export const embodiedToolDispatchNode = defineNode({
             duplicateMeta,
             kind: 'immediate',
             immediateResult: {
-              ...buildImmediateSenseSnapshot(sessionId, observation),
+              ...buildImmediateSenseSnapshot(sessionId, observation, pointQueries),
               status: !bodyInfo.bridgeEnabled
                 ? 'rejected'
                 : senseAvail.reason === 'capability_unavailable'
@@ -1178,7 +1383,7 @@ export const embodiedToolDispatchNode = defineNode({
               duplicateMeta,
               kind: 'immediate',
               immediateResult: {
-                ...buildImmediateSenseSnapshot(sessionId, observation),
+                ...buildImmediateSenseSnapshot(sessionId, observation, pointQueries),
                 status: 'invalid_arguments',
                 reason: 'invalid_arguments',
                 error: prep.error,
@@ -1193,37 +1398,7 @@ export const embodiedToolDispatchNode = defineNode({
         let primaryEffectId: string | undefined;
         let primaryActionId: string | undefined;
 
-        if (queries.length > 0) {
-          const eff = context.graphExecution.dispatch({
-            kind: 'coordinator_work',
-            payload: {
-              type: 'generic',
-              handler: 'environment.visual-read',
-              resource: `environment-visual-read:${sessionId}`,
-              source: 'environment',
-              username: context.username,
-              maxAttempts: 1,
-              input: {
-                sessionId,
-                vision: {
-                  operation: 'search',
-                  labels: queries,
-                  ...(!wantsPhoto
-                    ? {
-                        awaitFreshAnalysis: true,
-                        includeMatchedVisual: true,
-                        ...(prior?.lastMotionCompletedAt ? { minObservedAt: prior.lastMotionCompletedAt } : {}),
-                      }
-                    : {}),
-                },
-              },
-            },
-          });
-          primaryEffectId ??= eff.effectId;
-          if (primaryEffectId !== eff.effectId) extraEffectIds.push(eff.effectId);
-        }
-
-        if (needsFreshPerceptionRead) {
+        if ((wantsInspectFrame && !wantsPhoto) || needsFreshPerceptionRead) {
           const eff = context.graphExecution.dispatch({
             kind: 'coordinator_work',
             payload: {
@@ -1237,6 +1412,7 @@ export const embodiedToolDispatchNode = defineNode({
                 sessionId,
                 vision: {
                   operation: 'freshPerception',
+                  ...(wantsInspectFrame ? { includeVisual: true } : {}),
                   includeMatchedVisual: true,
                   ...(prior?.lastMotionCompletedAt ? { minObservedAt: prior.lastMotionCompletedAt } : {}),
                 },
@@ -1247,24 +1423,7 @@ export const embodiedToolDispatchNode = defineNode({
           if (primaryEffectId !== eff.effectId) extraEffectIds.push(eff.effectId);
         }
 
-        if (releaseSearch) {
-          const eff = context.graphExecution.dispatch({
-            kind: 'coordinator_work',
-            payload: {
-              type: 'generic',
-              handler: 'environment.visual-read',
-              resource: `environment-visual-read:${sessionId}`,
-              source: 'environment',
-              username: context.username,
-              maxAttempts: 1,
-              input: { sessionId, vision: { operation: 'release' } },
-            },
-          });
-          primaryEffectId ??= eff.effectId;
-          if (primaryEffectId !== eff.effectId) extraEffectIds.push(eff.effectId);
-        }
-
-        if (markTrackId) {
+        if (markTrackIds.length > 0) {
           const eff = context.graphExecution.dispatch({
             kind: 'coordinator_work',
             payload: {
@@ -1274,8 +1433,7 @@ export const embodiedToolDispatchNode = defineNode({
               source: 'environment',
               username: context.username,
               maxAttempts: 1,
-              executionScope: 'independent',
-              input: { sessionId, vision: { operation: 'markInspected', trackIds: [markTrackId] } },
+              input: { sessionId, vision: { operation: 'markInspected', trackIds: markTrackIds } },
             },
           });
           primaryEffectId ??= eff.effectId;
@@ -1303,6 +1461,29 @@ export const embodiedToolDispatchNode = defineNode({
           }
         }
 
+        if (pointQueries.length > 0) {
+          const eff = context.graphExecution.dispatch({
+            kind: 'coordinator_work',
+            payload: {
+              type: 'generic',
+              handler: 'environment.visual-read',
+              resource: `environment-visual-read:${sessionId}`,
+              source: 'environment',
+              username: context.username,
+              maxAttempts: 1,
+              input: {
+                sessionId,
+                vision: {
+                  operation: 'pointRanges',
+                  points: pointQueries,
+                },
+              },
+            },
+          });
+          primaryEffectId ??= eff.effectId;
+          if (primaryEffectId !== eff.effectId) extraEffectIds.push(eff.effectId);
+        }
+
         if (wantsPhoto && preparedPhoto) {
           const eff = context.graphExecution!.dispatch({
             kind: 'coordinator_work',
@@ -1322,7 +1503,7 @@ export const embodiedToolDispatchNode = defineNode({
             args,
             duplicateMeta,
             kind: 'immediate',
-            immediateResult: buildImmediateSenseSnapshot(sessionId, observation),
+            immediateResult: buildImmediateSenseSnapshot(sessionId, observation, pointQueries),
           });
           continue;
         }
@@ -1339,7 +1520,7 @@ export const embodiedToolDispatchNode = defineNode({
           extraEffectIds,
           sessionId,
           requestedAction: wantsPhoto ? { id: primaryActionId, type: 'captureImage' } : undefined,
-          attachImage: wantsPhoto && supportsImages,
+          attachImage: (wantsPhoto || wantsInspectFrame) && supportsImages,
           includeCuriosity,
         });
         continue;
@@ -1418,7 +1599,23 @@ export const embodiedToolDispatchNode = defineNode({
           continue;
         }
 
-        const built = buildMoveActiveTaskProgram(args, observation, sessionId, instruction);
+        const retainedLastFrame = lastFrameId && typeof context.graphExecution?.frame === 'function'
+          ? context.graphExecution.frame(lastFrameId)
+          : undefined;
+        const priorEvidence = lastFrameId && isSafeObjectKey(lastFrameId) && baseState.observedFramesById && Object.hasOwn(baseState.observedFramesById, lastFrameId)
+          ? baseState.observedFramesById[lastFrameId]
+          : undefined;
+        const fallbackFrameRef = priorEvidence?.frameId && priorEvidence.timestamp
+          ? { frameId: priorEvidence.frameId, timestamp: priorEvidence.timestamp }
+          : undefined;
+        const built = buildMoveActiveTaskProgram(
+          args,
+          observation,
+          sessionId,
+          instruction,
+          retainedLastFrame,
+          fallbackFrameRef,
+        );
         if (built.targetNotVisible) {
           pendingItems.push({
             toolCallId: callId,

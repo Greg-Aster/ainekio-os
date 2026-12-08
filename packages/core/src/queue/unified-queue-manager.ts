@@ -452,7 +452,8 @@ export class UnifiedQueueManager {
   }
 
   private sharesLocalLlmLane(task: Pick<QueuedTask, 'handler' | 'resource'>): boolean {
-    return task.handler === 'graph.resume' && task.resource !== 'local-llm';
+    return (task.handler === 'graph.resume' || task.handler === 'environment.conversation')
+      && task.resource !== 'local-llm';
   }
 
   private capacityFor(task: QueuedTask): ResourceLane {

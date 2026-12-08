@@ -12,6 +12,7 @@ import { encrypt, initializeEncryption, lockProfile } from '@metahuman/core/encr
 import { registerProfileStorageConfigGetter } from '@metahuman/core/path-builder'
 import { getProfileStorageConfig } from '@metahuman/core/users'
 import {
+  filterFreshGeneratorInputs,
   formatAgencyReview,
   gatherInputs,
   parseDesireGeneratorArgs,
@@ -286,4 +287,128 @@ test('parseDesireGeneratorArgs extracts Active Operator taskBrief from MH_TASK_P
   assert.deepEqual(parseDesireGeneratorArgs(['--username', 'Ainekio'], {
     MH_TASK_PAYLOAD: JSON.stringify({ plannerDecision: { instruction: 'Inspect plant', reason: 'Curiosity' } }),
   }), { username: 'Ainekio', taskBrief: JSON.stringify({ instruction: 'Inspect plant', reason: 'Curiosity' }) })
+})
+
+test('Desire Generator excludes self-generated autonomous assistant utterances and autonomous execution retries from evidence', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-desire-gen-prov-'))
+  const username = `desire_gen_prov_${process.pid}_${Date.now()}`
+  const episodicDir = path.join(root, 'memory', 'episodic', '2026')
+  fs.mkdirSync(episodicDir, { recursive: true })
+  registerProfileStorageConfigGetter(candidate => candidate === username
+    ? { path: root, type: 'internal' }
+    : getProfileStorageConfig(candidate))
+  t.after(() => {
+    registerProfileStorageConfigGetter(getProfileStorageConfig)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const nowIso = new Date().toISOString()
+  fs.writeFileSync(path.join(episodicDir, 'evt-wakeup.json'), JSON.stringify({
+    id: 'evt-wakeup-1',
+    type: 'conversation',
+    content: 'The scattered boxes look like they have stories to tell—want to investigate any of them together?',
+    timestamp: nowIso,
+    tags: [],
+    metadata: {
+      role: 'assistant',
+      source: 'autonomy',
+      dialogueSource: 'robot-wake-up',
+      tags: ['robot-wake-up', 'autonomy-trigger'],
+    },
+  }))
+  fs.writeFileSync(path.join(episodicDir, 'evt-progress.json'), JSON.stringify({
+    id: 'evt-progress-1',
+    type: 'conversation',
+    content: 'Looking around here for your scattered boxes now.',
+    timestamp: nowIso,
+    tags: [],
+    metadata: {
+      role: 'assistant',
+      origin: 'autonomy',
+      source: 'autonomy',
+      progressUpdate: true,
+    },
+  }))
+  fs.writeFileSync(path.join(episodicDir, 'evt-human.json'), JSON.stringify({
+    id: 'evt-human-1',
+    type: 'conversation',
+    content: 'My workstation is getting old and slow; I need to plan a replacement computer soon.',
+    timestamp: nowIso,
+    tags: ['computer', 'planning'],
+    metadata: {
+      role: 'user',
+      origin: 'human',
+      source: 'conversation',
+    },
+  }))
+
+  const gathered = await gatherInputs(username, ['memory_pattern'])
+  assert.deepEqual(gathered.recentMemories.map(m => m.id), ['evt-human-1'])
+
+  const filteredRequests = selectRecentUserRequests([
+    { role: 'user', content: 'Help me find social clubs nearby', timestamp: Date.now() - 2000 },
+    { role: 'user', content: 'Synthetic autonomy probe', timestamp: Date.now() - 1000, meta: { origin: 'autonomy', source: 'autonomy' } },
+  ])
+  assert.equal(filteredRequests.length, 1)
+  assert.equal(filteredRequests[0].content, 'Help me find social clubs nearby')
+
+  const fresh = await filterFreshGeneratorInputs(username, {
+    ...gathered,
+    operationalContext: {
+      readAt: nowIso,
+      robotStatus: { readAt: nowIso, executions: [] } as any,
+      capabilities: null,
+      unavailableExecutionIds: [],
+      freshEventReferences: [],
+      executions: [
+        {
+          executionId: 'exec-auto-1',
+          source: 'durable-execution',
+          graph: 'Environment',
+          status: 'completed',
+          waitingReason: undefined,
+          createdAt: 10,
+          updatedAt: 20,
+          cancelledAt: null,
+          admittedInput: {
+            userMessage: undefined,
+            userMessageEntry: undefined,
+            bodyEventDecision: undefined,
+            autonomyDecision: { instruction: 'Explore room sectors' },
+          },
+          instructions: [{ nodeId: 'req', nodeType: 'environment_event_request', plannerDecision: { source: 'autonomy' } }],
+          selections: [],
+          task: { objectiveId: 'obj-auto-1', executionId: 'exec-auto-1', objective: 'Look around' } as any,
+          events: [{ executionId: 'exec-auto-1', eventId: 'ev-auto-1', kind: 'physical_result', sequence: 1, createdAt: 15, payload: {} }],
+        },
+        {
+          executionId: 'exec-user-1',
+          source: 'durable-execution',
+          graph: 'Environment',
+          status: 'completed',
+          waitingReason: undefined,
+          createdAt: 30,
+          updatedAt: 40,
+          cancelledAt: null,
+          admittedInput: {
+            userMessage: 'Please wave hello',
+            userMessageEntry: { role: 'user', content: 'Please wave hello' },
+            bodyEventDecision: undefined,
+            autonomyDecision: undefined,
+          },
+          instructions: [{ nodeId: 'u1', nodeType: 'user_input', message: 'Please wave hello' }],
+          selections: [],
+          task: { objectiveId: 'obj-user-1', executionId: 'exec-user-1', objective: 'Wave hello' } as any,
+          events: [{ executionId: 'exec-user-1', eventId: 'ev-user-1', kind: 'physical_result', sequence: 1, createdAt: 35, payload: {} }],
+        },
+      ],
+    },
+  })
+  assert.deepEqual(fresh.inputs.operationalContext?.freshEventReferences, [
+    'operational:execution:exec-user-1:event:ev-user-1',
+  ])
+  assert.deepEqual(
+    fresh.inputs.operationalContext?.executions.map(e => e.executionId),
+    ['exec-user-1'],
+  )
 })

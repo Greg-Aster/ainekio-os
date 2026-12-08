@@ -90,11 +90,12 @@ export const environmentConversationResultNode = defineNode({
   async execute(inputs, context) {
     const userEntry = context.environmentConversationUserEntry ?? null
     const speak = context.environmentConversationSpeak !== false
-    if (inputs.work) {
-      const joined = await workResultWaitNode.execute(inputs, context, {})
+    const work = inputs.work ?? context.environmentConversationWork
+    if (work) {
+      const joined = await workResultWaitNode.execute({ work }, context, {})
       const result = joined.result.result
       if (result.state !== 'completed') throw new Error(result.error?.message ?? `Environment conversation ${result.state}`, { cause: result.error })
-      return { response: normalizeAutonomousSilence(result.result.response, context), metadata: inputs.work.metadata, userEntry, speak }
+      return { response: normalizeAutonomousSilence(result.result.response, context), metadata: work.metadata, userEntry, speak }
     }
     return { response: normalizeAutonomousSilence(context.environmentConversationResponse, context), metadata: context.environmentConversationMetadata, userEntry, speak }
   },

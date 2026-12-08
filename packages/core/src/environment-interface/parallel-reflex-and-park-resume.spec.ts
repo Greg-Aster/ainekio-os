@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import test, { after, beforeEach, mock } from 'node:test';
 import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
 import {
@@ -104,7 +105,9 @@ const {
 const {
   executeParallelReflexAndModulation,
   mapReflexFaceExpression,
+  REFLEX_CONVERSATION_SYSTEM_PROMPT,
   resetParallelReflexState,
+  warmParallelReflexRuntime,
 } = await import('./parallel-reflex.js');
 const {
   isPersonGreetedRecently,
@@ -165,6 +168,21 @@ async function runDurableGraphWithQueue(
 }
 
 async function runQueuedExecutionResume(executionId: string): Promise<void> {
+  const convTask = manager.getAllTasks().find(
+    task =>
+      task.handler === 'environment.conversation'
+      && task.state === 'queued'
+      && task.durable?.executionId === executionId,
+  );
+  if (convTask) {
+    assert.ok(manager.claim(convTask.id));
+    await (engine as unknown as { execute(task: any): Promise<void> }).execute(convTask);
+    assert.equal(
+      manager.getTask(convTask.id)?.state,
+      'completed',
+      JSON.stringify(manager.getTask(convTask.id)?.error),
+    );
+  }
   const resumeTask = manager.getAllTasks().find(
     task =>
       task.handler === 'graph.resume'
@@ -213,6 +231,7 @@ function buildFixtureObservation(sessionId: string) {
 function buildStateTokens(params: {
   sessionId: string;
   moving?: boolean;
+  openUserRequest?: boolean;
   personName?: string;
   bearingDeg?: number;
   rangeMeters?: number | null;
@@ -249,7 +268,7 @@ function buildStateTokens(params: {
       turning: false,
       speakingAloud: false,
       voiceActive: false,
-      openUserRequest: false,
+      openUserRequest: params.openUserRequest ?? false,
       llm9bBusy: false,
       llm08bBusy: false,
       dtSeconds: 0.2,
@@ -390,7 +409,10 @@ test('1. Mid-walk parallel greeting + steering delivers via environment-conversa
       const ttsBefore = peekTTSQueue(username).length;
       const convBefore = loadBufferForUser(username, 'conversation').messages.length;
 
-      lightweightReply = 'Hey Greg! Still checking by the desk for your keys.';
+      // Warm 5 Hz reflex runtime handles once (template + store + foreground mind, matching live SubconsciousCore tick readiness)
+      await warmParallelReflexRuntime(username, sessionId);
+
+      lightweightReply = 'Hey Greg! I am still checking right around the desk over here to see where your keys landed today.';
       const t0 = 1_760_000_000_000;
       const parallelReflex: ParallelReflexSocialOutput = {
         faceExpression: 'happy',
@@ -427,6 +449,7 @@ test('1. Mid-walk parallel greeting + steering delivers via environment-conversa
         },
       });
 
+      const admitStartMs = performance.now();
       const reflexResult = await executeParallelReflexAndModulation({
         username,
         sessionId,
@@ -434,20 +457,44 @@ test('1. Mid-walk parallel greeting + steering delivers via environment-conversa
         objectiveModulation,
         stateTokens,
         nowMs: t0,
+        enqueueWork: async input => manager.enqueue(input),
       });
+      const admitElapsedMs = performance.now() - admitStartMs;
 
+      assert.ok(
+        admitElapsedMs < 5,
+        `Expected non-blocking parallel-reflex admission in < 5 ms without inline LLM calls, took ${admitElapsedMs.toFixed(3)} ms`,
+      );
+      assert.equal(
+        llmCalls.filter(call => call.role === 'lightweight').length,
+        0,
+        'executeParallelReflexAndModulation must NEVER invoke callLLM synchronously on the 5 Hz caller stack',
+      );
       assert.equal(reflexResult.faceDispatched, true);
       assert.equal(reflexResult.mappedExpression, 'happy');
-      assert.equal(reflexResult.speechDelivered, true);
-      assert.equal(reflexResult.spokenUtterance, 'Hey Greg! Still checking by the desk for your keys.');
+      assert.equal(reflexResult.speechQueued, true);
+      assert.equal(reflexResult.speechDelivered, false);
+      assert.equal(reflexResult.spokenUtterance, null);
       assert.ok(reflexResult.speechExecutionId);
+      assert.ok(reflexResult.speechWorkItemId);
       assert.ok(reflexResult.steerEventId);
 
-      // Verify lightweight role was invoked with enableThinking: false
-      const lightweightCalls = llmCalls.filter(call => call.role === 'lightweight');
-      assert.equal(lightweightCalls.length, 1);
-      assert.equal(lightweightCalls[0]!.options.enableThinking, false);
-      assert.equal(lightweightCalls[0]!.options.maxTokens, 60);
+      // Verify environment.conversation respects local-llm single-slot serialization (`sharesLocalLlmLane`)
+      const busyLlmHolder = manager.enqueue({
+        type: 'generic',
+        handler: 'agent.reflector',
+        resource: 'local-llm',
+        source: 'autonomy',
+        username,
+        input: { usesLLM: true },
+      });
+      assert.ok(manager.claim(busyLlmHolder.id));
+      assert.equal(
+        manager.claim(reflexResult.speechWorkItemId!),
+        null,
+        'environment.conversation must share local-llm capacity and wait while local-llm is occupied',
+      );
+      manager.complete(busyLlmHolder.id, true, {});
 
       // Verify faceExpression command was queued via environment.command with high priority
       const faceTasks = manager.getAllTasks().filter(
@@ -460,17 +507,43 @@ test('1. Mid-walk parallel greeting + steering delivers via environment-conversa
       const faceTask = faceTasks.find(task => task.id === reflexResult.faceWorkItemId)!;
       assert.equal(faceTask.priority, 'high');
 
-      // Execute the queued environment-conversation graph.resume task so Conversation Buffer + visible tts-out run!
+      const speechTask = manager.getTask(reflexResult.speechWorkItemId!);
+      assert.ok(speechTask);
+      assert.equal(
+        (speechTask.input as any)?.properties?.maxTokens,
+        undefined,
+        'parallel-reflex must not specify an unapproved maxTokens cap on environment.conversation',
+      );
+
+      // Execute queued environment.conversation -> work_result -> graph.resume -> environment-conversation-mode.json!
       await runQueuedExecutionResume(reflexResult.speechExecutionId!);
+
+      // Verify lightweight role was invoked by ExecutionEngine with the approved grounding system prompt, factual JSON without raw affect floats, zero custom maxTokens cap, and zero 18-word truncation
+      const lightweightCalls = llmCalls.filter(call => call.role === 'lightweight');
+      assert.equal(lightweightCalls.length, 1);
+      assert.equal(lightweightCalls[0]!.options.enableThinking, false);
+      assert.notEqual(lightweightCalls[0]!.options.maxTokens, 60, 'Must not impose an unapproved 60-token cap');
+      assert.equal(lightweightCalls[0]!.messages.length, 2);
+      assert.equal(lightweightCalls[0]!.messages[0]!.role, 'system');
+      assert.equal(lightweightCalls[0]!.messages[0]!.content, REFLEX_CONVERSATION_SYSTEM_PROMPT);
+      assert.equal(lightweightCalls[0]!.messages[1]!.role, 'user');
+      const greetEvidence = JSON.parse(String(lightweightCalls[0]!.messages[1]!.content));
+      assert.equal(greetEvidence.affect, undefined, 'Raw affect float object must not be leaked to lightweight LLM');
+      assert.equal(greetEvidence.speechAct, 'greet_person');
+      assert.equal(greetEvidence.targetPersonName, 'Greg');
 
       const convAfter = loadBufferForUser(username, 'conversation').messages;
       assert.equal(convAfter.length, convBefore + 1, 'Parallel greeting saved to Conversation Buffer');
-      assert.equal(convAfter.at(-1)?.content, 'Hey Greg! Still checking by the desk for your keys.');
+      assert.equal(
+        convAfter.at(-1)?.content,
+        lightweightReply,
+        'Full >18-word response must be preserved without silent word truncation',
+      );
       assert.equal(convAfter.at(-1)?.meta?.source, 'parallel-reflex');
 
       const ttsAfter = peekTTSQueue(username);
       assert.equal(ttsAfter.length, ttsBefore + 1, 'Parallel greeting delivered through visible tts-out node');
-      assert.equal(ttsAfter.at(-1)?.text, 'Hey Greg! Still checking by the desk for your keys.');
+      assert.equal(ttsAfter.at(-1)?.text, lightweightReply);
 
       // Verify ForegroundMindState recorded the social greeting for Greg so SceneEntityToken.scalars[15] = 1 on next tick!
       const fgAfterGreet = readForegroundMindState(username);
@@ -522,6 +595,7 @@ test('1. Mid-walk parallel greeting + steering delivers via environment-conversa
       });
       assert.equal(repeatTickResult.faceDispatched, false);
       assert.equal(repeatTickResult.faceSkippedReason, 'deduplicated_within_window');
+      assert.equal(repeatTickResult.speechQueued, false);
       assert.equal(repeatTickResult.speechDelivered, false);
       assert.equal(repeatTickResult.speechSkippedReason, 'person_greeting_cooldown');
       assert.equal(
@@ -604,7 +678,7 @@ test('1. Mid-walk parallel greeting + steering delivers via environment-conversa
       });
       assert.match(
         String(parsedToolDelta.subconscious_observations[0].note),
-        /^\[Subconscious observation during step\].*Greg.*Hey Greg! Still checking by the desk for your keys\./,
+        /^\[Subconscious observation during step\].*Greg.*parallel social greeting queued via Environment Conversation/,
       );
       assert.doesNotMatch(
         String(parsedToolDelta.subconscious_observations[0].note),
@@ -705,6 +779,7 @@ test('2. Park -> Interruption -> Resume -> Completion lifecycle retains and reti
         stateTokens: buildStateTokens({
           sessionId,
           moving: true,
+          openUserRequest: true,
           activeObjective: {
             executionId: exec1Id,
             objectiveId: 'obj-kitchen',
@@ -1120,13 +1195,14 @@ test('4. General reflex speech cooldown, avoidRepeatingPhrases, and cancelled/en
     const firstAside = await executeParallelReflexAndModulation({
       username,
       sessionId,
+      activeObjectiveText: 'Sorting storage loft',
       parallelReflex: {
         faceExpression: 'thinking',
         faceConfidence: 0.88,
         fastSocialSpeech: 'status_aside_while_working',
         speechConfidence: 0.86,
         targetEntityIndex: null,
-        targetPersonName: null,
+        targetPersonName: 'Greggles',
         motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
       },
       objectiveModulation: {
@@ -1140,8 +1216,9 @@ test('4. General reflex speech cooldown, avoidRepeatingPhrases, and cancelled/en
       },
       nowMs: tStart,
     });
-    assert.equal(firstAside.speechDelivered, true);
-    assert.equal(firstAside.spokenUtterance, 'Still sorting through things over here.');
+    assert.equal(firstAside.speechQueued, true);
+    assert.equal(firstAside.speechDelivered, false);
+    assert.equal(firstAside.spokenUtterance, null);
     await runQueuedExecutionResume(firstAside.speechExecutionId!);
 
     // +5s later (< 25s generalReflexSpeechCooldownMs) -> suppressed by general_reflex_speech_cooldown
@@ -1154,7 +1231,7 @@ test('4. General reflex speech cooldown, avoidRepeatingPhrases, and cancelled/en
         fastSocialSpeech: 'brief_acknowledge',
         speechConfidence: 0.86,
         targetEntityIndex: null,
-        targetPersonName: null,
+        targetPersonName: 'Greggles',
         motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
       },
       objectiveModulation: {
@@ -1168,6 +1245,7 @@ test('4. General reflex speech cooldown, avoidRepeatingPhrases, and cancelled/en
       },
       nowMs: tStart + 5_000,
     });
+    assert.equal(secondAsideBlocked.speechQueued, false);
     assert.equal(secondAsideBlocked.speechDelivered, false);
     assert.equal(secondAsideBlocked.speechSkippedReason, 'general_reflex_speech_cooldown');
 
@@ -1182,7 +1260,7 @@ test('4. General reflex speech cooldown, avoidRepeatingPhrases, and cancelled/en
         fastSocialSpeech: 'brief_acknowledge',
         speechConfidence: 0.9,
         targetEntityIndex: null,
-        targetPersonName: null,
+        targetPersonName: 'Greggles',
         motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
       },
       objectiveModulation: {
@@ -1196,11 +1274,15 @@ test('4. General reflex speech cooldown, avoidRepeatingPhrases, and cancelled/en
       },
       nowMs: tStart + 26_000,
     });
-    assert.equal(thirdAsideAllowed.speechDelivered, true);
+    assert.equal(thirdAsideAllowed.speechQueued, true);
     await runQueuedExecutionResume(thirdAsideAllowed.speechExecutionId!);
 
     const lastLightweightCall = llmCalls.filter(c => c.role === 'lightweight').at(-1)!;
+    assert.equal(lastLightweightCall.messages.length, 2);
+    assert.equal(lastLightweightCall.messages[0]!.role, 'system');
+    assert.equal(lastLightweightCall.messages[0]!.content, REFLEX_CONVERSATION_SYSTEM_PROMPT);
     const evidenceSent = JSON.parse(String(lastLightweightCall.messages[1]!.content));
+    assert.equal(evidenceSent.affect, undefined);
     assert.equal(
       evidenceSent.avoidRepeatingPhrases.includes('Still sorting through things over here.'),
       true,
@@ -1287,5 +1369,455 @@ test('4. General reflex speech cooldown, avoidRepeatingPhrases, and cancelled/en
     } finally {
       customStore.close();
     }
+  });
+});
+
+test('5. Situational social preconditions suppress ungrounded empty-room reflex speech acts without invoking LLM', async () => {
+  await withUserContext({ userId: createdUser.id, username, role: 'owner' }, async () => {
+    resetParallelReflexState();
+    const sessionId = 'robot-empty-room-precondition-session';
+    const llmBefore = llmCalls.filter(c => c.role === 'lightweight').length;
+    const emptyStateTokens = buildStateTokens({ sessionId });
+    const tEmpty = 1_760_000_500_000;
+
+    const emptyGreet = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      stateTokens: emptyStateTokens,
+      parallelReflex: {
+        faceExpression: 'maintain',
+        faceConfidence: 1,
+        fastSocialSpeech: 'greet_person',
+        speechConfidence: 0.9,
+        targetEntityIndex: null,
+        targetPersonName: null,
+        motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+      },
+      objectiveModulation: {
+        action: 'maintain',
+        confidence: 1,
+        targetTokenIndex: null,
+        targetObjectiveId: null,
+        targetExecutionId: null,
+        cueEntityIndex: null,
+        deltaSummary: null,
+      },
+      nowMs: tEmpty,
+    });
+    assert.equal(emptyGreet.speechQueued, false);
+    assert.equal(emptyGreet.speechSkippedReason, 'missing_social_target');
+
+    const emptyAck = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      stateTokens: emptyStateTokens,
+      parallelReflex: {
+        faceExpression: 'maintain',
+        faceConfidence: 1,
+        fastSocialSpeech: 'brief_acknowledge',
+        speechConfidence: 0.9,
+        targetEntityIndex: null,
+        targetPersonName: null,
+        motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+      },
+      objectiveModulation: {
+        action: 'maintain',
+        confidence: 1,
+        targetTokenIndex: null,
+        targetObjectiveId: null,
+        targetExecutionId: null,
+        cueEntityIndex: null,
+        deltaSummary: null,
+      },
+      nowMs: tEmpty + 1_000,
+    });
+    assert.equal(emptyAck.speechQueued, false);
+    assert.equal(emptyAck.speechSkippedReason, 'missing_social_target');
+
+    const asideWithoutListener = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      activeObjectiveText: 'Inspecting storage loft',
+      stateTokens: emptyStateTokens,
+      parallelReflex: {
+        faceExpression: 'maintain',
+        faceConfidence: 1,
+        fastSocialSpeech: 'status_aside_while_working',
+        speechConfidence: 0.9,
+        targetEntityIndex: null,
+        targetPersonName: null,
+        motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+      },
+      objectiveModulation: {
+        action: 'maintain',
+        confidence: 1,
+        targetTokenIndex: null,
+        targetObjectiveId: null,
+        targetExecutionId: null,
+        cueEntityIndex: null,
+        deltaSummary: null,
+      },
+      nowMs: tEmpty + 2_000,
+    });
+    assert.equal(asideWithoutListener.speechQueued, false);
+    assert.equal(asideWithoutListener.speechSkippedReason, 'missing_social_or_objective_context');
+
+    const asideWithoutObjective = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      stateTokens: emptyStateTokens,
+      parallelReflex: {
+        faceExpression: 'maintain',
+        faceConfidence: 1,
+        fastSocialSpeech: 'status_aside_while_working',
+        speechConfidence: 0.9,
+        targetEntityIndex: null,
+        targetPersonName: 'Greggles',
+        motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+      },
+      objectiveModulation: {
+        action: 'maintain',
+        confidence: 1,
+        targetTokenIndex: null,
+        targetObjectiveId: null,
+        targetExecutionId: null,
+        cueEntityIndex: null,
+        deltaSummary: null,
+      },
+      nowMs: tEmpty + 3_000,
+    });
+    assert.equal(asideWithoutObjective.speechQueued, false);
+    assert.equal(asideWithoutObjective.speechSkippedReason, 'missing_social_or_objective_context');
+
+    const overwhelmWithoutPressureOrListener = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      stateTokens: emptyStateTokens,
+      parallelReflex: {
+        faceExpression: 'maintain',
+        faceConfidence: 1,
+        fastSocialSpeech: 'overwhelm_hold_moment',
+        speechConfidence: 0.9,
+        targetEntityIndex: null,
+        targetPersonName: null,
+        motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+      },
+      objectiveModulation: {
+        action: 'maintain',
+        confidence: 1,
+        targetTokenIndex: null,
+        targetObjectiveId: null,
+        targetExecutionId: null,
+        cueEntityIndex: null,
+        deltaSummary: null,
+      },
+      nowMs: tEmpty + 4_000,
+    });
+    assert.equal(overwhelmWithoutPressureOrListener.speechQueued, false);
+    assert.equal(overwhelmWithoutPressureOrListener.speechSkippedReason, 'missing_overwhelm_or_social_context');
+
+    assert.equal(
+      llmCalls.filter(c => c.role === 'lightweight').length,
+      llmBefore,
+      'Suppressed empty-room reflex speech acts must invoke zero LLM calls',
+    );
+  });
+});
+
+test('6. Objective park requires a real preemption trigger and parked objectives stay scoped to (sessionId, robotId)', async () => {
+  const { assembleStateTokenSet } = await import('../subconscious-governor/token-bus.js');
+
+  await withUserContext({ userId: createdUser.id, username, role: 'owner' }, async () => {
+    resetParallelReflexState();
+    const sharedSessionId = 'ainekio-01';
+    setEnvironmentBridgeEnabled(true);
+
+    // 1. Seed a physical-robot execution (`robotId: 'ainekio-p4-e6ebe5'`) on `sessionId: 'ainekio-01'`
+    const physObs = buildFixtureObservation(sharedSessionId);
+    (physObs.state.body as any).robotId = 'ainekio-p4-e6ebe5';
+    recordEnvironmentObservation(physObs as any);
+
+    reasoningTurns = [
+      {
+        content: '',
+        thinking: 'Park physical attic inspection while owner steps out.',
+        toolCalls: [
+          {
+            id: 'call_phys_park',
+            type: 'function',
+            function: {
+              name: 'complete_or_park_objective',
+              arguments: JSON.stringify({
+                status: 'parked',
+                summary: 'Parked physical attic inspection.',
+                next_hint: 'Resume physical attic box check.',
+              }),
+            },
+          },
+        ],
+        finishReason: 'tool_calls',
+      },
+    ];
+    reasoningIndex = 0;
+
+    const physParkedRun = await runDurableGraphWithQueue({
+      graph: envGraph,
+      context: {
+        userId: createdUser.id,
+        username,
+        sessionId: sharedSessionId,
+        cognitiveMode: 'environment',
+        autonomy: true,
+        environmentObservation: physObs,
+        robotOperatorContext: {
+          sessionId: sharedSessionId,
+          resumedObjective: {
+            objectiveId: 'obj-physical-attic',
+            objective: 'Investigate Scattered Boxes in Attic',
+          },
+          plannerDecision: {
+            instruction: 'Investigate Scattered Boxes in Attic',
+            reason: 'Physical attic exploration',
+          },
+          robotObserver: {
+            cycleId: 'cycle-phys-attic',
+            step: 1,
+            triggerSource: 'autonomy',
+            graph: 'environment',
+            requestedBy: 'robot-autonomy-controller',
+          },
+        },
+      },
+    });
+    assert.equal(physParkedRun.status, 'completed');
+
+    // 2. Switch `sessionId: 'ainekio-01'` to V2 Simulator (`robotId: 'ainekio-v2-sim'`)
+    const simObs = buildFixtureObservation(sharedSessionId);
+    (simObs.state.body as any).robotId = 'ainekio-v2-sim';
+    recordEnvironmentObservation(simObs as any);
+
+    // Verify `assembleStateTokenSet` hides physical-robot parked goals when running V2 Simulator!
+    const simTokens = await assembleStateTokenSet({
+      username,
+      sessionId: sharedSessionId,
+      observation: simObs as any,
+      bodyConnected: true,
+      nowMs: 1_760_000_600_000,
+      triggerEmbeddingWarm: false,
+    });
+    assert.equal(
+      simTokens.goalsDesiresObjectives.some(
+        t => t.kind === 'parked_objective' && t.objectiveId === 'obj-physical-attic',
+      ),
+      false,
+      'Physical-robot parked objective must not leak into V2 Simulator GoalDesireObjectiveTokens',
+    );
+
+    // Verify `resume_parked_objective` refuses to resume physical-robot parked objective inside V2 Simulator!
+    const crossBodyResume = await executeParallelReflexAndModulation({
+      username,
+      sessionId: sharedSessionId,
+      parallelReflex: {
+        faceExpression: 'maintain',
+        faceConfidence: 1,
+        fastSocialSpeech: 'silent',
+        speechConfidence: 0,
+        targetEntityIndex: null,
+        targetPersonName: null,
+        motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+      },
+      objectiveModulation: {
+        action: 'resume_parked_objective',
+        confidence: 0.9,
+        targetTokenIndex: null,
+        targetObjectiveId: null,
+        targetExecutionId: null,
+        cueEntityIndex: null,
+        deltaSummary: 'Attempt unscoped resume',
+      },
+      nowMs: 1_760_000_601_000,
+    });
+    assert.equal(crossBodyResume.resumeIntention, null);
+    assert.equal(crossBodyResume.modulationApplied, 'maintain');
+    assert.equal(crossBodyResume.modulationSkippedReason, 'no_scoped_parked_objective');
+
+    // 3. Verify unprompted `park_objective` without any user request, voice VAD, disconnect, stall, or low battery is rejected!
+    reasoningTurns = [
+      {
+        content: '',
+        thinking: 'Start simulator room scan.',
+        toolCalls: [
+          {
+            id: 'call_sim_photo',
+            type: 'function',
+            function: {
+              name: 'sense_environment',
+              arguments: JSON.stringify({ capture_photo: true }),
+            },
+          },
+        ],
+        finishReason: 'tool_calls',
+      },
+    ];
+    reasoningIndex = 0;
+
+    const simActiveExec = await runDurableGraphWithQueue({
+      graph: envGraph,
+      context: {
+        userId: createdUser.id,
+        username,
+        sessionId: sharedSessionId,
+        cognitiveMode: 'environment',
+        autonomy: true,
+        environmentObservation: simObs,
+        robotOperatorContext: {
+          sessionId: sharedSessionId,
+          plannerDecision: {
+            instruction: 'Scan simulator room',
+            reason: 'Explore simulator sectors',
+          },
+          robotObserver: {
+            cycleId: 'cycle-sim-active',
+            step: 1,
+            triggerSource: 'autonomy',
+            graph: 'environment',
+            requestedBy: 'robot-autonomy-controller',
+          },
+        },
+      },
+    });
+    assert.equal(simActiveExec.status, 'waiting');
+
+    const unpromptedPark = await executeParallelReflexAndModulation({
+      username,
+      sessionId: sharedSessionId,
+      parallelReflex: {
+        faceExpression: 'maintain',
+        faceConfidence: 1,
+        fastSocialSpeech: 'silent',
+        speechConfidence: 0,
+        targetEntityIndex: null,
+        targetPersonName: null,
+        motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+      },
+      objectiveModulation: {
+        action: 'park_objective',
+        confidence: 0.9,
+        targetTokenIndex: 0,
+        targetObjectiveId: null,
+        targetExecutionId: simActiveExec.executionId!,
+        cueEntityIndex: null,
+        deltaSummary: 'Spurious unprompted park',
+      },
+      stateTokens: buildStateTokens({
+        sessionId: sharedSessionId,
+        moving: true,
+        openUserRequest: false,
+        activeObjective: {
+          executionId: simActiveExec.executionId!,
+          objectiveId: 'obj-sim-active',
+          title: 'Scan simulator room',
+        },
+      }),
+      nowMs: 1_760_000_602_000,
+    });
+    assert.equal(unpromptedPark.parkEventId, null);
+    assert.equal(unpromptedPark.stopWorkItemId, null);
+    assert.equal(unpromptedPark.modulationApplied, 'maintain');
+    assert.equal(unpromptedPark.modulationSkippedReason, 'missing_preemption_trigger');
+  });
+});
+
+test('7. Filters anomalous multi-paragraph or telemetry phrases from avoidRepeatingPhrases, omits raw radar floats, and ignores non-person cue entities as social targets', async () => {
+  await withUserContext({ userId: createdUser.id, username, role: 'owner' }, async () => {
+    resetParallelReflexState();
+    const { isCleanSpokenReflexPhrase } = await import('./parallel-reflex.js');
+    assert.equal(isCleanSpokenReflexPhrase('Still sorting through things over here.'), true);
+    assert.equal(
+      isCleanSpokenReflexPhrase('The attic air hangs heavy.\n\nMy fingers twitch with 92% match between cue and desire.'),
+      false,
+    );
+    assert.equal(
+      isCleanSpokenReflexPhrase('Understood! I am ready to proceed as Ainekio with the specified emotional parameters.'),
+      false,
+    );
+    assert.equal(
+      isCleanSpokenReflexPhrase('I shift my focus as I work within three meters at a bearing of negative seventeen point four degrees.'),
+      false,
+    );
+
+    const tokensWithNonPersonCue = buildStateTokens({
+      sessionId: 'ainekio-01',
+      moving: true,
+      openUserRequest: true,
+      activeObjective: {
+        executionId: 'exec-cue-clean',
+        objectiveId: 'obj-cue-clean',
+        title: 'Pursue cue-recalled desire "Check workbench" (id=desire-123, status=approved) triggered by Cue resonance (84%) via workbench.',
+      },
+    });
+    const nonPersonEntity: (typeof tokensWithNonPersonCue.sceneEntities)[number] = {
+      trackId: 'trk_train_1',
+      label: 'train',
+      personName: null,
+      relationship: null,
+      bearingDeg: -17.4,
+      rangeMeters: 3.01,
+      confidence: 0.67,
+      faceConfidence: 0,
+      justAppeared: false,
+      greetedRecently: false,
+      semanticText: 'train',
+      semanticEmbedding: new Float32Array(16),
+      scalars: new Float32Array(16),
+    };
+    tokensWithNonPersonCue.sceneEntities = [nonPersonEntity];
+
+    const priorCallCount = llmCalls.length;
+    const asideOut = await executeParallelReflexAndModulation({
+      username,
+      sessionId: 'ainekio-01',
+      parallelReflex: {
+        faceExpression: 'maintain',
+        faceConfidence: 0.5,
+        fastSocialSpeech: 'status_aside_while_working',
+        speechConfidence: 0.9,
+        targetEntityIndex: null,
+        targetPersonName: null,
+        motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+      },
+      objectiveModulation: {
+        action: 'maintain',
+        confidence: 0.9,
+        targetTokenIndex: null,
+        targetObjectiveId: null,
+        targetExecutionId: null,
+        cueEntityIndex: 0,
+        deltaSummary: null,
+      },
+      avoidRepeatingPhrases: [
+        'Just checking the workbench.',
+        'The attic air hangs heavy with old paper and dried lavender.\n\nA silver locket glints.',
+        'Understood! I am ready to proceed.',
+      ],
+      stateTokens: tokensWithNonPersonCue,
+      nowMs: 1_760_000_700_000,
+    });
+    assert.equal(asideOut.speechQueued, true);
+    await runQueuedExecutionResume(asideOut.speechExecutionId!);
+    assert.ok(llmCalls.length > priorCallCount);
+    const sentPayload = JSON.parse(String(llmCalls.at(-1)!.messages[1]!.content));
+    assert.equal(sentPayload.avoidRepeatingPhrases.includes('Just checking the workbench.'), true);
+    assert.equal(
+      sentPayload.avoidRepeatingPhrases.some((p: string) => /lavender|Understood/i.test(p)),
+      false,
+      'Multi-paragraph and meta-acknowledgement anomalies must be excluded from avoidRepeatingPhrases',
+    );
+    assert.equal(sentPayload.targetBearingDeg, undefined);
+    assert.equal(sentPayload.targetRangeMeters, undefined);
+    assert.equal(
+      sentPayload.activeObjective,
+      'Pursue cue-recalled desire "Check workbench" after noticing workbench.',
+    );
   });
 });

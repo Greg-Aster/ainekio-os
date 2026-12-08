@@ -340,6 +340,30 @@ export interface ForegroundSocialEncounter {
   lastGreetedAt?: string | null;
 }
 
+export interface ForegroundEnvironmentContext {
+  sessionId: string | null;
+  robotId: string | null;
+  environmentId: string | null;
+  isSimulated: boolean;
+  enteredAt: string;
+  lastObservedAt: string;
+  previousRobotId?: string | null;
+  previousEnvironmentId?: string | null;
+  transitionedAt?: string | null;
+  sceneSummary?: string;
+}
+
+export interface ForegroundShortTermGoalOutcome {
+  objectiveId: string;
+  executionId: string;
+  objective: string;
+  status: 'completed' | 'failed';
+  summary: string;
+  sessionId: string | null;
+  robotId: string | null;
+  completedAt: string;
+}
+
 /**
  * Shared continuous working-mind state persisted at `<profile>/state/foreground-mind.json`
  * so `SubconsciousCore`, `Environment Mode`, `Reflector`, `Train of Thought`, `Dreamer`,
@@ -371,7 +395,11 @@ export interface ForegroundMindState {
     objective: string;
     parkedAt: string;
     reason: string;
+    sessionId?: string | null;
+    robotId?: string | null;
   } | null;
+  environmentContext?: ForegroundEnvironmentContext | null;
+  recentShortTermOutcomes?: ForegroundShortTermGoalOutcome[];
   affect: HomeostaticAffectState;
   activeFacet: string;
 }
@@ -451,6 +479,7 @@ export interface SubconsciousSituationPacket {
   recentDreamSummary: string | null;
   recentDaydreamSummary: string | null;
   parkedObjective: ForegroundMindState['parkedObjectiveSummary'];
+  environmentContext?: ForegroundEnvironmentContext | null;
 }
 
 /**

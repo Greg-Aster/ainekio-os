@@ -1,5 +1,10 @@
 import { defineNode } from '../types.js'
 import {
+  isDesireStatus,
+  recommendedOperationForStatus,
+  type DesireRecommendedOperation,
+} from '../../agency/lifecycle-policy.js'
+import {
   selectActivatedOperations,
   type ActivationAssessment,
   type ActivationUpdate,
@@ -109,6 +114,18 @@ function resolveFreshDreamResidueSummary(
   return ''
 }
 
+function extractNaturalCueLabel(cueSource: unknown): string | null {
+  if (typeof cueSource !== 'string') return null
+  const trimmed = cueSource.trim()
+  if (!trimmed || trimmed.toLowerCase() === 'dormant') return null
+  const viaMatch = /\bvia\s+(.+)$/i.exec(trimmed)
+  const raw = viaMatch
+    ? viaMatch[1]!
+    : trimmed.replace(/^(?:scene|memory|dialogue|cue)\s*:\s*/i, '')
+  const cleaned = raw.replace(/\s*\([^)]*%\s*\)/g, '').replace(/[._]+/g, ' ').trim()
+  return cleaned || null
+}
+
 export function buildGroundedSalienceBrief(params: {
   operationId: string
   salienceReason: string
@@ -167,10 +184,13 @@ export function buildGroundedSalienceBrief(params: {
     if (overrideInstruction && overrideInstruction.trim()) {
       return { instruction: overrideInstruction.trim(), reason: salienceReason, target }
     }
-    if (topCueDesire && topCueDesire.desireId) {
+    if (topCueDesire && topCueDesire.desireId && topCueDesire.status === 'approved') {
+      const cueLabel = extractNaturalCueLabel(topCueDesire.cueSource)
       return {
-        instruction: `Pursue cue-recalled desire "${topCueDesire.title}" (id=${topCueDesire.desireId}, status=${topCueDesire.status}) triggered by ${topCueDesire.cueSource}.`,
-        reason: `${salienceReason} (cue-recalled desire: "${topCueDesire.title}", status=${topCueDesire.status})`,
+        instruction: cueLabel
+          ? `Pursue cue-recalled desire "${topCueDesire.title}" after noticing ${cueLabel}.`
+          : `Pursue cue-recalled desire "${topCueDesire.title}".`,
+        reason: `${salienceReason} (cue-recalled desire: "${topCueDesire.title}")`,
         target,
       }
     }
@@ -208,33 +228,40 @@ export function buildGroundedSalienceBrief(params: {
   }
 
   if (operationId === 'desire-agent') {
-    const matchedActiveCue = topCueDesire
-      ? activeDesires.find(d => typeof d?.id === 'string' && d.id.trim() === topCueDesire.desireId)
-      : undefined
-    const firstDesire = matchedActiveCue
-      ?? (topCueDesire
-        ? { id: topCueDesire.desireId, title: topCueDesire.title, status: topCueDesire.status }
-        : null)
-      ?? activeDesires.find(d => typeof d?.id === 'string' && d.id.trim().length > 0)
-      ?? evidence?.topDesire
-      ?? null
+    const resolveCandidateOp = (rawStatus: unknown): DesireRecommendedOperation => {
+      if (typeof rawStatus === 'string' && isDesireStatus(rawStatus)) {
+        return recommendedOperationForStatus(rawStatus)
+      }
+      return null
+    }
+
+    const candidates: Array<{ id?: unknown; title?: unknown; status?: unknown }> = []
+    if (topCueDesire) {
+      const matchedActiveCue = activeDesires.find(d => typeof d?.id === 'string' && d.id.trim() === topCueDesire.desireId)
+      if (matchedActiveCue) candidates.push(matchedActiveCue)
+      candidates.push({ id: topCueDesire.desireId, title: topCueDesire.title, status: topCueDesire.status })
+    }
+    for (const d of activeDesires) {
+      if (typeof d?.id === 'string' && d.id.trim().length > 0) candidates.push(d)
+    }
+    if (evidence?.topDesire) candidates.push(evidence.topDesire)
+
+    const firstDesire = candidates.find(d =>
+      typeof d?.id === 'string' && d.id.trim().length > 0 && resolveCandidateOp(d.status) !== null,
+    ) ?? null
 
     const desireId = typeof firstDesire?.id === 'string' ? firstDesire.id.trim() : ''
     const desireTitle = trimSnippet(firstDesire?.title, 100)
-    const desireStatus = typeof firstDesire?.status === 'string' ? firstDesire.status : 'active'
-    const desireOperation: 'plan' | 'execute' | 'review' = desireStatus === 'approved'
-      ? 'execute'
-      : (desireStatus === 'nascent' || desireStatus === 'pending')
-        ? 'plan'
-        : 'review'
+    const desireStatus = typeof firstDesire?.status === 'string' ? firstDesire.status : 'nascent'
+    const recommendedOp = firstDesire ? resolveCandidateOp(firstDesire.status) : null
 
     const target: AutonomyTarget | null = explicitTarget !== undefined
       ? explicitTarget
-      : (desireId
+      : (desireId && (recommendedOp === 'plan' || recommendedOp === 'execute' || recommendedOp === 'review')
           ? {
               kind: 'desire',
               desireId,
-              operation: desireOperation,
+              operation: recommendedOp,
             }
           : null)
 
@@ -253,17 +280,22 @@ export function buildGroundedSalienceBrief(params: {
     let reason = salienceReason
     if (overrideInstruction?.trim()) {
       instruction = overrideInstruction.trim()
-    } else if (desireTitle) {
-      instruction = desireOperation === 'execute'
-        ? `Execute approved desire "${desireTitle}" (${desireStatus}).`
-        : desireOperation === 'plan'
-          ? `Plan desire "${desireTitle}" (${desireStatus}).`
-          : `Review and advance desire "${desireTitle}" (${desireStatus}).`
+    } else if (desireTitle && recommendedOp) {
+      instruction = recommendedOp === 'execute'
+        ? `Execute approved desire "${desireTitle}".`
+        : recommendedOp === 'plan'
+          ? `Plan desire "${desireTitle}".`
+          : recommendedOp === 'review'
+            ? `Review outcome of desire "${desireTitle}".`
+            : `Nurture and evaluate desire "${desireTitle}" against current context.`
     } else if (daydreamSeed) {
       instruction = `Evaluate whether a companion desire should be formed from recent waking daydream wish seed: "${daydreamSeed}".`
       reason = `${salienceReason} (daydream seed: "${daydreamSeed}")`
     } else if (topCueDesire) {
-      instruction = `Evaluate perceptual desire cue "${topCueDesire.title}" (${topCueDesire.cueSource}).`
+      const cueLabel = extractNaturalCueLabel(topCueDesire.cueSource)
+      instruction = cueLabel
+        ? `Evaluate recalled desire "${topCueDesire.title}" after noticing ${cueLabel}.`
+        : `Evaluate recalled desire "${topCueDesire.title}".`
       reason = `${salienceReason} (cue: "${topCueDesire.title}")`
     } else if (recentUserSnippet) {
       instruction = `Evaluate whether a companion desire should be formed or reinforced from recent exchange: "${recentUserSnippet}".`
@@ -324,7 +356,9 @@ export function buildGroundedSalienceBrief(params: {
   }
 
   if (operationId === 'mood') {
-    const facetNote = evidence?.activeFacet ? ` (active facet: ${evidence.activeFacet})` : ''
+    const facetNote = evidence?.activeFacet && evidence.activeFacet !== 'default'
+      ? ` while in a ${evidence.activeFacet} mood`
+      : ''
     return {
       instruction: overrideInstruction?.trim()
         || `Assess current companion mood and persona facet${facetNote} in light of recent interaction tone and task outcomes.`,
@@ -407,10 +441,10 @@ export const salienceGovernorNode = defineNode({
       : null
 
     let salience: SalienceGovernorRecommendation | null = (
-      overrideObj && overrideObj.action
+      overrideObj && (overrideObj.action || overrideObj.semiDeltas || overrideObj.selectedOperationId !== undefined)
         ? {
             policyId: overrideObj.policyId ?? govFromState?.salience?.policyId ?? 'salience_override',
-            action: overrideObj.action,
+            action: overrideObj.action ?? (overrideObj.selectedOperationId ? 'propose_switch' : 'stay_available'),
             continueScore: overrideObj.continueScore ?? govFromState?.salience?.continueScore ?? 0,
             stayAvailableScore: overrideObj.stayAvailableScore ?? govFromState?.salience?.stayAvailableScore ?? 0,
             selectedOperationId: overrideObj.selectedOperationId ?? null,

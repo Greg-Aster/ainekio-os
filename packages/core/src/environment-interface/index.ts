@@ -8,4 +8,5 @@ export * from './visual-approach.js';
 export * from './perception.js';
 export * from './active-task.js';
 export * from './tool-loop.js';
+export * from './vlm-image.js';
 export * from './parallel-reflex.js';

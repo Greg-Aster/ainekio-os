@@ -12,6 +12,18 @@ assert.equal(
   'speech normalization must preserve paragraph boundaries for chunking',
 );
 
+assert.equal(
+  normalizeTextForSpeech('Inspect inspect_frame and target_point at 3.5m 😊🤖!'),
+  'Inspect inspect frame and target point at 3.5m!',
+  'speech normalization must strip emojis and separate snake_case tokens without collapsing underscores or removing digits',
+);
+
+assert.equal(
+  normalizeTextForSpeech('🤖 👍🏽 🇺🇸 1️⃣'),
+  '',
+  'emoji-only strings must normalize to empty so no synthesis request fires',
+);
+
 const blockedAudioContext = {
   state: 'suspended' as AudioContextState,
   resume: () => new Promise<void>(() => {}),

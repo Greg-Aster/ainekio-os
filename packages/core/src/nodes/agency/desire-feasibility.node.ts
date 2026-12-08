@@ -19,6 +19,22 @@ interface DesireFeasibilityDependencies {
 
 const DEFAULT_DEPENDENCIES: DesireFeasibilityDependencies = { callModel: callLLMText }
 
+const FEASIBILITY_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['feasible', 'confidence', 'reasoning'],
+  properties: {
+    feasible: { type: 'boolean' },
+    confidence: { type: 'number', minimum: 0, maximum: 1 },
+    reasoning: { type: 'string', minLength: 1 },
+    suggestedApproach: { type: 'string' },
+    blockers: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+  },
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
@@ -39,11 +55,18 @@ export function parseFeasibilityResponse(response: string): DesireFeasibilityRes
     || typeof parsed.reasoning !== 'string' || !parsed.reasoning.trim()) {
     throw new Error('Feasibility response is missing required typed fields')
   }
-  if (parsed.suggestedApproach !== undefined && typeof parsed.suggestedApproach !== 'string') {
+  if (
+    parsed.suggestedApproach !== undefined
+    && parsed.suggestedApproach !== null
+    && typeof parsed.suggestedApproach !== 'string'
+  ) {
     throw new Error('Feasibility response suggestedApproach must be a string')
   }
-  if (parsed.blockers !== undefined
-    && (!Array.isArray(parsed.blockers) || parsed.blockers.some(blocker => typeof blocker !== 'string'))) {
+  if (
+    parsed.blockers !== undefined
+    && parsed.blockers !== null
+    && (!Array.isArray(parsed.blockers) || parsed.blockers.some(blocker => typeof blocker !== 'string'))
+  ) {
     throw new Error('Feasibility response blockers must be an array of strings')
   }
   return {
@@ -111,7 +134,11 @@ Return JSON only:
     ? context.userId.trim()
     : (typeof context.username === 'string' && context.username.trim() ? context.username.trim() : undefined)
   const response = await dependencies.callModel({
-    options: { enableThinking: properties?.enableThinking === true },
+    options: {
+      enableThinking: properties?.enableThinking === true,
+      format: 'json',
+      jsonSchema: FEASIBILITY_JSON_SCHEMA,
+    },
     role: (properties?.role ?? 'psychotherapist') as ModelRole,
     messages: [{ role: 'user', content: prompt }],
     userId,

@@ -11,16 +11,16 @@
     "delegate_operator",
     "complete_or_park_objective"
   ],
-  "developmentCount": 1710,
-  "developmentAssistantTurns": 6017,
+  "developmentCount": 1750,
+  "developmentAssistantTurns": 6391,
   "developmentThinkingSplit": {
-    "thinkingEnabled": 1180,
+    "thinkingEnabled": 1220,
     "thinkingDisabled": 530
   },
-  "evaluationCount": 242,
-  "evaluationAssistantTurns": 814,
+  "evaluationCount": 250,
+  "evaluationAssistantTurns": 867,
   "evaluationThinkingSplit": {
-    "thinkingEnabled": 162,
+    "thinkingEnabled": 170,
     "thinkingDisabled": 80
   },
   "developmentByScenario": {
@@ -40,7 +40,8 @@
     "visual_scene_description_direct": 70,
     "subconscious_social_steering": 60,
     "cue_triggered_desire_pursuit": 60,
-    "dream_waking_continuity": 50
+    "dream_waking_continuity": 50,
+    "environment_transition_companion_checkin": 40
   },
   "evaluationByScenario": {
     "visual_search_multi_step": 40,
@@ -59,9 +60,10 @@
     "visual_scene_description_direct": 12,
     "subconscious_social_steering": 10,
     "cue_triggered_desire_pursuit": 10,
-    "dream_waking_continuity": 8
+    "dream_waking_continuity": 8,
+    "environment_transition_companion_checkin": 8
   },
-  "developmentDigest": "7e14ab5793d6a6a00ae065a52a910cf703230f312269200ebe9e8e0d50f903ef",
-  "evaluationDigest": "83a64b51cdda1b8be88e0a1c59c4cb0413ff10f851e94d09784454d900cc22a8",
+  "developmentDigest": "4b764340b8dc32f21eb0a3849624479d6906efcd54baddb551da0ac5b54cfad8",
+  "evaluationDigest": "f3621612fad653c3d9cca0859d88eefd00c7c5785dcf7212f13218d0213ac8b3",
   "profileDataUsed": false
 }

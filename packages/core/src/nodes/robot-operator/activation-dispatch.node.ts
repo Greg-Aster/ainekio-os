@@ -20,6 +20,35 @@ import type {
 } from '../../environment-interface/types.js'
 import { parseRobotObserverCycle, type RobotObserverCycleMetadata } from '../../robot-operator.js'
 
+const TELEMETRY_REASON_RE = /^(?:SubconsciousCore\b|Salience Governor\b|Cue-recalled desire\b)|(?:\bconf=\d|\bEVC=\d|\bdrive=[a-z_]+|\bid=desire-|\bstatus=[a-z_]+|\b\d+(?:\.\d+)?%\s*resonance\b)/i
+
+export function stripInlineAutonomyTelemetry(text: string): string {
+  return text
+    .replace(/\s*\((?:[^)]*\b(?:id|status|conf|EVC|drive)=[^)]*)\)/gi, '')
+    .replace(/\s+triggered by Cue resonance\s*\([^)]*\)\s*via\s+([^.;,]+)/gi, ' after noticing $1')
+    .replace(/\s+triggered by (?:scene|memory|dialogue|cue):([^\s.;,]+)/gi, ' after noticing $1')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([.,;!?])/g, '$1')
+    .trim()
+}
+
+export function formatAutonomyInnerDialogueContent(params: {
+  instruction: string
+  reason?: string | null
+}): string {
+  const cleanInstruction = stripInlineAutonomyTelemetry(params.instruction || '')
+  const rawReason = typeof params.reason === 'string' ? params.reason.trim() : ''
+  if (!rawReason || TELEMETRY_REASON_RE.test(rawReason)) {
+    return cleanInstruction
+  }
+  const cleanReason = stripInlineAutonomyTelemetry(rawReason)
+  if (!cleanReason || cleanInstruction.toLowerCase().includes(cleanReason.toLowerCase())) {
+    return cleanInstruction
+  }
+  const withPeriod = /[.!?]$/.test(cleanInstruction) ? cleanInstruction : `${cleanInstruction}.`
+  return `${withPeriod} ${cleanReason}`.trim()
+}
+
 export const activeOperatorDispatchNode = defineNode({
   id: 'active_operator_dispatch', name: 'Request Activated Operations', category: 'operator',
   inputs: [
@@ -151,7 +180,7 @@ export const activeOperatorDispatchNode = defineNode({
         }
         requests.push({ ...desireTask, executionScope: 'independent', cognitiveMode: 'environment' })
         innerEntries.push({ role: 'reflection', timestamp: assessment.assessedAt,
-          content: `Intention: ${update.instruction}\n\nReason: ${update.reason}`,
+          content: formatAutonomyInnerDialogueContent({ instruction: update.instruction, reason: update.reason }),
           meta: { source: 'autonomy', dialogueSource: 'robot-autonomy-controller', executionId: assessment.executionId,
             cycleId, operationId: task.id, target: update.target, plannerDecision } })
         continue
@@ -216,7 +245,7 @@ export const activeOperatorDispatchNode = defineNode({
         }
         innerEntry = {
           role: 'reflection',
-          content: `Intention: ${update.instruction}\n\nReason: ${update.reason}`,
+          content: formatAutonomyInnerDialogueContent({ instruction: update.instruction, reason: update.reason }),
           timestamp: assessment.assessedAt,
           meta: {
             source: 'autonomy',
@@ -237,7 +266,7 @@ export const activeOperatorDispatchNode = defineNode({
         }
       } else {
         innerEntry = { role: 'reflection', timestamp: assessment.assessedAt,
-          content: `Operation: ${task.name}\n\nIntention: ${update.instruction}\n\nReason: ${update.reason}`,
+          content: formatAutonomyInnerDialogueContent({ instruction: update.instruction, reason: update.reason }),
           meta: { source: 'autonomy', dialogueSource: 'robot-autonomy-controller', agentId: 'robot-autonomy-controller',
             executionId: assessment.executionId, cycleId, operationId: task.id, activation: update.activation,
             tags: ['autonomy', 'autonomy-intention', 'inner'], plannerDecision } }

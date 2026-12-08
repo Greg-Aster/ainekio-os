@@ -423,10 +423,6 @@ export {
   loadSessionTimelineFromProfile,
   runSalienceReplay,
   defaultSaliencePolicyEvaluator,
-  SalienceGruModel,
-  loadSalienceGruModelFromDir,
-  getDefaultSalienceGruModel,
-  createSalienceGruPolicyEvaluator,
   evaluateLiveSalienceGovernor,
   resetLiveSalienceGovernorState,
   type AutonomyGovernorEvaluation,
@@ -438,7 +434,6 @@ export {
   type SalienceReplayReport,
   type SalienceReplayOpportunity,
   type SalienceOpportunitySummary,
-  type SalienceGruManifest,
 } from './active-operator/index.js';
 
 // Generation 5 Continuous Subconscious Neural Governor (`SubconsciousCore`)

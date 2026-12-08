@@ -54,9 +54,12 @@ import { getQueueManager } from '../queue/unified-queue-manager.js';
 import { readRobotOperatorBodyConnection } from '../robot-operator.js';
 import { resolvePath } from '../storage-client.js';
 import {
+  clearForegroundEnvironmentContext,
   evolveHomeostaticAffect,
+  observeEnvironmentInForegroundMind,
   readForegroundMindState,
   recordCueRecalledDesires,
+  recordParkedObjectiveInForegroundMind,
 } from './foreground-mind.js';
 import {
   getDefaultSubconsciousCoreModel,
@@ -233,11 +236,13 @@ export function resetLiveSubconsciousGovernorState(username?: string): void {
     liveSubconsciousStates.delete(trimmed);
     resetTokenBusSessionState(trimmed);
     resetParallelReflexState(trimmed);
+    clearForegroundEnvironmentContext(trimmed);
     return;
   }
   liveSubconsciousStates.clear();
   resetTokenBusSessionState();
   resetParallelReflexState();
+  clearForegroundEnvironmentContext();
 }
 
 function computeQueueSignature(queueItems: QueuedTask[], username: string): string {
@@ -584,6 +589,14 @@ export async function evaluateLiveSubconsciousGovernor(
     nowMs,
   });
 
+  if (!params.dryRun && username !== 'anonymous' && observation) {
+    observeEnvironmentInForegroundMind(username, observation, {
+      sessionId: bodyConn.sessionId ?? null,
+      nowMs,
+      persistToDisk: false,
+    });
+  }
+
   // 1. Assemble multimodal StateTokenSet
   const tokens = await assembleStateTokenSet({
     username,
@@ -640,28 +653,60 @@ export async function evaluateLiveSubconsciousGovernor(
     userState.lastPersistedFacet = tokens.personaAffect.activeFacet;
   }
 
+  const existingCueById = new Map<string, CueRecalledDesire>();
+  for (const existing of foregroundMind.cueRecalledDesires) {
+    const recalledMs = parseIsoMs(existing.recalledAt);
+    if (recalledMs !== null && Math.abs(nowMs - recalledMs) <= CUE_RECALL_RETENTION_MS) {
+      existingCueById.set(existing.desireId, existing);
+    }
+  }
+
   const newlyRecalled: CueRecalledDesire[] = [];
+  let cueRecallChanged = false;
   for (const res of heads.memoryResonance.desireResonanceScores) {
     if (res.score < CUE_DESIRE_RECALL_THRESHOLD) continue;
     const matchedGoalTok = tokens.goalsDesiresObjectives[res.tokenIndex]
       ?? tokens.goalsDesiresObjectives.find(g => g.desireId === res.desireId || g.id === res.desireId);
+    const nextStatus = matchedGoalTok?.status || 'pending';
+    const prior = existingCueById.get(res.desireId);
+    if (
+      !prior
+      || prior.status !== nextStatus
+      || Math.abs(prior.resonanceScore - res.score) >= 0.05
+    ) {
+      cueRecallChanged = true;
+    }
     newlyRecalled.push({
       desireId: res.desireId,
       title: res.title,
-      status: matchedGoalTok?.status || 'pending',
+      status: nextStatus,
       resonanceScore: res.score,
       cueSource: res.cueReason,
-      recalledAt: new Date(nowMs).toISOString(),
+      recalledAt: prior ? prior.recalledAt : new Date(nowMs).toISOString(),
     });
   }
 
-  if (newlyRecalled.length > 0 && !params.dryRun && username !== 'anonymous') {
-    const retainedExisting = foregroundMind.cueRecalledDesires.filter(existing => {
-      if (newlyRecalled.some(n => n.desireId === existing.desireId)) return false;
-      const recalledMs = parseIsoMs(existing.recalledAt);
-      return recalledMs !== null && Math.abs(nowMs - recalledMs) <= CUE_RECALL_RETENTION_MS;
-    });
-    foregroundMind = recordCueRecalledDesires(username, [...newlyRecalled, ...retainedExisting]);
+  if (!params.dryRun && username !== 'anonymous') {
+    if (
+      foregroundMind.parkedObjectiveSummary !== null
+      && tokens.goalsDesiresObjectives.every(g => g.kind !== 'parked_objective')
+    ) {
+      foregroundMind = recordParkedObjectiveInForegroundMind(username, null);
+    }
+    if (newlyRecalled.length > 0 && cueRecallChanged) {
+      const retainedExisting = foregroundMind.cueRecalledDesires.filter(existing => {
+        if (newlyRecalled.some(n => n.desireId === existing.desireId)) return false;
+        const recalledMs = parseIsoMs(existing.recalledAt);
+        return recalledMs !== null && Math.abs(nowMs - recalledMs) <= CUE_RECALL_RETENTION_MS;
+      });
+      foregroundMind = recordCueRecalledDesires(username, [...newlyRecalled, ...retainedExisting]);
+    } else if (
+      newlyRecalled.length === 0
+      && foregroundMind.cueRecalledDesires.length > 0
+      && heads.memoryResonance.desireResonanceScores.every(res => res.score < 0.25)
+    ) {
+      foregroundMind = recordCueRecalledDesires(username, []);
+    }
   }
 
   const activeCueRecalledDesires: CueRecalledDesire[] = newlyRecalled.length > 0
@@ -712,7 +757,8 @@ export async function evaluateLiveSubconsciousGovernor(
       });
 
       if (
-        reflexResult.speechDelivered
+        reflexResult.speechQueued
+        || reflexResult.speechDelivered
         || reflexResult.parkEventId !== null
         || reflexResult.resumeIntention !== null
       ) {
@@ -795,10 +841,17 @@ export async function evaluateLiveSubconsciousGovernor(
     freshOvernightDream
     && (reflectionMs === null || (dreamMs !== null && dreamMs > reflectionMs)),
   );
-  const hasFreshDesireCatalyst = Boolean(
-    newlyRecalled.length > 0
-    || (freshDaydream && (Boolean(freshDaydream.desireSeed) || (tokens.streamMemories.some(m => m.sourceKind === 'daydream' && (m.scalars[11] ?? 0) >= 0.5)))),
+  const latestDesireAttemptMs = parseIsoMs(gate.latestDesireAttemptAt);
+  const hasUnprocessedCueCatalyst = newlyRecalled.some(recalled => {
+    const recalledMs = parseIsoMs(recalled.recalledAt);
+    return recalledMs !== null && (latestDesireAttemptMs === null || recalledMs > latestDesireAttemptMs);
+  });
+  const hasUnprocessedDaydreamCatalyst = Boolean(
+    freshDaydream
+    && (Boolean(freshDaydream.desireSeed) || tokens.streamMemories.some(m => m.sourceKind === 'daydream' && (m.scalars[11] ?? 0) >= 0.5))
+    && (latestDesireAttemptMs === null || (daydreamMs !== null && daydreamMs > latestDesireAttemptMs)),
   );
+  const hasFreshDesireCatalyst = hasUnprocessedCueCatalyst || hasUnprocessedDaydreamCatalyst;
 
   // Release saturated gate if fresh subconscious dream/daydream/cue catalyst arrived
   const effectiveGatedOperations = { ...gate.gatedOperations };
@@ -963,27 +1016,6 @@ export async function evaluateLiveSubconsciousGovernor(
       ? heads.cortexEscalation.reason
       : `SubconsciousCore ${effectiveEscalationAction} (conf=${(effectiveEscalationConfidence * 100).toFixed(1)}%, EVC=${heads.cortexEscalation.expectedValueOfControl.toFixed(2)}, drive=${heads.driveSalience.dominantDrive})`;
     userState.lastEscalationAtMs = nowMs;
-  } else if (
-    newlyRecalled.length > 0
-    && (newlyRecalled[0]!.resonanceScore >= 0.65)
-    && !hasActiveWork
-    && !blockedByHumanOrLlm
-  ) {
-    const fallbackOp = bodyConn.connected && candidateSet.has('robot-autonomy-executor') && !('robot-autonomy-executor' in effectiveGatedOperations)
-      ? 'robot-autonomy-executor'
-      : candidateSet.has('desire-agent') && !('desire-agent' in effectiveGatedOperations)
-        ? 'desire-agent'
-        : null;
-    if (fallbackOp) {
-      action = 'propose_switch';
-      selectedOperationId = fallbackOp;
-      operationScores[fallbackOp] = Math.max(
-        operationScores[fallbackOp] ?? 0,
-        Math.round(newlyRecalled[0]!.resonanceScore * 1000) / 10,
-      );
-      recommendationReason = `Cue-recalled desire "${newlyRecalled[0]!.title}" (${Math.round(newlyRecalled[0]!.resonanceScore * 100)}% resonance)`;
-      userState.lastEscalationAtMs = nowMs;
-    }
   }
 
   const holdConfidencePct = Math.round(
@@ -1013,6 +1045,7 @@ export async function evaluateLiveSubconsciousGovernor(
     recentDreamSummary,
     recentDaydreamSummary,
     parkedObjective: foregroundMind.parkedObjectiveSummary ? { ...foregroundMind.parkedObjectiveSummary } : null,
+    ...(foregroundMind.environmentContext ? { environmentContext: { ...foregroundMind.environmentContext } } : {}),
   };
 
   const salience: SalienceGovernorRecommendation = {
@@ -1080,11 +1113,61 @@ export async function evaluateLiveSubconsciousGovernor(
     recentFailureCount: Math.round((tokens.bodyAndCompute.scalars[28] ?? 0) * 3),
   };
 
+  const innerStreamToks = tokens.streamMemories.filter(
+    m => m.sourceKind === 'reflection' || m.sourceKind === 'thought' || m.sourceKind === 'daydream' || m.sourceKind === 'overnight_dream',
+  );
+  let computedInnerRumination: number | null = null;
+  if (innerStreamToks.length >= 1) {
+    if (innerStreamToks.length === 1) {
+      computedInnerRumination = 0.05;
+    } else {
+      const latestEmb = innerStreamToks[innerStreamToks.length - 1]!.semanticEmbedding;
+      let maxSim = 0;
+      for (let i = 0; i < innerStreamToks.length - 1; i += 1) {
+        const prevEmb = innerStreamToks[i]!.semanticEmbedding;
+        let dot = 0;
+        for (let d = 0; d < latestEmb.length; d += 1) dot += (latestEmb[d] ?? 0) * (prevEmb[d] ?? 0);
+        if (dot > maxSim) maxSim = dot;
+      }
+      computedInnerRumination = Math.max(0, Math.min(1, maxSim));
+    }
+  }
+
+  const latestHumanAbsMs = secSinceHuman !== null ? nowMs - secSinceHuman * 1000 : 0;
+  const recentNonCancelledActivity = activity.filter(rec => {
+    if (rec.state === 'cancelled') return false;
+    const ts = parseIsoMs(rec.result?.updatedAt ?? rec.completedAt ?? rec.createdAt);
+    if (ts === null || nowMs - ts > 15 * 60_000) return false;
+    if (latestHumanAbsMs > 0 && ts < latestHumanAbsMs) return false;
+    return true;
+  });
+  let consecutiveSameOp = 0;
+  if (recentNonCancelledActivity.length > 0) {
+    const headOp = recentNonCancelledActivity[0]!.capabilityId;
+    for (const rec of recentNonCancelledActivity) {
+      if (rec.capabilityId === headOp) consecutiveSameOp += 1;
+      else break;
+    }
+  }
+  const latestExecRec = activity.find(
+    rec => rec.capabilityId === 'robot-autonomy-executor' && rec.state !== 'cancelled',
+  );
+  const latestExecMs = latestExecRec
+    ? parseIsoMs(latestExecRec.result?.updatedAt ?? latestExecRec.completedAt ?? latestExecRec.createdAt)
+    : null;
+  const secSinceExecRun = latestExecMs !== null && nowMs >= latestExecMs
+    ? (nowMs - latestExecMs) / 1000
+    : null;
+
   const tickInput: SalienceTickInput = {
     timestampMs: nowMs,
     timeZone,
     secondsSinceHumanTurn: secSinceHuman,
     ...obsEvidence.bodyFields,
+    ...(computedInnerRumination !== null ? { innerRuminationScore: computedInnerRumination } : {}),
+    consecutiveSameOperation: consecutiveSameOp,
+    lastModelLatencySec: Number(((tokens.bodyAndCompute.scalars[27] ?? 0) * 30).toFixed(3)),
+    ...(secSinceExecRun !== null ? { secondsSinceExecutorRun: secSinceExecRun } : {}),
     openUserRequest: tokens.bodyAndCompute.openUserRequest,
     activeEmbodiedExecution: embodiedAlreadyRunning,
     activeExecutionSteerable: gate.steerableExecutionIds.length > 0,
