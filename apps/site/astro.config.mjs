@@ -1,5 +1,4 @@
 import { defineConfig } from 'astro/config';
-import tailwind from '@astrojs/tailwind';
 import svelte from '@astrojs/svelte';
 import node from '@astrojs/node';
 import path from 'node:path';
@@ -84,9 +83,13 @@ function compiledRuntimeCheck() {
     generateBundle(_options, bundle) {
       const originalEntry = bundle['entry.mjs'];
       if (!serverBuild || !originalEntry || originalEntry.type !== 'chunk') return;
+      const originalCode = originalEntry.code;
       delete bundle['entry.mjs'];
-      originalEntry.fileName = 'astro-entry.mjs';
-      bundle['astro-entry.mjs'] = originalEntry;
+      this.emitFile({
+        type: 'asset',
+        fileName: 'astro-entry.mjs',
+        source: originalCode,
+      });
       this.emitFile({
         type: 'asset',
         fileName: 'entry.mjs',
@@ -119,7 +122,6 @@ export default defineConfig({
   },
   integrations: [
     ...(staticUi ? [staticUiRoutes()] : []),
-    tailwind({ applyBaseStyles: true }),
     svelte()
   ],
   adapter: staticUi ? undefined : node({
@@ -160,7 +162,6 @@ export default defineConfig({
       // Node.js built-ins and CommonJS packages should be external in SSR builds
       // ws is CommonJS and must be external to preserve correct import semantics
       external: [
-        /^node:/,
         'async_hooks',
         'ws',
       ],

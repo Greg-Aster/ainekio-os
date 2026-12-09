@@ -43,7 +43,9 @@
     "./cloudflare-tunnel": "./src/cloudflare-tunnel.ts",
     "./vector-index": "./src/vector-index.ts",
     "./onboarding": "./src/onboarding.ts",
-    "./onboarding/types": { "types": "./src/types/onboarding.ts" },
+    "./onboarding/types": {
+      "types": "./src/types/onboarding.ts"
+    },
     "./runtime-mode": "./src/runtime-mode.ts",
     "./sleep-config": "./src/sleep-config.ts",
     "./mobile-handlers": "./src/mobile-handlers/index.ts",
@@ -86,11 +88,13 @@
     "./terminal/service": "./src/terminal/service.ts",
     "./terminal": "./src/terminal/client.ts",
     "./terminal/types": "./src/terminal/types.ts",
-    "./agency/types": { "types": "./src/agency/types.ts" }
+    "./agency/types": {
+      "types": "./src/agency/types.ts"
+    }
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.939.0",
-    "@aws-sdk/lib-storage": "^3.939.0",
+    "@aws-sdk/client-s3": "^3.1188.0",
+    "@aws-sdk/lib-storage": "^3.1188.0",
     "@langchain/langgraph": "1.4.14",
     "@langchain/langgraph-checkpoint": "1.1.5",
     "@langchain/langgraph-checkpoint-sqlite": "1.0.4",
@@ -98,21 +102,21 @@
     "@xterm/headless": "^6.0.0",
     "bcryptjs": "^3.0.3",
     "better-sqlite3": "12.11.1",
-    "diff": "^8.0.2",
+    "diff": "^8.0.3",
     "exif-reader": "^2.0.3",
     "fs-extra": "^11.4.0",
     "mammoth": "^1.11.0",
     "node-ical": "^0.22.1",
     "pdf-parse": "^2.4.5",
     "tsx": "^4.23.13",
-    "ws": "^8.21.3"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/better-sqlite3": "7.6.13",
     "@types/fs-extra": "^11.0.4",
     "@types/ws": "^8.18.1",
-    "typescript": "^5.5.0",
-    "node-pty": "^1.1.0"
+    "node-pty": "^1.1.0",
+    "typescript": "^5.5.0"
   },
   "packageManager": "pnpm@10.15.1+sha512.34e538c329b5553014ca8e8f4535997f96180a1d0f614339357449935350d924e22f8614682191264ec33d1462ac21561aff97f6bb18065351c162c7e8f6de67"
 }

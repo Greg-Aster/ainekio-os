@@ -12,21 +12,20 @@
     "preview": "../../bin/run-site astro preview"
   },
   "dependencies": {
-    "@astrojs/svelte": "^7.2.4",
-    "@astrojs/tailwind": "^6.0.2",
+    "@astrojs/svelte": "9.1.6",
     "@metahuman/core": "workspace:*",
     "@xyflow/svelte": "^1.5.0",
-    "astro": "^5.16.6",
+    "astro": "7.4.14",
     "autoprefixer": "^10.5.4",
     "idb": "^8.0.3",
-    "postcss": "^8.4.47",
+    "postcss": "^8.5.23",
     "tailwindcss": "^3.4.14",
-    "ws": "^8.21.3"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
-    "@astrojs/check": "^0.9.10",
-    "@astrojs/node": "^9.5.1",
-    "svelte": "^5.46.0",
+    "@astrojs/check": "^0.9.12",
+    "@astrojs/node": "11.1.15",
+    "svelte": "5.60.2",
     "svelte-check": "^4.3.4",
     "typescript": "^5.5.0"
   },

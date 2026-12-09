@@ -21,7 +21,7 @@ const embodiedToolDispatchNode = getNode('embodied_tool_dispatch')!;
 const embodiedToolWaitNode = getNode('embodied_tool_wait')!;
 
 const require = createRequire(import.meta.url);
-const sharp = require('sharp') as typeof import('sharp');
+const sharp = require('sharp') as typeof import('sharp')['default'];
 
 async function makeSolidPatternJpegDataUrl(
   width: number,
