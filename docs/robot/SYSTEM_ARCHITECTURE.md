@@ -193,7 +193,7 @@ flowchart LR
   UTILITY["Profile and body-event jobs<br/>Synchronize data or analyze an event"]:::software
   RESULT["Saved result or error"]:::data
   OP["Active Operator<br/>Continuous neural salience governor"]:::service
-  WORKFLOWS["Robot workflows<br/>Environment Mode (17-node tool loop),<br/>Autonomy Controller (11-node Salience Governor), Wake-Up &amp; Fast Body Event"]:::software
+  WORKFLOWS["Robot workflows<br/>Environment Mode (17-node tool loop) &amp;<br/>Autonomy Controller (11-node Salience Governor)"]:::software
   JOB --> MEM & TRAIN & THOUGHT & CURIOSITY & PERSONA & DESIRE & UTILITY
   MEM & TRAIN & THOUGHT & CURIOSITY & PERSONA & DESIRE & UTILITY --> RESULT
   OP <-->|"Continuous salience governance &amp; status"| WORKFLOWS
@@ -289,7 +289,7 @@ flowchart LR
   ROUTER["Ainekio OS model routing"]:::software
   MOTION["Freestyle generator"]:::software
   LLAMA["llama.cpp HTTP API<br/>8080 · native model workers"]:::service
-  Q9["Qwen3.5 9B (256K dynamic ctx)<br/>Text, vision, tool loop &amp; dynamic Persona LoRA"]:::service
+  Q9["Qwen3.5 9B (256K dynamic ctx)<br/>Text, vision &amp; co-loaded Persona + tool-loop LoRAs"]:::service
   ENV08["Environment 0.8B Q8_0 (811.8 MB)<br/>Shared base + Triage, Task, Freestyle &amp; Tool-Loop LoRAs"]:::service
   EQ["Qwen3 Embedding 0.6B<br/>CPU · 1024 dimensions"]:::service
   EN["Nomic Embed Text v1.5<br/>CPU · 768 dimensions"]:::service
@@ -437,14 +437,29 @@ arguments. Native demand loading and idle sleep own weight residency. Inventory
 and health reads do not load weights; model-qualified property or adapter reads
 can load the selected worker. The service runs with `--models-max 0` so router
 mode does not impose an artificial model-count eviction cap alongside actual
-hardware memory limits. The desktop `:8080` preset pairs `qwen3.5:9b` (`ctx-size = 32768`,
-`cache-type-k = q8_0`, `cache-type-v = q4_0`, `mmproj-on-demand = true`, with
-`:0`-initialized request-local Persona GGUF LoRAs via `lora-scaled` mapped to
-`persona` and `autonomy` roles in profile `etc/models.json`,
-`includePersonaSummary: false`) with `environment-0.8b-base`
-(`base.Q8_0.gguf`, `811.8 MB`) and four `:0`-initialized request-local LoRAs
-(`triage-distilled-v36`, `task-distilled-v35b`, `freestyle`, and
-`tool-loop-distilled-0.8b-v1`).
+hardware memory limits. The desktop `:8080` preset centers all GPU LLM roles on one resident `qwen4-35b-a3b` MoE worker across `CUDA0,CUDA1` (`ctx-size = 32768`, `cache-type-k = q8_0`, `cache-type-v = q4_0`, `mmproj`, with `:0`-initialized request-local GGUF LoRAs via `lora-scaled` for `tool-loop-distilled-35b`, the graduated `35B` Persona LoRA, and `coding-agent-35b`), keeping `0 MiB` of `0.8B` weights on GPU while isolating Body Control's Freestyle motion generator onto a CPU-only offline-merged `Q4_K_M` `Qwen3.5-0.8B` preset (`device = none`, `gpu-layers = 0`, `threads = 7` — see [Models and learning](MODELS_AND_LEARNING.md#intended-model-specialization-and-learned-persona)).
+
+**Multi-LoRA co-loading on `[qwen4-35b-a3b]` and staged persona handoff:**
+The `Qwen4-35B-A3B` Persona LoRA (`adapter.gguf` — identity, voice, values, and
+decision tendencies, trained via 4-bit QLoRA in [`train_unsloth.py`](../../docker/runpod-trainer/train_unsloth.py)
+and exported to `F16` GGUF) and the `tool-loop` specialist LoRA (native 6-tool
+embodied syntax) are orthogonal adapters co-loaded in `[qwen4-35b-a3b]`
+`lora-scaled` (`:0`-initialized in `models.ini`). Before the first Persona LoRA
+graduates (`Stage 1: bootstrap_prompt` and `Stage 2: accumulating_experience`),
+`globalSettings.includePersonaSummary` is `true` so `PersonaFormatterNode` and
+`Loop Context Init` (`messages[1].persona_prompt`) inject the bootstrap
+`persona/core.json` (starting from the manually authored seed in
+`profiles/Ainekio/persona/core.json`) into both conversational replies and
+embodied action decisions. Upon Stage 3 Persona LoRA graduation (`lora_graduated`)
+and activation on the `persona` role, `globalSettings.includePersonaSummary`
+automatically flips to `false` (suppressing `persona_prompt`, `activePersona`,
+and `PersonaLoaderNode` formatted text) and [`model-router.ts`](../../packages/core/src/model-router.ts)
+applies request-local scales without mutating global adapter state:
+`[{ path: personaAdapter, scale: 1 }, { path: toolLoopAdapter, scale: 1 }]` on
+native tool-calling turns and
+`[{ path: personaAdapter, scale: 1 }, { path: toolLoopAdapter, scale: 0 }]` on
+non-tool turns (`Dual Mode`, structured assessments). See
+[Staged Persona LoRA and Sleep evolution](MODELS_AND_LEARNING.md#staged-persona-lora-and-sleep-evolution).
 
 Native router mode spawns inference worker processes per loaded model. The
 adaptive-KV, proxy-cancellation, and number-sign schema patches live in
@@ -495,36 +510,69 @@ changes.
    [`robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
    (`origin: "autonomy"`, `usesLLM: false`, integrating `[0, 100]` salience to `100%` in `Semi` and
    coordinating parallel System-1 reflexes/modulations + `continue` / `stay_available` / `propose_switch`
-   escalations in `Full`) all enter the unified 17-node
+   escalations in `Full`) all enter the unified 14-node
    [`environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)
    at `Turn Input` (`environment_event_request`).
-2. Human turns pass through 0.8B `Fast Triage` (`orchestrator_llm` with
-   `outputContract: "slim_triage"`, routed to `triage-distilled-v36`), which classifies
-   into `simple_chat`, `one_shot_action`, or `multi_step_loop` plus `needsMemory`.
-   `Conversation History` loads bounded recent turns with `includeInnerDialogue: true`
-   for continuity of thought. `Loop Context Init` selects `modelRole` (`persona` for
-   human turns, `autonomy` for autonomous turns) so `Embodied Reasoning Loop`
-   dynamically applies the `Qwen3.5-9B` Persona LoRA per request. One-shot physical
-   requests execute directly via `task-distilled-v35b` without waking the 9B model;
-   conversational, multi-step, body-event, and autonomous turns enter the KV-cached
+2. `Conversation History` loads bounded recent turns with `includeInnerDialogue: true`
+   for continuity of thought, and `Loop Context Init` enters directly without a
+   `0.8B` pre-triage or separate `0.8B` 1-shot LLM call (`enableThinking: false`
+   on interactive human iteration 1 for low-latency response; `enableThinking: true`
+   on `body_event` and `autonomy` turns). `Loop Context Init` selects `modelRole`
+   (`persona` for human and body-event turns, `autonomy` for autonomous turns) and injects bootstrap
+   `messages[1].persona_prompt` when `includePersonaSummary: true` (Stages 1–2,
+   suppressed once Stage 3 activates the Persona LoRA and sets
+   `includePersonaSummary: false`), while `Embodied Reasoning Loop` co-loads
+   `personaAdapter` (`scale: 1`) alongside `toolLoopAdapter` (`scale: 1` on
+   tool-calling turns, `scale: 0` on non-tool turns) per request on `Qwen4-35B-A3B`.
+   All conversational, silent one-shot physical, multi-step, body-event, and autonomous turns share the KV-cached
    native tool loop (`model_router` → `embodied_tool_dispatch` → `embodied_tool_wait`
    back-edge) exposing 6 compact tools (`sense_environment`, `move_body`,
    `control_posture_or_expression`, `speak_aloud`, `delegate_operator`,
    `complete_or_park_objective`). `embodied_tool_dispatch` routes outward speech
    (`speechText`) to `Conversation TTS Output` (`tts-out`, `defaultMode: "conversation"`)
    and internal reasoning (`thinking`) to `Inner Dialogue Buffer` (persisted to
-   long-term Persona Memory via `Inner Dialogue Memory Saver` and wired during
-   development to `Speak Thoughts Aloud (Dev) TTS Output`, `tts-thinking-out`,
-   `defaultMode: "inner"`).
-3. For exploratory or goal-directed locomotion (`move_body` modes `walk` and
-   `relative_turn` using IMU + `MoGe-2` depth clearance, and `approach` requiring
-   a currently visible `RT-DETRv2 + OWLv2` detection and returning `target_not_visible`
-   otherwise; `move_body` also owns direct `stop` with optional `release_servos: true`)
-   and ongoing visual behaviors,
-   `embodied_tool_dispatch` admits [`robot-active-task-mode.json`](../../etc/cognitive-graphs/robot-active-task-mode.json)
+   long-term Persona Memory via `Inner Dialogue Memory Saver` and wired to
+   `Speak Thoughts Aloud (Dev) TTS Output`, `tts-thinking-out`,
+   `defaultMode: "inner"`, `muted: true` by default via
+   [`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts)
+   so its passthrough edge stays intact while spoken inner thoughts stay off by
+   default on open microphones and toggle non-destructively in the Flow Editor).
+3. While ordinary conversation and standalone one-shot photos/inspections keep
+   `MoGe-2` unloaded, spatial room search and multi-step exploration
+   (`sense_environment` with `curiosity_sectors: true`, `depth: true`, `points`,
+   or post-motion `inspect_frame: true`, as well as measured `walk`, `visual`,
+   and metric `approach`/`follow` goals) warm on-demand `MoGe-2` (`depthDemand`)
+   for the active execution so `depth_clearance_m` and 8-sector `SpatialCuriosity`
+   (`blocked`, `open`, `freeFloorMeters`) reflect real obstacle clearance before
+   turning or walking. For exploratory or goal-directed locomotion (`move_body`
+   modes `walk` and `relative_turn` using IMU + `MoGe-2` spatial-grid clearance,
+   and `approach` accepting a VLM-grounded 2D ground-contact `target_point: [x, y]`
+   (`[0..1000]`) from an inspected or captured camera frame via `vlm-image.ts`
+   `buildPointTargetGeometry`—or a currently visible tracked person/object
+   `target_label_or_id`—anchored to `MoGe-2` `groundRange` depth + optical
+   correspondence in Body Control's `depth_motion.py` / `ground_plane.py` without
+   `OWLv2` in the autonomous loop, returning `target_not_visible` immediately
+   without blind motion if no frame/target is available; `move_body` also owns
+   standing-hold `stop` with `release_servos: false` by default, admitting
+   `release_servos: true` / `detach: true` only on explicit human
+   relax/release/power-down requests) and ongoing visual behaviors,
+   `embodied_tool_dispatch` admits
+   [`robot-active-task-mode.json`](../../etc/cognitive-graphs/robot-active-task-mode.json)
    inside the existing durable execution. Its
    [Active Task node](../../packages/core/src/nodes/environment/active-task.node.ts)
-   uses Core's [environment contract/store](../../packages/core/src/environment-interface/)
+   and [`active-task.ts`](../../packages/core/src/environment-interface/active-task.ts)
+   evaluate closed-loop single-frame `8×8` `ainekio-depth-grid-v1` (`depthSpatial`)
+   clearance (`hasFreshDepthSpatial` / `summarizeDepthSpatialClearance`, `< 0.30 m`
+   center threshold halting forward `walk` with `suggestedTurn` or actively
+   steering `approach` at `forward: 25`, `turn: ±70` when an open side has
+   `>= 0.30 m` clearance) and `< 0.35 m` `SpatialCuriosity` blocked-sector marking—both
+   remaining authoritative even when multi-frame SIFT landmark visual odometry
+   (`position.available`) drops on featureless close walls—record obstructed
+   `< 0.35 m` clearance on the current `SpatialCuriosity` sector on physical
+   `servo_stall` notices during an active walk so stalled wall headings are marked
+   `blocked`, and enforce `4`-sample / `5.5 s` zero-progress stall detection
+   (`trackLocomotionProgress`), while using Core's
+   [environment contract/store](../../packages/core/src/environment-interface/)
    to admit actions and retain their identities. Entering `Reactive` cancels
    active autonomous durable executions and in-flight movement; graceful
    MetaHuman shutdown cancels active leased continuous walks before closing the
@@ -551,19 +599,24 @@ changes.
    writes servo signals. LLM token generation does not clock servo frames.
 7. Firmware receipts and telemetry return through GatewayService, adapter and
    Bridge to the same Core action/execution. `embodied_tool_wait` joins those
-   receipts, appends compact `role: "tool"` deltas back to the native tool loop
-   until `complete_or_park_objective` is called, commits the terminal `ExecutionObjective`
-   as the sole task-lifecycle terminator (replacing retired `robot-goal-review-mode.json`),
-   and updates `state/robot-status.json` via the single `robot-status-out` writer
-   (replacing retired `robot-status-mode.json`). Submission, execution completion
-   and achievement of a physical goal remain distinct results.
+   receipts, computes `< 20 ms` CPU `160×120` grayscale `visual_change_mad` and
+   `visual_change_ncc` via `computeVisualFrameChange` (`vlm-image.ts`) alongside
+   IMU yaw delta and `MoGe-2` displacement, downscales `sense_environment` preview
+   frames to `<= 448×336` (`projectVlmJpegDataUrl`, retaining full-resolution
+   frames in `ExecutionStore`), appends compact `role: "tool"` deltas back to the
+   native tool loop until `complete_or_park_objective` is called, commits the
+   terminal `ExecutionObjective` as the sole task-lifecycle terminator (replacing
+   retired `robot-goal-review-mode.json`), and updates `state/robot-status.json`
+   via the single `robot-status-out` writer (replacing retired
+   `robot-status-mode.json`). Submission, execution completion and achievement of
+   a physical goal remain distinct results.
 
 **Motion ownership:** Freestyle owns one-shot semantic program generation (including
 startup/wake stretch); `NeuralPose` owns 50 Hz closed-loop posture and gesture
 execution with C-side `stand_enabled` disabled so firmware never runs a competing
 posture replanner; and P4's `jam_enabled` thermal fuse is strictly separate from
 Freestyle, releasing servo outputs (`outputs_released: true`) and forwarding a
-`servo_stall` `body_event` to `fast-body-event-mode.json` only on genuine mechanical
+`servo_stall` `body_event` to `environment-mode.json` (`origin: "body_event"`) only on genuine mechanical
 binds. Freestyle never runs event-triggered movement recalculation. Inactivity
 rest/release is body-local, as defined in
 [the motion contract](BODY_CAPABILITIES.md#motion-and-posture). The manual Motion
@@ -602,9 +655,14 @@ earlier movement's outcome. See
 - **Hearing:** P4 microphone capture → gateway audio transport → Environment Bridge
   transcription through Core's STT owner → attributed observation → Environment
   Mode. A transcript and a body sensor event retain different source identities.
-- **Speaking:** visible graph `TTS Output` nodes (`tts-out` for outward companion
-  speech and `tts-thinking-out` for dev spoken internal thoughts in
-  `environment-mode.json`, plus visible `TTS Output` nodes in speaking workflows) →
+- **Speaking:** visible graph `TTS Output` nodes
+  ([`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts),
+  exposing a non-destructive `muted: boolean` property — `tts-out` for outward
+  companion speech and `tts-thinking-out` with `muted: true` by default in
+  `environment-mode.json` so its `Inner Dialogue Buffer` passthrough edge stays
+  intact while spoken inner thoughts stay off by default on open microphones and
+  toggle non-destructively in the Flow Editor, plus visible `TTS Output` nodes in
+  speaking workflows) →
   Switch Stage 1 (MetaHuman profile `etc/voice.json`: `Off`, `Browser`, or
   `Body Control`) → for `Body Control`, Core
   [robot speech delivery](../../packages/core/src/tts/robot-speech.ts)
@@ -641,11 +699,13 @@ Paths below are implementation owners, not proposed replacement services.
 | Work admission and finite execution | Core [`queue/queue-system.ts`](../../packages/core/src/queue/queue-system.ts), `execution-engine.ts`; other processes submit through `work-submission.ts` |
 | Graph execution, suspension, results and recovery | Core [`graph-executor.ts`](../../packages/core/src/graph-executor.ts) and [`durable-execution/`](../../packages/core/src/durable-execution/) |
 | Task-selection schema, validation, context and planning-delegation contract | Core [`environment-interface/task-selection.ts`](../../packages/core/src/environment-interface/task-selection.ts); graph nodes and training-evidence readers consume this domain contract |
+| ER2-inspired VLM vision navigation, 2D-to-3D `MoGe-2` grounding and obstacle clearance | Core [`vlm-image.ts`](../../packages/core/src/environment-interface/vlm-image.ts) (`projectVlmJpegDataUrl`, `buildPointTargetGeometry`, `projectPointsFromDepthSpatial`, `computeVisualFrameChange`), [`active-task.ts`](../../packages/core/src/environment-interface/active-task.ts) (`hasFreshDepthSpatial`, `summarizeDepthSpatialClearance`, `evaluateLocomotionGoal`, `trackLocomotionProgress`), [`embodied-tool-dispatch.node.ts`](../../packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts), and [`embodied-tool-wait.node.ts`](../../packages/core/src/nodes/environment/embodied-tool-wait.node.ts); Body Control [`depth_motion.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/depth_motion.py), [`ground_plane.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/ground_plane.py), and [`detector_backend.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/detector_backend.py) (optional manual/diagnostic `OWLv2` only; CPU `YuNet/SFace` + `RT-DETRv2` for `5 Hz` ambient tracks). See [Body capabilities](BODY_CAPABILITIES.md#camera-perception-recognition-and-tracking) |
 | Cognitive composition and node behavior | [`etc/cognitive-graphs/`](../../etc/cognitive-graphs/README.md) connects registered [`Core nodes`](../../packages/core/src/nodes/); graph JSON is composition, not a second implementation |
 | Model role resolution and transport | Core [`model-router.ts`](../../packages/core/src/model-router.ts), `model-roles.ts`, `llm-backend.ts`, [`providers/bridge.ts`](../../packages/core/src/providers/bridge.ts) |
-| Subconscious neural governance, multimodal state tokens and learned pacing | Core [`subconscious-governor/`](../../packages/core/src/subconscious-governor/) (`token-bus.ts`, `foreground-mind.ts`, `live-runtime.ts`, `neural-kernel.ts`) and training pipeline [`brain/training/subconscious-governor/`](../../brain/training/subconscious-governor/); behavioral choice and pacing defects belong in token attribution or neural/LoRA training data rather than hardcoded TypeScript gates |
-| Short-term embodied objectives vs. long-horizon Agency desires | Short-term room pursuits and environment transitions: [`ForegroundMindState`](../../packages/core/src/subconscious-governor/foreground-mind.ts) and [`durable-execution/`](../../packages/core/src/durable-execution/) (`ExecutionObjective`); multi-day recurring desires, planning, review and approval: Core [`agency/`](../../packages/core/src/agency/) and [`brain/agents/desire-generator/`](../../brain/agents/desire-generator/) + [`desire-planner/`](../../brain/agents/desire-planner/) |
-| Agent registration and process lifecycle | Core [`Agent Catalog`](../../packages/core/src/agent-catalog-definitions.ts), `agent-process-runner.ts`; [`brain/agents/`](../../brain/agents/README.md) supplies adapters |
+| Sleep Workflow, Psychotherapist review, and Persona LoRA evolution | Core [`queue/sleep-workflow.ts`](../../packages/core/src/queue/sleep-workflow.ts), [`persona-learning.ts`](../../packages/core/src/persona-learning.ts), [`training-dataset.ts`](../../packages/core/src/training-dataset.ts), [`brain/agents/psychoanalyzer/core.ts`](../../brain/agents/psychoanalyzer/core.ts), and [`docker/runpod-trainer/train_unsloth.py`](../../docker/runpod-trainer/train_unsloth.py) |
+| Subconscious neural governance, multimodal state tokens and learned pacing | Core [`subconscious-governor/`](../../packages/core/src/subconscious-governor/) (`token-bus.ts`, `foreground-mind.ts`, `live-runtime.ts`, `neural-kernel.ts`) and training pipeline [`brain/training/subconscious-governor/`](../../brain/training/subconscious-governor/); awake connected-body autonomy governs short-term embodied goals, `dt`-scaled stillness boredom/curiosity (`evolveHomeostaticAffect`), natural conversation, waking inner life (`daydreamer`, `curiosity`, `inner-curiosity`, `train-of-thought`, `reflector`, `mood`), and `approved` desire execution, while behavioral choice and pacing defects belong in token attribution or neural/LoRA training data rather than hardcoded TypeScript gates |
+| Short-term embodied objectives vs. long-horizon Agency desires | Awake connected-body short-term room pursuits, environment transitions, boredom/curiosity, conversation, waking inner life, and `approved` desire execution: [`ForegroundMindState`](../../packages/core/src/subconscious-governor/foreground-mind.ts) (which also passively notes unapproved cue resonance in `cueRecalledDesires`) and [`durable-execution/`](../../packages/core/src/durable-execution/) (`ExecutionObjective`); unapproved (`nascent`/`pending`/etc.) multi-day recurring desire synthesis, nurturing, planning, review and approval run during `Sleep Workflow` (`run-desire-agent`), offline/disconnected-body downtime (`bodyConnected: false`), or manual invocation via Core [`agency/`](../../packages/core/src/agency/) and [`brain/agents/desire-generator/`](../../brain/agents/desire-generator/) + [`desire-planner/`](../../brain/agents/desire-planner/) |
+| Agent registration and process lifecycle | Core [`Agent Catalog`](../../packages/core/src/agent-catalog-definitions.ts), `agent-process-runner.ts`; [`brain/agents/`](../../brain/agents/README.md) supplies adapters (compiled agent bundles keep their output chunks isolated per entrypoint so standalone agent workers never collide on shared build chunks or load unrelated server/UI code) |
 
 Site and CLI remain interfaces over Core.
 
@@ -664,7 +724,7 @@ recording and retention; Maintenance and housekeeping use that policy.
 | Adapter action and delivery receipts | [ActionReceipts](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/environment_adapter/action_receipts.py) (`environment-actions.sqlite`) → Bridge/Core admission, evidence ingestion and `episodes.py` | Acknowledgement deletes the delivery copy; `speechAudio` retains raw PCM only while `received` and compacts to byte count and SHA-256 on dispatch/completion. Action history remains until terminal, its observation is recorded, no delivery refers to it, and the existing age policy permits pruning. [Adapter recovery](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/environment_adapter/server.py) invokes that pruning; unresolved outcomes remain recoverable |
 | Freestyle motion and active body evidence | [Recorder](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/recordings.py) (`freestyle-recordings.sqlite`, `freestyle-inference.sqlite`) and gateway `operations.jsonl` → trial review, Motion Library export and `episodes.py` | Only active multi-tick motion commands (`motion_plan`, non-update motion `intent`, setter `calibration`) capture `imu`/`servo_feedback`/`status` telemetry until terminal (`done`, `nak`, `cancelled`, `calibration_status`), disconnect or `stop`/`mode`/`state`; `episodes.py` projects compact recent-episode summaries across these stores without copying them |
 | Coordinator work and terminal results | [Queue manager](../../packages/core/src/queue/unified-queue-manager.ts) / [persister](../../packages/core/src/queue/queue-persister.ts) → executor and [durable receipt ingestion](../../packages/core/src/durable-execution/work-results.ts) | A terminal worker releases execution capacity. A durable result remains until its execution owner has committed the correlated receipt and acknowledges delivery; remaining terminal history follows the existing queue history policy |
-| Goals, checkpoints, effects and evidence references | [Execution store](../../packages/core/src/durable-execution/store.ts), profile `state/sessions/executions.sqlite` → graph resume, [execution context](../../packages/core/src/durable-execution/execution-context-helpers.ts), [Desire operational context](../../packages/core/src/agency/operational-context.ts) and `state/robot-status.json` | Pending delivery, unresolved effects and live writers prevent retirement. [Checkpointer](../../packages/core/src/durable-execution/checkpointer.ts) retention removes eligible terminal history and then unreferenced observations/blobs; [recovery](../../packages/core/src/durable-execution/recovery.ts) supplies unfinished-work exclusions. Read-time context projection strips image `dataUrl` bytes, raw `selectedRobot.status` 50 Hz telemetry and nested `feedback.data.observation` duplicates, diffs object arrays (`spatialCuriosity.sectors`) by element, and omits internal loop wakeups from Desire evidence without mutating stored receipts |
+| Goals, checkpoints, effects and evidence references | [Execution store](../../packages/core/src/durable-execution/store.ts), profile `state/sessions/executions.sqlite` → graph resume, [execution context](../../packages/core/src/durable-execution/execution-context-helpers.ts), [Desire operational context](../../packages/core/src/agency/operational-context.ts) and `state/robot-status.json` | Pending delivery, unresolved effects and live writers prevent retirement. [Checkpointer](../../packages/core/src/durable-execution/checkpointer.ts) retention removes eligible terminal history and then unreferenced observations/blobs; [recovery](../../packages/core/src/durable-execution/recovery.ts) supplies unfinished-work exclusions. Read-time context projection strips image `dataUrl` bytes, raw `selectedRobot.status` 50 Hz telemetry and nested `feedback.data.observation` duplicates, diffs object arrays (`spatialCuriosity.sectors`) by element, and projects Desire evidence semantically without numeric count truncation—omitting internal loop wakeups, duplicate command-delivery wrappers, transient display-token chrome, continuous active-task steering ticks (`movementUpdate` / `update:*`), internal camera frame-capture (`captureImage`) and step-loop vision-read/lease-cleanup plumbing, raw numeric embedding float vectors, duplicate per-execution gateway/perception state blobs, empty silent `embodied_tool_dispatch` checkpoints, and null-decision sensor-wait `embodied_tool_wait` checkpoints (`taskDecision == null` without terminal objective commit) while retaining every genuine semantic execution, decision, spoken utterance, and terminal receipt intact without mutating stored receipts |
 | Conversation, persona, desires and persistent experience | [Buffer admission](../../packages/core/src/buffer-admission.ts) (`state/conversation-buffer-{conversation,inner,robot}.json`), [memory](../../packages/core/src/memory.ts), [Agency storage](../../packages/core/src/agency/storage.ts) (`state/agency/`) and profile owners → selected context, Desire review and learning | Domain retention is independent of worker completion. Execution cleanup does not erase conversation, desires or learned facts; attribution, deduplication (including `verifiedActionHistory` over the robot buffer and `analyzedInputTokens` pruning of already-reviewed executions in Desire Generator) belong to these owners |
 | Training examples, model artifacts and CAD | Existing Core/Brain training owners (including [`environment-training-bank.ts`](../../packages/core/src/environment-training-bank.ts) decision banks), Freestyle dataset/deployment owners and Ainekio hardware owners → evaluation, serving, rollback or manufacturing | A completed training job does not make its dataset, active weights or rollback artifact an orphan. Verify references and intended retention at that owner before removal |
 
@@ -680,10 +740,44 @@ graph owners. Active Operator runs the `5 Hz` (`200 ms`) `15.05M`-parameter
 and triggers the 11-node zero-LLM
 [`robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
 (`usesLLM: false`) per the [Robot Bible](ROBOT_BIBLE.md#mandatory-agent-brief); Desire owns
-reviewed multi-step plans, and Active Task executes body programs. Dynamic
-`Qwen3.5-9B` Persona LoRA routing (`persona` / `autonomy`), Inner Dialogue
-continuity, and context reuse across Active Operator and Environment Mode follow
-the [Active Operator and Subconscious Governor contract](COMPANION_BEHAVIOR.md#active-operator-and-subconscious-governor-contract)
+reviewed multi-step plans, and Active Task executes body programs.
+
+### Sleep Workflow causal stage order
+
+[`packages/core/src/queue/sleep-workflow.ts`](../../packages/core/src/queue/sleep-workflow.ts)
+executes eight stages in strict causal order so Psychotherapist synthesis feeds
+memory curation and Persona LoRA training indefinitely across Stage 4
+(`continual_sleep_evolution`):
+
+1. `organize-memory` (`agent.organizer`) — normalizes and tags raw episodic records.
+2. `review-persona` (`agent.psychoanalyzer`) — Psychotherapist LLM runs with
+   `userInputOnly: false`, reviewing attributed companion conversations, embodied
+   observations/actions, reflections, dreams, and decisions; updates
+   `persona/core.json` + `persona/insights.json`; and emits an attributed episodic
+   `therapy_session` synthesis record.
+3. `curate-memory` (`agent.curator`) — curates lived exchanges and Psychotherapist
+   `therapy_session` syntheses into verified `assistant-continuation` training samples.
+4. `curate-environment-decisions` (`agent.environment-training-curator`) — emits
+   reviewable Environment decision proposals without fitting or activating specialist
+   adapters during Sleep.
+5. `train-personalization` (`training.personalization`) — fits a `Qwen3.5-9B`
+   4-bit QLoRA via [`train_unsloth.py`](../../docker/runpod-trainer/train_unsloth.py),
+   exports `F16` GGUF (`adapter.gguf`), verifies the independent held-out evaluation
+   gate (`candidateLoss <= baselineLoss`), and promotes the graduated adapter once
+   `minimumTrainableSamples` (Stage 3, automatically switching
+   `globalSettings.includePersonaSummary: false`) or `minimumNewSamples` +
+   `cooldownHours` (Stage 4) are satisfied.
+6. `run-desire-agent` (`agent.desire-generator`) — generates and nurtures long-horizon
+   Agency desires.
+7. `dream` (`agent.dreamer`) — generates attributed overnight dreams from remembered
+   experience.
+8. `rebuild-index` (`vector.index-build`) — rebuilds memory vector indexes.
+
+Staged Persona routing (bootstrap `persona/core.json` injection in Stages 1–2;
+co-loaded `Qwen3.5-9B` Persona LoRA + `tool-loop` specialist LoRA in Stages 3–4),
+Inner Dialogue continuity, and context reuse across Active Operator and Environment
+Mode follow the
+[Active Operator and Subconscious Governor contract](COMPANION_BEHAVIOR.md#active-operator-and-subconscious-governor-contract)
 and [Full Auto contract](COMPANION_BEHAVIOR.md#full-auto-continuity--owner-contract).
 [Models and learning](MODELS_AND_LEARNING.md) owns the learning and activation
 contracts.

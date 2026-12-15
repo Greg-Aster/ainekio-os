@@ -5,8 +5,8 @@ import { groupWorkflows, workflowGroupId } from './workflow-groups'
 test('groups desire and robot autonomy workflow families by stable filenames', () => {
   assert.equal(workflowGroupId('desire-planner'), 'desires-agency')
   assert.equal(workflowGroupId('robot-autonomy-controller-mode'), 'robot-autonomy')
-  assert.equal(workflowGroupId('robot-wake-up-mode'), 'robot-autonomy')
-  assert.equal(workflowGroupId('fast-body-event-mode'), 'robot-autonomy')
+  assert.equal(workflowGroupId('robot-active-task-mode'), 'robot-autonomy')
+  assert.equal(workflowGroupId('environment-mode'), 'robot-autonomy')
   assert.equal(workflowGroupId('big-brother-tool-mode'), 'system-utilities')
 })
 
@@ -19,7 +19,7 @@ test('returns every workflow once in the intended display order', () => {
     { name: 'my-custom-workflow', title: 'My Custom Workflow' },
     { name: 'desire-planner', title: 'Desire Planner' },
     { name: 'mood-review', title: 'Mood Review' },
-    { name: 'robot-wake-up-mode', title: 'Robot Wake Up' },
+    { name: 'robot-active-task-mode', title: 'Robot Active Task' },
   ]
 
   const groups = groupWorkflows(workflows)

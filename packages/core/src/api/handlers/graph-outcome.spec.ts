@@ -593,3 +593,91 @@ test('Inner response stream reports the actual saved reflection identity and pre
     assert.equal(saved.content, answer.response);
   } finally { returnedState = previous; }
 }));
+
+test('environment-mode embodied_tool_wait completion emits clean answer SSE frame for null and direct bridgeRecord', () => withUserContext(requestUser, async () => {
+  const { loadCognitiveMode, saveCognitiveMode } = await import('../../cognitive-mode.js');
+  const previousMode = loadCognitiveMode(username).currentMode;
+  const previousState = returnedState;
+  saveCognitiveMode('environment', username, username);
+  try {
+    // 1. toolWaitOutput.done === true with bridgeRecord === null and empty responseText
+    returnedState = {
+      status: 'completed',
+      startTime: 1,
+      executionId: 'env-tool-wait-null-bridge',
+      nodes: new Map([
+        ['tool-wait', {
+          nodeId: 'tool-wait',
+          status: 'completed',
+          definition: { type: 'embodied_tool_wait' },
+          outputs: { done: true, bridgeRecord: null },
+        }],
+      ]),
+    };
+    const nullBridgeRes = await handlePersonaChat({
+      ...request(),
+      body: { message: 'Look around and speak', mode: 'conversation', sessionId: 'env-null-bridge', stream: true },
+    });
+    assert.equal(nullBridgeRes.status, 200);
+    const nullBridgeEvents: Array<{ type: string; data: Record<string, any> }> = [];
+    for await (const chunk of nullBridgeRes.stream!) {
+      for (const line of chunk.split('\n')) {
+        if (line.startsWith('data: ')) nullBridgeEvents.push(JSON.parse(line.slice(6)));
+      }
+    }
+    assert.ok(
+      nullBridgeEvents.every(event => event.type !== 'error'),
+      `Expected no error event for null bridgeRecord, got: ${JSON.stringify(nullBridgeEvents)}`,
+    );
+    const nullBridgeAnswer = nullBridgeEvents.find(event => event.type === 'answer')?.data;
+    assert.ok(nullBridgeAnswer, `Expected answer SSE frame, got: ${JSON.stringify(nullBridgeEvents)}`);
+    assert.equal(nullBridgeAnswer.executionId, 'env-tool-wait-null-bridge');
+    assert.equal(nullBridgeAnswer.status, 'completed');
+    assert.equal(nullBridgeAnswer.response, '');
+    assert.equal(nullBridgeAnswer.action, null);
+
+    // 2. toolWaitOutput.done === true with direct non-null bridgeRecord and empty responseText
+    const directBridgeRecord = {
+      requestedActions: [{ type: 'wave' }],
+      commands: [{ id: 'cmd-wave-1', type: 'wave' }],
+      status: 'coordinated_for_adapter',
+    };
+    returnedState = {
+      status: 'completed',
+      startTime: 1,
+      executionId: 'env-tool-wait-direct-bridge',
+      nodes: new Map([
+        ['tool-wait', {
+          nodeId: 'tool-wait',
+          status: 'completed',
+          definition: { type: 'embodied_tool_wait' },
+          outputs: { done: true, bridgeRecord: directBridgeRecord },
+        }],
+      ]),
+    };
+    const directBridgeRes = await handlePersonaChat({
+      ...request(),
+      body: { message: 'Wave hello', mode: 'conversation', sessionId: 'env-direct-bridge', stream: true },
+    });
+    assert.equal(directBridgeRes.status, 200);
+    const directBridgeEvents: Array<{ type: string; data: Record<string, any> }> = [];
+    for await (const chunk of directBridgeRes.stream!) {
+      for (const line of chunk.split('\n')) {
+        if (line.startsWith('data: ')) directBridgeEvents.push(JSON.parse(line.slice(6)));
+      }
+    }
+    assert.ok(
+      directBridgeEvents.every(event => event.type !== 'error'),
+      `Expected no error event for direct bridgeRecord, got: ${JSON.stringify(directBridgeEvents)}`,
+    );
+    const directBridgeAnswer = directBridgeEvents.find(event => event.type === 'answer')?.data;
+    assert.ok(directBridgeAnswer, `Expected answer SSE frame, got: ${JSON.stringify(directBridgeEvents)}`);
+    assert.equal(directBridgeAnswer.executionId, 'env-tool-wait-direct-bridge');
+    assert.equal(directBridgeAnswer.status, 'completed');
+    assert.equal(directBridgeAnswer.response, '');
+    assert.deepEqual(directBridgeAnswer.action, directBridgeRecord);
+  } finally {
+    returnedState = previousState;
+    saveCognitiveMode(previousMode, username, username);
+  }
+}));

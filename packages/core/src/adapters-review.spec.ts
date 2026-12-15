@@ -344,3 +344,169 @@ test('unapproved Ollama candidates cannot bypass approval via uppercase or regis
   assert.equal(review.cases.length, 3)
   assert.ok(chatOptions.every(opt => opt?.num_predict === undefined), 'Ollama review must not hardcode num_predict: 512')
 })
+
+test('persona role assignment syncs includePersonaSummary, co-loaded tool-loop passes approval gate, sleep offline approval verifies artifacts, and environment mode resolves co-loaded active adapter', async t => {
+  const run = fixture('coload-approval-owner', 'llama-cpp')
+  const adapterPath = path.join(run.artifact, 'adapter.gguf')
+  const toolLoopPath = path.join(root, 'out', 'environment-action-selector', 'tool-loop-fixture', 'adapter.F16.gguf')
+  fs.mkdirSync(path.dirname(toolLoopPath), { recursive: true })
+  fs.writeFileSync(toolLoopPath, 'TOOL_LOOP_FIXTURE')
+
+  const server = createServer((request, response) => {
+    void (async () => {
+      let text = ''
+      for await (const chunk of request) text += chunk
+      const body = text ? JSON.parse(text) : null
+      response.setHeader('Content-Type', 'application/json')
+      if (request.url?.startsWith('/props?model=')) {
+        response.end(JSON.stringify({
+          model_path: '/fixture/base.gguf',
+          model_alias: 'qwen3.5:9b',
+          chat_template: 'fixture-template',
+          default_generation_settings: { n_ctx: 4096 },
+          is_sleeping: false,
+        }))
+      } else if (request.url?.startsWith('/lora-adapters?model=')) {
+        response.end(JSON.stringify([{ id: 3, path: adapterPath, scale: 0 }]))
+      } else if (request.url === '/v1/chat/completions') {
+        response.end(JSON.stringify({ choices: [{ message: { content: 'ok: ' + body.messages.at(-1).content } }] }))
+      } else {
+        response.writeHead(404)
+        response.end('{}')
+      }
+    })().catch(error => {
+      response.writeHead(500)
+      response.end(JSON.stringify({ error: error.message }))
+    })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()) }))
+  const endpoint = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`
+
+  const etc = getProfilePaths(run.username).etc
+  fs.mkdirSync(etc, { recursive: true })
+  const registryFile = path.join(etc, 'models.json')
+  fs.writeFileSync(registryFile, JSON.stringify(migrateModelRegistry({
+    version: '1.0.0',
+    description: 'Co-load approval fixture',
+    globalSettings: { includePersonaSummary: true },
+    defaults: { persona: 'base' },
+    models: {
+      base: {
+        provider: 'llama-cpp',
+        model: 'qwen3.5:9b',
+        description: 'Base 9B',
+        roles: ['persona'],
+        capabilities: ['text', 'image'],
+        adapters: [],
+        options: { endpoint, lora: [] },
+      },
+      trained: {
+        provider: 'llama-cpp',
+        model: 'qwen3.5:9b',
+        description: 'Trained Persona LoRA',
+        roles: ['persona'],
+        capabilities: ['text', 'image'],
+        adapters: [adapterPath],
+        options: { endpoint, lora: [{ path: adapterPath, scale: 1 }] },
+      },
+      toolLoop: {
+        provider: 'llama-cpp',
+        model: 'qwen3.5:9b',
+        description: 'Tool loop specialist',
+        roles: ['persona', 'autonomy'],
+        capabilities: ['text', 'image'],
+        adapters: [toolLoopPath],
+        options: { endpoint, lora: [{ path: toolLoopPath, scale: 1 }] },
+        metadata: { specialist: 'tool-loop', artifactPath: toolLoopPath },
+      },
+    },
+    cognitiveModeMappings: {
+      dual: { persona: 'base' },
+      environment: { persona: 'toolLoop', autonomy: 'toolLoop' },
+    },
+  } as any).registry))
+
+  const review = await adapters.testTrainingCandidate(run.username, run.runLabel, {
+    baselineProvider: 'llama-cpp',
+    baselineModel: 'qwen3.5:9b',
+    prompts: ['Prompt A', 'Prompt B', 'Prompt C'],
+  })
+  await adapters.decideTrainingCandidate(run.username, run.runLabel, {
+    reviewId: review.id,
+    decision: 'accepted',
+    notes: 'Approved for co-loading',
+    checks: [true, true, true],
+  })
+
+  // Co-loading Persona LoRA alongside tool-loop specialist passes approval gate
+  const approvedCoLoad = await adapters.assertTrainingModelApproved(
+    run.username,
+    'llama-cpp',
+    'qwen3.5:9b',
+    {
+      endpoint,
+      lora: [
+        { path: adapterPath, scale: 1 },
+        { path: toolLoopPath, scale: 1 },
+      ],
+    },
+  )
+  assert.equal(approvedCoLoad?.runLabel, run.runLabel)
+
+  // Tampering Persona LoRA scale still fails even when co-loaded with tool-loop
+  await assert.rejects(
+    adapters.assertTrainingModelApproved(run.username, 'llama-cpp', 'qwen3.5:9b', {
+      endpoint,
+      lora: [
+        { path: adapterPath, scale: 2 },
+        { path: toolLoopPath, scale: 1 },
+      ],
+    }),
+    /serving configuration changed/,
+  )
+
+  const user = { username: run.username, userId: run.username, role: 'owner', isAuthenticated: true }
+  const assign = (modelId: string, cognitiveMode?: string) => withUserContext(user, () => handleAssignModelRole({
+    user,
+    body: { role: 'persona', modelId, ...(cognitiveMode ? { cognitiveMode } : {}) },
+  } as any))
+
+  // Assigning approved Persona LoRA to defaults.persona turns includePersonaSummary OFF
+  assert.equal((await assign('trained')).status, 200)
+  assert.equal(JSON.parse(fs.readFileSync(registryFile, 'utf8')).globalSettings.includePersonaSummary, false)
+  assert.equal(adapters.getActiveAdapter(run.username, 'environment')?.runLabel, run.runLabel)
+
+  // Switching defaults.persona back to base restores includePersonaSummary ON
+  assert.equal((await assign('base')).status, 200)
+  assert.equal(JSON.parse(fs.readFileSync(registryFile, 'utf8')).globalSettings.includePersonaSummary, true)
+  assert.equal(adapters.getActiveAdapter(run.username, 'environment'), null)
+
+  // Sleep offline auto-approved candidate skips live /props check when servingIdentity === 'sleep-offline-verified'
+  const sleepReviewPath = path.join(run.directory, 'review.json')
+  const storedReview = JSON.parse(fs.readFileSync(sleepReviewPath, 'utf8'))
+  fs.writeFileSync(sleepReviewPath, JSON.stringify({
+    ...storedReview,
+    autoApprovedBy: 'sleep-workflow',
+    servingIdentity: 'sleep-offline-verified',
+    servingConfiguration: {
+      endpoint: 'http://127.0.0.1:1',
+      model: 'qwen3.5:9b',
+      lora: [{ path: adapterPath, scale: 1 }],
+    },
+  }, null, 2))
+  const offlineApproved = await adapters.assertTrainingModelApproved(
+    run.username,
+    'llama-cpp',
+    'qwen3.5:9b',
+    {
+      endpoint: 'http://127.0.0.1:1',
+      lora: [
+        { path: adapterPath, scale: 1 },
+        { path: toolLoopPath, scale: 0 },
+      ],
+    },
+  )
+  assert.equal(offlineApproved?.runLabel, run.runLabel)
+})

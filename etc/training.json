@@ -13,7 +13,35 @@
   "trainingTarget": "llama-cpp",
   "gguf_conversion": {
     "enabled": true,
-    "quantization_type": "Q4_K_M"
+    "quantization_type": "Q4_K_M",
+    "artifact": "adapter"
+  },
+  "data": {
+    "objective": "human-continuation",
+    "objectivesByMode": {
+      "dual": "human-continuation",
+      "environment": "assistant-continuation"
+    },
+    "includePersona": true,
+    "memoryTypes": {
+      "percentages": {
+        "conversation": 60,
+        "therapy_session": 20,
+        "reflection": 10,
+        "observation": 5,
+        "dream": 5,
+        "decision": 0,
+        "journal": 0,
+        "reflection_summary": 0,
+        "inner_dialogue": 0,
+        "daydream": 0,
+        "curiosity_question": 0,
+        "summary": 0
+      }
+    },
+    "maxSyntheticPercent": 45,
+    "evaluationPercent": 10,
+    "seed": "personalization-v2"
   },
   "lora_dropout": 0,
   "load_in_4bit": false,

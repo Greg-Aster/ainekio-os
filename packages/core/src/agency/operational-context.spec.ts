@@ -148,3 +148,258 @@ test('checkpoint projection retains repeated occurrences without decoding unrela
     assert.ok(paths.every(path => !path.includes('inputs') && !path.includes('modelMessages') && !path.includes('contextSnapshot')))
   } finally { store.close() }
 })
+
+test('execution evidence omits steering ticks, captureImage, vision-read/cancel plumbing, embeddings, telemetry blobs, and silent dispatches without truncating genuine semantics', () => {
+  const events: ExecutionEvent[] = [
+    {
+      ...event('observation_received', {
+        environmentObservation: {
+          id: 'obs-start',
+          timestamp: '2026-12-09T10:00:00Z',
+          capabilities: {
+            movement: true,
+            actions: ['move', 'stop'],
+            expressionLibrary: [{ name: 'happy' }],
+            locomotion: { maxSpeed: 1, programSteps: [{ step: 1 }] },
+          },
+          state: {
+            adapterConnected: true,
+            body: { batteryPct: 88 },
+            spatialCuriosity: { sectors: [{ id: 0 }] },
+            freestyleMovement: { active: false },
+            gateway: { connected: true, uptimeSec: 120 },
+            recognition: { faces: [] },
+            perception: { objects: [] },
+            activeMovementUpdates: [{ vx: 0.2 }],
+            locomotionMeasurement: { yaw: { degrees: 12 } },
+          },
+        },
+      }, 1),
+      actionId: 'steer-1',
+    },
+    // (a) Continuous steering velocity-tick chrome + matching wrapper on same actionId
+    { ...event('action_accepted', { feedback: { actionId: 'steer-1', type: 'accepted' } }, 2), actionId: 'steer-1' },
+    { ...event('physical_result', { action: { type: 'move', movementUpdate: true }, feedback: { actionId: 'steer-1', type: 'acknowledged' } }, 3), eventId: 'update:steer-1:acknowledged', actionId: 'steer-1' },
+    { ...event('physical_result', { action: { type: 'move' }, feedback: { actionId: 'steer-2', type: 'acknowledged', data: { movementUpdate: true } } }, 4), actionId: 'steer-2' },
+    { ...event('work_result', { result: { state: 'completed', result: { action: { type: 'move', movementUpdate: true }, feedback: { actionId: 'steer-3', type: 'acknowledged' } } } }, 5), actionId: 'steer-3' },
+    { ...event('work_result', { result: { state: 'completed', result: { feedback: { actionId: 'steer-4', type: 'acknowledged', data: { movementUpdate: true } } } } }, 6), actionId: 'steer-4' },
+    // (b) Internal camera frame-capture chrome
+    { ...event('action_accepted', { action: { type: 'captureImage' }, feedback: { actionId: 'cap-1', type: 'accepted' } }, 7), actionId: 'cap-1' },
+    { ...event('physical_result', { action: { type: 'captureImage' }, feedback: { actionId: 'cap-1', type: 'completed' } }, 8), actionId: 'cap-1' },
+    { ...event('work_result', { result: { state: 'completed', result: { feedback: { actionId: 'cap-2', type: 'completed', data: { command: 'captureImage' } } } } }, 9), actionId: 'cap-2' },
+    // (c) Internal step-loop vision-read & lease-cleanup work_result plumbing
+    event('work_result', { handler: 'environment.visual-read', result: { state: 'completed', result: { spatialCuriosity: { sectors: [1, 2] } } } }, 10),
+    event('work_result', { handler: 'environment.cancel-owned-work', result: { state: 'completed', result: { cancelled: 1 } } }, 11),
+    event('work_result', { result: { state: 'completed', result: { vision: { operation: 'markInspected' }, spatialCuriosity: { sectors: [1] } } } }, 12),
+    event('work_result', { result: { state: 'completed', result: { vision: { operation: 'freshPerception' } } } }, 13),
+    event('work_result', { result: { state: 'completed', result: { vision: { operation: 'pointRanges' } } } }, 14),
+    event('work_result', { result: { state: 'completed', result: { vision: { operation: 'curiositySectors' } } } }, 15),
+    // (d) Genuine semantic work_result containing raw numeric embeddings
+    event('work_result', {
+      handler: 'memory.search',
+      result: {
+        state: 'completed',
+        result: {
+          matches: [
+            {
+              id: 'mem-1',
+              text: 'User asked about solar sensors',
+              content: 'User asked about solar sensors',
+              timestamp: '2026-12-09T09:50:00Z',
+              role: 'user',
+              source: 'conversation',
+              score: 0.91,
+              tags: ['solar', 'sensors'],
+              vector: [0.12, -0.34, 0.56],
+              embedding: [0.78, 0.91],
+            },
+          ],
+          embeddings: [0.1, 0.2, 0.3],
+        },
+      },
+    }, 16),
+    // Discrete semantic move, stop, and requestMotion receipts + >24 total genuine physical_result receipts (30 total)
+    { ...event('physical_result', { action: { type: 'move', direction: 'forward' }, feedback: { actionId: 'move-discrete', type: 'completed' } }, 17), actionId: 'move-discrete' },
+    { ...event('physical_result', { action: { type: 'stop' }, feedback: { actionId: 'stop-discrete', type: 'completed' } }, 18), actionId: 'stop-discrete' },
+    { ...event('physical_result', { action: { type: 'requestMotion', description: 'wave hello' }, feedback: { actionId: 'motion-discrete', type: 'completed' } }, 19), actionId: 'motion-discrete' },
+    ...Array.from({ length: 27 }, (_, idx) => ({
+      ...event('physical_result', {
+        action: { type: 'move', direction: 'step', stepIndex: idx },
+        feedback: { actionId: `step-${idx}`, type: 'completed' },
+      }, 20 + idx),
+      actionId: `step-${idx}`,
+    })),
+  ]
+
+  // (f) Silent vs spoken embodied_tool_dispatch + >24 embodied_tool_wait checkpoints (30 waits + 2 spoken dispatches)
+  const checkpoints = [
+    {
+      namespace: 'child',
+      checkpointId: 'cp-silent-empty',
+      nodes: [['dispatch-silent-1', {
+        status: 'completed', definition: { type: 'embodied_tool_dispatch' }, startTime: 5, endTime: 6,
+        outputs: { speechText: '' },
+      }]] as Array<[string, any]>,
+    },
+    {
+      namespace: 'child',
+      checkpointId: 'cp-silent-ws',
+      nodes: [['dispatch-silent-2', {
+        status: 'completed', definition: { type: 'embodied_tool_dispatch' }, startTime: 7, endTime: 8,
+        outputs: { speechText: '   ' },
+      }]] as Array<[string, any]>,
+    },
+    {
+      namespace: 'child',
+      checkpointId: 'cp-silent-undef',
+      nodes: [['dispatch-silent-3', {
+        status: 'completed', definition: { type: 'embodied_tool_dispatch' }, startTime: 9, endTime: 10,
+        outputs: {},
+      }]] as Array<[string, any]>,
+    },
+    {
+      namespace: 'child',
+      checkpointId: 'cp-spoken-2',
+      nodes: [['dispatch-spoken-2', {
+        status: 'completed', definition: { type: 'embodied_tool_dispatch' }, startTime: 500, endTime: 501,
+        outputs: { speechText: 'All done checking the room.' },
+      }]] as Array<[string, any]>,
+    },
+    ...Array.from({ length: 30 }, (_, idx) => ({
+      namespace: 'child',
+      checkpointId: `cp-wait-${idx}`,
+      nodes: [[`wait-${idx}`, {
+        status: 'completed', definition: { type: 'embodied_tool_wait' }, startTime: 100 + idx * 10, endTime: 105 + idx * 10,
+        outputs: { taskDecision: { step: idx }, done: idx === 29 },
+      }]] as Array<[string, any]>,
+    })),
+    {
+      namespace: 'child',
+      checkpointId: 'cp-spoken-1',
+      nodes: [['dispatch-spoken-1', {
+        status: 'completed', definition: { type: 'embodied_tool_dispatch' }, startTime: 50, endTime: 51,
+        outputs: { speechText: 'Starting the room check.' },
+      }]] as Array<[string, any]>,
+    },
+  ]
+
+  const result = projectDesireExecutionEvidence(record, {}, null, events, checkpoints)
+
+  // Boundary observation preserved even when carrying a steering actionId, with telemetry blobs stripped
+  const obsEvents = result.events.filter(e => e.kind === 'observation_received')
+  assert.equal(obsEvents.length, 1)
+  const obs = (obsEvents[0].payload as any).environmentObservation
+  assert.equal(obs.capabilities.movement, true)
+  assert.equal('expressionLibrary' in obs.capabilities, false)
+  assert.equal('programSteps' in obs.capabilities.locomotion, false)
+  assert.deepEqual(obs.state, { adapterConnected: true, body: { batteryPct: 88 } })
+
+  // Zero steering ticks, captureImage, or vision-read/cancel plumbing remain (including action_accepted wrappers sharing steer-1)
+  assert.equal(result.events.some(e => typeof e.eventId === 'string' && e.eventId.startsWith('update:')), false)
+  assert.equal(
+    result.events
+      .filter(e => e.kind !== 'observation_received')
+      .some(e => ['steer-1', 'steer-2', 'steer-3', 'steer-4', 'cap-1', 'cap-2'].includes(e.actionId ?? '')),
+    false,
+  )
+  assert.equal(result.events.filter(e => e.kind === 'work_result').length, 1)
+
+  // Retained work_result preserves all semantic fields and strips numeric embedding vectors
+  const memWork = result.events.find(e => e.kind === 'work_result')!.payload as any
+  assert.equal(memWork.handler, 'memory.search')
+  assert.equal('embeddings' in memWork.result.result, false)
+  const match = memWork.result.result.matches[0]
+  assert.deepEqual(match, {
+    id: 'mem-1',
+    text: 'User asked about solar sensors',
+    content: 'User asked about solar sensors',
+    timestamp: '2026-12-09T09:50:00Z',
+    role: 'user',
+    source: 'conversation',
+    score: 0.91,
+    tags: ['solar', 'sensors'],
+  })
+
+  // ALL 30 genuine physical_result receipts (including move, stop, requestMotion, and 27 steps) retained without truncation
+  const physicalResults = result.events.filter(e => e.kind === 'physical_result')
+  assert.equal(physicalResults.length, 30)
+  assert.ok(physicalResults.some(e => e.actionId === 'move-discrete'))
+  assert.ok(physicalResults.some(e => e.actionId === 'stop-discrete'))
+  assert.ok(physicalResults.some(e => e.actionId === 'motion-discrete'))
+  assert.equal(physicalResults.at(-1)?.actionId, 'step-26')
+
+  // Silent dispatches omitted; ALL 30 embodied_tool_wait + 2 spoken dispatches retained in chronological order without truncation
+  assert.equal(result.selections.length, 32)
+  assert.equal(result.selections[0].speechText, 'Starting the room check.')
+  assert.equal(result.selections.at(-1)?.speechText, 'All done checking the room.')
+  assert.equal(result.selections.filter(s => s.nodeType === 'embodied_tool_wait').length, 30)
+  for (let i = 1; i < result.selections.length; i += 1) {
+    assert.ok(Number(result.selections[i].startedAt) >= Number(result.selections[i - 1].startedAt))
+  }
+})
+
+test('execution evidence omits null-decision intermediate embodied_tool_wait checkpoints while retaining decision-bearing and terminal ones', () => {
+  const checkpoints = [
+    {
+      namespace: 'child',
+      checkpointId: 'cp-wait-null-1',
+      nodes: [['wait-null-1', {
+        status: 'completed',
+        definition: { type: 'embodied_tool_wait' },
+        startTime: 10,
+        endTime: 11,
+        outputs: { taskDecision: null, done: false, finalReply: '' },
+      }]] as Array<[string, any]>,
+    },
+    {
+      namespace: 'child',
+      checkpointId: 'cp-wait-null-2',
+      nodes: [['wait-null-2', {
+        status: 'completed',
+        definition: { type: 'embodied_tool_wait' },
+        startTime: 20,
+        endTime: 21,
+        outputs: { taskDecision: undefined, objectiveCommitted: false, terminalStatus: '', done: false },
+      }]] as Array<[string, any]>,
+    },
+    {
+      namespace: 'child',
+      checkpointId: 'cp-wait-decision',
+      nodes: [['wait-decision', {
+        status: 'completed',
+        definition: { type: 'embodied_tool_wait' },
+        startTime: 30,
+        endTime: 31,
+        outputs: { taskDecision: { objective: 'Inspect corner', status: 'in_progress' }, done: false },
+      }]] as Array<[string, any]>,
+    },
+    {
+      namespace: 'child',
+      checkpointId: 'cp-wait-committed',
+      nodes: [['wait-committed', {
+        status: 'completed',
+        definition: { type: 'embodied_tool_wait' },
+        startTime: 40,
+        endTime: 41,
+        outputs: { taskDecision: null, objectiveCommitted: true, done: true },
+      }]] as Array<[string, any]>,
+    },
+    {
+      namespace: 'child',
+      checkpointId: 'cp-wait-terminal-status',
+      nodes: [['wait-terminal-status', {
+        status: 'completed',
+        definition: { type: 'embodied_tool_wait' },
+        startTime: 50,
+        endTime: 51,
+        outputs: { taskDecision: null, terminalStatus: 'completed', done: true },
+      }]] as Array<[string, any]>,
+    },
+  ]
+
+  const result = projectDesireExecutionEvidence(record, {}, null, [], checkpoints)
+  assert.deepEqual(
+    result.selections.map(s => s.checkpointId),
+    ['cp-wait-decision', 'cp-wait-committed', 'cp-wait-terminal-status'],
+  )
+})

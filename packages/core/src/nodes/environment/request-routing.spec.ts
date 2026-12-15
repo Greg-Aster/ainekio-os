@@ -72,7 +72,13 @@ fs.copyFileSync(
   path.join(isolatedRoot, 'etc/cognitive-graphs/environment-conversation-mode.json'),
 )
 const { setEnvironmentBridgeEnabled, subscribeEnvironmentActions, recordEnvironmentObservation } = await import('../../environment-interface/store.js')
-const triageProperties = envGraph.nodes.find(node => node.id === 'fast-triage')!.data.properties!
+const triageProperties = {
+  role: 'orchestrator',
+  outputContract: 'slim_triage',
+  temperature: 0,
+  maxTokens: -1,
+  enableThinking: false,
+}
 
 const observation = {
   sessionId: 'robot-1',
@@ -154,14 +160,12 @@ test('slim 4-way triage classifies routes cleanly and uses SLIM_TRIAGE_SYSTEM_HE
   assert.equal(embodied.needsAction, true)
 })
 
-test('unified environment-mode runs 1-shot fast lane without waking 9B and escalates on delegatePlanning', async () => {
+test('unified environment-mode runs direct native tool loop for physical gestures without waking 0.8B triage or 1-shot selector', async () => {
   setEnvironmentBridgeEnabled(true)
   recordEnvironmentObservation(observation as any)
   const unsubscribe = subscribeEnvironmentActions('robot-1', () => {})
-  const runTurn = async (oneShot: any, turns: Array<Record<string, any>>) => {
+  const runTurn = async (turns: Array<Record<string, any>>) => {
     calls.length = 0
-    triageResult = { route: 'one_shot_action', needsMemory: false, needsToolUse: false }
-    oneShotResult = oneShot
     reasoningTurns = turns
     reasoningIndex = 0
     const spoken: string[] = []
@@ -211,37 +215,52 @@ test('unified environment-mode runs 1-shot fast lane without waking 9B and escal
   }
 
   try {
-    // Direct 1-shot gesture: 0.8B triage + 0.8B selector ONLY (no 9B reasoning-model call)
-    const direct = await runTurn({
-      program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'wave' } }] },
-      taskDecision: {
-        objective: 'Wave hello',
-        completionCriteria: 'Wave finishes',
-        outcome: 'act',
-        reason: 'Direct gesture',
-        continuationPolicy: 'none',
-        requiredCompletionBasis: 'action_result',
+    // Direct gesture through native control_posture_or_expression (ZERO orchestrator / environmentActionSelector calls)
+    const direct = await runTurn([
+      {
+        content: '',
+        thinking: '',
+        toolCalls: [{
+          id: 'tc_wave_1',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({ kind: 'freestyle_gesture', description: 'wave' }),
+          },
+        }],
+        finishReason: 'tool_calls',
       },
-    }, [])
+      {
+        content: '',
+        thinking: '',
+        toolCalls: [{
+          id: 'tc_wave_done',
+          type: 'function',
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: JSON.stringify({ status: 'completed', summary: 'Waved hello.' }),
+          },
+        }],
+        finishReason: 'tool_calls',
+      },
+    ])
     assert.equal(direct.state.status, 'completed', direct.state.error?.stack)
-    assert.deepEqual(calls.map(c => c.role), ['orchestrator', 'environmentActionSelector'])
+    assert.deepEqual(calls.map(c => c.role), ['persona', 'persona'])
+    assert.deepEqual(calls.map(c => c.options.enableThinking), [false, false])
+    assert.deepEqual(direct.spoken, [])
 
-    // Escalation: { delegatePlanning: true } hands off to 9B reasoning-model on persona role
-    const escalated = await runTurn(
-      { delegatePlanning: true },
-      [{
-        content: 'Sure thing, waving now!',
-        thinking: 'Escalated from 1-shot.',
-        toolCalls: [],
-        finishReason: 'stop',
-      }],
-    )
-    assert.equal(escalated.state.status, 'completed', escalated.state.error?.stack)
-    assert.deepEqual(calls.map(c => c.role), ['orchestrator', 'environmentActionSelector', 'persona'])
-    assert.equal(calls[1].options.enableThinking, false, 'fast-one-shot runs with enableThinking=false')
-    assert.equal(calls[2].options.enableThinking, true, 'delegatePlanning escalation enables thinking on reasoning-model')
-    assert.deepEqual(escalated.spoken, ['Sure thing, waving now!'])
-    assert.deepEqual(escalated.spokenThoughts, [], 'Outward conversation reply is never cancelled by competing dev inner TTS on the same step')
+    // Direct plain-text reply runs in a single persona call with enableThinking=false
+    const directChat = await runTurn([{
+      content: 'Sure thing, waving now!',
+      thinking: 'Replying warmly.',
+      toolCalls: [],
+      finishReason: 'stop',
+    }])
+    assert.equal(directChat.state.status, 'completed', directChat.state.error?.stack)
+    assert.deepEqual(calls.map(c => c.role), ['persona'])
+    assert.equal(calls[0].options.enableThinking, false, 'Interactive human iteration 1 runs with enableThinking=false')
+    assert.deepEqual(directChat.spoken, ['Sure thing, waving now!'])
+    assert.deepEqual(directChat.spokenThoughts, [], 'Outward conversation reply is never cancelled by competing dev inner TTS on the same step')
   } finally {
     unsubscribe()
   }
@@ -404,12 +423,13 @@ test('multi-step Find my keys loop fires mid-loop TTS immediately, preserves KV 
     assert.equal(state.status, 'completed', state.error?.stack)
 
     // Verify Step 4 messages preserved immutable messages[0], attached JPEG + live_user_steering inside role:'tool' (zero extra role:'user'!)
+    assert.equal(calls.filter(c => c.role === 'orchestrator').length, 0, 'Environment Mode enters reasoning-model directly without fast-triage')
     const personaCalls = calls.filter(c => c.role === 'persona')
     assert.equal(personaCalls.length, 4)
     assert.equal(
-      personaCalls.every(c => c.options.enableThinking === true),
+      personaCalls.every(c => c.options.enableThinking === false),
       true,
-      'multi_step_loop must keep enableThinking=true across all loop steps',
+      'Interactive human turns start with enableThinking=false across direct loop steps',
     )
     assert.equal(personaCalls[0].messages[0].content, personaCalls[3].messages[0].content, 'messages[0] stays byte-identical across all loop turns')
     const step4Messages = personaCalls[3].messages
@@ -616,7 +636,7 @@ test('Web Chat sessionId resolves to connected Environment Bridge session across
   assert.equal(dispatchFromWebChat.speechText, 'Good morning! I am doing great.')
 })
 
-test('selective enableThinking disables thinking on simple_chat and body_event while enabling it for multi_step_loop, autonomy, and delegatePlanning escalations (plus bounded recentInnerDialogue)', async () => {
+test('selective enableThinking disables thinking on interactive human turns while enabling it for body_event and autonomy turns (plus bounded recentInnerDialogue)', async () => {
   setEnvironmentBridgeEnabled(true)
   recordEnvironmentObservation(observation as any)
   const unsubscribe = subscribeEnvironmentActions('robot-1', () => {})
@@ -625,14 +645,10 @@ test('selective enableThinking disables thinking on simple_chat and body_event w
 
   const runScenario = async (options: {
     context: Record<string, any>
-    triage?: Record<string, any>
-    oneShot?: any
     turns: Array<Record<string, any>>
     history?: any[]
   }) => {
     calls.length = 0
-    triageResult = options.triage ?? { route: 'simple_chat', needsMemory: false, needsToolUse: false }
-    oneShotResult = options.oneShot ?? { program: null, taskDecision: null }
     reasoningTurns = options.turns
     reasoningIndex = 0
     const store = new ExecutionStore(':memory:')
@@ -666,10 +682,9 @@ test('selective enableThinking disables thinking on simple_chat and body_event w
   }
 
   try {
-    // 1. simple_chat human turn -> enableThinking === false + recentInnerDialogue stripped & bounded <= 320 chars
+    // 1. Direct interactive human chat turn -> 1 persona call with enableThinking === false + recentInnerDialogue stripped & bounded <= 320 chars
     const chatRes = await runScenario({
       context: { userMessage: 'sorry about the shake. you are in a virtual world' },
-      triage: { route: 'simple_chat', needsMemory: false, needsToolUse: false },
       history: [
         { role: 'user', content: 'Hello there!' },
         {
@@ -681,9 +696,10 @@ test('selective enableThinking disables thinking on simple_chat and body_event w
       ],
       turns: [{ content: 'No worries at all, glad to know I am safe in a virtual world!', thinking: '', toolCalls: [], finishReason: 'stop' }],
     })
+    assert.deepEqual(chatRes.recordedCalls.map(c => c.role), ['persona'])
     const chatReasoningCalls = chatRes.recordedCalls.filter(c => c.role === 'persona')
     assert.equal(chatReasoningCalls.length, 1)
-    assert.equal(chatReasoningCalls[0].options.enableThinking, false, 'simple_chat must invoke reasoning-model with enableThinking === false')
+    assert.equal(chatReasoningCalls[0].options.enableThinking, false, 'Interactive human turn must invoke reasoning-model with enableThinking === false')
     const chatUserEnvelope = JSON.parse(chatReasoningCalls[0].messages[1].content)
     assert.equal(chatUserEnvelope.recent_inner_dialogue.length, 1)
     assert.ok(
@@ -693,7 +709,7 @@ test('selective enableThinking disables thinking on simple_chat and body_event w
     assert.equal(chatUserEnvelope.recent_inner_dialogue[0].content.includes('<think>'), false)
     assert.equal(chatUserEnvelope.recent_inner_dialogue[0].content.includes('</think>'), false)
 
-    // 2. Reactive body_event turn -> enableThinking === false
+    // 2. Context-aware body_event turn -> enableThinking === true for causal situational comprehension
     const bodyEventRes = await runScenario({
       context: {
         origin: 'body_event',
@@ -704,26 +720,25 @@ test('selective enableThinking disables thinking on simple_chat and body_event w
           event: { kind: 'bump', timestamp: '2026-11-28T14:00:00Z' },
         },
       },
-      turns: [{ content: 'Whoa, felt a tiny bump.', thinking: '', toolCalls: [], finishReason: 'stop' }],
+      turns: [{ content: 'Whoa, felt a tiny bump.', thinking: 'Check what bumped me in context.', toolCalls: [], finishReason: 'stop' }],
     })
     const bodyEventCalls = bodyEventRes.recordedCalls.filter(c => c.role === 'persona')
     assert.equal(bodyEventCalls.length, 1)
-    assert.equal(bodyEventCalls[0].options.enableThinking, false, 'body_event must invoke reasoning-model with enableThinking === false')
+    assert.equal(bodyEventCalls[0].options.enableThinking, true, 'body_event must invoke reasoning-model with enableThinking === true')
 
-    // 3. multi_step_loop human turn -> enableThinking === true across loop iterations 1..N
+    // 3. Direct multi-step human tool loop -> enableThinking === false with zero pre-triage calls
     const multiStepRes = await runScenario({
       context: { userMessage: 'can you help me find the duck in the scene' },
-      triage: { route: 'multi_step_loop', needsMemory: false, needsToolUse: false },
       turns: [
         {
           content: '',
-          thinking: 'Let me check spatial curiosity sectors first to plan my scan for the duck.',
+          thinking: '',
           toolCalls: [{ id: 'tc_duck_1', type: 'function', function: { name: 'sense_environment', arguments: JSON.stringify({ curiosity_sectors: true }) } }],
           finishReason: 'tool_calls',
         },
         {
           content: '',
-          thinking: 'Ready to report the initial scan.',
+          thinking: '',
           toolCalls: [{
             id: 'tc_duck_2',
             type: 'function',
@@ -736,12 +751,12 @@ test('selective enableThinking disables thinking on simple_chat and body_event w
         },
       ],
     })
+    assert.deepEqual(multiStepRes.recordedCalls.map(c => c.role), ['persona', 'persona'])
     const multiStepCalls = multiStepRes.recordedCalls.filter(c => c.role === 'persona')
-    assert.equal(multiStepCalls.length, 2)
     assert.deepEqual(
       multiStepCalls.map(c => c.options.enableThinking),
-      [true, true],
-      'multi_step_loop must invoke reasoning-model with enableThinking === true across every loop step',
+      [false, false],
+      'Interactive human loop invokes reasoning-model directly with enableThinking === false',
     )
 
     // 4. origin: "autonomy" turn -> enableThinking === true across loop iterations
@@ -786,47 +801,12 @@ test('selective enableThinking disables thinking on simple_chat and body_event w
       [true, true],
       'origin="autonomy" must invoke reasoning-model with enableThinking === true across every loop step',
     )
-
-    // 5. fast-one-shot escalation ({ delegatePlanning: true }) -> reasoning-model receives enableThinking === true across iterations 1 and 2
-    const escalatedRes = await runScenario({
-      context: { userMessage: 'find the duck and bow to it' },
-      triage: { route: 'one_shot_action', needsMemory: false, needsToolUse: false },
-      oneShot: { delegatePlanning: true },
-      turns: [
-        {
-          content: '',
-          thinking: 'Escalated from fast-one-shot; first inspect sectors.',
-          toolCalls: [{ id: 'tc_esc_1', type: 'function', function: { name: 'sense_environment', arguments: JSON.stringify({ curiosity_sectors: true }) } }],
-          finishReason: 'tool_calls',
-        },
-        {
-          content: '',
-          thinking: 'Completing escalated planning loop.',
-          toolCalls: [{
-            id: 'tc_esc_2',
-            type: 'function',
-            function: { name: 'complete_or_park_objective', arguments: JSON.stringify({ status: 'completed', summary: 'Handled escalated plan.', speak_final: 'On it!' }) },
-          }],
-          finishReason: 'tool_calls',
-        },
-      ],
-    })
-    const escSelectorCalls = escalatedRes.recordedCalls.filter(c => c.role === 'environmentActionSelector')
-    const escReasoningCalls = escalatedRes.recordedCalls.filter(c => c.role === 'persona')
-    assert.equal(escSelectorCalls.length, 1)
-    assert.equal(escSelectorCalls[0].options.enableThinking, false)
-    assert.equal(escReasoningCalls.length, 2)
-    assert.deepEqual(
-      escReasoningCalls.map(c => c.options.enableThinking),
-      [true, true],
-      'delegatePlanning escalation must enable thinking on reasoning-model and retain it across iterations 2..N',
-    )
   } finally {
     unsubscribe()
   }
 })
 
-test('Issue #1 regression: embodied_reply handles simultaneous motion+speech, multi-step choreography+speech without double-speaking, and pure 1-shot excludes response & sendText', async () => {
+test('Issue #1 regression: direct tool loop handles simultaneous motion+speech, multi-step choreography+speech without double-speaking, and silent physical gestures', async () => {
   const obsWithSendText = {
     ...observation,
     capabilities: {
@@ -840,13 +820,9 @@ test('Issue #1 regression: embodied_reply handles simultaneous motion+speech, mu
 
   const runEmbodiedGraph = async (options: {
     userMessage: string
-    triage: Record<string, any>
-    oneShot?: any
     turns: Array<Record<string, any>>
   }) => {
     calls.length = 0
-    triageResult = options.triage
-    oneShotResult = options.oneShot ?? { program: null, taskDecision: null }
     reasoningTurns = options.turns
     reasoningIndex = 0
     const spoken: string[] = []
@@ -944,7 +920,6 @@ test('Issue #1 regression: embodied_reply handles simultaneous motion+speech, mu
     // 1a. Simultaneous motion + speak_aloud on Step 1, then complete_or_park_objective WITHOUT speak_final on Step 2
     const simOmitFinal = await runEmbodiedGraph({
       userMessage: pawPrompt,
-      triage: { route: 'embodied_reply', needsMemory: false, needsToolUse: false },
       turns: [
         {
           content: '',
@@ -986,11 +961,11 @@ test('Issue #1 regression: embodied_reply handles simultaneous motion+speech, mu
         },
       ],
     })
-    assert.deepEqual(simOmitFinal.recordedCalls.map(c => c.role), ['orchestrator', 'persona', 'persona'])
+    assert.deepEqual(simOmitFinal.recordedCalls.map(c => c.role), ['persona', 'persona'])
     assert.deepEqual(
       simOmitFinal.recordedCalls.filter(c => c.role === 'persona').map(c => c.options.enableThinking),
       [false, false],
-      'embodied_reply must keep enableThinking=false on reasoning-model and never wake fast-one-shot',
+      'Direct embodied reply keeps enableThinking=false on reasoning-model without waking 0.8B pre-triage or 1-shot selector',
     )
     assert.equal(simOmitFinal.dispatchedActions.length, 1)
     assert.equal(simOmitFinal.dispatchedActions[0].type, 'requestMotion')
@@ -1002,7 +977,6 @@ test('Issue #1 regression: embodied_reply handles simultaneous motion+speech, mu
     // 1b. Variant where Step 2 repeats speak_final: "Here comes my right paw." -> still speaks ONCE!
     const simRepeatFinal = await runEmbodiedGraph({
       userMessage: pawPrompt,
-      triage: { route: 'embodied_reply', needsMemory: false, needsToolUse: false },
       turns: [
         {
           content: '',
@@ -1054,7 +1028,6 @@ test('Issue #1 regression: embodied_reply handles simultaneous motion+speech, mu
     // 1c. Ordinary assistantMessage.content accompanying a tool call must NOT leak to tts-out; only explicit speak_aloud / speak_final / plain-text terminal reply speaks
     const simNoFallbackLeak = await runEmbodiedGraph({
       userMessage: pawPrompt,
-      triage: { route: 'embodied_reply', needsMemory: false, needsToolUse: false },
       turns: [
         {
           content: 'Internal commentary accompanying tool call that must not leak to TTS.',
@@ -1098,7 +1071,6 @@ test('Issue #1 regression: embodied_reply handles simultaneous motion+speech, mu
     // 2. Multi-step choreography + speech ("Lift your front-right paw, recite the first five digits of pi, and dance.")
     const piChoreo = await runEmbodiedGraph({
       userMessage: 'Lift your front-right paw, recite the first five digits of pi, and dance.',
-      triage: { route: 'embodied_reply', needsMemory: false, needsToolUse: false },
       turns: [
         {
           content: '',
@@ -1163,36 +1135,43 @@ test('Issue #1 regression: embodied_reply handles simultaneous motion+speech, mu
     const piWaitOutputs = piChoreo.state.nodes.get('tool-wait')?.outputs as Record<string, any>
     assert.equal(piWaitOutputs?.finalReply, '3.1415')
 
-    // 3. Pure physical 1-shot ("Please wave" with triageRoute: 'one_shot_action'): includeResponse=false & sendText excluded
+    // 3. Pure silent physical gesture ("Please wave"): executes via native control_posture_or_expression with zero speech or sendText
     const pureWave = await runEmbodiedGraph({
       userMessage: 'Please wave',
-      triage: { route: 'one_shot_action', needsMemory: false, needsToolUse: false },
-      oneShot: {
-        program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'wave' } }] },
-        taskDecision: {
-          objective: 'Wave',
-          completionCriteria: 'Wave gesture completes.',
-          outcome: 'act',
-          reason: 'Pure 1-shot gesture',
-          continuationPolicy: 'none',
-          requiredCompletionBasis: 'action_result',
+      turns: [
+        {
+          content: '',
+          thinking: '',
+          toolCalls: [{
+            id: 'tc_pure_wave',
+            type: 'function',
+            function: {
+              name: 'control_posture_or_expression',
+              arguments: JSON.stringify({ kind: 'freestyle_gesture', description: 'wave' }),
+            },
+          }],
+          finishReason: 'tool_calls',
         },
-      },
-      turns: [],
+        {
+          content: '',
+          thinking: '',
+          toolCalls: [{
+            id: 'tc_pure_wave_done',
+            type: 'function',
+            function: {
+              name: 'complete_or_park_objective',
+              arguments: JSON.stringify({ status: 'completed', summary: 'Waved.' }),
+            },
+          }],
+          finishReason: 'tool_calls',
+        },
+      ],
     })
-    assert.deepEqual(pureWave.recordedCalls.map(c => c.role), ['orchestrator', 'environmentActionSelector'])
-    const selectorCall = pureWave.recordedCalls[1]
-    const selectorSchema = selectorCall.options.jsonSchema as Record<string, any>
-    assert.ok(Array.isArray(selectorSchema.anyOf))
-    const schemaJson = JSON.stringify(selectorSchema)
-    assert.equal(schemaJson.includes('"sendText"'), false, 'fast-one-shot schema must exclude sendText action')
-    for (const branch of selectorSchema.anyOf) {
-      if (branch.properties?.delegatePlanning) continue
-      assert.equal('response' in (branch.properties ?? {}), false, 'fast-one-shot schema must omit response property')
-      assert.equal((branch.required ?? []).includes('response'), false, 'fast-one-shot schema must not require response')
-    }
-    const selectorEnvelope = JSON.parse(selectorCall.messages[1].content)
-    assert.deepEqual(selectorEnvelope.selectedRoutes, { needsAction: true, needsResponse: false })
+    assert.deepEqual(pureWave.recordedCalls.map(c => c.role), ['persona', 'persona'])
+    const waveEnvelope = JSON.parse(pureWave.recordedCalls[0].messages[1].content)
+    assert.equal(waveEnvelope.robot.capabilities.actions.includes('sendText'), false, 'Tool loop capability projection excludes sendText')
+    assert.equal(pureWave.dispatchedActions.length, 1)
+    assert.equal(pureWave.dispatchedActions[0].type, 'requestMotion')
     assert.deepEqual(pureWave.spoken, [])
     assert.deepEqual(pureWave.deliveredReplies, [])
   } finally {

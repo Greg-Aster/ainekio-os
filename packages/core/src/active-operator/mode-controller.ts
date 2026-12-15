@@ -16,7 +16,11 @@ import {
 } from '../environment-interface/store.js';
 import { ensureQueueSystemStarted, getQueueManager } from '../queue/index.js';
 import type { AutonomyMode, QueuedTask } from '../queue/types.js';
-import { isRobotAutonomyWorkItem, readRobotOperatorRuntimeState } from '../robot-operator.js';
+import {
+  isAutonomousExecution,
+  isRobotAutonomyWorkItem,
+  readRobotOperatorRuntimeState,
+} from '../robot-operator.js';
 import { getCurrentlyActiveUser } from '../sessions.js';
 import { resolvePath } from '../storage-client.js';
 import { readLastActiveUsername } from '../system-activity.js';
@@ -30,36 +34,7 @@ function taskExecutionIds(task: QueuedTask): string[] {
   ].filter((id): id is string => typeof id === 'string' && Boolean(id)))];
 }
 
-function isAutonomousExecution(
-  store: ReturnType<typeof openExecutionStore>,
-  executionId: string,
-): boolean {
-  const record = store.get(executionId);
-  if (
-    record.definition.graphId === 'robot-autonomy-controller'
-    || record.definition.graphId === 'Active Operator'
-  ) {
-    return true;
-  }
-  const task = store.task(executionId);
-  if (task?.source === 'autonomy') return true;
-  const entry = store.entryOrNull(executionId) as Record<string, any> | null;
-  const ctx = entry?.context && typeof entry.context === 'object'
-    ? entry.context as Record<string, any>
-    : null;
-  if (!ctx) return false;
-  if (ctx.cognitiveMode === 'robot-autonomy-controller') return true;
-  if (ctx.origin === 'autonomy' || ctx.inputSource === 'autonomy') return true;
-  const robotCtx = ctx.robotOperatorContext && typeof ctx.robotOperatorContext === 'object'
-    ? ctx.robotOperatorContext as Record<string, any>
-    : null;
-  if (robotCtx?.stimulusAgent === 'robot-autonomy-controller') return true;
-  const observer = robotCtx?.robotObserver && typeof robotCtx.robotObserver === 'object'
-    ? robotCtx.robotObserver as Record<string, any>
-    : null;
-  return observer?.requestedBy === 'robot-autonomy-controller'
-    || observer?.triggerSource === 'autonomy';
-}
+export { isAutonomousExecution };
 
 export class ModeController extends EventEmitter {
   private currentMode: AutonomyMode;

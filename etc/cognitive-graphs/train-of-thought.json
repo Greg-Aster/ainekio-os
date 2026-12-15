@@ -143,7 +143,8 @@
         "nodeType": "tts",
         "properties": {
           "source": "train-of-thought",
-          "defaultMode": "inner"
+          "defaultMode": "inner",
+          "muted": true
         }
       }
     },

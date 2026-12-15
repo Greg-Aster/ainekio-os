@@ -1,7 +1,19 @@
 /** Browser-safe terminal contracts. No runtime imports or startup side effects. */
-export type TerminalProvider = 'claude-code' | 'codex' | 'gemini'
+export type TerminalProvider = 'claude-code' | 'codex' | 'gemini' | 'qwen-code'
 export type TerminalSessionMode = 'execute' | 'chat' | 'tool'
 export type TerminalAccess = 'read-only' | 'repair'
+export type TerminalPolicyTier = 'read-only' | 'edit-only' | 'workspace-bounded' | 'full'
+export type TerminalTrustLevelName = 'observe' | 'suggest' | 'supervised_auto' | 'bounded_auto' | 'adaptive_auto'
+
+export interface TerminalTrustStatus {
+  trustLevel: TerminalTrustLevelName
+  effectiveTier: TerminalPolicyTier
+  onlineExposed: boolean
+  exposureSource?: string | null
+  clampedReason?: string
+  summary: string
+}
+
 export interface TerminalSession {
   id: string
   mode?: TerminalSessionMode
@@ -14,6 +26,7 @@ export interface TerminalSession {
   rows: number
   error?: string
   diagnostic?: { pending: number; submissionId?: string; threadId?: string }
+  trust?: TerminalTrustStatus
 }
 export interface DiagnosticRequest {
   chat?: boolean

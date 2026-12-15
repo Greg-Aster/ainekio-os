@@ -3,6 +3,7 @@ import {
   getTargetUser,
   loadGraphForMode,
   runGraph,
+  systemCodeReviewAuthorization,
   withUserContext,
   type GraphExecutionState,
   type SvelteFlowGraph,
@@ -61,7 +62,17 @@ export function parseSystemCodeReviewArgs(
   };
 }
 
-export async function runCycle(options: { username?: string; signal?: AbortSignal; taskBrief?: string } = {}) {
+export interface SystemCodeReviewCycleResult {
+  success: boolean;
+  executionId?: string;
+  reportExecutionId?: string;
+  report?: string;
+  error?: string;
+  pending?: boolean;
+  repairVerification?: unknown;
+}
+
+export async function runCycle(options: { username?: string; signal?: AbortSignal; taskBrief?: string } = {}): Promise<SystemCodeReviewCycleResult> {
   const requestedUsername = options.username?.trim() || undefined;
   if (requestedUsername && !SAFE_USERNAME_PATTERN.test(requestedUsername)) {
     throw new Error(`Invalid username format: ${requestedUsername}`);
@@ -74,8 +85,12 @@ export async function runCycle(options: { username?: string; signal?: AbortSigna
   return withUserContext(user, async () => {
     options.signal?.throwIfAborted();
     const issues = collectSystemReviewIssues(user.username);
+    const authorization = systemCodeReviewAuthorization(user.username);
     const { graph } = await loadGraphForMode('system-code-review', user.username);
-    const codeReview = { issueIds: issues.map(issue => issue.id) };
+    const codeReview = {
+      issueIds: issues.map(issue => issue.id),
+      allowSourceChanges: authorization.canRepair,
+    };
     const base = {
       username: user.username,
       userId: user.userId,
@@ -103,11 +118,14 @@ export async function runCycle(options: { username?: string; signal?: AbortSigna
         node => node.data.properties?.operation === 'record',
       );
       if (recorded?.recorded) {
+        const terminalOutputs = findNodeOutputs(graph, state, 'big_brother_tool_execution');
+        const repairVerification = terminalOutputs?.toolWork?.repairVerification;
         return {
           success: state.status !== 'failed' && !recorded.failed,
           executionId: state.executionId,
           report: recorded.response,
           error: state.error?.message,
+          ...(repairVerification ? { repairVerification } : {}),
         };
       }
       if (state.status === 'waiting') {

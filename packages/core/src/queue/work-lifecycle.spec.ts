@@ -399,3 +399,1099 @@ test('chat-work-handler buffers split-chunk SSE error frames and enforces author
     fs.rmSync(chatRoot, { recursive: true, force: true });
   }
 });
+
+test('human Environment Mode conversation turn supersedes waiting Environment Mode execution and reconciles outbox/queue while inner mode preserves it', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
+  const { createUser, getUserByUsername } = await import('../users.js');
+  const { openExecutionStore } = await import('../durable-execution/storage.js');
+  const { executionWorkInput } = await import('../durable-execution/coordinator-outbox.js');
+  const { QueueSystem } = await import('./queue-system.js');
+
+  if (!getAuthenticatedRuntimeId()) beginAuthenticatedRuntime();
+  const repoRoot = path.resolve(import.meta.dirname, '../../../..');
+  fs.mkdirSync(path.join(root, 'etc'), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'etc', 'queue.json'), path.join(root, 'etc', 'queue.json'));
+  if (!fs.existsSync(path.join(root, 'etc', 'agents.json'))) {
+    fs.copyFileSync(path.join(repoRoot, 'etc', 'agents.json'), path.join(root, 'etc', 'agents.json'));
+  }
+
+  const username = 'env-supersede-human';
+  if (!getUserByUsername(username)) {
+    createUser(username, 'fixture-password', 'standard');
+  }
+
+  const system = new QueueSystem();
+  try {
+    assert.equal(system.initialize(), true);
+
+    const envDef = {
+      graphId: 'Environment Mode',
+      graphHash: 'env-supersede-hash-1',
+      runtimeVersion: 'langgraph-svelteflow-1:test',
+      checkpointSchemaVersion: 1,
+      nodeVersions: {
+        environment_event_request: 'v1',
+        embodied_tool_wait: 'v1',
+      },
+    };
+    const actionId = `act-${randomUUID()}`;
+    const cmdEffectId = `eff-cmd-${randomUUID()}`;
+    const unadmittedEffectId = `eff-unadmitted-${randomUUID()}`;
+    const resumeEffectId = `eff-resume-${randomUUID()}`;
+
+    const store = openExecutionStore(username);
+    let executionId!: string;
+    let cmdTaskId!: string;
+    let resumeTaskId!: string;
+    try {
+      const record = store.enter(
+        username,
+        envDef,
+        `explore-turn-${randomUUID()}`,
+        {
+          graph: { name: 'Environment Mode', cognitiveMode: 'environment' },
+          context: {
+            cognitiveMode: 'environment',
+            sessionId: 'ainekio-01',
+            environmentObservation: { sessionId: 'ainekio-01' },
+          },
+        },
+      );
+      executionId = record.executionId;
+      const lease = store.claim(executionId, envDef);
+      try {
+        store.db.transaction(() => {
+          store.commitTransition(executionId, 'cp-explore-1', {
+            transitionId: 'tx-explore-1',
+            status: 'waiting',
+            dispatches: [
+              {
+                effectId: cmdEffectId,
+                kind: 'coordinator_work',
+                actionId,
+                payload: {
+                  type: 'environment_command',
+                  handler: 'environment.command',
+                  resource: 'environment:ainekio-01',
+                  source: 'environment',
+                  username,
+                  input: { id: actionId, type: 'captureImage', sessionId: 'ainekio-01' },
+                },
+              },
+              {
+                effectId: unadmittedEffectId,
+                kind: 'coordinator_work',
+                payload: {
+                  type: 'generic',
+                  handler: 'environment.visual-read',
+                  resource: 'camera',
+                  source: 'environment',
+                  username,
+                  input: { sessionId: 'ainekio-01' },
+                },
+              },
+              {
+                effectId: resumeEffectId,
+                kind: 'graph_resume',
+                payload: { executionId },
+              },
+            ],
+          });
+        }).immediate();
+        store.settle(lease, 'waiting', 'action_result');
+      } finally {
+        store.release(lease);
+      }
+
+      const cmdTask = system.queue.enqueue(executionWorkInput(store, store.dispatch(cmdEffectId)));
+      store.acknowledgeAdmission(cmdEffectId, cmdTask.id);
+      cmdTaskId = cmdTask.id;
+
+      const resumeTask = system.queue.enqueue(executionWorkInput(store, store.dispatch(resumeEffectId)));
+      store.acknowledgeAdmission(resumeEffectId, resumeTask.id);
+      resumeTaskId = resumeTask.id;
+    } finally {
+      store.close();
+    }
+
+    // 1. Private inner dialogue turn must NOT supersede the active Environment Mode execution.
+    const innerTask = system.enqueue({
+      type: 'user_message',
+      handler: 'chat.persona',
+      source: 'user',
+      username,
+      cognitiveMode: 'environment',
+      input: {
+        personaChat: {
+          message: 'Private internal reflection note',
+          mode: 'inner',
+          sessionId: 'inner-session-1',
+        },
+      },
+    });
+    assert.equal(innerTask.state, 'queued');
+    {
+      const verifyStore = openExecutionStore(username);
+      try {
+        assert.equal(verifyStore.get(executionId).status, 'waiting', 'mode: inner must preserve active Environment Mode execution');
+      } finally {
+        verifyStore.close();
+      }
+      assert.equal(system.queue.getTask(cmdTaskId)?.state, 'queued');
+      assert.equal(system.queue.getTask(resumeTaskId)?.state, 'queued');
+    }
+
+    // 2. Human conversation turn in Environment Mode immediately supersedes the waiting execution and its pending work.
+    const humanTask = system.enqueue({
+      type: 'user_message',
+      handler: 'chat.persona',
+      source: 'user',
+      username,
+      cognitiveMode: 'environment',
+      input: {
+        personaChat: {
+          message: 'Pause right there, Ainekio.',
+          mode: 'conversation',
+          sessionId: 'ainekio-01',
+        },
+      },
+    });
+    assert.equal(humanTask.state, 'queued');
+
+    const afterStore = openExecutionStore(username);
+    try {
+      assert.equal(afterStore.get(executionId).status, 'cancelled', 'waiting Environment Mode execution must be cancelled');
+      assert.ok(
+        ['cancelled', 'completed'].includes(afterStore.dispatch(cmdEffectId).status),
+        'admitted environment_command outbox effect must be settled/reconciled',
+      );
+      assert.ok(
+        afterStore.findEvent(executionId, `work:${cmdTaskId}:not-sent`)
+        || afterStore.findEvent(executionId, `work:${cmdTaskId}:undispatched`),
+        'admitted environment_command must record non-dispatch confirmation event',
+      );
+      assert.equal(afterStore.dispatch(unadmittedEffectId).status, 'cancelled', 'unadmitted coordinator_work outbox effect must be reconciled');
+      const unadmittedWorkId = afterStore.dispatch(unadmittedEffectId).workItemId;
+      assert.ok(unadmittedWorkId, 'reconcileTerminatedExecutionWork must attach cancelled admission receipt');
+      assert.ok(
+        afterStore.findEvent(executionId, `work:${unadmittedWorkId}:undispatched`),
+        'reconcileTerminatedExecutionWork must confirm undispatched event for never-started outbox work',
+      );
+    } finally {
+      afterStore.close();
+    }
+    assert.equal(system.queue.getTask(cmdTaskId)?.state, 'cancelled', 'pending environment_command queue item must be cancelled');
+    assert.equal(system.queue.getTask(resumeTaskId)?.state, 'cancelled', 'pending graph.resume queue item must be cancelled');
+  } finally {
+    await system.dispose();
+  }
+});
+
+test('superseding an autonomous Environment Mode execution parks its active objective in ForegroundMind and cancels it cleanly', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
+  const { createUser, getUserByUsername } = await import('../users.js');
+  const { openExecutionStore } = await import('../durable-execution/storage.js');
+  const { readForegroundMindState, resetForegroundMindCache } = await import('../subconscious-governor/foreground-mind.js');
+  const { QueueSystem } = await import('./queue-system.js');
+
+  if (!getAuthenticatedRuntimeId()) beginAuthenticatedRuntime();
+  const repoRoot = path.resolve(import.meta.dirname, '../../../..');
+  fs.mkdirSync(path.join(root, 'etc'), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'etc', 'queue.json'), path.join(root, 'etc', 'queue.json'));
+  if (!fs.existsSync(path.join(root, 'etc', 'agents.json'))) {
+    fs.copyFileSync(path.join(repoRoot, 'etc', 'agents.json'), path.join(root, 'etc', 'agents.json'));
+  }
+
+  const username = 'env-supersede-autonomy';
+  if (!getUserByUsername(username)) {
+    createUser(username, 'fixture-password', 'standard');
+  }
+  resetForegroundMindCache(username);
+
+  const system = new QueueSystem();
+  try {
+    assert.equal(system.initialize(), true);
+
+    const envDef = {
+      graphId: 'Environment Mode',
+      graphHash: 'env-autonomy-hash-1',
+      runtimeVersion: 'langgraph-svelteflow-1:test',
+      checkpointSchemaVersion: 1,
+      nodeVersions: {
+        environment_event_request: 'v1',
+        embodied_tool_wait: 'v1',
+      },
+    };
+    const objectiveId = `obj-${randomUUID()}`;
+    const store = openExecutionStore(username);
+    let executionId!: string;
+    try {
+      const record = store.enter(
+        username,
+        envDef,
+        `autonomy-explore-${randomUUID()}`,
+        {
+          graph: { name: 'Environment Mode', cognitiveMode: 'environment' },
+          context: {
+            cognitiveMode: 'environment',
+            origin: 'autonomy',
+            robotOperatorContext: {
+              sessionId: 'ainekio-01',
+              stimulusAgent: 'robot-autonomy-controller',
+              robotObserver: { triggerSource: 'autonomy' },
+            },
+            environmentObservation: {
+              sessionId: 'ainekio-01',
+              state: { body: { robotId: 'ainekio-sim-v2' } },
+            },
+          },
+        },
+      );
+      executionId = record.executionId;
+      const lease = store.claim(executionId, envDef);
+      try {
+        store.db.transaction(() => {
+          store.commitTransition(executionId, 'cp-auto-1', {
+            transitionId: 'tx-auto-1',
+            status: 'waiting',
+            task: {
+              objectiveId,
+              executionId,
+              completionCriteria: 'Inspect the open hallway corner',
+              objective: 'Explore the open hallway corner near the bookshelf',
+              instruction: 'Walk toward the hallway corner and look around',
+              source: 'autonomy',
+              decision: {
+                outcome: 'continue',
+                reason: 'Exploring unexplored sector',
+                objectiveComplete: false,
+              },
+              selectedAction: { type: 'walk', direction: 'forward' },
+              actionId: 'auto-act-1',
+              actionStatus: 'dispatched',
+              feedback: null,
+              baselineFrame: null,
+              updatedAt: new Date().toISOString(),
+            },
+          });
+        }).immediate();
+        store.settle(lease, 'waiting', 'action_result');
+      } finally {
+        store.release(lease);
+      }
+    } finally {
+      store.close();
+    }
+
+    const cancelled = system.supersedeActiveEnvironmentExecutions(username, {
+      sessionId: 'ainekio-01',
+      reason: 'Superseded by new human turn',
+    });
+    assert.deepEqual(cancelled, [executionId]);
+
+    const afterStore = openExecutionStore(username);
+    try {
+      assert.equal(afterStore.get(executionId).status, 'cancelled');
+    } finally {
+      afterStore.close();
+    }
+
+    const foreground = readForegroundMindState(username);
+    assert.ok(foreground.parkedObjectiveSummary, 'ForegroundMind must record the parked autonomous objective');
+    assert.equal(foreground.parkedObjectiveSummary?.objectiveId, objectiveId);
+    assert.equal(foreground.parkedObjectiveSummary?.executionId, executionId);
+    assert.equal(
+      foreground.parkedObjectiveSummary?.objective,
+      'Explore the open hallway corner near the bookshelf',
+    );
+    assert.equal(foreground.parkedObjectiveSummary?.reason, 'Superseded by new human turn');
+    assert.equal(foreground.parkedObjectiveSummary?.sessionId, 'ainekio-01');
+    assert.equal(foreground.parkedObjectiveSummary?.robotId, 'ainekio-sim-v2');
+  } finally {
+    resetForegroundMindCache(username);
+    await system.dispose();
+  }
+});
+
+test('robot-microphone audio_utterance environment_observation supersedes waiting autonomous Environment Mode execution and parks its objective', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
+  const { createUser, getUserByUsername } = await import('../users.js');
+  const { openExecutionStore } = await import('../durable-execution/storage.js');
+  const { executionWorkInput } = await import('../durable-execution/coordinator-outbox.js');
+  const { readForegroundMindState, resetForegroundMindCache } = await import('../subconscious-governor/foreground-mind.js');
+  const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js');
+  const { defineNode } = await import('../nodes/types.js');
+  const { QueueSystem } = await import('./queue-system.js');
+
+  if (!getAuthenticatedRuntimeId()) beginAuthenticatedRuntime();
+  const repoRoot = path.resolve(import.meta.dirname, '../../../..');
+  fs.mkdirSync(path.join(root, 'etc', 'cognitive-graphs'), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'etc', 'queue.json'), path.join(root, 'etc', 'queue.json'));
+  if (!fs.existsSync(path.join(root, 'etc', 'agents.json'))) {
+    fs.copyFileSync(path.join(repoRoot, 'etc', 'agents.json'), path.join(root, 'etc', 'agents.json'));
+  }
+
+  const username = 'env-supersede-voice-obs';
+  if (!getUserByUsername(username)) {
+    createUser(username, 'fixture-password', 'standard');
+  }
+  resetForegroundMindCache(username);
+
+  const probeGraphName = 'voice-supersede-probe';
+  const probeNodeId = 'test_voice_supersede_probe_node';
+  const observedStatusesDuringRun: string[] = [];
+  const probeNode = defineNode({
+    id: probeNodeId,
+    name: probeNodeId,
+    category: 'utility',
+    description: 'Records superseded execution status when environment.observation graph runs',
+    inputs: [],
+    outputs: [{ name: 'ok', type: 'boolean' }],
+    execute: async (_inputs, context) => {
+      const checkStore = openExecutionStore(context.username);
+      try {
+        for (const rec of checkStore.list(context.username)) {
+          if (rec.definition.graphId === 'Environment Mode') {
+            observedStatusesDuringRun.push(rec.status);
+          }
+        }
+      } finally {
+        checkStore.close();
+      }
+      return { ok: true };
+    },
+  });
+  nodeRegistry.set(probeNode.id, probeNode);
+  nodeExecutors.set(probeNode.id, probeNode.execute);
+  fs.writeFileSync(
+    path.join(root, 'etc', 'cognitive-graphs', `${probeGraphName}-mode.json`),
+    JSON.stringify({
+      version: '1.0',
+      format: 'svelte-flow',
+      name: 'Voice Supersede Probe',
+      cognitiveMode: 'environment',
+      scheduler: {
+        version: 1,
+        activation: 'demand',
+        skippedState: 'explicit',
+        sideEffectOrder: 'serial-topological',
+        maxLoopIterations: 5,
+      },
+      nodes: [{
+        id: 'probe',
+        type: 'genericNode',
+        position: { x: 0, y: 0 },
+        data: { label: 'probe', nodeType: probeNodeId, properties: {} },
+      }],
+      edges: [],
+    }),
+  );
+
+  const seedWaitingAutonomousExecution = (system: InstanceType<typeof QueueSystem>, objective: string) => {
+    const envDef = {
+      graphId: 'Environment Mode',
+      graphHash: `env-voice-hash-${randomUUID()}`,
+      runtimeVersion: 'langgraph-svelteflow-1:test',
+      checkpointSchemaVersion: 1,
+      nodeVersions: {
+        environment_event_request: 'v1',
+        embodied_tool_wait: 'v1',
+      },
+    };
+    const objectiveId = `obj-${randomUUID()}`;
+    const resumeEffectId = `eff-resume-${randomUUID()}`;
+    const store = openExecutionStore(username);
+    let executionId!: string;
+    let resumeTaskId!: string;
+    try {
+      const record = store.enter(
+        username,
+        envDef,
+        `autonomy-explore-${randomUUID()}`,
+        {
+          graph: { name: 'Environment Mode', cognitiveMode: 'environment' },
+          context: {
+            cognitiveMode: 'environment',
+            origin: 'autonomy',
+            robotOperatorContext: {
+              sessionId: 'ainekio-01',
+              stimulusAgent: 'robot-autonomy-controller',
+              robotObserver: { triggerSource: 'autonomy' },
+            },
+            environmentObservation: {
+              sessionId: 'ainekio-01',
+              state: { body: { robotId: 'ainekio-v2' } },
+            },
+          },
+        },
+      );
+      executionId = record.executionId;
+      const lease = store.claim(executionId, envDef);
+      try {
+        store.db.transaction(() => {
+          store.commitTransition(executionId, `cp-auto-${randomUUID()}`, {
+            transitionId: `tx-auto-${randomUUID()}`,
+            status: 'waiting',
+            task: {
+              objectiveId,
+              executionId,
+              completionCriteria: 'Inspect the room',
+              objective,
+              instruction: objective,
+              source: 'autonomy',
+              decision: {
+                outcome: 'continue',
+                reason: 'Full Auto exploration loop',
+                objectiveComplete: false,
+              },
+              selectedAction: { type: 'walk', direction: 'forward' },
+              actionId: `act-${randomUUID()}`,
+              actionStatus: 'dispatched',
+              feedback: null,
+              baselineFrame: null,
+              updatedAt: new Date().toISOString(),
+            },
+            dispatches: [{
+              effectId: resumeEffectId,
+              kind: 'graph_resume',
+              payload: { executionId },
+            }],
+          });
+        }).immediate();
+        store.settle(lease, 'waiting', 'action_result');
+      } finally {
+        store.release(lease);
+      }
+      const resumeTask = system.queue.enqueue(executionWorkInput(store, store.dispatch(resumeEffectId)));
+      store.acknowledgeAdmission(resumeEffectId, resumeTask.id);
+      resumeTaskId = resumeTask.id;
+    } finally {
+      store.close();
+    }
+    return { executionId, objectiveId, resumeTaskId };
+  };
+
+  const system = new QueueSystem();
+  try {
+    assert.equal(system.initialize(), true);
+
+    // 1. Admission-time supersession via QueueSystem.enqueue for audio_utterance with player text.
+    const first = seedWaitingAutonomousExecution(system, 'Explore toward the living room rug');
+    const queuedVoiceTask = system.enqueue({
+      type: 'environment_observation',
+      handler: 'environment.observation',
+      source: 'environment',
+      username,
+      cognitiveMode: 'environment',
+      input: {
+        graph: probeGraphName,
+        observation: {
+          id: `obs-mic-${randomUUID()}`,
+          environmentId: 'ainekio',
+          adapter: 'ainekio-gateway',
+          sessionId: 'ainekio-01',
+          timestamp: new Date().toISOString(),
+          metadata: { perceptionEvent: 'audio_utterance' },
+          text: [{
+            id: `utt-${randomUUID()}`,
+            source: 'player',
+            text: 'Hey Ainekio, come over here.',
+            timestamp: new Date().toISOString(),
+            channel: 'microphone',
+          }],
+        },
+      },
+      metadata: { producer: 'environment-bridge', sessionId: 'ainekio-01' },
+    });
+    assert.equal(queuedVoiceTask.state, 'queued');
+
+    {
+      const verifyStore = openExecutionStore(username);
+      try {
+        assert.equal(verifyStore.get(first.executionId).status, 'cancelled', 'audio_utterance enqueue must cancel active autonomous execution');
+      } finally {
+        verifyStore.close();
+      }
+      assert.equal(system.queue.getTask(first.resumeTaskId)?.state, 'cancelled');
+      const foreground = readForegroundMindState(username);
+      assert.equal(foreground.parkedObjectiveSummary?.executionId, first.executionId);
+      assert.equal(foreground.parkedObjectiveSummary?.objectiveId, first.objectiveId);
+      assert.equal(foreground.parkedObjectiveSummary?.objective, 'Explore toward the living room rug');
+      assert.equal(foreground.parkedObjectiveSummary?.reason, 'Superseded by newer human voice turn on robot session');
+      assert.equal(foreground.parkedObjectiveSummary?.sessionId, 'ainekio-01');
+      assert.equal(foreground.parkedObjectiveSummary?.robotId, 'ainekio-v2');
+    }
+
+    // 2. Execution-time supersession via ExecutionEngine environment.observation handler
+    // (covers publishEnvironmentObservation -> UnifiedQueueManager.enqueue directly).
+    const second = seedWaitingAutonomousExecution(system, 'Wander around the workbench');
+    const directVoiceTask = system.queue.enqueue({
+      type: 'environment_observation',
+      handler: 'environment.observation',
+      source: 'environment',
+      username,
+      cognitiveMode: 'environment',
+      input: {
+        graph: probeGraphName,
+        observation: {
+          id: `obs-mic-direct-${randomUUID()}`,
+          environmentId: 'ainekio',
+          adapter: 'ainekio-gateway',
+          sessionId: 'ainekio-01',
+          timestamp: new Date().toISOString(),
+          metadata: { perceptionEvent: 'audio_utterance' },
+          text: [{
+            id: `utt-direct-${randomUUID()}`,
+            source: 'player',
+            text: 'Stop exploring and look at me.',
+            timestamp: new Date().toISOString(),
+            channel: 'microphone',
+          }],
+        },
+      },
+      metadata: { producer: 'environment-bridge', sessionId: 'ainekio-01' },
+    });
+    assert.ok(system.queue.claim(directVoiceTask.id));
+    await (system.engine as unknown as { execute(work: typeof directVoiceTask): Promise<void> }).execute(directVoiceTask);
+    assert.equal(system.queue.getTask(directVoiceTask.id)?.state, 'completed');
+
+    {
+      const verifyStore = openExecutionStore(username);
+      try {
+        assert.equal(verifyStore.get(second.executionId).status, 'cancelled', 'environment.observation handler must supersede active autonomous execution before running graph');
+      } finally {
+        verifyStore.close();
+      }
+      assert.equal(system.queue.getTask(second.resumeTaskId)?.state, 'cancelled');
+      assert.ok(
+        observedStatusesDuringRun.length > 0 && observedStatusesDuringRun.every(status => status === 'cancelled'),
+        `Active Environment Mode executions must already be cancelled before voice turn graph executes (saw: ${observedStatusesDuringRun.join(', ')})`,
+      );
+      const foreground = readForegroundMindState(username);
+      assert.equal(foreground.parkedObjectiveSummary?.executionId, second.executionId);
+      assert.equal(foreground.parkedObjectiveSummary?.objectiveId, second.objectiveId);
+      assert.equal(foreground.parkedObjectiveSummary?.objective, 'Wander around the workbench');
+      assert.equal(foreground.parkedObjectiveSummary?.reason, 'Superseded by newer human voice turn on robot session');
+    }
+  } finally {
+    nodeRegistry.delete(probeNode.id);
+    nodeExecutors.delete(probeNode.id);
+    resetForegroundMindCache(username);
+    await system.dispose();
+  }
+});
+
+test('non-disruptive non-human environment_observation dispatches (autonomy, wake bodyEvent, state/camera) never supersede active Environment Mode executions', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
+  const { createUser, getUserByUsername } = await import('../users.js');
+  const { openExecutionStore } = await import('../durable-execution/storage.js');
+  const { readForegroundMindState, resetForegroundMindCache } = await import('../subconscious-governor/foreground-mind.js');
+  const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js');
+  const { defineNode } = await import('../nodes/types.js');
+  const { QueueSystem, isHumanVoiceObservationTask, isPhysicalDisruptionBodyEventTask } = await import('./queue-system.js');
+
+  if (!getAuthenticatedRuntimeId()) beginAuthenticatedRuntime();
+  const repoRoot = path.resolve(import.meta.dirname, '../../../..');
+  fs.mkdirSync(path.join(root, 'etc', 'cognitive-graphs'), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'etc', 'queue.json'), path.join(root, 'etc', 'queue.json'));
+  if (!fs.existsSync(path.join(root, 'etc', 'agents.json'))) {
+    fs.copyFileSync(path.join(repoRoot, 'etc', 'agents.json'), path.join(root, 'etc', 'agents.json'));
+  }
+
+  const username = 'env-preserve-nonhuman-obs';
+  if (!getUserByUsername(username)) {
+    createUser(username, 'fixture-password', 'standard');
+  }
+  resetForegroundMindCache(username);
+
+  const noopGraphName = 'nonhuman-obs-noop';
+  const noopNodeId = 'test_nonhuman_obs_noop_node';
+  const noopNode = defineNode({
+    id: noopNodeId,
+    name: noopNodeId,
+    category: 'utility',
+    description: 'No-op graph node for non-human observation test',
+    inputs: [],
+    outputs: [{ name: 'ok', type: 'boolean' }],
+    execute: async () => ({ ok: true }),
+  });
+  nodeRegistry.set(noopNode.id, noopNode);
+  nodeExecutors.set(noopNode.id, noopNode.execute);
+  fs.writeFileSync(
+    path.join(root, 'etc', 'cognitive-graphs', `${noopGraphName}-mode.json`),
+    JSON.stringify({
+      version: '1.0',
+      format: 'svelte-flow',
+      name: 'Nonhuman Obs Noop',
+      cognitiveMode: 'environment',
+      scheduler: {
+        version: 1,
+        activation: 'demand',
+        skippedState: 'explicit',
+        sideEffectOrder: 'serial-topological',
+        maxLoopIterations: 5,
+      },
+      nodes: [{
+        id: 'noop',
+        type: 'genericNode',
+        position: { x: 0, y: 0 },
+        data: { label: 'noop', nodeType: noopNodeId, properties: {} },
+      }],
+      edges: [],
+    }),
+  );
+
+  const system = new QueueSystem();
+  try {
+    assert.equal(system.initialize(), true);
+
+    const envDef = {
+      graphId: 'Environment Mode',
+      graphHash: 'env-preserve-hash-1',
+      runtimeVersion: 'langgraph-svelteflow-1:test',
+      checkpointSchemaVersion: 1,
+      nodeVersions: {
+        environment_event_request: 'v1',
+        embodied_tool_wait: 'v1',
+      },
+    };
+    const store = openExecutionStore(username);
+    let executionId!: string;
+    try {
+      const record = store.enter(
+        username,
+        envDef,
+        `active-explore-${randomUUID()}`,
+        {
+          graph: { name: 'Environment Mode', cognitiveMode: 'environment' },
+          context: {
+            cognitiveMode: 'environment',
+            origin: 'autonomy',
+            robotOperatorContext: {
+              sessionId: 'ainekio-01',
+              stimulusAgent: 'robot-autonomy-controller',
+              robotObserver: { triggerSource: 'autonomy' },
+            },
+            environmentObservation: { sessionId: 'ainekio-01' },
+          },
+        },
+      );
+      executionId = record.executionId;
+      const lease = store.claim(executionId, envDef);
+      try {
+        store.db.transaction(() => {
+          store.commitTransition(executionId, 'cp-keep-1', {
+            transitionId: 'tx-keep-1',
+            status: 'waiting',
+            task: {
+              objectiveId: 'obj-keep-1',
+              executionId,
+              completionCriteria: 'Keep exploring',
+              objective: 'Stay on current autonomous exploration',
+              instruction: 'Keep exploring',
+              source: 'autonomy',
+              decision: { outcome: 'continue', reason: 'Active', objectiveComplete: false },
+              selectedAction: { type: 'walk', direction: 'forward' },
+              actionId: 'keep-act-1',
+              actionStatus: 'dispatched',
+              feedback: null,
+              baselineFrame: null,
+              updatedAt: new Date().toISOString(),
+            },
+          });
+        }).immediate();
+        store.settle(lease, 'waiting', 'action_result');
+      } finally {
+        store.release(lease);
+      }
+    } finally {
+      store.close();
+    }
+
+    const nonHumanInputs = [
+      // 1. Autonomous robot-autonomy-controller stimulus (source: 'autonomy')
+      {
+        type: 'environment_observation' as const,
+        handler: 'environment.observation',
+        source: 'autonomy' as const,
+        username,
+        cognitiveMode: 'environment' as const,
+        input: {
+          graph: noopGraphName,
+          triggeredBy: 'robot-autonomy-controller',
+          robotOperatorContext: {
+            stimulusAgent: 'robot-autonomy-controller',
+            robotObserver: { triggerSource: 'autonomy' },
+          },
+          observation: {
+            id: `obs-auto-${randomUUID()}`,
+            environmentId: 'ainekio',
+            adapter: 'ainekio-gateway',
+            sessionId: 'ainekio-01',
+            timestamp: new Date().toISOString(),
+            text: [{ id: 'sys-1', source: 'system', text: 'Autonomy salience tick', timestamp: new Date().toISOString() }],
+          },
+        },
+        metadata: { producer: 'robot-autonomy-controller', sessionId: 'ainekio-01' },
+      },
+      // 2. Startup wake body event observation without player text
+      {
+        type: 'environment_observation' as const,
+        handler: 'environment.observation',
+        source: 'environment' as const,
+        username,
+        cognitiveMode: 'environment' as const,
+        input: {
+          graph: noopGraphName,
+          observation: {
+            id: `obs-body-wake-${randomUUID()}`,
+            environmentId: 'ainekio',
+            adapter: 'ainekio-gateway',
+            sessionId: 'ainekio-01',
+            timestamp: new Date().toISOString(),
+            metadata: { perceptionEvent: 'body_event' },
+            state: { bodyEvent: { name: 'body_event', event_id: 'wake-keep-1', robot_id: 'ainekio-v2', data: { kind: 'wake', reason: 'boot' } } },
+          },
+        },
+        metadata: { producer: 'environment-bridge', sessionId: 'ainekio-01' },
+      },
+      // 3. Camera/state observation with whitespace-only player text and environment text
+      {
+        type: 'environment_observation' as const,
+        handler: 'environment.observation',
+        source: 'environment' as const,
+        username,
+        cognitiveMode: 'environment' as const,
+        input: {
+          graph: noopGraphName,
+          observation: {
+            id: `obs-cam-${randomUUID()}`,
+            environmentId: 'ainekio',
+            adapter: 'ainekio-gateway',
+            sessionId: 'ainekio-01',
+            timestamp: new Date().toISOString(),
+            text: [
+              { id: 'blank-player', source: 'player', text: '   ', timestamp: new Date().toISOString() },
+              { id: 'env-note', source: 'environment', text: 'Camera frame refreshed', timestamp: new Date().toISOString() },
+            ],
+          },
+        },
+        metadata: { producer: 'environment-bridge', sessionId: 'ainekio-01' },
+      },
+      // 4. Autonomous dispatch that happens to carry quoted player text in observation
+      {
+        type: 'environment_observation' as const,
+        handler: 'environment.observation',
+        source: 'autonomy' as const,
+        username,
+        cognitiveMode: 'environment' as const,
+        input: {
+          graph: noopGraphName,
+          triggeredBy: 'robot-autonomy-controller',
+          observation: {
+            id: `obs-auto-with-text-${randomUUID()}`,
+            environmentId: 'ainekio',
+            adapter: 'ainekio-gateway',
+            sessionId: 'ainekio-01',
+            timestamp: new Date().toISOString(),
+            text: [{ id: 'stale-player', source: 'player', text: 'Earlier transcript', timestamp: new Date().toISOString() }],
+          },
+        },
+      },
+    ];
+
+    for (const candidate of nonHumanInputs) {
+      assert.equal(isHumanVoiceObservationTask(candidate).isHumanVoice, false);
+      assert.equal(isPhysicalDisruptionBodyEventTask(candidate).isPhysicalDisruption, false);
+      const task = system.enqueue(candidate);
+      assert.ok(system.queue.claim(task.id));
+      await (system.engine as unknown as { execute(work: typeof task): Promise<void> }).execute(task);
+      assert.equal(system.queue.getTask(task.id)?.state, 'completed');
+    }
+
+    const afterStore = openExecutionStore(username);
+    try {
+      assert.equal(
+        afterStore.get(executionId).status,
+        'waiting',
+        'Non-disruptive non-human observations must never supersede active Environment Mode executions',
+      );
+    } finally {
+      afterStore.close();
+    }
+    const foreground = readForegroundMindState(username);
+    assert.equal(
+      foreground.parkedObjectiveSummary ?? null,
+      null,
+      'Non-disruptive non-human observations must not park the active autonomous objective in ForegroundMind',
+    );
+  } finally {
+    nodeRegistry.delete(noopNode.id);
+    nodeExecutors.delete(noopNode.id);
+    resetForegroundMindCache(username);
+    await system.dispose();
+  }
+});
+
+test('physical disruption body events (tipped, rapid_movement, servo_stall) supersede active Environment Mode executions and park interrupted goal in ForegroundMind', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
+  const { createUser, getUserByUsername } = await import('../users.js');
+  const { openExecutionStore } = await import('../durable-execution/storage.js');
+  const { executionWorkInput } = await import('../durable-execution/coordinator-outbox.js');
+  const { readForegroundMindState, resetForegroundMindCache } = await import('../subconscious-governor/foreground-mind.js');
+  const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js');
+  const { defineNode } = await import('../nodes/types.js');
+  const { QueueSystem, isPhysicalDisruptionBodyEventTask } = await import('./queue-system.js');
+
+  if (!getAuthenticatedRuntimeId()) beginAuthenticatedRuntime();
+  const repoRoot = path.resolve(import.meta.dirname, '../../../..');
+  fs.mkdirSync(path.join(root, 'etc', 'cognitive-graphs'), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'etc', 'queue.json'), path.join(root, 'etc', 'queue.json'));
+  if (!fs.existsSync(path.join(root, 'etc', 'agents.json'))) {
+    fs.copyFileSync(path.join(repoRoot, 'etc', 'agents.json'), path.join(root, 'etc', 'agents.json'));
+  }
+
+  const username = 'env-supersede-disruption';
+  if (!getUserByUsername(username)) {
+    createUser(username, 'fixture-password', 'standard');
+  }
+  resetForegroundMindCache(username);
+
+  const observedStatusesDuringRun: string[] = [];
+  const probeGraphName = 'disruption-supersede-probe';
+  const probeNodeId = 'test_disruption_supersede_probe_node';
+  const probeNode = defineNode({
+    id: probeNodeId,
+    name: probeNodeId,
+    category: 'utility',
+    description: 'Records superseded execution status before body_event graph executes',
+    inputs: [],
+    outputs: [{ name: 'ok', type: 'boolean' }],
+    execute: async (_inputs, context) => {
+      const checkStore = openExecutionStore(context.username);
+      try {
+        for (const rec of checkStore.list(context.username)) {
+          if (rec.definition.graphId === 'Environment Mode') {
+            observedStatusesDuringRun.push(rec.status);
+          }
+        }
+      } finally {
+        checkStore.close();
+      }
+      return { ok: true };
+    },
+  });
+  nodeRegistry.set(probeNode.id, probeNode);
+  nodeExecutors.set(probeNode.id, probeNode.execute);
+  fs.writeFileSync(
+    path.join(root, 'etc', 'cognitive-graphs', `${probeGraphName}-mode.json`),
+    JSON.stringify({
+      version: '1.0',
+      format: 'svelte-flow',
+      name: 'Disruption Supersede Probe',
+      cognitiveMode: 'environment',
+      scheduler: {
+        version: 1,
+        activation: 'demand',
+        skippedState: 'explicit',
+        sideEffectOrder: 'serial-topological',
+        maxLoopIterations: 5,
+      },
+      nodes: [{
+        id: 'probe',
+        type: 'genericNode',
+        position: { x: 0, y: 0 },
+        data: { label: 'probe', nodeType: probeNodeId, properties: {} },
+      }],
+      edges: [],
+    }),
+  );
+
+  const seedActiveWalk = (system: InstanceType<typeof QueueSystem>, objective: string) => {
+    const envDef = {
+      graphId: 'Environment Mode',
+      graphHash: `env-disruption-hash-${randomUUID()}`,
+      runtimeVersion: 'langgraph-svelteflow-1:test',
+      checkpointSchemaVersion: 1,
+      nodeVersions: {
+        environment_event_request: 'v1',
+        embodied_tool_wait: 'v1',
+      },
+    };
+    const objectiveId = `obj-${randomUUID()}`;
+    const resumeEffectId = `eff-resume-${randomUUID()}`;
+    const store = openExecutionStore(username);
+    let executionId!: string;
+    let resumeTaskId!: string;
+    try {
+      const record = store.enter(
+        username,
+        envDef,
+        `walk-exec-${randomUUID()}`,
+        {
+          graph: { name: 'Environment Mode', cognitiveMode: 'environment' },
+          context: {
+            cognitiveMode: 'environment',
+            origin: 'autonomy',
+            robotOperatorContext: {
+              sessionId: 'ainekio-01',
+              stimulusAgent: 'robot-autonomy-controller',
+              robotObserver: { triggerSource: 'autonomy' },
+            },
+            environmentObservation: {
+              sessionId: 'ainekio-01',
+              state: { body: { robotId: 'ainekio-v2' } },
+            },
+          },
+        },
+      );
+      executionId = record.executionId;
+      const lease = store.claim(executionId, envDef);
+      try {
+        store.db.transaction(() => {
+          store.commitTransition(executionId, `cp-walk-${randomUUID()}`, {
+            transitionId: `tx-walk-${randomUUID()}`,
+            status: 'waiting',
+            task: {
+              objectiveId,
+              executionId,
+              completionCriteria: 'Walk to hallway',
+              objective,
+              instruction: objective,
+              source: 'autonomy',
+              decision: { outcome: 'continue', reason: 'Walking', objectiveComplete: false },
+              selectedAction: { type: 'walk', direction: 'forward' },
+              actionId: `act-${randomUUID()}`,
+              actionStatus: 'dispatched',
+              feedback: null,
+              baselineFrame: null,
+              updatedAt: new Date().toISOString(),
+            },
+            dispatches: [{
+              effectId: resumeEffectId,
+              kind: 'graph_resume',
+              payload: { executionId },
+            }],
+          });
+        }).immediate();
+        store.settle(lease, 'waiting', 'action_result');
+      } finally {
+        store.release(lease);
+      }
+      const resumeTask = system.queue.enqueue(executionWorkInput(store, store.dispatch(resumeEffectId)));
+      store.acknowledgeAdmission(resumeEffectId, resumeTask.id);
+      resumeTaskId = resumeTask.id;
+    } finally {
+      store.close();
+    }
+    return { executionId, objectiveId, resumeTaskId };
+  };
+
+  const makeDisruptionTask = (kind: 'tipped' | 'rapid_movement' | 'servo_stall') => ({
+    type: 'environment_observation' as const,
+    handler: 'environment.observation',
+    source: 'environment' as const,
+    username,
+    cognitiveMode: 'environment' as const,
+    input: {
+      graph: probeGraphName,
+      observation: {
+        id: `obs-${kind}-${randomUUID()}`,
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        sessionId: 'ainekio-01',
+        timestamp: new Date().toISOString(),
+        metadata: { perceptionEvent: 'body_event' },
+        state: {
+          bodyEvent: {
+            name: 'body_event',
+            event_id: `${kind}-ev-${randomUUID()}`,
+            data: { kind },
+          },
+        },
+      },
+    },
+    metadata: { producer: 'environment-bridge', sessionId: 'ainekio-01' },
+  });
+
+  const system = new QueueSystem();
+  try {
+    assert.equal(system.initialize(), true);
+
+    // 1. Helper classification check
+    for (const kind of ['tipped', 'rapid_movement', 'servo_stall'] as const) {
+      assert.deepEqual(isPhysicalDisruptionBodyEventTask(makeDisruptionTask(kind)), {
+        isPhysicalDisruption: true,
+        kind,
+        sessionId: 'ainekio-01',
+      });
+    }
+    // Spoken human utterance carrying stale rapid_movement does NOT classify as physical disruption (voice turn owns it)
+    const voiceWithStaleBody = {
+      ...makeDisruptionTask('rapid_movement'),
+      input: {
+        ...makeDisruptionTask('rapid_movement').input,
+        observation: {
+          ...makeDisruptionTask('rapid_movement').input.observation,
+          text: [{ id: 'v1', source: 'player', text: 'Stop!', timestamp: new Date().toISOString() }],
+        },
+      },
+    };
+    assert.equal(isPhysicalDisruptionBodyEventTask(voiceWithStaleBody).isPhysicalDisruption, false);
+
+    // 2. Admission-time supersession via QueueSystem.enqueue (rapid_movement)
+    const first = seedActiveWalk(system, 'Walk toward the doorway');
+    const enqueuedDisruption = system.enqueue(makeDisruptionTask('rapid_movement'));
+    assert.equal(enqueuedDisruption.state, 'queued');
+    {
+      const verifyStore = openExecutionStore(username);
+      try {
+        assert.equal(verifyStore.get(first.executionId).status, 'cancelled');
+      } finally {
+        verifyStore.close();
+      }
+      assert.equal(system.queue.getTask(first.resumeTaskId)?.state, 'cancelled');
+      const foreground = readForegroundMindState(username);
+      assert.equal(foreground.parkedObjectiveSummary?.executionId, first.executionId);
+      assert.equal(foreground.parkedObjectiveSummary?.objectiveId, first.objectiveId);
+      assert.equal(foreground.parkedObjectiveSummary?.objective, 'Walk toward the doorway');
+      assert.equal(foreground.parkedObjectiveSummary?.reason, 'Interrupted by physical body event (rapid_movement)');
+    }
+
+    // 3. Execution-time supersession via ExecutionEngine environment.observation handler (tipped & servo_stall)
+    for (const kind of ['tipped', 'servo_stall'] as const) {
+      observedStatusesDuringRun.length = 0;
+      const active = seedActiveWalk(system, `Explore hallway before ${kind}`);
+      const directTask = system.queue.enqueue(makeDisruptionTask(kind));
+      assert.ok(system.queue.claim(directTask.id));
+      await (system.engine as unknown as { execute(work: typeof directTask): Promise<void> }).execute(directTask);
+      assert.equal(system.queue.getTask(directTask.id)?.state, 'completed');
+
+      const verifyStore = openExecutionStore(username);
+      try {
+        assert.equal(verifyStore.get(active.executionId).status, 'cancelled');
+      } finally {
+        verifyStore.close();
+      }
+      assert.equal(system.queue.getTask(active.resumeTaskId)?.state, 'cancelled');
+      assert.ok(
+        observedStatusesDuringRun.length > 0 && observedStatusesDuringRun.every(status => status === 'cancelled'),
+        `Active Environment Mode executions must be cancelled before ${kind} body_event graph runs`,
+      );
+      const foreground = readForegroundMindState(username);
+      assert.equal(foreground.parkedObjectiveSummary?.executionId, active.executionId);
+      assert.equal(foreground.parkedObjectiveSummary?.objective, `Explore hallway before ${kind}`);
+      assert.equal(foreground.parkedObjectiveSummary?.reason, `Interrupted by physical body event (${kind})`);
+    }
+  } finally {
+    nodeRegistry.delete(probeNode.id);
+    nodeExecutors.delete(probeNode.id);
+    resetForegroundMindCache(username);
+    await system.dispose();
+  }
+});

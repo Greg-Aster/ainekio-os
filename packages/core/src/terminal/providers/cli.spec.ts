@@ -574,3 +574,307 @@ test('buildSanitizedChildEnv and prepareIsolatedGeminiHome strip secrets, unrela
     await fs.rm(isoRoot, { recursive: true, force: true })
   }
 })
+
+test('qwen-code CLI invocation, sanitized env, and stream-json event parsing preserve threadId, permissions, and turnCompleted', async () => {
+  const qwenEnv = buildSanitizedChildEnv('qwen-code', undefined, {
+    PATH: '/usr/bin:/bin',
+    MH_TERMINAL_VIEWER_TOKEN: 'secret-viewer-token',
+    MH_TERMINAL_PROVIDER: 'qwen-code',
+    OPENAI_API_KEY: 'sk-openai-secret',
+    ANTHROPIC_API_KEY: 'sk-anthropic-secret',
+  })
+  assert.equal(qwenEnv.LOCAL_LLAMACPP_API_KEY, 'local')
+  assert.equal(qwenEnv.QWEN_CODE_SUPPRESS_YOLO_WARNING, '1')
+  assert.equal(qwenEnv.MH_TERMINAL_VIEWER_TOKEN, undefined)
+  assert.equal(qwenEnv.MH_TERMINAL_PROVIDER, undefined)
+  assert.equal(qwenEnv.OPENAI_API_KEY, undefined)
+  assert.equal(qwenEnv.ANTHROPIC_API_KEY, undefined)
+
+  const readOnlyInv = buildBigBrotherCLIInvocation('qwen-code', 'inspect files', {
+    toolAccess: 'read-only',
+    model: 'qwen4-35b-a3b',
+  }, root)
+  try {
+    assert.ok(readOnlyInv.args.includes('--output-format'))
+    assert.equal(readOnlyInv.args[readOnlyInv.args.indexOf('--approval-mode') + 1], 'plan')
+    assert.equal(readOnlyInv.args[readOnlyInv.args.indexOf('--model') + 1], 'qwen4-35b-a3b')
+    assert.equal(readOnlyInv.stdin, 'inspect files')
+  } finally {
+    await fs.rm(readOnlyInv.tempDir, { recursive: true, force: true })
+  }
+
+  const chatInv = buildBigBrotherCLIInvocation('qwen-code', 'fix tests', {
+    session: { threadId: 'sess-1234' },
+  }, root)
+  try {
+    assert.equal(chatInv.args[chatInv.args.indexOf('--approval-mode') + 1], 'yolo')
+    assert.equal(chatInv.args[chatInv.args.indexOf('--resume') + 1], 'sess-1234')
+    assert.equal(chatInv.stdin, 'fix tests')
+  } finally {
+    await fs.rm(chatInv.tempDir, { recursive: true, force: true })
+  }
+
+  const initEv = parseBigBrotherTerminalEvent('qwen-code', JSON.stringify({
+    type: 'system',
+    subtype: 'init',
+    session_id: 'sess-1234',
+    model: 'qwen4-35b-a3b',
+  }))
+  assert.equal(initEv.threadId, 'sess-1234')
+  assert.match(initEv.displayLines[0], /\[Qwen\] Session sess-1234 \(qwen4-35b-a3b\)/)
+
+  const streamEv = parseBigBrotherTerminalEvent('qwen-code', JSON.stringify({
+    type: 'stream_event',
+    session_id: 'sess-1234',
+    event: { type: 'goal_state' },
+  }))
+  assert.deepEqual(streamEv.displayLines, [])
+  assert.equal(streamEv.threadId, 'sess-1234')
+
+  const resEv = parseBigBrotherTerminalEvent('qwen-code', JSON.stringify({
+    type: 'result',
+    subtype: 'success',
+    session_id: 'sess-1234',
+    is_error: false,
+    result: 'All 20 tests passing.',
+  }))
+  assert.equal(resEv.finalText, 'All 20 tests passing.')
+  assert.equal(resEv.threadId, 'sess-1234')
+  assert.equal(resEv.turnCompleted, true)
+})
+
+test('startEphemeralLlamaCppLoraProxy resolves adapter path to integer ID, injects lora/cache_prompt, streams SSE & JSON, refreshes on error, and closes cleanly', async t => {
+  const http = await import('node:http')
+  const { startEphemeralLlamaCppLoraProxy } = await import('./session.js')
+  const { prepareIsolatedQwenHome } = await import('./cli.js')
+
+  let loraAdapterFetches = 0
+  let currentCodingAdapterId = 2
+  let failStaleIdOnce = false
+  const receivedBodies: Array<Record<string, any>> = []
+
+  const upstream = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/lora-adapters?model=qwen4-35b-a3b') {
+      loraAdapterFetches++
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify([
+        { id: 0, path: '/adapters/persona.gguf', scale: 0 },
+        { id: currentCodingAdapterId, path: '/adapters/coding-agent-35b.gguf', scale: 0 },
+      ]))
+      return
+    }
+    if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      receivedBodies.push(payload)
+
+      if (failStaleIdOnce && payload.lora?.[0]?.id !== currentCodingAdapterId) {
+        failStaleIdOnce = false
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'stale adapter id after worker reload' } }))
+        return
+      }
+
+      if (payload.stream === true) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+        res.write('data: {"choices":[{"delta":{"content":"hello "}}]}\n\n')
+        res.write('data: {"choices":[{"delta":{"content":"world"}}]}\n\n')
+        res.write('data: [DONE]\n\n')
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ id: 'chatcmpl-1', choices: [{ message: { role: 'assistant', content: 'ok' } }] }))
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise<void>(resolve => { upstream.closeAllConnections?.(); upstream.close(() => resolve()) }))
+  const upstreamAddr = upstream.address()
+  assert.ok(upstreamAddr && typeof upstreamAddr !== 'string')
+
+  const postProxy = (port: number, payload: Record<string, unknown>) => new Promise<{
+    statusCode: number
+    contentType: string
+    body: string
+  }>((resolve, reject) => {
+    const raw = JSON.stringify(payload)
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: '/v1/chat/completions',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(raw) },
+    }, res => {
+      res.setEncoding('utf8')
+      let body = ''
+      res.on('data', chunk => { body += chunk })
+      res.on('end', () => resolve({
+        statusCode: res.statusCode ?? 0,
+        contentType: String(res.headers['content-type'] || ''),
+        body,
+      }))
+    })
+    req.once('error', reject)
+    req.end(raw)
+  })
+
+  const proxy = await startEphemeralLlamaCppLoraProxy({
+    upstreamEndpoint: `http://127.0.0.1:${upstreamAddr.port}`,
+    model: 'qwen4-35b-a3b',
+    loraAdapters: [{ path: '/adapters/coding-agent-35b.gguf', scale: 1.0 }],
+    enableThinking: true,
+  })
+  assert.equal(proxy.baseUrl, `http://127.0.0.1:${proxy.port}/v1`)
+
+  try {
+    // 1. JSON completion queries /lora-adapters once and injects lora + cache_prompt + enable_thinking
+    const jsonRes = await postProxy(proxy.port, {
+      model: 'qwen4-35b-a3b',
+      messages: [{ role: 'user', content: 'Fix bug' }],
+      stream: false,
+    })
+    assert.equal(jsonRes.statusCode, 200)
+    assert.equal(JSON.parse(jsonRes.body).choices[0].message.content, 'ok')
+    assert.equal(loraAdapterFetches, 1)
+    assert.deepEqual(receivedBodies[0].lora, [{ id: 2, scale: 1 }])
+    assert.equal(receivedBodies[0].cache_prompt, true)
+    assert.deepEqual(receivedBodies[0].chat_template_kwargs, { enable_thinking: true })
+
+    // 2. Streaming SSE completion reuses cached adapter ID and forwards SSE transparently
+    const sseRes = await postProxy(proxy.port, {
+      model: 'qwen4-35b-a3b',
+      messages: [{ role: 'user', content: 'Stream patch' }],
+      stream: true,
+    })
+    assert.equal(sseRes.statusCode, 200)
+    assert.match(sseRes.contentType, /text\/event-stream/)
+    assert.match(sseRes.body, /"hello "/)
+    assert.match(sseRes.body, /\[DONE\]/)
+    assert.equal(loraAdapterFetches, 1, 'Adapter list must stay cached across turns until mismatch/error')
+    assert.deepEqual(receivedBodies[1].lora, [{ id: 2, scale: 1 }])
+
+    // 3. Upstream adapter reload error invalidates cache and refreshes ID on next request
+    currentCodingAdapterId = 5
+    failStaleIdOnce = true
+    const errRes = await postProxy(proxy.port, {
+      model: 'qwen4-35b-a3b',
+      messages: [{ role: 'user', content: 'After reload' }],
+      stream: false,
+    })
+    assert.equal(errRes.statusCode, 500)
+
+    const refreshedRes = await postProxy(proxy.port, {
+      model: 'qwen4-35b-a3b',
+      messages: [{ role: 'user', content: 'Retry after reload' }],
+      stream: false,
+    })
+    assert.equal(refreshedRes.statusCode, 200)
+    assert.equal(loraAdapterFetches, 2, 'Cache invalidation must re-query /lora-adapters')
+    assert.deepEqual(receivedBodies.at(-1)?.lora, [{ id: 5, scale: 1 }])
+
+    // 4. Isolated Qwen HOME writes local loopback settings without cloud keys
+    const isoRoot = await fs.mkdtemp(path.join(root, 'iso-qwen-'))
+    try {
+      const { isolatedHome, settingsPath } = prepareIsolatedQwenHome(isoRoot, {
+        baseUrl: proxy.baseUrl,
+        model: 'qwen4-35b-a3b',
+        contextWindow: 65536,
+      })
+      const settings = JSON.parse(await fs.readFile(settingsPath, 'utf8'))
+      assert.equal(settings.security.auth.selectedType, 'openai')
+      assert.equal(settings.model.name, 'qwen4-35b-a3b')
+      assert.equal(settings.modelProviders.openai[0].baseUrl, proxy.baseUrl)
+      assert.equal(settings.modelProviders.openai[0].envKey, 'OPENAI_API_KEY')
+      assert.equal(settings.env, undefined)
+      assert.ok(isolatedHome.endsWith('qwen-home'))
+    } finally {
+      await fs.rm(isoRoot, { recursive: true, force: true })
+    }
+  } finally {
+    await proxy.close()
+  }
+
+  // 5. After close(), ephemeral port refuses further connections
+  await assert.rejects(
+    postProxy(proxy.port, { model: 'qwen4-35b-a3b', messages: [{ role: 'user', content: 'closed' }] }),
+    (error: NodeJS.ErrnoException) => error.code === 'ECONNREFUSED' || error.code === 'ECONNRESET',
+  )
+})
+
+test('resolveInteractiveProvider prefers local qwen-code when bigBrotherMode is disabled and llama-cpp is active, while respecting explicit Big Brother config', async () => {
+  const { saveUserConfig } = await import('../../config.js')
+  const { resolveInteractiveProvider } = await import('../runtime.js')
+  const { resolveQwenLocalLlamaCppTarget } = await import('./session.js')
+
+  const fakeQwenBin = path.join(root, 'fake-qwen-bin.sh')
+  await fs.writeFile(fakeQwenBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const toolConfigPath = path.join(root, 'etc', 'tool-executor.json')
+  const backendConfigPath = path.join(root, 'etc', 'llm-backend.json')
+  const origToolConfig = await fs.readFile(toolConfigPath, 'utf8')
+  const origBackendConfig = await fs.readFile(backendConfigPath, 'utf8').catch(() => null)
+
+  try {
+    const parsedTool = JSON.parse(origToolConfig)
+    parsedTool.backends['qwen-code'] = { enabled: true, command: fakeQwenBin, args: [], modelId: 'qwen4-35b-a3b' }
+    await fs.writeFile(toolConfigPath, JSON.stringify(parsedTool))
+    await fs.writeFile(backendConfigPath, JSON.stringify({
+      activeBackend: 'llama-cpp',
+      llamaCpp: { endpoint: 'http://127.0.0.1:8080', model: 'qwen4-35b-a3b', contextWindow: 65536, maxTokens: -1, temperature: 0.7, topP: 0.9, enableThinking: false, capabilities: ['text', 'image'] },
+    }))
+
+    // Explicit requested provider always wins
+    assert.equal(resolveInteractiveProvider('local-user', 'codex'), 'codex')
+    assert.equal(resolveInteractiveProvider('local-user', 'qwen-code'), 'qwen-code')
+
+    // bigBrotherMode.enabled === false + local llama-cpp -> automatically selects qwen-code
+    saveUserConfig('operator.json', { bigBrotherMode: { enabled: false, provider: 'codex' } }, 'local-user')
+    assert.equal(resolveInteractiveProvider('local-user'), 'qwen-code')
+
+    // bigBrotherMode.enabled === true -> respects configured provider
+    saveUserConfig('operator.json', { bigBrotherMode: { enabled: true, provider: 'gemini' } }, 'local-user')
+    assert.equal(resolveInteractiveProvider('local-user'), 'gemini')
+
+    // resolveQwenLocalLlamaCppTarget extracts upstreamEndpoint, model, and loraAdapters from coder role
+    const modelsPath = path.join(root, 'profiles', 'local-user', 'etc', 'models.json')
+    await fs.mkdir(path.dirname(modelsPath), { recursive: true })
+    await fs.writeFile(modelsPath, JSON.stringify({
+      version: '1.0.0',
+      description: 'fixture',
+      defaults: { coder: 'llama-cpp.coder' },
+      models: {
+        'llama-cpp.coder': {
+          provider: 'llama-cpp',
+          model: 'qwen4-35b-a3b',
+          adapters: ['/adapters/coding-agent-35b.gguf'],
+          roles: ['coder'],
+          capabilities: ['text', 'image'],
+          description: 'Local coder',
+          options: {
+            endpoint: 'http://127.0.0.1:8080',
+            contextWindow: 65536,
+            lora: [{ path: '/adapters/coding-agent-35b.gguf', scale: 1 }],
+          },
+        },
+      },
+      cognitiveModeMappings: { agent: { coder: 'llama-cpp.coder' } },
+    }))
+    const target = resolveQwenLocalLlamaCppTarget('local-user', { diagnostic: { reasoning: true } })
+    assert.deepEqual(target, {
+      upstreamEndpoint: 'http://127.0.0.1:8080',
+      model: 'qwen4-35b-a3b',
+      loraAdapters: [{ path: '/adapters/coding-agent-35b.gguf', scale: 1 }],
+      contextWindow: 65536,
+      enableThinking: true,
+    })
+  } finally {
+    await fs.writeFile(toolConfigPath, origToolConfig)
+    if (origBackendConfig !== null) await fs.writeFile(backendConfigPath, origBackendConfig)
+    else await fs.rm(backendConfigPath, { force: true })
+    await fs.rm(fakeQwenBin, { force: true })
+  }
+})

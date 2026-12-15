@@ -771,51 +771,86 @@
       || (Array.isArray(model.roles) && model.roles.length > 0 && model.roles.every(r => r === 'embedder'));
   }
 
-  function resolveLocalPresetModelId(role: string, targetMode: ModelConfigurationMode = modelConfigurationMode): string | undefined {
+  function resolveLocalPresetModelId(
+    role: string,
+    targetMode: ModelConfigurationMode = modelConfigurationMode,
+    localFamily?: '9b' | '35b',
+  ): string | undefined {
+    const localPoolAll = [...modelCategories.local, ...availableModels].filter(m => isLocalProvider(m.provider));
     if (role === 'embedder') {
-      const localPool = [...modelCategories.local, ...availableModels].filter(m => isLocalProvider(m.provider));
-      const qwenCpuEmbedder = localPool.find(
+      const qwenCpuEmbedder = localPoolAll.find(
         m => m.provider === 'llama-cpp' && m.model === 'qwen3-embedding-0.6b'
       );
       if (qwenCpuEmbedder) return qwenCpuEmbedder.id;
-      const defaultEmbedder = localPool.find(
+      const defaultEmbedder = localPoolAll.find(
         m => m.id === 'default.embedder' || m.aliases?.includes('default.embedder')
       );
       if (defaultEmbedder) return defaultEmbedder.id;
-      return localPool.find(m => isEmbedderOnlyModel(m))?.id;
+      return localPoolAll.find(m => isEmbedderOnlyModel(m))?.id;
     }
-    if (targetMode === 'environment' || targetMode === 'agent') {
-      if (role === 'orchestrator') {
-        const triageLoras = availableModels.filter(
-          m => m.provider === 'llama-cpp'
-            && m.model === 'environment-0.8b-base'
-            && m.metadata?.specialist === 'triage'
-        );
-        const preferredTriage = triageLoras.filter(m => m.metadata?.promptDistilled === true || m.options?.promptDistilled === true).at(-1)
-          ?? triageLoras.at(-1);
-        if (preferredTriage) return preferredTriage.id;
+    const isRetired08b = (m: AvailableModel): boolean => m.model === 'environment-0.8b-base';
+    const baseQwen35b = localPoolAll.find(
+      m => m.provider === 'llama-cpp'
+        && !isEmbedderOnlyModel(m)
+        && !(m.adapters?.length || m.options?.lora?.length)
+        && m.model === 'qwen4-35b-a3b'
+    );
+    const hasRegisteredQwen35b = Boolean(baseQwen35b) || localPoolAll.some(
+      m => m.provider === 'llama-cpp' && !isEmbedderOnlyModel(m) && m.model === 'qwen4-35b-a3b'
+    );
+    const effectiveFamily: '9b' | '35b' = localFamily ?? (hasRegisteredQwen35b ? '35b' : '9b');
 
-        const intentLoras = availableModels.filter(
-          m => m.provider === 'llama-cpp'
-            && m.model === 'environment-0.8b-base'
-            && (m.metadata?.specialist === 'intent' || m.metadata?.specialist === 'intent_router')
-        );
-        const preferredIntent = intentLoras.filter(m => m.metadata?.promptDistilled === true || m.options?.promptDistilled === true).at(-1)
-          ?? intentLoras.at(-1);
-        if (preferredIntent) return preferredIntent.id;
+    if (effectiveFamily === '35b') {
+      const toolLoop35bLoras = availableModels.filter(
+        m => m.provider === 'llama-cpp'
+          && m.model === 'qwen4-35b-a3b'
+          && m.metadata?.specialist === 'tool-loop'
+      );
+      const preferredToolLoop35b = toolLoop35bLoras.filter(
+        m => m.metadata?.promptDistilled === true || m.options?.promptDistilled === true
+      ).at(-1) ?? toolLoop35bLoras.at(-1);
+
+      const activePersonaIds = [
+        defaultRoleAssignments?.persona,
+        cognitiveModeMappings?.dual?.persona,
+      ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+      const standalonePersona35bLoras = availableModels.filter(
+        m => m.provider === 'llama-cpp'
+          && m.model === 'qwen4-35b-a3b'
+          && !m.metadata?.specialist
+          && typeof m.metadata?.trainingRunLabel === 'string'
+          && m.metadata.trainingRunLabel.trim().length > 0
+      );
+      const preferredPersona35b = standalonePersona35bLoras.find(
+        m => activePersonaIds.includes(m.id) || (Array.isArray(m.aliases) && m.aliases.some(alias => activePersonaIds.includes(alias)))
+      ) ?? standalonePersona35bLoras.at(-1);
+
+      if (targetMode === 'environment' && ['persona', 'planner', 'autonomy', 'environmentVision', 'environmentActionSelector'].includes(role)) {
+        if (preferredToolLoop35b) return preferredToolLoop35b.id;
+        if ((role === 'persona' || role === 'autonomy') && preferredPersona35b) return preferredPersona35b.id;
+        return baseQwen35b?.id;
       }
-      if (role === 'environmentActionSelector') {
-        const actionLoras = availableModels.filter(
-          m => m.provider === 'llama-cpp'
-            && m.model === 'environment-0.8b-base'
-            && (m.metadata?.specialist === 'task' || m.metadata?.specialist === 'task_action')
-        );
-        const preferredAction = actionLoras.filter(m => m.metadata?.promptDistilled === true || m.options?.promptDistilled === true).at(-1)
-          ?? actionLoras.at(-1);
-        if (preferredAction) return preferredAction.id;
+      if (role === 'persona') {
+        return preferredPersona35b?.id ?? preferredToolLoop35b?.id ?? baseQwen35b?.id;
       }
+      if (role === 'coder') {
+        const coder35bLoras = availableModels.filter(
+          m => m.provider === 'llama-cpp'
+            && m.model === 'qwen4-35b-a3b'
+            && Boolean(m.adapters?.length || m.options?.lora?.length)
+            && (
+              m.metadata?.specialist === 'coder'
+              || m.metadata?.specialist === 'coding-agent'
+              || (Array.isArray(m.roles) && m.roles.includes('coder') && !m.metadata?.specialist && !m.metadata?.trainingRunLabel)
+            )
+        );
+        if (coder35bLoras.length > 0) return coder35bLoras.at(-1)!.id;
+        return baseQwen35b?.id;
+      }
+      return baseQwen35b?.id;
     }
-    if (targetMode === 'environment' && ['persona', 'planner', 'autonomy', 'environmentVision'].includes(role)) {
+
+    if (targetMode === 'environment' && ['persona', 'planner', 'autonomy', 'environmentVision', 'environmentActionSelector'].includes(role)) {
       const toolLoop9bLoras = availableModels.filter(
         m => m.provider === 'llama-cpp'
           && m.model === 'qwen3.5:9b'
@@ -825,25 +860,44 @@
         ?? toolLoop9bLoras.at(-1);
       if (preferredToolLoop9b) return preferredToolLoop9b.id;
     }
-    const qwen9b = modelCategories.local.find(
+    if (role === 'persona' && (targetMode === 'dual' || targetMode === 'emulation' || targetMode === 'agent')) {
+      const activePersonaIds = [
+        defaultRoleAssignments?.persona,
+        cognitiveModeMappings?.dual?.persona,
+      ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+      const standalonePersona9bLoras = availableModels.filter(
+        m => m.provider === 'llama-cpp'
+          && m.model === 'qwen3.5:9b'
+          && !m.metadata?.specialist
+          && typeof m.metadata?.trainingRunLabel === 'string'
+          && m.metadata.trainingRunLabel.trim().length > 0
+      );
+      const activePersonaLora = standalonePersona9bLoras.find(
+        m => activePersonaIds.includes(m.id) || (Array.isArray(m.aliases) && m.aliases.some(alias => activePersonaIds.includes(alias)))
+      );
+      if (activePersonaLora) return activePersonaLora.id;
+      const any9bPersonaLora = standalonePersona9bLoras.at(-1);
+      if (any9bPersonaLora) return any9bPersonaLora.id;
+    }
+    const qwen9b = localPoolAll.find(
       m => m.provider === 'llama-cpp'
         && !isEmbedderOnlyModel(m)
         && !(m.adapters?.length || m.options?.lora?.length)
         && m.model === 'qwen3.5:9b'
     );
     if (qwen9b) return qwen9b.id;
-    const primaryLlama = modelCategories.local.find(
+    const primaryLlama = localPoolAll.find(
       m => m.provider === 'llama-cpp'
         && !isEmbedderOnlyModel(m)
+        && !isRetired08b(m)
         && !(m.adapters?.length || m.options?.lora?.length)
     );
     if (primaryLlama) return primaryLlama.id;
     const defaultRoleModel = availableModels.find(
-      m => m.id === `default.${role}` && isLocalProvider(m.provider) && !isEmbedderOnlyModel(m)
+      m => m.id === `default.${role}` && isLocalProvider(m.provider) && !isEmbedderOnlyModel(m) && !isRetired08b(m)
     );
     if (defaultRoleModel) return defaultRoleModel.id;
-    return modelCategories.local.find(m => isLocalProvider(m.provider) && !isEmbedderOnlyModel(m))?.id
-      ?? availableModels.find(m => isLocalProvider(m.provider) && !isEmbedderOnlyModel(m))?.id;
+    return localPoolAll.find(m => !isEmbedderOnlyModel(m) && !isRetired08b(m))?.id;
   }
 
   function resolveRemotePresetModelId(): string | undefined {
@@ -854,7 +908,7 @@
     return 'big-brother.gemini';
   }
 
-  async function applyModelPreset(preset: 'local' | 'hybrid' | 'bb-codex' | 'bb-gemini') {
+  async function applyModelPreset(preset: 'local' | 'local-35b' | 'local-9b' | 'hybrid' | 'bb-codex' | 'bb-gemini') {
     if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     if (savingModelRole || loadingModelRegistry) return;
     const mode = modelConfigurationMode;
@@ -865,38 +919,70 @@
       const allRoles = Array.from(new Set([
         ...CONFIGURABLE_MODEL_ROLES,
         ...modelRoleSections.flatMap(section => section.roles.map(r => r.role)),
+        'fallback',
       ]));
-      const targetRoles = preset === 'local'
+      const isLocalFamilyPreset = preset === 'local' || preset === 'local-35b' || preset === 'local-9b';
+      const hasRegisteredQwen35b = [...modelCategories.local, ...availableModels].some(
+        m => m.provider === 'llama-cpp' && !isEmbedderOnlyModel(m) && m.model === 'qwen4-35b-a3b'
+      );
+      const localFamily: '9b' | '35b' = preset === 'local-35b'
+        ? '35b'
+        : preset === 'local-9b'
+          ? '9b'
+          : (hasRegisteredQwen35b ? '35b' : '9b');
+      const targetRoles = isLocalFamilyPreset
         ? allRoles
         : allRoles.filter(role => role !== 'embedder');
 
-      const fastEdgeRoles = new Set(['orchestrator', 'environmentActionSelector']);
-
-      if (preset === 'local') {
+      if (isLocalFamilyPreset) {
         const defaultPlan: Array<{ role: string; modelId: string }> = [];
         const modePlan: Array<{ role: string; modelId: string; mode: ModelConfigurationMode }> = [];
         for (const role of targetRoles) {
-          const defaultModelId = resolveLocalPresetModelId(role, 'dual');
+          const defaultModelId = resolveLocalPresetModelId(role, 'dual', localFamily);
           if (!defaultModelId) {
-            throw new Error(`No local model is registered for role "${modelRoleLabel(role)}"`);
+            throw new Error(
+              localFamily === '35b'
+                ? `No local Qwen4-35B-A3B model is registered for role "${modelRoleLabel(role)}"`
+                : `No local model is registered for role "${modelRoleLabel(role)}"`
+            );
           }
           defaultPlan.push({ role, modelId: defaultModelId });
         }
         for (const modeOption of MODEL_CONFIGURATION_MODES) {
           for (const role of targetRoles) {
-            const targetModelId = resolveLocalPresetModelId(role, modeOption.id);
+            const targetModelId = resolveLocalPresetModelId(role, modeOption.id, localFamily);
             if (!targetModelId) {
-              throw new Error(`No local model is registered for role "${modelRoleLabel(role)}" in ${modeOption.label} mode`);
+              throw new Error(
+                localFamily === '35b'
+                  ? `No local Qwen4-35B-A3B model is registered for role "${modelRoleLabel(role)}" in ${modeOption.label} mode`
+                  : `No local model is registered for role "${modelRoleLabel(role)}" in ${modeOption.label} mode`
+              );
             }
             modePlan.push({ role, modelId: targetModelId, mode: modeOption.id });
           }
         }
 
-        if (llmBackend && llmBackend.activeBackend === 'remote') {
+        const targetLlamaModel = localFamily === '35b' ? 'qwen4-35b-a3b' : 'qwen3.5:9b';
+        const needsBackendSwitch = Boolean(llmBackend && llmBackend.activeBackend === 'remote');
+        const needsLlamaDefaultUpdate = Boolean(
+          llmBackend?.llamaCpp?.configured
+          && (localFamily === '35b' || llmBackend?.llamaCpp?.model === 'qwen4-35b-a3b')
+          && llmBackend?.llamaCpp?.model !== targetLlamaModel
+        );
+        if (needsBackendSwitch || needsLlamaDefaultUpdate) {
+          const backendPayload: Record<string, any> = needsBackendSwitch
+            ? { activeBackend: 'llama-cpp', preferredLocalBackend: 'llama-cpp' }
+            : {};
+          if (needsLlamaDefaultUpdate) {
+            backendPayload.llamaCpp = {
+              model: targetLlamaModel,
+              contextWindow: localFamily === '35b' ? 32768 : 262144,
+            };
+          }
           const backendRes = await apiFetch('/api/llm-backend/config', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ activeBackend: 'llama-cpp', preferredLocalBackend: 'llama-cpp' }),
+            body: JSON.stringify(backendPayload),
           });
           const backendData = await readJson(backendRes);
           if (!backendRes.ok || backendData?.success === false) {
@@ -950,7 +1036,7 @@
         const hybridRemoteTarget = preset === 'hybrid' ? resolveRemotePresetModelId() : undefined;
         if (preset === 'bb-codex' || preset === 'bb-gemini' || hybridRemoteTarget === 'big-brother.gemini') {
           const bbPayload = preset === 'bb-codex'
-            ? { enabled: true, provider: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'low' }
+            ? { enabled: true, provider: 'codex', model: 'gpt-6.2-sol', reasoningEffort: 'xhigh' }
             : { enabled: true, provider: 'gemini', model: 'gemini-4-hydrogen-low', reasoningEffort: 'low' };
           const bbRes = await apiFetch('/api/big-brother-config', {
             method: 'POST',
@@ -966,9 +1052,7 @@
         for (const role of targetRoles) {
           let targetModelId: string | undefined;
           if (preset === 'hybrid') {
-            targetModelId = fastEdgeRoles.has(role)
-              ? resolveLocalPresetModelId(role, mode)
-              : (hybridRemoteTarget || resolveLocalPresetModelId(role, mode));
+            targetModelId = hybridRemoteTarget || resolveLocalPresetModelId(role, mode);
           } else if (preset === 'bb-codex') {
             targetModelId = 'big-brother.codex';
           } else {
@@ -991,14 +1075,22 @@
       loraEnabled = {};
       const presetLabel = preset === 'local'
         ? 'Local (all cognitive modes)'
-        : preset === 'hybrid'
-          ? 'Hybrid (0.8B Edge + BB-Gemini ACP)'
-          : preset === 'bb-codex'
-            ? 'BB-Codex'
-            : 'BB-Gemini';
+        : preset === 'local-35b'
+          ? 'Local 35B (Qwen4-35B-A3B across all cognitive modes)'
+          : preset === 'local-9b'
+            ? 'Local 9B (Qwen3.5-9B across all cognitive modes)'
+            : preset === 'hybrid'
+              ? 'Hybrid (Remote / BB-Gemini ACP)'
+              : preset === 'bb-codex'
+                ? 'BB-Codex'
+                : 'BB-Gemini';
       modelConfigurationNotice = preset === 'local'
         ? 'Local preset applied across all cognitive modes; Big Brother escalation disabled.'
-        : `${presetLabel} preset loaded for ${MODEL_CONFIGURATION_MODES.find(item => item.id === mode)?.label || mode}.`;
+        : preset === 'local-35b'
+          ? 'Local 35B (Qwen4-35B-A3B) preset applied across all cognitive modes; Big Brother escalation disabled.'
+          : preset === 'local-9b'
+            ? 'Local 9B (Qwen3.5-9B) preset applied across all cognitive modes; Big Brother escalation disabled.'
+            : `${presetLabel} preset loaded for ${MODEL_CONFIGURATION_MODES.find(item => item.id === mode)?.label || mode}.`;
       statusRefreshTrigger.update(n => n + 1);
       await Promise.all([fetchServerStatus(), loadModelRegistry(mode)]);
     } catch (error) {
@@ -1152,7 +1244,7 @@
     }
   }
 
-  async function switchBigBrotherProvider(provider: 'codex' | 'claude-code' | 'gemini') {
+  async function switchBigBrotherProvider(provider: 'qwen-code' | 'codex' | 'claude-code' | 'gemini') {
     if (typeof $isOwner !== 'undefined' && !$isOwner) return;
     if (actionInProgress) return;
     actionInProgress = `bb-provider-${provider}`;
@@ -1498,23 +1590,29 @@
   }
 
   let lastOwnerStatusFetch: boolean | undefined;
-  $: if (mounted && isPageVisible) {
-    const ownerNow = Boolean($isOwner);
+  function syncVisibleServerStatus(isMounted: boolean, pageVisible: boolean, ownerNow: boolean) {
+    if (!isMounted) return;
     const ownerChanged = lastOwnerStatusFetch !== undefined && lastOwnerStatusFetch !== ownerNow;
     lastOwnerStatusFetch = ownerNow;
     if (!ownerNow) {
       bigBrother = null;
       eventBus = null;
-      delete statusErrors['Big Brother'];
-      delete statusErrors['Event Bus'];
-      statusErrors = { ...statusErrors };
+      if ('Big Brother' in statusErrors || 'Event Bus' in statusErrors) {
+        const nextErrors = { ...statusErrors };
+        delete nextErrors['Big Brother'];
+        delete nextErrors['Event Bus'];
+        statusErrors = nextErrors;
+      }
     }
     if (ownerChanged && statusFetchInProgress) {
       statusRead?.abort();
       statusFetchInProgress = false;
     }
+    if (!pageVisible) return;
     void fetchServerStatus();
   }
+
+  $: syncVisibleServerStatus(mounted, isPageVisible, Boolean($isOwner));
 
   function handleVisibilityChange() {
     isPageVisible = !document.hidden;
@@ -1623,9 +1721,19 @@
       && !backendAvailability.bigBrother.enabled
       && llmBackend?.activeBackend !== 'remote'
     ) {
+      const hasRegisteredQwen35b = [...modelCategories.local, ...availableModels].some(
+        m => m.provider === 'llama-cpp' && !isEmbedderOnlyModel(m) && m.model === 'qwen4-35b-a3b'
+      );
+      const nonEmbedderModels = allAssignmentPairs
+        .filter(([role]) => role !== 'embedder')
+        .map(([, id]) => findAssignedModel(id))
+        .filter((m): m is AvailableModel => Boolean(m));
+      if (hasRegisteredQwen35b && nonEmbedderModels.length > 0 && nonEmbedderModels.every(m => m.model === 'qwen3.5:9b')) {
+        return 'local-9b';
+      }
       return 'local';
     }
-    if (roleAssignments.orchestrator && isLocalNonEmbedder(roleAssignments.orchestrator) && assigned.some(id => !isLocalNonEmbedder(id))) {
+    if (assigned.some(id => isLocalNonEmbedder(id)) && assigned.some(id => !isLocalNonEmbedder(id))) {
       return 'hybrid';
     }
     return 'custom';
@@ -1878,7 +1986,7 @@
                 <span>Big Brother</span>
                 {#if bigBrother?.provider}
                   <span class="inline-block px-1.5 py-0.5 bg-purple-500/15 dark:bg-purple-400/20 text-purple-600 dark:text-purple-400 rounded text-[0.6rem] font-bold tracking-tight">
-                    {bigBrother.provider === 'codex' ? 'Codex' : bigBrother.provider === 'gemini' ? 'Gemini' : 'Claude Code'}
+                    {bigBrother.provider === 'qwen-code' ? 'Qwen 35B' : bigBrother.provider === 'codex' ? 'Codex' : bigBrother.provider === 'gemini' ? 'Gemini' : 'Claude Code'}
                   </span>
                 {/if}
               </div>
@@ -1889,8 +1997,9 @@
           </div>
         </div>
         {#if bigBrother}
-          <div class="grid grid-cols-3 gap-1 p-1 rounded bg-black/5 dark:bg-white/5 mb-2" role="group" aria-label="Big Brother CLI Provider">
+          <div class="grid grid-cols-4 gap-1 p-1 rounded bg-black/5 dark:bg-white/5 mb-2" role="group" aria-label="Big Brother CLI Provider">
             {#each [
+              { id: 'qwen-code', label: 'Qwen 35B' },
               { id: 'codex', label: 'Codex' },
               { id: 'claude-code', label: 'Claude' },
               { id: 'gemini', label: 'Gemini' },
@@ -1899,7 +2008,7 @@
                 type="button"
                 class="py-0.5 px-1 rounded text-[0.65rem] font-semibold cursor-pointer border-0 transition-all {bigBrother.provider === cli.id ? 'bg-purple-600 text-white' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
                 disabled={actionInProgress !== null || !$isOwner}
-                on:click={() => switchBigBrotherProvider(cli.id as 'codex' | 'claude-code' | 'gemini')}
+                on:click={() => switchBigBrotherProvider(cli.id as 'qwen-code' | 'codex' | 'claude-code' | 'gemini')}
               >
                 {cli.label}
               </button>
@@ -1933,22 +2042,31 @@
 
         <div class="border border-black/10 dark:border-white/10 rounded-lg p-3 bg-white dark:bg-gray-800 flex flex-col gap-2">
           <!-- Fast Placement Presets -->
-          <div class="grid grid-cols-4 gap-1 p-1 rounded-lg bg-black/5 dark:bg-white/5" role="group" aria-label="Backend model presets">
+          <div class="grid grid-cols-5 gap-1 p-1 rounded-lg bg-black/5 dark:bg-white/5" role="group" aria-label="Backend model presets">
             <button
               type="button"
               class="py-1 px-1 rounded text-[0.65rem] font-semibold transition-all cursor-pointer border-0 truncate {activePreset === 'local' ? 'bg-violet-600 text-white shadow-sm' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
               disabled={loadingModelRegistry || Boolean(savingModelRole) || !$isOwner}
               on:click={() => applyModelPreset('local')}
-              title="Run all roles on local llama.cpp (0.8B LoRA specialists + 9B local base)"
+              title="Run all roles on local llama.cpp (unified Qwen4-35B-A3B with Persona/Tool-Loop LoRAs, falling back to Qwen3.5-9B on single-GPU hosts)"
             >
               Local
+            </button>
+            <button
+              type="button"
+              class="py-1 px-1 rounded text-[0.65rem] font-semibold transition-all cursor-pointer border-0 truncate {activePreset === 'local-9b' ? 'bg-violet-600 text-white shadow-sm' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
+              disabled={loadingModelRegistry || Boolean(savingModelRole) || !$isOwner}
+              on:click={() => applyModelPreset('local-9b')}
+              title="Run all roles on local llama.cpp Qwen3.5-9B (single-GPU fallback with Persona/Tool-Loop LoRAs)"
+            >
+              9B
             </button>
             <button
               type="button"
               class="py-1 px-1 rounded text-[0.65rem] font-semibold transition-all cursor-pointer border-0 truncate {activePreset === 'hybrid' ? 'bg-violet-600 text-white shadow-sm' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
               disabled={loadingModelRegistry || Boolean(savingModelRole) || !$isOwner}
               on:click={() => applyModelPreset('hybrid')}
-              title="Hybrid: Fast 0.8B local LoRAs for Intent/Task + warm BB-Gemini ACP (paid Google subscription) for Persona & Vision"
+              title="Hybrid: Remote compute node / warm BB-Gemini ACP with local Qwen4-35B-A3B fallback"
             >
               Hybrid
             </button>
@@ -1957,7 +2075,7 @@
               class="py-1 px-1 rounded text-[0.65rem] font-semibold transition-all cursor-pointer border-0 truncate {activePreset === 'bb-codex' ? 'bg-violet-600 text-white shadow-sm' : 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/5'}"
               disabled={loadingModelRegistry || Boolean(savingModelRole) || !$isOwner}
               on:click={() => applyModelPreset('bb-codex')}
-              title="Route roles to Big Brother Codex (gpt-6.1-sol)"
+              title="Route roles to Big Brother Codex (gpt-6.2-sol, xhigh)"
             >
               BB-Codex
             </button>

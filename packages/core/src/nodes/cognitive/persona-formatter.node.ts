@@ -3,8 +3,11 @@
  * Formats persona data for LLM prompts
  */
 
+import fs from 'node:fs';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import type { PersonaCore } from '../../identity.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
+import { storageClient } from '../../storage-client.js';
 import {
   getActivePersonaGoals,
   getStandingPersonaGoals,
@@ -17,7 +20,34 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
-const execute: NodeExecutor = async (inputs, _context, properties) => {
+function isPromptInjectionSuppressed(context: Record<string, any> | undefined): boolean {
+  const username = nonEmptyString(context?.username);
+  if (!username || username === 'anonymous') return false;
+  const resolved = storageClient.resolvePath({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'models.json',
+  });
+  if (!resolved.success || resolved.usingFallback || !resolved.path) {
+    return false;
+  }
+  const hasModelsFile = fs.existsSync(resolved.path) || storageClient.exists({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'models.json',
+  });
+  if (!hasModelsFile) {
+    return false;
+  }
+  const cognitiveMode = typeof context?.cognitiveMode === 'string'
+    ? context.cognitiveMode
+    : undefined;
+  return !isPersonaPromptInjectionEnabled(username, cognitiveMode);
+}
+
+const execute: NodeExecutor = async (inputs, context, properties) => {
   const rawPersona = Object.prototype.hasOwnProperty.call(inputs, 'persona')
     ? inputs.persona
     : inputs[0];
@@ -39,6 +69,14 @@ const execute: NodeExecutor = async (inputs, _context, properties) => {
   const name = nonEmptyString(persona.identity?.name);
   if (!name) throw new Error('Persona Formatter requires persona.identity.name');
 
+  if (isPromptInjectionSuppressed(context)) {
+    return {
+      formatted: '',
+      sectionCount: 0,
+      inactive: true,
+    };
+  }
+
   const sections: string[] = [];
 
   // Format identity
@@ -52,6 +90,11 @@ const execute: NodeExecutor = async (inputs, _context, properties) => {
   if (include('personality')) {
     const style = persona.personality?.communicationStyle;
     const writing = persona.writingStyle as Record<string, unknown> | undefined;
+    const interests = Array.isArray(persona.personality?.interests)
+      ? persona.personality.interests
+          .map((item: unknown) => nonEmptyString(item))
+          .filter((item): item is string => Boolean(item))
+      : [];
     const descriptions = Object.entries({
       Tone: Array.isArray(style?.tone)
         ? style.tone.filter((item: unknown): item is string => typeof item === 'string' && Boolean(item.trim())).join(', ')
@@ -64,6 +107,7 @@ const execute: NodeExecutor = async (inputs, _context, properties) => {
       Pronouns: style?.preferredPronouns,
       Narrative: persona.personality?.narrativeStyle,
       Writing: writing?.structure,
+      Interests: interests.length > 0 ? interests.join(', ') : undefined,
     }).flatMap(([label, value]) => {
       const text = nonEmptyString(value);
       return text ? [`- ${label}: ${text}`] : [];
@@ -77,6 +121,17 @@ const execute: NodeExecutor = async (inputs, _context, properties) => {
   if (include('values')) {
     const values = getPersonaValueDescriptions(persona);
     if (values.length > 0) sections.push(`## Core Values\n${values.map(value => `- ${value}`).join('\n')}`);
+    const rawHeuristics = (persona as Record<string, unknown>).decisionHeuristics;
+    if (Array.isArray(rawHeuristics)) {
+      const heuristics = rawHeuristics.flatMap((entry: unknown) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+        const record = entry as Record<string, unknown>;
+        const signal = nonEmptyString(record.signal) ?? nonEmptyString(record.situation);
+        const response = nonEmptyString(record.response) ?? nonEmptyString(record.action);
+        return signal && response ? [`- When ${signal}: ${response}`] : [];
+      });
+      if (heuristics.length > 0) sections.push(`## Decision Heuristics\n${heuristics.join('\n')}`);
+    }
   }
 
   // Format goals

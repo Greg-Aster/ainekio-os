@@ -459,3 +459,107 @@ test('resolveEnvironmentSessionId rejects stale disconnected sessions when requi
     '',
   );
 });
+
+test('formatSpeakableThought delegates to canonical normalizeSpeechText so snake_case tokens become spaced words', async () => {
+  await import('../index.js');
+  const { formatSpeakableThought } = await import('../environment/embodied-tool-dispatch.node.js');
+
+  const d31aThought = 'Live camera view shows a clock ahead in sector 0 (top_affordance inspect:27016f:4).';
+  const normalized = formatSpeakableThought(d31aThought);
+  assert.equal(normalized.includes('top affordance'), true);
+  assert.equal(normalized.includes('topaffordance'), false);
+  assert.equal(normalized, 'Live camera view shows a clock ahead in sector 0 (top affordance inspect:27016f:4).');
+
+  const richThought = '<think>> **Check** _carefully_ inspect_frame and ~~old~~ `mark_inspected_track_id` {"capture_photo":true} [camera](https://example.com) 🤖.</think>';
+  assert.equal(
+    formatSpeakableThought(richThought),
+    'Check carefully inspect frame and old mark inspected track id camera.',
+  );
+
+  assert.equal(formatSpeakableThought('🤖 👍🏽'), '');
+});
+
+test('TTSNode muted property non-destructively silences innerDialogue and conversation without dispatching effects, while unmuted delivers normally', async () => {
+  assert.equal(TTSNode.properties?.muted, false);
+  assert.equal(TTSNode.propertySchemas?.muted?.type, 'boolean');
+  assert.equal(TTSNode.propertySchemas?.muted?.default, false);
+
+  const localUser = 'muted-local-user';
+  const localVoiceConfig = getProfilePaths(localUser).voiceConfig;
+  fs.mkdirSync(path.dirname(localVoiceConfig), { recursive: true });
+  fs.writeFileSync(localVoiceConfig, JSON.stringify({
+    tts: { provider: 'kokoro', outputTarget: 'local', speechDisabled: false },
+  }));
+
+  const robotUser = 'muted-robot-user';
+  const robotVoiceConfig = getProfilePaths(robotUser).voiceConfig;
+  fs.mkdirSync(path.dirname(robotVoiceConfig), { recursive: true });
+  fs.writeFileSync(robotVoiceConfig, JSON.stringify({
+    tts: { provider: 'kokoro', outputTarget: 'robot', speechDisabled: false },
+  }));
+
+  setEnvironmentBridgeEnabled(true);
+  recordEnvironmentObservation({
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId: 'muted-robot-session',
+    timestamp: new Date().toISOString(),
+    capabilities: { actions: ['speak'] },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-v2', speakerReady: true },
+    },
+  });
+
+  const makeExec = (effects: any[]) => ({
+    occurrenceId: 'occ-muted-test',
+    dispatch: (effect: unknown) => {
+      effects.push(effect);
+      return { effectId: `eff-${effects.length}` };
+    },
+  });
+
+  for (const [username, expectedKind] of [
+    [localUser, 'local_tts'],
+    [robotUser, 'coordinator_work'],
+  ] as const) {
+    for (const inputs of [
+      { innerDialogue: 'Internal thought to keep silent.', sessionId: 'muted-robot-session' },
+      { conversation: 'Outward reply to keep silent.', sessionId: 'muted-robot-session' },
+    ]) {
+      const mutedEffects: any[] = [];
+      const mutedResult = await TTSNode.execute(
+        inputs,
+        { username, graphExecution: makeExec(mutedEffects) } as any,
+        { source: 'environment-mode-inner', defaultMode: 'inner', muted: true },
+      );
+      assert.deepEqual(mutedResult, {
+        queued: false,
+        itemId: '',
+        text: '',
+        conversationQueued: false,
+        innerQueued: false,
+        reason: 'TTS node is muted',
+      });
+      assert.equal(mutedEffects.length, 0, 'Muted TTSNode must dispatch zero local_tts or tts.robot-speech effects');
+
+      for (const unmutedProps of [
+        { source: 'environment-mode-inner', defaultMode: 'inner', muted: false },
+        { source: 'environment-mode-inner', defaultMode: 'inner' },
+      ]) {
+        const unmutedEffects: any[] = [];
+        const unmutedResult = await TTSNode.execute(
+          inputs,
+          { username, graphExecution: makeExec(unmutedEffects) } as any,
+          unmutedProps,
+        );
+        assert.equal(unmutedResult.queued, true);
+        assert.equal(unmutedEffects.length, 1);
+        assert.equal(unmutedEffects[0].kind, expectedKind);
+        if (expectedKind === 'coordinator_work') {
+          assert.equal(unmutedEffects[0].payload.handler, 'tts.robot-speech');
+        }
+      }
+    }
+  }
+});

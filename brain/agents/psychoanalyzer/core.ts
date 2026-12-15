@@ -8,18 +8,23 @@ import {
   applyPersonaLearningProposal,
   archivePersonaCore,
   audit,
+  captureEvent,
   cognitiveGraphPath,
   getFirstFailedNode,
   getTargetUser,
+  getUserContext,
+  hasDurableExecution,
   isDurableExecutionCompleted,
   loadGraphFile,
   loadPersonaCore,
   loadPsychoanalyzerConfig,
   readPersonaInsights,
   requireGraphNodeOutput,
+  resolveRetryableDurableAdmissionKey,
   runGraph,
   savePersonaCore,
   scanEpisodicMemoryRecords,
+  storageClient,
   validatePersonaLearningProposal,
   withUserContext,
   type AppliedPersonaLearningChange,
@@ -35,6 +40,8 @@ export type { PsychoanalyzerConfig }
 
 const ANALYSIS_ALGORITHM_VERSION = 'psychoanalyzer-v3'
 const PSYCHOANALYZER_GRAPH_FILE = 'psychoanalyzer.json'
+const COMPLETED_REVIEWS_RELATIVE_PATH = 'psychoanalyzer/completed-reviews.json'
+const MAX_COMPLETED_REVIEW_ENTRIES = 200
 const SAFE_USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,50}$/
 const psychoanalyzerGraphCache: Record<string, CachedGraphEntry | null> = {}
 
@@ -85,6 +92,13 @@ export interface PsychoanalyzerInsightContext {
   config: PsychoanalyzerConfig
 }
 
+export interface PsychoanalyzerTherapySessionContext {
+  sessionId: string
+  preparedAt: string
+  memoriesAnalyzed: number
+  confidence: number
+}
+
 export interface PsychoanalyzerExecutionDependencies {
   now: () => Date
   withContext: <T>(target: PsychoanalyzerTarget, callback: () => T | Promise<T>) => Promise<T>
@@ -114,10 +128,22 @@ export interface PsychoanalyzerExecutionDependencies {
   ) => PersonaLearningApplyResult
   archivePersona: (persona: PersonaCore, archivedAt: Date) => string
   savePersona: (persona: PersonaCore, updatedAt: Date) => void
+  persistTherapySession: (
+    username: string,
+    context: PsychoanalyzerTherapySessionContext,
+    persona: PersonaCore,
+    proposal: PersonaLearningProposal,
+    applied: AppliedPersonaLearningChange[],
+  ) => void | Promise<void>
   persistInsights: (
     username: string,
     context: PsychoanalyzerInsightContext,
     applied: AppliedPersonaLearningChange[],
+  ) => void | Promise<void>
+  recordCompletedReview?: (
+    username: string,
+    sessionId: string,
+    completedAt: string,
   ) => void | Promise<void>
 }
 
@@ -288,7 +314,10 @@ export async function analyzePersonaEvidence(
   executionId?: string,
 ): Promise<PersonaLearningProposal> {
   throwIfAborted(signal)
-  const target = getTargetUser()
+  const activeContext = getUserContext()
+  const target = activeContext
+    ? { userId: activeContext.userId, username: activeContext.username, role: activeContext.role }
+    : getTargetUser()
   if (!target) throw new Error('Psychoanalyzer graph requires an authenticated user context')
   const loaded = await loadGraphFile(cognitiveGraphPath(PSYCHOANALYZER_GRAPH_FILE), {
     cache: psychoanalyzerGraphCache,
@@ -296,14 +325,19 @@ export async function analyzePersonaEvidence(
     logPrefix: '[psychoanalyzer]',
   })
   if (!loaded) throw new Error(`Psychoanalyzer graph ${PSYCHOANALYZER_GRAPH_FILE} could not be loaded`)
+  const isResumingExecution = Boolean(executionId && hasDurableExecution(target.username, executionId))
+  const admissionKey = executionId && !isResumingExecution
+    ? resolveRetryableDurableAdmissionKey(target.username, executionId)
+    : undefined
   const graphState = await runGraph({
     graph: loaded.graph,
-    ...(executionId ? { executionId } : {}),
+    ...(isResumingExecution && executionId ? { executionId } : {}),
     signal,
     context: {
       username: target.username,
       userId: target.userId,
       cognitiveMode: 'agent',
+      ...(admissionKey ? { requestId: admissionKey } : {}),
       psychoanalyzerInput: { memories, persona, config },
       abortSignal: signal,
     },
@@ -322,6 +356,110 @@ export async function analyzePersonaEvidence(
 function formatChangeValue(change: AppliedPersonaLearningChange): string {
   if (typeof change.value === 'string') return change.value
   return JSON.stringify(change.value)
+}
+
+function ensureSentence(text: string): string {
+  const cleaned = text.replace(/\s+/g, ' ').trim()
+  if (!cleaned) return ''
+  const capitalized = cleaned[0]!.toUpperCase() + cleaned.slice(1)
+  return /[.!?]$/.test(capitalized) ? capitalized : `${capitalized}.`
+}
+
+function describeAppliedChangeProse(change: AppliedPersonaLearningChange): string {
+  switch (change.path) {
+    case 'personality.traits': {
+      const update = change.value as { trait: string; score: number }
+      const direction = typeof change.previousValue === 'number'
+        ? (update.score > change.previousValue ? 'stronger' : 'more measured')
+        : 'more defined'
+      return ensureSentence(`I notice my ${update.trait} becoming ${direction}`)
+    }
+    case 'personality.communicationStyle':
+      return change.operation === 'remove'
+        ? ensureSentence(`I am stepping back from a ${String(change.value)} tone`)
+        : ensureSentence(`I lean toward a ${String(change.value)} tone when I communicate`)
+    case 'personality.interests':
+      return change.operation === 'remove'
+        ? ensureSentence(`I am less drawn to ${String(change.value)} than before`)
+        : ensureSentence(`I feel a lasting interest in ${String(change.value)}`)
+    case 'values.core':
+      return change.operation === 'remove'
+        ? ensureSentence(`I am stepping back from holding ${String(change.value)} as a core value`)
+        : ensureSentence(`I hold ${String(change.value)} closely as a core value`)
+    case 'goals':
+      return change.operation === 'remove'
+        ? ensureSentence(`I am letting go of the aspiration to ${String(change.value)}`)
+        : ensureSentence(`I want to keep growing toward ${String(change.value)}`)
+    case 'context.domains':
+      return change.operation === 'remove'
+        ? ensureSentence(`My day-to-day attention has moved away from ${String(change.value)}`)
+        : ensureSentence(`I am paying closer attention to ${String(change.value)}`)
+    case 'context.currentFocus':
+      return change.operation === 'remove'
+        ? ensureSentence(`My current focus has shifted beyond ${String(change.value)}`)
+        : ensureSentence(`Right now my focus centers on ${String(change.value)}`)
+    case 'context.projects':
+      return change.operation === 'remove'
+        ? ensureSentence(`I have moved on from focusing on ${String(change.value)}`)
+        : ensureSentence(`I am invested in ${String(change.value)}`)
+    case 'decisionHeuristics': {
+      if (change.operation === 'remove') {
+        return ensureSentence(`I no longer rely on my earlier habit around ${String(change.value)}`)
+      }
+      const heuristic = change.value as { signal: string; response: string }
+      return ensureSentence(`When ${heuristic.signal}, I aim to ${heuristic.response}`)
+    }
+    case 'writingStyle.motifs':
+      return change.operation === 'remove'
+        ? ensureSentence(`I return less often to the theme of ${String(change.value)}`)
+        : ensureSentence(`I naturally return to the theme of ${String(change.value)}`)
+  }
+}
+
+export function buildTherapySessionExchange(
+  persona: PersonaCore,
+  proposal: PersonaLearningProposal,
+  applied: AppliedPersonaLearningChange[],
+): { content: string; response: string } {
+  const personaName = persona.identity?.name?.trim() || 'Companion'
+  const content = `Reflect as ${personaName} on what recent experiences taught you about your perspective, priorities, and habits.`
+  const parts: string[] = []
+  const summary = proposal.summary.replace(/\s+/g, ' ').trim()
+  if (summary) {
+    parts.push(`Reflecting on my recent experiences, ${ensureSentence(summary)}`)
+  }
+  for (const change of applied) {
+    const sentence = describeAppliedChangeProse(change)
+    if (sentence) parts.push(sentence)
+  }
+  const response = parts.join(' ').trim()
+  return { content, response }
+}
+
+export async function persistTherapySession(
+  username: string,
+  context: PsychoanalyzerTherapySessionContext,
+  persona: PersonaCore,
+  proposal: PersonaLearningProposal,
+  applied: AppliedPersonaLearningChange[],
+): Promise<void> {
+  if (applied.length === 0) return
+  const { content, response } = buildTherapySessionExchange(persona, proposal, applied)
+  if (!response) return
+  captureEvent(content, {
+    username,
+    type: 'therapy_session',
+    response,
+    timestamp: context.preparedAt,
+    idempotencyKey: `psychoanalyzer:therapy-session:${context.sessionId}`,
+    tags: ['psychoanalyzer', 'persona-evolution', 'therapy_session'],
+    metadata: {
+      cognitiveMode: 'environment',
+      source: 'psychoanalyzer',
+      sessionId: context.sessionId,
+      changesApplied: applied.length,
+    },
+  })
 }
 
 async function persistInsights(
@@ -351,14 +489,60 @@ async function persistInsights(
   )
 }
 
-async function hasCompletedReview(username: string, inputDigest: string): Promise<boolean> {
+interface CompletedReviewEntry {
+  sessionId: string
+  completedAt: string
+}
+
+function readCompletedReviewEntries(username: string): CompletedReviewEntry[] {
+  const result = storageClient.readSync({
+    username,
+    category: 'state',
+    relativePath: COMPLETED_REVIEWS_RELATIVE_PATH,
+    encoding: 'utf8',
+  })
+  if (!result.success || typeof result.data !== 'string') return []
+  try {
+    const parsed = JSON.parse(result.data) as { entries?: unknown }
+    if (!Array.isArray(parsed?.entries)) return []
+    return parsed.entries.filter((entry): entry is CompletedReviewEntry =>
+      Boolean(entry)
+      && typeof entry === 'object'
+      && typeof (entry as CompletedReviewEntry).sessionId === 'string'
+      && Boolean((entry as CompletedReviewEntry).sessionId.trim())
+      && typeof (entry as CompletedReviewEntry).completedAt === 'string',
+    )
+  } catch {
+    return []
+  }
+}
+
+export function recordCompletedReview(username: string, sessionId: string, completedAt: string): void {
+  const existing = readCompletedReviewEntries(username).filter(entry => entry.sessionId !== sessionId)
+  const entries = [...existing, { sessionId, completedAt }].slice(-MAX_COMPLETED_REVIEW_ENTRIES)
+  const writeResult = storageClient.writeSync({
+    username,
+    category: 'state',
+    relativePath: COMPLETED_REVIEWS_RELATIVE_PATH,
+    data: JSON.stringify({ version: 1, entries }, null, 2),
+    encoding: 'utf8',
+    mode: 0o600,
+  })
+  if (!writeResult.success) {
+    throw new Error(writeResult.error || `Failed to persist completed review state for ${username}`)
+  }
+}
+
+export async function hasCompletedReview(username: string, inputDigest: string): Promise<boolean> {
   const shortDigest = inputDigest.slice(0, 24)
   const runId = psychoanalyzerRunIdForDigest(inputDigest)
   if (isDurableExecutionCompleted(username, runId)) return true
+  const matchesReview = (sessionId: string) => sessionId === runId
+    || sessionId.startsWith(`${runId}:`)
+    || sessionId.endsWith(`:${shortDigest}`)
+  if (readCompletedReviewEntries(username).some(entry => matchesReview(entry.sessionId))) return true
   const insights = await readPersonaInsights(username)
-  return insights.entries.some(entry => entry.sessionId === runId
-    || entry.sessionId.startsWith(`${runId}:`)
-    || entry.sessionId.endsWith(`:${shortDigest}`))
+  return insights.entries.some(entry => matchesReview(entry.sessionId))
 }
 
 const productionDependencies: PsychoanalyzerExecutionDependencies = {
@@ -383,7 +567,9 @@ const productionDependencies: PsychoanalyzerExecutionDependencies = {
   ),
   archivePersona: archivePersonaCore,
   savePersona: savePersonaCore,
+  persistTherapySession,
   persistInsights,
+  recordCompletedReview,
 }
 
 export async function executePsychoanalysis(
@@ -456,6 +642,19 @@ export async function executePsychoanalysis(
         archiveFilename = dependencies.archivePersona(persona, runStartedAt)
         throwIfAborted(options.signal)
         dependencies.savePersona(result.persona, runStartedAt)
+        throwIfAborted(options.signal)
+        await dependencies.persistTherapySession(
+          target.username,
+          {
+            sessionId,
+            preparedAt: appliedAt,
+            memoriesAnalyzed: memories.length,
+            confidence: proposal.confidence,
+          },
+          result.persona,
+          proposal,
+          result.applied,
+        )
       }
 
       throwIfAborted(options.signal)
@@ -471,6 +670,11 @@ export async function executePsychoanalysis(
         },
         result.applied,
       )
+
+      if (result.applied.length === 0 || !config.insights.enabled) {
+        throwIfAborted(options.signal)
+        await dependencies.recordCompletedReview?.(target.username, sessionId, appliedAt)
+      }
 
       return {
         memoriesAnalyzed: memories.length,

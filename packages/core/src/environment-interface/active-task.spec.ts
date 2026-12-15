@@ -275,28 +275,28 @@ test('complete programs are generic and the retired selector routes are rejected
   assert.equal(validateEnvironmentSelectorOutput(JSON.stringify({ response: '', actions: [], movementRequest: null, localTask: {}, taskDecision: decision })).valid, false)
 })
 
-test('simple chat completes in two model calls without physical work and replay does not regenerate', async () => {
+test('simple chat completes in one direct model call without physical work and replay does not regenerate', async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
     const f = fixture('greeting-body')
     const before = calls.length
     try {
       const message = 'Say hello without moving.'
-      replies.push(simpleChatRoute, 'Hello there!')
+      replies.push('Hello there!')
       const completed = await f.run(undefined, { userMessage: message })
       assert.equal(completed.status, 'completed', completed.error?.stack)
       assert.equal(f.received.length, 0)
-      assert.equal(calls.length, before + 2, 'Only fast-triage and reasoning-model execute for simple_chat')
+      assert.equal(calls.length, before + 1, 'Only reasoning-model executes directly for simple chat')
       const { loadBufferForUser } = await import('../conversation-buffer.js')
       const delivered = () => loadBufferForUser(username, 'conversation').messages.filter(item => item.role === 'assistant' && item.content === 'Hello there!')
       assert.equal(delivered().length, 1)
       await f.run(completed.executionId)
-      assert.equal(calls.length, before + 2, 'Re-entry must not regenerate the response')
+      assert.equal(calls.length, before + 1, 'Re-entry must not regenerate the response')
       assert.equal(delivered().length, 1)
     } finally { f.unsubscribe() }
   })
 })
 
-test('1-shot fast lane executes a timed face expression through the display owner without motion', async () => {
+test('native tool loop executes a timed face expression through the display owner without motion', async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
     const sessionId = 'expression-program-body'
     const timestamp = new Date().toISOString()
@@ -306,11 +306,7 @@ test('1-shot fast lane executes a timed face expression through the display owne
       state: { body: { authenticated: true } } })
     const before = calls.length
     try {
-      replies.push(route, {
-        response: 'Showing bow face.',
-        taskDecision: { ...decision, objective: 'Show the bow face.', completionCriteria: 'The bow expression is applied.' },
-        program: { steps: [{ kind: 'action', action: { type: 'faceExpression', expression: 'bow' } }] },
-      })
+      replies.push(toolCallReply([{ id: 'face_1', name: 'control_posture_or_expression', args: { kind: 'face_expression', expression: 'bow' } }]))
       const started = await f.run(undefined, { userMessage: 'Show a bow face' })
       assert.equal(started.status, 'waiting', started.error?.stack)
       const [selected] = f.received.splice(0)
@@ -320,38 +316,36 @@ test('1-shot fast lane executes a timed face expression through the display owne
       assert.equal(selected.displayTimeoutMs, 60000)
       assert.equal(selected.bodyLease?.channel, 'display')
       f.complete(selected)
+      replies.push(toolCallReply([{ id: 'face_done', name: 'complete_or_park_objective', args: { status: 'completed', summary: 'Showed bow face.', speak_final: 'Showing bow face.' } }]))
       const finished = await f.run(started.executionId)
       assert.equal(finished.status, 'completed', finished.error?.stack)
-      assert.equal(calls.length, before + 2, '1-shot lane uses only fast-triage + fast-one-shot')
-      assert.equal(finished.nodes.get('reasoning-model')?.status, 'skipped')
+      assert.equal(calls.length, before + 2, 'Direct reasoning-model tool call + completion')
+      assert.equal(finished.nodes.get('reasoning-model')?.status, 'completed')
     } finally { f.unsubscribe() }
   })
 })
 
-test('turn then dance executes locally via robot-active-task with no model decision between movements', async () => {
+test('turn then dance executes via native control_posture_or_expression tool calls and projects final Robot Status', async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
     const f = fixture('sequence-body')
     const before = calls.length
     try {
-      replies.push(route, {
-        response: '',
-        taskDecision: { ...decision, objective: 'Turn around and dance.' },
-        program: { steps: [
-          { kind: 'action', action: { type: 'requestMotion', description: 'turn_right_180' } },
-          { kind: 'action', action: { type: 'requestMotion', description: 'dance' } },
-        ] },
-      })
+      replies.push(toolCallReply([{ id: 'seq_1', name: 'control_posture_or_expression', args: { kind: 'freestyle_gesture', description: 'turn_right_180' } }]))
       const started = await f.run(undefined, { userMessage: 'Turn around and dance.' })
       assert.equal(started.status, 'waiting', started.error?.stack)
       const [turn] = f.received.splice(0)
       assert.equal(turn.description, 'turn_right_180')
       f.complete(turn)
+      replies.push(toolCallReply([
+        { id: 'seq_2', name: 'control_posture_or_expression', args: { kind: 'freestyle_gesture', description: 'dance' } },
+        { id: 'seq_done', name: 'complete_or_park_objective', args: { status: 'completed', summary: 'Turned around and danced.' } },
+      ]))
       assert.equal((await f.run(started.executionId)).status, 'waiting')
       const [dance] = f.received.splice(0)
       assert.equal(dance.description, 'dance')
       f.complete(dance)
       assert.equal((await f.run(started.executionId)).status, 'completed')
-      assert.equal(calls.length, before + 2, 'Only fast-triage and fast-one-shot run')
+      assert.equal(calls.length, before + 2)
       const { loadRobotStatus } = await import('../robot-status.js')
       const status = loadRobotStatus(username)!
       assert.equal(status.lastAction?.actionId, dance.id)
@@ -363,21 +357,19 @@ test('turn then dance executes locally via robot-active-task with no model decis
   })
 })
 
-test('1-shot delegatePlanning escalates seamlessly into the native reasoning loop', async () => {
+test('direct native reasoning loop handles visual lookup directly without pre-triage or escalation', async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const f = fixture('escalate-body')
+    const f = fixture('direct-loop-body')
     const before = calls.length
     try {
       replies.push(
-        route,
-        { delegatePlanning: true, reason: 'Multi-step visual lookup required' },
-        toolCallReply([{ name: 'complete_or_park_objective', args: { status: 'completed', summary: 'Handled in reasoning loop', speak_final: 'Escalated cleanly.' } }]),
+        toolCallReply([{ name: 'complete_or_park_objective', args: { status: 'completed', summary: 'Handled directly in reasoning loop', speak_final: 'Handled directly.' } }]),
       )
       const finished = await f.run(undefined, { userMessage: 'Look around and find my keys' })
       assert.equal(finished.status, 'completed', finished.error?.stack)
-      assert.equal(calls.length, before + 3, 'fast-triage -> fast-one-shot (escalate) -> reasoning-model')
+      assert.equal(calls.length, before + 1, 'Direct entry into reasoning-model without fast-triage or fast-one-shot')
       const { loadBufferForUser } = await import('../conversation-buffer.js')
-      assert.ok(loadBufferForUser(username, 'conversation').messages.some(m => m.content === 'Escalated cleanly.'))
+      assert.ok(loadBufferForUser(username, 'conversation').messages.some(m => m.content === 'Handled directly.'))
     } finally { f.unsubscribe() }
   })
 })
@@ -390,7 +382,6 @@ test('native tool loop captures a photo, attaches JPEG in role:tool, speaks once
     try {
       const generation = beginTTSUserTurn(username)!.generation
       replies.push(
-        multiStepRoute,
         toolCallReply([
           { id: 'call_speak_1', name: 'speak_aloud', args: { text: 'Let me take a look.' } },
           { id: 'call_sense_1', name: 'sense_environment', args: { capture_photo: true } },
@@ -442,7 +433,6 @@ test('mid-loop additive user_steering drains into role:tool without appending ro
     const f = fixture('steering-d3-body')
     try {
       replies.push(
-        multiStepRoute,
         toolCallReply([{ id: 'call_cap_1', name: 'sense_environment', args: { capture_photo: true } }]),
       )
       const started = await f.run(undefined, { userMessage: 'Look for my mug.' })
@@ -513,8 +503,7 @@ test('a queued wave ignores camera wake-ups and still resumes on its physical re
     const before = calls.length
     const store = openExecutionStore(username)
     try {
-      replies.push(route, { taskDecision: { ...decision, objective: 'Please wave.' },
-        program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'wave' } }] } })
+      replies.push(toolCallReply([{ id: 'wave_1', name: 'control_posture_or_expression', args: { kind: 'freestyle_gesture', description: 'wave' } }]))
       const started = await f.run(undefined, { userMessage: 'Please wave.' })
       const executionId = started.executionId!
       assert.equal(started.status, 'waiting')
@@ -524,7 +513,7 @@ test('a queued wave ignores camera wake-ups and still resumes on its physical re
       assert.deepEqual(store.events(executionId), eventsBefore, 'Camera frames cannot wake this receipt-only wait')
       assert.equal(manager.getAllTasks().filter(task => task.handler === 'graph.resume'
         && task.durable?.executionId === executionId).length, 0)
-      assert.equal(calls.length, before + 2)
+      assert.equal(calls.length, before + 1)
       assert.equal(core.getEnvironmentPerception(sessionId)?.frameCounter, 5, 'Current sensor context still updates')
 
       core.recordEnvironmentActionResult({ id: randomUUID(), actionId: stopId, type: 'completed',
@@ -533,8 +522,9 @@ test('a queued wave ignores camera wake-ups and still resumes on its physical re
       const [wave] = f.received.splice(0)
       assert.equal(wave.description, 'wave')
       f.complete(wave)
+      replies.push(toolCallReply([{ id: 'wave_done', name: 'complete_or_park_objective', args: { status: 'completed', summary: 'Waved.' } }]))
       assert.equal((await f.run(executionId)).status, 'completed')
-      assert.equal(calls.length, before + 2, 'An action receipt completes the 1-shot action without more inference')
+      assert.equal(calls.length, before + 2)
     } finally {
       store.close(); f.unsubscribe()
       manager.complete(stop.id, true, { simulatedCleanup: true })
@@ -581,7 +571,7 @@ async function executeWork(job: ReturnType<typeof queuedInterpretation>) {
 
 export { fixture, route, decision, replies, calls, core, manager, username, withUserContext, openExecutionStore, queuedInterpretation, executeWork, instruction }
 
-test('trackLocomotionProgress preserves autonomous 4.5s unsnag window and flags stalls at 5.5s', () => {
+test('trackLocomotionProgress flags zero-progress stalls cleanly at 3.5s (4 consecutive samples)', () => {
   const goal = normalizeLocomotionGoal({ kind: 'distance', direction: 'forward', metres: 0.5, tolerance: 0.08 })
   const baseMs = Date.parse('2026-11-16T18:00:00.000Z')
   const makeStep = (frameCounter: number, offsetMs: number, xMetres: number, stalledJoints = 0) => {
@@ -636,15 +626,15 @@ test('trackLocomotionProgress preserves autonomous 4.5s unsnag window and flags 
   let tracked = trackLocomotionProgress(goal, s0.evalRes.progress, s0.measurement, undefined, s0.nowMs)
   assert.equal(tracked.stalledReason, undefined)
 
-  for (const [fc, dt] of [[2, 1200], [3, 2400], [4, 3600], [5, 4800]] as const) {
+  for (const [fc, dt] of [[2, 800], [3, 1600], [4, 2400], [5, 3200]] as const) {
     const s = makeStep(fc, dt, 0.055, 4)
     tracked = trackLocomotionProgress(goal, s.evalRes.progress, s.measurement, tracked.tracker, s.nowMs)
-    assert.equal(tracked.stalledReason, undefined, `must not cancel early at ${dt}ms`)
+    assert.equal(tracked.stalledReason, undefined, `must not cancel early at ${dt}ms (< 3.5s)`)
   }
 
-  const sFinal = makeStep(6, 5600, 0.055, 4)
+  const sFinal = makeStep(6, 3600, 0.055, 4)
   tracked = trackLocomotionProgress(goal, sFinal.evalRes.progress, sFinal.measurement, tracked.tracker, sFinal.nowMs)
-  assert.match(tracked.stalledReason!, /Locomotion progress stalled \(5 consecutive measurements over 5\.6s without progress.*stalledJointsMask=4/)
+  assert.match(tracked.stalledReason!, /Locomotion progress stalled \(5 consecutive measurements over 3\.6s without progress.*stalledJointsMask=4/)
 })
 
 test('Conversation Image Output attaches candidate and confirmed exact-frame observations, serves binary frames, and turns off cleanly when removed from graph', async () => {
@@ -694,7 +684,6 @@ test('Conversation Image Output attaches candidate and confirmed exact-frame obs
 
       // Step 1: initial acknowledgement BEFORE seeing anything + live preview inspection (inspect_frame=true)
       replies.push(
-        multiStepRoute,
         toolCallReply([
           { id: 'call_sp_1', name: 'speak_aloud', args: { text: 'Scanning for the yellow duck.' } },
           { id: 'call_se_1', name: 'sense_environment', args: { inspect_frame: true } },
@@ -730,7 +719,7 @@ test('Conversation Image Output attaches candidate and confirmed exact-frame obs
             uncertainties: [],
             objects: [{
               label: 'yellow duck',
-              score: 0.52,
+              score: 0.62,
               box: { x: 0.5, y: 0.55, width: 0.14, height: 0.16 },
               trackId: 'trk-duck-1',
             }],
@@ -856,7 +845,6 @@ test('Conversation Image Output attaches candidate and confirmed exact-frame obs
       const graphWithoutImageOut = validateSvelteFlowGraph(parsedEnv)
 
       replies.push(
-        multiStepRoute,
         toolCallReply([{ id: 'call_noimg_cap', name: 'sense_environment', args: { capture_photo: true } }]),
       )
       const work1 = manager.enqueue({ type: 'generic', handler: 'graph.resume', resource: 'local-llm', username, source: 'user', maxAttempts: 1, input: { requestId: randomUUID() } })
@@ -927,4 +915,89 @@ test('Conversation Image Output attaches candidate and confirmed exact-frame obs
       fNoImg.unsubscribe()
     }
   })
+})
+
+test('C16: pre-motion locomotion reached settles final step as done=true without deadlocking environment_active_task_wait', async () => {
+  const { environmentActiveTaskStepNode, environmentActiveTaskWaitNode } = await import('../nodes/environment/active-task.node.js')
+  const sessionId = 'pre-motion-reached-body'
+  const nowIso = new Date().toISOString()
+  const expIso = new Date(Date.now() + 10_000).toISOString()
+  const preReachedObs: EnvironmentObservation = {
+    adapter: 'ainekio-gateway',
+    environmentId: 'fixture-room',
+    sessionId,
+    timestamp: nowIso,
+    capabilities: { actions: ['move', 'stop'], visual: true, movement: true },
+    state: {
+      body: { authenticated: true, cameraReady: true, robotId: 'fixture-robot' },
+      gateway: { robots: { 'fixture-robot': { epoch: 1, connection_state: 'online' } } },
+      locomotionMeasurement: {
+        yaw: {
+          available: true,
+          source: 'body-imu',
+          robotId: 'fixture-robot',
+          referenceId: 'yaw-pre-reached',
+          degrees: 10,
+          uncertaintyDegrees: null,
+          observedAt: nowIso,
+          expiresAt: expIso,
+        },
+      },
+    },
+  }
+  core.recordEnvironmentObservation(preReachedObs)
+
+  const singleStepProgram = {
+    steps: [{
+      kind: 'action' as const,
+      action: {
+        type: 'move' as const,
+        direction: 'left' as const,
+        continuous: true,
+        durationMs: 0,
+        locomotionGoal: { kind: 'relativeTurn' as const, degrees: 5, tolerance: 8 },
+      },
+    }],
+  }
+  const taskDecision = {
+    outcome: 'act' as const,
+    objective: 'Fine turn 5 degrees.',
+    completionCriteria: 'Turn completes.',
+    reason: 'Pre-motion reached regression.',
+    objectiveComplete: true,
+    continuationPolicy: 'bounded' as const,
+    requiredCompletionBasis: 'action_result' as const,
+  }
+  let waitCalled = false
+  const execContext: any = {
+    username,
+    userId: username,
+    activeProgram: singleStepProgram,
+    activeTaskDecision: taskDecision,
+    activeTaskSessionId: sessionId,
+    graphExecution: {
+      executionId: 'exec-pre-reached',
+      occurrenceId: 'occ-pre-reached',
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: () => {},
+      pendingEvents: () => [],
+      dispatch: () => ({ effectId: 'eff-unused' }),
+      waitForEvent: () => {
+        waitCalled = true
+        throw new Error('environment_active_task_wait must NOT enter waitForEvent after final pre-motion reached step')
+      },
+    },
+  }
+
+  const stepped = await environmentActiveTaskStepNode.execute({}, execContext, {})
+  assert.equal(stepped.state.stepIndex, 1)
+  assert.equal(stepped.state.done, true, 'Final step already reached before motion must set done=true')
+  assert.equal(stepped.state.objectiveComplete, true)
+  assert.equal(stepped.state.evidence.length, 1)
+
+  const waited = await environmentActiveTaskWaitNode.execute({ state: stepped.state }, execContext, {})
+  assert.equal(waitCalled, false, 'Wait node must exit cleanly instead of hanging in waitForEvent')
+  assert.equal(waited.continue, false)
+  assert.equal(waited.state.done, true)
 })

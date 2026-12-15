@@ -44,17 +44,14 @@ function hasEdge(source: string, sourceHandle: string, target: string, targetHan
   ));
 }
 
-test('Environment Mode runs the unified 2-speed native tool loop with visible TTS and single Robot Status writer', () => {
+test('Environment Mode runs the unified 14-node direct native tool loop with visible TTS and single Robot Status writer', () => {
   assert.equal(graph.scheduler?.maxLoopIterations, 0, 'Gate 3 forbidden: environment-mode loop stays unbounded');
   const ttsThinkingOut = graph.nodes.find(node => node.id === 'tts-thinking-out');
-  assert.equal(graph.nodes.length, ttsThinkingOut ? 17 : 16);
+  assert.equal(graph.nodes.length, ttsThinkingOut ? 14 : 13);
 
   const turnInput = graph.nodes.find(node => node.id === 'turn-input')!;
   const history = graph.nodes.find(node => node.id === 'conversation-history')!;
-  const triage = graph.nodes.find(node => node.id === 'fast-triage')!;
-  const memoryRouter = graph.nodes.find(node => node.id === 'memory-search')!;
   const contextBuilder = graph.nodes.find(node => node.id === 'loop-context-init')!;
-  const fastOneShot = graph.nodes.find(node => node.id === 'fast-one-shot')!;
   const reasoningModel = graph.nodes.find(node => node.id === 'reasoning-model')!;
   const toolDispatch = graph.nodes.find(node => node.id === 'tool-dispatch')!;
   const innerDialogueOut = graph.nodes.find(node => node.id === 'inner-dialogue-out')!;
@@ -65,17 +62,17 @@ test('Environment Mode runs the unified 2-speed native tool loop with visible TT
   const imageOut = graph.nodes.find(node => node.id === 'image-out')!;
   const statusOut = graph.nodes.find(node => node.id === 'robot-status-out')!;
 
+  assert.equal(graph.nodes.some(node => node.id === 'fast-triage'), false, 'fast-triage must be retired from environment-mode.json');
+  assert.equal(graph.nodes.some(node => node.id === 'memory-search'), false, 'pre-turn memory-search must be retired from environment-mode.json');
+  assert.equal(graph.nodes.some(node => node.id === 'fast-one-shot'), false, 'fast-one-shot must be retired from environment-mode.json');
+  assert.equal(graph.nodes.some(node => node.data.nodeType === 'orchestrator_llm'), false);
+  assert.equal(graph.nodes.some(node => node.data.nodeType === 'memory_router'), false);
+  assert.equal(graph.nodes.some(node => node.data.properties?.role === 'environmentActionSelector'), false);
+
   assert.equal(turnInput.data.nodeType, 'environment_event_request');
   assert.equal(turnInput.data.properties?.saveToBuffer, true);
   assert.equal(turnInput.data.properties?.saveToLongTermMemory, true);
   assert.equal(history.data.properties?.includeInnerDialogue, true);
-  assert.equal(triage.data.nodeType, 'orchestrator_llm');
-  assert.equal(triage.data.properties?.role, 'orchestrator');
-  assert.equal(triage.data.properties?.outputContract, 'slim_triage');
-  assert.equal(triage.data.properties?.maxTokens, -1);
-  assert.equal(triage.data.properties?.modelId, undefined);
-  assert.equal(fastOneShot.data.properties?.role, 'environmentActionSelector');
-  assert.equal(fastOneShot.data.properties?.maxTokens, -1);
   assert.equal(reasoningModel.data.properties?.role, 'persona');
   assert.equal(reasoningModel.data.properties?.enableThinking, false);
   assert.equal(contextBuilder.data.properties?.purpose, 'tool_loop');
@@ -108,15 +105,18 @@ test('Environment Mode runs the unified 2-speed native tool loop with visible TT
   assert.ok(nodeIds.indexOf('inner-dialogue-out') < nodeIds.indexOf('inner-dialogue-saver'));
   assert.ok(nodeIds.indexOf('inner-dialogue-saver') < nodeIds.indexOf('tool-wait'));
 
-  assert.equal(hasEdge('turn-input', 'message', 'fast-triage', 'message'), true);
   assert.equal(hasEdge('turn-input', 'memories', 'loop-context-init', 'memories'), true);
   assert.equal(hasEdge('robot-state', 'batteryVoltage', 'loop-context-init', 'batteryVoltage'), true);
   assert.equal(hasEdge('robot-state', 'bodyState', 'loop-context-init', 'bodyState'), true);
-  assert.equal(hasEdge('fast-triage', 'analysis', 'memory-search', 'orchestratorHints'), true);
+  assert.equal(hasEdge('loop-context-init', 'messages', 'reasoning-model', 'messages'), true);
   assert.equal(hasEdge('loop-context-init', 'tools', 'reasoning-model', 'tools'), true);
   assert.equal(hasEdge('loop-context-init', 'modelRole', 'reasoning-model', 'role'), true);
   assert.equal(hasEdge('loop-context-init', 'enableThinking', 'reasoning-model', 'enableThinking'), true);
   assert.equal(hasEdge('loop-context-init', 'enableThinking', 'tool-dispatch', 'enableThinking'), true);
+  const initMsgEdge = graph.edges.find(edge => edge.source === 'loop-context-init' && edge.sourceHandle === 'messages' && edge.target === 'reasoning-model');
+  const initThinkingEdge = graph.edges.find(edge => edge.source === 'loop-context-init' && edge.sourceHandle === 'enableThinking' && edge.target === 'reasoning-model');
+  assert.equal(initMsgEdge?.data?.when, undefined, 'loop-context-init.messages feeds reasoning-model unconditionally');
+  assert.equal(initThinkingEdge?.data?.when, undefined, 'loop-context-init.enableThinking feeds reasoning-model unconditionally');
   assert.equal(hasEdge('tool-dispatch', 'innerEntries', 'inner-dialogue-out', 'entries'), true);
   assert.equal(hasEdge('tool-dispatch', 'innerSpeechText', 'inner-dialogue-out', 'passthrough'), true);
   assert.equal(hasEdge('inner-dialogue-out', 'entries', 'inner-dialogue-saver', 'entries'), true);
@@ -133,7 +133,6 @@ test('Environment Mode runs the unified 2-speed native tool loop with visible TT
   assert.equal(hasEdge('tool-wait', 'deliveryContext', 'deliver-reply', 'context'), true);
   assert.equal(hasEdge('tool-wait', 'visualObservation', 'image-out', 'visualObservation'), true);
   assert.equal(hasEdge('tool-wait', 'taskDecision', 'robot-status-out', 'taskDecision'), true);
-  assert.deepEqual(memoryRouter.data.activation?.when, [{ nodeId: 'fast-triage', output: 'needsMemory', truthy: true }]);
 
   const delivery = JSON.parse(fs.readFileSync(new URL('../etc/cognitive-graphs/environment-conversation-mode.json', import.meta.url), 'utf8'));
   assert.ok(delivery.edges.some((edge: any) => edge.source === 'response' && edge.target === 'conversation-buffer'));

@@ -23,7 +23,7 @@ test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 test('concurrent initialization waits for all supported backends', async () => {
   await Promise.all(Array.from({ length: 8 }, () => registry.ensureBackendsInitialized()));
   assert.deepEqual(registry.listBackends().map(backend => backend.id).sort(), [
-    'claude-code', 'codex', 'gemini',
+    'claude-code', 'codex', 'gemini', 'qwen-code',
   ]);
 });
 
@@ -32,7 +32,7 @@ let receivedOptions: import('./escalation-backend.js').EscalationOptions | undef
 let receivedPrompt = '';
 function installFixtureBackends() {
   calls.length = 0;
-  for (const id of ['claude-code', 'codex', 'gemini']) {
+  for (const id of ['claude-code', 'codex', 'gemini', 'qwen-code']) {
     registry.registerBackend({
       id, name: id, description: 'test fixture', supportsStreaming: false,
       async isAvailable() { calls.push(`available:${id}`); return true; },
@@ -289,6 +289,7 @@ test('status-widget assignments route Persona to Big Brother and preserve indepe
       assert.equal(data.modelCategories.bigBrother[0].id, 'big-brother.configured');
       assert.equal(data.modelCategories.bigBrother[1].id, 'big-brother.codex');
       assert.equal(data.modelCategories.bigBrother[2].id, 'big-brother.gemini');
+      assert.equal(data.modelCategories.bigBrother[3].id, 'big-brother.qwen-code');
       assert.equal(data.roleAssignments.orchestrator, 'intent');
       assert.equal((await assign('persona', 'big-brother.configured')).status, 200);
       const selected = resolveModelForCognitiveMode('environment', 'persona', 'fixture');

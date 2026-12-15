@@ -2,8 +2,8 @@
   "activeBackend": "llama-cpp",
   "llamaCpp": {
     "endpoint": "http://127.0.0.1:8080",
-    "model": "qwen3.5:9b",
-    "contextWindow": 16384,
+    "model": "qwen4-35b-a3b",
+    "contextWindow": 65536,
     "maxTokens": -1,
     "temperature": 0.7,
     "topP": 0.9,
@@ -33,7 +33,6 @@
   "description": "LLM backend configuration - controls which local inference engine is used",
   "remote": {
     "provider": "runpod",
-    "serverUrl": "https://mh.dndiy.org",
-    "model": ""
+    "serverUrl": "https://mh.dndiy.org"
   }
 }

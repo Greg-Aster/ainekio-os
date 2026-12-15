@@ -32,12 +32,14 @@ interface SleepWorkflowMarker {
 
 export const SLEEP_WORKFLOW_STAGES: readonly SleepWorkflowStage[] = [
   { id: 'organize-memory', displayName: 'Organize memories', type: 'memory_curate', handler: 'agent.organizer', agentId: 'organizer', args: ['--limit=20'], maxAttempts: 2 },
-  { id: 'curate-memory', displayName: 'Curate training memories', type: 'training_curate', handler: 'agent.curator', agentId: 'curator', maxAttempts: 2 },
+  { id: 'review-persona', displayName: 'Review persona learnings', type: 'psychoanalyze', handler: 'agent.psychoanalyzer', agentId: 'psychoanalyzer', maxAttempts: 2 },
+  { id: 'curate-memory', displayName: 'Curate training memories', type: 'training_curate', handler: 'agent.curator', agentId: 'curator', args: ['--limit=120'], maxAttempts: 2 },
   { id: 'curate-environment-decisions', displayName: 'Propose Environment decision reviews', type: 'training_curate', handler: 'agent.environment-training-curator', agentId: 'environment-training-curator', maxAttempts: 2 },
   { id: 'train-personalization', displayName: 'Train a personalization candidate', type: 'generic', resource: 'local-llm', handler: 'training.personalization', maxAttempts: 1 },
+  { id: 'train-tool-loop', displayName: 'Consolidate Task tool-loop LoRA', type: 'generic', resource: 'local-llm', handler: 'training.tool-loop', maxAttempts: 1 },
+  { id: 'train-coding-lora', displayName: 'Consolidate Coding Agent LoRA', type: 'generic', resource: 'local-llm', handler: 'training.coding-lora', maxAttempts: 1 },
   { id: 'run-desire-agent', displayName: 'Run Desire Agent', type: 'desire_generate', handler: 'agent.desire-generator', agentId: 'desire-agent', maxAttempts: 2 },
   { id: 'dream', displayName: 'Dream from memories', type: 'dream', handler: 'agent.dreamer', agentId: 'dreamer', maxAttempts: 2 },
-  { id: 'review-persona', displayName: 'Review persona learnings', type: 'psychoanalyze', handler: 'agent.psychoanalyzer', agentId: 'psychoanalyzer', maxAttempts: 2 },
   { id: 'rebuild-index', displayName: 'Refresh memory index', type: 'index_build', handler: 'vector.index-build', maxAttempts: 2 },
 ]
 
@@ -60,7 +62,7 @@ function stageInput(session: SleepSessionRuntime, stageIndex: number): TaskInput
     totalStages: SLEEP_WORKFLOW_STAGES.length,
   }
   const usesAgentProcess = stage.handler.startsWith('agent.')
-  const args = stage.id === 'curate-memory' ? ['--cutoff', session.startedAt] : stage.args ?? []
+  const args = stage.id === 'curate-memory' ? ['--cutoff', session.startedAt, ...(stage.args ?? [])] : stage.args ?? []
   return {
     type: stage.type,
     ...(stage.resource ? { resource: stage.resource } : {}),

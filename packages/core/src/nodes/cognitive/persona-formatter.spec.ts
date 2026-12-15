@@ -1,10 +1,38 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after } from 'node:test';
+import type { ModelRegistry } from '../../model-resolver.js';
 
-import { getDefaultPersonaCore } from '../../identity.js';
-import { getNodeSchema } from '../index.js';
-import { PersonaLoaderNode } from '../persona/persona-loader.node.js';
-import { PersonaFormatterNode } from './persona-formatter.node.js';
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-persona-formatter-'));
+process.env.METAHUMAN_ROOT = tempRoot;
+
+const { eventBus } = await import('../../infrastructure/event-bus/client.js');
+eventBus.disconnect();
+const { setAuditEnabled } = await import('../../audit.js');
+setAuditEnabled(false);
+const { getProfilePaths } = await import('../../path-builder.js');
+const { invalidateModelCache, migrateModelRegistry } = await import('../../model-resolver.js');
+const { getDefaultPersonaCore } = await import('../../identity.js');
+const { getNodeSchema } = await import('../index.js');
+const { PersonaLoaderNode } = await import('../persona/persona-loader.node.js');
+const { PersonaFormatterNode } = await import('./persona-formatter.node.js');
+
+after(() => {
+  eventBus.disconnect();
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+});
+
+function writeProfileModels(username: string, registry: ModelRegistry): void {
+  const etcDir = getProfilePaths(username).etc;
+  fs.mkdirSync(etcDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(etcDir, 'models.json'),
+    JSON.stringify(migrateModelRegistry(registry).registry, null, 2),
+  );
+  invalidateModelCache();
+}
 
 test('Persona Formatter uses the canonical persona shape', async () => {
   const output = await PersonaFormatterNode.execute(
@@ -105,4 +133,61 @@ test('Persona Formatter handles non-array communicationStyle.tone without throwi
   };
   const invalidResult = await PersonaFormatterNode.execute({ persona: invalidTonePersona }, {}, {});
   assert.doesNotMatch(invalidResult.formatted, /- Tone:/);
+});
+
+test('Persona Formatter suppresses static prompt text in Stage 3/4 when includePersonaSummary is false', async () => {
+  const username = 'stage3-formatter-user';
+  const persona = getDefaultPersonaCore();
+  persona.identity.name = 'Ainekio';
+
+  // Profile without models.json formats normally
+  const noRegistry = await PersonaFormatterNode.execute({ persona }, { username: 'unconfigured-user', cognitiveMode: 'agent' }, {});
+  assert.equal(noRegistry.inactive, false);
+  assert.match(noRegistry.formatted, /Name: Ainekio/);
+
+  // Stage 3/4: includePersonaSummary === false => return inactive empty output
+  writeProfileModels(username, {
+    version: '1.0.0',
+    description: 'Stage 3/4 LoRA-only mode',
+    globalSettings: { includePersonaSummary: false },
+    defaults: { persona: 'base' },
+    models: {
+      base: {
+        provider: 'llama-cpp',
+        model: 'qwen3.5:9b',
+        adapters: [],
+        roles: ['persona'],
+        description: 'Base',
+        options: {},
+      },
+    },
+  });
+  const suppressed = await PersonaFormatterNode.execute({ persona }, { username, cognitiveMode: 'agent' }, {});
+  assert.deepEqual(suppressed, {
+    formatted: '',
+    sectionCount: 0,
+    inactive: true,
+  });
+
+  // Stage 1/2: includePersonaSummary === true => format normally
+  writeProfileModels(username, {
+    version: '1.0.0',
+    description: 'Stage 1/2 bootstrap mode',
+    globalSettings: { includePersonaSummary: true },
+    defaults: { persona: 'base' },
+    models: {
+      base: {
+        provider: 'llama-cpp',
+        model: 'qwen3.5:9b',
+        adapters: [],
+        roles: ['persona'],
+        description: 'Base',
+        options: {},
+      },
+    },
+  });
+  const enabled = await PersonaFormatterNode.execute({ persona }, { username, cognitiveMode: 'agent' }, {});
+  assert.equal(enabled.inactive, false);
+  assert.ok(enabled.sectionCount > 0);
+  assert.match(enabled.formatted, /Name: Ainekio/);
 });

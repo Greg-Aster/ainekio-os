@@ -11,11 +11,18 @@
 
 import fs from 'node:fs';
 import {
+  EMBODIED_LANE_BACKGROUND_OPERATIONS,
   evaluateAutonomyGovernorGate,
+  evaluateDesirePursuitApprovalBoundary,
+  hasExecutableOrReviewableActiveDesire,
   NON_STEERABLE_AUTONOMY_OPERATIONS,
   type AutonomyGovernorEvaluation,
   type SalienceGovernorRecommendation,
 } from '../active-operator/governor.js';
+import {
+  isDesireStatus,
+  recommendedOperationForStatus,
+} from '../agency/lifecycle-policy.js';
 import {
   extractObservationSalienceEvidence,
   extractSalienceObservationVector,
@@ -416,7 +423,15 @@ async function evaluateGateAndActivityCached(params: {
       robotStatSig: readStatSig(robotPath),
       bodyEventTs,
       activity,
-      gate,
+      gate: {
+        ...gate,
+        admittedTaskIds: [...gate.admittedTaskIds],
+        gatedOperations: { ...gate.gatedOperations },
+        inFlightOperationIds: [...gate.inFlightOperationIds],
+        activeExecutionIds: [...gate.activeExecutionIds],
+        steerableExecutionIds: [...gate.steerableExecutionIds],
+        saturatedOperationIds: [...gate.saturatedOperationIds],
+      },
     };
   }
 
@@ -438,6 +453,7 @@ function mappedDriveChannelScore(
   opId: string,
   driveScores: Record<DriveChannelId, number>,
   sleepWindowActive: boolean,
+  allowDesirePursuitOnExecutor = true,
 ): number {
   switch (opId) {
     case 'robot-autonomy-executor':
@@ -445,7 +461,7 @@ function mappedDriveChannelScore(
         driveScores.social_engagement ?? 0,
         driveScores.spatial_exploration ?? 0,
         driveScores.object_inspection ?? 0,
-        driveScores.desire_pursuit ?? 0,
+        allowDesirePursuitOnExecutor ? (driveScores.desire_pursuit ?? 0) : 0,
       );
     case 'desire-agent':
       return Math.max(driveScores.desire_synthesis ?? 0, driveScores.desire_pursuit ?? 0);
@@ -623,6 +639,7 @@ export async function evaluateLiveSubconsciousGovernor(
   const { heads, raw } = userState.boundModel.evaluate(tokens, userState.session.getState());
 
   // 3. Update ForegroundMindState (continuous homeostatic affect + cue-recalled desires)
+  const obsEvidence = extractObservationSalienceEvidence(observation, bodyConn.connected, nowMs);
   const ad = heads.memoryResonance.affectDelta;
   const maxAbsAffectDelta = Math.max(
     Math.abs(ad.valence),
@@ -641,20 +658,46 @@ export async function evaluateLiveSubconsciousGovernor(
       || maxAbsAffectDelta >= 0.08
     );
 
+  const activeWorkForAffect = (
+    (tokens.bodyAndCompute.scalars[24] ?? 0) >= 0.5
+    || gate.inFlightOperationIds.length > 0
+    || gate.activeExecutionIds.length > 0
+    || tokens.bodyAndCompute.openUserRequest
+    || tokens.bodyAndCompute.voiceActive
+  );
   let foregroundMind = evolveHomeostaticAffect(
     username,
     heads.memoryResonance.affectDelta,
     tokens.bodyAndCompute.dtSeconds,
     tokens.personaAffect.activeFacet,
-    { persistToDisk: shouldPersistAffect },
+    {
+      persistToDisk: shouldPersistAffect,
+      bodyConnected: bodyConn.connected,
+      secondsStationary: obsEvidence.bodyFields.secondsStationary ?? null,
+      activeWork: activeWorkForAffect,
+    },
   );
+  tokens.personaAffect.affect = { ...foregroundMind.affect };
+  tokens.personaAffect.scalars[0] = foregroundMind.affect.valence;
+  tokens.personaAffect.scalars[1] = foregroundMind.affect.arousal;
+  tokens.personaAffect.scalars[2] = foregroundMind.affect.socialWarmth;
+  tokens.personaAffect.scalars[3] = foregroundMind.affect.curiosityDrive;
+  tokens.personaAffect.scalars[4] = foregroundMind.affect.restlessness;
+  tokens.personaAffect.scalars[5] = foregroundMind.affect.cognitiveLoad;
   if (shouldPersistAffect) {
     userState.lastAffectPersistAtMs = nowMs;
     userState.lastPersistedFacet = tokens.personaAffect.activeFacet;
   }
 
+  const activeGoalDesireIds = new Set(
+    tokens.goalsDesiresObjectives
+      .filter(g => g.kind === 'desire')
+      .map(g => g.desireId ?? g.id),
+  );
+
   const existingCueById = new Map<string, CueRecalledDesire>();
   for (const existing of foregroundMind.cueRecalledDesires) {
+    if (!activeGoalDesireIds.has(existing.desireId)) continue;
     const recalledMs = parseIsoMs(existing.recalledAt);
     if (recalledMs !== null && Math.abs(nowMs - recalledMs) <= CUE_RECALL_RETENTION_MS) {
       existingCueById.set(existing.desireId, existing);
@@ -686,6 +729,9 @@ export async function evaluateLiveSubconsciousGovernor(
     });
   }
 
+  const hasDeletedCachedCue = foregroundMind.cueRecalledDesires.some(
+    existing => !activeGoalDesireIds.has(existing.desireId),
+  );
   if (!params.dryRun && username !== 'anonymous') {
     if (
       foregroundMind.parkedObjectiveSummary !== null
@@ -693,8 +739,9 @@ export async function evaluateLiveSubconsciousGovernor(
     ) {
       foregroundMind = recordParkedObjectiveInForegroundMind(username, null);
     }
-    if (newlyRecalled.length > 0 && cueRecallChanged) {
+    if (newlyRecalled.length > 0 && (cueRecallChanged || hasDeletedCachedCue)) {
       const retainedExisting = foregroundMind.cueRecalledDesires.filter(existing => {
+        if (!activeGoalDesireIds.has(existing.desireId)) return false;
         if (newlyRecalled.some(n => n.desireId === existing.desireId)) return false;
         const recalledMs = parseIsoMs(existing.recalledAt);
         return recalledMs !== null && Math.abs(nowMs - recalledMs) <= CUE_RECALL_RETENTION_MS;
@@ -706,12 +753,20 @@ export async function evaluateLiveSubconsciousGovernor(
       && heads.memoryResonance.desireResonanceScores.every(res => res.score < 0.25)
     ) {
       foregroundMind = recordCueRecalledDesires(username, []);
+    } else if (hasDeletedCachedCue) {
+      const retainedExisting = foregroundMind.cueRecalledDesires.filter(existing => {
+        if (!activeGoalDesireIds.has(existing.desireId)) return false;
+        const recalledMs = parseIsoMs(existing.recalledAt);
+        return recalledMs !== null && Math.abs(nowMs - recalledMs) <= CUE_RECALL_RETENTION_MS;
+      });
+      foregroundMind = recordCueRecalledDesires(username, retainedExisting);
     }
   }
 
   const activeCueRecalledDesires: CueRecalledDesire[] = newlyRecalled.length > 0
     ? newlyRecalled
     : foregroundMind.cueRecalledDesires.filter(d => {
+        if (!activeGoalDesireIds.has(d.desireId)) return false;
         const recalledMs = parseIsoMs(d.recalledAt);
         return recalledMs !== null && nowMs - recalledMs >= -5_000 && nowMs - recalledMs <= CUE_RECALL_RETENTION_MS;
       });
@@ -745,7 +800,7 @@ export async function evaluateLiveSubconsciousGovernor(
         parallelReflex: effectiveReflex,
         objectiveModulation: effectiveModulation,
         stateTokens: tokens,
-        cueDesireTitle: activeCueRecalledDesires[0]?.title ?? null,
+        cueDesireTitle: activeCueRecalledDesires.find(d => d.status === 'approved')?.title ?? null,
         personaName: tokens.personaAffect.personaName,
         activeFacet: tokens.personaAffect.activeFacet,
         affect: foregroundMind.affect,
@@ -843,6 +898,9 @@ export async function evaluateLiveSubconsciousGovernor(
   );
   const latestDesireAttemptMs = parseIsoMs(gate.latestDesireAttemptAt);
   const hasUnprocessedCueCatalyst = newlyRecalled.some(recalled => {
+    if (!isDesireStatus(recalled.status) || recommendedOperationForStatus(recalled.status) === null) {
+      return false;
+    }
     const recalledMs = parseIsoMs(recalled.recalledAt);
     return recalledMs !== null && (latestDesireAttemptMs === null || recalledMs > latestDesireAttemptMs);
   });
@@ -867,18 +925,45 @@ export async function evaluateLiveSubconsciousGovernor(
       gate.admittedTaskIds.push('desire-agent');
     }
   }
-  if (
-    embodiedAlreadyRunning
-    && heads.objectiveModulation.action !== 'stop_or_replan'
-    && !('robot-autonomy-executor' in effectiveGatedOperations)
-  ) {
-    effectiveGatedOperations['robot-autonomy-executor'] = 'in_flight';
+  const holdEmbodiedLane = embodiedAlreadyRunning && heads.objectiveModulation.action !== 'stop_or_replan';
+  if (holdEmbodiedLane) {
+    if (!('robot-autonomy-executor' in effectiveGatedOperations)) {
+      effectiveGatedOperations['robot-autonomy-executor'] = 'in_flight';
+    }
+    for (const opId of candidateIds) {
+      if (EMBODIED_LANE_BACKGROUND_OPERATIONS.has(opId) && !(opId in effectiveGatedOperations)) {
+        effectiveGatedOperations[opId] = 'embodied_lane_active';
+      }
+    }
+    gate.admittedTaskIds = gate.admittedTaskIds.filter(id => !(id in effectiveGatedOperations));
+  } else if (reflexResult?.parkEventId !== null && reflexResult?.parkEventId !== undefined) {
+    for (const [opId, reason] of Object.entries(effectiveGatedOperations)) {
+      if (reason === 'embodied_lane_active') {
+        delete effectiveGatedOperations[opId];
+        if (candidateSet.has(opId) && !gate.admittedTaskIds.includes(opId)) {
+          gate.admittedTaskIds.push(opId);
+        }
+      }
+    }
   }
   gate.gatedOperations = effectiveGatedOperations;
+
+  const activeDesireSummaries = tokens.goalsDesiresObjectives
+    .filter(g => g.kind === 'desire')
+    .map(g => ({ id: g.desireId ?? g.id, status: g.status }));
+  const hasExecutableOrReviewable = hasExecutableOrReviewableActiveDesire(
+    activeDesireSummaries,
+    activeCueRecalledDesires,
+  );
+  const awakeDesireAgentDeferred = bodyConn.connected && !sleepWindowActive && !hasExecutableOrReviewable;
 
   const operationScores: Record<string, number> = {};
   for (const opId of allKnownOps) {
     if (opId === 'sleep-workflow' && !sleepWindowActive) {
+      operationScores[opId] = 0;
+      continue;
+    }
+    if (opId === 'desire-agent' && awakeDesireAgentDeferred) {
       operationScores[opId] = 0;
       continue;
     }
@@ -894,12 +979,35 @@ export async function evaluateLiveSubconsciousGovernor(
     operationScores[opId] = Math.round(Math.max(0, Math.min(100, raw)) * 10) / 10;
   }
 
+  const latestHumanStream = [...tokens.streamMemories].reverse().find(m => m.sourceKind === 'human_turn');
+  const secSinceHuman = latestHumanStream ? latestHumanStream.ageSeconds : null;
+
   const mapCanonicalOpToCandidate = (op: CanonicalAutonomyOperationId | null): string | null => {
     if (!op) return null;
+    if (op === 'desire-agent' && awakeDesireAgentDeferred) return null;
+    if (op === 'curiosity') {
+      if (candidateSet.has('curiosity') && candidateSet.has('inner-curiosity')) {
+        if ('curiosity' in effectiveGatedOperations && !('inner-curiosity' in effectiveGatedOperations)) {
+          return 'inner-curiosity';
+        }
+        const ownerPresent = (tokens.personaAffect.scalars[14] ?? 0) >= 0.5;
+        if (!ownerPresent && (secSinceHuman ?? 999) < 180 && !('inner-curiosity' in effectiveGatedOperations)) {
+          return 'inner-curiosity';
+        }
+        return 'curiosity';
+      }
+      if (candidateSet.has('curiosity')) return 'curiosity';
+      if (candidateSet.has('inner-curiosity')) return 'inner-curiosity';
+      return null;
+    }
     if (candidateSet.has(op)) return op;
     if (op === 'dreamer' && candidateSet.has('daydreamer')) return 'daydreamer';
-    if (op === 'curiosity' && candidateSet.has('inner-curiosity')) return 'inner-curiosity';
-    if (op === 'robot-autonomy-executor' && !bodyConn.connected && newlyRecalled.length > 0 && candidateSet.has('desire-agent')) {
+    if (
+      op === 'robot-autonomy-executor'
+      && !bodyConn.connected
+      && newlyRecalled.some(r => isDesireStatus(r.status) && recommendedOperationForStatus(r.status) !== null)
+      && candidateSet.has('desire-agent')
+    ) {
       return 'desire-agent';
     }
     return null;
@@ -909,23 +1017,78 @@ export async function evaluateLiveSubconsciousGovernor(
   let effectiveEscalationConfidence = heads.cortexEscalation.confidence;
   let effectiveEscalationAction: CortexEscalationAction = heads.cortexEscalation.action;
 
-  // If the unmasked top escalation targets a disabled or gated agent (e.g. `mood` disabled in `etc/agents.json`),
+  const escTargetTok = (
+    typeof heads.cortexEscalation.targetTokenIndex === 'number'
+    && heads.cortexEscalation.targetTokenIndex >= 0
+    && heads.cortexEscalation.targetTokenIndex < tokens.goalsDesiresObjectives.length
+  )
+    ? tokens.goalsDesiresObjectives[heads.cortexEscalation.targetTokenIndex]
+    : undefined;
+  const desirePursuitBoundary = evaluateDesirePursuitApprovalBoundary({
+    selectedOperationId: escalatedOpId,
+    dominantDrive: heads.driveSalience.dominantDrive,
+    driveScores: heads.driveSalience.driveScores,
+    reason: heads.cortexEscalation.reason,
+    cueRecalledDesires: activeCueRecalledDesires,
+    activeDesires: activeDesireSummaries,
+    targetDesireStatus: escTargetTok?.kind === 'desire' ? escTargetTok.status : null,
+    hasResumedObjective: heads.objectiveModulation.action === 'resume_parked_objective' && resolvedResumeIntention !== null,
+    bodyConnected: bodyConn.connected,
+    sleepWindowActive,
+    candidateTaskIds: candidateIds,
+    gatedOperations: effectiveGatedOperations,
+  });
+
+  if (desirePursuitBoundary.blockedEmbodiedDesirePursuit) {
+    operationScores['robot-autonomy-executor'] = 0;
+    if (desirePursuitBoundary.rerouteOperationId === 'desire-agent' && !awakeDesireAgentDeferred) {
+      escalatedOpId = 'desire-agent';
+      effectiveEscalationAction = 'dispatch_desire_agent';
+    } else {
+      escalatedOpId = null;
+    }
+  }
+
+  // If the unmasked top escalation targets a disabled, gated, deferred-downtime, or unapproved-desire-pursuit agent,
   // evaluate masked escalation probabilities over `{ hold_subconscious } U { admissible enabled candidates }`.
   if (
     heads.cortexEscalation.action !== 'hold_subconscious'
-    && (!escalatedOpId || escalatedOpId in effectiveGatedOperations || (escalatedOpId === 'sleep-workflow' && !sleepWindowActive))
+    && (
+      !escalatedOpId
+      || escalatedOpId in effectiveGatedOperations
+      || (escalatedOpId === 'sleep-workflow' && !sleepWindowActive)
+      || (escalatedOpId === 'desire-agent' && awakeDesireAgentDeferred)
+    )
   ) {
     const holdLogit = raw.escalationLogits[0] ?? 0;
     let bestAdmissibleIdx = 0;
     let bestAdmissibleLogit = holdLogit;
     let bestAdmissibleOp: string | null = null;
 
+    const blockEmbodiedInMaskedFallback = Boolean(
+      (
+        desirePursuitBoundary.isDesirePursuit
+        || heads.cortexEscalation.action === 'dispatch_desire_agent'
+        || heads.driveSalience.dominantDrive === 'desire_synthesis'
+      )
+      && !desirePursuitBoundary.hasApprovedDesire
+      && !(heads.objectiveModulation.action === 'resume_parked_objective' && resolvedResumeIntention !== null),
+    );
     for (let i = 1; i < CORTEX_ESCALATION_ACTIONS.length; i += 1) {
       const act = CORTEX_ESCALATION_ACTIONS[i]!;
       const mappedOp = mapCanonicalOpToCandidate(ESCALATION_ACTION_TO_OP[act]);
       if (!mappedOp) continue;
       if (mappedOp in effectiveGatedOperations) continue;
       if (mappedOp === 'sleep-workflow' && !sleepWindowActive) continue;
+      if (mappedOp === 'desire-agent' && awakeDesireAgentDeferred) continue;
+      if (blockEmbodiedInMaskedFallback && mappedOp === 'robot-autonomy-executor') continue;
+      if (
+        desirePursuitBoundary.blockedEmbodiedDesirePursuit
+        && mappedOp === 'desire-agent'
+        && !desirePursuitBoundary.hasEligibleUnapprovedLifecycleDesire
+      ) {
+        continue;
+      }
       const logit = raw.escalationLogits[i] ?? -100;
       if (logit > bestAdmissibleLogit) {
         bestAdmissibleLogit = logit;
@@ -950,6 +1113,7 @@ export async function evaluateLiveSubconsciousGovernor(
     && escalatedOpId
     && !(escalatedOpId in effectiveGatedOperations)
     && (escalatedOpId !== 'sleep-workflow' || sleepWindowActive)
+    && (escalatedOpId !== 'desire-agent' || !awakeDesireAgentDeferred)
   ) {
     const escBoost = Math.round(
       Math.max(effectiveEscalationConfidence, heads.cortexEscalation.expectedValueOfControl) * 1000,
@@ -968,7 +1132,12 @@ export async function evaluateLiveSubconsciousGovernor(
   let selectedOperationId: string | null = null;
   let resumedObjective: ResumedObjectiveIntention['resumedObjective'] | null = null;
   let recommendationInstruction: string | undefined;
-  let recommendationReason = heads.cortexEscalation.reason;
+  let recommendationReason = (
+    desirePursuitBoundary.blockedEmbodiedDesirePursuit
+    && effectiveEscalationAction === 'hold_subconscious'
+  )
+    ? 'Holding embodied desire pursuit: no approved desire is eligible for embodied execution'
+    : heads.cortexEscalation.reason;
 
   if (configuredMode === 'reactive') {
     action = 'stay_available';
@@ -984,12 +1153,17 @@ export async function evaluateLiveSubconsciousGovernor(
     action = hasActiveWork ? 'continue' : 'stay_available';
     selectedOperationId = null;
     recommendationReason = 'Holding Cortex escalation while 9B reasoning lane is busy';
+  } else if (holdEmbodiedLane) {
+    action = 'continue';
+    selectedOperationId = null;
+    recommendationReason = 'Holding background Cortex escalation while active embodied Environment Mode execution owns the 9B lane';
   } else if (
     heads.objectiveModulation.action === 'resume_parked_objective'
     && resolvedResumeIntention !== null
     && !blockedByHumanOrLlm
     && candidateSet.has('robot-autonomy-executor')
     && !embodiedAlreadyRunning
+    && !('robot-autonomy-executor' in effectiveGatedOperations)
   ) {
     action = 'propose_switch';
     selectedOperationId = 'robot-autonomy-executor';
@@ -1067,10 +1241,6 @@ export async function evaluateLiveSubconsciousGovernor(
   gate.salience = salience;
 
   // Build compatible SalienceLiveEvidenceSummary & SalienceObservationVector
-  const obsEvidence = extractObservationSalienceEvidence(observation, bodyConn.connected, nowMs);
-  const latestHumanStream = [...tokens.streamMemories].reverse().find(m => m.sourceKind === 'human_turn');
-  const secSinceHuman = latestHumanStream ? latestHumanStream.ageSeconds : null;
-
   const topCueAsDesire = activeCueRecalledDesires[0]
     ? {
         id: activeCueRecalledDesires[0].desireId,
@@ -1197,7 +1367,11 @@ export async function evaluateLiveSubconsciousGovernor(
 
     for (const opId of candidateIds) {
       const prevLevel = userState.semiAccumulatedLevels[opId] ?? 0;
-      if (opId in effectiveGatedOperations || (opId === 'sleep-workflow' && !sleepWindowActive)) {
+      if (
+        opId in effectiveGatedOperations
+        || (opId === 'sleep-workflow' && !sleepWindowActive)
+        || (opId === 'desire-agent' && awakeDesireAgentDeferred)
+      ) {
         nextLevels[opId] = effectiveGatedOperations[opId] === 'in_flight' ? 0 : prevLevel;
         continue;
       }
@@ -1208,7 +1382,7 @@ export async function evaluateLiveSubconsciousGovernor(
       const driveSignal = Math.max(
         0,
         operationScores[opId] ?? 0,
-        mappedDriveChannelScore(opId, heads.driveSalience.driveScores, sleepWindowActive),
+        mappedDriveChannelScore(opId, heads.driveSalience.driveScores, sleepWindowActive, desirePursuitBoundary.hasApprovedDesire),
       );
       const advanced = Math.max(0, Math.min(100, prevLevel + (driveSignal / horizonSec) * semiDtSec));
       nextLevels[opId] = advanced;
@@ -1220,11 +1394,11 @@ export async function evaluateLiveSubconsciousGovernor(
     candidatesAtHundred.sort((a, b) => {
       const scoreB = Math.max(
         operationScores[b] ?? 0,
-        mappedDriveChannelScore(b, heads.driveSalience.driveScores, sleepWindowActive),
+        mappedDriveChannelScore(b, heads.driveSalience.driveScores, sleepWindowActive, desirePursuitBoundary.hasApprovedDesire),
       );
       const scoreA = Math.max(
         operationScores[a] ?? 0,
-        mappedDriveChannelScore(a, heads.driveSalience.driveScores, sleepWindowActive),
+        mappedDriveChannelScore(a, heads.driveSalience.driveScores, sleepWindowActive, desirePursuitBoundary.hasApprovedDesire),
       );
       return scoreB - scoreA;
     });

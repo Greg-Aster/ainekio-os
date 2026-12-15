@@ -123,6 +123,7 @@ const {
   evolveHomeostaticAffect,
   isPersonGreetedRecently,
   isOperationalStatusInnerEntry,
+  isOperationalStatusSummaryText,
   buildSubconsciousCompanionContext,
   resetForegroundMindCache,
 } = await import('./foreground-mind.js');
@@ -1260,4 +1261,149 @@ test('working-memory hygiene: ignores orphaned parkedObjectiveSummary, excludes 
   const balanceTok = tokens.goalsDesiresObjectives.find(g => g.desireId === 'desire-balance-1');
   assert.ok(balanceTok);
   assert.ok((balanceTok!.scalars[13] ?? 0) < 0.25, `Expected low cue_resonance_prior without real cue, got ${balanceTok!.scalars[13]}`);
+});
+
+test('foreground-mind: normalizeLoadedState scrubs persisted operational Agency/controller summaries while preserving genuine reflections, thoughts, and dreams', () => {
+  const scrubUser = createUser('fg-scrub-user', 'fixture-password-123', 'standard');
+  resetForegroundMindCache(scrubUser.username);
+
+  const statePath = getForegroundMindPath(scrubUser.username);
+  assert.ok(statePath, 'Expected resolved foreground-mind.json path');
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+
+  const desireAuditReport = 'Desire Agent reviewed 28 new evidence items: 0 new, 0 reinforced, 0 ready for planning, 0 archived. Pending work is tracked by Agency; only an approved plan may execute.';
+  const controllerLog = 'Intention: Explore hallway sector 3. Reason: SubconsciousCore escalation (drive=curiosity, EVC=0.74).';
+  const genuineDream = 'Drifting over a warm sunlit greenhouse where copper chimes hummed softly.';
+  const genuineDaydream = 'Maybe Greg would enjoy checking out the sunny corner by the bookshelf later.';
+  const genuineReflection = 'Our conversation about locomotion stability gave me a clearer sense of my stride.';
+
+  assert.equal(isOperationalStatusSummaryText(desireAuditReport), true);
+  assert.equal(isOperationalStatusSummaryText(controllerLog), true);
+  assert.equal(isOperationalStatusSummaryText(genuineReflection), false);
+  assert.equal(isOperationalStatusSummaryText(genuineDream), false);
+
+  // 1. Persisted foreground-mind.json containing Desire Agent batch audit report in both activeInnerThread and recentReflection
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify(
+      {
+        version: 1,
+        updatedAt: '2026-12-08T17:52:50.413Z',
+        activeInnerThread: desireAuditReport,
+        recentOvernightDream: {
+          summary: genuineDream,
+          themes: ['greenhouse', 'chimes'],
+          recordedAt: '2026-12-08T06:00:00.000Z',
+        },
+        recentDaydream: {
+          summary: genuineDaydream,
+          recordedAt: '2026-12-08T11:30:00.000Z',
+        },
+        recentReflection: {
+          summary: desireAuditReport,
+          recordedAt: '2026-12-08T02:08:24.581Z',
+        },
+        cueRecalledDesires: [],
+        recentEncounters: {},
+        parkedObjectiveSummary: null,
+        affect: DEFAULT_HOMEOSTATIC_AFFECT,
+        activeFacet: 'default',
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  resetForegroundMindCache(scrubUser.username);
+  const loadedAfterAgencyAudit = readForegroundMindState(scrubUser.username);
+  assert.equal(loadedAfterAgencyAudit.activeInnerThread, '', 'Operational Desire Agent report must be scrubbed from activeInnerThread on load');
+  assert.equal(loadedAfterAgencyAudit.recentReflection, null, 'Operational Desire Agent report must be scrubbed from recentReflection on load');
+  assert.equal(loadedAfterAgencyAudit.recentOvernightDream?.summary, genuineDream, 'Genuine overnight dream must be preserved');
+  assert.equal(loadedAfterAgencyAudit.recentDaydream?.summary, genuineDaydream, 'Genuine daydream must be preserved');
+
+  const companionCtx = buildSubconsciousCompanionContext(scrubUser.username);
+  assert.equal(companionCtx.activeInnerThread, '', 'Operational report must not surface in messages[1].companion');
+  assert.equal(companionCtx.recentOvernightDream?.summary, genuineDream);
+
+  // 2. Persisted raw SubconsciousCore Intention/Reason operational log is also scrubbed while genuine reflection survives
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify(
+      {
+        version: 1,
+        updatedAt: '2026-12-08T18:00:00.000Z',
+        activeInnerThread: controllerLog,
+        recentOvernightDream: null,
+        recentDaydream: null,
+        recentReflection: {
+          summary: genuineReflection,
+          recordedAt: '2026-12-08T17:55:00.000Z',
+        },
+        cueRecalledDesires: [],
+        recentEncounters: {},
+        parkedObjectiveSummary: null,
+        affect: DEFAULT_HOMEOSTATIC_AFFECT,
+        activeFacet: 'default',
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  resetForegroundMindCache(scrubUser.username);
+  const loadedWithGenuineReflection = readForegroundMindState(scrubUser.username);
+  assert.equal(loadedWithGenuineReflection.activeInnerThread, '', 'Raw SubconsciousCore Intention/Reason log must be scrubbed from activeInnerThread on load');
+  assert.equal(loadedWithGenuineReflection.recentReflection?.summary, genuineReflection, 'Genuine reflection must be preserved on load');
+
+  // 3. Attempting to record an operational batch report directly does not overwrite genuine reflection/thought
+  recordInnerThoughtInForegroundMind(scrubUser.username, {
+    kind: 'reflection',
+    summary: desireAuditReport,
+    timestamp: '2026-12-08T18:01:00.000Z',
+  });
+  const afterBlockedWrite = readForegroundMindState(scrubUser.username);
+  assert.equal(afterBlockedWrite.activeInnerThread, '');
+  assert.equal(afterBlockedWrite.recentReflection?.summary, genuineReflection);
+
+  // 4. Genuine thought still records and reloads cleanly
+  const genuineThought = 'I wonder if the floor strip lighting changes color near the doorway.';
+  recordInnerThoughtInForegroundMind(scrubUser.username, {
+    kind: 'thought',
+    summary: genuineThought,
+    timestamp: '2026-12-08T18:02:00.000Z',
+  });
+  resetForegroundMindCache(scrubUser.username);
+  const reloadedGenuine = readForegroundMindState(scrubUser.username);
+  assert.equal(reloadedGenuine.activeInnerThread, genuineThought);
+  assert.equal(reloadedGenuine.recentReflection?.summary, genuineReflection);
+
+  // 5. Sleep curator/organizer operational batch summaries (with or without [Inner thought - ...]: prefix) are filtered
+  assert.equal(
+    isOperationalStatusSummaryText('[Inner thought - reflection]: 📚 Curated 299 memories (139 accepted, 21 rejected).'),
+    true,
+  );
+  assert.equal(isOperationalStatusSummaryText('📚 Curated 42 memories (30 accepted, 12 rejected).'), true);
+  assert.equal(isOperationalStatusSummaryText('Curated 10 memories.'), true);
+  assert.equal(
+    isOperationalStatusSummaryText('[Inner thought - reflection]: 🗂️ Organized 84 memories across 5 clusters.'),
+    true,
+  );
+  assert.equal(isOperationalStatusSummaryText('Organized 12 memories.'), true);
+  assert.equal(isOperationalStatusSummaryText('I enjoyed organizing my thoughts with Greg tonight.'), false);
+
+  assert.equal(isOperationalStatusInnerEntry({ source: 'curator' }), true);
+  assert.equal(isOperationalStatusInnerEntry({ dialogueSource: 'curator' }), true);
+  assert.equal(isOperationalStatusInnerEntry({ agentId: 'organizer' }), true);
+  assert.equal(isOperationalStatusInnerEntry({ dialogueSource: 'organizer' }), true);
+  assert.equal(isOperationalStatusInnerEntry({ source: 'environment-training-curator' }), true);
+  assert.equal(isOperationalStatusInnerEntry({ dialogueSource: 'environment-training-curator' }), true);
+  assert.equal(
+    isOperationalStatusInnerEntry(
+      { source: 'reflection', dialogueSource: 'reflector' },
+      '[Inner thought - reflection]: 📚 Curated 299 memories (139 accepted, 21 rejected).',
+    ),
+    true,
+  );
 });

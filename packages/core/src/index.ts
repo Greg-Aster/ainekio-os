@@ -20,6 +20,7 @@ export {
   readEnvironmentTrainingBank, readEnvironmentTrainingReviews,
   reviewEnvironmentTrainingCandidate,
   readEnvironmentTrainingProposal, saveEnvironmentTrainingProposal,
+  hasEnvironmentTrainingExecution,
   readEnvironmentTrainingEvidenceForProfile,
 } from './environment-training-bank';
 export type { EnvironmentTrainingCandidate,
@@ -69,6 +70,7 @@ export * from './runtime-mode';
 export * from './sleep-config';
 export * from './sleep-runtime';
 export * from './adapters';
+export * from './persona-lora-lifecycle';
 export * from './training-dataset';
 export * from './training-automation';
 export * from './training-config';

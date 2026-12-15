@@ -6,6 +6,7 @@
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { getActiveFacet, loadPersonaWithFacet } from '../../identity.js';
 import { PersonaFormatterNode } from '../cognitive/persona-formatter.node.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
 
 const execute: NodeExecutor = async (inputs, context, properties) => {
   const source = inputs.selectedContext?.sources?.persona;
@@ -41,10 +42,16 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     };
   }
 
+  const promptInjectionEnabled = hasSuppliedPersona
+    ? true
+    : isPersonaPromptInjectionEnabled(
+        username,
+        typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+      );
   const routing = inputs.routingAnalysis;
   const routed = Array.isArray(routing?.taskContext) && Array.isArray(routing?.conversationContext);
   const sections = (entries: string[]) => [...new Set(entries.filter(entry => entry.startsWith('persona.')).map(entry => entry.slice(8)))];
-  const format = async (selected?: string[]) => properties?.formatContext === true
+  const format = async (selected?: string[]) => (promptInjectionEnabled && properties?.formatContext === true)
     ? (await PersonaFormatterNode.execute({ persona, ...(selected ? { sections: selected } : {}) }, context, properties)).formatted
     : '';
   const taskFormatted = routed ? await format(sections(routing.taskContext)) : '';

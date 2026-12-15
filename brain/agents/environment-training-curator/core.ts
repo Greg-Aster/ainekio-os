@@ -1,5 +1,6 @@
 import {
   getTargetUser, withUserContext, loadGraphForMode, runGraph, requireGraphNodeOutput,
+  hasEnvironmentTrainingExecution,
   readEnvironmentTrainingBank, readEnvironmentTrainingReviews,
   readEnvironmentTrainingProposal,
 } from '@metahuman/core'
@@ -119,10 +120,14 @@ export async function run(options: EnvironmentTrainingCuratorOptions = {}) {
     const reviewed = new Set([
       ...readEnvironmentTrainingReviews(user.username).reviews.map(review => review.candidateId),
     ])
-    let attempted = 0, saved = 0
+    let attempted = 0, saved = 0, skippedPruned = 0
     for (const candidate of candidates) {
       if (attempted >= limit) break
       if (reviewed.has(candidate.id) || !force && readEnvironmentTrainingProposal(user.username, bank, candidate.id)) continue
+      if (!hasEnvironmentTrainingExecution(user.username, candidate.executionId)) {
+        skippedPruned++
+        continue
+      }
       attempted++
       const state = await runGraph({ graph, context: {
         username: user.username, userId: user.userId, cognitiveMode: 'environment',
@@ -137,6 +142,6 @@ export async function run(options: EnvironmentTrainingCuratorOptions = {}) {
       }
       saved++
     }
-    console.log(JSON.stringify({ username: user.username, attempted, proposalsSaved: saved }))
+    console.log(JSON.stringify({ username: user.username, attempted, proposalsSaved: saved, skippedPruned }))
   })
 }

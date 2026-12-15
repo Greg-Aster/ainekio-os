@@ -202,6 +202,125 @@ export function projectCurrentEnvironmentPerception(
   return { ...observation, state };
 }
 
+function readSpatialCuriosityTrackId(entry: Record<string, unknown>): string {
+  if (typeof entry.trackId === 'string' && entry.trackId.trim()) return entry.trackId.trim();
+  if (typeof entry.track_id === 'string' && entry.track_id.trim()) return entry.track_id.trim();
+  if (typeof entry.id === 'string' && entry.id.startsWith('inspect:')) {
+    const suffix = entry.id.slice('inspect:'.length).trim();
+    if (suffix) return suffix;
+  }
+  return '';
+}
+
+export interface SenseTrackInspectionParams {
+  explicitTrackId?: string;
+  pointQueries?: ReadonlyArray<{ label: string; point: readonly [number, number] }>;
+  inspectedFrame?: boolean;
+  spatialCuriosity?: unknown;
+  perception?: EnvironmentPerception | null;
+  perceptionFresh?: boolean;
+  /** When true, only infer non-explicit tracks that are currently uninspected in spatialCuriosity. */
+  onlyUninspectedInCuriosity?: boolean;
+}
+
+/**
+ * Single authoritative resolver mapping a `sense_environment` inspection
+ * (explicit `mark_inspected_track_id`, 2D `points` queries, or direct frame
+ * inspection via `inspect_frame` / `capture_photo`) to observed track IDs.
+ */
+export function resolveInspectedTrackIdsForSense(params: SenseTrackInspectionParams): string[] {
+  const resolved: string[] = [];
+  const addId = (raw: string | undefined) => {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (trimmed && !resolved.includes(trimmed)) resolved.push(trimmed);
+  };
+  if (params.explicitTrackId) {
+    addId(params.explicitTrackId);
+  }
+
+  const spatial = params.spatialCuriosity && typeof params.spatialCuriosity === 'object' && !Array.isArray(params.spatialCuriosity)
+    ? params.spatialCuriosity as Record<string, unknown>
+    : null;
+  const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const rawTracked = [
+    ...(Array.isArray(spatial?.trackedObjects) ? spatial.trackedObjects : []),
+    ...(Array.isArray(spatial?.uninspectedObjects) ? spatial.uninspectedObjects : []),
+    ...(Array.isArray(spatial?.affordances)
+      ? spatial.affordances.filter(a => isObj(a) && a.kind === 'inspect_object')
+      : []),
+  ].filter(isObj).filter(item => item.inspected !== true);
+
+  const uninspectedTrackIds = new Set<string>();
+  for (const item of rawTracked) {
+    const tid = readSpatialCuriosityTrackId(item);
+    if (tid) uninspectedTrackIds.add(tid);
+  }
+
+  const perceptionObjects = params.perceptionFresh !== false && Array.isArray(params.perception?.objects)
+    ? params.perception!.objects
+    : [];
+
+  for (const query of params.pointQueries ?? []) {
+    const qTrim = query.label.trim();
+    const qLower = qTrim.toLowerCase();
+    const qTokens = qLower.split(/[^a-z0-9]+/).filter(Boolean);
+    const px = query.point[0] / 1000;
+    const py = query.point[1] / 1000;
+    const perceptionMatchedTrackIds = new Set<string>();
+    for (const obj of perceptionObjects) {
+      if (!obj.trackId) continue;
+      const objLower = obj.label.trim().toLowerCase();
+      if (obj.trackId === qTrim || objLower === qLower || (objLower.length >= 3 && qTokens.includes(objLower))) {
+        perceptionMatchedTrackIds.add(obj.trackId);
+        continue;
+      }
+      if (obj.box && Number.isFinite(obj.box.x) && Number.isFinite(obj.box.y)) {
+        const pad = 0.04;
+        if (
+          px >= obj.box.x - pad
+          && px <= obj.box.x + obj.box.width + pad
+          && py >= obj.box.y - pad
+          && py <= obj.box.y + obj.box.height + pad
+        ) {
+          perceptionMatchedTrackIds.add(obj.trackId);
+        }
+      }
+    }
+    for (const item of rawTracked) {
+      const tid = readSpatialCuriosityTrackId(item);
+      if (!tid) continue;
+      const rawLabel = typeof item.label === 'string'
+        ? item.label
+        : (typeof item.target === 'string' ? item.target : '');
+      const itemLower = rawLabel.trim().toLowerCase();
+      if (
+        tid === qTrim
+        || (itemLower && (itemLower === qLower || (itemLower.length >= 3 && qTokens.includes(itemLower))))
+        || perceptionMatchedTrackIds.has(tid)
+      ) {
+        addId(tid);
+      }
+    }
+    if (!params.onlyUninspectedInCuriosity) {
+      for (const tid of perceptionMatchedTrackIds) {
+        addId(tid);
+      }
+    }
+  }
+
+  if (params.inspectedFrame === true && perceptionObjects.length > 0) {
+    for (const obj of perceptionObjects) {
+      const tid = typeof obj.trackId === 'string' ? obj.trackId.trim() : '';
+      if (!tid) continue;
+      if (!params.onlyUninspectedInCuriosity || uninspectedTrackIds.has(tid)) {
+        addId(tid);
+      }
+    }
+  }
+
+  return resolved;
+}
+
 /**
  * Pure projection applying `markInspected` track IDs onto a SpatialCuriosity snapshot
  * so cached bridge state and tool deltas immediately reflect completed visual inspection.
@@ -222,25 +341,19 @@ export function applyInspectedTracksToSpatialCuriosity(
   if (markedSet.size === 0) return spatialCuriosity;
 
   const rec = spatialCuriosity as Record<string, unknown>;
-  const readTrackId = (entry: Record<string, unknown>): string => {
-    if (typeof entry.trackId === 'string' && entry.trackId.trim()) return entry.trackId.trim();
-    if (typeof entry.track_id === 'string' && entry.track_id.trim()) return entry.track_id.trim();
-    return '';
-  };
-
   const next: Record<string, unknown> = { ...rec };
   if (Array.isArray(rec.trackedObjects)) {
     next.trackedObjects = rec.trackedObjects.map(item => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
       const entry = item as Record<string, unknown>;
-      const tid = readTrackId(entry);
+      const tid = readSpatialCuriosityTrackId(entry);
       return tid && markedSet.has(tid) ? { ...entry, inspected: true } : item;
     });
   }
   if (Array.isArray(rec.uninspectedObjects)) {
     next.uninspectedObjects = rec.uninspectedObjects.filter(item => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return true;
-      const tid = readTrackId(item as Record<string, unknown>);
+      const tid = readSpatialCuriosityTrackId(item as Record<string, unknown>);
       return !(tid && markedSet.has(tid));
     });
   }
@@ -248,7 +361,7 @@ export function applyInspectedTracksToSpatialCuriosity(
     next.affordances = rec.affordances.map(item => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
       const entry = item as Record<string, unknown>;
-      const tid = readTrackId(entry);
+      const tid = readSpatialCuriosityTrackId(entry);
       if (tid && markedSet.has(tid)) {
         return { ...entry, inspected: true, noveltyScore: 0.15 };
       }

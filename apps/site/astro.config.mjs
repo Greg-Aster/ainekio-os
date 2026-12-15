@@ -1,6 +1,7 @@
 import { defineConfig } from 'astro/config';
 import svelte from '@astrojs/svelte';
 import node from '@astrojs/node';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sourceExecutableHash } from '@metahuman/core/executable-version';
@@ -80,36 +81,44 @@ function compiledRuntimeCheck() {
         this.emitFile({ type: 'chunk', id: path.join(__dirname, 'src/server-lifecycle.ts'), fileName: 'server-lifecycle.mjs' });
       }
     },
-    generateBundle(_options, bundle) {
-      const originalEntry = bundle['entry.mjs'];
-      if (!serverBuild || !originalEntry || originalEntry.type !== 'chunk') return;
-      const originalCode = originalEntry.code;
-      delete bundle['entry.mjs'];
-      this.emitFile({
-        type: 'asset',
-        fileName: 'astro-entry.mjs',
-        source: originalCode,
-      });
-      this.emitFile({
-        type: 'asset',
-        fileName: 'entry.mjs',
-        source: [
-          "const autoStart = process.env.ASTRO_NODE_AUTOSTART !== 'disabled';",
-          "process.env.ASTRO_NODE_AUTOSTART = 'disabled';",
-          "const astroEntry = await import('./astro-entry.mjs');",
-          "const { ensureServerLifecycleStarted, registerServerShutdown } = await import('./server-lifecycle.mjs');",
-          "export const handler = astroEntry.handler;",
-          "export const options = astroEntry.options;",
-          "export const pageMap = astroEntry.pageMap;",
-          "export const startServer = astroEntry.startServer;",
-          "if (autoStart) {",
-          "  void ensureServerLifecycleStarted();",
-          "  const instance = startServer();",
-          "  registerServerShutdown(instance.server);",
-          "}",
-          "",
-        ].join('\n'),
-      });
+  };
+}
+
+function serverEntryWrapper() {
+  let serverDir = '';
+  return {
+    name: 'metahuman-server-entry-wrapper',
+    hooks: {
+      'astro:config:done': ({ config }) => {
+        serverDir = fileURLToPath(config.build.server);
+      },
+      'astro:build:done': () => {
+        if (!serverDir) return;
+        const entryPath = path.join(serverDir, 'entry.mjs');
+        const astroEntryPath = path.join(serverDir, 'astro-entry.mjs');
+        if (!fs.existsSync(entryPath)) return;
+        fs.renameSync(entryPath, astroEntryPath);
+        fs.writeFileSync(
+          entryPath,
+          [
+            "const autoStart = process.env.ASTRO_NODE_AUTOSTART !== 'disabled';",
+            "process.env.ASTRO_NODE_AUTOSTART = 'disabled';",
+            "const astroEntry = await import('./astro-entry.mjs');",
+            "const { ensureServerLifecycleStarted, registerServerShutdown } = await import('./server-lifecycle.mjs');",
+            "export const handler = astroEntry.handler;",
+            "export const options = astroEntry.options;",
+            "export const pageMap = astroEntry.pageMap;",
+            "export const startServer = astroEntry.startServer;",
+            "if (autoStart) {",
+            "  void ensureServerLifecycleStarted();",
+            "  const instance = startServer();",
+            "  registerServerShutdown(instance.server);",
+            "}",
+            "",
+          ].join('\n'),
+          'utf8',
+        );
+      },
     },
   };
 }
@@ -121,7 +130,7 @@ export default defineConfig({
     checkOrigin: false,
   },
   integrations: [
-    ...(staticUi ? [staticUiRoutes()] : []),
+    ...(staticUi ? [staticUiRoutes()] : [serverEntryWrapper()]),
     svelte()
   ],
   adapter: staticUi ? undefined : node({

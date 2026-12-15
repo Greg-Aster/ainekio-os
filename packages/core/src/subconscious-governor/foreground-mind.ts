@@ -95,6 +95,9 @@ const OPERATIONAL_STATUS_DIALOGUE_SOURCES = new Set([
   'desire-planner',
   'desire-executor',
   'desire-thought',
+  'curator',
+  'organizer',
+  'environment-training-curator',
 ]);
 
 const OPERATIONAL_STATUS_AGENT_IDS = new Set([
@@ -102,6 +105,9 @@ const OPERATIONAL_STATUS_AGENT_IDS = new Set([
   'desire-generator',
   'desire-planner',
   'desire-executor',
+  'curator',
+  'organizer',
+  'environment-training-curator',
 ]);
 
 const OPERATIONAL_STATUS_META_TYPES = new Set([
@@ -121,14 +127,43 @@ const OPERATIONAL_STATUS_TAGS = new Set([
   'desire-thought',
 ]);
 
+const OPERATIONAL_STATUS_TEXT_PATTERNS: readonly RegExp[] = [
+  /^Desire Agent reviewed\s+\d+\s+new evidence items:/i,
+  /Pending work is tracked by Agency;\s*only an approved plan may execute\.?$/i,
+  /^Intention:\s+[\s\S]*\bReason:\s*SubconsciousCore\b/i,
+  /^Intention:\s+(?:Pursue cue-recalled desire|Nurture and evaluate desire|Full Auto curiosity wakeup:)/i,
+  /^Nurture and evaluate desire\s+"[^"]+"\s+against current context\.?$/i,
+  /^Full Auto curiosity wakeup:\s+/i,
+  /^(?:📚\s*)?Curated\s+\d+\s+memories\b/i,
+  /^(?:🗂️?\s*)?Organized\s+\d+\s+memories\b/i,
+];
+
+/**
+ * Identifies operational Agency batch summaries and raw controller dispatch logs
+ * when structured metadata is unavailable (such as persisted `foreground-mind.json`
+ * `activeInnerThread` / `recentReflection.summary` strings).
+ */
+export function isOperationalStatusSummaryText(raw?: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const normalized = raw
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\[Inner thought(?:\s*-\s*[^\]]+)?\]:\s*/i, '');
+  if (!normalized) return false;
+  return OPERATIONAL_STATUS_TEXT_PATTERNS.some(pattern => pattern.test(normalized));
+}
+
 /**
  * Identifies operational controller dispatch logs and Agency lifecycle audit summaries
- * using their structured producer metadata so they remain in audit/UI feeds without
- * masquerading as cognitive companion reflections in `ForegroundMindState` or `StateTokenSet`.
+ * using their structured producer metadata (and optional text summary) so they remain
+ * in audit/UI feeds without masquerading as cognitive companion reflections in
+ * `ForegroundMindState` or `StateTokenSet`.
  */
 export function isOperationalStatusInnerEntry(
   meta?: Record<string, unknown> | null,
+  content?: unknown,
 ): boolean {
+  if (content !== undefined && isOperationalStatusSummaryText(content)) return true;
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false;
   if (meta.agency === true) return true;
   if (meta.plannerDecision !== undefined || meta.salienceTrace !== undefined) return true;
@@ -157,6 +192,7 @@ export function isOperationalStatusInnerEntry(
 
 const FOREGROUND_MIND_FILENAME = 'foreground-mind.json';
 const HOMEOSTATIC_TAU_SECONDS = 300; // 5-minute smooth relaxation horizon toward calm baseline
+const STILLNESS_BOREDOM_TAU_SECONDS = 40; // Smooth physical stillness boredom/curiosity recovery horizon
 const MAX_RECENT_ENCOUNTERS = 32;
 const MAX_CUE_RECALLED_DESIRES = 12;
 const MAX_RECENT_SHORT_TERM_OUTCOMES = 6;
@@ -380,10 +416,13 @@ function normalizeLoadedState(raw: unknown, fallbackFacet: string): ForegroundMi
   const rawReflection = obj.recentReflection && typeof obj.recentReflection === 'object' && !Array.isArray(obj.recentReflection)
     ? (obj.recentReflection as Record<string, unknown>)
     : null;
-  const recentReflection = rawReflection && typeof rawReflection.summary === 'string' && rawReflection.summary.trim()
+  const rawReflectionSummary = rawReflection && typeof rawReflection.summary === 'string'
+    ? compactSummary(rawReflection.summary)
+    : '';
+  const recentReflection = rawReflectionSummary && !isOperationalStatusSummaryText(rawReflectionSummary)
     ? {
-        summary: compactSummary(rawReflection.summary),
-        recordedAt: normalizeIsoTimestamp(rawReflection.recordedAt as string | undefined),
+        summary: rawReflectionSummary,
+        recordedAt: normalizeIsoTimestamp(rawReflection?.recordedAt as string | undefined),
       }
     : null;
 
@@ -497,10 +536,15 @@ function normalizeLoadedState(raw: unknown, fallbackFacet: string): ForegroundMi
     }
   }
 
+  const rawActiveInnerThread = compactSummary(obj.activeInnerThread);
+  const activeInnerThread = isOperationalStatusSummaryText(rawActiveInnerThread)
+    ? ''
+    : rawActiveInnerThread;
+
   return {
     version: 1,
     updatedAt: normalizeIsoTimestamp(obj.updatedAt as string | undefined),
-    activeInnerThread: compactSummary(obj.activeInnerThread),
+    activeInnerThread,
     recentOvernightDream,
     recentDaydream,
     recentReflection,
@@ -535,7 +579,7 @@ function buildColdBootForegroundMindState(username: string): ForegroundMindState
       for (let i = innerBuf.messages.length - 1; i >= 0; i -= 1) {
         const msg = innerBuf.messages[i];
         if (!msg || msg.role === 'reasoning') continue;
-        if (isOperationalStatusInnerEntry(msg.meta as Record<string, unknown> | undefined)) continue;
+        if (isOperationalStatusInnerEntry(msg.meta as Record<string, unknown> | undefined, msg.content)) continue;
         const summary = compactSummary(msg.content);
         if (!summary) continue;
         const tsMs = typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
@@ -568,7 +612,7 @@ function buildColdBootForegroundMindState(username: string): ForegroundMindState
       for (const outcome of scanEpisodicMemoryRecords(username, { newestFirst: true, maxFiles: 32 })) {
         if (outcome.status !== 'record') continue;
         const ev = outcome.record.event;
-        if (isOperationalStatusInnerEntry(ev.metadata as Record<string, unknown> | undefined)) continue;
+        if (isOperationalStatusInnerEntry(ev.metadata as Record<string, unknown> | undefined, ev.content)) continue;
         const evType = typeof ev.type === 'string' ? ev.type.toLowerCase() : '';
         const dialogueSource = typeof ev.metadata?.dialogueSource === 'string'
           ? ev.metadata.dialogueSource.toLowerCase()
@@ -759,7 +803,7 @@ export function recordDreamInForegroundMind(
   const current = readForegroundMindState(username);
   const recordedAt = normalizeIsoTimestamp(params.timestamp);
   const summary = compactSummary(params.summary);
-  if (!summary) return current;
+  if (!summary || isOperationalStatusSummaryText(summary)) return current;
 
   current.updatedAt = recordedAt;
   current.activeInnerThread = summary;
@@ -798,7 +842,7 @@ export function recordInnerThoughtInForegroundMind(
   const current = readForegroundMindState(username);
   const recordedAt = normalizeIsoTimestamp(params.timestamp);
   const summary = compactSummary(params.summary);
-  if (!summary) return current;
+  if (!summary || isOperationalStatusSummaryText(summary)) return current;
 
   current.updatedAt = recordedAt;
   current.activeInnerThread = summary;
@@ -959,26 +1003,61 @@ export function recordParkedObjectiveInForegroundMind(
 }
 
 /**
- * Smoothly integrates homeostatic affect over `dtSeconds` with exponential relaxation
- * toward `DEFAULT_HOMEOSTATIC_AFFECT`, applies `delta`, clamps `valence` to `[-1, 1]`
- * and all other channels to `[0, 1]`, and persists the updated `ForegroundMindState`.
+ * Smoothly integrates homeostatic affect over `dtSeconds` with continuous-time rate scaling
+ * (`dtScale`), exponential relaxation toward `DEFAULT_HOMEOSTATIC_AFFECT` (or a stillness-driven
+ * boredom/curiosity equilibrium while an awake connected body stands idle), clamps `valence` to
+ * `[-1, 1]` and all other channels to `[0, 1]`, and persists the updated `ForegroundMindState`.
  */
 export function evolveHomeostaticAffect(
   username: string,
   delta: Partial<HomeostaticAffectState>,
   dtSeconds: number,
   activeFacet?: string,
-  options?: { persistToDisk?: boolean },
+  options?: {
+    persistToDisk?: boolean;
+    bodyConnected?: boolean;
+    secondsStationary?: number | null;
+    activeWork?: boolean;
+  },
 ): ForegroundMindState {
   const current = readForegroundMindState(username);
   const safeDt = Number.isFinite(dtSeconds) ? clamp(dtSeconds, 0, 3600) : 0;
+  const dtScale = safeDt > 0 ? clamp(safeDt, 0, 2.5) : 0;
   const alpha = 1 - Math.exp(-safeDt / HOMEOSTATIC_TAU_SECONDS);
 
-  const relax = (curr: number, base: number, d: number | undefined): number => {
-    const decayed = curr + (base - curr) * alpha;
-    const step = typeof d === 'number' && Number.isFinite(d) ? d : 0;
+  const stillnessActive = Boolean(
+    options?.bodyConnected === true
+    && options?.activeWork !== true
+    && typeof options?.secondsStationary === 'number'
+    && Number.isFinite(options.secondsStationary)
+    && options.secondsStationary > 15,
+  );
+  const stillness01 = stillnessActive
+    ? clamp01((options!.secondsStationary! - 15) / 95)
+    : 0;
+  const alphaStill = stillness01 > 0
+    ? 1 - Math.exp(-safeDt / STILLNESS_BOREDOM_TAU_SECONDS)
+    : alpha;
+  const targetRestlessness = DEFAULT_HOMEOSTATIC_AFFECT.restlessness + 0.56 * stillness01;
+  const targetCuriosity = DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive + 0.28 * stillness01;
+
+  const relax = (
+    curr: number,
+    target: number,
+    d: number | undefined,
+    channelAlpha = alpha,
+  ): number => {
+    const decayed = curr + (target - curr) * channelAlpha;
+    const step = typeof d === 'number' && Number.isFinite(d) ? d * dtScale : 0;
     return decayed + step;
   };
+
+  const curiosityAlpha = stillness01 > 0 && current.affect.curiosityDrive < targetCuriosity
+    ? alphaStill
+    : alpha;
+  const restlessnessAlpha = stillness01 > 0 && current.affect.restlessness < targetRestlessness
+    ? alphaStill
+    : alpha;
 
   current.affect = {
     valence: clamp(
@@ -993,10 +1072,10 @@ export function evolveHomeostaticAffect(
       relax(current.affect.socialWarmth, DEFAULT_HOMEOSTATIC_AFFECT.socialWarmth, delta.socialWarmth),
     ),
     curiosityDrive: clamp01(
-      relax(current.affect.curiosityDrive, DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive, delta.curiosityDrive),
+      relax(current.affect.curiosityDrive, targetCuriosity, delta.curiosityDrive, curiosityAlpha),
     ),
     restlessness: clamp01(
-      relax(current.affect.restlessness, DEFAULT_HOMEOSTATIC_AFFECT.restlessness, delta.restlessness),
+      relax(current.affect.restlessness, targetRestlessness, delta.restlessness, restlessnessAlpha),
     ),
     cognitiveLoad: clamp01(
       relax(current.affect.cognitiveLoad, DEFAULT_HOMEOSTATIC_AFFECT.cognitiveLoad, delta.cognitiveLoad),

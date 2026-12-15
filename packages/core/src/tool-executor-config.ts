@@ -47,7 +47,7 @@ export interface ToolExecutorConfig {
 // Configuration Loading
 // ============================================================================
 
-const TERMINAL_PROVIDERS: readonly TerminalProvider[] = ['claude-code', 'codex', 'gemini'];
+const TERMINAL_PROVIDERS: readonly TerminalProvider[] = ['claude-code', 'codex', 'gemini', 'qwen-code'];
 
 const defaultConfig: ToolExecutorConfig = {
   activeBackend: 'codex',
@@ -74,6 +74,15 @@ const defaultConfig: ToolExecutorConfig = {
       args: ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands'],
       timeout: 0,
       reasoningEffort: 'low',
+      dangerouslySkipPermissions: true,
+    },
+    'qwen-code': {
+      description: 'Local Qwen Code CLI (Qwen4-35B-A3B + Coding LoRA)',
+      enabled: true,
+      command: '/home/greggles/.local/bin/qwen',
+      modelId: 'qwen4-35b-a3b',
+      args: ['--output-format', 'stream-json'],
+      timeout: 0,
       dangerouslySkipPermissions: true,
     },
   },
@@ -109,6 +118,7 @@ function cloneDefaultConfig(): ToolExecutorConfig {
       'claude-code': cloneBackendConfig(defaultConfig.backends['claude-code']),
       codex: cloneBackendConfig(defaultConfig.backends.codex),
       gemini: cloneBackendConfig(defaultConfig.backends.gemini),
+      'qwen-code': cloneBackendConfig(defaultConfig.backends['qwen-code']),
     },
     escalation: { ...defaultConfig.escalation },
   };

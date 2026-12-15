@@ -7,7 +7,8 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import {
   systemPaths, getProfilePaths, readProfileTrainingConfig, trainingLaunchConfigForProfile,
   launchTrainingJob, loadRunpodConfig, verifyTrainingCandidate,
@@ -89,6 +90,21 @@ export function buildCliTrainingConfig(
   }
 }
 
+const execFileAsync = promisify(execFile)
+const LLAMA_CPP_USER_SERVICE = 'llama-cpp.service'
+
+async function getLlamaCppServiceState(): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync('systemctl', ['--user', 'is-active', LLAMA_CPP_USER_SERVICE], {
+      timeout: 10_000,
+    })
+    return stdout.trim()
+  } catch (error) {
+    const stdout = (error as { stdout?: unknown }).stdout
+    return typeof stdout === 'string' ? stdout.trim() : ''
+  }
+}
+
 export async function runLocalTraining(options: {
   workDirectory: string; outputDirectory: string; trainingPath: string; evaluationPath: string
   configPath: string; manifestPath: string
@@ -97,41 +113,73 @@ export async function runLocalTraining(options: {
   options.signal?.throwIfAborted()
   const python = path.join(systemPaths.root, 'venv/bin/python3')
   if (!fs.existsSync(python)) throw new Error('Local training environment is missing; run ./bin/setup-local-training')
-  const child = spawn(python, [
-    path.join(systemPaths.root, 'docker/runpod-trainer/train_unsloth.py'),
-    '--data', options.trainingPath, '--eval-data', options.evaluationPath,
-    '--manifest', options.manifestPath, '--config', options.configPath, '--output', options.outputDirectory,
-  ], {
-    cwd: options.workDirectory,
-    stdio: 'inherit',
-    env: { ...sanitizeSubprocessEnv(process.env), PYTHONUNBUFFERED: '1', UNSLOTH_SKIP_SYSTEM_INSTALL: '1' },
-  })
-  let abortReason: unknown
-  const onAbort = () => {
-    if (abortReason === undefined) abortReason = options.signal?.reason ?? new Error('Local trainer aborted')
-    try { child.kill('SIGTERM') } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'ESRCH') throw error
+
+  let stoppedLlamaCppService = false
+  if (process.env.METAHUMAN_SKIP_SERVICE_STOP !== '1') {
+    const serviceState = await getLlamaCppServiceState()
+    if (serviceState === 'active' || serviceState === 'activating') {
+      console.log(`[full-cycle] Stopping ${LLAMA_CPP_USER_SERVICE} (${serviceState}) to free VRAM for local training`)
+      await execFileAsync('systemctl', ['--user', 'stop', LLAMA_CPP_USER_SERVICE], { timeout: 30_000 })
+      stoppedLlamaCppService = true
     }
   }
-  if (options.signal) {
-    if (options.signal.aborted) onAbort()
-    else options.signal.addEventListener('abort', onAbort, { once: true })
-  }
+
   try {
-    await new Promise<void>((resolve, reject) => {
-      let failure: Error | undefined
-      child.once('error', error => { failure = error; reject(error) })
-      child.once('close', (code, signal) => {
-        if (abortReason !== undefined) {
-          reject(abortReason instanceof Error ? abortReason : new Error(String(abortReason)))
-          return
-        }
-        if (code === 0 && !signal) resolve()
-        else reject(failure ?? new Error('Local trainer failed: ' + (signal ?? 'exit ' + code)))
-      })
+    options.signal?.throwIfAborted()
+    const childEnv = sanitizeSubprocessEnv(process.env)
+    const child = spawn(python, [
+      path.join(systemPaths.root, 'docker/runpod-trainer/train_unsloth.py'),
+      '--data', options.trainingPath, '--eval-data', options.evaluationPath,
+      '--manifest', options.manifestPath, '--config', options.configPath, '--output', options.outputDirectory,
+    ], {
+      cwd: options.workDirectory,
+      stdio: 'inherit',
+      env: {
+        ...childEnv,
+        PYTHONUNBUFFERED: '1',
+        UNSLOTH_SKIP_SYSTEM_INSTALL: '1',
+        UNSLOTH_CE_LOSS_N_CHUNKS: childEnv.UNSLOTH_CE_LOSS_N_CHUNKS ?? '16',
+        PYTORCH_CUDA_ALLOC_CONF: childEnv.PYTORCH_CUDA_ALLOC_CONF ?? 'expandable_segments:True',
+        UNSLOTH_COMPILE_DISABLE: childEnv.UNSLOTH_COMPILE_DISABLE ?? '1',
+        TORCH_COMPILE_DISABLE: childEnv.TORCH_COMPILE_DISABLE ?? '1',
+      },
     })
+    let abortReason: unknown
+    const onAbort = () => {
+      if (abortReason === undefined) abortReason = options.signal?.reason ?? new Error('Local trainer aborted')
+      try { child.kill('SIGTERM') } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ESRCH') throw error
+      }
+    }
+    if (options.signal) {
+      if (options.signal.aborted) onAbort()
+      else options.signal.addEventListener('abort', onAbort, { once: true })
+    }
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let failure: Error | undefined
+        child.once('error', error => { failure = error; reject(error) })
+        child.once('close', (code, signal) => {
+          if (abortReason !== undefined) {
+            reject(abortReason instanceof Error ? abortReason : new Error(String(abortReason)))
+            return
+          }
+          if (code === 0 && !signal) resolve()
+          else reject(failure ?? new Error('Local trainer failed: ' + (signal ?? 'exit ' + code)))
+        })
+      })
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort)
+    }
   } finally {
-    options.signal?.removeEventListener('abort', onAbort)
+    if (stoppedLlamaCppService) {
+      try {
+        console.log(`[full-cycle] Restarting ${LLAMA_CPP_USER_SERVICE} after local training`)
+        await execFileAsync('systemctl', ['--user', 'start', LLAMA_CPP_USER_SERVICE], { timeout: 30_000 })
+      } catch (restartError) {
+        console.error(`[full-cycle] Failed to restart ${LLAMA_CPP_USER_SERVICE}:`, (restartError as Error).message)
+      }
+    }
   }
 }
 

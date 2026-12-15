@@ -41,6 +41,9 @@ export function normalizeLocomotionGoal(value: unknown): EnvironmentLocomotionGo
 }
 
 const MIN_FORWARD_CLEARANCE_METRES = 0.30
+const MIN_RING_WALK_CLEARANCE_METRES = 0.28
+const MIN_RING_TURN_SWEEP_CLEARANCE_METRES = 0.20
+const MAX_RING_SECTOR_AGE_SECONDS = 12
 export const IMAGE_RELATIVE_COAST_WINDOW_MS = 1_200
 export const IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS = 2_600
 export const IMAGE_RELATIVE_REACQUIRE_WINDOW_MS = 4_000
@@ -59,6 +62,12 @@ export interface DepthSpatialClearance {
   openTurnDirection: 'left' | 'right'
 }
 
+export function effectiveForwardClearanceMetres(clearance: DepthSpatialClearance): number {
+  return clearance.nearFloorMetres !== null
+    ? Math.min(clearance.centerMetres, clearance.nearFloorMetres)
+    : clearance.centerMetres
+}
+
 export function summarizeDepthSpatialClearance(
   position: EnvironmentLocomotionMeasurement['position'],
 ): DepthSpatialClearance | null {
@@ -69,26 +78,185 @@ export function summarizeDepthSpatialClearance(
     || spatial.values.length < 64 || spatial.valid.length < 64) {
     return null
   }
-  const medianRegion = (rows: number[], cols: number[]): number | null => {
+  const hasDensePatchMin = Array.isArray(spatial.cellMinValues) && spatial.cellMinValues.length >= 64
+  const depthValues = hasDensePatchMin ? spatial.cellMinValues : spatial.values
+  const depthValid = hasDensePatchMin && Array.isArray(spatial.cellMinValid) && spatial.cellMinValid.length >= 64
+    ? spatial.cellMinValid
+    : spatial.valid
+
+  const isValidMatrix = (value: unknown, rows: number, cols: number): value is number[][] =>
+    Array.isArray(value)
+    && value.length === rows
+    && value.every(row =>
+      Array.isArray(row)
+      && row.length === cols
+      && row.every(v => typeof v === 'number' && Number.isFinite(v)),
+    )
+
+  const rawK = spatial.cameraMatrix ?? (position as Record<string, any> | undefined)?.intrinsics
+  const rawT = spatial.cameraToBody ?? (position as Record<string, any> | undefined)?.cameraToBody
+  const hasCalibration = isValidMatrix(rawK, 3, 3)
+    && rawK[0][0] > 0
+    && rawK[1][1] > 0
+    && isValidMatrix(rawT, 4, 4)
+
+  const nearQuantileRegion = (rows: number[], cols: number[]): number | null => {
     const samples: number[] = []
     for (const r of rows) {
       for (const c of cols) {
         const idx = r * 8 + c
-        const val = spatial.values[idx]
-        if (spatial.valid[idx] === true && typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        const val = depthValues[idx]
+        if (depthValid[idx] === true && typeof val === 'number' && Number.isFinite(val) && val > 0) {
           samples.push(val)
         }
       }
     }
     if (!samples.length) return null
     samples.sort((a, b) => a - b)
+    if (hasDensePatchMin) {
+      return samples[0]
+    }
+    if (samples.length >= 4) {
+      return samples[Math.max(1, Math.floor((samples.length - 1) * 0.125))]
+    }
     const mid = Math.floor(samples.length / 2)
     return samples.length % 2 === 1 ? samples[mid] : (samples[mid - 1] + samples[mid]) / 2
   }
-  const centerMetres = medianRegion([2, 3, 4], [2, 3, 4, 5])
-  const leftMetres = medianRegion([2, 3, 4], [0, 1, 2])
-  const rightMetres = medianRegion([2, 3, 4], [5, 6, 7])
-  const nearFloorMetres = medianRegion([5, 6], [2, 3, 4, 5])
+
+  if (hasCalibration) {
+    const fx = rawK[0][0]
+    const fy = rawK[1][1]
+    const cx = rawK[0][2]
+    const cy = rawK[1][2]
+    const imgW = Array.isArray(spatial.imageSize) && spatial.imageSize.length === 2
+      && typeof spatial.imageSize[0] === 'number' && Number.isFinite(spatial.imageSize[0]) && spatial.imageSize[0] > 0
+      ? spatial.imageSize[0]
+      : 640
+    const imgH = Array.isArray(spatial.imageSize) && spatial.imageSize.length === 2
+      && typeof spatial.imageSize[1] === 'number' && Number.isFinite(spatial.imageSize[1]) && spatial.imageSize[1] > 0
+      ? spatial.imageSize[1]
+      : 480
+    const densePixels = hasDensePatchMin && Array.isArray(spatial.cellMinPixels) && spatial.cellMinPixels.length >= 64
+      ? spatial.cellMinPixels as unknown[]
+      : null
+    const legacyPixels = Array.isArray(spatial.samplePixels) && spatial.samplePixels.length >= 64
+      ? spatial.samplePixels as unknown[]
+      : null
+    const isPixelPair = (px: unknown): px is [number, number] =>
+      Array.isArray(px) && px.length === 2
+      && typeof px[0] === 'number' && Number.isFinite(px[0])
+      && typeof px[1] === 'number' && Number.isFinite(px[1])
+
+    type ProjectedCell = { zOpt: number; xBody: number; yBody: number; zBody: number }
+    const cells: Array<Array<ProjectedCell | null>> = Array.from({ length: 8 }, () => new Array<ProjectedCell | null>(8).fill(null))
+    for (let r = 0; r < 8; r += 1) {
+      for (let c = 0; c < 8; c += 1) {
+        const idx = r * 8 + c
+        const val = depthValues[idx]
+        if (depthValid[idx] !== true || typeof val !== 'number' || !Number.isFinite(val) || val <= 0) continue
+        const px = isPixelPair(densePixels?.[idx]) ? densePixels![idx]
+          : isPixelPair(legacyPixels?.[idx]) ? legacyPixels![idx]
+          : null
+        const u = px ? px[0] : ((c + 0.5) / 8) * imgW
+        const v = px ? px[1] : ((r + 0.5) / 8) * imgH
+        const xCam = ((u - cx) * val) / fx
+        const yCam = ((v - cy) * val) / fy
+        const zCam = val
+        const xBody = rawT[0][0] * xCam + rawT[0][1] * yCam + rawT[0][2] * zCam + rawT[0][3]
+        const yBody = rawT[1][0] * xCam + rawT[1][1] * yCam + rawT[1][2] * zCam + rawT[1][3]
+        const zBody = rawT[2][0] * xCam + rawT[2][1] * yCam + rawT[2][2] * zCam + rawT[2][3]
+        cells[r][c] = { zOpt: val, xBody, yBody, zBody }
+      }
+    }
+
+    // Use rows [2, 3, 4] for upper-corridor clearance so pitched-down flat floor in row 5
+    // never contaminates centerMetres, while low obstacles in rows [5, 6, 7] are evaluated
+    // via 3D floor-plane protrusion and vertical wall slope below.
+    const centerMetres = nearQuantileRegion([2, 3, 4], [2, 3, 4, 5]) ?? nearQuantileRegion([2, 3, 4, 5], [2, 3, 4, 5])
+    const leftMetres = nearQuantileRegion([2, 3, 4], [0, 1]) ?? nearQuantileRegion([2, 3, 4, 5], [0, 1])
+    const rightMetres = nearQuantileRegion([2, 3, 4], [6, 7]) ?? nearQuantileRegion([2, 3, 4, 5], [6, 7])
+    if (centerMetres === null || leftMetres === null || rightMetres === null) return null
+
+    const computeRowFloorBaseline = (rowCells: Array<ProjectedCell | null>): { intercept: number; slope: number } | null => {
+      const validCells = rowCells.filter((cell): cell is ProjectedCell => cell !== null)
+      if (validCells.length < 4) return null
+      const slopes: number[] = []
+      for (let i = 0; i < validCells.length; i += 1) {
+        for (let j = i + 1; j < validCells.length; j += 1) {
+          const dy = validCells[j].yBody - validCells[i].yBody
+          if (Math.abs(dy) >= 0.01) {
+            slopes.push((validCells[j].zBody - validCells[i].zBody) / dy)
+          }
+        }
+      }
+      let slope = 0
+      if (slopes.length > 0) {
+        slopes.sort((a, b) => a - b)
+        const mid = Math.floor(slopes.length / 2)
+        const rawSlope = slopes.length % 2 === 1 ? slopes[mid] : (slopes[mid - 1] + slopes[mid]) / 2
+        slope = Math.max(-0.25, Math.min(0.25, rawSlope))
+      }
+      const intercepts = validCells.map(cell => cell.zBody - slope * cell.yBody).sort((a, b) => a - b)
+      const intercept = intercepts[Math.floor((intercepts.length - 1) * 0.25)]
+      return { intercept, slope }
+    }
+
+    const isVerticalStep = (lower: ProjectedCell, upper: ProjectedCell): boolean => {
+      const dz = upper.zBody - lower.zBody
+      const dx = upper.xBody - lower.xBody
+      return dz >= 0.020 && (dx <= 0 || dz / Math.max(0.01, dx) > 0.45)
+    }
+
+    const flagged = new Map<number, number>()
+    const markFlagged = (r: number, c: number, cell: ProjectedCell) => {
+      if (r < 5 || r > 7 || c < 2 || c > 5) return
+      const key = r * 8 + c
+      const prev = flagged.get(key)
+      if (prev === undefined || cell.zOpt < prev) flagged.set(key, cell.zOpt)
+    }
+
+    for (const r of [5, 6, 7]) {
+      const baseline = computeRowFloorBaseline(cells[r])
+      for (const c of [2, 3, 4, 5]) {
+        const cell = cells[r][c]
+        if (!cell) continue
+        if (baseline && cell.zBody - (baseline.intercept + baseline.slope * cell.yBody) >= 0.030) {
+          markFlagged(r, c, cell)
+        }
+        const upper = cells[r - 1][c]
+        if (upper && isVerticalStep(cell, upper)) {
+          if (r - 1 >= 5) {
+            markFlagged(r - 1, c, upper)
+          }
+          if (Math.abs(upper.xBody - cell.xBody) <= 0.08) {
+            markFlagged(r, c, cell)
+          }
+        }
+      }
+    }
+
+    let nearFloorMetres: number | null = null
+    if (hasDensePatchMin ? flagged.size >= 1 : flagged.size >= 2) {
+      const samples = [...flagged.values()].sort((a, b) => a - b)
+      nearFloorMetres = hasDensePatchMin
+        ? samples[0]
+        : (samples.length >= 4
+            ? samples[Math.max(1, Math.floor((samples.length - 1) * 0.125))]
+            : samples[1])
+    }
+    return {
+      centerMetres,
+      leftMetres,
+      rightMetres,
+      nearFloorMetres,
+      openTurnDirection: leftMetres >= rightMetres ? 'left' : 'right',
+    }
+  }
+
+  const centerMetres = nearQuantileRegion([2, 3, 4, 5], [2, 3, 4, 5])
+  const leftMetres = nearQuantileRegion([2, 3, 4, 5], [0, 1])
+  const rightMetres = nearQuantileRegion([2, 3, 4, 5], [6, 7])
+  const nearFloorMetres = nearQuantileRegion([5, 6, 7], [2, 3, 4, 5])
   if (centerMetres === null || leftMetres === null || rightMetres === null) return null
   return {
     centerMetres,
@@ -97,6 +265,158 @@ export function summarizeDepthSpatialClearance(
     nearFloorMetres,
     openTurnDirection: leftMetres >= rightMetres ? 'left' : 'right',
   }
+}
+
+export function hasFreshDepthSpatial(
+  position: EnvironmentLocomotionMeasurement['position'],
+  now = Date.now(),
+): boolean {
+  if (!position || typeof position !== 'object') return false
+  if ((position as Record<string, any>).frameCurrent === false) return false
+  if (typeof position.observedAt !== 'string') return false
+  const observedAtMs = Date.parse(position.observedAt)
+  if (!Number.isFinite(observedAtMs) || observedAtMs > now) return false
+  if (position.expiresAt && !(now < Date.parse(position.expiresAt))) return false
+  return summarizeDepthSpatialClearance(position) !== null
+}
+
+export type EgocentricRingMotionMode =
+  | 'forward'
+  | 'back'
+  | 'turn_left'
+  | 'turn_right'
+  | 'any'
+  | { forward?: number; turn?: number }
+
+export interface EgocentricRingHazard {
+  arc: 'front' | 'rear' | 'left_flank' | 'right_flank'
+  sector: number
+  centerBearingDeg: number
+  distanceMetres: number
+  thresholdMetres: number
+  ageSeconds: number | null
+  inCurrentFov: boolean
+  reason: string
+}
+
+function normalizeSignedBearingDeg(degrees: number): number {
+  const wrapped = ((((degrees % 360) + 540) % 360) - 180)
+  return wrapped === -180 ? 180 : wrapped
+}
+
+function formatBearingDeg(degrees: number): string {
+  const rounded = Math.round(degrees * 10) / 10
+  if (rounded > 0 && rounded < 180) return `+${rounded}°`
+  return `${rounded}°`
+}
+
+function extractEgocentricObstacleRing(source: unknown): Record<string, any> | null {
+  if (!source || typeof source !== 'object') return null
+  const record = source as Record<string, any>
+  const candidates = [
+    record.position && typeof record.position === 'object' ? (record.position as Record<string, any>).egocentricObstacleRing : null,
+    record.egocentricObstacleRing,
+    record.schema === 'ainekio-egocentric-ring-v1' ? record : null,
+  ]
+  for (const candidate of candidates) {
+    if (
+      candidate
+      && typeof candidate === 'object'
+      && candidate.schema === 'ainekio-egocentric-ring-v1'
+      && candidate.available === true
+      && Array.isArray(candidate.sectors)
+    ) {
+      return candidate as Record<string, any>
+    }
+  }
+  return null
+}
+
+export function summarizeEgocentricRingHazard(
+  positionOrMeasurement: EnvironmentLocomotionMeasurement['position'] | EnvironmentLocomotionMeasurement | Record<string, unknown> | undefined,
+  motionMode: EgocentricRingMotionMode,
+): EgocentricRingHazard | null {
+  const ring = extractEgocentricObstacleRing(positionOrMeasurement)
+  if (!ring) return null
+
+  const checkFront = motionMode === 'forward' || motionMode === 'any'
+    || (typeof motionMode === 'object' && typeof motionMode.forward === 'number' && Number.isFinite(motionMode.forward) && motionMode.forward > 0)
+  const checkRear = motionMode === 'back' || motionMode === 'any'
+    || (typeof motionMode === 'object' && typeof motionMode.forward === 'number' && Number.isFinite(motionMode.forward) && motionMode.forward < 0)
+  const checkLeftFlank = motionMode === 'turn_left' || motionMode === 'any'
+    || (typeof motionMode === 'object' && typeof motionMode.turn === 'number' && Number.isFinite(motionMode.turn) && motionMode.turn > 0)
+  const checkRightFlank = motionMode === 'turn_right' || motionMode === 'any'
+    || (typeof motionMode === 'object' && typeof motionMode.turn === 'number' && Number.isFinite(motionMode.turn) && motionMode.turn < 0)
+
+  if (!checkFront && !checkRear && !checkLeftFlank && !checkRightFlank) return null
+
+  let worst: EgocentricRingHazard | null = null
+  const consider = (
+    arc: EgocentricRingHazard['arc'],
+    sectorIndex: number,
+    centerBearingDeg: number,
+    distanceMetres: number,
+    thresholdMetres: number,
+    ageSeconds: number | null,
+    inCurrentFov: boolean,
+  ) => {
+    if (distanceMetres >= thresholdMetres) return
+    if (worst && distanceMetres >= worst.distanceMetres) return
+    const bearingLabel = formatBearingDeg(centerBearingDeg)
+    const ageNote = ageSeconds !== null ? `, age=${ageSeconds.toFixed(1)}s` : ''
+    const reason = arc === 'front'
+      ? `Forward path blocked by egocentric obstacle ring at ${distanceMetres.toFixed(2)}m (bearing=${bearingLabel}, inCurrentFov=${inCurrentFov}${ageNote})`
+      : arc === 'rear'
+        ? `Rear path blocked by egocentric obstacle ring at ${distanceMetres.toFixed(2)}m (bearing=${bearingLabel}, inCurrentFov=${inCurrentFov}${ageNote})`
+        : `Turn paused: ${arc === 'left_flank' ? 'left' : 'right'} flank leg-sweep obstacle in egocentric obstacle ring at ${distanceMetres.toFixed(2)}m (bearing=${bearingLabel}, inCurrentFov=${inCurrentFov}${ageNote})`
+    worst = {
+      arc,
+      sector: sectorIndex,
+      centerBearingDeg,
+      distanceMetres,
+      thresholdMetres,
+      ageSeconds,
+      inCurrentFov,
+      reason,
+    }
+  }
+
+  for (let i = 0; i < ring.sectors.length; i += 1) {
+    const raw = ring.sectors[i]
+    if (!raw || typeof raw !== 'object') continue
+    const rawBearing = (raw as Record<string, unknown>).centerBearingDeg
+    const rawDist = (raw as Record<string, unknown>).distanceMetres
+    const rawAge = (raw as Record<string, unknown>).ageSeconds
+    if (typeof rawBearing !== 'number' || !Number.isFinite(rawBearing)) continue
+    if (typeof rawDist !== 'number' || !Number.isFinite(rawDist) || rawDist <= 0) continue
+    let ageSeconds: number | null
+    if (rawAge === null || rawAge === undefined) {
+      ageSeconds = null
+    } else if (typeof rawAge === 'number' && Number.isFinite(rawAge) && rawAge >= 0 && rawAge <= MAX_RING_SECTOR_AGE_SECONDS) {
+      ageSeconds = rawAge
+    } else {
+      continue
+    }
+    const bearing = normalizeSignedBearingDeg(rawBearing)
+    const rawSector = (raw as Record<string, unknown>).sector
+    const sectorIndex = typeof rawSector === 'number' && Number.isFinite(rawSector) ? rawSector : i
+    const inCurrentFov = (raw as Record<string, unknown>).inCurrentFov === true
+
+    if (checkFront && bearing >= -35 && bearing <= 35) {
+      consider('front', sectorIndex, bearing, rawDist, MIN_RING_WALK_CLEARANCE_METRES, ageSeconds, inCurrentFov)
+    }
+    if (checkRear && Math.abs(bearing) >= 145) {
+      consider('rear', sectorIndex, bearing, rawDist, MIN_RING_WALK_CLEARANCE_METRES, ageSeconds, inCurrentFov)
+    }
+    if (checkLeftFlank && bearing >= 30 && bearing <= 120) {
+      consider('left_flank', sectorIndex, bearing, rawDist, MIN_RING_TURN_SWEEP_CLEARANCE_METRES, ageSeconds, inCurrentFov)
+    }
+    if (checkRightFlank && bearing >= -120 && bearing <= -30) {
+      consider('right_flank', sectorIndex, bearing, rawDist, MIN_RING_TURN_SWEEP_CLEARANCE_METRES, ageSeconds, inCurrentFov)
+    }
+  }
+
+  return worst
 }
 
 export interface LocomotionStallTracker {
@@ -157,7 +477,7 @@ export function trackLocomotionProgress(
     startedAtMs: previous.startedAtMs,
   }
   const elapsedMs = Math.max(nowMs, sampleMs) - previous.startedAtMs
-  if (stalledSamples >= 4 && elapsedMs >= 5_500) {
+  if (stalledSamples >= 4 && elapsedMs >= 3_500) {
     const stalledJoints = (measurement.yaw as Record<string, any> | undefined)?.imu?.joint_feedback?.stalled_joints
     const jointNote = typeof stalledJoints === 'number' && stalledJoints !== 0 ? `; stalledJointsMask=${stalledJoints}` : ''
     const clearance = progress.clearance as DepthSpatialClearance | undefined
@@ -180,35 +500,120 @@ export function evaluateLocomotionGoal(goal: EnvironmentLocomotionGoal, measurem
   const unavailable = (reason: string) => ({ reached: false, reason, progress: { measurement } })
   if (goal.kind === 'distance') {
     const p = measurement.position, start = initial.position
-    if (!valid(p) || !start || ![p?.xMetres, p?.yMetres, p?.headingDegrees, start.xMetres, start.yMetres, start.headingDegrees].every(v => typeof v === 'number' && Number.isFinite(v)) || p!.referenceId !== start.referenceId || p!.robotId !== start.robotId)
+    const earlyClearance = goal.direction === 'forward' && hasFreshDepthSpatial(p, now)
+      ? summarizeDepthSpatialClearance(p)
+      : null
+    if (!valid(p) || !start || ![p?.xMetres, p?.yMetres, p?.headingDegrees, start.xMetres, start.yMetres, start.headingDegrees].every(v => typeof v === 'number' && Number.isFinite(v)) || p!.referenceId !== start.referenceId || p!.robotId !== start.robotId) {
+      const earlyForwardMetres = earlyClearance ? effectiveForwardClearanceMetres(earlyClearance) : null
+      if (earlyClearance && earlyForwardMetres !== null && earlyForwardMetres < MIN_FORWARD_CLEARANCE_METRES) {
+        return {
+          reached: false,
+          reason: `Forward path blocked at ${earlyForwardMetres.toFixed(2)}m (left=${earlyClearance.leftMetres.toFixed(2)}m, right=${earlyClearance.rightMetres.toFixed(2)}m; suggestedTurn=${earlyClearance.openTurnDirection})`,
+          forward: 0,
+          turn: 0,
+          progress: { clearance: earlyClearance, measurement },
+        }
+      }
+      const earlyRingMode: EgocentricRingMotionMode | null = goal.direction === 'forward'
+        ? 'forward'
+        : goal.direction === 'back'
+          ? 'back'
+          : null
+      const ringPositionFresh = !p || (
+        (p as Record<string, any>).frameCurrent !== false
+        && (!p.observedAt || (Number.isFinite(Date.parse(p.observedAt)) && Date.parse(p.observedAt) <= now))
+        && (!p.expiresAt || now < Date.parse(p.expiresAt))
+      )
+      const earlyRingHazard = earlyRingMode && ringPositionFresh
+        ? summarizeEgocentricRingHazard(measurement, earlyRingMode)
+        : null
+      if (earlyRingHazard) {
+        return {
+          reached: false,
+          reason: earlyRingHazard.reason,
+          forward: 0,
+          turn: 0,
+          ...(gait === 'crab' ? { lateral: 0 } : {}),
+          progress: { ...(earlyClearance ? { clearance: earlyClearance } : {}), egocentricRingHazard: earlyRingHazard, measurement },
+        }
+      }
       return unavailable(p?.reason ?? 'Position evidence unavailable or reference changed')
+    }
     const angle = (start.headingDegrees + ({ forward: 0, back: 180, left: 90, right: -90 }[goal.direction])) * Math.PI / 180
     const targetX = start.xMetres + Math.cos(angle) * goal.metres, targetY = start.yMetres + Math.sin(angle) * goal.metres
-    const dx = targetX - p!.xMetres, dy = targetY - p!.yMetres, remainingMetres = Math.hypot(dx, dy)
+    const travelX = p!.xMetres - start.xMetres, travelY = p!.yMetres - start.yMetres
+    const alongTrackMetres = travelX * Math.cos(angle) + travelY * Math.sin(angle)
+    const crossTrackMetres = -travelX * Math.sin(angle) + travelY * Math.cos(angle)
+    const remainingMetres = Math.max(0, goal.metres - alongTrackMetres)
+    const reached = remainingMetres <= goal.tolerance
     const clearance = summarizeDepthSpatialClearance(p)
-    const progress = { remainingMetres, targetX, targetY, ...(clearance ? { clearance } : {}), measurement }
-    if (goal.direction === 'forward' && remainingMetres > goal.tolerance && clearance && clearance.centerMetres < MIN_FORWARD_CLEARANCE_METRES) {
+    const progress = { remainingMetres, alongTrackMetres, crossTrackMetres, targetX, targetY, ...(clearance ? { clearance } : {}), measurement }
+    const forwardMetres = clearance ? effectiveForwardClearanceMetres(clearance) : null
+    if (goal.direction === 'forward' && !reached && clearance && forwardMetres !== null && forwardMetres < MIN_FORWARD_CLEARANCE_METRES) {
       return {
         reached: false,
-        reason: `Forward path blocked at ${clearance.centerMetres.toFixed(2)}m (left=${clearance.leftMetres.toFixed(2)}m, right=${clearance.rightMetres.toFixed(2)}m; suggestedTurn=${clearance.openTurnDirection})`,
+        reason: `Forward path blocked at ${forwardMetres.toFixed(2)}m (left=${clearance.leftMetres.toFixed(2)}m, right=${clearance.rightMetres.toFixed(2)}m; suggestedTurn=${clearance.openTurnDirection})`,
         forward: 0,
         turn: 0,
         progress,
       }
     }
     if (gait === 'crab') {
+      if (reached) {
+        return { reached: true, forward: 0, lateral: 0, turn: 0, progress }
+      }
+      const dxAlong = Math.cos(angle) * remainingMetres
+      const dyAlong = Math.sin(angle) * remainingMetres
       const heading = p!.headingDegrees * Math.PI / 180
-      const scale = remainingMetres ? 100 / remainingMetres : 0
-      return { reached: remainingMetres <= goal.tolerance,
-        forward: Math.max(-100, Math.min(100, (dx * Math.cos(heading) + dy * Math.sin(heading)) * scale)),
-        lateral: Math.max(-100, Math.min(100, (-dx * Math.sin(heading) + dy * Math.cos(heading)) * scale)), turn: 0,
-        progress }
+      const scale = remainingMetres > 0 ? 100 / remainingMetres : 0
+      const forward = Math.max(-100, Math.min(100, (dxAlong * Math.cos(heading) + dyAlong * Math.sin(heading)) * scale))
+      const lateral = Math.max(-100, Math.min(100, (-dxAlong * Math.sin(heading) + dyAlong * Math.cos(heading)) * scale))
+      const ringHazard = summarizeEgocentricRingHazard(measurement, {
+        forward: Math.abs(forward) > 1e-6 ? forward : 0,
+        turn: 0,
+      })
+      if (ringHazard) {
+        return {
+          reached: false,
+          reason: ringHazard.reason,
+          forward: 0,
+          lateral: 0,
+          turn: 0,
+          progress: { ...progress, egocentricRingHazard: ringHazard },
+        }
+      }
+      return {
+        reached: false,
+        forward,
+        lateral,
+        turn: 0,
+        progress,
+      }
     }
-    const bearing = Math.atan2(dy, dx) * 180 / Math.PI
     const reverse = goal.direction === 'back'
-    const headingError = ((((bearing - p!.headingDegrees - (reverse ? 180 : 0)) % 360) + 540) % 360) - 180
-    return { reached: remainingMetres <= goal.tolerance, forward: (reverse ? -1 : 1) * Math.cos(headingError * Math.PI / 180) * 100,
-      turn: Math.max(-100, Math.min(100, headingError)), progress }
+    const desiredHeading = start.headingDegrees + (goal.direction === 'left' ? 90 : goal.direction === 'right' ? -90 : 0)
+    const headingError = ((((desiredHeading - p!.headingDegrees) % 360) + 540) % 360) - 180
+    const forwardMagnitude = Math.max(35, Math.cos(Math.min(70, Math.abs(headingError)) * Math.PI / 180) * 100)
+    const forward = reached ? 0 : (reverse ? -forwardMagnitude : forwardMagnitude)
+    const turn = reached ? 0 : Math.max(-60, Math.min(60, headingError))
+    if (!reached) {
+      const ringHazard = summarizeEgocentricRingHazard(measurement, { forward, turn })
+      if (ringHazard) {
+        return {
+          reached: false,
+          reason: ringHazard.reason,
+          forward: 0,
+          turn: 0,
+          progress: { ...progress, egocentricRingHazard: ringHazard },
+        }
+      }
+    }
+    return {
+      reached,
+      forward,
+      turn,
+      progress,
+    }
   }
   if (goal.kind === 'relativeTurn') {
     const y = measurement.yaw, start = initial.yaw
@@ -217,8 +622,21 @@ export function evaluateLocomotionGoal(goal: EnvironmentLocomotionGoal, measurem
     const turnedDegrees = y!.degrees - start.degrees, remainingDegrees = goal.degrees - turnedDegrees
     const reached = Math.abs(remainingDegrees) <= goal.tolerance
     const turnMagnitude = reached ? 0 : Math.max(25, Math.min(100, Math.round(Math.abs(remainingDegrees) * 1.25)))
-    return { reached, forward: 0, turn: Math.sign(remainingDegrees) * turnMagnitude,
-      progress: { turnedDegrees, remainingDegrees, measurement } }
+    const turn = Math.sign(remainingDegrees) * turnMagnitude
+    const progress = { turnedDegrees, remainingDegrees, measurement }
+    if (!reached && turn !== 0) {
+      const ringHazard = summarizeEgocentricRingHazard(measurement, { forward: 0, turn })
+      if (ringHazard) {
+        return {
+          reached: false,
+          reason: ringHazard.reason,
+          forward: 0,
+          turn: 0,
+          progress: { ...progress, egocentricRingHazard: ringHazard },
+        }
+      }
+    }
+    return { reached, forward: 0, turn, progress }
   }
   if (goal.kind === 'visual') return { reached: false, progress: { measurement } }
   const t = measurement.target
@@ -233,30 +651,37 @@ export function evaluateLocomotionGoal(goal: EnvironmentLocomotionGoal, measurem
     return unavailable('Selected ground-contact evidence is unavailable')
   const error = goal.proximity.kind === 'metric' ? actual - goal.proximity.metres : goal.proximity.boxHeight - actual
   const satisfied = Math.abs(error) <= goal.proximity.tolerance
-  const clearance = valid(measurement.position) ? summarizeDepthSpatialClearance(measurement.position) : null
+  const clearance = (valid(measurement.position) || hasFreshDepthSpatial(measurement.position, now))
+    ? summarizeDepthSpatialClearance(measurement.position)
+    : null
   const progress = { proximity: actual, satisfied, ...(clearance ? { clearance } : {}), measurement }
-  if (!satisfied && error > 0 && clearance && clearance.centerMetres < MIN_FORWARD_CLEARANCE_METRES) {
-    const openSideMetres = clearance.openTurnDirection === 'left' ? clearance.leftMetres : clearance.rightMetres
-    if (openSideMetres >= MIN_FORWARD_CLEARANCE_METRES) {
-      return {
-        reached: false,
-        forward: 25,
-        turn: clearance.openTurnDirection === 'left' ? 70 : -70,
-        progress: { ...progress, obstacleAvoidanceTurn: clearance.openTurnDirection },
-      }
-    }
+  const forwardMetres = clearance ? effectiveForwardClearanceMetres(clearance) : null
+  if (!satisfied && error > 0 && clearance && forwardMetres !== null && forwardMetres < MIN_FORWARD_CLEARANCE_METRES) {
     return {
       reached: false,
-      reason: `Forward path blocked at ${clearance.centerMetres.toFixed(2)}m (left=${clearance.leftMetres.toFixed(2)}m, right=${clearance.rightMetres.toFixed(2)}m; suggestedTurn=${clearance.openTurnDirection})`,
+      reason: `Forward path blocked at ${forwardMetres.toFixed(2)}m (left=${clearance.leftMetres.toFixed(2)}m, right=${clearance.rightMetres.toFixed(2)}m; suggestedTurn=${clearance.openTurnDirection})`,
       forward: 0,
       turn: 0,
       progress,
     }
   }
-  return { reached: goal.kind === 'approach' && satisfied, forward: satisfied ? 0 : Math.sign(error) * 100,
-    turn: typeof t.horizontalOffset === 'number' && Number.isFinite(t.horizontalOffset)
-      ? Math.max(-100, Math.min(100, t.horizontalOffset * 100))
-      : 0, progress }
+  const forward = satisfied ? 0 : Math.sign(error) * 100
+  const turn = typeof t.horizontalOffset === 'number' && Number.isFinite(t.horizontalOffset)
+    ? Math.max(-100, Math.min(100, t.horizontalOffset * 100))
+    : 0
+  if (!(goal.kind === 'approach' && satisfied) && (forward !== 0 || turn !== 0)) {
+    const ringHazard = summarizeEgocentricRingHazard(measurement, { forward, turn })
+    if (ringHazard) {
+      return {
+        reached: false,
+        reason: ringHazard.reason,
+        forward: 0,
+        turn: 0,
+        progress: { ...progress, egocentricRingHazard: ringHazard },
+      }
+    }
+  }
+  return { reached: goal.kind === 'approach' && satisfied, forward, turn, progress }
 }
 
 export type EnvironmentVisionStep =
@@ -319,7 +744,7 @@ export interface ActiveTaskState {
   locomotionTargetAcquired?: boolean;
   locomotion?: { initial: EnvironmentLocomotionMeasurement; latest: EnvironmentLocomotionMeasurement;
     reached: boolean; incomplete?: string; progress?: Record<string, unknown>; stall?: LocomotionStallTracker;
-    lastSeenTarget?: ImageRelativeTargetSighting };
+    lastSeenTarget?: ImageRelativeTargetSighting; awaitingStartupReferenceId?: string; startupReanchorCount?: number };
 
   personLoss?: {
     startedAt: number
@@ -369,6 +794,7 @@ export interface ActiveTaskState {
   objectiveComplete?: boolean
   finishRequestedAt?: number
   cancellationRequestedAt?: number
+  stopReason?: 'arrived' | 'interrupted'
   deadlineEffectId?: string
   deadlineAt?: number
   done?: boolean

@@ -3,7 +3,10 @@ import test from 'node:test'
 
 import type { PersonaCore } from '../../identity.js'
 import type { PsychoanalyzerConfig } from '../../psychoanalyzer-config.js'
-import { executePsychoanalyzerAnalysis } from './psychoanalyzer-analysis.node.js'
+import {
+  executePsychoanalyzerAnalysis,
+  PSYCHOANALYZER_PROPOSAL_JSON_SCHEMA,
+} from './psychoanalyzer-analysis.node.js'
 
 function config(): PsychoanalyzerConfig {
   return {
@@ -81,6 +84,8 @@ test('Psychoanalyzer analysis calls the configured model once and validates grou
       calls += 1
       assert.equal(request.role, 'psychotherapist')
       assert.equal(request.options?.maxTokens, 2200)
+      assert.equal(request.options?.format, 'json')
+      assert.equal(request.options?.jsonSchema, PSYCHOANALYZER_PROPOSAL_JSON_SCHEMA)
       return {
         content: JSON.stringify({
           summary: 'Durable interest',
@@ -205,4 +210,58 @@ test('Psychoanalyzer preserves an explicit instruction override while supplying 
       return { content: JSON.stringify({ summary: 'No change', confidence: 0.8, changes: [] }) }
     }) as any,
   })
+})
+
+test('Psychoanalyzer analysis enforces strict proposal JSON schema without extra top-level keys', async () => {
+  let capturedOptions: Record<string, unknown> | undefined
+  await executePsychoanalyzerAnalysis(inputs(), context, {}, {
+    callModel: (async (request: any) => {
+      capturedOptions = request.options
+      return { content: JSON.stringify({ summary: 'No change', confidence: 0.8, changes: [] }) }
+    }) as any,
+  })
+
+  assert.equal(capturedOptions?.format, 'json')
+  assert.equal(capturedOptions?.jsonSchema, PSYCHOANALYZER_PROPOSAL_JSON_SCHEMA)
+
+  const schema = PSYCHOANALYZER_PROPOSAL_JSON_SCHEMA as any
+  assert.equal(schema.type, 'object')
+  assert.equal(schema.additionalProperties, false)
+  assert.deepEqual(schema.required, ['summary', 'confidence', 'changes'])
+  assert.equal(schema.properties.changes.maxItems, 30)
+  assert.equal(schema.properties.changes.items.anyOf.length, 4)
+
+  const [traitsBranch, addHeuristicBranch, removeHeuristicBranch, stringFieldBranch] = schema.properties.changes.items.anyOf
+  for (const branch of schema.properties.changes.items.anyOf) {
+    assert.equal(branch.additionalProperties, false)
+    assert.deepEqual(branch.required, ['operation', 'path', 'value', 'evidenceIds', 'reason'])
+  }
+  assert.equal(traitsBranch.properties.operation.const, 'update')
+  assert.equal(traitsBranch.properties.path.const, 'personality.traits')
+  assert.equal(traitsBranch.properties.value.additionalProperties, false)
+  assert.deepEqual(traitsBranch.properties.value.properties.trait.enum, [
+    'openness',
+    'conscientiousness',
+    'extraversion',
+    'agreeableness',
+    'neuroticism',
+  ])
+  assert.equal(addHeuristicBranch.properties.operation.const, 'add')
+  assert.equal(addHeuristicBranch.properties.path.const, 'decisionHeuristics')
+  assert.equal(addHeuristicBranch.properties.value.additionalProperties, false)
+  assert.deepEqual(addHeuristicBranch.properties.value.required, ['signal', 'response'])
+  assert.equal(removeHeuristicBranch.properties.operation.const, 'remove')
+  assert.equal(removeHeuristicBranch.properties.path.const, 'decisionHeuristics')
+  assert.equal(removeHeuristicBranch.properties.value.type, 'string')
+  assert.deepEqual(stringFieldBranch.properties.operation.enum, ['add', 'remove'])
+  assert.deepEqual(stringFieldBranch.properties.path.enum, [
+    'personality.communicationStyle',
+    'personality.interests',
+    'values.core',
+    'goals',
+    'context.domains',
+    'context.currentFocus',
+    'context.projects',
+    'writingStyle.motifs',
+  ])
 })

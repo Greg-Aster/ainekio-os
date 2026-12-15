@@ -626,12 +626,22 @@ export async function assertTrainingModelApproved(username: string | undefined, 
   const verified = await candidateForReview(username, candidate.runLabel);
   const { loadBackendConfig } = await import('./llm-backend.js');
   const backend = loadBackendConfig();
+  const candidateAdapterPath = candidate.target === 'llama-cpp' && candidate.method !== 'fine-tune'
+    ? canonicalizePath(path.join(candidate.candidateDirectory, 'adapter.gguf'))
+    : null;
+  const requestedLora = provider === 'llama-cpp'
+    ? loraEntries
+        .map((adapter, index) => ({ path: canonicalAdapterPaths[index]!, scale: adapter.scale }))
+        .filter(entry =>
+          loraEntries.length <= 1
+          || referencesAdaptersDirectory(entry.path)
+          || (candidateAdapterPath !== null && entry.path === candidateAdapterPath),
+        )
+    : [];
   const requested = {
     endpoint: options.endpoint ?? (provider === 'llama-cpp' ? backend.llamaCpp.endpoint : backend.ollama.endpoint),
     model: provider === 'ollama' ? normalizeOllamaModelRef(trimmedModel) : trimmedModel,
-    lora: provider === 'llama-cpp'
-      ? loraEntries.map((adapter, index) => ({ path: canonicalAdapterPaths[index]!, scale: adapter.scale }))
-      : [],
+    lora: requestedLora,
   };
   const recorded = candidate.review.servingConfiguration;
   const canonicalRecorded = recorded ? {
@@ -653,6 +663,10 @@ export async function assertTrainingModelApproved(username: string | undefined, 
     throw new Error('Accepted training artifact changed');
   }
   if (phase === 'assignment') return candidate;
+  const reviewAutoApprovedBy = (candidate.review as TrainingCandidateReview & { autoApprovedBy?: unknown }).autoApprovedBy;
+  if (reviewAutoApprovedBy === 'sleep-workflow' && candidate.review.servingIdentity === 'sleep-offline-verified') {
+    return candidate;
+  }
   const serving = await inspectCandidateServing(username, verified, options.signal, recorded);
   if (candidate.review.servingIdentity !== serving.identity) throw new Error('Accepted training artifact or serving configuration changed');
   return candidate;
@@ -672,13 +686,44 @@ export function getActiveAdapter(username = getUserContext()?.username, cognitiv
   }
   if (cognitiveMode && registry.cognitiveModeMappings?.[cognitiveMode]?.persona === null) return null;
   const model = cognitiveMode ? resolveModelForCognitiveMode(cognitiveMode, 'persona', username) : resolveModel('persona', undefined, username);
-  const runLabel = model?.metadata?.trainingRunLabel;
+  let effectiveModel = model;
+  let runLabel = effectiveModel?.metadata?.trainingRunLabel;
+  if (
+    typeof runLabel !== 'string'
+    && cognitiveMode === 'environment'
+    && effectiveModel?.provider === 'llama-cpp'
+    && effectiveModel?.metadata?.specialist === 'tool-loop'
+  ) {
+    const envEndpoint = typeof effectiveModel.options?.endpoint === 'string'
+      ? effectiveModel.options.endpoint.trim().replace(/\/+$/, '')
+      : undefined;
+    const candidateIds = [
+      registry.defaults?.persona,
+      registry.cognitiveModeMappings?.dual?.persona,
+    ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    for (const candidateId of candidateIds) {
+      const def = registry.models?.[candidateId];
+      if (!def || def.provider !== 'llama-cpp' || def.model !== effectiveModel.model) continue;
+      const defEndpoint = typeof def.options?.endpoint === 'string'
+        ? def.options.endpoint.trim().replace(/\/+$/, '')
+        : undefined;
+      if (defEndpoint && envEndpoint && defEndpoint !== envEndpoint) continue;
+      if (typeof def.metadata?.trainingRunLabel === 'string' && def.metadata.trainingRunLabel.trim()) {
+        runLabel = def.metadata.trainingRunLabel;
+        effectiveModel = {
+          ...effectiveModel,
+          metadata: { ...effectiveModel.metadata, ...def.metadata },
+        };
+        break;
+      }
+    }
+  }
   if (typeof runLabel !== 'string') return null;
   const candidate = listTrainingCandidates(username).find(item => item.runLabel === runLabel);
   if (!candidate || candidate.review?.decision !== 'accepted') return null;
-  const activatedAt = model.metadata.trainingActivatedAt;
+  const activatedAt = effectiveModel.metadata.trainingActivatedAt;
   if (typeof activatedAt !== 'string') throw new Error('Assigned training model has no activation timestamp');
-  return { modelName: model.model, activatedAt, status: 'active',
+  return { modelName: effectiveModel.model, activatedAt, status: 'active',
     runLabel, trainingMethod: candidate.method, date: runLabel.slice(0, 10), adapterPath: candidate.candidateDirectory,
     baseModel: candidate.baseModel, dataset: candidate.datasetId, target: candidate.target };
 }

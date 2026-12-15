@@ -132,7 +132,8 @@
         "nodeType": "tts",
         "properties": {
           "source": "dreamer",
-          "defaultMode": "inner"
+          "defaultMode": "inner",
+          "muted": true
         }
       },
       "width": 180,

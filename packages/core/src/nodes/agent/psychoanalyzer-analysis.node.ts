@@ -34,6 +34,115 @@ Allowed paths and values:
 Every change must cite one or more IDs from EVIDENCE. Return only valid JSON with this exact shape:
 {"summary":"...","confidence":0.0,"changes":[{"operation":"add|remove|update","path":"allowed.path","value":"or allowed object","evidenceIds":["memory-id"],"reason":"..."}]}`
 
+const EVIDENCE_IDS_SCHEMA = {
+  type: 'array',
+  minItems: 1,
+  items: { type: 'string', minLength: 1 },
+} as const
+
+const CHANGE_REASON_SCHEMA = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 500,
+} as const
+
+export const PSYCHOANALYZER_PROPOSAL_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['summary', 'confidence', 'changes'],
+  properties: {
+    summary: { type: 'string', minLength: 1, maxLength: 1000 },
+    confidence: { type: 'number', minimum: 0, maximum: 1 },
+    changes: {
+      type: 'array',
+      maxItems: 30,
+      items: {
+        anyOf: [
+          {
+            type: 'object',
+            additionalProperties: false,
+            required: ['operation', 'path', 'value', 'evidenceIds', 'reason'],
+            properties: {
+              operation: { const: 'update' },
+              path: { const: 'personality.traits' },
+              value: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['trait', 'score'],
+                properties: {
+                  trait: {
+                    type: 'string',
+                    enum: ['openness', 'conscientiousness', 'extraversion', 'agreeableness', 'neuroticism'],
+                  },
+                  score: { type: 'number', minimum: 0, maximum: 1 },
+                },
+              },
+              evidenceIds: EVIDENCE_IDS_SCHEMA,
+              reason: CHANGE_REASON_SCHEMA,
+            },
+          },
+          {
+            type: 'object',
+            additionalProperties: false,
+            required: ['operation', 'path', 'value', 'evidenceIds', 'reason'],
+            properties: {
+              operation: { const: 'add' },
+              path: { const: 'decisionHeuristics' },
+              value: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['signal', 'response'],
+                properties: {
+                  signal: { type: 'string', minLength: 1, maxLength: 500 },
+                  response: { type: 'string', minLength: 1, maxLength: 500 },
+                },
+              },
+              evidenceIds: EVIDENCE_IDS_SCHEMA,
+              reason: CHANGE_REASON_SCHEMA,
+            },
+          },
+          {
+            type: 'object',
+            additionalProperties: false,
+            required: ['operation', 'path', 'value', 'evidenceIds', 'reason'],
+            properties: {
+              operation: { const: 'remove' },
+              path: { const: 'decisionHeuristics' },
+              value: { type: 'string', minLength: 1, maxLength: 500 },
+              evidenceIds: EVIDENCE_IDS_SCHEMA,
+              reason: CHANGE_REASON_SCHEMA,
+            },
+          },
+          {
+            type: 'object',
+            additionalProperties: false,
+            required: ['operation', 'path', 'value', 'evidenceIds', 'reason'],
+            properties: {
+              operation: { type: 'string', enum: ['add', 'remove'] },
+              path: {
+                type: 'string',
+                enum: [
+                  'personality.communicationStyle',
+                  'personality.interests',
+                  'values.core',
+                  'goals',
+                  'context.domains',
+                  'context.currentFocus',
+                  'context.projects',
+                  'writingStyle.motifs',
+                ],
+              },
+              value: { type: 'string', minLength: 1, maxLength: 500 },
+              evidenceIds: EVIDENCE_IDS_SCHEMA,
+              reason: CHANGE_REASON_SCHEMA,
+            },
+          },
+        ],
+      },
+    },
+  },
+}
+
 interface PsychoanalyzerMemoryInput {
   role?: string
   source?: string
@@ -165,6 +274,8 @@ export async function executePsychoanalyzerAnalysis(
       enableThinking: properties?.enableThinking === true,
       temperature: config.analysis.temperature,
       maxTokens: config.analysis.maxTokens,
+      format: 'json',
+      jsonSchema: PSYCHOANALYZER_PROPOSAL_JSON_SCHEMA,
     },
     keepAlive: 0,
     signal,

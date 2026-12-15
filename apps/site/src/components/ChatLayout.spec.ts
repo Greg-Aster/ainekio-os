@@ -3200,3 +3200,75 @@ test('CameraObservationViewer caps depth grid at 64x64, clamps boxes/groundConta
   assert.match(source, /on:error=\{\(\) => markFrameFailed\(activeItem\)\}/);
   assert.doesNotMatch(source, /setInterval|\{@html|innerHTML/);
 });
+
+test('ServerStatus reactive visibility/owner sync does not self-retrigger on statusFetchInProgress or statusErrors updates', async () => {
+  const raw = read('./ServerStatus.svelte');
+  const compiled = compile(raw, { filename: 'ServerStatus.svelte', generate: 'client' }).js.code;
+  const effectMatch = compiled.match(/\$\.legacy_pre_effect\(\s*(\(\)\s*=>\s*\([\s\S]*?\))\s*,\s*\(\)\s*=>\s*\{\s*syncVisibleServerStatus\(/);
+  assert.ok(effectMatch, 'Expected compiled legacy_pre_effect for syncVisibleServerStatus');
+  const depsExpr = effectMatch[1];
+  assert.doesNotMatch(
+    depsExpr,
+    /\b(statusFetchInProgress|statusErrors|statusRead|servers|bigBrother|eventBus|lastOwnerStatusFetch)\b/,
+    `syncVisibleServerStatus effect deps must not track fetch outputs (would cause runaway polling loop): ${depsExpr}`,
+  );
+
+  let releaseInFlight: (() => void) | null = null;
+  let ownerMode = true;
+  const ui = editorFixture('ServerStatus', async (url) => {
+    if (releaseInFlight && url === '/api/llm-backend/status') {
+      const gate = releaseInFlight;
+      releaseInFlight = null;
+      await new Promise<void>(resolve => { gateSnapshot.push(resolve); gate(); });
+    }
+    if (url === '/api/llm-backend/status') {
+      return Response.json({
+        config: { activeBackend: 'llama-cpp', llamaCpp: { endpoint: '' }, ollama: { endpoint: '' } },
+        available: { llamaCpp: { configured: true, running: true }, ollama: { installed: false, running: false } },
+      });
+    }
+    if (url === '/api/big-brother-status' || url === '/api/event-bus-status') {
+      return Response.json({ running: true, sessionOpen: true, healthy: true, provider: 'codex', phase: 'idle', endpoint: 'ws://127.0.0.1:8100', eventCount: 1, subscribers: 1 });
+    }
+    return Response.json({ installed: true, running: true, healthy: true });
+  }, {
+    MODEL_ROLE_OPTIONS: [], currentMode: writable('dual'), statusStore: writable(null), statusRefreshTrigger: writable(0),
+    isOwner: { subscribe: (run: (v: boolean) => void) => { run(ownerMode); return () => {}; } },
+    get $isOwner() { return ownerMode; },
+    $safeCanWriteMemory: true,
+    DOMException, setTimeout, clearTimeout,
+    buildModelRoleSections: () => [], buildBaseModelChoices: () => [],
+    getRemoteSyncConfig: async () => ({ configured: false }),
+    document: Object.assign(new EventTarget(), { hidden: false }), window: new EventTarget(),
+  });
+  const gateSnapshot: Array<() => void> = [];
+
+  // Initial visible mount triggers one status batch (5 endpoints for owner).
+  ui.run('syncVisibleServerStatus(true, true, true)');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(ui.requests.length, 5);
+  assert.equal(ui.run('statusFetchInProgress'), false);
+  assert.ok(ui.run('bigBrother'));
+  assert.ok(ui.run('eventBus'));
+
+  // Demoting owner -> non-owner while an owner refresh is in flight aborts it, clears owner state/errors, and re-fetches non-owner endpoints (3 endpoints).
+  ui.run(`statusErrors = { 'Big Brother': 'boom', 'Event Bus': 'boom', 'LLM backend': 'keep' }`);
+  releaseInFlight = () => {};
+  ui.run('syncVisibleServerStatus(true, true, true)');
+  assert.equal(ui.run('statusFetchInProgress'), true);
+  const prevSignal: AbortSignal = ui.run('statusRead.signal');
+  ui.requests.length = 0;
+
+  ownerMode = false;
+  ui.run('$isOwner = false');
+  ui.run('syncVisibleServerStatus(true, true, false)');
+  assert.equal(prevSignal.aborted, true, 'in-flight owner status fetch must abort on owner change');
+  for (const unblock of gateSnapshot) unblock();
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  assert.equal(ui.run('bigBrother'), null);
+  assert.equal(ui.run('eventBus'), null);
+  assert.equal(Object.keys(ui.run('statusErrors')).length, 0);
+  assert.equal(ui.requests.some(r => r.url === '/api/big-brother-status' || r.url === '/api/event-bus-status'), false);
+  assert.equal(ui.requests.length, 3);
+});

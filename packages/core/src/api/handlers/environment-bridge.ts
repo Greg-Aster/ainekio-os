@@ -1095,6 +1095,8 @@ export async function handleEnvironmentBridgeActionResult(
   }
 }
 
+const activeSessionStreamClosers = new Map<string, () => void>();
+
 function sse(event: string, data: Record<string, unknown>): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
@@ -1109,18 +1111,24 @@ async function* streamEnvironmentActions(
     return;
   }
 
-  const queue: string[] = [];
+  const queue: Array<{ chunk: string; claimedWorkItemIds?: string[] }> = [];
+  const unyieldedWorkItemIds = new Set<string>();
   const readOwner = `environment-adapter:${sessionId}:${randomUUID()}`;
   let wake: (() => void) | undefined;
   let closed = false;
   let unsubscribe: (() => void) | undefined;
   let unsubscribeBus: (() => void) | undefined;
 
-  const push = (event: string, data: Record<string, unknown>) => {
+  const push = (event: string, data: Record<string, unknown>, claimedWorkItemIds?: string[]) => {
     if (closed) {
       return;
     }
-    queue.push(sse(event, data));
+    if (claimedWorkItemIds) {
+      for (const workItemId of claimedWorkItemIds) {
+        unyieldedWorkItemIds.add(workItemId);
+      }
+    }
+    queue.push({ chunk: sse(event, data), claimedWorkItemIds });
     wake?.();
     wake = undefined;
   };
@@ -1128,13 +1136,19 @@ async function* streamEnvironmentActions(
   const close = () => {
     if (closed) return;
     closed = true;
+    if (activeSessionStreamClosers.get(sessionId) === close) {
+      activeSessionStreamClosers.delete(sessionId);
+    }
     wake?.();
     wake = undefined;
     unsubscribe?.();
     unsubscribe = undefined;
     unsubscribeBus?.();
     unsubscribeBus = undefined;
-    releaseEnvironmentStreamWork(sessionId, readOwner);
+    const pendingUnyielded = unyieldedWorkItemIds.size > 0 ? new Set(unyieldedWorkItemIds) : undefined;
+    unyieldedWorkItemIds.clear();
+    queue.length = 0;
+    releaseEnvironmentStreamWork(sessionId, readOwner, pendingUnyielded);
   };
 
   const dispatchCore = () => {
@@ -1158,7 +1172,10 @@ async function* streamEnvironmentActions(
     if (reads.length) push('visual-reads', { reads });
     const actions = dispatchEnvironmentActions(sessionId, limit, readOwner);
     if (actions.length > 0) {
-      push('actions', { enabled: true, actions });
+      const claimedWorkItemIds = actions
+        .map(action => action.workItemId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0);
+      push('actions', { enabled: true, actions }, claimedWorkItemIds);
     }
   };
 
@@ -1175,6 +1192,13 @@ async function* streamEnvironmentActions(
       });
     }
   };
+
+  const superseded = activeSessionStreamClosers.get(sessionId);
+  if (superseded) {
+    activeSessionStreamClosers.delete(sessionId);
+    superseded();
+  }
+  activeSessionStreamClosers.set(sessionId, close);
 
   unsubscribe = subscribeEnvironmentActions(sessionId, safeDispatch);
   unsubscribeBus = eventBus.subscribe((ev) => {
@@ -1246,7 +1270,13 @@ async function* streamEnvironmentActions(
       // Active traffic can continually displace idle heartbeats. Delivery on
       // this same connection is also evidence that the session is live.
       if (!closed) touchEnvironmentSession(sessionId);
-      yield queue.shift()!;
+      const nextItem = queue.shift()!;
+      if (nextItem.claimedWorkItemIds) {
+        for (const workItemId of nextItem.claimedWorkItemIds) {
+          unyieldedWorkItemIds.delete(workItemId);
+        }
+      }
+      yield nextItem.chunk;
     }
   } finally {
     signal?.removeEventListener('abort', close);

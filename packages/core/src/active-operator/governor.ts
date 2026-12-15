@@ -1,3 +1,7 @@
+import {
+  isDesireStatus,
+  recommendedOperationForStatus,
+} from '../agency/lifecycle-policy.js'
 import { loadBufferForUser } from '../conversation-buffer.js'
 import { openExecutionStore } from '../durable-execution/storage.js'
 import type { ExecutionStore } from '../durable-execution/store.js'
@@ -50,6 +54,21 @@ export const INNER_RUMINATION_OPERATIONS = new Set<string>([
   'dreamer',
 ])
 
+/**
+ * Background Cortex operations that contend on the local 9B GPU lane and must
+ * be suppressed while an embodied `Environment Mode` execution is active.
+ */
+export const EMBODIED_LANE_BACKGROUND_OPERATIONS = new Set<string>([
+  'curiosity',
+  'inner-curiosity',
+  'curiosity-researcher',
+  'daydreamer',
+  'dreamer',
+  'train-of-thought',
+  'reflector',
+  'mood',
+])
+
 const HANDLER_TO_OPERATION_ID: Record<string, string> = {
   'environment.observation': 'robot-autonomy-executor',
   'agent.reflector': 'reflector',
@@ -80,13 +99,42 @@ const EMBODIED_NODE_TYPES = new Set([
   'environment_active_task',
   'embodied_tool_dispatch',
   'embodied_tool_wait',
-  'fast_body_event_context',
 ])
 
 function isControllerAssessmentExecution(graphId: string | undefined, nodeVersions: Record<string, string> | undefined): boolean {
   if (nodeVersions && Object.keys(nodeVersions).some(type => CONTROLLER_NODE_TYPES.has(type))) return true
   const normalized = (graphId ?? '').trim().toLowerCase()
   return normalized === 'active operator' || normalized === 'robot-autonomy-controller'
+}
+
+function isEmbodiedEnvironmentExecution(
+  store: ExecutionStore,
+  executionId: string,
+  graphId: string | undefined,
+  nodeVersions: Record<string, string> | undefined,
+): boolean {
+  if (isControllerAssessmentExecution(graphId, nodeVersions)) {
+    return false
+  }
+  if (mapGraphIdToOperationId(graphId, store, executionId) !== null) {
+    return false
+  }
+  const normalizedGraph = (graphId ?? '').trim().toLowerCase()
+  if (
+    normalizedGraph === 'environment conversation mode'
+    || normalizedGraph === 'environment-conversation'
+    || normalizedGraph === 'environment-conversation-mode'
+  ) {
+    return false
+  }
+  const hasEmbodiedNodes = Boolean(nodeVersions && Object.keys(nodeVersions).some(type => EMBODIED_NODE_TYPES.has(type)))
+  const isEnvironmentGraph = normalizedGraph === 'environment mode'
+    || normalizedGraph === 'environment'
+    || normalizedGraph === 'environment-mode'
+  if (hasEmbodiedNodes || isEnvironmentGraph) {
+    return true
+  }
+  return store.entryOrNull(executionId, ['context', 'cognitiveMode']) === 'environment'
 }
 
 function classifyActiveEmbodiedExecution(
@@ -104,22 +152,7 @@ function classifyActiveEmbodiedExecution(
       effect.kind === 'graph_resume' && ['pending', 'admitted', 'accepted'].includes(effect.status))
     if (!resumePending) return { embodied: false, steerable: false }
   }
-  const hasEmbodiedNodes = Boolean(nodeVersions && Object.keys(nodeVersions).some(type => EMBODIED_NODE_TYPES.has(type)))
-  const normalizedGraph = (graphId ?? '').trim().toLowerCase()
-  if (
-    normalizedGraph === 'environment conversation mode'
-    || normalizedGraph === 'environment-conversation'
-    || normalizedGraph === 'environment-conversation-mode'
-  ) {
-    return { embodied: false, steerable: false }
-  }
-  const isEnvironmentGraph = normalizedGraph === 'environment mode'
-    || normalizedGraph === 'environment'
-    || normalizedGraph === 'environment-mode'
-    || normalizedGraph === 'fast body event'
-    || normalizedGraph === 'robot wake-up'
-  const cognitiveMode = store.entryOrNull(executionId, ['context', 'cognitiveMode'])
-  if (!hasEmbodiedNodes && !isEnvironmentGraph && cognitiveMode !== 'environment') {
+  if (!isEmbodiedEnvironmentExecution(store, executionId, graphId, nodeVersions)) {
     return { embodied: false, steerable: false }
   }
   const eventInputNodeId = store.entryOrNull(executionId, ['graph', 'scheduler', 'eventInputNodeId'])
@@ -465,7 +498,347 @@ function collectRecentCompletedInnerRuns(
   return stats
 }
 
-export type GovernorSuppressionReason = 'in_flight' | 'saturated_unchanged_evidence'
+export const EXECUTOR_FAILURE_BACKOFF_BASE_MS = 15_000
+export const EXECUTOR_FAILURE_BACKOFF_MAX_MS = 300_000
+
+export function computeExecutorFailureBackoffMs(consecutiveFailures: number): number {
+  if (!Number.isFinite(consecutiveFailures) || consecutiveFailures < 1) return 0
+  return Math.min(
+    EXECUTOR_FAILURE_BACKOFF_MAX_MS,
+    EXECUTOR_FAILURE_BACKOFF_BASE_MS * Math.pow(2, consecutiveFailures - 1),
+  )
+}
+
+function measureLatestHumanInteractionMs(
+  username: string | undefined,
+  nowMs = Date.now(),
+): number | null {
+  const normalizedUser = typeof username === 'string' ? username.trim() : ''
+  if (!normalizedUser || normalizedUser === 'anonymous') return null
+  try {
+    const messages = loadBufferForUser(normalizedUser, 'conversation').messages
+    for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+      const entry = messages[idx]
+      if (!entry || entry.role !== 'user') continue
+      const ts = parseTimestampMs(entry.timestamp)
+      if (ts !== null && ts <= nowMs + 5_000) return ts
+    }
+  } catch {
+    // Ignore unreadable buffer in isolated fixtures
+  }
+  return null
+}
+
+function extractActivityTimestampMs(item: RobotAutonomyActivityRecord): number | null {
+  const result = isRecordObject(item.result) ? item.result : undefined
+  const executions = Array.isArray(result?.executions) ? result.executions : undefined
+  const firstExec = executions && isRecordObject(executions[0]) ? executions[0] : undefined
+  return (
+    parseTimestampMs(firstExec?.updatedAt)
+    ?? parseTimestampMs(result?.updatedAt)
+    ?? parseTimestampMs(item.completedAt)
+    ?? parseTimestampMs(item.createdAt)
+  )
+}
+
+function extractActivityExecutionIds(item: RobotAutonomyActivityRecord): string[] {
+  const ids: string[] = []
+  const record = item as unknown as Record<string, unknown>
+  if (typeof record.executionId === 'string' && record.executionId.trim()) {
+    ids.push(record.executionId.trim())
+  }
+  const result = isRecordObject(item.result) ? item.result : undefined
+  if (typeof result?.executionId === 'string' && result.executionId.trim()) {
+    ids.push(result.executionId.trim())
+  }
+  if (Array.isArray(result?.executions)) {
+    for (const exec of result.executions) {
+      if (isRecordObject(exec) && typeof exec.executionId === 'string' && exec.executionId.trim()) {
+        ids.push(exec.executionId.trim())
+      }
+    }
+  }
+  return ids
+}
+
+function collectTrailingExecutorFailures(
+  username: string,
+  store: ExecutionStore | undefined,
+  activity: RobotAutonomyActivityRecord[],
+  latestHumanMs: number | null,
+  nowMs = Date.now(),
+): { consecutiveFailures: number; latestFailedAtMs: number | null } {
+  interface ExecutorOutcome {
+    state: 'completed' | 'failed'
+    atMs: number
+  }
+
+  const outcomes: ExecutorOutcome[] = []
+  const storeExecIds = new Set<string>()
+  const storeOutcomes: ExecutorOutcome[] = []
+
+  if (store && username) {
+    try {
+      const rows = store.stmt(
+        `SELECT execution_id, definition, status, updated_at
+         FROM executions
+         WHERE username = ? AND status IN ('completed', 'failed') AND updated_at <= ?
+         ORDER BY updated_at DESC LIMIT 24`,
+      ).all(username, nowMs + 5_000) as Array<{
+        execution_id: string
+        definition: string
+        status: string
+        updated_at: number
+      }>
+      for (const row of rows) {
+        if (row.status !== 'completed' && row.status !== 'failed') continue
+        let parsedDef: { graphId?: string; nodeVersions?: Record<string, string> } | undefined
+        try {
+          parsedDef = JSON.parse(row.definition) as { graphId?: string; nodeVersions?: Record<string, string> }
+        } catch {
+          parsedDef = undefined
+        }
+        if (!isEmbodiedEnvironmentExecution(store, row.execution_id, parsedDef?.graphId, parsedDef?.nodeVersions)) {
+          continue
+        }
+        const entry: ExecutorOutcome = {
+          state: row.status,
+          atMs: row.updated_at,
+        }
+        storeExecIds.add(row.execution_id)
+        storeOutcomes.push(entry)
+        outcomes.push(entry)
+      }
+    } catch {
+      // Ignore schema/mock differences in minimal unit fixtures
+    }
+  }
+
+  for (const item of activity) {
+    if (item.capabilityId !== 'robot-autonomy-executor') continue
+    if (item.state !== 'completed' && item.state !== 'failed') continue
+    const atMs = extractActivityTimestampMs(item)
+    if (atMs === null || atMs > nowMs + 5_000) continue
+    const execIds = extractActivityExecutionIds(item)
+    if (execIds.some(id => storeExecIds.has(id))) continue
+    if (
+      execIds.length === 0
+      && storeOutcomes.some(s => s.state === item.state && Math.abs(s.atMs - atMs) <= 2_000)
+    ) {
+      continue
+    }
+    outcomes.push({
+      state: item.state,
+      atMs,
+    })
+  }
+
+  outcomes.sort((a, b) => b.atMs - a.atMs)
+
+  let consecutiveFailures = 0
+  let latestFailedAtMs: number | null = null
+  for (const outcome of outcomes) {
+    if (latestHumanMs !== null && outcome.atMs <= latestHumanMs) {
+      break
+    }
+    if (outcome.state === 'completed') {
+      break
+    }
+    consecutiveFailures += 1
+    if (latestFailedAtMs === null || outcome.atMs > latestFailedAtMs) {
+      latestFailedAtMs = outcome.atMs
+    }
+  }
+
+  return { consecutiveFailures, latestFailedAtMs }
+}
+
+export type GovernorSuppressionReason =
+  | 'in_flight'
+  | 'saturated_unchanged_evidence'
+  | 'embodied_lane_active'
+  | 'failure_backoff'
+
+export interface DesirePursuitBoundaryInput {
+  selectedOperationId: string | null
+  dominantDrive?: DriveChannelId | string | null
+  driveScores?: Partial<Record<DriveChannelId, number>> | null
+  reason?: string | null
+  cueRecalledDesires?: ReadonlyArray<Pick<CueRecalledDesire, 'desireId' | 'status'>>
+  activeDesires?: ReadonlyArray<{ id?: unknown; status?: unknown }>
+  targetDesireStatus?: string | null
+  hasResumedObjective?: boolean
+  bodyConnected?: boolean
+  sleepWindowActive?: boolean
+  candidateTaskIds: ReadonlyArray<string>
+  gatedOperations?: Record<string, GovernorSuppressionReason>
+}
+
+export function hasExecutableOrReviewableActiveDesire(
+  activeDesires?: ReadonlyArray<{ id?: unknown; status?: unknown }>,
+  cueRecalledDesires?: ReadonlyArray<Pick<CueRecalledDesire, 'desireId' | 'status'>>,
+): boolean {
+  const hasAuthoritativeActiveList = Array.isArray(activeDesires)
+  const activeStatusById = new Map<string, string>()
+  for (const item of activeDesires ?? []) {
+    if (!item || typeof item !== 'object') continue
+    const status = typeof item.status === 'string' ? item.status.trim() : ''
+    if (!status) continue
+    const id = typeof item.id === 'string' ? item.id.trim() : ''
+    if (id) activeStatusById.set(id, status)
+    if (status === 'approved' || status === 'awaiting_review') return true
+  }
+  for (const cue of cueRecalledDesires ?? []) {
+    if (!cue) continue
+    const id = typeof cue.desireId === 'string' ? cue.desireId.trim() : ''
+    const status = hasAuthoritativeActiveList
+      ? (id && activeStatusById.has(id) ? activeStatusById.get(id)! : '')
+      : (typeof cue.status === 'string' ? cue.status.trim() : '')
+    if (status === 'approved' || status === 'awaiting_review') return true
+  }
+  return false
+}
+
+export interface DesirePursuitBoundaryDecision {
+  isDesirePursuit: boolean
+  hasApprovedDesire: boolean
+  blockedEmbodiedDesirePursuit: boolean
+  rerouteOperationId: 'desire-agent' | null
+  hasEligibleUnapprovedLifecycleDesire: boolean
+}
+
+function resolveDominantDrive(params: {
+  dominantDrive?: DriveChannelId | string | null
+  driveScores?: Partial<Record<DriveChannelId, number>> | null
+  reason?: string | null
+}): string | null {
+  if (typeof params.dominantDrive === 'string' && params.dominantDrive.trim()) {
+    return params.dominantDrive.trim().toLowerCase()
+  }
+  if (params.driveScores && typeof params.driveScores === 'object') {
+    let bestKey: string | null = null
+    let bestVal = -Infinity
+    for (const [key, val] of Object.entries(params.driveScores)) {
+      if (typeof val === 'number' && Number.isFinite(val) && val > bestVal) {
+        bestVal = val
+        bestKey = key
+      }
+    }
+    if (bestKey !== null && bestVal > 0) {
+      return bestKey.toLowerCase()
+    }
+  }
+  if (typeof params.reason === 'string') {
+    const match = /\bdrive=([a-z0-9_]+)\b/i.exec(params.reason)
+    if (match?.[1]) return match[1].toLowerCase()
+  }
+  return null
+}
+
+export function isDesirePursuitDrive(params: {
+  dominantDrive?: DriveChannelId | string | null
+  driveScores?: Partial<Record<DriveChannelId, number>> | null
+  reason?: string | null
+}): boolean {
+  return resolveDominantDrive(params) === 'desire_pursuit'
+}
+
+/**
+ * Single authoritative Agency Approval & Horizon Boundary for embodied desire pursuit:
+ * unapproved desires (`nascent`, `pending`, `planning`, `reviewing`, `questioning`,
+ * `awaiting_approval`, etc.) are never executed as `robot-autonomy-executor` room-search
+ * loops; they are eligible only for `desire-agent` lifecycle progression when
+ * `recommendedOperationForStatus` returns a non-null operation and `desire-agent` is admissible.
+ */
+export function evaluateDesirePursuitApprovalBoundary(
+  params: DesirePursuitBoundaryInput,
+): DesirePursuitBoundaryDecision {
+  const resolvedDrive = resolveDominantDrive({
+    dominantDrive: params.dominantDrive,
+    driveScores: params.driveScores,
+    reason: params.reason,
+  })
+  const isDesirePursuit = resolvedDrive === 'desire_pursuit'
+  const hasAuthoritativeActiveList = Array.isArray(params.activeDesires)
+  const activeStatusById = new Map<string, string>()
+  const activeStatuses: string[] = []
+  for (const item of params.activeDesires ?? []) {
+    if (!item || typeof item !== 'object') continue
+    const status = typeof item.status === 'string' ? item.status.trim() : ''
+    if (!status) continue
+    activeStatuses.push(status)
+    const id = typeof item.id === 'string' ? item.id.trim() : ''
+    if (id) activeStatusById.set(id, status)
+  }
+
+  const resolvedCueStatuses: string[] = []
+  for (const cue of params.cueRecalledDesires ?? []) {
+    if (!cue) continue
+    const id = typeof cue.desireId === 'string' ? cue.desireId.trim() : ''
+    const status = hasAuthoritativeActiveList
+      ? (id && activeStatusById.has(id) ? activeStatusById.get(id)! : '')
+      : (typeof cue.status === 'string' ? cue.status.trim() : '')
+    if (status) resolvedCueStatuses.push(status)
+  }
+
+  const targetStatus = typeof params.targetDesireStatus === 'string' ? params.targetDesireStatus.trim() : ''
+  const hasApprovedCue = resolvedCueStatuses.some(s => s === 'approved')
+  const targetIsApproved = targetStatus === 'approved'
+  const hasApprovedActive = activeStatuses.some(s => s === 'approved')
+  const hasApprovedDesire = hasApprovedCue
+    || targetIsApproved
+    || (resolvedCueStatuses.length === 0 && hasApprovedActive)
+
+  const hasUnapprovedCueRecall = resolvedCueStatuses.length > 0 && !hasApprovedCue
+  const effectiveDesirePursuit = isDesirePursuit
+    || (
+      hasUnapprovedCueRecall
+      && !hasApprovedDesire
+      && resolvedDrive !== 'spatial_exploration'
+      && resolvedDrive !== 'social_engagement'
+    )
+
+  const candidateLifecycleStatuses = resolvedCueStatuses.length > 0
+    ? resolvedCueStatuses.filter(s => s !== 'approved')
+    : [
+        ...(targetStatus && targetStatus !== 'approved' ? [targetStatus] : []),
+        ...activeStatuses.filter(s => s !== 'approved'),
+      ]
+  const hasEligibleUnapprovedLifecycleDesire = candidateLifecycleStatuses.some(
+    status => isDesireStatus(status) && recommendedOperationForStatus(status) !== null,
+  )
+
+  const blockedEmbodiedDesirePursuit = Boolean(
+    params.selectedOperationId === 'robot-autonomy-executor'
+    && !params.hasResumedObjective
+    && effectiveDesirePursuit
+    && !hasApprovedDesire,
+  )
+
+  const desireAgentAdmissible = Boolean(
+    params.candidateTaskIds.includes('desire-agent')
+    && !(params.gatedOperations && 'desire-agent' in params.gatedOperations),
+  )
+
+  const downtimeDesireLifecycleAllowed = params.bodyConnected !== true || params.sleepWindowActive === true
+
+  const rerouteOperationId: 'desire-agent' | null = (
+    blockedEmbodiedDesirePursuit
+    && downtimeDesireLifecycleAllowed
+    && hasEligibleUnapprovedLifecycleDesire
+    && desireAgentAdmissible
+  )
+    ? 'desire-agent'
+    : null
+
+  return {
+    isDesirePursuit: effectiveDesirePursuit,
+    hasApprovedDesire,
+    blockedEmbodiedDesirePursuit,
+    rerouteOperationId,
+    hasEligibleUnapprovedLifecycleDesire,
+  }
+}
 
 export interface SalienceGovernorRecommendation {
   policyId: string
@@ -637,17 +1010,43 @@ export function evaluateAutonomyGovernorGate(params: {
     const gatedOperations: Record<string, GovernorSuppressionReason> = {}
     const saturatedOperationIds: string[] = []
 
-    const hasUnsteerableEmbodiedInFlight = (
+    const hasEmbodiedInFlight = (
       inFlightSet.has('robot-autonomy-executor') || inFlight.activeExecutionIds.length > 0
-    ) && inFlight.steerableExecutionIds.length === 0
+    )
+    const hasUnsteerableEmbodiedInFlight = hasEmbodiedInFlight && inFlight.steerableExecutionIds.length === 0
+
+    const latestHumanMs = measureLatestHumanInteractionMs(normalizedUser, nowMs)
+    const executorFailures = collectTrailingExecutorFailures(
+      normalizedUser,
+      store,
+      params.activity ?? [],
+      latestHumanMs,
+      nowMs,
+    )
+    const executorBackoffMs = computeExecutorFailureBackoffMs(executorFailures.consecutiveFailures)
+    const executorInFailureBackoff = Boolean(
+      executorFailures.consecutiveFailures >= 1
+      && executorFailures.latestFailedAtMs !== null
+      && nowMs - executorFailures.latestFailedAtMs < executorBackoffMs,
+    )
 
     for (const id of params.candidateTaskIds) {
-      if (id === 'robot-autonomy-executor' && hasUnsteerableEmbodiedInFlight) {
-        gatedOperations[id] = 'in_flight'
-        continue
+      if (id === 'robot-autonomy-executor') {
+        if (hasUnsteerableEmbodiedInFlight) {
+          gatedOperations[id] = 'in_flight'
+          continue
+        }
+        if (!hasEmbodiedInFlight && executorInFailureBackoff) {
+          gatedOperations[id] = 'failure_backoff'
+          continue
+        }
       }
       if (inFlightSet.has(id) && NON_STEERABLE_AUTONOMY_OPERATIONS.has(id)) {
         gatedOperations[id] = 'in_flight'
+        continue
+      }
+      if (hasEmbodiedInFlight && EMBODIED_LANE_BACKGROUND_OPERATIONS.has(id)) {
+        gatedOperations[id] = 'embodied_lane_active'
         continue
       }
       if (INNER_RUMINATION_OPERATIONS.has(id)) {
@@ -669,18 +1068,26 @@ export function evaluateAutonomyGovernorGate(params: {
 
     let admittedTaskIds = params.candidateTaskIds.filter(id => !(id in gatedOperations))
 
-    // Never leave the controller with zero tasks when at least one candidate was configured:
-    // if every configured task was gated (e.g. an inner-only test fixture), release the
-    // oldest saturated task first (or first candidate if all are in-flight).
-    if (admittedTaskIds.length === 0 && params.candidateTaskIds.length > 0) {
-      const saturatedFallback = params.candidateTaskIds
-        .filter(id => gatedOperations[id] === 'saturated_unchanged_evidence')
-        .sort((a, b) => (innerRuns.get(a)?.latestAtMs ?? 0) - (innerRuns.get(b)?.latestAtMs ?? 0))[0]
-      const fallbackId = saturatedFallback ?? params.candidateTaskIds[0]
-      delete gatedOperations[fallbackId]
-      const satIdx = saturatedOperationIds.indexOf(fallbackId)
-      if (satIdx >= 0) saturatedOperationIds.splice(satIdx, 1)
-      admittedTaskIds = [fallbackId]
+    // If every configured candidate was gated solely due to unchanged-evidence saturation
+    // (e.g. an inner-only fixture), release the oldest saturated task; never un-gate
+    // `in_flight`, `embodied_lane_active`, or `failure_backoff` operations.
+    if (
+      admittedTaskIds.length === 0
+      && params.candidateTaskIds.length > 0
+      && params.candidateTaskIds.every(id => gatedOperations[id] === 'saturated_unchanged_evidence')
+    ) {
+      const saturatedFallback = [...params.candidateTaskIds]
+        .sort((a, b) => {
+          const aAt = a === 'desire-agent' ? (latestDesireRunAtMs ?? 0) : (innerRuns.get(a)?.latestAtMs ?? 0)
+          const bAt = b === 'desire-agent' ? (latestDesireRunAtMs ?? 0) : (innerRuns.get(b)?.latestAtMs ?? 0)
+          return aAt - bAt
+        })[0]
+      if (saturatedFallback) {
+        delete gatedOperations[saturatedFallback]
+        const satIdx = saturatedOperationIds.indexOf(saturatedFallback)
+        if (satIdx >= 0) saturatedOperationIds.splice(satIdx, 1)
+        admittedTaskIds = [saturatedFallback]
+      }
     }
 
     return {

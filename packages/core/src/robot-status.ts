@@ -216,18 +216,241 @@ function normalizeBody(value: unknown): RobotStatusBody | null {
   }
 }
 
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isTimestampAfter(a: string, b: string): boolean {
+  if (!a) return false
+  if (!b) return true
+  const aMs = Date.parse(a)
+  const bMs = Date.parse(b)
+  if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+    return aMs > bMs
+  }
+  return a > b
+}
+
+function extractBodyRobotId(body: Pick<RobotStatusBody, 'state'> | null | undefined): string {
+  const stateBody = isRecord(body?.state?.body) ? body.state.body : null
+  return cleanText(stateBody?.robotId, 160)
+}
+
+function extractTelemetryRobotId(body: Pick<RobotStatusBody, 'telemetry'> | null | undefined): string {
+  if (!isRecord(body?.telemetry)) return ''
+  return cleanText(body.telemetry.robot_id ?? body.telemetry.robotId, 160)
+}
+
+function extractGatewayRobot(
+  body: Pick<RobotStatusBody, 'state'> | null | undefined,
+  robotId: string,
+): Record<string, unknown> | null {
+  if (!robotId || FORBIDDEN_RECORD_KEYS.has(robotId)) return null
+  const gateway = isRecord(body?.state?.gateway) ? body.state.gateway : null
+  const robots = isRecord(gateway?.robots) ? gateway.robots : null
+  if (!robots || !Object.hasOwn(robots, robotId)) return null
+  return isRecord(robots[robotId]) ? robots[robotId] : null
+}
+
+function extractLiveBodyTelemetry(body: RobotStatusBody): {
+  telemetryAt: string
+  telemetry: Record<string, unknown>
+  battery: RobotStatusBattery
+  activity: string
+  hasStatus: boolean
+  batteryUnmeasured: boolean
+} | null {
+  const robotId = extractBodyRobotId(body)
+  const robot = extractGatewayRobot(body, robotId)
+  const status = isRecord(robot?.status) ? robot.status : null
+  const statePower = isRecord(body.state?.power) ? body.state.power : null
+  const virtual = robot?.virtual === true || body.state?.virtual === true
+  const rawPowerReady = typeof status?.power_monitor_ready === 'boolean'
+    ? status.power_monitor_ready
+    : typeof statePower?.monitorReady === 'boolean'
+      ? statePower.monitorReady
+      : typeof statePower?.power_monitor_ready === 'boolean'
+        ? statePower.power_monitor_ready
+        : typeof body.state?.powerMonitorReady === 'boolean'
+          ? body.state.powerMonitorReady
+          : null
+  const rawVbat = typeof status?.vbat === 'number' && Number.isFinite(status.vbat)
+    ? status.vbat
+    : typeof statePower?.voltage === 'number' && Number.isFinite(statePower.voltage)
+      ? statePower.voltage
+      : null
+  const batteryUnmeasured = virtual || rawPowerReady === false || (rawVbat !== null && rawVbat <= 0)
+
+  if (!status && !batteryUnmeasured && rawVbat === null) {
+    return null
+  }
+
+  const telemetryAt = status
+    ? cleanText(status.status_received_at ?? status.timestamp ?? body.observationAt, 80)
+    : ''
+  const measuredVoltage = !batteryUnmeasured && rawVbat !== null && rawVbat > 0
+    ? rawVbat
+    : null
+  const batteryObservedAt = measuredVoltage !== null
+    ? (telemetryAt || cleanText(statePower?.observedAt ?? body.observationAt, 80))
+    : ''
+  const activity = status ? cleanText(status.state ?? status.mode, 80) : ''
+  const telemetry = status
+    ? {
+        ...status,
+        ...(robotId && !status.robot_id ? { robot_id: robotId } : {}),
+      }
+    : {}
+
+  return {
+    telemetryAt,
+    telemetry,
+    battery: {
+      voltage: measuredVoltage,
+      observedAt: batteryObservedAt,
+    },
+    activity,
+    hasStatus: Boolean(status),
+    batteryUnmeasured,
+  }
+}
+
+function clearBodyTelemetry(body: RobotStatusBody): RobotStatusBody {
+  return {
+    ...body,
+    telemetryAt: '',
+    telemetry: {},
+    battery: { voltage: null, observedAt: '' },
+    motion: {
+      available: body.motion.available,
+      activity: '',
+      observedAt: '',
+    },
+  }
+}
+
+function reconcileBodyTelemetry(body: RobotStatusBody): RobotStatusBody {
+  const robotId = extractBodyRobotId(body)
+  const telemetryRobotId = extractTelemetryRobotId(body)
+  let next: RobotStatusBody = body
+
+  // Telemetry tagged for a different robotId never belongs to this body.
+  if (robotId && telemetryRobotId && telemetryRobotId !== robotId) {
+    next = clearBodyTelemetry(next)
+  }
+
+  const live = extractLiveBodyTelemetry(next)
+  if (!live) {
+    return {
+      ...next,
+      motion: {
+        available: next.motion.available,
+        activity: next.motion.activity,
+        observedAt: next.telemetryAt,
+      },
+    }
+  }
+
+  if (live.hasStatus && (!next.telemetryAt || !isTimestampAfter(next.telemetryAt, live.telemetryAt))) {
+    next = {
+      ...next,
+      telemetryAt: live.telemetryAt,
+      telemetry: live.telemetry,
+      battery: live.batteryUnmeasured
+        ? { voltage: null, observedAt: '' }
+        : (live.battery.voltage !== null && !isTimestampAfter(next.battery.observedAt, live.battery.observedAt))
+          ? live.battery
+          : next.battery,
+      motion: {
+        available: next.motion.available,
+        activity: live.activity,
+        observedAt: live.telemetryAt,
+      },
+    }
+  } else if (live.batteryUnmeasured) {
+    next = {
+      ...next,
+      battery: { voltage: null, observedAt: '' },
+      motion: {
+        available: next.motion.available,
+        activity: next.motion.activity,
+        observedAt: next.telemetryAt,
+      },
+    }
+  } else if (live.battery.voltage !== null && !isTimestampAfter(next.battery.observedAt, live.battery.observedAt)) {
+    next = {
+      ...next,
+      battery: live.battery,
+      motion: {
+        available: next.motion.available,
+        activity: next.motion.activity,
+        observedAt: next.telemetryAt,
+      },
+    }
+  }
+
+  return next
+}
+
 function mergeBody(previous: RobotStatusBody | null, value: unknown): RobotStatusBody | null {
   const current = normalizeBody(value)
-  if (!previous) return current
-  if (!current) return previous
-  const observation = previous.observationAt > current.observationAt ? previous : current
-  if (previous.sessionId !== current.sessionId || previous.environmentId !== current.environmentId) return observation
-  const telemetry = previous.telemetryAt > current.telemetryAt ? previous : current
+  if (!previous) return current ? reconcileBodyTelemetry(current) : null
+  if (!current) return reconcileBodyTelemetry(previous)
+
+  const previousIsNewer = isTimestampAfter(previous.observationAt, current.observationAt)
+  const observation = previousIsNewer ? previous : current
+  const sessionChanged = previous.sessionId !== current.sessionId || previous.environmentId !== current.environmentId
+
+  const prevRobotId = extractBodyRobotId(previous) || extractTelemetryRobotId(previous)
+  const currRobotId = extractBodyRobotId(current)
+  const robotChanged = Boolean(
+    (prevRobotId && currRobotId && prevRobotId !== currRobotId)
+    || (!prevRobotId && currRobotId && Boolean(previous.telemetryAt || previous.battery.observedAt)),
+  )
+
+  if (sessionChanged || robotChanged) {
+    if (!previousIsNewer && robotChanged) {
+      const currTelemetryRobotId = extractTelemetryRobotId(current)
+      const carriedTelemetry = Boolean(
+        current.telemetryAt
+        && current.telemetryAt === previous.telemetryAt
+        && (!currTelemetryRobotId || currTelemetryRobotId !== currRobotId),
+      )
+      const carriedBattery = Boolean(
+        current.battery.observedAt
+        && current.battery.observedAt === previous.battery.observedAt
+        && (carriedTelemetry || !currTelemetryRobotId || currTelemetryRobotId !== currRobotId),
+      )
+      const stripped: RobotStatusBody = {
+        ...current,
+        ...(carriedTelemetry ? {
+          telemetryAt: '',
+          telemetry: {},
+          motion: { available: current.motion.available, activity: '', observedAt: '' },
+        } : {}),
+        ...(carriedBattery || carriedTelemetry ? {
+          battery: { voltage: null, observedAt: '' },
+        } : {}),
+      }
+      return reconcileBodyTelemetry(stripped)
+    }
+    return reconcileBodyTelemetry(observation)
+  }
+
+  const reconciledCurrent = reconcileBodyTelemetry(current)
+  const reconciledPrevious = reconcileBodyTelemetry(previous)
+  const telemetry = isTimestampAfter(reconciledPrevious.telemetryAt, reconciledCurrent.telemetryAt)
+    ? reconciledPrevious
+    : reconciledCurrent
+  const currentLive = extractLiveBodyTelemetry(observation)
+  const battery = currentLive?.batteryUnmeasured
+    ? { voltage: null, observedAt: '' }
+    : isTimestampAfter(reconciledPrevious.battery.observedAt, reconciledCurrent.battery.observedAt)
+      ? reconciledPrevious.battery
+      : reconciledCurrent.battery
   return {
     ...observation,
     telemetryAt: telemetry.telemetryAt,
     telemetry: telemetry.telemetry,
-    battery: previous.battery.observedAt > current.battery.observedAt ? previous.battery : current.battery,
+    battery,
     // Availability comes from the observation; activity comes from telemetry.
     // Carried activity must not inherit a newer observation's timestamp.
     motion: {
@@ -524,10 +747,16 @@ function readRobotStatusSnapshot(username: string): RobotStatusSnapshot | null {
   if (parsed.version !== 1 || !parsed.updatedAt || !parsed.situation) {
     throw new Error(`Invalid Robot Status snapshot for ${username}`)
   }
-  // Older snapshots could date retained telemetry activity from an observation.
-  return { ...parsed, body: parsed.body ? { ...parsed.body,
-    motion: { ...parsed.body.motion, observedAt: cleanText(parsed.body.telemetryAt, 80) },
-  } : parsed.body }
+  // Older snapshots could date retained telemetry activity from an observation
+  // or retain stale cross-body / virtual-body telemetry.
+  const normalizedBody = parsed.body ? reconcileBodyTelemetry(normalizeBody(parsed.body) ?? parsed.body) : parsed.body
+  return {
+    ...parsed,
+    sourceUpdatedAt: normalizedBody
+      ? { ...parsed.sourceUpdatedAt, telemetry: normalizedBody.telemetryAt }
+      : parsed.sourceUpdatedAt,
+    body: normalizedBody,
+  }
 }
 
 export function loadRobotStatus(username: string): RobotStatusSnapshot | null {

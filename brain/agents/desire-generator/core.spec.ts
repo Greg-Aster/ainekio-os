@@ -412,3 +412,50 @@ test('Desire Generator excludes self-generated autonomous assistant utterances a
     ['exec-user-1'],
   )
 })
+
+test('gatherInputs retains all linked memory executionIds without numeric slice caps', async t => {
+  const source = fs.readFileSync(path.join(ROOT, 'brain/agents/desire-generator/core.ts'), 'utf8')
+  assert.doesNotMatch(source, /MAX_HISTORICAL_EXECUTION_IDS/)
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-desire-gen-execs-'))
+  const username = `desire_gen_execs_${process.pid}_${Date.now()}`
+  const episodicDir = path.join(root, 'memory', 'episodic', '2026')
+  fs.mkdirSync(episodicDir, { recursive: true })
+  registerProfileStorageConfigGetter(candidate => candidate === username
+    ? { path: root, type: 'internal' }
+    : getProfileStorageConfig(candidate))
+  t.after(() => {
+    registerProfileStorageConfigGetter(getProfileStorageConfig)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const expectedExecutionIds: string[] = []
+  for (let idx = 0; idx < 12; idx += 1) {
+    const executionId = `exec-linked-${idx}`
+    expectedExecutionIds.push(executionId)
+    const ts = new Date(Date.now() - idx * 60_000).toISOString()
+    fs.writeFileSync(path.join(episodicDir, `evt-${idx}.json`), JSON.stringify({
+      id: `evt-linked-${idx}`,
+      type: 'conversation',
+      content: `User request ${idx} linked to durable execution`,
+      timestamp: ts,
+      tags: ['linked'],
+      metadata: {
+        role: 'user',
+        origin: 'human',
+        source: 'conversation',
+        executionId,
+      },
+    }))
+  }
+
+  const gathered = await gatherInputs(username, ['memory_pattern'])
+  const requestedIds = new Set([
+    ...(gathered.operationalContext?.executions.map(e => e.executionId) ?? []),
+    ...(gathered.operationalContext?.unavailableExecutionIds ?? []),
+  ])
+  assert.equal(requestedIds.size, 12, 'all 12 linked historical executions must be requested without truncation')
+  for (const id of expectedExecutionIds) {
+    assert.ok(requestedIds.has(id), `expected linked execution ${id} to be preserved`)
+  }
+})

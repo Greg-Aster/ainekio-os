@@ -13,6 +13,7 @@ import { startAssignedModelServices } from '../../llm-backend.js';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 import { assertTrainingModelApproved } from '../../adapters.js';
+import { syncPersonaPromptInjectionOnRoleChange } from '../../persona-lora-lifecycle.js';
 import { resolveCredentials } from '../../llm-config.js';
 import {
   systemPaths,
@@ -944,6 +945,10 @@ export async function handleAssignModelRole(req: UnifiedRequest): Promise<Unifie
     } else if (isModelRole(role)) {
       registry.defaults = registry.defaults || {};
       registry.defaults[role] = modelId;
+    }
+
+    if (role === 'persona') {
+      syncPersonaPromptInjectionOnRoleChange(registry);
     }
 
     writeModelRegistry(user.username, registry);

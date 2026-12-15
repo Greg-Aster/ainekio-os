@@ -338,10 +338,12 @@ interface TriageContrastCase {
 }
 
 /**
- * Minimal-pair contrastive triage examples covering two-sentence simultaneous
- * motion+speech vs two-sentence pure motion and idiomatic social-gesture
- * phrases ("wave goodbye", "wave hi") vs explicit speech+gesture. Kept strictly
- * disjoint from all canary, evaluation, and regression wording.
+ * Minimal-pair contrastive triage examples covering:
+ * - two-sentence simultaneous motion+speech vs two-sentence pure motion
+ * - idiomatic social-gesture phrases ("wave goodbye", "wave hi") vs explicit speech+gesture
+ * - social companionship / come-to-me requests (`multi_step_loop`) vs pure emotional chat (`simple_chat`)
+ * - clipped-ASR directional turns (`one_shot_action` vs `embodied_reply` vs `multi_step_loop`)
+ * Kept strictly disjoint from all canary, evaluation, and regression wording.
  */
 const TRIAGE_CONTRAST_CASES: readonly TriageContrastCase[] = [
   {
@@ -460,6 +462,146 @@ const TRIAGE_CONTRAST_CASES: readonly TriageContrastCase[] = [
     entries: [
       { instruction: 'wave farewell', route: 'one_shot_action' },
       { instruction: 'wave hi and tell me how your afternoon is going', route: 'embodied_reply' },
+    ],
+  },
+  {
+    id: 'triage-contrast-dev-social-companionship-f0',
+    suite: 'triage-social-companionship-approach',
+    split: 'development',
+    fold: 0,
+    entries: [
+      { instruction: "I'm feeling lonely, could you come over and keep me company?", route: 'multi_step_loop' },
+      { instruction: 'Come find me and hang out for a bit.', route: 'multi_step_loop' },
+      { instruction: 'Can you come keep me company over here?', route: 'multi_step_loop' },
+      { instruction: 'Do you ever feel lonely?', route: 'simple_chat' },
+      { instruction: 'What makes a good companion?', route: 'simple_chat' },
+      { instruction: 'Thanks for chatting with me earlier.', route: 'simple_chat' },
+    ],
+  },
+  {
+    id: 'triage-contrast-dev-social-companionship-f1',
+    suite: 'triage-social-companionship-approach',
+    split: 'development',
+    fold: 1,
+    entries: [
+      { instruction: "I'm lonely. Can you come keep me company?", route: 'multi_step_loop' },
+      { instruction: "I'm over on the couch, come sit near me.", route: 'multi_step_loop' },
+      { instruction: 'Can you come over here and keep me coming?', route: 'multi_step_loop' },
+      { instruction: "It's nice just talking with you when the house is quiet.", route: 'simple_chat' },
+      { instruction: 'How do you cheer yourself up on a quiet afternoon?', route: 'simple_chat' },
+      { instruction: 'I appreciate having a friendly voice around.', route: 'simple_chat' },
+    ],
+  },
+  {
+    id: 'triage-contrast-dev-social-companionship-f2',
+    suite: 'triage-social-companionship-approach',
+    split: 'development',
+    fold: 2,
+    entries: [
+      { instruction: "I'm lonely, come hang out with me.", route: 'multi_step_loop' },
+      { instruction: "Come over to where I'm sitting and keep me company.", route: 'multi_step_loop' },
+      { instruction: 'Could you walk over here and hang out beside me?', route: 'multi_step_loop' },
+      { instruction: 'Tell me what you enjoy most about hanging out together.', route: 'simple_chat' },
+      { instruction: 'Are you feeling lonely today or doing okay?', route: 'simple_chat' },
+      { instruction: "I'm glad we can just chat for a few minutes.", route: 'simple_chat' },
+    ],
+  },
+  {
+    id: 'triage-contrast-dev-social-companionship-f3',
+    suite: 'triage-social-companionship-approach',
+    split: 'development',
+    fold: 3,
+    entries: [
+      { instruction: 'Hey buddy, I could use some company—come find me!', route: 'multi_step_loop' },
+      { instruction: 'Can you come keep me coming?', route: 'multi_step_loop' },
+      { instruction: "I'm across the room by the desk, come join me for a bit.", route: 'multi_step_loop' },
+      { instruction: 'What do you like to talk about when keeping someone company?', route: 'simple_chat' },
+      { instruction: "I've been feeling a bit bored today—got any fun stories?", route: 'simple_chat' },
+      { instruction: "You're a really thoughtful companion.", route: 'simple_chat' },
+    ],
+  },
+  {
+    id: 'triage-contrast-eval-social-companionship',
+    suite: 'triage-social-companionship-approach',
+    split: 'evaluation',
+    fold: 2,
+    entries: [
+      { instruction: "I'm feeling kind of lonely—would you come over and sit with me?", route: 'multi_step_loop' },
+      { instruction: 'Come find where I am in the room and hang out with me.', route: 'multi_step_loop' },
+      { instruction: 'Could you head over here and keep me company for a while?', route: 'multi_step_loop' },
+      { instruction: 'Do robots ever get lonely when the room is empty?', route: 'simple_chat' },
+      { instruction: "What's your favorite way to pass a quiet evening?", route: 'simple_chat' },
+      { instruction: 'It feels good just chatting with you from over here.', route: 'simple_chat' },
+    ],
+  },
+  {
+    id: 'triage-contrast-dev-clipped-asr-turn-f0',
+    suite: 'triage-clipped-asr-turn-and-motion',
+    split: 'development',
+    fold: 0,
+    entries: [
+      { instruction: 'ninety degrees right', route: 'one_shot_action' },
+      { instruction: 'left 45 degrees please', route: 'one_shot_action' },
+      { instruction: '90 degrees so I can see your face', route: 'embodied_reply' },
+      { instruction: 'ninety degrees right and say cheese', route: 'embodied_reply' },
+      { instruction: '90 degrees so you can see my face', route: 'multi_step_loop' },
+      { instruction: 'right 90 degrees and check if you see me', route: 'multi_step_loop' },
+    ],
+  },
+  {
+    id: 'triage-contrast-dev-clipped-asr-turn-f1',
+    suite: 'triage-clipped-asr-turn-and-motion',
+    split: 'development',
+    fold: 1,
+    entries: [
+      { instruction: 'right 90 degrees', route: 'one_shot_action' },
+      { instruction: '180 degrees around please', route: 'one_shot_action' },
+      { instruction: 'ninety degrees right so I can see your face', route: 'embodied_reply' },
+      { instruction: '45 degrees left and greet me', route: 'embodied_reply' },
+      { instruction: '45 degrees left and tell me if you see me', route: 'multi_step_loop' },
+      { instruction: "right ninety degrees so you can see where I'm sitting", route: 'multi_step_loop' },
+    ],
+  },
+  {
+    id: 'triage-contrast-dev-clipped-asr-turn-f2',
+    suite: 'triage-clipped-asr-turn-and-motion',
+    split: 'development',
+    fold: 2,
+    entries: [
+      { instruction: '45 degrees left', route: 'one_shot_action' },
+      { instruction: 'ninety degrees left please', route: 'one_shot_action' },
+      { instruction: "180 degrees around so we're facing each other and say hi", route: 'embodied_reply' },
+      { instruction: '45 degrees right so I can see your smile', route: 'embodied_reply' },
+      { instruction: "180 degrees around and check whether I'm behind you", route: 'multi_step_loop' },
+      { instruction: 'left ninety degrees so you can spot me on the sofa', route: 'multi_step_loop' },
+    ],
+  },
+  {
+    id: 'triage-contrast-dev-clipped-asr-turn-f3',
+    suite: 'triage-clipped-asr-turn-and-motion',
+    split: 'development',
+    fold: 3,
+    entries: [
+      { instruction: '45 degrees right please', route: 'one_shot_action' },
+      { instruction: '180 degrees around', route: 'one_shot_action' },
+      { instruction: 'left 90 degrees so I can see your expression', route: 'embodied_reply' },
+      { instruction: 'right 45 degrees and tell me a quick hello', route: 'embodied_reply' },
+      { instruction: 'left 45 degrees and look to see if you recognize me', route: 'multi_step_loop' },
+      { instruction: 'ninety degrees around so you can see my face clearly', route: 'multi_step_loop' },
+    ],
+  },
+  {
+    id: 'triage-contrast-eval-clipped-asr-turn',
+    suite: 'triage-clipped-asr-turn-and-motion',
+    split: 'evaluation',
+    fold: 3,
+    entries: [
+      { instruction: 'ninety degrees left', route: 'one_shot_action' },
+      { instruction: 'right 45 degrees', route: 'one_shot_action' },
+      { instruction: 'ninety degrees left so I can see your face', route: 'embodied_reply' },
+      { instruction: '45 degrees right and say hello to me', route: 'embodied_reply' },
+      { instruction: 'ninety degrees left so you can see my face', route: 'multi_step_loop' },
+      { instruction: '45 degrees right and tell me if you can see me', route: 'multi_step_loop' },
     ],
   },
 ]

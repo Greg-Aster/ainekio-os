@@ -520,6 +520,145 @@ test('ServerStatus Local preset routes embedder locally, stops Big Brother uncon
     assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'embedder' && r.body?.modelId === cpuEmbedder.id && r.body?.cognitiveMode === mode));
   }
 
+  // Local 35B preset routes all non-embedder roles to llama-cpp.qwen4-35b-a3b across all cognitive modes and defaults without ever assigning 0.8B
+  const local35b = { id: 'llama-cpp.qwen4-35b-a3b', provider: 'llama-cpp', model: 'qwen4-35b-a3b', adapters: [], options: { lora: [] } };
+  const triage08bLora = {
+    id: 'llama-cpp-lora.triage-08b-fixture',
+    provider: 'llama-cpp',
+    model: 'environment-0.8b-base',
+    roles: ['orchestrator'],
+    adapters: ['triage.gguf'],
+    options: { promptDistilled: true, lora: [{ path: 'triage.gguf', scale: 1 }] },
+    metadata: { specialist: 'triage', promptDistilled: true },
+  };
+  const task08bLora = {
+    id: 'llama-cpp-lora.task-08b-fixture',
+    provider: 'llama-cpp',
+    model: 'environment-0.8b-base',
+    roles: ['environmentActionSelector'],
+    adapters: ['task.gguf'],
+    options: { promptDistilled: true, lora: [{ path: 'task.gguf', scale: 1 }] },
+    metadata: { specialist: 'task', promptDistilled: true },
+  };
+  requests.length = 0;
+  ui.field(`llmBackend = { activeBackend: 'llama-cpp', llamaCpp: { configured: true, running: true, model: 'qwen3.5:9b', endpoint: 'http://127.0.0.1:8080' }, ollama: { installed: false, running: false, endpoint: '' } };`);
+  ui.field(`availableModels = ${JSON.stringify([local9b, local35b, local08b, triage08bLora, task08bLora, cpuEmbedder])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
+  await ui.context.applyModelPreset('local-35b');
+  assert.equal(ui.field('modelConfigurationError'), '');
+  assert.match(ui.field('modelConfigurationNotice'), /Local 35B/);
+  assert.ok(requests.some(r => r.url === '/api/llm-backend/config' && r.method === 'PUT' && r.body?.llamaCpp?.model === 'qwen4-35b-a3b' && r.body?.llamaCpp?.contextWindow === 32768));
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'persona' && r.body?.modelId === local35b.id && !r.body?.cognitiveMode));
+  for (const mode of ['dual', 'agent', 'emulation', 'environment']) {
+    assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'persona' && r.body?.modelId === local35b.id && r.body?.cognitiveMode === mode));
+    assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'orchestrator' && r.body?.modelId === local35b.id && r.body?.cognitiveMode === mode));
+    assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'environmentActionSelector' && r.body?.modelId === local35b.id && r.body?.cognitiveMode === mode));
+  }
+  const retired08bIds = new Set([local08b.id, triage08bLora.id, task08bLora.id]);
+  assert.equal(
+    requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && retired08bIds.has(r.body?.modelId)),
+    false,
+    'Local 35B preset must never assign any environment-0.8b-base model or LoRA',
+  );
+
+  // When a graduated 35B Persona LoRA is registered, Local 35B activates it on persona across defaults + all 4 modes (including environment.persona & environment.autonomy)
+  const persona35bLora = {
+    id: 'llama-cpp-lora.35b-persona-fixture',
+    provider: 'llama-cpp',
+    model: 'qwen4-35b-a3b',
+    roles: ['persona', 'autonomy'],
+    adapters: ['adapter.gguf'],
+    options: { lora: [{ path: 'adapter.gguf', scale: 1 }] },
+    metadata: { trainingRunLabel: '2026-12-10T23-19-55-328Z', source: 'personalization-training' },
+  };
+  requests.length = 0;
+  ui.field(`availableModels = ${JSON.stringify([local9b, local35b, persona35bLora, local08b, triage08bLora, task08bLora, cpuEmbedder])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
+  await ui.context.applyModelPreset('local-35b');
+  assert.equal(ui.field('modelConfigurationError'), '');
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'persona' && r.body?.modelId === persona35bLora.id && !r.body?.cognitiveMode));
+  for (const mode of ['dual', 'agent', 'emulation', 'environment']) {
+    assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'persona' && r.body?.modelId === persona35bLora.id && r.body?.cognitiveMode === mode));
+  }
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'autonomy' && r.body?.modelId === persona35bLora.id && r.body?.cognitiveMode === 'environment'));
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'psychotherapist' && r.body?.modelId === local35b.id && r.body?.cognitiveMode === 'environment'));
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'curator' && r.body?.modelId === local35b.id && r.body?.cognitiveMode === 'environment'));
+
+  // Primary Local preset unifies onto Qwen4-35B-A3B when registered: co-loaded tool-loop on embodied environment roles, standalone Persona LoRA on dual/emulation/agent/defaults, coder LoRA when present, base 35B everywhere else, and zero 0.8B/9B assignments
+  const toolLoop35bLora = {
+    id: 'llama-cpp-lora.35b-tool-loop-fixture',
+    provider: 'llama-cpp',
+    model: 'qwen4-35b-a3b',
+    roles: ['persona', 'planner', 'autonomy', 'environmentVision', 'environmentActionSelector'],
+    adapters: ['adapter.gguf', 'tool-loop.gguf'],
+    options: { promptDistilled: true, lora: [{ path: 'adapter.gguf', scale: 1 }, { path: 'tool-loop.gguf', scale: 1 }] },
+    metadata: { specialist: 'tool-loop', promptDistilled: true, trainingRunLabel: '2026-12-10T23-19-55-328Z' },
+  };
+  const coder35bLora = {
+    id: 'llama-cpp-lora.35b-coder-fixture',
+    provider: 'llama-cpp',
+    model: 'qwen4-35b-a3b',
+    roles: ['coder'],
+    adapters: ['coding-agent-35b.gguf'],
+    options: { lora: [{ path: 'coding-agent-35b.gguf', scale: 1 }] },
+    metadata: { specialist: 'coding-agent' },
+  };
+  requests.length = 0;
+  ui.field(`llmBackend = { activeBackend: 'llama-cpp', llamaCpp: { configured: true, running: true, model: 'qwen3.5:9b', endpoint: 'http://127.0.0.1:8080' }, ollama: { installed: false, running: false, endpoint: '' } };`);
+  ui.field(`availableModels = ${JSON.stringify([local9b, local35b, persona35bLora, toolLoop35bLora, coder35bLora, local08b, triage08bLora, task08bLora, cpuEmbedder])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
+  await ui.context.applyModelPreset('local');
+  assert.equal(ui.field('modelConfigurationError'), '');
+  assert.match(ui.field('modelConfigurationNotice'), /Local preset applied/);
+  assert.ok(requests.some(r => r.url === '/api/llm-backend/config' && r.method === 'PUT' && r.body?.llamaCpp?.model === 'qwen4-35b-a3b' && r.body?.llamaCpp?.contextWindow === 32768));
+  for (const envLoopRole of ['persona', 'planner', 'autonomy', 'environmentVision', 'environmentActionSelector']) {
+    assert.ok(
+      requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === envLoopRole && r.body?.modelId === toolLoop35bLora.id && r.body?.cognitiveMode === 'environment'),
+      `expected environment.${envLoopRole} to use 35B tool-loop LoRA`,
+    );
+  }
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'persona' && r.body?.modelId === persona35bLora.id && !r.body?.cognitiveMode));
+  for (const mode of ['dual', 'emulation', 'agent']) {
+    assert.ok(
+      requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'persona' && r.body?.modelId === persona35bLora.id && r.body?.cognitiveMode === mode),
+      `expected ${mode}.persona to use standalone 35B Persona LoRA`,
+    );
+  }
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'coder' && r.body?.modelId === coder35bLora.id && !r.body?.cognitiveMode));
+  for (const baseRole of ['orchestrator', 'summarizer', 'curator', 'psychotherapist', 'fallback', 'lightweight']) {
+    assert.ok(
+      requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === baseRole && r.body?.modelId === local35b.id && r.body?.cognitiveMode === 'environment'),
+      `expected environment.${baseRole} to use base Qwen4-35B-A3B`,
+    );
+  }
+  assert.equal(
+    requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && (retired08bIds.has(r.body?.modelId) || r.body?.modelId === local9b.id)),
+    false,
+    'Unified Local preset must assign zero 0.8B or 9B roles when Qwen4-35B-A3B is registered',
+  );
+
+  // Explicit Local 9B fallback preset works cleanly without ever assigning environment-0.8b-base
+  requests.length = 0;
+  await ui.context.applyModelPreset('local-9b');
+  assert.equal(ui.field('modelConfigurationError'), '');
+  assert.match(ui.field('modelConfigurationNotice'), /Local 9B/);
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'orchestrator' && r.body?.modelId === local9b.id && r.body?.cognitiveMode === 'environment'));
+  assert.equal(
+    requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && retired08bIds.has(r.body?.modelId)),
+    false,
+    'Local 9B preset must never assign environment-0.8b-base',
+  );
+
+  // Hybrid preset routes non-embedder roles to hybridRemoteTarget (never forcing 0.8B on orchestrator/environmentActionSelector)
+  requests.length = 0;
+  ui.field(`modelConfigurationMode = 'environment'; roleAssignments = { orchestrator: '${local35b.id}', environmentActionSelector: '${local35b.id}', persona: '${local35b.id}' };`);
+  await ui.context.applyModelPreset('hybrid');
+  assert.equal(ui.field('modelConfigurationError'), '');
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'orchestrator' && r.body?.modelId === 'big-brother.gemini' && r.body?.cognitiveMode === 'environment'));
+  assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'environmentActionSelector' && r.body?.modelId === 'big-brother.gemini' && r.body?.cognitiveMode === 'environment'));
+  assert.equal(
+    requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && retired08bIds.has(r.body?.modelId)),
+    false,
+    'Hybrid preset must never assign environment-0.8b-base',
+  );
+
   // HTTP failure on /api/big-brother-status must NOT be swallowed and must refresh registry while retaining error
   let registryReloaded = 0;
   const failing = serverStatusScript(async (url, init) => {
@@ -594,6 +733,27 @@ test('ServerStatus activePreset checks all cognitive modes + defaults + embedder
     defaultRoleAssignments: { persona: local9b.id, embedder: cloudEmbedder.id },
   }, serverDeps(true));
   assert.doesNotMatch(cloudEmbedderHtml, /bg-violet-600[^>]*>\s*Local\s*<\/button>/);
+
+  // Unified local Qwen4-35B-A3B + default.embedder with Big Brother disabled highlights the primary Local badge
+  const local35b = { id: 'llama-cpp.qwen4-35b-a3b', provider: 'llama-cpp', model: 'qwen4-35b-a3b', adapters: [], options: { lora: [] } };
+  const local35bHtml = renderSvelte('./ServerStatus.svelte', {
+    ...baseState,
+    llmBackend: {
+      activeBackend: 'llama-cpp',
+      llamaCpp: { configured: true, running: true, model: 'qwen4-35b-a3b', endpoint: 'http://127.0.0.1:8080' },
+      ollama: { installed: false, running: false, endpoint: 'http://127.0.0.1:11434' },
+    },
+    modelRoles: { persona: { modelId: local35b.id } },
+    roleAssignments: { persona: local35b.id, orchestrator: local35b.id, embedder: cpuEmbedder.id },
+    defaultRoleAssignments: { persona: local35b.id, orchestrator: local35b.id, embedder: cpuEmbedder.id },
+    cognitiveModeMappings: {
+      dual: { persona: local35b.id, embedder: cpuEmbedder.id },
+      environment: { persona: local35b.id, orchestrator: local35b.id, embedder: cpuEmbedder.id },
+    },
+    availableModels: [local9b, local35b, cpuEmbedder, cloudEmbedder],
+    modelCategories: { local: [local9b, local35b, cpuEmbedder], remote: [cloudEmbedder], bigBrother: [] },
+  }, serverDeps(true));
+  assert.match(local35bHtml, /bg-violet-600[^>]*>\s*Local\s*<\/button>/);
 
   // Non-local role in another cognitive mode (agent) must NOT highlight Local
   const otherModeRemoteHtml = renderSvelte('./ServerStatus.svelte', {

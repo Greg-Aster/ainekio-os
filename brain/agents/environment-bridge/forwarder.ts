@@ -10,6 +10,8 @@ const STDERR_DRAIN_GRACE_MS = 50;
 const ALLOWED_ACCESS_ENV_KEYS = new Set([
   'TUNNEL_SERVICE_TOKEN_ID',
   'TUNNEL_SERVICE_TOKEN_SECRET',
+  'MH_ENVIRONMENT_ADAPTER_TOKEN',
+  'AINEKIO_ENVIRONMENT_ADAPTER_TOKEN',
 ]);
 const ALLOWED_FORWARDER_ENV_KEYS = new Set([
   'PATH',
@@ -23,6 +25,8 @@ const ALLOWED_FORWARDER_ENV_KEYS = new Set([
   'TERM',
   'TMPDIR',
   'TZ',
+  'CUDA_VISIBLE_DEVICES',
+  'LD_LIBRARY_PATH',
 ]);
 const SSH_TARGET_PATTERN = /^[a-zA-Z0-9._-]+(?:@[a-zA-Z0-9._:-]+)?$/;
 
@@ -184,47 +188,90 @@ export function startRemoteForwarder(
   const services = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/services.json'), 'utf8'));
   const service = services.services?.['environment-bridge'] ?? {};
   const endpoint = new URL(adapterUrl);
-  if (
-    endpoint.protocol !== 'ws:'
-    || endpoint.hostname !== '127.0.0.1'
-    || !endpoint.port
-    || endpoint.username
-    || endpoint.password
-  ) {
-    throw new Error('Remote Adapter URL must use ws://127.0.0.1:PORT/environment for remote forwarding');
-  }
-  const localPort = parsePort(endpoint.port, 'Remote Adapter URL port');
   const transport = service.transport ?? 'cloudflare';
   let command: string;
   let args: string[];
   let credentials: Record<string, string> = {};
-  if (transport === 'ssh') {
-    const target = validateSshTarget(service.sshTarget);
-    const rawGatewayPort = service.sshGatewayPort === undefined ? 8790 : service.sshGatewayPort;
-    const gatewayPort = parsePort(rawGatewayPort, 'Environment Bridge SSH gateway port');
-    command = 'ssh';
-    args = [
-      '-N', '-T',
-      '-o', 'BatchMode=yes',
-      '-o', 'StrictHostKeyChecking=yes',
-      '-o', 'ClearAllForwardings=yes',
-      '-o', 'ForwardAgent=no',
-      '-o', 'PermitLocalCommand=no',
-      '-o', 'ExitOnForwardFailure=yes',
-      '-o', 'ConnectTimeout=10',
-      '-o', 'ServerAliveInterval=15',
-      '-o', 'ServerAliveCountMax=3',
-      '-L', `127.0.0.1:${localPort}:127.0.0.1:${gatewayPort}`,
-      '--', target,
-    ];
-  } else if (transport === 'cloudflare') {
-    const hostname = validateCloudflareHostname(service.cloudflareHostname);
-    const accessEnvFile = String(service.accessEnvFile ?? '').trim();
-    credentials = accessEnvFile ? readAccessCredentials(accessEnvFile) : {};
-    command = path.join(ROOT, 'bin/connect-environment');
-    args = [hostname, String(localPort)];
+
+  if (transport === 'online') {
+    const isLoopback = endpoint.hostname === '127.0.0.1' || endpoint.hostname === 'localhost' || endpoint.hostname === '[::1]';
+    if (
+      (endpoint.protocol !== 'wss:' && !(endpoint.protocol === 'ws:' && isLoopback))
+      || endpoint.username
+      || endpoint.password
+    ) {
+      throw new Error('Online Body Control URL must use wss:// (without embedded credentials)');
+    }
+    if (process.env.MH_BODY_CONTROL_UPLINK_DISABLED === '1') {
+      return {
+        signal: controller.signal,
+        failure: () => undefined,
+        detail: () => undefined,
+        clearDetail: () => {},
+        stop: async () => {},
+      };
+    }
+    const configuredLauncher = (process.env.MH_BODY_CONTROL_UPLINK_LAUNCHER ?? '').trim();
+    const defaultLauncher = path.resolve(ROOT, '..', 'Ainekio', 'Master', 'start-cloud-uplink.sh');
+    const launcherPath = configuredLauncher || defaultLauncher;
+    if (!fs.existsSync(launcherPath)) {
+      return {
+        signal: controller.signal,
+        failure: () => undefined,
+        detail: () => undefined,
+        clearDetail: () => {},
+        stop: async () => {},
+      };
+    }
+    const uplinkUrl = new URL('/uplink', endpoint).toString();
+    const adapterToken = (process.env.MH_ENVIRONMENT_ADAPTER_TOKEN ?? '').trim();
+    if (adapterToken) {
+      credentials = {
+        MH_ENVIRONMENT_ADAPTER_TOKEN: adapterToken,
+        AINEKIO_ENVIRONMENT_ADAPTER_TOKEN: adapterToken,
+      };
+    }
+    command = launcherPath;
+    args = ['--uplink-url', uplinkUrl];
   } else {
-    throw new Error(`Unknown remote bridge transport: ${transport}`);
+    if (
+      endpoint.protocol !== 'ws:'
+      || endpoint.hostname !== '127.0.0.1'
+      || !endpoint.port
+      || endpoint.username
+      || endpoint.password
+    ) {
+      throw new Error('Remote Adapter URL must use ws://127.0.0.1:PORT/environment for remote forwarding');
+    }
+    const localPort = parsePort(endpoint.port, 'Remote Adapter URL port');
+    if (transport === 'ssh') {
+      const target = validateSshTarget(service.sshTarget);
+      const rawGatewayPort = service.sshGatewayPort === undefined ? 8790 : service.sshGatewayPort;
+      const gatewayPort = parsePort(rawGatewayPort, 'Environment Bridge SSH gateway port');
+      command = 'ssh';
+      args = [
+        '-N', '-T',
+        '-o', 'BatchMode=yes',
+        '-o', 'StrictHostKeyChecking=yes',
+        '-o', 'ClearAllForwardings=yes',
+        '-o', 'ForwardAgent=no',
+        '-o', 'PermitLocalCommand=no',
+        '-o', 'ExitOnForwardFailure=yes',
+        '-o', 'ConnectTimeout=10',
+        '-o', 'ServerAliveInterval=15',
+        '-o', 'ServerAliveCountMax=3',
+        '-L', `127.0.0.1:${localPort}:127.0.0.1:${gatewayPort}`,
+        '--', target,
+      ];
+    } else if (transport === 'cloudflare') {
+      const hostname = validateCloudflareHostname(service.cloudflareHostname);
+      const accessEnvFile = String(service.accessEnvFile ?? '').trim();
+      credentials = accessEnvFile ? readAccessCredentials(accessEnvFile) : {};
+      command = path.join(ROOT, 'bin/connect-environment');
+      args = [hostname, String(localPort)];
+    } else {
+      throw new Error(`Unknown remote bridge transport: ${transport}`);
+    }
   }
 
   const useProcessGroup = process.platform !== 'win32';

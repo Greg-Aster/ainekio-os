@@ -743,6 +743,14 @@ export class UnifiedQueueManager {
     }
     this.changedTaskIds.add(taskId);
     if (task.state === 'leased') this.releaseCapacity(task);
+    if (task.type === 'environment_command' && task.bodyLease) {
+      const ownerKey = bodyOwnerKey(task.bodyLease.bodyId, task.bodyLease.channel);
+      const current = this.bodyOwners.get(ownerKey);
+      if (current?.generation === task.bodyLease.generation && current?.executionId === task.bodyLease.executionId) {
+        this.bodyOwners.delete(ownerKey);
+      }
+      task.bodyLease = undefined;
+    }
     task.state = 'queued';
     task.startedAt = undefined;
     task.waitingReason = undefined;

@@ -5,10 +5,11 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { loadFreshOperatorConfig } from '../../config.js'
 import type { EscalationOptions, ReasoningStep } from '../../escalation-backend.js'
+import { ROOT } from '../../path-builder.js'
 import { DEFAULT_PROVIDER_IMAGE_POLICY, parseProviderImageDataUrl } from '../../providers/types.js'
 import { loadToolExecutorConfig, type CLIBackendConfig } from '../../tool-executor-config.js'
 
-import type { TerminalProvider } from '../types.js'
+import type { TerminalPolicyTier, TerminalProvider, TerminalTrustLevelName } from '../types.js'
 
 export interface BigBrotherSessionResult {
   success: boolean
@@ -24,6 +25,7 @@ export interface ParsedBigBrotherEvent {
   threadId?: string
   error?: string
   isDelta?: boolean
+  turnCompleted?: boolean
   reasoningSteps: ReasoningStep[]
 }
 
@@ -31,6 +33,9 @@ export interface ParsedBigBrotherEvent {
 export interface TerminalProviderOptions extends EscalationOptions {
   diagnostic?: { model?: string; reasoning: boolean; threadId?: string; access?: 'read-only' | 'repair' }
   session?: { threadId?: string }
+  policyTier?: TerminalPolicyTier
+  trustLevel?: TerminalTrustLevelName
+  onlineExposed?: boolean
 }
 
 export interface BigBrotherCLIInvocation {
@@ -41,6 +46,7 @@ export interface BigBrotherCLIInvocation {
   tempDir: string
   cwd?: string
   timeout: number
+  env?: Record<string, string>
   appServer?: { model?: string; reasoning: string; cwd?: string; ephemeral?: boolean }
 }
 
@@ -92,6 +98,7 @@ const PROVIDER_ENV_PREFIXES: Record<TerminalProvider, readonly string[]> = {
   'claude-code': ['ANTHROPIC_', 'CLAUDE_'],
   codex: ['OPENAI_', 'CODEX_'],
   gemini: ['GEMINI_', 'GOOGLE_', 'AGY_', 'ANTIGRAVITY_', 'CLOUD_SDK_'],
+  'qwen-code': ['QWEN_', 'LOCAL_LLAMACPP_'],
 }
 
 function isPlainObject(value: unknown): value is Record<string, any> {
@@ -140,6 +147,10 @@ export function buildSanitizedChildEnv(
   env.TERM = 'xterm-256color'
   env.NO_COLOR = '1'
   env.IS_SANDBOX = '1'
+  if (provider === 'qwen-code') {
+    env.LOCAL_LLAMACPP_API_KEY ||= 'local'
+    env.QWEN_CODE_SUPPRESS_YOLO_WARNING = '1'
+  }
 
   if (isolatedHome) {
     env.HOME = isolatedHome
@@ -181,6 +192,104 @@ export function prepareIsolatedGeminiHome(
   fs.writeFileSync(path.join(isolatedProjectsDir, 'default-cli-project.json'), '{}', { mode: 0o600 })
 
   return { isolatedHome, isolatedAgyDir }
+}
+
+/**
+ * Prepare an isolated HOME directory for local Qwen Code CLI runs targeting the
+ * ephemeral loopback llama.cpp LoRA proxy. Ensures Qwen Code selects the local
+ * OpenAI-compatible proxy without reading stale user-global baseUrls or cloud keys,
+ * while optionally symlinking session directories so `--resume` remains functional.
+ */
+export function prepareIsolatedQwenHome(
+  tempRoot: string,
+  options: {
+    baseUrl: string
+    model: string
+    contextWindow?: number
+    linkSessions?: boolean
+  },
+): { isolatedHome: string; isolatedQwenDir: string; settingsPath: string } {
+  const isolatedHome = path.join(tempRoot, 'qwen-home')
+  const isolatedQwenDir = path.join(isolatedHome, '.qwen')
+  fs.mkdirSync(isolatedQwenDir, { recursive: true, mode: 0o700 })
+
+  if (options.linkSessions) {
+    const realHome = process.env.HOME || os.homedir()
+    const realQwenDir = path.join(realHome, '.qwen')
+    for (const dirName of ['projects', 'sessions', 'agents']) {
+      const src = path.join(realQwenDir, dirName)
+      const dst = path.join(isolatedQwenDir, dirName)
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        fs.symlinkSync(src, dst, 'dir')
+      }
+    }
+    const realCodexDir = path.join(realHome, '.codex')
+    const dstCodexDir = path.join(isolatedHome, '.codex')
+    if (fs.existsSync(realCodexDir) && !fs.existsSync(dstCodexDir)) {
+      fs.symlinkSync(realCodexDir, dstCodexDir, 'dir')
+    }
+  }
+
+  const contextWindowSize = typeof options.contextWindow === 'number'
+    && Number.isInteger(options.contextWindow)
+    && options.contextWindow > 0
+    ? options.contextWindow
+    : 65536
+
+  const settings = {
+    $version: 4,
+    security: {
+      auth: {
+        selectedType: 'openai',
+      },
+    },
+    ui: {
+      autoModeAcknowledged: true,
+    },
+    ...(options.linkSessions
+      ? {
+          tools: {
+            visible: ['agent'],
+          },
+          agents: {
+            defaultBackground: false,
+          },
+        }
+      : {}),
+    modelProviders: {
+      openai: [
+        {
+          id: options.model,
+          name: `[Local llama.cpp + MetaHuman LoRA] ${options.model}`,
+          capabilities: {
+            reasoning: {
+              thinking: true,
+              toggleOnly: true,
+              disableField: 'enable_thinking',
+            },
+          },
+          baseUrl: options.baseUrl,
+          envKey: 'OPENAI_API_KEY',
+          generationConfig: {
+            contextWindowSize,
+            timeout: 300000,
+            modalities: {
+              image: true,
+            },
+          },
+        },
+      ],
+    },
+    model: {
+      name: options.model,
+      baseUrl: options.baseUrl,
+    },
+  }
+
+  const settingsPath = path.join(isolatedQwenDir, 'settings.json')
+  fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 })
+
+  return { isolatedHome, isolatedQwenDir, settingsPath }
 }
 
 function textFromContent(content: unknown): string {
@@ -228,9 +337,37 @@ export function parseBigBrotherTerminalEvent(
   }
   const event = rawEvent
 
-  if (provider === 'claude-code') {
+  if (provider === 'claude-code' || provider === 'qwen-code') {
+    const tag = provider === 'qwen-code' ? 'Qwen' : 'Claude'
+    const fallbackErrLabel = provider === 'qwen-code' ? 'Qwen Code error' : 'Claude Code error'
+    const sessionThreadId = provider === 'qwen-code' && typeof event.session_id === 'string'
+      ? event.session_id
+      : undefined
+
     if (event.type === 'system' && event.subtype === 'init') {
-      return { displayLines: [`[Claude] Session ${event.session_id || 'initialized'}`], reasoningSteps: [] }
+      const modelSuffix = provider === 'qwen-code' && typeof event.model === 'string' ? ` (${event.model})` : ''
+      return {
+        displayLines: [`[${tag}] Session ${event.session_id || 'initialized'}${modelSuffix}`],
+        ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
+        reasoningSteps: [],
+      }
+    }
+
+    if (provider === 'qwen-code' && event.type === 'system' && event.subtype === 'retry') {
+      const attempt = isPlainObject(event.data) && typeof event.data.attempt === 'number' ? event.data.attempt : 1
+      return {
+        displayLines: [`[${tag}] Retrying upstream model connection (attempt ${attempt})…`],
+        ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
+        reasoningSteps: [],
+      }
+    }
+
+    if (provider === 'qwen-code' && event.type === 'stream_event') {
+      return {
+        displayLines: [],
+        ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
+        reasoningSteps: [],
+      }
     }
 
     if (event.type === 'assistant' || event.type === 'user') {
@@ -263,7 +400,12 @@ export function parseBigBrotherTerminalEvent(
       }
 
       const finalText = answerParts.join('\n').trim()
-      return { displayLines, finalText: finalText || undefined, reasoningSteps }
+      return {
+        displayLines,
+        finalText: finalText || undefined,
+        ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
+        reasoningSteps,
+      }
     }
 
     if (event.type === 'result') {
@@ -272,27 +414,40 @@ export function parseBigBrotherTerminalEvent(
       if (hasError) {
         const errorText = extractErrorMessage(
           event.error,
-          finalText || (typeof event.subtype === 'string' && event.subtype !== 'success' ? event.subtype : 'Claude Code error'),
+          finalText || (typeof event.subtype === 'string' && event.subtype !== 'success' ? event.subtype : fallbackErrLabel),
         )
         return {
           displayLines: [`❌ ${errorText}`],
           error: errorText,
+          ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
+          ...(provider === 'qwen-code' ? { turnCompleted: true } : {}),
           reasoningSteps: [],
         }
       }
       return {
-        displayLines: [`[Claude] ${event.subtype === 'success' ? 'Completed' : event.subtype || 'Finished'}`],
+        displayLines: [`[${tag}] ${event.subtype === 'success' ? 'Completed' : event.subtype || 'Finished'}`],
         finalText: finalText || undefined,
+        ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
+        ...(provider === 'qwen-code' ? { turnCompleted: true } : {}),
         reasoningSteps: [],
       }
     }
 
     if (event.type === 'error') {
-      const errorText = extractErrorMessage(event.error ?? event.message, 'Claude Code error')
-      return { displayLines: [`❌ ${errorText}`], error: errorText, reasoningSteps: [] }
+      const errorText = extractErrorMessage(event.error ?? event.message, fallbackErrLabel)
+      return {
+        displayLines: [`❌ ${errorText}`],
+        error: errorText,
+        ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
+        reasoningSteps: [],
+      }
     }
 
-    return { displayLines: [`[Claude] ${event.type || 'event'}`], reasoningSteps: [] }
+    return {
+      displayLines: [`[${tag}] ${event.type || 'event'}`],
+      ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
+      reasoningSteps: [],
+    }
   }
 
   if (provider === 'gemini') {
@@ -441,6 +596,7 @@ export function parseBigBrotherTerminalEvent(
 export function providerLabel(provider: TerminalProvider): string {
   if (provider === 'claude-code') return 'Claude Code'
   if (provider === 'gemini') return 'Gemini'
+  if (provider === 'qwen-code') return 'Qwen Code'
   return 'Codex'
 }
 
@@ -450,6 +606,7 @@ function providerCommand(provider: TerminalProvider): string {
   if (backend?.command !== undefined) return backend.command
   if (provider === 'claude-code') return 'claude'
   if (provider === 'gemini') return 'agy'
+  if (provider === 'qwen-code') return '/home/greggles/.local/bin/qwen'
   return 'codex'
 }
 
@@ -574,6 +731,82 @@ function materializeCodexImages(tempDir: string, options: EscalationOptions): st
   })
 }
 
+function canEnableQwenKernelSandbox(workspaceDir: string): boolean {
+  if (process.platform !== 'linux') return false
+  const hasBwrap = ['/usr/bin/bwrap', '/bin/bwrap'].some(candidate => {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK)
+      return true
+    } catch {
+      return false
+    }
+  })
+  if (!hasBwrap) return false
+
+  const resolvedWs = path.resolve(workspaceDir)
+  const realHome = path.resolve(process.env.HOME || os.homedir())
+  if (resolvedWs === '/' || resolvedWs === realHome) return false
+  // bwrap denies workspace mounts that envelop the user's protected ~/.qwen or ~/.nvm directories
+  for (const protectedPath of [path.join(realHome, '.qwen'), path.join(realHome, '.nvm')]) {
+    if (
+      resolvedWs === protectedPath
+      || `${protectedPath}${path.sep}`.startsWith(`${resolvedWs}${path.sep}`)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function writeQwenExecutionSandboxSystemSettings(
+  tempDir: string,
+  filesystem: 'read-only' | 'workspace-write',
+  network: 'closed' | 'open',
+): string {
+  const settingsPath = path.join(tempDir, 'qwen-system-settings.json')
+  const payload = {
+    $version: 3,
+    tools: {
+      executionSandbox: {
+        backend: 'auto',
+        filesystem,
+        network,
+      },
+    },
+  }
+  fs.writeFileSync(settingsPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+  return settingsPath
+}
+
+function buildQwenPolicyPromptGuidance(
+  tier: TerminalPolicyTier | undefined,
+  trustLevel: TerminalTrustLevelName | undefined,
+  onlineExposed: boolean | undefined,
+): string {
+  const subagentInstruction = (
+    tier === 'edit-only'
+    || onlineExposed
+    || trustLevel === 'observe'
+  )
+    ? ''
+    : ' When a task is too difficult, fails tests or compilation twice, spans 4+ coupled files, or when the user asks to use a subagent or Codex, invoke the `agent` tool with `subagent_type: "codex"` and `run_in_background: false`, providing a clear, self-contained engineering brief.'
+
+  const onlineNotice = onlineExposed
+    ? ' [ONLINE EXPOSURE SHIELD ACTIVE: system is exposed externally; outbound command network and unrestricted host actions are blocked.]'
+    : ''
+
+  if (tier === 'read-only') {
+    return `Active Ainekio OS Trust Level: ${trustLevel || 'observe/suggest'} (read-only plan mode).${onlineNotice} Inspect files and logs to diagnose or propose changes and patches, without modifying files or running state-modifying shell commands.${subagentInstruction}`
+  }
+  if (tier === 'edit-only') {
+    return `Active Ainekio OS Trust Level: ${trustLevel || 'supervised_auto'} (edit-only mode).${onlineNotice} You may inspect and edit files within the workspace, while state-modifying shell commands and external network fetches are disabled.`
+  }
+  if (tier === 'workspace-bounded') {
+    return `Active Ainekio OS Trust Level: ${trustLevel || 'bounded_auto'} (workspace-bounded kernel sandbox).${onlineNotice} Handle coding, file edits, and local workspace verification commands directly; writes outside the workspace and outbound shell network access are blocked by the kernel sandbox.${subagentInstruction}`
+  }
+  return `Handle routine coding, file inspection, and verification directly.${subagentInstruction}`
+}
+
 export function buildBigBrotherCLIInvocation(
   provider: TerminalProvider,
   prompt: string,
@@ -631,7 +864,12 @@ export function buildBigBrotherCLIInvocation(
     ? (configuredEffort && configuredEffort !== 'none' ? configuredEffort : minModelEffort)
     : rawReasoning
 
-  const readOnly = options.toolAccess === 'read-only' || options.diagnostic?.access === 'read-only'
+  const explicitReadOnly = options.toolAccess === 'read-only' || options.diagnostic?.access === 'read-only'
+  const effectiveTier: TerminalPolicyTier | undefined = explicitReadOnly ? 'read-only' : options.policyTier
+  const readOnly = effectiveTier === 'read-only'
+  const restrictedWorkspace = effectiveTier === 'edit-only' || effectiveTier === 'workspace-bounded'
+  const allowFullBypass = effectiveTier === 'full'
+    || (effectiveTier === undefined && Boolean(options.diagnostic || backend.dangerouslySkipPermissions))
   const timeout = typeof options.timeout === 'number' && Number.isFinite(options.timeout) && options.timeout > 0
     ? options.timeout
     : 0
@@ -655,7 +893,10 @@ export function buildBigBrotherCLIInvocation(
       stripValueFlag(args, ['--mode'])
       args.push('--mode', 'plan')
       ensureArg(args, '--sandbox')
-    } else if (options.diagnostic || backend.dangerouslySkipPermissions) {
+    } else if (restrictedWorkspace) {
+      stripBooleanFlag(args, ['--dangerously-skip-permissions', '--yolo', '-y'])
+      ensureArg(args, '--sandbox')
+    } else if (allowFullBypass) {
       ensureArg(args, '--dangerously-skip-permissions')
     }
     args.push('--print=')
@@ -722,12 +963,12 @@ export function buildBigBrotherCLIInvocation(
         if (arg === '--sandbox' || arg === '-s') {
           const val = requireNextArg(args, index, arg)
           index++
-          if (!isPureModel && !readOnly) ensureConfigOverride(appArgs, 'sandbox_mode', val)
+          if (!isPureModel && !readOnly && !restrictedWorkspace) ensureConfigOverride(appArgs, 'sandbox_mode', val)
           continue
         }
         if (arg.startsWith('--sandbox=') || arg.startsWith('-s=')) {
           const val = arg.slice(arg.indexOf('=') + 1)
-          if (!isPureModel && !readOnly) ensureConfigOverride(appArgs, 'sandbox_mode', val)
+          if (!isPureModel && !readOnly && !restrictedWorkspace) ensureConfigOverride(appArgs, 'sandbox_mode', val)
           continue
         }
         if (arg === '--ask-for-approval' || arg === '-a') {
@@ -746,7 +987,7 @@ export function buildBigBrotherCLIInvocation(
           arg === '--dangerously-bypass-approvals-and-sandbox'
           || arg.startsWith('--dangerously-bypass-approvals-and-sandbox=')
         ) {
-          if (!isPureModel && !readOnly) {
+          if (!isPureModel && !readOnly && !restrictedWorkspace && (effectiveTier === 'full' || effectiveTier === undefined)) {
             ensureConfigOverride(appArgs, 'approval_policy', 'never')
             ensureConfigOverride(appArgs, 'sandbox_mode', 'danger-full-access')
           }
@@ -755,7 +996,7 @@ export function buildBigBrotherCLIInvocation(
         if (arg === '-c' || arg === '--config') {
           const cfg = requireNextArg(args, index, arg)
           index++
-          if ((isPureModel || readOnly) && (cfg.startsWith('sandbox_mode=') || cfg.startsWith('approval_policy='))) {
+          if ((isPureModel || readOnly || restrictedWorkspace) && (cfg.startsWith('sandbox_mode=') || cfg.startsWith('approval_policy='))) {
             continue
           }
           appArgs.push('--config', cfg)
@@ -767,7 +1008,7 @@ export function buildBigBrotherCLIInvocation(
             : arg.startsWith('-c=')
               ? arg.slice('-c='.length)
               : arg.slice(2)
-          if ((isPureModel || readOnly) && (cfg.startsWith('sandbox_mode=') || cfg.startsWith('approval_policy='))) {
+          if ((isPureModel || readOnly || restrictedWorkspace) && (cfg.startsWith('sandbox_mode=') || cfg.startsWith('approval_policy='))) {
             continue
           }
           appArgs.push('--config', cfg)
@@ -788,7 +1029,10 @@ export function buildBigBrotherCLIInvocation(
     } else if (readOnly) {
       ensureConfigOverride(appArgs, 'sandbox_mode', 'read-only')
       ensureConfigOverride(appArgs, 'approval_policy', 'never')
-    } else if (backend.dangerouslySkipPermissions) {
+    } else if (restrictedWorkspace) {
+      ensureConfigOverride(appArgs, 'sandbox_mode', 'workspace-write')
+      ensureConfigOverride(appArgs, 'approval_policy', 'never')
+    } else if (effectiveTier === 'full' || (effectiveTier === undefined && backend.dangerouslySkipPermissions)) {
       ensureConfigOverride(appArgs, 'approval_policy', 'never')
       ensureConfigOverride(appArgs, 'sandbox_mode', 'danger-full-access')
     }
@@ -812,15 +1056,118 @@ export function buildBigBrotherCLIInvocation(
     }
   }
 
+  if (provider === 'qwen-code') {
+    const isPureModel = Boolean(options.modelRequest && !options.diagnostic && !options.toolAccess && !options.workingDirectory)
+    const targetWorkspace = isPureModel ? tempDir : (options.workingDirectory || ROOT)
+    const qwenEnv: Record<string, string> = {}
+
+    stripOptionalValueFlag(args, ['--prompt', '-p'])
+    stripValueFlag(args, ['--output-format', '-o', '--approval-mode', '--resume', '--exclude-tools', '--max-subagent-depth'])
+    stripBooleanFlag(args, ['--yolo', '-y'])
+    ensureArg(args, '--output-format', 'stream-json')
+    if (model) setModelArg(args, model)
+    if (threadId) ensureArg(args, '--resume', threadId)
+
+    const excludedTools: string[] = []
+    if (isPureModel || readOnly) {
+      args.push('--approval-mode', 'plan')
+      if (isPureModel) {
+        ensureArg(args, '--bare')
+      } else {
+        excludedTools.push('write_file', 'edit', 'notebook_edit', 'web_fetch')
+        if (options.trustLevel === 'observe' || options.onlineExposed) {
+          excludedTools.push('agent')
+        }
+        if (canEnableQwenKernelSandbox(targetWorkspace)) {
+          qwenEnv.QWEN_CODE_SYSTEM_SETTINGS_PATH = writeQwenExecutionSandboxSystemSettings(tempDir, 'read-only', 'closed')
+        }
+      }
+    } else if (effectiveTier === 'edit-only') {
+      args.push('--approval-mode', 'auto-edit')
+      excludedTools.push('web_fetch', 'agent')
+      if (canEnableQwenKernelSandbox(targetWorkspace)) {
+        qwenEnv.QWEN_CODE_SYSTEM_SETTINGS_PATH = writeQwenExecutionSandboxSystemSettings(tempDir, 'workspace-write', 'closed')
+      }
+    } else if (effectiveTier === 'workspace-bounded') {
+      const kernelSandboxed = canEnableQwenKernelSandbox(targetWorkspace)
+      // Fail closed to auto-edit if Linux kernel bwrap sandbox is unavailable on this workspace
+      args.push('--approval-mode', kernelSandboxed ? 'yolo' : 'auto-edit')
+      args.push('--max-subagent-depth', '1')
+      if (options.onlineExposed || !kernelSandboxed) {
+        excludedTools.push('web_fetch', 'agent')
+      }
+      if (kernelSandboxed) {
+        qwenEnv.QWEN_CODE_SYSTEM_SETTINGS_PATH = writeQwenExecutionSandboxSystemSettings(tempDir, 'workspace-write', 'closed')
+      }
+    } else if (effectiveTier === 'full') {
+      args.push('--approval-mode', 'yolo')
+    } else if (options.diagnostic || options.session || backend.dangerouslySkipPermissions) {
+      args.push('--approval-mode', 'yolo')
+    } else {
+      args.push('--approval-mode', 'auto-edit')
+    }
+
+    for (const toolName of excludedTools) {
+      args.push(`--exclude-tools=${toolName}`)
+    }
+
+    if (!isPureModel) {
+      ensureArg(
+        args,
+        '--append-system-prompt',
+        buildQwenPolicyPromptGuidance(effectiveTier, options.trustLevel, options.onlineExposed),
+      )
+    }
+    args.push('-p', '')
+
+    let qwenPrompt = prompt
+    if (options.modelRequest && !options.diagnostic && !qwenPrompt.trim()) {
+      const formatted = options.modelRequest.messages
+        .map(msg => {
+          const text = typeof msg.content === 'string'
+            ? msg.content
+            : Array.isArray(msg.content)
+              ? msg.content.map(part => (part.type === 'text' ? part.text : '')).filter(Boolean).join('\n')
+              : ''
+          return text ? `[${msg.role}]: ${text}` : ''
+        })
+        .filter(Boolean)
+        .join('\n\n')
+      qwenPrompt = options.modelRequest.responseInstructions
+        ? `${formatted}\n\n${options.modelRequest.responseInstructions}`
+        : formatted
+    }
+
+    try {
+      const imagePaths = materializeCodexImages(tempDir, options)
+      if (imagePaths.length > 0) {
+        qwenPrompt = `${qwenPrompt}\n\n[Attached image file(s) on disk — inspect with read_file before answering: ${imagePaths.join(', ')}]`
+      }
+    } catch (error) {
+      fs.rmSync(tempDir, { recursive: true, force: true })
+      throw error
+    }
+
+    return {
+      command,
+      args,
+      stdin: qwenPrompt,
+      tempDir,
+      cwd: isPureModel ? tempDir : options.workingDirectory,
+      timeout,
+      ...(Object.keys(qwenEnv).length > 0 ? { env: qwenEnv } : {}),
+    }
+  }
+
   if (provider === 'claude-code') {
     if (!args.includes('--print') && !args.includes('-p') && !args.some(a => a.startsWith('--print=') || a.startsWith('-p='))) {
       args.unshift('--print')
     }
     ensureArg(args, '--output-format', 'stream-json')
     ensureArg(args, '--verbose')
-    if (readOnly) {
+    if (readOnly || restrictedWorkspace) {
       stripBooleanFlag(args, ['--dangerously-skip-permissions'])
-    } else if (backend.dangerouslySkipPermissions) {
+    } else if (effectiveTier === 'full' || (effectiveTier === undefined && backend.dangerouslySkipPermissions)) {
       ensureArg(args, '--dangerously-skip-permissions')
     }
 
@@ -857,7 +1204,14 @@ export function buildBigBrotherCLIInvocation(
     ensureConfigOverride(args, 'approval_policy', 'never')
     const resume = args.indexOf('resume')
     args.splice(resume < 0 ? 1 : resume, 0, '--sandbox', 'read-only', '--ask-for-approval', 'never')
-  } else if (options.diagnostic || backend.dangerouslySkipPermissions) {
+  } else if (restrictedWorkspace) {
+    stripBooleanFlag(args, ['--dangerously-bypass-approvals-and-sandbox', '--yolo', '--full-auto', '--approve-for-me'])
+    stripValueFlag(args, ['--sandbox', '-s', '--ask-for-approval', '-a'])
+    ensureConfigOverride(args, 'sandbox_mode', 'workspace-write')
+    ensureConfigOverride(args, 'approval_policy', 'never')
+    const resume = args.indexOf('resume')
+    args.splice(resume < 0 ? 1 : resume, 0, '--sandbox', 'workspace-write', '--ask-for-approval', 'never')
+  } else if (allowFullBypass) {
     ensureArg(args, '--dangerously-bypass-approvals-and-sandbox')
   }
 

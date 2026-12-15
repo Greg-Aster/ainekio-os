@@ -123,17 +123,22 @@ export const environmentEventRequestNode = defineNode({
       }
     }
 
-    // 3. Body event turn (absorbed directly from retired body-event-trigger-mode.json!)
+    // 3. Body event turn (unified across wake, tipped, rapid_movement, servo_stall, and custom body events)
     const rawBodyEvent = decision?.event ?? context.environmentObservation?.state?.bodyEvent ?? null
     if (decision || rawBodyEvent) {
       const eventData = (rawBodyEvent as Record<string, any>)?.data ?? {}
-      const eventKind = typeof eventData.kind === 'string' ? eventData.kind : 'body_event'
+      const eventKind = typeof eventData.kind === 'string' && eventData.kind.trim()
+        ? eventData.kind.trim()
+        : 'body_event'
       const requestText = typeof eventData.request === 'string' && eventData.request.trim()
         ? eventData.request.trim()
         : ''
+      const defaultBodyEventMessage = eventKind === 'wake'
+        ? 'Body startup wake event received. Review live scene, recent conversation/inner context, and body state; stay quietly watchful if alone or respond naturally with continuity if someone is present.'
+        : `Physical body event received (${eventKind}). Consider any interrupted activity, inspect surroundings if needed, and react or adapt naturally in context.`
       const message = decision?.instruction
         || requestText
-        || `Body event received (${eventKind}). Inspect telemetry/surroundings and respond or act only if appropriate.`
+        || defaultBodyEventMessage
       const sourceObservationAt = decision?.sourceObservationAt ?? context.environmentObservation?.timestamp ?? ''
       return {
         ...cleared,

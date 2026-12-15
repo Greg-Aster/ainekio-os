@@ -293,7 +293,7 @@ export interface OperatorConfig {
   };
   bigBrotherMode?: {
     enabled: boolean;
-    provider: 'claude-code' | 'codex' | 'gemini';
+    provider: 'claude-code' | 'codex' | 'gemini' | 'qwen-code';
     model?: string; // Model passed to the selected CLI provider
     reasoningEffort?: string; // Codex/Gemini reasoning effort; otherwise use tool-executor configuration
     delegateAll?: boolean; // Route inference through the selected CLI provider

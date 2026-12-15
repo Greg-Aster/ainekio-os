@@ -23,7 +23,7 @@ import {
   type TerminalProvider,
 } from './types.js'
 
-const PROVIDERS = new Set<TerminalProvider>(['claude-code', 'codex', 'gemini'])
+const PROVIDERS = new Set<TerminalProvider>(['claude-code', 'codex', 'gemini', 'qwen-code'])
 const ACCESS_MODES = new Set<TerminalAccess>(['read-only', 'repair'])
 const USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/
 const ESCALATION_OPTION_KEYS = new Set([

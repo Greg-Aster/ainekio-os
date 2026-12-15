@@ -14,7 +14,7 @@ const { getQueueManager } = await import('../../queue/index.js')
 const { readEnvironmentBridgeState } = await import('../../environment-interface/store.js')
 after(() => { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }) })
 
-test('bridge admits a body event once into its separate workflow and leaves telemetry as state', async () => {
+test('bridge admits a body event once into unified Environment Mode and leaves telemetry as state', async () => {
   const observation = { id: 'body-event-observation', sessionId: 'p4-session', environmentId: 'ainekio',
     adapter: 'ainekio-gateway', timestamp: new Date().toISOString(), capabilities: { actions: [] },
     metadata: { perceptionEvent: 'body_event' },
@@ -27,7 +27,7 @@ test('bridge admits a body event once into its separate workflow and leaves tele
   assert.equal(first.status, 200, JSON.stringify(first.data))
   const data: any = first.data
   assert.equal(data.graphQueued, true)
-  assert.equal(getQueueManager().getTask(data.workId)?.input.graph, 'robot-wake-up')
+  assert.equal(getQueueManager().getTask(data.workId)?.input.graph, 'environment')
   const replay = await handleEnvironmentBridgeObservation(req, () => 'fixture')
   assert.equal(replay.status, 200)
   assert.equal((replay.data as any).workId, data.workId)
@@ -83,7 +83,7 @@ test('spoken Stop carrying an earlier body event reaches Environment Mode unchan
 })
 
 for (const kind of ['tipped', 'rapid_movement', 'servo_stall']) {
-  test(`${kind} uses the fast body workflow without duplicate admission`, async () => {
+  test(`${kind} admits into unified Environment Mode without duplicate admission`, async () => {
     const timestamp = new Date().toISOString()
     const observation = { id: `${kind}-observation`, sessionId: `session-${kind}`, environmentId: 'ainekio',
       adapter: 'ainekio-gateway', timestamp, capabilities: { actions: [] },
@@ -96,7 +96,7 @@ for (const kind of ['tipped', 'rapid_movement', 'servo_stall']) {
     const response = await handleEnvironmentBridgeObservation(req, () => 'fixture')
     assert.equal(response.status, 200)
     const work = getQueueManager().getTask((response.data as any).workId)
-    assert.equal(work?.input.graph, 'fast-body-event')
+    assert.equal(work?.input.graph, 'environment')
     assert.deepEqual(work?.input.observation.state.bodyEvent, observation.state.bodyEvent)
     const replay = await handleEnvironmentBridgeObservation(req, () => 'fixture')
     assert.equal((replay.data as any).workId, work?.id)
@@ -126,7 +126,7 @@ test('duplicate wake event_id is suppressed across new observation envelopes and
     },
   })
 
-  // 1. First wake admits into robot-wake-up
+  // 1. First wake admits into unified environment graph
   const firstObs = makeWakeObservation('obs-wake-1a', '423271573:4916989', 1)
   const firstRes = await handleEnvironmentBridgeObservation({
     body: firstObs,
@@ -135,7 +135,7 @@ test('duplicate wake event_id is suppressed across new observation envelopes and
   assert.equal(firstRes.status, 200)
   const firstWorkId = (firstRes.data as any).workId
   assert.ok(firstWorkId)
-  assert.equal(getQueueManager().getTask(firstWorkId)?.input.graph, 'robot-wake-up')
+  assert.equal(getQueueManager().getTask(firstWorkId)?.input.graph, 'environment')
 
   // 2. Re-enveloped duplicate with a DIFFERENT observation.id + timestamp but SAME event_id returns existing workId without a second task
   const tasksAfterFirst = getQueueManager().getAllTasks().length
@@ -158,7 +158,7 @@ test('duplicate wake event_id is suppressed across new observation envelopes and
     const record = store.enter(
       'fixture',
       {
-        graphId: 'Robot Wake-Up',
+        graphId: 'Environment Mode',
         graphHash: 'fixture-wake-hash',
         runtimeVersion: 'langgraph-svelteflow-v1',
         checkpointSchemaVersion: 2,
@@ -166,7 +166,7 @@ test('duplicate wake event_id is suppressed across new observation envelopes and
       },
       'pre-restart-work:graph:0',
       {
-        graph: { version: '1.0', name: 'Robot Wake-Up', nodes: [], edges: [] },
+        graph: { version: '1.0', name: 'Environment Mode', nodes: [], edges: [] },
         graphSource: 'system',
         context: {
           username: 'fixture',
@@ -191,7 +191,7 @@ test('duplicate wake event_id is suppressed across new observation envelopes and
   assert.equal((postRestartReplayRes.data as any).reason, 'duplicate_body_event')
   assert.equal(getQueueManager().getAllTasks().length, tasksBeforeRestartReplay, 'Post-restart replay of already-admitted wake event_id must not enqueue a second execution')
 
-  // 4. Genuine new boot with a distinct event_id still admits normally into robot-wake-up
+  // 4. Genuine new boot with a distinct event_id still admits normally into unified environment graph
   const distinctBootRes = await handleEnvironmentBridgeObservation({
     body: makeWakeObservation('obs-real-boot-3', '3583508715:5016530', 3),
     headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
@@ -200,7 +200,7 @@ test('duplicate wake event_id is suppressed across new observation envelopes and
   assert.equal((distinctBootRes.data as any).graphQueued, true)
   const distinctWorkId = (distinctBootRes.data as any).workId
   assert.notEqual(distinctWorkId, firstWorkId)
-  assert.equal(getQueueManager().getTask(distinctWorkId)?.input.graph, 'robot-wake-up')
+  assert.equal(getQueueManager().getTask(distinctWorkId)?.input.graph, 'environment')
 })
 
 test('unadmitted speech logs environment_observation_not_admitted while state-only observations do not', async () => {

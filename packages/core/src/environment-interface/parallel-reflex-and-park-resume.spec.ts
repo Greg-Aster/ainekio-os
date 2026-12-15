@@ -1821,3 +1821,232 @@ test('7. Filters anomalous multi-paragraph or telemetry phrases from avoidRepeat
     );
   });
 });
+
+test('8. 5 Hz subconscious_steer deduplication & cooldown prevent flooding while admitting new persons and greeted transitions immediately', async () => {
+  await withUserContext({ userId: createdUser.id, username, role: 'owner' }, async () => {
+    resetParallelReflexState();
+    const sessionId = 'robot-steer-dedup-session';
+    setEnvironmentBridgeEnabled(true);
+    const observation = buildFixtureObservation(sessionId);
+    recordEnvironmentObservation(observation as any);
+
+    // Seed an active waiting Environment Mode execution
+    const store = openExecutionStore(username);
+    let targetExecutionId = '';
+    try {
+      const def = {
+        graphId: 'Environment Mode',
+        graphHash: 'v-steer-dedup',
+        runtimeVersion: 'v1',
+        checkpointSchemaVersion: 1,
+        nodeVersions: { embodied_tool_wait: '1.0.0', environment_event_request: '1.0.0' },
+      };
+      const entered = store.enter(
+        username,
+        def,
+        `steer-dedup-${randomUUID()}`,
+        {
+          graph: { id: 'Environment Mode', name: 'Environment Mode', version: '1', nodes: [], edges: [], scheduler: { eventInputNodeId: 'req-1' } } as any,
+          context: { username, sessionId, cognitiveMode: 'environment' },
+        },
+      );
+      targetExecutionId = entered.executionId;
+    } finally {
+      store.close();
+    }
+
+    const t0 = 1_760_001_000_000;
+    const baseReflex: ParallelReflexSocialOutput = {
+      faceExpression: 'maintain',
+      faceConfidence: 1,
+      fastSocialSpeech: 'silent',
+      speechConfidence: 0,
+      targetEntityIndex: 0,
+      targetPersonName: 'Greg',
+      motionModulation: { speedScale: 0.9, glanceBearingDeg: -12, attentiveYield: false },
+    };
+    const baseModulation: ObjectiveModulationOutput = {
+      action: 'steer_with_delta',
+      confidence: 0.9,
+      targetTokenIndex: 0,
+      targetObjectiveId: null,
+      targetExecutionId,
+      cueEntityIndex: 0,
+      deltaSummary: 'Greg observed near desk while turning',
+    };
+
+    // 1. 29 consecutive 5 Hz ticks (200 ms apart) with identical cue/summary -> exactly 1 steer event recorded!
+    let recordedOnFirst = '';
+    for (let tick = 0; tick < 29; tick += 1) {
+      const res = await executeParallelReflexAndModulation({
+        username,
+        sessionId,
+        parallelReflex: baseReflex,
+        objectiveModulation: baseModulation,
+        stateTokens: buildStateTokens({
+          sessionId,
+          moving: true,
+          personName: 'Greg',
+          bearingDeg: -12,
+          rangeMeters: 1.5,
+          activeObjective: {
+            executionId: targetExecutionId,
+            objectiveId: 'obj-steer-dedup',
+            title: 'Turn and scan studio',
+          },
+        }),
+        nowMs: t0 + tick * 200,
+        enqueueWork: async input => manager.enqueue(input),
+      });
+      if (tick === 0) {
+        assert.ok(res.steerEventId, 'First steer tick must record event');
+        recordedOnFirst = res.steerEventId!;
+        assert.equal(res.modulationApplied, 'steer_with_delta');
+      } else {
+        assert.equal(res.steerEventId, null, `Repeat 5 Hz tick ${tick} must be deduplicated`);
+        assert.equal(res.modulationApplied, 'maintain');
+        assert.equal(res.modulationSkippedReason, 'steer_deduplicated_within_window');
+      }
+    }
+
+    // 2. Slight bearing/range sensor jitter within steerMinIntervalMs (2_000 ms) is suppressed even when composedSummary changes
+    resetParallelReflexState(username);
+    const jitterT0 = t0 + 20_000;
+    const jitterFirst = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      parallelReflex: baseReflex,
+      objectiveModulation: { ...baseModulation, deltaSummary: null },
+      stateTokens: buildStateTokens({
+        sessionId,
+        moving: true,
+        personName: 'Greg',
+        bearingDeg: -12.0,
+        rangeMeters: 1.5,
+        activeObjective: {
+          executionId: targetExecutionId,
+          objectiveId: 'obj-steer-dedup',
+          title: 'Turn and scan studio',
+        },
+      }),
+      nowMs: jitterT0,
+      enqueueWork: async input => manager.enqueue(input),
+    });
+    assert.ok(jitterFirst.steerEventId);
+
+    const jitterSecond = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      parallelReflex: baseReflex,
+      objectiveModulation: { ...baseModulation, deltaSummary: null },
+      stateTokens: buildStateTokens({
+        sessionId,
+        moving: true,
+        personName: 'Greg',
+        bearingDeg: -12.4,
+        rangeMeters: 1.53,
+        activeObjective: {
+          executionId: targetExecutionId,
+          objectiveId: 'obj-steer-dedup',
+          title: 'Turn and scan studio',
+        },
+      }),
+      nowMs: jitterT0 + 400,
+      enqueueWork: async input => manager.enqueue(input),
+    });
+    assert.equal(jitterSecond.steerEventId, null, '5 Hz bearing/range jitter within 2s min interval must not append steer event');
+    assert.equal(jitterSecond.modulationSkippedReason, 'steer_min_interval_cooldown');
+
+    // 3. greetedInParallel transitioning false -> true bypasses min-interval cooldown and records immediately
+    const greetedTransition = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      parallelReflex: {
+        ...baseReflex,
+        fastSocialSpeech: 'greet_person',
+        speechConfidence: 0.92,
+      },
+      objectiveModulation: { ...baseModulation, deltaSummary: null },
+      stateTokens: buildStateTokens({
+        sessionId,
+        moving: true,
+        personName: 'Greg',
+        bearingDeg: -12.4,
+        rangeMeters: 1.53,
+        activeObjective: {
+          executionId: targetExecutionId,
+          objectiveId: 'obj-steer-dedup',
+          title: 'Turn and scan studio',
+        },
+      }),
+      nowMs: jitterT0 + 600,
+      enqueueWork: async input => manager.enqueue(input),
+    });
+    assert.equal(greetedTransition.speechQueued, true);
+    assert.ok(greetedTransition.steerEventId, 'greetedInParallel false -> true transition must record steer immediately');
+
+    // 4. Newly arrived different person bypasses min-interval cooldown and records immediately
+    const newPersonArrival = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      parallelReflex: {
+        ...baseReflex,
+        targetPersonName: 'Alice',
+      },
+      objectiveModulation: { ...baseModulation, deltaSummary: null },
+      stateTokens: buildStateTokens({
+        sessionId,
+        moving: true,
+        personName: 'Alice',
+        bearingDeg: 18.0,
+        rangeMeters: 2.1,
+        activeObjective: {
+          executionId: targetExecutionId,
+          objectiveId: 'obj-steer-dedup',
+          title: 'Turn and scan studio',
+        },
+      }),
+      nowMs: jitterT0 + 800,
+      enqueueWork: async input => manager.enqueue(input),
+    });
+    assert.ok(newPersonArrival.steerEventId, 'New person arrival must record steer immediately');
+
+    // 5. Same signature after steerDedupWindowMs (8_000 ms) records once again
+    const afterDedupWindow = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      parallelReflex: {
+        ...baseReflex,
+        targetPersonName: 'Alice',
+      },
+      objectiveModulation: { ...baseModulation, deltaSummary: null },
+      stateTokens: buildStateTokens({
+        sessionId,
+        moving: true,
+        personName: 'Alice',
+        bearingDeg: 18.0,
+        rangeMeters: 2.1,
+        activeObjective: {
+          executionId: targetExecutionId,
+          objectiveId: 'obj-steer-dedup',
+          title: 'Turn and scan studio',
+        },
+      }),
+      nowMs: jitterT0 + 8_900,
+      enqueueWork: async input => manager.enqueue(input),
+    });
+    assert.ok(afterDedupWindow.steerEventId, 'Same signature after 8s dedup window may record again');
+
+    // Verify exact total steer event count in ExecutionStore: 1 (29-tick burst) + 1 (jitterFirst) + 1 (greeted) + 1 (Alice) + 1 (after 8s) = 5
+    const verifyStore = openExecutionStore(username);
+    try {
+      const steerEvents = verifyStore.events(targetExecutionId).filter(ev => ev.kind === 'subconscious_steer');
+      assert.equal(steerEvents.length, 5, `Expected 5 deduplicated steer events, got ${steerEvents.length}`);
+      assert.equal(steerEvents[0]!.eventId, recordedOnFirst);
+      assert.equal((steerEvents[2]!.payload as any)?.greetedInParallel, true);
+      assert.equal((steerEvents[3]!.payload as any)?.personName, 'Alice');
+    } finally {
+      verifyStore.close();
+    }
+  });
+});

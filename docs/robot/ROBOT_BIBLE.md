@@ -7,9 +7,10 @@ owners and state lifetimes are maintained in that architecture document.
 This reference is not a runtime prompt or an instruction to operate the robot.
 
 Navigate: [Purpose](#purpose) · [Mandatory agent brief](#mandatory-agent-brief) ·
-[Functions](#robot-functions) · [Design priorities](#design-priorities) ·
-[System map](#system-map) · [Maintenance](#working-on-the-robot) ·
-[Diagnostics](#diagnostic-data) · [Evidence](#qualification-and-history).
+[Self-sufficiency](#self-sufficient-companion-architecture) · [Functions](#robot-functions) ·
+[Design priorities](#design-priorities) · [System map](#system-map) ·
+[Maintenance](#working-on-the-robot) · [Diagnostics](#diagnostic-data) ·
+[Evidence](#qualification-and-history).
 
 ## Purpose
 
@@ -26,7 +27,17 @@ not establish it.
 
 Companionship means participation in a shared life: noticing and responding to
 one another, carrying shared experience forward, and contributing initiative
-that develops the relationship over time. The
+that develops the relationship over time. Ainekio is designed as a **self-sufficient,
+developing local entity**, not a static appliance, a cloud roleplay wrapper, or a
+research prototype requiring daily human engineering and manual model training:
+starting from honest sensorimotor and bootstrap foundations, it must operate safely
+around a real home by day—conversing, perceiving, and navigating cluttered rooms
+without colliding into walls or furniture—and consolidate its own growth by night
+during Sleep across its **Persona**, **Task (`tool-loop`)**, and **Coding** LoRA
+adapters (plus bounded, verifier-gated self-repair) without requiring outside
+coding-agent rescues or manual curator hand-holding (see
+[self-sufficient companion architecture](#self-sufficient-companion-architecture)
+and [self-sufficiency benchmarks](QUALIFICATION.md#self-sufficiency-maturity-levels-and-closed-loop-benchmark-suite)). The
 [companion design guidelines](COMPANION_BEHAVIOR.md#companion-design-guidelines)
 make this purpose observable through responsiveness, shared context, continuity,
 initiative, reciprocity, coherence and personal fit. They guide design and review;
@@ -42,30 +53,123 @@ insufficient evidence. See [Ainekio's model boundaries](https://github.com/Greg-
 ## Mandatory agent brief
 
 Read this section before editing cognitive graphs, autonomy, model roles/LoRAs,
-TTS/inner dialogue, or body capabilities. These six architectural contracts are
+TTS/inner dialogue, or body capabilities. These seven architectural contracts are
 owner-confirmed and non-negotiable:
 
-1. **Companion first — learned autonomous self-direction, never scripted behavior:**
+1. **Companion first — learned autonomous self-direction, intentional agency (`why` before action), and strict actuator-vs-mind separation:**
    Ainekio is a companion, friend, familiar, and assistant, not a walking appliance
    or a state machine simulating companionship. Neural networks, LoRAs, and models
    make all behavioral decisions dynamically from learned weights and accurate live
    state; we **do not** code the behaviors or action sequences the robot chooses,
-   and we **do not** add hardcoded gates, timers, or artificial limits onto runtime
-   code. Talking and checking in with its owner, muttering aloud, wandering when
+   and we **do not** add hardcoded gates, timers, reflex quip scripts, or automatic
+   multi-step motion loops onto firmware or runtime code. Every action Ainekio takes
+   must carry an internal **`why`** and a perceived goal: it moves *because* it sees
+   an intriguing doorway, object, or person in the camera frame, *because* natural
+   restlessness/boredom prompts it to look around and stretch or wander toward open
+   space it has visually inspected, or *because* its human asked—never marching
+   blindly forward to burn meters or take mechanical snapshots. Firmware (`Microduck` /
+   `NeuralPose`) and `Active Task` execute **one requested physical primitive at a
+   time** (balance, turn `Δθ`, translate `Δd` along the requested heading vector, or
+   approach a viewed point `[x, y]`) and **stop cleanly in powered standing `hold`
+   to report honest telemetry** the moment that primitive finishes or is physically
+   impeded—never running blind C-firmware reverse-and-ram-forward loops or reverse-homing
+   onto an overshot 2D coordinate. Likewise, **one unified, context-aware mind**
+   ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json))
+   experiences all physical body events (`wake`, `rapid_movement` when picked up or
+   moved, `tipped`, `servo_stall`) alongside conversation, inner thoughts, active
+   `ForegroundMind` goals, and live vision so Ainekio comprehends *what actually
+   happened* in context (waking quietly when the room is empty instead of reciting
+   *"Hello, I am Ainekio"*, or reacting to being picked up or bumped in terms of
+   where it was going and where it is now rather than reciting gyroscope numbers).
+   Talking and checking in with its owner, muttering aloud, wandering when
    bored or curious, stretching or gesturing via Freestyle, inspecting objects
-   (`448×336` `Qwen3.5-9B` multimodal vision + 2D `[x, y]` pointing into `MoGe-2`
-   metric depth + `RT-DETRv2 + SFace` ambient tracking), reflecting, daydreaming,
+   and navigating via Gemini ER2-inspired direct `448×336` `Qwen4-35B-A3B`
+   multimodal vision + 2D `[x, y]` (`[0..1000]`) pointing into `MoGe-2` metric
+   depth, `< 0.30 m` spatial-grid obstacle avoidance, and optical-correspondence
+   tracking (`OWLv2` retired from the autonomous loop, freeing `~944 MiB` VRAM,
+   while `YuNet/SFace` + `RT-DETRv2` provide `5 Hz` ambient tracking — see
+   [vision navigation contract](BODY_CAPABILITIES.md#camera-perception-recognition-and-tracking)
+   and [runtime wiring](SYSTEM_ARCHITECTURE.md#a-request-to-move)), reflecting, daydreaming,
    resting watchfully, or running Sleep are all valid model-selected companion
    activities — always initiated **with intent** and evaluated step-by-step in the
    continuous reasoning loop
    ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)).
-2. **Persona as a dynamic `Qwen3.5-9B` LoRA (not prompt stuffing):** Persona
-   identity and voice are served by a GGUF LoRA adapter loaded dynamically
-   per-request on `Qwen3.5-9B` (`lora-scaled = <models-dir>/...:0` in the host
-   `llama.cpp` `models.ini`, mapped to the `persona` and `autonomy` roles in
-   profile `etc/models.json`, with `includePersonaSummary: false`). Dynamic
-   request-local LoRA scaling avoids prompt token bloat while keeping base
-   `Qwen3.5-9B` shared across roles.
+   Exploration episodes stay bounded, physical, and expressive (visually choosing an
+   open destination, reacting to notable presences, and reporting back warmly rather than
+   spinning in place to exhaust an 8-sector checklist), while casual conversation
+   receives a direct reply without unrequested detours from unverified passive
+   `RT-DETRv2` labels that lack VLM `inspect_frame` grounding (see
+   [companion exploration and discovery](COMPANION_BEHAVIOR.md#companion-exploration-and-discovery)).
+   - **Anti-backslide diagnostic rule (*ask why before writing a rule*):** Whenever
+     the robot behaves awkwardly on the physical floor, never react by writing an
+     imperative patch telling code *"do not do X; do Y instead"* without first
+     determining **why** the mind or body chose that action. Trace every behavioral
+     defect to its true root—missing or misleading sensory attribution, a violated
+     tier boundary below, or an SFT/RL training-data defect—and repair that owner.
+   - **Six cognitive tiers and hard walls ([mind & consciousness theory](../investigations/ROBOT_MIND_AND_CONSCIOUSNESS_THEORY.md#3-the-6-tier-cognitive--consciousness-taxonomy-of-ainekio), [software architecture](SYSTEM_ARCHITECTURE.md)):**
+     Every runtime computation belongs to exactly one tier, with explicit rules on
+     what is **forbidden** there so low-level motor/geometry code never invents
+     behavioral scripts and slow language models never babysit ankle angles:
+
+     | Tier | Role in Ainekio's Mind | Runtime Owners | Hard Boundary (Strictly Forbidden Here) |
+     | --- | --- | --- | --- |
+     | **1. Instinct** | Spinal/vestibular survival & `50 Hz` closed-loop balance for one primitive | ESP32-P4 `Microduck` (`int8`), `NeuralPose` 4-bar policy, `9–11 s` `I²t` thermal PWM cutoff, `3 min` idle Lay-Down, factual body-event sensing | Zero multi-step retry/unsnag loops, zero speech or quips, zero invented detours |
+     | **2. Calculation** | Deterministic spatial geometry & optical tracking without opinion | `3–5 Hz` 3D floor-plane `MoGe-2` projection, LK/RANSAC ground tracking, 1D along-track distance completion, `< 0.30 m` protrusion & `3.5 s` stall stop in standing `hold` | Zero hardcoded obstacle-avoidance turns, zero overshoot sign-reversals, zero mandatory 8-sector checklists |
+     | **3. Unconscious Mind** | Continuous interoceptive feeling, parallel social reflexes & attention ignition | `5 Hz` (`200 ms`) `15.05M`-param CPU `SubconsciousCore` (`0%` idle GPU) + 6-field `HomeostaticAffectState` (`valence`, `arousal`, `socialWarmth`, `curiosityDrive`, `restlessness`, `cognitiveLoad`) | Zero cron timers, fixed task rotations, scalar cooldown hacks, or awake startup `Desire Generator` scans |
+     | **4. Habit & Character** | Expressive motion translation & consolidated weight-space identity | CPU-isolated `Freestyle` motion generator (offline-merged `Q4_K_M` `0.8B` GGUF now; targeting a smaller merged causal model + compact motion DSL for zero-VRAM SBCs) and 4-stage evolving `Qwen4-35B-A3B` Persona LoRA co-loaded via `lora-scaled` with `tool-loop` | Zero memorized stock self-intros (*"Hello, I am Ainekio"*), ungrounded `"GPS"` text, unverified sightings, or `release_servos: true` collapses |
+     | **5. Conscious Choice (`The Why`)** | Unified Global Workspace, multimodal comprehension & intentional agency | Single 14-node `environment-mode.json` (`Qwen4-35B-A3B` `448×336` VLM, direct KV-cached entry without `0.8B` pre-triage, `Conversation History`, `Inner Dialogue`, `ForegroundMind` active/parked goals) across human, `body_event`, and `autonomy` turns | Zero split-brain amnesiac side graphs; zero hidden TTS calls outside visible `TTS Output` nodes (`tts-thinking-out` `muted: true` by default) |
+     | **6. Premeditation** | Self-authorship, dreams, weight consolidation & multi-week desires | 10-stage `Sleep Workflow` (`organizer` → `psychoanalyzer` → `curator` → `environment-training-curator` → `train-personalization` → `train-tool-loop` → `train-coding-lora` → `desire-generator` → `dreamer` → `rebuild-index`) | Never store dreams or self-retries as external physical fact; never hijack awake embodied presence with batch desire synthesis |
+2. **Staged Dynamic Persona LoRA & Continual Sleep Evolution:** A robot turned
+   on for the first time has zero lived experience or training data to generate
+   or train a Persona LoRA. Persona identity is therefore neither a static prompt
+   forever nor a weight-space LoRA available on day one; it develops across four
+   explicit stages (see
+   [Staged Persona LoRA and Sleep evolution](MODELS_AND_LEARNING.md#staged-persona-lora-and-sleep-evolution)):
+   - **Stage 1 — First Boot / Bootstrap Prompt Injection (`bootstrap_prompt`):**
+     No Persona LoRA exists yet (`includePersonaSummary: true`). The bootstrap
+     persona (`persona/core.json`, formatted via `PersonaFormatterNode` —
+     starting as a manually authored bootstrap seed in
+     `profiles/Ainekio/persona/core.json` until Sleep, Psychotherapist, and
+     Curator graduate the first trained adapter) is injected into cognitive
+     workflows **both** for conversational responses (`Dual Mode`,
+     `Environment Mode` replies) **and** for embodied action
+     decisions (`Environment Mode` `tool_loop` `messages[1].persona_prompt`
+     across human, body-event, and autonomous turns).
+   - **Stage 2 — Lived Experience Accumulation (`accumulating_experience`):**
+     Attributed conversations, movements, perceptions, reflections, and dreams
+     accumulate in rolling buffers (`conversation`, `inner`, `robot`) and
+     persistent episodic memory (`memory/episodic/`). Prompt injection stays
+     active (`includePersonaSummary: true`) while Sleep organizes and curates
+     memories until `minimumTrainableSamples` (with an independent held-out
+     evaluation split) is reached.
+   - **Stage 3 — First Persona LoRA Graduation & Prompt-Injection Handoff (`lora_graduated`):**
+     Once `trainableSamples >= minimumTrainableSamples`, Sleep's
+     `train-personalization` stage trains a `Qwen4-35B-A3B` GGUF Persona LoRA
+     (`adapter.gguf`, 4-bit QLoRA fit via `train_unsloth.py`, exported to `F16`
+     GGUF; `Qwen3.5-9B` supported on single-GPU fallback hosts) and verifies its
+     independent held-out evaluation gate (`candidateLoss <= baselineLoss`).
+     Activating it on the `persona` role automatically turns persona prompt
+     injection **OFF** (`globalSettings.includePersonaSummary: false`), suppressing
+     `persona_prompt`, `activePersona`, and `PersonaLoaderNode` formatted text
+     so identity and voice come from learned weights rather than prompt
+     stuffing. On the shared `Qwen4-35B-A3B` worker (`llama.cpp` `models.ini`
+     `lora-scaled`), the orthogonal Persona LoRA and `tool-loop` specialist LoRA
+     co-load dynamically per request: `[{ path: personaAdapter, scale: 1 }, { path: toolLoopAdapter, scale: 1 }]`
+     on native tool-calling turns and `[{ path: personaAdapter, scale: 1 }, { path: toolLoopAdapter, scale: 0 }]`
+     on non-tool turns (`Dual Mode`, structured assessments).
+   - **Stage 4 — Indefinite Sleep-Cycle Continual Evolution (`continual_sleep_evolution`):**
+     From graduation onward, the Sleep Workflow
+     ([`sleep-workflow.ts`](../../packages/core/src/queue/sleep-workflow.ts))
+     evolves and retrains the curated Persona, Task (`tool-loop`), and Coding LoRAs
+     indefinitely in strict 10-stage causal order: `organize-memory` → `review-persona`
+     (Psychotherapist LLM with `userInputOnly: false`, updating
+     `persona/core.json` + `persona/insights.json` and emitting an attributed
+     episodic `therapy_session` synthesis) → `curate-memory` →
+     `curate-environment-decisions` → `train-personalization` (retraining and
+     promoting updated GGUF adapters when `minimumNewSamples`, `cooldownHours`,
+     and `candidateLoss <= baselineLoss` pass) → `train-tool-loop` →
+     `train-coding-lora` → `run-desire-agent` → `dream` →
+     `rebuild-index`.
 3. **Inner Dialogue (`inner`) window into the mind:** `Inner Dialogue Buffer`
    (`inner_dialogue_buffer`) and `Inner Dialogue Memory Saver`
    (`inner_dialogue_saver`) record and persist internal reasoning (`thinking`),
@@ -79,11 +183,20 @@ owner-confirmed and non-negotiable:
      TypeScript TTS calls outside [`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts).
    - [`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)
      separates **outward companion speech** (`tts-out`, `defaultMode: "conversation"`
-     — natural talking, greeting, and muttering aloud, kept connected in production)
+     — natural talking, greeting, and muttering aloud, kept active in production)
      from **spoken internal thoughts** (`tts-thinking-out`, `defaultMode: "inner"`,
-     wired from `Inner Dialogue Buffer` — kept connected during development so the
-     owner hears what the robot is thinking, and turned off in production solely
-     by disconnecting or removing that node in the workflow editor).
+     wired from `Inner Dialogue Buffer`). `TTS Output` (`nodeType: "tts"`,
+     [`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts))
+     exposes a non-destructive `muted: boolean` property set to `muted: true` by
+     default on `tts-thinking-out` and on every background `defaultMode: "inner"`
+     thought/reflection workflow (`robot-autonomy-controller-mode.json`,
+     `train-of-thought.json`, `reflector-mode.json`, `dreamer-mode.json`, and
+     `desire-executor.json`), keeping each `TTS Output` node and its `Inner Dialogue Buffer`
+     passthrough edge intact on the workflow canvas so private inner thoughts and
+     background reflections stay silent by default (preventing unsolicited analytical
+     monologues and acoustic self-hearing loops on open microphones) and can be
+     toggled on (`muted: false`) or off non-destructively in the Flow Editor at
+     any time (disconnecting or removing the node remains optional).
    - **Switch Stage 1 — MetaHuman Chat Interface speaker control (profile `etc/voice.json`):**
      Selects **`Off`** (`speechDisabled: true`), **`Browser`** (`outputTarget: "local"`),
      or **`Body Control`** (`outputTarget: "robot"`).
@@ -105,16 +218,42 @@ owner-confirmed and non-negotiable:
      live sensor, conversational, and internal state, trigger **only** when
      reaching `100%` (`selectActivatedOperations`), and reset the triggered bar
      to `0%`.
-   - **`Full Auto`:** Continuous subconscious neural governance across live body
-     perception, environment/body identity, conversation, persona/mood, standing
-     persona goals, multi-day Agency desires, environment-scoped short-term goals,
-     inner life (`reflector`, `curiosity`, `dreamer`, `train-of-thought`,
-     `desire-agent`, `mood`, `sleep`), and embodied action
+   - **`Full Auto`:** Continuous `5 Hz` CPU subconscious neural governance across
+     live body perception, environment/body identity, conversation, persona/mood,
+     standing persona goals, multi-day Agency desires, environment-scoped
+     short-term goals, inner life, and embodied action
      ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)),
      coordinating parallel reflexive/social responses alongside deliberative
      objectives on a **learned watchful companion duty-cycle** (`5 Hz` CPU
      awareness with `0%` GPU idle rest between bounded System-2 episodes — never
-     pegging the GPU with nonstop back-to-back 9B loops).
+     pegging the GPU with nonstop back-to-back 9B loops). Full Auto separates
+     two operational regimes:
+     - **Awake Embodied Companion Autonomy (`bodyConnected: true`, outside sleep):**
+       Driven at `5 Hz` on CPU by `SubconsciousCore` over continuous `dt`-scaled
+       homeostatic affect (where prolonged physical stillness `secondsStationary`
+       naturally raises `restlessness`/boredom and `curiosityDrive` well before
+       hardware `idle_rest_v1` servo lay-down), spatial & object curiosity
+       (`SpatialCuriosity` unexplored sectors and novel affordances), social
+       presence, and recent conversation/inner streams. Selects **short-term
+       embodied goals** (`robot-autonomy-executor` → `environment-mode.json`:
+       exploring open sectors, boredom-driven wandering/stretching/playful
+       Freestyle gestures, inspecting interesting objects, proactive natural
+       conversation/check-ins with the owner, and pursuing **already-approved**
+       `status: "approved"` embodied desires) alongside **awake curiosity and
+       lightweight inner life** (`curiosity` outward conversational questions,
+       `inner-curiosity` self-directed wondering, `daydreamer` brief waking
+       daydreams, `train-of-thought`, `reflector`, and `mood`).
+     - **Sleep & Offline Downtime Consolidation (`sleep-workflow.ts` Stage 6
+       `run-desire-agent` & Stage 7 `dream`, or `bodyConnected: false` /
+       `sleepWindowActive: true` downtime):** Sole automatic home for
+       **Long-Horizon Desire Generation, Nurturing, and Planning** (`desire-agent`
+       over `nascent`, `evaluating`, `pending`, `planning`, `reviewing` desires
+       or `0`-desire synthesis) and overnight **`dreamer`**. Turning on an
+       embodied robot in `Full Auto` **never** triggers `Desire Generator` batch
+       synthesis or nurturing; during awake embodied presence, unapproved desire
+       cue resonance is noted passively in
+       `ForegroundMindState.cueRecalledDesires` as attributed evidence for later
+       Sleep/downtime nurturing while only `approved` desires may execute.
 6. **Golden rule of autonomy — continuous subconscious neural governance and distinct goal horizons (never scalar timers, hardcoded gates, or scripted behaviors):**
    - **What qualifies as robot autonomy:** Just as the 50 Hz `NeuralPose` policy
      maintains closed-loop sensorimotor plasticity (recovering from trips, floor
@@ -141,16 +280,33 @@ owner-confirmed and non-negotiable:
         human and experiential evidence (never from transient room props or the
         robot's own autonomous retries), and progresses through `planning`,
         `reviewing`, `awaiting_approval` / `approved`, `executing`, and outcome
-        review. Unapproved desires are never executed as room-search loops.
+        review. Automatic synthesis, nurturing, and planning (`desire-agent` over
+        `nascent`, `evaluating`, `pending`, `planning`, `reviewing` desires or
+        `0`-desire synthesis) run exclusively during **Sleep & Offline Downtime
+        Consolidation** (`sleep-workflow.ts` Stage 6 `run-desire-agent`, or
+        `bodyConnected: false` / `sleepWindowActive: true` downtime) or manual
+        invocation — never triggered on awake embodied startup. During awake
+        connected-body presence, unapproved desire cue resonance is noted passively
+        in `ForegroundMindState.cueRecalledDesires` as attributed evidence for
+        later Sleep/downtime nurturing, while only `status: "approved"` desires may
+        execute (and unapproved desires are never executed as room-search loops).
      3. *Short-Term Embodied Goals & Situational Curiosities (seconds to minutes):*
-        Immediate model-chosen pursuits in the current space — spotting boxes and
-        checking them out, exploring an unvisited sector, playing or stretching, or
-        initiating a natural conversation with the owner. Short-term goals belong to
-        the environment where they formed: when the robot enters a new environment
-        (such as switching between the physical world and a simulator), its models
-        recognize from live visual and body-identity state that prior room goals no
-        longer apply, let them age out or replace them, or ask the owner about the
-        new space.
+        Immediate model-chosen pursuits in the current space driven during **Awake
+        Embodied Companion Autonomy** (`bodyConnected: true`, outside sleep) by
+        continuous `dt`-scaled homeostatic affect (`secondsStationary` naturally
+        raising `restlessness`/boredom and `curiosityDrive` well before hardware
+        `idle_rest_v1` servo lay-down), `SpatialCuriosity` unexplored sectors and
+        novel affordances, social presence, and recent conversation/inner streams —
+        spotting boxes and inspecting them, exploring open sectors, boredom-driven
+        wandering/stretching/playful Freestyle gestures, initiating natural
+        conversation or check-ins with the owner, pursuing already-approved
+        embodied desires, or engaging awake curiosity and lightweight inner life
+        (`curiosity`, `inner-curiosity`, `daydreamer`, `train-of-thought`,
+        `reflector`, `mood`). Short-term goals belong to the environment where they
+        formed: when the robot enters a new environment (such as switching between
+        the physical world and a simulator), its models recognize from live visual
+        and body-identity state that prior room goals no longer apply, let them age
+        out or replace them, or ask the owner about the new space.
    - **Parallel responsiveness and live goal modulation during active work:**
      Pursuing an objective (for example, walking through a room searching for keys)
      must **never** blind the companion to new sensory or social evidence or force
@@ -161,11 +317,12 @@ owner-confirmed and non-negotiable:
      person, shifting face expression or gaze, steering, or parking-and-resuming the
      active objective — without requiring an unprompted heavy VLM image-capture cycle.
    - **Closed causal through-line across mind and body:** Perceptions, human
-     exchanges, environment transitions, daydreams, overnight dreams, waking
-     reflections, associative trains of thought, mood shifts, long-horizon desire
-     nurturing, approved-desire cue recall, and physical/social actions form one
-     connected causal loop through shared working and persistent memory — never
-     isolated fire-and-forget batch scripts.
+     exchanges, environment transitions, waking daydreams, curiosity questions,
+     reflections, associative trains of thought, mood shifts, passive unapproved
+     desire cue notes (`ForegroundMindState.cueRecalledDesires`), approved-desire
+     execution, physical/social actions, and Sleep/downtime overnight dreams and
+     long-horizon desire nurturing form one connected causal loop through shared
+     working and persistent memory — never isolated fire-and-forget batch scripts.
    - **Explicit non-qualification guard for all agents:** A scalar-only gate
      blind to semantic identities/goals, a single-track `continue` hold that ignores
      new cues while moving, hardcoded behavioral gates or cooldown timers, fixed task
@@ -174,6 +331,51 @@ owner-confirmed and non-negotiable:
      autonomous behavior misbehaves, fix the state attribution or retrain the neural
      governor and LoRA datasets rather than piling hardcoded rules onto TypeScript.
      See the [autonomy architecture overhaul plan](../investigations/salience-governor-overhaul-scratchpad.md).
+7. **Closed-loop self-sufficiency — verifier-gated Wake–Sleep evolution and collision-free physical safety (zero daily human babysitting):**
+   A traditional coding agent can run uninterrupted for days because every action is
+   checked by an immediate, objective environment oracle (compiler, test suite, git
+   worktree rollback). Ainekio reaches self-sufficiency only when **both** its daytime
+   physical life and its nighttime Sleep learning/self-repair operate inside closed
+   verifier loops rather than open-loop LLM optimism:
+   - **Continuous Tier-1/Tier-2 physical safety envelope beneath `Tier 5` VLM intent:**
+     A `1–2 s` VLM tool call (`Tier 5`) must never act as the real-time collision
+     sensor. While `Tier 5` chooses *where* and *why* to move, `Tier 2` (`MoGe-2` +
+     optical tracking + short-term egocentric obstacle ring) and `Tier 1` (`Microduck`
+     turn-in-place decoupling + tracking-error/stall detection) must enforce
+     continuous corridor clearance across the robot's full body width (detecting thin
+     chair/tripod legs, cords, low-texture drywall, and recent off-FOV obstacles swept
+     during turns) and halt cleanly in standing `hold` before contact.
+   - **Unattended nightly consolidation across all three `Qwen4-35B-A3B` LoRAs
+     (`Persona`, `Task / tool-loop`, `Coding`) with strict anti-collapse gates:**
+     During Sleep, Ainekio curates lived experience and evolves its orthogonal
+     request-local GGUF adapters without manual intervention—provided every candidate
+     passes **receipt-grounded rejection sampling (`ReST^EM`)**, **golden anchor
+     replay mixing** (preventing catastrophic forgetting), **frozen held-out and
+     simulator/worktree regression benchmarks** (`NavBench`, `TaskBench`, `CodeBench`),
+     and **versioned lineage archive + automatic canary rollback** (see
+     [Closed-loop three-LoRA Wake–Sleep self-sufficiency](MODELS_AND_LEARNING.md#closed-loop-three-lora-wakesleep-self-sufficiency)).
+   - **Immutable judge / mutable student boundary (Darwin Gödel Machine invariant):**
+     Autonomous self-repair (`System Code Review` running the local `coder` LoRA in an
+     isolated `git worktree`) may diagnose runtime incidents and propose or land
+     scoped fixes **only** when the candidate passes `./bin/audit check`,
+     `pnpm typecheck`, `pnpm test:qualification`, and the frozen benchmark suite—and
+     autonomous agents are **strictly forbidden** from editing or weakening
+     qualification gates, architecture guardrails, benchmark fixtures, or hardware
+     thermal/safety limits.
+
+## Self-sufficient companion architecture
+
+Self-sufficiency is the overarching system goal: **turn Ainekio on in a real home
+and it lives safely as a companion by day, then consolidates its memories, skills,
+and self-repairs by night during Sleep without requiring a human engineer or external
+coding agent to rescue it.**
+
+| Phase / Pillar | Responsibility | Authoritative Owners | Objective Verifier / Oracle (Why It Won't Drift or Crash) |
+| --- | --- | --- | --- |
+| **1. Awake Physical Safety & Navigation (`Tier 1 + Tier 2`)** | Pure turn-in-place (`< 8 cm` translation drift), dense full-width corridor clearance (catching thin legs/cords & low-texture walls), short-term egocentric obstacle ring across FOV blind spots, standing-hold stops | `Ainekio` ESP32-P4 `Microduck` / `NeuralPose`, `depth_motion_worker.py` (`MoGe-2`), `active_movement` | **`NavBench`** ([qualification](QUALIFICATION.md#self-sufficiency-maturity-levels-and-closed-loop-benchmark-suite)): headless MuJoCo `v2_lab` cluttered-room obstacle suite + physical floor **MDBC / MTBI** (`0` wall hits, `0` servo collapses) |
+| **2. Awake Companion Mind (`Tier 3 + Tier 4 + Tier 5`)** | `5 Hz` CPU `SubconsciousCore` watchful presence, 1-hop `14`-node `Environment Mode` (`Qwen4-35B-A3B` + `Persona` + `tool-loop` LoRAs), CPU-isolated `Freestyle`, attributed episodic & action-receipt logging | `SubconsciousCore`, `environment-mode.json`, `Freestyle` (`device = none`), Body Control `episodes` | **`TaskBench`**: `746`-turn frozen `specialist-evaluation.jsonl` + closed-loop simulated `v2_lab` search/conversation/`body_event`/preemption episodes |
+| **3. Nightly Multi-LoRA Sleep Consolidation (`Tier 6`)** | Automatic curation, anchor-mixed QLoRA fitting, GGUF export, benchmark verification, and hot-promotion (or rollback) for **Persona LoRA**, **Task (`tool-loop`) LoRA**, and **Coding LoRA** | `sleep-workflow.ts`, `training-automation.ts`, `environment-training-curator`, `environment-training-trainer`, local/RunPod Unsloth pipeline | **Receipt-Grounded `ReST^EM` Filter + Anchor Replay (`75–85%`) + Held-Out & Sim Gate (`candidate >= incumbent`, `0` red-flag leaks) + Canary Rollback** ([contract](MODELS_AND_LEARNING.md#closed-loop-three-lora-wakesleep-self-sufficiency)) |
+| **4. Bounded Autonomous Self-Repair (`Tier 6` Engineering)** | Triage unresolved runtime/episode errors (`collectSystemReviewIssues`), reproduce and patch in a disposable `git worktree` using local `Qwen4-35B-A3B` `coder` LoRA, harvest verified error-recovery traces | `system-code-review-mode.json`, `TerminalRuntime` / Qwen Code worktree sandbox, `ainekio-coding-lora` pipeline | **`CodeBench`**: frozen `eval_tasks.json` worktree benchmark + `./bin/audit check` (`0` violations) + `pnpm typecheck` + `pnpm test:qualification` (`4/4` immutable Golden Gates) |
 
 ## Robot functions
 
@@ -194,28 +396,46 @@ function has been demonstrated on the current installation.
 
 - Models interpret requests and evidence, select relevant context, choose behavior
   and assess outcomes. Code exposes capabilities, executes selections and preserves
-  accurate attribution and results.
+  accurate attribution and results. Both conversational replies and embodied
+  action decisions carry the companion's active persona stage: bootstrap
+  `persona/core.json` prompt injection in Stages 1–2 (`includePersonaSummary: true`)
+  and the request-local `Qwen4-35B-A3B` Persona LoRA co-loaded with `tool-loop` in
+  Stages 3–4 (`includePersonaSummary: false`).
 - Model-backed functions use visible, editable node workflows. Model roles describe
   inference responsibilities; concrete deployments and adapters are configuration.
 - Speech, sensing, movement and independent work can overlap where the body and
   providers support it. Requested ordering and actual data dependencies remain
   meaningful; a reply about an action needs that action's evidence.
 - **Full Auto continuously governs, modulates, rests watchfully, and carries out
-  meaningful self-directed activity from learned weights while enabled.** Driven by
-  the `5 Hz` CPU `SubconsciousCore` neural governor alongside deliberative
-  Persona/Planner workflows, it perceives live Body Control streams, notices
-  environment transitions and talks naturally with its owner, acknowledges people
-  and cues in parallel with ongoing motion, pursues environment-scoped short-term
-  curiosities, muses, reflects on dreams and experiences, nurtures multi-day Agency
-  desires over time, shifts mood when warranted, or runs the Sleep workflow.
-  Watchful `5 Hz` CPU presence (`hold_subconscious`, `0%` GPU idle) between bounded
-  System-2 episodes is healthy learned companion pacing: pegging the GPU with
-  nonstop back-to-back 9B loops, obsessing over an unachievable goal from a prior
-  environment, going permanently dormant and blind after a single task, or
-  substituting hardcoded gates, timers, or task rotations are all invalid Full Auto
-  behavior. See the
+  meaningful self-directed activity from learned weights while enabled, respecting
+  the awake-embodied vs. Sleep/downtime boundary.** Driven by the `5 Hz` CPU
+  `SubconsciousCore` neural governor alongside deliberative Persona/Planner
+  workflows (using bootstrap persona prompt injection in Stages 1–2 and the
+  co-loaded `Qwen4-35B-A3B` Persona LoRA evolved by Sleep + Psychotherapist in Stages
+  3–4), awake connected-body autonomy (`bodyConnected: true`, outside sleep)
+  perceives live Body Control streams, notices environment transitions, responds
+  to stillness-driven `restlessness`/boredom and `curiosityDrive` well before
+  hardware `idle_rest_v1` lay-down, talks naturally and checks in with its owner,
+  acknowledges people and cues in parallel with ongoing motion, pursues
+  environment-scoped short-term curiosities and already-`approved` embodied
+  desires, engages awake curiosity and lightweight inner life (`curiosity`,
+  `inner-curiosity`, `daydreamer`, `train-of-thought`, `reflector`, `mood`), and
+  notes unapproved desire cues passively in `ForegroundMindState.cueRecalledDesires`.
+  Long-horizon desire synthesis, nurturing, and planning (`desire-agent`) and
+  overnight `dreamer` belong strictly to **Sleep & Offline Downtime Consolidation**
+  (`sleep-workflow.ts` Stages 6–7 or `bodyConnected: false` /
+  `sleepWindowActive: true` downtime) — turning on an embodied robot in `Full Auto`
+  never triggers `Desire Generator` batch scans. Watchful `5 Hz` CPU presence
+  (`hold_subconscious`, `0%` GPU idle) between bounded System-2 episodes is healthy
+  learned companion pacing: pegging the GPU with nonstop back-to-back 9B loops,
+  launching long-horizon desire synthesis on awake startup, obsessing over an
+  unachievable goal from a prior environment, going permanently dormant and blind
+  after a single task, or substituting hardcoded gates, timers, or task rotations
+  are all invalid Full Auto behavior. See the
   [Full Auto contract](COMPANION_BEHAVIOR.md#full-auto-continuity--owner-contract).
-- Conversation can be valuable without creating a physical task or a durable goal.
+- Conversation can be valuable without creating a physical task or a durable
+  goal; casual remarks are answered directly rather than hijacked by unverified
+  passive detections ([companion exploration and discovery](COMPANION_BEHAVIOR.md#companion-exploration-and-discovery)).
 - Persona, recent buffers, persistent memories and learned parameters have distinct
   roles. Relevant selected context retains speaker, source, time and uncertainty;
   imagined material does not become an observed event.
@@ -229,6 +449,18 @@ function has been demonstrated on the current installation.
   power and notifies Ainekio OS only on genuine mechanical binds. Movement defects
   are repaired in the neural policy or kinematics—never by adding recursive LLM
   movement-recalculation loops or host-side target clamps.
+- **Standing-hold `stop` vs. emergency PWM servo release (`V2`):** On ESP32-P4
+  ([`controller_motion.c`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/firmware/esp32p4-wifi6/main/controller_motion.c)),
+  `stop` with `detach: true` (`move_body(mode: "stop", release_servos: true)` →
+  `command: "release"`) invokes
+  `ainekio_pca_emergency_disable(output, AINEKIO_PCA_FAULT_EMERGENCY)`, immediately
+  disarming all 12 servo PWM outputs so the quadruped collapses limp under gravity.
+  Mid-task locomotion halts, stall recovery, and orientation recovery **must always**
+  use ordinary standing-hold `stop` (`release_servos: false` / `detach: false`,
+  holding powered pose). `embodied_tool_dispatch` admits `detach: true` only when a
+  human instruction explicitly requests relaxing, releasing, or powering down
+  servos/motors (separate from body-local inactivity Lay-Down-then-release; see
+  [Motion and posture](BODY_CAPABILITIES.md#motion-and-posture)).
 - Responsiveness and useful learning require measured outcomes. Local Body Control,
   Q6A and remote compute placement depend on actual capacity and latency. The owner
   can inspect and steer the system through its existing interfaces and diagnostics.
@@ -274,7 +506,7 @@ alongside Body Control episodes:
 - **Live bridge and robot status state:** `logs/run/environment-bridge-state.json`,
   `logs/run/robot-operator-state.json`, and profile `state/robot-status.json`
   (written exclusively by the single `robot-status-out` writer in the unified
-  17-node [`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json),
+  14-node [`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json),
   projecting authenticated body link, observation summary, and active robot executions).
 - **Autonomy & Environment execution entrypoints:** Human turns, non-fast body
   events (`origin: "body_event"`), and embodied autonomous intentions selected by

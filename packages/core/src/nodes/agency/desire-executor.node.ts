@@ -33,6 +33,7 @@ import {
 } from '../../escalation-backend.js';
 import { executeBigBrotherTool } from '../../terminal/client.js';
 import type { TerminalAccess, TerminalProvider } from '../../terminal/types.js';
+import { detectTerminalOnlineExposure } from '../../terminal/trust-policy.js';
 import { resolveBigBrotherDelegationModel } from '../../model-resolver.js';
 import { callLLM } from '../../model-router.js';
 import { assertAgencyOwner, loadConfig as loadAgencyConfig } from '../../agency/config.js';
@@ -81,7 +82,7 @@ function buildTaskPrompt(step: PlanStep, desire: Desire, taskPromptTemplate = DE
   });
 }
 
-const TERMINAL_PROVIDERS = new Set<TerminalProvider>(['claude-code', 'codex', 'gemini']);
+const TERMINAL_PROVIDERS = new Set<TerminalProvider>(['claude-code', 'codex', 'gemini', 'qwen-code']);
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (!signal?.aborted) return;
@@ -106,6 +107,12 @@ export function resolveDesireStepToolAccess(
   policy: { trustLevel: TrustLevel; agencyMode: AgencyConfig['mode'] },
 ): TerminalAccess {
   if (step.risk === 'none') {
+    return 'read-only';
+  }
+  if (detectTerminalOnlineExposure().exposed) {
+    return 'read-only';
+  }
+  if (policy.trustLevel === 'observe' || policy.trustLevel === 'suggest') {
     return 'read-only';
   }
   const explicitlyOwnerApproved = desire.review?.autoApprove === false;

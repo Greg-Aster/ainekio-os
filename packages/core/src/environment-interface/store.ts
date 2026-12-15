@@ -26,11 +26,13 @@ import type {
   EnvironmentBridgeTextStreamItem,
   EnvironmentCommandWork,
   EnvironmentFeedback,
+  EnvironmentLocomotionMeasurement,
   EnvironmentObservation,
   EnvironmentSessionState,
   EnvironmentVisualFrame,
 } from './types.js';
 import { environmentActionHasEnded } from './types.js';
+import { effectiveForwardClearanceMetres, summarizeDepthSpatialClearance, summarizeEgocentricRingHazard } from './active-task.js';
 import { validEnvironmentJpegDataUrl } from './visual-correlation.js';
 import {
   environmentActionStageDurations,
@@ -366,6 +368,7 @@ interface LocomotionWakeSnapshot {
   posX?: number;
   posY?: number;
   centerMetres?: number;
+  ringHazard?: boolean;
 }
 
 const MAX_EMPTY_SENSOR_WAIT_CACHE = 64;
@@ -389,8 +392,15 @@ function extractLocomotionWakeSnapshot(value: Record<string, unknown>, nowMs: nu
   const target = isRecord(value.target) ? value.target : null;
   const depthSpatial = position && isRecord(position.depthSpatial) ? position.depthSpatial : null;
   const depth = position && isRecord(position.depth) ? position.depth : null;
-  const depthCenters = [finiteNumber(depthSpatial?.centerMetres), finiteNumber(depth?.centerMetres)]
-    .filter((v): v is number => v !== undefined);
+  const summarizedClearance = position
+    ? summarizeDepthSpatialClearance(position as unknown as EnvironmentLocomotionMeasurement['position'])
+    : null;
+  const ringHazard = summarizeEgocentricRingHazard(value, 'any') !== null;
+  const depthCenters = [
+    summarizedClearance ? effectiveForwardClearanceMetres(summarizedClearance) : undefined,
+    finiteNumber(depthSpatial?.centerMetres),
+    finiteNumber(depth?.centerMetres),
+  ].filter((v): v is number => v !== undefined);
   return {
     wakeAt: nowMs,
     positionAvailable: typeof position?.available === 'boolean' ? position.available : undefined,
@@ -405,6 +415,7 @@ function extractLocomotionWakeSnapshot(value: Record<string, unknown>, nowMs: nu
     posX: finiteNumber(position?.xMetres),
     posY: finiteNumber(position?.yMetres),
     centerMetres: depthCenters.length ? Math.min(...depthCenters) : undefined,
+    ringHazard,
   };
 }
 
@@ -433,6 +444,9 @@ function shouldWakeLocomotionWaiters(
   if (next.centerMetres !== undefined && next.centerMetres < LOCOMOTION_WAKE_OBSTACLE_METRES) {
     return true;
   }
+  if (next.ringHazard) {
+    return true;
+  }
   if (prev.yawDegrees !== undefined && next.yawDegrees !== undefined) {
     if (circularDegreesDelta(prev.yawDegrees, next.yawDegrees) >= LOCOMOTION_WAKE_YAW_DEG) return true;
   } else if ((prev.yawDegrees === undefined) !== (next.yawDegrees === undefined)) {
@@ -448,6 +462,13 @@ function shouldWakeLocomotionWaiters(
     || (prev.posY === undefined) !== (next.posY === undefined)
   ) {
     return true;
+  }
+  const hasAvailableSource = next.positionAvailable === true
+    || next.yawAvailable === true
+    || next.cameraAvailable === true
+    || next.targetAvailable === true;
+  if (!hasAvailableSource) {
+    return false;
   }
   return next.wakeAt - prev.wakeAt >= LOCOMOTION_WAKE_INTERVAL_MS;
 }
@@ -1037,7 +1058,18 @@ export async function recordEnvironmentLocomotionMeasurement(sessionId: string, 
   const observation = session?.latestObservation;
   if (!session || sessionStatus(session) !== 'connected' || !observation) return false;
   const body = isRecord(observation.state?.body) ? observation.state.body : {};
-  const sources = Object.values(value);
+  const topRing = isRecord(value.egocentricObstacleRing)
+    && value.egocentricObstacleRing.schema === 'ainekio-egocentric-ring-v1'
+    ? value.egocentricObstacleRing
+    : null;
+  if (topRing) {
+    if (typeof topRing.available !== 'boolean') return false;
+    if (topRing.robotId !== undefined && topRing.robotId !== body.robotId) return false;
+    if (topRing.sessionId !== undefined && topRing.sessionId !== sessionId) return false;
+  }
+  const sources = Object.entries(value)
+    .filter(([key]) => !(key === 'egocentricObstacleRing' && topRing))
+    .map(([, source]) => source);
   if (!sources.length || sources.some(source => !isRecord(source)
     || typeof source.available !== 'boolean'
     || source.robotId !== body.robotId
@@ -1540,6 +1572,7 @@ export function enqueueConnectedEnvironmentStops(
 
 export function pendingEnvironmentCancellations(sessionId: string): Record<string, unknown>[] {
   return getQueueManager().getAllTasks().filter(task => task.type === 'environment_command'
+    && !task.input.movementUpdate
     && task.input.sessionId === sessionId && task.cancellationRequestedAt && ['leased', 'waiting'].includes(task.state))
     .map(task => ({ cancellationId: `${task.id}:cancel:${task.cancellationRequestedAt}`,
       actionId: task.input.id, bodyLease: task.bodyLease, executionId: task.durable?.executionId,
@@ -1841,12 +1874,79 @@ export function reconcileEnvironmentVisualRead(task: QueuedTask, manager: Unifie
   manager.complete(task.id, false, { code: 'bridge_disconnected', message, retryable: false });
 }
 
-export function releaseEnvironmentStreamWork(sessionId: string, owner?: string): void {
+function isEnvironmentCommandAccepted(task: QueuedTask): boolean {
+  if (!task.durable) return false;
+  if (getProfileLockReason(task.username)) return true;
+  let store: ExecutionStore | undefined;
+  try {
+    store = openExecutionStore(task.username);
+    return store.dispatch(task.durable.effectId).status !== 'admitted';
+  } catch {
+    return true;
+  } finally {
+    store?.close();
+  }
+}
+
+function reconcileUnacceptedStreamCommand(task: QueuedTask, owner: string): void {
   const manager = getQueueManager();
+  const current = manager.getTask(task.id);
+  if (!current || current.type !== 'environment_command' || current.state !== 'leased' || current.leaseOwner !== owner) {
+    return;
+  }
+  if (isEnvironmentCommandAccepted(current)) return;
+  const actionId = typeof current.input.id === 'string' && current.input.id.trim()
+    ? current.input.id.trim()
+    : current.id;
+  try {
+    const recorded = recordEnvironmentActionResult({
+      id: `stream-disconnected:${current.id}:${owner}`,
+      timestamp: new Date().toISOString(),
+      type: 'outcome_unknown',
+      actionId,
+      message: 'Environment action stream closed before adapter acceptance',
+      data: {
+        producer: 'environment-bridge',
+        delivery: { stage: 'acceptance', outcome: 'unknown' },
+      },
+    });
+    if (recorded?.action.executionId) {
+      const store = openExecutionStore(recorded.username);
+      void relayExecutionOutbox(store, recorded.action.executionId).finally(() => store.close());
+    }
+  } catch (error) {
+    if (!isProfileLockedError(error)) {
+      console.error('[environment-bridge] Failed to reconcile orphaned stream command:', error);
+    }
+  }
+}
+
+export function releaseEnvironmentStreamWork(
+  sessionId: string,
+  owner?: string,
+  unyieldedTaskIds?: ReadonlySet<string>,
+): void {
+  const manager = getQueueManager();
+  const streamScopedOwner = typeof owner === 'string' && owner.startsWith(`environment-adapter:${sessionId}:`);
   for (const task of manager.getAllTasks()) {
-    if (task.type === 'environment_command' && task.input.type === 'speak' && task.input.sessionId === sessionId
+    if (task.type === 'environment_command' && task.input.sessionId === sessionId
       && task.state === 'leased' && (!owner || task.leaseOwner === owner)) {
-      manager.requeue(task, { code: 'outcome_unknown', message: 'Speech delivery connection ended', retryable: false });
+      if (unyieldedTaskIds?.has(task.id)) {
+        manager.releaseForRedelivery(task.id);
+        continue;
+      }
+      if (task.input.type === 'speak') {
+        manager.requeue(task, { code: 'outcome_unknown', message: 'Speech delivery connection ended', retryable: false });
+        continue;
+      }
+      if (streamScopedOwner && owner && !isEnvironmentCommandAccepted(task)) {
+        if (task.input.type === 'faceExpression') {
+          reconcileUnacceptedStreamCommand(task, owner);
+        } else {
+          const timer = setTimeout(() => reconcileUnacceptedStreamCommand(task, owner), 2_000);
+          timer.unref?.();
+        }
+      }
     }
     if (task.handler === 'environment.visual-read' && task.input.sessionId === sessionId
       && ['queued', 'leased', 'waiting'].includes(task.state)
@@ -1923,6 +2023,7 @@ export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): Re
   let admitted = feedback.type === 'accepted' && manager.hasCurrentBodyLease(task.id)
     && !task.cancellationRequestedAt && (!task.deadline || Date.parse(task.deadline) > Date.now());
   let deliveryOnly = false;
+  let alreadySettledBeforeCancel = false;
   if (task.durable) {
     const store = openExecutionStore(task.username);
     try {
@@ -1945,29 +2046,47 @@ export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): Re
         const transport = feedback.data?.producer === 'environment-bridge' && delivery !== undefined;
         deliveryOnly = previous?.kind === 'delivery_result' || !previous && effect.status === 'completed'
           && feedback.type === 'outcome_unknown'
-          && (transport && delivery?.outcome === 'unknown' || feedback.data?.executionEnded === true);
+          && (transport && delivery?.outcome === 'unknown' || feedback.data?.executionEnded === true || Boolean(task.input.movementUpdate));
         const priorResult = effect.status === 'completed' && !previous && !transport
           && ['completed', 'failed', 'rejected', 'cancelled', 'expired'].includes(feedback.type)
           ? store.events(effect.executionId).filter(event => event.actionId === feedback.actionId && event.kind === 'physical_result').at(-1)
           : undefined;
-        const reconcilesEventId = priorResult && isRecord(priorResult.payload)
-          && (task.input.type === 'faceExpression'
-              && (priorResult.payload.feedback as EnvironmentFeedback | undefined)?.type === 'outcome_unknown'
-            || (priorResult.payload.feedback as EnvironmentFeedback | undefined)?.data?.producer === 'owner_confirmation'
-            || (priorResult.payload.feedback as EnvironmentFeedback | undefined)?.type === 'outcome_unknown'
-              && (priorResult.payload.feedback as EnvironmentFeedback | undefined)?.data?.executionEnded === true)
-          ? priorResult.eventId : undefined;
-        store.deliverActionResult(effect.executionId, feedback.actionId, {
-          eventId: feedback.id, kind: previous?.kind ?? (deliveryOnly ? 'delivery_result' : 'physical_result'),
-          actionId: feedback.actionId, workItemId: task.id,
-          ...(previous?.parentEventId || reconcilesEventId ? { parentEventId: previous?.parentEventId ?? reconcilesEventId } : {}),
-          payload: { feedback, action: task.input },
-        }, feedback.type === 'outcome_unknown', ['rejected', 'expired', 'cancelled'].includes(feedback.type),
-        task.startedAt || task.bodyLease ? task : undefined, { deliveryOnly, reconcilesEventId, executionEnded: environmentActionHasEnded(feedback) });
+        const priorFeedback = priorResult && isRecord(priorResult.payload)
+          ? priorResult.payload.feedback as EnvironmentFeedback | undefined
+          : undefined;
+        const reconcilesEventId = priorFeedback
+          && (task.input.type === 'faceExpression' && priorFeedback.type === 'outcome_unknown'
+            || priorFeedback.data?.producer === 'owner_confirmation'
+            || priorFeedback.type === 'outcome_unknown' && priorFeedback.data?.executionEnded === true)
+          ? priorResult!.eventId : undefined;
+        alreadySettledBeforeCancel = Boolean(
+          effect.status === 'completed'
+          && !previous
+          && !deliveryOnly
+          && !reconcilesEventId
+          && feedback.type === 'cancelled'
+          && priorFeedback
+          && priorFeedback.type !== 'outcome_unknown'
+          && (
+            priorFeedback.type === 'completed'
+            || priorFeedback.type === 'cancelled'
+            || Boolean(task.cancellationRequestedAt)
+            || store.get(effect.executionId).cancelledAt !== null
+          ),
+        );
+        if (!alreadySettledBeforeCancel) {
+          store.deliverActionResult(effect.executionId, feedback.actionId, {
+            eventId: feedback.id, kind: previous?.kind ?? (deliveryOnly ? 'delivery_result' : 'physical_result'),
+            actionId: feedback.actionId, workItemId: task.id,
+            ...(previous?.parentEventId || reconcilesEventId ? { parentEventId: previous?.parentEventId ?? reconcilesEventId } : {}),
+            payload: { feedback, action: task.input },
+          }, feedback.type === 'outcome_unknown', ['rejected', 'expired', 'cancelled'].includes(feedback.type),
+          task.startedAt || task.bodyLease ? task : undefined, { deliveryOnly, reconcilesEventId, executionEnded: environmentActionHasEnded(feedback) });
+        }
       }
     } finally { store.close(); }
   }
-  if (!deliveryOnly && (task.state === 'leased' || task.state === 'waiting')) {
+  if (!deliveryOnly && !alreadySettledBeforeCancel && (task.state === 'leased' || task.state === 'waiting')) {
     if (feedback.type === 'completed') {
       manager.complete(task.id, true, { deliveryStatus: feedback.type, feedback,
         actionTiming: { coreFeedbackReceivedAt: new Date().toISOString() } });
@@ -1983,9 +2102,31 @@ export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): Re
     } else if (feedback.type === 'failed' || feedback.type === 'rejected') {
       manager.complete(task.id, false, { code: `adapter_${feedback.type}`, message: feedback.message, retryable: false });
     }
-  } else if (task.state === 'queued') {
+  } else if (!alreadySettledBeforeCancel && task.state === 'queued') {
     if (feedback.type === 'cancelled') manager.cancel(task.id, feedback.message);
     if (feedback.type === 'expired') manager.expire(task.id);
+  }
+  if (!deliveryOnly && task.input.type === 'move' && !task.input.movementUpdate && environmentActionHasEnded(feedback)) {
+    for (const update of manager.getAllTasks()) {
+      if (update.type !== 'environment_command'
+        || update.input.movementUpdate?.actionId !== feedback.actionId
+        || update.input.sessionId !== task.input.sessionId
+        || update.username !== task.username
+        || update.durable?.executionId !== task.durable?.executionId) continue;
+      if (update.state === 'queued') {
+        manager.cancel(update.id, 'Parent motion ended before steering update was sent');
+      } else if (update.state === 'leased' || update.state === 'waiting') {
+        // The parent ending makes further steering impossible without establishing whether this update was applied.
+        recordEnvironmentActionResult({
+          id: `movement-update-parent-ended:${update.id}`,
+          actionId: String(update.input.id || update.id),
+          timestamp: feedback.timestamp,
+          type: 'outcome_unknown',
+          message: 'Parent motion ended before steering update acknowledgement was confirmed',
+          data: { executionEnded: true, parentActionId: feedback.actionId, parentResultId: feedback.id },
+        });
+      }
+    }
   }
   const current = manager.getTask(task.id) || task;
   const recorded = {
@@ -2000,17 +2141,32 @@ export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): Re
 
 getQueueManager().addEventListener(event => {
   if (!event.taskId) return;
-  const task = getQueueManager().getTask(event.taskId);
+  const manager = getQueueManager();
+  const task = manager.getTask(event.taskId);
   if (task?.type !== 'environment_command' && task?.handler !== 'environment.visual-read') return;
+  if (task.type === 'environment_command' && task.input.movementUpdate
+    && task.cancellationRequestedAt && ['leased', 'waiting'].includes(task.state)) {
+    manager.acknowledgeCancellation(task.id, {
+      deliveryStatus: 'cancelled',
+      feedback: {
+        id: `movement-update-cancelled:${task.id}`,
+        actionId: String(task.input.id || task.id),
+        timestamp: new Date().toISOString(),
+        type: 'cancelled',
+        message: task.cancellationReason || 'Movement update cancelled',
+        data: { producer: 'environment-bridge', movementUpdate: true },
+      },
+    });
+    return;
+  }
   if (task.handler === 'environment.visual-read' && task.input.vision?.operation !== 'depthDemand'
     && event.type === 'task_enqueued') {
-    reconcileEnvironmentVisualRead(task, getQueueManager());
+    reconcileEnvironmentVisualRead(task, manager);
     if (task.state !== 'queued') return;
   }
   if (task.handler === 'environment.visual-read' && event.type === 'task_enqueued'
     && task.input.vision?.operation === 'depthDemand'
     && (!peekEnvironmentBridgeState().enabled || !getEnvironmentActionSubscriberCount(String(task.input.sessionId)))) {
-    const manager = getQueueManager();
     if (manager.claim(task.id, `environment-adapter:${task.input.sessionId}`)) {
       manager.complete(task.id, false, { code: 'bridge_disconnected',
         message: 'Camera read requires the selected Environment Bridge connection', retryable: false });

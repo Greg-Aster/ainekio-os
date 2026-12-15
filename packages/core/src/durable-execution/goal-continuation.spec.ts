@@ -209,16 +209,16 @@ if (restartRequest) {
   process.exit(0)
 }
 
-test('greeting has no durable goal and executes only fast-triage + reasoning-model', async () => {
+test('greeting has no durable goal and executes only reasoning-model directly', async () => {
   await withUserContext(user, async () => {
     const current = freshObservation('greeting')
     recordEnvironmentObservation(current)
     const before = calls.length
-    replies.push({ route: 'simple_chat', needsMemory: false, needsToolUse: false }, 'Doing great, thanks!')
+    replies.push('Doing great, thanks!')
     const state = await run({ graph: graph('environment'), context: { ...context(current), userMessage: 'How are you today?' } })
     assert.equal(state.status, 'completed', state.error?.stack)
     assert.equal(snapshot(state.executionId!).task, null)
-    assert.equal(calls.length - before, 2)
+    assert.equal(calls.length - before, 1)
   })
 })
 
@@ -231,7 +231,6 @@ test('multi-step capture + complete_or_park_objective commits completion and del
       const ctx = { ...context(current), userMessage: 'Find the fixture box and tell me where it is.' }
       const before = calls.length
       replies.push(
-        { route: 'multi_step_loop', needsMemory: false, needsToolUse: false },
         toolReply([{ id: 'c1', name: 'sense_environment', args: { capture_photo: true } }]),
       )
       let state = await run({ graph: graph('environment'), context: ctx })
@@ -246,12 +245,12 @@ test('multi-step capture + complete_or_park_objective commits completion and del
       )
       state = await run({ graph: graph('environment'), context: ctx, executionId: state.executionId })
       assert.equal(state.status, 'completed', state.error?.stack)
-      assert.equal(calls.length - before, 3, 'Triage + Step 1 + Step 2 only')
+      assert.equal(calls.length - before, 2, 'Direct Step 1 + Step 2 only')
       assert.equal(snapshot(state.executionId!).task?.decision.objectiveComplete, true)
       assert.equal(loadBufferForUser(username, 'conversation').messages.filter(e => e.content === 'The target is beside the blue box.').length, 1)
       // Replay must not re-run any model call or duplicate reply
       await run({ graph: graph('environment'), context: ctx, executionId: state.executionId })
-      assert.equal(calls.length - before, 3)
+      assert.equal(calls.length - before, 2)
       assert.equal(loadBufferForUser(username, 'conversation').messages.filter(e => e.content === 'The target is beside the blue box.').length, 1)
     } finally { disconnect() }
   })
@@ -263,7 +262,6 @@ for (const status of ['parked', 'await_user'] as const) {
       const current = freshObservation(`park-${status}`)
       recordEnvironmentObservation(current)
       replies.push(
-        { route: 'multi_step_loop', needsMemory: false, needsToolUse: false },
         toolReply([{
           id: 'p1',
           name: 'complete_or_park_objective',
@@ -287,31 +285,35 @@ for (const status of ['parked', 'await_user'] as const) {
   })
 }
 
-test('rejected 1-shot motion ends as failed without fabricating objective completion or retrying', async () => {
+test('rejected physical posture motion ends as failed without fabricating objective completion or retrying', async () => {
   await withUserContext(user, async () => {
-    const current = freshObservation('rejected-oneshot')
+    const current = freshObservation('rejected-posture')
     recordEnvironmentObservation(current)
     const disconnect = connectAdapter(current.sessionId!)
     try {
       const before = calls.length
       replies.push(
-        { route: 'one_shot_action', needsMemory: false, needsToolUse: false },
-        {
-          response: '',
-          taskDecision: { objective: 'Stand up.', completionCriteria: 'Stand completes.', outcome: 'act', reason: 'Requested stand.', continuationPolicy: 'none', requiredCompletionBasis: 'action_result' },
-          program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'stand' } }] },
-        },
+        toolReply([{ id: 'rej_1', name: 'control_posture_or_expression', args: { kind: 'posture', description: 'stand' } }]),
       )
       let state = await run({ graph: graph('environment'), context: { ...context(current), userMessage: 'Stand up.' } })
       assert.equal(state.status, 'waiting', state.error?.stack)
       completeAction(current, 'requestMotion', 'rejected-stand', 'rejected')
+      replies.push(
+        toolReply([{ id: 'rej_2', name: 'complete_or_park_objective', args: { status: 'failed', summary: 'Stand motion was rejected.' } }]),
+      )
       state = await run({ graph: graph('environment'), context: context(current), executionId: state.executionId })
       assert.equal(state.status, 'completed', state.error?.stack)
       assert.equal(calls.length - before, 2)
       const saved = snapshot(state.executionId!)
       assert.equal(saved.task?.decision.outcome, 'failed')
       assert.equal(saved.task?.decision.objectiveComplete, false)
-      assert.equal(saved.task?.feedback?.type, 'rejected')
+      assert.ok(
+        saved.events.some(event => event.kind === 'physical_result' && (event.payload as any)?.feedback?.type === 'rejected'),
+        'Durable execution retains the correlated rejected physical_result event',
+      )
+      const step2Messages = calls.at(-1)!.messages
+      const rejectedToolMsg = step2Messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'rej_1')
+      assert.ok(rejectedToolMsg && JSON.parse(rejectedToolMsg.content).status === 'rejected', 'Model receives factual rejected tool receipt before committing failed')
       assert.equal(takeAdapterActions(current.sessionId!).length, 0)
     } finally { disconnect() }
   })
@@ -324,7 +326,6 @@ test('fresh process restores mid-loop tool checkpoint and runs only the next rea
     const disconnect = connectAdapter(current.sessionId!)
     try {
       replies.push(
-        { route: 'multi_step_loop', needsMemory: false, needsToolUse: false },
         toolReply([{ id: 'r1', name: 'sense_environment', args: { capture_photo: true } }]),
       )
       const started = await run({ graph: graph('environment'), context: context(current) })

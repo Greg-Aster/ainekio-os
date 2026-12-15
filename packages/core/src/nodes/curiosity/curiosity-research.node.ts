@@ -275,7 +275,8 @@ export async function executeCuriosityResearch(
         if (delegated) {
           const provider = (delegated.metadata?.cliProvider === 'claude-code'
             || delegated.metadata?.cliProvider === 'codex'
-            || delegated.metadata?.cliProvider === 'gemini')
+            || delegated.metadata?.cliProvider === 'gemini'
+            || delegated.metadata?.cliProvider === 'qwen-code')
             ? delegated.metadata.cliProvider
             : undefined
           externalEvidence = await runExternalCuriosityResearch(

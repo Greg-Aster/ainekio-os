@@ -55,6 +55,8 @@ class TrainerContractTest(unittest.TestCase):
             source = root / "llama.cpp-source"
             source.mkdir()
             (source / "convert_lora_to_gguf.py").write_text("# fixture converter")
+            (source / "conversion").mkdir()
+            (source / "conversion" / "qwen4exp.py").write_text("# fixture qwen4exp converter")
             base = root / "cached-pinned-base"
             base.mkdir()
             hub = MagicMock()
@@ -70,10 +72,15 @@ class TrainerContractTest(unittest.TestCase):
                 self.assertEqual(command[4:7], [str(base), "--outtype", "f16"])
                 Path(command[-1]).write_bytes(b"GGUFadapter-fixture")
 
-            with patch.dict(sys.modules, {"huggingface_hub": hub, "unsloth_zoo.llama_cpp": zoo}), \
+            with patch.dict(os.environ, {"LLAMA_CPP_SOURCE": str(root / "absent-preinstalled-source")}), \
+                    patch.dict(sys.modules, {"huggingface_hub": hub, "unsloth_zoo.llama_cpp": zoo}), \
                     patch.object(trainer.subprocess, "run", side_effect=convert) as process:
                 exported = trainer.export_gguf(model, MagicMock(), cfg, output)
-            hub.snapshot_download.assert_called_once_with("fixture/model", revision="reviewed-revision", local_files_only=True)
+            self.assertEqual(hub.snapshot_download.call_count, 1)
+            self.assertEqual(hub.snapshot_download.call_args.args, ("fixture/model",))
+            self.assertEqual(hub.snapshot_download.call_args.kwargs.get("revision"), "reviewed-revision")
+            self.assertEqual(hub.snapshot_download.call_args.kwargs.get("local_files_only"), True)
+            self.assertIn("tokenizer-compat/*", hub.snapshot_download.call_args.kwargs.get("allow_patterns", []))
             model.save_pretrained_gguf.assert_not_called()
             process.assert_called_once()
             self.assertEqual(exported, output / "adapter.gguf")
@@ -351,13 +358,197 @@ class TrainerContractTest(unittest.TestCase):
             trainer.load_runtime(config())
         self.assertTrue(fast.from_pretrained.call_args.kwargs.get("local_files_only"))
 
+    def test_has_complete_cached_base_checks_sharded_and_single_file_snapshots(self):
+        self.assertFalse(trainer.has_complete_cached_base(None))
+        self.assertFalse(trainer.has_complete_cached_base({}))
+        self.assertFalse(trainer.has_complete_cached_base({"base_model": "   "}))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            local_dir = root / "local-base"
+            local_dir.mkdir()
+            self.assertTrue(trainer.has_complete_cached_base({**config(), "base_model": str(local_dir)}))
+
+            snapshot = root / "snapshot"
+            snapshot.mkdir()
+            cfg_file = snapshot / "config.json"
+            cfg_file.write_text("{}")
+            hub = MagicMock()
+            hub.try_to_load_from_cache.return_value = str(cfg_file)
+            cfg = {**config(), "base_model_revision": "pinned-sha"}
+
+            with patch.dict(sys.modules, {"huggingface_hub": hub}):
+                # Missing tokenizer_config.json and weights.
+                self.assertFalse(trainer.has_complete_cached_base(cfg))
+                (snapshot / "tokenizer_config.json").write_text("{}")
+                self.assertFalse(trainer.has_complete_cached_base(cfg))
+
+                # Sharded safetensors: missing second shard must return False.
+                (snapshot / "model.safetensors.index.json").write_text(json.dumps({
+                    "weight_map": {
+                        "layer.0": "model-00001-of-00002.safetensors",
+                        "layer.1": "model-00002-of-00002.safetensors",
+                    }
+                }))
+                (snapshot / "model-00001-of-00002.safetensors").write_bytes(b"shard1")
+                self.assertFalse(trainer.has_complete_cached_base(cfg))
+
+                # All shards present returns True.
+                (snapshot / "model-00002-of-00002.safetensors").write_bytes(b"shard2")
+                self.assertTrue(trainer.has_complete_cached_base(cfg))
+
+                # Uncached returns False.
+                hub.try_to_load_from_cache.return_value = None
+                self.assertFalse(trainer.has_complete_cached_base(cfg))
+
+                # Single-file weights without index.
+                single = root / "single-snapshot"
+                single.mkdir()
+                single_cfg = single / "config.json"
+                single_cfg.write_text("{}")
+                (single / "tokenizer_config.json").write_text("{}")
+                hub.try_to_load_from_cache.return_value = str(single_cfg)
+                self.assertFalse(trainer.has_complete_cached_base(cfg))
+                (single / "model.safetensors").write_bytes(b"weights")
+                self.assertTrue(trainer.has_complete_cached_base(cfg))
+
+    def test_use_local_files_only_and_load_runtime_offline_first_behavior(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            snapshot = Path(temporary)
+            cfg_file = snapshot / "config.json"
+            cfg_file.write_text("{}")
+            (snapshot / "tokenizer_config.json").write_text("{}")
+            (snapshot / "model.safetensors.index.json").write_text(json.dumps({
+                "weight_map": {"w": "model-00001-of-00001.safetensors"}
+            }))
+            (snapshot / "model-00001-of-00001.safetensors").write_bytes(b"weights")
+            adapter_dir = snapshot / "saved-adapter"
+            adapter_dir.mkdir()
+
+            cfg = {**config(), "base_model_revision": "pinned-sha"}
+            hub = MagicMock()
+            hub.try_to_load_from_cache.return_value = str(cfg_file)
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")}
+
+            # Complete cached snapshot enables offline mode even without HF_HUB_OFFLINE.
+            base, tokenizer, adapter = MagicMock(), MagicMock(), MagicMock()
+            observed_env = {}
+
+            def fake_from_pretrained(**kwargs):
+                observed_env["HF_HUB_OFFLINE"] = os.environ.get("HF_HUB_OFFLINE")
+                observed_env["TRANSFORMERS_OFFLINE"] = os.environ.get("TRANSFORMERS_OFFLINE")
+                return base, tokenizer
+
+            fast = MagicMock()
+            fast.from_pretrained.side_effect = fake_from_pretrained
+            peft = MagicMock()
+            peft.PeftModel.from_pretrained.return_value = adapter
+            torch = MagicMock()
+
+            with patch.dict(os.environ, clean_env, clear=True), \
+                    patch.dict(sys.modules, {"huggingface_hub": hub, "unsloth": MagicMock(FastModel=fast),
+                                             "torch": torch, "peft": peft}):
+                self.assertTrue(trainer.use_local_files_only(cfg))
+                loaded, _, _ = trainer.load_runtime(cfg, adapter_dir)
+                self.assertIs(loaded, adapter)
+                self.assertEqual(observed_env, {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
+                self.assertTrue(fast.from_pretrained.call_args.kwargs.get("local_files_only"))
+                peft.PeftModel.from_pretrained.assert_called_once_with(
+                    base, str(adapter_dir), is_trainable=False, local_files_only=True
+                )
+
+            # Uncached snapshot preserves normal online download unless HF_HUB_OFFLINE=1.
+            hub.try_to_load_from_cache.return_value = None
+            fast_online = MagicMock()
+            fast_online.from_pretrained.return_value = (base, tokenizer)
+            with patch.dict(os.environ, clean_env, clear=True), \
+                    patch.dict(sys.modules, {"huggingface_hub": hub, "unsloth": MagicMock(FastModel=fast_online),
+                                             "torch": torch}):
+                self.assertFalse(trainer.use_local_files_only(cfg))
+                trainer.load_runtime(cfg)
+                self.assertNotIn("HF_HUB_OFFLINE", os.environ)
+                self.assertNotIn("TRANSFORMERS_OFFLINE", os.environ)
+                self.assertNotIn("local_files_only", fast_online.from_pretrained.call_args.kwargs)
+
+            with patch.dict(os.environ, {**clean_env, "HF_HUB_OFFLINE": "1"}, clear=True), \
+                    patch.dict(sys.modules, {"huggingface_hub": hub}):
+                self.assertTrue(trainer.use_local_files_only(cfg))
+
     def test_dockerfile_requirements_parity_and_start_sh_syntax(self):
         docker_dir = Path(__file__).parent
         dockerfile = (docker_dir / "Dockerfile").read_text(encoding="utf-8")
+        reqs = (docker_dir / "requirements.txt").read_text(encoding="utf-8")
         self.assertIn("COPY requirements.txt /workspace/requirements.txt", dockerfile)
         self.assertIn("PasswordAuthentication no", dockerfile)
         self.assertIn("AllowTcpForwarding no", dockerfile)
+        self.assertIn("Qwen4MoeConfig", dockerfile)
+        self.assertIn("unsloth==2026.12.6", reqs)
+        self.assertIn("transformers==5.27.0", reqs)
+        self.assertIn("gguf==0.19.0", reqs)
         subprocess.run(["bash", "-n", str(docker_dir / "start.sh")], check=True)
+
+    def test_qwen4_tokenizer_compat_and_cached_base_detection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            snapshot = root / "qwen4-snapshot"
+            compat = snapshot / "tokenizer-compat"
+            compat.mkdir(parents=True)
+            cfg_file = snapshot / "config.json"
+            cfg_file.write_text('{"model_type": "qwen4_moe"}')
+            (compat / "tokenizer_config.json").write_text('{"tokenizer_class": "Qwen2Tokenizer"}')
+            (compat / "tokenizer.json").write_text("{}")
+            (snapshot / "model.safetensors").write_bytes(b"weights")
+
+            hub = MagicMock()
+            hub.try_to_load_from_cache.return_value = str(cfg_file)
+            cfg = {**config(), "base_model": "unsloth/Qwen4-35B-A3B", "base_model_revision": "pinned-qwen4"}
+            with patch.dict(sys.modules, {"huggingface_hub": hub}):
+                self.assertTrue(trainer.has_complete_cached_base(cfg))
+                pinned = trainer.pinned_base_artifacts(cfg)
+                self.assertIn("tokenizer-compat/tokenizer.json", pinned)
+                self.assertIn("tokenizer-compat/tokenizer_config.json", pinned)
+
+            auto_tok = MagicMock()
+            fake_tf = MagicMock(AutoTokenizer=auto_tok)
+            with patch.dict(sys.modules, {"transformers": fake_tf}):
+                trainer.load_native_tokenizer({"base_model": str(snapshot)}, local_only=True)
+            auto_tok.from_pretrained.assert_called_once_with(str(compat), local_files_only=True)
+
+            # Qwen4 GGUF adapter training scopes PEFT to 1:1 GGUF-loadable 2D Linear projections
+            # and disables 3D fused expert parameter LoRAs.
+            base, tok, peft_wrapped = MagicMock(), MagicMock(), MagicMock()
+            peft_wrapped.peft_config = {"default": MagicMock()}
+            fast = MagicMock()
+            fast.from_pretrained.return_value = (base, tok)
+            fast.get_peft_model.return_value = peft_wrapped
+            torch_mock = MagicMock()
+            qwen4_adapter_cfg = {
+                **cfg,
+                "gguf_conversion": {"enabled": True, "quantization_type": "Q4_K_M", "artifact": "adapter"},
+            }
+            with patch.dict(sys.modules, {"huggingface_hub": hub, "unsloth": MagicMock(FastModel=fast), "torch": torch_mock}):
+                trainer.load_runtime(qwen4_adapter_cfg, training=True)
+            self.assertEqual(
+                fast.get_peft_model.call_args.kwargs.get("target_modules"),
+                trainer.QWEN4_GGUF_LORA_TARGET_MODULES,
+            )
+            self.assertEqual(fast.get_peft_model.call_args.kwargs.get("target_parameters"), [])
+
+            # Offline reload evaluation restores chat_template from saved candidate chat_template.jinja
+            # when Unsloth's root Qwen4Tokenizer loads without a chat_template in HF_HUB_OFFLINE mode.
+            reload_dir = root / "saved-qwen4-candidate"
+            reload_dir.mkdir()
+            (reload_dir / "chat_template.jinja").write_text("{{ messages[0]['content'] }}", encoding="utf-8")
+            tok_no_tpl = MagicMock()
+            tok_no_tpl.chat_template = None
+            tok_no_tpl.pad_token_id = 0
+            fast_reload = MagicMock()
+            fast_reload.from_pretrained.return_value = (base, tok_no_tpl)
+            peft_mock = MagicMock()
+            peft_mock.PeftModel.from_pretrained.return_value = base
+            with patch.dict(sys.modules, {"huggingface_hub": hub, "unsloth": MagicMock(FastModel=fast_reload), "torch": torch_mock, "peft": peft_mock}):
+                _, restored_tok, _ = trainer.load_runtime(qwen4_adapter_cfg, model_path=reload_dir, training=False)
+            self.assertEqual(restored_tok.chat_template, "{{ messages[0]['content'] }}")
 
 
 @unittest.skipUnless(os.environ.get("METAHUMAN_TRAINING_SMOKE_MODEL"), "Set METAHUMAN_TRAINING_SMOKE_MODEL to run the isolated GPU optimizer/reload checks")

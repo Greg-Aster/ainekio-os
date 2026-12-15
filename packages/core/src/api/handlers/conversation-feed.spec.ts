@@ -207,3 +207,70 @@ test('a worker-side publisher reaches Buffer SSE over the existing event bus soc
   assert.equal(received.message.timestamp, 456);
   assert.equal(store.dispatch('socket-reply').status, 'completed');
 });
+
+test('reconnecting buffer stream replays committed conversation_feed dispatches without saving buffer/memory and honors clear', async () => {
+  const { createUser } = await import('../../users.js');
+  const { openExecutionStore } = await import('../../durable-execution/storage.js');
+  const { clearBufferForUser } = await import('../../conversation-buffer.js');
+  const replayUsername = 'feed-replay-owner';
+  const created = createUser(replayUsername, 'fixture-password-only', 'owner');
+  const store = openExecutionStore(replayUsername);
+  const execution = store.create(replayUsername, definition);
+  const lease = store.claim(execution.executionId, definition);
+  const reactionTime = Date.now() - 1_000;
+  try {
+    await commit(store, lease, [{
+      effectId: `${execution.executionId}:feed:0`,
+      kind: 'conversation_feed',
+      payload: {
+        content: 'Whoa—sudden 195 degrees per second turn!',
+        timestamp: reactionTime,
+        cognitiveMode: 'environment',
+      },
+    }]);
+    await relayExecutionOutbox(store, execution.executionId);
+    store.settle(lease, 'completed');
+  } finally {
+    store.release(lease);
+    store.close();
+  }
+
+  // Simulate opening/returning to the MetaHuman OS tab after the Fast Body Event already spoke.
+  const reconnected = await handleBufferStream({
+    query: { mode: 'conversation' },
+    user: { username: replayUsername, userId: created.id, role: 'owner', isAuthenticated: true },
+    signal: new AbortController().signal,
+  } as any);
+  const iter = reconnected.stream![Symbol.asyncIterator]();
+  try {
+    assert.equal(packet((await iter.next()).value!).type, 'connected');
+    assert.equal(packet((await iter.next()).value!).type, 'update');
+    const replayed = packet((await iter.next()).value!);
+    assert.equal(replayed.type, 'conversation');
+    assert.equal(replayed.message.content, 'Whoa—sudden 195 degrees per second turn!');
+    assert.equal(replayed.message.meta.executionId, execution.executionId);
+    assert.equal(replayed.message.meta.liveConversation, true);
+    assert.equal(fs.existsSync(getBufferPathForUser(replayUsername, 'conversation')), false);
+  } finally {
+    await iter.return?.();
+  }
+
+  // Clearing the conversation buffer suppresses pre-clear reactions on subsequent reconnects.
+  await clearBufferForUser(replayUsername, 'conversation');
+  const abortAfterClear = new AbortController();
+  const afterClear = await handleBufferStream({
+    query: { mode: 'conversation' },
+    user: { username: replayUsername, userId: created.id, role: 'owner', isAuthenticated: true },
+    signal: abortAfterClear.signal,
+  } as any);
+  const afterClearIter = afterClear.stream![Symbol.asyncIterator]();
+  try {
+    assert.equal(packet((await afterClearIter.next()).value!).type, 'connected');
+    assert.equal(packet((await afterClearIter.next()).value!).type, 'update');
+    const pendingNext = afterClearIter.next();
+    abortAfterClear.abort();
+    assert.equal((await pendingNext).done, true);
+  } finally {
+    await afterClearIter.return?.();
+  }
+});

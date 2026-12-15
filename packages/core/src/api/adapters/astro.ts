@@ -336,7 +336,7 @@ export const astroHandler: AstroAPIRoute = async (context: AstroAPIContext) => {
         disconnect.abort();
         await iterator.return?.();
       },
-    });
+    }, { highWaterMark: 0 });
 
     const response = new Response(stream, {
       status: result.status,

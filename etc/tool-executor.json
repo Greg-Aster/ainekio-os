@@ -14,8 +14,9 @@
       "description": "OpenAI Codex CLI",
       "enabled": true,
       "command": "codex",
-      "modelId": "gpt-6.1-sol",
+      "modelId": "gpt-6.2-sol",
       "minReasoningEffortByModel": {
+        "gpt-6.2-sol": "low",
         "gpt-6.1-sol": "low"
       },
       "args": [
@@ -28,7 +29,7 @@
         "--config",
         "features.fast_mode=true"
       ],
-      "reasoningEffort": "low",
+      "reasoningEffort": "xhigh",
       "timeout": 0,
       "dangerouslySkipPermissions": true
     },
@@ -55,6 +56,18 @@
         "--disable-slash-commands"
       ],
       "reasoningEffort": "low",
+      "timeout": 0,
+      "dangerouslySkipPermissions": true
+    },
+    "qwen-code": {
+      "description": "Local Qwen Code CLI (Qwen4-35B-A3B + Coding LoRA)",
+      "enabled": true,
+      "command": "/home/greggles/.local/bin/qwen",
+      "modelId": "qwen4-35b-a3b",
+      "args": [
+        "--output-format",
+        "stream-json"
+      ],
       "timeout": 0,
       "dangerouslySkipPermissions": true
     }

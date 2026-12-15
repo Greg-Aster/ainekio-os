@@ -104,4 +104,34 @@ if (process.argv[2]?.startsWith('--worker')) {
       } finally { fs.rmSync(root, { recursive: true, force: true }); }
     });
   }
+  test('server chunks isolate brain/agents modules and importing Core does not execute desire-agent', async () => {
+    const chunkFiles = fs.readdirSync(chunks).filter(name => name.endsWith('.mjs'));
+    const leakedModuleChunks = [];
+    const agentImportingChunks = [];
+    const agentModuleHeader = /^\/\/ .*brain\/agents\/|^\/\/ .*packages\/core\/src\/agent-bootstrap\.ts$/m;
+    const agentChunkImport = /(?:from\s+|import\s*\(\s*)["'][^"']*agents\/[^"']*\.mjs["']/;
+
+    for (const name of chunkFiles) {
+      const source = fs.readFileSync(path.join(chunks, name), 'utf8');
+      if (agentModuleHeader.test(source)) leakedModuleChunks.push(name);
+      if (agentChunkImport.test(source)) agentImportingChunks.push(name);
+    }
+
+    assert.deepEqual(leakedModuleChunks, [], `Server chunks must not bundle brain/agents modules: ${leakedModuleChunks.join(', ')}`);
+    assert.deepEqual(agentImportingChunks, [], `Server chunks must not import agents/*.mjs: ${agentImportingChunks.join(', ')}`);
+
+    const desireAgentPath = path.join(server, 'agents/desire-agent.mjs');
+    assert.ok(fs.existsSync(desireAgentPath), 'desire-agent.mjs must be emitted under dist/server/agents/');
+    const desireAgentSource = fs.readFileSync(desireAgentPath, 'utf8');
+    assert.ok(desireAgentSource.split('\n').length > 100, 'desire-agent.mjs must contain compiled worker code, not a proxy stub');
+    assert.match(desireAgentSource, /\/\/ .*brain\/agents\/desire-generator\/core\.ts/);
+    assert.match(desireAgentSource, /\/\/ .*brain\/agents\/desire-generator\/cli\.ts/);
+    assert.match(desireAgentSource, /import\.meta\.url === pathToFileURL\(path\.resolve\(process\.argv\[1\]\)\)\.href/);
+
+    // Importing the public Core barrel in-process must not trigger desire-agent or exit the process.
+    const core = await import(coreUrl);
+    assert.equal(typeof core.resolveAgentExecutablePath, 'function');
+    assert.equal(typeof core.createDesireFromCandidate, 'function');
+    assert.equal(core.resolveAgentExecutablePath('desire-agent'), desireAgentPath);
+  });
 }

@@ -44,6 +44,9 @@ import type {
 export const DEFAULT_FACE_EXPRESSION_DEDUP_WINDOW_MS = 15_000;
 export const DEFAULT_PER_PERSON_GREETING_COOLDOWN_MS = 180_000;
 export const DEFAULT_GENERAL_REFLEX_SPEECH_COOLDOWN_MS = 25_000;
+export const DEFAULT_STEER_DEDUP_WINDOW_MS = 8_000;
+export const DEFAULT_STEER_MIN_INTERVAL_MS = 2_000;
+const MAX_TRACKED_STEER_EXECUTIONS = 256;
 const MAX_RECENT_REFLEX_PHRASES = 6;
 const MAX_SPOKEN_REFLEX_PHRASE_CHARS = 160;
 const ANOMALOUS_REFLEX_PHRASE_RE =
@@ -82,6 +85,8 @@ export interface ParallelReflexCooldownConfig {
   faceExpressionDedupWindowMs?: number;
   perPersonGreetingCooldownMs?: number;
   generalReflexSpeechCooldownMs?: number;
+  steerDedupWindowMs?: number;
+  steerMinIntervalMs?: number;
 }
 
 export interface ResumedObjectiveIntention {
@@ -142,6 +147,14 @@ interface SessionFaceRecord {
   sentAtMs: number;
 }
 
+interface ExecutionSteerRecord {
+  username: string;
+  signature: string;
+  personName: string | null;
+  greetedInParallel: boolean;
+  recordedAtMs: number;
+}
+
 interface CachedReflexExecutionStore {
   path: string;
   dev: bigint;
@@ -168,6 +181,7 @@ interface CachedSessionExpressions {
 }
 
 const lastFaceBySession = new Map<string, SessionFaceRecord>();
+const lastSteerByExecution = new Map<string, ExecutionSteerRecord>();
 const lastPersonGreetingByUser = new Map<string, number>();
 const lastGeneralSpeechByUser = new Map<string, number>();
 const parkedExecutionIdsByUser = new Map<string, Set<string>>();
@@ -399,6 +413,7 @@ export async function warmParallelReflexRuntime(username?: string, sessionId?: s
 export function resetParallelReflexState(username?: string): void {
   if (!username) {
     lastFaceBySession.clear();
+    lastSteerByExecution.clear();
     lastPersonGreetingByUser.clear();
     lastGeneralSpeechByUser.clear();
     parkedExecutionIdsByUser.clear();
@@ -414,6 +429,9 @@ export function resetParallelReflexState(username?: string): void {
   const prefix = `${username}:`;
   for (const key of [...lastFaceBySession.keys()]) {
     if (key.startsWith(prefix)) lastFaceBySession.delete(key);
+  }
+  for (const [execId, rec] of [...lastSteerByExecution.entries()]) {
+    if (rec.username === username) lastSteerByExecution.delete(execId);
   }
   for (const key of [...lastPersonGreetingByUser.keys()]) {
     if (key.startsWith(prefix)) lastPersonGreetingByUser.delete(key);
@@ -688,6 +706,8 @@ export async function executeParallelReflexAndModulation(
   const faceDedupWindowMs = params.cooldowns?.faceExpressionDedupWindowMs ?? DEFAULT_FACE_EXPRESSION_DEDUP_WINDOW_MS;
   const perPersonGreetingCooldownMs = params.cooldowns?.perPersonGreetingCooldownMs ?? DEFAULT_PER_PERSON_GREETING_COOLDOWN_MS;
   const generalSpeechCooldownMs = params.cooldowns?.generalReflexSpeechCooldownMs ?? DEFAULT_GENERAL_REFLEX_SPEECH_COOLDOWN_MS;
+  const steerDedupWindowMs = params.cooldowns?.steerDedupWindowMs ?? DEFAULT_STEER_DEDUP_WINDOW_MS;
+  const steerMinIntervalMs = params.cooldowns?.steerMinIntervalMs ?? DEFAULT_STEER_MIN_INTERVAL_MS;
 
   const targetEntity = resolveTargetSceneEntity(params.parallelReflex, params.objectiveModulation, params.stateTokens);
   const socialTargetEntity = resolveSocialTargetEntity(params.parallelReflex, params.stateTokens);
@@ -776,9 +796,11 @@ export async function executeParallelReflexAndModulation(
   };
 
   let steerEventId: string | null = null;
-  let steerRecordedInSpeechTx = false;
+  let steerHandled = false;
+  let steerSkippedReason: string | undefined;
   const recordSteerIfApplicable = (greetedInParallel: boolean): void => {
-    if (modulationAction !== 'steer_with_delta' || steerRecordedInSpeechTx) return;
+    if (modulationAction !== 'steer_with_delta' || steerHandled) return;
+    steerHandled = true;
     const targetExecutionId = (
       params.objectiveModulation.targetExecutionId
       ?? tokenTarget?.executionId
@@ -816,6 +838,22 @@ export async function executeParallelReflexAndModulation(
       ? 'Subconscious perception update recorded.'
       : rawComposed;
 
+    const steerSignature = `${targetPersonName ?? ''}|${cueDesireTitle ?? ''}|${composedSummary}|${greetedInParallel}`;
+    const prevSteer = lastSteerByExecution.get(targetExecutionId);
+    if (prevSteer) {
+      const elapsedMs = nowMs - prevSteer.recordedAtMs;
+      const greetedTransition = !prevSteer.greetedInParallel && greetedInParallel;
+      const personChanged = (prevSteer.personName ?? '') !== (targetPersonName ?? '');
+      if (prevSteer.signature === steerSignature && elapsedMs >= 0 && elapsedMs < steerDedupWindowMs) {
+        steerSkippedReason = 'steer_deduplicated_within_window';
+        return;
+      }
+      if (!greetedTransition && !personChanged && elapsedMs >= 0 && elapsedMs < steerMinIntervalMs) {
+        steerSkippedReason = 'steer_min_interval_cooldown';
+        return;
+      }
+    }
+
     const recorded = store.recordEvent(targetExecutionId, 'subconscious_steer', {
       summary: composedSummary,
       ...(targetPersonName ? { personName: targetPersonName } : {}),
@@ -830,7 +868,30 @@ export async function executeParallelReflexAndModulation(
       },
     });
     steerEventId = recorded.eventId;
-    steerRecordedInSpeechTx = true;
+
+    // Refresh LRU order and bound map size to prevent unbounded growth across long sessions
+    lastSteerByExecution.delete(targetExecutionId);
+    lastSteerByExecution.set(targetExecutionId, {
+      username,
+      signature: steerSignature,
+      personName: targetPersonName,
+      greetedInParallel,
+      recordedAtMs: nowMs,
+    });
+    if (lastSteerByExecution.size > MAX_TRACKED_STEER_EXECUTIONS) {
+      const pruneBeforeMs = nowMs - Math.max(steerDedupWindowMs, steerMinIntervalMs, 60_000);
+      for (const [execId, rec] of lastSteerByExecution) {
+        if (lastSteerByExecution.size <= MAX_TRACKED_STEER_EXECUTIONS) break;
+        if (rec.recordedAtMs < pruneBeforeMs) {
+          lastSteerByExecution.delete(execId);
+        }
+      }
+      while (lastSteerByExecution.size > MAX_TRACKED_STEER_EXECUTIONS) {
+        const oldestKey = lastSteerByExecution.keys().next().value;
+        if (oldestKey === undefined) break;
+        lastSteerByExecution.delete(oldestKey);
+      }
+    }
   };
   const runSocialSpeech = async (): Promise<{
     admitted: boolean;
@@ -992,6 +1053,10 @@ export async function executeParallelReflexAndModulation(
 
   if (modulationAction === 'steer_with_delta') {
     recordSteerIfApplicable(speechOutcome.admitted);
+    if (!steerEventId && steerSkippedReason) {
+      effectiveModulationApplied = 'maintain';
+      modulationSkippedReason = steerSkippedReason;
+    }
   } else if (modulationAction === 'park_objective') {
     if (!hasPreemptionTrigger) {
       effectiveModulationApplied = 'maintain';

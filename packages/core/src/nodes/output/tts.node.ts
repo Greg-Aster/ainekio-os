@@ -201,6 +201,7 @@ export const TTSNode: NodeDefinition = defineNode({
   properties: {
     source: '',
     defaultMode: 'conversation',
+    muted: false,
   },
   propertySchemas: {
     source: {
@@ -219,10 +220,27 @@ export const TTSNode: NodeDefinition = defineNode({
         { value: 'inner', label: 'Inner Dialogue' },
       ],
     },
+    muted: {
+      type: 'boolean',
+      default: false,
+      label: 'Muted',
+      description: 'Non-destructively silence this TTS Output node while keeping its graph wiring intact',
+    },
   },
   description: 'Delivers text through local playback or the Environment Mode robot speaker.',
 
   execute: async (inputs, context, properties) => {
+    if (properties?.muted === true) {
+      return {
+        queued: false,
+        itemId: '',
+        text: '',
+        conversationQueued: false,
+        innerQueued: false,
+        reason: 'TTS node is muted',
+      };
+    }
+
     // Use profile username (never a raw unmapped userId UUID)
     const username = resolveTargetUsername(context);
 

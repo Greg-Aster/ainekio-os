@@ -16,6 +16,7 @@ import { ollama } from './ollama.js';
 import { embedWithLlamaCpp, getLlamaCppStatus } from './providers/llama-cpp.js';
 import { loadBackendConfig } from './llm-backend.js';
 import { parseThinkingBlocks } from './nodes/output/thinking-stripper.node.js';
+import { composeRequestLoraAdapters } from './persona-lora-lifecycle.js';
 import {
   providerMessagesContainImages,
   type ProviderMessageContent,
@@ -236,34 +237,6 @@ function applyResolvedOverrides(
   };
 }
 
-function normalizeLoraOptions(rawLora: unknown): ProviderOptions['lora'] {
-  if (rawLora === undefined) return undefined;
-  if (!Array.isArray(rawLora)) {
-    throw new Error('Invalid lora option: expected an array of adapter descriptors');
-  }
-  return rawLora.map((entry, index) => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      throw new Error(`Invalid lora[${index}] entry: expected an object`);
-    }
-    const record = entry as { id?: unknown; path?: unknown; scale?: unknown };
-    const scale = record.scale === undefined ? 1 : record.scale;
-    if (typeof scale !== 'number' || !Number.isFinite(scale)) {
-      throw new Error(`Invalid lora[${index}].scale: expected a finite number`);
-    }
-    if (record.id !== undefined && (typeof record.id !== 'number' || !Number.isInteger(record.id) || record.id < 0)) {
-      throw new Error(`Invalid lora[${index}].id: expected a non-negative integer`);
-    }
-    if (record.path !== undefined && (typeof record.path !== 'string' || !record.path.trim())) {
-      throw new Error(`Invalid lora[${index}].path: expected a non-empty string`);
-    }
-    return {
-      ...(record.id !== undefined ? { id: record.id } : {}),
-      ...(record.path !== undefined ? { path: record.path } : {}),
-      scale,
-    };
-  });
-}
-
 // NOTE: buildPersonaContext() removed (2025-11-26)
 // Persona injection now handled exclusively by persona_loader and persona_formatter graph nodes
 
@@ -337,20 +310,14 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
       throw new Error(`Unsupported toolAccess mode: ${String(mergedOptions.toolAccess)}`);
     }
     const hasNativeTools = Array.isArray(mergedOptions.tools) && mergedOptions.tools.length > 0;
-    const rawNormalizedLora = normalizeLoraOptions(mergedOptions.lora);
-    // A `tool-loop` specialist LoRA is trained exclusively for native tool-calling
-    // turns (`EMBODIED_NATIVE_TOOLS`). When the same shared base deployment serves a
-    // non-tool call (e.g., Active Operator JSON-schema assessment, wake-up greeting,
-    // Big Brother result prose, or active-task target identification), zero its scale
-    // per-request so the resident base model answers without out-of-distribution LoRA bleed.
-    const normalizedLora = (
-      resolved.metadata?.specialist === 'tool-loop'
-      && !hasNativeTools
-      && !callOptions.options?.lora
-      && rawNormalizedLora
-    )
-      ? rawNormalizedLora.map(entry => ({ ...entry, scale: 0 }))
-      : rawNormalizedLora;
+    const normalizedLora = composeRequestLoraAdapters({
+      resolved,
+      username,
+      cognitiveMode: effectiveCognitiveMode,
+      role: callOptions.role,
+      hasNativeTools,
+      explicitCallLora: callOptions.options?.lora,
+    });
     const rawReasoningEffort = mergedOptions.reasoningEffort ?? resolved.metadata?.reasoningEffort;
     const reasoningEffort = typeof rawReasoningEffort === 'string' && rawReasoningEffort.trim()
       ? rawReasoningEffort
@@ -391,7 +358,8 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
       useBigBrother: mergedOptions.useBigBrother,
       cliProvider: (resolved.metadata?.cliProvider === 'claude-code'
         || resolved.metadata?.cliProvider === 'codex'
-        || resolved.metadata?.cliProvider === 'gemini')
+        || resolved.metadata?.cliProvider === 'gemini'
+        || resolved.metadata?.cliProvider === 'qwen-code')
         ? resolved.metadata.cliProvider
         : undefined,
       reasoningEffort,

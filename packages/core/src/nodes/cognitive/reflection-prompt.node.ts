@@ -8,6 +8,11 @@
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js'
 import { renderPromptTemplate } from '../prompt-template.js'
+import { loadModelRegistry } from '../../model-resolver.js'
+import {
+  isPersonaPromptInjectionEnabled,
+  resolveActivePersonaLoraDescriptor,
+} from '../../persona-lora-lifecycle.js'
 
 const DEFAULT_REFLECTION_SYSTEM_PROMPT = `You are the private reflective voice of the authenticated persona below.
 
@@ -45,6 +50,25 @@ function formatMemories(memories: Array<Record<string, any>>): string {
   }).join('\n\n')
 }
 
+function hasGraduatedPersonaLora(
+  context: Record<string, any> | undefined,
+  activeFacet: string,
+): boolean {
+  if (activeFacet === 'inactive') return false
+  const username = typeof context?.username === 'string' ? context.username.trim() : ''
+  if (!username || username === 'anonymous') return false
+  const cognitiveMode = typeof context?.cognitiveMode === 'string' ? context.cognitiveMode : undefined
+  try {
+    if (isPersonaPromptInjectionEnabled(username, cognitiveMode)) {
+      return false
+    }
+    const registry = loadModelRegistry(false, username)
+    return resolveActivePersonaLoraDescriptor(registry, cognitiveMode) !== null
+  } catch {
+    return false
+  }
+}
+
 const execute: NodeExecutor = async (inputs, context, properties) => {
   const personaContext = typeof inputs.personaContext === 'string'
     ? inputs.personaContext.trim()
@@ -53,8 +77,9 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   const memories = normalizeMemories(inputs.memories)
     .filter(memory => typeof memory.text === 'string' && memory.text.trim())
   const minMemories = Math.max(2, Number(properties?.minMemories) || 2)
+  const loraPersonaActive = !personaContext && hasGraduatedPersonaLora(context, activeFacet)
 
-  if (!personaContext) {
+  if (!personaContext && !loraPersonaActive) {
     return {
       ready: false,
       systemPrompt: '',
@@ -80,12 +105,16 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
 
   const maxWords = Math.max(25, Math.min(160, Number(properties?.maxWords) || 90))
   const memoryText = formatMemories(memories)
-  const personaWithFacet = activeFacet
-    ? `${personaContext}\n\n## Active Persona Facet\n- ${activeFacet}`
-    : personaContext
-  const systemPrompt = renderPromptTemplate(
+  const personaWithFacet = personaContext
+    ? (activeFacet ? `${personaContext}\n\n## Active Persona Facet\n- ${activeFacet}` : personaContext)
+    : ''
+  const renderedSystemPrompt = renderPromptTemplate(
     properties?.systemPrompt || DEFAULT_REFLECTION_SYSTEM_PROMPT,
     { persona: personaWithFacet, maxWords },
+  )
+  const systemPrompt = (personaWithFacet
+    ? renderedSystemPrompt
+    : renderedSystemPrompt.replace(/\n{3,}/g, '\n\n')
   ).trim()
   const taskBrief = typeof inputs.taskBrief === 'string'
     ? inputs.taskBrief

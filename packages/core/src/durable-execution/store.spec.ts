@@ -2034,3 +2034,383 @@ test('ExecutionStore rejects future schema versions cleanly and requestRecovery 
     fs.rmSync(directory, { recursive: true, force: true })
   }
 })
+
+test('resumed parent waitForEvent followed by nested callGraph preserves event sequence, isolates parent nullResume, and survives child loops', async () => {
+  const { executeGraph } = await import('../graph-executor.js')
+  const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js')
+  const { defineNode } = await import('../nodes/types.js')
+  const { executionDefinition } = await import('./graph-contract.js')
+  type SvelteFlowGraph = import('../cognitive-graph-schema.js').SvelteFlowGraph
+
+  const registered: string[] = []
+  const register = (node: ReturnType<typeof defineNode>) => {
+    nodeRegistry.set(node.id, node)
+    nodeExecutors.set(node.id, node.execute)
+    registered.push(node.id)
+  }
+
+  const makeGraph = (
+    name: string,
+    nodes: Array<{ id: string; nodeType: string }>,
+    edges: SvelteFlowGraph['edges'],
+  ): SvelteFlowGraph => ({
+    version: '1.0',
+    format: 'svelte-flow',
+    name,
+    scheduler: {
+      version: 1,
+      activation: 'demand',
+      skippedState: 'explicit',
+      sideEffectOrder: 'serial-topological',
+      maxLoopIterations: 5,
+    },
+    nodes: nodes.map((node, index) => ({
+      id: node.id,
+      type: 'genericNode',
+      position: { x: index * 120, y: 0 },
+      data: { label: node.id, nodeType: node.nodeType, properties: {} },
+    })),
+    edges,
+  })
+
+  try {
+    // Scenario 1: Parent calls waitForEvent twice across two resumes, then calls
+    // a looping child graph (step -> wait -> step -> wait) whose first wait commits
+    // a child checkpoint advancing SQLite processed_sequence before interrupting again.
+    let childStepRuns = 0
+    const childSeenSequences: number[] = []
+    const parentSeenSequences: number[][] = []
+
+    const loopChildStep = defineNode({
+      id: 'test_nested_loop_child_step',
+      name: 'test_nested_loop_child_step',
+      category: 'utility',
+      execution: { activation: 'always' },
+      description: 'Child step node',
+      inputs: [{ name: 'state', type: 'object', optional: true }],
+      outputs: [{ name: 'state', type: 'object' }],
+      execute: async (inputs, context) => {
+        childStepRuns++
+        const prev = (inputs.state as { step?: number; events?: string[] } | undefined)
+        const stepNum = (prev?.step ?? 0) + 1
+        context.graphExecution.dispatch({
+          kind: 'test_child_effect',
+          actionId: `child-act-${stepNum}`,
+          payload: { stepNum },
+        })
+        return { state: { step: stepNum, events: prev?.events ?? [] } }
+      },
+    })
+    const loopChildWait = defineNode({
+      id: 'test_nested_loop_child_wait',
+      name: 'test_nested_loop_child_wait',
+      category: 'utility',
+      description: 'Child wait node',
+      inputs: [{ name: 'state', type: 'object' }],
+      outputs: [{ name: 'state', type: 'object' }, { name: 'continue', type: 'boolean' }],
+      execute: async (inputs, context) => {
+        const ev = context.graphExecution.waitForEvent('child_step_event')
+        childSeenSequences.push(ev.sequence)
+        const state = inputs.state as { step: number; events?: string[] }
+        const events = [...(state.events ?? []), `${ev.sequence}:${ev.eventId}`]
+        return {
+          state: { ...state, events },
+          continue: ev.kind !== 'child_terminal',
+        }
+      },
+    })
+    const parentWithLoopChild = defineNode({
+      id: 'test_nested_parent_with_loop_child',
+      name: 'test_nested_parent_with_loop_child',
+      category: 'utility',
+      description: 'Parent waits twice then calls looping child',
+      inputs: [],
+      outputs: [{ name: 'result', type: 'object' }],
+      execute: async (_inputs, context) => {
+        const e1 = context.graphExecution.waitForEvent('parent_accept')
+        const e2 = context.graphExecution.waitForEvent('parent_result')
+        parentSeenSequences.push([e1.sequence, e2.sequence])
+        const child = await context.graphExecution.callGraph(loopChildGraph, {})
+        const childOut = child.nodes.get('c_wait')?.outputs?.state as { events: string[] }
+        return {
+          result: {
+            parentEvents: [e1.eventId, e2.eventId],
+            childEvents: childOut.events,
+          },
+        }
+      },
+    })
+
+    register(loopChildStep)
+    register(loopChildWait)
+    register(parentWithLoopChild)
+
+    const loopChildGraph = makeGraph(
+      'nested-loop-child',
+      [
+        { id: 'c_step', nodeType: loopChildStep.id },
+        { id: 'c_wait', nodeType: loopChildWait.id },
+      ],
+      [
+        { id: 'e_fwd', source: 'c_step', sourceHandle: 'state', target: 'c_wait', targetHandle: 'state' },
+        {
+          id: 'e_loop',
+          source: 'c_wait',
+          sourceHandle: 'state',
+          target: 'c_step',
+          targetHandle: 'state',
+          data: { when: { output: 'continue', truthy: true }, loop: true },
+        },
+      ],
+    )
+    const parentLoopGraph = makeGraph(
+      'nested-loop-parent',
+      [{ id: 'p_wait', nodeType: parentWithLoopChild.id }],
+      [],
+    )
+
+    {
+      const store = new ExecutionStore(':memory:')
+      try {
+        const def = executionDefinition(parentLoopGraph)
+        const rec = store.create('owner', def)
+        const lease = store.claim(rec.executionId, def)
+
+        let state = await executeGraph(parentLoopGraph, {}, undefined, undefined, { store, lease })
+        assert.equal(state.status, 'waiting', state.error?.stack)
+        assert.equal((state.pending?.[0] as any)?.value?.sequence, 1)
+
+        const ev1 = store.appendEvent(rec.executionId, { eventId: 'ev-1', kind: 'action_accepted', payload: {} })
+        state = await executeGraph(parentLoopGraph, {}, undefined, undefined, { store, lease, resume: true, resumeEventId: ev1.eventId })
+        assert.equal(state.status, 'waiting', state.error?.stack)
+        assert.equal((state.pending?.[0] as any)?.value?.sequence, 2)
+
+        const ev2 = store.appendEvent(rec.executionId, { eventId: 'ev-2', kind: 'physical_result', payload: {} })
+        state = await executeGraph(parentLoopGraph, {}, undefined, undefined, { store, lease, resume: true, resumeEventId: ev2.eventId })
+        assert.equal(state.status, 'waiting', state.error?.stack)
+        assert.equal((state.pending?.[0] as any)?.value?.sequence, 3, 'Child must wait for seq 3 without re-reading parent seq 1/2')
+        assert.equal(childStepRuns, 1)
+
+        const ev3 = store.appendEvent(rec.executionId, { eventId: 'ev-3', kind: 'child_accepted', payload: {} })
+        state = await executeGraph(parentLoopGraph, {}, undefined, undefined, { store, lease, resume: true, resumeEventId: ev3.eventId })
+        assert.equal(state.status, 'waiting', state.error?.stack)
+        assert.equal((state.pending?.[0] as any)?.value?.sequence, 4)
+        assert.equal(store.get(rec.executionId).lastProcessedSequence, 3, 'Completed child iteration must commit contiguous prefix 1..3')
+        assert.equal(childStepRuns, 2)
+
+        const ev4 = store.appendEvent(rec.executionId, { eventId: 'ev-4', kind: 'child_terminal', payload: {} })
+        state = await executeGraph(parentLoopGraph, {}, undefined, undefined, { store, lease, resume: true, resumeEventId: ev4.eventId })
+        assert.equal(state.status, 'completed', state.error?.stack)
+        assert.equal(store.get(rec.executionId).lastProcessedSequence, 4)
+        assert.deepEqual(state.nodes.get('p_wait')?.outputs?.result, {
+          parentEvents: ['ev-1', 'ev-2'],
+          childEvents: ['3:ev-3', '4:ev-4'],
+        })
+        assert.deepEqual(childSeenSequences, [3, 4], 'Child waitForEvent must never re-read parent-consumed events')
+        assert.ok(
+          parentSeenSequences.every(([s1, s2]) => s1 === 1 && s2 === 2),
+          'Parent replay must retain original seq 1 and seq 2 even after child advances SQLite processed_sequence',
+        )
+        store.release(lease)
+      } finally {
+        store.close()
+      }
+    }
+
+    // Scenario 2: Exact embodied_tool_wait pattern — parent pre-scans execution.events()
+    // on resume #2 so waitForEvent is skipped (leaving parent scratchpad.nullResume
+    // unconsumed) and then enters a brand-new child callGraph that interrupts on node 2.
+    let prescanChildStepRuns = 0
+    const prescanChildStep = defineNode({
+      id: 'test_prescan_child_step',
+      name: 'test_prescan_child_step',
+      category: 'utility',
+      description: 'Child step',
+      inputs: [],
+      outputs: [{ name: 'ready', type: 'boolean' }],
+      execute: async () => {
+        prescanChildStepRuns++
+        return { ready: true }
+      },
+    })
+    const prescanChildWait = defineNode({
+      id: 'test_prescan_child_wait',
+      name: 'test_prescan_child_wait',
+      category: 'utility',
+      description: 'Child wait',
+      inputs: [{ name: 'ready', type: 'boolean' }],
+      outputs: [{ name: 'eventId', type: 'string' }],
+      execute: async (_inputs, context) => {
+        for (;;) {
+          const ev = context.graphExecution.waitForEvent('active_task_wait')
+          if (ev.kind === 'walk_done') return { eventId: ev.eventId }
+        }
+      },
+    })
+    const prescanParent = defineNode({
+      id: 'test_prescan_parent',
+      name: 'test_prescan_parent',
+      category: 'utility',
+      description: 'Parent pre-scans events then calls child',
+      inputs: [],
+      outputs: [{ name: 'walkEventId', type: 'string' }],
+      execute: async (_inputs, context) => {
+        let gestureDone = false
+        for (const existing of context.graphExecution.events()) {
+          if (existing.kind === 'gesture_done') gestureDone = true
+        }
+        while (!gestureDone) {
+          const ev = context.graphExecution.waitForEvent('embodied_tool_result')
+          if (ev.kind === 'gesture_done') gestureDone = true
+        }
+        const child = await context.graphExecution.callGraph(prescanChildGraph, {})
+        return { walkEventId: child.nodes.get('c2')?.outputs?.eventId }
+      },
+    })
+
+    register(prescanChildStep)
+    register(prescanChildWait)
+    register(prescanParent)
+
+    const prescanChildGraph = makeGraph(
+      'prescan-child',
+      [
+        { id: 'c1', nodeType: prescanChildStep.id },
+        { id: 'c2', nodeType: prescanChildWait.id },
+      ],
+      [{ id: 'e_c', source: 'c1', sourceHandle: 'ready', target: 'c2', targetHandle: 'ready' }],
+    )
+    const prescanParentGraph = makeGraph(
+      'prescan-parent',
+      [{ id: 'p1', nodeType: prescanParent.id }],
+      [],
+    )
+
+    {
+      const store = new ExecutionStore(':memory:')
+      try {
+        const def = executionDefinition(prescanParentGraph)
+        const rec = store.create('owner', def)
+        const lease = store.claim(rec.executionId, def)
+
+        let state = await executeGraph(prescanParentGraph, {}, undefined, undefined, { store, lease })
+        assert.equal(state.status, 'waiting', state.error?.stack)
+
+        const ev1 = store.appendEvent(rec.executionId, { eventId: 'gest-accept', kind: 'action_accepted', payload: {} })
+        state = await executeGraph(prescanParentGraph, {}, undefined, undefined, { store, lease, resume: true, resumeEventId: ev1.eventId })
+        assert.equal(state.status, 'waiting', state.error?.stack)
+
+        const ev2 = store.appendEvent(rec.executionId, { eventId: 'gest-done', kind: 'gesture_done', payload: {} })
+        state = await executeGraph(prescanParentGraph, {}, undefined, undefined, { store, lease, resume: true, resumeEventId: ev2.eventId })
+        assert.equal(state.status, 'waiting', state.error?.stack)
+        assert.equal((state.pending?.[0] as any)?.value?.sequence, 3)
+        assert.equal(prescanChildStepRuns, 1)
+
+        const ev3 = store.appendEvent(rec.executionId, { eventId: 'walk-done', kind: 'walk_done', payload: {} })
+        state = await executeGraph(prescanParentGraph, {}, undefined, undefined, { store, lease, resume: true, resumeEventId: ev3.eventId })
+        assert.equal(state.status, 'completed', state.error?.stack)
+        assert.equal(state.nodes.get('p1')?.outputs?.walkEventId, 'walk-done')
+        assert.equal(prescanChildStepRuns, 1, 'Resumed child must not replay completed step node')
+        assert.equal(store.get(rec.executionId).lastProcessedSequence, 3)
+        store.release(lease)
+      } finally {
+        store.close()
+      }
+    }
+
+    // Scenario 3: Two sequential callGraphs followed by a parent waitForEvent in one parent node.
+    let seqChildARuns = 0
+    let seqChildBRuns = 0
+    const seqChildANode = defineNode({
+      id: 'test_seq_child_a',
+      name: 'test_seq_child_a',
+      category: 'utility',
+      description: 'First sequential child',
+      inputs: [],
+      outputs: [{ name: 'event', type: 'object' }],
+      execute: async (_inputs, context) => {
+        seqChildARuns++
+        const ev = context.graphExecution.waitForEvent('child_a_wait')
+        return { event: { seq: ev.sequence, id: ev.eventId } }
+      },
+    })
+    const seqChildBNode = defineNode({
+      id: 'test_seq_child_b',
+      name: 'test_seq_child_b',
+      category: 'utility',
+      description: 'Second sequential child',
+      inputs: [],
+      outputs: [{ name: 'event', type: 'object' }],
+      execute: async (_inputs, context) => {
+        seqChildBRuns++
+        const ev = context.graphExecution.waitForEvent('child_b_wait')
+        return { event: { seq: ev.sequence, id: ev.eventId } }
+      },
+    })
+    const seqParentNode = defineNode({
+      id: 'test_seq_parent',
+      name: 'test_seq_parent',
+      category: 'utility',
+      description: 'Parent running wait -> childA -> childB -> wait',
+      inputs: [],
+      outputs: [{ name: 'summary', type: 'array' }],
+      execute: async (_inputs, context) => {
+        const first = context.graphExecution.waitForEvent('parent_first')
+        const a = await context.graphExecution.callGraph(seqChildAGraph, {})
+        const b = await context.graphExecution.callGraph(seqChildBGraph, {})
+        const last = context.graphExecution.waitForEvent('parent_last')
+        return {
+          summary: [
+            `${first.sequence}:${first.eventId}`,
+            `${a.nodes.get('a')?.outputs?.event?.seq}:${a.nodes.get('a')?.outputs?.event?.id}`,
+            `${b.nodes.get('b')?.outputs?.event?.seq}:${b.nodes.get('b')?.outputs?.event?.id}`,
+            `${last.sequence}:${last.eventId}`,
+          ],
+        }
+      },
+    })
+
+    register(seqChildANode)
+    register(seqChildBNode)
+    register(seqParentNode)
+
+    const seqChildAGraph = makeGraph('seq-child-a', [{ id: 'a', nodeType: seqChildANode.id }], [])
+    const seqChildBGraph = makeGraph('seq-child-b', [{ id: 'b', nodeType: seqChildBNode.id }], [])
+    const seqParentGraph = makeGraph('seq-parent', [{ id: 'p', nodeType: seqParentNode.id }], [])
+
+    {
+      const store = new ExecutionStore(':memory:')
+      try {
+        const def = executionDefinition(seqParentGraph)
+        const rec = store.create('owner', def)
+        const lease = store.claim(rec.executionId, def)
+
+        let state = await executeGraph(seqParentGraph, {}, undefined, undefined, { store, lease })
+        assert.equal(state.status, 'waiting', state.error?.stack)
+        assert.equal((state.pending?.[0] as any)?.value?.sequence, 1)
+
+        for (const [idx, id] of [[1, 's1'], [2, 's2'], [3, 's3'], [4, 's4']] as const) {
+          const ev = store.appendEvent(rec.executionId, { eventId: id, kind: 'step', payload: { idx } })
+          state = await executeGraph(seqParentGraph, {}, undefined, undefined, { store, lease, resume: true, resumeEventId: ev.eventId })
+          if (idx < 4) {
+            assert.equal(state.status, 'waiting', `expected waiting after ${id}: ${state.error?.stack}`)
+            assert.equal((state.pending?.[0] as any)?.value?.sequence, idx + 1)
+          }
+        }
+        assert.equal(state.status, 'completed', state.error?.stack)
+        assert.deepEqual(state.nodes.get('p')?.outputs?.summary, ['1:s1', '2:s2', '3:s3', '4:s4'])
+        assert.equal(store.get(rec.executionId).lastProcessedSequence, 4)
+        assert.equal(seqChildARuns, 2, 'Child A should only run initial interrupt + single resume, not replay after completion')
+        assert.equal(seqChildBRuns, 2, 'Child B should only run initial interrupt + single resume, not replay after completion')
+        store.release(lease)
+      } finally {
+        store.close()
+      }
+    }
+  } finally {
+    for (const id of registered) {
+      nodeRegistry.delete(id)
+      nodeExecutors.delete(id)
+    }
+  }
+})

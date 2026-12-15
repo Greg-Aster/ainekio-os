@@ -39,20 +39,63 @@ def main() -> None:
     import torch
     from huggingface_hub import hf_hub_download, snapshot_download
     from peft import PeftConfig
-    from unsloth_zoo.llama_cpp import LLAMA_CPP_DEFAULT_DIR
+    from unsloth_zoo.llama_cpp import LLAMA_CPP_DEFAULT_DIR, install_llama_cpp
 
     del unsloth
 
     base_model = PeftConfig.from_pretrained(str(adapter_path)).base_model_name_or_path
-    base_path = Path(snapshot_download(base_model, local_files_only=True))
-    lora_converter = Path(LLAMA_CPP_DEFAULT_DIR).with_name("llama.cpp-source") / "convert_lora_to_gguf.py"
+    if Path(base_model).is_dir():
+        base_path = Path(base_model)
+    elif arguments.lora_only:
+        base_path = Path(snapshot_download(
+            base_model,
+            local_files_only=True,
+            allow_patterns=[
+                "config.json",
+                "generation_config.json",
+                "tokenizer*",
+                "tokenizer-compat/*",
+                "chat_template*",
+                "special_tokens_map.json",
+                "vocab*",
+                "merges.txt",
+            ],
+        ))
+    else:
+        base_path = Path(snapshot_download(base_model, local_files_only=True))
+
+    preinstalled_source = Path(os.environ.get("LLAMA_CPP_SOURCE", "/workspace/llama.cpp-source"))
+    source = (
+        preinstalled_source
+        if (preinstalled_source / "convert_lora_to_gguf.py").is_file()
+        else Path(LLAMA_CPP_DEFAULT_DIR).with_name("llama.cpp-source")
+    )
+    lora_converter = source / "convert_lora_to_gguf.py"
+    qwen4_converter = source / "conversion" / "qwen4exp.py"
+    needs_qwen4 = "qwen4" in base_model.lower()
+    has_qwen4_moe = qwen4_converter.is_file() and "Qwen4MoeForConditionalGeneration" in qwen4_converter.read_text(encoding="utf-8")
+    if not lora_converter.is_file():
+        install_llama_cpp(llama_cpp_folder=str(source), just_clone_repo=True)
+    elif needs_qwen4 and not has_qwen4_moe:
+        subprocess.run(["git", "-C", str(source), "pull", "--ff-only"], check=True)
     if not lora_converter.is_file():
         raise FileNotFoundError(f"Install the llama.cpp source converter before exporting: {lora_converter}")
     lora_directory.mkdir(exist_ok=True)
-    subprocess.run([
-        sys.executable, str(lora_converter), str(adapter_path),
-        "--base", str(base_path), "--outtype", "f16", "--outfile", str(lora_directory / "adapter.F16.gguf"),
-    ], check=True)
+    lora_base_arg = base_path
+    temp_cfg_dir: Path | None = None
+    if arguments.lora_only and (base_path / "config.json").is_file():
+        import tempfile
+        temp_cfg_dir = Path(tempfile.mkdtemp(prefix="lora-base-cfg-"))
+        shutil.copy2(base_path / "config.json", temp_cfg_dir / "config.json")
+        lora_base_arg = temp_cfg_dir
+    try:
+        subprocess.run([
+            sys.executable, str(lora_converter), str(adapter_path),
+            "--base", str(lora_base_arg), "--outtype", "f16", "--outfile", str(lora_directory / "adapter.F16.gguf"),
+        ], check=True)
+    finally:
+        if temp_cfg_dir is not None:
+            shutil.rmtree(temp_cfg_dir, ignore_errors=True)
     if arguments.lora_only:
         return
 

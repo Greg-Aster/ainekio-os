@@ -11,19 +11,26 @@ import {
 import {
   canonicalToolCallKey,
   compactPerceptionObject,
-  compactSpatialCuriosity,
   describePendingToolActivity,
   emitConversationLoopActivity,
   perceptionFrameId,
   type EmbodiedTerminalObjective,
-  type EmbodiedToolDispatchState,
-  type EmbodiedToolLoopState,
   type EmbodiedTurnOrigin,
   type PendingToolDispatchItem,
   type ToolCallHistoryEntry,
 } from '../../environment-interface/tool-loop.js';
 import { validEnvironmentJpegDataUrl } from '../../environment-interface/visual-correlation.js';
-import type { EnvironmentPerception } from '../../environment-interface/perception.js';
+import {
+  resolveInspectedTrackIdsForSense,
+} from '../../environment-interface/perception.js';
+import {
+  filterPlausiblePassiveDetections,
+  isTrackPresentInCurrentView,
+  projectSpatialCuriosityWithLoopState,
+  type EmbodiedDispatchStateWithObstructions,
+  type EmbodiedLoopStateWithObstructions,
+} from './embodied-tool-wait.node.js';
+import { normalizeSpeechText } from '../../tts/text-normalizer.js';
 import {
   buildPointTargetGeometry,
   parseImagePointPair,
@@ -39,11 +46,7 @@ import type {
   EnvironmentVisualFrame,
 } from '../../environment-interface/types.js';
 import { summarizeDepthSpatialClearance, type EnvironmentTaskProgram } from '../../environment-interface/active-task.js';
-import {
-  isPlanningDelegation,
-  validateEnvironmentSelectorOutput,
-  type EnvironmentTaskDecision,
-} from '../../environment-interface/task-selection.js';
+import type { EnvironmentTaskDecision } from '../../environment-interface/task-selection.js';
 import { getAgentCatalogSnapshot } from '../../agent-catalog.js';
 import { agentTaskType } from '../../queue/agent-work-catalog.js';
 import { loadGraphForMode } from '../../graph-streaming.js';
@@ -152,15 +155,12 @@ function normalizeSpokenComparison(text: string): string {
 const MAX_SPEAKABLE_THOUGHT_CHARS = 320;
 
 export function formatSpeakableThought(raw: string, maxChars = MAX_SPEAKABLE_THOUGHT_CHARS): string {
-  let cleaned = raw
+  const preCleaned = raw
     .replace(/<\/?think>/gi, ' ')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
     .replace(/\{[^{}]*"[^"]+"\s*:[^{}]*\}/g, ' ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/^\s*#{1,6}\s+/gm, '')
-    .replace(/^\s*[-*+>]\s+/gm, '')
-    .replace(/[*_~]+/g, '')
+    .replace(/^\s*>\s+/gm, '')
+    .replace(/~{1,2}([^~]+)~{1,2}/g, '$1');
+  const cleaned = normalizeSpeechText(preCleaned)
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -322,6 +322,93 @@ function normalizeMoveDirection(direction: unknown): 'forward' | 'back' | 'left'
   return 'forward';
 }
 
+export function instructionExplicitlyRequestsServoRelease(
+  origin: EmbodiedTurnOrigin,
+  instruction: string,
+): boolean {
+  if (origin !== 'human') return false;
+  const trimmed = typeof instruction === 'string' ? instruction.trim() : '';
+  if (!trimmed) return false;
+  return /\b(?:relax|release|limp|disarm|unlock|power\s*(?:off|down)|turn\s*off|shut\s*off|disable|cut|free)\b[\s\S]{0,40}\b(?:servos?|motors?|joints?|actuators?|pwm|outputs?|legs?)\b/i.test(trimmed)
+    || /\b(?:servos?|motors?|joints?|actuators?|pwm)\b[\s\S]{0,30}\b(?:off|limp|relaxed|released|free|unlocked|disarmed)\b/i.test(trimmed)
+    || /\bgo\s+limp\b/i.test(trimmed);
+}
+
+const INDOOR_COCO_TOKEN_ALIASES: Record<string, string> = {
+  mug: 'cup',
+  sofa: 'couch',
+  tv: 'tvmonitor',
+  television: 'tvmonitor',
+  monitor: 'tvmonitor',
+  phone: 'cell phone',
+  cellphone: 'cell phone',
+  smartphone: 'cell phone',
+  plant: 'potted plant',
+  houseplant: 'potted plant',
+  table: 'dining table',
+  desk: 'dining table',
+};
+
+function tokenizeDetectionText(text: string): string[] {
+  return text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+function containsTokenSequence(haystack: string[], needle: string[]): boolean {
+  if (needle.length === 0 || needle.length > haystack.length) return false;
+  for (let i = 0; i <= haystack.length - needle.length; i += 1) {
+    let matched = true;
+    for (let j = 0; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+export function findMatchingPerceptionObject(
+  objects: NonNullable<ReturnType<typeof getEnvironmentPerception>>['objects'] | undefined,
+  target: string,
+) {
+  if (!Array.isArray(objects) || objects.length === 0) return undefined;
+  const trimmed = target.trim();
+  if (!trimmed) return undefined;
+  const lowerTarget = trimmed.toLowerCase();
+
+  const exactMatches = objects.filter(obj =>
+    obj.trackId === trimmed
+    || obj.label.toLowerCase() === lowerTarget
+    || (obj.identity && 'name' in obj.identity && typeof obj.identity.name === 'string' && obj.identity.name.toLowerCase() === lowerTarget),
+  );
+  if (exactMatches.length > 0) {
+    const withBox = exactMatches.filter(obj => Boolean(obj.box));
+    const pool = withBox.length > 0 ? withBox : exactMatches;
+    return pool.reduce((best, candidate) => ((candidate.score ?? -Infinity) > (best.score ?? -Infinity) ? candidate : best));
+  }
+
+  const rawTargetTokens = tokenizeDetectionText(trimmed);
+  if (rawTargetTokens.length === 0) return undefined;
+  const normalizedTargetTokens = rawTargetTokens.flatMap(token => {
+    const alias = INDOOR_COCO_TOKEN_ALIASES[token];
+    return alias ? tokenizeDetectionText(alias) : [token];
+  });
+
+  const tokenMatches = objects.filter(obj => {
+    if (!obj.box) return false;
+    const labelLower = obj.label.trim().toLowerCase();
+    if (!labelLower) return false;
+    const rawLabelTokens = tokenizeDetectionText(labelLower);
+    const aliasLabel = INDOOR_COCO_TOKEN_ALIASES[labelLower];
+    const normalizedLabelTokens = aliasLabel ? tokenizeDetectionText(aliasLabel) : rawLabelTokens;
+    return containsTokenSequence(rawTargetTokens, rawLabelTokens)
+      || containsTokenSequence(normalizedTargetTokens, normalizedLabelTokens);
+  });
+  if (tokenMatches.length === 0) return undefined;
+  return tokenMatches.reduce((best, candidate) => ((candidate.score ?? -Infinity) > (best.score ?? -Infinity) ? candidate : best));
+}
+
 function selectApproachVisualFrame(
   observation: EnvironmentObservation | null,
   sessionId: string,
@@ -365,10 +452,16 @@ function buildMoveActiveTaskProgram(
       ? rawDegrees
       : args.direction === 'right' ? -90 : 90;
     const direction: 'left' | 'right' = degrees >= 0 ? 'left' : 'right';
+    const absDeg = Math.abs(degrees);
+    const scaledTolerance = Math.min(8, Math.max(1.5, Number((absDeg * 0.35).toFixed(2))));
+    const halfTolerance = Number((absDeg * 0.5).toFixed(2));
+    const tolerance = scaledTolerance < absDeg
+      ? scaledTolerance
+      : (halfTolerance > 0 && halfTolerance < absDeg ? halfTolerance : absDeg * 0.5);
     const locomotionGoal: EnvironmentLocomotionGoal = {
       kind: 'relativeTurn',
       degrees,
-      tolerance: 8,
+      tolerance,
     };
     return {
       program: {
@@ -450,11 +543,7 @@ function buildMoveActiveTaskProgram(
       : 0.45;
     const perception = sessionId ? getEnvironmentPerception(sessionId) : null;
     const matchedObj = target
-      ? perception?.objects.find(obj =>
-          obj.trackId === target
-          || obj.label.toLowerCase() === target.toLowerCase()
-          || (obj.identity && 'name' in obj.identity && typeof obj.identity.name === 'string' && obj.identity.name.toLowerCase() === target.toLowerCase()),
-        )
+      ? findMatchingPerceptionObject(perception?.objects, target)
       : undefined;
 
     if (targetPoint) {
@@ -470,7 +559,7 @@ function buildMoveActiveTaskProgram(
             status: 'target_not_visible',
             ...(target ? { target } : {}),
             target_point: targetPoint,
-            visible_detections: (perception?.objects ?? []).slice(0, 10).map(compactPerceptionObject),
+            visible_detections: filterPlausiblePassiveDetections(perception?.objects).slice(0, 10).map(compactPerceptionObject),
             hint: 'No camera frame is available to anchor target_point. Call sense_environment(inspect_frame=true) first, then pass target_point=[x, y].',
           },
         };
@@ -530,7 +619,7 @@ function buildMoveActiveTaskProgram(
         targetNotVisible: {
           status: 'target_not_visible',
           target,
-          visible_detections: (perception?.objects ?? []).slice(0, 10).map(compactPerceptionObject),
+          visible_detections: filterPlausiblePassiveDetections(perception?.objects).slice(0, 10).map(compactPerceptionObject),
           hint: 'Named target is not currently visible in camera detections. Use sense_environment(inspect_frame=true) to view the scene and pass target_point=[x, y] to move_body(mode="approach"), or use move_body(mode="relative_turn" or "walk") to look around.',
         },
       };
@@ -586,93 +675,21 @@ function buildMoveActiveTaskProgram(
   return { error: `Unsupported move_body mode: "${mode}"` };
 }
 
-function resolveSenseInspectedTrackIds(params: {
-  explicitTrackId: string;
-  pointQueries: ImagePointQuery[];
-  observation: EnvironmentObservation | null;
-  perception: EnvironmentPerception | null;
-}): string[] {
-  const resolved: string[] = [];
-  const addId = (raw: string | undefined) => {
-    const trimmed = typeof raw === 'string' ? raw.trim() : '';
-    if (trimmed && !resolved.includes(trimmed)) resolved.push(trimmed);
-  };
-  if (params.explicitTrackId) {
-    addId(params.explicitTrackId);
-  }
-  if (params.pointQueries.length === 0) {
-    return resolved;
-  }
-  const obsState = isRecord(params.observation?.state) ? params.observation.state : null;
-  const spatial = isRecord(obsState?.spatialCuriosity) ? obsState.spatialCuriosity : null;
-  const rawTracked = [
-    ...(Array.isArray(spatial?.trackedObjects) ? spatial.trackedObjects : []),
-    ...(Array.isArray(spatial?.uninspectedObjects) ? spatial.uninspectedObjects : []),
-    ...(Array.isArray(spatial?.affordances)
-      ? spatial.affordances.filter(a => isRecord(a) && a.kind === 'inspect_object')
-      : []),
-  ].filter(isRecord);
-  if (rawTracked.length === 0) {
-    return resolved;
-  }
-  const perceptionObjects = Array.isArray(params.perception?.objects) ? params.perception.objects : [];
-  for (const query of params.pointQueries) {
-    const qTrim = query.label.trim();
-    const qLower = qTrim.toLowerCase();
-    const qTokens = qLower.split(/[^a-z0-9]+/).filter(Boolean);
-    const px = query.point[0] / 1000;
-    const py = query.point[1] / 1000;
-    const perceptionMatchedTrackIds = new Set<string>();
-    for (const obj of perceptionObjects) {
-      if (!obj.trackId) continue;
-      const objLower = obj.label.trim().toLowerCase();
-      if (obj.trackId === qTrim || objLower === qLower || (objLower.length >= 3 && qTokens.includes(objLower))) {
-        perceptionMatchedTrackIds.add(obj.trackId);
-        continue;
-      }
-      if (obj.box && Number.isFinite(obj.box.x) && Number.isFinite(obj.box.y)) {
-        const pad = 0.04;
-        if (
-          px >= obj.box.x - pad
-          && px <= obj.box.x + obj.box.width + pad
-          && py >= obj.box.y - pad
-          && py <= obj.box.y + obj.box.height + pad
-        ) {
-          perceptionMatchedTrackIds.add(obj.trackId);
-        }
-      }
-    }
-    for (const item of rawTracked) {
-      if (item.inspected === true) continue;
-      const tid = typeof item.trackId === 'string' && item.trackId.trim()
-        ? item.trackId.trim()
-        : (typeof item.track_id === 'string' && item.track_id.trim() ? item.track_id.trim() : '');
-      if (!tid) continue;
-      const rawLabel = typeof item.label === 'string'
-        ? item.label
-        : (typeof item.target === 'string' ? item.target : '');
-      const itemLower = rawLabel.trim().toLowerCase();
-      if (
-        tid === qTrim
-        || (itemLower && (itemLower === qLower || (itemLower.length >= 3 && qTokens.includes(itemLower))))
-        || perceptionMatchedTrackIds.has(tid)
-      ) {
-        addId(tid);
-      }
-    }
-  }
-  return resolved;
-}
-
 function buildImmediateSenseSnapshot(
   sessionId: string,
   observation: EnvironmentObservation | null,
   pointQueries?: ImagePointQuery[],
+  inspectedTrackIds?: readonly string[],
+  obstructedSectors?: readonly number[],
 ): Record<string, unknown> {
   const latestObs = (sessionId ? getLatestEnvironmentObservation(sessionId) : null) ?? observation;
   const perception = sessionId ? getEnvironmentPerception(sessionId) : null;
   const state = isRecord(latestObs?.state) ? latestObs.state : {};
-  const curiosity = compactSpatialCuriosity(state.spatialCuriosity);
+  const curiosity = projectSpatialCuriosityWithLoopState(
+    state.spatialCuriosity,
+    inspectedTrackIds,
+    obstructedSectors,
+  );
   const measurement = isRecord(state.locomotionMeasurement) ? state.locomotionMeasurement : null;
   const yaw = isRecord(measurement?.yaw) && typeof measurement.yaw.degrees === 'number'
     ? Math.round(measurement.yaw.degrees)
@@ -688,7 +705,7 @@ function buildImmediateSenseSnapshot(
   const frameId = perception
     ? perceptionFrameId(perception)
     : (latestObs?.visual?.id ?? latestObs?.visuals?.at(-1)?.id ?? null);
-  const detections = (perception?.objects ?? []).slice(0, 12).map(compactPerceptionObject);
+  const detections = filterPlausiblePassiveDetections(perception?.objects).slice(0, 12).map(compactPerceptionObject);
   const projectedPoints = pointQueries && pointQueries.length > 0
     ? projectPointsFromDepthSpatial(pointQueries, latestObs)
     : undefined;
@@ -717,7 +734,7 @@ export const embodiedToolDispatchNode = defineNode({
   id: 'embodied_tool_dispatch',
   name: 'Embodied Tool Dispatch',
   category: 'skill',
-  description: 'Executes native embodied tool calls (or 1-shot fast actions) by dispatching canonical Coordinator intents and emitting speech to the visible TTS Output node.',
+  description: 'Executes native embodied tool calls by dispatching canonical Coordinator intents and emitting speech to the visible TTS Output node.',
   execution: {
     activation: 'any-input',
     requiredInputs: [],
@@ -728,7 +745,6 @@ export const embodiedToolDispatchNode = defineNode({
     { name: 'toolCalls', type: 'array', optional: true, description: 'OpenAI-compatible tool_calls returned by the reasoning model.' },
     { name: 'finishReason', type: 'string', optional: true, description: 'Provider finish reason for the latest model turn.' },
     { name: 'timings', type: 'object', optional: true, description: 'Provider KV-cache and token timing telemetry.' },
-    { name: 'oneShotResponse', type: 'string', optional: true, description: 'Structured 1-shot action JSON returned by the 0.8B fast specialist.' },
     { name: 'initialMessages', type: 'array', optional: true, description: 'Initial messages[0..1] built once by Loop Context Init.' },
     { name: 'supportsImages', type: 'boolean', optional: true, description: 'Whether the active loop model supports multimodal image_url tool responses.' },
     { name: 'modelRole', type: 'string', optional: true, description: 'Semantic role resolved for the active reasoning loop.' },
@@ -755,7 +771,7 @@ export const embodiedToolDispatchNode = defineNode({
   propertySchemas: {},
   async execute(inputs, context) {
     context.abortSignal?.throwIfAborted();
-    const prior = isRecord(inputs.loopState) ? inputs.loopState as unknown as EmbodiedToolLoopState : null;
+    const prior = isRecord(inputs.loopState) ? inputs.loopState as unknown as EmbodiedLoopStateWithObstructions : null;
     const origin: EmbodiedTurnOrigin = prior?.origin
       ?? (inputs.origin === 'autonomy' || inputs.origin === 'body_event' ? inputs.origin : 'human');
     const instruction = prior?.instruction
@@ -789,7 +805,7 @@ export const embodiedToolDispatchNode = defineNode({
     const spokenConversationParts = [...(prior?.spokenConversationParts ?? [])];
     const deliveredConversationCount = prior?.deliveredConversationCount ?? 0;
 
-    const baseState: EmbodiedToolLoopState = {
+    const baseState: EmbodiedLoopStateWithObstructions = {
       messages,
       callHistory,
       lastFrameId,
@@ -808,230 +824,9 @@ export const embodiedToolDispatchNode = defineNode({
       lastMotionCompletedAt: prior?.lastMotionCompletedAt ?? null,
       observedFramesById: copySafeFrameMap(prior?.observedFramesById),
       pendingVisualReferentFrameId: prior?.pendingVisualReferentFrameId ?? null,
+      inspectedTrackIds: [...(prior?.inspectedTrackIds ?? [])],
+      obstructedSectors: [...(prior?.obstructedSectors ?? [])],
     };
-
-    // ------------------------------------------------------------------
-    // 1-Shot Fast Lane (0.8B task-distilled-v35b -> single action or escalate)
-    // ------------------------------------------------------------------
-    if (!prior && typeof inputs.oneShotResponse === 'string' && inputs.oneShotResponse.trim()) {
-      const rawOneShot = inputs.oneShotResponse.trim();
-      let parsedOneShot: unknown = null;
-      try { parsedOneShot = JSON.parse(rawOneShot); } catch { parsedOneShot = null; }
-      if (isPlanningDelegation(parsedOneShot)) {
-        const dispatchState: EmbodiedToolDispatchState = {
-          ...baseState,
-          stepCount: 0,
-          pendingItems: [],
-          terminal: null,
-          escalateToLoop: true,
-          oneShotMode: false,
-          timings,
-        };
-        return {
-          dispatchState,
-          hasSpeech: false,
-          hasConversationSpeech: false,
-          hasInnerThoughts: false,
-          innerEntries: [],
-          speechText: '',
-          innerSpeechText: '',
-          sessionId,
-        };
-      }
-
-      const hasResponseKey = isRecord(parsedOneShot) && 'response' in parsedOneShot;
-      const validation = validateEnvironmentSelectorOutput(rawOneShot, sessionId || undefined, [], hasResponseKey);
-      if (!validation.value) {
-        // Malformed 1-shot specialist output escalates cleanly into the reasoning loop.
-        const dispatchState: EmbodiedToolDispatchState = {
-          ...baseState,
-          stepCount: 0,
-          pendingItems: [],
-          terminal: null,
-          escalateToLoop: true,
-          oneShotMode: false,
-          timings,
-        };
-        return {
-          dispatchState,
-          hasSpeech: false,
-          hasConversationSpeech: false,
-          hasInnerThoughts: false,
-          innerEntries: [],
-          speechText: '',
-          innerSpeechText: '',
-          sessionId,
-        };
-      }
-
-      const { program, response, taskDecision } = validation.value;
-      const pendingItems: PendingToolDispatchItem[] = [];
-      let oneShotActionSummary: Record<string, unknown> | null = null;
-
-      if (program?.steps?.length) {
-        const singleStep = program.steps.length === 1 ? program.steps[0] : null;
-        const singleAction = singleStep?.kind === 'action' ? singleStep.action : null;
-        const isSimpleDirectAction = Boolean(
-          singleAction
-          && ['requestMotion', 'faceExpression', 'stop', 'captureImage', 'sendText'].includes(singleAction.type!)
-          && !singleAction.locomotionGoal,
-        );
-
-        if (isSimpleDirectAction && singleAction) {
-          const actionId = randomUUID();
-          oneShotActionSummary = { ...singleAction, id: actionId };
-          const avail = checkPhysicalDispatchAvailability(bodyInfo, Boolean(context.graphExecution), singleAction.type);
-          if (avail.ok && context.graphExecution) {
-            const actionPayload: Partial<EnvironmentAction> = {
-              ...singleAction,
-              id: actionId,
-              sessionId,
-              ...(singleAction.type === 'faceExpression'
-                ? {
-                    displayToken: createHash('sha256').update(context.graphExecution.occurrenceId).digest('hex').slice(0, 32),
-                    displayTimeoutMs: singleAction.displayTimeoutMs ?? 60_000,
-                  }
-                : {}),
-            };
-            const prep = safePrepareEnvironmentCommand(actionPayload, {
-              allowedActions: [singleAction.type!],
-              sessionId,
-              username: context.username,
-              source: origin === 'human' ? 'user' : 'autonomy',
-              correlationId: context.graphExecution.executionId,
-              originatingInstruction: instruction,
-            });
-            if (!prep.ok) {
-              pendingItems.push({
-                toolCallId: `oneshot:${actionId}`,
-                toolName: 'one_shot',
-                canonicalKey: 'one_shot:invalid_arguments',
-                args: actionPayload as Record<string, unknown>,
-                kind: 'immediate',
-                immediateResult: {
-                  status: 'invalid_arguments',
-                  reason: 'invalid_arguments',
-                  error: prep.error,
-                },
-              });
-            } else {
-              const prepared = prep.prepared;
-              const effect = context.graphExecution.dispatch({
-                kind: 'coordinator_work',
-                actionId: prepared.input.id,
-                payload: prepared,
-              });
-              pendingItems.push({
-                toolCallId: `oneshot:${actionId}`,
-                toolName: singleAction.type === 'captureImage' ? 'sense_environment' : 'control_posture_or_expression',
-                canonicalKey: canonicalToolCallKey('one_shot', actionPayload as Record<string, unknown>),
-                args: actionPayload as Record<string, unknown>,
-                kind: singleAction.type === 'captureImage' ? 'capture_photo' : 'environment_action',
-                actionId: prepared.input.id,
-                effectId: effect.effectId,
-                sessionId,
-                requestedAction: oneShotActionSummary,
-                attachImage: false,
-              });
-            }
-          } else {
-            pendingItems.push({
-              toolCallId: `oneshot:${actionId}`,
-              toolName: 'one_shot',
-              canonicalKey: `one_shot:${avail.ok ? 'unavailable' : avail.reason}`,
-              args: {},
-              kind: 'immediate',
-              immediateResult: {
-                status: 'rejected',
-                reason: avail.ok ? 'durable_runtime_required' : avail.reason,
-                ...(!avail.ok ? { error: avail.error } : {}),
-              },
-            });
-          }
-        } else {
-          const requiredStepAction = program.steps
-            .map(step => (step.kind === 'action' ? step.action.type : step.kind === 'behavior' ? step.motion?.type : undefined))
-            .find((actionType): actionType is EnvironmentAction['type'] => Boolean(
-              actionType && capabilities && Array.isArray(capabilities.actions) && !capabilities.actions.includes(actionType),
-            ));
-          const avail = checkPhysicalDispatchAvailability(bodyInfo, Boolean(context.graphExecution), requiredStepAction);
-          if (!avail.ok) {
-            pendingItems.push({
-              toolCallId: `oneshot:program:${randomUUID().slice(0, 8)}`,
-              toolName: 'move_body',
-              canonicalKey: canonicalToolCallKey('one_shot_program', { steps: program.steps }),
-              args: {},
-              kind: 'immediate',
-              immediateResult: {
-                status: 'rejected',
-                reason: avail.reason,
-                error: avail.error,
-              },
-            });
-          } else {
-            pendingItems.push({
-              toolCallId: `oneshot:program:${randomUUID().slice(0, 8)}`,
-              toolName: 'move_body',
-              canonicalKey: canonicalToolCallKey('one_shot_program', { steps: program.steps }),
-              args: {},
-              kind: 'active_task',
-              activeTaskProgram: program,
-              activeTaskDecision: taskDecision ?? {
-                outcome: 'act',
-                objective: instruction || 'Execute selected robot action',
-                completionCriteria: 'Selected action program finishes.',
-                reason: '1-shot specialist selection',
-                objectiveComplete: false,
-                continuationPolicy: 'none',
-                requiredCompletionBasis: 'action_result',
-              },
-              sessionId,
-            });
-          }
-        }
-      }
-
-      const immediateOneShotFailure = pendingItems.find(
-        item => item.kind === 'immediate'
-          && ['rejected', 'failed', 'invalid_arguments', 'cancelled'].includes(String(item.immediateResult?.status ?? '')),
-      );
-      const oneShotTerminal: EmbodiedTerminalObjective = immediateOneShotFailure
-        ? {
-            status: immediateOneShotFailure.immediateResult?.status === 'cancelled' ? 'cancelled' : 'failed',
-            summary: String(
-              immediateOneShotFailure.immediateResult?.error
-              || immediateOneShotFailure.immediateResult?.reason
-              || `1-shot action ${String(immediateOneShotFailure.immediateResult?.status)}`,
-            ),
-            ...(response ? { speak_final: response } : {}),
-          }
-        : {
-            status: 'completed',
-            summary: taskDecision?.reason || 'Completed 1-shot action.',
-            ...(response ? { speak_final: response } : {}),
-          };
-
-      const dispatchState: EmbodiedToolDispatchState = {
-        ...baseState,
-        pendingItems,
-        terminal: oneShotTerminal,
-        escalateToLoop: false,
-        oneShotMode: true,
-        oneShotTaskDecision: taskDecision ?? null,
-        oneShotActionSummary,
-        timings,
-      };
-      return {
-        dispatchState,
-        hasSpeech: Boolean(response),
-        hasConversationSpeech: Boolean(response),
-        hasInnerThoughts: false,
-        innerEntries: [],
-        speechText: response,
-        innerSpeechText: '',
-        sessionId,
-      };
-    }
 
     // ------------------------------------------------------------------
     // Native Tool-Loop Lane (reasoning-model output)
@@ -1073,7 +868,7 @@ export const embodiedToolDispatchNode = defineNode({
         summary: normalized || spokenConversationParts.join(' ').trim() || 'Completed without spoken reply.',
         ...(normalized ? { speak_final: normalized } : {}),
       };
-      const dispatchState: EmbodiedToolDispatchState = {
+      const dispatchState: EmbodiedDispatchStateWithObstructions = {
         ...baseState,
         spokenConversationParts: [...spokenConversationParts],
         pendingItems: [],
@@ -1120,11 +915,16 @@ export const embodiedToolDispatchNode = defineNode({
       const args = parsed.args;
       const canonicalKey = canonicalToolCallKey(toolName, args);
       const prevEntry = callHistory[canonicalKey];
+      const motionChangedSincePrev = Boolean(
+        prevEntry
+        && (prior?.lastMotionCompletedAt ?? null) !== (prevEntry.lastMotionCompletedAt ?? null),
+      );
       const duplicateMeta = prevEntry
         ? {
             duplicate_of_call_id: prevEntry.callId,
             previous_status: prevEntry.status,
-            unchanged_since_frame_id: prevEntry.frameId === lastFrameId ? lastFrameId : null,
+            unchanged_since_frame_id:
+              !motionChangedSincePrev && prevEntry.frameId === lastFrameId ? lastFrameId : null,
           }
         : undefined;
 
@@ -1271,7 +1071,7 @@ export const embodiedToolDispatchNode = defineNode({
             duplicateMeta,
             kind: 'immediate',
             immediateResult: {
-              ...buildImmediateSenseSnapshot(sessionId, observation),
+              ...buildImmediateSenseSnapshot(sessionId, observation, undefined, baseState.inspectedTrackIds, baseState.obstructedSectors),
               status: 'invalid_arguments',
               reason: 'invalid_arguments',
               error: 'sense_environment points must be 1..16 { label, point: [x, y] } entries with coordinates in [0, 1000]',
@@ -1280,22 +1080,44 @@ export const embodiedToolDispatchNode = defineNode({
           continue;
         }
         const pointQueries = parseImagePointQueries(args.points);
-        const wantsDepth = args.depth === true || pointQueries.length > 0;
+        const awaitDepth = args.depth === true
+          || pointQueries.length > 0
+          || (Boolean(capabilities?.visual) && (
+            args.curiosity_sectors === true
+            || (wantsInspectFrame && Boolean(prior?.lastMotionCompletedAt))
+          ));
+        const wantsDepth = awaitDepth || (Boolean(capabilities?.visual) && wantsInspectFrame);
         const markTrackId = typeof args.mark_inspected_track_id === 'string' ? args.mark_inspected_track_id.trim() : '';
         const includeCuriosity = true;
 
         const currentPerception = sessionId ? getEnvironmentPerception(sessionId) : null;
         const latestSenseObservation = (sessionId ? getLatestEnvironmentObservation(sessionId) : null) ?? observation;
-        const markTrackIds = resolveSenseInspectedTrackIds({
-          explicitTrackId: markTrackId,
-          pointQueries,
-          observation: latestSenseObservation,
-          perception: currentPerception,
-        });
         const perceptionStaleAfterMotion = Boolean(
           prior?.lastMotionCompletedAt
           && (!currentPerception || Date.parse(currentPerception.observedAt) < Date.parse(prior.lastMotionCompletedAt)),
         );
+        const rawCuriosity = isRecord(latestSenseObservation?.state) ? latestSenseObservation.state.spatialCuriosity : undefined;
+        const filteredCurrentPerception = currentPerception
+          ? { ...currentPerception, objects: filterPlausiblePassiveDetections(currentPerception.objects) }
+          : null;
+        const deferExplicitTrackMark = Boolean(
+          markTrackId
+          && (wantsInspectFrame || wantsPhoto)
+          && (
+            perceptionStaleAfterMotion
+            || !isTrackPresentInCurrentView(markTrackId, filteredCurrentPerception, rawCuriosity)
+          ),
+        );
+        const priorInspectedSet = new Set(baseState.inspectedTrackIds ?? []);
+        const markTrackIds = resolveInspectedTrackIdsForSense({
+          explicitTrackId: deferExplicitTrackMark ? '' : markTrackId,
+          pointQueries,
+          inspectedFrame: wantsInspectFrame || wantsPhoto,
+          spatialCuriosity: rawCuriosity,
+          perception: filteredCurrentPerception,
+          perceptionFresh: !perceptionStaleAfterMotion,
+          onlyUninspectedInCuriosity: true,
+        }).filter(tid => tid === markTrackId || !priorInspectedSet.has(tid));
         const needsFreshPerceptionRead = !wantsPhoto
           && !wantsInspectFrame
           && pointQueries.length === 0
@@ -1324,7 +1146,7 @@ export const embodiedToolDispatchNode = defineNode({
             args,
             duplicateMeta,
             kind: 'immediate',
-            immediateResult: buildImmediateSenseSnapshot(sessionId, observation, pointQueries),
+            immediateResult: buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors),
           });
           continue;
         }
@@ -1343,7 +1165,7 @@ export const embodiedToolDispatchNode = defineNode({
             duplicateMeta,
             kind: 'immediate',
             immediateResult: {
-              ...buildImmediateSenseSnapshot(sessionId, observation, pointQueries),
+              ...buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors),
               status: !bodyInfo.bridgeEnabled
                 ? 'rejected'
                 : senseAvail.reason === 'capability_unavailable'
@@ -1383,7 +1205,7 @@ export const embodiedToolDispatchNode = defineNode({
               duplicateMeta,
               kind: 'immediate',
               immediateResult: {
-                ...buildImmediateSenseSnapshot(sessionId, observation, pointQueries),
+                ...buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors),
                 status: 'invalid_arguments',
                 reason: 'invalid_arguments',
                 error: prep.error,
@@ -1450,14 +1272,17 @@ export const embodiedToolDispatchNode = defineNode({
                 type: 'generic',
                 handler: 'environment.visual-read',
                 resource: `environment-depth-acquire:${consumerId}`,
+                ...(!awaitDepth ? { executionScope: 'independent' as const } : {}),
                 source: 'environment',
                 username: context.username,
                 maxAttempts: 1,
                 input: { sessionId, vision: { operation: 'depthDemand', consumerId, enabled: true } },
               },
             });
-            primaryEffectId ??= eff.effectId;
-            if (primaryEffectId !== eff.effectId) extraEffectIds.push(eff.effectId);
+            if (awaitDepth) {
+              primaryEffectId ??= eff.effectId;
+              if (primaryEffectId !== eff.effectId) extraEffectIds.push(eff.effectId);
+            }
           }
         }
 
@@ -1503,7 +1328,7 @@ export const embodiedToolDispatchNode = defineNode({
             args,
             duplicateMeta,
             kind: 'immediate',
-            immediateResult: buildImmediateSenseSnapshot(sessionId, observation, pointQueries),
+            immediateResult: buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors),
           });
           continue;
         }
@@ -1554,7 +1379,8 @@ export const embodiedToolDispatchNode = defineNode({
 
         if (mode === 'stop') {
           const actionId = randomUUID();
-          const detach = args.release_servos === true;
+          const detach = args.release_servos === true
+            && instructionExplicitlyRequestsServoRelease(origin, instruction);
           const prep = safePrepareEnvironmentCommand(
             { id: actionId, type: 'stop', sessionId, detach },
             {
@@ -2039,7 +1865,8 @@ export const embodiedToolDispatchNode = defineNode({
             const readOnly = args.read_only === true;
             const delegatedCliProvider = (delegatedModel.metadata?.cliProvider === 'claude-code'
               || delegatedModel.metadata?.cliProvider === 'codex'
-              || delegatedModel.metadata?.cliProvider === 'gemini')
+              || delegatedModel.metadata?.cliProvider === 'gemini'
+              || delegatedModel.metadata?.cliProvider === 'qwen-code')
               ? delegatedModel.metadata.cliProvider
               : undefined;
             const eff = context.graphExecution.dispatch({
@@ -2275,7 +2102,7 @@ export const embodiedToolDispatchNode = defineNode({
       });
     }
 
-    const dispatchState: EmbodiedToolDispatchState = {
+    const dispatchState: EmbodiedDispatchStateWithObstructions = {
       ...baseState,
       spokenConversationParts: [...spokenConversationParts],
       pendingItems,

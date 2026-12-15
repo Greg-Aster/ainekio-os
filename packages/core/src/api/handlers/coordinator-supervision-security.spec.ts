@@ -105,7 +105,6 @@ const { handleGetAuditControl, handleSetAuditControl } = await import('./audit-c
 const { handleGetLoggingConfig, handleSetLoggingConfig } = await import('./logging-config.js');
 const { handleActivityPing } = await import('./activity-ping.js');
 const { handleGetSystemStatus } = await import('./system-status.js');
-const { parseTrainingCliArgs } = await import('../../../../../brain/agents/environment-training-trainer/cli.js');
 
 const ownerAccount = createUser('sec-owner', 'owner-pass-123', 'owner');
 const stdAccount = createUser('sec-standard', 'std-pass-123', 'standard');
@@ -460,31 +459,40 @@ test('handleTriggerAgent and environment-training-trainer CLI block cross-user p
     user: stdUser,
   }))).status, 403);
 
-  // CLI parser and real subprocess fail closed when MH_TRIGGER_USERNAME conflicts with --username/--user
-  assert.deepEqual(
-    parseTrainingCliArgs(['--specialist', 'intent'], stdUser.username),
-    { username: stdUser.username, specialist: 'intent' },
-  );
+  // Real CLI subprocess fails closed when MH_TRIGGER_USERNAME conflicts with --username/--user
+  // and enforces owner-only authorization when invoked with locked non-owner MH_TRIGGER_USERNAME
+  const cliPath = new URL('../../../../../brain/agents/environment-training-trainer/cli.ts', import.meta.url).pathname;
+  const env: NodeJS.ProcessEnv = { ...process.env, MH_TRIGGER_USERNAME: stdUser.username };
+  delete env.NODE_TEST_CONTEXT;
+
+  const nonOwnerIntentRun = spawnSync(process.execPath, ['--import', 'tsx', cliPath, '--specialist', 'intent'], {
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.ifError(nonOwnerIntentRun.error);
+  assert.notEqual(nonOwnerIntentRun.status, 0, 'CLI must reject locked non-owner MH_TRIGGER_USERNAME');
+  assert.match(nonOwnerIntentRun.stderr, /requires an owner account/i);
+
   for (const args of [
     ['--username', ownerUser.username],
     [`--username=${ownerUser.username}`],
     ['--user', ownerUser.username],
     [`--user=${ownerUser.username}`],
   ]) {
-    assert.throws(() => parseTrainingCliArgs(args, stdUser.username), /cannot override/);
+    const child = spawnSync(process.execPath, ['--import', 'tsx', cliPath, ...args], {
+      env,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.ifError(child.error);
+    assert.notEqual(
+      child.status,
+      0,
+      `CLI must exit non-zero when ${JSON.stringify(args)} differs from MH_TRIGGER_USERNAME`,
+    );
+    assert.match(child.stderr, /cannot override/i);
   }
-
-  const cliPath = new URL('../../../../../brain/agents/environment-training-trainer/cli.ts', import.meta.url).pathname;
-  const env: NodeJS.ProcessEnv = { ...process.env, MH_TRIGGER_USERNAME: stdUser.username };
-  delete env.NODE_TEST_CONTEXT;
-  const child = spawnSync(process.execPath, ['--import', 'tsx', cliPath, '--username', ownerUser.username], {
-    env,
-    encoding: 'utf8',
-    timeout: 15_000,
-  });
-  assert.ifError(child.error);
-  assert.notEqual(child.status, 0, 'CLI must exit non-zero when --username differs from MH_TRIGGER_USERNAME');
-  assert.match(child.stderr, /cannot override/i);
 });
 
 test('locked AES-256 profile fails closed with 423 across queue, agent-config, sleep-status, monitor, audit, and trigger-manager', async () => {

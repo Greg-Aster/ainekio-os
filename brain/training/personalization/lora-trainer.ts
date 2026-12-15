@@ -311,8 +311,9 @@ export async function runRemoteTraining(opts: RunRemoteTrainingOptions): Promise
     tracker.completeStage('ssh_connection')
     tracker.startStage('file_upload', 'Uploading frozen training and evaluation inputs')
     const remoteRoot = '/workspace/data/metahuman-training-' + opts.RUN_LABEL
+    const remoteEnv = 'cd /workspace/data && export TMPDIR=/workspace/data/tmp HF_HOME=/workspace/data/hf-cache && '
     if (!/^[0-9A-Za-z_-]+$/.test(opts.RUN_LABEL)) throw new Error('Invalid run label')
-    requireCommand(await ssh(connection, 'mkdir -m 700 ' + quoteShell(remoteRoot), { signal: controller.signal }), 'Run directory creation')
+    requireCommand(await ssh(connection, 'mkdir -p -m 700 /workspace/data/hf-cache /workspace/data/tmp && mkdir -m 700 ' + quoteShell(remoteRoot), { signal: controller.signal }), 'Run directory creation')
     const uploads = [
       [script, 'train_unsloth.py'], [path.join(systemPaths.root, 'docker/runpod-trainer/requirements.txt'), 'requirements.txt'],
       [opts.CLEAN_DATA_FILE, 'train.jsonl'], ...(!job ? [[opts.EVAL_DATA_FILE, 'eval.jsonl']] : []),
@@ -330,8 +331,11 @@ export async function runRemoteTraining(opts: RunRemoteTrainingOptions): Promise
       if (checksum.stdout.trim().split(/\s+/)[0] !== verified[name]) throw new Error('Uploaded checksum mismatch: ' + name)
       if (name === 'requirements.txt') {
         requireCommand(await ssh(connection,
-          '/workspace/unsloth-venv/bin/python -m pip install --no-cache-dir -r ' + quoteShell(destination) +
-          ' && /workspace/unsloth-venv/bin/python -m pip check && /workspace/unsloth-venv/bin/python ' +
+          remoteEnv +
+          'grep -v -E "^(transformers|huggingface_hub|datasets|tokenizers|safetensors|regex|kernels)==" ' + quoteShell(destination) + ' > ' + quoteShell(remoteRoot + '/base-requirements.txt') +
+          ' && /workspace/unsloth-venv/bin/python -m pip install --no-cache-dir -r ' + quoteShell(remoteRoot + '/base-requirements.txt') +
+          ' && /workspace/unsloth-venv/bin/python -m pip install --no-cache-dir $(grep -E "^(transformers|huggingface_hub|datasets|tokenizers|safetensors|regex|kernels)==" ' + quoteShell(destination) + ')' +
+          ' && /workspace/unsloth-venv/bin/python ' +
           quoteShell(remoteRoot + '/train_unsloth.py') + ' --check-environment',
           { signal: controller.signal, stream: true }), 'Pinned training environment installation and validation')
       }
@@ -340,7 +344,7 @@ export async function runRemoteTraining(opts: RunRemoteTrainingOptions): Promise
     saveSummary()
     tracker.completeStage('file_upload')
     tracker.startStage('training', 'Training and evaluating the serialized candidate')
-    const command = [
+    const command = remoteEnv + [
       '/workspace/unsloth-venv/bin/python', remoteRoot + '/train_unsloth.py',
       '--data', remoteRoot + '/train.jsonl', ...(!job ? ['--eval-data', remoteRoot + '/eval.jsonl', '--manifest', remoteRoot + '/dataset-manifest.json'] : []),
       '--config', remoteRoot + '/config.json',

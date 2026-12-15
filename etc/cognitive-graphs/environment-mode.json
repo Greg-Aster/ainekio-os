@@ -10,7 +10,7 @@
   },
   "cognitiveMode": "environment",
   "name": "Environment Mode",
-  "description": "Unified 2-speed embodied cognitive graph: 0.8B slim triage + 1-shot fast lane and KV-cached native multi-step tool loop with immediate per-step TTS and single-owner Robot Status projection.",
+  "description": "Unified 14-node direct KV-cached native 6-tool embodied companion graph: direct entry into Embodied Reasoning Loop with immediate per-step TTS, Inner Dialogue persistence, and single-owner Robot Status projection.",
   "nodes": [
     {
       "id": "turn-input",
@@ -67,67 +67,10 @@
       }
     },
     {
-      "id": "fast-triage",
-      "type": "llmNode",
-      "position": {
-        "x": 380,
-        "y": 120
-      },
-      "width": 280,
-      "data": {
-        "label": "Fast Triage (0.8B)",
-        "nodeType": "orchestrator_llm",
-        "properties": {
-          "role": "orchestrator",
-          "outputContract": "slim_triage",
-          "temperature": 0,
-          "maxTokens": -1,
-          "enableThinking": false
-        },
-        "activation": {
-          "when": [
-            {
-              "nodeId": "turn-input",
-              "output": "isHuman",
-              "truthy": true
-            }
-          ]
-        },
-        "comment": "Classifies human turns into simple_chat, one_shot_action, embodied_reply, or multi_step_loop + needsMemory."
-      }
-    },
-    {
-      "id": "memory-search",
-      "type": "memoryNode",
-      "position": {
-        "x": 740,
-        "y": 120
-      },
-      "width": 260,
-      "data": {
-        "label": "Memory Recall",
-        "nodeType": "memory_router",
-        "properties": {
-          "dispatch": true,
-          "topK": 3
-        },
-        "activation": {
-          "when": [
-            {
-              "nodeId": "fast-triage",
-              "output": "needsMemory",
-              "truthy": true
-            }
-          ]
-        },
-        "comment": "Optional semantic memory lookup dispatched only when triage sets needsMemory=true."
-      }
-    },
-    {
       "id": "loop-context-init",
       "type": "contextNode",
       "position": {
-        "x": 1080,
+        "x": 400,
         "y": 320
       },
       "width": 280,
@@ -135,47 +78,17 @@
         "label": "Loop Context Init",
         "nodeType": "environment_context_builder",
         "properties": {
-          "purpose": "tool_loop",
-          "planningDelegation": true
+          "purpose": "tool_loop"
         },
         "comment": "Runs once per activation. Builds immutable timestamp-free messages[0] + messages[1] + 6 native tools."
-      }
-    },
-    {
-      "id": "fast-one-shot",
-      "type": "llmNode",
-      "position": {
-        "x": 1440,
-        "y": 80
-      },
-      "width": 280,
-      "data": {
-        "label": "Fast One-Shot (0.8B)",
-        "nodeType": "model_router",
-        "properties": {
-          "role": "environmentActionSelector",
-          "format": "json",
-          "enableThinking": false,
-          "temperature": 0,
-          "maxTokens": -1,
-          "repeatPenalty": 1.05,
-          "cachePrompt": true
-        },
-        "activation": {
-          "mode": "required-inputs",
-          "requiredInputs": [
-            "messages"
-          ]
-        },
-        "comment": "Sub-second 0.8B direct 1-shot lane for simple gestures/postures; escalates on delegatePlanning."
       }
     },
     {
       "id": "reasoning-model",
       "type": "llmNode",
       "position": {
-        "x": 1440,
-        "y": 380
+        "x": 760,
+        "y": 320
       },
       "width": 280,
       "data": {
@@ -198,14 +111,14 @@
             "messages"
           ]
         },
-        "comment": "Native KV-cached tool-calling loop across iterations 1..N. Thinking is off by default for low-latency conversation/embodied_reply turns and enabled dynamically only for multi_step_loop planning, autonomy, and delegatePlanning escalations."
+        "comment": "Direct KV-cached native 6-tool loop across iterations 1..N. Thinking is off on interactive human iteration 1 for low-latency responses and enabled dynamically on body_event and autonomy turns."
       }
     },
     {
       "id": "tool-dispatch",
       "type": "genericNode",
       "position": {
-        "x": 1820,
+        "x": 1120,
         "y": 260
       },
       "width": 280,
@@ -223,7 +136,7 @@
       "id": "inner-dialogue-out",
       "type": "outputNode",
       "position": {
-        "x": 2180,
+        "x": 1480,
         "y": -140
       },
       "width": 260,
@@ -254,7 +167,7 @@
       "id": "inner-dialogue-saver",
       "type": "cognitiveNode",
       "position": {
-        "x": 2560,
+        "x": 1860,
         "y": -320
       },
       "width": 260,
@@ -284,7 +197,7 @@
       "id": "tts-thinking-out",
       "type": "outputNode",
       "position": {
-        "x": 2560,
+        "x": 1860,
         "y": -140
       },
       "width": 260,
@@ -293,7 +206,8 @@
         "nodeType": "tts",
         "properties": {
           "source": "environment-mode-inner",
-          "defaultMode": "inner"
+          "defaultMode": "inner",
+          "muted": true
         },
         "activation": {
           "mode": "required-inputs",
@@ -301,14 +215,14 @@
             "innerDialogue"
           ]
         },
-        "comment": "Dev thinking-aloud TTS output. Disconnect or remove in the graph editor to silence internal thoughts without affecting Inner Dialogue Buffer or Conversation TTS Output."
+        "comment": "Dev thinking-aloud TTS output. muted: true silences internal thoughts non-destructively by default while keeping graph wiring intact (toggle Muted off in the graph editor to hear internal thoughts aloud without affecting Inner Dialogue Buffer or Conversation TTS Output)."
       }
     },
     {
       "id": "tts-out",
       "type": "outputNode",
       "position": {
-        "x": 2180,
+        "x": 1480,
         "y": 120
       },
       "width": 260,
@@ -335,7 +249,7 @@
       "id": "tool-wait",
       "type": "genericNode",
       "position": {
-        "x": 2180,
+        "x": 1480,
         "y": 380
       },
       "width": 280,
@@ -356,7 +270,7 @@
       "id": "deliver-reply",
       "type": "utilityNode",
       "position": {
-        "x": 2560,
+        "x": 1860,
         "y": 180
       },
       "width": 280,
@@ -382,7 +296,7 @@
       "id": "image-out",
       "type": "outputNode",
       "position": {
-        "x": 2560,
+        "x": 1860,
         "y": 380
       },
       "width": 280,
@@ -409,7 +323,7 @@
       "id": "robot-status-out",
       "type": "outputNode",
       "position": {
-        "x": 2560,
+        "x": 1860,
         "y": 580
       },
       "width": 280,
@@ -437,50 +351,6 @@
       "sourceHandle": "sessionId",
       "target": "robot-state",
       "targetHandle": "sessionId",
-      "type": "default",
-      "data": {
-        "type": "string"
-      }
-    },
-    {
-      "id": "e-turn-msg-triage",
-      "source": "turn-input",
-      "sourceHandle": "message",
-      "target": "fast-triage",
-      "targetHandle": "message",
-      "type": "default",
-      "data": {
-        "type": "string"
-      }
-    },
-    {
-      "id": "e-triage-hints-memory",
-      "source": "fast-triage",
-      "sourceHandle": "analysis",
-      "target": "memory-search",
-      "targetHandle": "orchestratorHints",
-      "type": "default",
-      "data": {
-        "type": "object"
-      }
-    },
-    {
-      "id": "e-turn-msg-memory",
-      "source": "turn-input",
-      "sourceHandle": "message",
-      "target": "memory-search",
-      "targetHandle": "userMessage",
-      "type": "default",
-      "data": {
-        "type": "string"
-      }
-    },
-    {
-      "id": "e-turn-memid-memory",
-      "source": "turn-input",
-      "sourceHandle": "currentMemoryId",
-      "target": "memory-search",
-      "targetHandle": "currentMemoryId",
       "type": "default",
       "data": {
         "type": "string"
@@ -568,17 +438,6 @@
       }
     },
     {
-      "id": "e-triage-route-init",
-      "source": "fast-triage",
-      "sourceHandle": "route",
-      "target": "loop-context-init",
-      "targetHandle": "triageRoute",
-      "type": "default",
-      "data": {
-        "type": "string"
-      }
-    },
-    {
       "id": "e-robot-obs-init",
       "source": "robot-state",
       "sourceHandle": "observation",
@@ -623,58 +482,6 @@
       }
     },
     {
-      "id": "e-memory-work-init",
-      "source": "memory-search",
-      "sourceHandle": "work",
-      "target": "loop-context-init",
-      "targetHandle": "memoryWork",
-      "type": "default",
-      "data": {
-        "type": "object"
-      }
-    },
-    {
-      "id": "e-memory-list-init",
-      "source": "memory-search",
-      "sourceHandle": "memories",
-      "target": "loop-context-init",
-      "targetHandle": "memories",
-      "type": "default",
-      "data": {
-        "type": "array"
-      }
-    },
-    {
-      "id": "e-init-oneshot-messages",
-      "source": "loop-context-init",
-      "sourceHandle": "oneShotMessages",
-      "target": "fast-one-shot",
-      "targetHandle": "messages",
-      "type": "default",
-      "data": {
-        "type": "array",
-        "when": {
-          "output": "isOneShotAction",
-          "truthy": true
-        }
-      }
-    },
-    {
-      "id": "e-init-oneshot-schema",
-      "source": "loop-context-init",
-      "sourceHandle": "oneShotJsonSchema",
-      "target": "fast-one-shot",
-      "targetHandle": "jsonSchema",
-      "type": "default",
-      "data": {
-        "type": "object",
-        "when": {
-          "output": "isOneShotAction",
-          "truthy": true
-        }
-      }
-    },
-    {
       "id": "e-init-loop-messages",
       "source": "loop-context-init",
       "sourceHandle": "messages",
@@ -682,11 +489,7 @@
       "targetHandle": "messages",
       "type": "default",
       "data": {
-        "type": "array",
-        "when": {
-          "output": "isOneShotAction",
-          "equals": false
-        }
+        "type": "array"
       }
     },
     {
@@ -719,22 +522,7 @@
       "targetHandle": "enableThinking",
       "type": "default",
       "data": {
-        "type": "boolean",
-        "when": {
-          "output": "isOneShotAction",
-          "equals": false
-        }
-      }
-    },
-    {
-      "id": "e-oneshot-dispatch",
-      "source": "fast-one-shot",
-      "sourceHandle": "response",
-      "target": "tool-dispatch",
-      "targetHandle": "oneShotResponse",
-      "type": "default",
-      "data": {
-        "type": "string"
+        "type": "boolean"
       }
     },
     {

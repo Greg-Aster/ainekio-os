@@ -349,6 +349,64 @@ assert.equal(
   'Single-node robot-speech-mode.json wrapper must be retired in favor of direct Coordinator playback admission',
 );
 
+const cognitiveGraphsDir = path.join(ROOT, 'etc/cognitive-graphs');
+const canonicalGraphFiles = fs.readdirSync(cognitiveGraphsDir)
+  .filter(name => name.endsWith('.json'))
+  .sort();
+assert.ok(canonicalGraphFiles.length > 0, 'Expected canonical cognitive graphs in etc/cognitive-graphs');
+
+let verifiedInnerTtsCount = 0;
+let verifiedConversationTtsCount = 0;
+for (const graphFile of canonicalGraphFiles) {
+  const graph = JSON.parse(read(path.join('etc/cognitive-graphs', graphFile))) as {
+    nodes?: Array<{
+      id: string;
+      type?: string;
+      data?: { nodeType?: string; properties?: Record<string, unknown> };
+    }>;
+    edges?: Array<{
+      source?: string;
+      target?: string;
+      sourceHandle?: string;
+      targetHandle?: string;
+    }>;
+  };
+  const nodes = graph.nodes ?? [];
+  const edges = graph.edges ?? [];
+  for (const node of nodes) {
+    if (node.data?.nodeType !== 'tts') continue;
+    const defaultMode = node.data?.properties?.defaultMode;
+    const incomingEdges = edges.filter(edge => edge.target === node.id);
+    if (defaultMode === 'inner') {
+      verifiedInnerTtsCount += 1;
+      assert.equal(
+        node.data?.properties?.muted,
+        true,
+        `${graphFile} inner TTS Output node ${node.id} must set properties.muted === true by default`,
+      );
+      assert.ok(
+        incomingEdges.some(edge => edge.targetHandle === 'innerDialogue'),
+        `${graphFile} inner TTS Output node ${node.id} must keep its incoming innerDialogue edge connected on the canvas`,
+      );
+    } else if (defaultMode === 'conversation') {
+      verifiedConversationTtsCount += 1;
+      assert.notEqual(
+        node.data?.properties?.muted,
+        true,
+        `${graphFile} conversation TTS Output node ${node.id} must not be muted by default`,
+      );
+    }
+  }
+}
+assert.ok(
+  verifiedInnerTtsCount >= 6,
+  `Expected at least 6 canonical inner TTS Output nodes (found ${verifiedInnerTtsCount})`,
+);
+assert.ok(
+  verifiedConversationTtsCount >= 5,
+  `Expected at least 5 canonical conversation TTS Output nodes (found ${verifiedConversationTtsCount})`,
+);
+
 function walkSourceFiles(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
   const files: string[] = [];

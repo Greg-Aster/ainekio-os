@@ -14,5 +14,12 @@ export const geminiBackend = createTerminalSessionBackend({
   description: 'Gemini in the shared visible Big Brother terminal session',
 })
 
+export const qwenCodeBackend = createTerminalSessionBackend({
+  id: BACKEND_IDS.QWEN_CODE,
+  name: 'Qwen Code CLI (Local 35B)',
+  description: 'Local Qwen4-35B-A3B + Coding LoRA in the visible Big Brother terminal session',
+})
+
 registerBackend(codexBackend)
 registerBackend(geminiBackend)
+registerBackend(qwenCodeBackend)

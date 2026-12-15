@@ -180,23 +180,10 @@ test('Environment Mode delegates Big Brother tool work via delegate_operator and
   const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/environment-mode.json'), 'utf8')))
   let plannerStep = 0
   const modelOrig = nodeExecutors.get('model_router')!
-  const orchOrig = nodeExecutors.get('orchestrator_llm')!
   const replacements: Record<string, any> = {
     environment_bridge_input: async () => ({ observation: { sessionId: 'fixture', timestamp: new Date().toISOString(), capabilities: { actions: [] } }, sessionId: 'fixture' }),
     conversation_history: async () => ({ history: [] }),
     robot_status_out: async () => ({ persisted: true }),
-    orchestrator_llm: async (inputs: any) => {
-      modelInputs.push({ role: 'orchestrator', message: inputs.message })
-      return {
-        route: 'multi_step_loop',
-        isSimpleChat: false,
-        isOneShotAction: false,
-        isMultiStepLoop: true,
-        needsMemory: false,
-        needsToolUse: true,
-        analysis: { route: 'multi_step_loop', needsMemory: false, needsToolUse: true },
-      }
-    },
     model_router: async (_inputs: any, _ctx: any, props: any) => {
       modelInputs.push({ role: props?.role ?? 'planner', step: plannerStep })
       if (plannerStep === 0) {
@@ -251,46 +238,42 @@ test('Environment Mode delegates Big Brother tool work via delegate_operator and
     })
   } finally {
     nodeExecutors.set('model_router', modelOrig)
-    nodeExecutors.set('orchestrator_llm', orchOrig)
     for (const [key, value] of originals) nodeExecutors.set(key, value)
     fullGraphRun = false
   }
 })
 
-test('Environment Mode routes combined motion+speech via embodied_reply to Conversation TTS Output while keeping one_shot_action response-free', async () => {
+test('Environment Mode routes combined motion+speech to Conversation TTS Output while keeping silent physical gestures speech-free', async () => {
   const username = 'embodied-reply-speech';
   const instruction = 'Acknowledge this request and raise your right paw.';
   const response = 'I will lift my right paw.';
   createUser(username, 'fixture-password', 'standard');
   setEnvironmentBridgeEnabled(true);
   const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/environment-mode.json'), 'utf8')));
-  let routeMode: 'embodied_reply' | 'one_shot_action' = 'embodied_reply';
+  let includeSpeech = true;
   const replacements = {
     tts: realTts,
     environment_bridge_input: async () => ({
       observation: { sessionId: 'fixture-body', timestamp: new Date().toISOString(), capabilities: { actions: ['requestMotion', 'sendText'] } },
       sessionId: 'fixture-body',
     }),
-    orchestrator_llm: async () => ({ route: routeMode, needsMemory: false, needsToolUse: false }),
-    model_router: async (inputs: Record<string, any>, _context: unknown, properties?: Record<string, any>) => {
-      if (routeMode === 'one_shot_action') {
-        assert.equal(properties?.role, 'environmentActionSelector');
-        assert.equal(inputs.jsonSchema.anyOf.some((branch: Record<string, any>) => branch.properties?.response), false);
-        assert.equal(JSON.stringify(inputs.jsonSchema).includes('"sendText"'), false);
-        return { response: JSON.stringify({
-          taskDecision: {
-            objective: 'Raise the right paw',
-            completionCriteria: 'The motion receives a completion result.',
-            outcome: 'act',
-            reason: 'User requested pure gesture.',
-            continuationPolicy: 'none',
-            requiredCompletionBasis: 'action_result',
-          },
-          program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'Raise the right paw' } }] },
-        }) };
-      }
+    model_router: async (inputs: Record<string, any>) => {
       assert.equal(inputs.role, 'persona');
       assert.equal(inputs.enableThinking, false);
+      if (!includeSpeech) {
+        return {
+          response: '',
+          thinking: '',
+          toolCalls: [
+            {
+              id: 'tc_pure_motion',
+              type: 'function',
+              function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ kind: 'freestyle_gesture', description: 'Raise the right paw' }) },
+            },
+          ],
+          finishReason: 'tool_calls',
+        };
+      }
       return {
         response: '',
         thinking: '',
@@ -329,7 +312,8 @@ test('Environment Mode routes combined motion+speech via embodied_reply to Conve
         manager.complete(parent.id, true, {});
       }
 
-      routeMode = 'one_shot_action';
+      includeSpeech = false;
+      const speechBeforePure = manager.getAllTasks().filter(task => task.username === username && task.handler === 'tts.robot-speech').length;
       const parentPure = manager.enqueue({ type: 'generic', username, input: {}, maxAttempts: 1 });
       assert.ok(manager.claim(parentPure.id));
       try {
@@ -338,6 +322,8 @@ test('Environment Mode routes combined motion+speech via embodied_reply to Conve
           async input => manager.enqueue(input));
         assert.equal(pureInitial.error, undefined);
         assert.equal(pureInitial.status, 'waiting');
+        const speechAfterPure = manager.getAllTasks().filter(task => task.username === username && task.handler === 'tts.robot-speech').length;
+        assert.equal(speechAfterPure, speechBeforePure, 'Pure physical gesture without speak_aloud emits no speech');
       } finally {
         manager.complete(parentPure.id, true, {});
       }
@@ -445,7 +431,7 @@ for (const scenario of [
         const speech = allSpeech.filter(task => task.input?.mode === 'conversation')
         const innerSpeech = allSpeech.filter(task => task.input?.mode === 'inner')
         assert.equal(speech.length, 1, 'Visible tts-out node admits conversation speech once without child double-speak or inner TTS override')
-        assert.equal(innerSpeech.length, tools ? 1 : 0, 'Silent tool step admits dev inner TTS while final spoken step suppresses competing inner TTS')
+        assert.equal(innerSpeech.length, 0, 'tts-thinking-out is non-destructively muted by default while Inner Dialogue Buffer still records reasoning')
         assert.equal(speech[0].input.text, firstReply)
         const innerEntries = loadBufferForUser(username, 'inner').messages
         assert.ok(innerEntries.some(entry => entry.role === 'reasoning' && entry.content === 'Speak final reflection.'), 'Inner Dialogue Buffer records internal reasoning')
@@ -758,33 +744,9 @@ test('H3 + M10: embodied_tool_dispatch gates bridgeEnabled, capabilities, invali
     dispatch: (intent: any) => { dispatches.push(intent); return { effectId: `eff-${dispatches.length}` } },
   })
 
-  // 1. bridgeEnabled === false rejects ALL physical dispatches without enqueuing work, and 1-shot commits failed
+  // 1. bridgeEnabled === false rejects ALL physical dispatches without enqueuing work
   setEnvironmentBridgeEnabled(false)
   const dispatchesDisabled: any[] = []
-  const oneShotDisabled = await embodiedToolDispatchNode.execute(
-    {
-      oneShotResponse: JSON.stringify({
-        taskDecision: { objective: 'Wave', completionCriteria: 'Done', outcome: 'act', reason: 'Wave', continuationPolicy: 'none', requiredCompletionBasis: 'action_result' },
-        program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'Wave' } }] },
-      }),
-      observation: fullObs,
-      sessionId: 'fixture-body',
-      origin: 'human',
-    },
-    { username: 'h3-user', graphExecution: makeExec(dispatchesDisabled) } as any,
-    {},
-  )
-  assert.equal(dispatchesDisabled.length, 0, 'bridgeEnabled=false must not dispatch 1-shot physical commands')
-  assert.equal(oneShotDisabled.dispatchState.pendingItems[0].immediateResult?.reason, 'environment_bridge_disabled')
-  assert.equal(oneShotDisabled.dispatchState.terminal?.status, 'failed')
-  const waitedOneShot = await embodiedToolWaitNode.execute(
-    { dispatchState: oneShotDisabled.dispatchState },
-    { username: 'h3-user', graphExecution: makeExec(dispatchesDisabled) } as any,
-    {},
-  )
-  assert.equal(waitedOneShot.taskDecision.outcome, 'failed')
-  assert.equal(waitedOneShot.taskDecision.objectiveComplete, false)
-
   const loopDisabled = await embodiedToolDispatchNode.execute(
     {
       toolCalls: [
@@ -1359,5 +1321,2224 @@ test('sense_environment point-query inspection auto-marks matching uninspected S
     assert.equal(delta.curiosity?.uninspected_objects, undefined, 'Inspected track must immediately clear from curiosity.uninspected_objects')
   } finally {
     unsubscribe()
+  }
+})
+
+test('d31a1a08 regression: sense_environment inspection clears inspect:27016f:4 clock affordance across steps and frame-only inspections without mark_inspected_track_id', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+  const {
+    recordEnvironmentObservation,
+    setEnvironmentBridgeEnabled,
+    subscribeEnvironmentActions,
+  } = await import('../../environment-interface/store.js')
+
+  const sessionId = 'sim-d31a1a08-latch-fix'
+  setEnvironmentBridgeEnabled(true)
+  const unsubscribe = subscribeEnvironmentActions(sessionId, () => {})
+  try {
+    const nowIso = new Date().toISOString()
+    const expiresIso = new Date(Date.now() + 20_000).toISOString()
+    const clockBox = { x: 0.077, y: 0.156, width: 0.210, height: 0.135 }
+    const clockPerception = {
+      version: 1 as const,
+      gatewayInstance: 'fce62945',
+      robotId: 'ainekio-v2-sim',
+      epoch: 1,
+      frameCounter: 201,
+      timeBasis: 'gateway_receipt' as const,
+      observedAt: nowIso,
+      expiresAt: expiresIso,
+      backend: 'rtdetrv2',
+      model: 'rtdetr_v2_r18vd',
+      summary: 'clock (0.76)',
+      uncertainties: [],
+      objects: [{ label: 'clock', score: 0.76, trackId: '27016f:4', box: clockBox }],
+    }
+    const staleClockSpatialCuriosity = {
+      headingDeg: 0.4,
+      currentSector: 0,
+      secondsStationary: 6.2,
+      sectors: [
+        { sector: 0, lastSeenSecAgo: 0.3, freeFloorMeters: 1.4, objects: ['clock'] },
+        { sector: 1, lastSeenSecAgo: null },
+        { sector: 2, lastSeenSecAgo: null },
+        { sector: 3, lastSeenSecAgo: null },
+        { sector: 4, lastSeenSecAgo: null },
+        { sector: 5, lastSeenSecAgo: null },
+        { sector: 6, lastSeenSecAgo: null },
+        { sector: 7, lastSeenSecAgo: null },
+      ],
+      trackedObjects: [{
+        trackId: '27016f:4',
+        label: 'clock',
+        sector: 0,
+        inspected: false,
+        lastSeenSecAgo: 0.3,
+        bearingDeg: 19.7,
+        relativeBearingDeg: 20,
+        rangeMeters: 3.1,
+      }],
+      affordances: [{
+        id: 'inspect:27016f:4',
+        kind: 'inspect_object',
+        target: 'clock',
+        sector: 0,
+        inspected: false,
+        bearingDeg: 19.7,
+        relativeBearingDeg: 20,
+        rangeMeters: 3.1,
+        noveltyScore: 0.88,
+      }],
+      blockedSectors: [],
+      openSectors: [{ sector: 0, observed: true, freeFloorMeters: 1.4 }],
+    }
+    const obsWithClock: any = {
+      environmentId: 'sim',
+      adapter: 'ainekio-gateway',
+      sessionId,
+      timestamp: nowIso,
+      capabilities: { actions: ['move', 'stop', 'captureImage'], visual: true },
+      state: {
+        adapterConnected: true,
+        body: { authenticated: true, cameraReady: true, robotId: 'ainekio-v2-sim' },
+        activeMovementUpdates: { gatewayInstance: 'fce62945' },
+        gateway: { robots: { 'ainekio-v2-sim': { epoch: 1, connection_state: 'online' } } },
+        perception: clockPerception,
+        spatialCuriosity: staleClockSpatialCuriosity,
+      },
+    }
+    recordEnvironmentObservation(obsWithClock)
+
+    // Part A: Exact d31a1a08 call (capture_photo + points:[{label:"clock", point:[532,701]}], NO mark_inspected_track_id),
+    // even if Body Control's markInspected receipt returns empty markedTrackIds and cached observation stays stale!
+    const dispatchesA: any[] = []
+    const fakeExecA: any = {
+      executionId: 'exec-d31a-a',
+      occurrenceId: 'occ-d31a-a',
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: () => {},
+      frame: () => null,
+      dispatch: (intent: any) => {
+        const effectId = `eff_d31a_a_${dispatchesA.length + 1}`
+        dispatchesA.push({ effectId, ...intent })
+        return { effectId }
+      },
+    }
+    const dispA = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [
+          { role: 'system', content: 'Role: embodied_tool_loop_specialist' },
+          { role: 'user', content: '{}' },
+        ],
+        toolCalls: [{
+          id: 'call_d31a_1',
+          type: 'function',
+          function: {
+            name: 'sense_environment',
+            arguments: JSON.stringify({
+              capture_photo: true,
+              points: [{ label: 'clock', point: [532, 701] }],
+            }),
+          },
+        }],
+        supportsImages: false,
+        sessionId,
+        observation: obsWithClock,
+        origin: 'autonomy',
+      },
+      { username: 'h3-user', sessionId, graphExecution: fakeExecA } as any,
+      {},
+    )
+    const captureA = dispatchesA.find(d => d.actionId)
+    assert.ok(captureA)
+    const validTinyJpeg = 'data:image/jpeg;base64,/9j/2gAA/9k='
+    const waitExecA: any = {
+      ...fakeExecA,
+      pendingEvents: () => [],
+      waitForEvent: () => { throw new Error('unexpected wait') },
+      events: () => [
+        ...dispatchesA.filter(d => !d.actionId).map(d => ({
+          eventId: `ev_${d.effectId}`,
+          kind: 'work_result',
+          payload: {
+            effectId: d.effectId,
+            result: {
+              state: 'completed',
+              result: d.payload?.input?.vision?.operation === 'markInspected'
+                ? { vision: { operation: 'markInspected', markedTrackIds: [] } }
+                : {},
+            },
+          },
+        })),
+        {
+          eventId: 'ev_obs_d31a_a',
+          kind: 'observation_received',
+          actionId: captureA.actionId,
+          payload: {
+            environmentObservation: {
+              ...obsWithClock,
+              visual: {
+                id: 'ainekio-camera-fce62945-ainekio-v2-sim-1-201',
+                timestamp: nowIso,
+                mimeType: 'image/jpeg',
+                dataUrl: validTinyJpeg,
+                metadata: { actionId: captureA.actionId, recognition: clockPerception },
+              },
+            },
+          },
+        },
+        {
+          eventId: 'ev_fb_d31a_a',
+          kind: 'physical_result',
+          actionId: captureA.actionId,
+          payload: { feedback: { actionId: captureA.actionId, type: 'completed', timestamp: nowIso } },
+        },
+      ],
+    }
+    const waitedA = await embodiedToolWaitNode.execute(
+      { dispatchState: dispA.dispatchState },
+      { username: 'h3-user', sessionId, graphExecution: waitExecA } as any,
+      {},
+    )
+    const deltaA = JSON.parse((waitedA.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === 'call_d31a_1').content)
+    assert.equal(deltaA.status, 'ok')
+    assert.deepEqual(deltaA.inspected, ['27016f:4'])
+    assert.equal(deltaA.curiosity?.top_affordance, undefined, 'd31a1a08 clock affordance must clear even when mark_inspected_track_id was omitted')
+    assert.equal(deltaA.curiosity?.uninspected_objects, undefined, 'd31a1a08 clock must clear from uninspected_objects')
+    assert.deepEqual(deltaA.curiosity?.unvisited, [1, 2, 3, 4, 5, 6, 7])
+    assert.deepEqual((waitedA.loopState as any)?.inspectedTrackIds, ['27016f:4'])
+
+    // Step 2: Immediate snapshot carrying loopState still masks 27016f:4 even while cached observation stays stale!
+    const dispStep2 = await embodiedToolDispatchNode.execute(
+      {
+        loopState: waitedA.loopState,
+        toolCalls: [{
+          id: 'call_d31a_2',
+          type: 'function',
+          function: { name: 'sense_environment', arguments: JSON.stringify({}) },
+        }],
+        sessionId,
+        observation: obsWithClock,
+        origin: 'autonomy',
+      },
+      { username: 'h3-user', sessionId, graphExecution: fakeExecA } as any,
+      {},
+    )
+    const immDelta = dispStep2.dispatchState.pendingItems[0]?.immediateResult as any
+    assert.equal(immDelta?.status, 'ok')
+    assert.equal(immDelta?.curiosity?.top_affordance, undefined, 'Step 2 immediate curiosity snapshot must keep inspected track cleared')
+    assert.equal(immDelta?.curiosity?.uninspected_objects, undefined)
+
+    // Part B: Post-turn inspect_frame=true WITHOUT points or mark_inspected_track_id still inspects visible frame track & syncs Body Control
+    const dispatchesB: any[] = []
+    const fakeExecB: any = {
+      executionId: 'exec-d31a-b',
+      occurrenceId: 'occ-d31a-b',
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: () => {},
+      frame: () => null,
+      dispatch: (intent: any) => {
+        const effectId = `eff_d31a_b_${dispatchesB.length + 1}`
+        dispatchesB.push({ effectId, ...intent })
+        return { effectId }
+      },
+    }
+    const staleBeforeTurnIso = new Date(Date.now() + 5_000).toISOString()
+    const dispB = await embodiedToolDispatchNode.execute(
+      {
+        loopState: {
+          messages: [
+            { role: 'system', content: 'Role: embodied_tool_loop_specialist' },
+            { role: 'user', content: '{}' },
+          ],
+          callHistory: {},
+          lastFrameId: null,
+          stepCount: 1,
+          sessionId,
+          origin: 'autonomy',
+          instruction: 'Explore',
+          supportsImages: false,
+          responseMetadata: {},
+          lastMotionCompletedAt: staleBeforeTurnIso,
+        },
+        toolCalls: [{
+          id: 'call_d31a_frame_only',
+          type: 'function',
+          function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true }) },
+        }],
+        sessionId,
+        observation: obsWithClock,
+        origin: 'autonomy',
+      },
+      { username: 'h3-user', sessionId, graphExecution: fakeExecB } as any,
+      {},
+    )
+    assert.equal(
+      dispatchesB.some(d => d.payload?.input?.vision?.operation === 'markInspected'),
+      false,
+      'Must not prematurely dispatch markInspected from stale pre-turn perception',
+    )
+    const freshAfterTurnIso = new Date(Date.now() + 6_000).toISOString()
+    const freshExpiresIso = new Date(Date.now() + 26_000).toISOString()
+    const freshClockPerception = { ...clockPerception, frameCounter: 202, observedAt: freshAfterTurnIso, expiresAt: freshExpiresIso }
+    const waitDispatchesB: any[] = []
+    const waitExecB: any = {
+      ...fakeExecB,
+      dispatch: (intent: any) => {
+        waitDispatchesB.push(intent)
+        return { effectId: `eff_wait_b_${waitDispatchesB.length}` }
+      },
+      pendingEvents: () => [],
+      waitForEvent: () => { throw new Error('unexpected wait') },
+      events: () => dispatchesB.map(d => ({
+        eventId: `ev_${d.effectId}`,
+        kind: 'work_result',
+        payload: {
+          effectId: d.effectId,
+          result: {
+            state: 'completed',
+            result: {
+              vision: {
+                operation: 'freshPerception',
+                perception: freshClockPerception,
+                spatialCuriosity: staleClockSpatialCuriosity,
+              },
+              visual: {
+                id: 'ainekio-camera-fce62945-ainekio-v2-sim-1-202',
+                timestamp: freshAfterTurnIso,
+                mimeType: 'image/jpeg',
+                dataUrl: validTinyJpeg,
+              },
+            },
+          },
+        },
+      })),
+    }
+    const waitedB = await embodiedToolWaitNode.execute(
+      { dispatchState: dispB.dispatchState },
+      { username: 'h3-user', sessionId, graphExecution: waitExecB } as any,
+      {},
+    )
+    const deltaB = JSON.parse((waitedB.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === 'call_d31a_frame_only').content)
+    assert.deepEqual(deltaB.inspected, ['27016f:4'])
+    assert.equal(deltaB.curiosity?.top_affordance, undefined)
+    assert.equal(deltaB.curiosity?.uninspected_objects, undefined)
+    assert.deepEqual((waitedB.loopState as any)?.inspectedTrackIds, ['27016f:4'])
+    const syncMark = waitDispatchesB.find(d => d.payload?.input?.vision?.operation === 'markInspected')
+    assert.ok(syncMark, 'embodiedToolWaitNode must sync newly visually-inspected track to Body Control')
+    assert.deepEqual(syncMark.payload.input.vision.trackIds, ['27016f:4'])
+    assert.equal(syncMark.payload.executionScope, 'independent')
+  } finally {
+    unsubscribe()
+  }
+})
+
+test('embodied-tool-wait emits factual consecutive_turns_in_place & in_place_turn_stagnation telemetry and resets on walk/approach/goal_replacement', async () => {
+  const { countTrailingInPlaceTurns, embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+
+  const makeTurnAssistant = (id: string, degrees = 45) => ({
+    role: 'assistant' as const,
+    content: '',
+    tool_calls: [{
+      id,
+      type: 'function' as const,
+      function: { name: 'move_body', arguments: JSON.stringify({ mode: 'relative_turn', degrees }) },
+    }],
+  })
+  const makeSenseAssistant = (id: string) => ({
+    role: 'assistant' as const,
+    content: '',
+    tool_calls: [{
+      id,
+      type: 'function' as const,
+      function: { name: 'sense_environment', arguments: JSON.stringify({ curiosity_sectors: true }) },
+    }],
+  })
+  const makeWalkAssistant = (id: string, mode: 'walk' | 'approach' = 'walk') => ({
+    role: 'assistant' as const,
+    content: '',
+    tool_calls: [{
+      id,
+      type: 'function' as const,
+      function: {
+        name: 'move_body',
+        arguments: JSON.stringify(mode === 'walk' ? { mode: 'walk', direction: 'forward', meters: 0.6 } : { mode: 'approach', target_point: [500, 600] }),
+      },
+    }],
+  })
+  const makeToolReply = (id: string, payload: Record<string, unknown> = { status: 'completed' }) => ({
+    role: 'tool' as const,
+    tool_call_id: id,
+    content: JSON.stringify(payload),
+  })
+  const makePending = (toolCallId: string, toolName: string, args: Record<string, unknown>) => ({
+    toolCallId,
+    toolName,
+    canonicalKey: `${toolName}:${JSON.stringify(args)}`,
+    args,
+    kind: 'immediate' as const,
+    immediateResult: { status: 'completed' },
+  })
+
+  // 1. Direct helper checks across stationary relative_turn + sense_environment pairs
+  const historyBase = [
+    { role: 'system' as const, content: 'Role: embodied_tool_loop_specialist' },
+    { role: 'user' as const, content: '{}' },
+  ]
+  assert.equal(countTrailingInPlaceTurns(historyBase, [makePending('tc1', 'move_body', { mode: 'relative_turn', degrees: 45 })]), 1)
+
+  const afterTurn1Sense1 = [
+    ...historyBase,
+    makeTurnAssistant('tc1'),
+    makeToolReply('tc1'),
+    makeSenseAssistant('tc2'),
+    makeToolReply('tc2'),
+  ]
+  assert.equal(countTrailingInPlaceTurns(afterTurn1Sense1, []), 1)
+  assert.equal(countTrailingInPlaceTurns(afterTurn1Sense1, [makePending('tc3', 'move_body', { mode: 'relative_turn', degrees: 45 })]), 2)
+
+  // Avoid double-counting when current assistant turn is already appended to messages (real dispatch->wait handoff)
+  const withTurn2InMessages = [...afterTurn1Sense1, makeTurnAssistant('tc3')]
+  assert.equal(countTrailingInPlaceTurns(withTurn2InMessages, [makePending('tc3', 'move_body', { mode: 'relative_turn', degrees: 45 })]), 2)
+
+  // 3rd consecutive turn without walking -> 3
+  const afterTurn2Sense2 = [
+    ...withTurn2InMessages,
+    makeToolReply('tc3'),
+    makeSenseAssistant('tc4'),
+    makeToolReply('tc4'),
+  ]
+  assert.equal(countTrailingInPlaceTurns(afterTurn2Sense2, [makePending('tc5', 'move_body', { mode: 'relative_turn', degrees: 45 })]), 3)
+
+  // Walk resets counter to 0
+  assert.equal(countTrailingInPlaceTurns(afterTurn2Sense2, [makePending('tc5_walk', 'move_body', { mode: 'walk', direction: 'forward', meters: 0.5 })]), 0)
+  const afterWalk = [...afterTurn2Sense2, makeWalkAssistant('tc5_walk', 'walk'), makeToolReply('tc5_walk')]
+  assert.equal(countTrailingInPlaceTurns(afterWalk, [makePending('tc6', 'sense_environment', { curiosity_sectors: true })]), 0)
+
+  // Approach resets counter to 0
+  assert.equal(countTrailingInPlaceTurns(afterTurn2Sense2, [makePending('tc5_app', 'move_body', { mode: 'approach', target_point: [500, 600] })]), 0)
+  const afterApproach = [...afterTurn2Sense2, makeWalkAssistant('tc5_app', 'approach'), makeToolReply('tc5_app')]
+  assert.equal(countTrailingInPlaceTurns(afterApproach, []), 0)
+
+  // goal_replacement user message resets counter to 0
+  const afterGoalReplacement = [
+    ...afterTurn2Sense2,
+    makeTurnAssistant('tc5'),
+    makeToolReply('tc5'),
+    {
+      role: 'user' as const,
+      content: JSON.stringify({ origin: 'human', goal_replacement: true, request: 'Come look at the door', timestamp: new Date().toISOString() }),
+    },
+  ]
+  assert.equal(countTrailingInPlaceTurns(afterGoalReplacement, []), 0)
+  assert.equal(countTrailingInPlaceTurns(afterGoalReplacement, [makePending('tc6', 'move_body', { mode: 'relative_turn', degrees: 30 })]), 1)
+
+  // 2. End-to-end embodiedToolWaitNode enrichment checks (no Gate-3 termination!)
+  const runWaitStep = async (messages: any[], pendingItems: any[], stepCount: number) => {
+    const out = await embodiedToolWaitNode.execute(
+      {
+        dispatchState: {
+          messages,
+          callHistory: {},
+          lastFrameId: null,
+          stepCount,
+          sessionId: '',
+          origin: 'autonomy',
+          instruction: 'Explore the room',
+          supportsImages: false,
+          responseMetadata: {},
+          pendingItems,
+          terminal: null,
+          escalateToLoop: false,
+          oneShotMode: false,
+        },
+      },
+      { username: 'turn-telemetry-user' } as any,
+      {},
+    )
+    assert.equal(out.hasMoreSteps, true, 'Factual turn telemetry must never force-terminate the loop')
+    assert.equal(out.done, false)
+    const toolMsg = (out.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === pendingItems[0].toolCallId)
+    assert.ok(toolMsg)
+    return { out, delta: JSON.parse(toolMsg.content) }
+  }
+
+  // Turn 2: emits consecutive_turns_in_place: 2, no stagnation flag yet
+  const stepTurn2 = await runWaitStep(
+    [...afterTurn1Sense1, makeTurnAssistant('tc3')],
+    [makePending('tc3', 'move_body', { mode: 'relative_turn', degrees: 45 })],
+    3,
+  )
+  assert.equal(stepTurn2.delta.consecutive_turns_in_place, 2)
+  assert.equal(stepTurn2.delta.in_place_turn_stagnation, undefined)
+
+  // Subsequent sense_environment carries consecutive_turns_in_place: 2
+  const stepSense2 = await runWaitStep(
+    [...(stepTurn2.out.messages as any[]), makeSenseAssistant('tc4')],
+    [makePending('tc4', 'sense_environment', { curiosity_sectors: true })],
+    4,
+  )
+  assert.equal(stepSense2.delta.consecutive_turns_in_place, 2)
+  assert.equal(stepSense2.delta.in_place_turn_stagnation, undefined)
+
+  // Turn 3: emits consecutive_turns_in_place: 3 AND in_place_turn_stagnation: true
+  const stepTurn3 = await runWaitStep(
+    [...(stepSense2.out.messages as any[]), makeTurnAssistant('tc5')],
+    [makePending('tc5', 'move_body', { mode: 'relative_turn', degrees: 45 })],
+    5,
+  )
+  assert.equal(stepTurn3.delta.consecutive_turns_in_place, 3)
+  assert.equal(stepTurn3.delta.in_place_turn_stagnation, true)
+
+  // Subsequent sense_environment after 3 turns also surfaces stagnation telemetry
+  const stepSense3 = await runWaitStep(
+    [...(stepTurn3.out.messages as any[]), makeSenseAssistant('tc6')],
+    [makePending('tc6', 'sense_environment', { curiosity_sectors: true })],
+    6,
+  )
+  assert.equal(stepSense3.delta.consecutive_turns_in_place, 3)
+  assert.equal(stepSense3.delta.in_place_turn_stagnation, true)
+
+  // Walk step resets counter -> neither field emitted
+  const stepWalk = await runWaitStep(
+    [...(stepSense3.out.messages as any[]), makeWalkAssistant('tc7', 'walk')],
+    [makePending('tc7', 'move_body', { mode: 'walk', direction: 'forward', meters: 0.6 })],
+    7,
+  )
+  assert.equal(stepWalk.delta.consecutive_turns_in_place, undefined)
+  assert.equal(stepWalk.delta.in_place_turn_stagnation, undefined)
+})
+
+test('standing-hold guard on move_body(stop), spatial-search MoGe-2 depth warming, and multi-word/alias detection matching', async () => {
+  const {
+    embodiedToolDispatchNode,
+    instructionExplicitlyRequestsServoRelease,
+    findMatchingPerceptionObject,
+  } = await import('./embodied-tool-dispatch.node.js')
+  const { recordEnvironmentObservation } = await import('../../environment-interface/store.js')
+
+  // 1. instructionExplicitlyRequestsServoRelease pure helper checks
+  assert.equal(instructionExplicitlyRequestsServoRelease('human', 'Can you please find the coffee cup in the room around you?'), false)
+  assert.equal(instructionExplicitlyRequestsServoRelease('human', 'Stop walking right there.'), false)
+  assert.equal(instructionExplicitlyRequestsServoRelease('human', '   '), false)
+  assert.equal(instructionExplicitlyRequestsServoRelease('autonomy', 'Stop and relax your motors.'), false)
+  assert.equal(instructionExplicitlyRequestsServoRelease('body_event', 'Release all servos.'), false)
+  assert.equal(instructionExplicitlyRequestsServoRelease('human', 'Stop and relax your motors.'), true)
+  assert.equal(instructionExplicitlyRequestsServoRelease('human', 'Please release your servos now.'), true)
+  assert.equal(instructionExplicitlyRequestsServoRelease('human', 'Power down the actuators.'), true)
+  assert.equal(instructionExplicitlyRequestsServoRelease('human', 'Turn off your motors.'), true)
+  assert.equal(instructionExplicitlyRequestsServoRelease('human', 'Servos off please.'), true)
+  assert.equal(instructionExplicitlyRequestsServoRelease('human', 'Go limp.'), true)
+
+  const sessionId = 'sim-c8-w2-guards'
+  const nowIso = new Date().toISOString()
+  const expiresIso = new Date(Date.now() + 30_000).toISOString()
+  const obs: any = {
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId,
+    timestamp: nowIso,
+    capabilities: { actions: ['move', 'stop', 'captureImage'], visual: true, movement: true },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, cameraReady: true, motionAvailable: true, robotId: 'ainekio-v2' },
+      activeMovementUpdates: { gatewayInstance: 'gw-c8' },
+      gateway: {
+        robots: {
+          'ainekio-v2': { epoch: 1, connection_state: 'online' },
+        },
+      },
+      perception: {
+        version: 1,
+        gatewayInstance: 'gw-c8',
+        robotId: 'ainekio-v2',
+        epoch: 1,
+        frameCounter: 42,
+        timeBasis: 'gateway_receipt',
+        observedAt: nowIso,
+        expiresAt: expiresIso,
+        backend: 'rtdetrv2',
+        model: 'rtdetr_v2_r18vd',
+        summary: 'cup (0.45), chair (0.62)',
+        uncertainties: [],
+        objects: [
+          { label: 'cup', score: 0.45, trackId: '0e7737:21', box: { x: 0.4, y: 0.5, width: 0.1, height: 0.12 } },
+          { label: 'chair', score: 0.62, trackId: '0e7737:22', box: { x: 0.1, y: 0.3, width: 0.2, height: 0.4 } },
+        ],
+      },
+    },
+  }
+  setEnvironmentBridgeEnabled(true)
+  recordEnvironmentObservation(obs)
+
+  const makeExec = (executionId: string, dispatches: any[]) => ({
+    executionId,
+    occurrenceId: `occ-${executionId}`,
+    task: () => null,
+    recordTask: () => {},
+    recordFrames: () => {},
+    frame: () => null,
+    dispatch: (intent: any) => {
+      const effectId = `eff-${executionId}-${dispatches.length + 1}`
+      dispatches.push({ effectId, ...intent })
+      return { effectId }
+    },
+  })
+
+  // 2. move_body(stop, release_servos=true) holds standing posture during room search, detaches only on explicit human request
+  const searchStopDispatches: any[] = []
+  const searchStopOut = await embodiedToolDispatchNode.execute(
+    {
+      toolCalls: [{
+        id: 'tc-stop-search',
+        type: 'function',
+        function: { name: 'move_body', arguments: JSON.stringify({ mode: 'stop', release_servos: true }) },
+      }],
+      instruction: 'Can you please find the coffee cup in the room around you?',
+      origin: 'human',
+      sessionId,
+      observation: obs,
+    },
+    { username: 'c8-user', sessionId, graphExecution: makeExec('exec-stop-search', searchStopDispatches) } as any,
+    {},
+  )
+  assert.equal(searchStopDispatches.length, 1)
+  assert.equal(searchStopDispatches[0].payload.input.type, 'stop')
+  assert.equal(searchStopDispatches[0].payload.input.detach, false, 'Mid-search stop must hold standing posture even when model passes release_servos: true')
+  assert.equal(searchStopOut.dispatchState.pendingItems[0].requestedAction?.detach, false)
+
+  const relaxStopDispatches: any[] = []
+  const relaxStopOut = await embodiedToolDispatchNode.execute(
+    {
+      toolCalls: [{
+        id: 'tc-stop-relax',
+        type: 'function',
+        function: { name: 'move_body', arguments: JSON.stringify({ mode: 'stop', release_servos: true }) },
+      }],
+      instruction: 'Stop and relax your motors.',
+      origin: 'human',
+      sessionId,
+      observation: obs,
+    },
+    { username: 'c8-user', sessionId, graphExecution: makeExec('exec-stop-relax', relaxStopDispatches) } as any,
+    {},
+  )
+  assert.equal(relaxStopDispatches.length, 1)
+  assert.equal(relaxStopDispatches[0].payload.input.detach, true, 'Explicit human servo-release request must send detach: true')
+  assert.equal(relaxStopOut.dispatchState.pendingItems[0].requestedAction?.detach, true)
+
+  // 3. sense_environment depthDemand warming: inspect_frame & curiosity_sectors warm MoGe-2 immediately, while standalone capture_photo and immediate status checks stay unloaded
+  const photoDispatches: any[] = []
+  await embodiedToolDispatchNode.execute(
+    {
+      toolCalls: [{
+        id: 'tc-photo-only',
+        type: 'function',
+        function: { name: 'sense_environment', arguments: JSON.stringify({ capture_photo: true }) },
+      }],
+      origin: 'human',
+      sessionId,
+      observation: obs,
+    },
+    { username: 'c8-user', sessionId, graphExecution: makeExec('exec-photo-only', photoDispatches) } as any,
+    {},
+  )
+  assert.equal(photoDispatches.some(d => d.payload?.input?.vision?.operation === 'depthDemand'), false, 'Standalone capture_photo must not load MoGe-2')
+
+  const immediateStatusDispatches: any[] = []
+  await embodiedToolDispatchNode.execute(
+    {
+      toolCalls: [{
+        id: 'tc-immediate-status',
+        type: 'function',
+        function: { name: 'sense_environment', arguments: JSON.stringify({}) },
+      }],
+      origin: 'human',
+      sessionId,
+      observation: obs,
+    },
+    { username: 'c8-user', sessionId, graphExecution: makeExec('exec-immediate-status', immediateStatusDispatches) } as any,
+    {},
+  )
+  assert.equal(immediateStatusDispatches.some(d => d.payload?.input?.vision?.operation === 'depthDemand'), false, 'Pure immediate sense_environment status check must not load MoGe-2')
+
+  const initialInspectDispatches: any[] = []
+  await embodiedToolDispatchNode.execute(
+    {
+      toolCalls: [{
+        id: 'tc-initial-inspect',
+        type: 'function',
+        function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true }) },
+      }],
+      origin: 'human',
+      sessionId,
+      observation: obs,
+    },
+    { username: 'c8-user', sessionId, graphExecution: makeExec('exec-initial-inspect', initialInspectDispatches) } as any,
+    {},
+  )
+  const initialInspectDepth = initialInspectDispatches.find(d => d.payload?.input?.vision?.operation === 'depthDemand')
+  assert.ok(initialInspectDepth, 'Initial non-motion inspect_frame must warm MoGe-2 depthDemand so depth_clearance_m and frame_history are ready')
+  assert.equal(initialInspectDepth.payload.input.vision.consumerId, 'exec-initial-inspect:sense-depth')
+  assert.equal(initialInspectDepth.payload.input.vision.enabled, true)
+
+  const curiosityDispatches: any[] = []
+  await embodiedToolDispatchNode.execute(
+    {
+      toolCalls: [{
+        id: 'tc-curiosity-search',
+        type: 'function',
+        function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true, curiosity_sectors: true }) },
+      }],
+      origin: 'human',
+      sessionId,
+      observation: obs,
+    },
+    { username: 'c8-user', sessionId, graphExecution: makeExec('exec-curiosity-search', curiosityDispatches) } as any,
+    {},
+  )
+  const curiosityDepth = curiosityDispatches.find(d => d.payload?.input?.vision?.operation === 'depthDemand')
+  assert.ok(curiosityDepth, 'curiosity_sectors: true must warm MoGe-2 depthDemand')
+  assert.equal(curiosityDepth.payload.input.vision.consumerId, 'exec-curiosity-search:sense-depth')
+  assert.equal(curiosityDepth.payload.input.vision.enabled, true)
+
+  const postMotionDispatches: any[] = []
+  await embodiedToolDispatchNode.execute(
+    {
+      loopState: {
+        messages: [],
+        callHistory: {},
+        lastFrameId: null,
+        stepCount: 2,
+        sessionId,
+        origin: 'human',
+        instruction: 'Find the coffee cup',
+        supportsImages: true,
+        responseMetadata: {},
+        lastMotionCompletedAt: nowIso,
+      },
+      toolCalls: [{
+        id: 'tc-post-motion-inspect',
+        type: 'function',
+        function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true }) },
+      }],
+      origin: 'human',
+      sessionId,
+      observation: obs,
+    },
+    { username: 'c8-user', sessionId, graphExecution: makeExec('exec-post-motion', postMotionDispatches) } as any,
+    {},
+  )
+  const postMotionDepth = postMotionDispatches.find(d => d.payload?.input?.vision?.operation === 'depthDemand')
+  assert.ok(postMotionDepth, 'Post-motion inspect_frame must warm MoGe-2 depthDemand')
+  assert.equal(postMotionDepth.payload.input.vision.consumerId, 'exec-post-motion:sense-depth')
+
+  // 4. findMatchingPerceptionObject & move_body(approach, target_label_or_id: "coffee cup")
+  const sampleObjects: any[] = [
+    { label: 'cup', score: 0.45, trackId: '0e7737:21', box: { x: 0.4, y: 0.5, width: 0.1, height: 0.12 } },
+    { label: 'cup', score: 0.81, trackId: '0e7737:29', box: { x: 0.6, y: 0.5, width: 0.1, height: 0.12 } },
+    { label: 'couch', score: 0.72, trackId: 'trk-couch', box: { x: 0.1, y: 0.2, width: 0.4, height: 0.4 } },
+    { label: 'tvmonitor', score: 0.66, trackId: 'trk-tv', box: { x: 0.2, y: 0.1, width: 0.3, height: 0.25 } },
+    { label: 'cell phone', score: 0.58, trackId: 'trk-phone', box: { x: 0.5, y: 0.6, width: 0.05, height: 0.08 } },
+    { label: 'potted plant', score: 0.61, trackId: 'trk-plant', box: { x: 0.7, y: 0.2, width: 0.15, height: 0.3 } },
+    { label: 'dining table', score: 0.70, trackId: 'trk-table', box: { x: 0.2, y: 0.5, width: 0.5, height: 0.3 } },
+    { label: 'chair', score: 0.62, trackId: 'trk-chair', box: { x: 0.1, y: 0.3, width: 0.2, height: 0.4 } },
+    { label: 'person', score: 0.90, trackId: 'trk-person', identity: { name: 'Greggles' }, box: { x: 0.3, y: 0.2, width: 0.2, height: 0.6 } },
+  ]
+  assert.equal(findMatchingPerceptionObject(sampleObjects, '0e7737:21')?.trackId, '0e7737:21')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'Greggles')?.trackId, 'trk-person')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'coffee cup')?.trackId, '0e7737:29')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'ceramic mug')?.trackId, '0e7737:29')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'living room sofa')?.trackId, 'trk-couch')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'computer monitor')?.trackId, 'trk-tv')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'my smartphone')?.trackId, 'trk-phone')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'green houseplant')?.trackId, 'trk-plant')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'office desk')?.trackId, 'trk-table')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'wooden chair')?.trackId, 'trk-chair')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'cupboard'), undefined, 'Partial substring "cupboard" must never match "cup"')
+  assert.equal(findMatchingPerceptionObject(sampleObjects, 'backpack'), undefined)
+
+  const approachOut = await embodiedToolDispatchNode.execute(
+    {
+      toolCalls: [{
+        id: 'tc-approach-cup',
+        type: 'function',
+        function: { name: 'move_body', arguments: JSON.stringify({ mode: 'approach', target_label_or_id: 'coffee cup', stop_meters: 0.45 }) },
+      }],
+      instruction: 'Can you please find the coffee cup in the room around you?',
+      origin: 'human',
+      sessionId,
+      observation: obs,
+    },
+    { username: 'c8-user', sessionId, graphExecution: makeExec('exec-approach-cup', []) } as any,
+    {},
+  )
+  const approachItem = approachOut.dispatchState.pendingItems[0]
+  assert.equal(approachItem.kind, 'active_task', 'move_body(approach, "coffee cup") must match visible "cup" detection')
+  const approachGoal = (approachItem.activeTaskProgram?.steps[0] as any)?.action?.locomotionGoal
+  assert.equal(approachGoal?.kind, 'approach')
+  assert.equal(approachGoal?.target?.trackId, '0e7737:21')
+})
+
+test('C10: robot-autonomy-controller mutes tts-thinking-out, inspect_frame retains exact frame for target_point approach, and stalled locomotion marks snagged sector obstructed', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const {
+    applyObstructedSectorsToSpatialCuriosity,
+    embodiedToolWaitNode,
+  } = await import('./embodied-tool-wait.node.js')
+  const { recordEnvironmentObservation, setEnvironmentBridgeEnabled } = await import('../../environment-interface/store.js')
+
+  // 1. robot-autonomy-controller-mode.json mutes tts-thinking-out while keeping node & edges intact
+  const autonomyGraph = JSON.parse(
+    fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'), 'utf8'),
+  )
+  const thinkingTtsNode = autonomyGraph.nodes.find((n: any) => n.id === 'tts-thinking-out')
+  assert.ok(thinkingTtsNode, 'tts-thinking-out node must remain present')
+  assert.equal(thinkingTtsNode.data?.properties?.muted, true, 'tts-thinking-out must have muted: true')
+  assert.ok(
+    autonomyGraph.edges.some((e: any) => e.target === 'tts-thinking-out' && e.targetHandle === 'innerDialogue'),
+    'tts-thinking-out edges must remain intact',
+  )
+
+  // 2. Non-motion sense_environment(inspect_frame=true) retains exact frame for next turn move_body(approach, target_point)
+  const sessionId = 'sim-c10-frame-and-stall'
+  const nowIso = new Date(Date.now() - 2_000).toISOString()
+  const expiresIso = new Date(Date.now() + 20_000).toISOString()
+  const validTinyJpeg = 'data:image/jpeg;base64,/9j/2gAA/9k='
+  const frameId = 'ainekio-camera-gw-c10-ainekio-v2-2-329'
+  const obs: any = {
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId,
+    timestamp: nowIso,
+    capabilities: { actions: ['move', 'stop', 'captureImage'], visual: true, movement: true },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, cameraReady: true, motionAvailable: true, robotId: 'ainekio-v2' },
+      activeMovementUpdates: { gatewayInstance: 'gw-c10' },
+      gateway: { robots: { 'ainekio-v2': { epoch: 2, connection_state: 'online' } } },
+    },
+  }
+  setEnvironmentBridgeEnabled(true)
+  recordEnvironmentObservation(obs)
+
+  const retainedFrames = new Map<string, any>()
+  const inspectDispatches: any[] = []
+  const execWithFrameStore = {
+    executionId: 'exec-c10-9bb1',
+    occurrenceId: 'occ-c10-9bb1',
+    task: () => null,
+    recordTask: () => {},
+    recordFrames: (frames: any[]) => {
+      for (const f of frames) {
+        if (f?.id) retainedFrames.set(f.id, f)
+      }
+    },
+    frame: (id: string) => retainedFrames.get(id),
+    dispatch: (intent: any) => {
+      const effectId = `eff-c10-${inspectDispatches.length + 1}`
+      inspectDispatches.push({ effectId, ...intent })
+      return { effectId }
+    },
+  }
+
+  const dispInspect = await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [
+        { role: 'system', content: 'Role: embodied_tool_loop_specialist' },
+        { role: 'user', content: '{}' },
+      ],
+      toolCalls: [{
+        id: 'tc-inspect-329',
+        type: 'function',
+        function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true }) },
+      }],
+      supportsImages: true,
+      origin: 'human',
+      sessionId,
+      observation: obs,
+    },
+    { username: 'c10-user', sessionId, graphExecution: execWithFrameStore } as any,
+    {},
+  )
+  assert.ok(
+    inspectDispatches.some(d => d.payload?.input?.vision?.operation === 'depthDemand'),
+    'Non-motion inspect_frame must warm depthDemand',
+  )
+  const freshReadDispatch = inspectDispatches.find(d => d.payload?.input?.vision?.operation === 'freshPerception')
+  assert.ok(freshReadDispatch)
+
+  // Verify embodiedToolWaitNode records the resolved frame even if it came via immediateFrame or work result
+  const waitInspect = await embodiedToolWaitNode.execute(
+    { dispatchState: dispInspect.dispatchState },
+    {
+      username: 'c10-user',
+      sessionId,
+      graphExecution: {
+        ...execWithFrameStore,
+        pendingEvents: () => [],
+        waitForEvent: () => { throw new Error('unexpected wait') },
+        events: () => inspectDispatches.map(d => ({
+          eventId: `ev_${d.effectId}`,
+          kind: 'work_result',
+          payload: {
+            effectId: d.effectId,
+            result: {
+              state: 'completed',
+              result: d.effectId === freshReadDispatch.effectId
+                ? {
+                    vision: { operation: 'freshPerception', perception: { version: 1, gatewayInstance: 'gw-c10', robotId: 'ainekio-v2', epoch: 2, frameCounter: 329, timeBasis: 'gateway_receipt', observedAt: nowIso, expiresAt: expiresIso, backend: 'rtdetrv2', model: 'rtdetr', summary: '', uncertainties: [], objects: [] } },
+                    visual: { id: frameId, timestamp: nowIso, mimeType: 'image/jpeg', dataUrl: validTinyJpeg },
+                  }
+                : { vision: { operation: 'depthDemand', enabled: true } },
+            },
+          },
+        })),
+      },
+    } as any,
+    {},
+  )
+  assert.equal((waitInspect.loopState as any)?.lastFrameId, frameId)
+  assert.equal(retainedFrames.get(frameId)?.dataUrl, validTinyJpeg, 'Exact source frame must be retained in graphExecution frame store')
+
+  const approachNextTurn = await embodiedToolDispatchNode.execute(
+    {
+      loopState: waitInspect.loopState,
+      toolCalls: [{
+        id: 'tc-approach-point',
+        type: 'function',
+        function: { name: 'move_body', arguments: JSON.stringify({ mode: 'approach', target_point: [580, 680], stop_meters: 0.45 }) },
+      }],
+      origin: 'human',
+      sessionId,
+      observation: obs,
+    },
+    { username: 'c10-user', sessionId, graphExecution: execWithFrameStore } as any,
+    {},
+  )
+  const approachPending = approachNextTurn.dispatchState.pendingItems[0]
+  assert.equal(approachPending.kind, 'active_task')
+  assert.equal((approachPending.activeTaskProgram?.steps[0] as any)?.action?.locomotionGoal?.target?.frameId, frameId)
+
+  // 3. applyObstructedSectorsToSpatialCuriosity helper checks
+  const rawCuriosity = {
+    headingDeg: 258,
+    currentSector: 6,
+    secondsStationary: 3.0,
+    sectors: [
+      { sector: 0, lastSeenSecAgo: null },
+      { sector: 1, lastSeenSecAgo: 10, freeFloorMeters: 1.5 },
+      { sector: 2, lastSeenSecAgo: 10, freeFloorMeters: 1.5 },
+      { sector: 3, lastSeenSecAgo: 10, freeFloorMeters: 1.5 },
+      { sector: 4, lastSeenSecAgo: 10, freeFloorMeters: 1.5 },
+      { sector: 5, lastSeenSecAgo: null },
+      { sector: 6, lastSeenSecAgo: 0, freeFloorMeters: 1.2 },
+      { sector: 7, lastSeenSecAgo: null, freeFloorMeters: 1.8 },
+    ],
+    blockedSectors: [],
+    openSectors: [
+      { sector: 5, observed: false, freeFloorMeters: 1.5 },
+      { sector: 6, observed: true, freeFloorMeters: 1.2 },
+      { sector: 7, observed: false, freeFloorMeters: 1.8 },
+    ],
+  }
+  const patchedRaw = applyObstructedSectorsToSpatialCuriosity(rawCuriosity, [7], 'left') as any
+  assert.deepEqual(patchedRaw.blocked, [7])
+  assert.equal(patchedRaw.sectors.find((s: any) => s.sector === 7)?.freeFloorMeters, 0.25)
+  assert.equal(patchedRaw.openSectors.some((s: any) => s.sector === 7), false)
+
+  // 4. Stalled relative_turn marks snagged adjacent sector obstructed, dispatches fire-and-forget markObstructed,
+  //    reorders unvisited_turns away from blocked side, and persists loopState.obstructedSectors across steps!
+  const stallDispatches: any[] = []
+  const stalledTurnObs = {
+    ...obs,
+    state: {
+      ...obs.state,
+      spatialCuriosity: rawCuriosity,
+    },
+  }
+  recordEnvironmentObservation(stalledTurnObs)
+  const stalledTurnWait = await embodiedToolWaitNode.execute(
+    {
+      dispatchState: {
+        messages: [
+          { role: 'system', content: 'Role: embodied_tool_loop_specialist' },
+          { role: 'user', content: '{}' },
+        ],
+        callHistory: {},
+        lastFrameId: frameId,
+        stepCount: 18,
+        sessionId,
+        origin: 'autonomy',
+        instruction: 'Explore room',
+        supportsImages: false,
+        responseMetadata: {},
+        pendingItems: [{
+          toolCallId: 'tc-stall-turn',
+          toolName: 'move_body',
+          canonicalKey: 'move_body:{"degrees":63,"mode":"relative_turn"}',
+          args: { mode: 'relative_turn', degrees: 63 },
+          kind: 'active_task',
+          activeTaskProgram: {
+            steps: [{
+              kind: 'action',
+              action: { type: 'move', direction: 'left', continuous: true, durationMs: 0, locomotionGoal: { kind: 'relativeTurn', degrees: 63, tolerance: 8 } },
+            }],
+          },
+          activeTaskDecision: {
+            outcome: 'act',
+            objective: 'Turn 63 degrees',
+            completionCriteria: 'Turn completes',
+            reason: 'Explore sector 7',
+            objectiveComplete: false,
+          },
+          sessionId,
+        }],
+        terminal: null,
+        escalateToLoop: false,
+        oneShotMode: false,
+      },
+    },
+    {
+      username: 'c10-user',
+      sessionId,
+      graphExecution: {
+        executionId: 'exec-c10-stall',
+        occurrenceId: 'occ-c10-stall',
+        events: () => [],
+        pendingEvents: () => [],
+        task: () => null,
+        recordTask: () => {},
+        recordFrames: () => {},
+        frame: () => null,
+        dispatch: (intent: any) => {
+          stallDispatches.push(intent)
+          return { effectId: `eff-stall-${stallDispatches.length}` }
+        },
+        callGraph: async () => ({
+          status: 'completed',
+          nodes: new Map([
+            ['wait', {
+              definition: { type: 'environment_active_task_wait' },
+              status: 'completed',
+              outputs: {
+                state: {
+                  stepIndex: 0,
+                  evidence: [],
+                  done: true,
+                  objectiveComplete: false,
+                  observation: stalledTurnObs,
+                  failure: {
+                    id: 'fb-stall-1',
+                    actionId: 'act-stall-1',
+                    type: 'failed',
+                    timestamp: nowIso,
+                    message: 'Locomotion progress stalled (4 consecutive measurements over 6.0s without progress; remaining=61.000)',
+                  },
+                  locomotion: {
+                    initial: { yaw: { available: true, degrees: 258, observedAt: nowIso } },
+                    latest: { yaw: { available: true, degrees: 260, observedAt: nowIso } },
+                    reached: false,
+                  },
+                },
+              },
+            }],
+          ]),
+        }),
+      },
+    } as any,
+    {},
+  )
+
+  const stallToolMsg = (stalledTurnWait.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === 'tc-stall-turn')
+  assert.ok(stallToolMsg)
+  const stallDelta = JSON.parse(stallToolMsg.content)
+  assert.equal(stallDelta.stalled_turn_direction, 'left')
+  assert.equal(stallDelta.obstructed_sector, 7)
+  assert.deepEqual(stallDelta.curiosity?.blocked, [7])
+  assert.ok(Array.isArray(stallDelta.curiosity?.unvisited_turns) && stallDelta.curiosity.unvisited_turns.length >= 2)
+  assert.equal(
+    stallDelta.curiosity.unvisited_turns[0].turn_deg < 0,
+    true,
+    'unvisited_turns[0] must recommend turning RIGHT (negative degrees) away from blocked sector 7',
+  )
+  assert.equal(stallDelta.curiosity.unvisited_turns[0].sector, 5)
+  assert.deepEqual((stalledTurnWait.loopState as any)?.obstructedSectors, [7])
+
+  const markObstructedDispatch = stallDispatches.find(d => d.payload?.input?.vision?.operation === 'markObstructed')
+  assert.ok(markObstructedDispatch, 'Must dispatch fire-and-forget markObstructed to Body Control')
+  assert.equal(markObstructedDispatch.payload.executionScope, 'independent')
+  assert.equal(markObstructedDispatch.payload.input.vision.sector, 7)
+  assert.equal(markObstructedDispatch.payload.input.vision.headingDeg, 315)
+
+  // Subsequent immediate sense_environment carrying loopState still reflects blocked sector 7 & sorted unvisited_turns
+  const postStallIso = new Date().toISOString()
+  const postStallExpiresIso = new Date(Date.now() + 20_000).toISOString()
+  const obsWithFreshPerceptionAfterStall = {
+    ...stalledTurnObs,
+    timestamp: postStallIso,
+    state: {
+      ...stalledTurnObs.state,
+      perception: {
+        version: 1,
+        gatewayInstance: 'gw-c10',
+        robotId: 'ainekio-v2',
+        epoch: 2,
+        frameCounter: 330,
+        timeBasis: 'gateway_receipt',
+        observedAt: postStallIso,
+        expiresAt: postStallExpiresIso,
+        backend: 'rtdetrv2',
+        model: 'rtdetr',
+        summary: '',
+        uncertainties: [],
+        objects: [],
+      },
+    },
+  }
+  recordEnvironmentObservation(obsWithFreshPerceptionAfterStall)
+  const nextSenseDisp = await embodiedToolDispatchNode.execute(
+    {
+      loopState: stalledTurnWait.loopState,
+      toolCalls: [{
+        id: 'tc-sense-after-stall',
+        type: 'function',
+        function: { name: 'sense_environment', arguments: JSON.stringify({}) },
+      }],
+      origin: 'autonomy',
+      sessionId,
+      observation: obsWithFreshPerceptionAfterStall,
+    },
+    { username: 'c10-user', sessionId, graphExecution: execWithFrameStore } as any,
+    {},
+  )
+  const nextSenseImm = nextSenseDisp.dispatchState.pendingItems[0]?.immediateResult as any
+  assert.deepEqual(nextSenseImm?.curiosity?.blocked, [7])
+  assert.equal(nextSenseImm?.curiosity?.unvisited_turns?.[0]?.sector, 5)
+
+  // 5. Stalled forward walk marks currentSector (6) obstructed without stalled_turn_direction
+  const walkStallDispatches: any[] = []
+  const stalledWalkWait = await embodiedToolWaitNode.execute(
+    {
+      dispatchState: {
+        messages: [
+          { role: 'system', content: 'Role: embodied_tool_loop_specialist' },
+          { role: 'user', content: '{}' },
+        ],
+        callHistory: {},
+        lastFrameId: frameId,
+        stepCount: 19,
+        sessionId,
+        origin: 'autonomy',
+        instruction: 'Explore room',
+        supportsImages: false,
+        responseMetadata: {},
+        pendingItems: [{
+          toolCallId: 'tc-stall-walk',
+          toolName: 'move_body',
+          canonicalKey: 'move_body:{"direction":"forward","meters":0.6,"mode":"walk"}',
+          args: { mode: 'walk', direction: 'forward', meters: 0.6 },
+          kind: 'active_task',
+          activeTaskProgram: {
+            steps: [{
+              kind: 'action',
+              action: { type: 'move', direction: 'forward', continuous: true, durationMs: 0, locomotionGoal: { kind: 'distance', direction: 'forward', metres: 0.6, tolerance: 0.1 } },
+            }],
+          },
+          activeTaskDecision: {
+            outcome: 'act',
+            objective: 'Walk forward 0.6m',
+            completionCriteria: 'Walk completes',
+            reason: 'Explore forward',
+            objectiveComplete: false,
+          },
+          sessionId,
+        }],
+        terminal: null,
+        escalateToLoop: false,
+        oneShotMode: false,
+      },
+    },
+    {
+      username: 'c10-user',
+      sessionId,
+      graphExecution: {
+        executionId: 'exec-c10-walk-stall',
+        occurrenceId: 'occ-c10-walk-stall',
+        events: () => [],
+        pendingEvents: () => [],
+        task: () => null,
+        recordTask: () => {},
+        recordFrames: () => {},
+        frame: () => null,
+        dispatch: (intent: any) => {
+          walkStallDispatches.push(intent)
+          return { effectId: `eff-walk-stall-${walkStallDispatches.length}` }
+        },
+        callGraph: async () => ({
+          status: 'completed',
+          nodes: new Map([
+            ['wait', {
+              definition: { type: 'environment_active_task_wait' },
+              status: 'completed',
+              outputs: {
+                state: {
+                  stepIndex: 0,
+                  evidence: [],
+                  done: true,
+                  objectiveComplete: false,
+                  observation: stalledTurnObs,
+                  failure: {
+                    id: 'fb-walk-stall-1',
+                    actionId: 'act-walk-stall-1',
+                    type: 'failed',
+                    timestamp: nowIso,
+                    message: 'Locomotion progress stalled (4 consecutive measurements over 5.8s without progress; remaining=0.590)',
+                  },
+                },
+              },
+            }],
+          ]),
+        }),
+      },
+    } as any,
+    {},
+  )
+  const walkStallMsg = (stalledWalkWait.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === 'tc-stall-walk')
+  assert.ok(walkStallMsg)
+  const walkStallDelta = JSON.parse(walkStallMsg.content)
+  assert.equal(walkStallDelta.obstructed_sector, 6)
+  assert.equal(walkStallDelta.stalled_turn_direction, undefined)
+  assert.deepEqual(walkStallDelta.curiosity?.blocked, [6])
+  assert.deepEqual((stalledWalkWait.loopState as any)?.obstructedSectors, [6])
+  const walkMarkObstructed = walkStallDispatches.find(d => d.payload?.input?.vision?.operation === 'markObstructed')
+  assert.ok(walkMarkObstructed)
+  assert.equal(walkMarkObstructed.payload.input.vision.sector, 6)
+  assert.equal(walkMarkObstructed.payload.input.vision.headingDeg, 270)
+})
+
+test('C12: mark_inspected_track_id requires view presence on fresh sense_environment and filters implausible passive COCO labels while keeping VLM image attached', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+  const {
+    recordEnvironmentObservation,
+    setEnvironmentBridgeEnabled,
+    subscribeEnvironmentActions,
+  } = await import('../../environment-interface/store.js')
+
+  const sessionId = 'sim-c12-sense-guard'
+  setEnvironmentBridgeEnabled(true)
+  const unsubscribe = subscribeEnvironmentActions(sessionId, () => {})
+  try {
+    const nowIso = new Date().toISOString()
+    const expiresIso = new Date(Date.now() + 20_000).toISOString()
+    const validTinyJpeg = 'data:image/jpeg;base64,/9j/2gAA/9k='
+
+    const obsEmptyFresh: any = {
+      environmentId: 'sim',
+      adapter: 'ainekio-gateway',
+      sessionId,
+      timestamp: nowIso,
+      capabilities: { actions: ['move', 'stop', 'captureImage'], visual: true },
+      state: {
+        adapterConnected: true,
+        body: { authenticated: true, cameraReady: true, robotId: 'ainekio-v2-sim' },
+        activeMovementUpdates: { gatewayInstance: 'gw-c12' },
+        gateway: { robots: { 'ainekio-v2-sim': { epoch: 1, connection_state: 'online' } } },
+        perception: {
+          version: 1,
+          gatewayInstance: 'gw-c12',
+          robotId: 'ainekio-v2-sim',
+          epoch: 1,
+          frameCounter: 611,
+          timeBasis: 'gateway_receipt',
+          observedAt: nowIso,
+          expiresAt: expiresIso,
+          backend: 'rtdetrv2',
+          model: 'rtdetr_v2_r18vd',
+          summary: 'aeroplane (0.62), fire hydrant (0.71)',
+          uncertainties: [],
+          objects: [
+            { label: 'aeroplane', score: 0.62, trackId: '11af2b:56', box: { x: 0.2, y: 0.2, width: 0.2, height: 0.2 } },
+            { label: 'fire hydrant', score: 0.71, trackId: '11af2b:57', box: { x: 0.5, y: 0.3, width: 0.1, height: 0.2 } },
+          ],
+        },
+        spatialCuriosity: {
+          headingDeg: 90,
+          currentSector: 2,
+          secondsStationary: 2.0,
+          sectors: Array.from({ length: 8 }, (_, s) => ({ sector: s, lastSeenSecAgo: s === 2 ? 0.1 : null, objects: [] })),
+          trackedObjects: [
+            { trackId: '11af2b:56', label: 'aeroplane', sector: 4, inspected: false, lastSeenSecAgo: 5.0 },
+          ],
+          affordances: [],
+          blockedSectors: [],
+          openSectors: [{ sector: 2, observed: true }],
+        },
+      },
+    }
+    recordEnvironmentObservation(obsEmptyFresh)
+
+    // 1. capture_photo + mark_inspected_track_id for phantom/absent/implausible track "11af2b:56"
+    //    must NOT eagerly dispatch markInspected, must NOT echo inspected: ["11af2b:56"],
+    //    must filter implausible COCO hints from detections, and MUST still attach the JPEG for VLM!
+    const dispatchesA: any[] = []
+    const fakeExecA: any = {
+      executionId: 'exec-c12-a',
+      occurrenceId: 'occ-c12-a',
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: () => {},
+      frame: () => null,
+      dispatch: (intent: any) => {
+        const effectId = `eff_c12_a_${dispatchesA.length + 1}`
+        dispatchesA.push({ effectId, ...intent })
+        return { effectId }
+      },
+    }
+    const dispA = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }],
+        toolCalls: [{
+          id: 'tc_c12_phantom',
+          type: 'function',
+          function: {
+            name: 'sense_environment',
+            arguments: JSON.stringify({ capture_photo: true, mark_inspected_track_id: '11af2b:56' }),
+          },
+        }],
+        supportsImages: true,
+        sessionId,
+        observation: obsEmptyFresh,
+        origin: 'autonomy',
+      },
+      { username: 'c12-user', sessionId, graphExecution: fakeExecA } as any,
+      {},
+    )
+    assert.equal(
+      dispatchesA.some(d => d.payload?.input?.vision?.operation === 'markInspected'),
+      false,
+      'Absent/implausible mark_inspected_track_id must not eagerly dispatch markInspected',
+    )
+    const captureA = dispatchesA.find(d => d.actionId)
+    assert.ok(captureA)
+    assert.equal(dispA.dispatchState.pendingItems[0].attachImage, true)
+
+    const waitDispatchesA: any[] = []
+    const waitExecA: any = {
+      ...fakeExecA,
+      dispatch: (intent: any) => {
+        waitDispatchesA.push(intent)
+        return { effectId: `eff_wait_a_${waitDispatchesA.length}` }
+      },
+      pendingEvents: () => [],
+      waitForEvent: () => { throw new Error('unexpected wait') },
+      events: () => [
+        {
+          eventId: 'ev_obs_c12_a',
+          kind: 'observation_received',
+          actionId: captureA.actionId,
+          payload: {
+            environmentObservation: {
+              ...obsEmptyFresh,
+              visual: {
+                id: 'ainekio-camera-gw-c12-ainekio-v2-sim-1-611',
+                timestamp: nowIso,
+                mimeType: 'image/jpeg',
+                dataUrl: validTinyJpeg,
+                metadata: { actionId: captureA.actionId, recognition: obsEmptyFresh.state.perception },
+              },
+            },
+          },
+        },
+        {
+          eventId: 'ev_fb_c12_a',
+          kind: 'physical_result',
+          actionId: captureA.actionId,
+          payload: { feedback: { actionId: captureA.actionId, type: 'completed', timestamp: nowIso } },
+        },
+      ],
+    }
+    const waitedA = await embodiedToolWaitNode.execute(
+      { dispatchState: dispA.dispatchState },
+      { username: 'c12-user', sessionId, graphExecution: waitExecA } as any,
+      {},
+    )
+    const toolMsgA = (waitedA.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === 'tc_c12_phantom')
+    assert.ok(Array.isArray(toolMsgA.content), 'VLM image must remain attached when supportsImages=true')
+    assert.ok(toolMsgA.content.some((p: any) => p.type === 'image_url' && typeof p.image_url?.url === 'string'))
+    const deltaA = JSON.parse(toolMsgA.content.find((p: any) => p.type === 'text').text)
+    assert.deepEqual(deltaA.detections, [], 'Implausible COCO hallucinations must be filtered out of detections')
+    assert.equal(deltaA.inspected, undefined, 'Phantom/absent track must never be echoed in delta.inspected')
+    assert.equal(
+      waitDispatchesA.some(d => d.payload?.input?.vision?.operation === 'markInspected'),
+      false,
+      'Phantom track must not be synced to Body Control markInspected',
+    )
+
+    // 2. Legitimate track present in current frame detections IS verified, reported in delta.inspected, and synced!
+    const obsWithCup: any = {
+      ...obsEmptyFresh,
+      state: {
+        ...obsEmptyFresh.state,
+        perception: {
+          ...obsEmptyFresh.state.perception,
+          frameCounter: 612,
+          summary: 'cup (0.78), baseball bat (0.61)',
+          objects: [
+            { label: 'cup', score: 0.78, trackId: 'trk-cup-9', box: { x: 0.4, y: 0.5, width: 0.12, height: 0.15 } },
+            { label: 'baseball bat', score: 0.61, trackId: 'trk-bat-9', box: { x: 0.1, y: 0.2, width: 0.1, height: 0.4 } },
+          ],
+        },
+        spatialCuriosity: {
+          ...obsEmptyFresh.state.spatialCuriosity,
+          trackedObjects: [
+            { trackId: 'trk-cup-9', label: 'cup', sector: 2, inspected: false, lastSeenSecAgo: 0.1 },
+          ],
+        },
+      },
+    }
+    recordEnvironmentObservation(obsWithCup)
+    const dispatchesB: any[] = []
+    const fakeExecB: any = {
+      ...fakeExecA,
+      executionId: 'exec-c12-b',
+      dispatch: (intent: any) => {
+        const effectId = `eff_c12_b_${dispatchesB.length + 1}`
+        dispatchesB.push({ effectId, ...intent })
+        return { effectId }
+      },
+    }
+    const dispB = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }],
+        toolCalls: [{
+          id: 'tc_c12_real_cup',
+          type: 'function',
+          function: {
+            name: 'sense_environment',
+            arguments: JSON.stringify({ capture_photo: true, mark_inspected_track_id: 'trk-cup-9' }),
+          },
+        }],
+        supportsImages: false,
+        sessionId,
+        observation: obsWithCup,
+        origin: 'autonomy',
+      },
+      { username: 'c12-user', sessionId, graphExecution: fakeExecB } as any,
+      {},
+    )
+    const captureB = dispatchesB.find(d => d.actionId)
+    assert.ok(captureB)
+    const markB = dispatchesB.find(d => d.payload?.input?.vision?.operation === 'markInspected')
+    assert.ok(markB, 'Legitimate track present in current view may dispatch markInspected')
+    assert.deepEqual(markB.payload.input.vision.trackIds, ['trk-cup-9'])
+
+    const waitedB = await embodiedToolWaitNode.execute(
+      { dispatchState: dispB.dispatchState },
+      {
+        username: 'c12-user',
+        sessionId,
+        graphExecution: {
+          ...fakeExecB,
+          pendingEvents: () => [],
+          waitForEvent: () => { throw new Error('unexpected wait') },
+          events: () => [
+            {
+              eventId: 'ev_mark_b',
+              kind: 'work_result',
+              payload: {
+                effectId: markB.effectId,
+                result: { state: 'completed', result: { vision: { operation: 'markInspected', markedTrackIds: ['trk-cup-9'] } } },
+              },
+            },
+            {
+              eventId: 'ev_obs_b',
+              kind: 'observation_received',
+              actionId: captureB.actionId,
+              payload: {
+                environmentObservation: {
+                  ...obsWithCup,
+                  visual: {
+                    id: 'ainekio-camera-gw-c12-ainekio-v2-sim-1-612',
+                    timestamp: nowIso,
+                    mimeType: 'image/jpeg',
+                    dataUrl: validTinyJpeg,
+                    metadata: { actionId: captureB.actionId, recognition: obsWithCup.state.perception },
+                  },
+                },
+              },
+            },
+            {
+              eventId: 'ev_fb_b',
+              kind: 'physical_result',
+              actionId: captureB.actionId,
+              payload: { feedback: { actionId: captureB.actionId, type: 'completed', timestamp: nowIso } },
+            },
+          ],
+        },
+      } as any,
+      {},
+    )
+    const toolMsgB = (waitedB.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === 'tc_c12_real_cup')
+    const deltaB = JSON.parse(toolMsgB.content)
+    assert.deepEqual(deltaB.detections.map((d: any) => d.label), ['cup'])
+    assert.deepEqual(deltaB.inspected, ['trk-cup-9'])
+  } finally {
+    unsubscribe()
+  }
+})
+
+test('C13: photo_captured attribution, prefix-preserving intra-goal image window, stationary vs post-motion dark-scene duplicate handling, and passive speckle hygiene', async () => {
+  const {
+    DEFAULT_INTRA_GOAL_IMAGE_WINDOW,
+    evictSupersededStepImages,
+  } = await import('../../environment-interface/tool-loop.js')
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const {
+    embodiedToolWaitNode,
+    filterPlausiblePassiveDetections,
+  } = await import('./embodied-tool-wait.node.js')
+  const {
+    recordEnvironmentObservation,
+    setEnvironmentBridgeEnabled,
+    subscribeEnvironmentActions,
+  } = await import('../../environment-interface/store.js')
+
+  // 1. Passive non-person speckle & sub-threshold hygiene (while keeping person & valid room detections)
+  const rawObjects = [
+    { label: 'sports ball', score: 0.72, trackId: 'spk-1', box: { x: 0.81, y: 0.04, width: 0.016, height: 0.021 } }, // area 0.000336 < 0.001
+    { label: 'clock', score: 0.44, trackId: 'clk-low-1', box: { x: 0.3, y: 0.2, width: 0.1, height: 0.1 } }, // score < 0.55
+    { label: 'clock', score: 0.52, trackId: 'clk-low-2', box: { x: 0.3, y: 0.2, width: 0.12, height: 0.12 } }, // score < 0.55
+    { label: 'aeroplane', score: 0.91, trackId: 'air-1', box: { x: 0.1, y: 0.1, width: 0.3, height: 0.2 } }, // implausible label
+    { label: 'person', score: 0.35, trackId: 'per-1', box: { x: 0.4, y: 0.3, width: 0.01, height: 0.02 } }, // person untouched
+    { label: 'chair', score: 0.55, trackId: 'chr-1', box: { x: 0.1, y: 0.4, width: 0.04, height: 0.03 } }, // score >= 0.55, area 0.0012 >= 0.001
+    { label: 'cup', score: 0.78, trackId: 'cup-1', box: { x: 0.5, y: 0.6, width: 0.08, height: 0.1 } }, // valid room object
+    { label: 'book', score: 0.61, trackId: 'bk-1' }, // no box, valid score
+  ]
+  const filtered = filterPlausiblePassiveDetections(rawObjects)
+  assert.deepEqual(
+    filtered.map(o => o.trackId),
+    ['per-1', 'chr-1', 'cup-1', 'bk-1'],
+    'Must filter skybox speckles (<0.001 area), sub-threshold (<0.55) non-persons, and implausible COCO labels while keeping person and valid room objects',
+  )
+
+  // 2. Direct unit checks on evictSupersededStepImages (lossless text, frame_id vs generic note, keepLatestImages=0)
+  const makeImgToolMsg = (callId: string, payload: Record<string, unknown>, url: string) => ({
+    role: 'tool' as const,
+    tool_call_id: callId,
+    content: [
+      { type: 'text' as const, text: JSON.stringify(payload) },
+      { type: 'image_url' as const, image_url: { url } },
+    ],
+  })
+  const sampleMsgs = [
+    { role: 'system' as const, content: 'sys' },
+    { role: 'user' as const, content: '{}' },
+    makeImgToolMsg('c1', { status: 'ok', frame_id: 'f-1', note: 'first' }, 'data:image/jpeg;base64,AAA1'),
+    makeImgToolMsg('c2', { status: 'ok', note: 'no-id' }, 'data:image/jpeg;base64,AAA2'),
+    makeImgToolMsg('c3', { status: 'ok', frame_id: 'f-3', note: 'third' }, 'data:image/jpeg;base64,AAA3'),
+  ]
+  assert.equal(DEFAULT_INTRA_GOAL_IMAGE_WINDOW, 16)
+  const keptDefault = evictSupersededStepImages(sampleMsgs)
+  assert.ok(
+    Array.isArray(keptDefault[2].content) && Array.isArray(keptDefault[3].content) && Array.isArray(keptDefault[4].content),
+    'Default 16-image window must leave 3-image intra-goal prefix untouched so llama.cpp KV cache is preserved',
+  )
+
+  const evictedTwo = evictSupersededStepImages(sampleMsgs, 2)
+  assert.equal(typeof evictedTwo[2].content, 'string')
+  assert.equal(
+    evictedTwo[2].content,
+    `${JSON.stringify({ status: 'ok', frame_id: 'f-1', note: 'first' })}\n[frame f-1 retained in execution store]`,
+  )
+  assert.ok(Array.isArray(evictedTwo[3].content), 'Second-newest image must remain attached')
+  assert.ok(Array.isArray(evictedTwo[4].content), 'Newest image must remain attached')
+
+  const seventeenMsgs = [
+    { role: 'system' as const, content: 'sys' },
+    { role: 'user' as const, content: '{}' },
+    ...Array.from({ length: 17 }, (_, i) =>
+      makeImgToolMsg(`c_${i + 1}`, { status: 'ok', frame_id: `f-${i + 1}` }, `data:image/jpeg;base64,AAA${i + 1}`),
+    ),
+  ]
+  const evictedOverflow = evictSupersededStepImages(seventeenMsgs)
+  assert.equal(typeof evictedOverflow[2].content, 'string')
+  assert.equal(
+    evictedOverflow[2].content,
+    `${JSON.stringify({ status: 'ok', frame_id: 'f-1' })}\n[frame f-1 retained in execution store]`,
+  )
+  assert.equal(
+    evictedOverflow.filter(m => Array.isArray(m.content)).length,
+    16,
+    'Overflowing 16 intra-goal frames must evict the oldest image cleanly to lossless text',
+  )
+
+  const evictedOne = evictSupersededStepImages(sampleMsgs, 1)
+  assert.equal(
+    evictedOne[3].content,
+    `${JSON.stringify({ status: 'ok', note: 'no-id' })}\n[camera frame retained in execution store]`,
+  )
+  assert.ok(Array.isArray(evictedOne[4].content))
+
+  const evictedZero = evictSupersededStepImages(sampleMsgs, 0)
+  assert.equal(evictedZero.filter(m => Array.isArray(m.content)).length, 0)
+
+  // 3. End-to-end 4-step intra-goal sequence + photo_captured attribution + stationary duplicate suppression
+  const sessionId = 'sim-c13-window-photo'
+  setEnvironmentBridgeEnabled(true)
+  const unsubscribe = subscribeEnvironmentActions(sessionId, () => {})
+  try {
+    const validTinyJpeg = 'data:image/jpeg;base64,/9j/2gAA/9k='
+    const nowIso = new Date().toISOString()
+    const expiresIso = new Date(Date.now() + 30_000).toISOString()
+    const makeObs = (frameCounter: number, yawDeg = 78) => ({
+      environmentId: 'sim',
+      adapter: 'ainekio-gateway',
+      sessionId,
+      timestamp: nowIso,
+      capabilities: { actions: ['move', 'stop', 'captureImage'], visual: true, movement: true },
+      state: {
+        adapterConnected: true,
+        body: { authenticated: true, cameraReady: true, motionAvailable: true, robotId: 'ainekio-v2-sim' },
+        activeMovementUpdates: { gatewayInstance: 'gw-c13' },
+        gateway: { robots: { 'ainekio-v2-sim': { epoch: 1, connection_state: 'online' } } },
+        locomotionMeasurement: {
+          yaw: { available: true, degrees: yawDeg, observedAt: nowIso, expiresAt: expiresIso },
+        },
+        perception: {
+          version: 1 as const,
+          gatewayInstance: 'gw-c13',
+          robotId: 'ainekio-v2-sim',
+          epoch: 1,
+          frameCounter,
+          timeBasis: 'gateway_receipt' as const,
+          observedAt: nowIso,
+          expiresAt: expiresIso,
+          backend: 'rtdetrv2',
+          model: 'rtdetr_v2_r18vd',
+          summary: 'cup (0.76), sports ball (0.68), clock (0.48)',
+          uncertainties: [],
+          objects: [
+            { label: 'cup', score: 0.76, trackId: 'trk-cup-c13', box: { x: 0.4, y: 0.5, width: 0.1, height: 0.12 } },
+            { label: 'sports ball', score: 0.68, trackId: 'trk-speckle', box: { x: 0.9, y: 0.05, width: 0.016, height: 0.021 } },
+            { label: 'clock', score: 0.48, trackId: 'trk-low-clock', box: { x: 0.2, y: 0.2, width: 0.1, height: 0.12 } },
+          ],
+        },
+      },
+    })
+
+    const retainedFrames = new Map<string, any>()
+    let dispatchCounter = 0
+    const makeExec = (dispatches: any[]) => ({
+      executionId: 'exec-c13-window',
+      occurrenceId: 'occ-c13-window',
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: (frames: any[]) => {
+        for (const f of frames) {
+          if (f?.id) retainedFrames.set(f.id, f)
+        }
+      },
+      frame: (id: string) => retainedFrames.get(id),
+      dispatch: (intent: any) => {
+        dispatchCounter += 1
+        const effectId = `eff-c13-${dispatchCounter}`
+        dispatches.push({ effectId, ...intent })
+        return { effectId }
+      },
+    })
+
+    let loopState: any = undefined
+    const steps: Array<{ callId: string; args: Record<string, unknown>; frameCounter: number; expectPhoto: boolean }> = [
+      { callId: 'tc_c13_1', args: { inspect_frame: true }, frameCounter: 701, expectPhoto: false },
+      { callId: 'tc_c13_2', args: { capture_photo: true }, frameCounter: 702, expectPhoto: true },
+      { callId: 'tc_c13_3', args: { inspect_frame: true, depth: true }, frameCounter: 703, expectPhoto: false },
+      { callId: 'tc_c13_4', args: { capture_photo: true, curiosity_sectors: true }, frameCounter: 704, expectPhoto: true },
+    ]
+
+    let lastWaitOut: any = null
+    for (const s of steps) {
+      const obs = makeObs(s.frameCounter)
+      recordEnvironmentObservation(obs as any)
+      const dispatches: any[] = []
+      const exec = makeExec(dispatches)
+      const disp = await embodiedToolDispatchNode.execute(
+        {
+          ...(loopState
+            ? { loopState }
+            : { initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }] }),
+          toolCalls: [{
+            id: s.callId,
+            type: 'function',
+            function: { name: 'sense_environment', arguments: JSON.stringify(s.args) },
+          }],
+          supportsImages: true,
+          sessionId,
+          observation: obs,
+          origin: 'human',
+        },
+        { username: 'c13-user', sessionId, graphExecution: exec } as any,
+        {},
+      )
+      const frameId = `ainekio-camera-gw-c13-ainekio-v2-sim-1-${s.frameCounter}`
+      const captureDispatch = dispatches.find(d => d.actionId)
+      const events: any[] = dispatches
+        .filter(d => !d.actionId)
+        .map(d => ({
+          eventId: `ev_${d.effectId}`,
+          kind: 'work_result',
+          payload: {
+            effectId: d.effectId,
+            result: {
+              state: 'completed',
+              result: d.payload?.input?.vision?.operation === 'freshPerception'
+                ? {
+                    vision: { operation: 'freshPerception', perception: obs.state.perception },
+                    visual: { id: frameId, timestamp: nowIso, mimeType: 'image/jpeg', dataUrl: validTinyJpeg },
+                  }
+                : { vision: { operation: d.payload?.input?.vision?.operation ?? 'depthDemand', enabled: true } },
+            },
+          },
+        }))
+      if (captureDispatch) {
+        events.push(
+          {
+            eventId: `ev_obs_${s.frameCounter}`,
+            kind: 'observation_received',
+            actionId: captureDispatch.actionId,
+            payload: {
+              environmentObservation: {
+                ...obs,
+                visual: {
+                  id: frameId,
+                  timestamp: nowIso,
+                  mimeType: 'image/jpeg',
+                  dataUrl: validTinyJpeg,
+                  metadata: { actionId: captureDispatch.actionId, recognition: obs.state.perception },
+                },
+              },
+            },
+          },
+          {
+            eventId: `ev_fb_${s.frameCounter}`,
+            kind: 'physical_result',
+            actionId: captureDispatch.actionId,
+            payload: { feedback: { actionId: captureDispatch.actionId, type: 'completed', timestamp: nowIso } },
+          },
+        )
+      }
+      lastWaitOut = await embodiedToolWaitNode.execute(
+        { dispatchState: disp.dispatchState },
+        {
+          username: 'c13-user',
+          sessionId,
+          graphExecution: {
+            ...exec,
+            pendingEvents: () => [],
+            waitForEvent: () => { throw new Error('unexpected wait') },
+            events: () => events,
+          },
+        } as any,
+        {},
+      )
+      loopState = lastWaitOut.loopState
+
+      const latestToolMsg = (lastWaitOut.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === s.callId)
+      assert.ok(Array.isArray(latestToolMsg.content), `Step ${s.callId} must attach its fresh image`)
+      const delta = JSON.parse(latestToolMsg.content.find((p: any) => p.type === 'text').text)
+      assert.equal(delta.status, 'ok')
+      assert.equal(delta.frame_id, frameId)
+      if (s.expectPhoto) {
+        assert.equal(delta.photo_captured, true, `capture_photo step ${s.callId} must stamp photo_captured: true`)
+      } else {
+        assert.equal(delta.photo_captured, undefined, `inspect_frame step ${s.callId} must NOT stamp photo_captured`)
+      }
+      assert.deepEqual(
+        delta.detections.map((d: any) => d.label),
+        ['cup'],
+        'Passive speckle (sports ball) and sub-threshold clock must be filtered from tool delta detections',
+      )
+    }
+
+    // Verify all 4 distinct intra-goal image_url attachments remain append-only in messages (KV-cache prefix intact!) AND in ExecutionStore & observedFramesById
+    const finalMessages = lastWaitOut.messages as any[]
+    const liveImageToolMsgs = finalMessages.filter(
+      m => m.role === 'tool' && Array.isArray(m.content) && m.content.some((p: any) => p.type === 'image_url'),
+    )
+    assert.deepEqual(
+      liveImageToolMsgs.map(m => m.tool_call_id),
+      ['tc_c13_1', 'tc_c13_2', 'tc_c13_3', 'tc_c13_4'],
+      'Intra-goal working window (16) must keep all 4 distinct step images append-only without mutating early prefix messages',
+    )
+    for (const fc of [701, 702, 703, 704]) {
+      const fid = `ainekio-camera-gw-c13-ainekio-v2-sim-1-${fc}`
+      assert.ok(retainedFrames.has(fid), `ExecutionStore must retain full-resolution ${fid}`)
+      assert.ok((loopState.observedFramesById as Record<string, unknown>)[fid], `observedFramesById must retain ${fid}`)
+    }
+
+    // 4. Stationary duplicate sense_environment call (unchanged_since_frame_id set) suppresses duplicate image_url attachment
+    const dupObs = makeObs(704, 78)
+    recordEnvironmentObservation(dupObs as any)
+    const dupDispatches: any[] = []
+    const dupExec = makeExec(dupDispatches)
+    const dupDisp = await embodiedToolDispatchNode.execute(
+      {
+        loopState,
+        toolCalls: [{
+          id: 'tc_c13_dup',
+          type: 'function',
+          function: { name: 'sense_environment', arguments: JSON.stringify({ capture_photo: true, curiosity_sectors: true }) },
+        }],
+        supportsImages: true,
+        sessionId,
+        observation: dupObs,
+        origin: 'human',
+      },
+      { username: 'c13-user', sessionId, graphExecution: dupExec } as any,
+      {},
+    )
+    assert.ok(dupDisp.dispatchState.pendingItems[0].duplicateMeta?.unchanged_since_frame_id, 'Duplicate stationary call must carry unchanged_since_frame_id')
+    const dupCapture = dupDispatches.find(d => d.actionId)
+    assert.ok(dupCapture)
+    const dupEvents: any[] = [
+      ...dupDispatches.filter(d => !d.actionId).map(d => ({
+        eventId: `ev_${d.effectId}`,
+        kind: 'work_result',
+        payload: { effectId: d.effectId, result: { state: 'completed', result: { vision: { enabled: true } } } },
+      })),
+      {
+        eventId: 'ev_obs_dup',
+        kind: 'observation_received',
+        actionId: dupCapture.actionId,
+        payload: {
+          environmentObservation: {
+            ...dupObs,
+            visual: {
+              id: 'ainekio-camera-gw-c13-ainekio-v2-sim-1-704',
+              timestamp: nowIso,
+              mimeType: 'image/jpeg',
+              dataUrl: validTinyJpeg,
+              metadata: { actionId: dupCapture.actionId, recognition: dupObs.state.perception },
+            },
+          },
+        },
+      },
+      {
+        eventId: 'ev_fb_dup',
+        kind: 'physical_result',
+        actionId: dupCapture.actionId,
+        payload: { feedback: { actionId: dupCapture.actionId, type: 'completed', timestamp: nowIso } },
+      },
+    ]
+    const dupWaitOut = await embodiedToolWaitNode.execute(
+      { dispatchState: dupDisp.dispatchState },
+      {
+        username: 'c13-user',
+        sessionId,
+        graphExecution: {
+          ...dupExec,
+          pendingEvents: () => [],
+          waitForEvent: () => { throw new Error('unexpected wait') },
+          events: () => dupEvents,
+        },
+      } as any,
+      {},
+    )
+    const dupToolMsg = (dupWaitOut.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === 'tc_c13_dup')
+    assert.equal(typeof dupToolMsg.content, 'string', 'Stationary duplicate call must NOT attach another duplicate image_url')
+    const dupDelta = JSON.parse(dupToolMsg.content)
+    assert.equal(dupDelta.image_already_in_context, true)
+    assert.equal(dupDelta.photo_captured, true)
+    assert.equal(
+      (dupWaitOut.messages as any[]).filter(
+        m => m.role === 'tool' && Array.isArray(m.content) && m.content.some((p: any) => p.type === 'image_url'),
+      ).length,
+      4,
+      'Existing live images in messages remain untouched when duplicate image attachment is skipped',
+    )
+
+    // 5. Dark-scene post-rotation sense_environment (yaw 78° -> 13° + lastMotionCompletedAt updated, even with identical dark JPEG bytes / NCC=1.0 & MAD=0.0) MUST attach the new JPEG and NEVER claim image_already_in_context or unchanged_since_frame_id
+    const rotatedMotionTs = new Date(Date.now() + 2_000).toISOString()
+    const postTurnLoopState = {
+      ...dupWaitOut.loopState,
+      lastMotionCompletedAt: rotatedMotionTs,
+    }
+    const darkTurnObs = makeObs(705, 13)
+    recordEnvironmentObservation(darkTurnObs as any)
+    const turnSenseDispatches: any[] = []
+    const turnSenseExec = makeExec(turnSenseDispatches)
+    const turnSenseDisp = await embodiedToolDispatchNode.execute(
+      {
+        loopState: postTurnLoopState,
+        toolCalls: [{
+          id: 'tc_c13_post_dark_turn',
+          type: 'function',
+          function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true }) },
+        }],
+        supportsImages: true,
+        sessionId,
+        observation: darkTurnObs,
+        origin: 'human',
+      },
+      { username: 'c13-user', sessionId, graphExecution: turnSenseExec } as any,
+      {},
+    )
+    assert.equal(
+      turnSenseDisp.dispatchState.pendingItems[0].duplicateMeta?.unchanged_since_frame_id,
+      null,
+      'Post-motion sense_environment must NEVER stamp pre-motion unchanged_since_frame_id at dispatch',
+    )
+    const darkFrameId = 'ainekio-camera-gw-c13-ainekio-v2-sim-1-705'
+    const turnSenseEvents: any[] = turnSenseDispatches
+      .filter(d => !d.actionId)
+      .map(d => ({
+        eventId: `ev_${d.effectId}`,
+        kind: 'work_result',
+        payload: {
+          effectId: d.effectId,
+          result: {
+            state: 'completed',
+            result: d.payload?.input?.vision?.operation === 'freshPerception'
+              ? {
+                  vision: { operation: 'freshPerception', perception: darkTurnObs.state.perception },
+                  visual: { id: darkFrameId, timestamp: rotatedMotionTs, mimeType: 'image/jpeg', dataUrl: validTinyJpeg },
+                }
+              : { vision: { operation: d.payload?.input?.vision?.operation ?? 'depthDemand', enabled: true } },
+          },
+        },
+      }))
+    const turnSenseWaitOut = await embodiedToolWaitNode.execute(
+      { dispatchState: turnSenseDisp.dispatchState },
+      {
+        username: 'c13-user',
+        sessionId,
+        graphExecution: {
+          ...turnSenseExec,
+          pendingEvents: () => [],
+          waitForEvent: () => { throw new Error('unexpected wait') },
+          events: () => turnSenseEvents,
+        },
+      } as any,
+      {},
+    )
+    const postTurnToolMsg = (turnSenseWaitOut.messages as any[]).find(
+      m => m.role === 'tool' && m.tool_call_id === 'tc_c13_post_dark_turn',
+    )
+    assert.ok(
+      Array.isArray(postTurnToolMsg.content) && postTurnToolMsg.content.some((p: any) => p.type === 'image_url'),
+      'Dark-scene post-rotation sense_environment MUST attach the new post-turn JPEG even when dark pixels yield high NCC / low MAD',
+    )
+    const postTurnDelta = JSON.parse(postTurnToolMsg.content.find((p: any) => p.type === 'text').text)
+    assert.equal(postTurnDelta.frame_id, darkFrameId)
+    assert.equal(postTurnDelta.yaw_deg, 13)
+    assert.equal(postTurnDelta.unchanged_since_frame_id, null)
+    assert.equal(postTurnDelta.image_already_in_context, undefined)
+  } finally {
+    unsubscribe()
+  }
+})
+
+test('C14-W2: embodied-tool-wait tracks cumulative walk_odometry_drop_count and repeated_walk_odometry_drops across intervening sense_environment steps and resets only on walk success', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+  const {
+    recordEnvironmentObservation,
+    setEnvironmentBridgeEnabled,
+    subscribeEnvironmentActions,
+  } = await import('../../environment-interface/store.js')
+
+  const sessionId = 'sim-c14-walk-odom-drops'
+  setEnvironmentBridgeEnabled(true)
+  const unsubscribe = subscribeEnvironmentActions(sessionId, () => {})
+  try {
+    const nowIso = new Date().toISOString()
+    const obs: any = {
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      sessionId,
+      timestamp: nowIso,
+      capabilities: { actions: ['move', 'stop', 'captureImage'], visual: true, movement: true },
+      state: {
+        adapterConnected: true,
+        body: { authenticated: true, cameraReady: true, motionAvailable: true, robotId: 'ainekio-p4-e6ebe5' },
+        activeMovementUpdates: { gatewayInstance: 'gw-c14' },
+        gateway: { robots: { 'ainekio-p4-e6ebe5': { epoch: 1, connection_state: 'online' } } },
+      },
+    }
+    recordEnvironmentObservation(obs)
+
+    let loopState: any = undefined
+    const runWalkStep = async (
+      callId: string,
+      outcome: { status: 'completed' } | { status: 'failed'; error: string },
+      mode: 'walk' | 'relative_turn' = 'walk',
+    ) => {
+      const args = mode === 'walk'
+        ? { mode: 'walk', direction: 'forward', meters: 0.2 }
+        : { mode: 'relative_turn', degrees: 45 }
+      const dispatches: any[] = []
+      const exec: any = {
+        executionId: 'exec-c14-odom',
+        occurrenceId: 'occ-c14-odom',
+        events: () => [],
+        pendingEvents: () => [],
+        task: () => null,
+        recordTask: () => {},
+        recordFrames: () => {},
+        frame: () => null,
+        dispatch: (intent: any) => {
+          const effectId = `eff-c14-odom-${dispatches.length + 1}`
+          dispatches.push({ effectId, ...intent })
+          return { effectId }
+        },
+        callGraph: async () => ({
+          status: 'completed',
+          nodes: new Map([
+            ['wait', {
+              definition: { type: 'environment_active_task_wait' },
+              status: 'completed',
+              outputs: {
+                state: outcome.status === 'completed'
+                  ? {
+                      stepIndex: 1,
+                      evidence: [],
+                      done: true,
+                      objectiveComplete: true,
+                      observation: obs,
+                      completedActionId: `act-${callId}`,
+                      feedback: { id: `fb-${callId}`, actionId: `act-${callId}`, type: 'completed', message: 'done', timestamp: nowIso },
+                    }
+                  : {
+                      stepIndex: 0,
+                      evidence: [],
+                      done: true,
+                      objectiveComplete: false,
+                      observation: obs,
+                      identificationError: outcome.error,
+                    },
+              },
+            }],
+          ]),
+        }),
+      }
+      const disp = await embodiedToolDispatchNode.execute(
+        {
+          ...(loopState
+            ? { loopState }
+            : { initialMessages: [{ role: 'system', content: 'Role: embodied_tool_loop_specialist' }, { role: 'user', content: '{}' }] }),
+          toolCalls: [{
+            id: callId,
+            type: 'function',
+            function: { name: 'move_body', arguments: JSON.stringify(args) },
+          }],
+          sessionId,
+          observation: obs,
+          origin: 'autonomy',
+        },
+        { username: 'c14-user', sessionId, graphExecution: exec } as any,
+        {},
+      )
+      const waited = await embodiedToolWaitNode.execute(
+        { dispatchState: disp.dispatchState },
+        { username: 'c14-user', sessionId, graphExecution: exec } as any,
+        {},
+      )
+      assert.equal(waited.hasMoreSteps, true, 'Factual odometry-drop attribution must never force-terminate the loop')
+      assert.equal(waited.done, false)
+      loopState = waited.loopState
+      const toolMsg = (waited.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === callId)
+      assert.ok(toolMsg)
+      return { waited, delta: JSON.parse(toolMsg.content) }
+    }
+
+    const runSenseStep = async (callId: string) => {
+      const senseDispatches: any[] = []
+      const exec: any = {
+        executionId: 'exec-c14-odom',
+        occurrenceId: 'occ-c14-odom',
+        events: () => senseDispatches.map(d => ({
+          eventId: `ev-${d.effectId}`,
+          kind: 'work_result',
+          payload: {
+            effectId: d.effectId,
+            result: {
+              state: 'completed',
+              result: { vision: { operation: d.payload?.input?.vision?.operation ?? 'freshPerception', enabled: true } },
+            },
+          },
+        })),
+        pendingEvents: () => [],
+        waitForEvent: () => { throw new Error('unexpected wait') },
+        task: () => null,
+        recordTask: () => {},
+        recordFrames: () => {},
+        frame: () => null,
+        dispatch: (intent: any) => {
+          const effectId = `eff-sense-${callId}-${senseDispatches.length + 1}`
+          senseDispatches.push({ effectId, ...intent })
+          return { effectId }
+        },
+      }
+      const disp = await embodiedToolDispatchNode.execute(
+        {
+          loopState,
+          toolCalls: [{
+            id: callId,
+            type: 'function',
+            function: { name: 'sense_environment', arguments: JSON.stringify({}) },
+          }],
+          sessionId,
+          observation: obs,
+          origin: 'autonomy',
+        },
+        { username: 'c14-user', sessionId, graphExecution: exec } as any,
+        {},
+      )
+      const waited = await embodiedToolWaitNode.execute(
+        { dispatchState: disp.dispatchState },
+        { username: 'c14-user', sessionId, graphExecution: exec } as any,
+        {},
+      )
+      loopState = waited.loopState
+      return waited
+    }
+
+    // 1st walk odometry drop -> count = 1, no repeated_walk_odometry_drops yet
+    const w1 = await runWalkStep('tc_w1', { status: 'failed', error: 'Camera observation exceeds configured camera freshness' })
+    assert.equal(w1.delta.walk_odometry_drop_count, 1)
+    assert.equal(w1.delta.repeated_walk_odometry_drops, undefined)
+    assert.equal(loopState.walkOdometryDropCount, 1)
+
+    // Intervening stationary sense_environment steps (3x, matching incident 041b703e) must NOT reset counter
+    for (const sid of ['tc_s1', 'tc_s2', 'tc_s3']) {
+      await runSenseStep(sid)
+      assert.equal(loopState.walkOdometryDropCount, 1, `sense_environment (${sid}) must not reset walkOdometryDropCount`)
+    }
+
+    // 2nd walk odometry drop -> count = 2 AND repeated_walk_odometry_drops = 2
+    const w2 = await runWalkStep('tc_w2', { status: 'failed', error: 'Camera tracking lost; new local reference established' })
+    assert.equal(w2.delta.walk_odometry_drop_count, 2)
+    assert.equal(w2.delta.repeated_walk_odometry_drops, 2)
+    assert.equal(loopState.walkOdometryDropCount, 2)
+
+    // Non-odometry walk failure (obstacle block) and relative_turn failure do not increment or reset counter
+    const wObs = await runWalkStep('tc_w_obs', { status: 'failed', error: 'Forward path blocked at 0.21m (left=0.80m, right=0.25m; suggestedTurn=left)' })
+    assert.equal(wObs.delta.walk_odometry_drop_count, undefined)
+    assert.equal(wObs.delta.repeated_walk_odometry_drops, undefined)
+    assert.equal(loopState.walkOdometryDropCount, 2)
+
+    const turnFail = await runWalkStep('tc_t_fail', { status: 'failed', error: 'Orientation evidence unavailable' }, 'relative_turn')
+    assert.equal(turnFail.delta.walk_odometry_drop_count, undefined)
+    assert.equal(loopState.walkOdometryDropCount, 2)
+
+    // Intervening sense_environment + 3rd walk odometry drop -> count = 3 AND repeated_walk_odometry_drops = 3
+    await runSenseStep('tc_s4')
+    const w3 = await runWalkStep('tc_w3', { status: 'failed', error: 'Position evidence unavailable or reference changed' })
+    assert.equal(w3.delta.walk_odometry_drop_count, 3)
+    assert.equal(w3.delta.repeated_walk_odometry_drops, 3)
+    assert.equal(loopState.walkOdometryDropCount, 3)
+
+    // Successful walk resets counter to 0
+    const wOk = await runWalkStep('tc_w_ok', { status: 'completed' })
+    assert.equal(wOk.delta.walk_odometry_drop_count, undefined)
+    assert.equal(wOk.delta.repeated_walk_odometry_drops, undefined)
+    assert.equal(loopState.walkOdometryDropCount, 0)
+
+    // Next drop after a successful walk starts fresh at 1
+    const wAfterOk = await runWalkStep('tc_w4', { status: 'failed', error: 'No metric camera observation' })
+    assert.equal(wAfterOk.delta.walk_odometry_drop_count, 1)
+    assert.equal(wAfterOk.delta.repeated_walk_odometry_drops, undefined)
+    assert.equal(loopState.walkOdometryDropCount, 1)
+  } finally {
+    unsubscribe()
+  }
+})
+
+test('C16: move_body(relative_turn) scales fine-turn tolerance proportionally so 0 < tolerance < |degrees|', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { normalizeLocomotionGoal, evaluateLocomotionGoal } = await import('../../environment-interface/active-task.js')
+  const { recordEnvironmentObservation, setEnvironmentBridgeEnabled } = await import('../../environment-interface/store.js')
+
+  const sessionId = 'sim-c16-fine-turn'
+  setEnvironmentBridgeEnabled(true)
+  const nowIso = new Date().toISOString()
+  const expIso = new Date(Date.now() + 10_000).toISOString()
+  const obs: any = {
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId,
+    timestamp: nowIso,
+    capabilities: { actions: ['move', 'stop'], visual: true, movement: true },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, cameraReady: true, motionAvailable: true, robotId: 'ainekio-p4-e6ebe5' },
+      gateway: { robots: { 'ainekio-p4-e6ebe5': { epoch: 1, connection_state: 'online' } } },
+    },
+  }
+  recordEnvironmentObservation(obs)
+
+  const cases: Array<[number, number]> = [
+    [90, 8],
+    [-45, 8],
+    [15, 5.25],
+    [8, 2.8],
+    [-5, 1.75],
+    [3, 1.5],
+    [1, 0.5],
+  ]
+
+  for (const [degrees, expectedTolerance] of cases) {
+    const out = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'Role: embodied_tool_loop_specialist' }, { role: 'user', content: '{}' }],
+        toolCalls: [{
+          id: `tc_turn_${degrees}`,
+          type: 'function',
+          function: { name: 'move_body', arguments: JSON.stringify({ mode: 'relative_turn', degrees }) },
+        }],
+        sessionId,
+        observation: obs,
+        origin: 'human',
+      },
+      {
+        username: 'c16-user',
+        sessionId,
+        graphExecution: {
+          executionId: 'exec-c16-turn',
+          occurrenceId: 'occ-c16-turn',
+          dispatch: () => ({ effectId: 'eff-turn' }),
+        } as any,
+      } as any,
+      {},
+    )
+    const item = out.dispatchState.pendingItems[0]
+    assert.equal(item.kind, 'active_task')
+    const goal = (item.activeTaskProgram.steps[0] as any).action.locomotionGoal
+    assert.equal(goal.kind, 'relativeTurn')
+    assert.equal(goal.degrees, degrees)
+    assert.equal(goal.tolerance, expectedTolerance, `degrees=${degrees} expected tolerance ${expectedTolerance}, got ${goal.tolerance}`)
+    assert.ok(goal.tolerance > 0 && goal.tolerance < Math.abs(degrees))
+    assert.doesNotThrow(() => normalizeLocomotionGoal(goal))
+
+    // Initial evaluation at 0° turned must NOT short-circuit as reached=true!
+    const initialYaw = {
+      yaw: {
+        available: true as const,
+        source: 'body-imu',
+        robotId: 'ainekio-p4-e6ebe5',
+        referenceId: 'yaw-ref',
+        degrees: 0,
+        uncertaintyDegrees: null,
+        observedAt: nowIso,
+        expiresAt: expIso,
+      },
+    }
+    const evalInitial = evaluateLocomotionGoal(goal, initialYaw, initialYaw)
+    assert.equal(evalInitial.reached, false, `degrees=${degrees} must physically execute rather than short-circuiting as reached`)
+    assert.notEqual(evalInitial.turn, 0)
   }
 })

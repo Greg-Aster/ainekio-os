@@ -7,9 +7,9 @@
     "maxScanFiles": 1000,
     "maxMemories": 30,
     "minMemories": 5,
-    "excludeTypes": ["audit", "system", "inner_dialogue", "reflection", "reflection_summary", "dream", "curiosity_question", "summary"],
+    "excludeTypes": ["audit", "system", "summary", "therapy_session"],
     "priorityTags": ["insight", "goal", "value", "decision"],
-    "userInputOnly": true
+    "userInputOnly": false
   },
   "analysis": {
     "model": "psychotherapist",

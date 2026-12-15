@@ -373,7 +373,8 @@ const ESCALATION_TO_CANONICAL_OP: Record<CortexEscalationAction, CanonicalAutono
 }
 
 function normalizeReplayOpId(opId: string): CanonicalAutonomyOperationId | null {
-  if (opId === 'daydreamer' || opId === 'inner-curiosity') return 'dreamer'
+  if (opId === 'daydreamer') return 'dreamer'
+  if (opId === 'inner-curiosity') return 'curiosity'
   if (
     opId === 'robot-autonomy-executor'
     || opId === 'reflector'
@@ -593,8 +594,7 @@ export function createSubconsciousPolicyEvaluator(model: SubconsciousCoreModel):
     const innerRuns = tickInput.innerRunsSinceExternalEvidence ?? 0
     const secRefl = tickInput.secondsSinceReflectionRun ?? 0
     const reflGated = 'reflector' in gatedOperations
-    const desireGated = 'desire-agent' in gatedOperations
-    const dreamerGated = 'dreamer' in gatedOperations
+    const dreamerGated = 'dreamer' in gatedOperations || 'daydreamer' in gatedOperations
     const totGated = 'train-of-thought' in gatedOperations
 
     if (
@@ -628,29 +628,7 @@ export function createSubconsciousPolicyEvaluator(model: SubconsciousCoreModel):
         semanticEmbedding: hashSemanticText1024(dreamText),
         scalars: ms,
       })
-    } else if (reflGated && !desireGated && innerRuns >= 1 && unexplored < 0.25) {
-      const mRad = (8.5 / 24) * Math.PI * 2
-      personaScalars[3] = 0.65
-      personaScalars[6] = Math.sin(mRad)
-      personaScalars[7] = Math.cos(mRad)
-      ms[4] = 1
-      ms[8] = Math.min(1, Math.log1p(8) / Math.log1p(86400))
-      ms[11] = 1
-      ms[12] = 0.4
-      ms[13] = 0.85
-      ms[15] = 0.8
-      const ddText = 'daydream: Imagining organizing the tangled cables and small tools on the desk'
-      streamMemories.push({
-        id: 'replay-daydream-0',
-        sourceKind: 'daydream',
-        speaker: 'self',
-        text: ddText,
-        timestamp: new Date(Math.max(0, nowMs - 8_000)).toISOString(),
-        ageSeconds: 8,
-        semanticEmbedding: hashSemanticText1024(ddText),
-        scalars: ms,
-      })
-    } else if (reflGated && desireGated && !dreamerGated && innerRuns >= 2 && unexplored < 0.25) {
+    } else if (reflGated && !dreamerGated && innerRuns >= 1 && unexplored < 0.25) {
       const mRad = (8.5 / 24) * Math.PI * 2
       personaScalars[3] = 0.65
       personaScalars[6] = Math.sin(mRad)
@@ -671,7 +649,7 @@ export function createSubconsciousPolicyEvaluator(model: SubconsciousCoreModel):
         semanticEmbedding: hashSemanticText1024(reflText),
         scalars: ms,
       })
-    } else if (reflGated && desireGated && dreamerGated && !totGated && innerRuns >= 2 && unexplored < 0.25) {
+    } else if (reflGated && dreamerGated && !totGated && innerRuns >= 2 && unexplored < 0.25) {
       bodyScalars[30] = Math.min(1, Math.log1p(75) / Math.log1p(3600))
       personaScalars[3] = 0.48
       ms[0] = 1
@@ -690,7 +668,7 @@ export function createSubconsciousPolicyEvaluator(model: SubconsciousCoreModel):
         scalars: ms,
       })
     } else {
-      if (reflGated && desireGated && dreamerGated && totGated && unexplored >= 0.3) {
+      if (reflGated && dreamerGated && totGated && unexplored >= 0.3) {
         bodyScalars[15] = Math.max(bodyScalars[15] ?? 0, 0.68)
         bodyScalars[17] = Math.max(bodyScalars[17] ?? 0, 0.88)
       }

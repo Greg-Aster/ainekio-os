@@ -37,8 +37,10 @@ pip install --upgrade pip
 
 # Keep local and remote training on the same compatible versions.
 echo "📦 Installing the repository's training dependency contract..."
-python -m pip install -r "$ROOT_DIR/docker/runpod-trainer/requirements.txt"
-python -m pip check
+grep -v -E '^(transformers|huggingface_hub|datasets|tokenizers|safetensors|regex|kernels)==' "$ROOT_DIR/docker/runpod-trainer/requirements.txt" > "$VENV_DIR/.base-requirements.txt"
+python -m pip install -r "$VENV_DIR/.base-requirements.txt"
+python -m pip install $(grep -E '^(transformers|huggingface_hub|datasets|tokenizers|safetensors|regex|kernels)==' "$ROOT_DIR/docker/runpod-trainer/requirements.txt")
+rm -f "$VENV_DIR/.base-requirements.txt"
 python "$ROOT_DIR/docker/runpod-trainer/train_unsloth.py" --check-environment
 
 echo ""

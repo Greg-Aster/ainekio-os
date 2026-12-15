@@ -22,6 +22,45 @@ const ROBOT_AUTONOMY_HANDLERS = new Set([
   'workflow.robot-autonomy-controller',
 ])
 
+export function isAutonomousExecution(
+  store: ReturnType<typeof openExecutionStore>,
+  executionId: string,
+): boolean {
+  const record = store.get(executionId)
+  if (
+    record.definition.graphId === 'robot-autonomy-controller'
+    || record.definition.graphId === 'Active Operator'
+  ) {
+    return true
+  }
+  const task = store.task(executionId)
+  if (task?.source === 'autonomy') return true
+  const entry = store.entryOrNull(executionId) as Record<string, any> | null
+  const ctx = entry?.context && typeof entry.context === 'object'
+    ? entry.context as Record<string, any>
+    : null
+  if (!ctx) return false
+  if (ctx.cognitiveMode === 'robot-autonomy-controller') return true
+  if (ctx.origin === 'autonomy' || ctx.inputSource === 'autonomy' || ctx.autonomy === true) return true
+  if (ctx.sourceAgent === 'robot-autonomy-controller' || ctx.triggeredBy === 'robot-autonomy-controller') return true
+  if (
+    ctx.triggeredBy === 'agent-follow-on'
+    || (typeof ctx.idempotencyKey === 'string' && ctx.idempotencyKey.startsWith('agent-follow-on:'))
+  ) {
+    return true
+  }
+  if (ctx.subconsciousSituation && typeof ctx.subconsciousSituation === 'object') return true
+  const robotCtx = ctx.robotOperatorContext && typeof ctx.robotOperatorContext === 'object'
+    ? ctx.robotOperatorContext as Record<string, any>
+    : null
+  if (robotCtx?.stimulusAgent === 'robot-autonomy-controller') return true
+  const observer = robotCtx?.robotObserver && typeof robotCtx.robotObserver === 'object'
+    ? robotCtx.robotObserver as Record<string, any>
+    : null
+  return observer?.requestedBy === 'robot-autonomy-controller'
+    || observer?.triggerSource === 'autonomy'
+}
+
 export interface RobotObserverCycleMetadata {
   cycleId: string
   step: number

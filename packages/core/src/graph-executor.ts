@@ -881,8 +881,22 @@ const Schedule = Annotation.Root({
   modelFeedback: Annotation<Record<string, ModelOutputFeedback>>(),
   contextSnapshot: Annotation<Record<string, any>>(),
   executionTransition: Annotation<CheckpointTransition | undefined>(),
+  processedSequence: Annotation<number | undefined>(),
   startedAt: Annotation<number>(),
 });
+
+interface ActiveNodeCursor {
+  consumedSequence: number;
+  uncommittedEventIds: string[];
+}
+
+interface PregelScratchpadLike {
+  interruptCounter: number;
+  resume: unknown[];
+  nullResume?: unknown;
+  subgraphCounter?: number;
+  consumeNullResume?: () => unknown;
+}
 
 interface GraphInvocationContext {
   graph: SvelteFlowGraph;
@@ -898,15 +912,30 @@ interface GraphInvocationContext {
   checkpointer?: ExecutionCheckpointer;
   correctionError?: NodeInputValidationError;
   callStack: ReadonlySet<string>;
+  writeChain: Promise<unknown>;
+  activeCursor?: ActiveNodeCursor;
+  ancestorUncommittedEventIds: readonly string[];
 }
 
 const invocationStorage = new AsyncLocalStorage<GraphInvocationContext>();
 
 class DelegatingCheckpointer extends BaseCheckpointSaver {
-  private active(): ExecutionCheckpointer {
-    const current = invocationStorage.getStore()?.checkpointer;
-    if (!current) throw new Error('Durable graph checkpointer invoked outside an active graph execution');
+  private activeContext(): GraphInvocationContext {
+    const current = invocationStorage.getStore();
+    if (!current?.checkpointer) throw new Error('Durable graph checkpointer invoked outside an active graph execution');
     return current;
+  }
+
+  private active(): ExecutionCheckpointer {
+    return this.activeContext().checkpointer!;
+  }
+
+  private serializeWrite<T>(operation: (checkpointer: ExecutionCheckpointer) => Promise<T>): Promise<T> {
+    const context = this.activeContext();
+    const checkpointer = context.checkpointer!;
+    const run = context.writeChain.then(() => operation(checkpointer));
+    context.writeChain = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   override getTuple(config: CheckpointConfig): Promise<CheckpointTuple | undefined> {
@@ -923,11 +952,11 @@ class DelegatingCheckpointer extends BaseCheckpointSaver {
     metadata: CheckpointMetadata,
     _newVersions: ChannelVersions,
   ): Promise<CheckpointConfig> {
-    return this.active().put(config, checkpoint, metadata);
+    return this.serializeWrite(checkpointer => checkpointer.put(config, checkpoint, metadata));
   }
 
   override putWrites(config: CheckpointConfig, writes: PendingWrite[], taskId: string): Promise<void> {
-    return this.active().putWrites(config, writes, taskId);
+    return this.serializeWrite(checkpointer => checkpointer.putWrites(config, writes, taskId));
   }
 
   override deleteThread(threadId: string): Promise<void> {
@@ -1019,7 +1048,15 @@ function buildScheduleGraph() {
     const iterCount = (executedCount.get(nodeId) || 0) + 1;
     executedCount.set(nodeId, iterCount);
     const dispatches: DispatchIntent[] = [];
-    const processedEventIds: string[] = [];
+    const baseProcessedSequence = durable
+      ? (typeof schedule.processedSequence === 'number'
+          ? schedule.processedSequence
+          : durable.store.get(durable.lease.executionId).lastProcessedSequence)
+      : 0;
+    const cursor: ActiveNodeCursor = {
+      consumedSequence: baseProcessedSequence,
+      uncommittedEventIds: [],
+    };
     let taskUpdate: import('./durable-execution/types.js').ExecutionObjective | undefined;
     const frames: import('./environment-interface/types.js').EnvironmentVisualFrame[] = [];
     const observations: import('./visual-observation.js').VisualObservationRecord[] = [];
@@ -1056,7 +1093,7 @@ function buildScheduleGraph() {
       recordTask: task => { taskUpdate = task; },
       events: () => durable.store.events(durable.lease.executionId),
       pendingEvents: () => durable.store.events(durable.lease.executionId,
-        durable.store.get(durable.lease.executionId).lastProcessedSequence + processedEventIds.length),
+        Math.max(durable.store.get(durable.lease.executionId).lastProcessedSequence, cursor.consumedSequence)),
       frame: id => frames.find(frame => frame.id === id) ?? durable.store.frame(durable.lease.executionId, id),
       recordFrames: supplied => { frames.push(...supplied); },
       observationHistory: query => {
@@ -1072,31 +1109,99 @@ function buildScheduleGraph() {
         return dispatch;
       },
       callGraph: async (childGraph, childContext) => {
+        const runtimeConfigurable = runtimeConfig?.configurable as Record<string, any> | undefined;
+        const parentScratchpad = runtimeConfigurable?.['__pregel_scratchpad'] as PregelScratchpadLike | undefined;
+        let childConfig: CheckpointConfig | undefined = runtimeConfig;
+        if (runtimeConfigurable && parentScratchpad && invocation.checkpointer) {
+          const baseNamespace = typeof runtimeConfigurable.checkpoint_ns === 'string'
+            ? runtimeConfigurable.checkpoint_ns
+            : '';
+          const subgraphCounter = typeof parentScratchpad.subgraphCounter === 'number'
+            ? parentScratchpad.subgraphCounter
+            : 0;
+          const childNamespace = subgraphCounter > 0
+            ? `${baseNamespace}|${subgraphCounter}`
+            : baseNamespace;
+          const savedChild = await invocation.checkpointer.getTuple({
+            configurable: {
+              thread_id: durable.lease.executionId,
+              checkpoint_ns: childNamespace,
+            },
+          });
+          const savedChildQueue = (savedChild?.checkpoint?.channel_values as { queue?: unknown } | undefined)?.queue;
+          const isChildResuming = Boolean(
+            savedChild && (
+              savedChild.pendingWrites?.some(([, channel]) => channel === '__interrupt__')
+              || (Array.isArray(savedChildQueue) && savedChildQueue.length > 0)
+            ),
+          );
+          if (!isChildResuming && parentScratchpad.nullResume !== undefined) {
+            // A brand-new or already-completed child graph has no pending
+            // interrupt to resume. Passing an unconsumed parent nullResume into
+            // PregelLoop._first() causes LangGraph to issue putWrites against an
+            // ephemeral emptyCheckpoint (stale checkpoint conflict) or a settled
+            // child checkpoint. Isolate nullResume while preserving subgraphCounter.
+            const isolatedScratchpad: PregelScratchpadLike = {
+              ...parentScratchpad,
+              nullResume: undefined,
+            };
+            parentScratchpad.subgraphCounter = subgraphCounter + 1;
+            childConfig = {
+              ...runtimeConfig,
+              configurable: {
+                ...runtimeConfigurable,
+                __pregel_scratchpad: isolatedScratchpad,
+              },
+            };
+          }
+        }
         const child = await executeGraph(childGraph, childContext, eventHandler, childContext.abortSignal ?? signal, {
           store: durable.store, lease: durable.lease, afterCheckpoint: durable.afterCheckpoint,
           checkpointNamespace: durable.checkpointNamespace,
-          config: runtimeConfig, invocationId: `${occurrenceId}:child:${childIndex++}`,
+          config: childConfig, invocationId: `${occurrenceId}:child:${childIndex++}`,
         });
         if (child.status === 'failed') throw child.error ?? [...child.nodes.values()].find(node => node.error)?.error
           ?? new Error(`Child graph ${childGraph.name} failed`);
+        if (typeof parentScratchpad?.nullResume === 'string') {
+          const resumedEvent = durable.store.findEvent(durable.lease.executionId, parentScratchpad.nullResume);
+          if (resumedEvent && resumedEvent.sequence <= cursor.consumedSequence) {
+            parentScratchpad.consumeNullResume?.();
+          }
+        }
         return child;
       },
       waitForEvent: (reason = 'external_event') => {
         const owner = durable.store.get(durable.lease.executionId);
-        const sequence = owner.lastProcessedSequence + processedEventIds.length + 1;
+        const sequence = cursor.consumedSequence + 1;
         const existing = durable.store.events(owner.executionId, sequence - 1)[0];
         const scratchpad = (runtimeConfig?.configurable as Record<string, any> | undefined)?.['__pregel_scratchpad'] as
-          | { interruptCounter: number; resume: unknown[]; nullResume?: unknown }
+          | PregelScratchpadLike
           | undefined;
-        const hasLangGraphResume = Boolean(
-          scratchpad && (scratchpad.interruptCounter + 1 < scratchpad.resume.length || scratchpad.nullResume !== undefined),
-        );
-        if (!existing || hasLangGraphResume) {
+        if (!existing) {
+          // If an earlier interrupt's resume token in this node was bypassed on
+          // replay (e.g. a node pre-scanned execution.events()), clear stale
+          // scratchpad resume entries so LangGraph pauses at this new wait.
+          if (scratchpad) {
+            if (scratchpad.nullResume !== undefined) scratchpad.consumeNullResume?.();
+            if (scratchpad.interruptCounter + 1 < scratchpad.resume.length) {
+              scratchpad.interruptCounter = scratchpad.resume.length - 1;
+            }
+          }
           interrupt({ executionId: owner.executionId, occurrenceId, reason, sequence });
+        } else if (scratchpad) {
+          const nextIdx = scratchpad.interruptCounter + 1;
+          if (nextIdx < scratchpad.resume.length && scratchpad.resume[nextIdx] === existing.eventId) {
+            interrupt({ executionId: owner.executionId, occurrenceId, reason, sequence });
+          } else if (nextIdx === scratchpad.resume.length && scratchpad.nullResume === existing.eventId) {
+            interrupt({ executionId: owner.executionId, occurrenceId, reason, sequence });
+          } else if (scratchpad.nullResume === existing.eventId) {
+            scratchpad.consumeNullResume?.();
+          }
         }
         const admitted = existing ?? durable.store.events(owner.executionId, sequence - 1)[0];
         if (!admitted || admitted.sequence !== sequence) throw new Error('Resume event is not the next admitted execution event');
-        processedEventIds.push(admitted.eventId);
+        cursor.consumedSequence = admitted.sequence;
+        cursor.uncommittedEventIds.push(admitted.eventId);
         return admitted;
       },
     } : undefined;
@@ -1116,6 +1221,8 @@ function buildScheduleGraph() {
     };
 
     // Execute the node
+    const previousCursor = invocation.activeCursor;
+    invocation.activeCursor = cursor;
     try {
       await executeNode(nodeId, graph, executionState, inputs, nodeContext, eventHandler);
       upsertedIds.add(nodeId);
@@ -1136,7 +1243,7 @@ function buildScheduleGraph() {
         || graph.nodes.some(node => node.id !== nodeId && executionState.has(node.id)
           && node.data.activation?.when?.some(condition => condition.nodeId === source.id)));
       if (!source || !output || sources[0].sourceHandle !== output || typeof response !== 'string'
-        || alreadyEvaluated || dispatches.length || taskUpdate || processedEventIds.length || frames.length || observations.length || retainedObservations.length || childIndex) throw error;
+        || alreadyEvaluated || dispatches.length || taskUpdate || cursor.uncommittedEventIds.length || frames.length || observations.length || retainedObservations.length || childIndex) throw error;
       modelFeedback[source.id] = { response, error: error.message, consumerId: nodeId };
       invocation.correctionError = error;
       // The rejected answer remains in earlier immutable checkpoints. This
@@ -1145,16 +1252,24 @@ function buildScheduleGraph() {
       return { queue: [source.id, nodeId, ...executionQueue], counts: Object.fromEntries(executedCount),
         nodeEntries: buildDelta(), modelFeedback,
         executionTransition: durable ? { transitionId: `${occurrenceId}:validation-feedback` } : undefined };
+    } finally {
+      invocation.activeCursor = previousCursor;
     }
     delete modelFeedback[nodeId];
     signal?.throwIfAborted();
+    const transitionProcessedEventIds = cursor.uncommittedEventIds.length > 0
+      ? [...new Set([...invocation.ancestorUncommittedEventIds, ...cursor.uncommittedEventIds])]
+      : [];
+    const nextProcessedSequence = durable
+      ? Math.max(cursor.consumedSequence, durable.store.get(durable.lease.executionId).lastProcessedSequence)
+      : undefined;
     const transition: CheckpointTransition | undefined = durable ? {
-      transitionId: occurrenceId, dispatches, processedEventIds, frames, observations, retainedObservations, ...(taskUpdate ? { task: taskUpdate } : {}),
+      transitionId: occurrenceId, dispatches, processedEventIds: transitionProcessedEventIds, frames, observations, retainedObservations, ...(taskUpdate ? { task: taskUpdate } : {}),
     } : undefined;
 
     const outgoingLoopEdges = outgoingLoopEdgesByNode.get(nodeId) ?? [];
     if (outgoingLoopEdges.length === 0) {
-      return { queue: executionQueue, counts: Object.fromEntries(executedCount), nodeEntries: buildDelta(), modelFeedback, executionTransition: transition };
+      return { queue: executionQueue, counts: Object.fromEntries(executedCount), nodeEntries: buildDelta(), modelFeedback, executionTransition: transition, processedSequence: nextProcessedSequence };
     }
 
     const activeLoopEdges = outgoingLoopEdges.filter(edge => isEdgeActive(edge, executionState));
@@ -1191,7 +1306,7 @@ function buildScheduleGraph() {
       executionQueue.length = 0;
       executionQueue.push(...scheduledQueue);
     }
-    return { queue: executionQueue, counts: Object.fromEntries(executedCount), nodeEntries: buildDelta(), modelFeedback, executionTransition: transition };
+    return { queue: executionQueue, counts: Object.fromEntries(executedCount), nodeEntries: buildDelta(), modelFeedback, executionTransition: transition, processedSequence: nextProcessedSequence };
   }).addNode('receive_input', () => {
     const invocation = invocationStorage.getStore();
     if (!invocation) throw new Error('Graph receive_input invoked outside an active graph execution');
@@ -1216,6 +1331,7 @@ function buildScheduleGraph() {
       queue: topology.executionOrder.filter(id => reachable.has(id)),
       nodeEntries: { __mhNodeEntriesDelta: true as const, remove: [...reachable] },
       executionTransition: undefined,
+      processedSequence: durable.store.get(durable.lease.executionId).lastProcessedSequence,
     };
   }).addEdge('receive_input', 'execute')
     .addConditionalEdges(START, schedule => schedule.queue.length ? 'execute' : END)
@@ -1425,6 +1541,15 @@ export async function executeGraph(
     };
     const ownsInvocation = durable && (!durable.invocationId || durable.externalChild);
     if (durable?.resumeEventId) durable.store.event(durable.lease.executionId, durable.resumeEventId);
+    const parentCursor = (durable && !ownsInvocation && parentInvocation?.durable?.lease.executionId === durable.lease.executionId)
+      ? parentInvocation.activeCursor
+      : undefined;
+    const ancestorUncommittedEventIds = (durable && !ownsInvocation && parentInvocation?.durable?.lease.executionId === durable.lease.executionId)
+      ? [...parentInvocation.ancestorUncommittedEventIds, ...(parentCursor?.uncommittedEventIds ?? [])]
+      : [];
+    const initialProcessedSequence = durable
+      ? Math.max(durable.store.get(durable.lease.executionId).lastProcessedSequence, parentCursor?.consumedSequence ?? 0)
+      : undefined;
 
     const invocation: GraphInvocationContext = {
       graph,
@@ -1439,6 +1564,8 @@ export async function executeGraph(
       topology,
       checkpointer,
       callStack,
+      writeChain: Promise.resolve(),
+      ancestorUncommittedEventIds,
     };
 
     const { finished, savedWaiting } = await invocationStorage.run(invocation, async () => {
@@ -1450,7 +1577,7 @@ export async function executeGraph(
         ? previous.values as typeof Schedule.State
         : await program.invoke((durable?.resume || durable?.resumeEventId) && hasSavedCheckpoint ? null : {
         queue: executionOrder, counts: {}, nodeEntries: [], modelFeedback: {}, contextSnapshot: durable ? graphContextSnapshot(contextData) : {},
-        startedAt: graphState.startTime, executionTransition: durable?.initialTransition,
+        startedAt: graphState.startTime, executionTransition: durable?.initialTransition, processedSequence: initialProcessedSequence,
       }, config);
       if (ownsInvocation) {
         for (;;) {
@@ -1476,6 +1603,10 @@ export async function executeGraph(
       const finalSaved = ownsInvocation ? await program.getState(config) : undefined;
       return { finished: resultState, savedWaiting: finalSaved };
     });
+
+    if (parentCursor && typeof finished.processedSequence === 'number' && finished.processedSequence > parentCursor.consumedSequence) {
+      parentCursor.consumedSequence = finished.processedSequence;
+    }
 
     signal?.throwIfAborted();
     executionState.clear();

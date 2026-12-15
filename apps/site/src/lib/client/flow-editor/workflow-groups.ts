@@ -51,8 +51,7 @@ const SYSTEM_UTILITY_WORKFLOWS = new Set([
 export function workflowGroupId(name: string): WorkflowGroupId {
   const normalizedName = name.trim().toLowerCase()
 
-  if (normalizedName === 'fast-body-event-mode'
-    || normalizedName.startsWith('robot-')
+  if (normalizedName.startsWith('robot-')
     || normalizedName.startsWith('environment-')) {
     return 'robot-autonomy'
   }

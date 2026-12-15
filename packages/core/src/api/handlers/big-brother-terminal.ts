@@ -1,4 +1,6 @@
 import { getBigBrotherSessionState, stopBigBrotherSession } from '../../terminal/client.js'
+import { loadFreshOperatorConfig } from '../../config.js'
+import { storageClient } from '../../storage-client.js'
 import type { UnifiedHandler } from '../types.js'
 import { audit } from '../../audit.js'
 
@@ -11,7 +13,25 @@ export const handleBigBrotherStatus: UnifiedHandler = async req => {
   }
   try {
     const state = await getBigBrotherSessionState()
-    return { status: 200, data: { ...state, running: state.processRunning, healthy: state.sessionOpen && !state.error } }
+    let configuredProvider: string | undefined
+    if (!state.provider && req.user.username) {
+      try {
+        if (storageClient.exists({ username: req.user.username, category: 'config', relativePath: 'operator.json' })) {
+          configuredProvider = loadFreshOperatorConfig(req.user.username).bigBrotherMode?.provider
+        }
+      } catch {
+        configuredProvider = undefined
+      }
+    }
+    return {
+      status: 200,
+      data: {
+        ...state,
+        provider: state.provider ?? configuredProvider,
+        running: state.processRunning,
+        healthy: state.sessionOpen && !state.error,
+      },
+    }
   } catch (error) {
     console.error('[big-brother-terminal] status error:', error)
     return { status: 500, error: 'Failed to load Big Brother status' }

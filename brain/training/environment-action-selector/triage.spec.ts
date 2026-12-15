@@ -232,3 +232,81 @@ test('scoreTriagePredictions computes route, memory, tool, and scope accuracy cl
   assert.equal(degraded.failures.length, 1)
   assert.ok(sha256(perfect) !== sha256(degraded))
 })
+
+test('NEON-C14-W3 triage contrastive suites cover social companionship approach and clipped-ASR directional turns across all 4 dev folds and disjoint eval', async () => {
+  const [dev, evaluation, regression] = await Promise.all([
+    buildTriageRecords(DEVELOPMENT_CASES, { promptDistill: true }),
+    buildTriageRecords(EVALUATION_CASES, { promptDistill: true }),
+    buildTriageRecords(REGRESSION_CASES, { promptDistill: true }),
+  ])
+
+  const checkDisjointSuite = (
+    suiteName: string,
+    expectedDevCount: number,
+    expectedEvalCount: number,
+    expectedRoutes: readonly string[],
+  ) => {
+    const devRows = dev.filter(r => r.metadata.suite === suiteName)
+    const evalRows = evaluation.filter(r => r.metadata.suite === suiteName)
+    assert.equal(devRows.length, expectedDevCount, `${suiteName}: expected ${expectedDevCount} dev rows, got ${devRows.length}`)
+    assert.equal(evalRows.length, expectedEvalCount, `${suiteName}: expected ${expectedEvalCount} eval rows, got ${evalRows.length}`)
+
+    const devFolds = new Set(devRows.map(r => r.metadata.developmentFold))
+    assert.deepEqual([...devFolds].sort(), [0, 1, 2, 3], `${suiteName}: dev rows must span all 4 folds 0..3`)
+
+    const otherExistingUsers = new Set(
+      [...dev, ...evaluation, ...regression]
+        .filter(r => r.metadata.suite !== suiteName)
+        .map(r => r.user.trim().toLowerCase()),
+    )
+    const devSet = new Set<string>()
+    for (const row of devRows) {
+      const norm = row.user.trim().toLowerCase()
+      assert.equal(devSet.has(norm), false, `${suiteName}: duplicate dev prompt "${row.user}"`)
+      assert.equal(otherExistingUsers.has(norm), false, `${suiteName}: dev prompt collides with existing corpus "${row.user}"`)
+      devSet.add(norm)
+    }
+    const evalSet = new Set<string>()
+    for (const row of evalRows) {
+      const norm = row.user.trim().toLowerCase()
+      assert.equal(evalSet.has(norm), false, `${suiteName}: duplicate eval prompt "${row.user}"`)
+      assert.equal(devSet.has(norm), false, `${suiteName}: eval prompt leaked into dev "${row.user}"`)
+      assert.equal(otherExistingUsers.has(norm), false, `${suiteName}: eval prompt collides with existing corpus "${row.user}"`)
+      evalSet.add(norm)
+    }
+
+    for (const route of expectedRoutes) {
+      assert.ok(devRows.some(r => (JSON.parse(r.output) as SlimTriageOutput).route === route), `${suiteName} dev missing route ${route}`)
+      assert.ok(evalRows.some(r => (JSON.parse(r.output) as SlimTriageOutput).route === route), `${suiteName} eval missing route ${route}`)
+    }
+  }
+
+  checkDisjointSuite('triage-social-companionship-approach', 24, 6, ['multi_step_loop', 'simple_chat'])
+  checkDisjointSuite('triage-clipped-asr-turn-and-motion', 24, 6, ['one_shot_action', 'embodied_reply', 'multi_step_loop'])
+
+  const allRows = [...dev, ...evaluation]
+  const routeFor = (prompt: string) => {
+    const found = allRows.find(r => r.user === `Current user message: ${prompt}`)
+    assert.ok(found, `Missing contrastive triage prompt "${prompt}"`)
+    return (JSON.parse(found.output) as SlimTriageOutput).route
+  }
+
+  // Social companionship vs pure emotional chat
+  assert.equal(routeFor("I'm lonely. Can you come keep me company?"), 'multi_step_loop')
+  assert.equal(routeFor('Can you come keep me coming?'), 'multi_step_loop')
+  assert.equal(routeFor("I'm lonely, come hang out with me."), 'multi_step_loop')
+  assert.equal(routeFor('Do you ever feel lonely?'), 'simple_chat')
+  assert.equal(routeFor('What makes a good companion?'), 'simple_chat')
+  assert.equal(routeFor("I'm feeling kind of lonely—would you come over and sit with me?"), 'multi_step_loop')
+  assert.equal(routeFor('Do robots ever get lonely when the room is empty?'), 'simple_chat')
+
+  // Clipped-ASR directional turns: bare turn -> one_shot_action, show robot face -> embodied_reply, see human face -> multi_step_loop
+  assert.equal(routeFor('ninety degrees right'), 'one_shot_action')
+  assert.equal(routeFor('left 45 degrees please'), 'one_shot_action')
+  assert.equal(routeFor('90 degrees so I can see your face'), 'embodied_reply')
+  assert.equal(routeFor('ninety degrees right and say cheese'), 'embodied_reply')
+  assert.equal(routeFor('90 degrees so you can see my face'), 'multi_step_loop')
+  assert.equal(routeFor('right 90 degrees and check if you see me'), 'multi_step_loop')
+  assert.equal(routeFor('ninety degrees left so I can see your face'), 'embodied_reply')
+  assert.equal(routeFor('ninety degrees left so you can see my face'), 'multi_step_loop')
+})

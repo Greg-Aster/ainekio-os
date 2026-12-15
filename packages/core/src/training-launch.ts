@@ -88,20 +88,30 @@ function findDisallowedKey(record: Record<string, unknown>, allowed: Set<string>
   return null
 }
 
+const MAINTAINED_TRAINING_BASES = [
+  'unsloth/Qwen4-35B-A3B',
+  'Qwen/Qwen4-35B-A3B',
+  'unsloth/Qwen3.5-9B',
+] as const
+
 export function listTrainingBaseModels(username: string) {
   const saved = readProfileTrainingConfig(username).base_model
-  return [...new Set([saved, DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL])]
+  return [...new Set([saved, ...MAINTAINED_TRAINING_BASES, DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL])]
     .filter((model): model is string => typeof model === 'string' && Boolean(model.trim()))
     .map(model => ({
       id: model,
       name: model,
       description: model === saved
         ? 'Saved training base'
-        : model === DEFAULT_FULL_TRAINING_MODEL
-          ? 'Default full fine-tuning base'
-          : 'Default training base',
-      size: 'Depends on precision',
-      vram: 'Depends on sequence length and batch size',
+        : model.includes('35B-A3B')
+          ? '35B MoE remote RunPod LoRA base (exports hot-swappable local llama.cpp adapter.gguf)'
+          : model.includes('9B')
+            ? '9B local or remote LoRA base'
+            : model === DEFAULT_FULL_TRAINING_MODEL
+              ? 'Default full fine-tuning base'
+              : 'Default training base',
+      size: model.includes('35B-A3B') ? '35B MoE + 20.5B Engram (RunPod)' : 'Depends on precision',
+      vram: model.includes('35B-A3B') ? '80 GB GPU recommended (A100/H100 on RunPod)' : 'Depends on sequence length and batch size',
       license: 'See the source model card',
     }))
 }
@@ -515,7 +525,17 @@ export function trainingLaunchConfigForProfile(
   username: string,
   overrides: Partial<TrainingLaunchConfig> = {},
 ): TrainingLaunchConfig {
-  const effective = { ...readProfileTrainingConfig(username), ...overrides }
+  const saved = readProfileTrainingConfig(username)
+  const baseChangedWithoutExplicitRevision = (
+    overrides.base_model !== undefined
+    && overrides.base_model !== saved.base_model
+    && overrides.base_model_revision === undefined
+  )
+  const effective = {
+    ...saved,
+    ...overrides,
+    ...(baseChangedWithoutExplicitRevision ? { base_model_revision: undefined } : {}),
+  }
   const selected = pickTrainingLaunchConfig({
     base_model: effective.base_model as string,
     base_model_revision: effective.base_model_revision as string | undefined,

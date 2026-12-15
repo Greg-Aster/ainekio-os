@@ -491,3 +491,89 @@ test('locomotion telemetry throttles sub-threshold 10 Hz IMU jitter while waking
     store.close();
   }
 });
+
+test('C3-3: suppresses redundant locomotion wakes when all sources remain unavailable while waking on initial packet, reason change, or recovery', async t => {
+  const { openExecutionStore } = await import('../durable-execution/storage.js');
+  const username = 'locomotion-unavailable-suppress-owner';
+  const store = openExecutionStore(username);
+  const queue = getQueueManager();
+  const definition = { graphId: 'locomotion-unavailable', graphHash: 'fixture', runtimeVersion: 'fixture', checkpointSchemaVersion: 1, nodeVersions: {} };
+  const waiting = store.create(username, definition);
+  const lease = store.claim(waiting.executionId, definition);
+  store.settle(lease, 'waiting', 'active_task:robot-session:perception:locomotion');
+  store.release(lease);
+
+  const baseNow = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: baseNow });
+  const wakes: any[] = [];
+  const enqueue = async (input: any) => { wakes.push(input); return queue.enqueue(input); };
+  const consumeLatest = () => {
+    const pending = store.events(waiting.executionId);
+    const unprocessed = pending.slice(-1);
+    if (unprocessed.length) {
+      store.db.transaction(() => store.commitTransition(waiting.executionId, `consumed-${pending.length}`, {
+        transitionId: `consumed-${pending.length}`, processedEventIds: unprocessed.map(e => e.eventId),
+      }))();
+    }
+  };
+  const unavailablePosition = (reason: string) => ({
+    position: {
+      available: false,
+      robotId: 'robot',
+      sessionId: 'robot-session',
+      observedAt: new Date(Date.now()).toISOString(),
+      source: 'moge2',
+      reason,
+    },
+  });
+
+  try {
+    core.recordEnvironmentObservation(observation());
+
+    // 1. Initial available: false wakes immediately.
+    assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', unavailablePosition('No metric camera observation'), enqueue, username), true);
+    assert.equal(wakes.length, 1, 'Initial unavailable packet must wake waiter');
+    consumeLatest();
+
+    // 2. Repeated identical available: false packets past LOCOMOTION_WAKE_INTERVAL_MS must NOT re-wake.
+    for (const dtMs of [500, 1000, 2000, 5000]) {
+      t.mock.timers.setTime(baseNow + dtMs);
+      assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', unavailablePosition('No metric camera observation'), enqueue, username), true);
+    }
+    assert.equal(wakes.length, 1, 'Repeated identical unavailable packets must not trigger periodic wakes');
+
+    // 3. Reason change wakes immediately.
+    t.mock.timers.setTime(baseNow + 5500);
+    assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', unavailablePosition('Depth model warming up'), enqueue, username), true);
+    assert.equal(wakes.length, 2, 'Changed unavailable reason must wake immediately');
+    consumeLatest();
+
+    // 4. Another identical packet under the new reason past 400ms still does not wake.
+    t.mock.timers.setTime(baseNow + 6500);
+    assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', unavailablePosition('Depth model warming up'), enqueue, username), true);
+    assert.equal(wakes.length, 2);
+
+    // 5. Transition to available: true wakes immediately.
+    t.mock.timers.setTime(baseNow + 6600);
+    assert.equal(await core.recordEnvironmentLocomotionMeasurement('robot-session', {
+      position: {
+        available: true,
+        robotId: 'robot',
+        sessionId: 'robot-session',
+        referenceId: 'plane-1',
+        observedAt: new Date(Date.now()).toISOString(),
+        source: 'moge2',
+        xMetres: 0.05,
+        yMetres: 0,
+        headingDegrees: 0,
+        uncertaintyMetres: null,
+        depthSpatial: { centerMetres: 1.8 },
+      },
+    }, enqueue, username), true);
+    assert.equal(wakes.length, 3, 'Recovery to available: true must wake immediately');
+  } finally {
+    t.mock.timers.reset();
+    for (const task of queue.getAllTasks().filter(task => task.username === username)) queue.cancel(task.id, 'Fixture complete');
+    store.close();
+  }
+});

@@ -110,7 +110,7 @@ interface DiagnosticWindow {
 
 export interface BridgeConfig {
   adapterUrl: string;
-  transport?: 'local' | 'ssh' | 'cloudflare';
+  transport?: 'local' | 'online' | 'ssh' | 'cloudflare';
   followRobot?: boolean;
   remoteAdapterUrl?: string;
   adapterToken: string;
@@ -147,7 +147,9 @@ export function readConfig(): BridgeConfig {
 
   if (!adapterUrl) throw new Error('Environment adapter URL is not configured');
   const parsed = validateBridgeUrl(adapterUrl, ['ws:', 'wss:'], 'Environment adapter URL');
-  const rawRemoteAdapterUrl = configValue(service, 'remoteAdapterUrl');
+  const transport = (configValue(service, 'transport') || 'local') as BridgeConfig['transport'];
+  const rawRemoteAdapterUrl = configValue(service, 'remoteAdapterUrl')
+    || (transport === 'online' ? 'wss://body.ainek.io/environment' : '');
   const remoteAdapterUrl = rawRemoteAdapterUrl
     ? validateBridgeUrl(rawRemoteAdapterUrl, ['ws:', 'wss:'], 'Environment remote adapter URL').toString()
     : undefined;
@@ -161,7 +163,7 @@ export function readConfig(): BridgeConfig {
   return {
     adapterUrl: parsed.toString(),
     followRobot: service.followRobot === true,
-    transport: (configValue(service, 'transport') || 'local') as BridgeConfig['transport'],
+    transport,
     remoteAdapterUrl,
     adapterToken,
     coreUrl: parsedCoreUrl.toString().replace(/\/$/, ''),
@@ -294,61 +296,71 @@ export async function consumeActionStream(
 
   ready?.();
   const reader = response.body.getReader();
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
   const decoder = new TextDecoder();
   let buffer = '';
-  while (!signal.aborted) {
-    const { done, value } = await reader.read();
-    if (done) {
-      if (signal.aborted) return;
-      throw new Error('Environment action stream ended unexpectedly');
-    }
-    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-    let boundary = buffer.indexOf('\n\n');
-    while (boundary >= 0) {
-      const block = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + 2);
-      boundary = buffer.indexOf('\n\n');
-      let event: string | undefined;
-      const dataLines: string[] = [];
-      for (const line of block.split('\n')) {
-        if (line.startsWith('event:')) {
-          event = line.slice('event:'.length).trim();
-        } else if (line.startsWith('data:')) {
-          dataLines.push(line.slice('data:'.length).replace(/^ /, ''));
+  try {
+    if (signal.aborted) return;
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) {
+        if (signal.aborted) return;
+        throw new Error('Environment action stream ended unexpectedly');
+      }
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary >= 0) {
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        boundary = buffer.indexOf('\n\n');
+        let event: string | undefined;
+        const dataLines: string[] = [];
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) {
+            event = line.slice('event:'.length).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice('data:'.length).replace(/^ /, ''));
+          }
+        }
+        const rawData = dataLines.length > 0 ? dataLines.join('\n') : undefined;
+        if (!rawData) continue;
+        if (event === 'cancellations') {
+          const data = JSON.parse(rawData) as { cancellations: Record<string, unknown>[] };
+          if (!cancelAction) throw new Error('Action stream requires its cancellation transport');
+          for (const cancellation of data.cancellations) cancelAction(cancellation);
+          continue;
+        }
+        if (event === 'visual-reads') {
+          if (!readVisual) throw new Error('Bridge stream requires its camera read transport');
+          const data = JSON.parse(rawData) as { reads: Record<string, unknown>[] };
+          for (const request of data.reads) readVisual(request);
+          continue;
+        }
+        if (event === 'messages') {
+          const data = JSON.parse(rawData) as { messages?: unknown[] };
+          for (const item of data.messages ?? []) {
+            if (!item || typeof item !== 'object') continue;
+            sendTextStream?.(item as Record<string, unknown>);
+          }
+          continue;
+        }
+        if (event !== 'actions') continue;
+        const data = JSON.parse(rawData) as { actions?: unknown[] };
+        for (const action of data.actions ?? []) {
+          if (!action || typeof action !== 'object') continue;
+          await sendAction(action as Record<string, unknown>);
         }
       }
-      const rawData = dataLines.length > 0 ? dataLines.join('\n') : undefined;
-      if (!rawData) continue;
-      if (event === 'cancellations') {
-        const data = JSON.parse(rawData) as { cancellations: Record<string, unknown>[] };
-        if (!cancelAction) throw new Error('Action stream requires its cancellation transport');
-        for (const cancellation of data.cancellations) cancelAction(cancellation);
-        continue;
-      }
-      if (event === 'visual-reads') {
-        if (!readVisual) throw new Error('Bridge stream requires its camera read transport');
-        const data = JSON.parse(rawData) as { reads: Record<string, unknown>[] };
-        for (const request of data.reads) readVisual(request);
-        continue;
-      }
-      if (event === 'messages') {
-        const data = JSON.parse(rawData) as { messages?: unknown[] };
-        for (const item of data.messages ?? []) {
-          if (!item || typeof item !== 'object') continue;
-          sendTextStream?.(item as Record<string, unknown>);
-        }
-        continue;
-      }
-      if (event !== 'actions') continue;
-      const data = JSON.parse(rawData) as { actions?: unknown[] };
-      for (const action of data.actions ?? []) {
-        if (!action || typeof action !== 'object') continue;
-        await sendAction(action as Record<string, unknown>);
+      if (buffer.length > MAX_ACTION_STREAM_BUFFER_BYTES) {
+        throw new Error('Environment action stream frame exceeded maximum buffer size');
       }
     }
-    if (buffer.length > MAX_ACTION_STREAM_BUFFER_BYTES) {
-      throw new Error('Environment action stream frame exceeded maximum buffer size');
-    }
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    await reader.cancel().catch(() => undefined);
   }
 }
 
@@ -653,6 +665,9 @@ async function connectOnce(
           artifact,
           ...(speechText ? { text: speechText } : {}),
         });
+        if (websocket.readyState !== WebSocket.OPEN) {
+          throw new Error('Environment adapter socket is not open');
+        }
         sending = true;
         await new Promise<void>((resolve, reject) => {
           websocket.send(packet, error => error ? reject(error) : resolve());
@@ -1285,7 +1300,7 @@ export async function runEnvironmentBridgeAgent(
   }
 
   try {
-    const remote = config.transport === 'ssh' || config.transport === 'cloudflare';
+    const remote = config.transport === 'online' || config.transport === 'ssh' || config.transport === 'cloudflare';
     if (!config.followRobot && remote && !config.remoteAdapterUrl) {
       throw new Error('Remote Environment Bridge transport requires remoteAdapterUrl');
     }

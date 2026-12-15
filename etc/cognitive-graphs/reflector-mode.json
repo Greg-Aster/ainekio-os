@@ -140,7 +140,8 @@
         "nodeType": "tts",
         "properties": {
           "source": "reflector",
-          "defaultMode": "inner"
+          "defaultMode": "inner",
+          "muted": true
         }
       }
     },

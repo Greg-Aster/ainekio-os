@@ -10,6 +10,7 @@ import {
   compactSpatialCuriosity,
   emitConversationLoopActivity,
   evictCompletedGoalImages,
+  evictSupersededStepImages,
   measuredRobotBatteryVoltage,
   perceptionFrameId,
   wrapSignedYawDeg,
@@ -22,6 +23,7 @@ import {
 import {
   applyInspectedTracksToSpatialCuriosity,
   normalizeEnvironmentPerception,
+  resolveInspectedTrackIdsForSense,
   type EnvironmentPerception,
 } from '../../environment-interface/perception.js';
 import {
@@ -51,6 +53,110 @@ import type { ExecutionEvent, ExecutionObjective } from '../../durable-execution
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+/**
+ * Out-of-context street, vehicle, wildlife, and bathroom-fixture COCO labels
+ * from passive RT-DETRv2 that frequently hallucinate on indoor geometry or
+ * dark skyboxes. Excluded from passive Environment Mode tool deltas while the
+ * full camera JPEG remains attached for the VLM to see real room contents.
+ */
+export const IMPLAUSIBLE_COMPANION_AFFORDANCE_LABELS = new Set<string>([
+  'aeroplane',
+  'airplane',
+  'train',
+  'boat',
+  'bus',
+  'truck',
+  'car',
+  'motorcycle',
+  'motorbike',
+  'traffic light',
+  'fire hydrant',
+  'stop sign',
+  'parking meter',
+  'surfboard',
+  'snowboard',
+  'skis',
+  'skateboard',
+  'baseball bat',
+  'baseball glove',
+  'tennis racket',
+  'frisbee',
+  'kite',
+  'giraffe',
+  'elephant',
+  'zebra',
+  'bear',
+  'cow',
+  'horse',
+  'sheep',
+  'toilet',
+]);
+
+const PASSIVE_NON_PERSON_MIN_SCORE = 0.55;
+const PASSIVE_NON_PERSON_MIN_BOX_AREA = 0.001;
+
+export function filterPlausiblePassiveDetections<
+  T extends { label?: string; score?: number; box?: { width?: number; height?: number } | null },
+>(
+  objects: readonly T[] | undefined,
+): T[] {
+  if (!Array.isArray(objects) || objects.length === 0) return [];
+  return objects.filter(obj => {
+    const label = typeof obj?.label === 'string' ? obj.label.trim().toLowerCase() : '';
+    if (!label) return false;
+    if (label === 'person') return true;
+    if (IMPLAUSIBLE_COMPANION_AFFORDANCE_LABELS.has(label)) return false;
+    if (typeof obj.score === 'number' && Number.isFinite(obj.score) && obj.score < PASSIVE_NON_PERSON_MIN_SCORE) {
+      return false;
+    }
+    if (
+      obj.box
+      && typeof obj.box.width === 'number'
+      && typeof obj.box.height === 'number'
+      && Number.isFinite(obj.box.width)
+      && Number.isFinite(obj.box.height)
+      && (obj.box.width * obj.box.height) < PASSIVE_NON_PERSON_MIN_BOX_AREA
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function hasLiveImageInMessages(msgs: readonly ProviderMessage[]): boolean {
+  return msgs.some(
+    msg => Array.isArray(msg.content) && msg.content.some(part => part.type === 'image_url'),
+  );
+}
+
+export function isTrackPresentInCurrentView(
+  trackId: string,
+  perception: EnvironmentPerception | null,
+  rawSpatialCuriosity: unknown,
+): boolean {
+  const trimmed = trackId.trim();
+  if (!trimmed) return false;
+  if (
+    Array.isArray(perception?.objects)
+    && filterPlausiblePassiveDetections(perception.objects).some(obj => obj?.trackId?.trim() === trimmed)
+  ) {
+    return true;
+  }
+  if (!isRecord(rawSpatialCuriosity)) return false;
+  const currentSector = typeof rawSpatialCuriosity.currentSector === 'number' && Number.isInteger(rawSpatialCuriosity.currentSector)
+    ? rawSpatialCuriosity.currentSector
+    : (typeof rawSpatialCuriosity.sector === 'number' && Number.isInteger(rawSpatialCuriosity.sector)
+      ? rawSpatialCuriosity.sector
+      : null);
+  if (currentSector === null || !Array.isArray(rawSpatialCuriosity.trackedObjects)) return false;
+  return rawSpatialCuriosity.trackedObjects.some(item => {
+    if (!isRecord(item) || typeof item.trackId !== 'string' || item.trackId.trim() !== trimmed) return false;
+    const label = typeof item.label === 'string' ? item.label.trim().toLowerCase() : '';
+    if (label && IMPLAUSIBLE_COMPANION_AFFORDANCE_LABELS.has(label)) return false;
+    return typeof item.sector === 'number' && item.sector === currentSector;
+  });
+}
+
 function isSafeObjectKey(key: unknown): key is string {
   return typeof key === 'string' && key.length > 0 && !FORBIDDEN_OBJECT_KEYS.has(key);
 }
@@ -69,6 +175,355 @@ function copySafeFrameMap<T>(source: Record<string, T> | undefined): Record<stri
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export type EmbodiedLoopStateWithObstructions = EmbodiedToolLoopState & {
+  obstructedSectors?: number[];
+  walkOdometryDropCount?: number;
+};
+
+export type EmbodiedDispatchStateWithObstructions = EmbodiedToolDispatchState & {
+  obstructedSectors?: number[];
+  walkOdometryDropCount?: number;
+};
+
+function normalizeSectorList(sectors: readonly number[] | undefined): number[] {
+  if (!Array.isArray(sectors) || sectors.length === 0) return [];
+  const out = new Set<number>();
+  for (const s of sectors) {
+    if (typeof s === 'number' && Number.isInteger(s) && s >= 0 && s <= 7) {
+      out.add(s);
+    }
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
+function extractSectorNumber(entry: unknown): number | null {
+  if (typeof entry === 'number' && Number.isInteger(entry) && entry >= 0 && entry <= 7) return entry;
+  if (isRecord(entry) && typeof entry.sector === 'number' && Number.isInteger(entry.sector) && entry.sector >= 0 && entry.sector <= 7) {
+    return entry.sector;
+  }
+  return null;
+}
+
+function sectorFromHeadingDeg(deg: number): number {
+  const normalized = ((deg % 360) + 360) % 360;
+  return Math.round(normalized / 45) % 8;
+}
+
+/**
+ * Pure helper projecting loop-tracked obstructed sectors onto raw or compact
+ * SpatialCuriosity snapshots and ordering `unvisited_turns` away from blocked
+ * adjacent turn arcs.
+ */
+export function applyObstructedSectorsToSpatialCuriosity(
+  spatialCuriosity: unknown,
+  obstructedSectors: readonly number[],
+  stalledTurnSign?: 'left' | 'right',
+): unknown {
+  if (!isRecord(spatialCuriosity)) return spatialCuriosity;
+  const normalizedObstructed = normalizeSectorList(obstructedSectors);
+  const existingBlockedNums = Array.isArray(spatialCuriosity.blocked)
+    ? normalizeSectorList(spatialCuriosity.blocked as number[])
+    : [];
+  const existingBlockedSectorNums = Array.isArray(spatialCuriosity.blockedSectors)
+    ? normalizeSectorList(
+        spatialCuriosity.blockedSectors
+          .map(extractSectorNumber)
+          .filter((s): s is number => s !== null),
+      )
+    : [];
+  const allBlockedSet = new Set<number>([...existingBlockedNums, ...existingBlockedSectorNums, ...normalizedObstructed]);
+  if (allBlockedSet.size === 0 && !stalledTurnSign) return spatialCuriosity;
+
+  const obstructedSet = new Set<number>(normalizedObstructed);
+  const next: Record<string, unknown> = { ...spatialCuriosity };
+
+  if (Array.isArray(spatialCuriosity.sectors) && obstructedSet.size > 0) {
+    const seen = new Set<number>();
+    const updatedSectors = spatialCuriosity.sectors.map(entry => {
+      if (!isRecord(entry)) return entry;
+      const sec = extractSectorNumber(entry.sector);
+      if (sec === null) return entry;
+      seen.add(sec);
+      if (!obstructedSet.has(sec)) return entry;
+      const prevFloor = typeof entry.freeFloorMeters === 'number' && Number.isFinite(entry.freeFloorMeters)
+        ? entry.freeFloorMeters
+        : 0.25;
+      return {
+        ...entry,
+        freeFloorMeters: Math.min(prevFloor, 0.25),
+      };
+    });
+    for (const sec of normalizedObstructed) {
+      if (!seen.has(sec)) {
+        updatedSectors.push({ sector: sec, freeFloorMeters: 0.25 });
+      }
+    }
+    next.sectors = updatedSectors;
+  }
+
+  if (obstructedSet.size > 0) {
+    if (Array.isArray(spatialCuriosity.blockedSectors)) {
+      const usesObjectEntries = spatialCuriosity.blockedSectors.some(entry => isRecord(entry))
+        || (Array.isArray(spatialCuriosity.openSectors) && spatialCuriosity.openSectors.some(entry => isRecord(entry)));
+      const mergedBlocked = [...allBlockedSet].sort((a, b) => a - b);
+      if (usesObjectEntries) {
+        const bySector = new Map<number, Record<string, unknown>>();
+        for (const entry of spatialCuriosity.blockedSectors) {
+          if (isRecord(entry)) {
+            const sec = extractSectorNumber(entry.sector);
+            if (sec !== null) bySector.set(sec, entry);
+          }
+        }
+        next.blockedSectors = mergedBlocked.map(sec => {
+          const prev = bySector.get(sec);
+          const prevFloor = typeof prev?.freeFloorMeters === 'number' && Number.isFinite(prev.freeFloorMeters)
+            ? prev.freeFloorMeters
+            : 0.25;
+          return {
+            ...(prev ?? {}),
+            sector: sec,
+            freeFloorMeters: Math.min(prevFloor, 0.25),
+          };
+        });
+      } else {
+        next.blockedSectors = mergedBlocked;
+      }
+    }
+    if (Array.isArray(spatialCuriosity.openSectors)) {
+      next.openSectors = spatialCuriosity.openSectors.filter(entry => {
+        const sec = extractSectorNumber(entry);
+        return sec === null || !obstructedSet.has(sec);
+      });
+    }
+    next.blocked = [...allBlockedSet].sort((a, b) => a - b);
+    if (Array.isArray(spatialCuriosity.open)) {
+      next.open = spatialCuriosity.open.filter(entry => {
+        const sec = extractSectorNumber(entry);
+        return sec === null || !obstructedSet.has(sec);
+      });
+    }
+  }
+
+  if (Array.isArray(spatialCuriosity.unvisited_turns) && spatialCuriosity.unvisited_turns.length > 1) {
+    const currentSector = typeof spatialCuriosity.sector === 'number' && Number.isInteger(spatialCuriosity.sector)
+      ? ((spatialCuriosity.sector % 8) + 8) % 8
+      : (typeof spatialCuriosity.currentSector === 'number' && Number.isInteger(spatialCuriosity.currentSector)
+        ? ((spatialCuriosity.currentSector % 8) + 8) % 8
+        : null);
+    if (currentSector !== null) {
+      const turnPenalty = (entry: unknown): number => {
+        if (!isRecord(entry) || typeof entry.turn_deg !== 'number' || !Number.isFinite(entry.turn_deg)) return 0;
+        const turnDeg = entry.turn_deg;
+        const adjacentSector = turnDeg > 0
+          ? (currentSector + 1) % 8
+          : turnDeg < 0
+            ? (currentSector + 7) % 8
+            : currentSector;
+        const entersBlockedAdjacent = (turnDeg !== 0 && allBlockedSet.has(adjacentSector))
+          || (stalledTurnSign === 'left' && turnDeg > 0)
+          || (stalledTurnSign === 'right' && turnDeg < 0);
+        if (entersBlockedAdjacent) return 2;
+        const targetSector = extractSectorNumber(entry.sector);
+        if (targetSector !== null && allBlockedSet.has(targetSector)) return 1;
+        return 0;
+      };
+      next.unvisited_turns = [...spatialCuriosity.unvisited_turns].sort((a, b) => turnPenalty(a) - turnPenalty(b));
+    }
+  }
+
+  return next;
+}
+
+export function projectSpatialCuriosityWithLoopState(
+  rawSpatialCuriosity: unknown,
+  inspectedTrackIds?: readonly string[],
+  obstructedSectors?: readonly number[],
+  stalledTurnSign?: 'left' | 'right',
+): Record<string, unknown> | undefined {
+  const withInspected = inspectedTrackIds && inspectedTrackIds.length > 0
+    ? applyInspectedTracksToSpatialCuriosity(rawSpatialCuriosity, inspectedTrackIds)
+    : rawSpatialCuriosity;
+  const withObstructed = obstructedSectors && obstructedSectors.length > 0
+    ? applyObstructedSectorsToSpatialCuriosity(withInspected, obstructedSectors, stalledTurnSign)
+    : withInspected;
+  const compacted = compactSpatialCuriosity(withObstructed);
+  if (!compacted) return undefined;
+  return applyObstructedSectorsToSpatialCuriosity(compacted, obstructedSectors ?? [], stalledTurnSign) as Record<string, unknown>;
+}
+
+function extractMessageText(content: ProviderMessage['content']): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((part): part is { type: 'text'; text: string } => part.type === 'text' && typeof part.text === 'string')
+      .map(part => part.text)
+      .join('\n');
+  }
+  return '';
+}
+
+function isGoalReplacementUserMessage(msg: ProviderMessage): boolean {
+  if (msg.role !== 'user') return false;
+  const raw = extractMessageText(msg.content).trim();
+  if (!raw || !raw.includes('goal_replacement')) return false;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isRecord(parsed) && parsed.goal_replacement === true;
+  } catch {
+    return false;
+  }
+}
+
+function parseToolCallArgs(raw: unknown): Record<string, unknown> {
+  if (isRecord(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Counts trailing consecutive steps invoking `move_body(mode: "relative_turn")`
+ * without forward translation (`walk` or `approach`) since the start of the loop
+ * or most recent `goal_replacement` user turn. Purely factual telemetry helper.
+ */
+export function countTrailingInPlaceTurns(
+  messages: readonly ProviderMessage[],
+  currentPendingItems: readonly PendingToolDispatchItem[] = [],
+): number {
+  const currentPendingIds = new Set(
+    currentPendingItems
+      .map(item => item.toolCallId)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0),
+  );
+
+  let count = 0;
+
+  const applyStepCalls = (calls: ReadonlyArray<{ name: string; args: Record<string, unknown> }>): void => {
+    let hasTranslation = false;
+    let hasRelativeTurn = false;
+    for (const call of calls) {
+      if (call.name !== 'move_body') continue;
+      const mode = typeof call.args.mode === 'string' ? call.args.mode : '';
+      if (mode === 'walk' || mode === 'approach') {
+        hasTranslation = true;
+      } else if (mode === 'relative_turn') {
+        hasRelativeTurn = true;
+      }
+    }
+    if (hasTranslation) {
+      count = 0;
+    } else if (hasRelativeTurn) {
+      count += 1;
+    }
+  };
+
+  for (const msg of messages) {
+    if (isGoalReplacementUserMessage(msg)) {
+      count = 0;
+      continue;
+    }
+    if (msg.role !== 'assistant' || !Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) {
+      continue;
+    }
+    // Avoid double-counting the current step's assistant turn that embodied-tool-dispatch
+    // already appended to `messages` before handing `currentPendingItems` to embodied-tool-wait.
+    if (currentPendingIds.size > 0 && msg.tool_calls.some(tc => typeof tc?.id === 'string' && currentPendingIds.has(tc.id))) {
+      continue;
+    }
+    applyStepCalls(
+      msg.tool_calls.map(tc => ({
+        name: tc?.function?.name ?? '',
+        args: parseToolCallArgs(tc?.function?.arguments),
+      })),
+    );
+  }
+
+  if (currentPendingItems.length > 0) {
+    applyStepCalls(
+      currentPendingItems.map(item => ({
+        name: item.toolName,
+        args: isRecord(item.args) ? item.args : {},
+      })),
+    );
+  }
+
+  return count;
+}
+
+const WALK_ODOMETRY_DROP_ERROR_RE = /Camera tracking lost|Camera observation exceeds configured camera freshness|Position evidence unavailable|No metric camera observation/i;
+
+export function isWalkOdometryDropError(text: unknown): boolean {
+  return typeof text === 'string' && WALK_ODOMETRY_DROP_ERROR_RE.test(text);
+}
+
+function parseToolMessageJson(content: ProviderMessage['content']): Record<string, unknown> | null {
+  const raw = extractMessageText(content).trim();
+  if (!raw) return null;
+  const firstLine = raw.split('\n')[0]?.trim() ?? '';
+  if (!firstLine.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(firstLine) as unknown;
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Derives cumulative consecutive `move_body(mode: "walk")` camera/position
+ * odometry-drop failures from loop message history across intervening
+ * `sense_environment` steps, resetting only when a `walk` succeeds.
+ */
+export function countConsecutiveWalkOdometryDrops(
+  messages: readonly ProviderMessage[],
+): number {
+  const walkCallIds = new Set<string>();
+  let count = 0;
+
+  for (const msg of messages) {
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        if (tc?.function?.name !== 'move_body' || typeof tc.id !== 'string' || !tc.id) continue;
+        const args = parseToolCallArgs(tc.function.arguments);
+        if (args.mode === 'walk') {
+          walkCallIds.add(tc.id);
+        }
+      }
+      continue;
+    }
+    if (msg.role !== 'tool') continue;
+    const parsed = parseToolMessageJson(msg.content);
+    if (!parsed) continue;
+    if (
+      typeof parsed.walk_odometry_drop_count === 'number'
+      && Number.isFinite(parsed.walk_odometry_drop_count)
+      && parsed.walk_odometry_drop_count >= 0
+    ) {
+      count = Math.floor(parsed.walk_odometry_drop_count);
+      continue;
+    }
+    if (typeof msg.tool_call_id === 'string' && walkCallIds.has(msg.tool_call_id)) {
+      const status = typeof parsed.status === 'string' ? parsed.status : '';
+      if (status === 'ok' || status === 'completed') {
+        count = 0;
+      } else {
+        const errText = [parsed.error, parsed.message, parsed.reason]
+          .filter((part): part is string => typeof part === 'string' && part.length > 0)
+          .join(' ');
+        if (isWalkOdometryDropError(errText)) {
+          count += 1;
+        }
+      }
+    }
+  }
+
+  return count;
 }
 
 interface SteeringNotice {
@@ -280,10 +735,18 @@ function summarizeActiveTaskDelta(
   state: ActiveTaskState,
   sessionId: string,
   motionMode?: string,
+  inspectedTrackIds?: readonly string[],
+  obstructedSectors?: readonly number[],
+  stalledTurnSign?: 'left' | 'right',
 ): { delta: Record<string, unknown>; feedback?: EnvironmentFeedback; observation?: EnvironmentObservation; motionCompletedAt: string } {
   const obs = state.observation ?? (sessionId ? getLatestEnvironmentObservation(sessionId) ?? undefined : undefined);
   const obsState = isRecord(obs?.state) ? obs.state : {};
-  const curiosity = compactSpatialCuriosity(obsState.spatialCuriosity);
+  const curiosity = projectSpatialCuriosityWithLoopState(
+    obsState.spatialCuriosity,
+    inspectedTrackIds,
+    obstructedSectors,
+    stalledTurnSign,
+  );
   const perception = state.perception ?? (sessionId ? getEnvironmentPerception(sessionId) ?? undefined : undefined);
   const feedback = state.failure ?? state.feedback;
   const motionCompletedAt = feedback?.timestamp ?? new Date().toISOString();
@@ -340,11 +803,11 @@ function summarizeActiveTaskDelta(
   const suppressStalePreTurnHits = motionMode === 'relative_turn' && !perceptionFreshAfterMotion;
   const visibleHits = suppressStalePreTurnHits
     ? []
-    : (perception?.objects ?? []).slice(0, 8).map(compactPerceptionObject);
+    : filterPlausiblePassiveDetections(perception?.objects).slice(0, 8).map(compactPerceptionObject);
 
   const status = state.failure || state.identificationError
     ? (state.failure?.type || 'failed')
-    : (feedback?.type || (state.done ? 'completed' : 'incomplete'));
+    : (state.done ? 'completed' : (feedback?.type || 'incomplete'));
 
   const delta: Record<string, unknown> = {
     status,
@@ -373,13 +836,29 @@ function summarizeSenseDelta(
   workResults: Array<Record<string, unknown>>,
   feedback?: EnvironmentFeedback,
   requestedPoints?: ImagePointQuery[],
-): Record<string, unknown> {
-  const latestObs = sessionId ? (getLatestEnvironmentObservation(sessionId) ?? null) : null;
+  options?: {
+    priorInspectedTrackIds?: readonly string[];
+    priorObstructedSectors?: readonly number[];
+    explicitTrackId?: string;
+    inspectedFrame?: boolean;
+    capturedPhoto?: boolean;
+    lastMotionCompletedAt?: string | null;
+    missingCapturedFrame?: boolean;
+    fallbackObservation?: EnvironmentObservation | null;
+  },
+): {
+  delta: Record<string, unknown>;
+  allInspectedTrackIds: string[];
+  unforwardedTrackIds: string[];
+} {
+  const latestObs = (sessionId ? (getLatestEnvironmentObservation(sessionId) ?? null) : null)
+    ?? options?.fallbackObservation
+    ?? null;
   let inlinePerception: EnvironmentPerception | null = null;
   let inlineSpatialCuriosity: Record<string, unknown> | null = null;
   let depthClearanceM: number | undefined;
   let gatewayProjectedPoints: Array<Record<string, unknown>> | undefined;
-  const inspectedTrackIds: string[] = [];
+  const markedByGateway: string[] = [];
   for (const res of workResults) {
     if (isRecord(res.vision)) {
       if (isRecord(res.vision.perception)) {
@@ -397,8 +876,8 @@ function summarizeSenseDelta(
           ? res.vision.markedTrackIds
           : (Array.isArray(res.vision.inspected) ? res.vision.inspected : []);
         for (const tid of rawMarked) {
-          if (typeof tid === 'string' && tid.trim() && !inspectedTrackIds.includes(tid.trim())) {
-            inspectedTrackIds.push(tid.trim());
+          if (typeof tid === 'string' && tid.trim() && !markedByGateway.includes(tid.trim())) {
+            markedByGateway.push(tid.trim());
           }
         }
       }
@@ -416,13 +895,102 @@ function summarizeSenseDelta(
       }
     }
   }
+  if (!inlinePerception && isRecord(capturedFrame?.metadata) && isRecord(capturedFrame.metadata.recognition)) {
+    try {
+      inlinePerception = normalizeEnvironmentPerception(capturedFrame.metadata.recognition);
+    } catch {
+      // Ignore malformed frame metadata recognition.
+    }
+  }
+  const perceptionFromFrame = Boolean(inlinePerception);
   const perception = inlinePerception ?? (sessionId ? getEnvironmentPerception(sessionId) : null);
+  const perceptionFresh = Boolean(
+    perception
+    && (
+      perceptionFromFrame
+      || !options?.lastMotionCompletedAt
+      || !Number.isFinite(Date.parse(options.lastMotionCompletedAt))
+      || (Number.isFinite(Date.parse(perception.observedAt))
+        && Date.parse(perception.observedAt) >= Date.parse(options.lastMotionCompletedAt) - 50)
+    ),
+  );
   const obsState = isRecord(latestObs?.state) ? latestObs.state : {};
   const rawCuriositySource = inlineSpatialCuriosity ?? obsState.spatialCuriosity;
-  const effectiveCuriositySource = inspectedTrackIds.length > 0
-    ? applyInspectedTracksToSpatialCuriosity(rawCuriositySource, inspectedTrackIds)
-    : rawCuriositySource;
-  const curiosity = compactSpatialCuriosity(effectiveCuriositySource);
+  const failed = Boolean(
+    options?.missingCapturedFrame
+    || (feedback && ['failed', 'rejected', 'cancelled', 'expired', 'outcome_unknown'].includes(feedback.type)),
+  );
+  const priorInspected = (options?.priorInspectedTrackIds ?? [])
+    .filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
+    .map(id => id.trim());
+  const priorSet = new Set(priorInspected);
+  const explicitTrackId = options?.explicitTrackId?.trim() || '';
+  const hasInspectedFrameEvidence = Boolean(
+    options?.inspectedFrame && (capturedFrame || perceptionFromFrame || perceptionFresh),
+  );
+  const filteredPerceptionObjects = filterPlausiblePassiveDetections(perception?.objects);
+  const filteredPerception = perception
+    ? { ...perception, objects: filteredPerceptionObjects }
+    : null;
+  const explicitTrackVerified = Boolean(
+    explicitTrackId
+    && (
+      !hasInspectedFrameEvidence
+      || !perceptionFresh
+      || !filteredPerception
+      || isTrackPresentInCurrentView(explicitTrackId, filteredPerception, rawCuriositySource)
+    ),
+  );
+  const effectiveExplicitTrackId = explicitTrackVerified ? explicitTrackId : '';
+  const verifiedMarkedByGateway = explicitTrackId && !explicitTrackVerified
+    ? markedByGateway.filter(tid => tid !== explicitTrackId)
+    : markedByGateway;
+  const curiosityMatched = !failed
+    ? resolveInspectedTrackIdsForSense({
+        explicitTrackId: effectiveExplicitTrackId,
+        pointQueries: requestedPoints,
+        inspectedFrame: hasInspectedFrameEvidence,
+        spatialCuriosity: rawCuriositySource,
+        perception: filteredPerception,
+        perceptionFresh,
+        onlyUninspectedInCuriosity: true,
+      })
+    : [];
+  const observedInFrame = !failed
+    ? resolveInspectedTrackIdsForSense({
+        explicitTrackId: effectiveExplicitTrackId,
+        pointQueries: requestedPoints,
+        inspectedFrame: hasInspectedFrameEvidence,
+        spatialCuriosity: rawCuriositySource,
+        perception: filteredPerception,
+        perceptionFresh,
+        onlyUninspectedInCuriosity: false,
+      })
+    : [];
+  const newlyInspectedTrackIds: string[] = [];
+  const addUnique = (list: string[], id: string) => {
+    const trimmed = id.trim();
+    if (trimmed && !list.includes(trimmed)) list.push(trimmed);
+  };
+  for (const tid of verifiedMarkedByGateway) addUnique(newlyInspectedTrackIds, tid);
+  for (const tid of curiosityMatched) {
+    if (!priorSet.has(tid) || (effectiveExplicitTrackId && tid === effectiveExplicitTrackId)) {
+      addUnique(newlyInspectedTrackIds, tid);
+    }
+  }
+  const unforwardedTrackIds = curiosityMatched.filter(
+    tid => !verifiedMarkedByGateway.includes(tid) && !priorSet.has(tid),
+  );
+  const allInspectedTrackIds: string[] = [];
+  for (const tid of priorInspected) addUnique(allInspectedTrackIds, tid);
+  for (const tid of newlyInspectedTrackIds) addUnique(allInspectedTrackIds, tid);
+  for (const tid of observedInFrame) addUnique(allInspectedTrackIds, tid);
+
+  const curiosity = projectSpatialCuriosityWithLoopState(
+    rawCuriositySource,
+    allInspectedTrackIds,
+    options?.priorObstructedSectors,
+  );
   const measurement = isRecord(obsState.locomotionMeasurement) ? stateMeasurementOrNull(obsState.locomotionMeasurement) : null;
   if (depthClearanceM === undefined && isRecord(measurement?.position)) {
     const fallbackClearance = summarizeDepthSpatialClearance(measurement.position as any);
@@ -438,7 +1006,7 @@ function summarizeSenseDelta(
       ? wrapSignedYawDeg(measurement.yaw.degrees)
       : undefined);
 
-  const detections = (perception?.objects ?? []).slice(0, 12).map(compactPerceptionObject);
+  const detections = filteredPerceptionObjects.slice(0, 12).map(compactPerceptionObject);
 
   let projectedPoints: unknown[] | undefined = gatewayProjectedPoints;
   const gatewayHasAvailablePoint = Boolean(
@@ -453,20 +1021,26 @@ function summarizeSenseDelta(
 
   const frameId = capturedFrame?.id
     ?? (perception ? perceptionFrameId(perception) : (latestObs?.visual?.id ?? latestObs?.visuals?.at(-1)?.id ?? null));
-  const failed = feedback && ['failed', 'rejected', 'cancelled', 'expired', 'outcome_unknown'].includes(feedback.type);
-  return {
-    status: failed ? feedback.type : 'ok',
+  const status = options?.missingCapturedFrame ? 'missing_frame' : (failed && feedback ? feedback.type : 'ok');
+  const delta: Record<string, unknown> = {
+    status,
     frame_id: frameId,
+    ...(options?.capturedPhoto === true && !options?.missingCapturedFrame && !failed && Boolean(frameId)
+      ? { photo_captured: true }
+      : {}),
     ...(perception?.observedAt ? { observed_at: perception.observedAt } : {}),
     ...(yaw !== undefined ? { yaw_deg: yaw } : {}),
     ...(typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
     detections,
-    ...(inspectedTrackIds.length > 0 ? { inspected: inspectedTrackIds } : {}),
+    ...(newlyInspectedTrackIds.length > 0 ? { inspected: newlyInspectedTrackIds } : {}),
     ...(curiosity ? { curiosity } : {}),
     ...(depthClearanceM !== undefined ? { depth_clearance_m: depthClearanceM } : {}),
     ...(projectedPoints && projectedPoints.length > 0 ? { projected_points: projectedPoints } : {}),
-    ...(failed && feedback?.message ? { error: feedback.message } : {}),
+    ...(options?.missingCapturedFrame
+      ? { error: 'Correlated camera observation arrived without a valid JPEG frame.' }
+      : (failed && feedback?.message ? { error: feedback.message } : {})),
   };
+  return { delta, allInspectedTrackIds, unforwardedTrackIds };
 }
 
 function stateMeasurementOrNull(value: unknown): Record<string, unknown> | null {
@@ -475,7 +1049,7 @@ function stateMeasurementOrNull(value: unknown): Record<string, unknown> | null 
 
 function mapExactFrameDetections(perception: EnvironmentPerception): RetainedObservationEvidence['detections'] {
   const out: RetainedObservationEvidence['detections'] = [];
-  for (const obj of (perception.objects ?? []).slice(0, 12)) {
+  for (const obj of filterPlausiblePassiveDetections(perception.objects).slice(0, 12)) {
     if (!obj.box) continue;
     const matchedId = obj.identity && (obj.identity.state === 'face_match' || obj.identity.state === 'tracked')
       ? obj.identity
@@ -698,9 +1272,9 @@ export const embodiedToolWaitNode = defineNode({
   propertySchemas: {},
   async execute(inputs, context) {
     context.abortSignal?.throwIfAborted();
-    const state = structuredClone(inputs.dispatchState) as EmbodiedToolDispatchState;
+    const state = structuredClone(inputs.dispatchState) as EmbodiedDispatchStateWithObstructions;
     const execution = context.graphExecution;
-    const messages: ProviderMessage[] = Array.isArray(state.messages) ? state.messages : [];
+    let messages: ProviderMessage[] = Array.isArray(state.messages) ? state.messages : [];
     const callHistory = state.callHistory ?? {};
     const priorStepFrameId = state.lastFrameId ?? null;
     let lastFrameId = priorStepFrameId;
@@ -713,7 +1287,7 @@ export const embodiedToolWaitNode = defineNode({
 
     // 1. Seamless escalation from 1-shot specialist ({ delegatePlanning: true }) -> reasoning-model loop
     if (state.escalateToLoop) {
-      const nextLoopState: EmbodiedToolLoopState = {
+      const nextLoopState: EmbodiedLoopStateWithObstructions = {
         messages,
         callHistory,
         lastFrameId,
@@ -727,6 +1301,13 @@ export const embodiedToolWaitNode = defineNode({
         modelRole: state.modelRole,
         enableThinking: true,
         spokenConversationParts: state.spokenConversationParts ?? [],
+        inspectedTrackIds: [...(state.inspectedTrackIds ?? [])],
+        obstructedSectors: normalizeSectorList(state.obstructedSectors),
+        walkOdometryDropCount: typeof state.walkOdometryDropCount === 'number'
+          && Number.isFinite(state.walkOdometryDropCount)
+          && state.walkOdometryDropCount >= 0
+          ? Math.floor(state.walkOdometryDropCount)
+          : 0,
       };
       return {
         messages,
@@ -937,6 +1518,15 @@ export const embodiedToolWaitNode = defineNode({
     let observedFramesById: Record<string, RetainedObservationEvidence> = copySafeFrameMap(state.observedFramesById);
     let priorReferentFrameId: string | null = state.pendingVisualReferentFrameId ?? null;
     let stepProducedReferentFrameId: string | null = null;
+    const loopInspectedTrackIds = new Set<string>(
+      (state.inspectedTrackIds ?? []).filter((id): id is string => typeof id === 'string' && Boolean(id.trim())),
+    );
+    const loopObstructedSectors = new Set<number>(normalizeSectorList(state.obstructedSectors));
+    let walkOdometryDropCount = typeof state.walkOdometryDropCount === 'number'
+      && Number.isFinite(state.walkOdometryDropCount)
+      && state.walkOdometryDropCount >= 0
+      ? Math.floor(state.walkOdometryDropCount)
+      : countConsecutiveWalkOdometryDrops(messages);
 
     // Run any pending robot-active-task locomotion programs via callGraph('robot-active-task')
     for (const item of state.pendingItems) {
@@ -983,11 +1573,128 @@ export const embodiedToolWaitNode = defineNode({
         pendingInstructionTurns: undefined,
       });
       const activeState = requireGraphNodeOutput(child, 'environment_active_task_wait').state as ActiveTaskState;
+      const firstStep = item.activeTaskProgram.steps[0];
+      const firstGoal = firstStep?.kind === 'action' ? firstStep.action.locomotionGoal : undefined;
+      const motionMode = typeof item.args.mode === 'string'
+        ? item.args.mode
+        : (firstGoal?.kind === 'relativeTurn'
+          ? 'relative_turn'
+          : firstGoal?.kind === 'distance'
+            ? 'walk'
+            : firstGoal?.kind === 'approach'
+              ? 'approach'
+              : '');
       const summary = summarizeActiveTaskDelta(
         activeState,
         item.sessionId || state.sessionId,
-        typeof item.args.mode === 'string' ? item.args.mode : undefined,
+        motionMode || undefined,
+        [...loopInspectedTrackIds],
+        [...loopObstructedSectors],
       );
+      const stallErrorText = typeof summary.delta.error === 'string'
+        ? summary.delta.error
+        : (typeof summary.delta.message === 'string' ? summary.delta.message : '');
+      if (item.toolName === 'move_body' && /Locomotion progress stalled/i.test(stallErrorText)) {
+        const obsStateForStall = isRecord(summary.observation?.state) ? summary.observation!.state : {};
+        const rawCuriosityForStall = obsStateForStall.spatialCuriosity;
+        const currentSector = typeof summary.delta.sector === 'number' && Number.isInteger(summary.delta.sector) && summary.delta.sector >= 0 && summary.delta.sector <= 7
+          ? summary.delta.sector
+          : (isRecord(rawCuriosityForStall) && typeof rawCuriosityForStall.currentSector === 'number' && Number.isInteger(rawCuriosityForStall.currentSector) && rawCuriosityForStall.currentSector >= 0 && rawCuriosityForStall.currentSector <= 7
+            ? rawCuriosityForStall.currentSector
+            : (typeof summary.delta.yaw_deg === 'number' && Number.isFinite(summary.delta.yaw_deg)
+              ? sectorFromHeadingDeg(summary.delta.yaw_deg)
+              : (typeof activeState.locomotion?.latest?.yaw?.degrees === 'number' && Number.isFinite(activeState.locomotion.latest.yaw.degrees)
+                ? sectorFromHeadingDeg(activeState.locomotion.latest.yaw.degrees)
+                : null)));
+        let snaggedSector: number | null = null;
+        let stalledTurnDirection: 'left' | 'right' | undefined;
+        if (currentSector !== null) {
+          if (motionMode === 'relative_turn') {
+            const rawCmdDeg = typeof item.args?.degrees === 'number' && Number.isFinite(item.args.degrees) && item.args.degrees !== 0
+              ? item.args.degrees
+              : (firstGoal?.kind === 'relativeTurn'
+                ? firstGoal.degrees
+                : (item.args?.direction === 'right' ? -90 : Number(item.args?.degrees ?? 0)));
+            stalledTurnDirection = rawCmdDeg >= 0 ? 'left' : 'right';
+            snaggedSector = (currentSector + (rawCmdDeg >= 0 ? 1 : 7)) % 8;
+          } else if (motionMode === 'walk') {
+            const dir = typeof item.args?.direction === 'string' ? item.args.direction : 'forward';
+            if (dir === 'back' || dir === 'backward') {
+              snaggedSector = (currentSector + 4) % 8;
+            } else if (dir === 'left') {
+              snaggedSector = (currentSector + 2) % 8;
+            } else if (dir === 'right') {
+              snaggedSector = (currentSector + 6) % 8;
+            } else {
+              snaggedSector = currentSector;
+            }
+          } else if (motionMode === 'approach') {
+            snaggedSector = currentSector;
+          }
+        }
+        if (snaggedSector !== null) {
+          loopObstructedSectors.add(snaggedSector);
+          const targetMoveSessionId = item.sessionId || state.sessionId;
+          if (execution && typeof execution.dispatch === 'function' && targetMoveSessionId) {
+            execution.dispatch({
+              kind: 'coordinator_work',
+              payload: {
+                type: 'generic',
+                handler: 'environment.visual-read',
+                resource: `environment-mark-obstructed:${targetMoveSessionId}`,
+                executionScope: 'independent',
+                source: 'environment',
+                username: context.username,
+                maxAttempts: 1,
+                input: {
+                  sessionId: targetMoveSessionId,
+                  vision: {
+                    operation: 'markObstructed',
+                    sector: snaggedSector,
+                    headingDeg: snaggedSector * 45,
+                  },
+                },
+              },
+            });
+          }
+          const updatedCuriosity = rawCuriosityForStall
+            ? projectSpatialCuriosityWithLoopState(
+                rawCuriosityForStall,
+                [...loopInspectedTrackIds],
+                [...loopObstructedSectors],
+                stalledTurnDirection,
+              )
+            : (isRecord(summary.delta.curiosity)
+              ? applyObstructedSectorsToSpatialCuriosity(
+                  summary.delta.curiosity,
+                  [...loopObstructedSectors],
+                  stalledTurnDirection,
+                ) as Record<string, unknown>
+              : undefined);
+          if (updatedCuriosity) {
+            summary.delta.curiosity = updatedCuriosity;
+          }
+          summary.delta.obstructed_sector = snaggedSector;
+          if (motionMode === 'relative_turn' && stalledTurnDirection) {
+            summary.delta.stalled_turn_direction = stalledTurnDirection;
+          }
+        }
+      }
+      if (item.toolName === 'move_body' && motionMode === 'walk') {
+        const walkStatus = String(summary.delta.status ?? '');
+        const walkErrorText = [summary.delta.error, summary.delta.message, summary.delta.reason]
+          .filter((part): part is string => typeof part === 'string' && part.length > 0)
+          .join(' ');
+        if (walkStatus === 'ok' || walkStatus === 'completed') {
+          walkOdometryDropCount = 0;
+        } else if (isWalkOdometryDropError(walkErrorText)) {
+          walkOdometryDropCount += 1;
+          summary.delta.walk_odometry_drop_count = walkOdometryDropCount;
+          if (walkOdometryDropCount >= 2) {
+            summary.delta.repeated_walk_odometry_drops = walkOdometryDropCount;
+          }
+        }
+      }
       const postMoveFrame = [
         summary.observation?.visual,
         summary.observation?.visuals?.at(-1),
@@ -1002,8 +1709,6 @@ export const embodiedToolWaitNode = defineNode({
       lastMotionCompletedAt = summary.motionCompletedAt;
       if (summary.observation) latestObservation = summary.observation;
       if (summary.feedback) latestFeedback = summary.feedback;
-      const firstStep = item.activeTaskProgram.steps[0];
-      const firstGoal = firstStep?.kind === 'action' ? firstStep.action.locomotionGoal : undefined;
       if ((firstGoal?.kind === 'approach' || firstGoal?.kind === 'follow') && firstGoal.target?.frameId) {
         const fid = firstGoal.target.frameId;
         const retainedTarget = typeof execution.frame === 'function' ? execution.frame(fid) : undefined;
@@ -1304,18 +2009,57 @@ export const embodiedToolWaitNode = defineNode({
           ?? null;
         if (frame?.id) {
           lastFrameId = frame.id;
+          if (typeof frame.dataUrl === 'string' && frame.dataUrl.length > 0) {
+            execution?.recordFrames?.([frame]);
+          }
         }
         const requestedPoints = parseImagePointQueries(item.args.points);
+        const explicitTrackId = typeof item.args.mark_inspected_track_id === 'string'
+          ? item.args.mark_inspected_track_id.trim()
+          : '';
         const missingCapturedFrame = Boolean(
           item.kind === 'capture_photo' && item.actionId && missingCaptureFrameActionIds.has(item.actionId) && !frame,
         );
-        const delta: Record<string, unknown> = missingCapturedFrame
-          ? {
-              ...summarizeSenseDelta(item.sessionId || state.sessionId, null, extraResults, fb, requestedPoints),
-              status: 'missing_frame',
-              error: 'Correlated camera observation arrived without a valid JPEG frame.',
-            }
-          : summarizeSenseDelta(item.sessionId || state.sessionId, frame, extraResults, fb, requestedPoints);
+        const senseSummary = summarizeSenseDelta(
+          item.sessionId || state.sessionId,
+          missingCapturedFrame ? null : frame,
+          extraResults,
+          fb,
+          requestedPoints,
+          {
+            priorInspectedTrackIds: [...loopInspectedTrackIds],
+            priorObstructedSectors: [...loopObstructedSectors],
+            explicitTrackId,
+            inspectedFrame: item.args.inspect_frame === true || item.args.capture_photo === true,
+            capturedPhoto: item.kind === 'capture_photo',
+            lastMotionCompletedAt,
+            missingCapturedFrame,
+            fallbackObservation: latestObservation,
+          },
+        );
+        const delta = senseSummary.delta;
+        for (const tid of senseSummary.allInspectedTrackIds) {
+          loopInspectedTrackIds.add(tid);
+        }
+        const targetSenseSessionId = item.sessionId || state.sessionId;
+        if (execution && senseSummary.unforwardedTrackIds.length > 0 && targetSenseSessionId) {
+          execution.dispatch({
+            kind: 'coordinator_work',
+            payload: {
+              type: 'generic',
+              handler: 'environment.visual-read',
+              resource: `environment-mark-inspected:${targetSenseSessionId}`,
+              executionScope: 'independent',
+              source: 'environment',
+              username: context.username,
+              maxAttempts: 1,
+              input: {
+                sessionId: targetSenseSessionId,
+                vision: { operation: 'markInspected', trackIds: senseSummary.unforwardedTrackIds },
+              },
+            },
+          });
+        }
         if (
           frame?.dataUrl
           && priorStepFrameId
@@ -1332,6 +2076,15 @@ export const embodiedToolWaitNode = defineNode({
           }
         }
         const senseFrameId = typeof delta.frame_id === 'string' && delta.frame_id ? delta.frame_id : (frame?.id ?? null);
+        if (!missingCapturedFrame && !frame && senseFrameId) {
+          const matchedObsFrame = [latestObservation?.visual, ...(latestObservation?.visuals ?? [])].find(
+            f => f && f.id === senseFrameId && typeof f.dataUrl === 'string' && f.dataUrl.length > 0 && validEnvironmentJpegDataUrl(f.dataUrl),
+          );
+          if (matchedObsFrame) {
+            lastFrameId = matchedObsFrame.id;
+            execution?.recordFrames?.([matchedObsFrame]);
+          }
+        }
         const retainedSenseFrame = senseFrameId && typeof execution?.frame === 'function'
           ? (execution.frame(senseFrameId) ?? frame)
           : frame;
@@ -1398,14 +2151,64 @@ export const embodiedToolWaitNode = defineNode({
     // 4. Append compact role:"tool" deltas (for native tool-loop mode)
     let attachedNewImage = false;
     if (!state.oneShotMode && state.pendingItems.length > 0) {
+      const consecutiveInPlaceTurns = countTrailingInPlaceTurns(messages, state.pendingItems);
       const lastToolIdx = state.pendingItems.length - 1;
       for (let i = 0; i < state.pendingItems.length; i += 1) {
         const item = state.pendingItems[i]!;
         const resolved = resultsByCallId.get(item.toolCallId) ?? { delta: { status: 'ok' }, status: 'ok' };
+        const isMoveOrSense = item.toolName === 'move_body' || item.toolName === 'sense_environment';
+        const prevCallEntry = callHistory[item.canonicalKey];
+        const currentFrameId = typeof resolved.delta.frame_id === 'string' && resolved.delta.frame_id
+          ? resolved.delta.frame_id
+          : lastFrameId;
+        const currentYawDeg = typeof resolved.delta.yaw_deg === 'number' && Number.isFinite(resolved.delta.yaw_deg)
+          ? resolved.delta.yaw_deg
+          : null;
+        const stepExecutedBodyMotion = state.pendingItems.some(
+          p => p.kind === 'active_task'
+            || (p.kind === 'environment_action'
+              && p.requestedAction
+              && ['requestMotion', 'look', 'move'].includes(String(p.requestedAction.type))),
+        );
+        const movedSincePrevCall = Boolean(
+          (prevCallEntry && (lastMotionCompletedAt ?? null) !== (prevCallEntry.lastMotionCompletedAt ?? null))
+          || (!prevCallEntry && stepExecutedBodyMotion && Boolean(lastMotionCompletedAt))
+          || (
+            prevCallEntry
+            && currentYawDeg !== null
+            && typeof prevCallEntry.yawDeg === 'number'
+            && Number.isFinite(prevCallEntry.yawDeg)
+            && Math.abs(wrapSignedYawDeg(currentYawDeg - prevCallEntry.yawDeg)) >= 3
+          )
+          || (
+            typeof resolved.delta.displacement_m === 'number'
+            && Number.isFinite(resolved.delta.displacement_m)
+            && Math.abs(resolved.delta.displacement_m) >= 0.03
+          ),
+        );
+        const effectiveDuplicateMeta = item.duplicateMeta
+          ? {
+              ...item.duplicateMeta,
+              unchanged_since_frame_id:
+                !movedSincePrevCall
+                && prevCallEntry?.frameId
+                && currentFrameId
+                && prevCallEntry.frameId === currentFrameId
+                  ? currentFrameId
+                  : null,
+            }
+          : undefined;
         const enrichedDelta: Record<string, unknown> = {
           ...resolved.delta,
           // Factual duplicate-call annotation ONLY (no Gate-3 3-strike breaker!)
-          ...(item.duplicateMeta ? item.duplicateMeta : {}),
+          ...(effectiveDuplicateMeta ? effectiveDuplicateMeta : {}),
+          // Factual consecutive in-place turn telemetry ONLY (no Gate-3 maxSteps breaker!)
+          ...(isMoveOrSense && consecutiveInPlaceTurns >= 2
+            ? { consecutive_turns_in_place: consecutiveInPlaceTurns }
+            : {}),
+          ...(isMoveOrSense && consecutiveInPlaceTurns >= 3
+            ? { in_place_turn_stagnation: true }
+            : {}),
           // Guardrail D3: attach additive mid-goal steering on the final tool response of this turn
           ...(i === lastToolIdx && additiveSteering.length > 0
             ? {
@@ -1439,13 +2242,31 @@ export const embodiedToolWaitNode = defineNode({
         callHistory[item.canonicalKey] = {
           callId: item.toolCallId,
           status: resolved.status,
-          frameId: typeof enrichedDelta.frame_id === 'string' ? enrichedDelta.frame_id : lastFrameId,
+          frameId: currentFrameId,
+          lastMotionCompletedAt,
+          yawDeg: currentYawDeg,
         };
 
         const frame = resolved.imageFrame;
-        const canAttachJpeg = Boolean(
+        let canAttachJpeg = Boolean(
           state.supportsImages && frame?.dataUrl && validEnvironmentJpegDataUrl(frame.dataUrl),
         );
+        const stationaryDuplicate = Boolean(
+          effectiveDuplicateMeta
+          && !movedSincePrevCall
+          && (
+            effectiveDuplicateMeta.unchanged_since_frame_id
+            || (
+              typeof enrichedDelta.visual_change_ncc === 'number'
+              && enrichedDelta.visual_change_ncc >= 0.94
+              && (typeof enrichedDelta.visual_change_mad !== 'number' || enrichedDelta.visual_change_mad <= 2.0)
+            )
+          ),
+        );
+        if (canAttachJpeg && stationaryDuplicate && hasLiveImageInMessages(messages)) {
+          enrichedDelta.image_already_in_context = true;
+          canAttachJpeg = false;
+        }
         if (canAttachJpeg) attachedNewImage = true;
         const vlmDataUrl = canAttachJpeg ? await projectVlmJpegDataUrl(frame!.dataUrl!) : '';
         const content: string | ProviderContentPart[] = canAttachJpeg
@@ -1460,6 +2281,9 @@ export const embodiedToolWaitNode = defineNode({
           tool_call_id: item.toolCallId,
           content,
         });
+      }
+      if (attachedNewImage) {
+        messages = evictSupersededStepImages(messages);
       }
     }
 
@@ -1606,7 +2430,7 @@ export const embodiedToolWaitNode = defineNode({
       const nextLastDeliveredKey = hasMidLoopReply && stepDeliveryKey
         ? stepDeliveryKey
         : state.lastDeliveredKey;
-      const nextLoopState: EmbodiedToolLoopState = {
+      const nextLoopState: EmbodiedLoopStateWithObstructions = {
         messages: nextMessages,
         callHistory,
         lastFrameId,
@@ -1625,6 +2449,9 @@ export const embodiedToolWaitNode = defineNode({
         lastMotionCompletedAt,
         observedFramesById,
         pendingVisualReferentFrameId: nextPendingReferent,
+        inspectedTrackIds: [...loopInspectedTrackIds],
+        obstructedSectors: [...loopObstructedSectors].sort((a, b) => a - b),
+        walkOdometryDropCount,
       };
       if (execution) {
         emitConversationLoopActivity(context.username, {

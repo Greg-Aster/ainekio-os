@@ -11,7 +11,11 @@ import {
   type AutonomyTarget,
 } from '../../active-operator/activation.js'
 import { loadConfig as loadActiveOperatorConfig } from '../../active-operator/state-persister.js'
-import type { AutonomyGovernorEvaluation, SalienceGovernorRecommendation } from '../../active-operator/governor.js'
+import {
+  evaluateDesirePursuitApprovalBoundary,
+  type AutonomyGovernorEvaluation,
+  type SalienceGovernorRecommendation,
+} from '../../active-operator/governor.js'
 import {
   evaluateLiveSalienceGovernor,
   type SalienceLiveEvidenceSummary,
@@ -114,6 +118,17 @@ function resolveFreshDreamResidueSummary(
   return ''
 }
 
+function resolveCueDesireStatus(
+  cue: CueRecalledDesire,
+  activeDesires: Array<Record<string, unknown>>,
+): string {
+  const matched = activeDesires.find(d => typeof d?.id === 'string' && d.id.trim() === cue.desireId)
+  if (matched && typeof matched.status === 'string' && matched.status.trim()) {
+    return matched.status.trim()
+  }
+  return cue.status
+}
+
 function extractNaturalCueLabel(cueSource: unknown): string | null {
   if (typeof cueSource !== 'string') return null
   const trimmed = cueSource.trim()
@@ -162,7 +177,13 @@ export function buildGroundedSalienceBrief(params: {
   const explicitTarget = overrideTarget !== undefined ? overrideTarget : undefined
   const recentUserSnippet = trimSnippet(evidence?.lastUserMessage, 110) || latestMessageContent(conversationHistory, 'user')
   const recentInnerSnippet = latestMessageContent(innerHistory)
-  const topCueDesire = cueRecalledDesires?.[0] ?? foregroundMind?.cueRecalledDesires?.[0] ?? null
+  const allCueDesires = (cueRecalledDesires && cueRecalledDesires.length > 0)
+    ? cueRecalledDesires
+    : (foregroundMind?.cueRecalledDesires ?? [])
+  const topCueDesire = allCueDesires[0] ?? null
+  const topApprovedCueDesire = allCueDesires.find(
+    d => Boolean(d?.desireId) && resolveCueDesireStatus(d, activeDesires) === 'approved',
+  ) ?? null
 
   if (operationId === 'robot-autonomy-executor') {
     if (resumedObjective) {
@@ -184,13 +205,13 @@ export function buildGroundedSalienceBrief(params: {
     if (overrideInstruction && overrideInstruction.trim()) {
       return { instruction: overrideInstruction.trim(), reason: salienceReason, target }
     }
-    if (topCueDesire && topCueDesire.desireId && topCueDesire.status === 'approved') {
-      const cueLabel = extractNaturalCueLabel(topCueDesire.cueSource)
+    if (topApprovedCueDesire) {
+      const cueLabel = extractNaturalCueLabel(topApprovedCueDesire.cueSource)
       return {
         instruction: cueLabel
-          ? `Pursue cue-recalled desire "${topCueDesire.title}" after noticing ${cueLabel}.`
-          : `Pursue cue-recalled desire "${topCueDesire.title}".`,
-        reason: `${salienceReason} (cue-recalled desire: "${topCueDesire.title}")`,
+          ? `Pursue cue-recalled desire "${topApprovedCueDesire.title}" after noticing ${cueLabel}.`
+          : `Pursue cue-recalled desire "${topApprovedCueDesire.title}".`,
+        reason: `${salienceReason} (cue-recalled desire: "${topApprovedCueDesire.title}")`,
         target,
       }
     }
@@ -238,8 +259,11 @@ export function buildGroundedSalienceBrief(params: {
     const candidates: Array<{ id?: unknown; title?: unknown; status?: unknown }> = []
     if (topCueDesire) {
       const matchedActiveCue = activeDesires.find(d => typeof d?.id === 'string' && d.id.trim() === topCueDesire.desireId)
-      if (matchedActiveCue) candidates.push(matchedActiveCue)
-      candidates.push({ id: topCueDesire.desireId, title: topCueDesire.title, status: topCueDesire.status })
+      if (matchedActiveCue) {
+        candidates.push(matchedActiveCue)
+      } else {
+        candidates.push({ id: topCueDesire.desireId, title: topCueDesire.title, status: topCueDesire.status })
+      }
     }
     for (const d of activeDesires) {
       if (typeof d?.id === 'string' && d.id.trim().length > 0) candidates.push(d)
@@ -622,13 +646,99 @@ export const salienceGovernorNode = defineNode({
     ) {
       salience = govFromState.salience
     }
-    const winningOpId = (
+    let winningOpId: string | null = (
       salience.action === 'propose_switch'
       && salience.selectedOperationId
       && taskIds.has(salience.selectedOperationId)
     )
       ? salience.selectedOperationId
       : null
+
+    const bodyConnectedForBoundary = Boolean(
+      (isRecord(rawState.bodyConnection) && typeof rawState.bodyConnection.connected === 'boolean'
+        ? rawState.bodyConnection.connected
+        : undefined)
+      ?? (isRecord(rawObs?.state) && isRecord(rawObs!.state.body) && typeof rawObs!.state.body.authenticated === 'boolean'
+        ? rawObs!.state.body.authenticated
+        : undefined),
+    )
+
+    const boundary = evaluateDesirePursuitApprovalBoundary({
+      selectedOperationId: winningOpId,
+      dominantDrive: salience.subconsciousHeads?.driveSalience?.dominantDrive ?? null,
+      driveScores: salience.driveScores ?? salience.subconsciousHeads?.driveSalience?.driveScores ?? null,
+      reason: overrideObj?.reason ?? salience.reason,
+      cueRecalledDesires: salience.cueRecalledDesires ?? foregroundMind?.cueRecalledDesires,
+      activeDesires,
+      hasResumedObjective: Boolean(salience.resumedObjective),
+      bodyConnected: bodyConnectedForBoundary,
+      candidateTaskIds: tasks.map(t => t.id),
+      gatedOperations: govFromState?.gatedOperations,
+    })
+
+    let boundaryAdjustedReason: string | undefined
+    if (boundary.blockedEmbodiedDesirePursuit && !overrideObj?.instruction?.trim()) {
+      if (boundary.rerouteOperationId === 'desire-agent' && taskIds.has('desire-agent')) {
+        winningOpId = 'desire-agent'
+        boundaryAdjustedReason = 'Routing unapproved cue-recalled desire pursuit to desire-agent lifecycle'
+        salience = {
+          ...salience,
+          action: 'propose_switch',
+          selectedOperationId: 'desire-agent',
+          operationScores: {
+            ...salience.operationScores,
+            'robot-autonomy-executor': 0,
+            'desire-agent': Math.max(
+              salience.operationScores['desire-agent'] ?? 0,
+              salience.operationScores['robot-autonomy-executor'] ?? 0,
+              1,
+            ),
+          },
+          reason: boundaryAdjustedReason,
+        }
+      } else {
+        winningOpId = null
+        boundaryAdjustedReason = 'Holding embodied desire pursuit: no approved desire is eligible for embodied execution'
+        const hasActiveWork = Boolean(
+          (govFromState?.inFlightOperationIds?.length ?? 0) > 0
+          || (govFromState?.activeExecutionIds?.length ?? 0) > 0,
+        )
+        salience = {
+          ...salience,
+          action: hasActiveWork ? 'continue' : 'stay_available',
+          selectedOperationId: null,
+          operationScores: {
+            ...salience.operationScores,
+            'robot-autonomy-executor': 0,
+          },
+          reason: boundaryAdjustedReason,
+        }
+      }
+    }
+
+    // Never forward unapproved cue-recalled desires into embodied `robot-autonomy-executor` dispatch context.
+    if (winningOpId === 'robot-autonomy-executor') {
+      const approvedCues = (salience.cueRecalledDesires ?? []).filter(
+        d => resolveCueDesireStatus(d, activeDesires) === 'approved',
+      )
+      const approvedSituationCues = salience.subconsciousSituation
+        ? salience.subconsciousSituation.cueRecalledDesires.filter(
+            d => resolveCueDesireStatus(d, activeDesires) === 'approved',
+          )
+        : undefined
+      salience = {
+        ...salience,
+        ...(salience.cueRecalledDesires ? { cueRecalledDesires: approvedCues } : {}),
+        ...(salience.subconsciousSituation && approvedSituationCues
+          ? {
+              subconsciousSituation: {
+                ...salience.subconsciousSituation,
+                cueRecalledDesires: approvedSituationCues,
+              },
+            }
+          : {}),
+      }
+    }
 
     const updates: ActivationUpdate[] = []
     const levels: ActivationAssessment['levels'] = { ...(previous?.levels ?? {}) }
@@ -641,7 +751,7 @@ export const salienceGovernorNode = defineNode({
 
       const brief = buildGroundedSalienceBrief({
         operationId: opId,
-        salienceReason: overrideObj?.reason ?? salience.reason,
+        salienceReason: boundaryAdjustedReason ?? overrideObj?.reason ?? salience.reason,
         evidence,
         activeDesires,
         conversationHistory: inputs.conversationHistory,

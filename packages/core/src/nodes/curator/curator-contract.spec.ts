@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import fs from 'node:fs'
+import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { execFileSync } from 'node:child_process'
 
 import { CuratedMemorySaverNode, saveCuratedResults } from './curated-memory-saver.node.js'
-import { CuratorLLMNode, parseCuratorResponse } from './curator-llm.node.js'
+import { CURATOR_RESPONSE_JSON_SCHEMA, CuratorLLMNode, parseCuratorResponse } from './curator-llm.node.js'
 import { markCuratedResults, MemoryMarkerNode } from './memory-marker.node.js'
+import { invalidateModelCache, migrateModelRegistry } from '../../model-resolver.js'
 import { buildPersonaSummary } from '../../persona-summary.js'
 import { CURATOR_POLICY_VERSION, parseStoredCuratedMemory, type CuratedMemory, type CuratorItemResult, type EpisodicMemory } from './contracts.js'
 import { assembleCuratorSources } from './source-assembler.js'
@@ -602,4 +605,143 @@ test('Curator isolates conflicting-mode pairs, trims reply keys, strips unknown 
   assert.equal(result.rejectedCount, 1)
   assert.equal(result.curatedMemories[0].success, false)
   assert.equal(result.curatedMemories[1].disposition, 'rejected')
+})
+
+test('C3-5B: profile training.json 0%-weight daydream is durably rejected without LLM calls and clears queue head-of-line', async t => {
+  const { root, username, episodic } = profile(t)
+  const etcDir = path.join(root, 'etc')
+  fs.mkdirSync(etcDir, { recursive: true })
+  fs.writeFileSync(path.join(etcDir, 'training.json'), JSON.stringify({
+    data: {
+      memoryTypes: {
+        percentages: {
+          conversation: 60,
+          daydream: 0,
+        },
+      },
+    },
+  }))
+
+  const daydreamSource: EpisodicMemory = {
+    id: 'daydream-head-of-line',
+    timestamp: '2026-09-29T10:00:00.000Z',
+    type: 'daydream',
+    content: 'A standalone imagined daydream monologue without an assistant reply.',
+    metadata: { cognitiveMode: 'environment' },
+  }
+  fs.writeFileSync(path.join(episodic, 'daydream.json'), JSON.stringify(daydreamSource))
+
+  const loaded = await UncuratedMemoryLoaderNode.execute({}, { userId: username }, {})
+  assert.equal(loaded.count, 1)
+
+  const reviewed = await CuratorLLMNode.execute(
+    { memories: loaded, personaSummary: 'Synthetic persona' },
+    { username, userId: username },
+    {},
+  )
+  assert.equal(reviewed.success, true)
+  assert.equal(reviewed.rejectedCount, 1)
+  assert.equal(reviewed.failedCount, 0)
+  const item = reviewed.curatedMemories[0]
+  assert.equal(item.disposition, 'rejected')
+  assert.equal(item.curated.suitableForTraining, false)
+  assert.equal(item.curated.conversationalEssence, 'Excluded from positive SFT dataset by profile memory-type policy')
+  assert.equal(item.curated.rejectionReason, 'Memory type "daydream" has 0% positive SFT allocation in training.json.')
+  assert.deepEqual(item.curated.flags, ['excluded-memory-type'])
+
+  saveCuratedResults(reviewed.curatedMemories, username)
+  const marked = markCuratedResults(reviewed.curatedMemories, username)
+  assert.equal(marked.rejectedCount, 1)
+  assert.equal((await UncuratedMemoryLoaderNode.execute({}, { userId: username }, {})).count, 0)
+})
+
+test('C3-5B: CuratorLLMNode forwards strict two-branch CURATOR_RESPONSE_JSON_SCHEMA on callLLM', async t => {
+  const { root, username, episodic } = profile(t)
+  const capturedBodies: any[] = []
+  const server = createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json')
+    if (req.url === '/v1/models') {
+      res.end(JSON.stringify({ data: [{ id: 'qwen3.5:9b' }] }))
+      return
+    }
+    if (req.url === '/props') {
+      res.end(JSON.stringify({ default_generation_settings: { n_ctx: 8192 } }))
+      return
+    }
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    capturedBodies.push(JSON.parse(raw))
+    res.end(JSON.stringify({
+      choices: [{
+        message: {
+          role: 'assistant',
+          content: JSON.stringify({
+            conversationalEssence: 'User and companion discuss workshop tools.',
+            userMessage: 'The user asked a substantive question.',
+            assistantResponse: 'The assistant answered it clearly.',
+            context: '',
+            flags: [],
+            suitableForTraining: true,
+          }),
+        },
+        finish_reason: 'stop',
+      }],
+    }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address() as { port: number }
+  const endpoint = `http://127.0.0.1:${address.port}`
+
+  const etcDir = path.join(root, 'etc')
+  fs.mkdirSync(etcDir, { recursive: true })
+  fs.writeFileSync(path.join(etcDir, 'models.json'), JSON.stringify(migrateModelRegistry({
+    version: '1.0.0',
+    description: 'Curator schema fixture',
+    defaults: { curator: 'local-curator' },
+    models: {
+      'local-curator': {
+        provider: 'llama-cpp',
+        model: 'qwen3.5:9b',
+        adapters: [],
+        roles: ['curator'],
+        capabilities: ['text'],
+        description: 'Fixture curator model',
+        options: { endpoint },
+      },
+    },
+  } as any).registry))
+  invalidateModelCache()
+  t.after(async () => {
+    invalidateModelCache()
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  })
+
+  const convSource = memory('schema-check')
+  fs.writeFileSync(path.join(episodic, 'conv.json'), JSON.stringify(convSource))
+  const loaded = await UncuratedMemoryLoaderNode.execute({}, { userId: username }, {})
+  assert.equal(loaded.count, 1)
+
+  const reviewed = await CuratorLLMNode.execute(
+    { memories: loaded, personaSummary: 'Synthetic persona' },
+    { username, userId: username },
+    {},
+  )
+  assert.equal(reviewed.success, true, JSON.stringify(reviewed.curatedMemories))
+  assert.equal(reviewed.acceptedCount, 1)
+  assert.equal(capturedBodies.length, 1)
+  assert.equal(capturedBodies[0].response_format?.type, 'json_schema')
+  assert.deepEqual(capturedBodies[0].response_format?.json_schema?.schema, CURATOR_RESPONSE_JSON_SCHEMA)
+
+  const branches = CURATOR_RESPONSE_JSON_SCHEMA.anyOf as any[]
+  assert.equal(branches.length, 2)
+  const acceptedBranch = branches.find(b => b.properties?.suitableForTraining?.const === true)
+  const rejectedBranch = branches.find(b => b.properties?.suitableForTraining?.const === false)
+  assert.ok(acceptedBranch.required.includes('userMessage'))
+  assert.ok(acceptedBranch.required.includes('assistantResponse'))
+  assert.equal(acceptedBranch.properties.userMessage.minLength, 1)
+  assert.equal(acceptedBranch.properties.assistantResponse.minLength, 1)
+  assert.ok(rejectedBranch.required.includes('rejectionReason'))
+  assert.equal(rejectedBranch.properties.rejectionReason.minLength, 1)
 })

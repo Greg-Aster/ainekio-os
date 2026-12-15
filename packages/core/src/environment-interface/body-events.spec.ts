@@ -9,23 +9,19 @@ const observation = (kind?: string): EnvironmentObservation => ({
   state: { bodyEvent: { name: 'body_event', event_id: 'fixture-event', data: { kind } } },
 })
 
-test('body event workflow selection uses only the reported typed event', () => {
-  assert.equal(resolveBodyEventGraph(observation('tipped')), 'fast-body-event')
-  assert.equal(resolveBodyEventGraph(observation('rapid_movement')), 'fast-body-event')
-  assert.equal(resolveBodyEventGraph(observation('servo_stall')), 'fast-body-event')
-  for (const kind of ['boot', 'request', 'unknown', undefined]) {
+test('all reported body events route into unified Environment Mode', () => {
+  for (const kind of ['tipped', 'rapid_movement', 'servo_stall', 'wake', 'boot', 'request', 'unknown', undefined]) {
     assert.equal(resolveBodyEventGraph(observation(kind)), 'environment')
   }
   const request = observation('request')
   request.text = [{ id: 'fixture-request', source: 'player', text: 'I tipped it and shook it.', timestamp: request.timestamp }]
-  assert.equal(resolveBodyEventGraph(request), 'environment', 'Request wording does not select a typed event route')
+  assert.equal(resolveBodyEventGraph(request), 'environment', 'Request wording routes to unified Environment Mode')
 })
 
-
-test('a reported boot wake uses startup, without classifying request text', () => {
+test('wake events across boot and sleep reasons route into unified Environment Mode', () => {
   const boot = observation('wake')
   boot.state = { bodyEvent: { data: { kind: 'wake', reason: 'boot' } } }
-  assert.equal(resolveBodyEventGraph(boot), 'robot-wake-up')
+  assert.equal(resolveBodyEventGraph(boot), 'environment')
   boot.state = { bodyEvent: { data: { kind: 'wake', reason: 'sleep' } } }
-  assert.equal(resolveBodyEventGraph(boot), 'robot-wake-up')
+  assert.equal(resolveBodyEventGraph(boot), 'environment')
 })

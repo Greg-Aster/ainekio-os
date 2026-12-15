@@ -127,9 +127,6 @@ async function run(params: Parameters<typeof runDurableGraph>[0]) {
   return result
 }
 
-const oneShotRoute = { route: 'one_shot_action', needsMemory: false, needsToolUse: false }
-const simpleChatRoute = { route: 'simple_chat', needsMemory: false, needsToolUse: false }
-const multiStepRoute = { route: 'multi_step_loop', needsMemory: false, needsToolUse: false }
 const objective = 'Locate the fixture target and report its location.'
 const observation = {
   environmentId: 'fixture-room', adapter: 'ainekio-gateway', sessionId: 'fixture-body', timestamp: new Date().toISOString(),
@@ -154,13 +151,6 @@ function controllerContext(current: EnvironmentObservation) {
     stimulusAgent: 'robot-autonomy-controller', sessionId: current.sessionId,
     sourceObservationAt: current.timestamp, currentVisualEvidence: true,
   } }
-}
-
-function presetChoice() {
-  return { response: '', program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'walk' } }] },
-    taskDecision: { outcome: 'act', objective, completionCriteria: 'The walk motion completes.',
-      reason: 'Inspect a different area.',
-      requiredCompletionBasis: 'action_result', continuationPolicy: 'none' } }
 }
 
 function toolReply(callsSpec: Array<{ id?: string; name: string; args: Record<string, unknown> }>) {
@@ -276,21 +266,21 @@ test('an edited template resumes the saved Environment graph without replaying i
     setEnvironmentBridgeEnabled(true)
     const unsubscribe = connectAdapter(current.sessionId!)
     try {
-      replies.push(oneShotRoute, presetChoice())
+      replies.push(toolReply([{ id: 'ed_1', name: 'control_posture_or_expression', args: { kind: 'freestyle_gesture', description: 'walk' } }]))
       const started = await run({ graph: loaded.graph, context: context(current) })
       assert.equal(started.status, 'waiting', started.error?.stack)
       const executionId = started.executionId!
       completeAction(current, 'requestMotion', 'editor-save-after')
       const store = openExecutionStore(username)
       try {
-        edited.nodes.find(node => node.id === 'fast-one-shot')!.data.properties.maxTokens++
+        edited.nodes.find(node => node.id === 'reasoning-model')!.data.properties.maxTokens++
         fs.writeFileSync(loaded.source, JSON.stringify(edited))
         assert.notEqual(executionDefinition(edited).graphHash, definition.graphHash)
         assert.deepEqual(resolveExecutionGraph(store, executionId).definition, definition)
         for (const change of ['property', 'activation', 'edge', 'scheduler', 'output', 'muted']) {
           const changed = structuredClone(edited)
-          if (change === 'property') changed.nodes.find(node => node.id === 'fast-one-shot')!.data.properties.maxTokens++
-          if (change === 'activation') changed.nodes[0].data.activation!.when = [{ nodeId: 'fast-one-shot', output: 'response', truthy: true }]
+          if (change === 'property') changed.nodes.find(node => node.id === 'reasoning-model')!.data.properties.maxTokens++
+          if (change === 'activation') changed.nodes[0].data.activation!.when = [{ nodeId: 'reasoning-model', output: 'response', truthy: true }]
           if (change === 'edge') changed.edges.find(edge => edge.data?.kind !== 'control')!.data!.kind = 'control'
           if (change === 'scheduler') changed.scheduler.maxLoopIterations++
           if (change === 'output') changed.nodes[0].data.schema = { isOutputNode: true }
@@ -298,9 +288,10 @@ test('an edited template resumes the saved Environment graph without replaying i
           assert.throws(() => store.assertDefinition(executionId, executionDefinition(changed)), /does not match/, change)
         }
         const beforeResumeCalls = calls.length
+        replies.push(toolReply([{ id: 'ed_done', name: 'complete_or_park_objective', args: { status: 'completed', summary: 'Walk finished.' } }]))
         const resumed = await run({ graph: edited, context: context(current), executionId })
         assert.equal(resumed.status, 'completed', resumed.error?.stack)
-        assert.equal(calls.length, beforeResumeCalls, 'Resuming the completed 1-shot action needs no extra model call')
+        assert.equal(calls.length, beforeResumeCalls + 1, 'Resuming the completed motion invokes only the next loop step without replaying the action')
         assert.equal(store.task(executionId)?.decision.objectiveComplete, true)
         assert.equal(takeAdapterActions(current.sessionId!, 10).length, 0, 'The earlier action is not replayed')
         assert.equal(replies.length, 0)
@@ -373,8 +364,8 @@ test('Active Operator assesses activation with one LLM call, dispatches autonomo
       manager.complete(dispatched.id, started.status !== 'failed', { executionId: started.executionId, status: started.status })
       assert.equal(started.status, 'waiting', started.error?.stack)
       assert.notEqual(started.executionId, assessed.executionId, 'Dispatched autonomous execution owns an independent execution ID')
-      assert.equal(started.nodes.get('fast-triage')?.status, 'skipped')
-      assert.equal(calls.length, beforeEnvCalls + 1, 'Autonomous Environment Mode skips fast-triage and calls reasoning-model directly')
+      assert.equal(started.nodes.has('fast-triage'), false)
+      assert.equal(calls.length, beforeEnvCalls + 1, 'Autonomous Environment Mode calls reasoning-model directly')
       const executionId = started.executionId!
       const { action } = completeAction(current, 'captureImage', 'controller-restart-after')
       assert.equal(action.executionId, executionId)
@@ -411,22 +402,22 @@ test('saved workflow exposes a current model-router provider error without dispa
   await withUserContext(user, async () => {
     const current = freshObservation('provider-error')
     recordEnvironmentObservation(current)
-    const failure = new Error('Controlled action-selector transport failure')
+    const failure = new Error('Controlled reasoning-model transport failure')
     const beforeCalls = calls.length
-    replies.push(oneShotRoute, failure)
+    replies.push(failure)
     const result = await run({ graph: graph('environment'), context: context(current) })
     assert.equal(result.status, 'failed')
-    assert.match(result.error?.message ?? '', /Controlled action-selector transport failure/)
-    assert.equal(result.nodes.get('fast-one-shot')?.status, 'failed')
+    assert.match(result.error?.message ?? '', /Controlled reasoning-model transport failure/)
+    assert.equal(result.nodes.get('reasoning-model')?.status, 'failed')
     const store = openExecutionStore(username)
     try { assert.equal(store.get(result.executionId!).status, 'failed') } finally { store.close() }
-    assert.equal(calls.length, beforeCalls + 2)
+    assert.equal(calls.length, beforeCalls + 1)
     assert.equal(dispatchEnvironmentActions(current.sessionId!, 10).length, 0)
     assert.equal(replies.length, 0)
   })
 })
 
-test('a retryable saved workflow resumes the failed model node through the Coordinator attempt contract without rerunning triage', async () => {
+test('a retryable saved workflow resumes the failed model node through the Coordinator attempt contract without rerunning context init', async () => {
   await withUserContext(user, async () => {
     const workflow = graph('environment')
     const beforeCalls = calls.length
@@ -436,10 +427,10 @@ test('a retryable saved workflow resumes the failed model node through the Coord
       () => runDurableGraph({ graph: workflow, context: { ...context(), userMessage: 'How are you?' } }),
       async input => manager.enqueue(input))
     assert.ok(manager.claim(work.id))
-    replies.push(simpleChatRoute, new Error('Temporary controlled transport failure'))
+    replies.push(new Error('Temporary controlled transport failure'))
     const first = await invoke()
     assert.equal(first.status, 'failed')
-    assert.equal(first.nodes.get('fast-triage')?.status, 'completed')
+    assert.equal(first.nodes.get('loop-context-init')?.status, 'completed')
     assert.equal(first.nodes.get('reasoning-model')?.status, 'failed')
     let store = openExecutionStore(username)
     try {
@@ -454,7 +445,7 @@ test('a retryable saved workflow resumes the failed model node through the Coord
     manager.complete(work.id, retried.status === 'completed', { executionId: retried.executionId })
     assert.equal(retried.status, 'completed', retried.error?.stack)
     assert.equal(retried.executionId, first.executionId)
-    assert.equal(calls.length, beforeCalls + 3, 'A successful fast-triage decision must not rerun when only reasoning-model failed')
+    assert.equal(calls.length, beforeCalls + 2, 'Retry invokes only the failed reasoning-model node')
     store = openExecutionStore(username)
     try { assert.equal(store.get(first.executionId!).status, 'completed') } finally { store.close() }
     assert.equal(replies.length, 0)
@@ -466,18 +457,18 @@ test('the same saved workflow follows a different profile-configured provider th
     const beforeCalls = calls.length
     configureProvider('openai', 'fixture-alternate-model')
     try {
-      replies.push(simpleChatRoute, 'I am here with you.')
+      replies.push('I am here with you.')
       const result = await run({ graph: graph('environment'), context: { ...context(), userMessage: 'How are you?' } })
       assert.equal(result.status, 'completed', result.error?.stack)
-      assert.equal(calls.length, beforeCalls + 2)
+      assert.equal(calls.length, beforeCalls + 1)
       assert.ok(calls.slice(beforeCalls).every(call => call.provider === 'openai' && call.options.model === 'fixture-alternate-model'))
-      assert.equal(result.nodes.get('fast-one-shot')?.status, 'skipped')
+      assert.equal(result.nodes.has('fast-one-shot'), false)
       assert.equal(replies.length, 0)
     } finally { configureProvider() }
   })
 })
 
-test('unified body_event enters Environment Mode directly without fast-triage and receives attributed conversation history', async () => {
+test('unified body_event enters Environment Mode directly and receives attributed conversation history', async () => {
   await withUserContext(user, async () => {
     const { writeBufferEntry } = await import('../conversation-buffer.js')
     const stopEntry = { role: 'user' as const, content: 'please stop', timestamp: Date.now(),
@@ -491,8 +482,8 @@ test('unified body_event enters Environment Mode directly without fast-triage an
     replies.push(toolReply([{ id: 'be_done', name: 'complete_or_park_objective', args: { status: 'completed', summary: 'No action needed after recent stop.' } }]))
     const result = await run({ graph: graph('environment'), context: { ...context(current), userMessage: '', bodyEvent: current.state.bodyEvent } })
     assert.equal(result.status, 'completed', result.error?.stack)
-    assert.equal(calls.length, before + 1, 'body_event skips fast-triage and goes straight to reasoning-model')
-    assert.equal(result.nodes.get('fast-triage')?.status, 'skipped')
+    assert.equal(calls.length, before + 1, 'body_event goes straight to reasoning-model')
+    assert.equal(result.nodes.has('fast-triage'), false)
     const sent = JSON.stringify(calls[before].messages)
     assert.ok(sent.includes('rapid_movement'))
     assert.ok(sent.includes('please stop'))

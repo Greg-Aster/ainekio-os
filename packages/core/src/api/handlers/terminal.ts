@@ -5,6 +5,7 @@ import { isProfileLockedError } from '../../profile-sync.js'
 import { validateSession } from '../../sessions.js'
 import { storageClient } from '../../storage-client.js'
 import { getTerminalState, startTerminalService, terminalCall, terminalRequest } from '../../terminal/client.js'
+import { isRemoteTerminalHttpRequest } from '../../terminal/trust-policy.js'
 import { TerminalError, type TerminalEvent, type TerminalSession, type TerminalState } from '../../terminal/types.js'
 import { audit } from '../../audit.js'
 
@@ -66,6 +67,16 @@ function sanitizeSession(session: TerminalSession): TerminalSession {
         ...(session.diagnostic.threadId !== undefined ? { threadId: session.diagnostic.threadId } : {}),
       }
     : undefined
+  const trust = session.trust
+    ? {
+        trustLevel: session.trust.trustLevel,
+        effectiveTier: session.trust.effectiveTier,
+        onlineExposed: session.trust.onlineExposed,
+        ...(session.trust.exposureSource !== undefined ? { exposureSource: session.trust.exposureSource } : {}),
+        ...(session.trust.clampedReason !== undefined ? { clampedReason: session.trust.clampedReason } : {}),
+        summary: session.trust.summary,
+      }
+    : undefined
   return {
     id: session.id,
     title: session.title,
@@ -78,6 +89,7 @@ function sanitizeSession(session: TerminalSession): TerminalSession {
     rows: session.rows,
     ...(session.error !== undefined ? { error: session.error } : {}),
     ...(diagnostic ? { diagnostic } : {}),
+    ...(trust ? { trust } : {}),
   }
 }
 
@@ -153,6 +165,20 @@ export const handleTerminalSession: UnifiedHandler = async req => {
 export const handleTerminalMessage: UnifiedHandler = async req => {
   try {
     const username = requireTerminalAccess(req)
+    const remoteCheck = isRemoteTerminalHttpRequest(req)
+    if (remoteCheck.remote) {
+      audit({
+        level: 'warn',
+        category: 'security',
+        event: 'terminal_remote_execution_blocked',
+        actor: username,
+        details: { reason: remoteCheck.reason, path: req.path },
+      })
+      throw new TerminalError(
+        'Remote terminal execution is blocked over external network or tunnel connections.',
+        403,
+      )
+    }
     if (typeof req.body?.message !== 'string' || !req.body.message.trim()) {
       throw new TerminalError('Expected a terminal message', 400)
     }

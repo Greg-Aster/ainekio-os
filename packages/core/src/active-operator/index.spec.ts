@@ -358,3 +358,162 @@ test('H3 & Owner Decision #1: ModeController removes dead start/stop/reset metho
     );
   }
 });
+
+test('C22: background autonomy contemplation executions (Train of Thought / Reflector / Daydreamer) cancel immediately on Reactive downshift and on human Environment Mode turn supersession without cancelling manual or Sleep work', async () => {
+  const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+  const { openExecutionStore } = await import('../durable-execution/storage.js');
+  const { supersedeActiveEnvironmentExecutionsInQueue } = await import('../queue/queue-system.js');
+  registerProfileStorageConfigGetter(username => ({ path: path.join(root, 'profiles', username), type: 'internal' }));
+
+  const owner = 'c22-owner';
+  fs.mkdirSync(path.join(root, 'profiles', owner), { recursive: true });
+  const manager = realQueue.getQueueManager();
+  manager.clear();
+  const controller = new ModeController();
+  await controller.setMode('full', owner);
+
+  const totDef = {
+    graphId: 'Train of Thought',
+    graphHash: 'tot-c22',
+    runtimeVersion: 'fixture',
+    checkpointSchemaVersion: 1,
+    nodeVersions: { thought_generator: '1', thought_evaluator: '1' },
+  };
+
+  // 1. Reactive downshift cancels active autonomy-spawned Train of Thought execution (3b76f4ec shape: cognitiveMode='agent', sourceAgent='robot-autonomy-controller', 0 execution_task rows)
+  let autoTotExec1 = '';
+  let manualTotExec1 = '';
+  {
+    const store = openExecutionStore(owner);
+    try {
+      const autoRec = store.enter(owner, totDef, 'c22-tot-reactive', {
+        graph: { name: 'Train of Thought' },
+        context: {
+          username: owner,
+          cognitiveMode: 'agent',
+          sourceAgent: 'robot-autonomy-controller',
+          idempotencyKey: 'train-of-thought:c22-owner:task-reactive',
+          subconsciousSituation: { escalationAction: 'dispatch_train_of_thought' },
+        },
+      });
+      autoTotExec1 = autoRec.executionId;
+      store.claim(autoTotExec1, totDef);
+
+      const manualRec = store.enter(owner, totDef, 'c22-tot-manual-1', {
+        graph: { name: 'Train of Thought' },
+        context: {
+          username: owner,
+          cognitiveMode: 'agent',
+          triggeredBy: 'manual',
+        },
+      });
+      manualTotExec1 = manualRec.executionId;
+      store.claim(manualTotExec1, totDef);
+    } finally {
+      store.close();
+    }
+  }
+
+  await controller.setMode('reactive', owner);
+  {
+    const store = openExecutionStore(owner);
+    try {
+      assert.equal(store.get(autoTotExec1).status, 'cancelled', 'Autonomy Train of Thought execution must cancel on Reactive downshift');
+      assert.equal(store.get(manualTotExec1).status, 'running', 'Manual user Train of Thought execution must not cancel on Reactive downshift');
+    } finally {
+      store.close();
+    }
+  }
+
+  // 2. Human Environment Mode turn supersession cancels in-flight autonomy contemplation execution & leased task while preserving manual & Sleep tasks
+  await controller.setMode('full', owner);
+  let autoTotExec2 = '';
+  let followOnTotExec2 = '';
+  let manualTotExec2 = '';
+  {
+    const store = openExecutionStore(owner);
+    try {
+      const autoRec = store.enter(owner, totDef, 'c22-tot-human-turn', {
+        graph: { name: 'Train of Thought' },
+        context: {
+          username: owner,
+          cognitiveMode: 'agent',
+          sourceAgent: 'robot-autonomy-controller',
+          subconsciousSituation: { escalationAction: 'dispatch_train_of_thought' },
+        },
+      });
+      autoTotExec2 = autoRec.executionId;
+      store.claim(autoTotExec2, totDef);
+
+      const followRec = store.enter(owner, totDef, 'c22-tot-follow-on', {
+        graph: { name: 'Train of Thought' },
+        context: {
+          username: owner,
+          cognitiveMode: 'agent',
+          sourceAgent: 'reflector',
+          idempotencyKey: 'agent-follow-on:reflector:train-of-thought:exec-1',
+        },
+      });
+      followOnTotExec2 = followRec.executionId;
+      store.claim(followOnTotExec2, totDef);
+
+      const manualRec = store.enter(owner, totDef, 'c22-tot-manual-2', {
+        graph: { name: 'Train of Thought' },
+        context: {
+          username: owner,
+          cognitiveMode: 'agent',
+          triggeredBy: 'manual',
+        },
+      });
+      manualTotExec2 = manualRec.executionId;
+      store.claim(manualTotExec2, totDef);
+    } finally {
+      store.close();
+    }
+  }
+
+  const leasedAutoTotTask = manager.enqueue({
+    type: 'generic',
+    handler: 'agent.train-of-thought',
+    resource: 'local-llm',
+    source: 'autonomy',
+    priority: 'low',
+    username: owner,
+    input: { agentId: 'train-of-thought', triggeredBy: 'robot-autonomy-controller' },
+    metadata: { producer: 'robot-autonomy-controller', selectedAgent: 'train-of-thought' },
+  });
+  assert.ok(manager.claim(leasedAutoTotTask.id, 'test-engine'));
+  manager.attachExecution(leasedAutoTotTask.id, autoTotExec2);
+
+  const sleepDreamTask = manager.enqueue({
+    type: 'dream',
+    handler: 'agent.dreamer',
+    resource: 'local-llm',
+    source: 'autonomy',
+    priority: 'low',
+    username: owner,
+    input: { agentId: 'dreamer', triggeredBy: 'sleep-workflow', sleepWorkflow: { sessionId: 'sleep-c22' } },
+    metadata: { producer: 'sleep-workflow' },
+  });
+
+  const cancelled = supersedeActiveEnvironmentExecutionsInQueue(manager, owner, {
+    sessionId: 'ainekio-01',
+    reason: 'Superseded by new human turn',
+  });
+  assert.ok(cancelled.includes(autoTotExec2), 'Human turn must supersede active autonomy Train of Thought execution');
+  assert.ok(cancelled.includes(followOnTotExec2), 'Human turn must supersede active follow-on contemplation execution');
+  assert.equal(cancelled.includes(manualTotExec2), false);
+  assert.ok(manager.getTask(leasedAutoTotTask.id)?.cancellationRequestedAt, 'Leased autonomy Train of Thought task must receive immediate cancellation');
+  assert.equal(manager.getTask(sleepDreamTask.id)?.state, 'queued', 'Sleep workflow stages must not be cancelled by Environment Mode supersession');
+
+  {
+    const store = openExecutionStore(owner);
+    try {
+      assert.equal(store.get(autoTotExec2).status, 'cancelled');
+      assert.equal(store.get(followOnTotExec2).status, 'cancelled');
+      assert.equal(store.get(manualTotExec2).status, 'running');
+    } finally {
+      store.close();
+    }
+  }
+});

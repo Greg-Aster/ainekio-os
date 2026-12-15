@@ -4,7 +4,6 @@ import type { Priority, QueuedTask, TaskInput, WorkSource } from './types.js';
 import { resolveAgentExecutablePath } from '../agent-executable-resolver.js';
 import { canonicalAgentIdForSource } from '../agent-catalog-definitions.js';
 import { isPersistentService } from './agent-work-catalog.js';
-import { ensureQueueSystemStarted } from './queue-system.js';
 import {
   getWorkCoordinatorToken,
   getWorkCoordinatorUrl,
@@ -21,6 +20,7 @@ const SUBMISSION_PATH = '/api/internal/work-coordinator/enqueue';
 
 export async function submitCoordinatorWork(input: TaskInput): Promise<QueuedTask> {
   if (isWorkCoordinatorOwner()) {
+    const { ensureQueueSystemStarted } = await import('./queue-system.js');
     const system = await ensureQueueSystemStarted();
     return system.enqueue(input);
   }

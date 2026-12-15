@@ -11,12 +11,15 @@ import { selectedEnvironmentRoutes } from './context-routing.js';
 import { resolveMemoryWork } from '../memory/memory-router.node.js';
 import { compactLocomotionMeasurement, filterExecutionLoopChurn } from '../../durable-execution/execution-context-helpers.js';
 import { defineNode } from '../types.js';
-import { getActiveFacet, loadPersonaCore, type PersonaCore } from '../../identity.js';
+import { getActiveFacet, loadPersonaCore, loadPersonaWithFacet, type PersonaCore } from '../../identity.js';
+import { PersonaFormatterNode } from '../cognitive/persona-formatter.node.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
 import { storageClient } from '../../storage-client.js';
 import {
   buildSubconsciousCompanionContext,
   DEFAULT_HOMEOSTATIC_AFFECT,
   ENVIRONMENT_TRANSITION_WINDOW_MS,
+  isOperationalStatusInnerEntry,
   resolveObservationRobotId,
 } from '../../subconscious-governor/foreground-mind.js';
 import { getUser } from '../../users.js';
@@ -32,7 +35,6 @@ import {
   type EnvironmentExecutionTarget,
 } from '../../environment-interface/task-selection.js';
 import {
-  DEFAULT_TOOL_LOOP_SYSTEM_PROMPT,
   TOOL_LOOP_SYSTEM_HEADER,
   buildEmbodiedNativeTools,
   buildToolLoopInitialUserMessage,
@@ -41,6 +43,30 @@ import {
   readFactualQuietHours,
   type EmbodiedTurnOrigin,
 } from '../../environment-interface/tool-loop.js';
+import { projectVlmJpegDataUrl } from '../../environment-interface/vlm-image.js';
+import type { ProviderMessage, ProviderMessageContent } from '../../providers/types.js';
+
+const INLINE_IMAGE_DATA_URL_RE = /^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+=*$/;
+
+function extractInlineObservationImage(
+  observation: EnvironmentObservation | null,
+): { frame: EnvironmentVisualFrame; dataUrl: string } | null {
+  if (!observation) return null;
+  const candidates: EnvironmentVisualFrame[] = [];
+  if (isRecord(observation.visual)) {
+    candidates.push(observation.visual as unknown as EnvironmentVisualFrame);
+  }
+  if (Array.isArray(observation.visuals) && observation.visuals.length > 0 && isRecord(observation.visuals[0])) {
+    candidates.push(observation.visuals[0] as unknown as EnvironmentVisualFrame);
+  }
+  for (const frame of candidates) {
+    const raw = typeof frame.dataUrl === 'string' ? frame.dataUrl.trim() : '';
+    if (raw && INLINE_IMAGE_DATA_URL_RE.test(raw)) {
+      return { frame, dataUrl: raw };
+    }
+  }
+  return null;
+}
 
 export const PROMPT_DISTILLED_SPECIALIST_HEADERS = {
   intent: 'Role: environment_intent_specialist',
@@ -67,6 +93,132 @@ function resolveProfileUsername(context: { username?: string; userId?: string })
 
 const MAX_COMPANION_CONTEXT_CHARS = 600;
 const TERMINAL_GOAL_STATUSES = new Set(['completed', 'archived', 'rejected', 'abandoned']);
+const GENERIC_HUMAN_SPEAKER_NAMES = new Set([
+  'robot microphone',
+  'microphone',
+  'mic',
+  'player',
+  'user',
+  'human',
+  'anonymous',
+  'unknown',
+  'speaker',
+  'system',
+  'environment',
+  'robot',
+]);
+
+function equalsPersonaName(candidate: string, personaName: string): boolean {
+  return Boolean(personaName) && candidate.trim().toLowerCase() === personaName.trim().toLowerCase();
+}
+
+function resolveToolLoopPersonaName(params: {
+  owner?: string;
+  personaInput?: unknown;
+  companionContext?: Record<string, unknown> | null;
+}): string {
+  if (
+    isRecord(params.personaInput)
+    && isRecord(params.personaInput.identity)
+    && typeof params.personaInput.identity.name === 'string'
+    && params.personaInput.identity.name.trim()
+  ) {
+    return params.personaInput.identity.name.trim();
+  }
+  if (
+    typeof params.companionContext?.persona_name === 'string'
+    && params.companionContext.persona_name.trim()
+  ) {
+    return params.companionContext.persona_name.trim();
+  }
+  const owner = params.owner && params.owner !== 'anonymous' ? params.owner : undefined;
+  if (owner) {
+    try {
+      const hasCoreFile = storageClient.exists({
+        username: owner,
+        category: 'config',
+        subcategory: 'persona',
+        relativePath: 'core.json',
+      });
+      if (hasCoreFile) {
+        const core = loadPersonaCore(owner);
+        if (typeof core?.identity?.name === 'string' && core.identity.name.trim()) {
+          return core.identity.name.trim();
+        }
+      }
+    } catch {
+      // Ignore missing or unreadable core.json in isolated fixtures.
+    }
+  }
+  return '';
+}
+
+export function resolveToolLoopHumanSpeaker(params: {
+  owner?: string;
+  personaName?: string;
+  observation?: EnvironmentObservation | null;
+}): string {
+  const personaName = typeof params.personaName === 'string' ? params.personaName.trim() : '';
+  const observation = params.observation ?? null;
+
+  // 1a. Single enrolled recognized person identity in current perception
+  const perception = isRecord(observation?.state?.perception) ? observation!.state!.perception : null;
+  const objects = Array.isArray(perception?.objects) ? perception.objects : [];
+  const matchedPersonNames = new Set<string>();
+  for (const obj of objects) {
+    if (!isRecord(obj)) continue;
+    const label = typeof obj.label === 'string' ? obj.label.trim().toLowerCase() : '';
+    if (label !== 'person') continue;
+    const identity = isRecord(obj.identity) ? obj.identity : null;
+    if (!identity) continue;
+    const isMatched = identity.matched === true
+      || identity.state === 'face_match'
+      || identity.state === 'tracked';
+    const name = typeof identity.name === 'string' ? identity.name.trim() : '';
+    if (isMatched && name) {
+      matchedPersonNames.add(name);
+    }
+  }
+  if (matchedPersonNames.size === 1) {
+    const [onlyName] = matchedPersonNames;
+    if (onlyName && !equalsPersonaName(onlyName, personaName)) {
+      return onlyName;
+    }
+  }
+
+  // 1b. Explicit human senderName on observation.text (excluding generic device/role labels & personaName)
+  const rawText = (observation as Record<string, unknown> | null)?.text;
+  const textEvents = Array.isArray(rawText)
+    ? rawText
+    : (isRecord(rawText) ? [rawText] : []);
+  for (let i = textEvents.length - 1; i >= 0; i -= 1) {
+    const entry = textEvents[i];
+    if (!isRecord(entry)) continue;
+    const source = typeof entry.source === 'string' ? entry.source.trim().toLowerCase() : '';
+    if (source && source !== 'player') continue;
+    const senderName = typeof entry.senderName === 'string' ? entry.senderName.trim() : '';
+    if (
+      senderName
+      && !GENERIC_HUMAN_SPEAKER_NAMES.has(senderName.toLowerCase())
+      && !equalsPersonaName(senderName, personaName)
+    ) {
+      return senderName;
+    }
+  }
+
+  // 2. Installation profile username when distinct from the robot's own persona name
+  const trimmedOwner = typeof params.owner === 'string' ? params.owner.trim() : '';
+  if (
+    trimmedOwner
+    && trimmedOwner.toLowerCase() !== 'anonymous'
+    && !equalsPersonaName(trimmedOwner, personaName)
+  ) {
+    return trimmedOwner;
+  }
+
+  // 3. Fallback: never conflate the human speaker with the robot's own name
+  return 'user';
+}
 
 function compactFactualSlice(raw: unknown, maxChars: number): string {
   if (typeof raw !== 'string') return '';
@@ -215,8 +367,10 @@ function buildCompactToolLoopCompanionContext(params: {
   }): Record<string, unknown> => {
     const out: Record<string, unknown> = {};
     const personaName = compactFactualSlice(persona?.identity?.name, 40);
+    const humanName = compactFactualSlice((persona?.identity as Record<string, unknown> | undefined)?.humanName, 40);
     const personaRole = budget.includeRole ? compactFactualSlice(persona?.identity?.role, budget.textChars) : '';
     if (personaName) out.persona_name = personaName;
+    if (humanName) out.human_name = humanName;
     if (personaRole) out.role = personaRole;
     if (includeFacet) out.active_facet = compactFactualSlice(resolvedFacet, 32);
 
@@ -318,6 +472,29 @@ function buildCompactToolLoopCompanionContext(params: {
     candidate = assemble(budgets[i]!);
   }
   return Object.keys(candidate).length > 0 ? candidate : null;
+}
+
+function stripInnerThoughtPrefix(content: string): string {
+  return content.replace(/^\[Inner thought(?:\s*-\s*[^\]]+)?\]:\s*/i, '');
+}
+
+function filterOperationalInnerHistoryEntries(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.filter((entry: unknown) => {
+      if (!isRecord(entry)) return true;
+      const meta = isRecord(entry.meta) ? entry.meta : null;
+      if (meta?.isInnerDialogue !== true) return true;
+      const rawContent = typeof entry.content === 'string' ? entry.content : '';
+      return !isOperationalStatusInnerEntry(meta, stripInnerThoughtPrefix(rawContent));
+    });
+  }
+  if (isRecord(value) && Array.isArray(value.messages)) {
+    return {
+      ...value,
+      messages: filterOperationalInnerHistoryEntries(value.messages),
+    };
+  }
+  return value;
 }
 
 function conversationMessages(
@@ -463,7 +640,6 @@ export const environmentContextBuilderNode = defineNode({
   category: 'environment',
   inputs: [
     { name: 'origin', type: 'string', optional: true, description: 'Turn provenance: human, body_event, or autonomy.' },
-    { name: 'triageRoute', type: 'string', optional: true, description: 'Slim 4-way triage route (simple_chat, one_shot_action, embodied_reply, or multi_step_loop).' },
     { name: 'autonomyTasks', type: 'array', optional: true, description: 'Available autonomy tasks supplied on an autonomous tick.' },
     { name: 'activeDesires', type: 'array', optional: true, description: 'Active desires supplied on an autonomous tick.' },
     { name: 'activationState', type: 'object', optional: true, description: 'Autonomy activation snapshot supplied on an autonomous tick.' },
@@ -505,13 +681,10 @@ export const environmentContextBuilderNode = defineNode({
   ],
   outputs: [
     { name: 'tools', type: 'array', description: 'Exact 6 native OpenAI tool definitions filtered to advertised body capabilities.' },
-    { name: 'loopMessages', type: 'array', description: 'Immutable messages[0] + initial user messages[1] for native tool-loop execution or escalation.' },
-    { name: 'oneShotMessages', type: 'array', optional: true, description: 'Compact 1-shot specialist messages when triage selected one_shot_action.' },
-    { name: 'oneShotJsonSchema', type: 'object', optional: true, description: 'Constrained JSON schema for 1-shot specialist execution.' },
+    { name: 'loopMessages', type: 'array', description: 'Immutable messages[0] + initial user messages[1] for native tool-loop execution.' },
     { name: 'supportsImages', type: 'boolean', description: 'Whether the resolved loop model advertises multimodal image capability.' },
     { name: 'modelRole', type: 'string', description: 'Resolved semantic role for the reasoning loop (persona, autonomy, or fallback planner).' },
-    { name: 'enableThinking', type: 'boolean', description: 'True only for self-directed autonomy or multi_step_loop planning; false for conversation, general tasks, and reactive body events.' },
-    { name: 'isOneShotAction', type: 'boolean', description: 'True when triage selected the 0.8B 1-shot fast action lane.' },
+    { name: 'enableThinking', type: 'boolean', description: 'True for self-directed autonomy and body_event turns; false on interactive human iteration 1.' },
     { name: 'activeExecutions', type: 'array', description: 'Execution targets supplied to this task decision and its parser' },
     { name: 'currentVisualEvidence', type: 'boolean', description: 'Current images supplied to this task decision' },
     { name: 'receivedInput', type: 'object', description: 'Input received while awaiting selected context' },
@@ -570,13 +743,7 @@ export const environmentContextBuilderNode = defineNode({
         : inputs.origin === 'body_event'
           ? 'body_event'
           : 'human';
-      const triageRoute = typeof inputs.triageRoute === 'string'
-        ? inputs.triageRoute
-        : (isRecord(inputs.routingAnalysis) && typeof inputs.routingAnalysis.route === 'string'
-          ? inputs.routingAnalysis.route
-          : '');
-      const isOneShotAction = origin === 'human' && triageRoute === 'one_shot_action';
-      const enableThinking = origin === 'autonomy' || triageRoute === 'multi_step_loop';
+      const enableThinking = origin === 'autonomy' || origin === 'body_event';
       const rawInstruction = (typeof inputs.instruction === 'string' && inputs.instruction.trim())
         || (typeof inputs.userInstruction === 'string' && inputs.userInstruction.trim())
         || (isRecord(inputs.plannerDecision) && typeof inputs.plannerDecision.instruction === 'string'
@@ -590,9 +757,15 @@ export const environmentContextBuilderNode = defineNode({
         ? await resolveMemoryWork(inputs.memoryWork, context)
         : undefined;
       const memoryItems = relevantMemoryItems(recalled?.memories ?? inputs.memories);
-      const suppliedHistory = projectEnvironmentHistory(inputs.conversationHistory);
+      const filteredConversationHistory = filterOperationalInnerHistoryEntries(inputs.conversationHistory);
+      const suppliedHistory = projectEnvironmentHistory(filteredConversationHistory);
       const recentDialogue = conversationMessages(suppliedHistory.conversation, true, rawInstruction);
       const recentInnerDialogue = suppliedHistory.innerDialogue
+        .filter(entry => {
+          const rawContent = typeof entry.content === 'string' ? entry.content : '';
+          const meta = typeof entry.source === 'string' && entry.source ? { dialogueSource: entry.source } : null;
+          return !isOperationalStatusInnerEntry(meta, stripInnerThoughtPrefix(rawContent));
+        })
         .map(entry => ({
           ...(typeof entry.type === 'string' && entry.type ? { type: entry.type } : {}),
           content: typeof entry.content === 'string' ? compactInnerDialogueProjection(entry.content) : '',
@@ -605,6 +778,59 @@ export const environmentContextBuilderNode = defineNode({
 
       let modelRole: ModelRole = origin === 'autonomy' ? 'autonomy' : 'persona';
       const owner = resolveProfileUsername(context);
+      const profileHasModelsRegistry = Boolean(
+        owner
+        && owner !== 'anonymous'
+        && storageClient.exists({
+          username: owner,
+          category: 'config',
+          subcategory: 'etc',
+          relativePath: 'models.json',
+        }),
+      );
+      const promptInjectionEnabled = !profileHasModelsRegistry || isPersonaPromptInjectionEnabled(
+        owner,
+        typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+      );
+      let effectivePersonaText = '';
+      if (promptInjectionEnabled) {
+        if (personaText) {
+          effectivePersonaText = personaText;
+        } else if (profileHasModelsRegistry && owner) {
+          try {
+            const hasCoreFile = storageClient.exists({
+              username: owner,
+              category: 'config',
+              subcategory: 'persona',
+              relativePath: 'core.json',
+            });
+            if (hasCoreFile) {
+              const loadedPersona = loadPersonaWithFacet(owner);
+              if (loadedPersona !== null) {
+                const formattedResult = await PersonaFormatterNode.execute(
+                  { persona: loadedPersona },
+                  context,
+                  {
+                    includeIdentity: true,
+                    includeBackground: true,
+                    includePersonality: true,
+                    includeValues: true,
+                    includeGoals: true,
+                  },
+                );
+                if (typeof formattedResult.formatted === 'string') {
+                  effectivePersonaText = formattedResult.formatted.trim();
+                }
+              }
+            }
+          } catch (error) {
+            if (error instanceof Error && /locked|unavailable|fallback/i.test(error.message)) {
+              throw error;
+            }
+            // Missing or uninitialized persona facet config in partial profiles: leave empty.
+          }
+        }
+      }
       let loopPromptDistilled = (context as Record<string, unknown>).promptDistilledToolLoop === true;
       let supportsImages = false;
       if (owner || context.cognitiveMode) {
@@ -644,7 +870,7 @@ export const environmentContextBuilderNode = defineNode({
       );
       const systemContent = buildToolLoopSystemPrompt({
         promptDistilled: loopPromptDistilled,
-        personaSummary: personaText || undefined,
+        personaSummary: (!loopPromptDistilled && personaText && promptInjectionEnabled) ? personaText : undefined,
         customSystemPrompt: typeof properties?.systemPrompt === 'string' ? properties.systemPrompt : undefined,
       });
 
@@ -697,113 +923,62 @@ export const environmentContextBuilderNode = defineNode({
         referenceTime: turnTimestamp,
       });
 
+      const personaName = resolveToolLoopPersonaName({
+        owner,
+        personaInput: inputs.persona,
+        companionContext,
+      });
+      const resolvedSpeaker = origin === 'human'
+        ? resolveToolLoopHumanSpeaker({ owner, personaName, observation })
+        : origin;
+
       const userContent = buildToolLoopInitialUserMessage({
         origin,
-        speaker: origin === 'human' ? (owner || 'user') : origin,
+        speaker: resolvedSpeaker,
         request: rawInstruction,
         observation,
         batteryVoltage: typeof inputs.batteryVoltage === 'number' ? inputs.batteryVoltage : null,
         bodyState: typeof inputs.bodyState === 'string' ? inputs.bodyState : undefined,
-        bodyEvent: isRecord(inputs.event) ? inputs.event : null,
+        bodyEvent: isRecord(inputs.event)
+          ? inputs.event
+          : (origin === 'body_event' && isRecord(observation?.state?.bodyEvent) ? observation.state.bodyEvent : null),
         autonomyContext,
         activeObjective,
         recentDialogue,
         recentInnerDialogue,
         recalledMemories: memoryItems,
+        personaPrompt: effectivePersonaText || undefined,
         companionContext,
         quietHours,
         timestamp: turnTimestamp,
       });
 
-      const loopMessages = [
-        { role: 'system' as const, content: systemContent },
-        { role: 'user' as const, content: userContent },
-      ];
-
-      // Build compact 1-shot specialist envelope only when Triage selected one_shot_action
-      let oneShotMessages: Array<{ role: 'system' | 'user'; content: string }> | null = null;
-      let oneShotJsonSchema: Record<string, unknown> | null = null;
-      if (isOneShotAction) {
-        let selectorPromptDistilled = (context as Record<string, unknown>).promptDistilledSpecialist === true;
-        try {
-          if (!selectorPromptDistilled && (owner || context.cognitiveMode)) {
-            const resolvedSelector = context.cognitiveMode
-              ? resolveModelForCognitiveMode(context.cognitiveMode, 'environmentActionSelector', owner)
-              : resolveModel('environmentActionSelector', undefined, owner);
-            selectorPromptDistilled = resolvedSelector.metadata?.promptDistilled === true
-              || resolvedSelector.options?.promptDistilled === true;
-          }
-        } catch {
-          // Keep false in isolated tests.
-        }
-        const oneShotActions = (observation?.capabilities.actions ?? []).filter(action => action !== 'sendText');
-        const baseSchema = buildEnvironmentSelectorJsonSchema({
-          includeResponse: false,
-          activeExecutions: [],
-          actions: oneShotActions,
-          locomotion: observation?.capabilities.locomotion,
-          expressions: observation?.capabilities.expressionLibrary?.map(entry => entry.name) ?? [],
-          actionRouteSelected: Boolean(oneShotActions.length),
-          visionOperations: (observation?.state?.recognition as { visionOperations?: string[] } | undefined)?.visionOperations ?? [],
-        });
-        oneShotJsonSchema = {
-          ...baseSchema,
-          anyOf: [
-            ...(baseSchema.anyOf as Record<string, unknown>[]),
-            {
-              type: 'object',
-              description: PLANNING_DELEGATION_DESCRIPTION,
-              properties: { delegatePlanning: { const: true } },
-              required: ['delegatePlanning'],
-              additionalProperties: false,
-            },
-          ],
-        };
-        const rawOneShotEnvelope = JSON.parse(buildEnvironmentSelectorEnvelope({
-          instruction: rawInstruction,
-          observation: observation ? { ...observation, visual: undefined, visuals: undefined } : null,
-          currentTime: typeof context.currentTime === 'string' ? context.currentTime : undefined,
-          inputSource: 'user',
-          routing: { needsAction: true, needsResponse: false },
-          currentObservation: false,
-          currentVisionAvailable: false,
-        }));
-        if (rawOneShotEnvelope.currentEnvironment) {
-          rawOneShotEnvelope.currentEnvironment = compactEnvironmentPayload(rawOneShotEnvelope.currentEnvironment, {
-            includeExpressions: true,
-            includeProgramSteps: false,
-            includeLocomotionMeasurement: true,
-            includeActiveMovementUpdates: true,
-            includeVisionOperations: true,
-          });
-        }
-        const { capabilityRules: _omitRules, ...cleanOneShot } = selectorPromptDistilled
-          ? rawOneShotEnvelope
-          : { capabilityRules: undefined, ...rawOneShotEnvelope };
-        oneShotMessages = [
-          {
-            role: 'system',
-            content: selectorPromptDistilled
-              ? PROMPT_DISTILLED_SPECIALIST_HEADERS.task
-              : [DEFAULT_TOOL_LOOP_SYSTEM_PROMPT, PLANNING_DELEGATION_DESCRIPTION].join('\n\n'),
-          },
-          {
-            role: 'user',
-            content: serializeContext(selectorPromptDistilled ? cleanOneShot : rawOneShotEnvelope),
-          },
+      const inlineBodyEventVisual = origin === 'body_event' && supportsImages
+        ? extractInlineObservationImage(observation)
+        : null;
+      let initialUserContent: ProviderMessageContent = userContent;
+      if (inlineBodyEventVisual) {
+        context.graphExecution?.recordFrames?.([inlineBodyEventVisual.frame]);
+        const projectedDataUrl = await projectVlmJpegDataUrl(inlineBodyEventVisual.dataUrl);
+        initialUserContent = [
+          { type: 'image_url', image_url: { url: projectedDataUrl } },
+          { type: 'text', text: userContent },
         ];
       }
+
+      const loopMessages: ProviderMessage[] = [
+        { role: 'system', content: systemContent },
+        { role: 'user', content: initialUserContent },
+      ];
 
       return {
         tools,
         loopMessages,
-        messages: isOneShotAction ? null : loopMessages,
-        oneShotMessages,
-        oneShotJsonSchema,
+        messages: loopMessages,
         supportsImages,
         modelRole,
         enableThinking,
-        isOneShotAction,
+        frames: inlineBodyEventVisual ? [inlineBodyEventVisual.frame] : [],
         message: userContent,
         currentInstruction: rawInstruction,
         instructionSource: origin === 'human' ? 'user' : 'autonomy',
@@ -811,7 +986,6 @@ export const environmentContextBuilderNode = defineNode({
         context: {
           kind: 'environment_tool_loop',
           origin,
-          triageRoute,
           enableThinking,
           quietHours,
           supportsImages,
@@ -919,7 +1093,7 @@ export const environmentContextBuilderNode = defineNode({
           metadata: {},
         }
       : withoutUnselectedVision;
-    const suppliedHistory = projectEnvironmentHistory(inputs.conversationHistory);
+    const suppliedHistory = projectEnvironmentHistory(filterOperationalInnerHistoryEntries(inputs.conversationHistory));
     const history = conversationMessages(
       suppliedHistory.conversation,
       includeRecentHistory,
@@ -1088,13 +1262,32 @@ export const environmentContextBuilderNode = defineNode({
       };
       if (evidence.currentEnvironment) evidence.currentEnvironment = compactEnvironment(evidence.currentEnvironment);
       if (evidence.execution) evidence.execution = compactExecution(evidence.execution);
+      const conversationOwner = resolveProfileUsername(context);
+      const conversationProfileHasModelsRegistry = Boolean(
+        conversationOwner
+        && conversationOwner !== 'anonymous'
+        && storageClient.exists({
+          username: conversationOwner,
+          category: 'config',
+          subcategory: 'etc',
+          relativePath: 'models.json',
+        }),
+      );
+      const conversationPromptInjectionEnabled = !conversationProfileHasModelsRegistry
+        || isPersonaPromptInjectionEnabled(
+          conversationOwner,
+          typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+        );
+      if (!conversationPromptInjectionEnabled && 'activePersona' in evidence) {
+        delete evidence.activePersona;
+      }
       const activePersona = isRecord(inputs.persona) ? (() => {
         const { $schema: _s, version: _v, lastUpdated: _u, learningProvenance: _l, notes: _n, decisionHeuristics: _d, ...rest } = inputs.persona;
         return rest;
       })() : inputs.persona;
       const conversationMessage = serializeContext({ ...evidence,
         ...(inputs.event ? { event: inputs.event } : {}),
-        ...(Object.hasOwn(inputs, 'persona') ? { activePersona } : {}),
+        ...(Object.hasOwn(inputs, 'persona') && conversationPromptInjectionEnabled ? { activePersona } : {}),
         ...(Object.hasOwn(inputs, 'robotStatus') && !Array.isArray(inputs.routingAnalysis?.conversationContext)
           ? { robotStatus: projectRobotStatusContext(inputs.robotStatus, false) } : {}),
         ...(Array.isArray(inputs.frames) && !Array.isArray(inputs.routingAnalysis?.conversationContext)

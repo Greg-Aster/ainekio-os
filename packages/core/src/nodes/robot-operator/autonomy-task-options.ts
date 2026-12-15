@@ -7,11 +7,11 @@ export const ROBOT_AUTONOMY_LIFECYCLE_TASK_IDS = new Set([
 
 export const DEFAULT_ROBOT_AUTONOMY_TASK_IDS = [
   ROBOT_AUTONOMY_EXECUTOR_TASK_ID,
-  'reflector',
-  'dreamer',
   'curiosity',
+  'inner-curiosity',
+  'daydreamer',
   'train-of-thought',
-  'desire-agent',
+  'reflector',
   'mood',
 ] as const
 

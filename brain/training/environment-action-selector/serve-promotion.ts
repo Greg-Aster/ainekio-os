@@ -11,6 +11,7 @@ const SUPPORTED_BASE_MODELS = new Set([
   'unsloth/Qwen3.5-0.8B',
   'unsloth/Qwen3.5-2B',
   'unsloth/Qwen3.5-9B',
+  'unsloth/Qwen4-35B-A3B',
 ])
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1'])
 const LOOPBACK_RESOLVED_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])

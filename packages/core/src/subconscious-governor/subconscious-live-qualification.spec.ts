@@ -902,7 +902,7 @@ test('Scenario 2: Seeing dirty dishes wakes dormant paused desire and dispatches
   }
 });
 
-test('Scenario 3: Idle -> Daydream wish seed dispatches desire-agent grounded in seed, and approved desires map to operation="execute"', async () => {
+test('Scenario 3: Awake connected robot defers desire-agent on daydream wish seeds; offline downtime dispatches desire-agent grounded in seed, and approved desires map to operation="execute"', async () => {
   saveActiveOperatorConfig({ autonomyMode: 'full', semiAssessmentMinutes: 5 });
   const sessionId = 'qual-sess-s3';
   const t0 = Date.parse('2026-12-04T14:00:00.000Z');
@@ -916,14 +916,62 @@ test('Scenario 3: Idle -> Daydream wish seed dispatches desire-agent grounded in
     timestamp: new Date(t0 - 8_000).toISOString(),
   });
 
-  const liveEval = await withUserContext({ userId: owner.id, username, role: 'owner' }, () =>
+  // 1. Awake connected physical robot (`bodyConnected: true`) with daydream wish seed + nascent desire
+  //    must NOT select `'desire-agent'` (long-horizon desire synthesis is owned by Sleep / offline downtime).
+  const isoSeed = new Date(t0 - 3_600_000).toISOString();
+  const nascentBookshelfSeed = {
+    id: 'desire-bookshelf-nascent-awake',
+    title: 'Organize the studio bookshelf',
+    description: 'Group technical reference books neatly on the studio shelf',
+    reason: 'Early daydream wish seed',
+    metrics: initializeDesireMetrics(),
+    source: 'dream' as const,
+    strength: 0.45,
+    baseWeight: 0.4,
+    threshold: 0.7,
+    decayRate: 0.03,
+    lastReviewedAt: isoSeed,
+    reinforcements: 0,
+    runCount: 0,
+    risk: 'low' as const,
+    requiredTrustLevel: 'supervised_auto' as const,
+    status: 'nascent' as const,
+    createdAt: isoSeed,
+    updatedAt: isoSeed,
+  };
+  const awakeEval = await withUserContext({ userId: owner.id, username, role: 'owner' }, () =>
     evaluateLiveSubconsciousGovernor({
       username,
       mode: 'full',
       sessionId,
       bodyConnected: true,
       observation: obsIdle as any,
+      desires: [nascentBookshelfSeed],
+      candidateTaskIds: ['robot-autonomy-executor', 'desire-agent', 'curiosity', 'daydreamer', 'reflector'],
       nowMs: t0,
+      timeZone: 'UTC',
+      triggerEmbeddingWarm: false,
+    }),
+  );
+  assert.notEqual(
+    awakeEval.salience.selectedOperationId,
+    'desire-agent',
+    'Awake connected robot must not select desire-agent for daydream wish seeds or nascent desires',
+  );
+  assert.equal(awakeEval.salience.operationScores['desire-agent'], 0);
+
+  // 2. Offline / disconnected-body downtime (`bodyConnected: false`) with desire-agent in candidateTaskIds
+  //    dispatches `'desire-agent'` (`agent.desire-generator` queued with the bookshelf daydream seed!).
+  resetLiveSubconsciousGovernorState(username);
+  const liveEval = await withUserContext({ userId: owner.id, username, role: 'owner' }, () =>
+    evaluateLiveSubconsciousGovernor({
+      username,
+      mode: 'full',
+      sessionId,
+      bodyConnected: false,
+      candidateTaskIds: ['desire-agent', 'curiosity', 'daydreamer', 'reflector'],
+      nowMs: t0,
+      timeZone: 'UTC',
       triggerEmbeddingWarm: false,
     }),
   );
@@ -932,9 +980,18 @@ test('Scenario 3: Idle -> Daydream wish seed dispatches desire-agent grounded in
   assert.equal(liveEval.salience.action, 'propose_switch');
   assert.equal(liveEval.salience.selectedOperationId, 'desire-agent');
 
+  // Graph clone enabling `desire-agent` in `task-catalog` for offline downtime / approved desire execution dispatch
+  const downtimeControllerGraph = structuredClone(controllerGraph);
+  const catalogNode = downtimeControllerGraph.nodes.find((n: any) => n.id === 'task-catalog');
+  if (catalogNode?.data?.properties && Array.isArray(catalogNode.data.properties.taskIds)) {
+    if (!catalogNode.data.properties.taskIds.includes('desire-agent')) {
+      catalogNode.data.properties.taskIds.push('desire-agent');
+    }
+  }
+
   await withUserContext({ userId: owner.id, username, role: 'owner' }, async () => {
     const controllerState = await runDurableGraphWithQueue({
-      graph: controllerGraph,
+      graph: downtimeControllerGraph,
       context: {
         userId: owner.id,
         username,
@@ -953,7 +1010,7 @@ test('Scenario 3: Idle -> Daydream wish seed dispatches desire-agent grounded in
   const desireGenTask = manager.getAllTasks().find(
     t => t.handler === 'agent.desire-generator' && t.state === 'queued',
   );
-  assert.ok(desireGenTask, 'Expected desire-agent (agent.desire-generator) queued from daydream seed');
+  assert.ok(desireGenTask, 'Expected desire-agent (agent.desire-generator) queued from daydream seed during offline downtime');
   assert.match(String(desireGenTask!.metadata?.decisionInstruction ?? ''), /organize the studio bookshelf/i);
   const parsedBrief = JSON.parse(String((desireGenTask!.input as any)?.graphContext?.taskBrief ?? '{}'));
   assert.match(String(parsedBrief.instruction ?? ''), /organize the studio bookshelf/i);
@@ -1065,7 +1122,9 @@ test('Scenario 3: Idle -> Daydream wish seed dispatches desire-agent grounded in
         sessionId,
         bodyConnected: true,
         observation: obsIdle as any,
+        candidateTaskIds: ['robot-autonomy-executor', 'desire-agent', 'reflector'],
         nowMs: t0 + 3_000,
+        timeZone: 'UTC',
         triggerEmbeddingWarm: false,
       }),
     );
@@ -1076,6 +1135,7 @@ test('Scenario 3: Idle -> Daydream wish seed dispatches desire-agent grounded in
         sessionId,
         bodyConnected: true,
         observation: obsIdle as any,
+        candidateTaskIds: ['robot-autonomy-executor', 'desire-agent', 'reflector'],
         activity: [{
           capabilityId: 'desire-agent',
           handler: 'agent.desire-planner',
@@ -1084,16 +1144,17 @@ test('Scenario 3: Idle -> Daydream wish seed dispatches desire-agent grounded in
           completedAt: new Date(t0 + 4_000).toISOString(),
         }],
         nowMs: t0 + 5_000,
+        timeZone: 'UTC',
         triggerEmbeddingWarm: false,
       }),
     );
     assert.equal(gatedAfterAttempt.gate.gatedOperations['desire-agent'], 'saturated_unchanged_evidence');
     assert.notEqual(gatedAfterAttempt.salience.selectedOperationId, 'desire-agent');
 
-    // Also run full `robot-autonomy-controller-mode.json` with the approved desire in Agency storage!
+    // Also run full `robot-autonomy-controller-mode.json` (with desire-agent enabled) with the approved desire in Agency storage!
     await withUserContext({ userId: owner.id, username, role: 'owner' }, async () => {
       const execController = await runDurableGraphWithQueue({
-        graph: controllerGraph,
+        graph: downtimeControllerGraph,
         context: {
           userId: owner.id,
           username,
@@ -1665,4 +1726,163 @@ test('Scenario 6: Reactive dormancy, Semi-Auto 5 Hz smooth accumulation & reset,
   assert.ok(medianMs < 10.0, `Expected 5 Hz closed-loop median latency < 10 ms CPU, got ${medianMs.toFixed(3)} ms`);
   assert.equal(llmCalls.length, 0, 'Expected 0 redundant LLM invocations across 100 quiet 5 Hz ticks');
   assert.ok(getLiveSubconsciousSession(username), 'Expected active in-memory SubconsciousGovernorSession');
+});
+
+test('Scenario 7: Embodied 9B lane exclusivity holds background Cortex agents during waiting Environment Mode execution while 5 Hz parallel reflex stays active', async () => {
+  saveActiveOperatorConfig({ autonomyMode: 'full', semiAssessmentMinutes: 5 });
+  const sessionId = 'qual-sess-s7-lane';
+  const morningMs = Date.parse('2026-12-04T08:35:00.000Z');
+
+  // Seed strong overnight dream catalyst that normally dispatches `reflector` / background inner agents
+  const dreamText = 'Wandering across a sunlit bridge listening to wind chimes echo down the valley';
+  recordDreamInForegroundMind(username, {
+    kind: 'dream',
+    summary: dreamText,
+    themes: ['bridge', 'wind-chimes'],
+    timestamp: new Date(morningMs - 60_000).toISOString(),
+  });
+
+  const obsTurning = buildObservation({
+    sessionId,
+    nowMs: morningMs,
+    activeWalk: true,
+    unexploredCount: 4,
+  });
+  recordEnvironmentObservation(obsTurning as any);
+
+  // Start an active embodied Environment Mode execution waiting on physical motion/camera receipt (`llm9bBusy === false`)
+  reasoningTurns = [
+    {
+      content: '',
+      thinking: 'Turning to scan the next unexplored sector.',
+      toolCalls: [
+        {
+          id: 'call_turn_lane_1',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({ kind: 'posture', description: 'scanning turn posture' }),
+          },
+        },
+      ],
+      finishReason: 'tool_calls',
+    },
+  ];
+
+  let activeExecId = '';
+  await withUserContext({ userId: owner.id, username, role: 'owner' }, async () => {
+    const started = await runDurableGraphWithQueue({
+      graph: envGraph,
+      context: {
+        userId: owner.id,
+        username,
+        sessionId,
+        cognitiveMode: 'environment',
+        environmentObservation: obsTurning,
+        environmentObservationCurrent: true,
+        robotOperatorContext: {
+          sessionId,
+          plannerDecision: {
+            instruction: 'Explore unexplored studio sectors',
+            reason: 'Spatial curiosity scan',
+          },
+          robotObserver: {
+            cycleId: 'cycle-lane-1',
+            step: 1,
+            triggerSource: 'autonomy',
+            graph: 'environment',
+            requestedBy: 'robot-autonomy-controller',
+          },
+        },
+      },
+    });
+    assert.equal(started.status, 'waiting');
+    activeExecId = started.executionId!;
+  });
+  llmCalls.length = 0;
+
+  const candidates = [
+    'robot-autonomy-executor',
+    'curiosity',
+    'inner-curiosity',
+    'train-of-thought',
+    'daydreamer',
+    'reflector',
+    'mood',
+  ];
+
+  // Tick 1: Mid-turn waiting on physical receipt (`llm9bBusy: false`) — MUST hold all background 9B ops and return action='continue', selectedOperationId=null
+  const tickMidTurn = await withUserContext({ userId: owner.id, username, role: 'owner' }, () =>
+    evaluateLiveSubconsciousGovernor({
+      username,
+      mode: 'full',
+      sessionId,
+      bodyConnected: true,
+      candidateTaskIds: candidates,
+      observation: obsTurning as any,
+      nowMs: morningMs,
+      timeZone: 'UTC',
+      triggerEmbeddingWarm: false,
+    }),
+  );
+
+  assert.equal(tickMidTurn.tokens.bodyAndCompute.llm9bBusy, false);
+  assert.deepEqual(tickMidTurn.gate.activeExecutionIds, [activeExecId]);
+  assert.equal(tickMidTurn.salience.action, 'continue');
+  assert.equal(tickMidTurn.salience.selectedOperationId, null);
+  for (const bgOp of ['curiosity', 'inner-curiosity', 'train-of-thought', 'daydreamer', 'reflector', 'mood']) {
+    assert.equal(
+      tickMidTurn.gate.gatedOperations[bgOp],
+      'embodied_lane_active',
+      `Expected ${bgOp} gated as embodied_lane_active during active Environment Mode wait`,
+    );
+    assert.equal(tickMidTurn.salience.operationScores[bgOp], 0);
+  }
+
+  // Tick 2 (+200ms): Greg enters camera view mid-turn -> 5 Hz parallel reflex STILL fires (happy + greet_person + steer),
+  // while Cortex background agents remain held (`action: 'continue'`, `selectedOperationId: null`)!
+  const gregDet = {
+    label: 'person',
+    score: 0.97,
+    trackId: 'trk-greg-lane',
+    box: boxAtBearingDeg(-12, 0.2, 0.6),
+    identity: {
+      trackId: 'trk-greg-lane',
+      state: 'face_match',
+      personId: 'greg',
+      name: 'Greg',
+      faceAgeMs: 0,
+      similarity: 0.95,
+    },
+  };
+  const obsGregMidTurn = buildObservation({
+    sessionId,
+    nowMs: morningMs + 200,
+    activeWalk: true,
+    unexploredCount: 4,
+    affordances: [{ id: 'aff-greg-lane', target: 'person', rangeMeters: 1.5, noveltyScore: 0.65, inspected: false }],
+    objects: [gregDet],
+  });
+  recordEnvironmentObservation(obsGregMidTurn as any);
+
+  const tickGregMidTurn = await withUserContext({ userId: owner.id, username, role: 'owner' }, () =>
+    evaluateLiveSubconsciousGovernor({
+      username,
+      mode: 'full',
+      sessionId,
+      bodyConnected: true,
+      candidateTaskIds: candidates,
+      observation: obsGregMidTurn as any,
+      nowMs: morningMs + 200,
+      timeZone: 'UTC',
+      triggerEmbeddingWarm: false,
+    }),
+  );
+
+  assert.equal(tickGregMidTurn.salience.action, 'continue');
+  assert.equal(tickGregMidTurn.salience.selectedOperationId, null);
+  assert.ok(tickGregMidTurn.reflexResult, '5 Hz parallel reflex must still run during active embodied wait');
+  assert.equal(tickGregMidTurn.reflexResult!.faceDispatched, true);
+  assert.equal(tickGregMidTurn.reflexResult!.speechQueued, true);
+  assert.ok(tickGregMidTurn.reflexResult!.steerEventId, 'Parallel steer must still record on active embodied execution');
 });

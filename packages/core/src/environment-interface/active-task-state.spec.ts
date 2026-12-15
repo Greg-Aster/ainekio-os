@@ -1268,7 +1268,8 @@ test('locomotion endpoint requests Finish once and requires original terminal re
   assert.equal(JSON.parse(result.pendingControls!.controls).speed, 0)
   const finishId = result.pendingControls!.commandId
   result = await f.advance(result)
-  assert.equal(f.dispatches.length, 1, 'repeated observation does not issue another Finish while the exact update is pending')
+  assert.equal(f.dispatches.filter(d => d.payload.handler === 'environment.command').length, 1, 'repeated observation does not issue another Finish while the exact update is pending')
+  assert.equal(f.dispatches.filter(d => d.payload.handler === 'environment.active-task-deadline').length, 1, 'Finish schedules a single terminal-receipt deadline')
   result = await f.receive(result, finishId, 'completed')
   assert.equal(result.stepIndex, 0)
   result = await f.receive(result, 'motion', 'completed')
@@ -1573,7 +1574,7 @@ for (const lateral of [true, false]) test(`locomotion Crab correction preserves 
   const f = fixture({ steps: [{ kind: 'action', action }] })
   recordEnvironmentObservation({ ...observation, capabilities: { ...observation.capabilities,
     locomotion: { commands: ['crab'], goalKinds: ['distance'], lateral } },
-    state: { ...observation.state, locomotionMeasurement: { position: { ...position, yMetres: 1.2 } } } })
+    state: { ...observation.state, locomotionMeasurement: { position: { ...position, xMetres: 0.2, yMetres: 0.6 } } } })
   const state = await f.advance(lateral ? { ...f.state, action, locomotion: { initial: { position }, latest: { position }, reached: false } }
     : { stepIndex: 0, updateRevision: 0, evidence: [] })
   if (!lateral) {
@@ -1590,10 +1591,17 @@ for (const lateral of [true, false]) test(`locomotion Crab correction preserves 
   assert.equal(state.objectiveComplete, undefined)
   assert.equal(state.finishRequestedAt, undefined)
   if (lateral) {
-    assert.equal(controls.lateral, -100)
+    assert.equal(controls.lateral, 100)
     assert.ok(Math.abs(controls.forward) < 1e-12)
     assert.equal(controls.turn, 0)
   }
+  // Overshooting 1.0m to 1.2m completes cleanly via Finish (speed=0) rather than reversing lateral to -100
+  recordEnvironmentObservation({ ...observation, capabilities: { ...observation.capabilities,
+    locomotion: { commands: ['crab'], goalKinds: ['distance'], lateral } },
+    state: { ...observation.state, locomotionMeasurement: { position: { ...position, xMetres: 0.2, yMetres: 1.2 } } } })
+  const overshot = await f.advance({ ...state, pendingControls: undefined, acknowledgedControls: state.pendingControls?.controls })
+  assert.ok(typeof overshot.finishRequestedAt === 'number', 'Overshot 1D Crab distance must request Finish cleanly')
+  assert.equal(JSON.parse(overshot.pendingControls!.controls).speed, 0)
   recordEnvironmentObservation(observation)
 })
 
@@ -1805,6 +1813,1333 @@ test('stalled Active Task distance step sends speed=0 Finish, records recovery e
     assert.equal(state.objectiveComplete, false)
     assert.equal(state.depthDemand?.ready, true, 'Incomplete stalled step retains warm depthDemand for turn recovery')
   } finally {
+    t.mock.timers.reset()
+    recordEnvironmentObservation(observation)
+  }
+})
+
+test('relativeTurn Finish replaces earlier yaw deadline and settles cleanly when terminal receipt is already queued past 5s wall clock', async t => {
+  const baseMs = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: baseMs })
+  const goal = { kind: 'relativeTurn' as const, degrees: -71, tolerance: 8 }
+  const action = { ...motion, direction: 'right' as const, locomotionGoal: goal }
+  const f = fixture({ steps: [{ kind: 'action', action }] })
+  const queuedEvents: any[] = []
+  ;(f.context as any).graphExecution.pendingEvents = () => queuedEvents
+  ;(f.context as any).graphExecution.waitForEvent = () => {
+    if (!queuedEvents.length) throw new Error('WAIT')
+    return queuedEvents.shift()
+  }
+  const mkYawObs = (dtMs: number, degrees: number, ttlMs = 1500) => ({
+    ...observation,
+    timestamp: new Date(baseMs + dtMs).toISOString(),
+    state: {
+      ...observation.state,
+      locomotionMeasurement: {
+        yaw: {
+          available: true, source: 'imu', robotId: 'p4', referenceId: 'boot',
+          observedAt: new Date(baseMs + dtMs).toISOString(),
+          expiresAt: new Date(baseMs + dtMs + ttlMs).toISOString(),
+          degrees, uncertaintyDegrees: null,
+        },
+      },
+    },
+  })
+  try {
+    // 1. Start turn at 0 deg -> schedules yaw expiry deadline at baseMs + 1500
+    recordEnvironmentObservation(mkYawObs(0, 0, 1500))
+    let state = await f.advance({ ...f.state, action })
+    assert.equal(state.deadlineAt, baseMs + 1500)
+    const earlierDeadlineId = state.deadlineEffectId
+    assert.ok(earlierDeadlineId)
+    if (state.pendingControls) state = await f.receive(state, state.pendingControls.commandId, 'completed')
+
+    // 2. Reach -71 deg at +1800ms -> requests Finish and replaces earlier yaw deadline with finishRequestedAt + 5000
+    t.mock.timers.setTime(baseMs + 1800)
+    recordEnvironmentObservation(mkYawObs(1800, -71, 1500))
+    state = await f.advance(state)
+    assert.equal(state.locomotion?.reached, true)
+    assert.equal(state.finishRequestedAt, baseMs + 1800)
+    assert.equal(state.deadlineAt, baseMs + 1800 + 5000)
+    assert.notEqual(state.deadlineEffectId, earlierDeadlineId)
+    assert.equal(JSON.parse(state.pendingControls!.controls).speed, 0)
+    assert.equal(
+      f.dispatches.some(d => d.payload.handler === 'environment.cancel-owned-work' && d.payload.input?.deadlineEffectId === earlierDeadlineId),
+      true,
+      'Requesting Finish must cancel the superseded yaw-expiry deadline',
+    )
+
+    // 3. Finish update ACK arrives at +1850ms
+    t.mock.timers.setTime(baseMs + 1850)
+    state = await f.receive(state, state.pendingControls!.commandId, 'completed')
+
+    // 4. Terminal physical_result for original motion is already queued in execution.pendingEvents()
+    //    at +2200ms, but step does not execute until +7500ms (> 5s after finishRequestedAt & past yaw expiresAt)
+    queuedEvents.push({
+      kind: 'physical_result',
+      actionId: 'motion',
+      payload: {
+        feedback: {
+          id: 'motion-completed',
+          actionId: 'motion',
+          type: 'completed',
+          message: 'done',
+          timestamp: new Date(baseMs + 2200).toISOString(),
+        },
+      },
+    })
+    t.mock.timers.setTime(baseMs + 7500)
+    state = await f.advance(state)
+    assert.equal(state.identificationError, undefined, 'Queued terminal receipt must not trigger false 5s Finish timeout')
+    assert.equal(state.cancellationRequestedAt, undefined)
+    assert.equal(state.locomotion?.incomplete, undefined)
+
+    // 5. Wait consumes the queued terminal receipt and completes the turn step cleanly
+    const waited = await wait.execute({ state }, f.context, {})
+    assert.equal(waited.state.stepIndex, 1)
+    assert.equal(waited.state.identificationError, undefined)
+    assert.equal(waited.state.failure, undefined)
+    assert.equal(waited.state.feedback?.type, 'completed')
+  } finally {
+    t.mock.timers.reset()
+    recordEnvironmentObservation(observation)
+  }
+})
+
+test('C13: distance walk dispatches depthDemand refresh after landmark reset even when existingConsumer and depthSpatial are warm, and does not let stale cached observation overwrite fresh work_result', async () => {
+  const {
+    dispatchEnvironmentVisualReads,
+    getActiveEnvironmentDepthConsumer,
+    recordEnvironmentVisualReadResult,
+  } = await import('./store.js')
+  const { getQueueManager } = await import('../queue/unified-queue-manager.js')
+  const { openExecutionStore } = await import('../durable-execution/storage.js')
+
+  const baseMs = Date.now()
+  const t0Iso = new Date(baseMs - 1000).toISOString()
+  const t1Iso = new Date(baseMs - 500).toISOString()
+  const t2Iso = new Date(baseMs).toISOString()
+  const expiresIso = new Date(baseMs + 10_000).toISOString()
+  const openDepthGrid = {
+    available: true,
+    schema: 'ainekio-depth-grid-v1',
+    rows: 8,
+    columns: 8,
+    centerMetres: 1.85,
+    values: Array.from({ length: 64 }, () => 1.85),
+    valid: Array.from({ length: 64 }, () => true),
+  }
+
+  // 1. Register an active warm depth consumer for this execution (e.g. from prior turn/inspect_frame)
+  const store = openExecutionStore('fixture')
+  const execRecord = store.create('fixture', {
+    graphId: 'c13-post-reset-depth-fixture',
+    graphHash: 'c13-v1',
+    runtimeVersion: 'fixture',
+    checkpointSchemaVersion: 1,
+    nodeVersions: {},
+  })
+  const resetObs = {
+    ...observation,
+    timestamp: t0Iso,
+    state: {
+      ...observation.state,
+      body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+      locomotionMeasurement: {
+        position: {
+          available: false,
+          reason: 'Camera tracking lost; new local reference established',
+          source: 'moge2-imu-landmark-odometry',
+          robotId: 'p4',
+          referenceId: 'reset-795',
+          frameCounter: 795,
+          frameId: 'ainekio-camera-gw-p4-1-795',
+          observedAt: t0Iso,
+          expiresAt: expiresIso,
+          depthSpatial: openDepthGrid,
+        } as any,
+      },
+    },
+  }
+  recordEnvironmentObservation(resetObs)
+  setEnvironmentBridgeEnabled(true)
+  const disconnect = subscribeEnvironmentActions(observation.sessionId, () => {})
+  const manager = getQueueManager()
+  const warmConsumerId = `${execRecord.executionId}:sense-depth`
+  manager.enqueue({
+    type: 'generic',
+    handler: 'environment.visual-read',
+    resource: `environment-depth-acquire:${warmConsumerId}`,
+    source: 'environment',
+    username: 'fixture',
+    maxAttempts: 1,
+    input: {
+      sessionId: observation.sessionId,
+      depthExecutionId: execRecord.executionId,
+      vision: { operation: 'depthDemand', consumerId: warmConsumerId, enabled: true },
+    },
+  })
+  const [acquired] = dispatchEnvironmentVisualReads(observation.sessionId, 'conn-c13')
+  assert.ok(acquired, 'Warm depthDemand acquisition must dispatch to adapter')
+  recordEnvironmentVisualReadResult({ ...acquired, vision: { enabled: true } })
+  assert.equal(getActiveEnvironmentDepthConsumer(observation.sessionId, execRecord.executionId), warmConsumerId)
+
+  try {
+    const walkAction = {
+      ...motion,
+      direction: 'forward' as const,
+      locomotionGoal: { kind: 'distance' as const, direction: 'forward' as const, metres: 0.4, tolerance: 0.08 },
+    }
+    const f = fixture({ steps: [{ kind: 'action', action: walkAction }] })
+    ;(f.context as any).graphExecution.executionId = execRecord.executionId
+    ;(f.context as any).activeTaskDecision = { ...decision, objectiveComplete: true }
+
+    // 2. Starting distance walk on stale available:false reset frame MUST NOT short-circuit depthDemand or fail in 0ms
+    let state = await f.advance({ stepIndex: 0, updateRevision: 0, evidence: [] })
+    assert.equal(state.done, undefined, 'Must not fail immediately against stale landmark-reset frame')
+    assert.equal(state.identificationError, undefined)
+    assert.equal(state.motionId, undefined)
+    assert.equal(state.depthDemand?.consumerId, warmConsumerId)
+    assert.equal(state.depthDemand?.ready, false)
+    assert.ok(state.depthDemand?.effectId)
+    assert.equal(f.dispatches.length, 1)
+    assert.equal(f.dispatches[0].payload.handler, 'environment.visual-read')
+    assert.deepEqual(f.dispatches[0].payload.input.vision, {
+      operation: 'depthDemand',
+      consumerId: warmConsumerId,
+      enabled: true,
+    })
+
+    // 3. depthDemand work_result returns fresh post-reset position (available: true, frame 796),
+    //    while cached bridge observation STILL holds stale reset frame 795 (available: false).
+    const freshMeasurement = {
+      position: {
+        available: true,
+        source: 'moge2-imu-landmark-odometry',
+        robotId: 'p4',
+        referenceId: 'post-reset-ref',
+        frameCounter: 796,
+        frameId: 'ainekio-camera-gw-p4-1-796',
+        observedAt: t1Iso,
+        expiresAt: expiresIso,
+        xMetres: 0,
+        yMetres: 0,
+        headingDegrees: 0,
+        uncertaintyMetres: null,
+        depthSpatial: openDepthGrid,
+      } as any,
+    }
+    state = (await wait.execute({
+      state: {
+        ...state,
+        pendingEvents: [{
+          kind: 'work_result',
+          payload: {
+            effectId: state.depthDemand!.effectId,
+            result: { state: 'completed', result: { vision: { enabled: true, locomotionMeasurement: freshMeasurement } } },
+          },
+        }],
+      },
+    }, f.context, {})).state
+    assert.equal(state.depthDemand?.ready, true)
+
+    // Next advance must preserve fresh work_result measurement and start the walk cleanly!
+    state = await f.advance(state)
+    assert.equal(state.done, undefined)
+    assert.equal(state.identificationError, undefined)
+    assert.equal(state.locomotion?.initial.position?.referenceId, 'post-reset-ref')
+    assert.equal(state.locomotion?.latest.position?.available, true)
+    assert.ok(state.motionId, 'Distance walk must start cleanly on post-reset position')
+    assert.equal(f.dispatches.filter(d => d.payload.handler === 'environment.command').length, 1)
+
+    // 4. Subsequent fresh live observation reaching 0.4m finishes and completes the walk cleanly
+    const moveId = state.motionId!
+    state = (await wait.execute({
+      state: { ...state, pendingEvents: [{ kind: 'action_accepted', actionId: moveId, payload: {} }] },
+    }, f.context, {})).state
+    recordEnvironmentObservation({
+      ...resetObs,
+      timestamp: t2Iso,
+      state: {
+        ...resetObs.state,
+        locomotionMeasurement: {
+          position: {
+            ...freshMeasurement.position,
+            frameCounter: 805,
+            frameId: 'ainekio-camera-gw-p4-1-805',
+            observedAt: t2Iso,
+            xMetres: 0.4,
+          },
+        },
+      },
+    })
+    state = await f.advance(state)
+    assert.equal(state.locomotion?.reached, true)
+    assert.equal(JSON.parse(state.pendingControls!.controls).speed, 0)
+    state = await f.receive(state, state.pendingControls!.commandId, 'completed')
+    state = await f.receive(state, moveId, 'completed')
+    state = await f.advance(state)
+    assert.equal(state.done, true)
+    assert.equal(state.objectiveComplete, true)
+  } finally {
+    store.close()
+    disconnect()
+    setEnvironmentBridgeEnabled(false)
+    recordEnvironmentObservation(observation)
+  }
+})
+
+test('C14-W2: thin 2-cell chair legs, row-7 near-floor obstacles, instant depth-grid wake, and short-TTL distance depthDemand refresh', async () => {
+  const {
+    effectiveForwardClearanceMetres,
+    evaluateLocomotionGoal,
+    summarizeDepthSpatialClearance,
+  } = await import('./active-task.js')
+  const {
+    dispatchEnvironmentVisualReads,
+    getActiveEnvironmentDepthConsumer,
+    recordEnvironmentLocomotionMeasurement,
+    recordEnvironmentVisualReadResult,
+  } = await import('./store.js')
+  const { getQueueManager } = await import('../queue/unified-queue-manager.js')
+  const { openExecutionStore } = await import('../durable-execution/storage.js')
+
+  const baseMs = Date.now()
+  const observedAt = new Date(baseMs).toISOString()
+  const expiresIso = new Date(baseMs + 10_000).toISOString()
+  const makeGridPos = (fillMetres: number, overrides: Array<[number, number, number]>, extra: Record<string, unknown> = {}) => {
+    const values = new Array<number>(64).fill(fillMetres)
+    const valid = new Array<boolean>(64).fill(true)
+    for (const [r, c, v] of overrides) values[r * 8 + c] = v
+    return {
+      available: true as const,
+      source: 'moge2-imu-landmark-odometry',
+      robotId: 'p4',
+      referenceId: 'c14-ref',
+      observedAt,
+      expiresAt: expiresIso,
+      xMetres: 0,
+      yMetres: 0,
+      headingDegrees: 0,
+      uncertaintyMetres: null,
+      depthSpatial: {
+        available: true,
+        schema: 'ainekio-depth-grid-v1',
+        rows: 8,
+        columns: 8,
+        values,
+        valid,
+      },
+      ...extra,
+    } as any
+  }
+
+  // 1. Narrow 2-cell vertical chair leg in center (<0.30m) is caught while single-cell speckle is ignored
+  const twoCellChairLeg = makeGridPos(1.8, [[2, 3, 0.22], [3, 3, 0.22]])
+  const twoCellClearance = summarizeDepthSpatialClearance(twoCellChairLeg)!
+  assert.equal(twoCellClearance.centerMetres, 0.22)
+  assert.equal(effectiveForwardClearanceMetres(twoCellClearance), 0.22)
+  const walkGoal = { kind: 'distance' as const, direction: 'forward' as const, metres: 0.6, tolerance: 0.05 }
+  const blockedTwoCell = evaluateLocomotionGoal(walkGoal, { position: twoCellChairLeg }, { position: twoCellChairLeg }, baseMs + 50)
+  assert.equal(blockedTwoCell.forward, 0)
+  assert.match(blockedTwoCell.reason ?? '', /Forward path blocked at 0\.22m/)
+
+  const singleSpeckle = makeGridPos(1.8, [[3, 3, 0.15]])
+  const speckleClearance = summarizeDepthSpatialClearance(singleSpeckle)!
+  assert.equal(speckleClearance.centerMetres, 1.8)
+  const clearSpeckle = evaluateLocomotionGoal(walkGoal, { position: singleSpeckle }, { position: singleSpeckle }, baseMs + 50)
+  assert.equal(clearSpeckle.forward, 100)
+  assert.equal(clearSpeckle.reason, undefined)
+
+  // 2. Bottom near-floor row 7 obstacle (<0.30m) with completely clear center (1.8m) blocks walk, steers/blocks approach, and halts visual/target-coast forward motion
+  const row7ChairBase = makeGridPos(1.8, [[7, 3, 0.19], [7, 4, 0.19]])
+  const row7Clearance = summarizeDepthSpatialClearance(row7ChairBase)!
+  assert.equal(row7Clearance.centerMetres, 1.8)
+  assert.equal(row7Clearance.nearFloorMetres, 0.19)
+  assert.equal(effectiveForwardClearanceMetres(row7Clearance), 0.19)
+
+  // 2a. In-flight forward distance walk halts on near-floor row 7
+  const blockedRow7Walk = evaluateLocomotionGoal(walkGoal, { position: row7ChairBase }, { position: row7ChairBase }, baseMs + 50)
+  assert.equal(blockedRow7Walk.forward, 0)
+  assert.match(blockedRow7Walk.reason ?? '', /Forward path blocked at 0\.19m/)
+
+  // 2b. Early clearance during odometry dropout halts on near-floor row 7
+  const row7LostOdom = { ...row7ChairBase, available: false, reason: 'Camera tracking lost' }
+  const blockedRow7Early = evaluateLocomotionGoal(walkGoal, { position: row7LostOdom }, { position: row7ChairBase }, baseMs + 50)
+  assert.equal(blockedRow7Early.forward, 0)
+  assert.match(blockedRow7Early.reason ?? '', /Forward path blocked at 0\.19m/)
+
+  // 2c. Approach halts cleanly and reports suggestedTurn on near-floor obstacle (zero hardcoded detour)
+  const approachGoal = {
+    kind: 'approach' as const,
+    target: { frameId: 'f-c14', frameTimestamp: observedAt, box: { x: 0.4, y: 0.3, width: 0.2, height: 0.2 }, trackId: 'trk-c14' },
+    proximity: { kind: 'imageRelative' as const, boxHeight: 0.55, tolerance: 0.04 },
+  }
+  const targetMeas = {
+    available: true as const, source: 'visual-tracking', robotId: 'p4', referenceId: 'c14-ref',
+    frameId: 'f-c14', trackId: 'trk-c14', observedAt, expiresAt: expiresIso,
+    boxHeight: 0.25, horizontalOffset: 0, uncertaintyMetres: null,
+  }
+  const steeredApproach = evaluateLocomotionGoal(approachGoal, { position: row7ChairBase, target: targetMeas }, { position: row7ChairBase, target: targetMeas }, baseMs + 50)
+  assert.equal(steeredApproach.forward, 0)
+  assert.equal(steeredApproach.turn, 0)
+  assert.match(steeredApproach.reason ?? '', /Forward path blocked.*suggestedTurn=left/)
+  assert.equal(steeredApproach.progress.obstacleAvoidanceTurn, undefined)
+
+  const boxedRow7 = makeGridPos(0.22, [
+    [2, 2, 1.8], [2, 3, 1.8], [2, 4, 1.8], [2, 5, 1.8],
+    [3, 2, 1.8], [3, 3, 1.8], [3, 4, 1.8], [3, 5, 1.8],
+    [4, 2, 1.8], [4, 3, 1.8], [4, 4, 1.8], [4, 5, 1.8],
+    [5, 2, 1.8], [5, 3, 1.8], [5, 4, 1.8], [5, 5, 1.8],
+    [6, 2, 1.8], [6, 3, 1.8], [6, 4, 1.8], [6, 5, 1.8],
+    [7, 3, 0.19], [7, 4, 0.19],
+  ])
+  const haltedApproach = evaluateLocomotionGoal(approachGoal, { position: boxedRow7, target: targetMeas }, { position: boxedRow7, target: targetMeas }, baseMs + 50)
+  assert.equal(haltedApproach.forward, 0)
+  assert.match(haltedApproach.reason ?? '', /Forward path blocked at 0\.19m/)
+
+  // 2d. Active-task visual walk & image-relative coast respect nearFloorMetres
+  const visualAction = { ...motion, locomotionGoal: { kind: 'visual' as const, target: 'cup', completionCriteria: 'Cup visible' } }
+  const fVisual = fixture({
+    steps: [{
+      kind: 'behavior', target: 'cup', completionCriteria: 'Cup visible',
+      motion: visualAction, candidateLabels: ['cup'], identifyEveryFrames: 5, steering: null,
+    }],
+  })
+  recordEnvironmentObservation({
+    ...observation,
+    state: {
+      ...observation.state,
+      body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+      locomotionMeasurement: {
+        camera: { available: true, source: 'camera', robotId: 'p4', referenceId: 'cam', observedAt, expiresAt: expiresIso },
+        position: boxedRow7,
+      },
+    },
+  })
+  const blockedVisual = await fVisual.advance({ ...fVisual.state, action: visualAction })
+  assert.match(blockedVisual.locomotion?.incomplete ?? '', /Forward path blocked at 0\.19m/)
+  assert.equal(JSON.parse(blockedVisual.pendingControls!.controls).speed, 0)
+
+  const coastAction = { ...motion, locomotionGoal: approachGoal }
+  const fCoast = fixture({ steps: [{ kind: 'action', action: coastAction }] })
+  recordEnvironmentObservation({
+    ...observation,
+    state: {
+      ...observation.state,
+      body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+      gateway: { robots: { p4: { epoch: 1, connection_state: 'online' } } },
+      perception: {
+        version: 1, robotId: 'p4', epoch: 1, gatewayInstance: 'gateway', frameCounter: 50,
+        timeBasis: 'gateway_receipt', observedAt, expiresAt: expiresIso,
+        backend: 'fixture', model: 'fixture', summary: 'none', objects: [], uncertainties: [],
+      },
+      locomotionMeasurement: { position: row7ChairBase },
+    },
+  })
+  const coastState = await fCoast.advance({
+    ...fCoast.state,
+    action: coastAction,
+    locomotion: {
+      initial: { target: targetMeas },
+      latest: { target: targetMeas },
+      reached: false,
+      lastSeenTarget: { observedAtMs: Date.now() - 200, horizontalOffset: 0.1, boxHeight: 0.25 },
+    },
+  })
+  assert.equal(coastState.locomotion?.progress?.targetCoasting, true)
+  assert.equal(JSON.parse(coastState.pendingControls!.controls).forward, 0, 'Target coast must halt forward motion when nearFloorMetres < 0.30m')
+
+  // 3. store.ts recordEnvironmentLocomotionMeasurement wakes active locomotion waiter immediately on ainekio-depth-grid-v1 < 0.30m obstacle
+  const store = openExecutionStore('fixture')
+  const wakeExec = store.create('fixture', {
+    graphId: 'c14-depth-wake-fixture',
+    graphHash: 'c14-v1',
+    runtimeVersion: 'fixture',
+    checkpointSchemaVersion: 1,
+    nodeVersions: {},
+  })
+  const lease = store.claim(wakeExec.executionId, {
+    graphId: 'c14-depth-wake-fixture',
+    graphHash: 'c14-v1',
+    runtimeVersion: 'fixture',
+    checkpointSchemaVersion: 1,
+    nodeVersions: {},
+  })
+  store.settle(lease, 'waiting', `active_task:${observation.sessionId}:perception:locomotion`)
+  store.release(lease)
+
+  const openPos = makeGridPos(1.8, [])
+  recordEnvironmentObservation({
+    ...observation,
+    timestamp: observedAt,
+    state: {
+      ...observation.state,
+      body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+      locomotionMeasurement: { position: openPos },
+    },
+  })
+  const wokeCalls: any[] = []
+  const fakeEnqueue = async (input: any) => { wokeCalls.push(input); return { id: `wake-${wokeCalls.length}` } as any }
+  try {
+    // First call establishes baseline wake snapshot with open clearance (1.8m)
+    await recordEnvironmentLocomotionMeasurement(observation.sessionId, { position: openPos }, fakeEnqueue, 'fixture')
+    assert.equal(wokeCalls.length, 1)
+
+    // Consume the initial wake event and return execution to waiting (mirroring live graph.resume)
+    const wakeEvents1 = store.events(wakeExec.executionId, 0)
+    assert.equal(wakeEvents1.length, 1)
+    const lease2 = store.claim(wakeExec.executionId, {
+      graphId: 'c14-depth-wake-fixture',
+      graphHash: 'c14-v1',
+      runtimeVersion: 'fixture',
+      checkpointSchemaVersion: 1,
+      nodeVersions: {},
+    })
+    store.db.transaction(() => store.commitTransition(wakeExec.executionId, 'c14-wake-cp', {
+      transitionId: 'c14-consume-wake-1',
+      processedEventIds: wakeEvents1.map(e => e.eventId),
+    }))()
+    store.settle(lease2, 'waiting', `active_task:${observation.sessionId}:perception:locomotion`)
+    store.release(lease2)
+
+    // Second call <400ms later with unchanged posX/posY/yaw and open clearance does NOT wake
+    await recordEnvironmentLocomotionMeasurement(observation.sessionId, { position: { ...openPos, frameCounter: 2 } }, fakeEnqueue, 'fixture')
+    assert.equal(wokeCalls.length, 1, 'Unchanged open depth grid within 400ms stays coalesced')
+
+    // Third call <400ms later with unchanged posX/posY/yaw and 2-cell near-floor chair leg (<0.30m) wakes IMMEDIATELY
+    await recordEnvironmentLocomotionMeasurement(observation.sessionId, { position: { ...row7ChairBase, frameCounter: 3 } }, fakeEnqueue, 'fixture')
+    assert.equal(wokeCalls.length, 2, 'Depth-grid <0.30m obstacle must wake locomotion waiters immediately without waiting 400ms')
+
+    // 4. Distance walk refreshes depthDemand when warmPosition.expiresAt has < 1200ms TTL remaining, and reuses warm consumer when >= 1200ms
+    const warmExec = store.create('fixture', {
+      graphId: 'c14-ttl-fixture',
+      graphHash: 'c14-v1',
+      runtimeVersion: 'fixture',
+      checkpointSchemaVersion: 1,
+      nodeVersions: {},
+    })
+    setEnvironmentBridgeEnabled(true)
+    const disconnect = subscribeEnvironmentActions(observation.sessionId, () => {})
+    try {
+      const manager = getQueueManager()
+      const warmConsumerId = `${warmExec.executionId}:sense-depth`
+      manager.enqueue({
+        type: 'generic',
+        handler: 'environment.visual-read',
+        resource: `environment-depth-acquire:${warmConsumerId}`,
+        source: 'environment',
+        username: 'fixture',
+        maxAttempts: 1,
+        input: {
+          sessionId: observation.sessionId,
+          depthExecutionId: warmExec.executionId,
+          vision: { operation: 'depthDemand', consumerId: warmConsumerId, enabled: true },
+        },
+      })
+      const [acquired] = dispatchEnvironmentVisualReads(observation.sessionId, 'conn-c14-ttl')
+      assert.ok(acquired)
+      recordEnvironmentVisualReadResult({ ...acquired, vision: { enabled: true } })
+      assert.equal(getActiveEnvironmentDepthConsumer(observation.sessionId, warmExec.executionId), warmConsumerId)
+
+      const walkAction = { ...motion, direction: 'forward' as const, locomotionGoal: walkGoal }
+
+      // 4a. Short TTL (500ms < 1200ms) -> must dispatch depthDemand refresh instead of launching immediately
+      const shortTtlNow = Date.now()
+      recordEnvironmentObservation({
+        ...observation,
+        timestamp: new Date(shortTtlNow).toISOString(),
+        state: {
+          ...observation.state,
+          body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+          locomotionMeasurement: {
+            position: {
+              ...openPos,
+              observedAt: new Date(shortTtlNow - 2_000).toISOString(),
+              expiresAt: new Date(shortTtlNow + 500).toISOString(),
+            },
+          },
+        },
+      })
+      const fShort = fixture({ steps: [{ kind: 'action', action: walkAction }] })
+      ;(fShort.context as any).graphExecution.executionId = warmExec.executionId
+      const shortState = await fShort.advance({ stepIndex: 0, updateRevision: 0, evidence: [] })
+      assert.equal(shortState.depthDemand?.ready, false, 'Short <1200ms TTL warmPosition must trigger depthDemand refresh')
+      assert.equal(shortState.motionId, undefined)
+      assert.equal(fShort.dispatches.length, 1)
+      assert.equal(fShort.dispatches[0].payload.input.vision.operation, 'depthDemand')
+
+      // 4b. Sufficient TTL (2500ms >= 1200ms) -> reuses warm consumer directly without extra depthDemand refresh
+      const freshTtlNow = Date.now()
+      recordEnvironmentObservation({
+        ...observation,
+        timestamp: new Date(freshTtlNow).toISOString(),
+        state: {
+          ...observation.state,
+          body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+          locomotionMeasurement: {
+            position: {
+              ...openPos,
+              observedAt: new Date(freshTtlNow).toISOString(),
+              expiresAt: new Date(freshTtlNow + 2_500).toISOString(),
+            },
+          },
+        },
+      })
+      const fFresh = fixture({ steps: [{ kind: 'action', action: walkAction }] })
+      ;(fFresh.context as any).graphExecution.executionId = warmExec.executionId
+      const freshState = await fFresh.advance({ stepIndex: 0, updateRevision: 0, evidence: [] })
+      assert.equal(freshState.depthDemand?.ready, true, 'Fresh >=1200ms TTL warmPosition reuses warm depthDemand')
+      assert.ok(freshState.motionId, 'Distance walk launches immediately when warmPosition has sufficient TTL')
+      assert.equal(fFresh.dispatches.some(d => d.payload.input?.vision?.operation === 'depthDemand'), false)
+    } finally {
+      disconnect()
+      setEnvironmentBridgeEnabled(false)
+    }
+  } finally {
+    store.close()
+    recordEnvironmentObservation(observation)
+  }
+})
+
+test('missing steering ACK never blocks stopping: requests standing-hold cancel immediately, fences late steering replies, and preserves arrived vs interrupted semantics', async t => {
+  const baseMs = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: baseMs })
+  const initialFence = [observation.sessionId, 'gateway', 'p4', 1, 20]
+  const cancelledFence = [observation.sessionId, 'gateway', 'p4', 1, 25]
+  const mkYawObs = (dtMs: number, degrees: number) => ({
+    ...observation,
+    timestamp: new Date(baseMs + dtMs).toISOString(),
+    state: {
+      ...observation.state,
+      locomotionMeasurement: {
+        yaw: {
+          available: true,
+          source: 'imu',
+          robotId: 'p4',
+          referenceId: 'boot',
+          observedAt: new Date(baseMs + dtMs).toISOString(),
+          expiresAt: new Date(baseMs + dtMs + 4_000).toISOString(),
+          degrees,
+          uncertaintyDegrees: null,
+        },
+      },
+    },
+  })
+
+  try {
+    // 1. ARRIVED locomotionGoal (73 deg turn) with missing steering ACK (both in-flight and outcome_unknown)
+    for (const timedOutAck of [false, true]) {
+      const turnAction = {
+        ...motion,
+        direction: 'left' as const,
+        locomotionGoal: { kind: 'relativeTurn' as const, degrees: 73, tolerance: 5 },
+      }
+      const f = fixture({ steps: [{ kind: 'action', action: turnAction }] })
+      ;(f.context as any).activeTaskDecision = { ...decision, objectiveComplete: true }
+
+      recordEnvironmentObservation(mkYawObs(0, 0))
+      let state = await f.advance({
+        ...f.state,
+        action: turnAction,
+        interpretationFence: JSON.stringify(initialFence),
+      })
+      const unackedSteering = state.pendingControls!
+      assert.ok(unackedSteering, 'Initial non-zero steering update is in flight')
+      assert.notEqual(JSON.parse(unackedSteering.controls).speed, 0)
+      if (timedOutAck) {
+        state = await f.receive(state, unackedSteering.commandId, 'outcome_unknown')
+        assert.equal(state.pendingControls?.commandId, unackedSteering.commandId)
+      }
+
+      // Endpoint reached at +600ms while steering ACK is still missing
+      t.mock.timers.setTime(baseMs + 600)
+      recordEnvironmentObservation(mkYawObs(600, 73))
+      const dispatchesBeforeStop = f.dispatches.length
+      state = await f.advance(state)
+
+      const newDispatches = f.dispatches.slice(dispatchesBeforeStop)
+      const cancelDispatch = newDispatches.find(d => d.payload.handler === 'environment.cancel-owned-work' && d.payload.input?.actionId === 'motion')
+      assert.ok(cancelDispatch, 'Must dispatch standing-hold cancel-owned-work immediately without waiting 5s behind pendingControls')
+      assert.equal(newDispatches.some(d => d.payload.input?.movementUpdate), false, 'Must not queue another movementUpdate behind unacknowledged steering')
+      assert.equal(newDispatches.some(d => d.payload.input?.type === 'stop' && d.payload.input?.detach === true), false, 'Must never release/detach servos')
+      assert.equal(state.stopReason, 'arrived')
+      assert.equal(state.cancellationRequestedAt, baseMs + 600)
+      assert.equal(state.deadlineAt, baseMs + 600 + 2_000)
+
+      // Late steering ACK arriving after stop was requested cannot dispatch new steering or duplicate cancel
+      state = await f.receive(state, unackedSteering.commandId, 'completed')
+      assert.equal(state.pendingControls, undefined)
+      const dispatchesAfterLateAck = f.dispatches.length
+      t.mock.timers.setTime(baseMs + 750)
+      recordEnvironmentObservation(mkYawObs(750, 74))
+      state = await f.advance(state)
+      assert.equal(
+        f.dispatches.slice(dispatchesAfterLateAck).some(d => d.payload.handler === 'environment.command' || (d.payload.handler === 'environment.cancel-owned-work' && d.payload.input?.actionId === 'motion')),
+        false,
+        'Late steering ACK during active stop must not emit new steering or duplicate cancel',
+      )
+
+      // Correlated parent cancelled receipt advances fence, preserves raw receipt, and completes arrived objective
+      state = await f.receive(state, 'motion', 'cancelled', { code: 'stop', interpretationBody: cancelledFence })
+      assert.equal(state.stepIndex, 1)
+      assert.equal(state.interpretationFence, JSON.stringify(cancelledFence))
+      assert.equal(state.completedActionId, 'motion')
+      assert.equal(state.feedback?.type, 'cancelled')
+      state = await f.advance(state)
+      assert.equal(state.done, true)
+      assert.equal(state.objectiveComplete, true)
+      assert.equal(state.identificationError, undefined)
+      assert.equal(state.failure, undefined)
+    }
+
+    // 2. INTERRUPTED locomotionGoal (<0.30m obstacle block) with missing steering ACK preserves incomplete semantics and clears deadline
+    const blockedGrid = (() => {
+      const values = new Array<number>(64).fill(1.5)
+      for (const r of [2, 3, 4]) for (const c of [2, 3, 4, 5]) values[r * 8 + c] = 0.21
+      return { available: true, schema: 'ainekio-depth-grid-v1', rows: 8, columns: 8, values, valid: new Array<boolean>(64).fill(true) }
+    })()
+    const walkAction = {
+      ...motion,
+      direction: 'forward' as const,
+      locomotionGoal: { kind: 'distance' as const, direction: 'forward' as const, metres: 0.5, tolerance: 0.05 },
+    }
+    const fBlocked = fixture({ steps: [{ kind: 'action', action: walkAction }] })
+    ;(fBlocked.context as any).activeTaskDecision = { ...decision, objectiveComplete: true }
+    const startPos = {
+      available: true,
+      source: 'calibrated-ground-plane',
+      robotId: 'p4',
+      referenceId: 'plane-1',
+      observedAt: new Date(baseMs).toISOString(),
+      expiresAt: new Date(baseMs + 4_000).toISOString(),
+      xMetres: 0,
+      yMetres: 0,
+      headingDegrees: 0,
+      uncertaintyMetres: 0.02,
+    }
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs).toISOString(),
+      state: { ...observation.state, locomotionMeasurement: { position: startPos } },
+    })
+    let blockedState = await fBlocked.advance({
+      ...fBlocked.state,
+      action: walkAction,
+      locomotion: { initial: { position: startPos }, latest: { position: startPos }, reached: false },
+    })
+    assert.ok(blockedState.pendingControls, 'Forward steering update in flight without ACK')
+
+    t.mock.timers.setTime(baseMs + 300)
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs + 300).toISOString(),
+      state: {
+        ...observation.state,
+        locomotionMeasurement: {
+          position: {
+            ...startPos,
+            observedAt: new Date(baseMs + 300).toISOString(),
+            xMetres: 0.08,
+            depthSpatial: blockedGrid,
+          } as any,
+        },
+      },
+    })
+    const beforeObstacleDispatches = fBlocked.dispatches.length
+    blockedState = await fBlocked.advance(blockedState)
+    assert.equal(blockedState.stopReason, 'interrupted')
+    assert.ok(
+      fBlocked.dispatches.slice(beforeObstacleDispatches).some(d => d.payload.handler === 'environment.cancel-owned-work' && d.payload.input?.actionId === 'motion'),
+      'Obstacle block with unacknowledged pendingControls must immediately request standing-hold cancel',
+    )
+    const activeDeadlineId = blockedState.deadlineEffectId
+    assert.ok(activeDeadlineId)
+
+    blockedState = await fBlocked.receive(blockedState, 'motion', 'cancelled', { code: 'stop' })
+    assert.equal(blockedState.done, true)
+    assert.equal(blockedState.objectiveComplete, false, 'Interrupted move must never report arrived/completed')
+    assert.equal(blockedState.stepIndex, 0)
+    assert.equal(blockedState.completedActionId, 'motion')
+    assert.equal(blockedState.deadlineEffectId, undefined, 'Settling interrupted move must clear its confirmation deadline')
+    assert.ok(
+      fBlocked.dispatches.some(d => d.payload.handler === 'environment.cancel-owned-work' && d.payload.input?.deadlineEffectId === activeDeadlineId),
+      'Confirmation deadline work item must be explicitly cancelled on parent termination',
+    )
+    assert.match(String(blockedState.identificationError), /Forward path blocked at 0\.21m/)
+
+    // 3. Behavior visual completion with missing steering ACK completes on standing-hold stop, but rejects servo_stall release
+    for (const hardwareStall of [false, true]) {
+      const fBehavior = fixture(search)
+      let bState = await fBehavior.advance({ ...fBehavior.state, snapshotId: 'pending-capture' })
+      assert.ok(bState.pendingControls, 'Behavior steering update is unacknowledged')
+      bState = await fBehavior.advance({ ...bState, planningRequired: undefined, identification: identified })
+      assert.equal(bState.stopReason, 'arrived')
+      assert.ok(fBehavior.dispatches.some(d => d.payload.handler === 'environment.cancel-owned-work' && d.payload.input?.actionId === 'motion'))
+      bState = await fBehavior.receive(
+        bState,
+        'motion',
+        'cancelled',
+        hardwareStall ? { code: 'servo_stall', outputs_released: true } : { code: 'stop' },
+      )
+      if (hardwareStall) {
+        assert.equal(bState.stepIndex, 0)
+        assert.equal(bState.failure?.type, 'cancelled')
+        bState = await fBehavior.advance(bState)
+        assert.equal(bState.done, true)
+        assert.equal(bState.objectiveComplete, false, 'Hardware servo_stall PWM release must never count as clean arrival')
+      } else {
+        assert.equal(bState.stepIndex, 1)
+        assert.equal(bState.visualCompletionSatisfied, true)
+      }
+    }
+
+    // 4. If Finish (speed: 0) was sent on a clear channel and its own ACK times out (outcome_unknown), escalate immediately to cancelOwnedWork
+    const fFinishTimeout = fixture(search)
+    let ftState = await fFinishTimeout.advance({ ...fFinishTimeout.state, identification: identified })
+    const finishCmdId = ftState.pendingControls!.commandId
+    assert.equal(JSON.parse(ftState.pendingControls!.controls).speed, 0)
+    assert.equal(ftState.cancellationRequestedAt, undefined)
+    ftState = await fFinishTimeout.receive(ftState, finishCmdId, 'outcome_unknown')
+    ftState = await fFinishTimeout.advance(ftState)
+    assert.ok(ftState.cancellationRequestedAt, 'Timed-out Finish ACK escalates immediately to standing-hold cancel')
+    assert.ok(fFinishTimeout.dispatches.some(d => d.payload.handler === 'environment.cancel-owned-work' && d.payload.input?.actionId === 'motion'))
+  } finally {
+    t.mock.timers.reset()
+    recordEnvironmentObservation(observation)
+  }
+})
+
+test('C22: distance walk latches first valid post-start MoGe reference across cold/pre-stride local-reference establishment while preserving honest mid-walk tracking loss', async t => {
+  const baseMs = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: baseMs })
+  const openDepthGrid = {
+    available: true,
+    schema: 'ainekio-depth-grid-v1',
+    rows: 8,
+    columns: 8,
+    centerMetres: 1.9,
+    values: Array.from({ length: 64 }, () => 1.9),
+    valid: Array.from({ length: 64 }, () => true),
+  }
+  const walkGoal = { kind: 'distance' as const, direction: 'forward' as const, metres: 0.4, tolerance: 0.05 }
+  const walkAction = { ...motion, direction: 'forward' as const, locomotionGoal: walkGoal }
+
+  setEnvironmentBridgeEnabled(true)
+  const disconnect = subscribeEnvironmentActions(observation.sessionId, () => {})
+  try {
+    // 1. Pre-stride 1-frame "Camera tracking lost; new local reference established" (< 0.03m alongTrack) pauses forward=0,
+    //    then latches the newly established referenceId on the next valid keyframe and walks the full 0.40m cleanly.
+    const preStridePos = {
+      available: true,
+      source: 'moge2-imu-landmark-odometry',
+      robotId: 'p4',
+      referenceId: 'pre-stride-ref',
+      frameCounter: 705,
+      observedAt: new Date(baseMs).toISOString(),
+      expiresAt: new Date(baseMs + 2_500).toISOString(),
+      xMetres: -0.01,
+      yMetres: 0.01,
+      headingDegrees: 0,
+      uncertaintyMetres: null,
+      depthSpatial: openDepthGrid,
+    }
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs).toISOString(),
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: { position: preStridePos as any },
+      },
+    })
+    const fStartup = fixture({ steps: [{ kind: 'action', action: walkAction }] })
+    ;(fStartup.context as any).activeTaskDecision = { ...decision, objectiveComplete: true }
+    let s = await fStartup.advance({
+      ...fStartup.state,
+      action: walkAction,
+      depthDemand: { consumerId: 'c22-warm', ready: true },
+      locomotion: { initial: { position: preStridePos as any }, latest: { position: preStridePos as any }, reached: false },
+    })
+    if (s.pendingControls) s = await fStartup.receive(s, s.pendingControls.commandId, 'completed')
+
+    // First post-acceptance frame establishes a new local reference (priorAlongTrackMetres = 0 <= 0.03m)
+    t.mock.timers.setTime(baseMs + 900)
+    const startupResetPos = {
+      available: false,
+      reason: 'Camera tracking lost; new local reference established',
+      source: 'moge2-imu-landmark-odometry',
+      robotId: 'p4',
+      referenceId: 'post-turn-ref',
+      frameCounter: 708,
+      observedAt: new Date(baseMs + 900).toISOString(),
+      expiresAt: new Date(baseMs + 3_400).toISOString(),
+      depthSpatial: openDepthGrid,
+    }
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs + 900).toISOString(),
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: { position: startupResetPos as any },
+      },
+    })
+    s = await fStartup.advance(s)
+    assert.equal(s.locomotion?.incomplete, undefined, 'Startup 1-frame local reference establishment must not abort walk')
+    assert.equal(s.finishRequestedAt, undefined)
+    assert.equal(s.cancellationRequestedAt, undefined)
+    assert.equal(s.locomotion?.awaitingStartupReferenceId, 'post-turn-ref')
+    assert.equal(JSON.parse(s.pendingControls!.controls).forward, 0, 'Must hold forward=0 while awaiting post-reset keyframe')
+    s = await fStartup.receive(s, s.pendingControls!.commandId, 'completed')
+
+    // Next frame arrives on 'post-turn-ref' with available: true -> latches initial.position and resumes walking
+    t.mock.timers.setTime(baseMs + 1_800)
+    const postTurnOrigin = {
+      available: true,
+      source: 'moge2-imu-landmark-odometry',
+      robotId: 'p4',
+      referenceId: 'post-turn-ref',
+      frameCounter: 709,
+      observedAt: new Date(baseMs + 1_800).toISOString(),
+      expiresAt: new Date(baseMs + 4_300).toISOString(),
+      xMetres: 0.02,
+      yMetres: -0.01,
+      headingDegrees: 0,
+      uncertaintyMetres: null,
+      depthSpatial: openDepthGrid,
+    }
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs + 1_800).toISOString(),
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: { position: postTurnOrigin as any },
+      },
+    })
+    s = await fStartup.advance(s)
+    assert.equal(s.locomotion?.initial.position?.referenceId, 'post-turn-ref')
+    assert.equal(s.locomotion?.initial.position?.xMetres, 0.02)
+    assert.equal(s.locomotion?.awaitingStartupReferenceId, undefined)
+    assert.equal(s.locomotion?.startupReanchorCount, 1)
+    assert.ok(JSON.parse(s.pendingControls!.controls).forward > 0, 'Walk resumes forward command from latched reference')
+    s = await fStartup.receive(s, s.pendingControls!.commandId, 'completed')
+
+    // Robot reaches 0.40m relative to latched postTurnOrigin (x = 0.02 + 0.40 = 0.42)
+    t.mock.timers.setTime(baseMs + 3_000)
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs + 3_000).toISOString(),
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: {
+          position: {
+            ...postTurnOrigin,
+            frameCounter: 711,
+            observedAt: new Date(baseMs + 3_000).toISOString(),
+            expiresAt: new Date(baseMs + 5_500).toISOString(),
+            xMetres: 0.42,
+          } as any,
+        },
+      },
+    })
+    s = await fStartup.advance(s)
+    assert.equal(s.locomotion?.reached, true)
+    assert.equal(s.stopReason, 'arrived')
+    assert.equal(JSON.parse(s.pendingControls!.controls).speed, 0)
+
+    // 2. Genuine mid-walk tracking loss AFTER measurable displacement (0.18m > 0.03m) MUST still stop honestly
+    const fMidWalk = fixture({ steps: [{ kind: 'action', action: walkAction }] })
+    t.mock.timers.setTime(baseMs + 5_500)
+    const midStart = {
+      ...postTurnOrigin,
+      referenceId: 'mid-walk-ref',
+      xMetres: 0,
+      observedAt: new Date(baseMs + 5_000).toISOString(),
+      expiresAt: new Date(baseMs + 7_500).toISOString(),
+    }
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs + 5_500).toISOString(),
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: {
+          position: {
+            ...midStart,
+            xMetres: 0.18,
+            observedAt: new Date(baseMs + 5_500).toISOString(),
+            expiresAt: new Date(baseMs + 8_000).toISOString(),
+          } as any,
+        },
+      },
+    })
+    let mw = await fMidWalk.advance({
+      ...fMidWalk.state,
+      action: walkAction,
+      depthDemand: { consumerId: 'c22-mid', ready: true },
+      locomotion: { initial: { position: midStart as any }, latest: { position: midStart as any }, reached: false },
+    })
+    if (mw.pendingControls) mw = await fMidWalk.receive(mw, mw.pendingControls.commandId, 'completed')
+    assert.ok((mw.locomotion?.progress?.alongTrackMetres as number) > 0.15)
+
+    t.mock.timers.setTime(baseMs + 6_200)
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs + 6_200).toISOString(),
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: {
+          position: {
+            available: false,
+            reason: 'Camera tracking lost; new local reference established',
+            source: 'moge2-imu-landmark-odometry',
+            robotId: 'p4',
+            referenceId: 'mid-walk-reset-ref',
+            observedAt: new Date(baseMs + 6_200).toISOString(),
+            expiresAt: new Date(baseMs + 8_700).toISOString(),
+            depthSpatial: openDepthGrid,
+          } as any,
+        },
+      },
+    })
+    mw = await fMidWalk.advance(mw)
+    assert.equal(mw.locomotion?.incomplete, 'Camera tracking lost; new local reference established')
+    assert.equal(mw.stopReason, 'interrupted', 'Mid-walk tracking loss after >0.03m progress must halt honestly rather than double-walking')
+    assert.equal(JSON.parse(mw.pendingControls!.controls).speed, 0)
+  } finally {
+    disconnect()
+    t.mock.timers.reset()
+    recordEnvironmentObservation(observation)
+  }
+})
+
+test('P1B: dense cellMinValues thin chair leg and egocentricObstacleRing blind-spot hazards wake waiters immediately and halt walks/turns in standing hold', async t => {
+  const {
+    effectiveForwardClearanceMetres,
+    summarizeDepthSpatialClearance,
+  } = await import('./active-task.js')
+  const { recordEnvironmentLocomotionMeasurement } = await import('./store.js')
+  const { openExecutionStore } = await import('../durable-execution/storage.js')
+
+  const baseMs = Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: baseMs })
+  const observedAt = new Date(baseMs).toISOString()
+  const expiresAt = new Date(baseMs + 10_000).toISOString()
+
+  const makeRing = (
+    overrides: Array<{ centerBearingDeg: number; distanceMetres: number; ageSeconds: number | null; inCurrentFov: boolean }> = [],
+  ) => {
+    const bearings = [0, 30, 60, 90, 120, 150, 180, -150, -120, -90, -60, -30]
+    return {
+      schema: 'ainekio-egocentric-ring-v1',
+      available: true,
+      sectors: bearings.map((bearing, idx) => {
+        const hit = overrides.find(item => item.centerBearingDeg === bearing)
+        return {
+          sector: idx,
+          centerBearingDeg: bearing,
+          distanceMetres: hit ? hit.distanceMetres : 2.2,
+          ageSeconds: hit ? hit.ageSeconds : 0.4,
+          inCurrentFov: hit ? hit.inCurrentFov : Math.abs(bearing) <= 30,
+        }
+      }),
+    }
+  }
+
+  const makeDenseGrid = (overrides: Array<[number, number, number]> = []) => {
+    const values = new Array<number>(64).fill(2.4)
+    const cellMinValues = new Array<number>(64).fill(2.4)
+    for (const [r, c, v] of overrides) cellMinValues[r * 8 + c] = v
+    return {
+      schema: 'ainekio-depth-grid-v1',
+      available: true,
+      rows: 8,
+      columns: 8,
+      values,
+      valid: new Array<boolean>(64).fill(true),
+      cellMinValues,
+      cellMinValid: new Array<boolean>(64).fill(true),
+    }
+  }
+
+  const basePos = {
+    available: true as const,
+    source: 'moge2-imu-landmark-odometry',
+    robotId: 'p4',
+    referenceId: 'p1b-ref',
+    frameCounter: 1,
+    observedAt,
+    expiresAt,
+    xMetres: 0,
+    yMetres: 0,
+    headingDegrees: 0,
+    uncertaintyMetres: null,
+    depthSpatial: makeDenseGrid(),
+    egocentricObstacleRing: makeRing(),
+  }
+
+  const baseYaw = {
+    available: true as const,
+    source: 'imu',
+    robotId: 'p4',
+    referenceId: 'p1b-yaw-ref',
+    observedAt,
+    expiresAt,
+    degrees: 0,
+    uncertaintyDegrees: null,
+  }
+
+  const store = openExecutionStore('fixture')
+  const wakeExec = store.create('fixture', {
+    graphId: 'p1b-wake-fixture',
+    graphHash: 'p1b-v1',
+    runtimeVersion: 'fixture',
+    checkpointSchemaVersion: 1,
+    nodeVersions: {},
+  })
+  const parkWaiting = (seq: number) => {
+    const pending = store.events(wakeExec.executionId, 0)
+    const lease = store.claim(wakeExec.executionId, {
+      graphId: 'p1b-wake-fixture',
+      graphHash: 'p1b-v1',
+      runtimeVersion: 'fixture',
+      checkpointSchemaVersion: 1,
+      nodeVersions: {},
+    })
+    if (pending.length) {
+      store.db.transaction(() => store.commitTransition(wakeExec.executionId, `p1b-cp-${seq}`, {
+        transitionId: `p1b-consume-${seq}`,
+        processedEventIds: pending.map(e => e.eventId),
+      }))()
+    }
+    store.settle(lease, 'waiting', `active_task:${observation.sessionId}:perception:locomotion`)
+    store.release(lease)
+  }
+
+  const assertStandingHoldOnly = (dispatches: any[]) => {
+    assert.equal(
+      dispatches.some(d => d.payload.input?.type === 'stop' && d.payload.input?.detach === true),
+      false,
+      'Obstacle halts must never detach/release servos',
+    )
+  }
+
+  try {
+    parkWaiting(0)
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: observedAt,
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: { position: basePos, yaw: baseYaw },
+      },
+    })
+    const wokeCalls: any[] = []
+    const fakeEnqueue = async (input: any) => { wokeCalls.push(input); return { id: `p1b-wake-${wokeCalls.length}` } as any }
+
+    // 1. store.ts immediate wake tests (< 400ms, unchanged posX/posY/yaw)
+    assert.equal(
+      await recordEnvironmentLocomotionMeasurement(observation.sessionId, { position: basePos, yaw: baseYaw }, fakeEnqueue, 'fixture'),
+      true,
+    )
+    assert.equal(wokeCalls.length, 1, 'Initial measurement wakes waiter')
+    parkWaiting(1)
+
+    // 1a. Sub-400ms clear dense grid + clear ring stays coalesced
+    t.mock.timers.setTime(baseMs + 100)
+    assert.equal(
+      await recordEnvironmentLocomotionMeasurement(observation.sessionId, {
+        position: { ...basePos, frameCounter: 2, observedAt: new Date(baseMs + 100).toISOString() },
+        yaw: { ...baseYaw, observedAt: new Date(baseMs + 100).toISOString() },
+      }, fakeEnqueue, 'fixture'),
+      true,
+    )
+    assert.equal(wokeCalls.length, 1, 'Clear dense grid + clear ring stays coalesced within 400ms')
+
+    // 1b. Thin single-cell chair leg in cellMinValues[3 * 8 + 3] = 0.22 (while values are all 2.40m) wakes IMMEDIATELY
+    t.mock.timers.setTime(baseMs + 150)
+    const thinLegPos = {
+      ...basePos,
+      frameCounter: 3,
+      observedAt: new Date(baseMs + 150).toISOString(),
+      depthSpatial: makeDenseGrid([[3, 3, 0.22]]),
+    }
+    assert.ok(effectiveForwardClearanceMetres(summarizeDepthSpatialClearance(thinLegPos)!) <= 0.22)
+    assert.equal(
+      await recordEnvironmentLocomotionMeasurement(observation.sessionId, { position: thinLegPos, yaw: baseYaw }, fakeEnqueue, 'fixture'),
+      true,
+    )
+    assert.equal(wokeCalls.length, 2, 'Dense cellMinValues thin chair leg < 0.30m must wake locomotion waiter immediately')
+    parkWaiting(2)
+
+    // 1c. Off-FOV front obstacle in egocentricObstacleRing (0° @ 0.24m) wakes IMMEDIATELY
+    t.mock.timers.setTime(baseMs + 200)
+    const frontBlindPos = {
+      ...basePos,
+      frameCounter: 4,
+      observedAt: new Date(baseMs + 200).toISOString(),
+      egocentricObstacleRing: makeRing([{ centerBearingDeg: 0, distanceMetres: 0.24, ageSeconds: 1.8, inCurrentFov: false }]),
+    }
+    assert.equal(
+      await recordEnvironmentLocomotionMeasurement(observation.sessionId, { position: frontBlindPos, yaw: baseYaw }, fakeEnqueue, 'fixture'),
+      true,
+    )
+    assert.equal(wokeCalls.length, 3, 'egocentricObstacleRing front blind-spot hazard must wake waiter immediately')
+    parkWaiting(3)
+
+    // 1d. Top-level egocentricObstacleRing leg-sweep flank hazard (+60° @ 0.17m) alongside yaw wakes IMMEDIATELY
+    t.mock.timers.setTime(baseMs + 250)
+    const flankRing = makeRing([{ centerBearingDeg: 60, distanceMetres: 0.17, ageSeconds: 1.2, inCurrentFov: false }])
+    assert.equal(
+      await recordEnvironmentLocomotionMeasurement(observation.sessionId, {
+        yaw: { ...baseYaw, observedAt: new Date(baseMs + 250).toISOString() },
+        egocentricObstacleRing: flankRing,
+      }, fakeEnqueue, 'fixture'),
+      true,
+    )
+    assert.equal(wokeCalls.length, 4, 'Top-level egocentricObstacleRing flank leg-sweep hazard must wake waiter immediately')
+
+    // 2. Active Task integration: thin single-cell chair leg halts forward walk in standing hold (release_servos: false)
+    t.mock.timers.setTime(baseMs + 300)
+    const fwdWalkAction = {
+      ...motion,
+      direction: 'forward' as const,
+      locomotionGoal: { kind: 'distance' as const, direction: 'forward' as const, metres: 0.5, tolerance: 0.05 },
+    }
+    const fThin = fixture({ steps: [{ kind: 'action', action: fwdWalkAction }] })
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs + 300).toISOString(),
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: { position: { ...thinLegPos, observedAt: new Date(baseMs + 300).toISOString() } },
+      },
+    })
+    let thinState = await fThin.advance({
+      ...fThin.state,
+      action: fwdWalkAction,
+      locomotion: { initial: { position: basePos }, latest: { position: basePos }, reached: false },
+    })
+    assert.equal(thinState.stopReason, 'interrupted')
+    assert.equal(JSON.parse(thinState.pendingControls!.controls).speed, 0)
+    assertStandingHoldOnly(fThin.dispatches)
+    thinState = await fThin.receive(thinState, thinState.pendingControls!.commandId, 'completed')
+    thinState = await fThin.receive(thinState, 'motion', 'completed')
+    assert.equal(thinState.done, true)
+    assert.equal(thinState.objectiveComplete, false)
+    assert.match(String(thinState.identificationError), /Forward path blocked at 0\.22m/)
+
+    // 3. Active Task integration: egocentricObstacleRing forward blind-spot (0° @ 0.24m, inCurrentFov=false) halts walk in standing hold
+    t.mock.timers.setTime(baseMs + 350)
+    const fFrontBlind = fixture({ steps: [{ kind: 'action', action: fwdWalkAction }] })
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs + 350).toISOString(),
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: { position: { ...frontBlindPos, observedAt: new Date(baseMs + 350).toISOString() } },
+      },
+    })
+    let frontState = await fFrontBlind.advance({
+      ...fFrontBlind.state,
+      action: fwdWalkAction,
+      locomotion: { initial: { position: basePos }, latest: { position: basePos }, reached: false },
+    })
+    assert.equal(frontState.stopReason, 'interrupted')
+    assert.equal(JSON.parse(frontState.pendingControls!.controls).speed, 0)
+    assertStandingHoldOnly(fFrontBlind.dispatches)
+    frontState = await fFrontBlind.receive(frontState, frontState.pendingControls!.commandId, 'completed')
+    frontState = await fFrontBlind.receive(frontState, 'motion', 'completed')
+    assert.equal(frontState.done, true)
+    assert.equal(frontState.objectiveComplete, false)
+    assert.match(String(frontState.identificationError), /Forward path blocked.*0\.24m.*bearing=0°.*inCurrentFov=false/)
+
+    // 4. Active Task integration: egocentricObstacleRing rear blind-spot (180° @ 0.24m, inCurrentFov=false) halts reverse walk in standing hold
+    t.mock.timers.setTime(baseMs + 400)
+    const backWalkAction = {
+      ...motion,
+      direction: 'back' as const,
+      locomotionGoal: { kind: 'distance' as const, direction: 'back' as const, metres: 0.4, tolerance: 0.05 },
+    }
+    const rearPos = {
+      ...basePos,
+      frameCounter: 5,
+      observedAt: new Date(baseMs + 400).toISOString(),
+      egocentricObstacleRing: makeRing([{ centerBearingDeg: 180, distanceMetres: 0.24, ageSeconds: 2.5, inCurrentFov: false }]),
+    }
+    const fRear = fixture({ steps: [{ kind: 'action', action: backWalkAction }] })
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs + 400).toISOString(),
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: { position: rearPos },
+      },
+    })
+    let rearState = await fRear.advance({
+      ...fRear.state,
+      action: backWalkAction,
+      locomotion: { initial: { position: basePos }, latest: { position: basePos }, reached: false },
+    })
+    assert.equal(rearState.stopReason, 'interrupted')
+    assert.equal(JSON.parse(rearState.pendingControls!.controls).speed, 0)
+    assertStandingHoldOnly(fRear.dispatches)
+    rearState = await fRear.receive(rearState, rearState.pendingControls!.commandId, 'completed')
+    rearState = await fRear.receive(rearState, 'motion', 'completed')
+    assert.equal(rearState.done, true)
+    assert.equal(rearState.objectiveComplete, false)
+    assert.match(String(rearState.identificationError), /Rear path blocked.*0\.24m.*bearing=180°.*inCurrentFov=false/)
+
+    // 5. Active Task integration: egocentricObstacleRing left-flank leg-sweep hazard (+60° @ 0.17m, inCurrentFov=false) halts left relativeTurn in standing hold
+    t.mock.timers.setTime(baseMs + 450)
+    const leftTurnAction = {
+      ...motion,
+      direction: 'left' as const,
+      locomotionGoal: { kind: 'relativeTurn' as const, degrees: 60, tolerance: 3 },
+    }
+    const flankPos = {
+      ...basePos,
+      frameCounter: 6,
+      observedAt: new Date(baseMs + 450).toISOString(),
+      egocentricObstacleRing: flankRing,
+    }
+    const fTurn = fixture({ steps: [{ kind: 'action', action: leftTurnAction }] })
+    recordEnvironmentObservation({
+      ...observation,
+      timestamp: new Date(baseMs + 450).toISOString(),
+      state: {
+        ...observation.state,
+        body: { authenticated: true, cameraReady: true, robotId: 'p4' },
+        locomotionMeasurement: {
+          yaw: { ...baseYaw, degrees: 5, observedAt: new Date(baseMs + 450).toISOString() },
+          position: flankPos,
+        },
+      },
+    })
+    let turnState = await fTurn.advance({
+      ...fTurn.state,
+      action: leftTurnAction,
+      locomotion: { initial: { yaw: baseYaw, position: basePos }, latest: { yaw: baseYaw, position: basePos }, reached: false },
+    })
+    assert.equal(turnState.stopReason, 'interrupted')
+    assert.equal(JSON.parse(turnState.pendingControls!.controls).speed, 0)
+    assertStandingHoldOnly(fTurn.dispatches)
+    turnState = await fTurn.receive(turnState, turnState.pendingControls!.commandId, 'completed')
+    turnState = await fTurn.receive(turnState, 'motion', 'completed')
+    assert.equal(turnState.done, true)
+    assert.equal(turnState.objectiveComplete, false)
+    assert.match(String(turnState.identificationError), /Turn paused: left flank.*0\.17m.*bearing=\+60°.*inCurrentFov=false/)
+    assert.ok(turnState.evidence.some(entry => entry.includes('egocentricRingHazard') && entry.includes('0.17')))
+  } finally {
+    store.close()
     t.mock.timers.reset()
     recordEnvironmentObservation(observation)
   }

@@ -172,6 +172,8 @@ export const activeOperatorDispatchNode = defineNode({
             ...(desireTask.input ?? {}),
             graphContext: {
               ...((desireTask.input?.graphContext as Record<string, unknown> | undefined) ?? {}),
+              origin: 'autonomy',
+              triggeredBy: 'robot-autonomy-controller',
               taskBrief: JSON.stringify(taskBriefPayload),
               ...(subconsciousSituation ? { subconsciousSituation } : {}),
               ...(cueRecalledDesires ? { cueRecalledDesires } : {}),
@@ -190,6 +192,8 @@ export const activeOperatorDispatchNode = defineNode({
         sessionId: inputs.observation?.sessionId,
         plannerDecision,
         graphContext: {
+          origin: 'autonomy',
+          triggeredBy: 'robot-autonomy-controller',
           taskBrief: JSON.stringify(taskBriefPayload),
           ...(subconsciousSituation ? { subconsciousSituation } : {}),
           ...(resumedObjective ? { resumedObjective } : {}),

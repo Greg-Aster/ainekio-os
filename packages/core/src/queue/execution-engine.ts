@@ -267,6 +267,14 @@ export interface ExecutionEngineOptions {
   wakeFallbackMs?: number;
   maintain?: (dispatchReady: () => void) => Promise<void>;
   onError?: (error: Error, task?: QueuedTask) => void;
+  supersedeActiveEnvironmentExecutions?: (
+    username: string,
+    options?: {
+      sessionId?: string;
+      reason?: string;
+      excludeExecutionIds?: readonly string[];
+    },
+  ) => string[];
 }
 
 export class ExecutionEngine {
@@ -403,9 +411,23 @@ export class ExecutionEngine {
           : typeof task.input.actionId === 'string' && candidate.type === 'environment_command'
             && candidate.input.id === task.input.actionId && candidate.input.sessionId === task.input.sessionId));
       if (!owned) return { requested: false };
-      this.queueManager.cancel(owned.id, String(task.input.reason ?? 'Active task deadline superseded'));
-      if (owned.handler === 'environment.active-task-deadline') {
-        const { deliverDurableWorkReceipt } = await import('../durable-execution/work-results.js');
+      const reason = String(task.input.reason ?? 'Active task deadline superseded');
+      const { deliverDurableWorkReceipt } = await import('../durable-execution/work-results.js');
+      if (typeof task.input.actionId === 'string') {
+        for (const childUpdate of this.queueManager.getAllTasks()) {
+          if (childUpdate.type === 'environment_command'
+            && childUpdate.state === 'queued'
+            && childUpdate.username === task.username
+            && childUpdate.durable?.executionId === task.durable!.executionId
+            && childUpdate.input.sessionId === task.input.sessionId
+            && childUpdate.input.movementUpdate?.actionId === task.input.actionId) {
+            this.queueManager.cancel(childUpdate.id, 'Parent motion cancellation requested before steering update was sent');
+            await deliverDurableWorkReceipt(childUpdate, this.queueManager);
+          }
+        }
+      }
+      this.queueManager.cancel(owned.id, reason);
+      if (owned.handler === 'environment.active-task-deadline' || owned.state === 'cancelled') {
         await deliverDurableWorkReceipt(owned, this.queueManager);
       }
       // A request receipt never claims that the body action has terminated.
@@ -579,12 +601,44 @@ export class ExecutionEngine {
         return { recorded: true, sessionId: observation.sessionId, graphExecuted: false };
       }
 
-      const [{ loadGraphForMode }, { runGraph }] = await Promise.all([
+      const [{ loadGraphForMode }, { runGraph }, {
+        isHumanVoiceObservationTask,
+        isPhysicalDisruptionBodyEventTask,
+        supersedeActiveEnvironmentExecutionsInQueue,
+      }] = await Promise.all([
         import('../graph-streaming.js'),
         import('../graph-runtime.js'),
+        import('./queue-system.js'),
       ]);
       const user = getUserByUsername(task.username);
       if (!user) throw new Error(`Environment bridge user not found: ${task.username}`);
+      const voiceTurn = isHumanVoiceObservationTask(task);
+      const disruption = voiceTurn.isHumanVoice
+        ? { isPhysicalDisruption: false, kind: '', sessionId: '' }
+        : isPhysicalDisruptionBodyEventTask(task);
+      if (voiceTurn.isHumanVoice && user.role !== 'guest') {
+        const supersedeOptions = {
+          sessionId: voiceTurn.sessionId,
+          reason: 'Superseded by newer human voice turn on robot session',
+          excludeExecutionIds: task.graphExecutions,
+        };
+        if (this.options.supersedeActiveEnvironmentExecutions) {
+          this.options.supersedeActiveEnvironmentExecutions(user.username, supersedeOptions);
+        } else {
+          supersedeActiveEnvironmentExecutionsInQueue(this.queueManager, user.username, supersedeOptions);
+        }
+      } else if (disruption.isPhysicalDisruption && user.role !== 'guest') {
+        const supersedeOptions = {
+          sessionId: disruption.sessionId || undefined,
+          reason: `Interrupted by physical body event (${disruption.kind})`,
+          excludeExecutionIds: task.graphExecutions,
+        };
+        if (this.options.supersedeActiveEnvironmentExecutions) {
+          this.options.supersedeActiveEnvironmentExecutions(user.username, supersedeOptions);
+        } else {
+          supersedeActiveEnvironmentExecutionsInQueue(this.queueManager, user.username, supersedeOptions);
+        }
+      }
       const loaded = await loadGraphForMode(graphName, user.username);
       const conversationInput = (observation.text ?? [])
         .filter((event: any) => event?.source === 'player')
@@ -644,6 +698,16 @@ export class ExecutionEngine {
     this.registerHandler('training.personalization', async (task, context) => {
       const { runAutomaticTrainingForSleep } = await import('../training-automation.js');
       return runAutomaticTrainingForSleep(task.username, String(task.input.sleepWorkflow?.sessionId ?? ''), context.signal);
+    });
+
+    this.registerHandler('training.tool-loop', async (task, context) => {
+      const { runAutomaticToolLoopConsolidationForSleep } = await import('../training-automation.js');
+      return runAutomaticToolLoopConsolidationForSleep(task.username, String(task.input.sleepWorkflow?.sessionId ?? ''), context.signal);
+    });
+
+    this.registerHandler('training.coding-lora', async (task, context) => {
+      const { runAutomaticCodingConsolidationForSleep } = await import('../training-automation.js');
+      return runAutomaticCodingConsolidationForSleep(task.username, String(task.input.sleepWorkflow?.sessionId ?? ''), context.signal);
     });
 
     this.registerHandler('workflow.sleep', async (task, context) => {
@@ -731,14 +795,53 @@ export class ExecutionEngine {
       if (incoming?.type === 'user_message' && incoming.priority === 'critical') {
         const runningBackgroundTask = this.queueManager.getAllTasks().find(task =>
           task.state === 'leased'
-          && task.resource === incoming.resource
+          && (
+            task.resource === incoming.resource
+            || (
+              incoming.resource === 'local-llm'
+              && (task.handler === 'graph.resume' || task.handler === 'environment.conversation')
+            )
+          )
           && task.source !== 'user'
           && task.priority !== 'critical'
           && !task.cancellationRequestedAt);
         if (runningBackgroundTask) {
+          const preemptReason = `Preempted by critical user message ${incoming.id}`;
+          if (
+            runningBackgroundTask.username
+            && runningBackgroundTask.handler !== 'graph.resume'
+            && (!runningBackgroundTask.durable || runningBackgroundTask.durable.scope === 'independent')
+          ) {
+            const attachedExecutionIds = [...new Set([
+              ...(runningBackgroundTask.graphExecutions ?? []),
+              ...(runningBackgroundTask.activeGraphExecutionId ? [runningBackgroundTask.activeGraphExecutionId] : []),
+            ].filter((id): id is string => typeof id === 'string' && Boolean(id)))];
+            if (attachedExecutionIds.length > 0) {
+              try {
+                const store = openExecutionStore(runningBackgroundTask.username);
+                try {
+                  for (const execId of attachedExecutionIds) {
+                    const record = store.find(execId);
+                    if (record && !['completed', 'failed', 'cancelled'].includes(record.status)) {
+                      store.cancel(execId, {
+                        eventId: `preempt-cancel:${incoming.id}:${execId}`,
+                        kind: 'user_cancelled',
+                        payload: { reason: preemptReason },
+                      });
+                    }
+                    reconcileTerminatedExecutionWork(store, execId, this.queueManager);
+                  }
+                } finally {
+                  store.close();
+                }
+              } catch (error) {
+                console.error(`[Work Coordinator] Failed to cancel preempted task executions for ${runningBackgroundTask.id}:`, error);
+              }
+            }
+          }
           this.queueManager.cancel(
             runningBackgroundTask.id,
-            `Preempted by critical user message ${incoming.id}`,
+            preemptReason,
           );
         }
       }

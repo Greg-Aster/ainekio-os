@@ -62,7 +62,7 @@ async function simulate(options: { action: boolean; response: boolean; failure?:
       assert.equal(properties?.role, 'persona')
       assert.equal(properties?.enableThinking, false)
       assert.equal(inputs.role, options.human ? 'persona' : 'autonomy')
-      assert.equal(inputs.enableThinking, true)
+      assert.equal(inputs.enableThinking, !options.human)
       order.push(`reasoning-${reasoningTurn}`)
       loopMessages = inputs.messages
       loopTools = inputs.tools ?? []
@@ -166,8 +166,7 @@ async function simulate(options: { action: boolean; response: boolean; failure?:
     })
     assert.equal(state.status, 'completed', state.error?.stack)
     assert.equal(state.nodes.get('turn-input')?.outputs?.origin, expectedOrigin)
-    if (options.human) assert.ok(order.includes('triage'), 'Human turns run slim triage')
-    else assert.equal(order.includes('triage'), false, 'Autonomy turns bypass slim triage')
+    assert.equal(order.includes('triage'), false, 'Unified 14-node graph enters native tool loop directly without 0.8B pre-router')
     assert.equal(loopTools.length, 6, 'Unified native loop supplies the 6 compact embodied tools')
     assert.equal(loopMessages[0].role, 'system')
     assert.equal(statusInput?.inputSource, options.human ? 'user' : 'autonomy')
@@ -192,8 +191,8 @@ test('shared graph autonomy input routes directly into the native tool loop with
   await simulate({ action: true, response: false })
 })
 
-test('shared graph accepts a new human turn with triage and without inheriting autonomous authorship', async () => {
-  assert.deepEqual(await simulate({ action: true, response: true, human: true }), ['triage', 'reasoning-0', 'reasoning-1', 'tts', 'deliver-reply', 'status-out'])
+test('shared graph accepts a new human turn directly into the native tool loop without inheriting autonomous authorship', async () => {
+  assert.deepEqual(await simulate({ action: true, response: true, human: true }), ['reasoning-0', 'reasoning-1', 'tts', 'deliver-reply', 'status-out'])
 })
 
 test('Active Operator graph runs zero-LLM Salience Governor assessment, dispatches selected work, logs inner dialogue, and speaks thinking aloud', async () => {

@@ -4,7 +4,8 @@ import { access, chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import {
   compareEnvironmentSpecialistReports, getProfilePaths, getTargetUser, getUserByUsername,
-  promoteEnvironmentSpecialist, resolveModelForCognitiveMode, withUserContext,
+  promoteEnvironmentSpecialist, promoteSleepSpecialistLoraCandidate,
+  resolveModelForCognitiveMode, withUserContext,
 } from '@metahuman/core'
 
 import {
@@ -24,7 +25,13 @@ import { main as score } from '../../training/environment-action-selector/score-
 import { main as exportLora } from '../../training/environment-action-selector/export-merged.js'
 import { activateReviewedLora, withTrainingGpuCapacity } from '../../training/environment-action-selector/serve-promotion.js'
 
-type Specialist = 'intent' | 'task'
+export type Specialist = 'intent' | 'task' | 'tool-loop'
+type ToolLoopComparison = {
+  promote: boolean
+  noRegression: boolean
+  improves: boolean
+  latencyMeasurement: string
+}
 interface CycleResult {
   specialist: Specialist
   outputContract?: 'slim-triage-v1'
@@ -38,13 +45,34 @@ interface CycleResult {
   currentReport: string
   candidateReport: string
   artifact: string
-  comparison: ReturnType<typeof compareEnvironmentSpecialistReports>
+  comparison: ReturnType<typeof compareEnvironmentSpecialistReports> | ToolLoopComparison
   promotedModelId: string | null
 }
 const TRAINING_ROOT = resolve(REPOSITORY_ROOT, 'out/environment-action-selector/training')
 const EVALUATOR = resolve(ACTION_SELECTOR_DIRECTORY, 'evaluate_qwen_checkpoint.py')
 const FROZEN_EVALUATION = resolve(ACTION_SELECTOR_DIRECTORY, 'specialist-evaluation.jsonl')
+const TOOL_LOOP_TRAINER = resolve(ACTION_SELECTOR_DIRECTORY, 'train_tool_loop.py')
+const TOOL_LOOP_EVALUATOR = resolve(ACTION_SELECTOR_DIRECTORY, 'evaluate_tool_loop.py')
+const TOOL_LOOP_EXPORTER = resolve(ACTION_SELECTOR_DIRECTORY, 'export-merged-gguf.py')
+const FROZEN_TOOL_LOOP_EVALUATION = resolve(ACTION_SELECTOR_DIRECTORY, 'tool-loop-evaluation.jsonl')
 const USERNAME_PATTERN = /^[a-zA-Z0-9_-]{1,50}$/
+
+export function resolveSpecialistTrainingRole(specialist: Specialist): 'orchestrator' | 'environmentActionSelector' | 'persona' {
+  if (specialist === 'intent') return 'orchestrator'
+  if (specialist === 'tool-loop') return 'persona'
+  return 'environmentActionSelector'
+}
+
+function selectSpecialistAdapterPath(current: { adapters: string[]; metadata?: Record<string, unknown> }): string | undefined {
+  if (current.metadata?.specialist === 'tool-loop') {
+    const artifactPath = typeof current.metadata.artifactPath === 'string' ? current.metadata.artifactPath : undefined
+    if (artifactPath && current.adapters.includes(artifactPath)) return artifactPath
+    const personaLoraPath = typeof current.metadata.personaLoraPath === 'string' ? current.metadata.personaLoraPath : undefined
+    const specialistAdapter = current.adapters.find(candidate => candidate !== personaLoraPath)
+    if (specialistAdapter) return specialistAdapter
+  }
+  return current.adapters[0]
+}
 
 async function run(command: string, arguments_: string[], signal?: AbortSignal): Promise<void> {
   await runChildProcess({
@@ -104,8 +132,8 @@ function detectReviewedContract(
 }
 
 /** Native training identity follows the selected exported adapter, including reviewed cycles. */
-export async function readSelectedTrainingSource(current: { adapters: string[]; baseModel?: string }) {
-  const artifact = current.adapters[0]
+export async function readSelectedTrainingSource(current: { adapters: string[]; baseModel?: string; metadata?: Record<string, unknown> }) {
+  const artifact = selectSpecialistAdapterPath(current)
   if (!artifact) throw new Error('Active model has no comparable PEFT adapter')
   // Both maintained exporters place the GGUF under <stage>/<export>/adapter-gguf/.
   const stage = dirname(dirname(dirname(artifact)))
@@ -121,6 +149,31 @@ export async function readSelectedTrainingSource(current: { adapters: string[]; 
   return { adapter, baseModel: baseModel as string }
 }
 
+function compareToolLoopEvaluationReports(
+  currentReport: Record<string, unknown>,
+  candidateReport: Record<string, unknown>,
+): ToolLoopComparison {
+  const currentTurns = (currentReport.teacherForcedTurns ?? {}) as Record<string, any>
+  const candidateTurns = (candidateReport.teacherForcedTurns ?? {}) as Record<string, any>
+  const incumbentScore = Number(currentTurns?.primaryToolAndKeyArgsMatch?.rate ?? 0)
+  const candidateScore = Number(candidateTurns?.primaryToolAndKeyArgsMatch?.rate ?? 0)
+  const grammarValidRate = Number(candidateTurns?.xmlAndGrammarValid?.rate ?? 0)
+  const currentSim = (currentReport.closedLoopSimulation ?? {}) as Record<string, any>
+  const candidateSim = (candidateReport.closedLoopSimulation ?? {}) as Record<string, any>
+  const simOk = typeof candidateSim.total === 'number' && candidateSim.total > 0
+    ? Number(candidateSim.passed ?? 0) >= Number(currentSim.passed ?? 0)
+    : true
+  const noRegression = grammarValidRate === 1.0 && candidateScore >= incumbentScore && simOk
+  const improves = candidateScore > incumbentScore
+    || (typeof candidateSim.passed === 'number' && typeof currentSim.passed === 'number' && candidateSim.passed > currentSim.passed)
+  return {
+    promote: noRegression && improves,
+    noRegression,
+    improves,
+    latencyMeasurement: 'Evaluated on frozen tool-loop-evaluation.jsonl + closed-loop simulation',
+  }
+}
+
 async function runSpecialist(
   username: string,
   specialist: Specialist,
@@ -133,12 +186,92 @@ async function runSpecialist(
   const reviewed = await readFile(reviewedFile, 'utf8')
   const reviewedLines = reviewed.trim().split('\n').filter(Boolean)
   if (!reviewedLines.length) return null
-  const { slimTriage, promptDistill } = detectReviewedContract(specialist, reviewedLines)
-  const role = specialist === 'intent' ? 'orchestrator' : 'environmentActionSelector'
+  const role = resolveSpecialistTrainingRole(specialist)
   const current = resolveModelForCognitiveMode('environment', role, username)
+  if (specialist === 'tool-loop' && current.metadata?.specialist !== 'tool-loop') {
+    throw new Error('Active environment persona model does not carry a tool-loop specialist adapter')
+  }
   const { adapter: currentAdapter, baseModel } = await readSelectedTrainingSource(current)
+  const previousPath = selectSpecialistAdapterPath(current)
+  const endpoint = current.options.endpoint
+  if (typeof previousPath !== 'string' || typeof endpoint !== 'string') {
+    throw new Error(`${specialist}: active shared-server LoRA binding is incomplete`)
+  }
 
   const root = resolve(TRAINING_ROOT, `${specialist}-reviewed-${runLabel}`)
+  await mkdir(root, { recursive: true, mode: 0o700 })
+  await chmod(root, 0o700)
+
+  if (specialist === 'tool-loop') {
+    const toolLoopEvalRaw = await readFile(FROZEN_TOOL_LOOP_EVALUATION, 'utf8')
+    const toolLoopEvalLines = toolLoopEvalRaw.trim().split('\n').filter(Boolean)
+    if (!toolLoopEvalLines.length) throw new Error('tool-loop: frozen evaluation has no records')
+    const stagedData = resolve(root, 'tool-loop-development.jsonl')
+    const stagedManifest = resolve(root, 'tool-loop.manifest.json')
+    const parsedRows = reviewedLines.map(line => JSON.parse(line) as Record<string, unknown>)
+    await writeFile(stagedData, `${reviewedLines.join('\n')}\n`, { mode: 0o600 })
+    await chmod(stagedData, 0o600)
+    await writeFile(stagedManifest, `${JSON.stringify({
+      owner: 'environment-action-selector',
+      specialist: 'tool-loop',
+      developmentCount: parsedRows.length,
+      developmentDigest: sha256(parsedRows),
+    }, null, 2)}\n`, { mode: 0o600 })
+    await chmod(stagedManifest, 0o600)
+
+    const candidateAdapter = resolve(root, 'reviewed/adapter')
+    await run(resolve(REPOSITORY_ROOT, 'venv/bin/python'), [
+      TOOL_LOOP_TRAINER,
+      '--data', stagedData,
+      '--manifest', stagedManifest,
+      '--base-model', baseModel,
+      '--output', candidateAdapter,
+    ], signal)
+
+    const currentReport = resolve(root, 'current-evaluation.json')
+    const candidateReport = resolve(root, 'candidate-evaluation.json')
+    await run(resolve(REPOSITORY_ROOT, 'venv/bin/python'), [
+      TOOL_LOOP_EVALUATOR,
+      '--data', FROZEN_TOOL_LOOP_EVALUATION,
+      '--base-model', baseModel,
+      '--adapter', currentAdapter,
+      '--output', currentReport,
+    ], signal)
+    await run(resolve(REPOSITORY_ROOT, 'venv/bin/python'), [
+      TOOL_LOOP_EVALUATOR,
+      '--data', FROZEN_TOOL_LOOP_EVALUATION,
+      '--base-model', baseModel,
+      '--adapter', candidateAdapter,
+      '--output', candidateReport,
+    ], signal)
+
+    const exportDir = resolve(root, 'reviewed/merged-gguf')
+    await run(resolve(REPOSITORY_ROOT, 'venv/bin/python'), [
+      TOOL_LOOP_EXPORTER,
+      '--adapter', candidateAdapter,
+      '--output', exportDir,
+      '--lora-only',
+    ], signal)
+    const artifact = resolve(exportDir, 'adapter-gguf/adapter.F16.gguf')
+    await access(artifact)
+    const comparison = compareToolLoopEvaluationReports(
+      JSON.parse(await readFile(currentReport, 'utf8')) as Record<string, unknown>,
+      JSON.parse(await readFile(candidateReport, 'utf8')) as Record<string, unknown>,
+    )
+    const result: CycleResult = {
+      specialist,
+      baseModel, root, reviewedDataDigest: sha256(reviewed),
+      frozenEvaluationDigest: sha256(toolLoopEvalLines), currentModelId: current.id,
+      previousPath, endpoint, currentReport, candidateReport, artifact, comparison,
+      promotedModelId: null,
+    }
+    const cycleResultPath = resolve(root, 'cycle-result.json')
+    await writeFile(cycleResultPath, `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
+    await chmod(cycleResultPath, 0o600)
+    return result
+  }
+
+  const { slimTriage, promptDistill } = detectReviewedContract(specialist, reviewedLines)
   const evaluated = slimTriage
     ? (await buildTriageRecords(EVALUATION_CASES, { promptDistill })).map(record => JSON.stringify({
         ...record,
@@ -146,8 +279,6 @@ async function runSpecialist(
       }))
     : evaluation.filter(line => JSON.parse(line).metadata.specialist === specialist)
   if (!evaluated.length) throw new Error(`${specialist}: frozen evaluation has no records`)
-  await mkdir(root, { recursive: true, mode: 0o700 })
-  await chmod(root, 0o700)
   const records = resolve(root, 'frozen-evaluation.jsonl')
   await writeFile(records, `${evaluated.join('\n')}\n`, { mode: 0o600 })
   await chmod(records, 0o600)
@@ -164,11 +295,6 @@ async function runSpecialist(
     JSON.parse(await readFile(currentReport, 'utf8')),
     JSON.parse(await readFile(candidateReport, 'utf8')),
   )
-  const previousPath = current.adapters[0]
-  const endpoint = current.options.endpoint
-  if (typeof previousPath !== 'string' || typeof endpoint !== 'string') {
-    throw new Error(`${specialist}: active shared-server LoRA binding is incomplete`)
-  }
   const result: CycleResult = {
     specialist,
     ...(slimTriage ? { outputContract: 'slim-triage-v1' as const } : {}),
@@ -206,19 +332,39 @@ export async function runTraining(
     throw new Error(`Environment specialist training requires an owner account (user "${user.username}" is not an owner)`)
   }
   const specialistOption = options.specialist ?? 'all'
-  if (!['all', 'intent', 'task'].includes(specialistOption ?? '')) throw new Error('--specialist must be intent, task, or all')
+  if (!['all', 'intent', 'task', 'tool-loop'].includes(specialistOption ?? '')) {
+    throw new Error('--specialist must be intent, task, tool-loop, or all')
+  }
   await withProcessAbortSignal(externalSignal, async signal => {
     await withUserContext(user, async () => {
       await run(process.execPath, ['--import', 'tsx',
         resolve(REPOSITORY_ROOT, 'scripts/environment-training-bank.ts'), 'export', '--username', user.username], signal)
-      const directory = resolve(getProfilePaths(user.username).out, 'environment-action-selector/reviewed')
+      const profilePaths = getProfilePaths(user.username)
+      const directory = resolve(profilePaths.out, 'environment-action-selector/reviewed')
       const evaluation = (await readFile(FROZEN_EVALUATION, 'utf8')).trim().split('\n').filter(Boolean)
       const runLabel = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`
-      const specialists: Specialist[] = specialistOption === 'all' ? ['intent', 'task'] : [specialistOption as Specialist]
-      const approved = await Promise.all(specialists.map(async specialist => ({
-        specialist, file: resolve(directory, `${specialist}.jsonl`),
-        contents: await readFile(resolve(directory, `${specialist}.jsonl`), 'utf8'),
-      })))
+      const specialists: Specialist[] = specialistOption === 'all' ? ['intent', 'task', 'tool-loop'] : [specialistOption as Specialist]
+      const approved = await Promise.all(specialists.map(async specialist => {
+        const reviewedPath = resolve(directory, `${specialist}.jsonl`)
+        let contents = ''
+        try {
+          contents = await readFile(reviewedPath, 'utf8')
+        } catch {
+          contents = ''
+        }
+        if (specialist === 'tool-loop' && !contents.trim()) {
+          const verifiedPath = resolve(profilePaths.memory, 'training/environment/verified-tool-loop.jsonl')
+          try {
+            const verifiedContents = await readFile(verifiedPath, 'utf8')
+            if (verifiedContents.trim()) {
+              return { specialist, file: verifiedPath, contents: verifiedContents }
+            }
+          } catch {
+            // No verified live tool-loop episodes yet.
+          }
+        }
+        return { specialist, file: reviewedPath, contents }
+      }))
       const ready = approved.filter(value => value.contents.trim())
       const results = await (ready.length ? withTrainingGpuCapacity(async () => {
         const completed: CycleResult[] = []
@@ -232,13 +378,36 @@ export async function runTraining(
       for (const result of results) {
         signal.throwIfAborted()
         if (!result.comparison.promote) continue
-        result.promotedModelId = await activateReviewedLora({
-          baseModel: result.baseModel, previousPath: result.previousPath, nextPath: result.artifact, endpoint: result.endpoint,
-          commit: () => promoteEnvironmentSpecialist({ username: user.username,
-            specialist: result.specialist, previousModelId: result.currentModelId,
-            artifactPath: result.artifact, run: result.root.split('/').at(-1)!,
-            currentReport: result.currentReport, evaluationReport: result.candidateReport }),
-        })
+        if (result.specialist === 'tool-loop') {
+          result.promotedModelId = await activateReviewedLora({
+            baseModel: result.baseModel, previousPath: result.previousPath, nextPath: result.artifact, endpoint: result.endpoint,
+            commit: async () => {
+              const promoted = await promoteSleepSpecialistLoraCandidate({
+                username: user.username,
+                slot: 'tool-loop',
+                runLabel: result.root.split('/').at(-1)!,
+                adapterPath: result.artifact,
+                baseModel: result.baseModel,
+                liveDigest: result.reviewedDataDigest,
+                evaluationMetrics: {
+                  currentReport: result.currentReport,
+                  candidateReport: result.candidateReport,
+                  comparison: result.comparison,
+                },
+              })
+              return promoted.modelId
+            },
+          })
+        } else {
+          const legacySpecialist: 'intent' | 'task' = result.specialist
+          result.promotedModelId = await activateReviewedLora({
+            baseModel: result.baseModel, previousPath: result.previousPath, nextPath: result.artifact, endpoint: result.endpoint,
+            commit: () => promoteEnvironmentSpecialist({ username: user.username,
+              specialist: legacySpecialist, previousModelId: result.currentModelId,
+              artifactPath: result.artifact, run: result.root.split('/').at(-1)!,
+              currentReport: result.currentReport, evaluationReport: result.candidateReport }),
+          })
+        }
         const cycleResultPath = resolve(result.root, 'cycle-result.json')
         await writeFile(cycleResultPath, `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
         await chmod(cycleResultPath, 0o600)

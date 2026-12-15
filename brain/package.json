@@ -10,7 +10,7 @@
   "dependencies": {
     "@metahuman/agent-runtime": "workspace:*",
     "@metahuman/core": "workspace:*",
-    "ws": "^8.21.3"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

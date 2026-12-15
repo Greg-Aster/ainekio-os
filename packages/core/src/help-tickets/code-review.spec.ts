@@ -345,3 +345,260 @@ test('AES-256 encrypted profiles decrypt trust policy and buffer issues when unl
     true,
   );
 });
+
+test('verifyImmutableOracleBoundary enforces immutable judge paths and blocks traversal while allowing maintained source fixes', async () => {
+  const { IMMUTABLE_ORACLE_PATHS, verifyImmutableOracleBoundary } = await import('./code-review.js');
+  assert.ok(IMMUTABLE_ORACLE_PATHS.includes('tests/qualification/'));
+  assert.ok(IMMUTABLE_ORACLE_PATHS.includes('scripts/check-architecture.ts'));
+  assert.ok(IMMUTABLE_ORACLE_PATHS.includes('eval_tasks.json'));
+
+  const allowed = verifyImmutableOracleBoundary([
+    'packages/core/src/help-tickets/code-review.ts',
+    'brain/agents/system-code-review/core.ts',
+    'packages/core/src/terminal/runtime.ts',
+  ]);
+  assert.equal(allowed.allowed, true);
+  assert.deepEqual(allowed.violations, []);
+
+  const forbidden = [
+    'tests/qualification/autonomy-and-architecture-gate.spec.ts',
+    'tests/qualification/nested/new-gate.spec.ts',
+    './scripts/check-architecture.ts',
+    'scripts/maintained-source-policy.ts',
+    'docs/technical/architecture-guardrail-baseline.json',
+    'docs/technical/qualification-lock.json',
+    'brain/training/environment-action-selector/specialist-evaluation.jsonl',
+    'eval_tasks.json',
+    'benchmarks/sub/eval_tasks.json',
+    '../outside-repo.ts',
+  ];
+  for (const target of forbidden) {
+    const res = verifyImmutableOracleBoundary([target]);
+    assert.equal(res.allowed, false, `Expected immutable oracle boundary to reject ${target}`);
+    assert.ok(res.violations.length >= 1, `Expected violation entry for ${target}`);
+  }
+});
+
+test('verifyNoSecretsInPatch rejects leaked credentials, permits clean TypeScript and secret-removal diffs, and scrubSecretsText redacts deterministically', async () => {
+  const { scrubSecretsText, verifyNoSecretsInPatch } = await import('./code-review.js');
+
+  const cleanPatch = [
+    'diff --git a/packages/core/src/example.ts b/packages/core/src/example.ts',
+    '--- a/packages/core/src/example.ts',
+    '+++ b/packages/core/src/example.ts',
+    '@@ -1,2 +1,2 @@',
+    '-export const value = 1;',
+    '+export const value = 2;',
+  ].join('\n');
+  assert.deepEqual(verifyNoSecretsInPatch(cleanPatch), { clean: true, findings: [] });
+
+  const syntheticSk = `sk-${'A1b2C3d4E5f6G7h8I9j0K1l2'}`;
+  const syntheticGoogle = `AIzaSy${'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q'}`;
+  const syntheticRunpod = `rpa_${'A1b2C3d4E5f6G7h8I9j0K1l2'}`;
+  const syntheticGithub = `ghp_${'A1b2C3d4E5f6G7h8I9j0K1l2'}`;
+
+  for (const leak of [syntheticSk, syntheticGoogle, syntheticRunpod, syntheticGithub]) {
+    const leakyPatch = [
+      'diff --git a/packages/core/src/example.ts b/packages/core/src/example.ts',
+      '--- a/packages/core/src/example.ts',
+      '+++ b/packages/core/src/example.ts',
+      '@@ -1 +1,2 @@',
+      ' export const ok = true;',
+      `+export const leaked = "${leak}";`,
+    ].join('\n');
+    const check = verifyNoSecretsInPatch(leakyPatch);
+    assert.equal(check.clean, false, `Expected secret scan to reject ${leak.slice(0, 6)}...`);
+    assert.ok(check.findings.length >= 1);
+    assert.equal(JSON.stringify(check).includes(leak), false, 'Findings must never echo raw secret values');
+  }
+
+  // A patch that only removes an accidentally committed secret must remain allowed
+  const removalPatch = [
+    'diff --git a/packages/core/src/example.ts b/packages/core/src/example.ts',
+    '--- a/packages/core/src/example.ts',
+    '+++ b/packages/core/src/example.ts',
+    '@@ -1 +1 @@',
+    `-export const leaked = "${syntheticSk}";`,
+    '+export const leaked = process.env.API_KEY ?? "";',
+  ].join('\n');
+  assert.deepEqual(verifyNoSecretsInPatch(removalPatch), { clean: true, findings: [] });
+
+  // scrubSecretsText redacts all credentials so post-scrub verification passes
+  const scrubbed = scrubSecretsText(`keys: ${syntheticSk} ${syntheticGoogle} ${syntheticRunpod} ${syntheticGithub}`);
+  assert.equal(verifyNoSecretsInPatch(scrubbed).clean, true);
+  assert.equal(scrubbed.includes(syntheticSk), false);
+  assert.equal(scrubbed.includes(syntheticGoogle), false);
+});
+
+test('disposable git worktree sandbox applies verified repairs, harvests episodes, and discards failed/tampered/leaky worktrees without mutating main repo', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const {
+    verifyAndHarvestWorktreeRepair,
+    withDisposableCodeReviewWorktree,
+  } = await import('./code-review.js');
+
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-code-review-git-'));
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const git = (...args: string[]) => execFileSync('git', ['-C', repoDir, ...args], { encoding: 'utf8' });
+  git('init');
+  git('config', 'user.email', 'test@metahuman.local');
+  git('config', 'user.name', 'MetaHuman Test');
+
+  fs.mkdirSync(path.join(repoDir, 'packages/core/src'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'tests/qualification'), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'packages/core/src/math.ts'), 'export const add = (a: number, b: number) => a - b;\n');
+  fs.writeFileSync(path.join(repoDir, 'tests/qualification/gate.spec.ts'), 'export const locked = true;\n');
+  git('add', '.');
+  git('commit', '-m', 'initial');
+
+  const passGate = [{ name: 'unit-pass', command: process.execPath, args: ['-e', 'process.exit(0)'] }];
+  const failGate = [{ name: 'unit-fail', command: process.execPath, args: ['-e', 'console.error("gate failed"); process.exit(1)'] }];
+  const episodeFile = path.join(profile.memory, 'training', 'coding', 'verified-episodes.jsonl');
+  fs.rmSync(episodeFile, { force: true });
+
+  // 1. Failing verification gate discards worktree and leaves main repo untouched
+  let failedWorktreePath = '';
+  const failedResult = await withDisposableCodeReviewWorktree(repoDir, 'exec-gate-fail', async wtPath => {
+    failedWorktreePath = wtPath;
+    fs.writeFileSync(path.join(wtPath, 'packages/core/src/math.ts'), 'export const add = (a: number, b: number) => a * b;\n');
+    return verifyAndHarvestWorktreeRepair({
+      repoRoot: repoDir,
+      worktreePath: wtPath,
+      executionId: 'exec-gate-fail',
+      username,
+      issueIds: ['issue-gate-fail'],
+      request: 'Fix add()',
+      agentOutput: '{"report":"Tried multiplying"}',
+      verificationGates: failGate,
+    });
+  });
+  assert.equal(failedResult.rejected, true);
+  assert.equal(failedResult.rejectionStage, 'verification_gate');
+  assert.equal(failedResult.applied, false);
+  assert.equal(fs.existsSync(failedWorktreePath), false, 'Worktree must be removed after gate failure');
+  assert.equal(
+    fs.readFileSync(path.join(repoDir, 'packages/core/src/math.ts'), 'utf8'),
+    'export const add = (a: number, b: number) => a - b;\n',
+    'Main repo must stay untouched on gate failure',
+  );
+  assert.equal(fs.existsSync(episodeFile), false, 'Failed gate must not harvest an episode');
+
+  // 2. Immutable oracle violation rejects immediately without running gates or mutating main repo
+  let oracleWorktreePath = '';
+  const oracleResult = await withDisposableCodeReviewWorktree(repoDir, 'exec-oracle', async wtPath => {
+    oracleWorktreePath = wtPath;
+    fs.writeFileSync(path.join(wtPath, 'tests/qualification/gate.spec.ts'), 'export const locked = false;\n');
+    fs.writeFileSync(path.join(wtPath, 'eval_tasks.json'), '[]\n');
+    return verifyAndHarvestWorktreeRepair({
+      repoRoot: repoDir,
+      worktreePath: wtPath,
+      executionId: 'exec-oracle',
+      username,
+      issueIds: ['issue-oracle'],
+      verificationGates: passGate,
+    });
+  });
+  assert.equal(oracleResult.rejected, true);
+  assert.equal(oracleResult.rejectionStage, 'immutable_oracle');
+  assert.equal(oracleResult.gateResults.length, 0, 'Gates must not run after immutable oracle violation');
+  assert.equal(oracleResult.oracleViolations?.length, 2);
+  assert.equal(fs.existsSync(oracleWorktreePath), false);
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tests/qualification/gate.spec.ts'), 'utf8'), 'export const locked = true;\n');
+  assert.equal(fs.existsSync(path.join(repoDir, 'eval_tasks.json')), false);
+
+  // 3. Secret introduced in patch rejects fail-closed and leaves main repo untouched
+  const leakedKey = `AIzaSy${'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J'}`;
+  const secretResult = await withDisposableCodeReviewWorktree(repoDir, 'exec-secret', async wtPath => {
+    fs.writeFileSync(path.join(wtPath, 'packages/core/src/math.ts'), `export const key = "${leakedKey}";\n`);
+    return verifyAndHarvestWorktreeRepair({
+      repoRoot: repoDir,
+      worktreePath: wtPath,
+      executionId: 'exec-secret',
+      username,
+      issueIds: ['issue-secret'],
+      verificationGates: passGate,
+    });
+  });
+  assert.equal(secretResult.rejected, true);
+  assert.equal(secretResult.rejectionStage, 'secret_scan');
+  assert.equal(secretResult.applied, false);
+  assert.equal(
+    fs.readFileSync(path.join(repoDir, 'packages/core/src/math.ts'), 'utf8'),
+    'export const add = (a: number, b: number) => a - b;\n',
+  );
+
+  // 4. Passing verified repair (modified tracked file + new untracked file) applies cleanly and harvests episode
+  let passWorktreePath = '';
+  const passResult = await withDisposableCodeReviewWorktree(repoDir, 'exec-pass-1', async wtPath => {
+    passWorktreePath = wtPath;
+    fs.writeFileSync(path.join(wtPath, 'packages/core/src/math.ts'), 'export const add = (a: number, b: number) => a + b;\n');
+    fs.writeFileSync(path.join(wtPath, 'packages/core/src/math-helper.ts'), 'export const identity = <T>(x: T) => x;\n');
+    // Main repo must remain unmodified while worktree agent is still running
+    assert.equal(
+      fs.readFileSync(path.join(repoDir, 'packages/core/src/math.ts'), 'utf8'),
+      'export const add = (a: number, b: number) => a - b;\n',
+    );
+    return verifyAndHarvestWorktreeRepair({
+      repoRoot: repoDir,
+      worktreePath: wtPath,
+      executionId: 'exec-pass-1',
+      username,
+      issueIds: ['issue-pass-1'],
+      provider: 'qwen-code',
+      model: 'qwen4-35b-a3b',
+      request: `Fix add() (note: ignore stray ${leakedKey})`,
+      agentOutput: '{"report":"Fixed add() operator"}',
+      verificationGates: passGate,
+    });
+  });
+  assert.equal(passResult.allowed, true);
+  assert.equal(passResult.rejected, false);
+  assert.equal(passResult.applied, true);
+  assert.equal(passResult.patchSavedForCleanApply, false);
+  assert.deepEqual(passResult.changedFiles, ['packages/core/src/math-helper.ts', 'packages/core/src/math.ts']);
+  assert.equal(fs.existsSync(passWorktreePath), false, 'Worktree directory must be removed in finally');
+  assert.equal(
+    fs.readFileSync(path.join(repoDir, 'packages/core/src/math.ts'), 'utf8'),
+    'export const add = (a: number, b: number) => a + b;\n',
+  );
+  assert.equal(
+    fs.readFileSync(path.join(repoDir, 'packages/core/src/math-helper.ts'), 'utf8'),
+    'export const identity = <T>(x: T) => x;\n',
+  );
+  assert.equal(passResult.harvestedEpisodePath, episodeFile);
+  const episodes = fs.readFileSync(episodeFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(episodes.length, 1);
+  assert.equal(episodes[0].executionId, 'exec-pass-1');
+  assert.equal(episodes[0].applied, true);
+  assert.equal(episodes[0].request.includes(leakedKey), false, 'Harvested episode request must be secret-scrubbed');
+  assert.match(episodes[0].request, /<REDACTED_GOOGLE_API_KEY>/);
+
+  // 5. Dirty working tree conflict saves clean patch artifact instead of corrupting local edits
+  fs.writeFileSync(path.join(repoDir, 'packages/core/src/math.ts'), '// owner uncommitted edit\nexport const add = (a: number, b: number) => a + b + 0;\n');
+  const dirtyResult = await withDisposableCodeReviewWorktree(repoDir, 'exec-dirty-1', async wtPath => {
+    fs.writeFileSync(path.join(wtPath, 'packages/core/src/math.ts'), 'export const add = (a: number, b: number) => Number(a) + Number(b);\n');
+    return verifyAndHarvestWorktreeRepair({
+      repoRoot: repoDir,
+      worktreePath: wtPath,
+      executionId: 'exec-dirty-1',
+      username,
+      issueIds: ['issue-dirty-1'],
+      verificationGates: passGate,
+    });
+  });
+  assert.equal(dirtyResult.allowed, true);
+  assert.equal(dirtyResult.applied, false);
+  assert.equal(dirtyResult.patchSavedForCleanApply, true);
+  assert.ok(dirtyResult.patchPath && fs.existsSync(dirtyResult.patchPath));
+  assert.match(
+    fs.readFileSync(path.join(repoDir, 'packages/core/src/math.ts'), 'utf8'),
+    /owner uncommitted edit/,
+    'Conflicting dirty file must remain untouched when patch is saved for clean apply',
+  );
+
+  // Verify zero stray git worktrees remain registered
+  const wtList = git('worktree', 'list', '--porcelain');
+  const wtEntries = wtList.split('\n').filter(line => line.startsWith('worktree '));
+  assert.equal(wtEntries.length, 1, `Expected only primary repo in worktree list, got:\n${wtList}`);
+});

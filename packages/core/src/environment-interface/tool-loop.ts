@@ -13,10 +13,15 @@ import type {
   EnvironmentObservation,
   EnvironmentVisualFrame,
 } from './types.js';
-import { currentEnvironmentPerception, type EnvironmentPerception } from './perception.js';
+import {
+  applyInspectedTracksToSpatialCuriosity,
+  currentEnvironmentPerception,
+  type EnvironmentPerception,
+} from './perception.js';
 import { projectSpatialAffordances } from './task-selection.js';
 import type { EnvironmentTaskProgram } from './active-task.js';
 import type { EnvironmentTaskDecision } from './task-selection.js';
+import { isOperationalStatusInnerEntry } from '../subconscious-governor/foreground-mind.js';
 
 export const TOOL_LOOP_SYSTEM_HEADER = 'Role: embodied_tool_loop_specialist';
 
@@ -290,21 +295,30 @@ export function wrapSignedYawDeg(deg: number): number {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-function compactCuriosityTrackFields(entry: Record<string, unknown>): {
+function compactCuriosityTrackFields(
+  entry: Record<string, unknown>,
+  currentYawDeg?: number,
+): {
   trackId?: string;
   bearingDeg?: number;
   rangeM?: number;
 } {
   const trackId = typeof entry.trackId === 'string' && entry.trackId.trim()
     ? entry.trackId.trim()
-    : (typeof entry.track_id === 'string' && entry.track_id.trim() ? entry.track_id.trim() : undefined);
-  const bearingDeg = typeof entry.relativeBearingDeg === 'number' && Number.isFinite(entry.relativeBearingDeg)
-    ? Math.round(entry.relativeBearingDeg)
-    : (typeof entry.bearing_deg === 'number' && Number.isFinite(entry.bearing_deg)
-      ? Math.round(entry.bearing_deg)
-      : (typeof entry.bearingDeg === 'number' && Number.isFinite(entry.bearingDeg)
-        ? wrapSignedYawDeg(entry.bearingDeg)
+    : (typeof entry.track_id === 'string' && entry.track_id.trim()
+      ? entry.track_id.trim()
+      : (typeof entry.id === 'string' && entry.id.startsWith('inspect:') && entry.id.slice('inspect:'.length).trim()
+        ? entry.id.slice('inspect:'.length).trim()
         : undefined));
+  const bearingDeg = typeof entry.bearingDeg === 'number' && Number.isFinite(entry.bearingDeg) && currentYawDeg !== undefined
+    ? wrapSignedYawDeg(entry.bearingDeg - currentYawDeg)
+    : (typeof entry.relativeBearingDeg === 'number' && Number.isFinite(entry.relativeBearingDeg)
+      ? Math.round(entry.relativeBearingDeg)
+      : (typeof entry.bearing_deg === 'number' && Number.isFinite(entry.bearing_deg)
+        ? Math.round(entry.bearing_deg)
+        : (typeof entry.bearingDeg === 'number' && Number.isFinite(entry.bearingDeg)
+          ? wrapSignedYawDeg(entry.bearingDeg)
+          : undefined)));
   const rangeM = typeof entry.rangeMeters === 'number' && Number.isFinite(entry.rangeMeters)
     ? Number(entry.rangeMeters.toFixed(2))
     : (typeof entry.range_m === 'number' && Number.isFinite(entry.range_m)
@@ -313,8 +327,8 @@ function compactCuriosityTrackFields(entry: Record<string, unknown>): {
   return { trackId, bearingDeg, rangeM };
 }
 
-function compactObjectAffordance(aff: Record<string, unknown>): Record<string, unknown> {
-  const { trackId, bearingDeg, rangeM } = compactCuriosityTrackFields(aff);
+function compactObjectAffordance(aff: Record<string, unknown>, currentYawDeg?: number): Record<string, unknown> {
+  const { trackId, bearingDeg, rangeM } = compactCuriosityTrackFields(aff, currentYawDeg);
   return {
     kind: typeof aff.kind === 'string' && aff.kind ? aff.kind : 'inspect_object',
     ...(typeof aff.target === 'string' && aff.target.trim() ? { target: aff.target.trim() } : {}),
@@ -325,8 +339,8 @@ function compactObjectAffordance(aff: Record<string, unknown>): Record<string, u
   };
 }
 
-function compactUninspectedTrackedObject(item: Record<string, unknown>): Record<string, unknown> {
-  const { trackId, bearingDeg, rangeM } = compactCuriosityTrackFields(item);
+function compactUninspectedTrackedObject(item: Record<string, unknown>, currentYawDeg?: number): Record<string, unknown> {
+  const { trackId, bearingDeg, rangeM } = compactCuriosityTrackFields(item, currentYawDeg);
   const label = typeof item.label === 'string' && item.label.trim()
     ? item.label.trim()
     : (typeof item.target === 'string' && item.target.trim() ? item.target.trim() : undefined);
@@ -356,26 +370,34 @@ export function compactSpatialCuriosity(spatialCuriosity: unknown): Record<strin
         .map(s => s.sector)
         .filter((s): s is number => typeof s === 'number')
     : [];
+  const yawDeg = typeof projected.headingDeg === 'number' && Number.isFinite(projected.headingDeg)
+    ? wrapSignedYawDeg(projected.headingDeg)
+    : undefined;
+  const currentSector = typeof projected.currentSector === 'number' ? projected.currentSector : undefined;
   const rawAffordances = Array.isArray(projected.affordances)
     ? projected.affordances.filter(isRecord)
     : [];
   // Unvisited sectors are already enumerated in `unvisited` (with exact relative
   // turn angles in `unvisited_turns`). Keep `top_affordance` strictly for uninspected
-  // object affordances so a shifting `explore_sector` entry never pulls the model
-  // away from inspecting the sector it just turned to face or spins when `unvisited` is `[]`.
-  const objectAffordances = rawAffordances.filter(
-    aff => aff.kind !== 'explore_sector' && aff.inspected !== true,
-  );
-  const topAffordance = objectAffordances.length ? compactObjectAffordance(objectAffordances[0]!) : undefined;
+  // object affordances, prioritizing objects in the robot's current facing sector first.
+  const objectAffordances = rawAffordances
+    .filter(aff => aff.kind !== 'explore_sector' && aff.inspected !== true)
+    .map(aff => compactObjectAffordance(aff, yawDeg))
+    .sort((a, b) => {
+      const aInCurrent = currentSector !== undefined && a.sector === currentSector ? 0 : 1;
+      const bInCurrent = currentSector !== undefined && b.sector === currentSector ? 0 : 1;
+      if (aInCurrent !== bInCurrent) return aInCurrent - bInCurrent;
+      const aBear = typeof a.bearing_deg === 'number' ? Math.abs(a.bearing_deg) : 180;
+      const bBear = typeof b.bearing_deg === 'number' ? Math.abs(b.bearing_deg) : 180;
+      return aBear - bBear;
+    });
+  const topAffordance = objectAffordances[0];
   const topTrackId = typeof topAffordance?.track_id === 'string' ? topAffordance.track_id : undefined;
   const tracked = (Array.isArray(projected.uninspectedObjects) ? projected.uninspectedObjects : [])
     .filter(isRecord)
     .filter(item => item.inspected !== true)
-    .map(compactUninspectedTrackedObject)
+    .map(item => compactUninspectedTrackedObject(item, yawDeg))
     .filter(item => !(topTrackId && item.track_id === topTrackId));
-  const yawDeg = typeof projected.headingDeg === 'number' && Number.isFinite(projected.headingDeg)
-    ? wrapSignedYawDeg(projected.headingDeg)
-    : undefined;
   const blockedSet = new Set(blocked);
   const unvisitedTurns = yawDeg !== undefined
     ? unvisited
@@ -456,11 +478,18 @@ export function measuredRobotBatteryVoltage(
   return vbat;
 }
 
+function roundTenthsDeg(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const rounded = Math.round(value * 10) / 10;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 export function compactRobotBaseline(
   observation?: EnvironmentObservation | null,
   batteryVoltage?: number | null,
   bodyState?: string,
   nowMs?: number,
+  inspectedTrackIds?: readonly string[],
 ): Record<string, unknown> | null {
   if (!observation) return null;
   const state = isRecord(observation.state) ? observation.state : {};
@@ -473,6 +502,28 @@ export function compactRobotBaseline(
     : null;
   const robotStatus = isRecord(selectedRobot?.status) ? selectedRobot.status : null;
   const topRobotStatus = isRecord(state.robotStatus) ? state.robotStatus : null;
+  const measurement = isRecord(state.locomotionMeasurement) ? state.locomotionMeasurement : null;
+  const measurementYaw = isRecord(measurement?.yaw) ? measurement.yaw : null;
+  const imuSource = isRecord(robotStatus?.imu)
+    ? robotStatus.imu
+    : (isRecord(topRobotStatus?.imu)
+        ? topRobotStatus.imu
+        : (isRecord(measurementYaw?.imu) ? measurementYaw.imu : null));
+  const rollDeg = roundTenthsDeg(imuSource?.roll_deg ?? imuSource?.roll ?? imuSource?.rollDeg);
+  const pitchDeg = roundTenthsDeg(imuSource?.pitch_deg ?? imuSource?.pitch ?? imuSource?.pitchDeg);
+  const yawDeg = roundTenthsDeg(
+    imuSource?.yaw_deg
+    ?? imuSource?.yaw
+    ?? imuSource?.yawDeg
+    ?? (measurementYaw?.available !== false ? measurementYaw?.degrees : undefined),
+  );
+  const imu: Record<string, number> = {
+    ...(rollDeg !== undefined ? { roll_deg: rollDeg } : {}),
+    ...(pitchDeg !== undefined ? { pitch_deg: pitchDeg } : {}),
+    ...(yawDeg !== undefined ? { yaw_deg: yawDeg } : {}),
+  };
+  const hasImu = Object.keys(imu).length > 0;
+  const outputsReleased = robotStatus?.outputs_released === true || topRobotStatus?.outputs_released === true;
   const powerMonitorReady = typeof robotStatus?.power_monitor_ready === 'boolean'
     ? robotStatus.power_monitor_ready
     : (typeof topRobotStatus?.power_monitor_ready === 'boolean'
@@ -483,7 +534,10 @@ export function compactRobotBaseline(
   const resolvedBodyState = (typeof bodyState === 'string' && bodyState.trim())
     ? bodyState.trim()
     : (typeof robotStatus?.state === 'string' && robotStatus.state.trim() ? robotStatus.state.trim() : '');
-  const curiosity = compactSpatialCuriosity(state.spatialCuriosity);
+  const effectiveSpatialCuriosity = inspectedTrackIds && inspectedTrackIds.length > 0
+    ? applyInspectedTracksToSpatialCuriosity(state.spatialCuriosity, inspectedTrackIds)
+    : state.spatialCuriosity;
+  const curiosity = compactSpatialCuriosity(effectiveSpatialCuriosity);
   const recognition = isRecord(state.recognition) ? state.recognition : null;
   const visionOps = Array.isArray(recognition?.visionOperations) ? recognition.visionOperations : undefined;
   const expressions = observation.capabilities.expressionLibrary?.map(e => e.name);
@@ -503,6 +557,8 @@ export function compactRobotBaseline(
     connected: body.authenticated !== false && state.adapterConnected !== false,
     ...(resolvedBatteryVoltage !== null ? { battery_v: resolvedBatteryVoltage } : {}),
     ...(resolvedBodyState ? { body_state: resolvedBodyState } : {}),
+    ...(hasImu ? { imu } : {}),
+    ...(outputsReleased ? { outputs_released: true } : {}),
     ...(typeof body.cameraReady === 'boolean' ? { camera_ready: body.cameraReady } : {}),
     ...(typeof body.motionAvailable === 'boolean' ? { motion_available: body.motionAvailable } : {}),
     capabilities: {
@@ -532,8 +588,15 @@ export interface ToolLoopInitialEnvelopeInput {
   autonomyContext?: Record<string, unknown> | null;
   activeObjective?: { objectiveId?: string; objective?: string; nextHint?: string; evidenceFrameId?: string } | null;
   recentDialogue?: Array<{ role: string; content: string; timestamp?: string | number }>;
-  recentInnerDialogue?: Array<{ type?: string; content: string; source?: string; timestamp?: string }>;
+  recentInnerDialogue?: Array<{
+    type?: string;
+    content: string;
+    source?: string;
+    timestamp?: string;
+    meta?: Record<string, unknown> | null;
+  }>;
   recalledMemories?: Array<string | Record<string, unknown>>;
+  personaPrompt?: string;
   companionContext?: Record<string, unknown> | null;
   quietHours?: FactualQuietHoursState;
   timestamp: string;
@@ -596,6 +659,16 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
     content: m.content,
   }));
   const innerThoughts = (input.recentInnerDialogue ?? [])
+    .filter(entry => {
+      const rawContent = typeof entry.content === 'string' ? entry.content : '';
+      const normalizedContent = rawContent.replace(/^\[Inner thought(?:\s*-\s*[^\]]+)?\]:\s*/i, '');
+      const meta = entry.meta && typeof entry.meta === 'object' && !Array.isArray(entry.meta)
+        ? (typeof entry.source === 'string' && entry.source && !('dialogueSource' in entry.meta)
+            ? { ...entry.meta, dialogueSource: entry.source }
+            : entry.meta)
+        : (typeof entry.source === 'string' && entry.source ? { dialogueSource: entry.source } : null);
+      return !isOperationalStatusInnerEntry(meta, normalizedContent);
+    })
     .map(entry => ({
       ...(typeof entry.type === 'string' && entry.type ? { type: entry.type } : {}),
       content: typeof entry.content === 'string' ? compactInnerDialogueProjection(entry.content) : '',
@@ -622,6 +695,9 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
     ...(recent.length ? { recent_dialogue: recent } : {}),
     ...(innerThoughts.length ? { recent_inner_dialogue: innerThoughts } : {}),
     ...(memories.length ? { recalled_memories: memories } : {}),
+    ...(typeof input.personaPrompt === 'string' && input.personaPrompt.trim()
+      ? { persona_prompt: input.personaPrompt.trim() }
+      : {}),
     ...(hasCompanion ? { companion: input.companionContext } : {}),
     timestamp: input.timestamp,
   };
@@ -661,6 +737,69 @@ export function evictCompletedGoalImages(messages: ProviderMessage[]): ProviderM
   });
 }
 
+/**
+ * Default intra-goal VLM `image_url` working window (`16` downscaled `448×336`
+ * frames ≈ `<= 2,944` tokens). Keeps multi-step embodied exploration strictly
+ * append-only across up to 16 distinct camera views so `llama.cpp` preserves
+ * its prefix KV cache mid-goal while still bounding runaway loops (and
+ * `evictCompletedGoalImages` evicts 100% of completed-goal frames at goal
+ * boundaries).
+ */
+export const DEFAULT_INTRA_GOAL_IMAGE_WINDOW = 16;
+
+/**
+ * Keeps an intra-goal bounded working window of the newest `keepLatestImages`
+ * `image_url`-bearing `role: "tool"` messages while converting older inline
+ * base64 images to lossless text notes (preserving 100% of the JSON text part
+ * and full-resolution frame provenance in `ExecutionStore`).
+ */
+export function evictSupersededStepImages(
+  messages: ProviderMessage[],
+  keepLatestImages = DEFAULT_INTRA_GOAL_IMAGE_WINDOW,
+): ProviderMessage[] {
+  const keepCount = Number.isFinite(keepLatestImages)
+    ? Math.max(0, Math.floor(keepLatestImages))
+    : DEFAULT_INTRA_GOAL_IMAGE_WINDOW;
+  const imageToolIndices: number[] = [];
+  for (let idx = 0; idx < messages.length; idx += 1) {
+    const msg = messages[idx];
+    if (
+      msg
+      && msg.role === 'tool'
+      && Array.isArray(msg.content)
+      && msg.content.some(part => part.type === 'image_url')
+    ) {
+      imageToolIndices.push(idx);
+    }
+  }
+  const evictCount = imageToolIndices.length - keepCount;
+  if (evictCount <= 0) return messages;
+  const evictIndices = new Set(imageToolIndices.slice(0, evictCount));
+  return messages.map((msg, idx) => {
+    if (!evictIndices.has(idx) || !Array.isArray(msg.content)) return msg;
+    const textPart = msg.content.find(part => part.type === 'text');
+    let frameNote = '[camera frame retained in execution store]';
+    if (textPart && textPart.type === 'text') {
+      try {
+        const parsed = JSON.parse(textPart.text) as Record<string, unknown>;
+        if (typeof parsed.frame_id === 'string' && parsed.frame_id) {
+          frameNote = `[frame ${parsed.frame_id} retained in execution store]`;
+        }
+      } catch {
+        // Keep generic note.
+      }
+      return {
+        ...msg,
+        content: `${textPart.text}\n${frameNote}`,
+      };
+    }
+    return {
+      ...msg,
+      content: frameNote,
+    };
+  });
+}
+
 function sortDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortDeep);
   if (value && typeof value === 'object') {
@@ -680,6 +819,8 @@ export interface ToolCallHistoryEntry {
   callId: string;
   status: string;
   frameId: string | null;
+  lastMotionCompletedAt?: string | null;
+  yawDeg?: number | null;
 }
 
 export interface PendingToolDispatchItem {
@@ -777,6 +918,8 @@ export interface EmbodiedToolLoopState {
   observedFramesById?: Record<string, RetainedObservationEvidence>;
   /** Frame ID observed on an earlier step and awaiting outward spoken commentary. */
   pendingVisualReferentFrameId?: string | null;
+  /** Track IDs already visually inspected during this embodied tool loop. */
+  inspectedTrackIds?: string[];
 }
 
 export interface EmbodiedToolDispatchState extends EmbodiedToolLoopState {

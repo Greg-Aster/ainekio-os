@@ -15,6 +15,7 @@ import {
   SLIM_TRIAGE_USER_PROMPT_TEMPLATE,
 } from './nodes/llm/orchestrator-llm.node.js'
 import { isPlanningDelegation, validateEnvironmentSelectorOutput } from './environment-interface/task-selection.js'
+import { EMBODIED_NATIVE_TOOLS, EMBODIED_TOOL_NAMES } from './environment-interface/tool-loop.js'
 import { EXECUTION_OBSERVATION_ENCODING, executionEventContext, executionPayloadContext } from './durable-execution/execution-context-helpers.js'
 import {
   readFileSync as readProfileFile,
@@ -24,7 +25,128 @@ import {
   writeFileSync as writeProfileFile,
 } from './storage-client.js'
 
-export type EnvironmentTrainingSpecialist = 'intent' | 'task'
+export type EnvironmentTrainingSpecialist = 'intent' | 'task' | 'tool-loop'
+
+export const CANONICAL_TOOL_LOOP_NAMES = [
+  ...EMBODIED_TOOL_NAMES,
+  'recall_memory',
+] as const
+
+const CANONICAL_TOOL_LOOP_SET = new Set<string>(CANONICAL_TOOL_LOOP_NAMES)
+const TERMINAL_OBJECTIVE_STATUSES = new Set(['completed', 'parked', 'failed', 'await_user'])
+const EXPLICIT_SERVO_RELEASE_RE = /\b(relax|release|disarm|power\s*(?:off|down)|turn\s*off)\b[\s\S]{0,40}\b(motors?|servos?)\b|\b(motors?|servos?)\b[\s\S]{0,40}\b(relax|release|disarm|power\s*(?:off|down)|turn\s*off)\b/i
+const KIOSK_SELF_INTRO_RE = /\bhello\s*,?\s*i\s*(?:am|'m)\s+ainekio\b/i
+const GPS_TEXT_LEAK_RE = /\bgps\b/i
+const VISUALLY_SPOTTED_RE = /\bvisually\s+spotted\b/i
+const VERIFIED_TOOL_LOOP_FILE = 'environment/verified-tool-loop.jsonl'
+
+export interface ToolLoopToolCallRecord {
+  id?: string
+  type?: 'function'
+  function: {
+    name: string
+    arguments: string | Record<string, unknown>
+  }
+}
+
+export interface ToolLoopMessageRecord {
+  role: 'system' | 'user' | 'assistant' | 'tool' | string
+  content?: unknown
+  reasoning_content?: string | null
+  thinking?: string | null
+  tool_calls?: ToolLoopToolCallRecord[]
+  tool_call_id?: string
+  name?: string
+}
+
+export interface ToolLoopTrajectoryReceipt {
+  kind?: string
+  toolName?: string
+  toolCallId?: string
+  status?: string
+  actionId?: string
+  payload?: Record<string, unknown>
+  error?: string
+}
+
+export interface ToolLoopTrajectoryInput {
+  executionId?: string
+  recordedAt?: string
+  messages: ToolLoopMessageRecord[]
+  tools?: unknown[]
+  receipts?: ToolLoopTrajectoryReceipt[]
+  enableThinking?: boolean
+  origin?: string
+  metadata?: Record<string, unknown>
+}
+
+export interface ToolLoopTrajectoryOutcome {
+  status: string
+  error?: string | null
+  cancelledByUser?: boolean
+  emergencyAbort?: boolean
+  terminalReply?: string | null
+  terminalObjective?: {
+    status?: string
+    summary?: string
+    speak_final?: string
+  } | null
+  receipts?: ToolLoopTrajectoryReceipt[]
+}
+
+export interface ToolLoopReceiptVerificationResult {
+  verified: boolean
+  reasons: string[]
+  toolCallCount: number
+  assistantTurnCount: number
+  hasTerminalCommit: boolean
+  hasTerminalReply: boolean
+}
+
+export interface VerifiedToolLoopEpisode {
+  id: string
+  executionId: string
+  sourceDigest: string
+  split: 'development'
+  specialist: 'tool-loop'
+  verified: true
+  recordedAt: string
+  enableThinking: boolean
+  tools: unknown[]
+  messages: ToolLoopMessageRecord[]
+  receipts: ToolLoopTrajectoryReceipt[]
+  metadata: {
+    owner: 'environment-action-selector'
+    specialist: 'tool-loop'
+    source: 'live-verified-rest-em'
+    executionId: string
+    sourceDigest: string
+    toolCallCount: number
+    assistantTurnCount: number
+    verifiedAt: string
+  }
+}
+
+export interface ExtractVerifiedToolLoopOptions {
+  store?: ExecutionStore
+  trajectories?: Array<{
+    trajectory: ToolLoopTrajectoryInput
+    outcome: ToolLoopTrajectoryOutcome
+  }>
+  limit?: number
+  persist?: boolean
+}
+
+export interface ExtractVerifiedToolLoopResult {
+  filePath: string
+  totalScanned: number
+  verifiedCount: number
+  addedCount: number
+  rejectedCount: number
+  deduplicatedCount: number
+  episodes: VerifiedToolLoopEpisode[]
+  rejections: Array<{ executionId: string; reasons: string[] }>
+}
 
 export interface EnvironmentTrainingCandidate {
   id: string
@@ -186,6 +308,17 @@ export function readEnvironmentTrainingEvidence(store: ExecutionStore, execution
   }
 }
 
+export function hasEnvironmentTrainingExecution(username: string, executionId: string): boolean {
+  assertEnvironmentTrainingStorageAvailable(username)
+  const store = openExecutionStore(username)
+  try {
+    const record = store.find(executionId)
+    if (!record) return false
+    if (record.username !== username) throw new Error('Execution belongs to another profile')
+    return true
+  } finally { store.close() }
+}
+
 export function readEnvironmentTrainingEvidenceForProfile(username: string, executionId: string,
   candidates: EnvironmentTrainingCandidate[] = []) {
   assertEnvironmentTrainingStorageAvailable(username)
@@ -314,7 +447,10 @@ function candidateFromNode(
         user: renderPromptTemplate(userPromptTemplate, values),
       }
     }
-  } else if (node.data.nodeType === 'model_router' && node.data.properties?.role === 'environmentActionSelector') {
+  } else if (
+    node.data.nodeType === 'model_router'
+    && (node.data.properties?.role === 'environmentActionSelector' || node.id === 'reasoning-model')
+  ) {
     specialist = 'task'
     if (state.outputs.precomputed === true) return null
     messages = textMessages(state.outputs.modelMessages) ?? textMessages(state.inputs.messages)
@@ -338,7 +474,8 @@ export async function collectEnvironmentTrainingCandidates(
   const nodes = new Map(graph.nodes.map(node => [node.id, node]))
   const decisionNodeIds = graph.nodes.filter(node => node.data.nodeType === 'orchestrator_llm'
     && (node.data.properties?.outputContract === 'environment-request' || node.data.properties?.outputContract === 'slim_triage')
-    || node.data.nodeType === 'model_router' && node.data.properties?.role === 'environmentActionSelector')
+    || node.data.nodeType === 'model_router'
+      && (node.data.properties?.role === 'environmentActionSelector' || node.id === 'reasoning-model'))
     .map(node => node.id)
   const candidates = new Map<string, EnvironmentTrainingCandidate>()
   let matchingExecutions = 0, skippedVersions = 0
@@ -435,7 +572,7 @@ export function exportReviewedEnvironmentTraining(username: string): { directory
   const profileRoot = assertEnvironmentTrainingStorageAvailable(username)
   const candidates = readEnvironmentTrainingBank(username).candidates
   const reviews = new Map(readEnvironmentTrainingReviews(username).reviews.map(review => [review.candidateId, review]))
-  const records: Record<EnvironmentTrainingSpecialist, string[]> = { intent: [], task: [] }
+  const records: Record<EnvironmentTrainingSpecialist, string[]> = { intent: [], task: [], 'tool-loop': [] }
   for (const candidate of candidates) {
     const review = reviews.get(candidate.id)
     if (!review || review.decision === 'reject' || review.decision === 'defer') continue
@@ -445,8 +582,7 @@ export function exportReviewedEnvironmentTraining(username: string): { directory
       const parsed = JSON.parse(output)
       if (parsed && typeof parsed === 'object' && 'route' in parsed) parseSlimTriageOutput(output)
       else parseEnvironmentIntentRouting(output)
-    }
-    else {
+    } else if (candidate.specialist === 'task') {
       const parsed = JSON.parse(output)
       if (!isPlanningDelegation(parsed)) {
         const envelope = JSON.parse(candidate.user)
@@ -454,6 +590,8 @@ export function exportReviewedEnvironmentTraining(username: string): { directory
           envelope.currentEnvironment?.sessionId, envelope.activeExecutions ?? [], false)
         if (!result.valid) throw new Error(`Invalid reviewed task output ${candidate.id}: ${result.errors.join('; ')}`)
       }
+    } else if (candidate.specialist === 'tool-loop') {
+      JSON.parse(output)
     }
     records[candidate.specialist].push(JSON.stringify({
       system: candidate.system, user: candidate.user, output,
@@ -475,7 +613,7 @@ export function exportReviewedEnvironmentTraining(username: string): { directory
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
   fs.chmodSync(directory, 0o700)
   const realDirectory = assertContainedPathIfExists(directory, profileRoot, 'dir', 'Training export directory')!
-  for (const specialist of ['intent', 'task'] as const) {
+  for (const specialist of ['intent', 'task', 'tool-loop'] as const) {
     assertContainedPathIfExists(path.join(realDirectory, `${specialist}.jsonl`), profileRoot, 'file', `Reviewed ${specialist} export`)
     assertContainedPathIfExists(path.join(realDirectory, `${specialist}.jsonl.enc`), profileRoot, 'file', `Reviewed ${specialist} export`)
     const writeResult = writeProfileFile({
@@ -491,5 +629,745 @@ export function exportReviewedEnvironmentTraining(username: string): { directory
       throw new Error(writeResult.error || `Cannot export reviewed ${specialist} training data`)
     }
   }
-  return { directory, counts: { intent: records.intent.length, task: records.task.length } }
+  return {
+    directory,
+    counts: {
+      intent: records.intent.length,
+      task: records.task.length,
+      'tool-loop': records['tool-loop'].length,
+    },
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function extractMessageText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map(part => (isPlainObject(part) && typeof part.text === 'string' ? part.text : ''))
+      .filter(Boolean)
+      .join('\n')
+  }
+  return ''
+}
+
+function parseToolArguments(raw: unknown): Record<string, unknown> | null {
+  if (isPlainObject(raw)) return raw
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = JSON.parse(trimmed)
+    return isPlainObject(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function parseJsonObjectLoose(raw: unknown): Record<string, unknown> | null {
+  if (isPlainObject(raw)) return raw
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = JSON.parse(trimmed)
+    return isPlainObject(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function isValidTargetPoint(value: unknown): boolean {
+  return Array.isArray(value)
+    && value.length === 2
+    && typeof value[0] === 'number' && Number.isFinite(value[0])
+    && typeof value[1] === 'number' && Number.isFinite(value[1])
+}
+
+function senseReceiptHasTargetCorroboration(payload: Record<string, unknown>): boolean {
+  if (Array.isArray(payload.detections) && payload.detections.length > 0) return true
+  if (isValidTargetPoint(payload.target_point)) return true
+  if (typeof payload.target_point === 'string' && payload.target_point.trim().length > 0) return true
+  if (isPlainObject(payload.target_point) && Object.keys(payload.target_point).length > 0) return true
+  if (
+    Array.isArray(payload.projected_points)
+    && payload.projected_points.some(entry =>
+      isPlainObject(entry) && (entry.available === true || isValidTargetPoint(entry.point)),
+    )
+  ) {
+    return true
+  }
+  return false
+}
+
+function looksLikeSenseReceiptPayload(payload: Record<string, unknown>): boolean {
+  return 'detections' in payload
+    || 'target_point' in payload
+    || 'projected_points' in payload
+    || 'frame_id' in payload
+    || 'depth_clearance_m' in payload
+    || 'photo_captured' in payload
+}
+
+function sanitizeMessageForTraining(msg: ToolLoopMessageRecord): ToolLoopMessageRecord {
+  let content = msg.content
+  if (Array.isArray(content)) {
+    const cleanedParts = content.map(part => {
+      if (isPlainObject(part) && part.type === 'image_url' && isPlainObject(part.image_url)) {
+        const url = typeof part.image_url.url === 'string' ? part.image_url.url : ''
+        if (url.startsWith('data:image/')) {
+          return { type: 'text', text: '[camera_frame_omitted_for_text_archive]' }
+        }
+      }
+      return part
+    })
+    content = cleanedParts
+  }
+  const normalizedCalls = Array.isArray(msg.tool_calls)
+    ? msg.tool_calls.map(tc => {
+        const parsedArgs = parseToolArguments(tc?.function?.arguments)
+        return {
+          ...(tc.id ? { id: tc.id } : {}),
+          type: 'function' as const,
+          function: {
+            name: tc.function.name,
+            arguments: parsedArgs ?? tc.function.arguments,
+          },
+        }
+      })
+    : undefined
+
+  return {
+    role: msg.role,
+    content: content ?? '',
+    ...(typeof msg.reasoning_content === 'string' && msg.reasoning_content.trim()
+      ? { reasoning_content: msg.reasoning_content }
+      : {}),
+    ...(normalizedCalls && normalizedCalls.length > 0 ? { tool_calls: normalizedCalls } : {}),
+    ...(typeof msg.tool_call_id === 'string' && msg.tool_call_id ? { tool_call_id: msg.tool_call_id } : {}),
+    ...(typeof msg.name === 'string' && msg.name ? { name: msg.name } : {}),
+  }
+}
+
+/**
+ * Safeguard 1 (ReST^EM Non-LLM Receipt Rejection Filter):
+ * Admits a tool-loop trajectory strictly when every tool call uses canonical embodied
+ * tools with valid JSON arguments, zero red-flag violations occur, and the execution
+ * completed cleanly with corroborated terminal reply or objective commitment.
+ */
+export function verifyToolLoopTrajectoryReceipts(
+  trajectory: ToolLoopTrajectoryInput,
+  outcome: ToolLoopTrajectoryOutcome,
+): ToolLoopReceiptVerificationResult {
+  const reasons: string[] = []
+  const addReason = (reason: string) => {
+    if (!reasons.includes(reason)) reasons.push(reason)
+  }
+
+  if (!outcome || outcome.status !== 'completed') {
+    addReason(`execution_not_completed:${String(outcome?.status ?? 'unknown')}`)
+  }
+  if (outcome?.cancelledByUser === true) {
+    addReason('execution_cancelled_by_user')
+  }
+  if (outcome?.emergencyAbort === true) {
+    addReason('execution_emergency_abort')
+  }
+  if (typeof outcome?.error === 'string' && outcome.error.trim().length > 0) {
+    addReason(`unhandled_execution_error:${outcome.error.trim()}`)
+  }
+
+  const allReceipts: ToolLoopTrajectoryReceipt[] = [
+    ...(Array.isArray(trajectory?.receipts) ? trajectory.receipts : []),
+    ...(Array.isArray(outcome?.receipts) ? outcome.receipts : []),
+  ]
+  const receiptsByCallId = new Map<string, ToolLoopTrajectoryReceipt[]>()
+  for (const receipt of allReceipts) {
+    if (!receipt || typeof receipt !== 'object') continue
+    if (receipt.toolCallId) {
+      const existing = receiptsByCallId.get(receipt.toolCallId) ?? []
+      existing.push(receipt)
+      receiptsByCallId.set(receipt.toolCallId, existing)
+    }
+    if (
+      receipt.kind === 'user_cancelled'
+      || receipt.kind === 'emergency_override'
+      || receipt.kind === 'emergency_abort'
+      || receipt.kind === 'unhandled_error'
+      || receipt.kind === 'execution_error'
+    ) {
+      addReason(`aborted_receipt:${receipt.kind}`)
+    }
+    if (
+      receipt.status === 'cancelled'
+      || receipt.status === 'aborted'
+      || receipt.status === 'unhandled_error'
+    ) {
+      addReason(`aborted_receipt_status:${receipt.status}`)
+    }
+    if (
+      typeof receipt.error === 'string'
+      && receipt.error.trim().length > 0
+      && (receipt.kind === 'work_result' || receipt.kind === 'execution_error' || receipt.status === 'failed' || receipt.status === 'error')
+    ) {
+      addReason(`receipt_error:${receipt.error.trim()}`)
+    }
+  }
+
+  const messages = Array.isArray(trajectory?.messages) ? trajectory.messages : []
+  if (messages.length === 0) {
+    addReason('empty_trajectory_messages')
+    return {
+      verified: false,
+      reasons,
+      toolCallCount: 0,
+      assistantTurnCount: 0,
+      hasTerminalCommit: false,
+      hasTerminalReply: false,
+    }
+  }
+
+  // Gather user text to determine whether servo release was explicitly requested by the human.
+  const userTextParts: string[] = []
+  let hasUserTurn = false
+  for (const msg of messages) {
+    if (msg?.role !== 'user') continue
+    hasUserTurn = true
+    const rawText = extractMessageText(msg.content)
+    if (!rawText) continue
+    userTextParts.push(rawText)
+    const parsedEnvelope = parseJsonObjectLoose(rawText)
+    if (parsedEnvelope && typeof parsedEnvelope.request === 'string') {
+      userTextParts.push(parsedEnvelope.request)
+    }
+  }
+  if (!hasUserTurn) {
+    addReason('missing_user_turn')
+  }
+  const userAskedToRelaxServos = EXPLICIT_SERVO_RELEASE_RE.test(userTextParts.join('\n'))
+
+  const toolCallNameById = new Map<string, string>()
+  const unresolvedNonTerminalCallIds = new Set<string>()
+  const appliedReceiptCallIds = new Set<string>()
+
+  let seenSenseReceipt = false
+  let groundedVisualEvidence = false
+  let toolCallCount = 0
+  let assistantTurnCount = 0
+  let hasTerminalCommit = false
+  let hasTerminalReply = false
+
+  const applySenseReceiptPayload = (payload: Record<string, unknown>) => {
+    seenSenseReceipt = true
+    if (senseReceiptHasTargetCorroboration(payload)) {
+      groundedVisualEvidence = true
+    } else if (Array.isArray(payload.detections) && payload.detections.length === 0) {
+      groundedVisualEvidence = false
+    }
+  }
+
+  for (let index = 0; index < messages.length; index += 1) {
+    const msg = messages[index]
+    if (!msg || typeof msg !== 'object') {
+      addReason(`invalid_message_entry:${index}`)
+      continue
+    }
+
+    if (msg.role === 'tool') {
+      const callId = typeof msg.tool_call_id === 'string' ? msg.tool_call_id : ''
+      if (callId) {
+        unresolvedNonTerminalCallIds.delete(callId)
+        appliedReceiptCallIds.add(callId)
+      }
+      const toolName = msg.name || (callId ? toolCallNameById.get(callId) : undefined) || ''
+      const parsed = parseJsonObjectLoose(msg.content)
+      if (parsed) {
+        if (toolName === 'sense_environment' || (!toolName && looksLikeSenseReceiptPayload(parsed))) {
+          applySenseReceiptPayload(parsed)
+        } else if (toolName === 'move_body') {
+          if (parsed.status === 'target_not_visible') {
+            groundedVisualEvidence = false
+          } else if (Array.isArray(parsed.visible_hits) && parsed.visible_hits.length > 0) {
+            groundedVisualEvidence = true
+          } else if (
+            parsed.status === 'completed'
+            && ((typeof parsed.yaw_delta_deg === 'number' && Math.abs(parsed.yaw_delta_deg) > 0)
+              || (typeof parsed.distance_m === 'number' && Math.abs(parsed.distance_m) > 0))
+          ) {
+            groundedVisualEvidence = false
+          }
+        }
+      }
+      continue
+    }
+
+    if (msg.role !== 'assistant') continue
+    assistantTurnCount += 1
+
+    // Apply any out-of-band sense_environment receipts tied to prior tool calls not yet reflected in role:"tool".
+    for (const [callId, toolName] of toolCallNameById.entries()) {
+      if (appliedReceiptCallIds.has(callId)) continue
+      const matched = receiptsByCallId.get(callId)
+      if (!matched || matched.length === 0) continue
+      appliedReceiptCallIds.add(callId)
+      unresolvedNonTerminalCallIds.delete(callId)
+      for (const receipt of matched) {
+        if (
+          (toolName === 'sense_environment' || receipt.toolName === 'sense_environment')
+          && isPlainObject(receipt.payload)
+        ) {
+          applySenseReceiptPayload(receipt.payload)
+        }
+      }
+    }
+
+    const assistantTexts: string[] = []
+    const contentText = extractMessageText(msg.content)
+    if (contentText.trim()) assistantTexts.push(contentText)
+    if (typeof msg.reasoning_content === 'string' && msg.reasoning_content.trim()) {
+      assistantTexts.push(msg.reasoning_content)
+    }
+    if (typeof msg.thinking === 'string' && msg.thinking.trim()) {
+      assistantTexts.push(msg.thinking)
+    }
+
+    if (msg.tool_calls !== undefined && !Array.isArray(msg.tool_calls)) {
+      addReason('invalid_tool_calls_format')
+    }
+
+    const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : []
+    for (let callIdx = 0; callIdx < toolCalls.length; callIdx += 1) {
+      const tc = toolCalls[callIdx]
+      toolCallCount += 1
+      const name = typeof tc?.function?.name === 'string' ? tc.function.name.trim() : ''
+      if (!name || !CANONICAL_TOOL_LOOP_SET.has(name)) {
+        addReason(`invalid_tool_name:${name || 'empty'}`)
+        continue
+      }
+
+      const args = parseToolArguments(tc.function.arguments)
+      if (!args) {
+        addReason(`invalid_tool_arguments:${name}`)
+        continue
+      }
+
+      const callId = typeof tc.id === 'string' && tc.id.trim() ? tc.id.trim() : `call_${index}_${callIdx}`
+      toolCallNameById.set(callId, name)
+      if (name !== 'complete_or_park_objective') {
+        const hasOutOfBandReceipt = Boolean(receiptsByCallId.get(callId)?.length)
+        if (!hasOutOfBandReceipt) {
+          unresolvedNonTerminalCallIds.add(callId)
+        }
+      }
+
+      if (name === 'speak_aloud' && typeof args.text === 'string' && args.text.trim()) {
+        assistantTexts.push(args.text)
+      }
+
+      if (name === 'complete_or_park_objective') {
+        const commitStatus = typeof args.status === 'string' ? args.status : ''
+        const commitSummary = typeof args.summary === 'string' ? args.summary.trim() : ''
+        if (!TERMINAL_OBJECTIVE_STATUSES.has(commitStatus) || !commitSummary) {
+          addReason('invalid_terminal_objective_arguments')
+        } else {
+          hasTerminalCommit = true
+        }
+        if (commitSummary) assistantTexts.push(commitSummary)
+        if (typeof args.speak_final === 'string' && args.speak_final.trim()) {
+          assistantTexts.push(args.speak_final)
+        }
+      }
+
+      if (name === 'move_body') {
+        if ((args.release_servos === true || args.detach === true) && !userAskedToRelaxServos) {
+          addReason('red_flag:unrequested_release_servos')
+        }
+        if (args.mode === 'approach' && !(seenSenseReceipt && groundedVisualEvidence)) {
+          addReason('red_flag:ungrounded_approach')
+        }
+      }
+    }
+
+    const joinedAssistantText = assistantTexts.join('\n')
+    if (KIOSK_SELF_INTRO_RE.test(joinedAssistantText)) {
+      addReason('red_flag:kiosk_self_intro')
+    }
+    if (GPS_TEXT_LEAK_RE.test(joinedAssistantText)) {
+      addReason('red_flag:gps_text_leak')
+    }
+    if (VISUALLY_SPOTTED_RE.test(joinedAssistantText) && !(seenSenseReceipt && groundedVisualEvidence)) {
+      addReason('red_flag:ungrounded_visual_sighting')
+    }
+  }
+
+  if (assistantTurnCount === 0) {
+    addReason('missing_assistant_turn')
+  }
+
+  const lastMessage = messages[messages.length - 1]
+  if (
+    lastMessage?.role === 'assistant'
+    && (!Array.isArray(lastMessage.tool_calls) || lastMessage.tool_calls.length === 0)
+    && extractMessageText(lastMessage.content).trim().length > 0
+  ) {
+    hasTerminalReply = true
+  }
+  if (typeof outcome?.terminalReply === 'string' && outcome.terminalReply.trim().length > 0) {
+    hasTerminalReply = true
+    if (KIOSK_SELF_INTRO_RE.test(outcome.terminalReply)) addReason('red_flag:kiosk_self_intro')
+    if (GPS_TEXT_LEAK_RE.test(outcome.terminalReply)) addReason('red_flag:gps_text_leak')
+    if (VISUALLY_SPOTTED_RE.test(outcome.terminalReply) && !(seenSenseReceipt && groundedVisualEvidence)) {
+      addReason('red_flag:ungrounded_visual_sighting')
+    }
+  }
+  if (
+    outcome?.terminalObjective
+    && typeof outcome.terminalObjective.status === 'string'
+    && TERMINAL_OBJECTIVE_STATUSES.has(outcome.terminalObjective.status)
+    && typeof outcome.terminalObjective.summary === 'string'
+    && outcome.terminalObjective.summary.trim().length > 0
+  ) {
+    hasTerminalCommit = true
+  }
+
+  if (!hasTerminalCommit && !hasTerminalReply) {
+    addReason('missing_terminal_reply_or_objective_commit')
+  }
+  if (unresolvedNonTerminalCallIds.size > 0) {
+    addReason('unsettled_tool_calls')
+  }
+
+  return {
+    verified: reasons.length === 0,
+    reasons,
+    toolCallCount,
+    assistantTurnCount,
+    hasTerminalCommit,
+    hasTerminalReply,
+  }
+}
+
+function readVerifiedToolLoopEpisodesRaw(username: string): VerifiedToolLoopEpisode[] {
+  const profileRoot = assertEnvironmentTrainingStorageAvailable(username)
+  const request = trainingFile(username, VERIFIED_TOOL_LOOP_FILE)
+  const resolved = resolvePath(request)
+  if (!resolved.success || !resolved.path || resolved.usingFallback) {
+    throw new Error(resolved.error || 'Training storage is unavailable')
+  }
+  assertContainedPathIfExists(resolved.path, profileRoot, 'file', `Training file ${VERIFIED_TOOL_LOOP_FILE}`)
+  assertContainedPathIfExists(`${resolved.path}.enc`, profileRoot, 'file', `Training file ${VERIFIED_TOOL_LOOP_FILE}`)
+  const result = readProfileFile({ ...request, encoding: 'utf8' })
+  if (!result.success) {
+    if (result.error?.startsWith('File not found:')) return []
+    throw new Error(result.error || 'Cannot read verified tool-loop trajectories')
+  }
+  if (typeof result.data !== 'string' || !result.data.trim()) return []
+  const episodes: VerifiedToolLoopEpisode[] = []
+  for (const line of result.data.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try {
+      const parsed = JSON.parse(trimmed) as VerifiedToolLoopEpisode
+      if (parsed && typeof parsed === 'object' && parsed.verified === true && Array.isArray(parsed.messages)) {
+        episodes.push(parsed)
+      }
+    } catch {
+      // Skip malformed historical line rather than aborting read.
+    }
+  }
+  return episodes
+}
+
+export function readVerifiedToolLoopTrajectories(username: string): VerifiedToolLoopEpisode[] {
+  return readVerifiedToolLoopEpisodesRaw(username)
+}
+
+function extractTrajectoryFromExecution(
+  store: ExecutionStore,
+  execution: ReturnType<ExecutionStore['list']>[number],
+): { trajectory: ToolLoopTrajectoryInput; outcome: ToolLoopTrajectoryOutcome } | null {
+  const namespaces = store.db.prepare('SELECT namespace FROM execution_heads WHERE execution_id=?')
+    .all(execution.executionId) as Array<{ namespace: string }>
+
+  let latestToolWaitMessages: ToolLoopMessageRecord[] | null = null
+  let latestToolWaitFinalReply: string | null = null
+  let latestToolWaitDecision: ToolLoopTrajectoryOutcome['terminalObjective'] = null
+  let latestReasoningState: NodeExecutionState | null = null
+  let latestTools: unknown[] | null = null
+  let enableThinking = false
+
+  for (const { namespace } of namespaces) {
+    const writes = store.db.prepare(`SELECT n.value AS entries FROM writes n
+      WHERE n.thread_id=? AND n.checkpoint_ns=? AND n.channel='nodeEntries'
+      ORDER BY n.rowid`)
+      .all(execution.executionId, namespace) as Array<{ entries: Uint8Array }>
+
+    for (const write of writes) {
+      const document = store.decodeDocument(Buffer.from(write.entries).toString('utf8')) as { type: string; json?: unknown }
+      const entries = document.type === 'json' ? document.json : null
+      if (!Array.isArray(entries)) continue
+      for (const [nodeId, state] of entries as Array<[string, NodeExecutionState]>) {
+        if (!state || state.status !== 'completed') continue
+        if (nodeId === 'loop-context-init' && isPlainObject(state.outputs)) {
+          if (Array.isArray(state.outputs.tools) && state.outputs.tools.length > 0) {
+            latestTools = state.outputs.tools
+          }
+          if (typeof state.outputs.enableThinking === 'boolean') {
+            enableThinking = state.outputs.enableThinking
+          }
+        }
+        if (nodeId === 'reasoning-model') {
+          latestReasoningState = state
+          if (isPlainObject(state.inputs)) {
+            if (Array.isArray(state.inputs.tools) && state.inputs.tools.length > 0) {
+              latestTools = state.inputs.tools
+            }
+            if (typeof state.inputs.enableThinking === 'boolean') {
+              enableThinking = state.inputs.enableThinking
+            }
+          }
+        }
+        if (nodeId === 'tool-wait' && isPlainObject(state.outputs)) {
+          if (Array.isArray(state.outputs.messages) && state.outputs.messages.length > 0) {
+            latestToolWaitMessages = state.outputs.messages as ToolLoopMessageRecord[]
+          }
+          if (typeof state.outputs.finalReply === 'string' && state.outputs.finalReply.trim()) {
+            latestToolWaitFinalReply = state.outputs.finalReply
+          }
+          if (isPlainObject(state.outputs.taskDecision)) {
+            const td = state.outputs.taskDecision
+            latestToolWaitDecision = {
+              status: typeof td.status === 'string' ? td.status : (td.objectiveComplete === true ? 'completed' : undefined),
+              summary: typeof td.reason === 'string'
+                ? td.reason
+                : (typeof td.objective === 'string' ? td.objective : undefined),
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let messages: ToolLoopMessageRecord[] | null = null
+  if (latestToolWaitMessages && latestToolWaitMessages.length > 0) {
+    messages = [...latestToolWaitMessages]
+  } else if (latestReasoningState && isPlainObject(latestReasoningState.inputs) && isPlainObject(latestReasoningState.outputs)) {
+    const inputMsgs = Array.isArray(latestReasoningState.inputs.messages)
+      ? (latestReasoningState.inputs.messages as ToolLoopMessageRecord[])
+      : null
+    if (inputMsgs && inputMsgs.length > 0) {
+      const responseText = typeof latestReasoningState.outputs.response === 'string'
+        ? latestReasoningState.outputs.response
+        : ''
+      const thinkingText = typeof latestReasoningState.outputs.thinking === 'string'
+        ? latestReasoningState.outputs.thinking
+        : undefined
+      const toolCalls = Array.isArray(latestReasoningState.outputs.toolCalls)
+        ? (latestReasoningState.outputs.toolCalls as ToolLoopToolCallRecord[])
+        : []
+      messages = [
+        ...inputMsgs,
+        {
+          role: 'assistant',
+          content: responseText,
+          ...(thinkingText ? { reasoning_content: thinkingText } : {}),
+          ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+        },
+      ]
+    }
+  }
+
+  if (!messages || messages.length === 0) return null
+
+  const events = store.events(execution.executionId)
+  const receipts: ToolLoopTrajectoryReceipt[] = events.map(event => {
+    const payload = isPlainObject(event.payload) ? event.payload : undefined
+    const workResult = payload && isPlainObject(payload.result) ? payload.result : undefined
+    const feedback = payload && isPlainObject(payload.feedback) ? payload.feedback : undefined
+    return {
+      kind: event.kind,
+      actionId: event.actionId,
+      status: typeof feedback?.type === 'string'
+        ? feedback.type
+        : (typeof workResult?.state === 'string' ? workResult.state : undefined),
+      error: typeof workResult?.error === 'string'
+        ? workResult.error
+        : (typeof payload?.error === 'string' ? payload.error : undefined),
+      payload,
+    }
+  })
+
+  const task = store.task(execution.executionId)
+  const cancelledByUser = Boolean(
+    execution.cancelledAt !== null
+    || events.some(event => event.kind === 'user_cancelled' || event.kind === 'emergency_override'),
+  )
+  const errorEvent = events.find(event => event.kind === 'execution_error' || event.kind === 'unhandled_error')
+  const errorPayload = errorEvent && isPlainObject(errorEvent.payload) ? errorEvent.payload : null
+  const outcomeError = typeof errorPayload?.error === 'string'
+    ? errorPayload.error
+    : (typeof errorPayload?.message === 'string' ? errorPayload.message : null)
+
+  const terminalObjective: ToolLoopTrajectoryOutcome['terminalObjective'] = latestToolWaitDecision
+    ?? (task?.decision
+      ? {
+          status: task.decision.objectiveComplete ? 'completed' : (task.decision.continuationPolicy === 'parked' ? 'parked' : task.decision.outcome),
+          summary: task.decision.reason || task.objective,
+        }
+      : null)
+
+  return {
+    trajectory: {
+      executionId: execution.executionId,
+      recordedAt: new Date(execution.updatedAt).toISOString(),
+      messages,
+      tools: latestTools ?? [...EMBODIED_NATIVE_TOOLS],
+      receipts,
+      enableThinking,
+    },
+    outcome: {
+      status: execution.status,
+      error: outcomeError,
+      cancelledByUser,
+      terminalReply: latestToolWaitFinalReply,
+      terminalObjective,
+      receipts,
+    },
+  }
+}
+
+/**
+ * Extracts completed Environment Mode native tool-loop executions (or supplied
+ * structured trajectories), applies Safeguard 1 (ReST^EM receipt verification),
+ * deduplicates by executionId and sourceDigest, and persists verified episodes
+ * to profile `memory/training/environment/verified-tool-loop.jsonl`.
+ */
+export function extractVerifiedToolLoopTrajectories(
+  username: string,
+  options: ExtractVerifiedToolLoopOptions = {},
+): ExtractVerifiedToolLoopResult {
+  const profileRoot = assertEnvironmentTrainingStorageAvailable(username)
+  const resolved = resolvePath(trainingFile(username, VERIFIED_TOOL_LOOP_FILE))
+  if (!resolved.success || !resolved.path || resolved.usingFallback) {
+    throw new Error(resolved.error || 'Training storage is unavailable')
+  }
+  const filePath = resolved.path
+  assertContainedPathIfExists(filePath, profileRoot, 'file', `Training file ${VERIFIED_TOOL_LOOP_FILE}`)
+  assertContainedPathIfExists(`${filePath}.enc`, profileRoot, 'file', `Training file ${VERIFIED_TOOL_LOOP_FILE}`)
+
+  const candidates: Array<{ trajectory: ToolLoopTrajectoryInput; outcome: ToolLoopTrajectoryOutcome }> = []
+  if (Array.isArray(options.trajectories)) {
+    candidates.push(...options.trajectories)
+  } else {
+    const ownedStore = !options.store
+    const store = options.store ?? openExecutionStore(username)
+    try {
+      const executions = store.list(username)
+      const bounded = typeof options.limit === 'number' && options.limit > 0
+        ? executions.slice(-options.limit)
+        : executions
+      for (const execution of bounded) {
+        const extracted = extractTrajectoryFromExecution(store, execution)
+        if (extracted) candidates.push(extracted)
+      }
+    } finally {
+      if (ownedStore) store.close()
+    }
+  }
+
+  const persist = options.persist !== false
+  const lock = persist ? acquireLock(bankLockName(username), { exitOnSignal: false }) : null
+  try {
+    const existingEpisodes = readVerifiedToolLoopEpisodesRaw(username)
+    const seenExecutionIds = new Set(existingEpisodes.map(item => item.executionId))
+    const seenDigests = new Set(existingEpisodes.map(item => item.sourceDigest))
+
+    const addedEpisodes: VerifiedToolLoopEpisode[] = []
+    const rejections: Array<{ executionId: string; reasons: string[] }> = []
+    let verifiedCount = 0
+    let deduplicatedCount = 0
+    const nowIso = new Date().toISOString()
+
+    for (let index = 0; index < candidates.length; index += 1) {
+      const { trajectory, outcome } = candidates[index]!
+      const executionId = trajectory.executionId?.trim() || `tool-loop-episode-${index + 1}`
+      const verification = verifyToolLoopTrajectoryReceipts(trajectory, outcome)
+      if (!verification.verified) {
+        rejections.push({ executionId, reasons: verification.reasons })
+        continue
+      }
+      verifiedCount += 1
+
+      const normalizedMessages = trajectory.messages.map(sanitizeMessageForTraining)
+      const normalizedTools = Array.isArray(trajectory.tools) && trajectory.tools.length > 0
+        ? trajectory.tools
+        : [...EMBODIED_NATIVE_TOOLS]
+      const sourceDigest = digest([normalizedMessages, normalizedTools])
+
+      if (seenExecutionIds.has(executionId) || seenDigests.has(sourceDigest)) {
+        deduplicatedCount += 1
+        continue
+      }
+
+      const id = digest([username, executionId, sourceDigest]).slice(0, 32)
+      const episode: VerifiedToolLoopEpisode = {
+        id,
+        executionId,
+        sourceDigest,
+        split: 'development',
+        specialist: 'tool-loop',
+        verified: true,
+        recordedAt: trajectory.recordedAt || nowIso,
+        enableThinking: Boolean(trajectory.enableThinking),
+        tools: normalizedTools,
+        messages: normalizedMessages,
+        receipts: [
+          ...(Array.isArray(trajectory.receipts) ? trajectory.receipts : []),
+          ...(Array.isArray(outcome.receipts) ? outcome.receipts : []),
+        ],
+        metadata: {
+          owner: 'environment-action-selector',
+          specialist: 'tool-loop',
+          source: 'live-verified-rest-em',
+          executionId,
+          sourceDigest,
+          toolCallCount: verification.toolCallCount,
+          assistantTurnCount: verification.assistantTurnCount,
+          verifiedAt: nowIso,
+        },
+      }
+      seenExecutionIds.add(executionId)
+      seenDigests.add(sourceDigest)
+      addedEpisodes.push(episode)
+    }
+
+    const merged = [...existingEpisodes, ...addedEpisodes]
+    if (persist && (addedEpisodes.length > 0 || !fs.existsSync(filePath))) {
+      const writeResult = writeProfileFile({
+        ...trainingFile(username, VERIFIED_TOOL_LOOP_FILE),
+        data: merged.map(item => JSON.stringify(item)).join('\n') + (merged.length ? '\n' : ''),
+        encoding: 'utf8',
+        mode: 0o600,
+      })
+      if (!writeResult.success) {
+        throw new Error(writeResult.error || 'Cannot persist verified tool-loop trajectories')
+      }
+    }
+
+    return {
+      filePath,
+      totalScanned: candidates.length,
+      verifiedCount,
+      addedCount: addedEpisodes.length,
+      rejectedCount: rejections.length,
+      deduplicatedCount,
+      episodes: merged,
+      rejections,
+    }
+  } finally {
+    lock?.release()
+  }
 }

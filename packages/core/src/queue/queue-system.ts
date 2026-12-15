@@ -35,8 +35,12 @@ import { recoverDurableExecutions } from '../durable-execution/recovery.js';
 import {
   reconcileEnvironmentDepthDemands,
   recordEnvironmentActionResult,
+  summarizeEnvironmentBridgeState,
 } from '../environment-interface/store.js';
-import { relayExecutionOutbox } from '../durable-execution/coordinator-outbox.js';
+import {
+  reconcileTerminatedExecutionWork,
+  relayExecutionOutbox,
+} from '../durable-execution/coordinator-outbox.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import { resolvePath } from '../storage-client.js';
 import { getAuthenticatedRuntimeId, getCurrentlyActiveUser } from '../sessions.js';
@@ -46,6 +50,8 @@ import {
   reconcileSleepRuntime,
   wakeSleepSession,
 } from '../sleep-runtime.js';
+import { recordParkedObjectiveInForegroundMind } from '../subconscious-governor/foreground-mind.js';
+import { isAutonomousExecution, isRobotAutonomyWorkItem } from '../robot-operator.js';
 
 interface QueueSystemConfig {
   enabled: boolean;
@@ -115,6 +121,348 @@ export function buildRobotOperatorManualTaskInput(
   };
 }
 
+export function isHumanVoiceObservationTask(
+  input: Pick<TaskInput, 'type' | 'handler' | 'source' | 'input' | 'metadata'>,
+): { isHumanVoice: boolean; sessionId?: string } {
+  const resolvedHandler = input.handler ?? (input.type === 'environment_observation' ? 'environment.observation' : undefined);
+  if (input.type !== 'environment_observation' || resolvedHandler !== 'environment.observation') {
+    return { isHumanVoice: false };
+  }
+  if (input.source === 'autonomy') {
+    return { isHumanVoice: false };
+  }
+  const rawInput = input.input && typeof input.input === 'object'
+    ? input.input as Record<string, any>
+    : undefined;
+  if (!rawInput) {
+    return { isHumanVoice: false };
+  }
+  const producer = input.metadata && typeof input.metadata === 'object'
+    ? (input.metadata as Record<string, unknown>).producer
+    : undefined;
+  if (
+    rawInput.triggeredBy === 'robot-autonomy-controller'
+    || rawInput.robotOperatorContext?.stimulusAgent === 'robot-autonomy-controller'
+    || rawInput.robotOperatorContext?.robotObserver?.triggerSource === 'autonomy'
+    || producer === 'robot-autonomy-controller'
+  ) {
+    return { isHumanVoice: false };
+  }
+  const observation = rawInput.observation && typeof rawInput.observation === 'object'
+    ? rawInput.observation as Record<string, any>
+    : rawInput;
+  const hasPlayerSpeechText = Array.isArray(observation.text)
+    && observation.text.some(
+      (event: unknown) =>
+        Boolean(event)
+        && typeof event === 'object'
+        && (event as { source?: unknown }).source === 'player'
+        && typeof (event as { text?: unknown }).text === 'string'
+        && (event as { text: string }).text.trim().length > 0,
+    );
+  if (!hasPlayerSpeechText) {
+    return { isHumanVoice: false };
+  }
+  const sessionId = typeof observation.sessionId === 'string' && observation.sessionId.trim()
+    ? observation.sessionId.trim()
+    : undefined;
+  return { isHumanVoice: true, sessionId };
+}
+
+const PHYSICAL_DISRUPTION_BODY_EVENT_KINDS = new Set(['tipped', 'rapid_movement', 'servo_stall']);
+
+export function isPhysicalDisruptionBodyEventTask(
+  input: Pick<TaskInput, 'type' | 'handler' | 'source' | 'input' | 'metadata'>,
+): { isPhysicalDisruption: boolean; kind: string; sessionId: string } {
+  const none = { isPhysicalDisruption: false, kind: '', sessionId: '' };
+  const resolvedHandler = input.handler ?? (input.type === 'environment_observation' ? 'environment.observation' : undefined);
+  if (input.type !== 'environment_observation' || resolvedHandler !== 'environment.observation') {
+    return none;
+  }
+  if (input.source === 'autonomy') {
+    return none;
+  }
+  const rawInput = input.input && typeof input.input === 'object'
+    ? input.input as Record<string, any>
+    : undefined;
+  if (!rawInput) {
+    return none;
+  }
+  const producer = input.metadata && typeof input.metadata === 'object'
+    ? (input.metadata as Record<string, unknown>).producer
+    : undefined;
+  if (
+    rawInput.triggeredBy === 'robot-autonomy-controller'
+    || rawInput.robotOperatorContext?.stimulusAgent === 'robot-autonomy-controller'
+    || rawInput.robotOperatorContext?.robotObserver?.triggerSource === 'autonomy'
+    || producer === 'robot-autonomy-controller'
+  ) {
+    return none;
+  }
+  if (isHumanVoiceObservationTask(input).isHumanVoice) {
+    return none;
+  }
+  const observation = rawInput.observation && typeof rawInput.observation === 'object'
+    ? rawInput.observation as Record<string, any>
+    : rawInput;
+  const perceptionEvent = observation?.metadata && typeof observation.metadata === 'object'
+    ? (observation.metadata as Record<string, unknown>).perceptionEvent
+    : undefined;
+  if (typeof perceptionEvent === 'string' && perceptionEvent.trim() && perceptionEvent !== 'body_event') {
+    return none;
+  }
+  const rawKind = observation?.state?.bodyEvent?.data?.kind;
+  const kind = typeof rawKind === 'string' ? rawKind.trim() : '';
+  if (!PHYSICAL_DISRUPTION_BODY_EVENT_KINDS.has(kind)) {
+    return none;
+  }
+  const sessionId = typeof observation.sessionId === 'string' && observation.sessionId.trim()
+    ? observation.sessionId.trim()
+    : '';
+  return { isPhysicalDisruption: true, kind, sessionId };
+}
+
+function taskExecutionIds(task: QueuedTask): string[] {
+  return [...new Set([
+    ...(task.graphExecutions ?? []),
+    ...(task.durable && task.durable.scope !== 'independent' ? [task.durable.executionId] : []),
+    ...(task.handler === 'graph.resume' ? [task.input.executionId] : []),
+  ].filter((id): id is string => typeof id === 'string' && Boolean(id)))];
+}
+
+function cancelExecutionInQueue(
+  queueManager: UnifiedQueueManager,
+  username: string,
+  executionId: string,
+  reason: string,
+  onCancelled?: (executionId: string) => void,
+): void {
+  const store = openExecutionStore(username);
+  try {
+    const execution = store.get(executionId);
+    if (execution.username !== username) throw new Error('Execution belongs to another profile');
+    if (!['completed', 'failed', 'cancelled'].includes(execution.status)) {
+      store.cancel(executionId, { eventId: `queue-cancel:${executionId}`, kind: 'user_cancelled', payload: { reason } });
+    }
+    reconcileTerminatedExecutionWork(store, executionId, queueManager);
+  } finally { store.close(); }
+  for (const task of queueManager.getAllTasks()) {
+    if (task.username === username && taskExecutionIds(task).includes(executionId)) queueManager.cancel(task.id, reason);
+  }
+  reconcileEnvironmentDepthDemands(executionId);
+  onCancelled?.(executionId);
+}
+
+export function supersedeActiveEnvironmentExecutionsInQueue(
+  queueManager: UnifiedQueueManager,
+  username: string,
+  options?: {
+    sessionId?: string;
+    reason?: string;
+    excludeExecutionIds?: readonly string[];
+  },
+  onCancelled?: (executionId: string) => void,
+): string[] {
+  const trimmedUser = typeof username === 'string' ? username.trim() : '';
+  if (!trimmedUser || trimmedUser === 'anonymous' || trimmedUser === 'guest') return [];
+  const resolved = resolvePath({
+    username: trimmedUser,
+    category: 'state',
+    subcategory: 'sessions',
+    relativePath: 'executions.sqlite',
+  });
+  if (!resolved.success || !resolved.path || resolved.usingFallback || !fs.existsSync(resolved.path)) {
+    return [];
+  }
+
+  const effectiveReason = options?.reason?.trim() || 'Superseded by new human turn';
+  const excludeSet = new Set(
+    (options?.excludeExecutionIds ?? [])
+      .filter((id): id is string => typeof id === 'string' && Boolean(id.trim())),
+  );
+  const knownBridgeSessions = new Set(
+    summarizeEnvironmentBridgeState().sessions
+      .map(session => session.sessionId)
+      .filter((id): id is string => typeof id === 'string' && Boolean(id.trim())),
+  );
+  const requestedSessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
+  const requestedIsKnownBridgeSession = Boolean(requestedSessionId && knownBridgeSessions.has(requestedSessionId));
+
+  const targetExecutionIds: string[] = [];
+  const parkedObjectivesToRecord: Array<{
+    objectiveId: string;
+    executionId: string;
+    objective: string;
+    parkedAt: string;
+    reason: string;
+    sessionId?: string;
+    robotId?: string;
+  }> = [];
+
+  const store = openExecutionStore(trimmedUser);
+  try {
+    const activeRecords = store.active(trimmedUser).filter(record =>
+      ['running', 'waiting'].includes(record.status) && !excludeSet.has(record.executionId),
+    );
+    const activeIdSet = new Set(activeRecords.map(record => record.executionId));
+
+    for (const record of activeRecords) {
+      const entry = store.entryOrNull(record.executionId) as Record<string, any> | null;
+      const entryGraph = entry?.graph && typeof entry.graph === 'object'
+        ? entry.graph as Record<string, any>
+        : null;
+      const entryContext = entry?.context && typeof entry.context === 'object'
+        ? entry.context as Record<string, any>
+        : null;
+      const graphNodeVersions = entryGraph?.nodeVersions && typeof entryGraph.nodeVersions === 'object'
+        ? entryGraph.nodeVersions as Record<string, unknown>
+        : null;
+      const defNodeVersions = record.definition?.nodeVersions && typeof record.definition.nodeVersions === 'object'
+        ? record.definition.nodeVersions as Record<string, unknown>
+        : null;
+
+      const hasEnvironmentLoopNodes = Boolean(
+        (graphNodeVersions && ('environment_event_request' in graphNodeVersions || 'embodied_tool_wait' in graphNodeVersions))
+        || (defNodeVersions && ('environment_event_request' in defNodeVersions || 'embodied_tool_wait' in defNodeVersions)),
+      );
+
+      const isChildActiveTask = (
+        entryGraph?.cognitiveMode === 'robot-active-task'
+        || entryContext?.cognitiveMode === 'robot-active-task'
+        || record.definition?.graphId === 'Robot Active Task Mode'
+        || (
+          Boolean(defNodeVersions && ('environment_active_task_step' in defNodeVersions || 'environment_active_task_wait' in defNodeVersions))
+          && !hasEnvironmentLoopNodes
+        )
+      );
+
+      if (isChildActiveTask) {
+        const parentDispatch = store.executionWork(record.executionId);
+        const parentId = parentDispatch?.executionId
+          || (typeof entryContext?.parentExecutionId === 'string' ? entryContext.parentExecutionId.trim() : '');
+        if (parentId) {
+          const parentRecord = activeIdSet.has(parentId) ? { status: 'running' as const } : store.find(parentId);
+          if (parentRecord && ['running', 'waiting'].includes(parentRecord.status)) {
+            continue;
+          }
+        }
+      } else {
+        const isControllerOrCuratorGraph = !hasEnvironmentLoopNodes && [
+          'Active Operator',
+          'robot-autonomy-controller',
+          'Environment Training Curator',
+          'Big Brother Tool Workflow',
+        ].includes(record.definition?.graphId ?? '');
+        if (isControllerOrCuratorGraph) continue;
+
+        const isEnvironmentMode = (
+          entryGraph?.cognitiveMode === 'environment'
+          || entryContext?.cognitiveMode === 'environment'
+          || hasEnvironmentLoopNodes
+        );
+        const isAutonomyContemplation = !isEnvironmentMode && isAutonomousExecution(store, record.executionId);
+        if (!isEnvironmentMode && !isAutonomyContemplation) continue;
+      }
+
+      const existingTask = store.task(record.executionId);
+      const robotCtx = entryContext?.robotOperatorContext && typeof entryContext.robotOperatorContext === 'object'
+        ? entryContext.robotOperatorContext as Record<string, any>
+        : null;
+      const envObs = entryContext?.environmentObservation && typeof entryContext.environmentObservation === 'object'
+        ? entryContext.environmentObservation as Record<string, any>
+        : null;
+
+      const resolvedExecSessionId = (typeof robotCtx?.sessionId === 'string' && robotCtx.sessionId.trim() ? robotCtx.sessionId.trim() : '')
+        || (typeof envObs?.sessionId === 'string' && envObs.sessionId.trim() ? envObs.sessionId.trim() : '')
+        || (typeof existingTask?.personResume?.sessionId === 'string' && existingTask.personResume.sessionId.trim()
+          ? existingTask.personResume.sessionId.trim()
+          : '')
+        || (typeof entryContext?.sessionId === 'string' && knownBridgeSessions.has(entryContext.sessionId.trim())
+          ? entryContext.sessionId.trim()
+          : '');
+
+      if (
+        requestedIsKnownBridgeSession
+        && resolvedExecSessionId
+        && knownBridgeSessions.has(resolvedExecSessionId)
+        && resolvedExecSessionId !== requestedSessionId
+      ) {
+        continue;
+      }
+
+      const isAutonomous = Boolean(
+        isAutonomousExecution(store, record.executionId)
+        || entryContext?.autonomy === true,
+      );
+
+      if (isAutonomous && existingTask && typeof existingTask.objective === 'string' && existingTask.objective.trim()) {
+        const rawRobotId = typeof envObs?.state?.body?.robotId === 'string' && envObs.state.body.robotId.trim()
+          ? envObs.state.body.robotId.trim()
+          : undefined;
+        parkedObjectivesToRecord.push({
+          objectiveId: (typeof existingTask.objectiveId === 'string' && existingTask.objectiveId.trim())
+            ? existingTask.objectiveId.trim()
+            : record.executionId,
+          executionId: record.executionId,
+          objective: existingTask.objective.trim(),
+          parkedAt: new Date().toISOString(),
+          reason: effectiveReason,
+          ...(resolvedExecSessionId ? { sessionId: resolvedExecSessionId } : {}),
+          ...(rawRobotId ? { robotId: rawRobotId } : {}),
+        });
+      }
+
+      targetExecutionIds.push(record.executionId);
+    }
+  } finally {
+    store.close();
+  }
+
+  for (const parked of parkedObjectivesToRecord) {
+    recordParkedObjectiveInForegroundMind(trimmedUser, parked);
+  }
+
+  const cancelledIds: string[] = [];
+  const cancelledSet = new Set<string>();
+  for (const executionId of targetExecutionIds) {
+    try {
+      cancelExecutionInQueue(queueManager, trimmedUser, executionId, effectiveReason, onCancelled);
+      cancelledIds.push(executionId);
+      cancelledSet.add(executionId);
+    } catch (error) {
+      console.error(`[QueueSystem] Failed to supersede active environment execution ${executionId}:`, error);
+    }
+  }
+
+  for (const task of queueManager.getAllTasks()) {
+    if (task.username !== trimmedUser) continue;
+    if (['completed', 'failed', 'cancelled', 'expired'].includes(task.state)) continue;
+    if (task.source !== 'autonomy') continue;
+    if (isRobotAutonomyWorkItem(task)) continue;
+    if (task.type === 'environment_command' || task.handler === 'environment.visual-read') continue;
+    if (task.input?.sleepWorkflow || task.type === 'sleep_workflow') continue;
+    const spawnedByRobotAutonomy = (
+      task.metadata?.producer === 'robot-autonomy-controller'
+      || task.metadata?.requestedBy === 'robot-autonomy-controller'
+      || task.input?.triggeredBy === 'robot-autonomy-controller'
+      || task.input?.triggeredBy === 'agent-follow-on'
+    );
+    if (!spawnedByRobotAutonomy) continue;
+    for (const execId of taskExecutionIds(task)) {
+      if (excludeSet.has(execId) || cancelledSet.has(execId)) continue;
+      try {
+        cancelExecutionInQueue(queueManager, trimmedUser, execId, effectiveReason, onCancelled);
+        cancelledIds.push(execId);
+        cancelledSet.add(execId);
+      } catch (error) {
+        console.error(`[QueueSystem] Failed to cancel autonomy execution ${execId} for task ${task.id}:`, error);
+      }
+    }
+    queueManager.cancel(task.id, effectiveReason);
+  }
+  return cancelledIds;
+}
+
 export class QueueSystem extends EventEmitter {
   private readonly config: QueueSystemConfig;
   private queueConfig: QueueConfig | null = null;
@@ -146,6 +494,8 @@ export class QueueSystem extends EventEmitter {
     this.executionEngine = new ExecutionEngine({ wakeFallbackMs: 1_000,
       maintain: dispatchReady => recoverDurableExecutions(this.queueManager,
         this.queueConfig?.execution?.terminalExecutionRetentionDays ?? 30, dispatchReady),
+      supersedeActiveEnvironmentExecutions: (username, options) =>
+        this.supersedeActiveEnvironmentExecutions(username, options),
     }, this.queueManager);
     this.triggerManager = new TriggerManager(this.queueManager);
     this.triggerManager.setHandlerInspector(config => ({
@@ -372,6 +722,59 @@ export class QueueSystem extends EventEmitter {
     if (!this.initialize()) {
       throw new Error(this.lastError || 'Work coordinator is not configured');
     }
+    const username = typeof input.username === 'string' ? input.username.trim() : '';
+    const resolvedHandler = input.handler ?? (input.type === 'user_message' ? 'chat.persona' : undefined);
+    if (
+      input.type === 'user_message'
+      && resolvedHandler === 'chat.persona'
+      && username
+      && username !== 'anonymous'
+      && username !== 'guest'
+    ) {
+      const rawInput = input.input && typeof input.input === 'object'
+        ? input.input as Record<string, any>
+        : undefined;
+      const chatInput = rawInput?.personaChat && typeof rawInput.personaChat === 'object'
+        ? rawInput.personaChat as Record<string, any>
+        : undefined;
+      const rawMode = typeof chatInput?.mode === 'string'
+        ? chatInput.mode
+        : (typeof rawInput?.mode === 'string' ? rawInput.mode : undefined);
+      const chatMode = rawMode ?? 'conversation';
+      let effectiveCognitiveMode = input.cognitiveMode || input.originatingCognitiveMode;
+      if (!effectiveCognitiveMode) {
+        try {
+          effectiveCognitiveMode = readRecordedCognitiveMode(username);
+        } catch {
+          effectiveCognitiveMode = undefined;
+        }
+      }
+      if (chatMode !== 'inner' && effectiveCognitiveMode === 'environment') {
+        const sessionId = typeof chatInput?.sessionId === 'string'
+          ? chatInput.sessionId
+          : (typeof rawInput?.sessionId === 'string' ? rawInput.sessionId : undefined);
+        this.supersedeActiveEnvironmentExecutions(username, {
+          sessionId,
+          reason: 'Superseded by new human turn',
+        });
+      }
+    } else if (username && username !== 'anonymous' && username !== 'guest') {
+      const voiceObservation = isHumanVoiceObservationTask(input);
+      if (voiceObservation.isHumanVoice) {
+        this.supersedeActiveEnvironmentExecutions(username, {
+          sessionId: voiceObservation.sessionId,
+          reason: 'Superseded by newer human voice turn on robot session',
+        });
+      } else {
+        const disruption = isPhysicalDisruptionBodyEventTask(input);
+        if (disruption.isPhysicalDisruption) {
+          this.supersedeActiveEnvironmentExecutions(username, {
+            sessionId: disruption.sessionId || undefined,
+            reason: `Interrupted by physical body event (${disruption.kind})`,
+          });
+        }
+      }
+    }
     return this.queueManager.enqueue(input);
   }
 
@@ -474,27 +877,31 @@ export class QueueSystem extends EventEmitter {
   }
 
   private taskExecutions(task: QueuedTask): string[] {
-    return [...new Set([
-      ...(task.graphExecutions ?? []),
-      ...(task.durable && task.durable.scope !== 'independent' ? [task.durable.executionId] : []),
-      ...(task.handler === 'graph.resume' ? [task.input.executionId] : []),
-    ].filter((id): id is string => typeof id === 'string' && Boolean(id)))];
+    return taskExecutionIds(task);
+  }
+
+  supersedeActiveEnvironmentExecutions(
+    username: string,
+    options?: {
+      sessionId?: string;
+      reason?: string;
+      excludeExecutionIds?: readonly string[];
+    },
+  ): string[] {
+    return supersedeActiveEnvironmentExecutionsInQueue(
+      this.queueManager,
+      username,
+      options,
+      executionId => {
+        this.emit('queue', { type: 'execution_cancelled', timestamp: new Date().toISOString(), details: { executionId } } satisfies QueueEvent);
+      },
+    );
   }
 
   cancelExecution(username: string, executionId: string, reason: string): void {
-    const store = openExecutionStore(username);
-    try {
-      const execution = store.get(executionId);
-      if (execution.username !== username) throw new Error('Execution belongs to another profile');
-      if (!['completed', 'failed', 'cancelled'].includes(execution.status)) {
-        store.cancel(executionId, { eventId: `queue-cancel:${executionId}`, kind: 'user_cancelled', payload: { reason } });
-      }
-    } finally { store.close(); }
-    for (const task of this.queueManager.getAllTasks()) {
-      if (task.username === username && this.taskExecutions(task).includes(executionId)) this.queueManager.cancel(task.id, reason);
-    }
-    reconcileEnvironmentDepthDemands(executionId);
-    this.emit('queue', { type: 'execution_cancelled', timestamp: new Date().toISOString(), details: { executionId } } satisfies QueueEvent);
+    cancelExecutionInQueue(this.queueManager, username, executionId, reason, cancelledId => {
+      this.emit('queue', { type: 'execution_cancelled', timestamp: new Date().toISOString(), details: { executionId: cancelledId } } satisfies QueueEvent);
+    });
   }
 
   cancelTask(taskId: string, reason: string): QueuedTask | null {

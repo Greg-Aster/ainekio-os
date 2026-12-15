@@ -108,6 +108,47 @@ test('slim triage routes former operator_eligibility keyword traps semantically 
   }
 });
 
+test('slim_triage uses SLIM_TRIAGE_USER_PROMPT_TEMPLATE even when merged graph properties carry DEFAULT_USER_PROMPT_TEMPLATE', async (t) => {
+  const router = await import('../../model-router.js');
+  let capturedRequest: Parameters<typeof router.callLLM>[0] | undefined;
+  const routerMock = t.mock.module(new URL('../../model-router.ts', import.meta.url).href, {
+    namedExports: {
+      ...router,
+      callLLM: async (request: Parameters<typeof router.callLLM>[0]) => {
+        capturedRequest = request;
+        return {
+          content: JSON.stringify({ route: 'multi_step_loop', needsMemory: false, needsToolUse: false }),
+          model: 'mock-triage',
+          provider: 'llama-cpp',
+        };
+      },
+    },
+  });
+  try {
+    const freshMod = await import(`./orchestrator-llm.node.ts?slim_triage_test=${Date.now()}`);
+    const { OrchestratorLLMNode, SLIM_TRIAGE_SYSTEM_HEADER } = freshMod;
+    assert.equal(
+      OrchestratorLLMNode.properties?.userPromptTemplate,
+      'Analyze this message: "{{userMessage}}"',
+      'default general userPromptTemplate remains intact for general contracts',
+    );
+    const res = await OrchestratorLLMNode.execute(
+      { message: 'Explore the lit side of the room a little bit and tell me if anything interesting catches your eye.' },
+      { username: 'fixture', promptDistilledOrchestrator: true, cognitiveMode: 'environment' },
+      { ...OrchestratorLLMNode.properties, outputContract: 'slim_triage' },
+    );
+    assert.equal(res.route, 'multi_step_loop');
+    assert.equal(res.modelMessages[0]?.content, SLIM_TRIAGE_SYSTEM_HEADER);
+    assert.equal(
+      res.modelMessages[1]?.content,
+      'Current user message: Explore the lit side of the room a little bit and tell me if anything interesting catches your eye.',
+    );
+    assert.equal(capturedRequest?.messages[1]?.content, res.modelMessages[1]?.content);
+  } finally {
+    routerMock.restore();
+  }
+});
+
 test('general orchestrator contract rethrows AbortError instead of fabricating default routing flags', async () => {
   const { OrchestratorLLMNode } = await import('./orchestrator-llm.node.js');
   const controller = new AbortController();

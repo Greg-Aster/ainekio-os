@@ -60,9 +60,12 @@ test('service and preset rewrites change only one LoRA while preserving paired a
     '[Service]\nExecStart=/repo/llama-server --model /base.gguf --lora-scaled /new-intent.gguf:0,/task.gguf:0 --port 8081\n')
   assert.throws(() => replaceStartupAdapter(unit, '/missing.gguf', '/new.gguf'), /zero or multiple/)
 
-  const preset = 'version = 1\n\n[environment-0.8b-base]\nmodel = /base.gguf\nlora-scaled = /old-intent.gguf:0,/task.gguf:0\n'
-  assert.equal(replacePresetAdapter(preset, '/old-intent.gguf', '/new-intent.gguf'),
-    'version = 1\n\n[environment-0.8b-base]\nmodel = /base.gguf\nlora-scaled = /new-intent.gguf:0,/task.gguf:0\n')
+  const preset = 'version = 1\n\n[environment-0.8b-base]\nmodel = /base.gguf\ndevice = CUDA0\nsplit-mode = none\nlora-scaled = /old-intent.gguf:0,/task.gguf:0\n'
+  const updatedPreset = replacePresetAdapter(preset, '/old-intent.gguf', '/new-intent.gguf')
+  assert.equal(updatedPreset,
+    'version = 1\n\n[environment-0.8b-base]\nmodel = /base.gguf\ndevice = CUDA0\nsplit-mode = none\nlora-scaled = /new-intent.gguf:0,/task.gguf:0\n')
+  assert.match(updatedPreset, /^device = CUDA0$/m)
+  assert.match(updatedPreset, /^split-mode = none$/m)
   assert.throws(() => replacePresetAdapter(preset, '/missing.gguf', '/new.gguf'), /zero or multiple/)
 
   for (const badPath of [
@@ -178,7 +181,7 @@ test('activation and rollback update consolidated llama-cpp.service models.ini p
   const log = path.join(directory, 'calls')
   const presetPath = path.join(directory, 'llama.cpp/models.ini')
   const unitPath = path.join(directory, 'systemd/user/llama-cpp.service')
-  const preset = 'version = 1\n\n[environment-0.8b-base]\nmodel = /base.gguf\nlora-scaled = /old.gguf:0,/paired.gguf:0\n'
+  const preset = 'version = 1\n\n[environment-0.8b-base]\nmodel = /base.gguf\ndevice = CUDA0\nsplit-mode = none\nlora-scaled = /old.gguf:0,/paired.gguf:0\n'
   const unit = `[Service]\nExecStart="/bin/llama-server" "--models-preset" "${presetPath}" "--host" "127.0.0.1" "--port" "8080"\n`
   fs.mkdirSync(path.dirname(presetPath), { recursive: true })
   fs.mkdirSync(path.dirname(unitPath), { recursive: true })
@@ -197,7 +200,10 @@ test('activation and rollback update consolidated llama-cpp.service models.ini p
     await assert.rejects(activateReviewedLora({ ...input, commit: async () => { throw new Error('commit failed') } }), /commit failed/)
     assert.equal(fs.readFileSync(presetPath, 'utf8'), preset)
     assert.equal(await activateReviewedLora({ ...input, commit: async () => 'committed' }), 'committed')
-    assert.equal(fs.readFileSync(presetPath, 'utf8'), preset.replace('/old.gguf', '/new.gguf'))
+    const finalPreset = fs.readFileSync(presetPath, 'utf8')
+    assert.equal(finalPreset, preset.replace('/old.gguf', '/new.gguf'))
+    assert.match(finalPreset, /^device = CUDA0$/m)
+    assert.match(finalPreset, /^split-mode = none$/m)
     assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), [
       '--user restart llama-cpp.service',
       '--user restart llama-cpp.service',

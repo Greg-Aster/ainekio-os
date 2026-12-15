@@ -1,16 +1,23 @@
-import { projectRobotStatusContext } from '../../robot-status.js'
-import { parseContext } from '../../context-serialization.js'
-import { executionEventContext } from '../../durable-execution/execution-context-helpers.js'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import fs, { readFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test, { after } from 'node:test'
 
 import type { EnvironmentObservation, EnvironmentVisualFrame } from '../../environment-interface/index.js'
-import { environmentContextBuilderNode } from './context-builder.node.js'
-import { environmentImageInputNode } from './image-input.node.js'
-import { buildEnvironmentSelectorEnvelope, buildEnvironmentSelectorJsonSchema } from '../../environment-interface/task-selection.js'
-import { getNodeSchema } from '../index.js'
-import { validateSvelteFlowGraph } from '../../cognitive-graph-schema.js'
+
+const tmpSpecRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-context-builder-spec-'))
+process.env.METAHUMAN_ROOT = tmpSpecRoot
+after(() => { fs.rmSync(tmpSpecRoot, { recursive: true, force: true }) })
+
+const { projectRobotStatusContext } = await import('../../robot-status.js')
+const { parseContext } = await import('../../context-serialization.js')
+const { executionEventContext } = await import('../../durable-execution/execution-context-helpers.js')
+const { environmentContextBuilderNode } = await import('./context-builder.node.js')
+const { environmentImageInputNode } = await import('./image-input.node.js')
+const { buildEnvironmentSelectorEnvelope, buildEnvironmentSelectorJsonSchema } = await import('../../environment-interface/task-selection.js')
+const { getNodeSchema } = await import('../index.js')
+const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
 
 const TEST_JPEG = 'data:image/jpeg;base64,/9j/2gAA/9k='
 
@@ -1330,4 +1337,581 @@ test('M10 + L12 + H6: autonomy-vs-human precedence, cyclic send-text guard, and 
   }
   const attachedBaseline = compactRobotBaseline(attachedBatteryObs as any, null, 'active') as any
   assert.equal(attachedBaseline.battery_v, 7.85, 'ready power monitor reports measured vbat')
+})
+
+test('Environment Mode Stage 1/2 injects formatted persona_prompt in messages[1] and Stage 3/4 suppresses persona_prompt and activePersona', async () => {
+  const { getProfilePaths } = await import('../../path-builder.js')
+  const { getDefaultPersonaCore } = await import('../../identity.js')
+  const { createDefaultPersonaFacetConfig } = await import('../../persona-facets.js')
+  const { invalidateModelCache, migrateModelRegistry } = await import('../../model-resolver.js')
+  const { DEFAULT_TOOL_LOOP_SYSTEM_PROMPT, TOOL_LOOP_SYSTEM_HEADER } = await import('../../environment-interface/tool-loop.js')
+
+  const username = 'stage-env-owner'
+  const profile = getProfilePaths(username)
+  try {
+    fs.mkdirSync(profile.etc, { recursive: true })
+    fs.mkdirSync(profile.persona, { recursive: true })
+
+    const persona = getDefaultPersonaCore()
+    persona.identity.name = 'Ainekio'
+    persona.identity.role = "Greg's familiar"
+    persona.background = 'You are Ainekio, curious and grounded with dry humor.'
+    persona.personality.interests = ['exploration', 'making things']
+    fs.writeFileSync(path.join(profile.persona, 'core.json'), JSON.stringify(persona, null, 2))
+    fs.writeFileSync(path.join(profile.persona, 'facets.json'), JSON.stringify(createDefaultPersonaFacetConfig(), null, 2))
+
+    const writeModels = (includePersonaSummary: boolean) => {
+      fs.writeFileSync(
+        path.join(profile.etc, 'models.json'),
+        JSON.stringify(migrateModelRegistry({
+          version: '1.0.0',
+          description: 'Stage fixture',
+          globalSettings: { includePersonaSummary },
+          defaults: { persona: 'base', autonomy: 'base', environmentActionSelector: 'base' },
+          models: {
+            base: {
+              provider: 'llama-cpp',
+              model: 'qwen3.5:9b',
+              adapters: [],
+              roles: ['persona', 'autonomy', 'environmentActionSelector'],
+              capabilities: ['text', 'image'],
+              description: 'Base 9B',
+              options: { endpoint: 'http://127.0.0.1:8080', lora: [] },
+            },
+          },
+          cognitiveModeMappings: {
+            environment: { persona: 'base', autonomy: 'base', environmentActionSelector: 'base' },
+          },
+        } as any).registry),
+      )
+      invalidateModelCache()
+    }
+
+    const v2Obs = {
+      ...observation(),
+      capabilities: {
+        actions: ['move', 'stop', 'requestMotion', 'captureImage', 'faceExpression'],
+      },
+      state: { body: { authenticated: true, robotId: 'v2' } },
+    }
+
+    // Stage 1/2: includePersonaSummary === true -> persona_prompt injected before companion and timestamp
+    writeModels(true)
+    const stage12Full = await environmentContextBuilderNode.execute(
+      { origin: 'human', instruction: 'How are you doing?', triageRoute: 'simple_chat', observation: v2Obs },
+      { username, cognitiveMode: 'environment', currentTime: '2026-12-08T10:00:00.000Z' },
+      { purpose: 'tool_loop' },
+    )
+    assert.equal(stage12Full.messages[0].content, DEFAULT_TOOL_LOOP_SYSTEM_PROMPT)
+    const envFull = JSON.parse(String(stage12Full.messages[1].content))
+    assert.match(envFull.persona_prompt, /Name: Ainekio/)
+    assert.match(envFull.persona_prompt, /Interests: exploration, making things/)
+    const fullKeys = Object.keys(envFull)
+    assert.ok(fullKeys.indexOf('persona_prompt') < fullKeys.indexOf('companion'))
+    assert.equal(fullKeys.at(-1), 'timestamp')
+
+    // Stage 1/2 distilled tool-loop also receives persona_prompt while messages[0] stays TOOL_LOOP_SYSTEM_HEADER
+    const stage12Distilled = await environmentContextBuilderNode.execute(
+      { origin: 'autonomy', instruction: 'Look around the room', observation: v2Obs },
+      { username, cognitiveMode: 'environment', currentTime: '2026-12-08T10:00:01.000Z', promptDistilledToolLoop: true } as any,
+      { purpose: 'tool_loop' },
+    )
+    assert.equal(stage12Distilled.messages[0].content, TOOL_LOOP_SYSTEM_HEADER)
+    const envDistilled = JSON.parse(String(stage12Distilled.messages[1].content))
+    assert.match(envDistilled.persona_prompt, /Name: Ainekio/)
+
+    // Stage 1/2 conversation (wake-up) keeps activePersona
+    const stage12Conv = await environmentContextBuilderNode.execute(
+      { sourceObservation: v2Obs, observationCurrent: true, event: { kind: 'wake' }, persona },
+      { username, cognitiveMode: 'environment', currentTime: '2026-12-08T10:00:02.000Z' },
+      { purpose: 'conversation', systemPrompt: 'Wake up' },
+    )
+    assert.equal(JSON.parse(stage12Conv.message).activePersona.identity.name, 'Ainekio')
+
+    // Stage 3/4: includePersonaSummary === false -> persona_prompt AND activePersona suppressed
+    writeModels(false)
+    const stage34Full = await environmentContextBuilderNode.execute(
+      { origin: 'human', instruction: 'How are you doing?', triageRoute: 'simple_chat', observation: v2Obs, personaText: 'Explicit persona' },
+      { username, cognitiveMode: 'environment', currentTime: '2026-12-08T10:00:03.000Z' },
+      { purpose: 'tool_loop' },
+    )
+    assert.equal(stage34Full.messages[0].content, DEFAULT_TOOL_LOOP_SYSTEM_PROMPT)
+    const envStage34 = JSON.parse(String(stage34Full.messages[1].content))
+    assert.equal('persona_prompt' in envStage34, false)
+
+    const stage34Conv = await environmentContextBuilderNode.execute(
+      { sourceObservation: v2Obs, observationCurrent: true, event: { kind: 'wake' }, persona },
+      { username, cognitiveMode: 'environment', currentTime: '2026-12-08T10:00:04.000Z' },
+      { purpose: 'conversation', systemPrompt: 'Wake up' },
+    )
+    assert.equal('activePersona' in JSON.parse(stage34Conv.message), false)
+  } finally {
+    invalidateModelCache()
+    fs.rmSync(profile.root, { recursive: true, force: true })
+  }
+})
+
+test('C3-2: filters operational Agency/controller inner entries and projects factual IMU attitude and outputs_released', async () => {
+  const { buildToolLoopInitialUserMessage, compactRobotBaseline } = await import('../../environment-interface/tool-loop.js')
+
+  const imuObs = {
+    ...observation(),
+    state: {
+      body: { authenticated: true, robotId: 'ainekio-p4', cameraReady: true, motionAvailable: true },
+      gateway: {
+        robots: {
+          'ainekio-p4': {
+            status: {
+              state: 'standing',
+              outputs_released: true,
+              imu: { roll_deg: 1.24, pitch_deg: -3.66 },
+            },
+          },
+        },
+      },
+      locomotionMeasurement: {
+        yaw: { available: true, degrees: 42.34, robotId: 'ainekio-p4' },
+      },
+    },
+  } as unknown as EnvironmentObservation
+
+  const result = await environmentContextBuilderNode.execute(
+    {
+      origin: 'human',
+      instruction: 'What did your IMU report?',
+      triageRoute: 'simple_chat',
+      observation: imuObs,
+      conversationHistory: [
+        {
+          role: 'system',
+          content: '[Inner thought - inner]: Desire Agent reviewed 5 new evidence items: no new desires. Pending work is tracked by Agency; only an approved plan may execute.',
+          timestamp: '2026-12-08T10:00:00Z',
+          meta: { isInnerDialogue: true, originalRole: 'inner', dialogueSource: 'agency-system', agency: true },
+        },
+        {
+          role: 'system',
+          content: '[Inner thought - inner]: Full Auto curiosity wakeup: inspect the desk corner',
+          timestamp: '2026-12-08T10:01:00Z',
+          meta: { isInnerDialogue: true, originalRole: 'inner', dialogueSource: 'robot-autonomy-controller' },
+        },
+        {
+          role: 'system',
+          content: '[Inner thought - inner]: Nurture and evaluate desire "Help Greg organize" against current context.',
+          timestamp: '2026-12-08T10:02:00Z',
+          meta: { isInnerDialogue: true, originalRole: 'inner' },
+        },
+        {
+          role: 'system',
+          content: '[Inner thought - reflection]: The afternoon light across the bench feels calm today.',
+          timestamp: '2026-12-08T10:03:00Z',
+          meta: { isInnerDialogue: true, originalRole: 'reflection', dialogueSource: 'reflector' },
+        },
+      ],
+    },
+    { currentTime: '2026-12-08T10:04:00Z' },
+    { purpose: 'tool_loop' },
+  )
+
+  const payload = JSON.parse(String(result.messages[1].content))
+  assert.equal(payload.recent_inner_dialogue.length, 1)
+  assert.match(payload.recent_inner_dialogue[0].content, /afternoon light across the bench/)
+  assert.equal(result.context.recentInnerDialogueCount, 1)
+  assert.deepEqual(payload.robot.imu, { roll_deg: 1.2, pitch_deg: -3.7, yaw_deg: 42.3 })
+  assert.equal(payload.robot.outputs_released, true)
+
+  // Direct buildToolLoopInitialUserMessage also filters operational entries by meta and text
+  const directPayload = JSON.parse(buildToolLoopInitialUserMessage({
+    origin: 'human',
+    request: 'Status check',
+    observation: imuObs,
+    recentInnerDialogue: [
+      { content: 'Desire Agent reviewed 3 new evidence items: unchanged.' },
+      { content: 'Tagged controller note', meta: { agentId: 'robot-autonomy-controller' } },
+      { content: 'Source-tagged agency note', source: 'agency-system' },
+      { type: 'dream', content: 'Dreamed of rain on copper roofs.', source: 'dreamer' },
+    ],
+    timestamp: '2026-12-08T10:05:00Z',
+  }))
+  assert.equal(directPayload.recent_inner_dialogue.length, 1)
+  assert.equal(directPayload.recent_inner_dialogue[0].content, 'Dreamed of rain on copper roofs.')
+
+  // Unavailable yaw does not invent yaw_deg, and absence of imu/outputs_released omits both keys
+  const plainBaseline = compactRobotBaseline({
+    ...observation(),
+    state: {
+      body: { authenticated: true, robotId: 'ainekio-p4' },
+      gateway: { robots: { 'ainekio-p4': { status: { state: 'idle', outputs_released: false } } } },
+      locomotionMeasurement: { yaw: { available: false, degrees: 99.9, reason: 'stale' } },
+    },
+  } as unknown as EnvironmentObservation) as any
+  assert.equal(plainBaseline.imu, undefined)
+  assert.equal(plainBaseline.outputs_released, undefined)
+})
+
+test('C14-W2: tool_loop disambiguates human speaker from robot self-name without altering system prompt', async () => {
+  const { getProfilePaths } = await import('../../path-builder.js')
+  const { getDefaultPersonaCore } = await import('../../identity.js')
+  const { DEFAULT_TOOL_LOOP_SYSTEM_PROMPT } = await import('../../environment-interface/tool-loop.js')
+  const { resolveToolLoopHumanSpeaker } = await import('./context-builder.node.js')
+
+  const persona = getDefaultPersonaCore()
+  persona.identity.name = 'Ainekio'
+
+  const baseObs = {
+    ...observation(),
+    capabilities: { actions: ['move', 'stop', 'requestMotion', 'captureImage', 'faceExpression'] },
+    state: { body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5' } },
+  } as unknown as EnvironmentObservation
+
+  // 1. Profile username matching robot persona name ("Ainekio" == "Ainekio", case-insensitive) falls back to "user"
+  const sameNameTurn = await environmentContextBuilderNode.execute(
+    { origin: 'human', instruction: 'Can you turn right and show me a curious face?', triageRoute: 'multi_step_loop', observation: baseObs, persona },
+    { username: 'Ainekio', currentTime: '2026-12-10T10:00:00Z' },
+    { purpose: 'tool_loop' },
+  )
+  assert.equal(sameNameTurn.messages[0].content, DEFAULT_TOOL_LOOP_SYSTEM_PROMPT)
+  assert.equal(JSON.parse(String(sameNameTurn.messages[1].content)).speaker, 'user')
+
+  // Case-insensitive match with core.json on disk (no inputs.persona passed)
+  const profile = getProfilePaths('ainekio')
+  try {
+    fs.mkdirSync(profile.persona, { recursive: true })
+    fs.writeFileSync(path.join(profile.persona, 'core.json'), JSON.stringify(persona, null, 2))
+    const loadedFromCore = await environmentContextBuilderNode.execute(
+      { origin: 'human', instruction: 'Hello there', triageRoute: 'simple_chat', observation: baseObs },
+      { username: 'ainekio', currentTime: '2026-12-10T10:00:01Z' },
+      { purpose: 'tool_loop' },
+    )
+    assert.equal(JSON.parse(String(loadedFromCore.messages[1].content)).speaker, 'user')
+  } finally {
+    fs.rmSync(profile.root, { recursive: true, force: true })
+  }
+
+  // 2. Single enrolled recognized person identity in perception.objects attributes speaker to that person (both matched:true and state:face_match)
+  const obsMatchedBool = {
+    ...baseObs,
+    text: [{ id: 't1', source: 'player', text: 'Hey', timestamp: '2026-12-10T10:00:02Z', senderName: 'robot microphone' }],
+    state: {
+      ...baseObs.state,
+      perception: {
+        objects: [
+          { label: 'person', identity: { matched: true, name: 'Greg' } },
+        ],
+      },
+    },
+  } as unknown as EnvironmentObservation
+  const matchedBoolTurn = await environmentContextBuilderNode.execute(
+    { origin: 'human', instruction: 'Hey', triageRoute: 'simple_chat', observation: obsMatchedBool, persona },
+    { username: 'Ainekio', currentTime: '2026-12-10T10:00:02Z' },
+    { purpose: 'tool_loop' },
+  )
+  assert.equal(JSON.parse(String(matchedBoolTurn.messages[1].content)).speaker, 'Greg')
+
+  const obsFaceMatch = {
+    ...baseObs,
+    state: {
+      ...baseObs.state,
+      perception: {
+        objects: [
+          { label: 'person', identity: { trackId: 'trk-1', state: 'face_match', personId: 'p-greg', name: 'Greg', faceAgeMs: 40, similarity: 0.91 } },
+        ],
+      },
+    },
+  } as unknown as EnvironmentObservation
+  assert.equal(resolveToolLoopHumanSpeaker({ owner: 'Ainekio', personaName: 'Ainekio', observation: obsFaceMatch }), 'Greg')
+
+  // 3. Multiple matched persons are ambiguous -> fall back to distinct owner or 'user'
+  const obsTwoPeople = {
+    ...baseObs,
+    state: {
+      ...baseObs.state,
+      perception: {
+        objects: [
+          { label: 'person', identity: { matched: true, name: 'Greg' } },
+          { label: 'person', identity: { matched: true, name: 'Alice' } },
+        ],
+      },
+    },
+  } as unknown as EnvironmentObservation
+  assert.equal(resolveToolLoopHumanSpeaker({ owner: 'Ainekio', personaName: 'Ainekio', observation: obsTwoPeople }), 'user')
+  assert.equal(resolveToolLoopHumanSpeaker({ owner: 'greggles', personaName: 'Ainekio', observation: obsTwoPeople }), 'greggles')
+
+  // 4. observation.text senderName: real person name wins, generic device strings and personaName are ignored
+  const obsNamedSender = {
+    ...baseObs,
+    text: [{ id: 't2', source: 'player', text: 'Hi', timestamp: '2026-12-10T10:00:03Z', senderName: 'Alice' }],
+  } as unknown as EnvironmentObservation
+  assert.equal(resolveToolLoopHumanSpeaker({ owner: 'Ainekio', personaName: 'Ainekio', observation: obsNamedSender }), 'Alice')
+
+  for (const generic of ['robot microphone', 'player', 'microphone', 'Ainekio']) {
+    const obsGenericSender = {
+      ...baseObs,
+      text: [{ id: 't3', source: 'player', text: 'Hi', timestamp: '2026-12-10T10:00:04Z', senderName: generic }],
+    } as unknown as EnvironmentObservation
+    assert.equal(resolveToolLoopHumanSpeaker({ owner: 'Ainekio', personaName: 'Ainekio', observation: obsGenericSender }), 'user', `senderName="${generic}" must fall back to "user"`)
+  }
+
+  // 5. Distinct profile owner not matching personaName is preserved
+  const distinctOwnerTurn = await environmentContextBuilderNode.execute(
+    { origin: 'human', instruction: 'How are you?', triageRoute: 'simple_chat', observation: baseObs, persona },
+    { username: 'greggles', currentTime: '2026-12-10T10:00:05Z' },
+    { purpose: 'tool_loop' },
+  )
+  assert.equal(JSON.parse(String(distinctOwnerTurn.messages[1].content)).speaker, 'greggles')
+})
+
+test('C16: tool_loop retains persona.identity.humanName in messages[1].companion.human_name across Stages 3-4 while keeping speaker="user" when unmatched', async () => {
+  const { getProfilePaths } = await import('../../path-builder.js')
+  const { getDefaultPersonaCore } = await import('../../identity.js')
+  const { createDefaultPersonaFacetConfig } = await import('../../persona-facets.js')
+  const { invalidateModelCache, migrateModelRegistry } = await import('../../model-resolver.js')
+  const { DEFAULT_TOOL_LOOP_SYSTEM_PROMPT } = await import('../../environment-interface/tool-loop.js')
+
+  const username = 'Ainekio'
+  const profile = getProfilePaths(username)
+  try {
+    fs.mkdirSync(profile.etc, { recursive: true })
+    fs.mkdirSync(profile.persona, { recursive: true })
+
+    const persona = getDefaultPersonaCore()
+    persona.identity.name = 'Ainekio'
+    ;(persona.identity as Record<string, unknown>).humanName = 'Greg'
+    persona.identity.role = "Greg's companion"
+    fs.writeFileSync(path.join(profile.persona, 'core.json'), JSON.stringify(persona, null, 2))
+    fs.writeFileSync(path.join(profile.persona, 'facets.json'), JSON.stringify(createDefaultPersonaFacetConfig(), null, 2))
+    fs.writeFileSync(
+      path.join(profile.etc, 'models.json'),
+      JSON.stringify(migrateModelRegistry({
+        version: '1.0.0',
+        description: 'Stage 3-4 fixture',
+        globalSettings: { includePersonaSummary: false },
+        defaults: { persona: 'base', autonomy: 'base', environmentActionSelector: 'base' },
+        models: {
+          base: {
+            provider: 'llama-cpp',
+            model: 'qwen3.5:9b',
+            adapters: [],
+            roles: ['persona', 'autonomy', 'environmentActionSelector'],
+            capabilities: ['text', 'image'],
+            description: 'Base 9B',
+            options: { endpoint: 'http://127.0.0.1:8080', lora: [] },
+          },
+        },
+        cognitiveModeMappings: {
+          environment: { persona: 'base', autonomy: 'base', environmentActionSelector: 'base' },
+        },
+      } as any).registry),
+    )
+    invalidateModelCache()
+
+    const baseObs = {
+      ...observation(),
+      capabilities: { actions: ['move', 'stop', 'requestMotion', 'captureImage', 'faceExpression'] },
+      state: { body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5' } },
+    } as unknown as EnvironmentObservation
+
+    const res = await environmentContextBuilderNode.execute(
+      { origin: 'human', instruction: 'Hey there', triageRoute: 'simple_chat', observation: baseObs },
+      { username, cognitiveMode: 'environment', currentTime: '2026-12-13T16:30:00Z' },
+      { purpose: 'tool_loop' },
+    )
+    assert.equal(res.messages[0].content, DEFAULT_TOOL_LOOP_SYSTEM_PROMPT)
+    const payload = JSON.parse(String(res.messages[1].content))
+    assert.equal('persona_prompt' in payload, false, 'Stage 3-4 suppresses persona_prompt')
+    assert.equal(payload.speaker, 'user', 'Speaker remains "user" without visual face match')
+    assert.equal(payload.companion?.persona_name, 'Ainekio')
+    assert.equal(payload.companion?.human_name, 'Greg')
+  } finally {
+    invalidateModelCache()
+    fs.rmSync(profile.root, { recursive: true, force: true })
+  }
+})
+
+test('C17-W3: unified body_event turns produce factual messages, enable thinking, and attach fresh inline visuals when image-capable', async () => {
+  const { getProfilePaths } = await import('../../path-builder.js')
+  const { invalidateModelCache, migrateModelRegistry } = await import('../../model-resolver.js')
+  const { environmentEventRequestNode } = await import('./body-event.node.js')
+
+  // 1. Factual non-scripted messages from environmentEventRequestNode
+  const wakeOut = await environmentEventRequestNode.execute(
+    {},
+    {
+      environmentObservation: {
+        ...observation(),
+        state: { bodyEvent: { name: 'body_event', event_id: 'wake-1', data: { kind: 'wake', reason: 'boot' } } },
+      },
+    },
+    {},
+  )
+  assert.equal(wakeOut.origin, 'body_event')
+  assert.equal(
+    wakeOut.message,
+    'Body startup wake event received. Review live scene, recent conversation/inner context, and body state; stay quietly watchful if alone or respond naturally with continuity if someone is present.',
+  )
+  assert.deepEqual(wakeOut.responseMetadata, {
+    source: 'autonomy',
+    dialogueSource: 'body-event',
+    tags: ['body-event', 'wake'],
+  })
+
+  for (const kind of ['tipped', 'rapid_movement', 'servo_stall'] as const) {
+    const out = await environmentEventRequestNode.execute(
+      {},
+      {
+        environmentObservation: {
+          ...observation(),
+          state: { bodyEvent: { name: 'body_event', event_id: `${kind}-1`, data: { kind } } },
+        },
+      },
+      {},
+    )
+    assert.equal(out.origin, 'body_event')
+    assert.equal(
+      out.message,
+      `Physical body event received (${kind}). Consider any interrupted activity, inspect surroundings if needed, and react or adapt naturally in context.`,
+    )
+  }
+
+  const customOut = await environmentEventRequestNode.execute(
+    {},
+    {
+      bodyEventDecision: {
+        instruction: 'Explicit caller instruction',
+        reason: 'fixture',
+        event: { name: 'body_event', data: { kind: 'tipped' } },
+      },
+    },
+    {},
+  )
+  assert.equal(customOut.message, 'Explicit caller instruction')
+
+  // 2. tool_loop enables thinking on body_event and attaches inline observation visual only when model supports images
+  const username = 'c17-body-event-vision'
+  const profile = getProfilePaths(username)
+  const writeProfileModels = (capabilities: string[]) => {
+    fs.mkdirSync(profile.etc, { recursive: true })
+    fs.writeFileSync(
+      path.join(profile.etc, 'models.json'),
+      JSON.stringify(migrateModelRegistry({
+        version: '1.0.0',
+        description: 'C17 body-event fixture',
+        globalSettings: { includePersonaSummary: false },
+        defaults: { persona: 'base', autonomy: 'base', environmentActionSelector: 'base' },
+        models: {
+          base: {
+            provider: 'llama-cpp',
+            model: 'qwen3.5:9b',
+            adapters: [],
+            roles: ['persona', 'autonomy', 'environmentActionSelector'],
+            capabilities,
+            description: 'Fixture model',
+            options: { endpoint: 'http://127.0.0.1:8080', lora: [] },
+          },
+        },
+        cognitiveModeMappings: {
+          environment: { persona: 'base', autonomy: 'base', environmentActionSelector: 'base' },
+        },
+      } as any).registry),
+    )
+    invalidateModelCache()
+  }
+
+  try {
+    writeProfileModels(['text', 'image'])
+    const wakeFrame: EnvironmentVisualFrame = {
+      id: 'wake-frame-1',
+      timestamp: '2026-12-14T10:00:00Z',
+      mimeType: 'image/jpeg',
+      dataUrl: TEST_JPEG,
+    }
+    const wakeObsWithVisual = {
+      ...observation(),
+      visual: wakeFrame,
+      state: {
+        body: { authenticated: true, robotId: 'ainekio-p4' },
+        bodyEvent: { name: 'body_event', event_id: 'wake-vis-1', data: { kind: 'wake', reason: 'boot' } },
+      },
+    } as unknown as EnvironmentObservation
+
+    const recordedFrames: EnvironmentVisualFrame[] = []
+    const withVision = await environmentContextBuilderNode.execute(
+      {
+        origin: 'body_event',
+        instruction: wakeOut.message,
+        observation: wakeObsWithVisual,
+        event: wakeObsWithVisual.state?.bodyEvent,
+      },
+      {
+        username,
+        cognitiveMode: 'environment',
+        currentTime: '2026-12-14T10:00:01Z',
+        graphExecution: {
+          task: () => null,
+          recordFrames: (frames: EnvironmentVisualFrame[]) => { recordedFrames.push(...frames) },
+        } as any,
+      },
+      { purpose: 'tool_loop' },
+    )
+    assert.equal(withVision.enableThinking, true, 'body_event turns must enable thinking')
+    assert.equal(withVision.supportsImages, true)
+    assert.equal(Array.isArray(withVision.loopMessages[1].content), true, 'inline wake image must be attached as multimodal parts')
+    const parts = withVision.loopMessages[1].content as Array<Record<string, any>>
+    assert.equal(parts.length, 2)
+    assert.equal(parts[0].type, 'image_url')
+    assert.equal(parts[0].image_url.url, TEST_JPEG)
+    assert.equal(parts[1].type, 'text')
+    const parsedPayload = JSON.parse(parts[1].text)
+    assert.equal(parsedPayload.origin, 'body_event')
+    assert.equal(parsedPayload.body_event?.data?.kind, 'wake')
+    assert.equal(recordedFrames.length, 1)
+    assert.equal(recordedFrames[0].id, 'wake-frame-1')
+
+    // observation.visuals[0] PNG fallback works identically
+    const pngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const visualsOnlyObs = {
+      ...observation(),
+      visual: undefined,
+      visuals: [{ id: 'wake-png-1', timestamp: '2026-12-14T10:00:02Z', mimeType: 'image/png', dataUrl: pngDataUrl }],
+      state: {
+        bodyEvent: { name: 'body_event', event_id: 'wake-vis-2', data: { kind: 'rapid_movement' } },
+      },
+    } as unknown as EnvironmentObservation
+    const withPng = await environmentContextBuilderNode.execute(
+      { origin: 'body_event', instruction: 'Physical event', observation: visualsOnlyObs },
+      { username, cognitiveMode: 'environment', currentTime: '2026-12-14T10:00:02Z' },
+      { purpose: 'tool_loop' },
+    )
+    assert.equal(withPng.enableThinking, true)
+    assert.equal(Array.isArray(withPng.loopMessages[1].content), true)
+    assert.equal((withPng.loopMessages[1].content as any[])[0].image_url.url, pngDataUrl)
+
+    // Without inline visual -> plain string content
+    const noVisualObs = {
+      ...observation(),
+      visual: undefined,
+      visuals: undefined,
+      state: { bodyEvent: { name: 'body_event', event_id: 'stall-1', data: { kind: 'servo_stall' } } },
+    } as unknown as EnvironmentObservation
+    const withoutVisual = await environmentContextBuilderNode.execute(
+      { origin: 'body_event', instruction: 'Physical event', observation: noVisualObs },
+      { username, cognitiveMode: 'environment', currentTime: '2026-12-14T10:00:03Z' },
+      { purpose: 'tool_loop' },
+    )
+    assert.equal(withoutVisual.enableThinking, true)
+    assert.equal(typeof withoutVisual.loopMessages[1].content, 'string')
+
+    // Text-only model (supportsImages === false) -> falls back cleanly to plain string even when visual is present
+    writeProfileModels(['text'])
+    const textOnly = await environmentContextBuilderNode.execute(
+      { origin: 'body_event', instruction: wakeOut.message, observation: wakeObsWithVisual },
+      { username, cognitiveMode: 'environment', currentTime: '2026-12-14T10:00:04Z' },
+      { purpose: 'tool_loop' },
+    )
+    assert.equal(textOnly.enableThinking, true)
+    assert.equal(textOnly.supportsImages, false)
+    assert.equal(typeof textOnly.loopMessages[1].content, 'string')
+  } finally {
+    invalidateModelCache()
+    fs.rmSync(profile.root, { recursive: true, force: true })
+  }
 })

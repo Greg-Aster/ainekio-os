@@ -433,10 +433,62 @@ export function cognitiveGraphPath(fileName: string): string {
   return resolved
 }
 
+const MAX_RETRYABLE_DURABLE_ADMISSION_ATTEMPTS = 100
+
+function durableAdmissionAttemptKey(baseKey: string, attempt: number): string {
+  return attempt === 1 ? baseKey : `${baseKey}:attempt:${attempt}`
+}
+
+function isTerminalRetryableStatus(status: string | undefined): boolean {
+  return status === 'failed' || status === 'cancelled'
+}
+
+export function resolveRetryableDurableAdmissionKey(
+  username: string,
+  baseKey: string,
+  maxAttempts = MAX_RETRYABLE_DURABLE_ADMISSION_ATTEMPTS,
+): string {
+  const store = openExecutionStore(username)
+  try {
+    const cap = Number.isInteger(maxAttempts) && maxAttempts >= 1
+      ? maxAttempts
+      : MAX_RETRYABLE_DURABLE_ADMISSION_ATTEMPTS
+    for (let attempt = 1; attempt <= cap; attempt++) {
+      const candidateKey = durableAdmissionAttemptKey(baseKey, attempt)
+      const admittedId = store.admittedExecutionId(username, candidateKey)
+      if (!admittedId) return candidateKey
+      const status = store.find(admittedId)?.status
+      if (!isTerminalRetryableStatus(status)) return candidateKey
+    }
+    throw new Error(`Durable admission key ${baseKey} exceeded ${cap} terminal attempts`)
+  } finally {
+    store.close()
+  }
+}
+
+export function hasDurableExecution(username: string, executionId: string): boolean {
+  const store = openExecutionStore(username)
+  try {
+    return Boolean(store.find(executionId))
+  } finally {
+    store.close()
+  }
+}
+
 export function isDurableExecutionCompleted(username: string, executionId: string): boolean {
   const store = openExecutionStore(username)
   try {
-    return store.find(executionId)?.status === 'completed'
+    const direct = store.find(executionId)
+    if (direct) return direct.status === 'completed'
+    for (let attempt = 1; attempt <= MAX_RETRYABLE_DURABLE_ADMISSION_ATTEMPTS; attempt++) {
+      const candidateKey = durableAdmissionAttemptKey(executionId, attempt)
+      const admittedId = store.admittedExecutionId(username, candidateKey)
+      if (!admittedId) return false
+      const status = store.find(admittedId)?.status
+      if (status === 'completed') return true
+      if (!isTerminalRetryableStatus(status)) return false
+    }
+    return false
   } finally {
     store.close()
   }

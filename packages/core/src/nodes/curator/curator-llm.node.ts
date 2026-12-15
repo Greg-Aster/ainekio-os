@@ -9,8 +9,104 @@ import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js'
 import { createHash } from 'node:crypto';
 import { episodicSourceHash } from '../../memory.js';
 import { callLLM } from '../../model-router.js';
+import { storageClient } from '../../storage-client.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import { CURATOR_POLICY_VERSION, type CuratedMemory, type CuratorItemResult, type EpisodicMemory } from './contracts.js';
+
+export const CURATOR_RESPONSE_JSON_SCHEMA: Record<string, unknown> = {
+  anyOf: [
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: [
+        'conversationalEssence',
+        'userMessage',
+        'assistantResponse',
+        'context',
+        'flags',
+        'suitableForTraining',
+      ],
+      properties: {
+        conversationalEssence: { type: 'string', minLength: 1 },
+        userMessage: { type: 'string', minLength: 1 },
+        assistantResponse: { type: 'string', minLength: 1 },
+        context: { type: 'string' },
+        flags: { type: 'array', items: { type: 'string' } },
+        rejectionReason: { type: 'string' },
+        suitableForTraining: { const: true },
+      },
+    },
+    {
+      type: 'object',
+      additionalProperties: false,
+      required: [
+        'conversationalEssence',
+        'context',
+        'flags',
+        'rejectionReason',
+        'suitableForTraining',
+      ],
+      properties: {
+        conversationalEssence: { type: 'string', minLength: 1 },
+        userMessage: { type: 'string' },
+        assistantResponse: { type: 'string' },
+        context: { type: 'string' },
+        flags: { type: 'array', items: { type: 'string' } },
+        rejectionReason: { type: 'string', minLength: 1 },
+        suitableForTraining: { const: false },
+      },
+    },
+  ],
+};
+
+interface ProfileMemoryTypePolicy {
+  enabled?: boolean;
+  enabledTypes?: string[];
+  percentages?: Record<string, number>;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function loadProfileMemoryTypePolicy(username: string): ProfileMemoryTypePolicy | null {
+  try {
+    const result = storageClient.readSync({
+      username,
+      category: 'config',
+      subcategory: 'etc',
+      relativePath: 'training.json',
+      encoding: 'utf8',
+    });
+    if (!result.success || typeof result.data !== 'string') return null;
+    const parsed = JSON.parse(result.data) as unknown;
+    if (!isPlainObject(parsed)) return null;
+    const rawMemoryTypes = (isPlainObject(parsed.data) ? parsed.data.memoryTypes : undefined) ?? parsed.memoryTypes;
+    if (!isPlainObject(rawMemoryTypes)) return null;
+    const enabled = typeof rawMemoryTypes.enabled === 'boolean' ? rawMemoryTypes.enabled : undefined;
+    const enabledTypes = Array.isArray(rawMemoryTypes.enabledTypes)
+      ? rawMemoryTypes.enabledTypes.filter((item): item is string => typeof item === 'string')
+      : undefined;
+    const percentages = isPlainObject(rawMemoryTypes.percentages)
+      ? Object.fromEntries(
+          Object.entries(rawMemoryTypes.percentages).filter(([, weight]) => typeof weight === 'number' && Number.isFinite(weight)),
+        ) as Record<string, number>
+      : undefined;
+    return { enabled, enabledTypes, percentages };
+  } catch {
+    return null;
+  }
+}
+
+function isMemoryTypeExcludedByPolicy(policy: ProfileMemoryTypePolicy | null, memoryType: string): boolean {
+  if (!policy || policy.enabled === false) return false;
+  const percentages = policy.percentages;
+  const weight = percentages && Object.hasOwn(percentages, memoryType) ? percentages[memoryType] : undefined;
+  if (Array.isArray(policy.enabledTypes) && policy.enabledTypes.length > 0) {
+    return !policy.enabledTypes.includes(memoryType) && (typeof weight !== 'number' || weight <= 0);
+  }
+  return typeof weight === 'number' && weight <= 0;
+}
 
 const DISALLOWED_CURATOR_ROLES = new Set(['environmentActionSelector', 'embedder']);
 const CURATOR_ROLE_OPTIONS = MODEL_ROLE_OPTIONS.filter(option => !DISALLOWED_CURATOR_ROLES.has(option.value));
@@ -226,6 +322,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
 
   const curatedResults: CuratorItemResult[] = [];
   const sourceCount = memories.reduce((count, memory) => count + memoryPaths(memory).length, 0);
+  const memoryTypePolicy = loadProfileMemoryTypePolicy(username);
 
   for (const memory of memories) {
     signal?.throwIfAborted();
@@ -281,6 +378,35 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     }
     const memoryType = memory.type || 'conversation';
 
+    if (isMemoryTypeExcludedByPolicy(memoryTypePolicy, memoryType)) {
+      const originalMemoryPaths = memoryPaths(memory);
+      try {
+        const curated = parseCuratorResponse(JSON.stringify({
+          suitableForTraining: false,
+          conversationalEssence: 'Excluded from positive SFT dataset by profile memory-type policy',
+          rejectionReason: `Memory type "${memoryType}" has 0% positive SFT allocation in training.json.`,
+          flags: ['excluded-memory-type'],
+        }), memory);
+        curatedResults.push({
+          success: true,
+          disposition: 'rejected',
+          curated,
+          originalMemoryPath: originalMemoryPaths[0] || memory.path,
+          originalMemoryPaths,
+          memoryId: memory.id,
+        });
+      } catch (error) {
+        curatedResults.push({
+          success: false,
+          originalMemoryPath: originalMemoryPaths[0] || memory.path,
+          originalMemoryPaths,
+          memoryId: memory.id,
+          error: (error as Error).message,
+        });
+      }
+      continue;
+    }
+
     const systemPrompt = renderPromptTemplate(systemPromptTemplate, {
       personaSummary,
       cognitiveMode: sourceCognitiveMode,
@@ -308,7 +434,12 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
         userId: username,
         cognitiveMode: context.cognitiveMode,
         signal,
-        options: { enableThinking: properties?.enableThinking === true, temperature, format: 'json' },
+        options: {
+          enableThinking: properties?.enableThinking === true,
+          temperature,
+          format: 'json',
+          jsonSchema: CURATOR_RESPONSE_JSON_SCHEMA,
+        },
         keepAlive: 0, // Unload model immediately - background agent shouldn't hog VRAM
       });
       signal?.throwIfAborted();

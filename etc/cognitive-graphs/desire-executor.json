@@ -148,7 +148,8 @@
         "nodeType": "tts",
         "properties": {
           "source": "desire-executor",
-          "defaultMode": "inner"
+          "defaultMode": "inner",
+          "muted": true
         }
       },
       "width": 180,

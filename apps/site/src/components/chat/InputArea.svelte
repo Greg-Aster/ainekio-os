@@ -195,7 +195,7 @@
       bind:value={input}
       disabled={readOnly}
       on:keypress={handleKeyPress}
-      placeholder={readOnly ? 'The selected view is read-only' : composeTarget === 'terminal' ? 'Message Codex in the same terminal session...' : composeTarget === 'inner' ? 'Add an unvoiced thought...' : 'Message your Ainekio OS...'}
+      placeholder={readOnly ? 'The selected view is read-only' : composeTarget === 'terminal' ? 'Message Terminal in the same session...' : composeTarget === 'inner' ? 'Add an unvoiced thought...' : 'Message your Ainekio OS...'}
       rows="1"
       class="chat-input {loading ? 'queuing' : ''}"
     ></textarea>

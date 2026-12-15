@@ -66,8 +66,33 @@ async function recordIntentCheckpoint(
 test('reviewed-data training checks the human review and excludes frozen evaluation sources', async () => {
   const username = 'reviewed-training-fixture'
   createUser(username, 'fixture-only-password', 'owner')
-  const envGraph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(
-    path.resolve(import.meta.dirname, '../etc/cognitive-graphs/environment-mode.json'), 'utf8')))
+  const envGraph = validateSvelteFlowGraph({
+    version: '1.0',
+    format: 'svelte-flow',
+    scheduler: {
+      version: 1,
+      activation: 'demand',
+      skippedState: 'explicit',
+      sideEffectOrder: 'serial-topological',
+      maxLoopIterations: 0,
+    },
+    cognitiveMode: 'environment',
+    name: 'Reviewed Training Fixture',
+    nodes: [
+      {
+        id: 'fast-triage',
+        type: 'llmNode',
+        position: { x: 0, y: 0 },
+        data: {
+          label: 'Fast Triage',
+          nodeType: 'orchestrator_llm',
+          properties: { outputContract: 'slim_triage' },
+          activation: { mode: 'always' },
+        },
+      },
+    ],
+    edges: [],
+  })
   const source = DEVELOPMENT_CASES.find(item => item.specialist === 'intent')!
   const [example] = await buildDevelopmentRecords([source])
   const store = openExecutionStore(username)

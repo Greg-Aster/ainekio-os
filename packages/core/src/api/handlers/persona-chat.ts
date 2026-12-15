@@ -41,6 +41,8 @@ import { beginTTSUserTurn } from '../../tts/delivery-queue.js';
 import { getNodeExecutor } from '../../nodes/index.js';
 import { addScratchpadEntryToFolder, loadDesire, saveDesireManifest } from '../../agency/storage.js';
 import { getUserContext } from '../../context.js';
+import { getQueueSystem } from '../../queue/queue-system.js';
+import { getAuthenticatedRuntimeId } from '../../sessions.js';
 
 // ============================================================================
 // Types
@@ -480,6 +482,18 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
           import('../../durable-execution/runtime.js'),
           import('../../queue/unified-queue-manager.js'),
         ]);
+        if (
+          cognitiveMode === 'environment'
+          && mode !== 'inner'
+          && userContext.username
+          && userContext.role !== 'guest'
+          && getAuthenticatedRuntimeId()
+        ) {
+          getQueueSystem().supersedeActiveEnvironmentExecutions(userContext.username, {
+            sessionId,
+            reason: 'Superseded by new human turn',
+          });
+        }
         const interactiveLease = hasActiveGraphWorkScope()
           ? null
           : await getQueueManager().acquireInteractiveLease({
@@ -665,7 +679,7 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       saved: null,
       executionTime: duration,
       tts: ttsOutput,
-      action: actionOnlyTurn ? bridgeOutput.bridgeRecord : null,
+      action: actionOnlyTurn ? (bridgeOutput?.bridgeRecord ?? bridgeOutput ?? null) : null,
     });
 
   } catch (error) {

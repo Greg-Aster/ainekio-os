@@ -512,3 +512,408 @@ test('same-millisecond reports without adapter receipt IDs remain distinct in Ro
     for (const task of work) manager.cancel(task.id, 'Isolated receipt fixture complete');
   }
 });
+
+test('a new SSE stream for the same sessionId retires a zombie reader and redelivers its unyielded command', async () => {
+  const sessionId = 'zombie-replace-body';
+  const timestamp = new Date().toISOString();
+  bridge.writeEnvironmentBridgeState({
+    enabled: true,
+    updatedAt: timestamp,
+    feedback: [],
+    sessions: {
+      [sessionId]: {
+        sessionId,
+        environmentId: 'fixture',
+        adapter: 'fake',
+        status: 'connected',
+        firstSeenAt: timestamp,
+        lastSeenAt: timestamp,
+      },
+    },
+  });
+
+  // Stream 1 connects and then stalls without reading further chunks (zombie socket).
+  const zombieStream = await openStream(sessionId);
+  const queued = bridge.enqueueEnvironmentAction({
+    sessionId,
+    type: 'requestMotion',
+    description: 'stand',
+  });
+  await new Promise<void>(resolve => queueMicrotask(resolve));
+  assert.equal(manager.getTask(queued.workItemId!)?.state, 'leased', 'Zombie subscriber initially claims into its unread buffer');
+
+  // Stream 2 connects on reconnect for the same sessionId: it must retire Stream 1 and deliver the unyielded command.
+  const liveStream = await openStream(sessionId);
+  try {
+    const delivered = await liveStream.next();
+    assert.equal(delivered.event, 'actions');
+    assert.equal(delivered.data.actions[0]?.id, queued.id);
+    assert.equal(delivered.data.actions[0]?.description, 'stand');
+  } finally {
+    await liveStream.close();
+    await zombieStream.close();
+    manager.cancel(queued.workItemId!, 'Zombie stream replacement fixture complete');
+  }
+});
+
+test('late cancelled feedback for an already-completed movementUpdate returns HTTP 200 and preserves the completed receipt', async () => {
+  const { handleEnvironmentBridgeActionResult } = await import('./environment-bridge.js');
+  const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js');
+  const { executionWorkInput } = await import('../../durable-execution/coordinator-outbox.js');
+  const { ExecutionConflictError } = await import('../../durable-execution/types.js');
+  const username = 'late-cancel-settled-owner';
+  const sessionId = randomUUID();
+  const store = openExecutionStore(username);
+  const request = (body: Record<string, unknown>): UnifiedRequest => ({
+    path: '/api/environment-bridge/action-result',
+    method: 'POST',
+    body,
+    headers: { Authorization: `Bearer ${process.env.MH_ENVIRONMENT_BRIDGE_TOKEN}` },
+    user: { userId: 'fixture', username: 'fixture', role: 'guest', isAuthenticated: false },
+  });
+  const admit = async () => true;
+  const originalFetch = globalThis.fetch;
+  const tokenFile = path.join(root, 'logs', 'run', 'queue', 'service-token');
+  const hadTokenFile = fs.existsSync(tokenFile);
+  if (!hadTokenFile) {
+    fs.mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tokenFile, 'isolated-coordinator-token\n', { mode: 0o600 });
+  }
+  globalThis.fetch = async (url, options) => {
+    assert.equal(new URL(String(url)).pathname, '/api/internal/work-coordinator/enqueue');
+    const body = JSON.parse(String(options?.body));
+    return new Response(JSON.stringify({ task: manager.enqueue(body) }), { status: 200 });
+  };
+  try {
+    const definition = { graphId: 'late-cancel-fixture', graphHash: 'current', runtimeVersion: 'current', checkpointSchemaVersion: 1, nodeVersions: {} };
+    const execution = store.create(username, definition);
+    const lease = store.claim(execution.executionId, definition);
+    const effectId = randomUUID();
+    const parentMotionId = randomUUID();
+    const actionId = randomUUID();
+    const input = {
+      id: actionId,
+      sessionId,
+      type: 'move',
+      movementUpdate: { actionId: parentMotionId, revision: 1, controls: { speed: 60, forward: 0, turn: -90 } },
+    };
+    await new ExecutionCheckpointer(store, lease).put({ configurable: { thread_id: execution.executionId } }, {
+      v: 4, id: randomUUID(), ts: new Date().toISOString(), channel_versions: {}, versions_seen: {},
+      channel_values: {
+        executionTransition: {
+          transitionId: randomUUID(),
+          dispatches: [{
+            effectId,
+            actionId,
+            kind: 'coordinator_work',
+            payload: { type: 'environment_command', handler: 'environment.command', resource: `environment-update:${sessionId}`, username, input },
+          }],
+        },
+      },
+    }, { source: 'loop', step: 0, parents: {} });
+    store.settle(lease, 'waiting', 'robot_result');
+    store.release(lease);
+
+    const task = manager.enqueue(executionWorkInput(store, store.dispatch(effectId)));
+    store.acknowledgeAdmission(effectId, task.id);
+    assert.ok(manager.claim(task.id));
+
+    const ackResponse = await handleEnvironmentBridgeActionResult(request({
+      id: `update:${actionId}:acknowledged`,
+      actionId,
+      type: 'completed',
+      message: 'ack',
+      data: { movementUpdate: { actionId: parentMotionId, revision: 1, status: 'acknowledged' } },
+    }), admit);
+    assert.equal(ackResponse.status, 200);
+    assert.equal(store.dispatch(effectId).status, 'completed');
+    assert.equal(manager.getTask(task.id)?.state, 'completed');
+
+    const eventsAfterAck = store.events(execution.executionId);
+    const physicalResultsBefore = eventsAfterAck.filter(event => event.actionId === actionId && event.kind === 'physical_result');
+    assert.equal(physicalResultsBefore.length, 1);
+    assert.equal((physicalResultsBefore[0]!.payload as any).feedback.type, 'completed');
+
+    const lateCancelBody = {
+      id: `ainekio-result-${actionId}-cancelled`,
+      actionId,
+      type: 'cancelled',
+      message: 'Superseded by new human turn',
+    };
+    const lateCancelResponse = await handleEnvironmentBridgeActionResult(request(lateCancelBody), admit);
+    assert.equal(lateCancelResponse.status, 200);
+    assert.equal(lateCancelResponse.data.success, true);
+
+    const retryLateCancelResponse = await handleEnvironmentBridgeActionResult(request(lateCancelBody), admit);
+    assert.equal(retryLateCancelResponse.status, 200);
+    assert.equal(retryLateCancelResponse.data.success, true);
+
+    assert.deepEqual(store.events(execution.executionId), eventsAfterAck,
+      'Authoritative completed physical_result must remain untouched by late cancelled feedback');
+    assert.equal(manager.getTask(task.id)?.state, 'completed');
+
+    await assert.rejects(
+      handleEnvironmentBridgeActionResult(request({
+        id: `conflicting-completed-${actionId}`,
+        actionId,
+        type: 'completed',
+        message: 'Conflicting second terminal completion',
+      }), admit),
+      ExecutionConflictError,
+      'Genuine conflicting terminal results must still throw ExecutionConflictError',
+    );
+  } finally {
+    if (!hadTokenFile) fs.rmSync(tokenFile, { force: true });
+    globalThis.fetch = originalFetch;
+    store.close();
+  }
+});
+
+for (const finishParent of [false, true]) test(finishParent
+  ? 'A stopped move settles its timed-out steering update and allows the next move'
+  : 'movementUpdate tasks are excluded from wire cancellations and settle cleanly when cancelled', async () => {
+  const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js');
+  const { executionWorkInput } = await import('../../durable-execution/coordinator-outbox.js');
+  const sessionId = randomUUID();
+  const username = 'movement-update-cancel-owner';
+  const parentActionId = randomUUID();
+  const updateActionId = randomUUID();
+  const parentEffectId = randomUUID();
+  const updateEffectId = randomUUID();
+  const store = openExecutionStore(username);
+  let parentMoveId: string | undefined;
+
+  try {
+    const definition = { graphId: 'movement-update-cancel-fixture', graphHash: 'current', runtimeVersion: 'current', checkpointSchemaVersion: 1, nodeVersions: {} };
+    const execution = store.create(username, definition);
+    const lease = store.claim(execution.executionId, definition);
+    await new ExecutionCheckpointer(store, lease).put({ configurable: { thread_id: execution.executionId } }, {
+      v: 4, id: randomUUID(), ts: new Date().toISOString(), channel_versions: {}, versions_seen: {},
+      channel_values: {
+        executionTransition: {
+          transitionId: randomUUID(),
+          dispatches: [
+            {
+              effectId: parentEffectId,
+              actionId: parentActionId,
+              kind: 'coordinator_work',
+              payload: {
+                type: 'environment_command',
+                handler: 'environment.command',
+                resource: `environment:${sessionId}`,
+                username,
+                input: { id: parentActionId, sessionId, type: 'move', continuous: true, direction: 'forward', speed: 60 },
+              },
+            },
+            {
+              effectId: updateEffectId,
+              actionId: updateActionId,
+              kind: 'coordinator_work',
+              payload: {
+                type: 'environment_command',
+                handler: 'environment.command',
+                resource: `environment-update:${sessionId}`,
+                username,
+                input: {
+                  id: updateActionId,
+                  sessionId,
+                  type: 'move',
+                  movementUpdate: { actionId: parentActionId, revision: 1, controls: { speed: 60, forward: 0, turn: -90 } },
+                },
+              },
+            },
+          ],
+        },
+      },
+    }, { source: 'loop', step: 0, parents: {} });
+    store.settle(lease, 'waiting', 'robot_result');
+    store.release(lease);
+
+    const parentMove = manager.enqueue(executionWorkInput(store, store.dispatch(parentEffectId)));
+    parentMoveId = parentMove.id;
+    store.acknowledgeAdmission(parentEffectId, parentMove.id);
+    assert.ok(manager.claim(parentMove.id, `environment-adapter:${sessionId}`));
+
+    const updateTask = manager.enqueue(executionWorkInput(store, store.dispatch(updateEffectId)));
+    store.acknowledgeAdmission(updateEffectId, updateTask.id);
+    assert.ok(manager.claim(updateTask.id, `environment-adapter:${sessionId}`));
+
+    if (finishParent) {
+      const timestamp = new Date().toISOString();
+      bridge.recordEnvironmentActionResult({
+        id: randomUUID(), actionId: updateActionId, timestamp,
+        type: 'outcome_unknown', message: 'walk update acknowledgement timed out',
+      });
+      assert.equal(manager.getTask(updateTask.id)?.state, 'waiting');
+      const next = manager.enqueue({
+        type: 'environment_command', handler: 'environment.command', username,
+        resource: `environment:${sessionId}`,
+        input: { id: randomUUID(), sessionId, type: 'move', direction: 'back' },
+      });
+      try {
+        assert.equal(manager.claim(next.id), null, 'Motion stays serialized while the original move is unresolved');
+        const stopped = {
+          id: randomUUID(), actionId: parentActionId, timestamp,
+          type: 'cancelled' as const, message: 'stop',
+        };
+        bridge.recordEnvironmentActionResult(stopped);
+        assert.equal(store.dispatch(updateEffectId).status, 'completed');
+        assert.equal(manager.getTask(updateTask.id)?.state, 'failed');
+        assert.ok(manager.claim(next.id), 'The next move can claim the body after the original stop');
+        bridge.recordEnvironmentActionResult(stopped);
+        const results = store.events(execution.executionId).filter(event =>
+          event.actionId === updateActionId && event.kind === 'physical_result');
+        assert.equal(results.length, 2, 'A repeated stop does not duplicate update settlement');
+        assert.match(JSON.stringify(results[0]!.payload), /walk update acknowledgement timed out/);
+        bridge.recordEnvironmentActionResult({
+          id: `update:${updateActionId}:late-timeout`,
+          actionId: updateActionId,
+          timestamp,
+          type: 'outcome_unknown',
+          message: 'walk update acknowledgement timed out',
+          data: { movementUpdate: { actionId: parentActionId, revision: 1, status: 'outcome_unknown' } },
+        });
+        assert.equal(store.findEvent(execution.executionId, `update:${updateActionId}:late-timeout`)?.kind, 'delivery_result');
+      } finally {
+        manager.complete(next.id, true);
+        manager.cancel(next.id, 'Fixture complete');
+      }
+      return;
+    }
+
+    manager.cancel(parentMove.id, 'Superseded by new human turn');
+    manager.cancel(updateTask.id, 'Superseded by new human turn');
+
+    assert.equal(manager.getTask(updateTask.id)?.state, 'cancelled',
+      'Leased movementUpdate settles immediately without waiting on an adapter action-result');
+    assert.equal(manager.getTask(parentMove.id)?.state, 'leased',
+      'Parent move remains leased until adapter confirms physical stop');
+
+    const pending = bridge.pendingEnvironmentCancellations(sessionId);
+    assert.deepEqual(pending.map(item => item.actionId), [parentActionId],
+      'Wire cancellations include only the parent move, never movementUpdate control updates');
+  } finally {
+    if (parentMoveId) manager.acknowledgeCancellation(parentMoveId);
+    store.close();
+  }
+});
+
+test('environment.cancel-owned-work retires queued child movementUpdates as not_sent while streaming parent stop independently', async () => {
+  const { ExecutionEngine } = await import('../../queue/execution-engine.js');
+  const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js');
+  const { executionWorkInput } = await import('../../durable-execution/coordinator-outbox.js');
+  const engine = new ExecutionEngine({}, manager);
+  const sessionId = randomUUID();
+  const username = 'cancel-owned-work-owner';
+  const parentActionId = randomUUID();
+  const queuedUpdateActionId = randomUUID();
+  const parentEffectId = randomUUID();
+  const updateEffectId = randomUUID();
+  const cancelEffectId = randomUUID();
+  const store = openExecutionStore(username);
+  let parentTaskId: string | undefined;
+
+  try {
+    const timestamp = new Date().toISOString();
+    bridge.writeEnvironmentBridgeState({
+      enabled: true,
+      updatedAt: timestamp,
+      feedback: [],
+      sessions: {
+        [sessionId]: {
+          sessionId,
+          environmentId: 'fixture',
+          adapter: 'fake',
+          status: 'connected',
+          firstSeenAt: timestamp,
+          lastSeenAt: timestamp,
+        },
+      },
+    });
+    const definition = { graphId: 'cancel-owned-work-fixture', graphHash: 'current', runtimeVersion: 'current', checkpointSchemaVersion: 1, nodeVersions: {} };
+    const execution = store.create(username, definition);
+    const lease = store.claim(execution.executionId, definition);
+    await new ExecutionCheckpointer(store, lease).put({ configurable: { thread_id: execution.executionId } }, {
+      v: 4, id: randomUUID(), ts: timestamp, channel_versions: {}, versions_seen: {},
+      channel_values: {
+        executionTransition: {
+          transitionId: randomUUID(),
+          dispatches: [
+            {
+              effectId: parentEffectId,
+              actionId: parentActionId,
+              kind: 'coordinator_work',
+              payload: {
+                type: 'environment_command',
+                handler: 'environment.command',
+                resource: `environment:${sessionId}`,
+                username,
+                input: { id: parentActionId, sessionId, type: 'move', continuous: true, direction: 'forward', speed: 60 },
+              },
+            },
+            {
+              effectId: updateEffectId,
+              actionId: queuedUpdateActionId,
+              kind: 'coordinator_work',
+              payload: {
+                type: 'environment_command',
+                handler: 'environment.command',
+                resource: `environment-update:${sessionId}`,
+                username,
+                input: {
+                  id: queuedUpdateActionId,
+                  sessionId,
+                  type: 'move',
+                  movementUpdate: { actionId: parentActionId, revision: 1, controls: { speed: 60, forward: 100, turn: 25 } },
+                },
+              },
+            },
+            {
+              effectId: cancelEffectId,
+              kind: 'coordinator_work',
+              payload: {
+                type: 'generic',
+                handler: 'environment.cancel-owned-work',
+                resource: `environment-cleanup:${sessionId}`,
+                username,
+                priority: 'critical',
+                maxAttempts: 1,
+                input: { sessionId, actionId: parentActionId, reason: 'Standing-hold stop requested' },
+              },
+            },
+          ],
+        },
+      },
+    }, { source: 'loop', step: 0, parents: {} });
+    store.settle(lease, 'waiting', 'robot_result');
+    store.release(lease);
+
+    const parentTask = manager.enqueue(executionWorkInput(store, store.dispatch(parentEffectId)));
+    parentTaskId = parentTask.id;
+    store.acknowledgeAdmission(parentEffectId, parentTask.id);
+    assert.ok(manager.claim(parentTask.id, `environment-adapter:${sessionId}`));
+
+    const queuedUpdateTask = manager.enqueue(executionWorkInput(store, store.dispatch(updateEffectId)));
+    store.acknowledgeAdmission(updateEffectId, queuedUpdateTask.id);
+    assert.equal(queuedUpdateTask.state, 'queued');
+
+    const cancelTask = manager.enqueue(executionWorkInput(store, store.dispatch(cancelEffectId)));
+    store.acknowledgeAdmission(cancelEffectId, cancelTask.id);
+    assert.ok(manager.claim(cancelTask.id));
+    await (engine as unknown as { execute(task: typeof cancelTask): Promise<void> }).execute(cancelTask);
+
+    assert.equal(manager.getTask(queuedUpdateTask.id)?.state, 'cancelled', 'Unsent queued steering update is cancelled before bridge dispatch');
+    assert.equal(store.dispatch(updateEffectId).status, 'completed');
+    const notSentEvents = store.events(execution.executionId).filter(ev => ev.actionId === queuedUpdateActionId && ev.kind === 'physical_result');
+    assert.equal(notSentEvents.length, 1);
+    assert.equal((notSentEvents[0]!.payload as any).feedback.data?.delivery?.outcome, 'not_sent');
+
+    assert.deepEqual(bridge.dispatchEnvironmentActions(sessionId), [], 'Cancelled queued steering update cannot leak onto the bridge stream');
+    const cancellations = bridge.pendingEnvironmentCancellations(sessionId);
+    assert.deepEqual(cancellations.map(item => item.actionId), [parentActionId]);
+  } finally {
+    engine.dispose();
+    if (parentTaskId) manager.acknowledgeCancellation(parentTaskId);
+    store.close();
+  }
+});

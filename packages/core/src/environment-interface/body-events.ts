@@ -1,10 +1,9 @@
 import type { EnvironmentObservation } from './types.js'
 
-/** Routing uses the body's reported event type, without another model decision. */
-export function resolveBodyEventGraph(observation: EnvironmentObservation): 'fast-body-event' | 'environment' | 'robot-wake-up' {
-  const event = observation.state?.bodyEvent as { data?: { kind?: unknown } } | undefined
-  const kind = event?.data?.kind
-  if (kind === 'wake') return 'robot-wake-up'
-  return kind === 'tipped' || kind === 'rapid_movement' || kind === 'servo_stall'
-    ? 'fast-body-event' : 'environment'
+/**
+ * All physical body events (`wake`, `tipped`, `rapid_movement`, `servo_stall`, and custom
+ * body events) route into unified `Environment Mode` (`origin: "body_event"`).
+ */
+export function resolveBodyEventGraph(_observation: EnvironmentObservation): 'environment' {
+  return 'environment'
 }

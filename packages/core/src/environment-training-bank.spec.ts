@@ -39,9 +39,49 @@ function record(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>
 }
 
+function buildDualSpecialistFixtureGraph() {
+  return validateSvelteFlowGraph({
+    version: '1.0',
+    format: 'svelte-flow',
+    scheduler: {
+      version: 1,
+      activation: 'demand',
+      skippedState: 'explicit',
+      sideEffectOrder: 'serial-topological',
+      maxLoopIterations: 0,
+    },
+    cognitiveMode: 'environment',
+    name: 'Specialist Training Fixture',
+    nodes: [
+      {
+        id: 'fast-triage',
+        type: 'llmNode',
+        position: { x: 0, y: 0 },
+        data: {
+          label: 'Fast Triage',
+          nodeType: 'orchestrator_llm',
+          properties: { outputContract: 'slim_triage' },
+          activation: { mode: 'always' },
+        },
+      },
+      {
+        id: 'fast-one-shot',
+        type: 'llmNode',
+        position: { x: 300, y: 0 },
+        data: {
+          label: 'Fast One Shot',
+          nodeType: 'model_router',
+          properties: { role: 'environmentActionSelector' },
+          activation: { mode: 'always' },
+        },
+      },
+    ],
+    edges: [],
+  })
+}
+
 test('rolling bank reads each committed intent and task decision once without accepting precomputed outputs', async () => {
-  const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(
-    new URL('../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8')))
+  const graph = buildDualSpecialistFixtureGraph()
   const definition = executionDefinition(graph)
   const store = new ExecutionStore(path.join(fixtureRoot, 'bank.sqlite'))
   try {
@@ -172,8 +212,7 @@ test('older evidence without admitted input or supplied decision references rema
 })
 
 test('candidateFromNode prefers exact modelMessages over empty-section template fallback', async () => {
-  const graph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(
-    new URL('../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8')))
+  const graph = buildDualSpecialistFixtureGraph()
   const definition = executionDefinition(graph)
   const store = new ExecutionStore(path.join(fixtureRoot, 'model-messages.sqlite'))
   try {
@@ -223,8 +262,8 @@ test('durable task checkpoint is collected once, proposed separately, exported o
     const saver = new ExecutionCheckpointer(store, lease)
     const now = Date.now()
     const entries = [
-      ['fast-one-shot', {
-        nodeId: 'fast-one-shot',
+      ['reasoning-model', {
+        nodeId: 'reasoning-model',
         status: 'completed',
         startTime: now,
         endTime: now + 1,
@@ -241,7 +280,7 @@ test('durable task checkpoint is collected once, proposed separately, exported o
       v: 4, id: randomUUID(), ts: new Date(now).toISOString(),
       channel_values: { nodeEntries: entries }, channel_versions: {}, versions_seen: {},
     }, { source: 'loop', step: 0, parents: {} })
-    await saver.putWrites(config, [['nodeEntries', entries], ['counts', { 'fast-one-shot': 1 }]], 'step-0')
+    await saver.putWrites(config, [['nodeEntries', entries], ['counts', { 'reasoning-model': 1 }]], 'step-0')
 
     const refreshed = await refreshEnvironmentTrainingBank(store, username, graph)
     assert.equal(refreshed.total, 1)

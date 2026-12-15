@@ -225,7 +225,7 @@
       "agentPath": "desire-generator/cli.ts",
       "usesLLM": true,
       "maxRetries": 2,
-      "comment": "The only public Desire System trigger. Run it manually, from Sleep Workflow, or from Robot Autonomy; its internal stages are not independently registered.",
+      "comment": "The only public Desire System trigger. Sleep Workflow (run-desire-agent), offline/disconnected-body downtime, and manual invocation own desire generation, nurturing, and planning; awake embodied autonomy only executes approved desires or reviews awaiting_review outcomes. Its internal stages are not independently registered.",
       "lifecycle": "scheduled-work",
       "handler": "agent.desire-generator",
       "allowedModes": [

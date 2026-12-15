@@ -19,6 +19,16 @@ import traceback
 
 QUANTIZATIONS = {"q4_k_m", "q5_k_m", "q6_k", "q8_0", "f16", "bf16", "f32"}
 ALLOWED_OPTIMIZERS = {"adamw_torch", "adamw_torch_fused", "adamw_8bit", "paged_adamw_8bit", "paged_adamw_32bit", "sgd"}
+# Qwen4 GGUF base checkpoints merge linear-attention inputs (attn_qkv_gate, ssm_beta_alpha)
+# and hyper-connection down+inject projections (hc_*_down_inject), and llama.cpp LoRA loading
+# requires 1:1 2D base tensor matches rather than 3D fused expert parameters.
+QWEN4_GGUF_LORA_TARGET_MODULES = [
+    "q_proj", "k_proj", "v_proj", "o_proj",
+    "out_proj",
+    "gate_proj", "up_proj", "down_proj",
+    "key_proj", "value_proj",
+    "input_mix_weight_up",
+]
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 REVISION_RE = re.compile(r"^[A-Za-z0-9._/@-]{1,128}$")
 _ACTIVE_CHILD = None
@@ -26,6 +36,137 @@ _ACTIVE_CHILD = None
 
 def is_offline():
     return str(os.environ.get("HF_HUB_OFFLINE", "")).strip().lower() in ("1", "true", "yes")
+
+
+def has_complete_cached_base(cfg):
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("base_model"), str) or not cfg["base_model"].strip():
+        return False
+    base_model = cfg["base_model"].strip()
+    if Path(base_model).is_dir():
+        return True
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        config_file = try_to_load_from_cache(base_model, "config.json", revision=cfg.get("base_model_revision"))
+    except Exception:
+        return False
+    if not isinstance(config_file, str) or not Path(config_file).is_file():
+        return False
+    snapshot = Path(config_file).parent
+    if not (snapshot / "tokenizer_config.json").is_file() and not (snapshot / "tokenizer-compat" / "tokenizer_config.json").is_file():
+        return False
+    index = snapshot / "model.safetensors.index.json"
+    if index.is_file():
+        try:
+            index_data = read_json(index)
+        except Exception:
+            return False
+        weight_map = index_data.get("weight_map", {}) if isinstance(index_data, dict) else {}
+        if not isinstance(weight_map, dict):
+            return False
+        weights = set(weight_map.values())
+        return bool(weights) and all(isinstance(name, str) and (snapshot / name).is_file() for name in weights)
+    return (snapshot / "model.safetensors").is_file() or (snapshot / "pytorch_model.bin").is_file()
+
+
+def load_native_tokenizer(cfg, local_only=False):
+    """Load the model's native tokenizer, supporting Qwen4's tokenizer-compat/ subdirectory without remote code execution."""
+    from transformers import AutoTokenizer
+
+    base_model = cfg["base_model"]
+    revision = cfg.get("base_model_revision")
+    base_path = Path(base_model)
+    if base_path.is_dir():
+        compat = base_path / "tokenizer-compat"
+        if not (base_path / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file():
+            return AutoTokenizer.from_pretrained(str(compat), local_files_only=local_only)
+        return AutoTokenizer.from_pretrained(str(base_path), local_files_only=local_only)
+
+    try:
+        from huggingface_hub import hf_hub_download
+        compat_tok = hf_hub_download(
+            base_model,
+            "tokenizer-compat/tokenizer.json",
+            revision=revision,
+            local_files_only=local_only,
+        )
+        if compat_tok and Path(compat_tok).is_file():
+            compat_dir = Path(compat_tok).parent
+            for extra in ("tokenizer_config.json", "chat_template.jinja", "vocab.json", "merges.txt"):
+                try:
+                    hf_hub_download(base_model, f"tokenizer-compat/{extra}", revision=revision, local_files_only=local_only)
+                except Exception:
+                    pass
+            return AutoTokenizer.from_pretrained(str(compat_dir), local_files_only=True)
+    except Exception:
+        pass
+
+    return AutoTokenizer.from_pretrained(
+        base_model,
+        revision=revision,
+        local_files_only=local_only,
+    )
+
+
+def ensure_chat_template(tokenizer, cfg, model_path=None, local_only=False):
+    """Ensure Qwen4 tokenizers retain their Jinja chat template across offline reload evaluation."""
+    base_model = cfg["base_model"]
+    base_path = Path(base_model)
+    revision = cfg.get("base_model_revision")
+    if getattr(tokenizer, "chat_template", None):
+        if not local_only and not base_path.is_dir() and revision and "qwen4" in base_model.lower():
+            try:
+                from huggingface_hub import hf_hub_download
+                hf_hub_download(base_model, "tokenizer-compat/chat_template.jinja", revision=revision, local_files_only=False)
+            except Exception:
+                pass
+        return tokenizer
+
+    candidates = []
+    if model_path:
+        mp = Path(model_path)
+        candidates.extend([mp / "chat_template.jinja", mp / "tokenizer-compat" / "chat_template.jinja"])
+    if base_path.is_dir():
+        candidates.extend([base_path / "chat_template.jinja", base_path / "tokenizer-compat" / "chat_template.jinja"])
+    for cand in candidates:
+        if cand.is_file():
+            text = cand.read_text(encoding="utf-8").strip()
+            if text:
+                tokenizer.chat_template = text
+                return tokenizer
+
+    if not base_path.is_dir():
+        try:
+            from huggingface_hub import hf_hub_download, try_to_load_from_cache
+            for rev in (revision, None):
+                for rel in ("chat_template.jinja", "tokenizer-compat/chat_template.jinja"):
+                    try:
+                        cached = (
+                            try_to_load_from_cache(base_model, rel, revision=rev)
+                            if local_only
+                            else hf_hub_download(base_model, rel, revision=rev, local_files_only=False)
+                        )
+                        if isinstance(cached, str) and Path(cached).is_file():
+                            text = Path(cached).read_text(encoding="utf-8").strip()
+                            if text:
+                                tokenizer.chat_template = text
+                                return tokenizer
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return tokenizer
+
+
+def use_local_files_only(cfg):
+    return is_offline() or has_complete_cached_base(cfg)
+
+
+def enable_offline_mode():
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    constants = sys.modules.get("huggingface_hub.constants")
+    if constants is not None and hasattr(constants, "HF_HUB_OFFLINE"):
+        constants.HF_HUB_OFFLINE = True
 
 
 def run_checked_subprocess(command):
@@ -349,7 +490,7 @@ def finite_loss(metrics):
 def artifact_files(output):
     output = Path(output)
     names = ["adapter_config.json", "config.json", "tokenizer_config.json", "tokenizer.json",
-             "tokenizer.model", "spiece.model", "vocab.json", "vocab.txt", "merges.txt", "added_tokens.json",
+             "tokenizer.model", "tiktoken.model", "spiece.model", "vocab.json", "vocab.txt", "merges.txt", "added_tokens.json",
              "special_tokens_map.json", "chat_template.jinja", "generation_config.json",
              "baseline-generation.json", "candidate-generation.json"]
     files = [output / name for name in names if (output / name).is_file()]
@@ -386,11 +527,22 @@ def export_gguf(model, tokenizer, cfg, output):
 
             base = Path(cfg["base_model"])
             if not base.is_dir():
-                base = Path(snapshot_download(cfg["base_model"], revision=cfg.get("base_model_revision"), local_files_only=True))
-            source = Path(LLAMA_CPP_DEFAULT_DIR).with_name("llama.cpp-source")
+                base = Path(snapshot_download(
+                    cfg["base_model"],
+                    revision=cfg.get("base_model_revision"),
+                    local_files_only=True,
+                    allow_patterns=["config.json", "generation_config.json", "tokenizer*", "tokenizer-compat/*", "chat_template*", "special_tokens_map.json", "vocab*", "merges.txt"],
+                ))
+            preinstalled_source = Path(os.environ.get("LLAMA_CPP_SOURCE", "/workspace/llama.cpp-source"))
+            source = preinstalled_source if (preinstalled_source / "convert_lora_to_gguf.py").is_file() else Path(LLAMA_CPP_DEFAULT_DIR).with_name("llama.cpp-source")
             converter = source / "convert_lora_to_gguf.py"
+            qwen4_converter = source / "conversion" / "qwen4exp.py"
+            needs_qwen4 = "qwen4" in cfg["base_model"].lower()
+            has_qwen4_moe = qwen4_converter.is_file() and "Qwen4MoeForConditionalGeneration" in qwen4_converter.read_text(encoding="utf-8")
             if not converter.is_file():
                 install_llama_cpp(llama_cpp_folder=str(source), just_clone_repo=True)
+            elif needs_qwen4 and not has_qwen4_moe:
+                subprocess.run(["git", "-C", str(source), "pull", "--ff-only"], check=True)
             subprocess.run([sys.executable, str(converter), str(output), "--base", str(base),
                             "--outtype", "f16", "--outfile", str(conversion_dir / "adapter.F16.gguf")], check=True)
             converted = gguf_artifact(conversion_dir, "f16")
@@ -409,6 +561,9 @@ def export_gguf(model, tokenizer, cfg, output):
 
 
 def load_runtime(cfg, model_path=None, training=False):
+    local_only = use_local_files_only(cfg)
+    if local_only:
+        enable_offline_mode()
     # Import Unsloth before Transformers/Torch as required by its supported API.
     from unsloth import FastModel
     import torch
@@ -425,23 +580,40 @@ def load_runtime(cfg, model_path=None, training=False):
         load_in_4bit=cfg["load_in_4bit"], load_in_16bit=cfg["load_in_16bit"],
         full_finetuning=training and cfg.get("training_mode", "lora") != "lora",
         use_gradient_checkpointing="unsloth", text_only=True,
-        **({"local_files_only": True} if is_offline() else {}),
+        **({"local_files_only": True} if local_only else {}),
     )
     if adapter_path:
         # Unsloth's adapter-path loader drops the base revision. Load the exact
         # base first, then attach the persisted adapter through PEFT.
         from peft import PeftModel
-        model = PeftModel.from_pretrained(model, str(adapter_path), is_trainable=False)
+        model = PeftModel.from_pretrained(
+            model, str(adapter_path), is_trainable=False,
+            **({"local_files_only": True} if local_only else {}),
+        )
     if training and cfg.get("training_mode", "lora") == "lora":
+        conversion = cfg.get("gguf_conversion", {})
+        qwen4_gguf_adapter = (
+            "qwen4" in cfg["base_model"].lower()
+            and isinstance(conversion, dict)
+            and conversion.get("enabled") is True
+            and conversion.get("artifact") == "adapter"
+        )
+        peft_extra = (
+            {"target_modules": list(QWEN4_GGUF_LORA_TARGET_MODULES), "target_parameters": []}
+            if qwen4_gguf_adapter
+            else {}
+        )
         model = FastModel.get_peft_model(
             model, r=cfg["lora_rank"], lora_alpha=cfg["lora_alpha"],
             lora_dropout=cfg.get("lora_dropout", 0),
             finetune_vision_layers=False, finetune_language_layers=True,
             finetune_attention_modules=True, finetune_mlp_modules=True,
             use_gradient_checkpointing="unsloth", random_state=cfg.get("seed", 42),
+            **peft_extra,
         )
-        if cfg.get("base_model_revision"):
-            model.peft_config["default"].revision = cfg["base_model_revision"]
+    if cfg.get("base_model_revision") and training and cfg.get("training_mode", "lora") == "lora":
+        model.peft_config["default"].revision = cfg["base_model_revision"]
+    ensure_chat_template(tokenizer, cfg, model_path=model_path, local_only=local_only)
     if tokenizer.pad_token_id is None:
         raise ValueError("The selected tokenizer must declare a padding token")
     tokenizer.padding_side = "right"
@@ -528,9 +700,16 @@ def pinned_base_artifacts(cfg):
     snapshot = Path(config_file).parent
     index = snapshot / "model.safetensors.index.json"
     weights = set(read_json(index)["weight_map"].values()) if index.is_file() else {"model.safetensors"}
-    files = weights | {"config.json"}
-    files.update(name for name in ("model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
-        if (snapshot / name).is_file())
+    # Unsloth's Qwen4 frozen-table loader streams/binds ple_embedding.ngram_embedding shards without
+    # copying all 128 GB onto GPU; hash every cached shard present on disk plus config & tokenizer metadata.
+    cached_weights = {w for w in weights if (snapshot / w).is_file()}
+    if not cached_weights:
+        raise ValueError(f"Pinned base model {cfg['base_model']}@{cfg['base_model_revision']} has no cached weight files")
+    files = cached_weights | {"config.json"}
+    files.update(name for name in (
+        "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+        "tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json", "tokenizer-compat/chat_template.jinja",
+    ) if (snapshot / name).is_file())
     return {name: digest(snapshot / name) for name in sorted(files)}
 
 
@@ -567,14 +746,12 @@ def run_training(args, cfg, manifest):
         eval_rows = read_rows(args.eval_data, cfg.get("require_exact_messages", False)) if args.eval_data else []
         effective_config = Path(args.config).resolve()
         if cfg.get("require_exact_messages"):
+            local_only = use_local_files_only(cfg)
+            if local_only:
+                enable_offline_mode()
             # Import Unsloth before Transformers. Tokenization does not allocate model weights.
             import unsloth
-            from transformers import AutoTokenizer
-            native_tokenizer = AutoTokenizer.from_pretrained(
-                cfg["base_model"],
-                revision=cfg.get("base_model_revision"),
-                local_files_only=is_offline(),
-            )
+            native_tokenizer = load_native_tokenizer(cfg, local_only=local_only)
             cfg, training, evaluation = prepare_sequences(native_tokenizer, rows, eval_rows, cfg)
             effective_config = output / "effective-training-config.json"
             write_json(effective_config, cfg)
@@ -704,18 +881,18 @@ def main():
             parser.error("Personalization requires --manifest and --eval-data")
         manifest = verify_manifest(args.manifest, args.data, args.eval_data, cfg)
     if args.validate_only:
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(
-            cfg["base_model"],
-            revision=cfg.get("base_model_revision"),
-            local_files_only=is_offline(),
-        )
+        local_only = use_local_files_only(cfg)
+        if local_only:
+            enable_offline_mode()
+        tokenizer = load_native_tokenizer(cfg, local_only=local_only)
         cfg, rows, evaluation = prepare_sequences(tokenizer,
             read_rows(args.data, cfg.get("require_exact_messages", False)),
             read_rows(args.eval_data, cfg.get("require_exact_messages", False)) if args.eval_data else [], cfg)
         log("VALIDATED", f"{len(rows)} training and {len(evaluation)} evaluation examples; "
             f"{cfg['max_seq_length']} tokens; final response labels only")
         return
+    if use_local_files_only(cfg):
+        enable_offline_mode()
     check_environment()
     run_training(args, cfg, manifest)
 

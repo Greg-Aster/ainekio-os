@@ -623,6 +623,10 @@ Adjust your routing based on this feedback. If memory search already failed, con
           }
         })()
       );
+      const rawSystemTemplate = inputs.autonomy === true ? properties?.autonomySystemPrompt : properties?.systemPrompt;
+      const customSystemTemplate = slimTriage && rawSystemTemplate === DEFAULT_SYSTEM_PROMPT_TEMPLATE
+        ? ''
+        : rawSystemTemplate;
       const renderedSystemPrompt = promptDistilled
         ? (slimTriage
             ? SLIM_TRIAGE_SYSTEM_HEADER
@@ -630,15 +634,18 @@ Adjust your routing based on this feedback. If memory search already failed, con
               ? PROMPT_DISTILLED_SPECIALIST_HEADERS['autonomy-context']
               : PROMPT_DISTILLED_SPECIALIST_HEADERS.intent)
         : renderPromptTemplate(
-            (inputs.autonomy === true ? properties?.autonomySystemPrompt : properties?.systemPrompt)
+            customSystemTemplate
               || (slimTriage
                 ? 'Classify the user request for an embodied robot companion. Output strict JSON with route ("simple_chat" | "one_shot_action" | "embodied_reply" | "multi_step_loop": simple_chat = spoken reply only with no physical body motion, vision search, or external tool use; one_shot_action = pure physical gesture/posture/finite movement with no requested spoken output; embodied_reply = physical body gesture/posture/movement combined with spoken words, narration, greeting, counting, recall, or roleplay dialogue; multi_step_loop = camera/vision inspection, room/object search, open-ended multi-step exploration, or external operator tool use), needsMemory (boolean), needsToolUse (boolean), and optional memoryQuery/memoryTypes/memoryOrder/memoryTimeRange/memorySleepCycle ONLY when needsMemory is true.'
                 : DEFAULT_SYSTEM_PROMPT_TEMPLATE),
             promptValues,
           );
+      const rawUserTemplate = inputs.autonomy === true ? properties?.autonomyUserPromptTemplate : properties?.userPromptTemplate;
+      const customUserTemplate = slimTriage && rawUserTemplate === DEFAULT_USER_PROMPT_TEMPLATE
+        ? ''
+        : rawUserTemplate;
       const userPrompt = renderPromptTemplate(
-        (inputs.autonomy === true ? properties?.autonomyUserPromptTemplate : properties?.userPromptTemplate)
-          || (slimTriage ? SLIM_TRIAGE_USER_PROMPT_TEMPLATE : DEFAULT_USER_PROMPT_TEMPLATE),
+        customUserTemplate || (slimTriage ? SLIM_TRIAGE_USER_PROMPT_TEMPLATE : DEFAULT_USER_PROMPT_TEMPLATE),
         promptValues,
       );
 

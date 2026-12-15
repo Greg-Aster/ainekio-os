@@ -106,8 +106,16 @@ export async function terminalView(id: string): Promise<void> {
   process.once('SIGHUP', hungUp)
   let buffered = ''
   let lastStatus = ''
+  const rawProvider = process.env.MH_TERMINAL_PROVIDER
+  const bannerProvider = rawProvider === 'qwen-code'
+    ? 'Qwen Code'
+    : rawProvider === 'claude-code'
+      ? 'Claude Code'
+      : rawProvider === 'gemini'
+        ? 'Gemini'
+        : 'Codex'
   try {
-    writeNotice(`${color('1;36', 'Big Brother · Codex')}\n${color('2', 'Type a follow-up and press Enter. Follow-ups run after the current turn. Closing this window stops this session.')}\n\n`)
+    writeNotice(`${color('1;36', `Big Brother · ${bannerProvider}`)}\n${color('2', 'Type a follow-up and press Enter. Follow-ups run after the current turn. Closing this window stops this session.')}\n\n`)
     for await (const chunk of response) {
       buffered += chunk
       let boundary: { index: number; length: number } | null
@@ -130,7 +138,8 @@ export async function terminalView(id: string): Promise<void> {
         if (event.type === 'state') {
           const session = event.state.sessions.find(session => session.id === id)!
           const pending = session.diagnostic?.pending ?? 0
-          const status = `${session.phase === 'completed' ? 'Idle · ready for another message' : session.phase} · ${pending} queued`
+          const trustBadge = session.trust?.summary ? ` · ${sanitizeTerminalOutput(session.trust.summary)}` : ''
+          const status = `${session.phase === 'completed' ? 'Idle · ready for another message' : session.phase} · ${pending} queued${trustBadge}`
           if (status !== lastStatus) {
             lastStatus = status
             writeNotice(`\n${color(session.phase === 'failed' ? '1;31' : '2', status)}\n`)

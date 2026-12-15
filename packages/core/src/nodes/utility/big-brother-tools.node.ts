@@ -1,4 +1,11 @@
 import { getUserContext } from '../../context.js'
+import {
+  systemCodeReviewAuthorization,
+  verifyAndHarvestWorktreeRepair,
+  withDisposableCodeReviewWorktree,
+  type CodeReviewVerificationGate,
+} from '../../help-tickets/code-review.js'
+import { ROOT } from '../../path-builder.js'
 import { getUserByUsername, listUsers } from '../../users.js'
 import { defineNode } from '../types.js'
 import { executeBigBrotherTool } from '../../terminal/client.js'
@@ -134,22 +141,84 @@ export const bigBrotherToolExecutionNode = defineNode({
       || work.options?.access === 'read-only'
       || work.access === 'read-only'
     ) ? 'read-only' as const : undefined
+    const reviewAuth = context.codeReview ? systemCodeReviewAuthorization(username) : undefined
+    const allowSourceChanges = Boolean(
+      context.codeReview
+      && reviewAuth?.canRepair
+      && context.codeReview.allowSourceChanges !== false
+      && access !== 'read-only',
+    )
     let result
     try {
       const cliProvider = (work.options?.provider === 'claude-code'
         || work.options?.provider === 'codex'
-        || work.options?.provider === 'gemini')
+        || work.options?.provider === 'gemini'
+        || work.options?.provider === 'qwen-code')
         ? work.options.provider
         : undefined
-      result = await executeBigBrotherTool({ prompt: work.options.prompt, model: work.options.model || undefined,
-        ...(cliProvider ? { provider: cliProvider } : {}),
-        reasoning: work.options.reasoning, username, toolTaskId: work.taskId,
-        ...(access ? { access } : {}),
-        ...(context.codeReview ? { codeReview: { executionId: codeReviewExecutionId!,
-          issueIds: context.codeReview.issueIds } } : {}),
-        data: { request: work.request, selectedContext: work.selectedContext },
-        source: { taskId: work.taskId, effectId: work.effectId, requestedAt: work.requestedAt,
-          originalRequest: work.request, sessionId: context.sessionId } }, context.abortSignal)
+      const runTerminalTool = (worktreePath?: string) => {
+        const selectedContext = worktreePath
+          ? {
+              ...(work.selectedContext && typeof work.selectedContext === 'object' ? work.selectedContext : {}),
+              workingDirectory: worktreePath,
+            }
+          : work.selectedContext
+        return executeBigBrotherTool({ prompt: work.options.prompt, model: work.options.model || undefined,
+          ...(cliProvider ? { provider: cliProvider } : {}),
+          reasoning: work.options.reasoning, username, toolTaskId: work.taskId,
+          ...(access ? { access } : {}),
+          ...(context.codeReview ? { codeReview: { executionId: codeReviewExecutionId!,
+            issueIds: context.codeReview.issueIds } } : {}),
+          data: {
+            request: work.request,
+            selectedContext,
+            ...(worktreePath ? { workingDirectory: worktreePath } : {}),
+          },
+          source: { taskId: work.taskId, effectId: work.effectId, requestedAt: work.requestedAt,
+            originalRequest: work.request, sessionId: context.sessionId } }, context.abortSignal)
+      }
+
+      if (allowSourceChanges) {
+        result = await withDisposableCodeReviewWorktree(ROOT, codeReviewExecutionId!, async worktreePath => {
+          const toolResult = await runTerminalTool(worktreePath)
+          if (!toolResult.success) {
+            return toolResult
+          }
+          const verification = await verifyAndHarvestWorktreeRepair({
+            repoRoot: ROOT,
+            worktreePath,
+            executionId: codeReviewExecutionId!,
+            username,
+            issueIds: context.codeReview.issueIds,
+            request: work.request,
+            agentOutput: toolResult.output,
+            provider: typeof toolResult.metadata?.provider === 'string' ? toolResult.metadata.provider : cliProvider,
+            model: work.options.model || undefined,
+            verificationGates: Array.isArray(context.codeReview.verificationGates)
+              ? context.codeReview.verificationGates as CodeReviewVerificationGate[]
+              : undefined,
+            signal: context.abortSignal,
+          })
+          const metadata: Record<string, unknown> = {
+            ...(toolResult.metadata ?? {}),
+            repairVerification: verification,
+          }
+          if (verification.rejected) {
+            return {
+              ...toolResult,
+              success: false,
+              error: verification.rejectionReason || 'Code review repair rejected by verification gate',
+              metadata,
+            }
+          }
+          return {
+            ...toolResult,
+            metadata,
+          }
+        })
+      } else {
+        result = await runTerminalTool()
+      }
     } catch (error) {
       context.abortSignal?.throwIfAborted()
       // A failed provider remains explicit evidence for the return workflow.
@@ -160,6 +229,7 @@ export const bigBrotherToolExecutionNode = defineNode({
       toolWork: { taskId: work.taskId, effectId: work.effectId, request: work.request,
         requestedAt: work.requestedAt, completedAt: new Date().toISOString(),
         state: result.success ? 'completed' : 'failed', result: result.output, error: result.error,
-        repairAuthorization: result.metadata?.repairAuthorization } }
+        repairAuthorization: result.metadata?.repairAuthorization,
+        ...(result.metadata?.repairVerification ? { repairVerification: result.metadata.repairVerification } : {}) } }
   },
 })

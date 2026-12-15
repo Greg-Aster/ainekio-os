@@ -284,4 +284,46 @@ exec '${process.execPath}' -e 'setInterval(() => {}, 1000)'
   }
 });
 
+test('Online transport connects directly over wss:// and supervises optional Cloud Uplink launcher', async () => {
+  const configPath = path.join(fixture, 'etc/services.json');
+  const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  config.services['environment-bridge'].transport = 'online';
+  config.services['environment-bridge'].remoteAdapterUrl = 'wss://body.ainek.io/environment';
+  config.services['environment-bridge'].followRobot = false;
+  fs.writeFileSync(configPath, JSON.stringify(config));
+
+  assert.equal(readConfig().transport, 'online');
+  assert.equal(readConfig().remoteAdapterUrl, 'wss://body.ainek.io/environment');
+
+  const launcherOut = path.join(fixture, 'uplink.json');
+  const launcherScript = path.join(fixture, 'bin/mock-uplink.sh');
+  fs.writeFileSync(launcherScript, `#!${process.execPath}
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(launcherOut)}, JSON.stringify({
+  pid: process.pid,
+  args: process.argv.slice(2),
+  token: process.env.MH_ENVIRONMENT_ADAPTER_TOKEN || '',
+}));
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+
+  const prevLauncher = process.env.MH_BODY_CONTROL_UPLINK_LAUNCHER;
+  process.env.MH_BODY_CONTROL_UPLINK_LAUNCHER = launcherScript;
+  const controller = new AbortController();
+  const fwd = startRemoteForwarder('wss://body.ainek.io/environment', controller.signal);
+  try {
+    for (let i = 0; i < 40 && !fs.existsSync(launcherOut); i += 1) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.ok(fs.existsSync(launcherOut), 'Cloud Uplink launcher should have started');
+    const recorded = JSON.parse(fs.readFileSync(launcherOut, 'utf8'));
+    assert.deepEqual(recorded.args, ['--uplink-url', 'wss://body.ainek.io/uplink']);
+    assert.equal(recorded.token, process.env.MH_ENVIRONMENT_ADAPTER_TOKEN);
+  } finally {
+    await fwd.stop();
+    if (prevLauncher === undefined) delete process.env.MH_BODY_CONTROL_UPLINK_LAUNCHER;
+    else process.env.MH_BODY_CONTROL_UPLINK_LAUNCHER = prevLauncher;
+  }
+});
+
 test.after(() => { fs.rmSync(fixture, { recursive: true, force: true }); });

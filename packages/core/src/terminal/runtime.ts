@@ -6,6 +6,9 @@ import fs from 'node:fs'
 import { systemCodeReviewAuthorization } from '../help-tickets/code-review.js'
 import { ROOT } from '../path-builder.js'
 import { loadFreshOperatorConfig } from '../config.js'
+import { loadBackendConfig } from '../llm-backend.js'
+import { resolveModelForCognitiveMode } from '../model-resolver.js'
+import { loadToolExecutorConfig } from '../tool-executor-config.js'
 import { getUserByUsername, listUsers } from '../users.js'
 import { getUserContext } from '../context.js'
 import { storageClient } from '../storage-client.js'
@@ -22,7 +25,14 @@ import { GeminiAcpServer } from './providers/gemini-acp-server.js'
 import { runProvider } from './providers/session.js'
 import { terminalHeading } from './presentation.js'
 import { admitTerminalResponse } from './response.js'
-import type { BigBrotherSessionResult, ParsedBigBrotherEvent } from './providers/cli.js'
+import { resolveTerminalTrustPolicy } from './trust-policy.js'
+import {
+  isTerminalBigBrotherProviderInstalled,
+  providerLabel,
+  type BigBrotherSessionResult,
+  type ParsedBigBrotherEvent,
+  type TerminalProviderOptions,
+} from './providers/cli.js'
 
 interface OwnedSession {
   info: TerminalSession
@@ -58,6 +68,149 @@ function readBigBrotherInstructions(): string {
     const detail = error instanceof Error ? error.message : String(error)
     throw new Error(`Cannot read Big Brother instructions at ${instructionsPath}: ${detail}`)
   }
+}
+
+function isValidTerminalProvider(value: unknown): value is TerminalProvider {
+  return value === 'claude-code' || value === 'codex' || value === 'gemini' || value === 'qwen-code'
+}
+
+function isLocalLlamaCppActive(username?: string): boolean {
+  if (username && username.trim() && username !== 'anonymous' && username !== 'guest') {
+    try {
+      if (resolveModelForCognitiveMode('agent', 'coder', username).provider === 'llama-cpp') {
+        return true
+      }
+    } catch {
+      // Profile model registry may be uninitialized or locked; fall through to backend config.
+    }
+  }
+  try {
+    const backend = loadBackendConfig(true)
+    if (backend.activeBackend === 'llama-cpp') return true
+    if (backend.activeBackend === 'auto' && backend.preferredLocalBackend === 'llama-cpp') return true
+  } catch {
+    // Fall through to default when backend config is unreadable.
+  }
+  return false
+}
+
+function isQwenCodeAvailable(): boolean {
+  try {
+    const backend = loadToolExecutorConfig().backends['qwen-code']
+    if (backend && backend.enabled === false) return false
+  } catch {
+    return false
+  }
+  return isTerminalBigBrotherProviderInstalled('qwen-code')
+}
+
+export function resolveInteractiveProvider(username?: string, requested?: TerminalProvider): TerminalProvider {
+  if (isValidTerminalProvider(requested)) return requested
+  let bigBrotherEnabled = false
+  if (username && username.trim() && username !== 'anonymous' && username !== 'guest') {
+    try {
+      if (storageClient.exists({ username, category: 'config', relativePath: 'operator.json' })) {
+        const bigBrother = loadFreshOperatorConfig(username).bigBrotherMode
+        if (bigBrother?.enabled) {
+          bigBrotherEnabled = true
+          if (isValidTerminalProvider(bigBrother.provider)) {
+            return bigBrother.provider
+          }
+        }
+      }
+    } catch {
+      // Fall back when profile is uninitialized or locked
+    }
+  }
+  if (!bigBrotherEnabled && isLocalLlamaCppActive(username) && isQwenCodeAvailable()) {
+    return 'qwen-code'
+  }
+  return 'codex'
+}
+
+function resolveCommonGitDir(repoRoot: string): string | null {
+  const dotGit = path.join(repoRoot, '.git')
+  try {
+    const stat = fs.lstatSync(dotGit)
+    if (stat.isDirectory()) return fs.realpathSync(dotGit)
+    if (!stat.isFile()) return null
+    const raw = fs.readFileSync(dotGit, 'utf8')
+    const match = /^gitdir:\s*(.+)$/m.exec(raw)
+    if (!match) return null
+    const gitDir = fs.realpathSync(path.resolve(repoRoot, match[1].trim()))
+    const commonFile = path.join(gitDir, 'commondir')
+    if (fs.existsSync(commonFile)) {
+      const relCommon = fs.readFileSync(commonFile, 'utf8').trim()
+      if (relCommon) return fs.realpathSync(path.resolve(gitDir, relCommon))
+    }
+    return gitDir
+  } catch {
+    return null
+  }
+}
+
+function isRegisteredWorktreeOf(candidateDir: string, repoRoot: string): boolean {
+  const commonGitDir = resolveCommonGitDir(repoRoot)
+  if (!commonGitDir) return false
+  const worktreesDir = path.join(commonGitDir, 'worktrees')
+  let realWorktreesDir: string
+  try {
+    realWorktreesDir = fs.realpathSync(worktreesDir)
+  } catch {
+    return false
+  }
+  const dotGit = path.join(candidateDir, '.git')
+  try {
+    const stat = fs.lstatSync(dotGit)
+    if (!stat.isFile() || stat.isSymbolicLink()) return false
+    const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'))
+    if (!match) return false
+    const realGitDir = fs.realpathSync(path.resolve(candidateDir, match[1].trim()))
+    if (!realGitDir.startsWith(`${realWorktreesDir}${path.sep}`)) return false
+    const backPointer = fs.readFileSync(path.join(realGitDir, 'gitdir'), 'utf8').trim()
+    if (!backPointer) return false
+    return fs.realpathSync(path.dirname(backPointer)) === candidateDir
+  } catch {
+    return false
+  }
+}
+
+function resolveValidatedToolWorkingDirectory(request: DiagnosticRequest): string | undefined {
+  if (!request.data || typeof request.data !== 'object' || Array.isArray(request.data)) {
+    return undefined
+  }
+  const record = request.data as Record<string, unknown>
+  let raw: unknown = record.workingDirectory
+  if (
+    raw === undefined
+    && record.selectedContext
+    && typeof record.selectedContext === 'object'
+    && !Array.isArray(record.selectedContext)
+  ) {
+    raw = (record.selectedContext as Record<string, unknown>).workingDirectory
+  }
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string' || !raw.trim() || !path.isAbsolute(raw) || raw.includes('\0')) {
+    throw new TerminalError('Invalid tool workingDirectory', 400)
+  }
+  let resolvedDir: string
+  try {
+    resolvedDir = fs.realpathSync(raw)
+    if (!fs.statSync(resolvedDir).isDirectory()) {
+      throw new TerminalError('Tool workingDirectory is not a directory', 400)
+    }
+  } catch (error) {
+    if (error instanceof TerminalError) throw error
+    throw new TerminalError('Tool workingDirectory does not exist', 400)
+  }
+  const realRoot = fs.realpathSync(ROOT)
+  if (resolvedDir === realRoot || resolvedDir.startsWith(`${realRoot}${path.sep}`)) {
+    return resolvedDir
+  }
+  if (isRegisteredWorktreeOf(resolvedDir, realRoot)) {
+    return resolvedDir
+  }
+  throw new TerminalError('Unauthorized tool workingDirectory outside workspace or registered worktree', 403)
 }
 
 /** Service-local owner. Construction starts no shells, timers, listeners, or providers. */
@@ -197,6 +350,22 @@ export class TerminalRuntime extends EventEmitter {
       combined.throwIfAborted()
       if (this.status !== 'running') throw new TerminalError('Terminal agent is stopping', 409)
       const id = randomUUID()
+      const trustPolicy = resolveTerminalTrustPolicy({
+        username: options.username,
+        mode: 'execute',
+        requestedAccess: options.toolAccess === 'read-only' ? 'read-only' : undefined,
+      })
+      const effectiveOptions: TerminalProviderOptions = {
+        ...options,
+        ...(trustPolicy.policyTier
+          ? {
+              policyTier: trustPolicy.policyTier,
+              trustLevel: trustPolicy.trustLevel,
+              onlineExposed: trustPolicy.onlineExposed,
+              ...(trustPolicy.policyTier === 'read-only' ? { toolAccess: 'read-only' as const } : {}),
+            }
+          : {}),
+      }
       session = {
         info: {
           id,
@@ -207,6 +376,7 @@ export class TerminalRuntime extends EventEmitter {
           phase: 'running',
           cols: 100,
           rows: 30,
+          ...(trustPolicy.status ? { trust: trustPolicy.status } : {}),
         },
         screen: new TerminalScreen(100, 30),
         createdAt: Date.now(),
@@ -214,10 +384,28 @@ export class TerminalRuntime extends EventEmitter {
       }
       const current = session
       this.sessions.set(id, current)
+      if (trustPolicy.clamped) {
+        audit({
+          level: 'warn',
+          category: 'security',
+          event: 'terminal_trust_policy_clamped',
+          actor: options.username || 'terminal',
+          details: {
+            provider,
+            id,
+            mode: 'execute',
+            trustLevel: trustPolicy.trustLevel,
+            effectiveTier: trustPolicy.policyTier,
+            onlineExposed: trustPolicy.onlineExposed,
+            exposureSource: trustPolicy.exposureSource,
+            clampedReason: trustPolicy.clampedReason,
+          },
+        })
+      }
       let cleanup: (() => Promise<void>) | undefined
-      const finished = provider === 'gemini' && options.modelRequest
-        ? this.geminiAcp.executeTurn(options, combined, data => this.write(current, data), observe)
-        : runProvider(provider, prompt, options, this.receipts, combined,
+      const finished = provider === 'gemini' && effectiveOptions.modelRequest
+        ? this.geminiAcp.executeTurn(effectiveOptions, combined, data => this.write(current, data), observe)
+        : runProvider(provider, prompt, effectiveOptions, this.receipts, combined,
             data => this.write(current, data), observe, release => { cleanup = release }).then(result => {
               cleanup = undefined
               return result
@@ -340,23 +528,30 @@ export class TerminalRuntime extends EventEmitter {
         pending: [],
         abort: new AbortController(),
       }
-      const selectedProvider: TerminalProvider = mode === 'chat'
-        ? 'codex'
-        : (request.provider === 'claude-code' || request.provider === 'codex' || request.provider === 'gemini'
-            ? request.provider
-            : 'codex')
+      const selectedProvider: TerminalProvider = resolveInteractiveProvider(
+        request.username,
+        mode === 'chat' ? undefined : request.provider,
+      )
+      const initialTrust = resolveTerminalTrustPolicy({
+        username: request.username,
+        mode,
+        requestedAccess: request.access,
+        isCodeReview: Boolean(request.codeReview),
+        source: request.source,
+      })
       session = {
         info: {
           id,
           mode,
           ...(request.username ? { username: request.username } : {}),
           provider: selectedProvider,
-          title: mode === 'chat' ? 'Codex Terminal' : 'Big Brother Tools',
+          title: mode === 'chat' ? `${providerLabel(selectedProvider)} Terminal` : 'Big Brother Tools',
           phase: 'completed',
           cols: 100,
           rows: 30,
           ...(mode === 'chat' ? { chat: { username: request.username! } } : {}),
           diagnostic: { pending: 0 },
+          ...(initialTrust.status ? { trust: initialTrust.status } : {}),
         },
         screen: new TerminalScreen(100, 30),
         createdAt: Date.now(),
@@ -405,8 +600,13 @@ export class TerminalRuntime extends EventEmitter {
       }
       current.ready = (async () => {
         // The desktop window is a view of this owner, not another provider process.
-        const desktopEnv: NodeJS.ProcessEnv = { ...process.env, MH_TERMINAL_VIEWER_TOKEN: viewerToken }
-        const child = spawn('x-terminal-emulator', ['-T', 'MetaHuman Big Brother', '-e',
+        const desktopEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          MH_TERMINAL_VIEWER_TOKEN: viewerToken,
+          MH_TERMINAL_PROVIDER: selectedProvider,
+        }
+        const windowTitle = `MetaHuman Big Brother · ${providerLabel(selectedProvider)}`
+        const child = spawn('x-terminal-emulator', ['-T', windowTitle, '-e',
           path.join(ROOT, 'bin', 'mh'), 'terminal', 'view', id], {
           cwd: ROOT, detached: true, env: desktopEnv, stdio: ['ignore', 'ignore', 'pipe'],
         })
@@ -549,6 +749,15 @@ export class TerminalRuntime extends EventEmitter {
         diagnostic.cleanup = undefined
         const request = submission.request
         const reviewAuthorization = request.codeReview ? systemCodeReviewAuthorization(request.username!) : undefined
+        const trustPolicy = resolveTerminalTrustPolicy({
+          username: request.username,
+          mode,
+          requestedAccess: reviewAuthorization?.access ?? request.access,
+          isCodeReview: Boolean(request.codeReview),
+          source: request.source,
+        })
+        session.info.trust = trustPolicy.status
+        const workingDirectory = mode === 'tool' ? resolveValidatedToolWorkingDirectory(request) : undefined
         const chatPrompt = mode === 'chat' && !state.threadId ? [
           readBigBrotherInstructions().trimEnd(),
           JSON.stringify({ sessionContext: { workspace: ROOT, username: request.username,
@@ -557,21 +766,68 @@ export class TerminalRuntime extends EventEmitter {
         ].join('\n\n') : request.prompt
         const prompt = mode === 'chat' ? chatPrompt : `${request.codeReview ? readBigBrotherInstructions() + '\n\n' : ''}${request.prompt}\n\n${JSON.stringify({
           ...(reviewAuthorization ? { repairAuthorization: reviewAuthorization } : {}),
+          ...(workingDirectory ? { workspace: workingDirectory } : {}),
           taskId: request.toolTaskId, submissionId: submission.id,
           receivedAt: submission.receivedAt, source: request.source, data: request.data,
         }, null, 2)}`
         const runWithProvider: TerminalProvider = mode === 'chat'
-          ? 'codex'
-          : (request.provider === 'claude-code' || request.provider === 'codex' || request.provider === 'gemini'
+          ? resolveInteractiveProvider(request.username)
+          : (isValidTerminalProvider(request.provider)
               ? request.provider
-              : (session.info.provider ?? 'codex'))
+              : (session.info.provider ?? resolveInteractiveProvider(request.username)))
+        if (session.info.provider && session.info.provider !== runWithProvider && state.threadId) {
+          state.threadId = undefined
+        }
         session.info.provider = runWithProvider
+        if (mode === 'chat') {
+          session.info.title = `${providerLabel(runWithProvider)} Terminal`
+        }
+        this.changed()
+        if (trustPolicy.clamped) {
+          audit({
+            level: 'warn',
+            category: 'security',
+            event: 'terminal_trust_policy_clamped',
+            actor: request.username || 'terminal',
+            details: {
+              sessionId: session.info.id,
+              submissionId: submission.id,
+              provider: runWithProvider,
+              mode,
+              trustLevel: trustPolicy.trustLevel,
+              effectiveTier: trustPolicy.policyTier,
+              onlineExposed: trustPolicy.onlineExposed,
+              exposureSource: trustPolicy.exposureSource,
+              clampedReason: trustPolicy.clampedReason,
+            },
+          })
+        }
         await this.write(session, terminalHeading(mode === 'chat' ? `You › ${request.prompt}` : `Tool task ${submission.id}`))
+        if (trustPolicy.status) {
+          await this.write(
+            session,
+            terminalHeading(
+              `[Safety] ${trustPolicy.status.summary}`,
+              trustPolicy.onlineExposed ? 'error' : undefined,
+            ),
+          )
+        }
+        const effectiveDiagnosticAccess = trustPolicy.policyTier === 'read-only'
+          ? ('read-only' as const)
+          : (reviewAuthorization?.access ?? request.access)
         const result = await runProvider(runWithProvider, prompt, {
           username: request.username,
+          ...(workingDirectory ? { workingDirectory } : {}),
+          ...(trustPolicy.policyTier
+            ? {
+                policyTier: trustPolicy.policyTier,
+                trustLevel: trustPolicy.trustLevel,
+                onlineExposed: trustPolicy.onlineExposed,
+              }
+            : {}),
           ...(mode === 'chat' ? { session: { threadId: state.threadId } }
             : { diagnostic: { model: request.model, reasoning: request.reasoning, threadId: state.threadId,
-              access: reviewAuthorization?.access ?? request.access } }),
+              access: effectiveDiagnosticAccess } }),
         }, this.receipts, diagnostic.abort.signal, data => this.write(session, data), event => {
           if (event.threadId) { state.threadId = event.threadId; this.changed() }
         }, cleanup => { diagnostic.cleanup = cleanup })

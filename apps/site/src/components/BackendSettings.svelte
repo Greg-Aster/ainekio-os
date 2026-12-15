@@ -6,7 +6,7 @@
 
   type DefaultBackend = 'auto' | 'ollama' | 'llama-cpp';
   type ResolvedBackend = 'llama-cpp' | 'ollama' | 'remote' | 'offline';
-  type BigBrotherProvider = 'claude-code' | 'codex' | 'gemini';
+  type BigBrotherProvider = 'claude-code' | 'codex' | 'gemini' | 'qwen-code';
 
   interface BackendAvailability {
     llamaCpp: { configured: boolean; running: boolean; model?: string; error?: string };
@@ -40,6 +40,7 @@
   ];
 
   const bigBrotherProviderOptions: { value: BigBrotherProvider; label: string; description: string }[] = [
+    { value: 'qwen-code', label: 'Qwen Code (Local 35B LoRA)', description: 'Runs local Qwen4-35B-A3B + Coding LoRA in the visible Big Brother terminal' },
     { value: 'claude-code', label: 'Claude Code', description: 'Runs in the visible Big Brother terminal' },
     { value: 'codex', label: 'Codex', description: 'Runs in the visible Big Brother terminal' },
     { value: 'gemini', label: 'Gemini (Antigravity)', description: 'Runs Gemini Flash in the visible Big Brother terminal' },
@@ -49,6 +50,7 @@
     codex: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
     gemini: ['low', 'medium', 'high', 'xhigh', 'max'],
     'claude-code': [],
+    'qwen-code': [],
   };
 
   let mounted = true;
@@ -980,7 +982,7 @@
         {/each}
       </select>
 
-      {#if bigBrotherProvider === 'codex' || bigBrotherProvider === 'claude-code' || bigBrotherProvider === 'gemini'}
+      {#if bigBrotherProvider === 'codex' || bigBrotherProvider === 'claude-code' || bigBrotherProvider === 'gemini' || bigBrotherProvider === 'qwen-code'}
         <label for="big-brother-model" class="block text-sm font-medium mb-1">Model</label>
         <input id="big-brother-model" class="input-field w-full mb-3" bind:value={bigBrotherModel} on:change={saveBigBrotherConfig} disabled={savingBigBrother} placeholder="CLI default" />
       {/if}

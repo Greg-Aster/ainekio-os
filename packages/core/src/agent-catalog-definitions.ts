@@ -203,7 +203,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
     id: 'robot-operator',
     displayName: 'Active Operator',
     sourceId: 'active-operator',
-    description: 'Coordinates robot autonomy. Reactive keeps this agent dormant. Semi selects activation updates at 100; Full selects the highest returned activation. Uses the existing Work Coordinator and shared Environment workflow.',
+    description: 'Coordinates robot autonomy via the 5 Hz SubconsciousCore neural governor (usesLLM: false). Reactive keeps this service dormant; Semi integrates drive salience in [0, 100] and dispatches at 100%; Full coordinates continuous parallel social/objective modulations and learned System-2 escalations through the Work Coordinator.',
     lifecycle: 'service',
     executionContext: 'system',
     servicePath: 'agents/active-operator/cli.ts',

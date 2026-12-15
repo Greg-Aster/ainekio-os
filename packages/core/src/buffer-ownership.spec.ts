@@ -137,6 +137,16 @@ assert.equal(
   false,
   'Robot bridge admission must reuse RobotBufferNode directly without a 1-node LangGraph wrapper',
 );
+assert.equal(
+  fs.existsSync(path.join(graphDirectory, 'robot-wake-up-mode.json')),
+  false,
+  'Wake body events must route into unified environment-mode.json without a retired wake-up graph',
+);
+assert.equal(
+  fs.existsSync(path.join(graphDirectory, 'fast-body-event-mode.json')),
+  false,
+  'Physical body events must route into unified environment-mode.json without a retired fast-body-event graph',
+);
 const conversationGraphFiles: string[] = [];
 for (const fileName of fs.readdirSync(graphDirectory)) {
   if (!fileName.endsWith('.json')) continue;
@@ -157,22 +167,20 @@ for (const fileName of fs.readdirSync(graphDirectory)) {
       false,
       `${fileName} must not route unused history into Conversation Buffer`,
     );
-    if (fileName !== 'robot-wake-up-mode.json') {
-      assert.ok(
-        conversationSavers.some((saver: any) => edges.some((edge: any) => edge.source === buffer.id
-          && edge.sourceHandle === 'entries'
-          && edge.target === saver.id
-          && edge.targetHandle === 'entries')),
-        `${fileName} must route every Conversation Buffer entry to a Conversation Memory Saver`,
-      );
-    }
+    assert.ok(
+      conversationSavers.some((saver: any) => edges.some((edge: any) => edge.source === buffer.id
+        && edge.sourceHandle === 'entries'
+        && edge.target === saver.id
+        && edge.targetHandle === 'entries')),
+      `${fileName} must route every Conversation Buffer entry to a Conversation Memory Saver`,
+    );
   }
 
   const innerBuffers = nodes.filter((node: any) => node.data?.nodeType === 'inner_dialogue_buffer');
   const innerSavers = nodes.filter((node: any) => node.data?.nodeType === 'inner_dialogue_saver');
   const dreamSavers = nodes.filter((node: any) => node.data?.nodeType === 'dreamer_dream_saver');
 
-  const conversationTtsNodes = fileName === 'fast-body-event-mode.json' || fileName === 'environment-mode.json'
+  const conversationTtsNodes = fileName === 'environment-mode.json'
     ? []
     : nodes.filter((node: any) => (
       node.data?.nodeType === 'tts' && node.data?.properties?.defaultMode === 'conversation'
@@ -219,7 +227,6 @@ assert.deepEqual(conversationGraphFiles.sort(), [
   'curiosity-mode.json',
   'dual-mode.json',
   'environment-conversation-mode.json',
-  'robot-wake-up-mode.json',
   'system-code-review-mode.json',
 ]);
 

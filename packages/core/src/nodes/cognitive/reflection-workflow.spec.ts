@@ -1,13 +1,41 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { test } from 'node:test'
+import os from 'node:os'
+import path from 'node:path'
+import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { ReflectionPromptNode } from './reflection-prompt.node.js'
-import { ModelRouterNode } from '../llm/model-router.node.js'
-import {
+import type { ModelRegistry } from '../../model-resolver.js'
+
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-reflection-workflow-'))
+process.env.METAHUMAN_ROOT = tempRoot
+
+const { eventBus } = await import('../../infrastructure/event-bus/client.js')
+eventBus.disconnect()
+const { setAuditEnabled } = await import('../../audit.js')
+setAuditEnabled(false)
+const { getProfilePaths } = await import('../../path-builder.js')
+const { invalidateModelCache, migrateModelRegistry } = await import('../../model-resolver.js')
+const { ReflectionPromptNode } = await import('./reflection-prompt.node.js')
+const { ModelRouterNode } = await import('../llm/model-router.node.js')
+const {
   extractReflectionMemoryText,
   selectReflectionMemories,
-} from '../memory/reflection-memory-sampler.node.js'
+} = await import('../memory/reflection-memory-sampler.node.js')
+
+after(() => {
+  eventBus.disconnect()
+  fs.rmSync(tempRoot, { recursive: true, force: true })
+})
+
+function writeProfileModels(username: string, registry: ModelRegistry): void {
+  const etcDir = getProfilePaths(username).etc
+  fs.mkdirSync(etcDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(etcDir, 'models.json'),
+    JSON.stringify(migrateModelRegistry(registry).registry, null, 2),
+  )
+  invalidateModelCache()
+}
 
 const graphPath = fileURLToPath(new URL('../../../../../etc/cognitive-graphs/reflector-mode.json', import.meta.url))
 const agentPath = fileURLToPath(new URL('../../../../../brain/agents/reflector/core.ts', import.meta.url))
@@ -167,4 +195,94 @@ test('reflector model skips generation when reflection prompt fails closed witho
   const outputs = await ModelRouterNode.execute({ messages: promptOutput.messages }, { userId: 'avery' }, {})
   assert.equal(outputs.response, '')
   assert.equal(outputs.skipped, true)
+})
+
+test('reflection prompt stays ready in Stage 3/4 when graduated Persona LoRA disables prompt injection', async () => {
+  const username = 'stage3-reflector-user'
+  const adapterPath = path.join(
+    getProfilePaths(username).out,
+    'adapters',
+    '2026-12-08',
+    '2026-12-08T01-00-00-000Z',
+    'adapter',
+    'adapter.gguf',
+  )
+  const memories = [
+    { id: 'm1', timestamp: '2026-12-08T10:00:00.000Z', type: 'conversation', text: 'Owner talked about testing the workshop lamp.' },
+    { id: 'm2', timestamp: '2026-12-08T11:00:00.000Z', type: 'observation', text: 'The lamp flickered briefly on startup.' },
+  ]
+
+  writeProfileModels(username, {
+    version: '1.0.0',
+    description: 'Stage 3 graduated persona LoRA',
+    globalSettings: { includePersonaSummary: false },
+    defaults: { persona: 'llama-cpp-lora.persona-v1' },
+    models: {
+      'llama-cpp-lora.persona-v1': {
+        provider: 'llama-cpp',
+        model: 'qwen3.5:9b',
+        baseModel: 'unsloth/Qwen3.5-9B',
+        adapters: [adapterPath],
+        roles: ['persona', 'autonomy'],
+        capabilities: ['text', 'image'],
+        description: 'Graduated Persona LoRA',
+        options: { endpoint: 'http://127.0.0.1:8080', lora: [{ path: adapterPath, scale: 1 }] },
+        metadata: { trainingRunLabel: '2026-12-08T01-00-00-000Z' },
+      },
+    },
+    cognitiveModeMappings: {
+      environment: { persona: 'llama-cpp-lora.persona-v1' },
+    },
+  })
+
+  const graduated = await ReflectionPromptNode.execute(
+    { personaContext: '', activeFacet: 'default', memories },
+    { username, cognitiveMode: 'agent' },
+    {},
+  )
+  assert.equal(graduated.ready, true)
+  assert.equal(graduated.personaApplied, true)
+  assert.equal(graduated.memoryCount, 2)
+  assert.equal(graduated.messages.length, 2)
+  assert.doesNotMatch(graduated.systemPrompt, /## Active Persona Facet/)
+  assert.doesNotMatch(graduated.systemPrompt, /\n{3,}/)
+  assert.match(graduated.systemPrompt, /Persona controls voice, perspective, values/)
+  assert.match(graduated.userPrompt, /\[Memory 1\][\s\S]*workshop lamp/)
+
+  // Explicit inactive facet still fails closed even with a graduated Persona LoRA
+  const inactiveFacet = await ReflectionPromptNode.execute(
+    { personaContext: '', activeFacet: 'inactive', memories },
+    { username, cognitiveMode: 'agent' },
+    {},
+  )
+  assert.equal(inactiveFacet.ready, false)
+  assert.equal(inactiveFacet.personaApplied, false)
+  assert.match(inactiveFacet.error, /No active persona context/)
+
+  // Prompt injection disabled without an active Persona LoRA still fails closed
+  writeProfileModels(username, {
+    version: '1.0.0',
+    description: 'No persona LoRA active',
+    globalSettings: { includePersonaSummary: false },
+    defaults: { persona: 'llama-cpp.base' },
+    models: {
+      'llama-cpp.base': {
+        provider: 'llama-cpp',
+        model: 'qwen3.5:9b',
+        adapters: [],
+        roles: ['persona'],
+        capabilities: ['text'],
+        description: 'Base model',
+        options: {},
+      },
+    },
+  })
+  const noLora = await ReflectionPromptNode.execute(
+    { personaContext: '', activeFacet: 'default', memories },
+    { username, cognitiveMode: 'agent' },
+    {},
+  )
+  assert.equal(noLora.ready, false)
+  assert.equal(noLora.personaApplied, false)
+  assert.match(noLora.error, /No active persona context/)
 })

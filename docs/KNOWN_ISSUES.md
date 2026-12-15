@@ -1,5 +1,59 @@
 # Known Issues
 
+## Live V2 simulator replay leaves three motion issues open
+
+**Open.** Observed December 14, 2026, around 4:24–4:27 p.m. Pacific in
+Reactive Environment Mode on `ainekio-v2-sim`, session `ainekio-01`, with
+MetaHuman release `851a17ec-fa7c-4e53-b185-85f324410f15`. The Local 35B
+preset assigned Qwen4-35B to vision, persona, and autonomy with its 35B
+tool-loop v13 and Persona adapters. The 0.8B triage and action-selection
+roles remained enabled. The records below establish the preset and
+commands, but do not identify which model made each disputed decision.
+
+1. **Steering acknowledgement can still time out.** A 73° left turn
+   (`58b2e07f-f231-4c06-a8b4-e0f01b52403c`, execution
+   `cf102ab0-17ac-4711-b6d7-4f2c727f2a2e`) was accepted, and steering
+   revision 1 was dispatched as gateway sequence 51. Body Control
+   reported `walk update acknowledgement timed out`. Active Task
+   detected a stall and requested a standing-hold stop while the
+   steering acknowledgement was still unresolved. Body Control initially
+   reported termination unconfirmed, then returned the original move's
+   terminal `cancelled / stop` receipt. MetaHuman settled the steering
+   update with its delivery still uncertain, and a later turn reached Body
+   Control. The original acknowledgement timeout also occurred on the 9B
+   preset. Its cause remains open. This replay does not establish that
+   the older telemetry deadlock documented below recurred.
+   [Active Task stop handling](../packages/core/src/nodes/environment/active-task.node.ts#L503) ·
+   [Paired gateway regression](../packages/core/src/environment-interface/active-task-gateway.spec.ts#L531).
+2. **Ainekio reports a backup it never commanded.** The straight 30 cm
+   backup request finished as execution
+   `855b8fa7-5b2d-4f87-b47a-d0d201823b22`.
+   Ainekio said its backup hit a heading mismatch before the simulator
+   reset. Neither MetaHuman's movement queue nor Body Control recorded a
+   backup command for that turn. In the first conditional 73° turn
+   request, execution `e8e2d11b-c285-48f8-af46-e9a17ee26452`, Ainekio
+   similarly echoed earlier backup and odometry details without sending a
+   movement command. The failure is visible in the reply and command
+   records. The source of the stale narrative and whether triage,
+   context, or the response model produced it remain unverified.
+   [Environment tool loop](../packages/core/src/environment-interface/tool-loop.ts).
+3. **A requested right turn was dispatched left.** The 15° right-turn
+   request produced a Body Control move with `direction: left` and a
+   `relativeTurn` goal of `+15°`
+   (`9275801d-9daf-4b4b-bc81-270bffb4e0c3`, execution
+   `db1415bb-4314-4bae-98b6-ac6481c793e8`). The move ended with
+   `cancelled / stop`. Ainekio's initial reply said it was turning
+   right. The records show a wrong-direction command, but do not
+   establish the achieved yaw or whether the sign changed in model tool
+   selection or command translation.
+   [Relative-turn dispatch](../packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts#L501) ·
+   [Locomotion goal evaluation](../packages/core/src/environment-interface/active-task.ts#L335).
+
+Evidence is in the Ainekio profile's `state/sessions/executions.sqlite`
+and `state/conversation-buffer-conversation.json`, MetaHuman's
+`logs/run/queue/work-items.sqlite`, and the Body Control episode records
+for the simulator. No physical V2 run was part of this replay.
+
 ## Kokoro TTS speaks raw numeric/hex identifiers, telemetry fields, emojis, and overly verbose internal and conversational strings
 
 **Resolved in source, `9b-v6` & `0.8b-v6` LoRAs trained/promoted, and built (2026-12-07):**

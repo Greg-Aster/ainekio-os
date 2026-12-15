@@ -30,8 +30,44 @@ after(() => { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: t
 test('curator LLM call runs through graph and saves a proposal from original input and evidence', async () => {
   const curatorGraph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(
     path.resolve(import.meta.dirname, '../../../../../etc/cognitive-graphs/environment-training-curator-mode.json'), 'utf8')))
-  const envGraph = validateSvelteFlowGraph(JSON.parse(fs.readFileSync(
-    path.resolve(import.meta.dirname, '../../../../../etc/cognitive-graphs/environment-mode.json'), 'utf8')))
+  const envGraph = validateSvelteFlowGraph({
+    version: '1.0',
+    format: 'svelte-flow',
+    scheduler: {
+      version: 1,
+      activation: 'demand',
+      skippedState: 'explicit',
+      sideEffectOrder: 'serial-topological',
+      maxLoopIterations: 0,
+    },
+    cognitiveMode: 'environment',
+    name: 'Curator Source Fixture',
+    nodes: [
+      {
+        id: 'fast-triage',
+        type: 'llmNode',
+        position: { x: 0, y: 0 },
+        data: {
+          label: 'Fast Triage',
+          nodeType: 'orchestrator_llm',
+          properties: { outputContract: 'slim_triage' },
+          activation: { mode: 'always' },
+        },
+      },
+      {
+        id: 'fast-one-shot',
+        type: 'llmNode',
+        position: { x: 300, y: 0 },
+        data: {
+          label: 'Fast One Shot',
+          nodeType: 'model_router',
+          properties: { role: 'environmentActionSelector' },
+          activation: { mode: 'always' },
+        },
+      },
+    ],
+    edges: [],
+  })
   const envDefinition = executionDefinition(envGraph)
   const username = 'curator-fixture'
   const store = openExecutionStore(username)

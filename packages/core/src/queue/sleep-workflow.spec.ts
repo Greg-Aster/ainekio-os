@@ -25,9 +25,23 @@ test('sleep workflow admits exactly one ordered stage at a time', async () => {
       input: { force: true },
     } as any, manager.enqueue.bind(manager))
     assert.equal('skipped' in result, false)
-    assert.deepEqual(SLEEP_WORKFLOW_STAGES.slice(0, 4).map(stage => stage.handler), [
-      'agent.organizer', 'agent.curator', 'agent.environment-training-curator', 'training.personalization',
+    assert.deepEqual(SLEEP_WORKFLOW_STAGES.map(stage => ({ id: stage.id, handler: stage.handler })), [
+      { id: 'organize-memory', handler: 'agent.organizer' },
+      { id: 'review-persona', handler: 'agent.psychoanalyzer' },
+      { id: 'curate-memory', handler: 'agent.curator' },
+      { id: 'curate-environment-decisions', handler: 'agent.environment-training-curator' },
+      { id: 'train-personalization', handler: 'training.personalization' },
+      { id: 'train-tool-loop', handler: 'training.tool-loop' },
+      { id: 'train-coding-lora', handler: 'training.coding-lora' },
+      { id: 'run-desire-agent', handler: 'agent.desire-generator' },
+      { id: 'dream', handler: 'agent.dreamer' },
+      { id: 'rebuild-index', handler: 'vector.index-build' },
     ])
+    for (const trainingStageId of ['train-personalization', 'train-tool-loop', 'train-coding-lora']) {
+      const trainingStage = SLEEP_WORKFLOW_STAGES.find(stage => stage.id === trainingStageId)
+      assert.equal(trainingStage?.resource, 'local-llm')
+      assert.equal(trainingStage?.maxAttempts, 1)
+    }
     assert.equal(SLEEP_WORKFLOW_STAGES.filter(stage => stage.agentId === 'environment-training-curator').length, 1)
     assert.ok(!SLEEP_WORKFLOW_STAGES.some(stage => stage.agentId === 'environment-training-trainer'))
 
@@ -39,6 +53,11 @@ test('sleep workflow admits exactly one ordered stage at a time', async () => {
       assert.equal(active[0].originatingCognitiveMode, 'environment')
       assert.equal(active[0].input.args?.includes('--username') ?? false, false)
       if (stage.handler === 'vector.index-build') assert.equal(active[0].input.agentId, undefined)
+      if (stage.id === 'curate-memory') {
+        const sessionStartedAt = runtime.readSleepRuntimeState().currentSession?.startedAt
+        assert.ok(sessionStartedAt)
+        assert.deepEqual(active[0].input.args, ['--cutoff', sessionStartedAt, '--limit=120'])
+      }
       if (stage.handler === 'agent.environment-training-curator') {
         assert.equal(active[0].input.agentId, 'environment-training-curator')
         assert.equal(active[0].correlationId, 'sessionId' in result ? result.sessionId : undefined)
@@ -95,7 +114,7 @@ test('sleep workflow admits exactly one ordered stage at a time', async () => {
       beginSleepWorkflow({
         id: `sleep-decision-review-${interruption}`, username: 'test-owner', source: 'user', input: { force: true },
       } as any, interruptedManager.enqueue.bind(interruptedManager))
-      for (let index = 0; index < 2; index++) {
+      for (let index = 0; index < 3; index++) {
         const [active] = interruptedManager.getAllTasks()
         const task = interruptedManager.claim(active.id)!
         interruptedManager.complete(task.id, true, {})
@@ -115,14 +134,21 @@ test('sleep workflow admits exactly one ordered stage at a time', async () => {
         while (interruptedManager.getAllTasks().length) {
           const [active] = interruptedManager.getAllTasks()
           const next = interruptedManager.claim(active.id)!
-          interruptedManager.complete(next.id, true, next.handler === 'training.personalization'
-            ? { skipped: true, reason: 'Automatic training disabled in fixture' } : {})
+          interruptedManager.complete(
+            next.id,
+            true,
+            ['training.personalization', 'training.tool-loop', 'training.coding-lora'].includes(next.handler)
+              ? { skipped: true, reason: `Automatic ${next.handler} skipped in fixture` }
+              : {},
+          )
           advanceSleepWorkflow(interruptedManager, next, 'completed')
         }
         const completed = runtime.readSleepRuntimeState().recentSessions[0]
         assert.equal(completed?.state, 'completed')
         assert.equal(completed?.stages.find(value => value.id === 'curate-environment-decisions')?.state, 'failed')
         assert.equal(completed?.stages.find(value => value.id === 'train-personalization')?.state, 'skipped')
+        assert.equal(completed?.stages.find(value => value.id === 'train-tool-loop')?.state, 'skipped')
+        assert.equal(completed?.stages.find(value => value.id === 'train-coding-lora')?.state, 'skipped')
         assert.equal(completed?.stages.at(-1)?.state, 'completed')
       } else {
         if (interruption === 'wake') runtime.wakeSleepSession('User activity resumed')
@@ -145,15 +171,18 @@ test('sleep-owned agents have no independent autonomy schedules', async () => {
   const config = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc', 'agents.json'), 'utf8'))
   const sleepOwned = [
     'organizer',
+    'psychoanalyzer',
     'curator',
+    'environment-training-curator',
     'desire-agent',
   ]
   for (const id of sleepOwned) assert.equal(config.agents[id].type, 'manual', id)
 
   const scheduledAwake = Object.values(config.agents).filter((agent: any) =>
     agent.enabled && !['manual', 'event'].includes(agent.type) && agent.id !== 'sleep-workflow') as any[]
-  assert.ok(scheduledAwake.length > 0)
   assert.ok(scheduledAwake.every(agent => JSON.stringify(agent.allowedModes) === JSON.stringify(['semi'])))
+  assert.equal(config.agents['robot-autonomy-controller'].enabled, true)
+  assert.deepEqual(config.agents['robot-autonomy-controller'].allowedModes, ['semi', 'full'])
   assert.deepEqual(config.agents['sleep-workflow'].allowedModes, ['semi', 'full'])
   assert.equal(SLEEP_WORKFLOW_STAGES.filter(stage => stage.id.includes('desire')).length, 1)
   assert.equal(SLEEP_WORKFLOW_STAGES.find(stage => stage.id.includes('desire'))?.agentId, 'desire-agent')
@@ -253,5 +282,92 @@ test('sleep workflow handles unregistered environment-training-curator without c
   } finally {
     getTriggerConfigService().load = originalLoad
     fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('wake interruption during train-tool-loop halts remaining LoRA stages and resumes cleanly on next Sleep cycle', async () => {
+  const runtimeFile = path.join('/tmp', `metahuman-sleep-lora-wake-${randomUUID()}.json`)
+  const prevEnv = process.env.MH_SLEEP_RUNTIME_FILE
+  process.env.MH_SLEEP_RUNTIME_FILE = runtimeFile
+  const [{ SLEEP_WORKFLOW_STAGES, advanceSleepWorkflow, beginSleepWorkflow, markSleepStageRunning }, { UnifiedQueueManager }, { ExecutionEngine }, runtime] = await Promise.all([
+    import('./sleep-workflow.js'),
+    import('./unified-queue-manager.js'),
+    import('./execution-engine.js'),
+    import('../sleep-runtime.js'),
+  ])
+
+  try {
+    const manager = new UnifiedQueueManager()
+    const engine = new ExecutionEngine({}, manager)
+    assert.equal(engine.hasHandler('training.personalization'), true)
+    assert.equal(engine.hasHandler('training.tool-loop'), true)
+    assert.equal(engine.hasHandler('training.coding-lora'), true)
+
+    const started = beginSleepWorkflow({
+      id: 'sleep-parent-lora-interrupt',
+      username: 'test-owner',
+      source: 'user',
+      input: { force: true },
+    } as any, manager.enqueue.bind(manager))
+    assert.equal('skipped' in started, false)
+
+    // Advance cleanly through train-personalization into train-tool-loop
+    let toolLoopTask: any = null
+    for (const expectedHandler of [
+      'agent.organizer',
+      'agent.psychoanalyzer',
+      'agent.curator',
+      'agent.environment-training-curator',
+      'training.personalization',
+    ]) {
+      const [active] = manager.getAllTasks()
+      assert.equal(active.handler, expectedHandler)
+      const claimed = manager.claim(active.id)!
+      markSleepStageRunning(claimed)
+      manager.complete(claimed.id, true, {})
+      toolLoopTask = advanceSleepWorkflow(manager, claimed, 'completed')
+    }
+    assert.equal(toolLoopTask?.handler, 'training.tool-loop')
+    const claimedToolLoop = manager.claim(toolLoopTask.id)!
+    markSleepStageRunning(claimedToolLoop)
+    assert.equal(runtime.readSleepRuntimeState().currentSession?.currentStageId, 'train-tool-loop')
+
+    // User wakes robot mid-consolidation: waking phase prevents enqueuing train-coding-lora
+    const waking = runtime.wakeSleepSession('Owner spoke during sleep', { hasActiveTasks: true, username: 'test-owner' })
+    assert.equal(waking.phase, 'waking')
+    assert.equal(advanceSleepWorkflow(manager, claimedToolLoop, 'completed'), null)
+
+    // Requesting cancellation on a leased stage keeps phase: 'waking' until the running worker drains
+    manager.cancel(claimedToolLoop.id, 'Owner spoke during sleep')
+    assert.equal(runtime.reconcileSleepRuntime(manager.getAllTasks()).phase, 'waking')
+    manager.complete(claimedToolLoop.id, false, 'Owner spoke during sleep')
+    const awake = runtime.reconcileSleepRuntime(manager.getAllTasks())
+    assert.equal(awake.phase, 'awake')
+    assert.equal(awake.recentSessions[0]?.state, 'cancelled')
+    assert.equal(awake.recentSessions[0]?.stages.find(s => s.id === 'train-tool-loop')?.state, 'cancelled')
+    assert.equal(awake.recentSessions[0]?.stages.find(s => s.id === 'train-coding-lora')?.state, 'skipped')
+
+    // Resuming on a subsequent Sleep cycle runs all 10 stages cleanly to completion
+    const resumed = beginSleepWorkflow({
+      id: 'sleep-parent-lora-resumed',
+      username: 'test-owner',
+      source: 'user',
+      input: { force: true },
+    } as any, manager.enqueue.bind(manager))
+    assert.equal('skipped' in resumed, false)
+    const completedHandlers: string[] = []
+    while (manager.getAllTasks().length > 0) {
+      const [active] = manager.getAllTasks()
+      completedHandlers.push(active.handler)
+      const claimed = manager.claim(active.id)!
+      manager.complete(claimed.id, true, {})
+      advanceSleepWorkflow(manager, claimed, 'completed')
+    }
+    assert.deepEqual(completedHandlers, SLEEP_WORKFLOW_STAGES.map(stage => stage.handler))
+    assert.equal(runtime.readSleepRuntimeState().recentSessions[0]?.state, 'completed')
+  } finally {
+    fs.rmSync(runtimeFile, { force: true })
+    if (prevEnv === undefined) delete process.env.MH_SLEEP_RUNTIME_FILE
+    else process.env.MH_SLEEP_RUNTIME_FILE = prevEnv
   }
 })

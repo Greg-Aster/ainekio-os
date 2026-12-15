@@ -2,7 +2,6 @@ export { environmentBridgeInputNode } from './bridge-input.node.js';
 export { environmentImageInputNode } from './image-input.node.js';
 export { environmentTrainingReviewInputNode, environmentTrainingReviewSaveNode } from './training-review.node.js';
 export { environmentEventRequestNode } from './body-event.node.js';
-export { fastBodyEventContextNode, fastBodyEventResponseNode } from './fast-body-event.node.js';
 export { environmentContextBuilderNode } from './context-builder.node.js';
 export { environmentConversationNode, environmentConversationDeliveryNode, environmentConversationResultNode } from './conversation.node.js';
 export { environmentActionParserNode } from './action-parser.node.js';

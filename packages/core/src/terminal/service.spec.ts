@@ -901,3 +901,68 @@ test('H2: /tool accepts valid provider, rejects invalid provider with 400, and r
     /Invalid provider request/i,
   )
 })
+
+test('live Trust Level updates dynamically bind CLI permissions across open chat and tool sessions', async t => {
+  await launch()
+  t.after(async () => {
+    await client.stopTerminalService()
+    await waitForExit()
+  })
+  const username = 'trust-coupled-owner'
+  const persona = path.join(root, 'profiles', username, 'persona')
+  fs.mkdirSync(persona, { recursive: true })
+  const rules = path.join(persona, 'decision-rules.json')
+  t.after(() => fs.rmSync(path.join(root, 'profiles', username), { recursive: true, force: true }))
+
+  const { handleTerminalMessage, handleTerminalState } = await import('../api/handlers/terminal.js')
+  const user = { userId: username, username, role: 'owner' as const, isAuthenticated: true }
+  const before = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
+
+  // Turn 1 at 'suggest' -> read-only sandbox
+  fs.writeFileSync(rules, JSON.stringify({ trustLevel: 'suggest' }))
+  const first = await handleTerminalMessage({ path: '/api/terminal/message', method: 'POST', user, body: { message: 'suggest turn' } })
+  assert.equal(first.status, 200)
+  await eventually(async () => {
+    const s = (await client.getTerminalState()).sessions.find(item => item.id === first.data.sessionId)
+    return s?.phase === 'completed' && s.diagnostic?.submissionId === first.data.submissionId
+  })
+  const stateAfterSuggest = (await handleTerminalState({ path: '/api/terminal/state', method: 'GET', user })).data
+  const suggestSession = stateAfterSuggest.sessions.find((s: any) => s.id === first.data.sessionId)
+  assert.equal(suggestSession.trust.trustLevel, 'suggest')
+  assert.equal(suggestSession.trust.effectiveTier, 'read-only')
+
+  // Turn 2 on SAME open session after elevating trust to 'bounded_auto' -> workspace-write sandbox
+  fs.writeFileSync(rules, JSON.stringify({ trustLevel: 'bounded_auto' }))
+  const second = await handleTerminalMessage({ path: '/api/terminal/message', method: 'POST', user, body: { message: 'bounded turn' } })
+  assert.equal(second.status, 200)
+  assert.equal(second.data.sessionId, first.data.sessionId)
+  await eventually(async () => {
+    const s = (await client.getTerminalState()).sessions.find(item => item.id === first.data.sessionId)
+    return s?.phase === 'completed' && s.diagnostic?.submissionId === second.data.submissionId
+  })
+  const stateAfterBounded = (await handleTerminalState({ path: '/api/terminal/state', method: 'GET', user })).data
+  const boundedSession = stateAfterBounded.sessions.find((s: any) => s.id === first.data.sessionId)
+  assert.equal(boundedSession.trust.trustLevel, 'bounded_auto')
+  assert.equal(boundedSession.trust.effectiveTier, 'workspace-bounded')
+
+  // Autonomous tool delegation at 'suggest' is also clamped to read-only (even without explicit access: 'read-only')
+  fs.writeFileSync(rules, JSON.stringify({ trustLevel: 'suggest' }))
+  const toolRes = await client.executeBigBrotherTool({
+    provider: 'codex',
+    prompt: 'autonomous robot delegation at suggest',
+    data: {},
+    reasoning: false,
+    username,
+    toolTaskId: 'robot-suggest-clamp',
+  })
+  assert.equal(toolRes.success, true)
+
+  const calls = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).slice(before).map(line => JSON.parse(line))
+  assert.equal(calls.length, 3)
+  assert.equal(calls[0].args[calls[0].args.indexOf('--sandbox') + 1], 'read-only')
+  assert.equal(calls[0].args.includes('--dangerously-bypass-approvals-and-sandbox'), false)
+  assert.equal(calls[1].args[calls[1].args.indexOf('--sandbox') + 1], 'workspace-write')
+  assert.equal(calls[1].args.includes('--dangerously-bypass-approvals-and-sandbox'), false)
+  assert.equal(calls[2].args[calls[2].args.indexOf('--sandbox') + 1], 'read-only')
+  assert.equal(calls[2].args.includes('--dangerously-bypass-approvals-and-sandbox'), false)
+})

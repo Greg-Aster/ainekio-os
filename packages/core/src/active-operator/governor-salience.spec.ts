@@ -1138,7 +1138,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   assert.equal(userMsg.autonomy.active_desires[0].id, 'des-1')
 })
 
-test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tail filter, expedition span vs latency, streak/failure recency, catalog admissibility) and chained reflector -> desire-agent -> train-of-thought -> dreamer -> executor progression', async () => {
+test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tail filter, expedition span vs latency, streak/failure recency, catalog admissibility) and chained awake reflector -> daydreamer -> train-of-thought -> executor progression', async () => {
   const simUser = createUser('gov-post-explore-user', 'fixture-pass', 'standard')
   resetLiveSalienceGovernorState(simUser.username)
   const nowMs = Date.parse('2026-12-03T21:12:15.000Z') // 32s after db80eb9e finished at 21:11:43Z
@@ -1287,10 +1287,11 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
   // SubconsciousCore takes a brief `rest_recovery` breather (`stay_available`) instead of spamming LLM calls.
   assert.equal(livePostExplore.salience.action, 'stay_available')
 
-  // 4. Verify multi-stage companion chain across GRU + Layer A saturation gates:
-  //    reflector -> desire-agent (even at 0 existing desires!) -> train-of-thought -> dreamer -> robot-autonomy-executor
+  // 4. Verify multi-stage awake companion chain across GRU + Layer A saturation gates:
+  //    reflector -> daydreamer -> train-of-thought -> robot-autonomy-executor
   const model = loadSubconsciousCoreFromDir(realActiveModelDir)
-  const chainCandidates = ['robot-autonomy-executor', 'reflector', 'train-of-thought', 'desire-agent', 'dreamer']
+  const awakeChainCandidates = ['robot-autonomy-executor', 'reflector', 'daydreamer', 'train-of-thought']
+  const desireGateCandidates = ['robot-autonomy-executor', 'reflector', 'train-of-thought', 'desire-agent', 'daydreamer']
 
   const evalStage = (params: {
     baseOffsetSec: number
@@ -1332,7 +1333,7 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
       const out = policy({
         vector: vec,
         tickInput,
-        candidateOperationIds: chainCandidates,
+        candidateOperationIds: awakeChainCandidates,
         gatedOperations: params.gated,
         activeOperationIds: [],
         switchingMargin: 12,
@@ -1356,23 +1357,11 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
   })
   assert.ok(stageA.includes('reflector'), `Stage A expected reflector, got ${JSON.stringify(stageA)}`)
 
-  // Stage B: After reflector (`reflector` gated) -> desire-agent (breaks 0-desire deadlock!)
-  const stageB = evalStage({
-    baseOffsetSec: 55,
-    secSinceExec: 72,
-    secSinceRefl: 22,
-    innerRuns: 1,
-    unexplored: 0.0,
-    topPri: 0.04,
-    gated: { reflector: 'saturated_unchanged_evidence' },
-  })
-  assert.ok(stageB.includes('desire-agent'), `Stage B expected desire-agent bootstrap at 0 desires, got ${JSON.stringify(stageB)}`)
-
   // Verify Layer A (`evaluateAutonomyGovernorGate`) gates `desire-agent` once it completes after `reflector` on unchanged evidence,
   // and unlocks `desire-agent` again when a newer inner insight (`train-of-thought`) completes!
   const gateAfterDesire = evaluateAutonomyGovernorGate({
     username: simUser.username,
-    candidateTaskIds: chainCandidates,
+    candidateTaskIds: desireGateCandidates,
     activity: [
       {
         capabilityId: 'reflector',
@@ -1399,7 +1388,7 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
   // instead of looping every ~4 seconds, and sub-handlers mark `desire-agent` in_flight when queued.
   const gateAfterFailedPlanner = evaluateAutonomyGovernorGate({
     username: simUser.username,
-    candidateTaskIds: chainCandidates,
+    candidateTaskIds: desireGateCandidates,
     activity: [
       {
         capabilityId: 'desire-agent',
@@ -1422,7 +1411,7 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
   ]) {
     const gateWhileSubHandlerQueued = evaluateAutonomyGovernorGate({
       username: simUser.username,
-      candidateTaskIds: chainCandidates,
+      candidateTaskIds: desireGateCandidates,
       queueItems: [{
         id: `sub-${subHandler}`,
         type: 'generic',
@@ -1443,8 +1432,24 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
     assert.equal(gateWhileSubHandlerQueued.gatedOperations['desire-agent'], 'in_flight')
   }
 
-  // Stage C & D: After reflector + desire-agent, the remaining inner pair (`dreamer` waking daydream
-  // and `train-of-thought` associative insight) both run in sequence without repetition before Stage E
+  // Stage B & C: After reflector saturates, the awake inner pair (`daydreamer` waking daydream
+  // and `train-of-thought` associative insight) runs in sequence without repetition before Stage D
+  const stageB = evalStage({
+    baseOffsetSec: 55,
+    secSinceExec: 72,
+    secSinceRefl: 22,
+    innerRuns: 1,
+    unexplored: 0.0,
+    topPri: 0.04,
+    gated: { reflector: 'saturated_unchanged_evidence' },
+  })
+  const secondOp = stageB[0]
+  assert.ok(
+    secondOp === 'daydreamer' || secondOp === 'train-of-thought',
+    `Stage B expected waking daydreamer or train-of-thought, got ${JSON.stringify(stageB)}`,
+  )
+
+  const expectedThirdOp = secondOp === 'daydreamer' ? 'train-of-thought' : 'daydreamer'
   const stageC = evalStage({
     baseOffsetSec: 110,
     secSinceExec: 120,
@@ -1452,35 +1457,18 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
     innerRuns: 2,
     unexplored: 0.0,
     topPri: 0.04,
-    gated: { reflector: 'saturated_unchanged_evidence', 'desire-agent': 'saturated_unchanged_evidence' },
-  })
-  const thirdOp = stageC[0]
-  assert.ok(
-    thirdOp === 'dreamer' || thirdOp === 'train-of-thought',
-    `Stage C expected waking dreamer or train-of-thought, got ${JSON.stringify(stageC)}`,
-  )
-
-  const expectedFourthOp = thirdOp === 'dreamer' ? 'train-of-thought' : 'dreamer'
-  const stageD = evalStage({
-    baseOffsetSec: 150,
-    secSinceExec: 145,
-    secSinceRefl: 24,
-    innerRuns: 3,
-    unexplored: 0.0,
-    topPri: 0.04,
     gated: {
       reflector: 'saturated_unchanged_evidence',
-      'desire-agent': 'saturated_unchanged_evidence',
-      [thirdOp]: 'saturated_unchanged_evidence',
+      [secondOp]: 'saturated_unchanged_evidence',
     },
   })
   assert.ok(
-    stageD.includes(expectedFourthOp),
-    `Stage D expected ${expectedFourthOp} after ${thirdOp} saturated, got ${JSON.stringify(stageD)}`,
+    stageC.includes(expectedThirdOp),
+    `Stage C expected ${expectedThirdOp} after ${secondOp} saturated, got ${JSON.stringify(stageC)}`,
   )
 
-  // Stage E: Once inner cycle completes & `secSinceExec >= 188s` -> embodied re-engagement (`robot-autonomy-executor`)!
-  const stageE = evalStage({
+  // Stage D: Once awake inner cycle completes & `secSinceExec >= 188s` -> embodied re-engagement (`robot-autonomy-executor`)!
+  const stageD = evalStage({
     baseOffsetSec: 215,
     secSinceExec: 188,
     secSinceRefl: 30,
@@ -1489,12 +1477,11 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
     topPri: 0.52,
     gated: {
       reflector: 'saturated_unchanged_evidence',
-      'desire-agent': 'saturated_unchanged_evidence',
       'train-of-thought': 'saturated_unchanged_evidence',
-      dreamer: 'saturated_unchanged_evidence',
+      daydreamer: 'saturated_unchanged_evidence',
     },
   })
-  assert.ok(stageE.includes('robot-autonomy-executor'), `Stage E expected robot-autonomy-executor re-engagement, got ${JSON.stringify(stageE)}`)
+  assert.ok(stageD.includes('robot-autonomy-executor'), `Stage D expected robot-autonomy-executor re-engagement, got ${JSON.stringify(stageD)}`)
 })
 
 test('External evidence watermark ignores self-generated autonomous speech and motor receipts while honoring human turns and physical body events', async () => {
@@ -1779,4 +1766,716 @@ test('autonomy briefs and spoken inner-dialogue entries omit raw desire IDs, sta
     humanReasonInner,
     'Reflect warmly on recent experiences. Quiet moment fits companion reflection.',
   )
+})
+
+test('Agency approval boundary: unapproved cue-recalled desires never dispatch robot-autonomy-executor loops on drive=desire_pursuit while approved desires pursue cleanly', async () => {
+  const { salienceGovernorNode } = await import('../nodes/robot-operator/salience-governor.node.js')
+  const {
+    evaluateLiveSubconsciousGovernor,
+    resetLiveSubconsciousGovernorState,
+  } = await import('../subconscious-governor/live-runtime.js')
+  const { initializeDesireMetrics } = await import('../agency/types.js')
+
+  const availableTasks = [
+    {
+      id: 'robot-autonomy-executor',
+      name: 'Robot Autonomy Executor',
+      description: 'Execute embodied actions in Environment Mode.',
+      kind: 'environment-executor' as const,
+      handler: 'environment.observation',
+      taskType: 'environment_observation' as const,
+      priority: 'low' as const,
+      tags: ['robot'],
+    },
+    {
+      id: 'desire-agent',
+      name: 'Desire Agent',
+      description: 'Progress long-horizon Agency desires.',
+      kind: 'agent' as const,
+      handler: 'agent.desire-generator',
+      taskType: 'generic' as const,
+      priority: 'low' as const,
+      tags: ['agency'],
+    },
+    {
+      id: 'reflector',
+      name: 'Reflector',
+      description: 'Reflect privately.',
+      kind: 'agent' as const,
+      handler: 'agent.reflector',
+      taskType: 'generic' as const,
+      priority: 'low' as const,
+      tags: ['inner'],
+    },
+  ]
+
+  const nowIso = '2026-12-07T17:20:59.000Z'
+  const planningCue = {
+    desireId: 'desire-1796596450335-56021bfa1066',
+    title: 'Investigate Scattered Boxes in Attic',
+    status: 'planning',
+    resonanceScore: 0.88,
+    cueSource: 'Cue resonance (88%) via train',
+    recalledAt: nowIso,
+  }
+
+  // 1. Direct Salience Governor node: `drive=desire_pursuit` + `status: "planning"` routes to `desire-agent` (`plan`), never `robot-autonomy-executor`
+  const reroutedPlan = await salienceGovernorNode.execute!(
+    {
+      availableTasks,
+      activationState: { mode: 'full', governor: { gatedOperations: {} } },
+      activeDesires: [{ id: planningCue.desireId, title: planningCue.title, status: 'planning', strength: 0.65 }],
+      salienceOverride: {
+        action: 'propose_switch',
+        selectedOperationId: 'robot-autonomy-executor',
+        operationScores: { 'robot-autonomy-executor': 88, 'desire-agent': 40 },
+        reason: 'SubconsciousCore escalate_embodied_loop (conf=87.3%, EVC=0.81, drive=desire_pursuit)',
+        cueRecalledDesires: [planningCue],
+      },
+    },
+    { username: owner.username } as any,
+    {},
+  )
+  assert.equal(reroutedPlan.salience.selectedOperationId, 'desire-agent')
+  assert.equal(reroutedPlan.assessment.selected.length, 1)
+  assert.equal(reroutedPlan.assessment.selected[0]?.operationId, 'desire-agent')
+  assert.deepEqual(reroutedPlan.assessment.selected[0]?.target, {
+    kind: 'desire',
+    desireId: planningCue.desireId,
+    operation: 'plan',
+  })
+  assert.match(reroutedPlan.assessment.selected[0]?.instruction ?? '', /Plan desire "Investigate Scattered Boxes in Attic"/i)
+
+  // 2. When `desire-agent` is already gated (`saturated_unchanged_evidence`), hold instead of looping `robot-autonomy-executor`
+  const heldAfterDesireRan = await salienceGovernorNode.execute!(
+    {
+      availableTasks,
+      activationState: {
+        mode: 'full',
+        governor: { gatedOperations: { 'desire-agent': 'saturated_unchanged_evidence' } },
+      },
+      activeDesires: [{ id: planningCue.desireId, title: planningCue.title, status: 'planning', strength: 0.65 }],
+      salienceOverride: {
+        action: 'propose_switch',
+        selectedOperationId: 'robot-autonomy-executor',
+        operationScores: { 'robot-autonomy-executor': 89 },
+        reason: 'SubconsciousCore escalate_embodied_loop (conf=89.0%, EVC=0.89, drive=desire_pursuit)',
+        cueRecalledDesires: [planningCue],
+      },
+    },
+    { username: owner.username } as any,
+    {},
+  )
+  assert.equal(heldAfterDesireRan.salience.action, 'stay_available')
+  assert.equal(heldAfterDesireRan.salience.selectedOperationId, null)
+  assert.equal(heldAfterDesireRan.assessment.selected.length, 0)
+
+  // 2b. Owner-held `awaiting_approval` desire with `drive=desire_pursuit` holds without dispatching either `robot-autonomy-executor` or `desire-agent`
+  const heldAwaitingApproval = await salienceGovernorNode.execute!(
+    {
+      availableTasks,
+      activationState: { mode: 'full', governor: { gatedOperations: {} } },
+      activeDesires: [{ id: planningCue.desireId, title: planningCue.title, status: 'awaiting_approval', strength: 0.72 }],
+      salienceOverride: {
+        action: 'propose_switch',
+        selectedOperationId: 'robot-autonomy-executor',
+        operationScores: { 'robot-autonomy-executor': 89, 'desire-agent': 50 },
+        reason: 'SubconsciousCore escalate_embodied_loop (conf=89.0%, EVC=0.89, drive=desire_pursuit)',
+        cueRecalledDesires: [{ ...planningCue, status: 'awaiting_approval' }],
+      },
+    },
+    { username: owner.username } as any,
+    {},
+  )
+  assert.equal(heldAwaitingApproval.salience.action, 'stay_available')
+  assert.equal(heldAwaitingApproval.salience.selectedOperationId, null)
+  assert.equal(heldAwaitingApproval.assessment.selected.length, 0)
+
+  // 3. Stale cached `status: "approved"` in `cueRecalledDesires` is overridden by fresher `status: "planning"` in `activeDesires`
+  const staleApprovedOverridden = await salienceGovernorNode.execute!(
+    {
+      availableTasks,
+      activationState: {
+        mode: 'full',
+        governor: { gatedOperations: { 'desire-agent': 'saturated_unchanged_evidence' } },
+      },
+      activeDesires: [{ id: planningCue.desireId, title: planningCue.title, status: 'planning', strength: 0.65 }],
+      salienceOverride: {
+        action: 'propose_switch',
+        selectedOperationId: 'robot-autonomy-executor',
+        operationScores: { 'robot-autonomy-executor': 88 },
+        reason: 'SubconsciousCore escalate_embodied_loop (conf=88.0%, EVC=0.82, drive=desire_pursuit)',
+        cueRecalledDesires: [{ ...planningCue, status: 'approved' }],
+      },
+    },
+    { username: owner.username } as any,
+    {},
+  )
+  assert.equal(staleApprovedOverridden.salience.selectedOperationId, null)
+  assert.equal(staleApprovedOverridden.assessment.selected.length, 0)
+
+  // 4. Non-desire-pursuit spatial exploration still dispatches `robot-autonomy-executor`, while stripping unapproved `cueRecalledDesires`
+  const spatialWithUnapproved = await salienceGovernorNode.execute!(
+    {
+      availableTasks,
+      activationState: { mode: 'full', governor: { gatedOperations: {} } },
+      activeDesires: [{ id: planningCue.desireId, title: planningCue.title, status: 'planning', strength: 0.65 }],
+      salienceOverride: {
+        action: 'propose_switch',
+        selectedOperationId: 'robot-autonomy-executor',
+        operationScores: { 'robot-autonomy-executor': 82 },
+        reason: 'SubconsciousCore escalate_embodied_loop (conf=82.0%, EVC=0.75, drive=spatial_exploration)',
+        cueRecalledDesires: [planningCue],
+      },
+    },
+    { username: owner.username } as any,
+    {},
+  )
+  assert.equal(spatialWithUnapproved.assessment.selected[0]?.operationId, 'robot-autonomy-executor')
+  assert.doesNotMatch(spatialWithUnapproved.assessment.selected[0]?.instruction ?? '', /Pursue cue-recalled desire/i)
+  assert.deepEqual(spatialWithUnapproved.salience.cueRecalledDesires, [])
+
+  // 5. `status: "approved"` cue-recalled desire with `drive=desire_pursuit` dispatches `robot-autonomy-executor` cleanly
+  const approvedCue = {
+    desireId: 'desire-approved-water-bowl',
+    title: 'Check pet water bowl in kitchen',
+    status: 'approved',
+    resonanceScore: 0.91,
+    cueSource: 'Cue resonance (91%) via water bowl',
+    recalledAt: nowIso,
+  }
+  const approvedOut = await salienceGovernorNode.execute!(
+    {
+      availableTasks,
+      activationState: { mode: 'full', governor: { gatedOperations: {} } },
+      activeDesires: [{ id: approvedCue.desireId, title: approvedCue.title, status: 'approved', strength: 0.9 }],
+      salienceOverride: {
+        action: 'propose_switch',
+        selectedOperationId: 'robot-autonomy-executor',
+        operationScores: { 'robot-autonomy-executor': 91 },
+        reason: 'SubconsciousCore escalate_embodied_loop (conf=91.0%, EVC=0.88, drive=desire_pursuit)',
+        cueRecalledDesires: [approvedCue],
+      },
+    },
+    { username: owner.username } as any,
+    {},
+  )
+  assert.equal(approvedOut.salience.action, 'propose_switch')
+  assert.equal(approvedOut.salience.selectedOperationId, 'robot-autonomy-executor')
+  assert.equal(approvedOut.assessment.selected[0]?.operationId, 'robot-autonomy-executor')
+  assert.equal(
+    approvedOut.assessment.selected[0]?.instruction,
+    'Pursue cue-recalled desire "Check pet water bowl in kitchen" after noticing water bowl.',
+  )
+  assert.equal(approvedOut.salience.cueRecalledDesires?.[0]?.desireId, approvedCue.desireId)
+
+  // 6. Real 15.05M SubconsciousCore live-runtime verification:
+  //    Unapproved `planning` & `nascent` desires with strong cue resonance never trigger an 8-second embodied loop,
+  //    while an `approved` desire dispatches `robot-autonomy-executor` cleanly.
+  const buildDishesObs = (atMs: number) => ({
+    sessionId: 'ainekio-01',
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    timestamp: new Date(atMs).toISOString(),
+    capabilities: { actions: ['move', 'stop', 'captureImage'] as const, movement: true, visual: true },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-v2-sim', motionAvailable: true, cameraReady: true },
+      gateway: { robots: { 'ainekio-v2-sim': { connection_state: 'online' } } },
+      spatialCuriosity: {
+        currentSector: 0,
+        headingDeg: 0,
+        secondsStationary: 45,
+        secondsSinceHumanActivity: 900,
+        affordances: [{ id: 'aff-dishes', target: 'dirty dishes in sink', rangeMeters: 1.5, noveltyScore: 0.65 }],
+        trackedObjects: [],
+        sectors: Array.from({ length: 8 }, (_, idx) => ({
+          sector: idx,
+          centerDeg: idx * 45,
+          lastSeenSecAgo: 15,
+          freeFloorMeters: 2.5,
+          objects: idx === 0 ? ['desk'] : [],
+        })),
+      },
+      perception: {
+        version: 1,
+        robotId: 'ainekio-v2-sim',
+        epoch: 1,
+        gatewayInstance: 'gw-test',
+        frameCounter: 10,
+        timeBasis: 'gateway_receipt',
+        observedAt: new Date(atMs).toISOString(),
+        expiresAt: new Date(atMs + 25_000).toISOString(),
+        backend: 'rtdetrv2',
+        model: 'rtdetrv2',
+        summary: 'Dirty dishes in sink',
+        uncertainties: [],
+        objects: [{
+          label: 'dirty dishes in sink',
+          score: 0.93,
+          trackId: 'trk-dishes-boundary',
+          box: { x: 0.16, y: 0.22, width: 0.22, height: 0.24 },
+        }],
+      },
+    },
+    feedback: [],
+  })
+
+  const makeDesire = (status: 'planning' | 'nascent' | 'awaiting_approval' | 'approved', id: string, iso: string) => ({
+    id,
+    title: 'Wash the dirty dishes in the sink',
+    description: 'Clean the dirty dishes piled in the kitchen sink',
+    reason: 'Keep the shared kitchen sink clean',
+    metrics: initializeDesireMetrics(),
+    source: 'curiosity' as const,
+    strength: 0.68,
+    baseWeight: 0.4,
+    threshold: 0.7,
+    decayRate: 0.03,
+    lastReviewedAt: iso,
+    reinforcements: 1,
+    runCount: 0,
+    risk: 'low' as const,
+    requiredTrustLevel: 'supervised_auto' as const,
+    status,
+    createdAt: iso,
+    updatedAt: iso,
+  })
+
+  const tBase = Date.parse('2026-12-07T17:20:00.000Z')
+  const seededIso = new Date(tBase - 7_200_000).toISOString()
+  const enqueuedReflexTaskIds: string[] = []
+  const testEnqueueWork = async (input: any) => {
+    const task = getQueueManager().enqueue(input)
+    enqueuedReflexTaskIds.push(task.id)
+    return task
+  }
+
+  try {
+    // 6a. `status: "planning"` with awake connected body (`bodyConnected: true`) -> never dispatches `robot-autonomy-executor`
+    //     and defers `desire-agent` batch planning to Sleep / offline downtime; during offline downtime (`bodyConnected: false`),
+    //     routes to `desire-agent` on fresh catalyst and holds after attempt.
+    const planningUser = createUser('gov-desire-planning-user', 'fixture-pass', 'standard')
+    resetLiveSubconsciousGovernorState(planningUser.username)
+    const planningDesire = makeDesire('planning', 'desire-planning-dishes', seededIso)
+    const planningTick1 = await evaluateLiveSubconsciousGovernor({
+      username: planningUser.username,
+      mode: 'full',
+      candidateTaskIds: ['robot-autonomy-executor', 'desire-agent', 'reflector'],
+      sessionId: 'ainekio-01',
+      bodyConnected: true,
+      observation: buildDishesObs(tBase) as any,
+      desires: [planningDesire],
+      activity: [],
+      queueItems: [],
+      nowMs: tBase,
+      subconsciousModelDir: realActiveModelDir,
+      triggerEmbeddingWarm: false,
+      enqueueWork: testEnqueueWork,
+    })
+    assert.notEqual(
+      planningTick1.salience.selectedOperationId,
+      'robot-autonomy-executor',
+      'Unapproved planning desire must never dispatch robot-autonomy-executor',
+    )
+    assert.notEqual(
+      planningTick1.salience.selectedOperationId,
+      'desire-agent',
+      'Awake connected body must defer unapproved planning desire-agent work to Sleep / offline downtime',
+    )
+
+    const desireRanActivity = [{
+      capabilityId: 'desire-agent',
+      handler: 'agent.desire-planner',
+      state: 'completed' as const,
+      createdAt: new Date(tBase + 1_000).toISOString(),
+      completedAt: new Date(tBase + 2_000).toISOString(),
+    }]
+    for (const offsetMs of [10_000, 18_000]) {
+      const laterTick = await evaluateLiveSubconsciousGovernor({
+        username: planningUser.username,
+        mode: 'full',
+        candidateTaskIds: ['robot-autonomy-executor', 'desire-agent', 'reflector'],
+        sessionId: 'ainekio-01',
+        bodyConnected: true,
+        observation: buildDishesObs(tBase + offsetMs) as any,
+        desires: [planningDesire],
+        activity: desireRanActivity,
+        queueItems: [],
+        nowMs: tBase + offsetMs,
+        subconsciousModelDir: realActiveModelDir,
+        triggerEmbeddingWarm: false,
+        enqueueWork: testEnqueueWork,
+      })
+      assert.notEqual(
+        laterTick.salience.selectedOperationId,
+        'robot-autonomy-executor',
+        `Unapproved planning desire must not re-loop robot-autonomy-executor at +${offsetMs}ms`,
+      )
+      assert.notEqual(laterTick.salience.selectedOperationId, 'desire-agent')
+    }
+
+    // 6b. `status: "nascent"` with awake connected body -> never dispatches `robot-autonomy-executor` or `desire-agent`
+    const nascentUser = createUser('gov-desire-nascent-user', 'fixture-pass', 'standard')
+    resetLiveSubconsciousGovernorState(nascentUser.username)
+    const nascentDesire = makeDesire('nascent', 'desire-nascent-dishes', seededIso)
+    const nascentTick1 = await evaluateLiveSubconsciousGovernor({
+      username: nascentUser.username,
+      mode: 'full',
+      candidateTaskIds: ['robot-autonomy-executor', 'desire-agent', 'reflector'],
+      sessionId: 'ainekio-01',
+      bodyConnected: true,
+      observation: buildDishesObs(tBase) as any,
+      desires: [nascentDesire],
+      activity: [],
+      queueItems: [],
+      nowMs: tBase,
+      subconsciousModelDir: realActiveModelDir,
+      triggerEmbeddingWarm: false,
+      enqueueWork: testEnqueueWork,
+    })
+    assert.notEqual(nascentTick1.salience.selectedOperationId, 'robot-autonomy-executor')
+    assert.notEqual(nascentTick1.salience.selectedOperationId, 'desire-agent')
+
+    const nascentTick2 = await evaluateLiveSubconsciousGovernor({
+      username: nascentUser.username,
+      mode: 'full',
+      candidateTaskIds: ['robot-autonomy-executor', 'desire-agent', 'reflector'],
+      sessionId: 'ainekio-01',
+      bodyConnected: true,
+      observation: buildDishesObs(tBase + 10_000) as any,
+      desires: [nascentDesire],
+      activity: [{
+        capabilityId: 'desire-agent',
+        handler: 'agent.desire-generator',
+        state: 'completed',
+        createdAt: new Date(tBase + 1_000).toISOString(),
+        completedAt: new Date(tBase + 2_000).toISOString(),
+      }],
+      queueItems: [],
+      nowMs: tBase + 10_000,
+      subconsciousModelDir: realActiveModelDir,
+      triggerEmbeddingWarm: false,
+      enqueueWork: testEnqueueWork,
+    })
+    assert.notEqual(nascentTick2.salience.selectedOperationId, 'robot-autonomy-executor')
+    assert.notEqual(nascentTick2.salience.selectedOperationId, 'desire-agent')
+
+    // 6c. `status: "awaiting_approval"` -> never dispatches `robot-autonomy-executor`, and does not unlock `desire-agent` once attempted
+    const awaitingUser = createUser('gov-desire-awaiting-user', 'fixture-pass', 'standard')
+    resetLiveSubconsciousGovernorState(awaitingUser.username)
+    const awaitingDesire = makeDesire('awaiting_approval', 'desire-awaiting-dishes', seededIso)
+    const awaitingTick = await evaluateLiveSubconsciousGovernor({
+      username: awaitingUser.username,
+      mode: 'full',
+      candidateTaskIds: ['robot-autonomy-executor', 'desire-agent', 'reflector'],
+      sessionId: 'ainekio-01',
+      bodyConnected: true,
+      observation: buildDishesObs(tBase) as any,
+      desires: [awaitingDesire],
+      activity: [{
+        capabilityId: 'desire-agent',
+        handler: 'agent.desire-planner',
+        state: 'completed',
+        createdAt: new Date(tBase - 20_000).toISOString(),
+        completedAt: new Date(tBase - 15_000).toISOString(),
+      }],
+      queueItems: [],
+      nowMs: tBase,
+      subconsciousModelDir: realActiveModelDir,
+      triggerEmbeddingWarm: false,
+      enqueueWork: testEnqueueWork,
+    })
+    assert.notEqual(awaitingTick.salience.selectedOperationId, 'robot-autonomy-executor')
+    assert.notEqual(awaitingTick.salience.selectedOperationId, 'desire-agent')
+    assert.equal(awaitingTick.gate.gatedOperations['desire-agent'], 'saturated_unchanged_evidence')
+
+    // 6d. `status: "approved"` -> dispatches `robot-autonomy-executor` with `"Pursue cue-recalled desire ..."` as intended!
+    const approvedUser = createUser('gov-desire-approved-user', 'fixture-pass', 'standard')
+    resetLiveSubconsciousGovernorState(approvedUser.username)
+    const approvedDesire = makeDesire('approved', 'desire-approved-dishes', seededIso)
+    const approvedTick = await evaluateLiveSubconsciousGovernor({
+      username: approvedUser.username,
+      mode: 'full',
+      candidateTaskIds: ['robot-autonomy-executor', 'desire-agent', 'reflector'],
+      sessionId: 'ainekio-01',
+      bodyConnected: true,
+      observation: buildDishesObs(tBase) as any,
+      desires: [approvedDesire],
+      activity: [],
+      queueItems: [],
+      nowMs: tBase,
+      subconsciousModelDir: realActiveModelDir,
+      triggerEmbeddingWarm: false,
+      enqueueWork: testEnqueueWork,
+    })
+    assert.equal(approvedTick.salience.action, 'propose_switch')
+    assert.equal(approvedTick.salience.selectedOperationId, 'robot-autonomy-executor')
+    const approvedBrief = buildGroundedSalienceBrief({
+      operationId: 'robot-autonomy-executor',
+      salienceReason: approvedTick.salience.reason,
+      evidence: approvedTick.evidenceSummary,
+      activeDesires: [{ id: approvedDesire.id, title: approvedDesire.title, status: 'approved' }],
+      conversationHistory: [],
+      innerHistory: [],
+      steerableExecutionIds: [],
+      cueRecalledDesires: approvedTick.cueRecalledDesires,
+    })
+    assert.match(approvedBrief.instruction, /Pursue cue-recalled desire "Wash the dirty dishes in the sink"/i)
+  } finally {
+    const queue = getQueueManager()
+    for (const id of enqueuedReflexTaskIds) {
+      try { queue.cancel(id, 'test cleanup') } catch { /* ignore */ }
+    }
+  }
+})
+
+test('Embodied 9B GPU lane exclusivity: suppresses background Cortex operations while Environment Mode execution is active without un-gating via zero-admitted fallback', () => {
+  const laneUser = createUser('gov-embodied-lane-user', 'fixture-pass', 'standard')
+  const nowMs = Date.parse('2026-12-10T10:00:00.000Z')
+  const store = openExecutionStore(laneUser.username)
+  const bgOps = [
+    'curiosity',
+    'inner-curiosity',
+    'curiosity-researcher',
+    'daydreamer',
+    'dreamer',
+    'train-of-thought',
+    'reflector',
+    'mood',
+  ]
+  const allCandidates = ['robot-autonomy-executor', ...bgOps]
+
+  try {
+    // 1. Steerable active Environment Mode execution waiting on physical action receipt
+    const steerableEnvDef = {
+      graphId: 'Environment Mode',
+      graphHash: 'hash-env-lane',
+      runtimeVersion: '1',
+      checkpointSchemaVersion: 1,
+      nodeVersions: { environment_event_request: '1', environment_active_task: '1' },
+    }
+    const activeEnv = store.enter(
+      laneUser.username,
+      steerableEnvDef,
+      'env-lane-active-1',
+      {
+        graph: { id: 'Environment Mode', name: 'Environment Mode', version: '1', nodes: [], edges: [], scheduler: { eventInputNodeId: 'req-1' } } as any,
+        context: { username: laneUser.username, cognitiveMode: 'environment' },
+      },
+    )
+
+    const gateWhileSteerable = evaluateAutonomyGovernorGate({
+      username: laneUser.username,
+      candidateTaskIds: allCandidates,
+      queueItems: [],
+      store,
+      nowMs,
+    })
+    assert.deepEqual(gateWhileSteerable.activeExecutionIds, [activeEnv.executionId])
+    assert.deepEqual(gateWhileSteerable.steerableExecutionIds, [activeEnv.executionId])
+    for (const opId of bgOps) {
+      assert.equal(
+        gateWhileSteerable.gatedOperations[opId],
+        'embodied_lane_active',
+        `expected ${opId} to be suppressed as embodied_lane_active while Environment Mode is running`,
+      )
+      assert.equal(gateWhileSteerable.admittedTaskIds.includes(opId), false)
+    }
+
+    // 2. Unsteerable embodied execution (e.g. Robot Active Task) -> EVERY candidate is gated and
+    //    zero-admitted fallback MUST NOT un-gate robot-autonomy-executor or any background 9B op!
+    store.cancel(activeEnv.executionId, { eventId: 'cancel-lane-1', kind: 'user_cancelled', payload: {} })
+    const unsteerableDef = {
+      graphId: 'Robot Active Task',
+      graphHash: 'hash-active-task',
+      runtimeVersion: '1',
+      checkpointSchemaVersion: 1,
+      nodeVersions: { environment_active_task: '1' },
+    }
+    const unsteerableEnv = store.enter(
+      laneUser.username,
+      unsteerableDef,
+      'active-task-live-1',
+      {
+        graph: { id: 'Robot Active Task', name: 'Robot Active Task', version: '1', nodes: [], edges: [], scheduler: {} } as any,
+        context: { username: laneUser.username, cognitiveMode: 'environment' },
+      },
+    )
+
+    const gateWhileUnsteerable = evaluateAutonomyGovernorGate({
+      username: laneUser.username,
+      candidateTaskIds: allCandidates,
+      queueItems: [],
+      store,
+      nowMs: nowMs + 1_000,
+    })
+    assert.equal(gateWhileUnsteerable.gatedOperations['robot-autonomy-executor'], 'in_flight')
+    for (const opId of bgOps) {
+      assert.equal(gateWhileUnsteerable.gatedOperations[opId], 'embodied_lane_active')
+    }
+    assert.deepEqual(
+      gateWhileUnsteerable.admittedTaskIds,
+      [],
+      'Zero-admitted fallback must not force-release in_flight or embodied_lane_active operations',
+    )
+    store.cancel(unsteerableEnv.executionId, { eventId: 'cancel-lane-2', kind: 'user_cancelled', payload: {} })
+  } finally {
+    store.close()
+  }
+})
+
+test('Failure backoff: exponential backoff gates consecutive failed robot-autonomy-executor runs and clears after window, completion, or fresh human turn', () => {
+  const backoffUser = createUser('gov-failure-backoff-user', 'fixture-pass', 'standard')
+  const t0 = Date.parse('2026-12-10T11:00:00.000Z')
+  const candidates = ['robot-autonomy-executor', 'reflector']
+
+  const makeFailedActivity = (atMs: number, id?: string) => ({
+    capabilityId: 'robot-autonomy-executor',
+    handler: 'environment.observation',
+    state: 'failed' as const,
+    createdAt: new Date(atMs - 2_000).toISOString(),
+    completedAt: new Date(atMs).toISOString(),
+    ...(id ? { result: { executionId: id } } : {}),
+  })
+
+  // 1 failure -> 15s backoff; single-candidate list MUST NOT be un-gated by zero-admitted fallback!
+  const f1At = t0
+  const gate1During = evaluateAutonomyGovernorGate({
+    username: backoffUser.username,
+    candidateTaskIds: ['robot-autonomy-executor'],
+    activity: [makeFailedActivity(f1At)],
+    queueItems: [],
+    nowMs: f1At + 14_999,
+  })
+  assert.equal(gate1During.gatedOperations['robot-autonomy-executor'], 'failure_backoff')
+  assert.deepEqual(gate1During.admittedTaskIds, [], 'Zero-admitted fallback must not un-gate failure_backoff')
+
+  // At exactly +15s -> clears cleanly
+  const gate1Expired = evaluateAutonomyGovernorGate({
+    username: backoffUser.username,
+    candidateTaskIds: candidates,
+    activity: [makeFailedActivity(f1At)],
+    queueItems: [],
+    nowMs: f1At + 15_000,
+  })
+  assert.equal(gate1Expired.gatedOperations['robot-autonomy-executor'], undefined)
+  assert.ok(gate1Expired.admittedTaskIds.includes('robot-autonomy-executor'))
+
+  // 2 consecutive failures -> 30s backoff; 3 -> 60s; 4 -> 120s; 6 -> capped at 300s
+  const f2At = f1At + 20_000
+  const gate2During = evaluateAutonomyGovernorGate({
+    username: backoffUser.username,
+    candidateTaskIds: candidates,
+    activity: [makeFailedActivity(f2At), makeFailedActivity(f1At)],
+    queueItems: [],
+    nowMs: f2At + 29_999,
+  })
+  assert.equal(gate2During.gatedOperations['robot-autonomy-executor'], 'failure_backoff')
+  const gate2Cleared = evaluateAutonomyGovernorGate({
+    username: backoffUser.username,
+    candidateTaskIds: candidates,
+    activity: [makeFailedActivity(f2At), makeFailedActivity(f1At)],
+    queueItems: [],
+    nowMs: f2At + 30_000,
+  })
+  assert.equal(gate2Cleared.gatedOperations['robot-autonomy-executor'], undefined)
+
+  const sixFailures = Array.from({ length: 6 }, (_, i) => makeFailedActivity(t0 + i * 1_000))
+  const latestSixAt = t0 + 5_000
+  const gate6During = evaluateAutonomyGovernorGate({
+    username: backoffUser.username,
+    candidateTaskIds: candidates,
+    activity: sixFailures,
+    queueItems: [],
+    nowMs: latestSixAt + 299_999,
+  })
+  assert.equal(gate6During.gatedOperations['robot-autonomy-executor'], 'failure_backoff')
+  const gate6Cleared = evaluateAutonomyGovernorGate({
+    username: backoffUser.username,
+    candidateTaskIds: candidates,
+    activity: sixFailures,
+    queueItems: [],
+    nowMs: latestSixAt + 300_000,
+  })
+  assert.equal(gate6Cleared.gatedOperations['robot-autonomy-executor'], undefined)
+
+  // A completed run after prior failures resets consecutive failure count to 0
+  const gateAfterCompleted = evaluateAutonomyGovernorGate({
+    username: backoffUser.username,
+    candidateTaskIds: candidates,
+    activity: [
+      {
+        capabilityId: 'robot-autonomy-executor',
+        handler: 'environment.observation',
+        state: 'completed',
+        createdAt: new Date(latestSixAt + 1_000).toISOString(),
+        completedAt: new Date(latestSixAt + 2_000).toISOString(),
+      },
+      ...sixFailures,
+    ],
+    queueItems: [],
+    nowMs: latestSixAt + 5_000,
+  })
+  assert.equal(gateAfterCompleted.gatedOperations['robot-autonomy-executor'], undefined)
+
+  // ExecutionStore failed Environment Mode run (deduplicated against matching activity record -> k = 1, 15s backoff, NOT k = 2 / 30s)
+  const store = openExecutionStore(backoffUser.username)
+  try {
+    const envDef = {
+      graphId: 'Environment Mode',
+      graphHash: 'hash-env-fail',
+      runtimeVersion: '1',
+      checkpointSchemaVersion: 1,
+      nodeVersions: { environment_event_request: '1', environment_active_task: '1' },
+    }
+    const failedExec = store.create(backoffUser.username, envDef)
+    const lease = store.claim(failedExec.executionId, envDef)
+    store.settle(lease, 'failed')
+    store.release(lease)
+    const failedUpdatedAt = store.get(failedExec.executionId).updatedAt
+
+    const gateFromStore = evaluateAutonomyGovernorGate({
+      username: backoffUser.username,
+      candidateTaskIds: ['robot-autonomy-executor'],
+      activity: [makeFailedActivity(failedUpdatedAt, failedExec.executionId)],
+      queueItems: [],
+      store,
+      nowMs: failedUpdatedAt + 10_000,
+    })
+    assert.equal(gateFromStore.gatedOperations['robot-autonomy-executor'], 'failure_backoff')
+
+    // At +15s, single deduplicated failure clears (proving it was k=1, not double-counted as k=2)
+    const gateFromStoreExpired = evaluateAutonomyGovernorGate({
+      username: backoffUser.username,
+      candidateTaskIds: ['robot-autonomy-executor'],
+      activity: [makeFailedActivity(failedUpdatedAt, failedExec.executionId)],
+      queueItems: [],
+      store,
+      nowMs: failedUpdatedAt + 15_000,
+    })
+    assert.equal(gateFromStoreExpired.gatedOperations['robot-autonomy-executor'], undefined)
+
+    // Fresh human turn arriving AFTER latestFailedAtMs clears failure_backoff immediately
+    writeUserBufferEntry(backoffUser.username, {
+      role: 'user',
+      content: 'Hey Ainekio, try checking the desk now.',
+      timestamp: failedUpdatedAt + 2_000,
+    })
+    const gateAfterHumanTurn = evaluateAutonomyGovernorGate({
+      username: backoffUser.username,
+      candidateTaskIds: ['robot-autonomy-executor'],
+      activity: [makeFailedActivity(failedUpdatedAt, failedExec.executionId)],
+      queueItems: [],
+      store,
+      nowMs: failedUpdatedAt + 3_000,
+    })
+    assert.equal(
+      gateAfterHumanTurn.gatedOperations['robot-autonomy-executor'],
+      undefined,
+      'Fresh human turn after latest failure must clear failure_backoff immediately',
+    )
+  } finally {
+    store.close()
+  }
 })

@@ -88,10 +88,12 @@ export interface ModelRegistry {
 export const BIG_BROTHER_MODEL_ID = 'big-brother.configured';
 export const BIG_BROTHER_CODEX_MODEL_ID = 'big-brother.codex';
 export const BIG_BROTHER_GEMINI_MODEL_ID = 'big-brother.gemini';
+export const BIG_BROTHER_QWEN_MODEL_ID = 'big-brother.qwen-code';
 export const BIG_BROTHER_MODEL_IDS = [
   BIG_BROTHER_MODEL_ID,
   BIG_BROTHER_CODEX_MODEL_ID,
   BIG_BROTHER_GEMINI_MODEL_ID,
+  BIG_BROTHER_QWEN_MODEL_ID,
 ] as const;
 
 export function isBigBrotherModelId(modelId: string): boolean {
@@ -123,7 +125,7 @@ function readBigBrotherModeConfig(username?: string): OperatorConfig['bigBrother
 }
 
 function readToolExecutorBackend(
-  provider: 'claude-code' | 'codex' | 'gemini',
+  provider: 'claude-code' | 'codex' | 'gemini' | 'qwen-code',
   username?: string,
 ): CLIBackendConfig | undefined {
   try {
@@ -142,9 +144,12 @@ export function configuredBigBrotherModel(username?: string): ModelDefinition {
   } catch {
     toolConfig = undefined;
   }
-  const provider: 'claude-code' | 'codex' | 'gemini' = config?.provider
+  const provider: 'claude-code' | 'codex' | 'gemini' | 'qwen-code' = config?.provider
     || toolConfig?.escalation?.defaultBackend
-    || (toolConfig?.activeBackend === 'claude-code' || toolConfig?.activeBackend === 'codex' || toolConfig?.activeBackend === 'gemini'
+    || (toolConfig?.activeBackend === 'claude-code'
+      || toolConfig?.activeBackend === 'codex'
+      || toolConfig?.activeBackend === 'gemini'
+      || toolConfig?.activeBackend === 'qwen-code'
       ? toolConfig.activeBackend
       : 'codex');
   const backend = toolConfig?.backends?.[provider];
@@ -155,7 +160,7 @@ export function configuredBigBrotherModel(username?: string): ModelDefinition {
     model,
     adapters: [],
     roles: [],
-    capabilities: (provider === 'codex' || provider === 'gemini') ? ['text', 'image'] : ['text'],
+    capabilities: (provider === 'codex' || provider === 'gemini' || provider === 'qwen-code') ? ['text', 'image'] : ['text'],
     description: model ? `Big Brother (${provider}: ${model})` : `Big Brother (${provider})`,
     options: {},
     metadata: {
@@ -210,6 +215,23 @@ export function bigBrotherModelDefinition(modelId: string, username?: string): M
         : `BB-Gemini (configured default, effort ${reasoningEffort})`,
       options: {},
       metadata: { cliProvider: 'gemini', reasoningEffort, preset: 'bb-gemini' },
+    };
+  }
+  if (modelId === BIG_BROTHER_QWEN_MODEL_ID) {
+    const backend = readToolExecutorBackend('qwen-code', owner);
+    const model = (config?.provider === 'qwen-code' && config?.model?.trim())
+      ? config.model.trim()
+      : (backend?.modelId?.trim() || 'qwen4-35b-a3b');
+    return {
+      provider: 'big-brother',
+      model,
+      baseModel: 'BB-Qwen (Local 35B LoRA)',
+      adapters: [],
+      roles: [],
+      capabilities: ['text', 'image'],
+      description: `BB-Qwen (${model} + Local Coding LoRA)`,
+      options: {},
+      metadata: { cliProvider: 'qwen-code', preset: 'bb-qwen' },
     };
   }
   return configuredBigBrotherModel(username);

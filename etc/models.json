@@ -247,6 +247,53 @@
         "purpose": "Semantic embeddings for memory search and vector indexing"
       }
     },
+    "llama-cpp.qwen4-35b-a3b": {
+      "provider": "llama-cpp",
+      "model": "qwen4-35b-a3b",
+      "baseModel": "unsloth/Qwen4-35B-A3B",
+      "adapters": [],
+      "roles": [
+        "orchestrator",
+        "persona",
+        "autonomy",
+        "lightweight",
+        "curator",
+        "coder",
+        "planner",
+        "summarizer",
+        "psychotherapist",
+        "environmentActionSelector",
+        "environmentVision"
+      ],
+      "capabilities": [
+        "text",
+        "image"
+      ],
+      "description": "Qwen4-35B-A3B (35B MoE / 3B active + 20.5B CPU Engram n-gram table + vision) on dual CUDA0+CUDA1",
+      "options": {
+        "endpoint": "http://127.0.0.1:8080",
+        "model": "qwen4-35b-a3b",
+        "contextWindow": 32768,
+        "maxTokens": -1,
+        "temperature": 0.7,
+        "topP": 0.95,
+        "topK": 20,
+        "minP": 0,
+        "repeatPenalty": 1,
+        "enableThinking": false,
+        "capabilities": [
+          "text",
+          "image"
+        ],
+        "lora": []
+      },
+      "metadata": {
+        "priority": "high",
+        "estimatedLatency": "fast",
+        "sizeGB": 20.5,
+        "purpose": "Dual-GPU local 35B MoE daily driver with multimodal vision"
+      }
+    },
     "ollama.qwen3.5:9b": {
       "provider": "ollama",
       "model": "qwen3.5:9b",

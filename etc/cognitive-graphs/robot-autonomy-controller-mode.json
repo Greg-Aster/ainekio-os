@@ -56,11 +56,11 @@
         "properties": {
           "taskIds": [
             "robot-autonomy-executor",
-            "reflector",
-            "dreamer",
             "curiosity",
+            "inner-curiosity",
+            "daydreamer",
             "train-of-thought",
-            "desire-agent",
+            "reflector",
             "mood"
           ],
           "limit": 10,
@@ -81,7 +81,7 @@
         "nodeType": "active_desires",
         "properties": {
           "limit": 5,
-          "includeNascent": true
+          "includeNascent": false
         }
       }
     },
@@ -217,7 +217,8 @@
         "nodeType": "tts",
         "properties": {
           "source": "robot-autonomy-controller",
-          "defaultMode": "inner"
+          "defaultMode": "inner",
+          "muted": true
         },
         "activation": {
           "mode": "required-inputs",

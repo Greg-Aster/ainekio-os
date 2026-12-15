@@ -8,7 +8,8 @@ import {
   streamResponse,
   unauthorizedResponse,
 } from '../types.js';
-import { getBufferNotificationPath, loadBufferForUser } from '../../conversation-buffer.js';
+import { getBufferNotificationPath, getBufferPathForUser, loadBufferForUser, type ConversationBuffer } from '../../conversation-buffer.js';
+import { openExecutionStore } from '../../durable-execution/storage.js';
 import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
 import { isProfileLockedError } from '../../profile-sync.js';
@@ -18,6 +19,90 @@ import { storageClient } from '../../storage-client.js';
 type BufferMode = 'conversation' | 'inner' | 'system' | 'robot' | 'terminal';
 
 const BUFFER_STREAM_HEARTBEAT_MS = 25_000;
+const MAX_REPLAYED_CONVERSATION_FEED_ITEMS = 20;
+const MAX_REPLAYED_CONVERSATION_FEED_SCAN = 60;
+
+function loadRecentCommittedConversationFeedMessages(
+  username: string,
+  conversationBuffer: ConversationBuffer,
+): Array<Record<string, unknown>> {
+  const executionsDb = storageClient.resolvePath({
+    username,
+    category: 'state',
+    subcategory: 'sessions',
+    relativePath: 'executions.sqlite',
+  });
+  if (!executionsDb.success || !executionsDb.path || executionsDb.usingFallback || !fs.existsSync(executionsDb.path)) {
+    return [];
+  }
+
+  let clearedBeforeMs = 0;
+  const bufferPath = getBufferPathForUser(username, 'conversation');
+  if (conversationBuffer.messages.length === 0 && bufferPath && fs.existsSync(bufferPath)) {
+    const parsed = Date.parse(conversationBuffer.lastUpdated);
+    if (Number.isFinite(parsed)) {
+      clearedBeforeMs = parsed;
+    }
+  } else if (conversationBuffer.messages.length >= 20) {
+    const oldestVisible = Number(conversationBuffer.messages[0]?.timestamp ?? 0);
+    if (Number.isFinite(oldestVisible) && oldestVisible > 0) {
+      clearedBeforeMs = oldestVisible;
+    }
+  }
+
+  let store: ReturnType<typeof openExecutionStore> | undefined;
+  try {
+    store = openExecutionStore(username);
+    const collected: Array<Record<string, unknown>> = [];
+    let scanned = 0;
+    for (const record of store.iterate(username, true)) {
+      if (++scanned > MAX_REPLAYED_CONVERSATION_FEED_SCAN) break;
+      if (record.cancelledAt !== null || record.status === 'failed' || record.status === 'cancelled') continue;
+      for (const effect of store.dispatches(record.executionId)) {
+        if (effect.kind !== 'conversation_feed' || effect.status !== 'completed') continue;
+        const payload = effect.payload as {
+          content?: unknown;
+          timestamp?: unknown;
+          cognitiveMode?: unknown;
+          idempotencyKey?: unknown;
+        } | null;
+        const content = typeof payload?.content === 'string' ? payload.content : '';
+        const timestamp = typeof payload?.timestamp === 'number' && Number.isFinite(payload.timestamp)
+          ? payload.timestamp
+          : record.createdAt;
+        if (!content.trim() || !Number.isFinite(timestamp) || timestamp <= clearedBeforeMs) continue;
+        const idempotencyKey = typeof payload?.idempotencyKey === 'string' && payload.idempotencyKey.trim()
+          ? payload.idempotencyKey.trim()
+          : effect.effectId;
+        collected.push({
+          role: 'assistant',
+          content,
+          timestamp,
+          meta: {
+            liveConversation: true,
+            idempotencyKey,
+            executionId: record.executionId,
+            source: 'stream_writer',
+            ...(typeof payload?.cognitiveMode === 'string' && payload.cognitiveMode
+              ? { cognitiveMode: payload.cognitiveMode }
+              : {}),
+          },
+        });
+      }
+      if (collected.length >= MAX_REPLAYED_CONVERSATION_FEED_ITEMS) break;
+    }
+    return collected
+      .sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0))
+      .slice(-MAX_REPLAYED_CONVERSATION_FEED_ITEMS);
+  } catch (error) {
+    if (isProfileLockedError(error)) {
+      throw error;
+    }
+    return [];
+  } finally {
+    store?.close();
+  }
+}
 
 function isBufferMode(value: string): value is BufferMode {
   return value === 'conversation' || value === 'inner' || value === 'system' || value === 'robot' || value === 'terminal';
@@ -142,12 +227,12 @@ async function* streamBufferUpdates(
     console.error(`[buffer-stream] ${mode}:`, error);
     push({ type: 'error', mode, error: (error as Error).message });
   };
-  const sendUpdate = (mode: BufferMode) => {
-    if (closed) return;
+  const sendUpdate = (mode: BufferMode): ConversationBuffer | null => {
+    if (closed) return null;
     const denial = checkStreamAccess();
     if (denial) {
       closeWithError(denial);
-      return;
+      return null;
     }
     try {
       const buffer = loadBufferForUser(username, mode);
@@ -160,12 +245,14 @@ async function* streamBufferUpdates(
           meta: msg.meta,
         }));
       push({ type: 'update', mode, messages, lastUpdated: buffer.lastUpdated });
+      return buffer;
     } catch (error) {
       if (isProfileLockedError(error)) {
         closeWithError((error as Error).message);
-        return;
+        return null;
       }
       report(mode, error);
+      return null;
     }
   };
 
@@ -261,7 +348,19 @@ async function* streamBufferUpdates(
       for (const mode of readyModes) {
         if (closed) break;
         push({ type: 'connected', mode });
-        sendUpdate(mode);
+        const loadedBuffer = sendUpdate(mode);
+        if (mode === 'conversation' && loadedBuffer && !closed) {
+          try {
+            for (const message of loadRecentCommittedConversationFeedMessages(username, loadedBuffer)) {
+              push({ type: 'conversation', message });
+            }
+          } catch (error) {
+            if (isProfileLockedError(error)) {
+              closeWithError((error as Error).message);
+              break;
+            }
+          }
+        }
       }
 
       if (!closed && heartbeatIntervalMs > 0) {

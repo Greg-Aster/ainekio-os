@@ -27,6 +27,8 @@ function compactDesireCapabilities(caps: unknown): unknown {
   }
 }
 
+const EMBEDDING_ARRAY_KEYS = new Set(['vector', 'embedding', 'embeddings'])
+
 function isDisplayIndicatorChrome(payload: Record<string, any> | undefined): boolean {
   const action = payload?.action
   if (action && typeof action === 'object' && action.type === 'faceExpression' && Boolean(action.displayToken || action.displayIfToken)) {
@@ -34,6 +36,42 @@ function isDisplayIndicatorChrome(payload: Record<string, any> | undefined): boo
   }
   const command = payload?.feedback?.data?.command
   return command === 'faceExpression' && payload?.feedback?.type === 'accepted'
+}
+
+function isMovementSteeringChrome(ev: ExecutionEvent, payload: Record<string, any> | undefined): boolean {
+  const nested = payload?.result?.result
+  return Boolean(
+    payload?.action?.movementUpdate
+    || payload?.feedback?.data?.movementUpdate
+    || nested?.action?.movementUpdate
+    || nested?.feedback?.data?.movementUpdate
+    || (typeof ev.eventId === 'string' && ev.eventId.startsWith('update:')),
+  )
+}
+
+function isInternalFrameCaptureChrome(payload: Record<string, any> | undefined): boolean {
+  const nested = payload?.result?.result
+  return payload?.action?.type === 'captureImage'
+    || payload?.feedback?.data?.command === 'captureImage'
+    || nested?.action?.type === 'captureImage'
+    || nested?.feedback?.data?.command === 'captureImage'
+}
+
+function isNumericEmbeddingArray(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0 && value.every(item => typeof item === 'number')
+}
+
+function stripNumericEmbeddings(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(item => stripNumericEmbeddings(item))
+  }
+  if (!value || typeof value !== 'object') return value
+  const sanitized: Record<string, unknown> = {}
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (EMBEDDING_ARRAY_KEYS.has(key) && isNumericEmbeddingArray(entry)) continue
+    sanitized[key] = stripNumericEmbeddings(entry)
+  }
+  return sanitized
 }
 
 /** Project retained decisions separately from their actual returned evidence. */
@@ -59,11 +97,17 @@ export function projectDesireExecutionEvidence(
         instructions.push({ ...provenance, message: output.message, plannerDecision: output.plannerDecision })
       }
       if (node.definition?.type === 'embodied_tool_wait') {
+        const hasTerminalReply = output.done === true && typeof output.finalReply === 'string' && output.finalReply.trim().length > 0
+        if (output.taskDecision == null && output.objectiveCommitted !== true && !output.terminalStatus && !hasTerminalReply) {
+          continue
+        }
         selections.push({ ...provenance, taskDecision: output.taskDecision,
           bridgeRecord: output.bridgeRecord, terminalFeedback: output.terminalFeedback,
           finalReply: output.finalReply, done: output.done })
       } else if (node.definition?.type === 'embodied_tool_dispatch') {
-        selections.push({ ...provenance, speechText: output.speechText })
+        if (typeof output.speechText === 'string' && output.speechText.trim().length > 0) {
+          selections.push({ ...provenance, speechText: output.speechText })
+        }
       }
     }
   }
@@ -71,18 +115,28 @@ export function projectDesireExecutionEvidence(
   // Retain all semantic execution evidence (actions, receipts, user inputs, work results,
   // visual/text observations, and boundary observations/perception) without internal
   // step-loop wakeups, duplicate command-delivery wrappers, transient display-token chrome,
+  // continuous active-task steering ticks, internal frame-grab/vision-read plumbing,
   // or intermediate 10 Hz sensor ticks.
   const terminalPhysicalActionIds = new Set<string>()
-  const displayChromeActionIds = new Set<string>()
+  const suppressedChromeActionIds = new Set<string>()
   for (const ev of events) {
     const payload = ev.payload as Record<string, any> | undefined
-    const actionId = ev.actionId ?? payload?.feedback?.actionId
-    if (ev.kind === 'physical_result' && typeof actionId === 'string' && actionId) {
-      if (isDisplayIndicatorChrome(payload)) {
-        displayChromeActionIds.add(actionId)
-      } else {
-        terminalPhysicalActionIds.add(actionId)
-      }
+    const actionId = ev.actionId ?? payload?.feedback?.actionId ?? payload?.result?.result?.feedback?.actionId
+    if (typeof actionId !== 'string' || !actionId) continue
+    if (ev.kind === 'physical_result' && isDisplayIndicatorChrome(payload)) {
+      suppressedChromeActionIds.add(actionId)
+      continue
+    }
+    if (isInternalFrameCaptureChrome(payload)) {
+      suppressedChromeActionIds.add(actionId)
+      continue
+    }
+    if (isMovementSteeringChrome(ev, payload)) {
+      suppressedChromeActionIds.add(actionId)
+      continue
+    }
+    if (ev.kind === 'physical_result') {
+      terminalPhysicalActionIds.add(actionId)
     }
   }
   const firstObsIndex = events.findIndex(ev => ev.kind === 'observation_received')
@@ -96,16 +150,21 @@ export function projectDesireExecutionEvidence(
   const relevantEvents = events.filter((ev, index) => {
     const payload = ev.payload as Record<string, any> | undefined
     const actionId = ev.actionId ?? payload?.feedback?.actionId ?? payload?.result?.result?.feedback?.actionId
-    if (typeof actionId === 'string' && displayChromeActionIds.has(actionId)) return false
+    if (ev.kind !== 'observation_received' && typeof actionId === 'string' && suppressedChromeActionIds.has(actionId)) return false
     if (isDisplayIndicatorChrome(payload)) return false
+    if (isMovementSteeringChrome(ev, payload)) return false
+    if (isInternalFrameCaptureChrome(payload)) return false
     if (ev.kind === 'resume_result') return false
     if (ev.kind === 'action_accepted' && typeof actionId === 'string' && terminalPhysicalActionIds.has(actionId)) {
       return false
     }
     if (ev.kind === 'perception_received') return index === lastPerceptionIndex
     if (ev.kind === 'work_result') {
+      if (payload?.handler === 'environment.visual-read' || payload?.handler === 'environment.cancel-owned-work') {
+        return false
+      }
       const workPayload = payload?.result?.result
-      if (workPayload?.vision?.operation === 'depthDemand') return false
+      if (workPayload?.vision?.operation) return false
       if (typeof workPayload?.deliveryStatus === 'string' && typeof actionId === 'string' && terminalPhysicalActionIds.has(actionId)) {
         return false
       }
@@ -118,20 +177,32 @@ export function projectDesireExecutionEvidence(
     return true
   })
   const sanitizedEvents = relevantEvents.map(ev => {
-    const payload = ev.payload as Record<string, any> | undefined
+    const baseEvent = ev.kind === 'work_result' && ev.payload !== undefined
+      ? { ...ev, payload: stripNumericEmbeddings(ev.payload) }
+      : ev
+    const payload = baseEvent.payload as Record<string, any> | undefined
     const obs = payload?.environmentObservation
-    if (!obs || typeof obs !== 'object') return ev
+    if (!obs || typeof obs !== 'object') return baseEvent
     const nextCaps = obs.capabilities !== undefined ? compactDesireCapabilities(obs.capabilities) : obs.capabilities
     const state = obs.state
     const nextState = state && typeof state === 'object' && !Array.isArray(state)
       ? (() => {
-          const { spatialCuriosity: _sc, freestyleMovement: _fm, ...restState } = state
+          const {
+            spatialCuriosity: _sc,
+            freestyleMovement: _fm,
+            gateway: _gw,
+            recognition: _rec,
+            perception: _perc,
+            activeMovementUpdates: _amu,
+            locomotionMeasurement: _lm,
+            ...restState
+          } = state
           return restState
         })()
       : state
     const { visuals: _visuals, ...restObs } = obs
     return {
-      ...ev,
+      ...baseEvent,
       payload: {
         ...payload,
         environmentObservation: {
@@ -177,7 +248,7 @@ export async function readDesireOperationalContext(
       const checkpoints = await reader.completedNodeOccurrences({
         user_input: ['message', 'entry', 'instructionSource'],
         environment_event_request: ['message', 'plannerDecision'],
-        embodied_tool_wait: ['taskDecision', 'bridgeRecord', 'terminalFeedback', 'finalReply', 'done'],
+        embodied_tool_wait: ['taskDecision', 'bridgeRecord', 'terminalFeedback', 'finalReply', 'done', 'objectiveCommitted', 'terminalStatus'],
         embodied_tool_dispatch: ['speechText'],
       })
       executions.push(projectDesireExecutionEvidence(record, store.entry(id), store.task(id), store.events(id), checkpoints))

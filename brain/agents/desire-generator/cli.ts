@@ -11,6 +11,8 @@
  *   --username <name>  Process specific user
  */
 
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { initGlobalLogger, audit } from '@metahuman/core';
 import { parseDesireGeneratorArgs, runCycle } from './core.js';
 
@@ -42,4 +44,6 @@ async function main() {
   }
 }
 
-main();
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  void main();
+}

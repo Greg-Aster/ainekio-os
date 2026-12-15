@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { defineNode, type NodeExecutionContext } from '../types.js'
 import { getLatestEnvironmentObservation, getEnvironmentPerception, prepareEnvironmentCommand, getActiveEnvironmentDepthConsumer } from '../../environment-interface/store.js'
 import type { EnvironmentTaskProgram, ActiveTaskState, ActiveTaskContinuation, EnvironmentTaskSteering, ImageRelativeTargetSighting } from '../../environment-interface/active-task.js'
-import { observeSinglePerson, personFrameKey, evaluateLocomotionGoal, trackLocomotionProgress, summarizeDepthSpatialClearance, interpretationBody, IMAGE_RELATIVE_COAST_WINDOW_MS, IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS, IMAGE_RELATIVE_REACQUIRE_WINDOW_MS } from '../../environment-interface/active-task.js'
+import { observeSinglePerson, personFrameKey, evaluateLocomotionGoal, trackLocomotionProgress, summarizeDepthSpatialClearance, effectiveForwardClearanceMetres, hasFreshDepthSpatial, interpretationBody, IMAGE_RELATIVE_COAST_WINDOW_MS, IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS, IMAGE_RELATIVE_REACQUIRE_WINDOW_MS } from '../../environment-interface/active-task.js'
 import { environmentActionHasEnded } from '../../environment-interface/types.js'
 import { validEnvironmentJpegDataUrl } from '../../environment-interface/visual-correlation.js'
 import type { EnvironmentAction, EnvironmentObservation, EnvironmentVisualFrame, EnvironmentLocomotionMeasurement } from '../../environment-interface/types.js'
@@ -38,6 +38,22 @@ function cancelOwnedWork(context: NodeExecutionContext, input: Record<string, un
     input: { ...input, sessionId: context.activeTaskSessionId },
   } })
 }
+function hasQueuedTerminalReceipt(
+  state: ActiveTaskState,
+  execution: NonNullable<NodeExecutionContext['graphExecution']>,
+): boolean {
+  if (!state.motionId) return false
+  const pending = [
+    ...(state.pendingEvents ?? []),
+    ...(typeof execution.pendingEvents === 'function' ? execution.pendingEvents() : []),
+  ]
+  return pending.some(event => {
+    if (event.kind !== 'physical_result' || event.actionId !== state.motionId) return false
+    const feedback = (event.payload as { feedback?: import('../../environment-interface/types.js').EnvironmentFeedback } | undefined)?.feedback
+    return Boolean(feedback && feedback.actionId === state.motionId && environmentActionHasEnded(feedback))
+  })
+}
+
 function clearDeadline(state: ActiveTaskState, context: NodeExecutionContext) {
   if (state.deadlineEffectId) cancelOwnedWork(context, { deadlineEffectId: state.deadlineEffectId })
   delete state.deadlineEffectId; delete state.deadlineAt
@@ -87,7 +103,7 @@ function stepNeedsDepth(step: EnvironmentTaskProgram['steps'][number] | undefine
 function settleAction(state: ActiveTaskState, context: NodeExecutionContext) {
   clearDeadline(state, context)
   if (state.motionId) state.completedActionId = state.motionId
-  for (const field of ['motionId', 'action', 'accepted', 'snapshotId', 'identificationEffectId', 'identificationRequest', 'image', 'identification', 'lastIdentifiedFrame', 'finishRequestedAt', 'cancellationRequestedAt', 'pendingControls', 'desiredControls', 'acknowledgedControls', 'retrySteering', 'steeringOffset', 'captureRequestedAt', 'captureCompleted', 'visionEffectId', 'targetFrameEffectId', 'targetFrameLookupAttempted', 'locomotion', 'locomotionTargetAcquired'] as const) delete state[field]
+  for (const field of ['motionId', 'action', 'accepted', 'snapshotId', 'identificationEffectId', 'identificationRequest', 'image', 'identification', 'lastIdentifiedFrame', 'finishRequestedAt', 'cancellationRequestedAt', 'stopReason', 'pendingControls', 'desiredControls', 'acknowledgedControls', 'retrySteering', 'steeringOffset', 'captureRequestedAt', 'captureCompleted', 'visionEffectId', 'targetFrameEffectId', 'targetFrameLookupAttempted', 'locomotion', 'locomotionTargetAcquired'] as const) delete state[field]
   state.updateRevision = 0
 }
 
@@ -106,6 +122,44 @@ function observationReference(observation: EnvironmentObservation): EnvironmentO
   const reference = ({ dataUrl: _pixels, ...frame }: EnvironmentVisualFrame) => frame
   return { ...observation, visual: observation.visual ? reference(observation.visual) : undefined,
     visuals: observation.visuals?.map(reference) }
+}
+
+function pickFresherLocomotionEvidence<T extends { observedAt?: string }>(
+  prior: T | undefined,
+  incoming: T | undefined,
+): T | undefined {
+  if (!incoming) return prior
+  if (!prior) return incoming
+  const priorMs = typeof prior.observedAt === 'string' ? Date.parse(prior.observedAt) : Number.NaN
+  const incomingMs = typeof incoming.observedAt === 'string' ? Date.parse(incoming.observedAt) : Number.NaN
+  if (Number.isFinite(priorMs) && Number.isFinite(incomingMs)) {
+    if (incomingMs < priorMs) return prior
+    if (incomingMs > priorMs) return incoming
+    const priorFc = (prior as Record<string, unknown>).frameCounter
+    const incomingFc = (incoming as Record<string, unknown>).frameCounter
+    if (typeof priorFc === 'number' && typeof incomingFc === 'number' && incomingFc < priorFc) {
+      return prior
+    }
+  }
+  return incoming
+}
+
+function mergeLocomotionMeasurement(
+  prior: EnvironmentLocomotionMeasurement | undefined,
+  incoming: EnvironmentLocomotionMeasurement | undefined,
+): EnvironmentLocomotionMeasurement {
+  if (!incoming) return prior ? { ...prior } : {}
+  if (!prior) return { ...incoming }
+  const camera = pickFresherLocomotionEvidence(prior.camera, incoming.camera)
+  const position = pickFresherLocomotionEvidence(prior.position, incoming.position)
+  const yaw = pickFresherLocomotionEvidence(prior.yaw, incoming.yaw)
+  const target = pickFresherLocomotionEvidence(prior.target, incoming.target)
+  return {
+    ...(camera ? { camera } : {}),
+    ...(position ? { position } : {}),
+    ...(yaw ? { yaw } : {}),
+    ...(target ? { target } : {}),
+  }
 }
 
 export const environmentActiveTaskNode = defineNode({
@@ -293,10 +347,11 @@ export const environmentActiveTaskStepNode = defineNode({
       }
     }
     if (state.done) { record(); return { state } }
-    const scheduleDeadline = (at: number) => {
+    const scheduleDeadline = (at: number, replace = false) => {
       // Keep an earlier wake when fresh frames extend validity; do not create
       // timer/cancellation work for every perception frame.
-      if (state.deadlineEffectId && state.deadlineAt !== undefined && state.deadlineAt <= at) return
+      if (!replace && state.deadlineEffectId && state.deadlineAt !== undefined && state.deadlineAt <= at) return
+      if (state.deadlineEffectId && state.deadlineAt === at) return
       clearDeadline(state, context)
       state.deadlineAt = at
       state.deadlineEffectId = execution.dispatch({ kind: 'coordinator_work', payload: {
@@ -304,6 +359,11 @@ export const environmentActiveTaskStepNode = defineNode({
         source: 'environment', username: context.username, maxAttempts: 1, notBefore: new Date(at).toISOString(),
         input: { sessionId, actionId: state.motionId },
       } }).effectId
+    }
+    const scheduleFinishDeadline = () => {
+      state.finishRequestedAt ??= Date.now()
+      const finishDeadline = state.finishRequestedAt + FINISH_TIMEOUT_MS
+      if (Date.now() < finishDeadline) scheduleDeadline(finishDeadline, true)
     }
     let trackingGapChanged = false
     const phase = program.steps[state.stepIndex]
@@ -327,7 +387,8 @@ export const environmentActiveTaskStepNode = defineNode({
       // the model's movement. An absent first frame has no arbitrary deadline.
       if (state.perception) scheduleDeadline(Date.parse(state.perception.expiresAt))
     }
-    if (state.finishRequestedAt && Date.now() >= state.finishRequestedAt + FINISH_TIMEOUT_MS)
+    const finishReceiptQueued = Boolean(state.finishRequestedAt && hasQueuedTerminalReceipt(state, execution))
+    if (state.finishRequestedAt && !state.cancellationRequestedAt && !finishReceiptQueued && Date.now() >= state.finishRequestedAt + FINISH_TIMEOUT_MS)
       state.identificationError ??= 'Finish did not receive the original motion terminal receipt within 5 seconds'
     if (state.failure || state.identificationError) {
       state.objectiveComplete = false
@@ -343,7 +404,7 @@ export const environmentActiveTaskStepNode = defineNode({
           state.cancellationRequestedAt = Date.now()
         }
         const expires = state.cancellationRequestedAt + CANCELLATION_CONFIRMATION_MS
-        if (Date.now() < expires) scheduleDeadline(expires)
+        if (Date.now() < expires) scheduleDeadline(expires, true)
         else {
           clearDeadline(state, context)
           state.feedback = { id: `termination-unknown:${state.motionId}`, actionId: state.motionId, type: 'outcome_unknown',
@@ -353,6 +414,19 @@ export const environmentActiveTaskStepNode = defineNode({
       // The observation window does not own movement settlement. Expiring it
       // leaves an unknown command and its original receipt path intact.
       if (state.personLoss && !state.personLoss.windowExpired) scheduleDeadline(state.personLoss.expiresAt)
+      record(); return { state }
+    }
+    if (finishReceiptQueued) { record(); return { state } }
+    if (state.motionId && state.cancellationRequestedAt) {
+      if (!hasQueuedTerminalReceipt(state, execution)) {
+        const expires = state.cancellationRequestedAt + CANCELLATION_CONFIRMATION_MS
+        if (Date.now() < expires) scheduleDeadline(expires, true)
+        else {
+          clearDeadline(state, context)
+          state.feedback = { id: `termination-unknown:${state.motionId}`, actionId: state.motionId, type: 'outcome_unknown',
+            timestamp: new Date().toISOString(), message: 'Cancellation requested; original command termination is unconfirmed' }
+        }
+      }
       record(); return { state }
     }
     if (state.planningRequired && !state.userInput) { record(); return { state } }
@@ -400,7 +474,7 @@ export const environmentActiveTaskStepNode = defineNode({
       const encoded = JSON.stringify(controls)
       const changed = state.desiredControls !== encoded
       state.desiredControls = encoded
-      if (!state.accepted || state.pendingControls || state.acknowledgedControls === encoded) return
+      if (!state.accepted || state.cancellationRequestedAt || state.pendingControls || state.acknowledgedControls === encoded) return
       const support = observation?.state?.activeMovementUpdates as Record<string, unknown> | undefined
       if (support?.version !== 1 || support.available !== true) {
         state.steeringResult = { id: `unsupported:${state.motionId}`, actionId: state.motionId, type: 'rejected',
@@ -417,6 +491,43 @@ export const environmentActiveTaskStepNode = defineNode({
           input: { id: commandId, type: 'move', sessionId,
             movementUpdate: { actionId: state.motionId, revision: state.updateRevision, controls } },
       } })
+    }
+    const isZeroSpeedControls = (encodedControls: string | undefined): boolean => {
+      if (!encodedControls) return false
+      try {
+        return (JSON.parse(encodedControls) as Record<string, unknown>).speed === 0
+      } catch {
+        return false
+      }
+    }
+    const stopActiveMotion = (
+      motionToStop: Partial<EnvironmentAction>,
+      reason: string,
+      arrived: boolean,
+    ) => {
+      const hadPriorFinishAttempt = state.finishRequestedAt !== undefined
+      state.finishRequestedAt ??= Date.now()
+      state.stopReason = arrived ? (state.stopReason ?? 'arrived') : 'interrupted'
+      const support = observation?.state?.activeMovementUpdates as Record<string, unknown> | undefined
+      const updatesAvailable = support?.version === 1 && support.available === true
+      const pendingIsFinish = isZeroSpeedControls(state.pendingControls?.controls)
+      const acknowledgedIsFinish = isZeroSpeedControls(state.acknowledgedControls)
+      const finishUpdateFailed = hadPriorFinishAttempt && Boolean(
+        (pendingIsFinish && state.steeringResult && state.pendingControls
+          && state.steeringResult.actionId === state.pendingControls.commandId && state.steeringResult.type !== 'completed')
+        || (!state.pendingControls && !acknowledgedIsFinish && isZeroSpeedControls(state.desiredControls)
+          && state.steeringResult && state.steeringResult.type !== 'completed'),
+      )
+      if (state.accepted && updatesAvailable && !finishUpdateFailed && (!state.pendingControls || pendingIsFinish)) {
+        scheduleFinishDeadline()
+        updateMovement({ ...motionToStop, stride: undefined, rate: undefined, speed: 0,
+          ...(observation?.capabilities.locomotion?.lateral === true ? { lateral: 0 } : {}) }, null)
+        return
+      }
+      cancelOwnedWork(context, { actionId: state.motionId, reason })
+      state.cancellationRequestedAt = Date.now()
+      const expires = state.cancellationRequestedAt + CANCELLATION_CONFIRMATION_MS
+      if (Date.now() < expires) scheduleDeadline(expires, true)
     }
     const step = program.steps[state.stepIndex]
     if (!step) {
@@ -481,9 +592,7 @@ export const environmentActiveTaskStepNode = defineNode({
         state.locomotion = { initial: state.locomotion?.initial ?? {}, latest: measurement ?? {}, reached: false,
           incomplete: state.locomotion?.incomplete ?? camera?.reason ?? 'Visual goal evidence is unavailable' }
         if (!state.motionId) { state.identificationError = state.locomotion.incomplete; state.done = true; state.objectiveComplete = false; record(); return { state } }
-        state.finishRequestedAt ??= Date.now()
-        updateMovement({ ...requestedMotion!, stride: undefined, rate: undefined, speed: 0,
-          ...(observation?.capabilities.locomotion?.lateral === true ? { lateral: 0 } : {}) }, null)
+        stopActiveMotion(requestedMotion!, state.locomotion.incomplete!, false)
         record(); return { state }
       }
     }
@@ -492,7 +601,16 @@ export const environmentActiveTaskStepNode = defineNode({
       if (!state.depthDemand) {
         const existingConsumer = getActiveEnvironmentDepthConsumer(sessionId, execution.executionId)
         const warmPosition = (observation?.state?.locomotionMeasurement as EnvironmentLocomotionMeasurement | undefined)?.position
-        if (existingConsumer && warmPosition?.available === true) {
+        const warmNowMs = Date.now()
+        const warmExpiresMs = warmPosition?.expiresAt ? Date.parse(warmPosition.expiresAt) : Number.NaN
+        const warmPositionFresh = warmPosition?.available === true
+          && (!warmPosition.expiresAt || warmNowMs < warmExpiresMs)
+        const warmDistancePositionFresh = warmPosition?.available === true
+          && (!warmPosition.expiresAt || (Number.isFinite(warmExpiresMs) && warmExpiresMs - warmNowMs >= 1_200))
+        const warmReady = goal?.kind === 'distance'
+          ? warmDistancePositionFresh
+          : (warmPositionFresh || hasFreshDepthSpatial(warmPosition, warmNowMs))
+        if (existingConsumer && warmReady) {
           state.depthDemand = { consumerId: existingConsumer, ready: true }
         } else {
           const consumerId = existingConsumer ?? `${execution.executionId}:${randomUUID()}`
@@ -515,22 +633,15 @@ export const environmentActiveTaskStepNode = defineNode({
       const visualPos = measurement?.position
       const visualPosValid = visualPos?.available === true && Number.isFinite(Date.parse(visualPos.observedAt))
         && Date.parse(visualPos.observedAt) <= Date.now() && (!visualPos.expiresAt || Date.now() < Date.parse(visualPos.expiresAt))
-      const visualClearance = visualPosValid && (!requestedMotion?.direction || requestedMotion.direction === 'forward')
+      const visualClearance = (visualPosValid || hasFreshDepthSpatial(visualPos)) && (!requestedMotion?.direction || requestedMotion.direction === 'forward')
         ? summarizeDepthSpatialClearance(visualPos)
         : null
-      if (visualClearance && visualClearance.centerMetres < 0.30) {
-        const openSideMetres = visualClearance.openTurnDirection === 'left' ? visualClearance.leftMetres : visualClearance.rightMetres
-        if (openSideMetres >= 0.30) {
-          locomotionControls = { forward: 25, turn: visualClearance.openTurnDirection === 'left' ? 70 : -70 }
-          state.locomotion.progress = { clearance: visualClearance, obstacleAvoidanceTurn: visualClearance.openTurnDirection }
-        } else {
-          state.locomotion.incomplete = `Forward path blocked at ${visualClearance.centerMetres.toFixed(2)}m (left=${visualClearance.leftMetres.toFixed(2)}m, right=${visualClearance.rightMetres.toFixed(2)}m; suggestedTurn=${visualClearance.openTurnDirection})`
-          if (!state.motionId) { state.identificationError = state.locomotion.incomplete; state.done = true; state.objectiveComplete = false; record(); return { state } }
-          state.finishRequestedAt ??= Date.now()
-          updateMovement({ ...requestedMotion!, stride: undefined, rate: undefined, speed: 0,
-            ...(observation?.capabilities.locomotion?.lateral === true ? { lateral: 0 } : {}) }, null)
-          record(); return { state }
-        }
+      const visualForwardMetres = visualClearance ? effectiveForwardClearanceMetres(visualClearance) : null
+      if (visualClearance && visualForwardMetres !== null && visualForwardMetres < 0.30) {
+        state.locomotion.incomplete = `Forward path blocked at ${visualForwardMetres.toFixed(2)}m (left=${visualClearance.leftMetres.toFixed(2)}m, right=${visualClearance.rightMetres.toFixed(2)}m; suggestedTurn=${visualClearance.openTurnDirection})`
+        if (!state.motionId) { state.identificationError = state.locomotion.incomplete; state.done = true; state.objectiveComplete = false; record(); return { state } }
+        stopActiveMotion(requestedMotion!, state.locomotion.incomplete, false)
+        record(); return { state }
       }
       if (!state.finishRequestedAt && camera.expiresAt) scheduleDeadline(Date.parse(camera.expiresAt))
     }
@@ -579,7 +690,10 @@ export const environmentActiveTaskStepNode = defineNode({
         record(); return { state }
       }
       const nowMs = Date.now()
-      const measurement: EnvironmentLocomotionMeasurement = { ...state.locomotion?.latest, ...(observation?.state?.locomotionMeasurement as EnvironmentLocomotionMeasurement | undefined) }
+      const measurement = mergeLocomotionMeasurement(
+        state.locomotion?.latest,
+        observation?.state?.locomotionMeasurement as EnvironmentLocomotionMeasurement | undefined,
+      )
       let lastSeenTarget: ImageRelativeTargetSighting | undefined = state.locomotion?.lastSeenTarget
       if ((goal.kind === 'approach' || goal.kind === 'follow') && goal.proximity.kind === 'imageRelative') {
         const perception = state.perception
@@ -604,8 +718,67 @@ export const environmentActiveTaskStepNode = defineNode({
             frameId: goal.target.frameId, trackId: goal.target.trackId, queryId: perception?.queryId, uncertaintyMetres: null }
         }
       }
-      const initial = state.locomotion?.initial ?? measurement
+      let initial = state.locomotion?.initial ?? measurement
+      let awaitingStartupReferenceId = state.locomotion?.awaitingStartupReferenceId
+      let startupReanchorCount = state.locomotion?.startupReanchorCount ?? 0
+      const priorAlongTrackMetres = typeof state.locomotion?.progress?.alongTrackMetres === 'number'
+        && Number.isFinite(state.locomotion.progress.alongTrackMetres)
+        ? state.locomotion.progress.alongTrackMetres
+        : 0
+      if (goal.kind === 'distance') {
+        const pos = measurement.position
+        const posFreshAndValid = pos?.available === true
+          && typeof pos.observedAt === 'string'
+          && Number.isFinite(Date.parse(pos.observedAt))
+          && Date.parse(pos.observedAt) <= nowMs
+          && (!pos.expiresAt || nowMs < Date.parse(pos.expiresAt))
+          && [pos.xMetres, pos.yMetres, pos.headingDegrees].every(v => typeof v === 'number' && Number.isFinite(v))
+        const completingStartupReanchor = Boolean(
+          awaitingStartupReferenceId && posFreshAndValid && pos!.referenceId === awaitingStartupReferenceId,
+        )
+        const latchingColdInitialPosition = Boolean(
+          posFreshAndValid && initial.position?.available !== true && Math.abs(priorAlongTrackMetres) <= 0.03,
+        )
+        if (completingStartupReanchor || latchingColdInitialPosition) {
+          initial = { ...initial, position: pos }
+          if (completingStartupReanchor) {
+            startupReanchorCount += 1
+          }
+          awaitingStartupReferenceId = undefined
+        }
+      }
       let result = evaluateLocomotionGoal(goal, measurement, initial, nowMs, requestedMotion?.gait)
+      let recoveringStartupReference = false
+      if (
+        goal.kind === 'distance'
+        && !state.finishRequestedAt
+        && !state.locomotion?.incomplete
+        && startupReanchorCount < 1
+        && Math.abs(priorAlongTrackMetres) <= 0.03
+        && measurement.position?.available === false
+        && typeof measurement.position.reason === 'string'
+        && /new local reference established/i.test(measurement.position.reason)
+        && typeof measurement.position.referenceId === 'string'
+        && measurement.position.referenceId.length > 0
+        && typeof measurement.position.observedAt === 'string'
+        && Number.isFinite(Date.parse(measurement.position.observedAt))
+        && Date.parse(measurement.position.observedAt) <= nowMs
+        && typeof measurement.position.expiresAt === 'string'
+        && Number.isFinite(Date.parse(measurement.position.expiresAt))
+        && nowMs < Date.parse(measurement.position.expiresAt)
+        && !result.reason?.startsWith('Forward path blocked')
+      ) {
+        recoveringStartupReference = true
+        awaitingStartupReferenceId = measurement.position.referenceId
+        result = {
+          reached: false,
+          forward: 0,
+          turn: 0,
+          ...(requestedMotion?.gait === 'crab' ? { lateral: 0 } : {}),
+          progress: { ...result.progress, awaitingStartupReferenceId },
+        }
+        scheduleDeadline(Date.parse(measurement.position.expiresAt) + 1)
+      }
       let recoveringTargetDropout = false
       if (
         (goal.kind === 'approach' || goal.kind === 'follow')
@@ -618,8 +791,10 @@ export const environmentActiveTaskStepNode = defineNode({
         && lastSeenTarget
       ) {
         const dropoutMs = nowMs - lastSeenTarget.observedAtMs
-        const clearance = summarizeDepthSpatialClearance(measurement.position)
-        const forwardSafe = !clearance || clearance.centerMetres >= 0.30
+        const clearance = hasFreshDepthSpatial(measurement.position, nowMs)
+          ? summarizeDepthSpatialClearance(measurement.position)
+          : null
+        const forwardSafe = !clearance || effectiveForwardClearanceMetres(clearance) >= 0.30
         if (dropoutMs >= 0 && dropoutMs <= IMAGE_RELATIVE_COAST_WINDOW_MS) {
           recoveringTargetDropout = true
           const coastTurn = Math.max(-100, Math.min(100, Math.round(lastSeenTarget.horizontalOffset * 100)))
@@ -648,23 +823,43 @@ export const environmentActiveTaskStepNode = defineNode({
         }
       }
       const measuredSource = goal.kind === 'distance' ? measurement.position : goal.kind === 'relativeTurn' ? measurement.yaw : measurement.target
-      if (!result.reason && !recoveringTargetDropout && !state.finishRequestedAt && measuredSource?.expiresAt) scheduleDeadline(Date.parse(measuredSource.expiresAt))
-      const stalled = state.motionId && state.accepted && !state.finishRequestedAt && !result.reached && !result.reason && !recoveringTargetDropout && !state.locomotion?.incomplete
+      if (!result.reason && !recoveringTargetDropout && !recoveringStartupReference && !state.finishRequestedAt && measuredSource?.expiresAt) scheduleDeadline(Date.parse(measuredSource.expiresAt))
+      const stalled = state.motionId && state.accepted && !state.finishRequestedAt && !result.reached && !result.reason && !recoveringTargetDropout && !recoveringStartupReference && !state.locomotion?.incomplete
         ? trackLocomotionProgress(goal, result.progress, measurement, state.locomotion?.stall, nowMs)
         : { tracker: state.locomotion?.stall }
       state.locomotion = { initial, latest: measurement, reached: state.locomotion?.reached || result.reached,
-        incomplete: state.locomotion?.incomplete ?? result.reason ?? stalled.stalledReason,
+        incomplete: state.locomotion?.incomplete ?? (state.locomotion?.reached ? undefined : (result.reason ?? stalled.stalledReason)),
         progress: result.progress, ...(stalled.tracker ? { stall: stalled.tracker } : {}),
-        ...(lastSeenTarget ? { lastSeenTarget } : {}) }
+        ...(lastSeenTarget ? { lastSeenTarget } : {}),
+        ...(awaitingStartupReferenceId ? { awaitingStartupReferenceId } : {}),
+        ...(startupReanchorCount > 0 ? { startupReanchorCount } : {}) }
       locomotionControls = { forward: result.forward, turn: result.turn, lateral: result.lateral }
+      if (recoveringStartupReference && !state.motionId) {
+        record(); return { state }
+      }
       if (state.locomotion.incomplete && !state.motionId) {
         state.identificationError = state.locomotion.incomplete; state.done = true; state.objectiveComplete = false; record(); return { state }
       }
       if (state.locomotion.reached || state.locomotion.incomplete) {
-        if (!state.motionId) { state.evidence.push(JSON.stringify({ locomotionGoal: goal, ...state.locomotion })); settleAction(state, context); state.stepIndex += 1; record(); return { state } }
-        state.finishRequestedAt ??= Date.now()
-        updateMovement({ ...requestedMotion!, stride: undefined, rate: undefined, speed: 0,
-          ...(observation?.capabilities.locomotion?.lateral === true ? { lateral: 0 } : {}) }, null)
+        if (!state.motionId) {
+          const incompleteReason = state.locomotion.incomplete
+          state.evidence.push(JSON.stringify({ locomotionGoal: goal, ...state.locomotion }))
+          settleAction(state, context)
+          state.stepIndex += 1
+          if (!program.steps[state.stepIndex]) {
+            state.done = true
+            state.objectiveComplete = !incompleteReason && decision.objectiveComplete === true
+            if (incompleteReason) state.identificationError ??= incompleteReason
+          }
+          record()
+          return { state }
+        }
+        const arrived = Boolean(state.locomotion.reached && !state.locomotion.incomplete)
+        stopActiveMotion(
+          requestedMotion!,
+          state.locomotion.incomplete ?? 'Locomotion endpoint reached; stopping gait in standing hold',
+          arrived,
+        )
         record(); return { state }
       }
     }
@@ -681,13 +876,11 @@ export const environmentActiveTaskStepNode = defineNode({
       record(); return { state }
     }
     if (step.motion === null && state.identification) { record(); return { state } }
-    if (state.identification?.matchesTarget && state.identification.completionSatisfied) {
-      state.finishRequestedAt ??= Date.now()
-      scheduleDeadline(state.finishRequestedAt + FINISH_TIMEOUT_MS)
-      // Finish is a speed-zero update of the original gait. Its ACK is not
-      // completion; the wait node requires that gait's own terminal receipt.
-      updateMovement({ ...step.motion, stride: undefined, rate: undefined, speed: 0,
-          ...(observation?.capabilities.locomotion?.lateral === true ? { lateral: 0 } : {}) }, null)
+    if (step.motion && state.identification?.matchesTarget && state.identification.completionSatisfied) {
+      // Finish is a speed-zero update of the original gait when the update
+      // channel is clear; if an earlier steering ACK is missing, stop via the
+      // existing standing-hold cancellation owner and await the gait receipt.
+      stopActiveMotion(step.motion, 'Visual behavior completion satisfied; stopping gait in standing hold', true)
       record(); return { state }
     }
     if (personSteering && !state.perception) {
@@ -963,21 +1156,37 @@ export const environmentActiveTaskWaitNode = defineNode({
         advanceInterpretationFence(state, feedback)
         state.feedback = feedback
         if (feedback.type === 'accepted' || feedback.type === 'status') { state.accepted = true; return { state, continue: true } }
+        const arrivedStopConfirmed = feedback.type === 'completed'
+          || (feedback.type === 'cancelled'
+            && state.stopReason === 'arrived'
+            && Boolean(state.cancellationRequestedAt)
+            && !state.identificationError
+            && !state.failure
+            && feedback.data?.code !== 'servo_stall'
+            && feedback.data?.outputs_released !== true)
         if (state.action?.locomotionGoal && environmentActionHasEnded(feedback)) {
           state.evidence.push(JSON.stringify({ locomotionGoal: state.action.locomotionGoal, ...state.locomotion, termination: feedback }))
-          if (feedback.type === 'completed' && state.finishRequestedAt && state.locomotion?.reached && !state.locomotion.incomplete) {
+          if (arrivedStopConfirmed && state.finishRequestedAt && state.locomotion?.reached && !state.locomotion.incomplete) {
             if (state.action.locomotionGoal.kind === 'approach' && state.action.locomotionGoal.target.trackId) {
               markInspectedTracks(state, context, undefined, state.action.locomotionGoal.target.trackId)
             }
-            return advance(feedback.message || 'Locomotion endpoint and gait termination recorded')
+            return advance(feedback.type === 'completed'
+              ? (feedback.message || 'Locomotion endpoint and gait termination recorded')
+              : 'Locomotion endpoint reached and gait stopped in standing hold')
           }
           if (state.locomotion?.incomplete || state.action.locomotionGoal.kind !== 'visual' && state.action.locomotionGoal.kind !== 'follow') {
+            if (!state.locomotion?.incomplete && ['failed', 'rejected', 'expired', 'cancelled', 'outcome_unknown'].includes(feedback.type)) {
+              state.failure = feedback
+            }
+            clearDeadline(state, context)
+            state.completedActionId = state.motionId
+            for (const field of ['motionId', 'accepted', 'finishRequestedAt', 'cancellationRequestedAt', 'stopReason', 'pendingControls', 'desiredControls', 'acknowledgedControls', 'retrySteering'] as const) delete state[field]
             state.identificationError = state.locomotion?.incomplete ?? 'Gait ended without locomotion endpoint evidence'
             state.done = true; state.objectiveComplete = false; return { state, continue: true }
           }
         }
         if (program.steps[state.stepIndex].kind === 'behavior' && state.finishRequestedAt
-          && !state.identificationError && !state.failure && feedback.type === 'completed') {
+          && !state.identificationError && !state.failure && !state.locomotion?.incomplete && arrivedStopConfirmed) {
           state.visualCompletionSatisfied = state.identification?.completionSatisfied === true
           return advance(state.identification!.evidence)
         }

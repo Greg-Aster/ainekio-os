@@ -1145,3 +1145,177 @@ test('H5 + H6: robotStatusOut falls back to instruction on user turns and parseR
   })
   assert.throws(() => parseRobotStatusSituation(inherited), /valid situation fields/)
 })
+
+test('switching from a physical robot to a virtual robot on the same sessionId clears stale cross-body telemetry, battery, and motion', async () => {
+  const username = `status-cross-body-${randomUUID().slice(0, 8)}`
+  const physicalTelemetryAt = '2026-11-25T17:06:18.087Z'
+  const simObservationAt = '2026-12-07T17:22:24.595452+00:00'
+
+  // Seed physical robot A snapshot (`ainekio-p4-e6ebe5`, 8.15V, active, 2026-11-25) on session `ainekio-01`
+  saveRobotStatus(username, situation, {
+    ...sources,
+    generatedAt: physicalTelemetryAt,
+    sourceUpdatedAt: {
+      ...sources.sourceUpdatedAt,
+      environment: physicalTelemetryAt,
+      telemetry: physicalTelemetryAt,
+    },
+    body: {
+      sessionId: 'ainekio-01',
+      environmentId: 'ainekio',
+      connectionStatus: 'connected',
+      observationAt: physicalTelemetryAt,
+      telemetryAt: physicalTelemetryAt,
+      battery: { voltage: 8.15, observedAt: physicalTelemetryAt },
+      motion: { available: true, activity: 'active', observedAt: physicalTelemetryAt },
+      state: {
+        body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', motionAvailable: true },
+        gateway: {
+          robots: {
+            'ainekio-p4-e6ebe5': {
+              connected: true,
+              virtual: false,
+              status: { vbat: 8.15, state: 'active', power_monitor_ready: true, status_received_at: physicalTelemetryAt },
+            },
+          },
+        },
+      },
+      telemetry: { robot_id: 'ainekio-p4-e6ebe5', vbat: 8.15, state: 'active', power_monitor_ready: true },
+      capabilities: { actions: ['move', 'captureImage'] },
+    },
+  })
+
+  // 1. Update via `robot_status_out` graph (`out.node.ts`) to `ainekio-v2-sim` on the SAME `sessionId: "ainekio-01"`
+  //    without live gateway status -> must clear stale 2026-11-25 8.15V / active telemetry!
+  const { outputs: [simOut] } = await statusGraph(username, [{
+    inputs: {
+      observation: {
+        sessionId: 'ainekio-01',
+        environmentId: 'ainekio',
+        timestamp: simObservationAt,
+        state: {
+          body: { authenticated: true, robotId: 'ainekio-v2-sim', motionAvailable: true },
+          gateway: { robots: { 'ainekio-v2-sim': { connected: true, virtual: true } } },
+        },
+        capabilities: { actions: ['move', 'captureImage'] },
+      },
+      userInstruction: 'What do you see?',
+    },
+  }])
+
+  const afterSimSwitch = loadRobotStatus(username)!
+  assert.equal(simOut.status.body.telemetryAt, '')
+  assert.equal(afterSimSwitch.body?.telemetryAt, '')
+  assert.equal(afterSimSwitch.sourceUpdatedAt.telemetry, '')
+  assert.deepEqual(afterSimSwitch.body?.battery, { voltage: null, observedAt: '' })
+  assert.deepEqual(afterSimSwitch.body?.motion, { available: true, activity: '', observedAt: '' })
+  assert.deepEqual(afterSimSwitch.body?.telemetry, {})
+
+  // 2. When `ainekio-v2-sim` reports its own live gateway status (`virtual: true`, `status_received_at: 2026-12-07`),
+  //    telemetryAt/motion update to the fresh simulator timestamp while virtual battery stays unmeasured (`null`).
+  const simStatusAt = '2026-12-07T17:22:30.000Z'
+  const withSimLive = saveRobotStatus(username, situation, {
+    ...sources,
+    generatedAt: simStatusAt,
+    sourceUpdatedAt: {
+      ...sources.sourceUpdatedAt,
+      environment: simStatusAt,
+      telemetry: physicalTelemetryAt,
+    },
+    body: {
+      sessionId: 'ainekio-01',
+      environmentId: 'ainekio',
+      connectionStatus: 'connected',
+      observationAt: simStatusAt,
+      telemetryAt: physicalTelemetryAt,
+      battery: { voltage: 8.15, observedAt: physicalTelemetryAt },
+      motion: { available: true, activity: 'active', observedAt: physicalTelemetryAt },
+      state: {
+        body: { authenticated: true, robotId: 'ainekio-v2-sim', motionAvailable: true },
+        gateway: {
+          robots: {
+            'ainekio-v2-sim': {
+              connected: true,
+              virtual: true,
+              status: {
+                vbat: 8.15,
+                state: 'idle',
+                power_monitor_ready: true,
+                status_received_at: simStatusAt,
+                robot_id: 'ainekio-v2-sim',
+              },
+            },
+          },
+        },
+      },
+      telemetry: { robot_id: 'ainekio-v2-sim', vbat: 8.15, state: 'active' },
+      capabilities: { actions: ['move', 'captureImage'] },
+    },
+  })
+  assert.equal(withSimLive.body?.telemetryAt, simStatusAt)
+  assert.equal(withSimLive.sourceUpdatedAt.telemetry, simStatusAt)
+  assert.deepEqual(withSimLive.body?.battery, { voltage: null, observedAt: '' })
+  assert.deepEqual(withSimLive.body?.motion, { available: true, activity: 'idle', observedAt: simStatusAt })
+
+  // 3. Same physical robot reporting `power_monitor_ready: false` clears prior measured battery voltage
+  //    instead of retaining stale 8.15V, while valid measured battery updates still correlate.
+  const physUser = `status-power-unready-${randomUUID().slice(0, 8)}`
+  const t1 = '2026-12-07T18:00:00.000Z'
+  const t2 = '2026-12-07T18:01:00.000Z'
+  saveRobotStatus(physUser, situation, {
+    ...sources,
+    generatedAt: t1,
+    body: {
+      sessionId: 'ainekio-01',
+      environmentId: 'ainekio',
+      connectionStatus: 'connected',
+      observationAt: t1,
+      telemetryAt: t1,
+      battery: { voltage: 8.15, observedAt: t1 },
+      motion: { available: true, activity: 'idle', observedAt: t1 },
+      state: {
+        body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', motionAvailable: true },
+        gateway: {
+          robots: {
+            'ainekio-p4-e6ebe5': {
+              connected: true,
+              virtual: false,
+              status: { vbat: 8.15, state: 'idle', power_monitor_ready: true, status_received_at: t1 },
+            },
+          },
+        },
+      },
+      telemetry: { robot_id: 'ainekio-p4-e6ebe5', vbat: 8.15, state: 'idle' },
+      capabilities: { actions: ['move'] },
+    },
+  })
+  const afterUnready = saveRobotStatus(physUser, situation, {
+    ...sources,
+    generatedAt: t2,
+    body: {
+      sessionId: 'ainekio-01',
+      environmentId: 'ainekio',
+      connectionStatus: 'connected',
+      observationAt: t2,
+      telemetryAt: t1,
+      battery: { voltage: 8.15, observedAt: t1 },
+      motion: { available: true, activity: 'idle', observedAt: t1 },
+      state: {
+        body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', motionAvailable: true },
+        gateway: {
+          robots: {
+            'ainekio-p4-e6ebe5': {
+              connected: true,
+              virtual: false,
+              status: { vbat: 0, state: 'idle', power_monitor_ready: false, status_received_at: t2 },
+            },
+          },
+        },
+      },
+      telemetry: { robot_id: 'ainekio-p4-e6ebe5', vbat: 8.15, state: 'idle' },
+      capabilities: { actions: ['move'] },
+    },
+  })
+  assert.equal(afterUnready.body?.telemetryAt, t2)
+  assert.deepEqual(afterUnready.body?.battery, { voltage: null, observedAt: '' })
+})

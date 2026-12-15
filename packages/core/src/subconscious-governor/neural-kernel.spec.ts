@@ -4,6 +4,11 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import {
+  DEFAULT_HOMEOSTATIC_AFFECT,
+  evolveHomeostaticAffect,
+  resetForegroundMindCache,
+} from './foreground-mind.js';
+import {
   getDefaultSubconsciousCoreModel,
   loadSubconsciousCoreFromDir,
   resolveDefaultSubconsciousModelDir,
@@ -104,6 +109,7 @@ function makeBodyToken(opts?: {
   llm9bBusy?: boolean;
   queuePressureNorm?: number;
   unexploredRatio?: number;
+  secondsStationary?: number;
   secSinceHumanSpeech?: number;
   dtSeconds?: number;
 }): BodyAndComputeToken {
@@ -120,7 +126,7 @@ function makeBodyToken(opts?: {
   s[14] = 0.72;
   s[15] = opts?.unexploredRatio ?? 0.06;
   s[16] = 0.1;
-  s[18] = walking ? 0 : logNorm(35, 1800);
+  s[18] = walking ? 0 : logNorm(opts?.secondsStationary ?? 35, 1800);
   s[19] = opts?.micVadActive ? 1 : 0;
   s[20] = opts?.openUserRequest ? 1 : 0;
   s[21] = opts?.kokoroSpeaking ? 1 : 0;
@@ -153,9 +159,12 @@ function makePersonaToken(opts?: {
   hasDreamResidue?: boolean;
   ownerPresent?: boolean;
   connected?: boolean;
+  bodyConnected?: boolean;
   cognitiveLoad?: number;
   valence?: number;
   arousal?: number;
+  curiosityDrive?: number;
+  restlessness?: number;
   personaText?: string;
 }): PersonaAffectToken {
   const hour = opts?.localHour ?? 14.5;
@@ -164,8 +173,8 @@ function makePersonaToken(opts?: {
     valence: opts?.valence ?? 0.25,
     arousal: opts?.arousal ?? 0.48,
     socialWarmth: 0.62,
-    curiosityDrive: 0.55,
-    restlessness: 0.22,
+    curiosityDrive: opts?.curiosityDrive ?? 0.55,
+    restlessness: opts?.restlessness ?? 0.22,
     cognitiveLoad: opts?.cognitiveLoad ?? 0.2,
   };
   const s = new Float32Array(PERSONA_AFFECT_SCALAR_DIM);
@@ -184,7 +193,7 @@ function makePersonaToken(opts?: {
   s[12] = opts?.hasParkedObjective ? 1 : 0;
   s[13] = opts?.hasDreamResidue ? 1 : 0;
   s[14] = opts?.ownerPresent ? 1 : 0;
-  s[15] = (opts?.connected ?? true) ? 1 : 0;
+  s[15] = (opts?.bodyConnected ?? opts?.connected ?? true) ? 1 : 0;
 
   const summary = opts?.personaText ?? 'Ainekio [facet: playful & observant] — curious, warm embodied companion';
   return {
@@ -753,12 +762,66 @@ test('Scenario (b): Seeing "dirty dishes in sink" spikes MemoryDesireResonanceHe
       assert.ok(plantsScore < 0.2, `[${label}] Expected unrelated plants desire < 0.2, got ${plantsScore}`);
       assert.ok(booksScore < 0.2, `[${label}] Expected unrelated books desire < 0.2, got ${booksScore}`);
       assert.ok(guitarScore < 0.2, `[${label}] Expected unrelated guitar desire < 0.2, got ${guitarScore}`);
-      assert.equal(
-        out.cortexEscalation.action,
-        approved ? 'escalate_embodied_loop' : 'dispatch_desire_agent',
-      );
-      assert.equal(out.cortexEscalation.targetTokenIndex, 2);
+      if (approved) {
+        assert.equal(out.cortexEscalation.action, 'escalate_embodied_loop');
+        assert.equal(out.cortexEscalation.targetTokenIndex, 2);
+      } else {
+        assert.notEqual(
+          out.cortexEscalation.action,
+          'dispatch_desire_agent',
+          `[${label}] Awake connected robot must not trigger dispatch_desire_agent on unapproved desires`,
+        );
+      }
     }
+
+    // Offline / disconnected-body downtime (`bodyConnected: false`) with unapproved desire wish/cue -> dispatch_desire_agent
+    const offlineSession = new SubconsciousGovernorSession(model);
+    const offlineOut = offlineSession.step(
+      makeTokenSet({
+        sceneEntities: [],
+        bodyAndCompute: makeBodyToken({
+          connected: false,
+          walking: false,
+          activeEmbodiedExec: false,
+          secSinceHumanSpeech: 900,
+        }),
+        personaAffect: makePersonaToken({ bodyConnected: false }),
+        goalsDesiresObjectives: [
+          makeGoalToken({
+            id: 'stand-1',
+            kind: 'standing_goal',
+            title: 'Standing goal: Notice subtle social cues and keep shared promises and unfinished tasks',
+            embedding: embedFn('Standing goal: Notice subtle social cues and keep shared promises and unfinished tasks'),
+          }),
+          makeGoalToken({
+            id: 'des-dishes',
+            desireId: 'des-dishes',
+            kind: 'desire',
+            title: 'Wash the dishes',
+            embedding: embedFn('Wash the dishes'),
+            isDormant: true,
+            isActiveReady: false,
+          }),
+        ],
+        streamMemories: [
+          makeStreamToken({
+            id: 'dd-wish-offline',
+            sourceKind: 'daydream',
+            speaker: 'self',
+            text: 'Daydream wish seed: I wish I could help wash the dirty dishes in the sink and keep the kitchen tidy',
+            ageSeconds: 8,
+            isWish: true,
+            importance: 0.85,
+            vividness: 0.8,
+          }),
+        ],
+      }),
+    );
+    assert.equal(
+      offlineOut.cortexEscalation.action,
+      'dispatch_desire_agent',
+      `[${label}] Offline downtime with wish/unapproved desire should dispatch_desire_agent`,
+    );
   };
 
   // 1. Cold-tick / offline hash space
@@ -1173,4 +1236,191 @@ test('Scenario (f): Watchful post-activity idle holds subconscious (0% GPU), whi
   assert.equal(transOut.cortexEscalation.action, 'escalate_embodied_loop');
   assert.equal(transOut.cortexEscalation.selectedOperationId, 'robot-autonomy-executor');
   assert.equal(transOut.parallelReflex.faceExpression, 'curious');
+});
+
+test('Scenario (g): Realistic conversation buffer + passive nascent desires do not freeze SubconsciousCore, and 5 Hz homeostatic stillness builds boredom smoothly', () => {
+  const model = loadSubconsciousCoreFromDir();
+
+  // 1a. Unexplored room (`unexploredRatio >= 0.5`) with realistic human+assistant turns and passive nascent desires -> escalate_embodied_loop
+  const exploreBody = makeBodyToken({
+    connected: true,
+    unexploredRatio: 0.65,
+    secondsStationary: 45,
+    secSinceHumanSpeech: 180,
+  });
+  exploreBody.scalars[31] = logNorm(95, 1800);
+  const exploreOut = new SubconsciousGovernorSession(model).step(
+    makeTokenSet({
+      sceneEntities: [
+        makeSceneEntity({
+          trackId: 'box-unexplored',
+          label: 'cardboard box',
+          semanticText: 'cardboard box near studio corner',
+          bearingDeg: 18,
+          rangeMeters: 2.1,
+          novelty: 0.62,
+          justAppeared: true,
+          inspected: false,
+          ageSeconds: 1.5,
+        }),
+      ],
+      bodyAndCompute: exploreBody,
+      personaAffect: makePersonaToken({
+        bodyConnected: true,
+        curiosityDrive: 0.68,
+        restlessness: 0.42,
+      }),
+      goalsDesiresObjectives: [
+        makeGoalToken({
+          id: 'stand-1',
+          kind: 'standing_goal',
+          title: 'Standing goal: Be a perceptive, warm, genuine embodied companion with Greg',
+        }),
+        makeGoalToken({
+          id: 'des-nascent-1',
+          desireId: 'des-nascent-1',
+          kind: 'desire',
+          title: 'Research quiet cooling fans for the workshop PC',
+          isDormant: true,
+          isNascent: true,
+          isActiveReady: false,
+          strength: 0.45,
+        }),
+      ],
+      streamMemories: [
+        makeStreamToken({
+          id: 'conv-user-1',
+          sourceKind: 'human_turn',
+          speaker: 'Greg',
+          text: 'Greg: Alright, I am going to sit at my desk for a bit while you hang out.',
+          ageSeconds: 180,
+        }),
+        makeStreamToken({
+          id: 'conv-asst-1',
+          sourceKind: 'assistant_turn',
+          speaker: 'self',
+          text: 'Sounds good! I will look around the room and keep an eye on things.',
+          ageSeconds: 175,
+        }),
+      ],
+    }),
+  );
+  assert.equal(exploreOut.cortexEscalation.action, 'escalate_embodied_loop');
+
+  // 1b. Prolonged physical stillness with elevated restlessness/boredom -> escalates awake companion action (neither hold_subconscious nor dispatch_desire_agent)
+  const boredBody = makeBodyToken({
+    connected: true,
+    unexploredRatio: 0.12,
+    secondsStationary: 105,
+    secSinceHumanSpeech: 420,
+  });
+  boredBody.scalars[31] = logNorm(140, 1800);
+  const boredOut = new SubconsciousGovernorSession(model).step(
+    makeTokenSet({
+      sceneEntities: [
+        makeSceneEntity({
+          trackId: 'desk-bored',
+          label: 'desk',
+          semanticText: 'wooden office desk',
+          bearingDeg: 0,
+          rangeMeters: 2.5,
+          novelty: 0.15,
+          inspected: true,
+          ageSeconds: 120,
+        }),
+      ],
+      bodyAndCompute: boredBody,
+      personaAffect: makePersonaToken({
+        bodyConnected: true,
+        curiosityDrive: 0.74,
+        restlessness: 0.72,
+      }),
+      goalsDesiresObjectives: [
+        makeGoalToken({
+          id: 'stand-1',
+          kind: 'standing_goal',
+          title: 'Standing goal: Be a perceptive, warm, genuine embodied companion with Greg',
+        }),
+        makeGoalToken({
+          id: 'des-nascent-2',
+          desireId: 'des-nascent-2',
+          kind: 'desire',
+          title: 'Organize old notes about home automation',
+          isDormant: true,
+          isNascent: true,
+          isActiveReady: false,
+          strength: 0.42,
+        }),
+      ],
+      streamMemories: [
+        makeStreamToken({
+          id: 'conv-user-2',
+          sourceKind: 'human_turn',
+          speaker: 'Greg',
+          text: 'Greg: Catch you in a bit, feel free to wander or think.',
+          ageSeconds: 420,
+        }),
+        makeStreamToken({
+          id: 'conv-asst-2',
+          sourceKind: 'assistant_turn',
+          speaker: 'self',
+          text: 'Will do! Let me know if you need anything.',
+          ageSeconds: 415,
+        }),
+      ],
+    }),
+  );
+  assert.notEqual(
+    boredOut.cortexEscalation.action,
+    'hold_subconscious',
+    'Prolonged stillness with elevated restlessness must escalate an awake companion action instead of freezing in hold_subconscious',
+  );
+  assert.notEqual(
+    boredOut.cortexEscalation.action,
+    'dispatch_desire_agent',
+    'Awake connected companion must not dispatch_desire_agent while bored',
+  );
+
+  // 2. Continuous-time 5 Hz `evolveHomeostaticAffect` (`dt = 0.2s` over 120 ticks)
+  resetForegroundMindCache();
+  const testUser = `affect-5hz-check-${Date.now()}`;
+  let state = evolveHomeostaticAffect(testUser, {}, 0, 'companion', { persistToDisk: false });
+  // 2a. Repeated small negative neural deltas at 5 Hz must integrate at the 1-second rate without collapsing curiosityDrive to 0
+  for (let tick = 0; tick < 100; tick += 1) {
+    state = evolveHomeostaticAffect(
+      testUser,
+      { curiosityDrive: -0.015, arousal: -0.01, restlessness: -0.005 },
+      0.2,
+      undefined,
+      { persistToDisk: false, bodyConnected: true, secondsStationary: 10, activeWork: false },
+    );
+  }
+  assert.ok(
+    state.affect.curiosityDrive > 0.15,
+    `5 Hz dt-scaled integration must not collapse curiosityDrive to 0 (got ${state.affect.curiosityDrive})`,
+  );
+  assert.ok(
+    state.affect.restlessness > 0.05,
+    `5 Hz dt-scaled integration must not collapse restlessness to 0 (got ${state.affect.restlessness})`,
+  );
+
+  // 2b. Prolonged physical stillness (`secondsStationary = 90s`, `bodyConnected = true`, `activeWork = false`) raises restlessness and curiosityDrive above baseline
+  for (let tick = 0; tick < 450; tick += 1) {
+    state = evolveHomeostaticAffect(
+      testUser,
+      { curiosityDrive: 0, restlessness: 0 },
+      0.2,
+      undefined,
+      { persistToDisk: false, bodyConnected: true, secondsStationary: 90, activeWork: false },
+    );
+  }
+  assert.ok(
+    state.affect.restlessness > DEFAULT_HOMEOSTATIC_AFFECT.restlessness + 0.15,
+    `Prolonged stillness must raise restlessness well above baseline ${DEFAULT_HOMEOSTATIC_AFFECT.restlessness} (got ${state.affect.restlessness})`,
+  );
+  assert.ok(
+    state.affect.curiosityDrive > DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive + 0.08,
+    `Prolonged stillness must raise curiosityDrive above baseline ${DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive} (got ${state.affect.curiosityDrive})`,
+  );
+  resetForegroundMindCache();
 });

@@ -1,7 +1,12 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
+import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
+import { loadBackendConfig } from '../../llm-backend.js'
+import { resolveModelForCognitiveMode } from '../../model-resolver.js'
 import { ROOT } from '../../path-builder.js'
 import { TerminalProcess } from '../process.js'
 import { terminalJobs } from '../paths.js'
@@ -13,6 +18,7 @@ import {
   buildSanitizedChildEnv,
   parseBigBrotherTerminalEvent,
   prepareIsolatedGeminiHome,
+  prepareIsolatedQwenHome,
   providerLabel,
   type BigBrotherSessionResult,
   type ParsedBigBrotherEvent,
@@ -21,6 +27,488 @@ import {
 
 const MAX_RESULT = 4 * 1024 * 1024
 const GRANDCHILD_STDIO_IDLE_GRACE_MS = 200
+const MAX_PROXY_REQUEST_BYTES = 64 * 1024 * 1024
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'content-length',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailers',
+  'upgrade',
+])
+
+export interface LlamaCppLoraAdapterSpec {
+  path?: string
+  id?: number
+  scale: number
+}
+
+export interface EphemeralLlamaCppLoraProxyOptions {
+  upstreamEndpoint: string
+  model: string
+  loraAdapters: LlamaCppLoraAdapterSpec[]
+  enableThinking?: boolean
+}
+
+export interface EphemeralLlamaCppLoraProxy {
+  port: number
+  endpoint: string
+  baseUrl: string
+  close: () => Promise<void>
+}
+
+interface LoadedLlamaAdapter {
+  id: number
+  path: string
+  scale: number
+}
+
+function sendProxyJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  if (res.destroyed || res.writableEnded) return
+  const body = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8')
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': String(body.length),
+    Connection: 'close',
+  })
+  res.end(body)
+}
+
+function normalizeAdapterPath(value: string): string {
+  return path.resolve(value)
+}
+
+function extractLoraAdaptersFromModel(resolved: {
+  options?: Record<string, unknown>
+  adapters?: string[]
+  metadata?: Record<string, unknown>
+}): LlamaCppLoraAdapterSpec[] {
+  const result: LlamaCppLoraAdapterSpec[] = []
+  const rawLora = resolved.options?.lora
+  if (Array.isArray(rawLora) && rawLora.length > 0) {
+    for (const entry of rawLora) {
+      if (!entry || typeof entry !== 'object') continue
+      const record = entry as Record<string, unknown>
+      const scale = typeof record.scale === 'number' && Number.isFinite(record.scale) ? record.scale : 1
+      if (typeof record.path === 'string' && record.path.trim()) {
+        result.push({ path: record.path.trim(), scale })
+      } else if (typeof record.id === 'number' && Number.isInteger(record.id) && record.id >= 0) {
+        result.push({ id: record.id, scale })
+      }
+    }
+    if (result.length > 0) return result
+  }
+
+  if (Array.isArray(resolved.adapters) && resolved.adapters.length > 0) {
+    for (const adapterPath of resolved.adapters) {
+      if (typeof adapterPath === 'string' && adapterPath.trim()) {
+        result.push({ path: adapterPath.trim(), scale: 1 })
+      }
+    }
+    if (result.length > 0) return result
+  }
+
+  const artifactPath = resolved.metadata?.artifactPath
+  if (typeof artifactPath === 'string' && artifactPath.trim().endsWith('.gguf')) {
+    result.push({ path: artifactPath.trim(), scale: 1 })
+  }
+
+  return result
+}
+
+export interface QwenLocalLlamaCppTarget {
+  upstreamEndpoint: string
+  model: string
+  loraAdapters: LlamaCppLoraAdapterSpec[]
+  contextWindow?: number
+  enableThinking?: boolean
+}
+
+/**
+ * Resolves the profile's `coder` role for local `qwen-code` runs.
+ * Returns a local llama.cpp proxy target only when `coder` resolves to `provider === 'llama-cpp'`.
+ */
+export function resolveQwenLocalLlamaCppTarget(
+  username: string | undefined,
+  options: TerminalProviderOptions,
+): QwenLocalLlamaCppTarget | null {
+  const owner = typeof username === 'string' ? username.trim() : ''
+  if (!owner || owner === 'anonymous' || owner === 'guest') return null
+  let resolved
+  try {
+    resolved = resolveModelForCognitiveMode('agent', 'coder', owner)
+  } catch {
+    return null
+  }
+  if (resolved.provider !== 'llama-cpp') return null
+
+  const backendConfig = loadBackendConfig()
+  const upstreamEndpoint = (
+    typeof resolved.options?.endpoint === 'string' && resolved.options.endpoint.trim()
+      ? resolved.options.endpoint.trim()
+      : backendConfig.llamaCpp.endpoint
+  ).replace(/\/+$/, '')
+  const model = options.diagnostic?.model?.trim()
+    || options.model?.trim()
+    || resolved.model?.trim()
+    || backendConfig.llamaCpp.model?.trim()
+  if (!upstreamEndpoint || !model) return null
+
+  const contextWindow = typeof resolved.options?.contextWindow === 'number'
+    && Number.isInteger(resolved.options.contextWindow)
+    && resolved.options.contextWindow > 0
+    ? resolved.options.contextWindow
+    : backendConfig.llamaCpp.contextWindow
+  const enableThinking = options.enableThinking !== undefined
+    ? options.enableThinking
+    : options.diagnostic?.reasoning
+      ? true
+      : typeof resolved.options?.enableThinking === 'boolean'
+        ? resolved.options.enableThinking
+        : undefined
+
+  return {
+    upstreamEndpoint,
+    model,
+    loraAdapters: extractLoraAdaptersFromModel(resolved),
+    contextWindow,
+    enableThinking,
+  }
+}
+
+/**
+ * Zero-dependency loopback (`127.0.0.1`, ephemeral port `0`) OpenAI-compatible HTTP proxy
+ * for `qwen-code` -> `llama-server`. Maps configured LoRA adapter file paths to native
+ * integer adapter IDs via `GET /lora-adapters?model=...` (cached once per model with
+ * automatic refresh on mismatch or upstream error), injects `"lora"` and `"cache_prompt": true`,
+ * and forwards JSON and SSE streaming responses transparently.
+ */
+export async function startEphemeralLlamaCppLoraProxy(
+  options: EphemeralLlamaCppLoraProxyOptions,
+): Promise<EphemeralLlamaCppLoraProxy> {
+  const upstreamUrl = new URL(options.upstreamEndpoint)
+  if (upstreamUrl.protocol !== 'http:' && upstreamUrl.protocol !== 'https:') {
+    throw new Error(`Unsupported llama.cpp upstream protocol: ${upstreamUrl.protocol}`)
+  }
+  const upstreamBase = upstreamUrl.origin
+  const requestUpstream = upstreamUrl.protocol === 'https:' ? https.request : http.request
+  const adapterCache = new Map<string, LoadedLlamaAdapter[]>()
+  const inflightUpstream = new Set<http.ClientRequest>()
+  let closed = false
+
+  async function fetchLoadedAdapters(targetModel: string): Promise<LoadedLlamaAdapter[]> {
+    const route = `/lora-adapters?model=${encodeURIComponent(targetModel)}`
+    let lastError = ''
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (closed) throw new Error('Ephemeral llama.cpp LoRA proxy closed')
+      const response = await new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+        const req = requestUpstream(new URL(`${upstreamBase}${route}`), {
+          method: 'GET',
+          agent: false,
+          headers: { Accept: 'application/json', Connection: 'close' },
+        }, res => {
+          res.setEncoding('utf8')
+          let body = ''
+          res.on('data', chunk => { body += chunk })
+          res.on('end', () => resolve({ statusCode: res.statusCode ?? 0, body }))
+          res.on('error', reject)
+        })
+        inflightUpstream.add(req)
+        req.once('close', () => inflightUpstream.delete(req))
+        req.once('error', reject)
+        req.end()
+      })
+
+      if (response.statusCode === 503 && attempt < 3) {
+        lastError = response.body.slice(0, 300)
+        await delay(250 * (attempt + 1))
+        continue
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw new Error(`GET ${route} returned HTTP ${response.statusCode}: ${response.body.slice(0, 300)}`)
+      }
+      const parsed = JSON.parse(response.body)
+      if (!Array.isArray(parsed)) {
+        throw new Error(`GET ${route} returned a non-array response`)
+      }
+      const adapters: LoadedLlamaAdapter[] = []
+      for (const item of parsed) {
+        if (
+          !item
+          || typeof item !== 'object'
+          || !Number.isInteger((item as Record<string, unknown>).id)
+          || typeof (item as Record<string, unknown>).path !== 'string'
+        ) {
+          throw new Error(`GET ${route} returned an invalid adapter entry`)
+        }
+        const entry = item as { id: number; path: string; scale?: unknown }
+        adapters.push({
+          id: entry.id,
+          path: entry.path,
+          scale: typeof entry.scale === 'number' && Number.isFinite(entry.scale) ? entry.scale : 0,
+        })
+      }
+      adapterCache.set(targetModel, adapters)
+      return adapters
+    }
+    throw new Error(`GET ${route} returned HTTP 503 after retries: ${lastError}`)
+  }
+
+  function matchAdapters(
+    specs: readonly LlamaCppLoraAdapterSpec[],
+    loaded: readonly LoadedLlamaAdapter[],
+  ): Array<{ id: number; scale: number }> | null {
+    const resolved: Array<{ id: number; scale: number }> = []
+    for (const spec of specs) {
+      if (typeof spec.path === 'string' && spec.path.length > 0) {
+        const normalizedTarget = normalizeAdapterPath(spec.path)
+        const matched = loaded.find(entry => (
+          entry.path === spec.path || normalizeAdapterPath(entry.path) === normalizedTarget
+        ))
+        if (!matched) return null
+        resolved.push({ id: matched.id, scale: spec.scale })
+      } else if (typeof spec.id === 'number' && Number.isInteger(spec.id)) {
+        resolved.push({ id: spec.id, scale: spec.scale })
+      }
+    }
+    return resolved
+  }
+
+  async function resolveLoraPayload(targetModel: string): Promise<Array<{ id: number; scale: number }>> {
+    if (options.loraAdapters.length === 0) return []
+    const needsPathLookup = options.loraAdapters.some(spec => typeof spec.path === 'string' && spec.path.length > 0)
+    if (!needsPathLookup) {
+      return options.loraAdapters
+        .filter((spec): spec is LlamaCppLoraAdapterSpec & { id: number } => Number.isInteger(spec.id))
+        .map(spec => ({ id: spec.id, scale: spec.scale }))
+    }
+
+    const cached = adapterCache.get(targetModel)
+    if (cached) {
+      const fromCache = matchAdapters(options.loraAdapters, cached)
+      if (fromCache) return fromCache
+    }
+
+    const fresh = await fetchLoadedAdapters(targetModel)
+    const fromFresh = matchAdapters(options.loraAdapters, fresh)
+    if (!fromFresh) {
+      const missing = options.loraAdapters
+        .filter(spec => spec.path && !fresh.some(entry => (
+          entry.path === spec.path || normalizeAdapterPath(entry.path) === normalizeAdapterPath(spec.path!)
+        )))
+        .map(spec => spec.path)
+      throw new Error(`llama.cpp adapter(s) not loaded for model ${targetModel}: ${missing.join(', ')}`)
+    }
+    return fromFresh
+  }
+
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const method = req.method || 'GET'
+      const rawUrl = req.url || '/'
+      const pathname = rawUrl.split('?', 1)[0].replace(/\/+$/, '')
+
+      const bodyChunks: Buffer[] = []
+      let bodyBytes = 0
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        bodyBytes += buf.length
+        if (bodyBytes > MAX_PROXY_REQUEST_BYTES) {
+          sendProxyJson(res, 413, { error: { message: 'Request body exceeds proxy limit' } })
+          return
+        }
+        bodyChunks.push(buf)
+      }
+
+      let forwardBody = Buffer.concat(bodyChunks)
+      let modelForInvalidation: string | undefined
+
+      if (method === 'POST' && pathname.endsWith('/chat/completions') && forwardBody.length > 0) {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(forwardBody.toString('utf8'))
+        } catch (error) {
+          sendProxyJson(res, 400, {
+            error: { message: `Invalid JSON body: ${error instanceof Error ? error.message : String(error)}` },
+          })
+          return
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const payload = { ...(parsed as Record<string, unknown>) }
+          const targetModel = typeof payload.model === 'string' && payload.model.trim()
+            ? payload.model.trim()
+            : options.model
+          if (!payload.model && targetModel) payload.model = targetModel
+          if (payload.cache_prompt === undefined) payload.cache_prompt = true
+          if (options.enableThinking !== undefined) {
+            const existingKwargs = payload.chat_template_kwargs
+              && typeof payload.chat_template_kwargs === 'object'
+              && !Array.isArray(payload.chat_template_kwargs)
+              ? { ...(payload.chat_template_kwargs as Record<string, unknown>) }
+              : {}
+            if (existingKwargs.enable_thinking === undefined) {
+              existingKwargs.enable_thinking = options.enableThinking
+            }
+            payload.chat_template_kwargs = existingKwargs
+          }
+          modelForInvalidation = targetModel
+          if (options.loraAdapters.length > 0) {
+            try {
+              const resolvedLora = await resolveLoraPayload(targetModel)
+              if (resolvedLora.length > 0) payload.lora = resolvedLora
+            } catch (error) {
+              adapterCache.delete(targetModel)
+              sendProxyJson(res, 502, {
+                error: {
+                  message: error instanceof Error ? error.message : String(error),
+                  type: 'lora_resolution_error',
+                },
+              })
+              return
+            }
+          }
+          forwardBody = Buffer.from(JSON.stringify(payload), 'utf8')
+        }
+      }
+
+      const forwardHeaders: http.OutgoingHttpHeaders = {}
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (value === undefined || HOP_BY_HOP_HEADERS.has(key.toLowerCase())) continue
+        forwardHeaders[key] = value
+      }
+      forwardHeaders.host = upstreamUrl.host
+      forwardHeaders.connection = 'close'
+      if (forwardBody.length > 0) {
+        forwardHeaders['content-length'] = String(forwardBody.length)
+      }
+
+      const targetUrl = new URL(`${upstreamBase}${rawUrl}`)
+      const upstreamReq = requestUpstream(targetUrl, {
+        method,
+        headers: forwardHeaders,
+        agent: false,
+      }, upstreamRes => {
+        const statusCode = upstreamRes.statusCode ?? 502
+        if (statusCode >= 400 && modelForInvalidation) {
+          adapterCache.delete(modelForInvalidation)
+        }
+        const responseHeaders: http.OutgoingHttpHeaders = {}
+        for (const [key, value] of Object.entries(upstreamRes.headers)) {
+          if (value === undefined) continue
+          const lower = key.toLowerCase()
+          if (lower === 'connection' || lower === 'keep-alive') continue
+          responseHeaders[key] = value
+        }
+        responseHeaders.connection = 'close'
+        if (!res.destroyed && !res.headersSent) {
+          res.writeHead(statusCode, responseHeaders)
+        }
+        upstreamRes.pipe(res)
+        upstreamRes.once('error', () => {
+          if (!res.destroyed) res.destroy()
+        })
+      })
+
+      inflightUpstream.add(upstreamReq)
+      upstreamReq.once('close', () => inflightUpstream.delete(upstreamReq))
+      upstreamReq.once('error', error => {
+        if (modelForInvalidation) adapterCache.delete(modelForInvalidation)
+        if (!res.headersSent) {
+          sendProxyJson(res, 502, {
+            error: { message: `Upstream llama.cpp error: ${error.message}` },
+          })
+        } else if (!res.destroyed) {
+          res.destroy()
+        }
+      })
+
+      res.once('close', () => {
+        if (!res.writableEnded) upstreamReq.destroy()
+      })
+
+      if (forwardBody.length > 0) {
+        upstreamReq.end(forwardBody)
+      } else {
+        upstreamReq.end()
+      }
+    })().catch(error => {
+      if (!res.headersSent) {
+        sendProxyJson(res, 500, {
+          error: { message: error instanceof Error ? error.message : String(error) },
+        })
+      } else if (!res.destroyed) {
+        res.destroy()
+      }
+    })
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+
+  const address = server.address()
+  if (!address || typeof address === 'string') {
+    server.close()
+    throw new Error('Failed to obtain ephemeral port for llama.cpp LoRA proxy')
+  }
+
+  let closing: Promise<void> | undefined
+  const close = (): Promise<void> => {
+    if (closing) return closing
+    closed = true
+    for (const req of inflightUpstream) {
+      req.destroy()
+    }
+    inflightUpstream.clear()
+    closing = new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections?.()
+    })
+    return closing
+  }
+
+  const endpoint = `http://127.0.0.1:${address.port}`
+  return {
+    port: address.port,
+    endpoint,
+    baseUrl: `${endpoint}/v1`,
+    close,
+  }
+}
+
+function applyQwenProxyArgs(args: readonly string[], proxyBaseUrl: string, model: string): string[] {
+  const next = [...args]
+  const stripFlag = (flags: readonly string[]) => {
+    for (let i = next.length - 1; i >= 0; i--) {
+      if (flags.includes(next[i])) {
+        next.splice(i, i + 1 < next.length ? 2 : 1)
+      } else if (flags.some(flag => next[i].startsWith(`${flag}=`))) {
+        next.splice(i, 1)
+      }
+    }
+  }
+  stripFlag(['--auth-type', '--openai-base-url', '--openai-api-key', '--model', '-m'])
+  const promptIndex = next.findIndex(arg => arg === '-p' || arg === '--prompt')
+  const insertAt = promptIndex >= 0 ? promptIndex : next.length
+  next.splice(
+    insertAt,
+    0,
+    '--auth-type', 'openai',
+    '--model', model,
+    '--openai-base-url', proxyBaseUrl,
+    '--openai-api-key', 'local',
+  )
+  return next
+}
 
 /** Runs the one provider invocation inside the Terminal agent; no worker or file polling. */
 export async function runProvider(
@@ -33,6 +521,7 @@ export async function runProvider(
   fs.mkdirSync(terminalJobs, { recursive: true, mode: 0o700 })
   const invocation = buildBigBrotherCLIInvocation(provider, prompt, options, terminalJobs)
   let owned: TerminalProcess | undefined
+  let loraProxy: EphemeralLlamaCppLoraProxy | undefined
   let finalText = ''
   let stderr = ''
   let failure: string | undefined
@@ -42,6 +531,11 @@ export async function runProvider(
   let cancellation: Promise<void> | undefined
   let modelTurnCompleted = false
   const cleanup = async () => {
+    if (loraProxy) {
+      const activeProxy = loraProxy
+      loraProxy = undefined
+      await activeProxy.close().catch(() => {})
+    }
     if (owned) await owned.stop()
     try {
       fs.rmSync(invocation.tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
@@ -63,16 +557,51 @@ export async function runProvider(
     await display(terminalHeading(`MetaHuman Big Brother — ${label}`))
     signal.throwIfAborted()
 
-    const readOnly = options.toolAccess === 'read-only' || options.diagnostic?.access === 'read-only'
+    const readOnly = options.toolAccess === 'read-only'
+      || options.diagnostic?.access === 'read-only'
+      || options.policyTier === 'read-only'
+    const allowNonWorkspaceAccess = !readOnly
+      && options.policyTier !== 'edit-only'
+      && options.policyTier !== 'workspace-bounded'
     let isolatedHome: string | undefined
+    let spawnArgs = invocation.args
+    const extraEnv: Record<string, string> = {
+      ...(invocation.env || {}),
+    }
+
     if (provider === 'gemini' && !options.diagnostic && !options.session) {
       isolatedHome = prepareIsolatedGeminiHome(invocation.tempDir, {
-        allowNonWorkspaceAccess: !readOnly,
+        allowNonWorkspaceAccess,
       }).isolatedHome
+    } else if (provider === 'qwen-code') {
+      const qwenLocalTarget = resolveQwenLocalLlamaCppTarget(options.username, options)
+      if (qwenLocalTarget) {
+        loraProxy = await startEphemeralLlamaCppLoraProxy({
+          upstreamEndpoint: qwenLocalTarget.upstreamEndpoint,
+          model: qwenLocalTarget.model,
+          loraAdapters: qwenLocalTarget.loraAdapters,
+          enableThinking: qwenLocalTarget.enableThinking,
+        })
+        isolatedHome = prepareIsolatedQwenHome(invocation.tempDir, {
+          baseUrl: loraProxy.baseUrl,
+          model: qwenLocalTarget.model,
+          contextWindow: qwenLocalTarget.contextWindow,
+          linkSessions: Boolean(options.session || options.diagnostic),
+        }).isolatedHome
+        extraEnv.OPENAI_BASE_URL = loraProxy.baseUrl
+        extraEnv.OPENAI_API_KEY = 'local'
+        extraEnv.OPENAI_MODEL = qwenLocalTarget.model
+        extraEnv.LOCAL_LLAMACPP_BASE_URL = loraProxy.baseUrl
+        extraEnv.LOCAL_LLAMACPP_API_KEY = 'local'
+        spawnArgs = applyQwenProxyArgs(invocation.args, loraProxy.baseUrl, qwenLocalTarget.model)
+      }
     }
-    const childEnv = buildSanitizedChildEnv(provider, isolatedHome)
+    const childEnv: NodeJS.ProcessEnv = {
+      ...buildSanitizedChildEnv(provider, isolatedHome),
+      ...extraEnv,
+    }
 
-    const child = spawn(invocation.command, invocation.args, {
+    const child = spawn(invocation.command, spawnArgs, {
       cwd: invocation.cwd || options.workingDirectory || ROOT,
       detached: true,
       env: childEnv,
@@ -160,6 +689,14 @@ export async function runProvider(
       }
       await displayEvent(parsed)
       observe(parsed)
+      if (parsed.turnCompleted) {
+        modelTurnCompleted = true
+        setTimeout(() => {
+          if (owned && !streamsClosed) {
+            owned.stop().catch(() => {})
+          }
+        }, 400).unref()
+      }
     }
     const stdoutTask = invocation.appServer ? runCodexModelTurn(
       child,
@@ -197,6 +734,7 @@ export async function runProvider(
       child.stderr.setEncoding('utf8')
       for await (const chunk of child.stderr) {
         lastStreamActivity = Date.now()
+        if (modelTurnCompleted) continue
         const text = String(chunk)
         stderr = (stderr + text).slice(-8192)
         await display(sanitizeTerminalText(text).replace(/\n/g, '\r\n'))

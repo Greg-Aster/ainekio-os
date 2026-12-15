@@ -13,6 +13,7 @@ export const BACKEND_IDS = {
   CLAUDE_CODE: 'claude-code',
   CODEX: 'codex',
   GEMINI: 'gemini',
+  QWEN_CODE: 'qwen-code',
 } as const;
 
 export type BackendId = (typeof BACKEND_IDS)[keyof typeof BACKEND_IDS];
