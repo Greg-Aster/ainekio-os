@@ -1321,3 +1321,127 @@ test('recovery treats queued graph.resume tasks as claimed and avoids duplicate 
     store.close()
   }
 })
+
+test('interrupted environment.tools reconciles against its child workflow across restart instead of parking forever in outcome_unknown', async () => {
+  const username = 'tools-recovery-profile'
+  authenticate(username)
+
+  // 1. Pre-entry interruption (no child execution created yet) safely releases for redelivery.
+  const preEntryParent = await fixture(username, 'environment.tools')
+  let preEntryTaskId = ''
+  {
+    const manager = new UnifiedQueueManager()
+    const store = openExecutionStore(username)
+    try {
+      const lease = store.claim(preEntryParent.executionId, definition)
+      const task = manager.enqueue({
+        ...executionWorkInput(store, store.dispatch(preEntryParent.effectId)),
+        type: 'big_brother_escalation',
+        handler: 'environment.tools',
+        resource: 'big-brother-tools',
+        durable: {
+          executionId: preEntryParent.executionId,
+          effectId: preEntryParent.effectId,
+          scope: 'independent',
+          recovery: 'reconcile',
+        },
+      })
+      preEntryTaskId = task.id
+      store.acknowledgeAdmission(preEntryParent.effectId, task.id)
+      store.settle(lease, 'completed')
+      store.release(lease)
+      assert.ok(manager.claim(task.id))
+    } finally {
+      store.close()
+    }
+    const restarted = new UnifiedQueueManager()
+    restarted.importState(JSON.parse(JSON.stringify(manager.exportState())))
+    assert.equal(restarted.getTask(preEntryTaskId)?.state, 'waiting')
+    assert.equal(restarted.getTask(preEntryTaskId)?.waitingReason, 'outcome_unknown')
+    await recoverDurableExecutions(restarted, 30)
+    assert.equal(restarted.getTask(preEntryTaskId)?.state, 'queued', 'Unentered environment.tools work must requeue cleanly')
+  }
+
+  // 2. Post-entry interruption: parked outcome_unknown parent does not block child recovery, and settles once child fails or completes.
+  for (const childOutcome of ['failed', 'completed'] as const) {
+    const parent = await fixture(username, 'environment.tools')
+    const manager = new UnifiedQueueManager()
+    const store = openExecutionStore(username)
+    let taskId = ''
+    let childExecutionId = ''
+    try {
+      const parentLease = store.claim(parent.executionId, definition)
+      const task = manager.enqueue({
+        ...executionWorkInput(store, store.dispatch(parent.effectId)),
+        type: 'big_brother_escalation',
+        handler: 'environment.tools',
+        resource: 'big-brother-tools',
+        durable: {
+          executionId: parent.executionId,
+          effectId: parent.effectId,
+          scope: 'independent',
+          recovery: 'reconcile',
+        },
+      })
+      taskId = task.id
+      store.acknowledgeAdmission(parent.effectId, task.id)
+      store.settle(parentLease, 'completed')
+      store.release(parentLease)
+      assert.ok(manager.claim(task.id))
+
+      const child = store.create(username, { ...definition, graphId: 'Big Brother Tool Workflow' })
+      childExecutionId = child.executionId
+      manager.attachExecution(task.id, child.executionId)
+    } finally {
+      store.close()
+    }
+
+    const restarted = new UnifiedQueueManager()
+    restarted.importState(JSON.parse(JSON.stringify(manager.exportState())))
+    assert.equal(restarted.getTask(taskId)?.state, 'waiting')
+    assert.equal(restarted.getTask(taskId)?.waitingReason, 'outcome_unknown')
+
+    // First sweep requests recovery on the unleased running child despite the parked outcome_unknown parent.
+    await recoverDurableExecutions(restarted, 30)
+    const verifyStore = openExecutionStore(username)
+    try {
+      const recoveryDispatches = verifyStore.dispatches(childExecutionId).filter(d => d.kind === 'graph_resume')
+      assert.equal(recoveryDispatches.length, 1, 'Parked outcome_unknown parent must not block child recovery')
+      const resumeEffect = recoveryDispatches[0]!
+      const resumeTask = restarted.getTask(resumeEffect.workItemId!)!
+      assert.ok(restarted.claim(resumeTask.id))
+      if (childOutcome === 'failed') {
+        restarted.complete(resumeTask.id, false, {
+          code: 'execution_conflict',
+          message: 'Saved execution does not match the executable graph/schema/node versions',
+          retryable: false,
+        })
+      } else {
+        const childLease = verifyStore.claim(childExecutionId, verifyStore.get(childExecutionId).definition)
+        verifyStore.settle(childLease, 'completed')
+        verifyStore.release(childLease)
+        restarted.complete(resumeTask.id, true, { executionId: childExecutionId, status: 'completed' })
+      }
+      await deliverDurableWorkReceipt(restarted.getTask(resumeTask.id)!, restarted, verifyStore)
+    } finally {
+      verifyStore.close()
+    }
+
+    // Second sweep reconciles the interrupted environment.tools work item to match its child's terminal status.
+    await recoverDurableExecutions(restarted, 30)
+    const finalStore = openExecutionStore(username)
+    try {
+      assert.equal(finalStore.dispatch(parent.effectId).status, 'completed')
+      const terminalEvent = finalStore.event(parent.executionId, `work:${taskId}:terminal`)
+      const resultPayload = (terminalEvent.payload as { result: { state: string; error?: { code?: string } } }).result
+      assert.equal(resultPayload.state, childOutcome)
+      if (childOutcome === 'failed') {
+        assert.equal(resultPayload.error?.code, 'execution_conflict')
+      }
+      const lingering = restarted.getAllTasks().filter(item => item.id === taskId)
+      assert.equal(lingering.length, 0, 'Reconciled environment.tools task must not remain active/waiting in queue')
+    } finally {
+      finalStore.close()
+    }
+  }
+})

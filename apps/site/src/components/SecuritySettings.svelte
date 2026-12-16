@@ -382,6 +382,7 @@
 
   // Trust Level state
   let trustLevel: string | null = null;
+  let trustYoloMode = false;
   let trustError = '';
   let trustOptions: string[] = [];
   let trustLoading = true;
@@ -413,6 +414,7 @@
       if (disposed || gen !== userGeneration || seq !== reads.trust || currentUser?.username !== expectedUsername) return;
       if (!response.ok) throw new Error(data.error || 'Failed to load trust level');
       trustLevel = data.level;
+      trustYoloMode = data.level === 'adaptive_auto' && data.yoloMode === true;
       trustOptions = data.available;
     } catch (err) {
       if (disposed || gen !== userGeneration || seq !== reads.trust || currentUser?.username !== expectedUsername) return;
@@ -443,6 +445,7 @@
 
       if (response.ok && data.ok) {
         trustLevel = data.level;
+        trustYoloMode = data.level === 'adaptive_auto' && data.yoloMode === true;
         success = `Trust level changed to: ${newLevel}`;
         // Trigger status refresh
         statusRefreshTrigger.update(n => n + 1);
@@ -455,6 +458,38 @@
       error = (err as Error).message;
       // Revert the select
       target.value = trustLevel!;
+    } finally {
+      trustSaving = false;
+    }
+  }
+
+  async function handleTrustYoloToggle(event: Event) {
+    const target = event.target as HTMLInputElement;
+    const nextYolo = target.checked;
+    trustSaving = true;
+    error = '';
+    success = '';
+    try {
+      const response = await apiFetch('/api/trust', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ level: 'adaptive_auto', yoloMode: nextYolo }),
+      });
+      const data = await response.json();
+      if (response.ok && data.ok) {
+        trustLevel = data.level;
+        trustYoloMode = data.yoloMode === true;
+        success = trustYoloMode
+          ? 'YOLO Mode enabled: full unrestricted computer & file access active'
+          : 'YOLO Mode disabled: returned to repo-bounded confinement';
+        statusRefreshTrigger.update(n => n + 1);
+      } else {
+        error = data.error || 'Failed to toggle YOLO mode';
+        target.checked = trustYoloMode;
+      }
+    } catch (err) {
+      error = (err as Error).message;
+      target.checked = trustYoloMode;
     } finally {
       trustSaving = false;
     }
@@ -1070,8 +1105,23 @@
                   <option value={option}>{option}</option>
                 {/each}
               </select>
-              <small class="block mt-1 text-sm text-gray-500 dark:text-gray-400">Core applies the configured trust and risk policy to actions.</small>
+              <small class="block mt-1 text-sm text-gray-500 dark:text-gray-400">Core applies the configured trust and risk policy to actions. Non-YOLO levels confine CLI tools strictly to this repository and mask sensitive files.</small>
             </div>
+            {#if trustLevel === 'adaptive_auto'}
+              <label class="flex items-start gap-3 p-3 rounded border border-amber-500/40 bg-amber-500/10 text-sm text-gray-800 dark:text-gray-200">
+                <input
+                  type="checkbox"
+                  checked={trustYoloMode}
+                  disabled={trustSaving}
+                  on:change={handleTrustYoloToggle}
+                  class="mt-1"
+                />
+                <span>
+                  <strong>YOLO Mode (Full Computer &amp; All-Files Access)</strong><br />
+                  <span class="text-xs text-gray-600 dark:text-gray-400">Removes repository confinement and grants full host filesystem &amp; computer access (anti-self-escalation trust guards and online exposure clamping remain enforced).</span>
+                </span>
+              </label>
+            {/if}
             <div class="p-3 bg-gray-100 dark:bg-gray-800 border-l-3 border-violet-500 rounded text-sm text-gray-700 dark:text-gray-300">
               <strong>Configured levels:</strong> {trustOptions.join(' → ')}
             </div>

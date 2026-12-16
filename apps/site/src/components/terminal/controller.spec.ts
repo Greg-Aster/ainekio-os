@@ -23,14 +23,13 @@ const originalSource = globalThis.EventSource
 globalThis.EventSource = Source as unknown as typeof EventSource
 const state = {
   status: 'running',
-  chatSessionId: 'one',
+  toolSessionId: 'one',
   sessions: [{
     id: 'one',
-    mode: 'chat',
+    mode: 'tool',
     username: 'fixture',
-    chat: { username: 'fixture' },
     phase: 'running',
-    title: 'Codex Terminal',
+    title: 'Big Brother Tools',
     cols: 80,
     rows: 24,
     diagnostic: { pending: 0 },
@@ -188,7 +187,15 @@ test('every terminal browser request is registered in Core behind the shared Ast
   assert.match(transport, /@metahuman\/core\/api\/adapters\/astro/)
   assert.match(transport, /export const ALL = astroHandler/)
   const router = readFileSync(new URL('../../../../../packages/core/src/api/router.ts', import.meta.url), 'utf8')
-  for (const [name, method] of [['state', 'GET'], ['sessions', 'POST'], ['message', 'POST'], ['events', 'GET']]) {
+  for (const [name, method] of [
+    ['state', 'GET'],
+    ['sessions', 'POST'],
+    ['message', 'POST'],
+    ['input', 'POST'],
+    ['events', 'GET'],
+    ['processes', 'GET'],
+    ['process-stream', 'GET'],
+  ]) {
     assert.ok(router.includes(`method: '${method}', pattern: '/api/terminal/${name}'`),
       `${method} /api/terminal/${name} must not fall through to an HTML 404`)
   }
@@ -357,7 +364,7 @@ test('send and close respect requestVersion so superseded responses cannot hijac
   let finishSend!: (res: Response) => void
   globalThis.fetch = async url => String(url).endsWith('/message')
     ? new Promise<Response>(resolve => { finishSend = resolve })
-    : reply({ status: 'running', chatSessionId: 'newer', sessions: [{ ...state.sessions[0], id: 'newer' }] })
+    : reply({ status: 'running', toolSessionId: 'newer', sessions: [{ ...state.sessions[0], id: 'newer' }] })
   const controller = new TerminalController(() => {}, () => {})
   try {
     const staleSend = controller.send('stale message')
@@ -482,4 +489,45 @@ test('TerminalChat guards pre-mount/post-unmount close and send, tracks overlapp
   ui.unmount()
   await ui.context.close()
   await assert.rejects(ui.context.send('after unmount'), /still loading/)
+})
+
+test('TerminalSidebarPanel compiles cleanly, renders single Big Brother and Node.js App sub-tabs without duplicate CLI Terminal or {@html}, and opens zero streams during SSR', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { compile } = await import('svelte/compiler')
+  const { render } = await import('svelte/server')
+  const { createRequire } = await import('node:module')
+  const vm = await import('node:vm')
+
+  const source = readFileSync(new URL('./TerminalSidebarPanel.svelte', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /\{@html\b/, 'TerminalSidebarPanel.svelte must never use {@html}')
+
+  const compiled = compile(source, { generate: 'server', css: 'injected', filename: 'TerminalSidebarPanel.svelte' }).js.code
+  const ts = await import('typescript')
+  const cjs = ts.default.transpileModule(compiled, {
+    compilerOptions: { target: ts.default.ScriptTarget.ES2022, module: ts.default.ModuleKind.CommonJS },
+  }).outputText
+
+  const req = createRequire(import.meta.url)
+  let ssrStreamCalls = 0
+  const mod = { exports: {} as any }
+  vm.runInNewContext(cjs, {
+    module: mod,
+    exports: mod.exports,
+    require: (id: string) => {
+      if (id === '../../lib/client/api-config') {
+        return {
+          apiEventSource: () => { ssrStreamCalls += 1; throw new Error('SSR must not open EventSource') },
+          apiFetch: async () => reply({ status: 'stopped', sessions: [] }),
+          readJsonSafe: async (r: Response) => r.json(),
+        }
+      }
+      return req(id)
+    },
+  })
+
+  const html = render(mod.exports.default).body
+  assert.equal(ssrStreamCalls, 0)
+  assert.match(html, /Big Brother/)
+  assert.doesNotMatch(html, /CLI Terminal/)
+  assert.match(html, /Node\.js App/)
 })

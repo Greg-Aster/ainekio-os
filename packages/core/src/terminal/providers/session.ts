@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
+import os from 'node:os'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -11,7 +12,8 @@ import { ROOT } from '../../path-builder.js'
 import { TerminalProcess } from '../process.js'
 import { terminalJobs } from '../paths.js'
 import { formatProviderDisplay, sanitizeTerminalText, terminalHeading } from '../presentation.js'
-import type { TerminalProvider } from '../types.js'
+import { wrapInvocationWithBubblewrap } from '../bwrap-confinement.js'
+import type { TerminalPolicyTier, TerminalProvider } from '../types.js'
 import { runCodexModelTurn } from './codex-app-server.js'
 import {
   buildBigBrotherCLIInvocation,
@@ -166,11 +168,11 @@ export function resolveQwenLocalLlamaCppTarget(
     : backendConfig.llamaCpp.contextWindow
   const enableThinking = options.enableThinking !== undefined
     ? options.enableThinking
-    : options.diagnostic?.reasoning
-      ? true
-      : typeof resolved.options?.enableThinking === 'boolean'
-        ? resolved.options.enableThinking
-        : undefined
+    : typeof resolved.options?.enableThinking === 'boolean'
+      ? resolved.options.enableThinking
+      : options.diagnostic?.reasoning
+        ? true
+        : backendConfig.llamaCpp.enableThinking
 
   return {
     upstreamEndpoint,
@@ -351,10 +353,11 @@ export async function startEphemeralLlamaCppLoraProxy(
               && !Array.isArray(payload.chat_template_kwargs)
               ? { ...(payload.chat_template_kwargs as Record<string, unknown>) }
               : {}
-            if (existingKwargs.enable_thinking === undefined) {
-              existingKwargs.enable_thinking = options.enableThinking
-            }
+            existingKwargs.enable_thinking = options.enableThinking
             payload.chat_template_kwargs = existingKwargs
+            if ('enable_thinking' in payload) {
+              payload.enable_thinking = options.enableThinking
+            }
           }
           modelForInvalidation = targetModel
           if (options.loraAdapters.length > 0) {
@@ -557,12 +560,11 @@ export async function runProvider(
     await display(terminalHeading(`MetaHuman Big Brother — ${label}`))
     signal.throwIfAborted()
 
-    const readOnly = options.toolAccess === 'read-only'
-      || options.diagnostic?.access === 'read-only'
-      || options.policyTier === 'read-only'
-    const allowNonWorkspaceAccess = !readOnly
-      && options.policyTier !== 'edit-only'
-      && options.policyTier !== 'workspace-bounded'
+    const effectivePolicyTier: TerminalPolicyTier | undefined = options.policyTier
+      ?? ((options.toolAccess === 'read-only' || options.diagnostic?.access === 'read-only') ? 'read-only' : undefined)
+    const allowNonWorkspaceAccess = effectivePolicyTier !== 'read-only'
+      && effectivePolicyTier !== 'edit-only'
+      && effectivePolicyTier !== 'workspace-bounded'
     let isolatedHome: string | undefined
     let spawnArgs = invocation.args
     const extraEnv: Record<string, string> = {
@@ -586,6 +588,7 @@ export async function runProvider(
           baseUrl: loraProxy.baseUrl,
           model: qwenLocalTarget.model,
           contextWindow: qwenLocalTarget.contextWindow,
+          enableThinking: qwenLocalTarget.enableThinking,
           linkSessions: Boolean(options.session || options.diagnostic),
         }).isolatedHome
         extraEnv.OPENAI_BASE_URL = loraProxy.baseUrl
@@ -601,8 +604,45 @@ export async function runProvider(
       ...extraEnv,
     }
 
-    const child = spawn(invocation.command, spawnArgs, {
-      cwd: invocation.cwd || options.workingDirectory || ROOT,
+    const effectiveCwd = invocation.cwd || options.workingDirectory || ROOT
+    const wrapped = wrapInvocationWithBubblewrap({
+      provider,
+      command: invocation.command,
+      args: spawnArgs,
+      cwd: effectiveCwd,
+      tempDir: invocation.tempDir,
+      isolatedHome,
+      policyTier: effectivePolicyTier,
+      trustLevel: options.trustLevel,
+      onlineExposed: options.onlineExposed,
+    })
+
+    if (wrapped.containerHome) {
+      childEnv.HOME = wrapped.containerHome
+      childEnv.XDG_CONFIG_HOME = path.join(wrapped.containerHome, '.config')
+      childEnv.XDG_DATA_HOME = path.join(wrapped.containerHome, '.local', 'share')
+      childEnv.XDG_CACHE_HOME = path.join(wrapped.containerHome, '.cache')
+      childEnv.XDG_STATE_HOME = path.join(wrapped.containerHome, '.local', 'state')
+    } else if (!wrapped.confined && isolatedHome) {
+      const realHome = process.env.HOME || os.homedir()
+      const realXdgData = process.env.XDG_DATA_HOME || path.join(realHome, '.local', 'share')
+      childEnv.XDG_DATA_HOME = realXdgData
+      try {
+        const realTrash = path.join(realXdgData, 'Trash')
+        const isoShare = path.join(isolatedHome, '.local', 'share')
+        const isoTrash = path.join(isoShare, 'Trash')
+        fs.mkdirSync(realTrash, { recursive: true })
+        fs.mkdirSync(isoShare, { recursive: true })
+        if (!fs.existsSync(isoTrash)) {
+          fs.symlinkSync(realTrash, isoTrash, 'dir')
+        }
+      } catch {
+        // Best-effort Trash link if host XDG_DATA_HOME is non-writable in test sandbox.
+      }
+    }
+
+    const child = spawn(wrapped.command, wrapped.args, {
+      cwd: effectiveCwd,
       detached: true,
       env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -661,12 +701,23 @@ export async function runProvider(
 
     let lastStreamActivity = Date.now()
     let activeStreamKind: 'text' | 'thought' | null = null
+    let streamedTextSinceSummary = false
+    let streamedThoughtSinceSummary = false
+    const isStructuredSummaryLine = (line: string) => (
+      line.startsWith('🔧 ')
+      || line.startsWith('↳ ')
+      || line.startsWith('$ ')
+      || line.startsWith('❌ ')
+      || /^\[(Codex|Claude|Gemini|Gemini ACP|Qwen)\]/.test(line)
+    )
     const displayEvent = async (parsed: ParsedBigBrotherEvent) => {
       if (!parsed.displayLines.length) return
       if (parsed.isDelta) {
         let out = ''
         for (const line of parsed.displayLines) {
           const kind: 'text' | 'thought' = line.startsWith('💭 ') ? 'thought' : 'text'
+          if (kind === 'thought') streamedThoughtSinceSummary = true
+          else streamedTextSinceSummary = true
           const continuation = activeStreamKind === kind
           if (activeStreamKind && !continuation) out += '\r\n'
           activeStreamKind = kind
@@ -675,9 +726,20 @@ export async function runProvider(
         if (out) await display(out)
         return
       }
+      const remainingLines = parsed.displayLines.filter(line => {
+        if (line.startsWith('💭 ')) return !streamedThoughtSinceSummary
+        if (isStructuredSummaryLine(line)) return true
+        return !streamedTextSinceSummary
+      })
+      streamedTextSinceSummary = false
+      streamedThoughtSinceSummary = false
       const prefix = activeStreamKind ? '\r\n' : ''
       activeStreamKind = null
-      await display(prefix + formatProviderDisplay(label, parsed.displayLines))
+      if (!remainingLines.length) {
+        if (prefix) await display(prefix)
+        return
+      }
+      await display(prefix + formatProviderDisplay(label, remainingLines))
     }
 
     const consume = async (line: string) => {

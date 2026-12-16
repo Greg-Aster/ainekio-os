@@ -1043,27 +1043,36 @@ test('rendered header follows shared identity/mode and collapsed asides are iner
   assert.equal(state.cognitiveMode, null, 'missing policy must not label a default mode as active');
 });
 
-test('closed developer panel omits stream consumers across reopening', async () => {
+test('closed developer panel omits stream consumers across reopening and restricts Terminal tab to owners', async () => {
   const { render } = await import('svelte/server');
   const rightSidebarOpen = writable(false);
   const rightSidebarTab = writable('queue');
+  const isOwner = writable(true);
   const mounted: string[] = [];
   const component = renderedComponent('./RightSidebar.svelte', {
     '../stores/navigation': { rightSidebarOpen, rightSidebarTab, rightSidebarSection: writable(null) },
-    '../stores/security-policy': { isOwner: writable(true) },
+    '../stores/security-policy': { isOwner },
     './AgentMonitor.svelte': { default: () => mounted.push('monitor') },
     './QueuePanel.svelte': { default: () => mounted.push('queue') },
     './ServerStatus.svelte': { default: () => mounted.push('servers') },
+    './terminal/TerminalSidebarPanel.svelte': { default: () => mounted.push('terminal') },
   });
-  for (const selectedTab of ['queue', 'monitor', 'servers']) {
+  for (const selectedTab of ['queue', 'monitor', 'servers', 'terminal']) {
     rightSidebarTab.set(selectedTab);
     for (const visible of [false, true, false, true, false]) {
       rightSidebarOpen.set(visible);
       const before = mounted.length;
-      assert.match(render(component).body, /Queue/);
+      const html = render(component).body;
+      assert.match(html, /Queue/);
+      assert.match(html, /Terminal/);
       assert.deepEqual(mounted.slice(before), visible ? [selectedTab] : []);
     }
   }
+  isOwner.set(false);
+  rightSidebarTab.set('terminal');
+  rightSidebarOpen.set(true);
+  const nonOwnerHtml = render(component).body;
+  assert.doesNotMatch(nonOwnerHtml, />Terminal</, 'non-owner must not see right-sidebar Terminal tab');
 });
 
 test('resize ends on cancellation, blur, closure and destruction; keyboard width persists', () => {
@@ -2409,19 +2418,20 @@ test('Server Status Local preset, dropdown isolation and speech output sync foll
     window: new EventTarget(),
   });
   ui.run(`availableModels = ${JSON.stringify([local9b, local08b, intentLora, taskLora])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
-  assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'environment')"), intentLora.id);
-  assert.equal(ui.run("resolveLocalPresetModelId('environmentActionSelector', 'environment')"), taskLora.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'environment')"), local9b.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('environmentActionSelector', 'environment')"), local9b.id);
   assert.equal(ui.run("resolveLocalPresetModelId('lightweight', 'environment')"), local9b.id);
   assert.equal(ui.run("resolveLocalPresetModelId('autonomy', 'environment')"), local9b.id);
   assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'dual')"), local9b.id);
 
   const triageLora = { id: 'llama-cpp-lora.triage', provider: 'llama-cpp', model: 'environment-0.8b-base', adapters: ['/tmp/triage.gguf'], metadata: { specialist: 'triage', promptDistilled: true } };
   const toolLoop9bLora = { id: 'llama-cpp-lora.toolloop9b', provider: 'llama-cpp', model: 'qwen3.5:9b', adapters: ['/tmp/tl9b.gguf'], capabilities: ['text', 'image'], metadata: { specialist: 'tool-loop', promptDistilled: true } };
-  ui.run(`availableModels = ${JSON.stringify([local9b, local08b, intentLora, triageLora, taskLora, toolLoop9bLora])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
-  assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'environment')"), triageLora.id);
-  assert.equal(ui.run("resolveLocalPresetModelId('persona', 'environment')"), toolLoop9bLora.id);
-  assert.equal(ui.run("resolveLocalPresetModelId('autonomy', 'environment')"), toolLoop9bLora.id);
-  assert.equal(ui.run("resolveLocalPresetModelId('persona', 'dual')"), local9b.id);
+  const persona9bLora = { id: 'llama-cpp-lora.persona9b', provider: 'llama-cpp', model: 'qwen3.5:9b', adapters: ['/tmp/p9b.gguf'], capabilities: ['text', 'image'], metadata: { trainingRunLabel: '2026-12-09T00-26-21-233Z' } };
+  ui.run(`availableModels = ${JSON.stringify([local9b, local08b, intentLora, triageLora, taskLora, toolLoop9bLora, persona9bLora])}; modelCategories = { local: availableModels, remote: [], bigBrother: [] };`);
+  assert.equal(ui.run("resolveLocalPresetModelId('orchestrator', 'environment')"), local9b.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('persona', 'environment')"), persona9bLora.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('autonomy', 'environment')"), persona9bLora.id);
+  assert.equal(ui.run("resolveLocalPresetModelId('persona', 'dual')"), persona9bLora.id);
 
   await ui.run('loadVoicePreferences()');
   assert.equal(ui.run('voiceOutputTarget'), 'body-control');

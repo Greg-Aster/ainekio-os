@@ -3542,3 +3542,255 @@ test('C16: move_body(relative_turn) scales fine-turn tolerance proportionally so
     assert.notEqual(evalInitial.turn, 0)
   }
 })
+
+test('delegate_operator faithfully dispatches every model-selected delegation with factual state receipts while isolating child Big Brother delivery idempotency keys in Persona Memory', async () => {
+  const username = 'bb-faithful-dispatch-and-child-identity'
+  resetUsersDb()
+  createUser(username, 'fixture-password', 'owner')
+  const { getProfilePaths } = await import('../../path-builder.js')
+  const profilePaths = getProfilePaths(username)
+  fs.mkdirSync(profilePaths.episodic, { recursive: true })
+
+  const userInstruction = 'please write a file named code and in it tell me how your architecture works'
+  const parentTurnKey = 'persona-chat:session-arch:1700000000000:turn1'
+  const parentTurnTimestamp = 1700000000000
+  const graph = validateSvelteFlowGraph(
+    JSON.parse(fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/environment-mode.json'), 'utf8')),
+  )
+
+  const seenPlannerMessages: any[][] = []
+  const executedRequests: any[] = []
+  let plannerStep = 0
+  const modelOrig = nodeExecutors.get('model_router')!
+  const replacements: Record<string, any> = {
+    environment_bridge_input: async () => ({
+      observation: { sessionId: 'fixture-faithful', timestamp: new Date().toISOString(), capabilities: { actions: [] } },
+      sessionId: 'fixture-faithful',
+    }),
+    conversation_history: async () => ({ history: [] }),
+    robot_status_out: async () => ({ persisted: true }),
+    model_router: async (inputs: any, _ctx: any, props: any) => {
+      const role = props?.role ?? inputs?.role ?? 'planner'
+      // Child Big Brother Tool Workflow uses role='persona' without embodied tools
+      if (role === 'persona' && (!Array.isArray(inputs.tools) || inputs.tools.length === 0)) {
+        const payload = JSON.parse(String(inputs.messages?.[1]?.content ?? '{}'))
+        assert.equal(payload.currentInstruction, userInstruction, 'Child workflow receives original user instruction')
+        return {
+          response: `Completed delegated task: ${payload.toolWork?.request} -> ${payload.toolWork?.result}`,
+          thinking: '',
+          finishReason: 'stop',
+        }
+      }
+      seenPlannerMessages.push(structuredClone(inputs.messages ?? []))
+      if (plannerStep === 0) {
+        plannerStep += 1
+        return {
+          response: '',
+          thinking: 'Dispatch file creation via Big Brother and start background sleep check.',
+          toolCalls: [
+            {
+              id: 'tc_bb_first',
+              type: 'function',
+              function: {
+                name: 'delegate_operator',
+                arguments: JSON.stringify({
+                  target: 'big_brother_tool',
+                  request: 'write text to code.txt',
+                  read_only: false,
+                }),
+              },
+            },
+            {
+              id: 'tc_bg_missing_id',
+              type: 'function',
+              function: {
+                name: 'delegate_operator',
+                arguments: JSON.stringify({
+                  target: 'background_agent',
+                  request: 'consolidate recent notes',
+                }),
+              },
+            },
+          ],
+          finishReason: 'tool_calls',
+        }
+      }
+      if (plannerStep === 1) {
+        plannerStep += 1
+        return {
+          response: '',
+          thinking: 'Supply background_agent agent_id and dispatch a second Big Brother inspection.',
+          toolCalls: [
+            {
+              id: 'tc_bg_valid',
+              type: 'function',
+              function: {
+                name: 'delegate_operator',
+                arguments: JSON.stringify({
+                  target: 'background_agent',
+                  agent_id: 'sleep',
+                  request: 'consolidate recent notes',
+                }),
+              },
+            },
+            {
+              id: 'tc_bb_second',
+              type: 'function',
+              function: {
+                name: 'delegate_operator',
+                arguments: JSON.stringify({
+                  target: 'big_brother_tool',
+                  request: 'inspect packages/core/package.json',
+                  read_only: true,
+                }),
+              },
+            },
+          ],
+          finishReason: 'tool_calls',
+        }
+      }
+      plannerStep += 1
+      return {
+        response: 'I queued both tasks in Big Brother and will share the results as they finish.',
+        thinking: 'Done.',
+        toolCalls: [],
+        finishReason: 'stop',
+      }
+    },
+  }
+
+  customBigBrotherCapture = (req: any) => {
+    executedRequests.push(req)
+    return {
+      success: true,
+      output: `Executed "${req.data.request}" cleanly.`,
+      executionTime: 12,
+      metadata: {},
+    }
+  }
+
+  const originals = new Map(Object.keys(replacements).map(key => [key, nodeExecutors.get(key)!]))
+  for (const [key, value] of Object.entries(replacements)) nodeExecutors.set(key, value)
+
+  try {
+    await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+      const parent = manager.enqueue({ type: 'generic', username, input: {}, maxAttempts: 1 })
+      manager.claim(parent.id)
+      let finishedExecutionId = ''
+      try {
+        const finished = await withGraphWork(
+          parent,
+          id => manager.attachExecution(parent.id, id),
+          () => runDurableGraph({
+            graph,
+            context: {
+              username,
+              userId: username,
+              cognitiveMode: 'environment',
+              userMessage: userInstruction,
+              idempotencyKey: parentTurnKey,
+              memoryTimestamp: parentTurnTimestamp,
+              recordPersonaMemory: true,
+              allowMemoryWrites: true,
+            },
+          }),
+          async input => manager.enqueue(input),
+        )
+        assert.equal(finished.status, 'completed', finished.error?.stack)
+        finishedExecutionId = finished.executionId!
+      } finally {
+        manager.complete(parent.id, true, {})
+      }
+
+      assert.ok(finishedExecutionId)
+      const step3Messages = seenPlannerMessages[2] ?? []
+      const toolResultFor = (callId: string) => {
+        const msg = step3Messages.find((m: any) => m.role === 'tool' && m.tool_call_id === callId)
+        assert.ok(msg, `Expected tool receipt for ${callId}`)
+        return JSON.parse(String(msg.content))
+      }
+
+      const firstBbReceipt = toolResultFor('tc_bb_first')
+      const missingBgReceipt = toolResultFor('tc_bg_missing_id')
+      const validBgReceipt = toolResultFor('tc_bg_valid')
+      const secondBbReceipt = toolResultFor('tc_bb_second')
+
+      assert.equal(firstBbReceipt.admitted, true)
+      assert.equal(firstBbReceipt.handoff_completed, true)
+      assert.equal(firstBbReceipt.pollable_in_current_turn, false)
+      assert.equal(firstBbReceipt.result_delivery, 'delivered_directly_to_user_on_completion')
+      assert.equal(firstBbReceipt.completed, undefined, 'Delegation receipt must never emit completed=false which misleads the planner into polling')
+      assert.match(firstBbReceipt.summary, /Task queued in Big Brother/)
+
+      assert.equal(missingBgReceipt.admitted, false)
+      assert.ok(
+        Array.isArray(missingBgReceipt.available_agent_ids) && missingBgReceipt.available_agent_ids.includes('sleep-workflow'),
+        'Missing agent_id receipt exposes factual available_agent_ids from the catalog',
+      )
+
+      assert.equal(validBgReceipt.admitted, true)
+      assert.equal(validBgReceipt.handoff_completed, true)
+      assert.equal(validBgReceipt.pollable_in_current_turn, false)
+
+      assert.equal(secondBbReceipt.admitted, true)
+      assert.equal(secondBbReceipt.handoff_completed, true)
+      assert.equal(secondBbReceipt.pollable_in_current_turn, false)
+      assert.notEqual(secondBbReceipt.work_item_id, firstBbReceipt.work_item_id, 'Each dispatched Big Brother call receives its own work_item_id')
+
+      const bbTasks = manager.getAllTasks().filter(task => task.username === username && task.handler === 'environment.tools')
+      assert.equal(bbTasks.length, 2, 'Both model-selected Big Brother delegations are faithfully dispatched')
+      const sleepTasks = manager.getAllTasks().filter(task => task.username === username && task.handler === 'workflow.sleep')
+      assert.equal(sleepTasks.length, 1)
+
+      for (const work of bbTasks) {
+        assert.equal(work.input.selectedContext?.currentInstruction, userInstruction)
+        assert.equal(work.input.inReplyTo, `${parentTurnKey}:user`)
+        assert.equal(work.input.graphContext?.idempotencyKey, undefined, 'Parent turn idempotencyKey must not leak into child graphContext')
+        assert.equal(work.input.graphContext?.memoryTimestamp, undefined, 'Parent turn memoryTimestamp must not leak into child graphContext')
+      }
+
+      // Execute BOTH independent child Big Brother Tool Workflows with recordPersonaMemory=true!
+      for (const work of bbTasks) {
+        assert.ok(manager.claim(work.id))
+        await (engine as any).execute(work)
+        assert.equal(manager.getTask(work.id)?.state, 'completed')
+      }
+      assert.equal(executedRequests.length, 2)
+
+      const bufferEntries = loadBufferForUser(username, 'conversation').messages
+      const childBufferReplies = bufferEntries.filter(
+        entry => entry.role === 'assistant' && String(entry.meta?.idempotencyKey ?? '').startsWith('big-brother-tools:'),
+      )
+      assert.equal(childBufferReplies.length, 2, 'Both Big Brother completions persist independently to conversation buffer')
+      assert.notEqual(childBufferReplies[0].meta?.idempotencyKey, childBufferReplies[1].meta?.idempotencyKey)
+      for (const reply of childBufferReplies) {
+        assert.equal(reply.meta?.inReplyTo, `${parentTurnKey}:user`)
+        assert.ok(Number(reply.timestamp) > parentTurnTimestamp, 'Child completion timestamp reflects actual completion, not backdated parent turn')
+      }
+
+      const collectEpisodicJson = (dir: string): string[] => {
+        if (!fs.existsSync(dir)) return []
+        return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+          const target = path.join(dir, entry.name)
+          if (entry.isDirectory()) return collectEpisodicJson(target)
+          return entry.isFile() && entry.name.endsWith('.json') ? [target] : []
+        })
+      }
+      const savedEpisodicEvents = collectEpisodicJson(profilePaths.episodic).map(file =>
+        JSON.parse(fs.readFileSync(file, 'utf8')),
+      )
+      const childEpisodicReplies = savedEpisodicEvents.filter(event =>
+        String(event.content ?? '').startsWith('Completed delegated task:'),
+      )
+      assert.equal(
+        childEpisodicReplies.length,
+        2,
+        'Both Big Brother completions save to long-term Persona Memory without idempotency key conflicts',
+      )
+    })
+  } finally {
+    customBigBrotherCapture = undefined
+    nodeExecutors.set('model_router', modelOrig)
+    for (const [key, value] of originals) nodeExecutors.set(key, value)
+  }
+})

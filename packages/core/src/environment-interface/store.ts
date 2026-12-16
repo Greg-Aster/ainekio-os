@@ -2055,7 +2055,7 @@ export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): Re
           ? priorResult.payload.feedback as EnvironmentFeedback | undefined
           : undefined;
         const reconcilesEventId = priorFeedback
-          && (task.input.type === 'faceExpression' && priorFeedback.type === 'outcome_unknown'
+          && ((task.input.type === 'faceExpression' || task.input.type === 'speak') && priorFeedback.type === 'outcome_unknown'
             || priorFeedback.data?.producer === 'owner_confirmation'
             || priorFeedback.type === 'outcome_unknown' && priorFeedback.data?.executionEnded === true)
           ? priorResult!.eventId : undefined;
@@ -2096,7 +2096,7 @@ export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): Re
     } else if (feedback.type === 'expired') {
       manager.complete(task.id, false, { code: 'adapter_expired', message: feedback.message, retryable: false });
     } else if (feedback.type === 'outcome_unknown') {
-      if (task.input.type === 'faceExpression' || environmentActionHasEnded(feedback)) {
+      if (task.input.type === 'faceExpression' || task.input.type === 'speak' || environmentActionHasEnded(feedback)) {
         manager.complete(task.id, false, { code: 'outcome_unknown', message: feedback.message, retryable: false });
       } else manager.wait(task.id, `outcome_unknown: ${feedback.message}`);
     } else if (feedback.type === 'failed' || feedback.type === 'rejected') {

@@ -171,6 +171,7 @@ export function isSafeInspectableRepoPath(relPath: string): boolean {
     normalized === 'AGENTS.md'
     || normalized === 'CLAUDE.md'
     || normalized === 'GEMINI.md'
+    || normalized === 'QWEN.md'
     || normalized === '.env'
     || normalized.startsWith('.env.')
     || normalized.includes('credentials')

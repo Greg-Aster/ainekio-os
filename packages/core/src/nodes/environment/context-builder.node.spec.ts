@@ -1915,3 +1915,30 @@ test('C17-W3: unified body_event turns produce factual messages, enable thinking
     fs.rmSync(profile.root, { recursive: true, force: true })
   }
 })
+
+test('tool_loop envelope preserves multiplayer room speaker, channel, and robot_id factually', async () => {
+  const obsRoom = {
+    ...observation(),
+    text: [{
+      id: 'room-1',
+      source: 'player',
+      text: 'im the orange robot dog!',
+      timestamp: '2026-12-15T20:06:00Z',
+      senderName: 'Operator - V3',
+      channel: 'multiplayer-room',
+    }],
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-v2-sim', cameraReady: true, motionAvailable: true },
+    },
+  } as unknown as EnvironmentObservation
+  const built = await environmentContextBuilderNode.execute(
+    { origin: 'human', instruction: 'im the orange robot dog!', observation: obsRoom },
+    { username: 'Ainekio', cognitiveMode: 'environment', currentTime: '2026-12-15T20:06:01Z' },
+    { purpose: 'tool_loop' },
+  )
+  const envelope = JSON.parse(String(built.loopMessages[1].content))
+  assert.equal(envelope.speaker, 'Operator - V3')
+  assert.equal(envelope.channel, 'multiplayer-room')
+  assert.equal(envelope.robot?.robot_id, 'ainekio-v2-sim')
+})

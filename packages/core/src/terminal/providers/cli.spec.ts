@@ -590,13 +590,16 @@ test('qwen-code CLI invocation, sanitized env, and stream-json event parsing pre
   assert.equal(qwenEnv.OPENAI_API_KEY, undefined)
   assert.equal(qwenEnv.ANTHROPIC_API_KEY, undefined)
 
+  const { isBubblewrapAvailable } = await import('../bwrap-confinement.js')
   const readOnlyInv = buildBigBrotherCLIInvocation('qwen-code', 'inspect files', {
     toolAccess: 'read-only',
     model: 'qwen4-35b-a3b',
   }, root)
   try {
     assert.ok(readOnlyInv.args.includes('--output-format'))
-    assert.equal(readOnlyInv.args[readOnlyInv.args.indexOf('--approval-mode') + 1], 'plan')
+    assert.ok(readOnlyInv.args.includes('--include-partial-messages'))
+    assert.equal(readOnlyInv.args[readOnlyInv.args.indexOf('--approval-mode') + 1], isBubblewrapAvailable() ? 'yolo' : 'plan')
+    assert.ok(readOnlyInv.args.includes('--exclude-tools=write_file'))
     assert.equal(readOnlyInv.args[readOnlyInv.args.indexOf('--model') + 1], 'qwen4-35b-a3b')
     assert.equal(readOnlyInv.stdin, 'inspect files')
   } finally {
@@ -630,6 +633,24 @@ test('qwen-code CLI invocation, sanitized env, and stream-json event parsing pre
   }))
   assert.deepEqual(streamEv.displayLines, [])
   assert.equal(streamEv.threadId, 'sess-1234')
+
+  const textDeltaEv = parseBigBrotherTerminalEvent('qwen-code', JSON.stringify({
+    type: 'stream_event',
+    session_id: 'sess-1234',
+    event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'GPU 0 OK' } },
+  }))
+  assert.deepEqual(textDeltaEv.displayLines, ['GPU 0 OK'])
+  assert.equal(textDeltaEv.isDelta, true)
+  assert.equal(textDeltaEv.threadId, 'sess-1234')
+
+  const thoughtDeltaEv = parseBigBrotherTerminalEvent('qwen-code', JSON.stringify({
+    type: 'stream_event',
+    session_id: 'sess-1234',
+    event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Checking VRAM' } },
+  }))
+  assert.deepEqual(thoughtDeltaEv.displayLines, ['💭 Checking VRAM'])
+  assert.equal(thoughtDeltaEv.isDelta, true)
+  assert.equal(thoughtDeltaEv.reasoningSteps.length, 1)
 
   const resEv = parseBigBrotherTerminalEvent('qwen-code', JSON.stringify({
     type: 'result',
@@ -787,6 +808,7 @@ test('startEphemeralLlamaCppLoraProxy resolves adapter path to integer ID, injec
       })
       const settings = JSON.parse(await fs.readFile(settingsPath, 'utf8'))
       assert.equal(settings.security.auth.selectedType, 'openai')
+      assert.equal(settings.context.fileName, 'QWEN.md')
       assert.equal(settings.model.name, 'qwen4-35b-a3b')
       assert.equal(settings.modelProviders.openai[0].baseUrl, proxy.baseUrl)
       assert.equal(settings.modelProviders.openai[0].envKey, 'OPENAI_API_KEY')
@@ -871,6 +893,32 @@ test('resolveInteractiveProvider prefers local qwen-code when bigBrotherMode is 
       contextWindow: 65536,
       enableThinking: true,
     })
+
+    // Explicit coder.options.enableThinking: false in models.json takes precedence over diagnostic.reasoning: true
+    await fs.writeFile(modelsPath, JSON.stringify({
+      version: '1.0.0',
+      description: 'fixture',
+      defaults: { coder: 'llama-cpp.coder' },
+      models: {
+        'llama-cpp.coder': {
+          provider: 'llama-cpp',
+          model: 'qwen4-35b-a3b',
+          adapters: ['/adapters/coding-agent-35b.gguf'],
+          roles: ['coder'],
+          capabilities: ['text', 'image'],
+          description: 'Local coder no-think',
+          options: {
+            endpoint: 'http://127.0.0.1:8080',
+            contextWindow: 65536,
+            enableThinking: false,
+            lora: [{ path: '/adapters/coding-agent-35b.gguf', scale: 0.8 }],
+          },
+        },
+      },
+      cognitiveModeMappings: { agent: { coder: 'llama-cpp.coder' } },
+    }))
+    const noThinkTarget = resolveQwenLocalLlamaCppTarget('local-user', { diagnostic: { reasoning: true } })
+    assert.equal(noThinkTarget?.enableThinking, false, 'models.json coder.options.enableThinking=false must not be overridden by diagnostic.reasoning=true')
   } finally {
     await fs.writeFile(toolConfigPath, origToolConfig)
     if (origBackendConfig !== null) await fs.writeFile(backendConfigPath, origBackendConfig)

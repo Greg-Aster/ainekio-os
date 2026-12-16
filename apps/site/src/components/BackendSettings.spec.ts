@@ -582,7 +582,7 @@ test('ServerStatus Local preset routes embedder locally, stops Big Brother uncon
   assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'psychotherapist' && r.body?.modelId === local35b.id && r.body?.cognitiveMode === 'environment'));
   assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'curator' && r.body?.modelId === local35b.id && r.body?.cognitiveMode === 'environment'));
 
-  // Primary Local preset unifies onto Qwen4-35B-A3B when registered: co-loaded tool-loop on embodied environment roles, standalone Persona LoRA on dual/emulation/agent/defaults, coder LoRA when present, base 35B everywhere else, and zero 0.8B/9B assignments
+  // Primary Local preset unifies onto native Qwen4-35B-A3B + Stage-3 Persona LoRA (never overriding with retired 0.8B or synthetic promptDistilled tool-loop SFT adapters), coder LoRA when present, and base 35B everywhere else
   const toolLoop35bLora = {
     id: 'llama-cpp-lora.35b-tool-loop-fixture',
     provider: 'llama-cpp',
@@ -608,10 +608,10 @@ test('ServerStatus Local preset routes embedder locally, stops Big Brother uncon
   assert.equal(ui.field('modelConfigurationError'), '');
   assert.match(ui.field('modelConfigurationNotice'), /Local preset applied/);
   assert.ok(requests.some(r => r.url === '/api/llm-backend/config' && r.method === 'PUT' && r.body?.llamaCpp?.model === 'qwen4-35b-a3b' && r.body?.llamaCpp?.contextWindow === 32768));
-  for (const envLoopRole of ['persona', 'planner', 'autonomy', 'environmentVision', 'environmentActionSelector']) {
+  for (const envPersonaRole of ['persona', 'autonomy']) {
     assert.ok(
-      requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === envLoopRole && r.body?.modelId === toolLoop35bLora.id && r.body?.cognitiveMode === 'environment'),
-      `expected environment.${envLoopRole} to use 35B tool-loop LoRA`,
+      requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === envPersonaRole && r.body?.modelId === persona35bLora.id && r.body?.cognitiveMode === 'environment'),
+      `expected environment.${envPersonaRole} to use standalone 35B Persona LoRA`,
     );
   }
   assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'persona' && r.body?.modelId === persona35bLora.id && !r.body?.cognitiveMode));
@@ -622,16 +622,16 @@ test('ServerStatus Local preset routes embedder locally, stops Big Brother uncon
     );
   }
   assert.ok(requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === 'coder' && r.body?.modelId === coder35bLora.id && !r.body?.cognitiveMode));
-  for (const baseRole of ['orchestrator', 'summarizer', 'curator', 'psychotherapist', 'fallback', 'lightweight']) {
+  for (const baseRole of ['orchestrator', 'planner', 'environmentVision', 'environmentActionSelector', 'summarizer', 'curator', 'psychotherapist', 'fallback', 'lightweight']) {
     assert.ok(
       requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && r.body?.role === baseRole && r.body?.modelId === local35b.id && r.body?.cognitiveMode === 'environment'),
       `expected environment.${baseRole} to use base Qwen4-35B-A3B`,
     );
   }
   assert.equal(
-    requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && (retired08bIds.has(r.body?.modelId) || r.body?.modelId === local9b.id)),
+    requests.some(r => r.url === '/api/model-registry' && r.method === 'POST' && (retired08bIds.has(r.body?.modelId) || r.body?.modelId === local9b.id || r.body?.modelId === toolLoop35bLora.id)),
     false,
-    'Unified Local preset must assign zero 0.8B or 9B roles when Qwen4-35B-A3B is registered',
+    'Unified Local preset must assign zero 0.8B, 9B, or promptDistilled tool-loop SFT roles when Qwen4-35B-A3B + Persona LoRA are registered',
   );
 
   // Explicit Local 9B fallback preset works cleanly without ever assigning environment-0.8b-base

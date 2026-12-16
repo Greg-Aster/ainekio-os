@@ -9,6 +9,7 @@ import { ROOT } from '../../path-builder.js'
 import { DEFAULT_PROVIDER_IMAGE_POLICY, parseProviderImageDataUrl } from '../../providers/types.js'
 import { loadToolExecutorConfig, type CLIBackendConfig } from '../../tool-executor-config.js'
 
+import { isBubblewrapAvailable } from '../bwrap-confinement.js'
 import type { TerminalPolicyTier, TerminalProvider, TerminalTrustLevelName } from '../types.js'
 
 export interface BigBrotherSessionResult {
@@ -147,6 +148,7 @@ export function buildSanitizedChildEnv(
   env.TERM = 'xterm-256color'
   env.NO_COLOR = '1'
   env.IS_SANDBOX = '1'
+  env.MH_AGENT_SUBPROCESS = '1'
   if (provider === 'qwen-code') {
     env.LOCAL_LLAMACPP_API_KEY ||= 'local'
     env.QWEN_CODE_SUPPRESS_YOLO_WARNING = '1'
@@ -206,6 +208,7 @@ export function prepareIsolatedQwenHome(
     baseUrl: string
     model: string
     contextWindow?: number
+    enableThinking?: boolean
     linkSessions?: boolean
   },
 ): { isolatedHome: string; isolatedQwenDir: string; settingsPath: string } {
@@ -246,6 +249,9 @@ export function prepareIsolatedQwenHome(
     ui: {
       autoModeAcknowledged: true,
     },
+    context: {
+      fileName: 'QWEN.md',
+    },
     ...(options.linkSessions
       ? {
           tools: {
@@ -263,7 +269,7 @@ export function prepareIsolatedQwenHome(
           name: `[Local llama.cpp + MetaHuman LoRA] ${options.model}`,
           capabilities: {
             reasoning: {
-              thinking: true,
+              thinking: options.enableThinking !== false,
               toggleOnly: true,
               disableField: 'enable_thinking',
             },
@@ -344,7 +350,7 @@ export function parseBigBrotherTerminalEvent(
       ? event.session_id
       : undefined
 
-    if (event.type === 'system' && event.subtype === 'init') {
+    if (event.type === 'system' && (event.subtype === 'init' || event.subtype === 'session_start')) {
       const modelSuffix = provider === 'qwen-code' && typeof event.model === 'string' ? ` (${event.model})` : ''
       return {
         displayLines: [`[${tag}] Session ${event.session_id || 'initialized'}${modelSuffix}`],
@@ -363,6 +369,26 @@ export function parseBigBrotherTerminalEvent(
     }
 
     if (provider === 'qwen-code' && event.type === 'stream_event') {
+      const inner = isPlainObject(event.event) ? event.event : null
+      const delta = inner && inner.type === 'content_block_delta' && isPlainObject(inner.delta)
+        ? inner.delta
+        : null
+      if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
+        return {
+          displayLines: [delta.text],
+          isDelta: true,
+          ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
+          reasoningSteps: [],
+        }
+      }
+      if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking.length > 0) {
+        return {
+          displayLines: [`💭 ${delta.thinking}`],
+          isDelta: true,
+          ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
+          reasoningSteps: [reasoningStep('thought', delta.thinking)],
+        }
+      }
       return {
         displayLines: [],
         ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
@@ -731,80 +757,35 @@ function materializeCodexImages(tempDir: string, options: EscalationOptions): st
   })
 }
 
-function canEnableQwenKernelSandbox(workspaceDir: string): boolean {
-  if (process.platform !== 'linux') return false
-  const hasBwrap = ['/usr/bin/bwrap', '/bin/bwrap'].some(candidate => {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK)
-      return true
-    } catch {
-      return false
-    }
-  })
-  if (!hasBwrap) return false
-
-  const resolvedWs = path.resolve(workspaceDir)
-  const realHome = path.resolve(process.env.HOME || os.homedir())
-  if (resolvedWs === '/' || resolvedWs === realHome) return false
-  // bwrap denies workspace mounts that envelop the user's protected ~/.qwen or ~/.nvm directories
-  for (const protectedPath of [path.join(realHome, '.qwen'), path.join(realHome, '.nvm')]) {
-    if (
-      resolvedWs === protectedPath
-      || `${protectedPath}${path.sep}`.startsWith(`${resolvedWs}${path.sep}`)
-    ) {
-      return false
-    }
-  }
-  return true
-}
-
-function writeQwenExecutionSandboxSystemSettings(
-  tempDir: string,
-  filesystem: 'read-only' | 'workspace-write',
-  network: 'closed' | 'open',
-): string {
-  const settingsPath = path.join(tempDir, 'qwen-system-settings.json')
-  const payload = {
-    $version: 3,
-    tools: {
-      executionSandbox: {
-        backend: 'auto',
-        filesystem,
-        network,
-      },
-    },
-  }
-  fs.writeFileSync(settingsPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
-  return settingsPath
-}
-
 function buildQwenPolicyPromptGuidance(
   tier: TerminalPolicyTier | undefined,
   trustLevel: TerminalTrustLevelName | undefined,
   onlineExposed: boolean | undefined,
 ): string {
-  const subagentInstruction = (
+  const subagentAllowed = !(
     tier === 'edit-only'
     || onlineExposed
     || trustLevel === 'observe'
+    || trustLevel === 'bounded_auto'
   )
-    ? ''
-    : ' When a task is too difficult, fails tests or compilation twice, spans 4+ coupled files, or when the user asks to use a subagent or Codex, invoke the `agent` tool with `subagent_type: "codex"` and `run_in_background: false`, providing a clear, self-contained engineering brief.'
+  const subagentInstruction = subagentAllowed
+    ? ' When a task is too difficult, fails tests or compilation twice, spans 4+ coupled files, or when the user asks to use a subagent or Codex, invoke the `agent` tool with `subagent_type: "codex"` and `run_in_background: false`, providing a clear, self-contained engineering brief.'
+    : ''
 
   const onlineNotice = onlineExposed
     ? ' [ONLINE EXPOSURE SHIELD ACTIVE: system is exposed externally; outbound command network and unrestricted host actions are blocked.]'
     : ''
 
   if (tier === 'read-only') {
-    return `Active Ainekio OS Trust Level: ${trustLevel || 'observe/suggest'} (read-only plan mode).${onlineNotice} Inspect files and logs to diagnose or propose changes and patches, without modifying files or running state-modifying shell commands.${subagentInstruction}`
+    return `Active Ainekio OS Trust Level: ${trustLevel || 'observe'} (repo-only read-only mode; files outside this repository and sensitive secret/auth files are inaccessible, and trust level cannot be self-modified).${onlineNotice} Inspect repository files to observe, diagnose, or propose changes without modifying files or running state-modifying commands.${subagentInstruction}`
   }
   if (tier === 'edit-only') {
-    return `Active Ainekio OS Trust Level: ${trustLevel || 'supervised_auto'} (edit-only mode).${onlineNotice} You may inspect and edit files within the workspace, while state-modifying shell commands and external network fetches are disabled.`
+    return `Active Ainekio OS Trust Level: ${trustLevel || 'supervised_auto'} (repo-only file-edit mode; files outside this repository and sensitive secret/auth/trust files are blocked, and mutating shell commands are disabled).${onlineNotice} You may read and edit project files inside this repository.`
   }
   if (tier === 'workspace-bounded') {
-    return `Active Ainekio OS Trust Level: ${trustLevel || 'bounded_auto'} (workspace-bounded kernel sandbox).${onlineNotice} Handle coding, file edits, and local workspace verification commands directly; writes outside the workspace and outbound shell network access are blocked by the kernel sandbox.${subagentInstruction}`
+    return `Active Ainekio OS Trust Level: ${trustLevel || 'bounded_auto'} (repo-bounded kernel container; files outside this repository and sensitive secret/auth files are inaccessible, trust/security files are read-only, and outbound shell network is closed).${onlineNotice} Handle coding, file edits, and local workspace test/build commands inside this repository.${subagentInstruction}`
   }
-  return `Handle routine coding, file inspection, and verification directly.${subagentInstruction}`
+  return `Active Ainekio OS Mode: YOLO (full computer & filesystem access; self-modification of Ainekio OS trust level remains forbidden). Handle coding, file inspection, and verification directly.${subagentInstruction}`
 }
 
 export function buildBigBrotherCLIInvocation(
@@ -865,7 +846,7 @@ export function buildBigBrotherCLIInvocation(
     : rawReasoning
 
   const explicitReadOnly = options.toolAccess === 'read-only' || options.diagnostic?.access === 'read-only'
-  const effectiveTier: TerminalPolicyTier | undefined = explicitReadOnly ? 'read-only' : options.policyTier
+  const effectiveTier: TerminalPolicyTier | undefined = options.policyTier ?? (explicitReadOnly ? 'read-only' : undefined)
   const readOnly = effectiveTier === 'read-only'
   const restrictedWorkspace = effectiveTier === 'edit-only' || effectiveTier === 'workspace-bounded'
   const allowFullBypass = effectiveTier === 'full'
@@ -1058,50 +1039,40 @@ export function buildBigBrotherCLIInvocation(
 
   if (provider === 'qwen-code') {
     const isPureModel = Boolean(options.modelRequest && !options.diagnostic && !options.toolAccess && !options.workingDirectory)
-    const targetWorkspace = isPureModel ? tempDir : (options.workingDirectory || ROOT)
-    const qwenEnv: Record<string, string> = {}
+    const bwrapConfinementActive = isBubblewrapAvailable()
 
     stripOptionalValueFlag(args, ['--prompt', '-p'])
     stripValueFlag(args, ['--output-format', '-o', '--approval-mode', '--resume', '--exclude-tools', '--max-subagent-depth'])
-    stripBooleanFlag(args, ['--yolo', '-y'])
+    stripBooleanFlag(args, ['--yolo', '-y', '--include-partial-messages'])
     ensureArg(args, '--output-format', 'stream-json')
+    ensureArg(args, '--include-partial-messages')
     if (model) setModelArg(args, model)
     if (threadId) ensureArg(args, '--resume', threadId)
 
     const excludedTools: string[] = []
-    if (isPureModel || readOnly) {
+    if (isPureModel) {
       args.push('--approval-mode', 'plan')
-      if (isPureModel) {
-        ensureArg(args, '--bare')
-      } else {
-        excludedTools.push('write_file', 'edit', 'notebook_edit', 'web_fetch')
-        if (options.trustLevel === 'observe' || options.onlineExposed) {
-          excludedTools.push('agent')
-        }
-        if (canEnableQwenKernelSandbox(targetWorkspace)) {
-          qwenEnv.QWEN_CODE_SYSTEM_SETTINGS_PATH = writeQwenExecutionSandboxSystemSettings(tempDir, 'read-only', 'closed')
-        }
+      ensureArg(args, '--bare')
+    } else if (readOnly) {
+      // Under Linux kernel bwrap (--ro-bind + --unshare-net), headless runs auto-approve allowed
+      // read/inspection tools while excluding write/network tools; without bwrap, fall back to plan.
+      args.push('--approval-mode', bwrapConfinementActive ? 'yolo' : 'plan')
+      excludedTools.push('write_file', 'edit', 'notebook_edit', 'web_fetch')
+      if (options.trustLevel === 'observe' || options.onlineExposed) {
+        excludedTools.push('agent')
       }
     } else if (effectiveTier === 'edit-only') {
-      args.push('--approval-mode', 'auto-edit')
-      excludedTools.push('web_fetch', 'agent')
-      if (canEnableQwenKernelSandbox(targetWorkspace)) {
-        qwenEnv.QWEN_CODE_SYSTEM_SETTINGS_PATH = writeQwenExecutionSandboxSystemSettings(tempDir, 'workspace-write', 'closed')
-      }
+      args.push('--approval-mode', bwrapConfinementActive ? 'yolo' : 'auto-edit')
+      excludedTools.push('run_shell_command', 'web_fetch', 'agent')
     } else if (effectiveTier === 'workspace-bounded') {
-      const kernelSandboxed = canEnableQwenKernelSandbox(targetWorkspace)
-      // Fail closed to auto-edit if Linux kernel bwrap sandbox is unavailable on this workspace
-      args.push('--approval-mode', kernelSandboxed ? 'yolo' : 'auto-edit')
+      args.push('--approval-mode', bwrapConfinementActive ? 'yolo' : 'auto-edit')
       args.push('--max-subagent-depth', '1')
-      if (options.onlineExposed || !kernelSandboxed) {
+      if (options.onlineExposed || !bwrapConfinementActive || options.trustLevel === 'bounded_auto') {
         excludedTools.push('web_fetch', 'agent')
+      } else {
+        excludedTools.push('web_fetch')
       }
-      if (kernelSandboxed) {
-        qwenEnv.QWEN_CODE_SYSTEM_SETTINGS_PATH = writeQwenExecutionSandboxSystemSettings(tempDir, 'workspace-write', 'closed')
-      }
-    } else if (effectiveTier === 'full') {
-      args.push('--approval-mode', 'yolo')
-    } else if (options.diagnostic || options.session || backend.dangerouslySkipPermissions) {
+    } else if (effectiveTier === 'full' || options.diagnostic || options.session || backend.dangerouslySkipPermissions) {
       args.push('--approval-mode', 'yolo')
     } else {
       args.push('--approval-mode', 'auto-edit')
@@ -1155,7 +1126,6 @@ export function buildBigBrotherCLIInvocation(
       tempDir,
       cwd: isPureModel ? tempDir : options.workingDirectory,
       timeout,
-      ...(Object.keys(qwenEnv).length > 0 ? { env: qwenEnv } : {}),
     }
   }
 

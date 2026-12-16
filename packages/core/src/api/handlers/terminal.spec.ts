@@ -21,6 +21,16 @@ const { initializeEncryption, lockProfile, unlockProfile } = await import('../..
 const { closeSessionDatabase, createSession, deleteSession } = await import('../../sessions.js')
 const { TerminalError } = await import('../../terminal/types.js')
 
+const submittedWork: any[] = []
+const workMock = mock.module('../../queue/index.js', {
+  namedExports: {
+    submitCoordinatorWork: async (input: unknown) => {
+      submittedWork.push(input)
+      return { id: `bb-task-${submittedWork.length}` }
+    },
+  },
+})
+
 registerProfileStorageConfigGetter(getProfileStorageConfig)
 
 interface MockIncomingMessage extends PassThrough {
@@ -67,11 +77,16 @@ const {
   handleTerminalState,
   handleTerminalSession,
   handleTerminalMessage,
+  handleTerminalInput,
   handleTerminalEvents,
+  handleTerminalProcesses,
+  handleTerminalProcessStream,
 } = await import('./terminal.js')
 
+const { loadBufferForUser } = await import('../../conversation-buffer.js')
 const lockedDirs = new Set<string>()
 after(() => {
+  workMock.restore()
   clientMock.restore()
   for (const dir of lockedDirs) lockProfile(dir)
   closeSessionDatabase()
@@ -141,7 +156,10 @@ test('rejects unauthenticated (401) and non-owner (403) requests across all four
     { name: 'state', fn: handleTerminalState, extra: {} },
     { name: 'session', fn: handleTerminalSession, extra: { method: 'POST' as const, body: { action: 'close', id: 'sess-1' } } },
     { name: 'message', fn: handleTerminalMessage, extra: { method: 'POST' as const, body: { message: 'hello' } } },
+    { name: 'input', fn: handleTerminalInput, extra: { method: 'POST' as const, body: { id: 'sess-1', message: 'follow-up' } } },
     { name: 'events', fn: handleTerminalEvents, extra: { sessionId: 'some-session' } },
+    { name: 'processes', fn: handleTerminalProcesses, extra: {} },
+    { name: 'process-stream', fn: handleTerminalProcessStream, extra: { sessionId: 'some-session', query: { id: 'node-server' } } },
   ]
 
   const unauthUsers: Array<any> = [
@@ -202,14 +220,14 @@ test('rejects locked AES-256 profiles with 423 on all four handlers and allows u
   stateImpl = async () => ({
     status: 'running',
     sessions: [
-      { id: 'enc-chat', title: 'Codex Terminal', phase: 'running', cols: 100, rows: 30, chat: { username: encryptedOwner.user.username } },
+      { id: 'enc-tool', title: 'Big Brother Tools', mode: 'tool', phase: 'running', cols: 100, rows: 30, username: encryptedOwner.user.username },
     ],
   })
 
   lockProfile(encryptedOwner.profileDir)
   try {
     assert.equal((await handleTerminalState(makeReq({ user: encUser }))).status, 423)
-    assert.equal((await handleTerminalSession(makeReq({ user: encUser, method: 'POST', body: { action: 'close', id: 'enc-chat' } }))).status, 423)
+    assert.equal((await handleTerminalSession(makeReq({ user: encUser, method: 'POST', body: { action: 'close', id: 'enc-tool' } }))).status, 423)
     assert.equal((await handleTerminalMessage(makeReq({ user: encUser, method: 'POST', body: { message: 'hi' } }))).status, 423)
     assert.equal((await handleTerminalEvents(makeReq({ user: encUser, sessionId: encSession.id }))).status, 423)
     assert.equal(callHistory.length, 0)
@@ -218,8 +236,13 @@ test('rejects locked AES-256 profiles with 423 on all four handlers and allows u
 
     unlockProfile(encryptedOwner.profileDir, encryptedOwner.encPassword)
     assert.equal((await handleTerminalState(makeReq({ user: encUser }))).status, 200)
-    assert.equal((await handleTerminalSession(makeReq({ user: encUser, method: 'POST', body: { action: 'close', id: 'enc-chat' } }))).status, 200)
-    assert.equal((await handleTerminalMessage(makeReq({ user: encUser, method: 'POST', body: { message: 'hi' } }))).status, 200)
+    assert.equal((await handleTerminalSession(makeReq({ user: encUser, method: 'POST', body: { action: 'close', id: 'enc-tool' } }))).status, 200)
+    const msgRes = await handleTerminalMessage(makeReq({ user: encUser, method: 'POST', body: { message: 'hi from terminal' } }))
+    assert.equal(msgRes.status, 200)
+    assert.equal((msgRes.data as any).sessionId, 'enc-tool')
+    assert.equal(submittedWork.at(-1)?.type, 'big_brother_escalation')
+    assert.equal(submittedWork.at(-1)?.handler, 'environment.tools')
+    assert.ok(loadBufferForUser(encryptedOwner.user.username, 'conversation').messages.some(m => m.role === 'user' && m.content === 'hi from terminal'))
     const upstream = createMockResponse(200)
     requestImpl = async () => upstream as unknown as http.IncomingMessage
     const ev = await handleTerminalEvents(makeReq({ user: encUser, sessionId: encSession.id }))
@@ -240,12 +263,11 @@ test('enforces strict per-user session isolation, strips internal fields, and ne
     status: 'running',
     sessions: [
       {
-        id: 'sess-a-chat',
+        id: 'sess-a-exec',
         kind: 'provider',
-        title: 'Codex Terminal',
-        mode: 'chat',
+        title: 'Execute Session',
+        mode: 'execute',
         username: ownerA.user.username,
-        chat: { username: ownerA.user.username },
         provider: 'codex',
         phase: 'running',
         cols: 100,
@@ -265,12 +287,11 @@ test('enforces strict per-user session isolation, strips internal fields, and ne
         rows: 30,
       },
       {
-        id: 'sess-b-chat',
+        id: 'sess-b-tool',
         kind: 'provider',
-        title: 'Codex Terminal',
-        mode: 'chat',
+        title: 'Big Brother Tools',
+        mode: 'tool',
         username: ownerB.user.username,
-        chat: { username: ownerB.user.username },
         provider: 'codex',
         phase: 'running',
         cols: 100,
@@ -280,11 +301,11 @@ test('enforces strict per-user session isolation, strips internal fields, and ne
     ],
   })
 
-  // State returns only owner-a's sessions, sanitized
+  // State returns only owner-a's sessions, sanitized, with single toolSessionId
   const stateRes = await handleTerminalState(makeReq())
   assert.equal(stateRes.status, 200)
-  assert.equal(stateRes.data.chatSessionId, 'sess-a-chat')
-  assert.deepEqual(stateRes.data.sessions.map((s: any) => s.id), ['sess-a-chat', 'sess-a-tool'])
+  assert.equal(stateRes.data.toolSessionId, 'sess-a-tool')
+  assert.deepEqual(stateRes.data.sessions.map((s: any) => s.id), ['sess-a-exec', 'sess-a-tool'])
   assert.equal('kind' in stateRes.data.sessions[0], false)
   assert.equal('internalSocketPath' in stateRes.data.sessions[0], false)
   assert.equal('repairLog' in stateRes.data.sessions[0].diagnostic, false)
@@ -293,29 +314,29 @@ test('enforces strict per-user session isolation, strips internal fields, and ne
   // Closing another user's session returns 404 and never calls /close
   const crossClose = await handleTerminalSession(makeReq({
     method: 'POST',
-    body: { action: 'close', id: 'sess-b-chat' },
+    body: { action: 'close', id: 'sess-b-tool' },
   }))
   assert.equal(crossClose.status, 404)
   assert.equal(callHistory.length, 0)
 
   // Invalid actions and missing IDs return 400
-  assert.equal((await handleTerminalSession(makeReq({ method: 'POST', body: { action: 'stop', id: 'sess-a-chat' } }))).status, 400)
+  assert.equal((await handleTerminalSession(makeReq({ method: 'POST', body: { action: 'stop', id: 'sess-a-tool' } }))).status, 400)
   assert.equal((await handleTerminalSession(makeReq({ method: 'POST', body: { action: 'close', id: '   ' } }))).status, 400)
 
   // Closing own session forwards ONLY { id } and strips extra body fields
   const ownClose = await handleTerminalSession(makeReq({
     method: 'POST',
-    body: { action: 'close', id: 'sess-a-chat', extra: 'must-not-forward', force: true },
+    body: { action: 'close', id: 'sess-a-tool', extra: 'must-not-forward', force: true },
   }))
   assert.equal(ownClose.status, 200)
-  assert.deepEqual(callHistory, [{ endpoint: '/close', data: { id: 'sess-a-chat' } }])
+  assert.deepEqual(callHistory, [{ endpoint: '/close', data: { id: 'sess-a-tool' } }])
 
   // Events with ?id=<other-user-session> returns 404 BEFORE opening upstream socket
   const sessionA = createSession(ownerA.user.id, 'owner')
   try {
     const crossEvents = await handleTerminalEvents(makeReq({
       sessionId: sessionA.id,
-      query: { id: 'sess-b-chat' },
+      query: { id: 'sess-b-tool' },
     }))
     assert.equal(crossEvents.status, 404)
     assert.equal(requestHistory.length, 0)
@@ -335,9 +356,9 @@ test('enforces strict per-user session isolation, strips internal fields, and ne
     const iter = allEvents.stream![Symbol.asyncIterator]()
 
     upstream.write(`data: ${JSON.stringify({ type: 'state', state: await stateImpl() })}\n\n`)
-    upstream.write(`data: ${JSON.stringify({ type: 'output', id: 'sess-b-chat', data: 'SECRET OWNER B OUTPUT' })}\n\n`)
-    upstream.write(`data: ${JSON.stringify({ type: 'screen', id: 'sess-b-chat', data: 'SECRET SCREEN', text: 'SECRET', cols: 100, rows: 30 })}\n\n`)
-    upstream.write(`data: ${JSON.stringify({ type: 'output', id: 'sess-a-chat', data: 'OWNER A OUTPUT' })}\n\n`)
+    upstream.write(`data: ${JSON.stringify({ type: 'output', id: 'sess-b-tool', data: 'SECRET OWNER B OUTPUT' })}\n\n`)
+    upstream.write(`data: ${JSON.stringify({ type: 'screen', id: 'sess-b-tool', data: 'SECRET SCREEN', text: 'SECRET', cols: 100, rows: 30 })}\n\n`)
+    upstream.write(`data: ${JSON.stringify({ type: 'output', id: 'sess-a-tool', data: 'OWNER A OUTPUT' })}\n\n`)
     upstream.end()
 
     const received: any[] = []
@@ -347,10 +368,10 @@ test('enforces strict per-user session isolation, strips internal fields, and ne
     }
     assert.equal(received.length, 2)
     assert.equal(received[0].type, 'state')
-    assert.deepEqual(received[0].state.sessions.map((s: any) => s.id), ['sess-a-chat', 'sess-a-tool'])
+    assert.deepEqual(received[0].state.sessions.map((s: any) => s.id), ['sess-a-exec', 'sess-a-tool'])
     assert.equal('repairLog' in received[0].state.sessions[0].diagnostic, false)
     assert.equal(received[1].type, 'output')
-    assert.equal(received[1].id, 'sess-a-chat')
+    assert.equal(received[1].id, 'sess-a-tool')
     assert.equal(received[1].data, 'OWNER A OUTPUT')
   } finally {
     deleteSession(sessionA.id)
@@ -368,11 +389,12 @@ test('mid-stream SSE profile lock and session revocation close cleanly on frame 
   }
   const ownedSession = {
     id: 'enc-sess-1',
-    title: 'Codex Terminal',
+    title: 'Big Brother Tools',
+    mode: 'tool',
     phase: 'running',
     cols: 100,
     rows: 30,
-    chat: { username: encryptedOwner.user.username },
+    username: encryptedOwner.user.username,
   }
   stateImpl = async () => ({ status: 'running', sessions: [ownedSession] })
 
@@ -489,5 +511,125 @@ test('sanitizes 500 errors, handles non-200 upstream responses safely, and preve
     assert.equal(upstream.destroyed, true, 'aborting before iterating must immediately destroy upstream socket')
   } finally {
     deleteSession(sessionA.id)
+  }
+})
+
+test('handleTerminalInput enforces ownership, mode eligibility, and remote-tunnel blocking while forwarding operator input to tool and chat sessions', async () => {
+  resetMocks()
+  stateImpl = async () => ({
+    status: 'running',
+    sessions: [
+      { id: 'bb-tool-a', mode: 'tool', username: ownerA.user.username, title: 'Big Brother Tools', phase: 'running', cols: 100, rows: 30 },
+      { id: 'exec-only-a', mode: 'execute', username: ownerA.user.username, title: 'Execute', phase: 'running', cols: 100, rows: 30 },
+      { id: 'bb-tool-b', mode: 'tool', username: ownerB.user.username, title: 'Other Tool', phase: 'running', cols: 100, rows: 30 },
+    ],
+  })
+  callImpl = async (_endpoint, data: any) => ({ sessionId: data.id, submissionId: 'sub-42', status: 'submitted' })
+
+  // Remote / Cloudflare-tunneled requests are blocked with 403
+  const remoteRes = await handleTerminalInput(makeReq({
+    path: '/api/terminal/input',
+    method: 'POST',
+    headers: { 'cf-connecting-ip': '203.0.113.9' },
+    body: { id: 'bb-tool-a', message: 'remote attempt' },
+  }))
+  assert.equal(remoteRes.status, 403)
+  assert.equal(callHistory.length, 0)
+
+  // Cross-user session returns 404
+  const crossRes = await handleTerminalInput(makeReq({
+    path: '/api/terminal/input',
+    method: 'POST',
+    body: { id: 'bb-tool-b', message: 'cross attempt' },
+  }))
+  assert.equal(crossRes.status, 404)
+
+  // Non-interactive execute session returns 400
+  const execRes = await handleTerminalInput(makeReq({
+    path: '/api/terminal/input',
+    method: 'POST',
+    body: { id: 'exec-only-a', message: 'exec attempt' },
+  }))
+  assert.equal(execRes.status, 400)
+
+  // Owned Big Brother tool session forwards to /diagnostic-input
+  const okRes = await handleTerminalInput(makeReq({
+    path: '/api/terminal/input',
+    method: 'POST',
+    body: { id: 'bb-tool-a', message: 'check GPU 1 too' },
+  }))
+  assert.equal(okRes.status, 200)
+  assert.deepEqual(callHistory, [{ endpoint: '/diagnostic-input', data: { id: 'bb-tool-a', message: 'check GPU 1 too' } }])
+})
+
+test('handleTerminalProcesses and handleTerminalProcessStream discover running log streams, enforce allowlist, stream snapshot+append, and clean up on abort', async () => {
+  resetMocks()
+  const prevDisableSystemd = process.env.MH_DISABLE_SYSTEMD_PROCESS_STREAMS
+  process.env.MH_DISABLE_SYSTEMD_PROCESS_STREAMS = '1'
+  const sessionA = createSession(ownerA.user.id, 'owner')
+
+  try {
+    const logsDir = path.join(isolatedRoot, 'logs')
+    const runDir = path.join(logsDir, 'run')
+    fs.mkdirSync(runDir, { recursive: true })
+    const serverLogPath = path.join(logsDir, 'server.log')
+    fs.writeFileSync(serverLogPath, '[server] started on :4321\n')
+    fs.writeFileSync(path.join(runDir, 'event-bus.log'), '[event-bus] ready\n')
+    fs.writeFileSync(path.join(runDir, 'event-bus.pid'), JSON.stringify({ pid: process.pid }))
+
+    const procRes = await handleTerminalProcesses(makeReq({ path: '/api/terminal/processes' }))
+    assert.equal(procRes.status, 200)
+    const ids = (procRes.data as any).processes.map((p: any) => p.id)
+    assert.ok(ids.includes('node-server'))
+    assert.ok(ids.includes('event-bus'))
+
+    // Unknown / traversal IDs are rejected
+    const traversal = await handleTerminalProcessStream(makeReq({
+      path: '/api/terminal/process-stream',
+      sessionId: sessionA.id,
+      query: { id: '../etc/passwd' },
+    }))
+    assert.equal(traversal.status, 400)
+
+    const unknown = await handleTerminalProcessStream(makeReq({
+      path: '/api/terminal/process-stream',
+      sessionId: sessionA.id,
+      query: { id: 'not-in-catalog' },
+    }))
+    assert.equal(unknown.status, 404)
+
+    // Live SSE snapshot + append on logs/server.log
+    const abort = new AbortController()
+    const streamRes = await handleTerminalProcessStream(makeReq({
+      path: '/api/terminal/process-stream',
+      sessionId: sessionA.id,
+      query: { id: 'node-server', lines: '50' },
+      signal: abort.signal,
+    }))
+    assert.equal(streamRes.status, 200)
+    assert.ok(streamRes.stream)
+
+    const iterator = streamRes.stream[Symbol.asyncIterator]()
+    const firstFrame = await iterator.next()
+    assert.equal(firstFrame.done, false)
+    const snap = JSON.parse(String(firstFrame.value).replace(/^data:\s*/, '').trim())
+    assert.equal(snap.type, 'snapshot')
+    assert.equal(snap.id, 'node-server')
+    assert.match(snap.text, /\[server\] started on :4321/)
+
+    fs.appendFileSync(serverLogPath, '[graph-pipeline] COMPLETE in 42ms\n')
+    const secondFrame = await iterator.next()
+    assert.equal(secondFrame.done, false)
+    const appended = JSON.parse(String(secondFrame.value).replace(/^data:\s*/, '').trim())
+    assert.equal(appended.type, 'append')
+    assert.match(appended.text, /\[graph-pipeline\] COMPLETE in 42ms/)
+
+    abort.abort()
+    const ended = await iterator.next()
+    assert.equal(ended.done, true)
+  } finally {
+    deleteSession(sessionA.id)
+    if (prevDisableSystemd === undefined) delete process.env.MH_DISABLE_SYSTEMD_PROCESS_STREAMS
+    else process.env.MH_DISABLE_SYSTEMD_PROCESS_STREAMS = prevDisableSystemd
   }
 })

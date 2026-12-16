@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { systemPaths } from './path-builder.js';
 import { storageClient } from './storage-client.js';
+import { assertProgrammaticTrustMutationAllowed } from './trust-guard.js';
 import {
   loadPersonaFacetConfig,
   PersonaFacetConfigurationError,
@@ -125,6 +126,7 @@ interface ContextConfig {
 export interface DecisionRules {
   version: string;
   trustLevel: string;
+  yoloMode?: boolean;
   availableModes: string[];
   modeDescription?: Record<string, string>;
   hardRules: HardRule[];
@@ -533,6 +535,7 @@ export function restorePersonaCoreArchive(filename: string, username?: string): 
 }
 
 export function saveDecisionRules(rules: DecisionRules, username?: string): void {
+  assertProgrammaticTrustMutationAllowed('saveDecisionRules', username || 'unknown');
   try {
     rules.lastUpdated = new Date().toISOString();
     const result = storageClient.writeSync({
@@ -587,7 +590,12 @@ Last Updated: ${persona.lastUpdated}
 `.trim();
 }
 
-export function setTrustLevel(level: string, username?: string): void {
+export function setTrustLevel(
+  level: string,
+  username?: string,
+  options?: { yoloMode?: boolean },
+): void {
+  assertProgrammaticTrustMutationAllowed('setTrustLevel', username || 'unknown');
   try {
     const rules = loadDecisionRules(username);
     const validModes = rules.availableModes;
@@ -597,8 +605,9 @@ export function setTrustLevel(level: string, username?: string): void {
     }
 
     rules.trustLevel = level;
+    rules.yoloMode = level === 'adaptive_auto' ? Boolean(options?.yoloMode) : false;
     saveDecisionRules(rules, username);
-    console.log(`${LOG_PREFIX} Trust level set to: ${level}`);
+    console.log(`${LOG_PREFIX} Trust level set to: ${level}${rules.yoloMode ? ' (YOLO)' : ''}`);
   } catch (error) {
     console.error(`${LOG_PREFIX} Error setting trust level:`, error);
     throw new Error(`Failed to set trust level: ${(error as Error).message}`);

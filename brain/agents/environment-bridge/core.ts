@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { runBodyConnection } from './connections.js';
+import { attachSocketHeartbeat, runBodyConnection } from './connections.js';
 import path from 'node:path';
 import WebSocket, { type RawData } from 'ws';
 import {
@@ -110,7 +110,7 @@ interface DiagnosticWindow {
 
 export interface BridgeConfig {
   adapterUrl: string;
-  transport?: 'local' | 'online' | 'ssh' | 'cloudflare';
+  transport?: 'local' | 'ssh' | 'cloudflare';
   followRobot?: boolean;
   remoteAdapterUrl?: string;
   adapterToken: string;
@@ -148,8 +148,7 @@ export function readConfig(): BridgeConfig {
   if (!adapterUrl) throw new Error('Environment adapter URL is not configured');
   const parsed = validateBridgeUrl(adapterUrl, ['ws:', 'wss:'], 'Environment adapter URL');
   const transport = (configValue(service, 'transport') || 'local') as BridgeConfig['transport'];
-  const rawRemoteAdapterUrl = configValue(service, 'remoteAdapterUrl')
-    || (transport === 'online' ? 'wss://body.ainek.io/environment' : '');
+  const rawRemoteAdapterUrl = configValue(service, 'remoteAdapterUrl');
   const remoteAdapterUrl = rawRemoteAdapterUrl
     ? validateBridgeUrl(rawRemoteAdapterUrl, ['ws:', 'wss:'], 'Environment remote adapter URL').toString()
     : undefined;
@@ -378,6 +377,7 @@ async function connectOnce(
   });
   const localAbort = new AbortController();
   let diagnosticTimer: NodeJS.Timeout | undefined;
+  let detachHeartbeat: (() => void) | undefined;
   let cancelActiveContinuousMovesOnShutdown: (() => Promise<void>) | undefined;
   let shutdownFlushPromise: Promise<void> | undefined;
   const abort = () => {
@@ -411,6 +411,7 @@ async function connectOnce(
       websocket.once('error', failed);
       websocket.once('close', closed);
     });
+    detachHeartbeat = attachSocketHeartbeat(websocket);
     let actionStream: Promise<void> | undefined;
     const pendingFeedbackByAction = new Map<string, EnvironmentFeedback>();
     let latestObservation: EnvironmentObservation | undefined;
@@ -574,6 +575,10 @@ async function connectOnce(
           await reportActionDelivery(actionId, 'Active steering v1 is unsupported or unavailable on this body session', 'prepare');
           return;
         }
+        if (websocket.readyState !== WebSocket.OPEN) {
+          await reportActionDelivery(actionId, 'Environment adapter socket is not open', 'prepare');
+          return;
+        }
         deleteMovementUpdate(key);
         movementUpdates.set(key, pending);
         while (movementUpdates.size > MAX_MOVEMENT_UPDATES) {
@@ -605,6 +610,13 @@ async function connectOnce(
       const timedAction = { ...action, timing: actionTiming };
       if (actionId) awaitingAdapterAcceptance.add(actionId);
       if (action.type !== 'speak') {
+        if (websocket.readyState !== WebSocket.OPEN) {
+          if (actionId) {
+            awaitingAdapterAcceptance.delete(actionId);
+            await reportActionDelivery(actionId, 'Environment adapter socket is not open', 'prepare');
+          }
+          return;
+        }
         const isContinuousMove = action.type === 'move'
           && (action.continuous === true || Boolean(action.locomotionGoal));
         if (isContinuousMove && actionId) {
@@ -882,16 +894,18 @@ async function connectOnce(
         status: utterance.metadata.truncated ? 'truncated' : 'complete',
         message: utterance.metadata.utteranceId,
       });
-      const mediaUpload = postDiagnosticAudio(config, utterance, localAbort.signal).catch(error => {
-        diagnosticEvent({
-          timestamp: new Date().toISOString(),
-          kind: 'audio.monitor.failed',
-          status: 'failed',
-          message: (error as Error).message,
+      if (utterance.metadata.format === 'wav') {
+        const mediaUpload = postDiagnosticAudio(config, utterance, localAbort.signal).catch(error => {
+          diagnosticEvent({
+            timestamp: new Date().toISOString(),
+            kind: 'audio.monitor.failed',
+            status: 'failed',
+            message: (error as Error).message,
+          });
         });
-      });
-      mediaUploads.add(mediaUpload);
-      void mediaUpload.finally(() => mediaUploads.delete(mediaUpload));
+        mediaUploads.add(mediaUpload);
+        void mediaUpload.finally(() => mediaUploads.delete(mediaUpload));
+      }
       const processUtterance = async () => {
         try {
           if (localAbort.signal.aborted) return;
@@ -1107,13 +1121,19 @@ async function connectOnce(
               recordFreestyleMovement(receivedObservation);
               const enriched = { ...receivedObservation };
               latestObservation = enriched;
-              await postJson(
+              const obsResult = await postJson(
                 config,
                 '/api/environment-bridge/observation',
                 enriched as unknown as Record<string, unknown>,
                 localAbort.signal,
               );
-              sendMessage({ type: 'environment.observation.ack', observationId: receivedObservation.id, admitted: true });
+              const admitted = obsResult?.graphQueued !== false;
+              sendMessage({
+                type: 'environment.observation.ack',
+                observationId: receivedObservation.id,
+                admitted,
+                ...(typeof obsResult?.reason === 'string' ? { reason: obsResult.reason } : {}),
+              });
             }
             return;
           }
@@ -1276,12 +1296,40 @@ async function connectOnce(
     await actionStream;
     if (connectionFailure) throw connectionFailure;
   } finally {
+    detachHeartbeat?.();
     if (diagnosticTimer) clearInterval(diagnosticTimer);
     signal.removeEventListener('abort', abort);
     localAbort.abort();
     await shutdownFlushPromise;
+    if (websocket.readyState === WebSocket.OPEN) {
+      websocket.close(1000, 'environment bridge stopping');
+    }
+    if (
+      (shutdownSignal.aborted || signal.aborted)
+      && (websocket.readyState === WebSocket.OPEN || websocket.readyState === 2)
+    ) {
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(() => {
+          cleanup();
+          resolve();
+        }, 250);
+        const onClosed = () => {
+          cleanup();
+          resolve();
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          websocket.removeListener('close', onClosed);
+          websocket.removeListener('error', onClosed);
+        };
+        websocket.once('close', onClosed);
+        websocket.once('error', onClosed);
+      });
+      if (websocket.readyState === WebSocket.OPEN || websocket.readyState === 2) {
+        websocket.terminate();
+      }
+    }
     websocket.removeAllListeners();
-    if (websocket.readyState === WebSocket.OPEN) websocket.close();
   }
 }
 
@@ -1300,7 +1348,7 @@ export async function runEnvironmentBridgeAgent(
   }
 
   try {
-    const remote = config.transport === 'online' || config.transport === 'ssh' || config.transport === 'cloudflare';
+    const remote = config.transport === 'ssh' || config.transport === 'cloudflare';
     if (!config.followRobot && remote && !config.remoteAdapterUrl) {
       throw new Error('Remote Environment Bridge transport requires remoteAdapterUrl');
     }

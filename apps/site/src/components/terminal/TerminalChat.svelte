@@ -51,10 +51,10 @@
     if (!mounted || !active) return;
     await action(() => active.refresh());
   }
-  export async function send(message: string): Promise<void> {
+  export async function send(message: string, chatSessionId?: string): Promise<void> {
     const active = controller;
     if (!mounted || !active) throw new Error('Terminal chat is still loading.');
-    await action(() => active.send(message));
+    await action(() => active.send(message, chatSessionId));
   }
   export async function close(): Promise<void> {
     const active = controller;
@@ -100,7 +100,7 @@
   </div>
   {#if error || session?.error}<p role="alert">{error || session?.error}</p>{/if}
   {#if transcript}<details><summary>Terminal activity</summary><pre aria-label="Terminal transcript">{transcript}</pre></details>
-  {:else}<p>Select “Send as Terminal” and send a message to spawn the configured CLI Terminal window. CLI file/shell permissions follow your active Trust Level and Online Exposure Shield.</p>{/if}
+  {:else}<p>Select “⌨️ Terminal” and send a message to talk directly to the Big Brother coding agent session. CLI file/shell permissions follow your active Trust Level and Online Exposure Shield.</p>{/if}
 </section>
 
 <style>

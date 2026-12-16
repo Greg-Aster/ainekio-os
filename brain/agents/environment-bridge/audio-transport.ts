@@ -9,6 +9,10 @@ const EXPECTED_CHANNELS = 1;
 const EXPECTED_BITS_PER_SAMPLE = 16;
 const EXPECTED_FRAME_DURATION_MS = 20;
 
+export type AudioUtteranceFormat = 'wav' | 'webm' | 'mp3';
+
+const MAX_ENCODED_DURATION_MS = 30_000;
+
 export interface AudioUtteranceMetadata {
   type: 'audio.utterance';
   version: 1;
@@ -25,14 +29,15 @@ export interface AudioUtteranceMetadata {
   durationMs: number;
   wakeTriggered: boolean;
   truncated: boolean;
-  format: 'wav';
-  sampleRateHz: 16000;
-  channels: 1;
-  bitsPerSample: 16;
+  format: AudioUtteranceFormat;
+  sampleRateHz?: 16000;
+  channels?: 1;
+  bitsPerSample?: 16;
 }
 
 export interface ParsedAudioUtterance {
   metadata: AudioUtteranceMetadata;
+  audio: Buffer;
   wav: Buffer;
 }
 
@@ -74,10 +79,19 @@ function requiredBoolean(value: unknown, name: string): boolean {
   return value;
 }
 
+function parseFormat(value: unknown): AudioUtteranceFormat {
+  if (value === 'wav' || value === 'webm' || value === 'mp3') {
+    return value;
+  }
+  throw new Error('Audio utterance format is invalid');
+}
+
 function parseMetadata(value: unknown): AudioUtteranceMetadata {
   if (!isRecord(value) || value.type !== 'audio.utterance' || value.version !== 1) {
     throw new Error('Audio utterance metadata contract is invalid');
   }
+  const format = parseFormat(value.format);
+  const isWav = format === 'wav';
   const metadata: AudioUtteranceMetadata = {
     type: 'audio.utterance',
     version: 1,
@@ -89,26 +103,34 @@ function parseMetadata(value: unknown): AudioUtteranceMetadata {
     endedAt: boundedString(value.endedAt, 'endedAt'),
     firstCounter: boundedInteger(value.firstCounter, 'firstCounter'),
     lastCounter: boundedInteger(value.lastCounter, 'lastCounter'),
-    frameCount: boundedInteger(value.frameCount, 'frameCount', 750),
+    frameCount: boundedInteger(value.frameCount, 'frameCount', isWav ? 750 : 1500),
     missingFrames: boundedInteger(value.missingFrames, 'missingFrames', 750),
-    durationMs: boundedInteger(value.durationMs, 'durationMs', 15000),
+    durationMs: boundedInteger(
+      value.durationMs,
+      'durationMs',
+      isWav ? 15000 : MAX_ENCODED_DURATION_MS,
+    ),
     wakeTriggered: requiredBoolean(value.wakeTriggered, 'wakeTriggered'),
     truncated: requiredBoolean(value.truncated, 'truncated'),
-    format: value.format === 'wav' ? 'wav' : (() => { throw new Error('Audio utterance format is invalid'); })(),
-    sampleRateHz: value.sampleRateHz === EXPECTED_SAMPLE_RATE_HZ
-      ? EXPECTED_SAMPLE_RATE_HZ
-      : (() => { throw new Error('Audio utterance sample rate is invalid'); })(),
-    channels: value.channels === EXPECTED_CHANNELS
-      ? EXPECTED_CHANNELS
-      : (() => { throw new Error('Audio utterance channel count is invalid'); })(),
-    bitsPerSample: value.bitsPerSample === EXPECTED_BITS_PER_SAMPLE
-      ? EXPECTED_BITS_PER_SAMPLE
-      : (() => { throw new Error('Audio utterance sample width is invalid'); })(),
+    format,
+    ...(isWav
+      ? {
+          sampleRateHz: value.sampleRateHz === EXPECTED_SAMPLE_RATE_HZ
+            ? EXPECTED_SAMPLE_RATE_HZ
+            : (() => { throw new Error('Audio utterance sample rate is invalid'); })(),
+          channels: value.channels === EXPECTED_CHANNELS
+            ? EXPECTED_CHANNELS
+            : (() => { throw new Error('Audio utterance channel count is invalid'); })(),
+          bitsPerSample: value.bitsPerSample === EXPECTED_BITS_PER_SAMPLE
+            ? EXPECTED_BITS_PER_SAMPLE
+            : (() => { throw new Error('Audio utterance sample width is invalid'); })(),
+        }
+      : {}),
   };
   if (
     metadata.frameCount < 1
     || metadata.durationMs < EXPECTED_FRAME_DURATION_MS
-    || metadata.durationMs % EXPECTED_FRAME_DURATION_MS !== 0
+    || (isWav && metadata.durationMs % EXPECTED_FRAME_DURATION_MS !== 0)
     || !Number.isFinite(Date.parse(metadata.startedAt))
     || !Number.isFinite(Date.parse(metadata.endedAt))
   ) {
@@ -183,18 +205,22 @@ export function parseAudioUtteranceMessage(raw: Buffer): ParsedAudioUtterance {
   const metadata = parseMetadata(JSON.parse(
     raw.toString('utf8', AUDIO_UTTERANCE_HEADER_BYTES, AUDIO_UTTERANCE_HEADER_BYTES + metadataBytes),
   ));
-  const wav = raw.subarray(AUDIO_UTTERANCE_HEADER_BYTES + metadataBytes);
-  const wavFacts = inspectWav(wav);
-  const totalFrames = metadata.durationMs / EXPECTED_FRAME_DURATION_MS;
-  const expectedDataBytes = metadata.durationMs * EXPECTED_SAMPLE_RATE_HZ
-    * EXPECTED_CHANNELS * (EXPECTED_BITS_PER_SAMPLE / 8) / 1000;
-  if (
-    wavFacts.dataBytes !== expectedDataBytes
-    || metadata.frameCount + metadata.missingFrames !== totalFrames
-  ) {
-    throw new Error('Audio utterance duration does not match its PCM payload');
+  const audio = raw.subarray(AUDIO_UTTERANCE_HEADER_BYTES + metadataBytes);
+  if (metadata.format === 'wav') {
+    const wavFacts = inspectWav(audio);
+    const totalFrames = metadata.durationMs / EXPECTED_FRAME_DURATION_MS;
+    const expectedDataBytes = metadata.durationMs * EXPECTED_SAMPLE_RATE_HZ
+      * EXPECTED_CHANNELS * (EXPECTED_BITS_PER_SAMPLE / 8) / 1000;
+    if (
+      wavFacts.dataBytes !== expectedDataBytes
+      || metadata.frameCount + metadata.missingFrames !== totalFrames
+    ) {
+      throw new Error('Audio utterance duration does not match its PCM payload');
+    }
+  } else if (audio.length < 16) {
+    throw new Error('Audio utterance payload is empty');
   }
-  return { metadata, wav };
+  return { metadata, audio, wav: audio };
 }
 
 export async function transcribeAudioUtterance(
@@ -202,7 +228,7 @@ export async function transcribeAudioUtterance(
   latestObservation: EnvironmentObservation,
   transcribe: (
     audio: Buffer,
-    format: 'wav',
+    format: AudioUtteranceFormat,
     options?: { username?: string; signal?: AbortSignal },
   ) => Promise<string>,
   now: () => Date = () => new Date(),
@@ -213,8 +239,8 @@ export async function transcribeAudioUtterance(
   }
   signal?.throwIfAborted();
   const transcript = (await transcribe(
-    utterance.wav,
-    'wav',
+    utterance.audio,
+    utterance.metadata.format,
     signal ? { signal } : undefined,
   )).trim();
   signal?.throwIfAborted();

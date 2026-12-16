@@ -27,6 +27,7 @@ import { isProfileLockedError } from '../../profile-sync.js';
 import { storageClient } from '../../storage-client.js';
 import { getMappedTrustLevel, loadTrustCoupling } from '../../trust-coupling.js';
 import { setTrustLevel } from '../../identity.js';
+import { checkHttpTrustMutationAllowed } from '../../trust-guard.js';
 import { audit } from '../../audit.js';
 import { startAssignedModelServices } from '../../llm-backend.js';
 
@@ -182,6 +183,16 @@ export async function handleSetCognitiveMode(req: UnifiedRequest): Promise<Unifi
         // Pre-read trust coupling before writing cognitive mode so mode and trust stay consistent on lock/corrupt errors.
         const coupling = loadTrustCoupling(username);
         const mappedTrustLevel = coupling.coupled ? getMappedTrustLevel(mode, username) : null;
+        if (coupling.coupled && mappedTrustLevel) {
+          const guard = checkHttpTrustMutationAllowed(
+            req.headers,
+            'POST /api/cognitive-mode (coupled trust)',
+            username,
+          );
+          if (!guard.allowed) {
+            throw Object.assign(new Error(guard.message || 'Trust level modification blocked'), { statusCode: 403 });
+          }
+        }
 
         const updated = saveCognitiveMode(mode, actor, username);
 

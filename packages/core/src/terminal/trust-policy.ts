@@ -19,14 +19,12 @@
 
 import { getExposureMode, isLoopbackHost, parseOriginHost } from '../api/request-boundary.js'
 import type { UnifiedRequest } from '../api/types.js'
-import { isTunnelRunning } from '../cloudflare-tunnel.js'
 import type { TrustLevel } from '../skills.js'
 import { storageClient } from '../storage-client.js'
 import { listUsers } from '../users.js'
 import type {
   TerminalAccess,
   TerminalPolicyTier,
-  TerminalSessionMode,
   TerminalTrustStatus,
 } from './types.js'
 
@@ -38,12 +36,14 @@ export interface OnlineExposureDetection {
 export interface ProfileTrustResolution {
   configured: boolean
   trustLevel: TrustLevel
+  yoloMode: boolean
   failClosedReason?: string
 }
 
 export interface ResolvedTerminalTrustPolicy {
   configured: boolean
   trustLevel: TrustLevel
+  yoloMode: boolean
   policyTier?: TerminalPolicyTier
   onlineExposed: boolean
   exposureSource: string | null
@@ -67,9 +67,13 @@ function isTruthyShieldEnv(value: string | undefined): boolean {
 }
 
 /**
- * Detect whether Ainekio OS is currently exposed to external/online networks.
- * Checks both process-level exposure mode and the on-disk Cloudflare tunnel PID
- * so separate daemon processes (e.g. TerminalService) observe live UI tunnel toggles.
+ * Detect whether Ainekio OS is currently placed in shared/public online exposure
+ * mode (`MH_EXPOSURE_MODE=shared` or `MH_ONLINE_EXPOSURE_SHIELD=1`).
+ *
+ * Note: An authenticated owner's background Cloudflare tunnel (`cloudflared`) for
+ * private Body Control / physical robot transport does NOT clamp the owner's
+ * configured Trust Level or YOLO mode; only explicit shared/public exposure mode
+ * clamps Terminal/Big Brother permissions below the profile's Trust Level.
  */
 export function detectTerminalOnlineExposure(): OnlineExposureDetection {
   if (isTruthyShieldEnv(process.env.MH_ONLINE_EXPOSURE_SHIELD)) {
@@ -83,21 +87,6 @@ export function detectTerminalOnlineExposure(): OnlineExposureDetection {
     return {
       exposed: true,
       source: process.env.MH_EXPOSURE_SOURCE || 'shared-exposure',
-    }
-  }
-
-  try {
-    if (isTunnelRunning()) {
-      return {
-        exposed: true,
-        source: 'cloudflare-tunnel',
-      }
-    }
-  } catch {
-    // Fail closed if tunnel PID inspection throws unexpectedly
-    return {
-      exposed: true,
-      source: 'tunnel-check-error',
     }
   }
 
@@ -185,13 +174,13 @@ export function resolveProfileTrustState(username?: string): ProfileTrustResolut
   try {
     hasRegisteredUsers = listUsers().length > 0
   } catch {
-    return { configured: true, trustLevel: 'observe', failClosedReason: 'user_registry_unreadable' }
+    return { configured: true, trustLevel: 'observe', yoloMode: false, failClosedReason: 'user_registry_unreadable' }
   }
 
   if (!trimmed || trimmed === 'anonymous' || trimmed === 'guest') {
     return hasRegisteredUsers
-      ? { configured: true, trustLevel: 'observe', failClosedReason: 'missing_authenticated_owner' }
-      : { configured: false, trustLevel: 'observe' }
+      ? { configured: true, trustLevel: 'observe', yoloMode: false, failClosedReason: 'missing_authenticated_owner' }
+      : { configured: false, trustLevel: 'observe', yoloMode: false }
   }
 
   const read = storageClient.readSync({
@@ -205,41 +194,45 @@ export function resolveProfileTrustState(username?: string): ProfileTrustResolut
   if (!read.success) {
     if (read.error?.startsWith('File not found:')) {
       if (hasRegisteredUsers) {
-        return { configured: true, trustLevel: 'observe', failClosedReason: 'missing_decision_rules' }
+        return { configured: true, trustLevel: 'observe', yoloMode: false, failClosedReason: 'missing_decision_rules' }
       }
-      return { configured: false, trustLevel: 'observe' }
+      return { configured: false, trustLevel: 'observe', yoloMode: false }
     }
-    return { configured: true, trustLevel: 'observe', failClosedReason: 'profile_locked_or_unreadable' }
+    return { configured: true, trustLevel: 'observe', yoloMode: false, failClosedReason: 'profile_locked_or_unreadable' }
   }
 
   const raw = typeof read.data === 'string' ? read.data : read.data?.toString('utf8')
   if (!raw) {
-    return { configured: true, trustLevel: 'observe', failClosedReason: 'empty_decision_rules' }
+    return { configured: true, trustLevel: 'observe', yoloMode: false, failClosedReason: 'empty_decision_rules' }
   }
 
-  let parsed: { trustLevel?: unknown }
+  let parsed: { trustLevel?: unknown; yoloMode?: unknown }
   try {
-    parsed = JSON.parse(raw) as { trustLevel?: unknown }
+    parsed = JSON.parse(raw) as { trustLevel?: unknown; yoloMode?: unknown }
   } catch {
-    return { configured: true, trustLevel: 'observe', failClosedReason: 'corrupt_decision_rules' }
+    return { configured: true, trustLevel: 'observe', yoloMode: false, failClosedReason: 'corrupt_decision_rules' }
   }
 
   const candidate = parsed?.trustLevel
   if (typeof candidate !== 'string' || !VALID_TRUST_LEVELS.has(candidate as TrustLevel)) {
-    return { configured: true, trustLevel: 'observe', failClosedReason: 'invalid_trust_level' }
+    return { configured: true, trustLevel: 'observe', yoloMode: false, failClosedReason: 'invalid_trust_level' }
   }
 
   if (readActiveCognitiveModeNonMutating(trimmed) === 'emulation') {
-    return { configured: true, trustLevel: 'observe', failClosedReason: 'emulation_mode_lock' }
+    return { configured: true, trustLevel: 'observe', yoloMode: false, failClosedReason: 'emulation_mode_lock' }
   }
+
+  const trustLevel = candidate as TrustLevel
+  const yoloMode = trustLevel === 'adaptive_auto' && parsed?.yoloMode === true
 
   return {
     configured: true,
-    trustLevel: candidate as TrustLevel,
+    trustLevel,
+    yoloMode,
   }
 }
 
-export function mapTrustLevelToPolicyTier(trustLevel: TrustLevel): TerminalPolicyTier {
+export function mapTrustLevelToPolicyTier(trustLevel: TrustLevel, yoloMode = false): TerminalPolicyTier {
   switch (trustLevel) {
     case 'observe':
     case 'suggest':
@@ -249,7 +242,7 @@ export function mapTrustLevelToPolicyTier(trustLevel: TrustLevel): TerminalPolic
     case 'bounded_auto':
       return 'workspace-bounded'
     case 'adaptive_auto':
-      return 'full'
+      return yoloMode ? 'full' : 'workspace-bounded'
     default:
       return 'read-only'
   }
@@ -258,13 +251,13 @@ export function mapTrustLevelToPolicyTier(trustLevel: TrustLevel): TerminalPolic
 export function describePolicyTier(tier: TerminalPolicyTier): string {
   switch (tier) {
     case 'read-only':
-      return 'read-only (plan)'
+      return 'read-only (repo-only, secrets hidden)'
     case 'edit-only':
-      return 'edit-only (workspace edits, shell blocked)'
+      return 'edit-only (repo file edits, shell off, secrets hidden)'
     case 'workspace-bounded':
-      return 'workspace-bounded (kernel sandbox, network closed)'
+      return 'repo-bounded (repo R/W + shell, outside & secrets blocked)'
     case 'full':
-      return 'full (YOLO)'
+      return 'full computer access (YOLO)'
   }
 }
 
@@ -283,7 +276,6 @@ function clampTier(current: TerminalPolicyTier, maxAllowed: TerminalPolicyTier):
 
 export function resolveTerminalTrustPolicy(input: {
   username?: string
-  mode: TerminalSessionMode
   requestedAccess?: TerminalAccess
   isCodeReview?: boolean
   source?: Record<string, unknown>
@@ -296,6 +288,7 @@ export function resolveTerminalTrustPolicy(input: {
     return {
       configured: false,
       trustLevel: profile.trustLevel,
+      yoloMode: false,
       policyTier: undefined,
       onlineExposed: false,
       exposureSource: null,
@@ -305,13 +298,13 @@ export function resolveTerminalTrustPolicy(input: {
 
   const baseTier: TerminalPolicyTier = input.isCodeReview
     ? (profile.trustLevel === 'adaptive_auto' ? 'full' : 'read-only')
-    : mapTrustLevelToPolicyTier(profile.trustLevel)
+    : mapTrustLevelToPolicyTier(profile.trustLevel, profile.yoloMode)
 
   let effectiveTier = baseTier
   let clamped = false
   let clampedReason: string | undefined = profile.failClosedReason
 
-  if (input.requestedAccess === 'read-only') {
+  if (input.requestedAccess === 'read-only' && (!profile.configured || input.isCodeReview)) {
     effectiveTier = 'read-only'
   }
 
@@ -325,8 +318,7 @@ export function resolveTerminalTrustPolicy(input: {
   }
 
   if (exposure.exposed) {
-    const maxOnlineTier: TerminalPolicyTier = input.mode === 'chat' ? 'workspace-bounded' : 'read-only'
-    const next = clampTier(effectiveTier, maxOnlineTier)
+    const next = clampTier(effectiveTier, 'read-only')
     if (next !== effectiveTier) {
       effectiveTier = next
       clamped = true
@@ -338,14 +330,16 @@ export function resolveTerminalTrustPolicy(input: {
     clamped = true
   }
 
+  const trustLabel = profile.yoloMode ? 'YOLO' : profile.trustLevel
   const summary = exposure.exposed
-    ? `ONLINE SHIELD (${exposure.source || 'shared'}) · Trust ${profile.trustLevel} → ${describePolicyTier(effectiveTier)}`
+    ? `ONLINE SHIELD (${exposure.source || 'shared'}) · Trust ${trustLabel} → ${describePolicyTier(effectiveTier)}`
     : profile.failClosedReason
       ? `FAIL-CLOSED (${profile.failClosedReason}) → ${describePolicyTier(effectiveTier)}`
-      : `Trust: ${profile.trustLevel} → ${describePolicyTier(effectiveTier)}`
+      : `Trust: ${trustLabel} → ${describePolicyTier(effectiveTier)}`
 
   const status: TerminalTrustStatus = {
     trustLevel: profile.trustLevel,
+    yoloMode: profile.yoloMode,
     effectiveTier,
     onlineExposed: exposure.exposed,
     exposureSource: exposure.source,
@@ -356,6 +350,7 @@ export function resolveTerminalTrustPolicy(input: {
   return {
     configured: true,
     trustLevel: profile.trustLevel,
+    yoloMode: profile.yoloMode,
     policyTier: effectiveTier,
     onlineExposed: exposure.exposed,
     exposureSource: exposure.source,

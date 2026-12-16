@@ -801,15 +801,6 @@
     const effectiveFamily: '9b' | '35b' = localFamily ?? (hasRegisteredQwen35b ? '35b' : '9b');
 
     if (effectiveFamily === '35b') {
-      const toolLoop35bLoras = availableModels.filter(
-        m => m.provider === 'llama-cpp'
-          && m.model === 'qwen4-35b-a3b'
-          && m.metadata?.specialist === 'tool-loop'
-      );
-      const preferredToolLoop35b = toolLoop35bLoras.filter(
-        m => m.metadata?.promptDistilled === true || m.options?.promptDistilled === true
-      ).at(-1) ?? toolLoop35bLoras.at(-1);
-
       const activePersonaIds = [
         defaultRoleAssignments?.persona,
         cognitiveModeMappings?.dual?.persona,
@@ -825,13 +816,8 @@
         m => activePersonaIds.includes(m.id) || (Array.isArray(m.aliases) && m.aliases.some(alias => activePersonaIds.includes(alias)))
       ) ?? standalonePersona35bLoras.at(-1);
 
-      if (targetMode === 'environment' && ['persona', 'planner', 'autonomy', 'environmentVision', 'environmentActionSelector'].includes(role)) {
-        if (preferredToolLoop35b) return preferredToolLoop35b.id;
-        if ((role === 'persona' || role === 'autonomy') && preferredPersona35b) return preferredPersona35b.id;
-        return baseQwen35b?.id;
-      }
-      if (role === 'persona') {
-        return preferredPersona35b?.id ?? preferredToolLoop35b?.id ?? baseQwen35b?.id;
+      if (role === 'persona' || (targetMode === 'environment' && role === 'autonomy')) {
+        return preferredPersona35b?.id ?? baseQwen35b?.id;
       }
       if (role === 'coder') {
         const coder35bLoras = availableModels.filter(
@@ -850,17 +836,7 @@
       return baseQwen35b?.id;
     }
 
-    if (targetMode === 'environment' && ['persona', 'planner', 'autonomy', 'environmentVision', 'environmentActionSelector'].includes(role)) {
-      const toolLoop9bLoras = availableModels.filter(
-        m => m.provider === 'llama-cpp'
-          && m.model === 'qwen3.5:9b'
-          && m.metadata?.specialist === 'tool-loop'
-      );
-      const preferredToolLoop9b = toolLoop9bLoras.filter(m => m.metadata?.promptDistilled === true || m.options?.promptDistilled === true).at(-1)
-        ?? toolLoop9bLoras.at(-1);
-      if (preferredToolLoop9b) return preferredToolLoop9b.id;
-    }
-    if (role === 'persona' && (targetMode === 'dual' || targetMode === 'emulation' || targetMode === 'agent')) {
+    if (role === 'persona' || (targetMode === 'environment' && role === 'autonomy')) {
       const activePersonaIds = [
         defaultRoleAssignments?.persona,
         cognitiveModeMappings?.dual?.persona,

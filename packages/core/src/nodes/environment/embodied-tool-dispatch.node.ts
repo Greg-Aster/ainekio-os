@@ -50,7 +50,7 @@ import type { EnvironmentTaskDecision } from '../../environment-interface/task-s
 import { getAgentCatalogSnapshot } from '../../agent-catalog.js';
 import { agentTaskType } from '../../queue/agent-work-catalog.js';
 import { loadGraphForMode } from '../../graph-streaming.js';
-import { graphContextSnapshot } from '../../durable-execution/graph-contract.js';
+import { buildBigBrotherChildGraphContext } from '../utility/big-brother-tools.node.js';
 import { getUserContext } from '../../context.js';
 import { resolveBigBrotherDelegationModel } from '../../model-resolver.js';
 import { getUserByUsername, listUsers } from '../../users.js';
@@ -826,6 +826,7 @@ export const embodiedToolDispatchNode = defineNode({
       pendingVisualReferentFrameId: prior?.pendingVisualReferentFrameId ?? null,
       inspectedTrackIds: [...(prior?.inspectedTrackIds ?? [])],
       obstructedSectors: [...(prior?.obstructedSectors ?? [])],
+      priorStepWasSoloConversationSpeech: prior?.priorStepWasSoloConversationSpeech === true,
     };
 
     // ------------------------------------------------------------------
@@ -849,8 +850,10 @@ export const embodiedToolDispatchNode = defineNode({
     // Case A: Plain assistant reply with no tool calls -> terminal loop exit!
     if (toolCalls.length === 0) {
       const normalized = normalizeAutonomousSilence(assistantText, origin);
+      const suppressSoloSpeechEcho = prior?.priorStepWasSoloConversationSpeech === true
+        && spokenConversationParts.length > 0;
       let emitSpeechText = '';
-      if (normalized) {
+      if (normalized && !suppressSoloSpeechEcho) {
         const normKey = normalizeSpokenComparison(normalized);
         const normJoined = normalizeSpokenComparison(spokenConversationParts.join(' '));
         const alreadySpoken = Boolean(normKey) && (
@@ -863,10 +866,11 @@ export const embodiedToolDispatchNode = defineNode({
         }
       }
       const inner = buildInnerThoughtOutputs(assistantThinking, [], stepCount, origin, Boolean(emitSpeechText));
+      const joinedSpoken = spokenConversationParts.join(' ').trim();
       const terminal: EmbodiedTerminalObjective = {
         status: 'completed',
-        summary: normalized || spokenConversationParts.join(' ').trim() || 'Completed without spoken reply.',
-        ...(normalized ? { speak_final: normalized } : {}),
+        summary: joinedSpoken || normalized || 'Completed without spoken reply.',
+        ...((!suppressSoloSpeechEcho && normalized) ? { speak_final: normalized } : {}),
       };
       const dispatchState: EmbodiedDispatchStateWithObstructions = {
         ...baseState,
@@ -985,9 +989,21 @@ export const embodiedToolDispatchNode = defineNode({
         const summary = typeof args.summary === 'string' && args.summary.trim()
           ? args.summary.trim()
           : 'Objective updated.';
-        const speakFinal = typeof args.speak_final === 'string'
-          ? normalizeAutonomousSilence(args.speak_final, origin)
+        const explicitSpeakFinal = typeof args.speak_final === 'string' && args.speak_final.trim()
+          ? args.speak_final
           : '';
+        const fallbackAssistantReply = !explicitSpeakFinal
+          && assistantText.trim()
+          && !toolCalls.some(candidate => candidate.function.name === 'speak_aloud')
+          ? assistantText
+          : '';
+        const rawSpeakFinal = (explicitSpeakFinal || fallbackAssistantReply)
+          ? normalizeAutonomousSilence(explicitSpeakFinal || fallbackAssistantReply, origin)
+          : '';
+        const isTerminalOnlyAfterSoloSpeech = prior?.priorStepWasSoloConversationSpeech === true
+          && spokenConversationParts.length > 0
+          && toolCalls.every(candidate => candidate.function.name === 'complete_or_park_objective');
+        const speakFinal = isTerminalOnlyAfterSoloSpeech ? '' : rawSpeakFinal;
         if (speakFinal) {
           const normFinal = normalizeSpokenComparison(speakFinal);
           const normJoined = normalizeSpokenComparison(spokenConversationParts.join(' '));
@@ -1869,6 +1885,11 @@ export const embodiedToolDispatchNode = defineNode({
               || delegatedModel.metadata?.cliProvider === 'qwen-code')
               ? delegatedModel.metadata.cliProvider
               : undefined;
+            const originalInstruction = instruction.trim() || requestText;
+            const childContext = buildBigBrotherChildGraphContext({
+              ...context,
+              ...(userMessageEntry ? { userMessageEntry } : {}),
+            });
             const eff = context.graphExecution.dispatch({
               kind: 'coordinator_work',
               payload: {
@@ -1881,16 +1902,24 @@ export const embodiedToolDispatchNode = defineNode({
                 maxAttempts: 1,
                 input: {
                   request: requestText,
-                  selectedContext: { currentInstruction: requestText, readOnly },
-                  responseContext: { currentInstruction: requestText },
+                  selectedContext: {
+                    currentInstruction: originalInstruction,
+                    ...(originalInstruction !== requestText ? { delegatedRequest: requestText } : {}),
+                    readOnly,
+                  },
+                  responseContext: {
+                    currentInstruction: originalInstruction,
+                    ...(originalInstruction !== requestText ? { delegatedRequest: requestText } : {}),
+                  },
                   requestedAt,
+                  ...(childContext.inReplyTo ? { inReplyTo: childContext.inReplyTo } : {}),
                   options: {
                     ...(readOnly ? { access: 'read-only' } : {}),
                     ...(delegatedCliProvider ? { provider: delegatedCliProvider } : {}),
                     ...(delegatedModel.model ? { model: delegatedModel.model } : {}),
                   },
                   graph: loaded.graph,
-                  graphContext: graphContextSnapshot({ ...context, graphExecution: undefined }),
+                  graphContext: childContext.graphContext,
                 },
               },
             });
@@ -1902,7 +1931,14 @@ export const embodiedToolDispatchNode = defineNode({
               duplicateMeta,
               kind: 'big_brother_tool',
               effectId: eff.effectId,
-              immediateResult: { admitted: true, work_item_id: eff.effectId },
+              immediateResult: {
+                admitted: true,
+                handoff_completed: true,
+                pollable_in_current_turn: false,
+                result_delivery: 'delivered_directly_to_user_on_completion',
+                work_item_id: eff.effectId,
+                summary: 'Task queued in Big Brother; Big Brother will reply directly to the user when finished.',
+              },
             });
           } catch (error) {
             pendingItems.push({
@@ -1921,6 +1957,9 @@ export const embodiedToolDispatchNode = defineNode({
         if (target === 'background_agent') {
           const agentId = typeof args.agent_id === 'string' ? args.agent_id.trim() : '';
           if (!context.graphExecution || !username || !agentId) {
+            const runnableAgents = getAgentCatalogSnapshot().agents
+              .filter(a => a.enabled && a.canRun && a.lifecycle !== 'service')
+              .map(a => a.id);
             pendingItems.push({
               toolCallId: callId,
               toolName,
@@ -1928,7 +1967,11 @@ export const embodiedToolDispatchNode = defineNode({
               args,
               duplicateMeta,
               kind: 'immediate',
-              immediateResult: { admitted: false, error: 'background_agent requires agent_id and authenticated runtime' },
+              immediateResult: {
+                admitted: false,
+                error: 'background_agent requires agent_id and authenticated runtime',
+                ...(runnableAgents.length > 0 ? { available_agent_ids: runnableAgents } : {}),
+              },
             });
             continue;
           }
@@ -1983,7 +2026,14 @@ export const embodiedToolDispatchNode = defineNode({
               args,
               duplicateMeta,
               kind: 'background_agent',
-              immediateResult: { admitted: true, agent_id: 'sleep', work_item_id: eff.effectId },
+              effectId: eff.effectId,
+              immediateResult: {
+                admitted: true,
+                handoff_completed: true,
+                pollable_in_current_turn: false,
+                agent_id: 'sleep',
+                work_item_id: eff.effectId,
+              },
             });
             continue;
           }
@@ -2046,7 +2096,14 @@ export const embodiedToolDispatchNode = defineNode({
             args,
             duplicateMeta,
             kind: 'background_agent',
-            immediateResult: { admitted: true, agent_id: agent.id, work_item_id: eff.effectId },
+            effectId: eff.effectId,
+            immediateResult: {
+              admitted: true,
+              handoff_completed: true,
+              pollable_in_current_turn: false,
+              agent_id: agent.id,
+              work_item_id: eff.effectId,
+            },
           });
           continue;
         }

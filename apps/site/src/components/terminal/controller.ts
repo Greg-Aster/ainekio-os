@@ -63,16 +63,21 @@ export class TerminalController {
     const version = ++this.requestVersion
     const state = await this.request<TerminalState>('state', version)
     if (version !== this.requestVersion || this.abort.signal.aborted) return
-    const nextSelected = state.status === 'running' ? state.chatSessionId || '' : ''
+    const nextSelected = state.status === 'running'
+      ? (state.toolSessionId || state.sessions.find(s => s.mode === 'tool')?.id || '')
+      : ''
     this.select(nextSelected)
     this.event({ type: 'state', state })
   }
-  async send(message: string): Promise<void> {
+  async send(message: string, sessionId?: string): Promise<void> {
     const version = ++this.requestVersion
-    const receipt = await this.request<DiagnosticReceipt>('message', version, { message })
+    const receipt = await this.request<DiagnosticReceipt>('message', version, {
+      message,
+      ...(sessionId ? { sessionId } : {}),
+    })
     if (version !== this.requestVersion || this.abort.signal.aborted) return
     // Reattach for a current snapshot, including output produced before admission returned.
-    this.select(receipt.sessionId)
+    this.select(receipt.sessionId || '')
   }
   async close(): Promise<void> {
     const id = this.selected

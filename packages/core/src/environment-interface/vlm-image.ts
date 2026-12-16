@@ -1,9 +1,9 @@
 import { createRequire } from 'node:module';
 import type { EnvironmentNormalizedBox, EnvironmentObservation } from './types.js';
 
-export const DEFAULT_VLM_MAX_WIDTH = 448;
-export const DEFAULT_VLM_MAX_HEIGHT = 336;
-export const DEFAULT_VLM_JPEG_QUALITY = 80;
+export const DEFAULT_VLM_MAX_WIDTH = 896;
+export const DEFAULT_VLM_MAX_HEIGHT = 672;
+export const DEFAULT_VLM_JPEG_QUALITY = 85;
 
 const JPEG_DATA_URL_PREFIX = 'data:image/jpeg;base64,';
 const DIFF_WIDTH = 160;
@@ -98,9 +98,9 @@ export function readJpegDimensions(jpegBytes: Uint8Array): { width: number; heig
 }
 
 /**
- * Downscales large camera JPEGs (e.g., `1280x960` or `640x480`) to `<= 448x336`
- * strictly for VLM `image_url` prompts (`~184` image tokens instead of `~1,230`),
- * while leaving small images and synthetic test stubs untouched.
+ * Downscales large camera JPEGs (e.g., `1280x960` or `1920x1080`) to `<= 896x672`
+ * strictly for VLM `image_url` prompts (`~750` image tokens on Qwen4-VL),
+ * while leaving `<= 896x672` images (such as `640x480`) and synthetic test stubs untouched.
  */
 export async function projectVlmJpegDataUrl(
   dataUrl: string,

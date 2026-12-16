@@ -221,7 +221,15 @@ import {
   handlePersonaGeneratorResetPersona,
   handlePersonaGeneratorPurgeSessions,
 } from './handlers/persona-generator.js';
-import { handleTerminalState, handleTerminalSession, handleTerminalEvents, handleTerminalMessage } from './handlers/terminal.js';
+import {
+  handleTerminalState,
+  handleTerminalSession,
+  handleTerminalEvents,
+  handleTerminalMessage,
+  handleTerminalInput,
+  handleTerminalProcesses,
+  handleTerminalProcessStream,
+} from './handlers/terminal.js';
 import { handleUpdateActiveOperatorConfig, handleActiveOperatorControl } from './handlers/active-operator.js';
 import { handleGetServerInfo } from './handlers/server-info.js';
 import { handleGetArchitectureDiff, handleGetArchitectureLive } from './handlers/architecture-live.js';
@@ -296,7 +304,10 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/terminal/state', handler: handleTerminalState, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/terminal/sessions', handler: handleTerminalSession, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/terminal/message', handler: handleTerminalMessage, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/terminal/input', handler: handleTerminalInput, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/terminal/events', handler: handleTerminalEvents, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: '/api/terminal/processes', handler: handleTerminalProcesses, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: '/api/terminal/process-stream', handler: handleTerminalProcessStream, requiresAuth: true, guard: 'owner' },
 
   // Active Operator
   { method: 'POST', pattern: '/api/active-operator/config', handler: handleUpdateActiveOperatorConfig, requiresAuth: true, guard: 'owner' },

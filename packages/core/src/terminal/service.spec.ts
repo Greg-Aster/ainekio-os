@@ -15,14 +15,14 @@ process.env.METAHUMAN_ROOT = root
 fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
 fs.copyFileSync(path.join(repo, 'agents_big_brother'), path.join(root, 'agents_big_brother'))
 fs.mkdirSync(path.join(root, 'etc/cognitive-graphs'), { recursive: true })
-fs.copyFileSync(path.join(repo, 'etc/cognitive-graphs/environment-conversation-mode.json'), path.join(root, 'etc/cognitive-graphs/environment-conversation-mode.json'))
-const responseAdmissions: any[] = []
+fs.copyFileSync(path.join(repo, 'etc/cognitive-graphs/big-brother-tool-mode.json'), path.join(root, 'etc/cognitive-graphs/big-brother-tool-mode.json'))
+const coordinatorAdmissions: any[] = []
 const coordinator = http.createServer(async (req, res) => {
   let body = ''
   for await (const chunk of req) body += chunk
-  responseAdmissions.push(JSON.parse(body))
+  coordinatorAdmissions.push(JSON.parse(body))
   res.writeHead(200, { 'Content-Type': 'application/json' })
-  res.end(JSON.stringify({ task: { id: `response-${responseAdmissions.length}` } }))
+  res.end(JSON.stringify({ task: { id: `bb-task-${coordinatorAdmissions.length}` } }))
 })
 await new Promise<void>(resolve => coordinator.listen(0, '127.0.0.1', resolve))
 process.env.MH_WORK_COORDINATOR_URL = `http://127.0.0.1:${(coordinator.address() as import('node:net').AddressInfo).port}`
@@ -121,7 +121,9 @@ function terminalAudit(event: string, sessionId: string) {
 }
 
 test.after(async () => {
-  try { await client.stopTerminalService() } finally {
+  try {
+    await client.stopTerminalService()
+  } finally {
     if (service?.exitCode === null && service.signalCode === null) { service.kill('SIGTERM'); await waitForExit() }
     await new Promise<void>(resolve => coordinator.close(() => resolve()))
     fs.rmSync(root, { recursive: true, force: true })
@@ -137,24 +139,26 @@ test('service is off on import and catalog registration is on-demand', async () 
   assert.equal(fs.existsSync(terminalSocket), false)
 })
 
-test('private service retains Codex chat across stream disconnects and preserves screen order', async () => {
+test('private service retains coding agent session across stream disconnects and preserves screen order', async () => {
   await launch()
   assert.equal(fs.statSync(terminalDirectory).mode & 0o777, 0o700)
   assert.equal(fs.statSync(terminalSocket).mode & 0o777, 0o600)
   assert.equal(fs.statSync(terminalServiceToken).mode & 0o777, 0o600)
   assert.deepEqual((await client.getTerminalState()).sessions, [])
-  const session = await client.terminalCall<{ sessionId: string }>('/message', { message: 'reconnected-screen', username: 'chat-fixture' })
-  const first = await client.terminalRequest(`/events?id=${session.sessionId}`)
+  const run = await client.executeBigBrotherTool({ prompt: 'reconnected-screen', data: { check: 'reconnected-screen' }, reasoning: false, username: 'chat-fixture', toolTaskId: 'reconnect-task' })
+  assert.equal(run.success, true)
+  const session = (await client.getTerminalState()).sessions.find(s => s.username === 'chat-fixture')!
+  const first = await client.terminalRequest(`/events?id=${session.id}`)
   first.destroy()
   await delay(100)
-  const second = await client.terminalRequest(`/events?id=${session.sessionId}`)
+  const second = await client.terminalRequest(`/events?id=${session.id}`)
   second.setEncoding('utf8')
   let data = ''
-  for await (const chunk of second) { data += chunk; if (data.includes('reconnected-screen')) break }
+  for await (const chunk of second) { data += chunk; if (data.includes('"type":"screen"')) break }
   second.destroy()
   assert.match(data, /"type":"screen"/)
   assert.equal((await client.getTerminalState()).sessions.length, 1)
-  await client.terminalCall('/close', { id: session.sessionId })
+  await client.terminalCall('/close', { id: session.id })
   assert.deepEqual((await client.getTerminalState()).sessions, [])
 })
 
@@ -210,21 +214,22 @@ test('stream authentication is revoked after logout without terminating the Code
   const { createSession, deleteSession } = await import('../sessions.js')
   const { handleTerminalEvents } = await import('../api/handlers/terminal.js')
   const auth = createSession('terminal-test-owner', 'owner')
-  const terminal = await client.terminalCall<{ sessionId: string }>('/message', { message: 'reconnected-screen', username: 'terminal-test-owner' })
+  await client.executeBigBrotherTool({ prompt: 'reconnected-screen', data: {}, reasoning: false, username: 'terminal-test-owner', toolTaskId: 'auth-revoke-1' })
+  const terminal = (await client.getTerminalState()).sessions.find(s => s.username === 'terminal-test-owner')!
   const abort = new AbortController()
   const response = await handleTerminalEvents({ path: '/api/terminal/events', method: 'GET',
     user: { userId: auth.userId, username: 'terminal-test-owner', role: 'owner', isAuthenticated: true },
-    sessionId: auth.id, query: { id: terminal.sessionId }, signal: abort.signal })
+    sessionId: auth.id, query: { id: terminal.id }, signal: abort.signal })
   assert.equal(response.status, 200)
   const iterator = response.stream![Symbol.asyncIterator]()
   await iterator.next()
   deleteSession(auth.id)
-  await client.terminalCall('/message', { message: 'revoked-session-check', username: 'terminal-test-owner' })
+  await client.terminalCall('/diagnostic-input', { id: terminal.id, message: 'revoked-session-check' })
   const next = await iterator.next()
   assert.match(next.value || '', /access expired/)
   assert.equal((await iterator.next()).done, true)
-  assert.equal((await client.getTerminalState()).sessions.some(item => item.id === terminal.sessionId), true)
-  await client.terminalCall('/close', { id: terminal.sessionId })
+  assert.equal((await client.getTerminalState()).sessions.some(item => item.id === terminal.id), true)
+  await client.terminalCall('/close', { id: terminal.id })
 })
 
 test('provider completes without a browser and cancellation/timeout keep the sole owner', async () => {
@@ -245,7 +250,8 @@ test('provider completes without a browser and cancellation/timeout keep the sol
 })
 
 test('SIGTERM stops children, restart starts empty, and explicit stop exits', async () => {
-  await client.terminalCall('/message', { message: 'hold-diagnostic', username: 'chat-fixture' })
+  void client.executeBigBrotherTool({ prompt: 'hold', data: 'hold-diagnostic', reasoning: false, username: 'chat-fixture', toolTaskId: 'hold-sigterm' }).catch(() => {})
+  await eventually(async () => (await client.getTerminalState()).sessions.some(s => s.phase === 'running'))
   service!.kill('SIGTERM')
   await waitForExit()
   assert.deepEqual(fs.readdirSync(terminalReceipts), [])
@@ -260,7 +266,8 @@ test('SIGTERM stops children, restart starts empty, and explicit stop exits', as
 
 test('offline stop recovers the saved sessions after the agent is killed', async () => {
   await launch()
-  await client.terminalCall('/message', { message: 'hold-diagnostic', username: 'chat-fixture' })
+  void client.executeBigBrotherTool({ prompt: 'hold', data: 'hold-diagnostic', reasoning: false, username: 'chat-fixture', toolTaskId: 'hold-sigkill' }).catch(() => {})
+  await eventually(async () => fs.readdirSync(terminalReceipts).length > 0)
   service!.kill('SIGKILL')
   await waitForExit()
   assert.ok(fs.readdirSync(terminalReceipts).length > 0)
@@ -337,23 +344,17 @@ test('code review resolves current trust at the Terminal owner and leaves manual
   }
 })
 
-test('tool work returns Codex output through a desktop session separate from chat, retains styled snapshots and supports operator follow-ups', async t => {
+test('tool work returns Codex output through a single desktop session, retains styled snapshots and supports operator follow-ups', async t => {
   await launch()
   t.after(async () => { await client.stopTerminalService(); await waitForExit() })
   for (const session of (await client.getTerminalState()).sessions) await client.terminalCall('/close', { id: session.id })
-  const chat = await client.terminalCall<{ sessionId: string }>('/message', { message: 'chat baseline', username: 'fixture' })
-  await eventually(async () => (await client.getTerminalState()).sessions.find(s => s.id === chat.sessionId)?.phase === 'completed')
   const first = await client.executeBigBrotherTool({ prompt: 'fixture tool', data: { request: 'Inspect the fixture' },
     username: 'fixture', toolTaskId: 'tool-one', model: 'fixture-tool-model', reasoning: true })
   assert.equal(first.success, true)
   assert.equal(first.output, 'diagnostic fixture result')
   const state = await client.getTerminalState()
-  const chatSession = state.sessions.find(s => s.id === chat.sessionId)!
-  assert.equal(chatSession.mode, 'chat')
-  assert.equal(chatSession.username, 'fixture')
   const tool = state.sessions.find(s => s.mode === 'tool' && s.title === 'Big Brother Tools')!
   assert.ok(tool)
-  assert.notEqual(tool.id, chat.sessionId)
   assert.equal(tool.username, 'fixture')
   const calls = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
   const execution = calls.slice().reverse().find(call => call.prompt.includes('tool-one'))
@@ -362,6 +363,8 @@ test('tool work returns Codex output through a desktop session separate from cha
   assert.ok(execution.args.includes('model_reasoning_effort="high"'))
   assert.equal(execution.args[execution.args.indexOf('--model') + 1], 'fixture-tool-model')
   assert.equal(execution.prompt.includes('repairLog'), false)
+  const toolEnvelope = JSON.parse(execution.prompt.slice(execution.prompt.indexOf('{\n')))
+  assert.deepEqual(toolEnvelope.sessionContext, { sessionId: tool.id, username: 'fixture' })
 
   // Verify styled snapshot and operator follow-up on the tool session resume the exact thread.
   const screen = await client.terminalRequest(`/events?id=${tool.id}`)
@@ -548,75 +551,60 @@ test('tool caller disconnection retains the abort cause and cleans up only its s
   assert.deepEqual(fs.readdirSync(terminalReceipts), [])
 })
 
-test('chat admission initializes once with approved context and reuses Big Brother ownership, exact thread and configured settings', async t => {
+test('direct /api/terminal/message routes to the single Big Brother coding agent session, writes user message to conversation buffer, and removes legacy /message daemon route', async t => {
   await launch()
   t.after(async () => { await client.stopTerminalService(); await waitForExit() })
-  const { handleTerminalMessage } = await import('../api/handlers/terminal.js')
+  const { handleTerminalMessage, handleTerminalState } = await import('../api/handlers/terminal.js')
+  const { loadBufferForUser } = await import('../conversation-buffer.js')
   const username = 'chat-owner'
   const user = { userId: username, username, role: 'owner' as const, isAuthenticated: true }
-  const before = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
-  const desktopBefore = fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8').trim().split('\n').length
-  const send = (message: string) => handleTerminalMessage({ path: '/api/terminal/message', method: 'POST', user, body: { message } })
-  const previousAdmissions = responseAdmissions.length
-  const first = await send('first chat message\nwith complete text')
-  assert.equal(first.status, 200)
-  const second = await send('follow-up chat message')
-  assert.equal(second.status, 200)
-  assert.equal(second.data.sessionId, first.data.sessionId)
-  await eventually(async () => {
-    const session = (await client.getTerminalState()).sessions.find(s => s.id === first.data.sessionId)
-    return session?.phase === 'completed' && session.diagnostic?.submissionId === second.data.submissionId
+
+  // Open the user's single Big Brother Tools session first via executeBigBrotherTool
+  const initialTool = await client.executeBigBrotherTool({
+    username,
+    prompt: 'fixture tool',
+    data: { request: 'initial delegated check' },
+    reasoning: false,
+    toolTaskId: 'initial-bb-session',
   })
-  const calls = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').slice(before).map(line => JSON.parse(line))
-  assert.equal(calls.length, 2)
-  assert.equal(responseAdmissions.length, previousAdmissions + 2, 'follow-up Codex turns do not wait for response graphs or speech to execute')
-  assert.ok(responseAdmissions.slice(previousAdmissions).every(work => work.handler === 'graph.resume'))
-  const instructions = fs.readFileSync(path.join(root, 'agents_big_brother'), 'utf8').trimEnd()
-  assert.ok(calls[0].prompt.startsWith(instructions + '\n\n'))
-  assert.ok(calls[0].prompt.endsWith('first chat message\nwith complete text'))
-  const { getBufferPathForUser } = await import('../conversation-buffer.js')
-  const context = JSON.parse(calls[0].prompt.slice(instructions.length).trimStart().split('\n\n')[0]).sessionContext
-  assert.equal(context.workspace, root)
-  assert.equal(context.username, username)
-  assert.equal(context.conversationBuffer, getBufferPathForUser(username, 'conversation'))
-  assert.equal(calls[1].prompt, 'follow-up chat message', 'startup context is not repeated on resumed turns')
-  assert.equal(calls[0].args.includes('resume'), false)
-  assert.equal(calls[1].args[calls[1].args.indexOf('resume') + 1], 'fixture-diagnostic-thread')
-  for (const call of calls) {
-    assert.equal(call.args.includes('--dangerously-bypass-approvals-and-sandbox'), false, 'chat preserves configured permissions')
-    assert.equal(call.args.some((arg: string) => arg.startsWith('model_reasoning_effort=')), false, 'chat preserves configured native reasoning')
-    assert.equal(call.prompt.includes('repairLog'), false)
+  assert.equal(initialTool.success, true)
+  const existingSession = (await client.getTerminalState()).sessions.find(s => s.username === username)!
+  assert.ok(existingSession)
+  assert.equal(existingSession.mode, 'tool')
+
+  const desktopBefore = fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8').trim().split('\n').length
+  const admissionsBefore = coordinatorAdmissions.length
+  const sent = await handleTerminalMessage({
+    path: '/api/terminal/message',
+    method: 'POST',
+    user,
+    body: { message: 'direct terminal coding request\nwith multiline detail', sessionId: 'chat-sess-1' },
+  })
+  assert.equal(sent.status, 200)
+  assert.equal((sent.data as any).sessionId, existingSession.id, 'Direct Terminal message must target the existing Big Brother session without opening a second window')
+  assert.equal(fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8').trim().split('\n').length, desktopBefore)
+
+  const convMessages = loadBufferForUser(username, 'conversation').messages
+  assert.ok(
+    convMessages.some(m => m.role === 'user' && m.content === 'direct terminal coding request\nwith multiline detail' && m.meta?.source === 'big-brother-tools'),
+    'User prompt must immediately enter the main conversation buffer',
+  )
+
+  assert.equal(coordinatorAdmissions.length, admissionsBefore + 1)
+  const queuedTask = coordinatorAdmissions.at(-1)
+  assert.equal(queuedTask.type, 'big_brother_escalation')
+  assert.equal(queuedTask.handler, 'environment.tools')
+  assert.equal(queuedTask.input.request, 'direct terminal coding request\nwith multiline detail')
+
+  assert.equal((await handleTerminalState({ path: '/api/terminal/state', method: 'GET', user })).data.toolSessionId, existingSession.id)
+  assert.equal((await handleTerminalState({ path: '/api/terminal/state', method: 'GET', user: { ...user, username: 'another-owner' } })).data.toolSessionId, undefined)
+
+  // Legacy /message, /create, /input, /resize, /diagnostic daemon operations are removed
+  for (const operation of ['message', 'create', 'input', 'resize', 'diagnostic']) {
+    await assert.rejects(client.terminalCall(`/${operation}`, { kind: 'shell' }), /Unknown terminal operation/)
   }
-  assert.equal(fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8').trim().split('\n').length, desktopBefore + 1)
-  const snapshot = await client.terminalRequest(`/events?id=${first.data.sessionId}`)
-  let data = ''
-  for await (const chunk of snapshot) { data += chunk; if (data.includes('"type":"screen"')) break }
-  snapshot.destroy()
-  const screen = data.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6))).find(event => event.type === 'screen')
-  assert.match(screen.text, /first chat message/)
-  assert.match(screen.text, /follow-up chat message/)
-  assert.match(screen.text, /diagnostic fixture result/)
-  assert.doesNotMatch(screen.text, /\x1b/)
-  // Reopening the view observes work; it must not execute any message again.
-  assert.equal(fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').length, before + 2)
-  for (const operation of ['create', 'input', 'resize', 'diagnostic']) await assert.rejects(client.terminalCall(`/${operation}`, { kind: 'shell' }), /Unknown terminal operation/)
-  const { handleTerminalState } = await import('../api/handlers/terminal.js')
-  assert.equal((await handleTerminalState({ path: '/api/terminal/state', method: 'GET', user })).data.chatSessionId, first.data.sessionId)
-  assert.equal((await handleTerminalState({ path: '/api/terminal/state', method: 'GET', user: { ...user, username: 'another-owner' } })).data.chatSessionId, undefined)
-  const heldTool = client.executeBigBrotherTool({ username, prompt: 'fixture tool', data: 'hold-diagnostic', reasoning: false, toolTaskId: 'alongside-chat' })
-  await eventually(async () => (await client.getTerminalState()).sessions.some(s => s.mode === 'tool' && s.phase === 'running'))
-  const toolSession = (await client.getTerminalState()).sessions.find(s => s.mode === 'tool')!
-  assert.notEqual(toolSession.id, first.data.sessionId)
-  // A held tool session does not block an independent chat thread.
-  const third = await send('chat alongside tool')
-  await eventually(async () => (await client.getTerminalState()).sessions.find(s => s.id === third.data.sessionId)?.diagnostic?.submissionId === third.data.submissionId
-    && (await client.getTerminalState()).sessions.find(s => s.id === third.data.sessionId)?.phase === 'completed')
-  await client.terminalCall('/close', { id: toolSession.id })
-  assert.equal((await heldTool).success, false)
-  await client.terminalCall('/close', { id: first.data.sessionId })
-  const reopened = await send('new chat after explicit close')
-  assert.notEqual(reopened.data.sessionId, first.data.sessionId)
-  await client.terminalCall('/close', { id: reopened.data.sessionId })
+
+  await client.terminalCall('/close', { id: existingSession.id })
   assert.deepEqual(fs.readdirSync(terminalReceipts), [])
 })
 
@@ -708,7 +696,7 @@ test('Unix socket rejects missing or invalid tokens with 401 and restricts scope
   assert.equal((await rawSocketRequest(`/events?id=${encodeURIComponent(session.id)}`, { token: viewerToken })).status, 401)
 })
 
-test('POST /tool requires toolTaskId, strips chat smuggling, rejects route field smuggling, and propagates access: read-only end-to-end', async t => {
+test('POST /tool requires toolTaskId, rejects chat and route field smuggling, and propagates access: read-only end-to-end', async t => {
   await launch()
   t.after(async () => { await client.stopTerminalService(); await waitForExit() })
 
@@ -725,8 +713,8 @@ test('POST /tool requires toolTaskId, strips chat smuggling, rejects route field
     (error: any) => error?.status === 400 && /access/i.test(error?.message || ''),
   )
   await assert.rejects(
-    client.terminalCall('/message', { message: 'escape', username: '../etc' }),
-    (error: any) => error?.status === 400,
+    client.executeBigBrotherTool({ chat: true, prompt: 'chat smuggled', data: {}, reasoning: false, username: 'fixture', toolTaskId: 'smuggle-chat' } as any),
+    (error: any) => error?.status === 400 && /Unexpected tool request field: chat/.test(error?.message || ''),
   )
   await assert.rejects(
     client.executeInBigBrotherSession('claude-code', 'smuggled', { diagnostic: { reasoning: true, access: 'repair' } } as any),
@@ -735,7 +723,6 @@ test('POST /tool requires toolTaskId, strips chat smuggling, rejects route field
 
   const previousCalls = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
   const result = await client.executeBigBrotherTool({
-    chat: true,
     prompt: 'Read-only research tool',
     data: { question: 'What is here?' },
     reasoning: false,
@@ -745,21 +732,27 @@ test('POST /tool requires toolTaskId, strips chat smuggling, rejects route field
   })
   assert.equal(result.success, true)
   const sessions = (await client.getTerminalState()).sessions
-  const created = sessions.find(s => s.mode === 'tool')
-  assert.ok(created, 'chat: true on /tool must be stripped so the session stays in tool mode')
-  assert.equal(created.chat, undefined)
+  const created = sessions.find(s => s.mode === 'tool')!
+  assert.ok(created)
   const call = JSON.parse(fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').slice(previousCalls).at(-1)!)
   assert.equal(call.args.includes('--dangerously-bypass-approvals-and-sandbox'), false)
   assert.equal(call.args[call.args.indexOf('--sandbox') + 1], 'read-only')
   await client.terminalCall('/close', { id: created.id })
 })
 
-test('12 consecutive completed Big Brother tool runs reap oldest completed tool sessions without hitting the 10-session 409 cap', async t => {
+test('12 consecutive completed Big Brother codeReview runs reap oldest completed tool sessions without hitting the 10-session 409 cap while preserving active sessions', async t => {
   await launch()
   t.after(async () => { await client.stopTerminalService(); await waitForExit() })
 
-  const chat = await client.terminalCall<{ sessionId: string }>('/message', { message: 'keep chat open', username: 'chat-owner' })
-  await eventually(async () => (await client.getTerminalState()).sessions.find(s => s.id === chat.sessionId)?.phase === 'completed')
+  const held = client.executeBigBrotherTool({
+    prompt: 'hold active session',
+    data: 'hold-diagnostic',
+    reasoning: false,
+    username: 'active-owner',
+    toolTaskId: 'active-owner-held',
+  })
+  await eventually(async () => (await client.getTerminalState()).sessions.some(s => s.username === 'active-owner' && s.phase === 'running'))
+  const activeSession = (await client.getTerminalState()).sessions.find(s => s.username === 'active-owner')!
 
   for (let index = 1; index <= 12; index++) {
     const result = await client.executeBigBrotherTool({
@@ -768,14 +761,16 @@ test('12 consecutive completed Big Brother tool runs reap oldest completed tool 
       reasoning: false,
       username: 'chat-owner',
       toolTaskId: `consecutive-tool-${index}`,
+      codeReview: { executionId: `review-${index}`, issueIds: [`issue-${index}`] },
     })
     assert.equal(result.success, true, `Tool run ${index} failed: ${result.error}`)
   }
 
   const state = await client.getTerminalState()
   assert.ok(state.sessions.length <= 10)
-  assert.ok(state.sessions.some(s => s.id === chat.sessionId && s.mode === 'chat'), 'reaping completed tool sessions must preserve active chat sessions')
+  assert.ok(state.sessions.some(s => s.id === activeSession.id && s.phase === 'running'), 'reaping completed tool sessions must preserve running sessions')
   for (const session of state.sessions) await client.terminalCall('/close', { id: session.id })
+  assert.equal((await held).success, false)
   assert.deepEqual(fs.readdirSync(terminalReceipts), [])
 })
 
@@ -902,7 +897,7 @@ test('H2: /tool accepts valid provider, rejects invalid provider with 400, and r
   )
 })
 
-test('live Trust Level updates dynamically bind CLI permissions across open chat and tool sessions', async t => {
+test('live Trust Level updates dynamically bind CLI permissions across turns on the single open coding agent session', async t => {
   await launch()
   t.after(async () => {
     await client.stopTerminalService()
@@ -914,38 +909,46 @@ test('live Trust Level updates dynamically bind CLI permissions across open chat
   const rules = path.join(persona, 'decision-rules.json')
   t.after(() => fs.rmSync(path.join(root, 'profiles', username), { recursive: true, force: true }))
 
-  const { handleTerminalMessage, handleTerminalState } = await import('../api/handlers/terminal.js')
+  const { handleTerminalState } = await import('../api/handlers/terminal.js')
   const user = { userId: username, username, role: 'owner' as const, isAuthenticated: true }
   const before = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
 
   // Turn 1 at 'suggest' -> read-only sandbox
   fs.writeFileSync(rules, JSON.stringify({ trustLevel: 'suggest' }))
-  const first = await handleTerminalMessage({ path: '/api/terminal/message', method: 'POST', user, body: { message: 'suggest turn' } })
-  assert.equal(first.status, 200)
-  await eventually(async () => {
-    const s = (await client.getTerminalState()).sessions.find(item => item.id === first.data.sessionId)
-    return s?.phase === 'completed' && s.diagnostic?.submissionId === first.data.submissionId
+  const first = await client.executeBigBrotherTool({
+    provider: 'codex',
+    prompt: 'suggest turn',
+    data: {},
+    reasoning: false,
+    username,
+    toolTaskId: 'trust-turn-1',
   })
+  assert.equal(first.success, true)
   const stateAfterSuggest = (await handleTerminalState({ path: '/api/terminal/state', method: 'GET', user })).data
-  const suggestSession = stateAfterSuggest.sessions.find((s: any) => s.id === first.data.sessionId)
+  const sessionId = stateAfterSuggest.toolSessionId
+  assert.ok(sessionId)
+  const suggestSession = stateAfterSuggest.sessions.find((s: any) => s.id === sessionId)
   assert.equal(suggestSession.trust.trustLevel, 'suggest')
   assert.equal(suggestSession.trust.effectiveTier, 'read-only')
 
   // Turn 2 on SAME open session after elevating trust to 'bounded_auto' -> workspace-write sandbox
   fs.writeFileSync(rules, JSON.stringify({ trustLevel: 'bounded_auto' }))
-  const second = await handleTerminalMessage({ path: '/api/terminal/message', method: 'POST', user, body: { message: 'bounded turn' } })
-  assert.equal(second.status, 200)
-  assert.equal(second.data.sessionId, first.data.sessionId)
-  await eventually(async () => {
-    const s = (await client.getTerminalState()).sessions.find(item => item.id === first.data.sessionId)
-    return s?.phase === 'completed' && s.diagnostic?.submissionId === second.data.submissionId
+  const second = await client.executeBigBrotherTool({
+    provider: 'codex',
+    prompt: 'bounded turn',
+    data: {},
+    reasoning: false,
+    username,
+    toolTaskId: 'trust-turn-2',
   })
+  assert.equal(second.success, true)
   const stateAfterBounded = (await handleTerminalState({ path: '/api/terminal/state', method: 'GET', user })).data
-  const boundedSession = stateAfterBounded.sessions.find((s: any) => s.id === first.data.sessionId)
+  assert.equal(stateAfterBounded.toolSessionId, sessionId)
+  const boundedSession = stateAfterBounded.sessions.find((s: any) => s.id === sessionId)
   assert.equal(boundedSession.trust.trustLevel, 'bounded_auto')
   assert.equal(boundedSession.trust.effectiveTier, 'workspace-bounded')
 
-  // Autonomous tool delegation at 'suggest' is also clamped to read-only (even without explicit access: 'read-only')
+  // Turn 3 back at 'suggest' is clamped to read-only again on the same session
   fs.writeFileSync(rules, JSON.stringify({ trustLevel: 'suggest' }))
   const toolRes = await client.executeBigBrotherTool({
     provider: 'codex',
@@ -965,4 +968,121 @@ test('live Trust Level updates dynamically bind CLI permissions across open chat
   assert.equal(calls[1].args.includes('--dangerously-bypass-approvals-and-sandbox'), false)
   assert.equal(calls[2].args[calls[2].args.indexOf('--sandbox') + 1], 'read-only')
   assert.equal(calls[2].args.includes('--dangerously-bypass-approvals-and-sandbox'), false)
+})
+
+test('sequential and overlapping Big Brother tool requests for the same user serialize onto one desktop window and resumed session, with targeted queue cancellation', async t => {
+  await launch()
+  t.after(async () => {
+    await client.stopTerminalService()
+    await waitForExit()
+  })
+
+  const username = 'single-window-owner'
+  const desktopBefore = fs.existsSync(path.join(root, 'desktop-calls.jsonl'))
+    ? fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
+    : 0
+  const callsBefore = fs.existsSync(path.join(root, 'codex-calls.jsonl'))
+    ? fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
+    : 0
+
+  const first = await client.executeBigBrotherTool({
+    prompt: 'fixture tool',
+    data: { request: 'find AGENTS.md' },
+    reasoning: false,
+    username,
+    toolTaskId: 'seq-tool-1',
+  })
+  assert.equal(first.success, true)
+
+  const afterFirst = (await client.getTerminalState()).sessions.filter(s => s.mode === 'tool' && s.username === username)
+  assert.equal(afterFirst.length, 1)
+  const reusedWindowId = afterFirst[0].id
+
+  const second = await client.executeBigBrotherTool({
+    prompt: 'fixture tool',
+    data: { request: 'follow up in same window' },
+    reasoning: false,
+    username,
+    toolTaskId: 'seq-tool-2',
+  })
+  assert.equal(second.success, true)
+
+  const afterSecond = (await client.getTerminalState()).sessions.filter(s => s.mode === 'tool' && s.username === username)
+  assert.equal(afterSecond.length, 1, 'Consecutive tool requests must reuse the single Big Brother window')
+  assert.equal(afterSecond[0].id, reusedWindowId)
+
+  // Overlapping requests for the same user must serialize onto that exact same window and FIFO queue instead of spawning a second window
+  const overlapFirstPromise = client.executeBigBrotherTool({
+    prompt: 'fixture tool',
+    data: { request: 'overlapping turn A' },
+    reasoning: false,
+    username,
+    toolTaskId: 'overlap-tool-a',
+  })
+  const overlapSecondPromise = client.executeBigBrotherTool({
+    prompt: 'fixture tool',
+    data: { request: 'overlapping turn B' },
+    reasoning: false,
+    username,
+    toolTaskId: 'overlap-tool-b',
+  })
+  await eventually(async () => {
+    const userToolSessions = (await client.getTerminalState()).sessions.filter(s => s.mode === 'tool' && s.username === username)
+    return userToolSessions.length === 1 && userToolSessions[0].phase === 'running'
+  })
+  const duringOverlap = (await client.getTerminalState()).sessions.filter(s => s.mode === 'tool' && s.username === username)
+  assert.equal(duringOverlap.length, 1, 'Overlapping tool requests for the same user must serialize onto one session')
+  assert.equal(duringOverlap[0].id, reusedWindowId)
+
+  const [overlapFirst, overlapSecond] = await Promise.all([overlapFirstPromise, overlapSecondPromise])
+  assert.equal(overlapFirst.success, true)
+  assert.equal(overlapSecond.success, true)
+
+  const desktopAfterOverlap = fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
+  assert.equal(desktopAfterOverlap, desktopBefore + 1, 'Only one desktop terminal window may spawn across sequential and overlapping tool turns')
+
+  const recordedCalls = fs.readFileSync(path.join(root, 'codex-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).slice(callsBefore).map(line => JSON.parse(line))
+  assert.equal(recordedCalls.length, 4)
+  assert.equal(recordedCalls[0].args.includes('resume'), false)
+  for (const idx of [1, 2, 3]) {
+    assert.equal(recordedCalls[idx].args.includes('resume'), true, `Tool turn ${idx + 1} resumes the single shared session thread`)
+    assert.equal(recordedCalls[idx].args[recordedCalls[idx].args.indexOf('resume') + 1], 'fixture-diagnostic-thread')
+  }
+  assert.match(recordedCalls[2].prompt, /overlapping turn A/)
+  assert.match(recordedCalls[3].prompt, /overlapping turn B/)
+
+  // Cancelling a queued submission removes only that queued item without closing the actively running window
+  const held = client.executeBigBrotherTool({
+    prompt: 'fixture tool',
+    data: 'hold-diagnostic',
+    reasoning: false,
+    username,
+    toolTaskId: 'held-active',
+  })
+  await eventually(async () =>
+    (await client.getTerminalState()).sessions.some(s => s.id === reusedWindowId && s.phase === 'running'),
+  )
+  const queuedAbort = new AbortController()
+  const queued = client.executeBigBrotherTool({
+    prompt: 'fixture tool',
+    data: { request: 'queued behind held turn' },
+    reasoning: false,
+    username,
+    toolTaskId: 'queued-cancelled',
+  }, queuedAbort.signal)
+  await eventually(async () => {
+    const target = (await client.getTerminalState()).sessions.find(s => s.id === reusedWindowId)
+    return target?.diagnostic?.pending === 1
+  })
+  queuedAbort.abort(new Error('cancel queued item'))
+  await assert.rejects(queued)
+  await eventually(async () => {
+    const target = (await client.getTerminalState()).sessions.find(s => s.id === reusedWindowId)
+    return target?.phase === 'running' && target.diagnostic?.pending === 0
+  })
+  const desktopAfterCancel = fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).length
+  assert.equal(desktopAfterCancel, desktopBefore + 1, 'Queued submission and targeted cancellation must never spawn a second window')
+
+  await client.terminalCall('/close', { id: reusedWindowId })
+  await held.catch(() => {})
 })

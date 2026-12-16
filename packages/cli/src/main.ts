@@ -457,13 +457,40 @@ function task(args: string[]): void {
 }
 
 function trust(args: string[]): void {
-  ensureInitialized();
-
   const level = args[0];
+
+  if (level) {
+    const isAgentEnv = (
+      process.env.MH_AGENT_SUBPROCESS === '1'
+      || process.env.MH_DISABLE_TRUST_MUTATION === '1'
+      || process.env.IS_SANDBOX === '1'
+      || process.env.QWEN_CODE === '1'
+      || process.env.CLAUDECODE === '1'
+      || Boolean(process.env.CODEX_SANDBOX_NETWORK_DISABLED)
+    );
+    if (isAgentEnv || !process.stdin.isTTY || !process.stdout.isTTY) {
+      auditSecurity({
+        type: 'trust_cli_self_escalation_blocked',
+        severity: 'high',
+        description: 'Blocked non-interactive or agent CLI trust level mutation attempt',
+        details: {
+          actor: 'cli',
+          attemptedLevel: level,
+          isAgentEnv,
+          stdinTTY: Boolean(process.stdin.isTTY),
+          stdoutTTY: Boolean(process.stdout.isTTY),
+        },
+      });
+      console.error('SecurityError: Trust level cannot be modified from an automated agent, piped shell, or non-interactive CLI subprocess.');
+      process.exit(1);
+    }
+  }
+
+  ensureInitialized();
 
   if (!level) {
     const rules = loadDecisionRules();
-    console.log(`Current trust level: ${rules.trustLevel}`);
+    console.log(`Current trust level: ${rules.trustLevel}${rules.yoloMode ? ' (YOLO)' : ''}`);
     console.log(`\nAvailable modes:`);
     rules.availableModes.forEach((mode: string) => {
       const desc = (rules as any).modeDescription?.[mode] ?? '';

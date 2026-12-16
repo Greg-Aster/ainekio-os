@@ -226,6 +226,7 @@ secrets/
 AGENTS.md
 CLAUDE.md
 GEMINI.md
+QWEN.md
 .ai-config/
 .Claude/
 .Gemini/

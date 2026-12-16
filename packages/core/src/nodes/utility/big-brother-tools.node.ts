@@ -1,4 +1,5 @@
 import { getUserContext } from '../../context.js'
+import { graphContextSnapshot } from '../../durable-execution/graph-contract.js'
 import {
   systemCodeReviewAuthorization,
   verifyAndHarvestWorktreeRepair,
@@ -57,6 +58,51 @@ function definedEntries(record?: Record<string, any>): Record<string, any> {
   return result
 }
 
+/**
+ * Snapshot parent graph context for an independent `big_brother_escalation` child
+ * execution while stripping parent-turn-scoped delivery identity (`idempotencyKey`,
+ * `memoryTimestamp`, `pendingInstructionTurns`, `userMessage*`) so each child
+ * workflow owns its own conversation/memory identity and links back via `inReplyTo`.
+ */
+export function buildBigBrotherChildGraphContext(parentContext: Record<string, any>): {
+  graphContext: Record<string, any>
+  inReplyTo?: string
+} {
+  const userEntryMeta = parentContext?.userMessageEntry?.role === 'user'
+    && parentContext.userMessageEntry?.meta
+    && typeof parentContext.userMessageEntry.meta === 'object'
+    ? (parentContext.userMessageEntry.meta as Record<string, unknown>)
+    : undefined
+  const explicitUserEntryKey = typeof userEntryMeta?.idempotencyKey === 'string'
+    ? userEntryMeta.idempotencyKey.trim()
+    : ''
+  const parentTurnKey = typeof parentContext?.idempotencyKey === 'string'
+    ? parentContext.idempotencyKey.trim()
+    : ''
+  const hasParentUserMessage = typeof parentContext?.userMessage === 'string'
+    && parentContext.userMessage.trim().length > 0
+  const inReplyTo = explicitUserEntryKey
+    || (parentTurnKey && hasParentUserMessage ? `${parentTurnKey}:user` : '')
+    || undefined
+
+  const snapshot = graphContextSnapshot({
+    ...parentContext,
+    graphExecution: undefined,
+    idempotencyKey: undefined,
+    memoryTimestamp: undefined,
+    pendingInstructionTurns: undefined,
+    userMessage: undefined,
+    userMessageEntry: undefined,
+    environmentConversationResponse: undefined,
+    environmentConversationMetadata: undefined,
+    environmentConversationSpeak: undefined,
+  })
+  return {
+    graphContext: snapshot,
+    ...(inReplyTo ? { inReplyTo } : {}),
+  }
+}
+
 export const bigBrotherToolRequestNode = defineNode({
   ...bigBrotherToolRequestSchema,
   async execute(inputs, context, properties) {
@@ -65,10 +111,7 @@ export const bigBrotherToolRequestNode = defineNode({
     if (!context.graphExecution) {
       throw new Error('Big Brother tool request requires durable graph execution context')
     }
-    const [{ loadGraphForMode }, { graphContextSnapshot }] = await Promise.all([
-      import('../../graph-streaming.js'),
-      import('../../durable-execution/graph-contract.js'),
-    ])
+    const { loadGraphForMode } = await import('../../graph-streaming.js')
     const loaded = await loadGraphForMode('big-brother-tool', username)
     context.abortSignal?.throwIfAborted()
     const requestedAt = new Date().toISOString()
@@ -76,13 +119,15 @@ export const bigBrotherToolRequestNode = defineNode({
     if (inputs.selectedContext?.readOnly === true && options.access === undefined) {
       options.access = 'read-only'
     }
+    const childContext = buildBigBrotherChildGraphContext(context)
     const effect = context.graphExecution.dispatch({ kind: 'coordinator_work', payload: {
       type: 'big_brother_escalation', handler: 'environment.tools', resource: 'big-brother-tools',
       executionScope: 'independent', source: 'environment', username, maxAttempts: 1,
       input: { request: inputs.request, selectedContext: inputs.selectedContext,
         responseContext: inputs.responseContext ?? { currentInstruction: inputs.request }, requestedAt,
+        ...(childContext.inReplyTo ? { inReplyTo: childContext.inReplyTo } : {}),
         options, graph: loaded.graph,
-        graphContext: graphContextSnapshot({ ...context, graphExecution: undefined }) },
+        graphContext: childContext.graphContext },
     } })
     return { toolWork: { effectId: effect.effectId, state: 'submitted', requestedAt, request: inputs.request } }
   },
@@ -225,8 +270,13 @@ export const bigBrotherToolExecutionNode = defineNode({
       result = { success: false, output: '', error: error instanceof Error ? error.message : String(error) }
     }
     context.abortSignal?.throwIfAborted()
+    const inReplyTo = typeof work.inReplyTo === 'string' && work.inReplyTo.trim()
+      ? work.inReplyTo.trim()
+      : undefined
     return { request: work.request, selectedContext: work.responseContext,
-      toolWork: { taskId: work.taskId, effectId: work.effectId, request: work.request,
+      toolWork: { taskId: work.taskId, effectId: work.effectId,
+        ...(inReplyTo ? { inReplyTo } : {}),
+        request: work.request,
         requestedAt: work.requestedAt, completedAt: new Date().toISOString(),
         state: result.success ? 'completed' : 'failed', result: result.output, error: result.error,
         repairAuthorization: result.metadata?.repairAuthorization,

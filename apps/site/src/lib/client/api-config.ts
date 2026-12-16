@@ -244,6 +244,374 @@ export async function readJsonSafe<T = any>(response: Response): Promise<T | nul
   }
 }
 
+const SHARED_SNAPSHOT_STREAM_PREFIXES = [
+  '/api/queue-stream',
+  '/api/monitor/stream',
+  '/api/training/stream',
+  '/api/buffer-stream',
+] as const;
+
+function isSharedSnapshotStreamPath(path: string): boolean {
+  return SHARED_SNAPSHOT_STREAM_PREFIXES.some(
+    prefix => path === prefix || path.startsWith(`${prefix}?`),
+  );
+}
+
+function canMultiplexAcrossTabs(): boolean {
+  return (
+    typeof window !== 'undefined'
+    && typeof BroadcastChannel === 'function'
+    && typeof navigator !== 'undefined'
+    && Boolean(navigator.locks && typeof navigator.locks.request === 'function')
+  );
+}
+
+type SharedSseBusMessage =
+  | { kind: 'hello'; clientId: string }
+  | { kind: 'welcome'; target: string; readyState: number; replay: string[] }
+  | { kind: 'open' }
+  | { kind: 'message'; data: string }
+  | { kind: 'error'; closed: boolean };
+
+/**
+ * Multiplexes read-only snapshot/buffer SSE streams across same-origin browser
+ * tabs using Web Locks leader election + BroadcastChannel so N open tabs on
+ * HTTP/1.1 (`http://localhost:4321`) share 1 TCP connection per stream instead
+ * of exhausting Chromium's 6-connection-per-origin pool (which otherwise
+ * starves `/api/tts-stream` and `/api/tts-queue-delivery` fetches).
+ */
+export class SharedTabEventSource extends EventTarget {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSED = 2;
+
+  readonly CONNECTING = 0;
+  readonly OPEN = 1;
+  readonly CLOSED = 2;
+  readonly url: string;
+  readonly withCredentials: boolean;
+
+  readyState = 0;
+  onopen: ((this: EventSource, ev: Event) => any) | null = null;
+  onmessage: ((this: EventSource, ev: MessageEvent) => any) | null = null;
+  onerror: ((this: EventSource, ev: Event) => any) | null = null;
+
+  readonly #clientId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  readonly #channel: BroadcastChannel;
+  readonly #abort = new AbortController();
+  #native: EventSource | null = null;
+  #isLeader = false;
+  #latestSnapshot: string | null = null;
+  readonly #latestByMode = new Map<string, string>();
+
+  constructor(fullUrl: string, withCredentials: boolean) {
+    super();
+    this.url = fullUrl;
+    this.withCredentials = withCredentials;
+    const channelKey = `mh:shared-sse:v1:${fullUrl}`;
+    this.#channel = new BroadcastChannel(channelKey);
+    this.#channel.onmessage = (ev: MessageEvent<SharedSseBusMessage>) => {
+      if (this.readyState === 2) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.kind === 'hello') {
+        if (!this.#isLeader || msg.clientId === this.#clientId) return;
+        const replay = this.#collectReplay();
+        this.#channel.postMessage({
+          kind: 'welcome',
+          target: msg.clientId,
+          readyState: this.#native ? this.#native.readyState : 0,
+          replay,
+        } satisfies SharedSseBusMessage);
+        return;
+      }
+      if (msg.kind === 'welcome') {
+        if (this.#isLeader || msg.target !== this.#clientId) return;
+        if (msg.readyState === 1 && this.readyState !== 1) {
+          this.#deliverOpen();
+        }
+        for (const payload of msg.replay) {
+          this.#deliverMessage(payload);
+        }
+        return;
+      }
+      if (this.#isLeader) return;
+      if (msg.kind === 'open') {
+        this.#deliverOpen();
+      } else if (msg.kind === 'message') {
+        this.#rememberReplay(msg.data);
+        this.#deliverMessage(msg.data);
+      } else if (msg.kind === 'error') {
+        this.#deliverError(msg.closed);
+      }
+    };
+
+    // Ask any existing leader tab for immediate cached state
+    this.#channel.postMessage({ kind: 'hello', clientId: this.#clientId } satisfies SharedSseBusMessage);
+
+    // Join Web Lock leader election; if leader tab closes, browser promotes next tab automatically
+    void navigator.locks.request(
+      channelKey,
+      { signal: this.#abort.signal },
+      async () => {
+        if (this.readyState === 2) return;
+        this.#becomeLeader();
+        await new Promise<void>(resolve => {
+          if (this.#abort.signal.aborted) {
+            resolve();
+            return;
+          }
+          this.#abort.signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        this.#stepDownLeader();
+      },
+    ).catch(() => {
+      // Aborted when close() is called before lock acquisition
+    });
+  }
+
+  #rememberReplay(rawData: string): void {
+    try {
+      const parsed = JSON.parse(rawData) as { type?: unknown; mode?: unknown; messages?: unknown };
+      if (!parsed || typeof parsed !== 'object') return;
+      if (parsed.type === 'snapshot') {
+        this.#latestSnapshot = rawData;
+      } else if (parsed.type === 'update' && typeof parsed.mode === 'string' && Array.isArray(parsed.messages)) {
+        this.#latestByMode.set(parsed.mode, rawData);
+      }
+    } catch {
+      // Non-JSON or transient frames do not need replay caching
+    }
+  }
+
+  #collectReplay(): string[] {
+    const out: string[] = [];
+    if (this.#latestSnapshot !== null) out.push(this.#latestSnapshot);
+    for (const slice of this.#latestByMode.values()) out.push(slice);
+    return out;
+  }
+
+  #becomeLeader(): void {
+    if (this.readyState === 2) return;
+    this.#isLeader = true;
+    const real = new EventSource(this.url, { withCredentials: this.withCredentials });
+    this.#native = real;
+    real.onopen = () => {
+      if (this.#native !== real || this.readyState === 2) return;
+      this.#deliverOpen();
+      this.#channel.postMessage({ kind: 'open' } satisfies SharedSseBusMessage);
+    };
+    real.onmessage = (ev: MessageEvent) => {
+      if (this.#native !== real || this.readyState === 2) return;
+      const data = String(ev.data ?? '');
+      this.#rememberReplay(data);
+      this.#deliverMessage(data);
+      this.#channel.postMessage({ kind: 'message', data } satisfies SharedSseBusMessage);
+    };
+    real.onerror = () => {
+      if (this.#native !== real || this.readyState === 2) return;
+      const isClosed = real.readyState === 2;
+      this.#deliverError(isClosed);
+      this.#channel.postMessage({ kind: 'error', closed: isClosed } satisfies SharedSseBusMessage);
+    };
+  }
+
+  #stepDownLeader(): void {
+    this.#isLeader = false;
+    if (this.#native) {
+      this.#native.onopen = null;
+      this.#native.onmessage = null;
+      this.#native.onerror = null;
+      this.#native.close();
+      this.#native = null;
+    }
+  }
+
+  #deliverOpen(): void {
+    if (this.readyState === 2) return;
+    this.readyState = 1;
+    const ev = new Event('open');
+    this.onopen?.call(this as unknown as EventSource, ev);
+    this.dispatchEvent(ev);
+  }
+
+  #deliverMessage(data: string): void {
+    if (this.readyState === 2) return;
+    if (this.readyState === 0) this.readyState = 1;
+    const ev = new MessageEvent('message', { data });
+    this.onmessage?.call(this as unknown as EventSource, ev);
+    this.dispatchEvent(ev);
+  }
+
+  #deliverError(closed: boolean): void {
+    if (this.readyState === 2) return;
+    this.readyState = closed ? 2 : 0;
+    const ev = new Event('error');
+    this.onerror?.call(this as unknown as EventSource, ev);
+    this.dispatchEvent(ev);
+    if (closed) this.close();
+  }
+
+  close(): void {
+    if (this.readyState === 2) return;
+    this.readyState = 2;
+    this.#abort.abort();
+    this.#stepDownLeader();
+    this.#channel.onmessage = null;
+    this.#channel.close();
+  }
+}
+
+type TtsOwnerBusMessage =
+  | { kind: 'claim'; tabId: string; claimedAt: number }
+  | { kind: 'released'; tabId: string };
+
+/**
+ * Ensures only the newest open tab holds an active `/api/tts-queue-stream`
+ * HTTP/1.1 connection while older tabs release their underlying socket and
+ * automatically reclaim ownership if the active tab closes.
+ */
+class SingleOwnerTtsEventSource extends EventTarget {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSED = 2;
+
+  readonly CONNECTING = 0;
+  readonly OPEN = 1;
+  readonly CLOSED = 2;
+  readonly url: string;
+  readonly withCredentials: boolean;
+
+  readyState = 0;
+  onopen: ((this: EventSource, ev: Event) => any) | null = null;
+  onmessage: ((this: EventSource, ev: MessageEvent) => any) | null = null;
+  onerror: ((this: EventSource, ev: Event) => any) | null = null;
+
+  readonly #tabId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  readonly #claimedAt = Date.now() + Math.random();
+  readonly #channel: BroadcastChannel;
+  readonly #abort = new AbortController();
+  #native: EventSource | null = null;
+  #supersededBy: string | null = null;
+
+  constructor(fullUrl: string, withCredentials: boolean) {
+    super();
+    this.url = fullUrl;
+    this.withCredentials = withCredentials;
+    this.#channel = new BroadcastChannel('mh:tts-owner:v1');
+    this.#channel.onmessage = (ev: MessageEvent<TtsOwnerBusMessage>) => {
+      if (this.readyState === 2) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.kind === 'claim' && msg.tabId !== this.#tabId) {
+        if (msg.claimedAt >= this.#claimedAt) {
+          this.#supersededBy = msg.tabId;
+          this.#parkNativeSocket();
+          this.#watchActiveOwnerLock(msg.tabId);
+        } else if (this.#native) {
+          // Re-assert newer ownership so an older tab doesn't steal the socket
+          this.#channel.postMessage({
+            kind: 'claim',
+            tabId: this.#tabId,
+            claimedAt: this.#claimedAt,
+          } satisfies TtsOwnerBusMessage);
+        }
+      } else if (msg.kind === 'released' && this.#supersededBy === msg.tabId) {
+        this.#supersededBy = null;
+        this.#connectNativeSocket();
+      }
+    };
+
+    // Hold a per-tab Web Lock while active so abrupt tab crash/close wakes standbys instantly
+    void navigator.locks.request(
+      `mh:tts-owner-tab:${this.#tabId}`,
+      { signal: this.#abort.signal },
+      () => new Promise<void>(resolve => {
+        if (this.#abort.signal.aborted) {
+          resolve();
+          return;
+        }
+        this.#abort.signal.addEventListener('abort', () => resolve(), { once: true });
+      }),
+    ).catch(() => {});
+
+    this.#connectNativeSocket();
+  }
+
+  #watchActiveOwnerLock(ownerTabId: string): void {
+    void navigator.locks.request(
+      `mh:tts-owner-tab:${ownerTabId}`,
+      { signal: this.#abort.signal },
+      async () => {
+        if (this.readyState !== 2 && this.#supersededBy === ownerTabId) {
+          this.#supersededBy = null;
+          this.#connectNativeSocket();
+        }
+      },
+    ).catch(() => {});
+  }
+
+  #connectNativeSocket(): void {
+    if (this.readyState === 2 || this.#native) return;
+    this.#channel.postMessage({
+      kind: 'claim',
+      tabId: this.#tabId,
+      claimedAt: this.#claimedAt,
+    } satisfies TtsOwnerBusMessage);
+
+    const real = new EventSource(this.url, { withCredentials: this.withCredentials });
+    this.#native = real;
+    real.onopen = () => {
+      if (this.#native !== real || this.readyState === 2) return;
+      this.readyState = 1;
+      const ev = new Event('open');
+      this.onopen?.call(this as unknown as EventSource, ev);
+      this.dispatchEvent(ev);
+    };
+    real.onmessage = (ev: MessageEvent) => {
+      if (this.#native !== real || this.readyState === 2) return;
+      this.readyState = 1;
+      const msgEv = new MessageEvent('message', { data: ev.data });
+      this.onmessage?.call(this as unknown as EventSource, msgEv);
+      this.dispatchEvent(msgEv);
+    };
+    real.onerror = () => {
+      if (this.#native !== real || this.readyState === 2) return;
+      const isClosed = real.readyState === 2;
+      this.readyState = isClosed ? 2 : 0;
+      const errEv = new Event('error');
+      this.onerror?.call(this as unknown as EventSource, errEv);
+      this.dispatchEvent(errEv);
+      if (isClosed) this.close();
+    };
+  }
+
+  #parkNativeSocket(): void {
+    if (!this.#native) return;
+    this.#native.onopen = null;
+    this.#native.onmessage = null;
+    this.#native.onerror = null;
+    this.#native.close();
+    this.#native = null;
+    if (this.readyState !== 2) this.readyState = 1;
+  }
+
+  close(): void {
+    if (this.readyState === 2) return;
+    this.readyState = 2;
+    const wasActive = this.#native !== null;
+    this.#parkNativeSocket();
+    this.#abort.abort();
+    if (wasActive) {
+      try {
+        this.#channel.postMessage({ kind: 'released', tabId: this.#tabId } satisfies TtsOwnerBusMessage);
+      } catch {}
+    }
+    this.#channel.onmessage = null;
+    this.#channel.close();
+  }
+}
+
 /**
  * Create an EventSource for SSE streaming
  *
@@ -255,7 +623,16 @@ export async function readJsonSafe<T = any>(response: Response): Promise<T | nul
  */
 export function apiEventSource(path: string): EventSource {
   const useHostedCredentials = path.startsWith('/api/') && Boolean(getApiBaseUrl());
-  return new EventSource(apiUrl(path), { withCredentials: useHostedCredentials });
+  const fullUrl = apiUrl(path);
+  if (canMultiplexAcrossTabs()) {
+    if (isSharedSnapshotStreamPath(path)) {
+      return new SharedTabEventSource(fullUrl, useHostedCredentials) as unknown as EventSource;
+    }
+    if (path === '/api/tts-queue-stream' || path.startsWith('/api/tts-queue-stream?')) {
+      return new SingleOwnerTtsEventSource(fullUrl, useHostedCredentials) as unknown as EventSource;
+    }
+  }
+  return new EventSource(fullUrl, { withCredentials: useHostedCredentials });
 }
 
 /** Normalize a server URL to its origin, preserving explicit HTTP for local servers. */

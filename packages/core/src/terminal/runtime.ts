@@ -13,7 +13,6 @@ import { getUserByUsername, listUsers } from '../users.js'
 import { getUserContext } from '../context.js'
 import { storageClient } from '../storage-client.js'
 import { isProfileLockedError } from '../profile-sync.js'
-import { getBufferPathForUser } from '../conversation-buffer.js'
 import type { EscalationOptions } from '../escalation-backend.js'
 import { audit } from '../audit.js'
 import { eventBus } from '../infrastructure/event-bus/client.js'
@@ -24,7 +23,6 @@ import { TerminalError, type TerminalEvent, type TerminalSession, type TerminalS
 import { GeminiAcpServer } from './providers/gemini-acp-server.js'
 import { runProvider } from './providers/session.js'
 import { terminalHeading } from './presentation.js'
-import { admitTerminalResponse } from './response.js'
 import { resolveTerminalTrustPolicy } from './trust-policy.js'
 import {
   isTerminalBigBrotherProviderInstalled,
@@ -239,7 +237,6 @@ export class TerminalRuntime extends EventEmitter {
       status: this.status,
       sessions: [...this.sessions.values()].map(s => ({
         ...s.info,
-        ...(s.info.chat ? { chat: { ...s.info.chat } } : {}),
         ...(s.info.diagnostic ? { diagnostic: { ...s.info.diagnostic } } : {}),
       })),
     }
@@ -280,13 +277,26 @@ export class TerminalRuntime extends EventEmitter {
     if (this.sessions.size >= 10) throw new TerminalError('Close a terminal before opening another (limit 10)', 409)
   }
 
-  private findInteractiveSession(mode: 'chat' | 'tool', username: string | undefined, toolTaskId: string | undefined): OwnedSession | undefined {
+  private findInteractiveSession(
+    username: string | undefined,
+    toolTaskId: string | undefined,
+    isCodeReview = false,
+  ): OwnedSession | undefined {
+    if (isCodeReview || !username) {
+      return [...this.sessions.values()].find(item =>
+        item.diagnostic
+        && !item.closing
+        && item.info.mode === 'tool'
+        && item.info.username === username
+        && item.diagnostic.toolTaskId === toolTaskId,
+      )
+    }
     return [...this.sessions.values()].find(item =>
       item.diagnostic
       && !item.closing
-      && item.info.mode === mode
-      && item.info.username === username
-      && item.diagnostic.toolTaskId === (mode === 'tool' ? toolTaskId : undefined),
+      && !item.diagnostic.request.codeReview
+      && item.info.mode === 'tool'
+      && item.info.username === username,
     )
   }
 
@@ -300,7 +310,7 @@ export class TerminalRuntime extends EventEmitter {
     if (session.closing || !this.sessions.has(session.info.id)) return
     await session.screen.write(data)
     if (session.closing || !this.sessions.has(session.info.id)) return
-    this.emit('event', { type: 'output', id: session.info.id, data, ...(session.info.chat ? { text: await session.screen.text() } : {}) } satisfies TerminalEvent)
+    this.emit('event', { type: 'output', id: session.info.id, data, text: await session.screen.text() } satisfies TerminalEvent)
   }
 
   async snapshot(id: string): Promise<TerminalEvent> {
@@ -352,7 +362,6 @@ export class TerminalRuntime extends EventEmitter {
       const id = randomUUID()
       const trustPolicy = resolveTerminalTrustPolicy({
         username: options.username,
-        mode: 'execute',
         requestedAccess: options.toolAccess === 'read-only' ? 'read-only' : undefined,
       })
       const effectiveOptions: TerminalProviderOptions = {
@@ -492,30 +501,21 @@ export class TerminalRuntime extends EventEmitter {
     }
   }
 
-  async submitMessage(username: string, message: string): Promise<DiagnosticReceipt> {
-    return this.submitInteractive('chat', { chat: true, prompt: message, data: null, reasoning: false, username })
-  }
-
   private async submitInteractive(
-    mode: 'chat' | 'tool',
     rawRequest: DiagnosticRequest,
     complete?: (result: BigBrotherSessionResult) => void,
   ): Promise<DiagnosticReceipt> {
-    if (mode === 'chat' && (!rawRequest.username || !rawRequest.username.trim())) {
-      throw new TerminalError('Expected a terminal message and username', 400)
-    }
-    const toolTaskId = mode === 'tool' ? rawRequest.toolTaskId?.trim() : undefined
-    if (mode === 'tool' && !toolTaskId) {
+    const toolTaskId = rawRequest.toolTaskId?.trim()
+    if (!toolTaskId) {
       throw new TerminalError('Tool execution requires a non-empty toolTaskId', 400)
     }
-    const request: DiagnosticRequest = mode === 'chat'
-      ? { ...rawRequest, chat: true, toolTaskId: undefined }
-      : { ...rawRequest, chat: undefined, toolTaskId }
+    const request: DiagnosticRequest = { ...rawRequest, toolTaskId }
 
-    let session = this.findInteractiveSession(mode, request.username, toolTaskId)
+    const isCodeReview = Boolean(request.codeReview)
+    let session = this.findInteractiveSession(request.username, toolTaskId, isCodeReview)
     if (!session) {
       await this.admit()
-      session = this.findInteractiveSession(mode, request.username, toolTaskId)
+      session = this.findInteractiveSession(request.username, toolTaskId, isCodeReview)
     }
     if (!session) {
       if (this.status !== 'running') throw new TerminalError('Terminal agent is stopping', 409)
@@ -530,11 +530,10 @@ export class TerminalRuntime extends EventEmitter {
       }
       const selectedProvider: TerminalProvider = resolveInteractiveProvider(
         request.username,
-        mode === 'chat' ? undefined : request.provider,
+        request.provider,
       )
       const initialTrust = resolveTerminalTrustPolicy({
         username: request.username,
-        mode,
         requestedAccess: request.access,
         isCodeReview: Boolean(request.codeReview),
         source: request.source,
@@ -542,14 +541,13 @@ export class TerminalRuntime extends EventEmitter {
       session = {
         info: {
           id,
-          mode,
+          mode: 'tool',
           ...(request.username ? { username: request.username } : {}),
           provider: selectedProvider,
-          title: mode === 'chat' ? `${providerLabel(selectedProvider)} Terminal` : 'Big Brother Tools',
+          title: 'Big Brother Tools',
           phase: 'completed',
           cols: 100,
           rows: 30,
-          ...(mode === 'chat' ? { chat: { username: request.username! } } : {}),
           diagnostic: { pending: 0 },
           ...(initialTrust.status ? { trust: initialTrust.status } : {}),
         },
@@ -628,7 +626,7 @@ export class TerminalRuntime extends EventEmitter {
                 level: 'info', category: 'system', event: 'big_brother_desktop_exited',
                 actor: request.username || 'terminal',
                 details: {
-                  sessionId: id, taskId: toolTaskId,
+                  sessionId: id, taskId: current.diagnostic?.toolTaskId ?? toolTaskId,
                   submissionId: current.info.diagnostic?.submissionId, threadId: current.info.diagnostic?.threadId,
                   desktopPid: child.pid, exitCode: code, signal, stderr: stderr.trim(),
                   ownerClosing: !!current.closing, sessionRetained: this.sessions.has(id),
@@ -644,7 +642,7 @@ export class TerminalRuntime extends EventEmitter {
           const desktopFailed = code !== 0 || signal !== null
           audit({ level: !desktopFailed || current.closing ? 'info' : 'error', category: 'system',
             event: 'big_brother_desktop_exited', actor: request.username || 'terminal',
-            details: { sessionId: id, taskId: toolTaskId,
+            details: { sessionId: id, taskId: current.diagnostic?.toolTaskId ?? toolTaskId,
               submissionId: current.info.diagnostic?.submissionId, threadId: current.info.diagnostic?.threadId,
               desktopPid: child.pid, exitCode: code, signal, stderr: stderr.trim(),
               ownerClosing: !!current.closing, sessionRetained: this.sessions.has(id) } })
@@ -665,6 +663,9 @@ export class TerminalRuntime extends EventEmitter {
     if (session.closing || !this.sessions.has(session.info.id) || this.status !== 'running') throw new TerminalError('Terminal session is closed or stopping', 409)
     const id = randomUUID()
     const diagnostic = session.diagnostic!
+    if (toolTaskId) {
+      diagnostic.toolTaskId = toolTaskId
+    }
     diagnostic.pending.push({ id, receivedAt: new Date().toISOString(), request, complete })
     diagnostic.request = request
     session.info.diagnostic!.pending = diagnostic.pending.length
@@ -697,12 +698,28 @@ export class TerminalRuntime extends EventEmitter {
     }
     let complete!: (result: BigBrotherSessionResult) => void
     const finished = new Promise<BigBrotherSessionResult>(resolve => { complete = resolve })
-    const receipt = await this.submitInteractive('tool', { ...request, chat: undefined }, complete)
+    const receipt = await this.submitInteractive(request, complete)
     const cancel = () => {
+      const reason = signal.reason instanceof Error ? signal.reason.message : String(signal.reason)
       audit({ level: 'info', category: 'system', event: 'big_brother_tool_request_cancelled',
         actor: request.username || 'terminal', details: { sessionId: receipt.sessionId,
           taskId: request.toolTaskId, submissionId: receipt.submissionId,
-          reason: signal.reason instanceof Error ? signal.reason.message : String(signal.reason) } })
+          reason } })
+      const live = this.sessions.get(receipt.sessionId)
+      const queuedIdx = live?.diagnostic?.pending.findIndex(p => p.id === receipt.submissionId) ?? -1
+      if (live?.diagnostic && queuedIdx >= 0) {
+        const [removed] = live.diagnostic.pending.splice(queuedIdx, 1)
+        live.info.diagnostic!.pending = live.diagnostic.pending.length
+        this.changed()
+        removed.complete?.({
+          success: false,
+          output: '',
+          error: reason || 'Big Brother tool request cancelled',
+          executionTime: 0,
+          metadata: {},
+        })
+        return
+      }
       void this.close(receipt.sessionId).catch(error => {
         complete({ success: false, output: '', error: error instanceof Error ? error.message : String(error), executionTime: 0, metadata: {} })
       })
@@ -714,12 +731,13 @@ export class TerminalRuntime extends EventEmitter {
 
   async diagnosticInput(id: string, message: string): Promise<DiagnosticReceipt> {
     const session = this.get(id)
-    if (!session.diagnostic || (session.info.mode !== 'chat' && session.info.mode !== 'tool')) {
+    if (!session.diagnostic || session.info.mode !== 'tool') {
       throw new TerminalError('Not a diagnostic session', 400)
     }
-    return this.submitInteractive(session.info.mode, {
+    return this.submitInteractive({
       ...session.diagnostic.request,
-      ...(session.info.mode === 'chat' ? { prompt: message } : { data: message }),
+      toolTaskId: session.diagnostic.toolTaskId || `operator-input-${randomUUID()}`,
+      data: message,
       source: { terminalSessionId: id, speaker: 'operator' },
     })
   }
@@ -735,7 +753,6 @@ export class TerminalRuntime extends EventEmitter {
     const diagnostic = session.diagnostic!
     const submission = diagnostic.pending.shift()!
     const state = session.info.diagnostic!
-    const mode = session.info.mode === 'chat' ? 'chat' : 'tool'
     state.pending = diagnostic.pending.length
     state.submissionId = submission.id
     session.info.phase = 'running'
@@ -751,37 +768,26 @@ export class TerminalRuntime extends EventEmitter {
         const reviewAuthorization = request.codeReview ? systemCodeReviewAuthorization(request.username!) : undefined
         const trustPolicy = resolveTerminalTrustPolicy({
           username: request.username,
-          mode,
           requestedAccess: reviewAuthorization?.access ?? request.access,
           isCodeReview: Boolean(request.codeReview),
           source: request.source,
         })
         session.info.trust = trustPolicy.status
-        const workingDirectory = mode === 'tool' ? resolveValidatedToolWorkingDirectory(request) : undefined
-        const chatPrompt = mode === 'chat' && !state.threadId ? [
-          readBigBrotherInstructions().trimEnd(),
-          JSON.stringify({ sessionContext: { workspace: ROOT, username: request.username,
-            conversationBuffer: getBufferPathForUser(request.username!, 'conversation') } }, null, 2),
-          request.prompt,
-        ].join('\n\n') : request.prompt
-        const prompt = mode === 'chat' ? chatPrompt : `${request.codeReview ? readBigBrotherInstructions() + '\n\n' : ''}${request.prompt}\n\n${JSON.stringify({
+        const workingDirectory = resolveValidatedToolWorkingDirectory(request)
+        const prompt = `${request.codeReview ? readBigBrotherInstructions() + '\n\n' : ''}${request.prompt}\n\n${JSON.stringify({
+          sessionContext: { sessionId: session.info.id, username: request.username },
           ...(reviewAuthorization ? { repairAuthorization: reviewAuthorization } : {}),
           ...(workingDirectory ? { workspace: workingDirectory } : {}),
           taskId: request.toolTaskId, submissionId: submission.id,
           receivedAt: submission.receivedAt, source: request.source, data: request.data,
         }, null, 2)}`
-        const runWithProvider: TerminalProvider = mode === 'chat'
-          ? resolveInteractiveProvider(request.username)
-          : (isValidTerminalProvider(request.provider)
-              ? request.provider
-              : (session.info.provider ?? resolveInteractiveProvider(request.username)))
+        const runWithProvider: TerminalProvider = isValidTerminalProvider(request.provider)
+          ? request.provider
+          : (session.info.provider ?? resolveInteractiveProvider(request.username))
         if (session.info.provider && session.info.provider !== runWithProvider && state.threadId) {
           state.threadId = undefined
         }
         session.info.provider = runWithProvider
-        if (mode === 'chat') {
-          session.info.title = `${providerLabel(runWithProvider)} Terminal`
-        }
         this.changed()
         if (trustPolicy.clamped) {
           audit({
@@ -793,7 +799,7 @@ export class TerminalRuntime extends EventEmitter {
               sessionId: session.info.id,
               submissionId: submission.id,
               provider: runWithProvider,
-              mode,
+              mode: 'tool',
               trustLevel: trustPolicy.trustLevel,
               effectiveTier: trustPolicy.policyTier,
               onlineExposed: trustPolicy.onlineExposed,
@@ -802,7 +808,7 @@ export class TerminalRuntime extends EventEmitter {
             },
           })
         }
-        await this.write(session, terminalHeading(mode === 'chat' ? `You › ${request.prompt}` : `Tool task ${submission.id}`))
+        await this.write(session, terminalHeading(`Tool task ${submission.id}`))
         if (trustPolicy.status) {
           await this.write(
             session,
@@ -812,8 +818,8 @@ export class TerminalRuntime extends EventEmitter {
             ),
           )
         }
-        const effectiveDiagnosticAccess = trustPolicy.policyTier === 'read-only'
-          ? ('read-only' as const)
+        const effectiveDiagnosticAccess = trustPolicy.policyTier
+          ? (trustPolicy.policyTier === 'read-only' ? ('read-only' as const) : reviewAuthorization?.access)
           : (reviewAuthorization?.access ?? request.access)
         const result = await runProvider(runWithProvider, prompt, {
           username: request.username,
@@ -825,17 +831,13 @@ export class TerminalRuntime extends EventEmitter {
                 onlineExposed: trustPolicy.onlineExposed,
               }
             : {}),
-          ...(mode === 'chat' ? { session: { threadId: state.threadId } }
-            : { diagnostic: { model: request.model, reasoning: request.reasoning, threadId: state.threadId,
-              access: effectiveDiagnosticAccess } }),
+          diagnostic: { model: request.model, reasoning: request.reasoning, threadId: state.threadId,
+            access: effectiveDiagnosticAccess },
         }, this.receipts, diagnostic.abort.signal, data => this.write(session, data), event => {
           if (event.threadId) { state.threadId = event.threadId; this.changed() }
         }, cleanup => { diagnostic.cleanup = cleanup })
         if (reviewAuthorization) result.metadata.repairAuthorization = reviewAuthorization
         diagnostic.cleanup = undefined
-        if (mode === 'chat' && !diagnostic.abort.signal.aborted) await admitTerminalResponse({ username: request.username!, sessionId: session.info.id,
-          submissionId: submission.id, threadId: state.threadId, message: request.prompt,
-          receivedAt: submission.receivedAt, result })
         session.info.phase = result.success ? 'completed' : 'failed'
         session.info.error = result.error
         session.completedAt = Date.now()

@@ -39,7 +39,7 @@ import {
   unregisterCatalogAgent,
 } from '../stores/agent-catalog.js';
 import type { AgentCatalogSnapshot } from '../stores/agent-catalog.js';
-import { readJsonSafe } from './api-config.js';
+import { readJsonSafe, apiEventSource } from './api-config.js';
 
 test('thinking display uses task-supplied progress and reasoning reactively without opening another stream', () => {
   const original = globalThis.EventSource;
@@ -571,7 +571,7 @@ test('speech queue releases audio unlock listeners even when an admitted attempt
     });
     const ast = component('TTSQueueConsumer');
     const context = vm.createContext({ window: browser, crypto: { randomUUID: () => 'fixture' },
-      console: { log() {}, warn() {}, error() {} }, readAssistantSpeechEnabled: () => true,
+      console: { log() {}, warn() {}, error() {} }, readAssistantSpeechEnabled: () => true, normalizeTextForSpeech: (s: string) => s,
       onMount(callback: typeof mounted) { mounted = callback; }, onDestroy(callback: typeof destroyed) { destroyed = callback; },
       useTTS: () => ({ ensureAudioUnlocked() {
         if (++unlockCalls === 1) return Promise.resolve(true);
@@ -1074,5 +1074,134 @@ test('AgentCatalogSettings aborts pending GET before POST and guards re-entrancy
     finishRun('task-after-unmount');
     await first;
     assert.equal(vm.runInContext('feedback', context), '', 'unmounted runNow must not update feedback');
+  }
+});
+
+test('apiEventSource multiplexes snapshot streams across tabs and limits TTS stream to one active tab owner', async () => {
+  const { sources, Source } = fixture();
+  const originalEventSource = globalThis.EventSource;
+  const originalWindow = globalThis.window;
+  const originalNavigator = globalThis.navigator;
+
+  // Minimal deterministic in-process Web Locks manager for multi-tab election testing
+  const lockQueues = new Map<string, Array<() => void>>();
+  const mockLocks = {
+    request(
+      name: string,
+      optionsOrCb: { signal?: AbortSignal } | (() => Promise<unknown>),
+      maybeCb?: () => Promise<unknown>,
+    ): Promise<unknown> {
+      const options = typeof optionsOrCb === 'function' ? {} : optionsOrCb;
+      const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb!;
+      return new Promise((resolve, reject) => {
+        if (options.signal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        let started = false;
+        const start = async () => {
+          started = true;
+          try {
+            const res = await cb();
+            resolve(res);
+          } catch (err) {
+            reject(err);
+          } finally {
+            const q = lockQueues.get(name);
+            if (q) {
+              q.shift();
+              if (q.length > 0) q[0]!();
+              else lockQueues.delete(name);
+            }
+          }
+        };
+        const q = lockQueues.get(name) ?? [];
+        lockQueues.set(name, q);
+        const entry = () => { void start(); };
+        q.push(entry);
+        options.signal?.addEventListener('abort', () => {
+          if (!started) {
+            const cur = lockQueues.get(name);
+            if (cur) {
+              const idx = cur.indexOf(entry);
+              if (idx >= 0) cur.splice(idx, 1);
+              if (cur.length === 0) lockQueues.delete(name);
+            }
+            reject(new DOMException('Aborted', 'AbortError'));
+          }
+        }, { once: true });
+        if (q.length === 1) entry();
+      });
+    },
+  };
+
+  globalThis.EventSource = Source as unknown as typeof EventSource;
+  globalThis.window = { location: { origin: 'http://localhost:4321' } } as unknown as Window & typeof globalThis;
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { locks: mockLocks },
+    configurable: true,
+  });
+
+  const openedHandles: Array<{ close(): void }> = [];
+  const open = (p: string) => {
+    const h = apiEventSource(p);
+    openedHandles.push(h);
+    return h;
+  };
+
+  try {
+    // 1. Two tabs subscribing to /api/queue-stream share ONE underlying native EventSource
+    const tab1Queue = open('/api/queue-stream');
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sources.length, 1, 'leader tab opens one native EventSource');
+    const tab1Received: unknown[] = [];
+    tab1Queue.onmessage = ev => tab1Received.push(JSON.parse(ev.data));
+    sources[0]!.open();
+    sources[0]!.send({ type: 'snapshot', activeCount: 2 });
+    assert.equal(tab1Received.length, 1);
+
+    const tab2Queue = open('/api/queue-stream');
+    const tab2Received: unknown[] = [];
+    tab2Queue.onmessage = ev => tab2Received.push(JSON.parse(ev.data));
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(sources.length, 1, 'second tab reuses leader socket via BroadcastChannel without opening a 2nd socket');
+    assert.deepEqual(tab2Received, [{ type: 'snapshot', activeCount: 2 }], 'follower tab immediately receives cached snapshot replay');
+
+    // Closing leader promotes tab 2 seamlessly
+    tab1Queue.close();
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(sources.length, 2, 'closing leader promotes follower tab to open replacement socket');
+    tab2Queue.close();
+
+    // 2. Two tabs opening /api/tts-queue-stream keep at most ONE active native EventSource open
+    const beforeTtsCount = sources.length;
+    const ttsTab1 = open('/api/tts-queue-stream?consumerId=tab-1');
+    sources.at(-1)!.open();
+    assert.equal(sources.slice(beforeTtsCount).filter(s => s.readyState !== 2).length, 1);
+
+    const ttsTab2 = open('/api/tts-queue-stream?consumerId=tab-2');
+    sources.at(-1)!.open();
+    await new Promise(r => setTimeout(r, 25));
+    const openTtsSockets = sources.slice(beforeTtsCount).filter(s => s.readyState !== 2);
+    assert.equal(openTtsSockets.length, 1, 'older tab parks its native TTS socket when newer tab claims ownership');
+    assert.equal(openTtsSockets[0]!.url.includes('consumerId=tab-2'), true);
+
+    // Closing newer tab restores older tab's TTS socket automatically
+    ttsTab2.close();
+    await new Promise(r => setTimeout(r, 25));
+    const restoredSockets = sources.slice(beforeTtsCount).filter(s => s.readyState !== 2);
+    assert.equal(restoredSockets.length, 1);
+    assert.equal(restoredSockets[0]!.url.includes('consumerId=tab-1'), true);
+    ttsTab1.close();
+  } finally {
+    for (const h of openedHandles) {
+      try { h.close(); } catch {}
+    }
+    globalThis.EventSource = originalEventSource;
+    globalThis.window = originalWindow;
+    Object.defineProperty(globalThis, 'navigator', {
+      value: originalNavigator,
+      configurable: true,
+    });
   }
 });

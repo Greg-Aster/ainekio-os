@@ -22,7 +22,7 @@ const { environmentImageInputNode } = await import('../nodes/environment/image-i
 const { defineNode, nodeRegistry, nodeExecutors, nodeSchemas, extractSchema } = await import('../nodes/index.js');
 const { runDurableGraph, withGraphWork } = await import('../durable-execution/runtime.js');
 const { ExecutionEngine } = await import('../queue/execution-engine.js');
-new ExecutionEngine({}, manager); // Adapter work must deliver receipts without a recovery sweep.
+const engine = new ExecutionEngine({}, manager); // Adapter work must deliver receipts without a recovery sweep.
 const { openExecutionStore } = await import('../durable-execution/storage.js');
 const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js');
 const { evaluateLocomotionGoal } = await import('./active-task.js');
@@ -490,7 +490,7 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
         },
         {
           label: 'yellow duck',
-          score: 0.522,
+          score: 0.72,
           box: { x: 0.6, y: 0.65, width: 0.12, height: 0.15 },
           trackId: 'trk-duck-7',
         },
@@ -635,6 +635,19 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
         executionId,
         context: { username, sessionId, requestId: randomUUID(), environment: 'server', ...pairCtx },
       }), async input => manager.enqueue(input));
+      for (const cleanup of manager.getAllTasks().filter(task => task.handler === 'environment.cancel-owned-work'
+        && task.durable?.executionId === result.executionId && task.state === 'queued')) {
+        assert.ok(manager.claim(cleanup.id));
+        await (engine as unknown as { execute(task: typeof cleanup): Promise<void> }).execute(cleanup);
+      }
+      if (result.executionId && result.status === 'waiting') {
+        const s = openExecutionStore(username);
+        const cur = s.get(result.executionId).status;
+        s.close();
+        if (cur === 'completed') {
+          result.status = 'completed';
+        }
+      }
       manager.complete(work.id, result.status !== 'failed', { status: result.status });
       return result;
     };
@@ -927,4 +940,128 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
     assert.equal(parsedDelta.detections[0].label, 'yellow duck');
     assert.equal(parsedDelta.depth_clearance_m, 1.5);
   } finally { disconnect(); }
+});
+
+test('sense_environment(inspect_frame=true) never falls back to a stale cached observation frame when freshPerception returns no visual', async () => {
+  const { embodiedToolDispatchNode } = await import('../nodes/environment/embodied-tool-dispatch.node.js');
+  const { embodiedToolWaitNode } = await import('../nodes/environment/embodied-tool-wait.node.js');
+  const testSessionId = `visual-inspect-freshness-${Date.now()}`;
+  const testUsername = 'visual-inspect-user';
+  writeEnvironmentBridgeState({
+    enabled: true,
+    updatedAt: new Date().toISOString(),
+    sessions: {},
+    feedback: [],
+  });
+  const disconnect = subscribeEnvironmentActions(testSessionId, () => {});
+  try {
+    const staleTimestamp = new Date(Date.now() - 60_000).toISOString();
+    const staleFrame = {
+      id: 'ainekio-camera-gw1-bot1-2-100',
+      timestamp: staleTimestamp,
+      mimeType: 'image/jpeg',
+      dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+      metadata: { robotId: 'bot1', gatewayInstance: 'gw1', epoch: 2, counter: 100 },
+    };
+    const obsWithStaleVisual: any = {
+      environmentId: 'fixture-stale',
+      adapter: 'ainekio-gateway',
+      sessionId: testSessionId,
+      timestamp: new Date().toISOString(),
+      capabilities: {
+        actions: ['move', 'stop', 'captureImage'],
+        visual: true,
+        movement: true,
+      },
+      visual: staleFrame,
+      state: {
+        adapterConnected: true,
+        body: { authenticated: true, robotId: 'bot1', connected: true, epoch: 2, cameraReady: true, motionAvailable: true },
+        gateway: { robots: { bot1: { epoch: 2, connection_state: 'online' } } },
+      },
+    };
+    recordEnvironmentObservation(obsWithStaleVisual);
+
+    const dispatches: any[] = [];
+    let nextEff = 0;
+    const fakeExec: any = {
+      executionId: 'exec-stale-guard',
+      dispatch: (intent: any) => {
+        const effectId = `eff-${++nextEff}`;
+        dispatches.push({ effectId, ...intent });
+        return { effectId };
+      },
+      task: () => null,
+      recordTask: () => {},
+      events: () => [],
+      pendingEvents: () => [],
+    };
+
+    const disp = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'What do you see?' },
+        ],
+        assistantText: '',
+        toolCalls: [{
+          id: 'tc-inspect-stale',
+          type: 'function',
+          function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true }) },
+        }],
+        supportsImages: true,
+        sessionId: testSessionId,
+        observation: obsWithStaleVisual,
+        origin: 'human',
+      },
+      { username: testUsername, sessionId: testSessionId, graphExecution: fakeExec } as any,
+      {},
+    );
+
+    const freshRead = dispatches.find(d => d.payload?.input?.vision?.operation === 'freshPerception');
+    assert.ok(freshRead, 'inspect_frame=true must dispatch freshPerception');
+    assert.equal(freshRead.payload.input.vision.includeVisual, true);
+
+    const recordedFrames: any[] = [];
+    const waitOut = await embodiedToolWaitNode.execute(
+      { dispatchState: disp.dispatchState },
+      {
+        username: testUsername,
+        sessionId: testSessionId,
+        graphExecution: {
+          executionId: 'exec-stale-guard',
+          task: () => null,
+          recordTask: () => {},
+          events: () => dispatches.map(d => ({
+            kind: 'work_result',
+            payload: {
+              effectId: d.effectId,
+              result: {
+                state: 'completed',
+                result: d.effectId === freshRead.effectId
+                  ? { vision: { operation: 'freshPerception', frameId: null, perception: null } }
+                  : { vision: { operation: 'depthDemand', enabled: true } },
+              },
+            },
+          })),
+          pendingEvents: () => [],
+          recordFrames: (frames: any[]) => recordedFrames.push(...frames),
+        },
+      } as any,
+      {},
+    );
+
+    assert.equal(
+      recordedFrames.some(f => f.id === staleFrame.id),
+      false,
+      'Stale (>2.5s) cached observation visual must NEVER be recorded as current inspection evidence',
+    );
+    const toolMsg = (waitOut.messages as any[]).find(m => m.role === 'tool');
+    assert.equal(typeof toolMsg.content, 'string', 'No stale image_url may be attached');
+    const parsed = JSON.parse(toolMsg.content);
+    assert.equal(parsed.frame_id, null, 'Stale cached observation frame_id must not be attributed to inspect_frame');
+    assert.equal(parsed.visual_unavailable, true);
+  } finally {
+    disconnect();
+  }
 });

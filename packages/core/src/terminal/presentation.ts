@@ -85,7 +85,7 @@ export function formatProviderDisplay(
       return `\r\n${paint('1;35', 'Reasoning')}\r\n${markdown(text.slice(3))}\r\n`
     }
     if (first.startsWith('❌ ')) return terminalHeading(text, 'error')
-    if (/^\[(Codex|Claude|Gemini|Gemini ACP)\]/.test(first)) {
+    if (/^\[(Codex|Claude|Gemini|Gemini ACP|Qwen)\]/.test(first)) {
       return `\r\n${paint(/Completed/.test(first) ? '1;32' : '2', first)}\r\n${body}`
     }
     if (first.startsWith('↳ ')) return `${paint('2', first)}\r\n${body}`

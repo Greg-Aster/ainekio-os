@@ -554,6 +554,7 @@ export function compactRobotBaseline(
   const projectedPerception = compactLivePerception(livePerception);
   return {
     session_id: observation.sessionId,
+    ...(robotId ? { robot_id: robotId } : {}),
     connected: body.authenticated !== false && state.adapterConnected !== false,
     ...(resolvedBatteryVoltage !== null ? { battery_v: resolvedBatteryVoltage } : {}),
     ...(resolvedBodyState ? { body_state: resolvedBodyState } : {}),
@@ -580,6 +581,7 @@ export function compactRobotBaseline(
 export interface ToolLoopInitialEnvelopeInput {
   origin: EmbodiedTurnOrigin;
   speaker?: string;
+  channel?: string;
   request: string;
   observation?: EnvironmentObservation | null;
   batteryVoltage?: number | null;
@@ -686,6 +688,7 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
   const envelope: Record<string, unknown> = {
     origin: input.origin,
     ...(input.speaker ? { speaker: input.speaker } : {}),
+    ...(input.channel ? { channel: input.channel } : {}),
     request: input.request,
     ...(input.bodyEvent ? { body_event: input.bodyEvent } : {}),
     ...(input.autonomyContext ? { autonomy: input.autonomyContext } : {}),
@@ -738,7 +741,7 @@ export function evictCompletedGoalImages(messages: ProviderMessage[]): ProviderM
 }
 
 /**
- * Default intra-goal VLM `image_url` working window (`16` downscaled `448×336`
+ * Default intra-goal VLM `image_url` working window (`16` downscaled `896×672`
  * frames ≈ `<= 2,944` tokens). Keeps multi-step embodied exploration strictly
  * append-only across up to 16 distinct camera views so `llama.cpp` preserves
  * its prefix KV cache mid-goal while still bounding runaway loops (and
@@ -920,6 +923,8 @@ export interface EmbodiedToolLoopState {
   pendingVisualReferentFrameId?: string | null;
   /** Track IDs already visually inspected during this embodied tool loop. */
   inspectedTrackIds?: string[];
+  /** True when the immediately preceding step dispatched only `speak_aloud(mode='conversation')` with zero new sensor/world inputs in between. */
+  priorStepWasSoloConversationSpeech?: boolean;
 }
 
 export interface EmbodiedToolDispatchState extends EmbodiedToolLoopState {

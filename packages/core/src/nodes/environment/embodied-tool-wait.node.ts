@@ -1019,12 +1019,25 @@ function summarizeSenseDelta(
     }
   }
 
+  const fallbackObsFrameId = options?.inspectedFrame
+    ? null
+    : (latestObs?.visual?.id ?? latestObs?.visuals?.at(-1)?.id ?? null);
   const frameId = capturedFrame?.id
-    ?? (perception ? perceptionFrameId(perception) : (latestObs?.visual?.id ?? latestObs?.visuals?.at(-1)?.id ?? null));
+    ?? (perception && (!options?.inspectedFrame || perceptionFresh)
+      ? perceptionFrameId(perception)
+      : fallbackObsFrameId);
+  const visualUnavailable = Boolean(
+    options?.inspectedFrame
+    && !options?.capturedPhoto
+    && !options?.missingCapturedFrame
+    && !failed
+    && !capturedFrame,
+  );
   const status = options?.missingCapturedFrame ? 'missing_frame' : (failed && feedback ? feedback.type : 'ok');
   const delta: Record<string, unknown> = {
     status,
     frame_id: frameId,
+    ...(visualUnavailable ? { visual_unavailable: true } : {}),
     ...(options?.capturedPhoto === true && !options?.missingCapturedFrame && !failed && Boolean(frameId)
       ? { photo_captured: true }
       : {}),
@@ -1045,6 +1058,43 @@ function summarizeSenseDelta(
 
 function stateMeasurementOrNull(value: unknown): Record<string, unknown> | null {
   return isRecord(value) ? value : null;
+}
+
+const FRESH_INSPECT_VISUAL_MAX_AGE_MS = 2_500;
+
+function isFreshObservationVisualFrame(
+  frame: EnvironmentVisualFrame | null | undefined,
+  options?: {
+    nowMs?: number;
+    lastMotionCompletedAt?: string | null;
+    maxAgeMs?: number;
+  },
+): frame is EnvironmentVisualFrame {
+  if (
+    !frame
+    || typeof frame.id !== 'string'
+    || !frame.id.trim()
+    || !validEnvironmentJpegDataUrl(frame.dataUrl)
+  ) {
+    return false;
+  }
+  const tsMs = typeof frame.timestamp === 'string' ? Date.parse(frame.timestamp) : NaN;
+  if (!Number.isFinite(tsMs)) {
+    return false;
+  }
+  const nowMs = options?.nowMs ?? Date.now();
+  const maxAgeMs = options?.maxAgeMs ?? FRESH_INSPECT_VISUAL_MAX_AGE_MS;
+  const ageMs = nowMs - tsMs;
+  if (ageMs < -50 || ageMs > maxAgeMs) {
+    return false;
+  }
+  if (options?.lastMotionCompletedAt) {
+    const motionMs = Date.parse(options.lastMotionCompletedAt);
+    if (Number.isFinite(motionMs) && tsMs < motionMs - 50) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function mapExactFrameDetections(perception: EnvironmentPerception): RetainedObservationEvidence['detections'] {
@@ -1363,24 +1413,6 @@ export const embodiedToolWaitNode = defineNode({
       || (typeof delivery?.deliveryId === 'string' ? delivery.deliveryId : '');
     const ttsReason = typeof delivery?.reason === 'string' && delivery.reason ? delivery.reason : undefined;
 
-    const hasQueuedConversationSpeech = state.pendingItems.some(
-      p => p.kind === 'speak_aloud' && p.immediateResult?.queued === true && p.immediateResult?.mode !== 'inner',
-    );
-    const isSoloSpeechTurn = state.terminal === null
-      && hasQueuedConversationSpeech
-      && state.pendingItems.every(p => p.toolName === 'speak_aloud');
-    const awaitSoloRobotSpeech = Boolean(
-      execution
-      && isSoloSpeechTurn
-      && ttsRoute === 'robot'
-      && ttsAccepted
-      && ttsDeliveryId,
-    );
-    const speechActionIds = new Set<string>();
-    if (awaitSoloRobotSpeech) {
-      pendingEffectIds.add(ttsDeliveryId);
-    }
-
     for (const item of state.pendingItems) {
       if (item.kind === 'environment_action' && item.actionId) {
         pendingActionIds.add(item.actionId);
@@ -1442,21 +1474,6 @@ export const embodiedToolWaitNode = defineNode({
               lastFrameId = vis.id;
             }
           }
-          if (awaitSoloRobotSpeech && effId === ttsDeliveryId && workRes.state === 'completed') {
-            const innerRes = isRecord(workRes.result) ? workRes.result : null;
-            const actionIds = Array.isArray(innerRes?.actionIds)
-              ? innerRes.actionIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
-              : (typeof innerRes?.actionId === 'string' && innerRes.actionId ? [innerRes.actionId] : []);
-            for (const actId of actionIds) {
-              speechActionIds.add(actId);
-              const existingFb = feedbackByActionId.get(actId);
-              if (existingFb) {
-                latestFeedback = existingFb;
-              } else {
-                pendingActionIds.add(actId);
-              }
-            }
-          }
         }
         return;
       }
@@ -1492,8 +1509,6 @@ export const embodiedToolWaitNode = defineNode({
             if (['failed', 'rejected', 'cancelled', 'expired', 'outcome_unknown'].includes(fb.type)) {
               pendingCaptureActionIds.delete(event.actionId);
             }
-          } else if (awaitSoloRobotSpeech) {
-            feedbackByActionId.set(event.actionId, fb);
           }
         }
       }
@@ -1881,60 +1896,12 @@ export const embodiedToolWaitNode = defineNode({
             resultsByCallId.set(item.toolCallId, { delta, status: 'rejected' });
             continue;
           }
-          if (awaitSoloRobotSpeech) {
-            if (cancelledByUser) {
-              const delta: Record<string, unknown> = {
-                queued: true,
-                route: 'robot',
-                delivery_id: ttsDeliveryId,
-                status: 'cancelled',
-                reason: 'Cancelled by user',
-              };
-              resultsByCallId.set(item.toolCallId, { delta, status: 'cancelled' });
-              continue;
-            }
-            const workReceipt = workResultByEffectId.get(ttsDeliveryId);
-            if (workReceipt && workReceipt.state !== 'completed') {
-              const failStatus = typeof workReceipt.state === 'string' ? workReceipt.state : 'failed';
-              const errMsg = workReceipt.error ? String(workReceipt.error) : undefined;
-              const delta: Record<string, unknown> = {
-                queued: true,
-                route: 'robot',
-                delivery_id: ttsDeliveryId,
-                status: failStatus,
-                ...(errMsg ? { error: errMsg } : {}),
-              };
-              resultsByCallId.set(item.toolCallId, { delta, status: failStatus });
-              continue;
-            }
-            const failedFb = [...speechActionIds]
-              .map(id => feedbackByActionId.get(id))
-              .find(fb => fb && ['failed', 'rejected', 'cancelled', 'expired', 'outcome_unknown'].includes(fb.type));
-            if (failedFb) {
-              const delta: Record<string, unknown> = {
-                queued: true,
-                route: 'robot',
-                delivery_id: ttsDeliveryId,
-                status: failedFb.type,
-                ...(failedFb.message ? { error: failedFb.message } : {}),
-              };
-              resultsByCallId.set(item.toolCallId, { delta, status: failedFb.type });
-              continue;
-            }
-            const delta: Record<string, unknown> = {
-              queued: true,
-              route: 'robot',
-              delivery_id: ttsDeliveryId,
-              status: 'playback_completed',
-            };
-            resultsByCallId.set(item.toolCallId, { delta, status: 'playback_completed' });
-            continue;
-          }
           const delta: Record<string, unknown> = {
             queued: true,
             route: 'robot',
             delivery_id: ttsDeliveryId,
             status: 'admitted_to_robot_speaker',
+            ...(item.args.mode !== 'inner' ? { already_delivered_to_user: true } : {}),
           };
           resultsByCallId.set(item.toolCallId, { delta, status: 'admitted_to_robot_speaker' });
           continue;
@@ -1944,6 +1911,7 @@ export const embodiedToolWaitNode = defineNode({
           route: 'local',
           delivery_id: ttsDeliveryId,
           status: ttsAccepted ? 'submitted_to_local_playback' : 'rejected',
+          ...(ttsAccepted && item.args.mode !== 'inner' ? { already_delivered_to_user: true } : {}),
           ...(ttsReason ? { reason: ttsReason } : {}),
         };
         resultsByCallId.set(item.toolCallId, { delta, status: String(delta.status) });
@@ -2003,10 +1971,18 @@ export const embodiedToolWaitNode = defineNode({
           }
         }
         const fb = item.actionId ? feedbackByActionId.get(item.actionId) : undefined;
-        const frame = (item.actionId ? capturedFramesByActionId.get(item.actionId) : undefined)
+        let frame = (item.actionId ? capturedFramesByActionId.get(item.actionId) : undefined)
           ?? workVisualFrame
           ?? item.immediateFrame
           ?? null;
+        if (!frame && item.kind === 'visual_read' && item.args.inspect_frame === true) {
+          const freshObsFrame = [latestObservation?.visual, ...(latestObservation?.visuals ?? [])].find(
+            candidate => isFreshObservationVisualFrame(candidate, { lastMotionCompletedAt }),
+          );
+          if (freshObsFrame) {
+            frame = freshObsFrame;
+          }
+        }
         if (frame?.id) {
           lastFrameId = frame.id;
           if (typeof frame.dataUrl === 'string' && frame.dataUrl.length > 0) {
@@ -2289,12 +2265,14 @@ export const embodiedToolWaitNode = defineNode({
 
     // Handle goal-replacing interruption: evict old raw base64 images & append new role:"user" turn!
     let nextMessages = messages;
+    let nextInstruction = state.instruction;
     if (goalReplacingSteering.length > 0 && !cancelledByUser) {
       nextMessages = evictCompletedGoalImages(messages);
       observedFramesById = Object.create(null);
       priorReferentFrameId = null;
       stepProducedReferentFrameId = null;
       const combined = goalReplacingSteering.map(s => s.text).join('\n');
+      nextInstruction = combined;
       nextMessages.push({
         role: 'user',
         content: JSON.stringify({
@@ -2430,6 +2408,13 @@ export const embodiedToolWaitNode = defineNode({
       const nextLastDeliveredKey = hasMidLoopReply && stepDeliveryKey
         ? stepDeliveryKey
         : state.lastDeliveredKey;
+      const soloConversationSpeechStep = state.pendingItems.length > 0
+        && state.pendingItems.every(
+          it => it.kind === 'speak_aloud' && it.args.mode !== 'inner' && it.immediateResult?.queued === true,
+        )
+        && steeringNotices.length === 0
+        && subconsciousSteerNotices.length === 0
+        && !parkedBySubconscious;
       const nextLoopState: EmbodiedLoopStateWithObstructions = {
         messages: nextMessages,
         callHistory,
@@ -2437,7 +2422,7 @@ export const embodiedToolWaitNode = defineNode({
         stepCount: state.stepCount,
         sessionId: state.sessionId,
         origin: state.origin,
-        instruction: state.instruction,
+        instruction: nextInstruction,
         supportsImages: state.supportsImages,
         responseMetadata: state.responseMetadata,
         userMessageEntry: state.userMessageEntry,
@@ -2452,6 +2437,7 @@ export const embodiedToolWaitNode = defineNode({
         inspectedTrackIds: [...loopInspectedTrackIds],
         obstructedSectors: [...loopObstructedSectors].sort((a, b) => a - b),
         walkOdometryDropCount,
+        priorStepWasSoloConversationSpeech: soloConversationSpeechStep,
       };
       if (execution) {
         emitConversationLoopActivity(context.username, {

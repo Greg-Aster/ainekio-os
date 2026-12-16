@@ -312,6 +312,49 @@ test('cancelled unsent speech settles its durable delivery without an adapter re
   } finally { store.close(); }
 });
 
+test('uncertain robot speech settles terminally in Coordinator and ExecutionStore without parking in waiting', async () => {
+  const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js');
+  const { executionWorkInput } = await import('../../durable-execution/coordinator-outbox.js');
+  const { deliverDurableWorkReceipt } = await import('../../durable-execution/work-results.js');
+  const username = 'uncertain-speech-owner', store = openExecutionStore(username);
+  try {
+    const definition = { graphId: 'speech', graphHash: 'current', runtimeVersion: 'current', checkpointSchemaVersion: 1, nodeVersions: {} };
+    const execution = store.create(username, definition), lease = store.claim(execution.executionId, definition);
+    const effectId = randomUUID(), sessionId = randomUUID(), input = { id: randomUUID(), sessionId, type: 'speak' };
+    await new ExecutionCheckpointer(store, lease).put({ configurable: { thread_id: execution.executionId } }, {
+      v: 4, id: randomUUID(), ts: new Date().toISOString(), channel_versions: {}, versions_seen: {},
+      channel_values: { queue: [], executionTransition: { transitionId: randomUUID(), dispatches: [{ effectId, actionId: input.id,
+        kind: 'coordinator_work', payload: { type: 'environment_command', handler: 'environment.command',
+          resource: `environment-speech:${sessionId}`, username, input } }] } },
+    }, { source: 'loop', step: 0, parents: {} });
+    const task = manager.enqueue(executionWorkInput(store, store.dispatch(effectId)));
+    store.acknowledgeAdmission(effectId, task.id);
+    store.settle(lease, 'completed');
+    store.release(lease);
+    assert.equal(store.get(execution.executionId).waitingReason, 'effect_delivery');
+    assert.ok(manager.claim(task.id, `environment-adapter:${sessionId}`));
+    bridge.recordEnvironmentActionResult({
+      id: `accepted:${input.id}`,
+      actionId: input.id,
+      type: 'accepted',
+      timestamp: new Date().toISOString(),
+      message: 'Accepted',
+    });
+    bridge.recordEnvironmentActionResult({
+      id: `unknown:${input.id}`,
+      actionId: input.id,
+      type: 'outcome_unknown',
+      timestamp: new Date().toISOString(),
+      message: 'Speaker stream disconnected mid-utterance',
+    });
+    assert.equal(manager.getTask(task.id)?.state, 'failed', 'Uncertain speech must settle terminally instead of parking in waiting');
+    assert.equal(manager.getTask(task.id)?.error?.code, 'outcome_unknown');
+    await deliverDurableWorkReceipt(manager.getTask(task.id)!, manager, store);
+    assert.equal(store.dispatch(effectId).status, 'completed');
+    assert.equal(store.get(execution.executionId).status, 'completed', 'Parent execution effect_delivery settles immediately');
+  } finally { store.close(); }
+});
+
 async function openStream(sessionId: string) {
   const controller = new AbortController();
   const request: UnifiedRequest = {
@@ -416,10 +459,10 @@ test('persisted physical cancellation reaches the Bridge stream and replays unti
 });
 
 
-test('interrupted speech reconciles through the adapter without blocking newer speech across recovery', async () => {
+test('interrupted speech settles immediately without parking in waiting while physical motion retains waiting ownership until adapter reconciliation', async () => {
   const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js');
   const { executionWorkInput } = await import('../../durable-execution/coordinator-outbox.js');
-  for (const kind of ['speak', 'requestMotion']) {
+  for (const kind of ['speak', 'requestMotion'] as const) {
     const username = 'speech-recovery-owner';
     const sessionId = randomUUID();
     const store = openExecutionStore(username);
@@ -442,28 +485,43 @@ test('interrupted speech reconciles through the adapter without blocking newer s
       assert.ok(manager.claim(task.id));
       const next = manager.enqueue({ type: 'environment_command', handler: 'environment.command', username,
         resource: `environment:${sessionId}`, input: { id: randomUUID(), sessionId, type: kind } });
-      const feedback = { id: randomUUID(), actionId: input.id, timestamp: new Date().toISOString(),
+      const unknownId = randomUUID();
+      const feedback = { id: unknownId, actionId: input.id, timestamp: new Date().toISOString(),
         type: 'outcome_unknown' as const, message: 'Adapter disconnected before acceptance',
         data: { producer: 'environment-bridge', delivery: { stage: 'acceptance', outcome: 'unknown' } } };
       bridge.recordEnvironmentActionResult(feedback);
       bridge.recordEnvironmentActionResult(feedback);
-      assert.equal(manager.getTask(task.id)?.state, 'waiting');
-      assert.equal(Boolean(manager.getTask(task.id)?.cancellationRequestedAt), kind === 'speak');
-      assert.equal(manager.getNextExecutable(candidate => candidate.id === next.id)?.id, kind === 'speak' ? next.id : undefined,
-        'Speech replacement does not wait for the old receipt; motion ownership is unchanged');
-      assert.equal(store.dispatch(effectId).status, 'outcome_unknown');
-      manager.importState(loadQueueState()!);
-      assert.equal(bridge.pendingEnvironmentCancellations(sessionId).length, kind === 'speak' ? 1 : 0);
       if (kind === 'speak') {
+        assert.equal(manager.getTask(task.id)?.state, 'failed', 'Uncertain speech settles terminally instead of parking in waiting');
+        assert.equal(manager.getNextExecutable(candidate => candidate.id === next.id)?.id, next.id,
+          'Next speech is immediately executable without waiting for old audio reconciliation');
+        assert.equal(store.dispatch(effectId).status, 'completed');
+        manager.importState(loadQueueState()!);
+        assert.equal(
+          bridge.recordEnvironmentActionResult({ id: randomUUID(), actionId: input.id, timestamp: new Date().toISOString(),
+            type: 'accepted', message: 'Late acceptance' }),
+          undefined,
+          'Settled speech declines late adapter acceptance',
+        );
+        const cancelId = randomUUID();
+        bridge.recordEnvironmentActionResult({ id: cancelId, actionId: input.id, timestamp: new Date().toISOString(),
+          type: 'cancelled', message: 'Adapter confirmed cancellation' });
+        assert.equal(store.event(execution.executionId, cancelId).parentEventId, unknownId);
+        assert.equal(manager.getTask(task.id)?.state, 'failed');
+      } else {
+        assert.equal(manager.getTask(task.id)?.state, 'waiting');
+        assert.equal(Boolean(manager.getTask(task.id)?.cancellationRequestedAt), false);
+        assert.equal(manager.getNextExecutable(candidate => candidate.id === next.id)?.id, undefined,
+          'Physical motion ownership remains fenced until reconciled');
+        assert.equal(store.dispatch(effectId).status, 'outcome_unknown');
+        manager.importState(loadQueueState()!);
+        assert.equal(bridge.pendingEnvironmentCancellations(sessionId).length, 0);
         bridge.recordEnvironmentActionResult({ id: randomUUID(), actionId: input.id, timestamp: new Date().toISOString(),
-          type: 'accepted', message: 'Late acceptance' });
-        assert.ok(manager.getTask(task.id)?.cancellationRequestedAt);
+          type: 'cancelled', message: 'Adapter confirmed cancellation' });
+        assert.equal(manager.getTask(task.id)?.state, 'cancelled');
+        assert.equal(manager.getNextExecutable(candidate => candidate.id === next.id)?.id, next.id);
+        assert.equal(store.dispatch(effectId).status, 'completed');
       }
-      bridge.recordEnvironmentActionResult({ id: randomUUID(), actionId: input.id, timestamp: new Date().toISOString(),
-        type: 'cancelled', message: 'Adapter confirmed cancellation' });
-      assert.equal(manager.getTask(task.id)?.state, 'cancelled');
-      assert.equal(manager.getNextExecutable(candidate => candidate.id === next.id)?.id, next.id);
-      assert.equal(store.dispatch(effectId).status, 'completed');
       manager.cancel(next.id);
     } finally { store.close(); }
   }

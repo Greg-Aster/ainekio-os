@@ -90,7 +90,7 @@
   const composeOptions = [
     { target: 'conversation', label: '💬 Conversation', title: 'Voiced conversation input' },
     { target: 'inner', label: '💭 Unvoiced thought', title: 'Unvoiced thought input' },
-    { target: 'terminal', label: '⌨️ Terminal', title: 'Send to the same Codex terminal session' },
+    { target: 'terminal', label: '⌨️ Terminal', title: 'Send directly to the Big Brother coding agent' },
   ] as const;
   let composeTarget: 'conversation' | 'inner' | 'terminal' | null = 'conversation';
   $: availableComposeOptions = composeOptions.filter(option => selectedViews.has(option.target)
@@ -740,7 +740,7 @@
       sendInProgress = true;
       const message = submittedInput;
       try {
-        await terminalChat.send(message);
+        await terminalChat.send(message, $conversationSessionId);
         if (!isDirectText && input === message) input = '';
       } catch (error) { showTransientSystemMessage((error as Error).message); void reportChatError(error).catch(failure => console.error('[chat] Error evidence was not recorded:', failure)); }
       finally { sendInProgress = false; }
@@ -910,6 +910,7 @@
     if (typeof document !== 'undefined' && document.hidden) return;
     if (isGuestOrAnonymousSession()) return;
     const modes: string[] = [...selectedViews].filter(view => view !== 'terminal' || $isOwner);
+    if (modes.includes('terminal') && !modes.includes('conversation')) modes.push('conversation');
     if (selectedViews.has('system')) modes.push('robot');
     if (!modes.length) return;
     bufferStreamDisconnected = false;

@@ -21,6 +21,111 @@ const DEFAULT_RECONNECT_BASE_MS = 1000;
 const DEFAULT_LOCAL_UNCONNECTED_MAX_MS = 2500;
 const DEFAULT_RECONNECT_MAX_MS = 60_000;
 const WATCH_SOCKET_MAX_PAYLOAD = 64 * 1024;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 5_000;
+const SLEEP_CHECK_INTERVAL_MS = 2_000;
+const SLEEP_JUMP_THRESHOLD_MS = 6_000;
+
+export interface SocketHeartbeatOptions {
+  intervalMs?: number;
+  timeoutMs?: number;
+}
+
+/**
+ * Single liveness owner for Environment Bridge WebSockets (watch + control).
+ * Sends RFC 6455 PING frames on an interval and immediately after an OS
+ * suspend/wake wall-clock jump, terminating half-open dead sockets if no PONG
+ * or inbound message arrives within timeoutMs.
+ */
+export function attachSocketHeartbeat(
+  socket: Pick<WebSocket, 'readyState' | 'terminate' | 'on' | 'removeListener'> & { ping?: () => void },
+  options: SocketHeartbeatOptions = {},
+): () => void {
+  if (typeof socket.ping !== 'function') {
+    return () => {};
+  }
+  const intervalMs = Math.max(50, options.intervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS);
+  const timeoutMs = Math.max(25, options.timeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS);
+  const checkMs = Math.min(SLEEP_CHECK_INTERVAL_MS, Math.max(20, Math.floor(intervalMs / 2)));
+  let lastWallClockMs = Date.now();
+  let lastPingOrActivityMs = lastWallClockMs;
+  let awaitingPong = false;
+  let pongTimer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+
+  const clearPongDeadline = () => {
+    awaitingPong = false;
+    if (pongTimer !== undefined) {
+      clearTimeout(pongTimer);
+      pongTimer = undefined;
+    }
+  };
+
+  const onInboundActivity = () => {
+    lastPingOrActivityMs = Date.now();
+    clearPongDeadline();
+  };
+
+  const sendProbe = () => {
+    if (stopped || socket.readyState !== WebSocket.OPEN) return;
+    if (awaitingPong) return;
+    awaitingPong = true;
+    lastPingOrActivityMs = Date.now();
+    pongTimer = setTimeout(() => {
+      pongTimer = undefined;
+      if (!stopped && awaitingPong) {
+        try {
+          socket.terminate();
+        } catch {
+          // Ignore terminate errors on tearing-down socket
+        }
+      }
+    }, timeoutMs);
+    try {
+      socket.ping!();
+    } catch {
+      clearPongDeadline();
+      try {
+        socket.terminate();
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
+  const tickTimer = setInterval(() => {
+    if (stopped || socket.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    const wallJumpMs = now - lastWallClockMs;
+    lastWallClockMs = now;
+    if (wallJumpMs >= Math.max(SLEEP_JUMP_THRESHOLD_MS, checkMs * 3)) {
+      // Host resumed from suspend/sleep or event-loop stall; probe immediately.
+      clearPongDeadline();
+      sendProbe();
+      return;
+    }
+    if (!awaitingPong && now - lastPingOrActivityMs >= intervalMs) {
+      sendProbe();
+    }
+  }, checkMs);
+
+  const detach = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(tickTimer);
+    clearPongDeadline();
+    socket.removeListener('pong', onInboundActivity);
+    socket.removeListener('message', onInboundActivity);
+    socket.removeListener('close', detach);
+    socket.removeListener('error', detach);
+  };
+
+  socket.on('pong', onInboundActivity);
+  socket.on('message', onInboundActivity);
+  socket.on('close', detach);
+  socket.on('error', detach);
+  return detach;
+}
 
 function backoffDelayMs(failures: number, baseMs: number, maxMs: number): number {
   const exponent = Math.max(0, failures - 1);
@@ -57,6 +162,7 @@ export async function runBodyConnection(options: {
   reconnectBaseMs?: number;
   reconnectLocalMaxMs?: number;
   reconnectMaxMs?: number;
+  heartbeat?: SocketHeartbeatOptions;
 }, signal: AbortSignal): Promise<void> {
   const reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
   const reconnectMaxMs = Math.max(reconnectBaseMs, options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
@@ -173,6 +279,7 @@ export async function runBodyConnection(options: {
             if (forwarder.failure()) throw forwarder.failure();
             forwarder.clearDetail();
           }
+          let detachHeartbeat: (() => void) | undefined;
           await new Promise<void>((resolve, reject) => {
             socket = new WebSocket(endpoint.url, {
               maxPayload: WATCH_SOCKET_MAX_PAYLOAD,
@@ -182,10 +289,14 @@ export async function runBodyConnection(options: {
             connectionSignal.addEventListener('abort', close, { once: true });
             socket.on('error', reject);
             socket.once('close', (code, reason) => {
+              detachHeartbeat?.();
               if (!connectionSignal.aborted) reject(new Error(`Body Control connection closed (${code}): ${reason.toString()}`));
               else resolve();
             });
-            socket.once('open', () => socket!.send(JSON.stringify({ type: 'bridge.watch', version: 1, token: options.token })));
+            socket.once('open', () => {
+              detachHeartbeat = attachSocketHeartbeat(socket!, options.heartbeat);
+              socket!.send(JSON.stringify({ type: 'bridge.watch', version: 1, token: options.token }));
+            });
             socket.on('message', raw => {
               try {
                 const message = JSON.parse(raw.toString());

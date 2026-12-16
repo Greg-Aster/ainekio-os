@@ -103,6 +103,17 @@ assert.deepEqual(projectBufferFeed([...all, terminal], new Set<BufferView>(['con
 assert.deepEqual(projectBufferFeed([...all, terminal], new Set<BufferView>(['conversation', 'inner', 'system', 'terminal']), []).map(message => message.content),
   ['unvoiced', 'wave queued', 'spoken', 'service started', 'Big Brother final answer'], 'All four tabs share the same projection');
 
+const unifiedBigBrotherUser = stampBufferSource<TestMessage>({ role: 'user', content: 'direct terminal prompt', timestamp: 46,
+  meta: { source: 'big-brother-tools', directTerminal: true, idempotencyKey: 'bb-direct:user' } }, 'conversation');
+const unifiedBigBrotherReply = stampBufferSource<TestMessage>({ role: 'assistant', content: 'direct Big Brother reply', timestamp: 47,
+  meta: { source: 'big-brother-tools', idempotencyKey: 'bb-direct:assistant' } }, 'conversation');
+assert.deepEqual(projectBufferFeed([...all, unifiedBigBrotherUser, unifiedBigBrotherReply], new Set<BufferView>(['conversation']), []).map(m => m.content),
+  ['spoken', 'direct terminal prompt', 'direct Big Brother reply']);
+assert.deepEqual(projectBufferFeed([...all, unifiedBigBrotherUser, unifiedBigBrotherReply], new Set<BufferView>(['terminal']), []).map(m => m.content),
+  ['direct terminal prompt', 'direct Big Brother reply']);
+assert.deepEqual(projectBufferFeed([...all, unifiedBigBrotherUser, unifiedBigBrotherReply], new Set<BufferView>(['conversation', 'terminal']), []).map(m => m.content),
+  ['spoken', 'direct terminal prompt', 'direct Big Brother reply']);
+
 // A task's raw answer is a presentation of one actual saved record only when
 // the producer supplies its identity. Equal text is never evidence of identity.
 const views = new Set<BufferView>(['conversation', 'inner']);

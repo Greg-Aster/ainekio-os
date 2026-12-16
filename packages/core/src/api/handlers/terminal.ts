@@ -1,12 +1,24 @@
+import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { UnifiedHandler, UnifiedRequest } from '../types.js'
 import { errorResponse, streamResponse } from '../types.js'
+import { admitBufferEntry } from '../../conversation-buffer.js'
 import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js'
+import { resolveBigBrotherDelegationModel } from '../../model-resolver.js'
 import { isProfileLockedError } from '../../profile-sync.js'
+import { submitCoordinatorWork } from '../../queue/index.js'
 import { validateSession } from '../../sessions.js'
 import { storageClient } from '../../storage-client.js'
 import { getTerminalState, startTerminalService, terminalCall, terminalRequest } from '../../terminal/client.js'
+import {
+  createTerminalProcessSseStream,
+  listTerminalProcessStreams,
+  parseProcessTailLines,
+  resolveProcessStreamTarget,
+} from '../../terminal/process-streams.js'
 import { isRemoteTerminalHttpRequest } from '../../terminal/trust-policy.js'
 import { TerminalError, type TerminalEvent, type TerminalSession, type TerminalState } from '../../terminal/types.js'
+import { beginTTSUserTurn } from '../../tts/delivery-queue.js'
 import { audit } from '../../audit.js'
 
 const ERROR_BODY_TIMEOUT_MS = 5_000
@@ -19,7 +31,7 @@ function getProfileLockReason(username: string): string | null {
   const resolved = storageClient.resolvePath({
     username,
     category: 'state',
-    relativePath: 'conversation-buffer-terminal.json',
+    relativePath: 'conversation-buffer-conversation.json',
   })
   if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
     return resolved.error
@@ -56,7 +68,7 @@ function requireTerminalAccess(req: UnifiedRequest): string {
 }
 
 function isOwnedBy(session: TerminalSession, username: string): boolean {
-  return (session.chat?.username ?? session.username) === username
+  return session.username === username
 }
 
 function sanitizeSession(session: TerminalSession): TerminalSession {
@@ -70,6 +82,7 @@ function sanitizeSession(session: TerminalSession): TerminalSession {
   const trust = session.trust
     ? {
         trustLevel: session.trust.trustLevel,
+        ...(session.trust.yoloMode !== undefined ? { yoloMode: session.trust.yoloMode } : {}),
         effectiveTier: session.trust.effectiveTier,
         onlineExposed: session.trust.onlineExposed,
         ...(session.trust.exposureSource !== undefined ? { exposureSource: session.trust.exposureSource } : {}),
@@ -82,7 +95,6 @@ function sanitizeSession(session: TerminalSession): TerminalSession {
     title: session.title,
     ...(session.mode !== undefined ? { mode: session.mode } : {}),
     ...(session.username !== undefined ? { username: session.username } : {}),
-    ...(session.chat ? { chat: { username: session.chat.username } } : {}),
     ...(session.provider !== undefined ? { provider: session.provider } : {}),
     phase: session.phase,
     cols: session.cols,
@@ -100,7 +112,7 @@ function filterStateForUser(state: TerminalState, username: string): TerminalSta
   return {
     status: state.status,
     sessions,
-    chatSessionId: sessions.find(session => session.chat?.username === username)?.id,
+    toolSessionId: sessions.find(session => session.mode === 'tool')?.id,
   }
 }
 
@@ -179,13 +191,181 @@ export const handleTerminalMessage: UnifiedHandler = async req => {
         403,
       )
     }
+    const rawMessage = typeof req.body?.message === 'string' ? req.body.message : ''
+    if (!rawMessage.trim()) {
+      throw new TerminalError('Expected a terminal message', 400)
+    }
+    const chatSessionId = typeof req.body?.sessionId === 'string' && req.body.sessionId.trim()
+      ? req.body.sessionId.trim()
+      : undefined
+    await startTerminalService(username)
+
+    const nowMs = Date.now()
+    const requestedAt = new Date(nowMs).toISOString()
+    const submissionId = randomUUID()
+    const userEntryKey = `terminal-direct:${submissionId}:user`
+    await admitBufferEntry(username, 'conversation', {
+      role: 'user',
+      content: rawMessage,
+      timestamp: nowMs,
+      meta: {
+        source: 'big-brother-tools',
+        speaker: username,
+        directTerminal: true,
+        idempotencyKey: userEntryKey,
+        ...(chatSessionId ? { sessionId: chatSessionId } : {}),
+      },
+    })
+    beginTTSUserTurn(username, 'user-input')
+
+    const delegationModel = resolveBigBrotherDelegationModel(username)
+    const task = await submitCoordinatorWork({
+      type: 'big_brother_escalation',
+      handler: 'environment.tools',
+      resource: 'big-brother-tools',
+      executionScope: 'independent',
+      source: 'user',
+      priority: 'critical',
+      username,
+      maxAttempts: 1,
+      input: {
+        request: rawMessage,
+        selectedContext: {
+          currentInstruction: rawMessage,
+          delegatedRequest: rawMessage,
+          directUserRequest: true,
+        },
+        responseContext: {
+          currentInstruction: rawMessage,
+          delegatedRequest: rawMessage,
+        },
+        requestedAt,
+        inReplyTo: userEntryKey,
+        options: {
+          ...(delegationModel?.provider ? { provider: delegationModel.provider } : {}),
+          ...(delegationModel?.model ? { model: delegationModel.model } : {}),
+        },
+        graphContext: {
+          username,
+          userId: req.user.userId,
+          userRole: req.user.role,
+          ...(chatSessionId ? { sessionId: chatSessionId } : {}),
+        },
+      },
+    })
+
+    let toolSessionId = (await getTerminalState()).sessions.find(
+      session => session.mode === 'tool' && isOwnedBy(session, username),
+    )?.id
+    for (let attempt = 0; !toolSessionId && attempt < 4; attempt++) {
+      await delay(25)
+      toolSessionId = (await getTerminalState()).sessions.find(
+        session => session.mode === 'tool' && isOwnedBy(session, username),
+      )?.id
+    }
+
+    const receipt = {
+      sessionId: toolSessionId || '',
+      submissionId: task.id,
+      taskId: task.id,
+      status: 'submitted' as const,
+    }
+    audit({ level: 'info', category: 'action', event: 'terminal_message_submitted', actor: username, details: receipt })
+    return { status: 200, data: receipt }
+  } catch (error) { return failure(error) }
+}
+
+export const handleTerminalInput: UnifiedHandler = async req => {
+  try {
+    const username = requireTerminalAccess(req)
+    const remoteCheck = isRemoteTerminalHttpRequest(req)
+    if (remoteCheck.remote) {
+      audit({
+        level: 'warn',
+        category: 'security',
+        event: 'terminal_remote_execution_blocked',
+        actor: username,
+        details: { reason: remoteCheck.reason, path: req.path },
+      })
+      throw new TerminalError(
+        'Remote terminal execution is blocked over external network or tunnel connections.',
+        403,
+      )
+    }
+    if (typeof req.body?.id !== 'string' || !req.body.id.trim()) {
+      throw new TerminalError('Expected a terminal session id', 400)
+    }
     if (typeof req.body?.message !== 'string' || !req.body.message.trim()) {
       throw new TerminalError('Expected a terminal message', 400)
     }
-    await startTerminalService(username)
-    const receipt = await terminalCall('/message', { message: req.body.message, username }, req.signal)
-    audit({ level: 'info', category: 'action', event: 'terminal_message_submitted', actor: username, details: receipt as Record<string, unknown> })
+    const targetId = req.body.id.trim()
+    const state = await getTerminalState()
+    const target = state.sessions.find(session => session.id === targetId)
+    if (!target || !isOwnedBy(target, username)) {
+      throw new TerminalError('Terminal session no longer exists', 404)
+    }
+    if (target.mode !== 'tool') {
+      throw new TerminalError('This terminal session does not accept interactive input', 400)
+    }
+    const receipt = await terminalCall(
+      '/diagnostic-input',
+      { id: target.id, message: req.body.message },
+      req.signal,
+    )
+    audit({
+      level: 'info',
+      category: 'action',
+      event: 'terminal_session_input_submitted',
+      actor: username,
+      details: { id: target.id, mode: target.mode, ...(receipt as Record<string, unknown>) },
+    })
     return { status: 200, data: receipt }
+  } catch (error) { return failure(error) }
+}
+
+export const handleTerminalProcesses: UnifiedHandler = async req => {
+  try {
+    requireTerminalAccess(req)
+    const processes = await listTerminalProcessStreams()
+    return { status: 200, data: { processes } }
+  } catch (error) { return failure(error) }
+}
+
+export const handleTerminalProcessStream: UnifiedHandler = async req => {
+  try {
+    const username = requireTerminalAccess(req)
+    const sessionId = req.sessionId || req.user.sessionId
+    if (!sessionId) throw new TerminalError('Authentication required', 401)
+    const authSession = validateSession(sessionId)
+    if (!authSession || authSession.userId !== req.user.userId || authSession.role !== 'owner') {
+      throw new TerminalError('Authentication required', 401)
+    }
+    const rawId = req.query?.id
+    if (typeof rawId !== 'string' || !rawId.trim() || !/^[a-z0-9-]{1,64}$/.test(rawId.trim())) {
+      throw new TerminalError('Invalid terminal process stream id', 400)
+    }
+    const id = rawId.trim()
+    const lines = parseProcessTailLines(typeof req.query?.lines === 'string' ? req.query.lines : undefined)
+    const target = await resolveProcessStreamTarget(id)
+    const headers = { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' }
+    if (req.signal?.aborted) {
+      return { ...streamResponse((async function* () {})()), headers }
+    }
+    const checkAccess = (): string | null => {
+      const current = validateSession(sessionId)
+      if (!current || current.userId !== req.user.userId || current.role !== 'owner') {
+        return 'Terminal access expired. Sign in again.'
+      }
+      return getProfileLockReason(username)
+    }
+    const stream = createTerminalProcessSseStream({
+      id,
+      target,
+      lines,
+      signal: req.signal,
+      checkAccess,
+    })
+    return { ...streamResponse(stream), headers }
   } catch (error) { return failure(error) }
 }
 

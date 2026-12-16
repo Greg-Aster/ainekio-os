@@ -107,24 +107,31 @@
         if (data.identity?.trustLevel && data.identity.trustLevel !== 'adaptive_auto' && get(yoloModeStore)) {
           yoloModeStore.set(false);
           saveChatPrefs();
+        } else if (typeof data.identity?.yoloMode === 'boolean' && data.identity.trustLevel === 'adaptive_auto') {
+          if (get(yoloModeStore) !== data.identity.yoloMode) {
+            yoloModeStore.set(data.identity.yoloMode);
+            saveChatPrefs();
+          }
         }
       }
     });
   }
 
-  async function setTrust(level: string) {
-    if (!$isOwner) return;
+  async function setTrust(level: string, nextYoloMode = false): Promise<boolean> {
+    if (!$isOwner) return false;
     try {
       const res = await apiFetch('/api/trust', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ level }),
+        body: JSON.stringify({ level, yoloMode: nextYoloMode }),
       });
       const data = await readJson<{ ok?: boolean; error?: string }>(res);
       if (!res.ok || !data?.ok) throw new Error(data?.error || `Failed to set trust level (${res.status})`);
       statusRefreshTrigger.update(n => n + 1);
+      return true;
     } catch (e) {
       alert((e as Error).message);
+      return false;
     }
   }
 
@@ -140,9 +147,10 @@
     const currentYolo = yoloMode;
 
     if (currentYolo) {
-      yoloModeStore.set(false);
-      await setTrust('observe');
-      saveChatPrefs();
+      if (await setTrust('observe', false)) {
+        yoloModeStore.set(false);
+        saveChatPrefs();
+      }
       return;
     }
 
@@ -156,14 +164,16 @@
         }
       } catch {}
 
-      yoloModeStore.set(true);
-      saveChatPrefs();
+      if (await setTrust('adaptive_auto', true)) {
+        yoloModeStore.set(true);
+        saveChatPrefs();
+      }
       return;
     }
 
     const nextIndex = currentIndex + 1;
     if (nextIndex < trustProgression.length) {
-      await setTrust(trustProgression[nextIndex]);
+      await setTrust(trustProgression[nextIndex], false);
     }
   }
 

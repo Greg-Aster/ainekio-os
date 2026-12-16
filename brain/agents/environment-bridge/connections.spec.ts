@@ -299,3 +299,60 @@ test('local Body Control restart reconnects within bounded local ceiling after p
     if (restarted) await new Promise<void>(resolve => restarted!.close(() => resolve()));
   }
 });
+
+test('heartbeat terminates half-open unresponsive watch socket (e.g. after host sleep/wake) and reconnects cleanly', { timeout: 10000 }, async () => {
+  const server = new WebSocketServer({ port: 0 });
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const port = (server.address() as { port: number }).port;
+  let connectionCount = 0;
+  server.on('connection', socket => {
+    connectionCount += 1;
+    const current = connectionCount;
+    if (current === 1) {
+      // Simulate a half-open dead socket after initial availability: suppress automatic pong responses.
+      (socket as unknown as { pong: () => void }).pong = () => {};
+    }
+    socket.on('message', () => {
+      socket.send(JSON.stringify({
+        type: 'bridge.availability',
+        version: 1,
+        sessionId: 'sleep-wake-session',
+        gatewayInstance: `${port}:${current}`,
+        robotId: 'robot-a',
+        connected: true,
+      }));
+    });
+  });
+
+  const controller = new AbortController();
+  const admissions: string[] = [];
+  let secondReadyResolve: (() => void) | undefined;
+  const secondReady = new Promise<void>(resolve => { secondReadyResolve = resolve; });
+  const run = runBodyConnection({
+    endpoints: [{ url: `ws://127.0.0.1:${port}/environment` }],
+    token: 'fixture',
+    reconnectBaseMs: 25,
+    reconnectMaxMs: 100,
+    heartbeat: { intervalMs: 60, timeoutMs: 40 },
+    async connect(url, connSignal, ready) {
+      admissions.push(`${url}#${connectionCount}`);
+      ready();
+      if (connectionCount >= 2) secondReadyResolve?.();
+      await new Promise<void>(resolve => {
+        if (connSignal.aborted) resolve();
+        else connSignal.addEventListener('abort', () => resolve(), { once: true });
+      });
+    },
+    async changed() {},
+  }, controller.signal);
+
+  try {
+    await secondReady;
+    assert.ok(connectionCount >= 2, 'Unresponsive half-open watch socket must be terminated and reconnected');
+    assert.equal(admissions.length, 2);
+  } finally {
+    controller.abort();
+    await run;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});

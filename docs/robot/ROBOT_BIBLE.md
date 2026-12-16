@@ -83,7 +83,7 @@ owner-confirmed and non-negotiable:
    where it was going and where it is now rather than reciting gyroscope numbers).
    Talking and checking in with its owner, muttering aloud, wandering when
    bored or curious, stretching or gesturing via Freestyle, inspecting objects
-   and navigating via Gemini ER2-inspired direct `448×336` `Qwen4-35B-A3B`
+   and navigating via Gemini ER2-inspired direct `896×672` `Qwen4-35B-A3B`
    multimodal vision + 2D `[x, y]` (`[0..1000]`) pointing into `MoGe-2` metric
    depth, `< 0.30 m` spatial-grid obstacle avoidance, and optical-correspondence
    tracking (`OWLv2` retired from the autonomous loop, freeing `~944 MiB` VRAM,
@@ -116,8 +116,8 @@ owner-confirmed and non-negotiable:
      | **1. Instinct** | Spinal/vestibular survival & `50 Hz` closed-loop balance for one primitive | ESP32-P4 `Microduck` (`int8`), `NeuralPose` 4-bar policy, `9–11 s` `I²t` thermal PWM cutoff, `3 min` idle Lay-Down, factual body-event sensing | Zero multi-step retry/unsnag loops, zero speech or quips, zero invented detours |
      | **2. Calculation** | Deterministic spatial geometry & optical tracking without opinion | `3–5 Hz` 3D floor-plane `MoGe-2` projection, LK/RANSAC ground tracking, 1D along-track distance completion, `< 0.30 m` protrusion & `3.5 s` stall stop in standing `hold` | Zero hardcoded obstacle-avoidance turns, zero overshoot sign-reversals, zero mandatory 8-sector checklists |
      | **3. Unconscious Mind** | Continuous interoceptive feeling, parallel social reflexes & attention ignition | `5 Hz` (`200 ms`) `15.05M`-param CPU `SubconsciousCore` (`0%` idle GPU) + 6-field `HomeostaticAffectState` (`valence`, `arousal`, `socialWarmth`, `curiosityDrive`, `restlessness`, `cognitiveLoad`) | Zero cron timers, fixed task rotations, scalar cooldown hacks, or awake startup `Desire Generator` scans |
-     | **4. Habit & Character** | Expressive motion translation & consolidated weight-space identity | CPU-isolated `Freestyle` motion generator (offline-merged `Q4_K_M` `0.8B` GGUF now; targeting a smaller merged causal model + compact motion DSL for zero-VRAM SBCs) and 4-stage evolving `Qwen4-35B-A3B` Persona LoRA co-loaded via `lora-scaled` with `tool-loop` | Zero memorized stock self-intros (*"Hello, I am Ainekio"*), ungrounded `"GPS"` text, unverified sightings, or `release_servos: true` collapses |
-     | **5. Conscious Choice (`The Why`)** | Unified Global Workspace, multimodal comprehension & intentional agency | Single 14-node `environment-mode.json` (`Qwen4-35B-A3B` `448×336` VLM, direct KV-cached entry without `0.8B` pre-triage, `Conversation History`, `Inner Dialogue`, `ForegroundMind` active/parked goals) across human, `body_event`, and `autonomy` turns | Zero split-brain amnesiac side graphs; zero hidden TTS calls outside visible `TTS Output` nodes (`tts-thinking-out` `muted: true` by default) |
+     | **4. Habit & Character** | Expressive motion translation & consolidated weight-space identity | CPU-isolated `Freestyle` motion generator (offline-merged `Q4_K_M` `0.8B` GGUF now; targeting a smaller merged causal model + compact motion DSL for zero-VRAM SBCs) and 4-stage evolving `Qwen4-35B-A3B` Persona LoRA on native `Qwen4-35B-A3B` | Zero memorized stock self-intros (*"Hello, I am Ainekio"*), ungrounded `"GPS"` text, unverified sightings, or `release_servos: true` collapses |
+     | **5. Conscious Choice (`The Why`)** | Unified Global Workspace, multimodal comprehension & intentional agency | Single 14-node `environment-mode.json` (`Qwen4-35B-A3B` `896×672` VLM + Stage-3 Persona LoRA, direct KV-cached entry without `0.8B` pre-triage or `promptDistilled` SFT header stripping, `Conversation History`, `Inner Dialogue`, `ForegroundMind` active/parked goals) across human, `body_event`, and `autonomy` turns | Zero split-brain amnesiac side graphs; zero hidden TTS calls outside visible `TTS Output` nodes (`tts-thinking-out` `muted: true` by default) |
      | **6. Premeditation** | Self-authorship, dreams, weight consolidation & multi-week desires | 10-stage `Sleep Workflow` (`organizer` → `psychoanalyzer` → `curator` → `environment-training-curator` → `train-personalization` → `train-tool-loop` → `train-coding-lora` → `desire-generator` → `dreamer` → `rebuild-index`) | Never store dreams or self-retries as external physical fact; never hijack awake embodied presence with batch desire synthesis |
 2. **Staged Dynamic Persona LoRA & Continual Sleep Evolution:** A robot turned
    on for the first time has zero lived experience or training data to generate
@@ -153,10 +153,12 @@ owner-confirmed and non-negotiable:
      `persona_prompt`, `activePersona`, and `PersonaLoaderNode` formatted text
      so identity and voice come from learned weights rather than prompt
      stuffing. On the shared `Qwen4-35B-A3B` worker (`llama.cpp` `models.ini`
-     `lora-scaled`), the orthogonal Persona LoRA and `tool-loop` specialist LoRA
-     co-load dynamically per request: `[{ path: personaAdapter, scale: 1 }, { path: toolLoopAdapter, scale: 1 }]`
-     on native tool-calling turns and `[{ path: personaAdapter, scale: 1 }, { path: toolLoopAdapter, scale: 0 }]`
-     on non-tool turns (`Dual Mode`, structured assessments).
+     `lora-scaled`), `composeRequestLoraAdapters` attaches the active Persona LoRA
+     (`[{ path: personaAdapter, scale: 1 }]`) per request across both `persona`
+     and `autonomy` turns directly on native `Qwen4-35B-A3B` (and when an evaluated
+     `tool-loop` specialist LoRA is also configured, co-loads both at `scale: 1`
+     on native tool-calling turns while zeroing `toolLoopAdapter` `scale: 0` on
+     non-tool turns).
    - **Stage 4 — Indefinite Sleep-Cycle Continual Evolution (`continual_sleep_evolution`):**
      From graduation onward, the Sleep Workflow
      ([`sleep-workflow.ts`](../../packages/core/src/queue/sleep-workflow.ts))
@@ -373,7 +375,7 @@ coding agent to rescue it.**
 | Phase / Pillar | Responsibility | Authoritative Owners | Objective Verifier / Oracle (Why It Won't Drift or Crash) |
 | --- | --- | --- | --- |
 | **1. Awake Physical Safety & Navigation (`Tier 1 + Tier 2`)** | Pure turn-in-place (`< 8 cm` translation drift), dense full-width corridor clearance (catching thin legs/cords & low-texture walls), short-term egocentric obstacle ring across FOV blind spots, standing-hold stops | `Ainekio` ESP32-P4 `Microduck` / `NeuralPose`, `depth_motion_worker.py` (`MoGe-2`), `active_movement` | **`NavBench`** ([qualification](QUALIFICATION.md#self-sufficiency-maturity-levels-and-closed-loop-benchmark-suite)): headless MuJoCo `v2_lab` cluttered-room obstacle suite + physical floor **MDBC / MTBI** (`0` wall hits, `0` servo collapses) |
-| **2. Awake Companion Mind (`Tier 3 + Tier 4 + Tier 5`)** | `5 Hz` CPU `SubconsciousCore` watchful presence, 1-hop `14`-node `Environment Mode` (`Qwen4-35B-A3B` + `Persona` + `tool-loop` LoRAs), CPU-isolated `Freestyle`, attributed episodic & action-receipt logging | `SubconsciousCore`, `environment-mode.json`, `Freestyle` (`device = none`), Body Control `episodes` | **`TaskBench`**: `746`-turn frozen `specialist-evaluation.jsonl` + closed-loop simulated `v2_lab` search/conversation/`body_event`/preemption episodes |
+| **2. Awake Companion Mind (`Tier 3 + Tier 4 + Tier 5`)** | `5 Hz` CPU `SubconsciousCore` watchful presence, 1-hop `14`-node `Environment Mode` (native `Qwen4-35B-A3B` + `Persona` LoRA, with optional `tool-loop` co-loading), CPU-isolated `Freestyle`, attributed episodic & action-receipt logging | `SubconsciousCore`, `environment-mode.json`, `Freestyle` (`device = none`), Body Control `episodes` | **`TaskBench`**: `746`-turn frozen `specialist-evaluation.jsonl` + closed-loop simulated `v2_lab` search/conversation/`body_event`/preemption episodes |
 | **3. Nightly Multi-LoRA Sleep Consolidation (`Tier 6`)** | Automatic curation, anchor-mixed QLoRA fitting, GGUF export, benchmark verification, and hot-promotion (or rollback) for **Persona LoRA**, **Task (`tool-loop`) LoRA**, and **Coding LoRA** | `sleep-workflow.ts`, `training-automation.ts`, `environment-training-curator`, `environment-training-trainer`, local/RunPod Unsloth pipeline | **Receipt-Grounded `ReST^EM` Filter + Anchor Replay (`75–85%`) + Held-Out & Sim Gate (`candidate >= incumbent`, `0` red-flag leaks) + Canary Rollback** ([contract](MODELS_AND_LEARNING.md#closed-loop-three-lora-wakesleep-self-sufficiency)) |
 | **4. Bounded Autonomous Self-Repair (`Tier 6` Engineering)** | Triage unresolved runtime/episode errors (`collectSystemReviewIssues`), reproduce and patch in a disposable `git worktree` using local `Qwen4-35B-A3B` `coder` LoRA, harvest verified error-recovery traces | `system-code-review-mode.json`, `TerminalRuntime` / Qwen Code worktree sandbox, `ainekio-coding-lora` pipeline | **`CodeBench`**: frozen `eval_tasks.json` worktree benchmark + `./bin/audit check` (`0` violations) + `pnpm typecheck` + `pnpm test:qualification` (`4/4` immutable Golden Gates) |
 
@@ -399,8 +401,8 @@ function has been demonstrated on the current installation.
   accurate attribution and results. Both conversational replies and embodied
   action decisions carry the companion's active persona stage: bootstrap
   `persona/core.json` prompt injection in Stages 1–2 (`includePersonaSummary: true`)
-  and the request-local `Qwen4-35B-A3B` Persona LoRA co-loaded with `tool-loop` in
-  Stages 3–4 (`includePersonaSummary: false`).
+  and the request-local `Qwen4-35B-A3B` Persona LoRA attached on native `Qwen4-35B-A3B`
+  in Stages 3–4 (`includePersonaSummary: false`).
 - Model-backed functions use visible, editable node workflows. Model roles describe
   inference responsibilities; concrete deployments and adapters are configuration.
 - Speech, sensing, movement and independent work can overlap where the body and
@@ -423,11 +425,11 @@ function has been demonstrated on the current installation.
   notes unapproved desire cues passively in `ForegroundMindState.cueRecalledDesires`.
   Long-horizon desire synthesis, nurturing, and planning (`desire-agent`) and
   overnight `dreamer` belong strictly to **Sleep & Offline Downtime Consolidation**
-  (`sleep-workflow.ts` Stages 6–7 or `bodyConnected: false` /
+  (`sleep-workflow.ts` Stages 8–9 or `bodyConnected: false` /
   `sleepWindowActive: true` downtime) — turning on an embodied robot in `Full Auto`
   never triggers `Desire Generator` batch scans. Watchful `5 Hz` CPU presence
   (`hold_subconscious`, `0%` GPU idle) between bounded System-2 episodes is healthy
-  learned companion pacing: pegging the GPU with nonstop back-to-back 9B loops,
+  learned companion pacing: pegging the GPU with nonstop back-to-back 35B loops,
   launching long-horizon desire synthesis on awake startup, obsessing over an
   unachievable goal from a prior environment, going permanently dormant and blind
   after a single task, or substituting hardcoded gates, timers, or task rotations

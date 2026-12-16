@@ -568,6 +568,7 @@ export async function handleGetStatus(req: UnifiedRequest): Promise<UnifiedRespo
         role: persona.identity?.role || 'User',
         icon: persona.identity?.icon || null,
         trustLevel: rules.trustLevel || 'observe',
+        yoloMode: rules.trustLevel === 'adaptive_auto' && (rules as any).yoloMode === true,
       },
       tasks: {
         active: tasks.length,

@@ -109,7 +109,14 @@ export async function deliverTTSOutput(
         return speakerSessionId || (!hasBridgeState && typeof request.sessionId === 'string' ? request.sessionId.trim() : '');
       })();
       if (request.execution) {
-        if (!effectiveSessionId) throw new Error('The Environment Bridge robot speaker is not ready');
+        if (!effectiveSessionId) {
+          return {
+            accepted: false,
+            deliveryId: '',
+            route: 'robot',
+            reason: 'The Environment Bridge robot speaker is not ready',
+          };
+        }
         request.signal?.throwIfAborted();
         const work = request.execution.dispatch({ kind: 'coordinator_work', payload: {
           type: 'generic', handler: 'tts.robot-speech', resource: 'robot-speech-render', executionScope: 'invocation', source: 'system',

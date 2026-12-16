@@ -389,12 +389,49 @@ export class ExecutionEngine {
         throw new Error('Big Brother tool execution requires owner role');
       }
       const { runGraph, requireGraphNodeOutput } = await import('../graph-runtime.js');
-      const state = await runGraph({ graph: task.input.graph, signal: context.signal,
-        context: { ...task.input.graphContext, graphExecution: undefined, username: user.username,
-          userId: user.userId, userRole: user.role, environmentToolWork: { ...task.input, taskId: task.id, effectId: task.durable?.effectId },
-          userMessage: '', userMessageEntry: undefined,
-          environmentConversationMetadata: { source: 'big-brother-tools', taskId: task.id,
-            originalRequest: task.input.request, requestedAt: task.input.requestedAt } } });
+      const { buildBigBrotherChildGraphContext } = await import('../nodes/utility/big-brother-tools.node.js');
+      const rawParentContext = task.input.graphContext && typeof task.input.graphContext === 'object'
+        ? task.input.graphContext as Record<string, any>
+        : {};
+      const sanitizedParent = buildBigBrotherChildGraphContext(rawParentContext);
+      const explicitInReplyTo = typeof task.input.inReplyTo === 'string' && task.input.inReplyTo.trim()
+        ? task.input.inReplyTo.trim()
+        : sanitizedParent.inReplyTo;
+      const workIdentity = task.durable?.effectId || task.id;
+      const targetGraph = task.input.graph
+        ?? (await (await import('../graph-streaming.js')).loadGraphForMode('big-brother-tool', user.username)).graph;
+      const state = await runGraph({
+        graph: targetGraph,
+        signal: context.signal,
+        context: {
+          ...sanitizedParent.graphContext,
+          graphExecution: undefined,
+          idempotencyKey: `big-brother-tools:${workIdentity}`,
+          memoryTimestamp: undefined,
+          pendingInstructionTurns: undefined,
+          environmentConversationResponse: undefined,
+          environmentConversationSpeak: undefined,
+          username: user.username,
+          userId: user.userId,
+          userRole: user.role,
+          environmentToolWork: {
+            ...task.input,
+            ...(explicitInReplyTo ? { inReplyTo: explicitInReplyTo } : {}),
+            taskId: task.id,
+            effectId: task.durable?.effectId,
+          },
+          userMessage: '',
+          userMessageEntry: undefined,
+          environmentConversationMetadata: {
+            source: 'big-brother-tools',
+            taskId: task.id,
+            ...(task.durable?.effectId ? { effectId: task.durable.effectId } : {}),
+            ...(explicitInReplyTo ? { inReplyTo: explicitInReplyTo } : {}),
+            originalRequest: task.input.request,
+            requestedAt: task.input.requestedAt,
+          },
+        },
+      });
       if (state.status === 'failed') throw state.error ?? new Error('Big Brother tool workflow failed');
       // The tool result is finite; its workflow still owns independently queued
       // speech and any later receipts after this worker releases its lane.

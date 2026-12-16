@@ -1,5 +1,6 @@
 import { storageClient } from './storage-client.js';
 import { audit } from './audit.js';
+import { assertProgrammaticTrustMutationAllowed } from './trust-guard.js';
 import type { CognitiveModeId } from './cognitive-mode.js';
 import type { TrustLevel } from './skills.js';
 
@@ -78,6 +79,7 @@ export function saveTrustCoupling(
   actor: string = 'system',
   username?: string
 ): void {
+  assertProgrammaticTrustMutationAllowed('saveTrustCoupling', actor);
   const write = storageClient.writeSync({
     username,
     category: 'config',

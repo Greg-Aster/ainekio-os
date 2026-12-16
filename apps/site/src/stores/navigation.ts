@@ -189,7 +189,7 @@ export function graphEditorHref(): string {
   return graphEditorLocation(window.location.href, true);
 }
 
-export type RightSidebarTab = 'queue' | 'monitor' | 'servers';
+export type RightSidebarTab = 'queue' | 'monitor' | 'servers' | 'terminal';
 type RightSidebarNavigation = {
   open: Writable<boolean>;
   tab: Writable<RightSidebarTab>;
@@ -204,7 +204,10 @@ function createRightSidebarNavigation(): RightSidebarNavigation {
   function locationSelection(): { tab: RightSidebarTab | null; section: 'body-connection' | null } {
     const params = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.hash.slice(1));
     const value = params.get('sidebar');
-    const tab: RightSidebarTab | null = value === 'queue' || value === 'monitor' || value === 'servers' ? value : null;
+    const tab: RightSidebarTab | null =
+      value === 'queue' || value === 'monitor' || value === 'servers' || value === 'terminal'
+        ? value
+        : null;
     const section = tab === 'monitor' && params.get('section') === 'body-connection' ? 'body-connection' : null;
     return { tab, section };
   }
@@ -215,7 +218,7 @@ function createRightSidebarNavigation(): RightSidebarNavigation {
     try {
       savedOpen = localStorage.getItem('rightSidebarOpen') === 'true';
       const value = localStorage.getItem('mh_right_sidebar_tab');
-      if (value === 'queue' || value === 'monitor' || value === 'servers') savedTab = value;
+      if (value === 'queue' || value === 'monitor' || value === 'servers' || value === 'terminal') savedTab = value;
     } catch {}
   }
   const initial = locationSelection();

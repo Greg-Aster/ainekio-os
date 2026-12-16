@@ -220,6 +220,24 @@ export function resolveToolLoopHumanSpeaker(params: {
   return 'user';
 }
 
+export function resolveToolLoopHumanChannel(
+  observation?: EnvironmentObservation | null,
+): string | undefined {
+  const rawText = (observation as Record<string, unknown> | null)?.text;
+  const textEvents = Array.isArray(rawText)
+    ? rawText
+    : (isRecord(rawText) ? [rawText] : []);
+  for (let i = textEvents.length - 1; i >= 0; i -= 1) {
+    const entry = textEvents[i];
+    if (!isRecord(entry)) continue;
+    const source = typeof entry.source === 'string' ? entry.source.trim().toLowerCase() : '';
+    if (source && source !== 'player') continue;
+    const channel = typeof entry.channel === 'string' ? entry.channel.trim() : '';
+    if (channel) return channel;
+  }
+  return undefined;
+}
+
 function compactFactualSlice(raw: unknown, maxChars: number): string {
   if (typeof raw !== 'string') return '';
   const cleaned = raw.replace(/\s+/g, ' ').trim();
@@ -931,10 +949,14 @@ export const environmentContextBuilderNode = defineNode({
       const resolvedSpeaker = origin === 'human'
         ? resolveToolLoopHumanSpeaker({ owner, personaName, observation })
         : origin;
+      const resolvedChannel = origin === 'human'
+        ? resolveToolLoopHumanChannel(observation)
+        : undefined;
 
       const userContent = buildToolLoopInitialUserMessage({
         origin,
         speaker: resolvedSpeaker,
+        ...(resolvedChannel ? { channel: resolvedChannel } : {}),
         request: rawInstruction,
         observation,
         batteryVoltage: typeof inputs.batteryVoltage === 'number' ? inputs.batteryVoltage : null,

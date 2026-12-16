@@ -1,12 +1,13 @@
 /** Browser-safe terminal contracts. No runtime imports or startup side effects. */
 export type TerminalProvider = 'claude-code' | 'codex' | 'gemini' | 'qwen-code'
-export type TerminalSessionMode = 'execute' | 'chat' | 'tool'
+export type TerminalSessionMode = 'execute' | 'tool'
 export type TerminalAccess = 'read-only' | 'repair'
 export type TerminalPolicyTier = 'read-only' | 'edit-only' | 'workspace-bounded' | 'full'
 export type TerminalTrustLevelName = 'observe' | 'suggest' | 'supervised_auto' | 'bounded_auto' | 'adaptive_auto'
 
 export interface TerminalTrustStatus {
   trustLevel: TerminalTrustLevelName
+  yoloMode?: boolean
   effectiveTier: TerminalPolicyTier
   onlineExposed: boolean
   exposureSource?: string | null
@@ -19,7 +20,6 @@ export interface TerminalSession {
   mode?: TerminalSessionMode
   username?: string
   title: string
-  chat?: { username: string }
   provider?: TerminalProvider
   phase: 'running' | 'completed' | 'failed' | 'stopping'
   cols: number
@@ -29,7 +29,6 @@ export interface TerminalSession {
   trust?: TerminalTrustStatus
 }
 export interface DiagnosticRequest {
-  chat?: boolean
   provider?: TerminalProvider
   prompt: string
   data: unknown
@@ -47,7 +46,7 @@ export interface DiagnosticReceipt {
   status: 'submitted'
 }
 export interface TerminalState {
-  chatSessionId?: string
+  toolSessionId?: string
   status: 'running' | 'stopping' | 'stopped'
   sessions: TerminalSession[]
 }
@@ -55,6 +54,20 @@ export type TerminalEvent =
   | { type: 'state'; state: TerminalState }
   | { type: 'screen'; id: string; data: string; text: string; cols: number; rows: number }
   | { type: 'output'; id: string; data: string; text?: string }
+  | { type: 'error'; error: string }
+
+export interface TerminalProcessStreamDescriptor {
+  id: string
+  label: string
+  source: 'log' | 'systemd'
+  status: 'running' | 'stopped'
+  pid?: number
+  detail?: string
+}
+
+export type TerminalProcessStreamEvent =
+  | { type: 'snapshot'; id: string; status: 'running' | 'stopped'; text: string }
+  | { type: 'append'; id: string; text: string }
   | { type: 'error'; error: string }
 
 export class TerminalError extends Error {

@@ -183,3 +183,45 @@ test('transcribeAudioUtterance forwards AbortSignal and stops immediately when a
   );
   assert.equal(receivedSignal, liveController.signal);
 });
+
+test('parses native browser MediaRecorder webm utterance and forwards format=webm to transcribeAudio', async () => {
+  const webmPayload = Buffer.alloc(64, 0x1a);
+  const metadata = Buffer.from(JSON.stringify({
+    type: 'audio.utterance',
+    version: 1,
+    sessionId: 'robot-session',
+    utteranceId: 'utt-browser-webm-1',
+    robotId: 'ainekio-v2-sim',
+    epoch: 5,
+    startedAt: '2026-07-17T12:00:00.000Z',
+    endedAt: '2026-07-17T12:00:02.150Z',
+    firstCounter: 0,
+    lastCounter: 0,
+    frameCount: 1,
+    missingFrames: 0,
+    durationMs: 2150,
+    wakeTriggered: false,
+    truncated: false,
+    format: 'webm',
+  }));
+  const header = Buffer.alloc(12);
+  header.write('AIKAUD01', 0, 'ascii');
+  header.writeUInt32LE(metadata.length, 8);
+  const parsed = parseAudioUtteranceMessage(Buffer.concat([header, metadata, webmPayload]));
+  assert.equal(parsed.metadata.format, 'webm');
+  assert.equal(parsed.metadata.durationMs, 2150);
+
+  const calls: Array<{ bytes: number; format: string }> = [];
+  const transcribed = await transcribeAudioUtterance(
+    parsed,
+    observation,
+    async (audio, format) => {
+      calls.push({ bytes: audio.length, format });
+      return 'hello ainekio';
+    },
+    () => new Date('2026-07-17T12:00:03.000Z'),
+  );
+  assert.deepEqual(calls, [{ bytes: 64, format: 'webm' }]);
+  assert.equal(transcribed?.text?.[0]?.text, 'hello ainekio');
+  assert.equal(transcribed?.text?.[0]?.channel, 'microphone');
+});

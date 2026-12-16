@@ -563,3 +563,47 @@ test('TTSNode muted property non-destructively silences innerDialogue and conver
     }
   }
 });
+
+test('durable deliverTTSOutput declines cleanly instead of crashing graph execution when robot speaker is not ready', async () => {
+  setEnvironmentBridgeEnabled(true);
+  recordEnvironmentObservation({
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId: 'ainekio-01',
+    timestamp: new Date().toISOString(),
+    capabilities: { actions: ['speak', 'sendText'] },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-v2', speakerReady: false },
+    },
+  });
+  setEnvironmentBridgeEnabled(false);
+
+  const effects: any[] = [];
+  const execution = {
+    occurrenceId: 'disconnected-speaker-tts',
+    dispatch: (effect: unknown) => {
+      effects.push(effect);
+      return { effectId: 'unexpected-effect' };
+    },
+  } as NonNullable<Parameters<typeof deliverTTSOutput>[0]['execution']>;
+
+  const result = await deliverTTSOutput({
+    ...request,
+    mode: 'conversation',
+    sessionId: '1788301024970-qpj1h3',
+    execution,
+  }, {
+    getSettings: () => ({ provider: 'kokoro', outputTarget: 'robot', speechDisabled: false }),
+    queue: () => { throw new Error('Must not fall back to browser playback'); },
+    renderRobot: async () => { throw new Error('Must not render when speaker is unavailable'); },
+  });
+
+  assert.deepEqual(result, {
+    accepted: false,
+    deliveryId: '',
+    route: 'robot',
+    reason: 'The Environment Bridge robot speaker is not ready',
+  });
+  assert.equal(effects.length, 0);
+});

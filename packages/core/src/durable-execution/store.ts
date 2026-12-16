@@ -1377,7 +1377,12 @@ export class ExecutionStore {
       }
       const result = this.insertEvent(executionId, event)
       this.db.prepare('UPDATE execution_outbox SET status = ? WHERE effect_id = ?')
-        .run(uncertain && !evidence?.executionEnded && !this.isDisplayDispatch(dispatch) ? 'outcome_unknown' : 'completed', row.effect_id)
+        .run(
+          uncertain && !evidence?.executionEnded && !this.isDisplayDispatch(dispatch) && !this.isSpeechDispatch(dispatch)
+            ? 'outcome_unknown'
+            : 'completed',
+          row.effect_id,
+        )
       // A physical result is evidence, never semantic completion of an objective.
       return result
     }).immediate()
@@ -1482,6 +1487,12 @@ export class ExecutionStore {
     const payload = effect.payload as { type?: string; input?: { type?: string } }
     return effect.kind === 'coordinator_work' && payload.type === 'environment_command'
       && payload.input?.type === 'faceExpression'
+  }
+
+  private isSpeechDispatch(effect: DispatchRecord): boolean {
+    const payload = effect.payload as { type?: string; input?: { type?: string } }
+    return effect.kind === 'coordinator_work' && payload.type === 'environment_command'
+      && payload.input?.type === 'speak'
   }
 
   private isUnawaitedDisplayDispatch(effect: DispatchRecord): boolean {

@@ -304,10 +304,15 @@ export function projectBufferFeed<T extends FeedMessage>(
   }
   return projected
     .filter(message => {
-      if (message.meta?.liveConversation === true) return selectedViews.has('conversation');
+      const isBigBrother = message.meta?.source === 'big-brother-tools' || message.meta?.source === 'big-brother';
+      if (message.meta?.liveConversation === true) {
+        return selectedViews.has('conversation') || (selectedViews.has('terminal') && isBigBrother);
+      }
       const source = message.meta?.bufferSource;
       if (source === 'terminal') return selectedViews.has('terminal');
-      if (source === 'conversation') return selectedViews.has('conversation');
+      if (source === 'conversation') {
+        return selectedViews.has('conversation') || (selectedViews.has('terminal') && isBigBrother);
+      }
       if (source === 'inner') return selectedViews.has('inner');
       if (source === 'system' || source === 'robot') return selectedViews.has('system');
       return false;

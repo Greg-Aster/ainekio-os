@@ -48,7 +48,7 @@ async function makeSolidPatternJpegDataUrl(
   return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
 }
 
-test('projectVlmJpegDataUrl downscales 1280x960 and 640x480 frames to 448x336 while leaving stub or small JPEGs untouched', async () => {
+test('projectVlmJpegDataUrl downscales 1280x960 frames to 896x672 while leaving <=896x672 or stub JPEGs untouched', async () => {
   const full960p = await makeSolidPatternJpegDataUrl(1280, 960, 'left-bar');
   const origDims = readJpegDimensions(Buffer.from(full960p.split(',')[1]!, 'base64'));
   assert.deepEqual(origDims, { width: 1280, height: 960 });
@@ -56,7 +56,10 @@ test('projectVlmJpegDataUrl downscales 1280x960 and 640x480 frames to 448x336 wh
   const projected = await projectVlmJpegDataUrl(full960p);
   const projDims = readJpegDimensions(Buffer.from(projected.split(',')[1]!, 'base64'));
   assert.deepEqual(projDims, { width: DEFAULT_VLM_MAX_WIDTH, height: DEFAULT_VLM_MAX_HEIGHT });
-  assert.ok(projected.length < full960p.length, '448x336 VLM payload should be smaller than raw 960P');
+  assert.ok(projected.length < full960p.length, '896x672 VLM payload should be smaller than raw 960P');
+
+  const vga = await makeSolidPatternJpegDataUrl(640, 480, 'left-bar');
+  assert.equal(await projectVlmJpegDataUrl(vga), vga);
 
   const small = await makeSolidPatternJpegDataUrl(320, 240, 'left-bar');
   assert.equal(await projectVlmJpegDataUrl(small), small);
@@ -131,7 +134,7 @@ test('projectPointsFromDepthSpatial projects [x, y] [0..1000] points with +left 
   assert.ok((projected[1]!.bearing_deg ?? 0) < -10, `Expected -right bearing < -10 deg, got ${projected[1]!.bearing_deg}`);
 });
 
-test('inspect_frame downscales VLM image_url to 448x336 while retaining full-res frame in execution.recordFrames and anchoring move_body(approach, target_point)', async () => {
+test('inspect_frame downscales VLM image_url to 896x672 while retaining full-res frame in execution.recordFrames and anchoring move_body(approach, target_point)', async () => {
   const sessionId = `vlm-inspect-${Date.now()}`;
   setEnvironmentBridgeEnabled(true);
   const disconnect = subscribeEnvironmentActions(sessionId, () => {});
@@ -275,7 +278,7 @@ test('inspect_frame downscales VLM image_url to 448x336 while retaining full-res
       { width: 1280, height: 960 },
     );
 
-    // Attached image_url in LLM messages must be downscaled to 448x336!
+    // Attached image_url in LLM messages must be downscaled to 896x672!
     const toolMsg1 = (w1.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === 'call_inspect_1');
     assert.ok(Array.isArray(toolMsg1.content));
     const delta1 = JSON.parse(toolMsg1.content[0].text);
@@ -285,7 +288,7 @@ test('inspect_frame downscales VLM image_url to 448x336 while retaining full-res
     const vlmImgUrl = toolMsg1.content[1].image_url.url as string;
     assert.deepEqual(
       readJpegDimensions(Buffer.from(vlmImgUrl.split(',')[1]!, 'base64')),
-      { width: 448, height: 336 },
+      { width: DEFAULT_VLM_MAX_WIDTH, height: DEFAULT_VLM_MAX_HEIGHT },
     );
 
     // Step 2: move_body(mode="approach", target_point=[320, 740], stop_meters=0.45) anchors directly to previewFrame without OWLv2!

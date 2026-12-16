@@ -8,6 +8,7 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 import { loadTrustCoupling, saveTrustCoupling } from '../../trust-coupling.js';
+import { checkHttpTrustMutationAllowed } from '../../trust-guard.js';
 
 function errorStatus(error: unknown): number {
   const message = error instanceof Error ? error.message : String(error);
@@ -54,6 +55,11 @@ export async function handleSetTrustCoupling(req: UnifiedRequest): Promise<Unifi
 
   if (user.role !== 'owner') {
     return { status: 403, error: 'Owner role required' };
+  }
+
+  const guard = checkHttpTrustMutationAllowed(req.headers, 'POST /api/trust-coupling', user.username);
+  if (!guard.allowed) {
+    return { status: 403, error: guard.message || 'Trust coupling modification blocked' };
   }
 
   if (typeof body?.coupled !== 'boolean') {

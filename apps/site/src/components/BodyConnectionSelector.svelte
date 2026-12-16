@@ -11,7 +11,6 @@
   export let onConnect: (agent: string, settings: Record<string, string | number | boolean>) => Promise<void>;
 
   const DEFAULT_SSH_GATEWAY_PORT = 8790;
-  const DEFAULT_ONLINE_ADAPTER_URL = 'wss://body.ainek.io/environment';
   const DEFAULT_FORWARDED_ADAPTER_URL = 'ws://127.0.0.1:18790/environment';
 
   let route = 'local';
@@ -48,8 +47,9 @@
     initialized = false;
   } else if (!initialized) {
     localUrl = String(value('environment-bridge', 'adapterUrl') || 'ws://127.0.0.1:8790/environment');
-    route = String(value('environment-bridge', 'transport') || 'local');
-    remoteUrl = String(value('environment-bridge', 'remoteAdapterUrl') || (route === 'online' ? DEFAULT_ONLINE_ADAPTER_URL : ''));
+    const savedRoute = String(value('environment-bridge', 'transport') || 'local');
+    route = savedRoute === 'ssh' || savedRoute === 'cloudflare' ? savedRoute : 'local';
+    remoteUrl = String(value('environment-bridge', 'remoteAdapterUrl') || DEFAULT_FORWARDED_ADAPTER_URL);
     sshTarget = String(value('environment-bridge', 'sshTarget') || '');
     sshGatewayPort = parseSshGatewayPort(value('environment-bridge', 'sshGatewayPort'));
     cloudflareHostname = String(value('environment-bridge', 'cloudflareHostname') || '');
@@ -59,9 +59,7 @@
   }
 
   function onRouteChange() {
-    if (route === 'online' && (!remoteUrl || remoteUrl === DEFAULT_FORWARDED_ADAPTER_URL)) {
-      remoteUrl = DEFAULT_ONLINE_ADAPTER_URL;
-    } else if ((route === 'ssh' || route === 'cloudflare') && (!remoteUrl || remoteUrl === DEFAULT_ONLINE_ADAPTER_URL)) {
+    if ((route === 'ssh' || route === 'cloudflare') && !remoteUrl) {
       remoteUrl = DEFAULT_FORWARDED_ADAPTER_URL;
     }
   }
@@ -93,7 +91,6 @@
       <label class="block text-xs">{followRobot ? 'Saved remote connection' : 'Connection'}
         <select bind:value={route} on:change={onRouteChange} class="mt-1 w-full rounded border bg-white p-2 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
           <option value="local">{followRobot ? "No remote host" : "Local — this computer"}</option>
-          <option value="online">Remote — Body Control Online (body.ainek.io)</option>
           <option value="ssh">Remote — SSH</option>
           <option value="cloudflare">Remote — Cloudflare Access</option>
         </select>
@@ -108,32 +105,25 @@
       </label>
       {/if}
       {#if route !== 'local'}
-        {#if route === 'online'}
-          <label class="block text-xs">Online Body Control adapter URL
-            <input required type="url" bind:value={remoteUrl} placeholder="wss://body.ainek.io/environment" class="mt-1 w-full rounded border bg-transparent p-2" />
+        {#if route === 'ssh'}
+          <label class="block text-xs">SSH destination
+            <input bind:value={sshTarget} placeholder="user@hostname or SSH host alias" class="mt-1 w-full rounded border bg-transparent p-2" />
           </label>
-          <p class="text-xs text-gray-500 dark:text-gray-400">Connects directly over TLS WebSocket to Body Control Online on Cloudflare and automatically starts local GPU vision, Freestyle, and standby simulation while Ainekio OS runs.</p>
+          <label class="block text-xs">Gateway port on remote machine
+            <input required type="number" min="1" max="65535" bind:value={sshGatewayPort} class="mt-1 w-full rounded border bg-transparent p-2" />
+          </label>
+          <p class="text-xs text-gray-500 dark:text-gray-400">Set up trusted, noninteractive SSH access from the Ainekio OS machine first. SSH host aliases can specify a user, key and SSH port. This forwards the gateway, not the dashboard.</p>
         {:else}
-          {#if route === 'ssh'}
-            <label class="block text-xs">SSH destination
-              <input bind:value={sshTarget} placeholder="user@hostname or SSH host alias" class="mt-1 w-full rounded border bg-transparent p-2" />
-            </label>
-            <label class="block text-xs">Gateway port on remote machine
-              <input required type="number" min="1" max="65535" bind:value={sshGatewayPort} class="mt-1 w-full rounded border bg-transparent p-2" />
-            </label>
-            <p class="text-xs text-gray-500 dark:text-gray-400">Set up trusted, noninteractive SSH access from the Ainekio OS machine first. SSH host aliases can specify a user, key and SSH port. This forwards the gateway, not the dashboard.</p>
-          {:else}
-            <label class="block text-xs">Cloudflare hostname
-              <input bind:value={cloudflareHostname} placeholder="Your configured Access TCP hostname" class="mt-1 w-full rounded border bg-transparent p-2" />
-            </label>
-            <label class="block text-xs">Service token file on Ainekio OS machine
-              <input bind:value={accessEnvFile} placeholder="Empty uses existing browser login" class="mt-1 w-full rounded border bg-transparent p-2" />
-            </label>
-          {/if}
-          <label class="block text-xs">Forwarded adapter URL on Ainekio OS machine
-            <input type="url" bind:value={remoteUrl} class="mt-1 w-full rounded border bg-transparent p-2" />
+          <label class="block text-xs">Cloudflare hostname
+            <input bind:value={cloudflareHostname} placeholder="Your configured Access TCP hostname" class="mt-1 w-full rounded border bg-transparent p-2" />
+          </label>
+          <label class="block text-xs">Service token file on Ainekio OS machine
+            <input bind:value={accessEnvFile} placeholder="Empty uses existing browser login" class="mt-1 w-full rounded border bg-transparent p-2" />
           </label>
         {/if}
+        <label class="block text-xs">Forwarded adapter URL on Ainekio OS machine
+          <input type="url" bind:value={remoteUrl} class="mt-1 w-full rounded border bg-transparent p-2" />
+        </label>
       {/if}
       <p class="text-xs text-gray-500 dark:text-gray-400">Save and connect applies these settings. Body Control owns which robot is active; MetaHuman automatically follows whichever robot Body Control reports. Manual local mode leaves remote connections stopped.</p>
       <button type="submit" class="rounded bg-gray-900 px-3 py-2 text-xs font-semibold text-white dark:bg-gray-100 dark:text-gray-950">{busy ? 'Connecting…' : 'Save and connect'}</button>

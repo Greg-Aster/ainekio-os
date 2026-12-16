@@ -1179,7 +1179,7 @@ test('Issue #1 regression: direct tool loop handles simultaneous motion+speech, 
   }
 })
 
-test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + autonomy), chronological finalReply preservation, truthful duplicate speak_aloud receipts, and solo robot-speaker playback completion vs concurrent motion+speech', async () => {
+test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + autonomy), chronological finalReply preservation, truthful duplicate speak_aloud receipts, and non-blocking robot-speaker admission (solo and concurrent)', async () => {
   setEnvironmentBridgeEnabled(true)
   recordEnvironmentObservation(observation as any)
   const unsubscribe = subscribeEnvironmentActions('robot-1', () => {})
@@ -1378,9 +1378,9 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
       }
     }
 
-    // (d) Solo speak_aloud on route:'robot' in ordered paw -> speak_aloud -> dance awaits tts.robot-speech work_result + speak physical_result before dance, whereas simultaneous paw + speak_aloud runs concurrently!
+    // (d) Solo and concurrent speak_aloud on route:'robot' admit speech asynchronously without blocking cognitive reasoning on synthesis or speaker playback completion!
     {
-      // d1: Ordered 3-step paw -> spoken pi -> dance on robot speaker
+      // d1: Ordered 3-step paw -> spoken pi -> dance on robot speaker advances immediately after admitting speech
       calls.length = 0
       triageResult = { route: 'embodied_reply', needsMemory: false, needsToolUse: false }
       reasoningTurns = [
@@ -1482,7 +1482,7 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
         assert.ok(pawDispatch)
         timeline.push('paw_dispatched')
 
-        // Complete Step 1 paw motion -> advances to Step 2 (solo speak_aloud) and pauses awaiting robot speech!
+        // Complete Step 1 paw motion -> Step 2 admits speak_aloud non-blockingly and immediately advances to Step 3 (dance)!
         const pawDone = store.appendEvent(execution.executionId, {
           eventId: 'ev-seq-paw-done',
           kind: 'physical_result',
@@ -1491,44 +1491,15 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
         })
         timeline.push('paw_completed')
         state = await executeGraph(envGraph, {}, undefined, undefined, { store, lease, resumeEventId: pawDone.eventId })
-        assert.equal(state.status, 'waiting', 'Step 2 solo robot speak_aloud must pause awaiting playback completion before dance')
-        assert.equal(calls.filter(c => c.role === 'persona').length, 2, 'Dance step (turn 3) must NOT start before speech finishes')
+        assert.equal(state.status, 'waiting', 'Step 2 speak_aloud does NOT block on audio completion; graph immediately reaches Step 3 dance wait')
+        const personaAfterPi = calls.filter(c => c.role === 'persona')
+        assert.equal(personaAfterPi.length, 3, 'Dance turn runs immediately while robot speech renders/streams concurrently')
 
         const ttsWorkDispatch = store.pendingDispatches().find(
           d => d.kind === 'coordinator_work' && (d.payload as any)?.handler === 'tts.robot-speech',
         )!
         assert.ok(ttsWorkDispatch, 'Expected tts.robot-speech coordinator dispatch')
 
-        // Deliver tts.robot-speech work_result (rendering complete, yielded speak actionId 'speak-pi-chunk-1')
-        const ttsRendered = store.appendEvent(execution.executionId, {
-          eventId: 'ev-seq-pi-rendered',
-          kind: 'work_result',
-          payload: {
-            effectId: ttsWorkDispatch.effectId,
-            result: { state: 'completed', result: { actionId: 'speak-pi-chunk-1', actionIds: ['speak-pi-chunk-1'] } },
-          },
-        })
-        timeline.push('pi_rendered')
-        state = await executeGraph(envGraph, {}, undefined, undefined, { store, lease, resumeEventId: ttsRendered.eventId })
-        assert.equal(
-          state.status,
-          'waiting',
-          'After tts.robot-speech rendering finishes, Step 2 must still await Body Control physical_result for speak-pi-chunk-1 before dancing',
-        )
-        assert.equal(calls.filter(c => c.role === 'persona').length, 2, 'Dance step still must NOT start while robot speaker is playing')
-
-        // Deliver Body Control physical_result for 'speak-pi-chunk-1' -> now Step 3 (dance) is invoked!
-        const ttsPlayed = store.appendEvent(execution.executionId, {
-          eventId: 'ev-seq-pi-played',
-          kind: 'physical_result',
-          actionId: 'speak-pi-chunk-1',
-          payload: { feedback: { actionId: 'speak-pi-chunk-1', type: 'completed', message: 'Robot speaker playback finished' } },
-        })
-        timeline.push('pi_playback_completed')
-        state = await executeGraph(envGraph, {}, undefined, undefined, { store, lease, resumeEventId: ttsPlayed.eventId })
-        assert.equal(state.status, 'waiting', 'Step 3 now awaits dance motion completion')
-        const personaAfterPi = calls.filter(c => c.role === 'persona')
-        assert.equal(personaAfterPi.length, 3)
         const piToolReceipt = JSON.parse(
           personaAfterPi[2].messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'tc_seq_pi').content,
         )
@@ -1536,7 +1507,8 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
           queued: true,
           route: 'robot',
           delivery_id: ttsWorkDispatch.effectId,
-          status: 'playback_completed',
+          status: 'admitted_to_robot_speaker',
+          already_delivered_to_user: true,
         })
 
         const danceDispatch = store.pendingDispatches().find(
@@ -1556,8 +1528,6 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
           'paw_dispatched',
           'paw_completed',
           'tts_dispatch:3.1415',
-          'pi_rendered',
-          'pi_playback_completed',
           'dance_dispatched',
         ])
 
@@ -1638,6 +1608,7 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
             route: 'robot',
             delivery_id: concSpeech.effectId,
             status: 'admitted_to_robot_speaker',
+            already_delivered_to_user: true,
           })
         } finally {
           store2.close()
@@ -1855,6 +1826,182 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
       } finally {
         for (const [k, fn] of originals) nodeExecutors.set(k, fn)
         storeDuck.close()
+      }
+    }
+
+    // (f) Solo speak_aloud(mode='conversation') followed immediately by a paraphrased terminal plain-text or speak_final exit (zero new sensor/world inputs in between) speaks ONCE without echoing
+    {
+      calls.length = 0
+      reasoningTurns = [
+        {
+          content: '',
+          thinking: '',
+          toolCalls: [{
+            id: 'tc_solo_speak',
+            type: 'function',
+            function: {
+              name: 'speak_aloud',
+              arguments: JSON.stringify({
+                text: 'I see you clearly, Operator-V3 — an orange quadruped standing on the snowy hillside!',
+                mode: 'conversation',
+              }),
+            },
+          }],
+          finishReason: 'tool_calls',
+        },
+        {
+          content: 'I can see you, Operator-V3! You are that orange robot dog on the hillside.',
+          thinking: '',
+          toolCalls: [],
+          finishReason: 'stop',
+        },
+      ]
+      reasoningIndex = 0
+      const spokenSolo: string[] = []
+      const deliveredSolo: string[] = []
+      const storeSolo = new ExecutionStore(':memory:')
+      const defSolo = executionDefinition(envGraph)
+      const execSolo = storeSolo.create('routing-fixture', defSolo)
+      const leaseSolo = storeSolo.claim(execSolo.executionId, defSolo)
+      const replacements: Record<string, (...args: any[]) => Promise<any>> = {
+        environment_bridge_input: async () => ({ observation, sessionId: 'robot-1', isTriggeringObservation: false }),
+        conversation_history: async () => ({ history: [] }),
+        inner_dialogue_buffer: async (inputs: any) => ({ saved: true, persisted: true, entries: inputs.entries ?? [], passthrough: inputs.passthrough }),
+        inner_dialogue_saver: async () => ({ saved: true, savedCount: 0 }),
+        tts: async (inputs: any) => {
+          if (inputs.conversation) {
+            spokenSolo.push(String(inputs.conversation))
+            return {
+              queued: true,
+              itemId: `tts-solo-${spokenSolo.length}`,
+              delivery: { accepted: true, deliveryId: `tts-solo-${spokenSolo.length}`, route: 'local' },
+            }
+          }
+          return { queued: false, itemId: '' }
+        },
+        workflow_call: async (inputs: any, _ctx: any, props: any) => {
+          if (props?.graph === 'environment-conversation') {
+            deliveredSolo.push(String(inputs.context?.environmentConversationResponse ?? ''))
+          }
+          return { executed: true }
+        },
+        robot_status_out: async () => ({ persisted: true }),
+      }
+      const originals = new Map(Object.keys(replacements).map(k => [k, nodeExecutors.get(k)!]))
+      for (const [k, fn] of Object.entries(replacements)) nodeExecutors.set(k, fn)
+      try {
+        const stateSolo = await executeGraph(envGraph, {
+          username: 'routing-fixture',
+          userMessage: 'look at me, im an orange quadruped!',
+          cognitiveMode: 'environment',
+          currentTime: '2026-11-29T19:25:00Z',
+        }, undefined, undefined, { store: storeSolo, lease: leaseSolo })
+        assert.equal(stateSolo.status, 'completed', stateSolo.error?.stack)
+        assert.deepEqual(
+          spokenSolo,
+          ['I see you clearly, Operator-V3 — an orange quadruped standing on the snowy hillside!'],
+          'Solo speak_aloud followed by immediate zero-new-evidence terminal exit must speak once without echoing',
+        )
+        assert.deepEqual(
+          deliveredSolo,
+          ['I see you clearly, Operator-V3 — an orange quadruped standing on the snowy hillside!'],
+          'Solo speak_aloud followed by immediate zero-new-evidence terminal exit must deliver once to Conversation Buffer',
+        )
+        const personaSoloCalls = calls.filter(c => c.role === 'persona')
+        const step2Receipt = JSON.parse(personaSoloCalls[1].messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'tc_solo_speak').content)
+        assert.equal(step2Receipt.already_delivered_to_user, true)
+      } finally {
+        for (const [k, fn] of originals) nodeExecutors.set(k, fn)
+        storeSolo.close()
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // Sub-case 5: Native model puts spoken reply in assistant.content (`response`)
+    // while calling `complete_or_park_objective` without `speak_final` ->
+    // MUST deliver both spoken TTS and conversation reply rather than going silent!
+    // ------------------------------------------------------------------
+    {
+      calls.length = 0
+      reasoningTurns = [
+        {
+          content: 'I see a large glowing teal sphere directly in front of me, with a cyan-ringed building behind it.',
+          thinking: '',
+          toolCalls: [
+            {
+              id: 'tc_native_content_done',
+              type: 'function',
+              function: {
+                name: 'complete_or_park_objective',
+                arguments: JSON.stringify({
+                  status: 'completed',
+                  summary: 'Inspected live camera view and described the teal sphere and building ahead.',
+                }),
+              },
+            },
+          ],
+          finishReason: 'tool_calls',
+        },
+      ]
+      reasoningIndex = 0
+      const spokenContentDone: string[] = []
+      const deliveredContentDone: string[] = []
+      const storeCD = new ExecutionStore(':memory:')
+      const defCD = executionDefinition(envGraph)
+      const execCD = storeCD.create('routing-fixture', defCD)
+      const leaseCD = storeCD.claim(execCD.executionId, defCD)
+      const replacementsCD: Record<string, (...args: any[]) => Promise<any>> = {
+        environment_bridge_input: async () => ({
+          observation,
+          sessionId: 'robot-1',
+          isTriggeringObservation: false,
+        }),
+        conversation_history: async () => ({ history: [] }),
+        inner_dialogue_buffer: async (inputs: any) => ({
+          saved: true,
+          persisted: true,
+          entries: inputs.entries ?? [],
+          passthrough: inputs.passthrough,
+        }),
+        inner_dialogue_saver: async () => ({ saved: true, savedCount: 0 }),
+        tts: async (inputs: any) => {
+          if (inputs.conversation) {
+            spokenContentDone.push(String(inputs.conversation))
+            return { queued: true, itemId: `tts-cd-${spokenContentDone.length}` }
+          }
+          return { queued: false, itemId: '' }
+        },
+        workflow_call: async (inputs: any, _ctx: any, props: any) => {
+          if (props?.graph === 'environment-conversation') {
+            deliveredContentDone.push(String(inputs.context?.environmentConversationResponse ?? ''))
+          }
+          return { executed: true }
+        },
+        robot_status_out: async () => ({ persisted: true }),
+      }
+      const originalsCD = new Map(Object.keys(replacementsCD).map(k => [k, nodeExecutors.get(k)!]))
+      for (const [k, fn] of Object.entries(replacementsCD)) nodeExecutors.set(k, fn)
+      try {
+        const stateCD = await executeGraph(envGraph, {
+          username: 'routing-fixture',
+          userMessage: 'What do you see right now?',
+          cognitiveMode: 'environment',
+          currentTime: '2026-11-29T19:26:00Z',
+        }, undefined, undefined, { store: storeCD, lease: leaseCD })
+        assert.equal(stateCD.status, 'completed', stateCD.error?.stack)
+        assert.deepEqual(
+          spokenContentDone,
+          ['I see a large glowing teal sphere directly in front of me, with a cyan-ringed building behind it.'],
+          'Assistant content alongside complete_or_park_objective without speak_final must not be dropped silently',
+        )
+        assert.deepEqual(
+          deliveredContentDone,
+          ['I see a large glowing teal sphere directly in front of me, with a cyan-ringed building behind it.'],
+          'Assistant content alongside complete_or_park_objective without speak_final must deliver to Conversation Buffer',
+        )
+      } finally {
+        for (const [k, fn] of originalsCD) nodeExecutors.set(k, fn)
+        storeCD.close()
       }
     }
   } finally {

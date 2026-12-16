@@ -32,7 +32,7 @@ const ESCALATION_OPTION_KEYS = new Set([
 ])
 const TOOL_REQUEST_KEYS = new Set([
   'provider', 'prompt', 'data', 'model', 'reasoning', 'username', 'source',
-  'toolTaskId', 'access', 'codeReview', 'chat',
+  'toolTaskId', 'access', 'codeReview',
 ])
 
 type RequestAuth =
@@ -355,12 +355,6 @@ export async function runTerminalService(): Promise<void> {
         }
         await owner.close(data.id)
         result = { success: true }
-      } else if (req.method === 'POST' && url.pathname === '/message') {
-        assertAllowedKeys(data, new Set(['message', 'username']), 'message request')
-        if (typeof data.message !== 'string' || !data.message.trim() || !isValidUsername(data.username)) {
-          throw new TerminalError('Expected a terminal message and username', 400)
-        }
-        result = await owner.submitMessage(data.username, data.message)
       } else if (req.method === 'POST' && url.pathname === '/tool') {
         const request = parseToolRequest(data)
         stream(res)
