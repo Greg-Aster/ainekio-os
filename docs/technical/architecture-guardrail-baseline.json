@@ -1,5 +1,3258 @@
 {
   "version": 1,
   "generatedAt": "manual",
-  "violations": []
+  "violations": [
+    {
+      "id": "agent-contract:brain/agents/lora-trainer:agent directory must contain core.ts, cli.ts, and index.ts (core=true, cli=true, index=false)",
+      "rule": "agent-contract",
+      "file": "brain/agents/lora-trainer",
+      "message": "agent directory must contain core.ts, cli.ts, and index.ts (core=true, cli=true, index=false)"
+    },
+    {
+      "id": "architecture-map-unmapped-agent:brain/agents/lora-trainer:agent directory \"brain/agents/lora-trainer/\" is not mapped to any specific AGENTS component in apps/site/src/components/architecture-map/architecture.json",
+      "rule": "architecture-map-unmapped-agent",
+      "file": "brain/agents/lora-trainer",
+      "message": "agent directory \"brain/agents/lora-trainer/\" is not mapped to any specific AGENTS component in apps/site/src/components/architecture-map/architecture.json"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/checkpointer.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/durable-execution/checkpointer.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/coordinator-outbox.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/durable-execution/coordinator-outbox.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/execution-context-helpers.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/task-selection.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/durable-execution/execution-context-helpers.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/task-selection.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/graph-contract.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/durable-execution/graph-contract.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/graph-contract.ts:engine layer imports domain/surface module \"packages/core/src/nodes/index.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/durable-execution/graph-contract.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/nodes/index.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/recovery.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/durable-execution/recovery.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/store.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/timing.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/durable-execution/store.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/timing.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/store.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/durable-execution/store.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/types.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/durable-execution/types.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/chat-work-handler.ts:engine layer imports domain/surface module \"packages/core/src/api/handlers/persona-chat.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/chat-work-handler.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/api/handlers/persona-chat.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/chat-work-handler.ts:engine layer imports domain/surface module \"packages/core/src/api/handlers/response-pipeline.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/chat-work-handler.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/api/handlers/response-pipeline.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/chat-work-handler.ts:engine layer imports domain/surface module \"packages/core/src/api/types.js\" (type)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/chat-work-handler.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/api/types.js\" (type)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/desire-checkin-handler.ts:engine layer imports domain/surface module \"packages/core/src/agency/desire-checkin.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/desire-checkin-handler.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/agency/desire-checkin.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/desire-execution-handler.ts:engine layer imports domain/surface module \"packages/core/src/agency/desire-execution-service.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/desire-execution-handler.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/agency/desire-execution-service.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/desire-outcome-handler.ts:engine layer imports domain/surface module \"packages/core/src/agency/desire-outcome-service.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/desire-outcome-handler.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/agency/desire-outcome-service.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/execution-engine.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/conversation.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/execution-engine.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/conversation.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/execution-engine.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/tool-loop.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/execution-engine.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/tool-loop.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/nodes/utility/big-brother-tools.node.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/execution-engine.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/nodes/utility/big-brother-tools.node.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/queue-system.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/queue-system.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/queue-system.ts:engine layer imports domain/surface module \"packages/core/src/subconscious-governor/foreground-mind.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/queue-system.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/subconscious-governor/foreground-mind.js\" (runtime)"
+    },
+    {
+      "id": "core-internal-layer-inversion:packages/core/src/queue/robot-autonomy-trigger-handler.ts:engine layer imports domain/surface module \"packages/core/src/active-operator/mode-controller.js\" (runtime)",
+      "rule": "core-internal-layer-inversion",
+      "file": "packages/core/src/queue/robot-autonomy-trigger-handler.ts",
+      "message": "engine layer imports domain/surface module \"packages/core/src/active-operator/mode-controller.js\" (runtime)"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/adapters.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/adapters.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/agent-bootstrap.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/agent-bootstrap.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/agent-catalog-definitions.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/agent-catalog-definitions.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/agent-catalog.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/agent-catalog.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/agent-executable-resolver.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/agent-executable-resolver.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/agent-monitor-descriptors.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/agent-monitor-descriptors.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/agent-monitor-registry.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/agent-monitor-registry.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/agent-monitor-types.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/agent-monitor-types.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/agent-monitor.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/agent-monitor.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/agent-process-runner.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/agent-process-runner.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/audit.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/audit.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/buffer-admission.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/buffer-admission.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/buffer-locks.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/buffer-locks.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/chat-settings.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/chat-settings.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/cloudflare-exposure.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/cloudflare-exposure.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/cloudflare-tunnel.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/cloudflare-tunnel.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/coding-training-bank.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/coding-training-bank.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/cognitive-graph-contract.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/cognitive-graph-contract.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/cognitive-graph-schema.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/cognitive-graph-schema.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/cognitive-mode.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/cognitive-mode.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/config.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/config.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/context-serialization.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/context-serialization.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/context.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/context.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/conversation-buffer.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/conversation-buffer.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/curiosity-memory-sampling.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/curiosity-memory-sampling.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/curiosity-questions.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/curiosity-questions.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/deployment.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/deployment.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/embeddings.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/embeddings.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/encryption-manager.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/encryption-manager.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/encryption.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/encryption.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/env-config.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/env-config.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/environment-training-bank.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/environment-training-bank.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/environment-training-promotion.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/environment-training-promotion.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/escalation-backend.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/escalation-backend.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/escalation-constants.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/escalation-constants.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/external-storage.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/external-storage.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/graph-executor.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/graph-executor.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/graph-runtime.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/graph-runtime.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/graph-streaming.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/graph-streaming.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/identity.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/identity.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/llm-backend.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/llm-backend.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/llm-config.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/llm-config.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/locks.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/locks.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/logger.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/logger.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/logging.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/logging.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/lora-training-orchestrator.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/lora-training-orchestrator.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/luks.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/luks.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/memory-content-filter.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/memory-content-filter.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/memory-metrics-cache.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/memory-metrics-cache.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/memory-policy.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/memory-policy.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/memory-validation.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/memory-validation.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/memory.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/memory.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/mobile-release.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/mobile-release.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/model-artifacts.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/model-artifacts.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/model-defaults.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/model-defaults.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/model-resolver.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/model-resolver.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/model-roles.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/model-roles.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/model-router.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/model-router.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/mood-settings.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/mood-settings.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/network-url-guard.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/network-url-guard.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/ollama-lora.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/ollama-lora.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/ollama.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/ollama.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/onboarding.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/onboarding.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/path-builder.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/path-builder.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/path-security.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/path-security.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/paths.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/paths.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/persona-facets.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/persona-facets.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/persona-insights.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/persona-insights.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/persona-learning.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/persona-learning.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/persona-lora-lifecycle.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/persona-lora-lifecycle.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/persona-summary.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/persona-summary.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/policy.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/policy.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/profile-migration.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/profile-migration.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/profile-sync.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/profile-sync.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/profile.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/profile.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/progress-tracker.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/progress-tracker.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/psychoanalyzer-config.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/psychoanalyzer-config.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/recovery-codes.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/recovery-codes.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/response-buffer.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/response-buffer.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/robot-operator.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/robot-operator.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/robot-status-live.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/robot-status-live.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/robot-status.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/robot-status.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/runpod-config.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/runpod-config.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/runtime-mode.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/runtime-mode.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/s3-upload.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/s3-upload.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/safe-file.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/safe-file.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/security-policy.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/security-policy.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/sessions.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/sessions.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/skills.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/skills.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/sleep-config.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/sleep-config.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/sleep-runtime.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/sleep-runtime.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/storage-client.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/storage-client.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/stt.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/stt.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/system-activity.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/system-activity.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/tool-catalog.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/tool-catalog.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/tool-executor-config.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/tool-executor-config.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/training-automation.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/training-config.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/training-config.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/training-dataset.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/training-dataset.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/training-launch.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/training-launch.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/training-process.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/training-process.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/training-schema.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/training-schema.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/trust-coupling.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/trust-coupling.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/trust-guard.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/trust-guard.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/tts.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/tts.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/user-resolver.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/user-resolver.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/users.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/users.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/uuid.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/uuid.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/vector-index.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/vector-index.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/veracrypt.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/veracrypt.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/visual-observation.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/visual-observation.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "core-root-junk-drawer:packages/core/src/voice-service-manager.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
+      "rule": "core-root-junk-drawer",
+      "file": "packages/core/src/voice-service-manager.ts",
+      "message": "loose file in packages/core/src/ root; place in a domain subdirectory"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 2000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 2000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 2200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 2200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 2400 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 2400 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 2600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 2600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgencyDashboard.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgencyDashboard.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AgentMonitor.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AgentMonitor.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/architecture-map/App.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/architecture-map/App.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AuthGate.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AuthGate.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AuthGate.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AuthGate.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AuthGate.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AuthGate.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/AutomaticTraining.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/AutomaticTraining.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/BackendSettings.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/BackendSettings.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/BackendSettings.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/BackendSettings.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/BackendSettings.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/BackendSettings.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/CenterContent.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/CenterContent.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/CenterContent.svelte:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/CenterContent.svelte",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/CenterContent.svelte:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/CenterContent.svelte",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/CenterContent.svelte:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/CenterContent.svelte",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/CenterContent.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/CenterContent.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/CenterContent.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/CenterContent.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/chat/cards/CameraObservationViewer.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/chat/cards/CameraObservationViewer.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/chat/InputArea.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/chat/InputArea.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ChatInterface.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ChatInterface.svelte",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ChatInterface.svelte",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ChatInterface.svelte",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ChatInterface.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ChatInterface.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ChatLayout.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ChatLayout.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ChatLayout.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ChatLayout.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/flow-editor/BaseNode.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/flow-editor/BaseNode.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/flow-editor/FlowEditor.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/flow-editor/FlowEditor.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/flow-editor/FlowEditor.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/flow-editor/FlowEditor.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/flow-editor/FlowEditorLayout.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/flow-editor/FlowEditorLayout.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/flow-editor/FlowEditorLayout.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/flow-editor/FlowEditorLayout.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/flow-editor/NodePropertyField.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/flow-editor/NodePropertyField.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/LeftSidebar.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/LeftSidebar.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/PersonaEditor.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/PersonaEditor.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/PersonaEditor.svelte:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/PersonaEditor.svelte",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/PersonaEditor.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/PersonaEditor.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/PersonaEditor.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/PersonaEditor.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/PersonaGenerator.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/PersonaGenerator.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/PersonaGenerator.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/PersonaGenerator.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/PersonaGenerator.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/PersonaGenerator.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ProfileLocation.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ProfileLocation.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ProfileLocation.svelte:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ProfileLocation.svelte",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ProfileLocation.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ProfileLocation.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ProfileLocation.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ProfileLocation.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/SecuritySettings.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/SecuritySettings.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/SecuritySettings.svelte:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/SecuritySettings.svelte",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/SecuritySettings.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/SecuritySettings.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/SecuritySettings.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/SecuritySettings.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ServerStatus.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ServerStatus.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ServerStatus.svelte:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ServerStatus.svelte",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ServerStatus.svelte:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ServerStatus.svelte",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ServerStatus.svelte:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ServerStatus.svelte",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ServerStatus.svelte:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ServerStatus.svelte",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ServerStatus.svelte:file exceeds 2000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ServerStatus.svelte",
+      "message": "file exceeds 2000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ServerStatus.svelte:file exceeds 2200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ServerStatus.svelte",
+      "message": "file exceeds 2200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ServerStatus.svelte:file exceeds 2400 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ServerStatus.svelte",
+      "message": "file exceeds 2400 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ServerStatus.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ServerStatus.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/ServerStatus.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/ServerStatus.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/SystemSettings.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/SystemSettings.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/SystemSettings.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/SystemSettings.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/SystemSettings.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/SystemSettings.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/TaskManager.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/TaskManager.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/TaskManager.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/TaskManager.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/terminal/TerminalSidebarPanel.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/terminal/TerminalSidebarPanel.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/TrainingHistory.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/TrainingHistory.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/TrainingWizard.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/TrainingWizard.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/TrainingWizard.svelte:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/TrainingWizard.svelte",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/TrainingWizard.svelte:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/TrainingWizard.svelte",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/TrainingWizard.svelte:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/TrainingWizard.svelte",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/TrainingWizard.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/TrainingWizard.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/TrainingWizard.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/TrainingWizard.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/VoiceSettings.svelte:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/VoiceSettings.svelte",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/VoiceSettings.svelte:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/VoiceSettings.svelte",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/components/VoiceSettings.svelte:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/components/VoiceSettings.svelte",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/lib/client/api-config.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/lib/client/api-config.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/lib/client/app-updater.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/lib/client/app-updater.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/lib/client/composables/useMicrophone.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/lib/client/composables/useMicrophone.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/lib/client/composables/useMicrophone.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/lib/client/composables/useMicrophone.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/lib/client/composables/useMicrophone.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/lib/client/composables/useMicrophone.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/lib/client/composables/useMicrophone.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/lib/client/composables/useMicrophone.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/lib/client/composables/useMicrophone.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/lib/client/composables/useMicrophone.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/lib/client/composables/useTTS.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/lib/client/composables/useTTS.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/lib/client/composables/useTTS.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/lib/client/composables/useTTS.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:apps/site/src/lib/client/composables/useTTS.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "apps/site/src/lib/client/composables/useTTS.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/desire-generator/core.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/desire-generator/core.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/desire-generator/core.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/desire-generator/core.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/desire-generator/core.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/desire-generator/core.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/desire-generator/core.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/desire-planner/core.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/desire-planner/core.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/desire-planner/core.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/desire-planner/core.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/desire-planner/core.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/desire-planner/core.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/environment-bridge/core.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/environment-bridge/core.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/environment-bridge/core.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/environment-bridge/core.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/environment-bridge/core.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/environment-bridge/core.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/environment-bridge/core.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/environment-bridge/core.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/ingestor/core.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/ingestor/core.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/profile-sync/core.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/profile-sync/core.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/psychoanalyzer/core.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/psychoanalyzer/core.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:brain/agents/psychoanalyzer/core.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "brain/agents/psychoanalyzer/core.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:brain/training/environment-action-selector/embodied-enactment-cases.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "brain/training/environment-action-selector/embodied-enactment-cases.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:brain/training/environment-action-selector/embodied-enactment-cases.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "brain/training/environment-action-selector/embodied-enactment-cases.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:brain/training/environment-action-selector/train.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "brain/training/environment-action-selector/train.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:brain/training/environment-action-selector/train.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "brain/training/environment-action-selector/train.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:brain/training/environment-action-selector/triage-contract.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "brain/training/environment-action-selector/triage-contract.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:brain/training/environment-action-selector/triage-contract.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "brain/training/environment-action-selector/triage-contract.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:brain/training/environment-action-selector/triage-contract.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "brain/training/environment-action-selector/triage-contract.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/cli/src/commands/persona.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/cli/src/commands/persona.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/cli/src/main.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/cli/src/main.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/cli/src/main.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/cli/src/main.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/cli/src/main.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/cli/src/main.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/cli/src/main.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/cli/src/main.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/cli/src/main.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/cli/src/main.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/active-operator/governor.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/active-operator/governor.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/active-operator/governor.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/active-operator/governor.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/active-operator/governor.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/active-operator/governor.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/active-operator/salience-replay.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/active-operator/salience-replay.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/active-operator/salience-replay.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/active-operator/salience-replay.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/active-operator/salience-replay.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/active-operator/salience-replay.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/active-operator/salience-replay.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/active-operator/salience-replay.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/adapters.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/adapters.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/agency/config.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/agency/config.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/agency/storage.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/agency/storage.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/agency/storage.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/agency/storage.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/agency/storage.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/agency/storage.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/agency/storage.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/agency/storage.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/agency/storage.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/agency/storage.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/agency/types.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/agency/types.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/agency/types.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/agency/types.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/agency/types.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/agency/types.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/agency/types.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/agency/types.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/agency-workflows.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/agency-workflows.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/agency.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/agency.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/agency.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/agency.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/agency.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/agency.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/agency.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/agency.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/architecture-live.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/architecture-live.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/architecture-live.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/architecture-live.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/architecture-live.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/architecture-live.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/auth.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/auth.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/auth.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/auth.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/auth.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/auth.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/environment-bridge.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/environment-bridge.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/environment-bridge.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/environment-bridge.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/environment-bridge.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/environment-bridge.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/environment-bridge.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/environment-bridge.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/model-registry.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/model-registry.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/model-registry.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/model-registry.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/model-registry.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/model-registry.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/persona-chat.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/persona-chat.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/persona-chat.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/persona-chat.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/persona-chat.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/persona-chat.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/persona-generator.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/persona-generator.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/persona-generator.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/persona-generator.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/remote-server.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/remote-server.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/response-pipeline.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/response-pipeline.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/server-update.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/server-update.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/status.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/status.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/unified-queue.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/unified-queue.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/unified-queue.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/unified-queue.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/unified-queue.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/unified-queue.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/voice-settings.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/voice-settings.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/handlers/voice-settings.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/handlers/voice-settings.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/router.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/router.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/api/router.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/api/router.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/coding-training-bank.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/coding-training-bank.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/config.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/config.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/conversation-buffer.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/conversation-buffer.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/curiosity-questions.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/curiosity-questions.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/durable-execution/checkpointer.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/durable-execution/checkpointer.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/durable-execution/store.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/durable-execution/store.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/durable-execution/store.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/durable-execution/store.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/durable-execution/store.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/durable-execution/store.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/durable-execution/store.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/durable-execution/store.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/durable-execution/store.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/durable-execution/store.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/durable-execution/store.ts:file exceeds 2000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/durable-execution/store.ts",
+      "message": "file exceeds 2000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/durable-execution/store.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/durable-execution/store.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/durable-execution/store.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/durable-execution/store.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/encryption-manager.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/encryption-manager.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/encryption.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/encryption.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/encryption.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/encryption.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/active-task.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/active-task.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/active-task.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/active-task.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/parallel-reflex.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/parallel-reflex.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/parallel-reflex.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/parallel-reflex.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/parallel-reflex.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/parallel-reflex.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/parallel-reflex.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/parallel-reflex.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/store.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/store.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/store.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/store.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/store.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 2000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/store.ts",
+      "message": "file exceeds 2000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/store.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/store.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/task-selection.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/task-selection.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/task-selection.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/task-selection.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/task-selection.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/task-selection.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/tool-loop.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/tool-loop.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/tool-loop.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/tool-loop.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-interface/tool-loop.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-interface/tool-loop.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-training-bank.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-training-bank.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-training-bank.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-training-bank.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-training-bank.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-training-bank.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-training-bank.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-training-bank.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/environment-training-bank.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/environment-training-bank.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/graph-executor.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/graph-executor.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/graph-executor.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/graph-executor.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/graph-executor.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/graph-executor.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/graph-executor.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/graph-executor.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/graph-executor.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/graph-executor.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/graph-executor.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/graph-executor.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/graph-executor.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/graph-executor.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/help-tickets/code-review.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/help-tickets/code-review.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/help-tickets/code-review.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/help-tickets/code-review.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/help-tickets/index.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/help-tickets/index.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/identity.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/identity.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/infrastructure/event-bus/server.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/infrastructure/event-bus/server.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/llm-backend.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/llm-backend.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/lora-training-orchestrator.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/lora-training-orchestrator.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/lora-training-orchestrator.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/lora-training-orchestrator.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/luks.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/luks.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/luks.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/luks.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/memory.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/memory.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/memory.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/memory.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/memory.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/memory.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/memory.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/memory.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/memory.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/memory.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/memory.ts:file exceeds 2000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/memory.ts",
+      "message": "file exceeds 2000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/memory.ts:file exceeds 2200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/memory.ts",
+      "message": "file exceeds 2200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/memory.ts:file exceeds 2400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/memory.ts",
+      "message": "file exceeds 2400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/memory.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/memory.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/memory.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/memory.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/model-resolver.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/model-resolver.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/model-resolver.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/model-resolver.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/model-router.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/model-router.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/agency/desire-generation.node.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/agency/desire-generation.node.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/agency/desire-plan-generator.node.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/agency/desire-plan-generator.node.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/curiosity/inner-curiosity-lifecycle.node.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/curiosity/inner-curiosity-lifecycle.node.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/curiosity/inner-curiosity-lifecycle.node.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/curiosity/inner-curiosity-lifecycle.node.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/active-task.node.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/active-task.node.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/active-task.node.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/active-task.node.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/active-task.node.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/active-task.node.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/active-task.node.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/active-task.node.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/context-builder.node.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/context-builder.node.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/context-builder.node.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/context-builder.node.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/context-builder.node.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/context-builder.node.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/context-builder.node.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/context-builder.node.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/context-builder.node.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/context-builder.node.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts:file exceeds 2000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts",
+      "message": "file exceeds 2000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 2000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 2000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 2200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 2200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 2400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 2400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 2600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 2600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/environment/embodied-tool-wait.node.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/environment/embodied-tool-wait.node.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/llm/orchestrator-llm.node.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/llm/orchestrator-llm.node.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/robot-operator/context-builder.node.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/robot-operator/context-builder.node.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/robot-operator/context-builder.node.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/robot-operator/context-builder.node.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/robot-operator/salience-governor.node.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/robot-operator/salience-governor.node.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/nodes/types.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/nodes/types.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/ollama.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/ollama.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/ollama.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/ollama.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/ollama.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/ollama.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/persona-facets.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/persona-facets.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/persona-lora-lifecycle.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/persona-lora-lifecycle.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/persona/session-manager.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/persona/session-manager.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/persona/session-manager.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/persona/session-manager.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/persona/session-manager.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/persona/session-manager.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile-migration.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile-migration.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile-migration.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile-migration.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile-migration.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile-migration.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile-migration.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile-migration.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile-migration.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile-migration.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile-migration.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile-migration.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile-migration.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile-migration.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile-sync.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile-sync.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile-sync.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile-sync.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/profile.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/profile.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/providers/bridge.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/providers/bridge.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/providers/runpod.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/providers/runpod.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/execution-engine.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/execution-engine.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/execution-engine.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/execution-engine.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/execution-engine.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/execution-engine.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/execution-engine.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/execution-engine.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/queue-system.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/queue-system.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/queue-system.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/queue-system.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/queue-system.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/queue-system.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/trigger-config-service.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/trigger-config-service.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/trigger-manager.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/trigger-manager.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/trigger-manager.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/trigger-manager.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/trigger-manager.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/trigger-manager.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/unified-queue-manager.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/unified-queue-manager.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/unified-queue-manager.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/unified-queue-manager.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/unified-queue-manager.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/unified-queue-manager.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/unified-queue-manager.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/unified-queue-manager.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/queue/unified-queue-manager.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/queue/unified-queue-manager.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/robot-status.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/robot-status.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/robot-status.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/robot-status.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/storage-client.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/storage-client.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/storage-client.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/storage-client.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/storage-client.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/storage-client.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/foreground-mind.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/foreground-mind.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/foreground-mind.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/foreground-mind.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/foreground-mind.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/foreground-mind.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/foreground-mind.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/foreground-mind.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/foreground-mind.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/foreground-mind.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/live-runtime.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/live-runtime.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/live-runtime.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/live-runtime.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/live-runtime.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/live-runtime.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/live-runtime.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/live-runtime.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/live-runtime.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/live-runtime.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/neural-kernel.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/neural-kernel.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/neural-kernel.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/neural-kernel.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/neural-kernel.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/neural-kernel.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/neural-kernel.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/neural-kernel.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/neural-kernel.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/neural-kernel.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/neural-kernel.ts:file exceeds 2000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/neural-kernel.ts",
+      "message": "file exceeds 2000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/neural-kernel.ts:file exceeds 2200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/neural-kernel.ts",
+      "message": "file exceeds 2200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/neural-kernel.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/neural-kernel.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/neural-kernel.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/neural-kernel.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/token-bus.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/token-bus.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/token-bus.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/token-bus.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/token-bus.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/token-bus.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/token-bus.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/token-bus.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/token-bus.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/token-bus.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/token-bus.ts:file exceeds 2000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/token-bus.ts",
+      "message": "file exceeds 2000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/token-bus.ts:file exceeds 2200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/token-bus.ts",
+      "message": "file exceeds 2200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/token-bus.ts:file exceeds 2400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/token-bus.ts",
+      "message": "file exceeds 2400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/token-bus.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/token-bus.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/subconscious-governor/token-bus.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/subconscious-governor/token-bus.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/providers/cli.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/providers/cli.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/providers/cli.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/providers/cli.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/providers/cli.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/providers/cli.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/providers/cli.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/providers/cli.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/providers/gemini-acp-server.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/providers/gemini-acp-server.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/providers/gemini-acp-server.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/providers/gemini-acp-server.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/providers/gemini-acp-server.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/providers/gemini-acp-server.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/providers/gemini-acp-server.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/providers/gemini-acp-server.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/providers/session.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/providers/session.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/providers/session.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/providers/session.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/runtime.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/runtime.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/terminal/runtime.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/terminal/runtime.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 1600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 1600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 1800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 1800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 2000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 2000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 2200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 2200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 2400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 2400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 2600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 2600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-automation.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-automation.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-launch.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-launch.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-launch.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-launch.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-process.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-process.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/training-process.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/training-process.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/tts.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/tts.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/tts/delivery-queue.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/tts/delivery-queue.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/users.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/users.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/vector-index.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/vector-index.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/vector-index.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/vector-index.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/vector-index.ts:file exceeds 1400 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/vector-index.ts",
+      "message": "file exceeds 1400 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/vector-index.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/vector-index.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/vector-index.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/vector-index.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/veracrypt.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/veracrypt.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/veracrypt.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/veracrypt.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/voice-service-manager.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/voice-service-manager.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/voice-service-manager.ts:file exceeds 1200 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/voice-service-manager.ts",
+      "message": "file exceeds 1200 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/voice-service-manager.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/voice-service-manager.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:packages/core/src/voice-service-manager.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "packages/core/src/voice-service-manager.ts",
+      "message": "file exceeds 800 lines"
+    },
+    {
+      "id": "max-file-lines:scripts/check-architecture.ts:file exceeds 1000 lines",
+      "rule": "max-file-lines",
+      "file": "scripts/check-architecture.ts",
+      "message": "file exceeds 1000 lines"
+    },
+    {
+      "id": "max-file-lines:scripts/check-architecture.ts:file exceeds 600 lines",
+      "rule": "max-file-lines",
+      "file": "scripts/check-architecture.ts",
+      "message": "file exceeds 600 lines"
+    },
+    {
+      "id": "max-file-lines:scripts/check-architecture.ts:file exceeds 800 lines",
+      "rule": "max-file-lines",
+      "file": "scripts/check-architecture.ts",
+      "message": "file exceeds 800 lines"
+    }
+  ]
 }

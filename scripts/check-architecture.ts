@@ -757,6 +757,79 @@ export function collectViolations(
     if (file.startsWith('apps/site/src/pages/api/') && file.endsWith('.ts') && !hasApiAdapterPattern(content)) {
       add(violations, seen, 'custom-api-route', file, 'API route does not use the unified adapter pattern');
     }
+
+    // --- RATCHET 1: Bucketed File-Size Ceiling (blocks bloat, allows shrinking) ---
+    const isTestOrVendor =
+      file.startsWith('vendor/') ||
+      file.endsWith('.spec.ts') ||
+      file.endsWith('.spec.mts') ||
+      file.endsWith('.spec.mjs') ||
+      file.endsWith('.test.ts') ||
+      file.includes('generate-tool-loop-trajectories.ts');
+
+    if (!isTestOrVendor && (file.endsWith('.ts') || file.endsWith('.svelte'))) {
+      const lineCount = content.split('\n').length;
+      // Emit one deterministic violation per 200-line ceiling crossed above 600.
+      // Shrinking a file resolves upper buckets cleanly; growing past the next ceiling fails!
+      for (let ceiling = 600; ceiling < lineCount; ceiling += 200) {
+        add(
+          violations,
+          seen,
+          'max-file-lines',
+          file,
+          `file exceeds ${ceiling} lines`,
+        );
+      }
+    }
+
+    // --- RATCHET 2: Freeze Loose Root Files in packages/core/src/*.ts ---
+    if (
+      /^packages\/core\/src\/[^/]+\.ts$/.test(file) &&
+      !file.endsWith('.spec.ts') &&
+      file !== 'packages/core/src/index.ts'
+    ) {
+      add(
+        violations,
+        seen,
+        'core-root-junk-drawer',
+        file,
+        'loose file in packages/core/src/ root; place in a domain subdirectory',
+      );
+    }
+
+    // --- RATCHET 3: Internal Core Layer Boundaries (Plane 1 cannot import Plane 2/3/5) ---
+    const isCoreEngineLayer =
+      file.startsWith('packages/core/src/durable-execution/') ||
+      file.startsWith('packages/core/src/queue/') ||
+      file.startsWith('packages/core/src/infrastructure/');
+
+    if (isCoreEngineLayer && !file.endsWith('.spec.ts')) {
+      const forbiddenEngineTargets = [
+        'packages/core/src/environment-interface/',
+        'packages/core/src/subconscious-governor/',
+        'packages/core/src/active-operator/',
+        'packages/core/src/agency/',
+        'packages/core/src/persona/',
+        'packages/core/src/nodes/',
+        'packages/core/src/api/',
+      ];
+
+      for (const imp of imports) {
+        const resolved = resolveImportPath(file, imp.specifier);
+        if (!resolved) continue;
+        for (const forbidden of forbiddenEngineTargets) {
+          if (resolved.startsWith(forbidden)) {
+            add(
+              violations,
+              seen,
+              'core-internal-layer-inversion',
+              file,
+              `engine layer imports domain/surface module "${resolved}" (${imp.typeOnly ? 'type' : 'runtime'})`,
+            );
+          }
+        }
+      }
+    }
   }
 
   const agentDirs = maintainedFiles
