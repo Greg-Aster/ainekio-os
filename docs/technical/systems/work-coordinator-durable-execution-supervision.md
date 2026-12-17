@@ -65,8 +65,8 @@ Core API Handlers (fail-closed 401/403/423 + session-validated SSE heartbeats)
 - `ExecutionEngine.stop()` signals a dedicated shutdown `AbortController` (separate from user cancellation `cancellationRequestedAt`) so active work unwinds cleanly on SIGTERM while preserving `'leased'` state for restart recovery. `dispose()` detaches the queue listener from the singleton manager.
 - `chat-work-handler.ts` resolves authoritative live user records via `getUserByUsername(task.username)` (rejecting missing/mismatched `metadata.requestUser` and passing real `user.id`) and buffers split-chunk SSE error events across stream chunks.
 
-### Durable Execution Store, Outbox, Recovery & Loop Detection
-- **Owner:** [store.ts](../../../packages/core/src/durable-execution/store.ts), [storage.ts](../../../packages/core/src/durable-execution/storage.ts), [checkpointer.ts](../../../packages/core/src/durable-execution/checkpointer.ts), [coordinator-outbox.ts](../../../packages/core/src/durable-execution/coordinator-outbox.ts), [recovery.ts](../../../packages/core/src/durable-execution/recovery.ts), [runtime.ts](../../../packages/core/src/durable-execution/runtime.ts), [work-results.ts](../../../packages/core/src/durable-execution/work-results.ts), [loop-detection.ts](../../../packages/core/src/durable-execution/loop-detection.ts)
+### Durable Execution Store, Outbox & Recovery
+- **Owner:** [store.ts](../../../packages/core/src/durable-execution/store.ts), [storage.ts](../../../packages/core/src/durable-execution/storage.ts), [checkpointer.ts](../../../packages/core/src/durable-execution/checkpointer.ts), [coordinator-outbox.ts](../../../packages/core/src/durable-execution/coordinator-outbox.ts), [recovery.ts](../../../packages/core/src/durable-execution/recovery.ts), [runtime.ts](../../../packages/core/src/durable-execution/runtime.ts), [work-results.ts](../../../packages/core/src/durable-execution/work-results.ts)
 - `openExecutionStore()` fails closed when `resolved.usingFallback` is true (preventing split-brain writes onto fallback storage). `ExecutionStore` closes `this.db` if open/migration fails and rejects `schemaVersion > EXECUTION_SCHEMA_VERSION`.
 - `profileDataCodec(username).digest()` uses keyed HMAC-SHA256 for AES-256 profiles so identical checkpoint blobs deduplicate across random IVs without leaking plaintext hashes; `checkpointer.ts` commits blobs only after idempotency/conflict checks.
 - Pre-dispatch cancellation/expiry (`!startedAt && !bodyLease`) delivers correlated `not_sent` receipts across **all** `environment_command` types (not just `speak`/`faceExpression`) so waiting parents never deadlock.
@@ -74,7 +74,6 @@ Core API Handlers (fail-closed 401/403/423 + session-validated SSE heartbeats)
 - `requestRecovery()` and `recoverDurableExecutions()` avoid duplicate `graph.resume` dispatches while a live writer or queued/waiting `graph.resume` exists, and settle obsolete recovery rows when `checkpoint_version` advances.
 - Terminal `execution_event` conflicts (target already terminated or incompatible) transition via `rejectExecutionInput()` instead of head-of-line blocking the sender's outbox and pruning.
 - `QueueSystem.cancelTask()` excludes `durable.executionId` for `scope === 'independent'` child work and still cancels the queue task even when the execution store is locked or retired.
-- `evaluateExecutionLoopGuard()` guards `canonicalJson` against `undefined`, joins `action_accepted` via `actionId` to real dispatched/result action payloads, and reads real `EnvironmentFeedback` progress fields.
 
 ---
 
