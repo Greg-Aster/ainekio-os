@@ -221,7 +221,7 @@ export async function runDurableGraph(params: GraphRunParams): Promise<GraphExec
       releaseError ??= error
     }
     try {
-      if (executionIdToRelay && store.pendingDispatches(executionIdToRelay).length > 0) {
+      if (!signal?.aborted && executionIdToRelay && store.pendingDispatches(executionIdToRelay).length > 0) {
         await relayExecutionOutbox(store, executionIdToRelay, scope?.enqueue)
       }
     } catch {

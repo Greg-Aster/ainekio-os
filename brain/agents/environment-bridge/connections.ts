@@ -316,9 +316,13 @@ export async function runBodyConnection(options: {
           consecutiveFailures += 1;
           if (!signal.aborted) {
             let message = (error as Error).message;
-            if (forwarder && !forwarder.signal.aborted) {
-              const detail = forwarder.detail();
-              if (detail && !message.includes(detail)) message = `${message} (${detail})`;
+            if (forwarder) {
+              const forwarderMessage = forwarder.signal.aborted
+                ? (forwarder.failure()?.message ?? forwarder.detail())
+                : forwarder.detail();
+              if (forwarderMessage && !message.includes(forwarderMessage)) {
+                message = forwarder.signal.aborted ? forwarderMessage : `${message} (${forwarderMessage})`;
+              }
             }
             state.error = message;
           }
@@ -328,19 +332,36 @@ export async function runBodyConnection(options: {
           state.adapterConnected = false;
           state.connected = false;
           state.ready = false;
+          if (forwarder?.signal.aborted && !signal.aborted) {
+            const forwarderMessage = forwarder.failure()?.message ?? forwarder.detail();
+            if (forwarderMessage && state.error !== forwarderMessage && !(state.error ?? '').includes(forwarderMessage)) {
+              state.error = forwarderMessage;
+            }
+          }
           reconcile();
-          if (forwarder?.signal.aborted && !signal.aborted) { await forwarder.stop(); forwarder = undefined; }
+          if (forwarder?.signal.aborted && !signal.aborted) {
+            await forwarder.stop();
+            const forwarderMessage = forwarder.failure()?.message ?? forwarder.detail();
+            if (forwarderMessage && state.error !== forwarderMessage && !(state.error ?? '').includes(forwarderMessage)) {
+              state.error = forwarderMessage;
+              publish();
+            }
+            forwarder = undefined;
+          }
         }
         if (!signal.aborted) {
           const watchedForwarder = forwarder;
           const onForwarderAbort = () => {
-            const failure = watchedForwarder?.failure();
-            if (failure && !signal.aborted && state.error !== failure.message) {
-              state.error = failure.message;
+            const failure = watchedForwarder?.failure()?.message ?? watchedForwarder?.detail();
+            if (failure && !signal.aborted && state.error !== failure) {
+              state.error = failure;
               publish();
             }
           };
           watchedForwarder?.signal.addEventListener('abort', onForwarderAbort, { once: true });
+          if (watchedForwarder?.signal.aborted) {
+            onForwarderAbort();
+          }
           try {
             const effectiveMaxMs = (!endpoint.remote && !states.some(s => s.adapterConnected))
               ? Math.min(reconnectMaxMs, Math.max(reconnectBaseMs, options.reconnectLocalMaxMs ?? DEFAULT_LOCAL_UNCONNECTED_MAX_MS))
@@ -350,7 +371,15 @@ export async function runBodyConnection(options: {
           } finally {
             watchedForwarder?.signal.removeEventListener('abort', onForwarderAbort);
           }
-          if (forwarder?.signal.aborted && !signal.aborted) { await forwarder.stop(); forwarder = undefined; }
+          if (forwarder?.signal.aborted && !signal.aborted) {
+            await forwarder.stop();
+            const forwarderMessage = forwarder.failure()?.message ?? forwarder.detail();
+            if (forwarderMessage && state.error !== forwarderMessage && !(state.error ?? '').includes(forwarderMessage)) {
+              state.error = forwarderMessage;
+              publish();
+            }
+            forwarder = undefined;
+          }
         }
       }
     } finally {

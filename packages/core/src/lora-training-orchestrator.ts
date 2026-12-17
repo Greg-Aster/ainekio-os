@@ -16,8 +16,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
+import { submitSystemEvent } from './buffer-admission.js'
 import { readVerifiedCodingTrajectories } from './coding-training-bank.js'
-import { admitBufferEntry } from './conversation-buffer.js'
 import { readVerifiedToolLoopTrajectories } from './environment-training-bank.js'
 import { loadDecisionRules } from './identity.js'
 import { runRunpodServerlessTrainingJob, type RunpodServerlessTrainingJobResult } from './providers/runpod.js'
@@ -371,17 +371,16 @@ export async function requestTrainingApproval(
 
   if (params.notify !== false) {
     try {
-      await admitBufferEntry(username, 'system', {
-        role: 'system',
-        content: `[Training Approval Needed] ${SLOT_LABELS[params.slot]} is ready for incremental RunPod Serverless consolidation (${params.newSamples} new verified samples, est. ~$${approval.estimatedCostUsd.toFixed(2)}). Trust level requires your approval — approve or defer in Agency → Active Operator or AI Training.`,
-        timestamp: Date.now(),
-        meta: {
+      await submitSystemEvent(
+        username,
+        `[Training Approval Needed] ${SLOT_LABELS[params.slot]} is ready for incremental RunPod Serverless consolidation (${params.newSamples} new verified samples, est. ~$${approval.estimatedCostUsd.toFixed(2)}). Trust level requires your approval — approve or defer in Agency → Active Operator or AI Training.`,
+        {
           source: 'lora-trainer',
           approvalId: approval.id,
           slot: params.slot,
           estimatedCostUsd: approval.estimatedCostUsd,
         },
-      })
+      )
     } catch {
       // Non-fatal if buffer write is unavailable in isolated tests.
     }
