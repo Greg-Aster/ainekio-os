@@ -176,6 +176,7 @@ export async function run(options: LoraTrainerOptions = {}, signal?: AbortSignal
       anchorLines,
       verifiedLiveLines: verifiedLines,
       targetLiveShare: 0.2,
+      maxTotalSamples: 160,
     })
     const runLabel = new Date().toISOString().replace(/[:.]/g, '-')
     const staged = storageClient.writeSync({

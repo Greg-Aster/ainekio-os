@@ -142,7 +142,10 @@ test('monthly spend ledger, approvals, overview readiness, and end-to-end server
   })
   assert.equal(loadProfileS3Config(username)?.bucket, 'ainekio-lora')
 
-  const episodes = Array.from({ length: 35 }, (_, i) => JSON.stringify({ id: `ep-${i}` })).join('\n') + '\n'
+  const episodes = Array.from({ length: 35 }, (_, i) => JSON.stringify({
+    id: `ep-${i}`,
+    messages: [{ role: 'user', content: `Fix task ${i}` }, { role: 'assistant', content: `Done ${i}` }],
+  })).join('\n') + '\n'
   fs.writeFileSync(path.join(profileDir, 'memory', 'training', 'coding', 'verified-episodes.jsonl'), episodes)
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-orch-'))

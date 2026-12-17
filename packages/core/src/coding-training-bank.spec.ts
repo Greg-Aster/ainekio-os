@@ -243,6 +243,12 @@ test('harvestVerifiedCodingTrajectories persists and deduplicates episodes in pr
     const stored = readVerifiedCodingTrajectories(username)
     assert.equal(stored.length, 1)
     assert.equal(stored[0]!.convId, 'sess-harvest-1')
+
+    // Appending a legacy non-trajectory patch stub (no messages[]) or oversized trajectory (> 56k chars) must be ignored
+    const bankFile = path.join(profileDir, 'memory', 'training', 'coding', 'verified-episodes.jsonl')
+    fs.appendFileSync(bankFile, `${JSON.stringify({ schemaVersion: 1, executionId: 'legacy-stub', patch: 'diff' })}\n`, 'utf8')
+    fs.appendFileSync(bankFile, `${JSON.stringify({ id: 'oversized-ep', convId: 'big', messages: [{ role: 'user', content: 'x'.repeat(60000) }, { role: 'assistant', content: 'done' }] })}\n`, 'utf8')
+    assert.equal(readVerifiedCodingTrajectories(username).length, 1)
   } finally {
     if (prevRoot === undefined) delete process.env.METAHUMAN_ROOT
     else process.env.METAHUMAN_ROOT = prevRoot

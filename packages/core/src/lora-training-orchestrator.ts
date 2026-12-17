@@ -197,10 +197,15 @@ function sha256FileSync(filePath: string): string {
   return hash.digest('hex')
 }
 
-function readJsonMemoryFile<T>(username: string, relativePath: string, fallback: T): T {
+function readJsonMemoryFile<T>(
+  username: string,
+  relativePath: string,
+  fallback: T,
+  category: 'memory' | 'state' = 'memory',
+): T {
   const read = storageClient.readSync({
     username,
-    category: 'memory',
+    category,
     subcategory: 'training',
     relativePath,
     encoding: 'utf8',
@@ -422,6 +427,7 @@ function readSlotConsolidationTimestamps(username: string): {
     username,
     ADAPTER_LINEAGE_FILE,
     { entries: {} },
+    'state',
   )
   return {
     slots: state.slots ?? {},

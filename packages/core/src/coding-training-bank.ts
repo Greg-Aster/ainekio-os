@@ -20,6 +20,7 @@ import path from 'node:path'
 import { storageClient } from './storage-client.js'
 
 export const VERIFIED_CODING_EPISODES_FILE = 'coding/verified-episodes.jsonl'
+export const DEFAULT_MAX_CODING_EPISODE_CHARS = 56_000
 
 export const CANONICAL_QWEN_CODE_TOOL_NAMES = [
   'edit',
@@ -578,8 +579,14 @@ export function extractVerifiedCodingEpisodesFromQwenJsonl(
       continue
     }
 
+    const totalWireChars = serializedForScan.length + JSON.stringify(schema.tools).length
+    if (totalWireChars > DEFAULT_MAX_CODING_EPISODE_CHARS) {
+      increment(rejected, 'exceeds_seq_cap')
+      continue
+    }
+
     const contentDigest = createHash('sha256')
-      .update(serializedForScan, 'utf8')
+      .update(JSON.stringify(messages.slice(1)), 'utf8')
       .digest('hex')
       .slice(0, 12)
 
@@ -604,6 +611,23 @@ export function extractVerifiedCodingEpisodesFromQwenJsonl(
   return { episodes, rejected, redactions: totalRedactions }
 }
 
+export function isValidVerifiedCodingEpisode(value: unknown): value is VerifiedCodingEpisode {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const ep = value as Record<string, unknown>
+  if (typeof ep.id !== 'string' || !ep.id.trim()) return false
+  if (!Array.isArray(ep.messages) || ep.messages.length < 2) return false
+  let hasAssistant = false
+  for (const msg of ep.messages) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false
+    const role = (msg as Record<string, unknown>).role
+    if (role !== 'system' && role !== 'user' && role !== 'assistant' && role !== 'tool') return false
+    if (role === 'assistant') hasAssistant = true
+  }
+  if (!hasAssistant) return false
+  const wireChars = JSON.stringify(ep.messages).length + JSON.stringify(ep.tools ?? []).length
+  return wireChars <= DEFAULT_MAX_CODING_EPISODE_CHARS
+}
+
 export function readVerifiedCodingTrajectories(username: string): VerifiedCodingEpisode[] {
   const result = storageClient.readSync({
     username,
@@ -614,11 +638,17 @@ export function readVerifiedCodingTrajectories(username: string): VerifiedCoding
   })
   if (!result.success || typeof result.data !== 'string') return []
   const episodes: VerifiedCodingEpisode[] = []
+  const seenContentKeys = new Set<string>()
   for (const line of result.data.split('\n')) {
     const trimmed = line.trim()
     if (!trimmed) continue
     try {
-      episodes.push(JSON.parse(trimmed) as VerifiedCodingEpisode)
+      const parsed = JSON.parse(trimmed)
+      if (!isValidVerifiedCodingEpisode(parsed)) continue
+      const contentKey = `${parsed.convId}:${createHash('sha256').update(JSON.stringify(parsed.messages.slice(1)), 'utf8').digest('hex').slice(0, 16)}`
+      if (seenContentKeys.has(contentKey)) continue
+      seenContentKeys.add(contentKey)
+      episodes.push(parsed)
     } catch {
       // Ignore corrupt trailing lines.
     }
