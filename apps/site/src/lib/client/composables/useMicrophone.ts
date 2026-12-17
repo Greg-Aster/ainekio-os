@@ -203,6 +203,7 @@ export function useMicrophone(options: UseMicrophoneOptions) {
   let activeVad: MicVADLike | null = null;
   let activeStream: MediaStream | null = null;
   let activeSessionMode: 'none' | 'dictation' | 'conversation' = 'none';
+  const getActiveSessionMode = (): 'none' | 'dictation' | 'conversation' => activeSessionMode;
   let detachActiveTrackEnded: (() => void) | null = null;
   let deviceChangeListenerAttached = false;
   let hotSwapDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -506,7 +507,7 @@ export function useMicrophone(options: UseMicrophoneOptions) {
   }
 
   async function evaluateAndHotSwapAudioRoute(forceRebind: boolean): Promise<void> {
-    if (cleanedUp || !isComponentMounted() || activeSessionMode === 'none') return;
+    if (cleanedUp || !isComponentMounted() || getActiveSessionMode() === 'none') return;
     if (startInProgress) {
       pendingHotSwapAfterStart = true;
       pendingHotSwapForce = pendingHotSwapForce || forceRebind;
@@ -522,7 +523,7 @@ export function useMicrophone(options: UseMicrophoneOptions) {
       if (
         cleanedUp ||
         !isComponentMounted() ||
-        activeSessionMode === 'none' ||
+        getActiveSessionMode() === 'none' ||
         startInProgress ||
         checkToken !== sessionToken
       ) {
@@ -544,9 +545,9 @@ export function useMicrophone(options: UseMicrophoneOptions) {
       shouldRebind = currentDeviceMissing || headsetAppearedWhileOnBuiltIn;
     }
 
-    if (!shouldRebind || activeSessionMode === 'none') return;
+    const modeToRestore = getActiveSessionMode();
+    if (!shouldRebind || modeToRestore === 'none') return;
 
-    const modeToRestore = activeSessionMode;
     const preservedSegments = pendingTurnSegments.slice();
     await startBrowserVadSession(modeToRestore, { preservedSegments });
   }

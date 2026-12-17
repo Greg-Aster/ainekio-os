@@ -94,11 +94,35 @@ test('resolveDesireStepToolAccess defaults to read-only and restricts repair acc
   )
   assert.equal(
     resolveDesireStepToolAccess(lowRiskStep, makeDesire({ review: { ...makeDesire().review!, autoApprove: false } }), {
+      trustLevel: 'observe',
+      agencyMode: 'supervised',
+    }),
+    'read-only',
+    'observe trust level clamps even owner-approved steps to read-only',
+  )
+  assert.equal(
+    resolveDesireStepToolAccess(lowRiskStep, makeDesire({ review: { ...makeDesire().review!, autoApprove: false } }), {
       trustLevel: 'suggest',
       agencyMode: 'supervised',
     }),
+    'read-only',
+    'suggest trust level clamps even owner-approved steps to read-only',
+  )
+  assert.equal(
+    resolveDesireStepToolAccess(mediumRiskStep, makeDesire(), {
+      trustLevel: 'suggest',
+      agencyMode: 'yolo',
+    }),
+    'read-only',
+    'suggest trust level clamps even agencyMode yolo to read-only',
+  )
+  assert.equal(
+    resolveDesireStepToolAccess(lowRiskStep, makeDesire({ review: { ...makeDesire().review!, autoApprove: false } }), {
+      trustLevel: 'supervised_auto',
+      agencyMode: 'supervised',
+    }),
     'repair',
-    'explicit owner approval authorizes repair access for non-none risk steps',
+    'explicit owner approval authorizes repair access for non-none risk steps above suggest trust',
   )
   assert.equal(
     resolveDesireStepToolAccess(mediumRiskStep, makeDesire(), {
@@ -109,10 +133,11 @@ test('resolveDesireStepToolAccess defaults to read-only and restricts repair acc
   )
   assert.equal(
     resolveDesireStepToolAccess(mediumRiskStep, makeDesire(), {
-      trustLevel: 'suggest',
+      trustLevel: 'bounded_auto',
       agencyMode: 'yolo',
     }),
     'repair',
+    'agencyMode yolo authorizes repair access above suggest trust',
   )
 })
 
