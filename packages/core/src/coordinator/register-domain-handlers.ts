@@ -9,15 +9,25 @@
 
 import { registerDefaultWorkHandler } from '../queue/work-handler-registry.js';
 import {
+  registerEnvironmentBridgeHooks,
+  registerForegroundMindHooks,
+} from '../queue/runtime-hooks.js';
+import {
   registerEnvironmentTextStreamSink,
   registerNodeContractResolver,
   registerVisualReadReconciler,
 } from '../durable-execution/runtime-hooks.js';
 import { getNode, materializeNodeProperties } from '../nodes/index.js';
+import { registerEnvironmentToolsWorkHandler } from '../nodes/environment/work-handlers.js';
 import {
   queueEnvironmentBridgeText,
+  reconcileEnvironmentDepthDemands,
   reconcileEnvironmentVisualRead,
+  recordEnvironmentActionResult,
+  summarizeEnvironmentBridgeState,
 } from '../environment-interface/store.js';
+import { registerEnvironmentInterfaceWorkHandlers } from '../environment-interface/work-handlers.js';
+import { recordParkedObjectiveInForegroundMind } from '../subconscious-governor/foreground-mind.js';
 
 let domainHandlersRegistered = false;
 
@@ -28,6 +38,16 @@ export function registerDomainWorkHandlers(): void {
   registerNodeContractResolver({ getNode, materializeNodeProperties });
   registerEnvironmentTextStreamSink(queueEnvironmentBridgeText);
   registerVisualReadReconciler(reconcileEnvironmentVisualRead);
+  registerEnvironmentBridgeHooks({
+    reconcileDepthDemands: reconcileEnvironmentDepthDemands,
+    summarizeBridgeState: summarizeEnvironmentBridgeState,
+    recordActionResult: recordEnvironmentActionResult,
+  });
+  registerForegroundMindHooks({
+    recordParkedObjective: recordParkedObjectiveInForegroundMind,
+  });
+  registerEnvironmentInterfaceWorkHandlers();
+  registerEnvironmentToolsWorkHandler();
 
   registerDefaultWorkHandler('chat.persona', async (task, context) => {
     const { executeChatWork } = await import('../api/chat-work-handler.js');

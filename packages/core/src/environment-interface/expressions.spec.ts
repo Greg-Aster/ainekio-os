@@ -214,9 +214,13 @@ test('Missing release token fails the graph cleanly and display-feedback handler
       sessionId: 'body',
     }, 'fb-direct-err')
     assert.equal(work.handler, 'environment.display-feedback')
-    const handler = (engine as any).handlers.get('environment.display-feedback')
+    const handler = engine.getHandler('environment.display-feedback')
     assert.equal(typeof handler, 'function')
-    const handled = await handler(work, { signal: new AbortController().signal })
+    const handled = await handler!(work, {
+      signal: new AbortController().signal,
+      emit: () => {},
+      enqueue: manager.enqueue.bind(manager),
+    })
     assert.equal(handled.success, true)
     assert.equal(handled.token, token)
     const command = handled.commands[0]

@@ -13,6 +13,7 @@
 import type { NodeDefinition, NodeSchema, NodeExecutor } from './types.js';
 import { extractSchema, isNodeDefinition, materializeNodeProperties } from './types.js';
 import { registerNodeContractResolver } from '../durable-execution/runtime-hooks.js';
+import { registerEnvironmentToolsWorkHandler } from './environment/work-handlers.js';
 
 // Re-export types
 export * from './types.js';
@@ -251,6 +252,7 @@ registerNodeContractResolver({
   getNode,
   materializeNodeProperties,
 });
+registerEnvironmentToolsWorkHandler();
 
 
 // ============================================================================

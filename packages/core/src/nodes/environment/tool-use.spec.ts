@@ -529,11 +529,14 @@ test('C2 + L5: Big Brother enforces owner role across nodes/engine/runtime, forw
       assert.equal(dispatchOut.dispatchState.pendingItems[0].kind, 'immediate')
       assert.match(String(dispatchOut.dispatchState.pendingItems[0].immediateResult?.error ?? ''), /owner role/i)
 
-      const toolsHandler = (engine as any).handlers.get('environment.tools')
+      const { registerEnvironmentToolsWorkHandler } = await import('./work-handlers.js')
+      registerEnvironmentToolsWorkHandler()
+      const toolsHandler = engine.getHandler('environment.tools')
+      assert.equal(typeof toolsHandler, 'function')
       await assert.rejects(
-        () => toolsHandler(
-          { id: `task-${role}`, username, input: { request: 'Inspect file' } },
-          { signal: new AbortController().signal },
+        () => toolsHandler!(
+          { id: `task-${role}`, username, input: { request: 'Inspect file' } } as any,
+          { signal: new AbortController().signal, emit: () => {}, enqueue: manager.enqueue.bind(manager) },
         ),
         /owner role/i,
         `${role} must be rejected by ExecutionEngine environment.tools handler`,

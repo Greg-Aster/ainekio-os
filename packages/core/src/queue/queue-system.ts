@@ -33,10 +33,9 @@ import {
 import { isWorkCoordinatorOwner } from './work-coordinator-ownership.js';
 import { recoverDurableExecutions } from '../durable-execution/recovery.js';
 import {
-  reconcileEnvironmentDepthDemands,
-  recordEnvironmentActionResult,
-  summarizeEnvironmentBridgeState,
-} from '../environment-interface/store.js';
+  getEnvironmentBridgeHooks,
+  getForegroundMindHooks,
+} from './runtime-hooks.js';
 import {
   reconcileTerminatedExecutionWork,
   relayExecutionOutbox,
@@ -50,7 +49,6 @@ import {
   reconcileSleepRuntime,
   wakeSleepSession,
 } from '../sleep-runtime.js';
-import { recordParkedObjectiveInForegroundMind } from '../subconscious-governor/foreground-mind.js';
 import { isAutonomousExecution, isRobotAutonomyWorkItem } from '../robot-operator.js';
 
 interface QueueSystemConfig {
@@ -249,7 +247,7 @@ function cancelExecutionInQueue(
   for (const task of queueManager.getAllTasks()) {
     if (task.username === username && taskExecutionIds(task).includes(executionId)) queueManager.cancel(task.id, reason);
   }
-  reconcileEnvironmentDepthDemands(executionId);
+  getEnvironmentBridgeHooks().reconcileDepthDemands(executionId);
   onCancelled?.(executionId);
 }
 
@@ -281,7 +279,7 @@ export function supersedeActiveEnvironmentExecutionsInQueue(
       .filter((id): id is string => typeof id === 'string' && Boolean(id.trim())),
   );
   const knownBridgeSessions = new Set(
-    summarizeEnvironmentBridgeState().sessions
+    getEnvironmentBridgeHooks().summarizeBridgeState().sessions
       .map(session => session.sessionId)
       .filter((id): id is string => typeof id === 'string' && Boolean(id.trim())),
   );
@@ -419,7 +417,7 @@ export function supersedeActiveEnvironmentExecutionsInQueue(
   }
 
   for (const parked of parkedObjectivesToRecord) {
-    recordParkedObjectiveInForegroundMind(trimmedUser, parked);
+    getForegroundMindHooks().recordParkedObjective(trimmedUser, parked);
   }
 
   const cancelledIds: string[] = [];
@@ -938,7 +936,7 @@ export class QueueSystem extends EventEmitter {
     // The adapter may have settled the action while the confirmation dialog was open.
     const current = this.queueManager.getTask(taskId)!;
     if (!['leased', 'waiting'].includes(current.state)) return current;
-    recordEnvironmentActionResult({ id: `owner-stopped:${task.id}`, actionId: task.input.id || task.id,
+    getEnvironmentBridgeHooks().recordActionResult({ id: `owner-stopped:${task.id}`, actionId: task.input.id || task.id,
       timestamp: task.cancellationRequestedAt, type: 'cancelled', message: 'Owner confirmed the robot is stopped',
       data: { producer: 'owner_confirmation', confirmedBy } });
     if (task.durable?.executionId) {

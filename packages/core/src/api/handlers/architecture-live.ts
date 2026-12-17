@@ -547,6 +547,8 @@ function extractExecutionHandlers(rootDir: string): string[] {
   const handlerSourceRelPaths = [
     'packages/core/src/queue/execution-engine.ts',
     'packages/core/src/coordinator/register-domain-handlers.ts',
+    'packages/core/src/environment-interface/work-handlers.ts',
+    'packages/core/src/nodes/environment/work-handlers.ts',
   ];
   for (const relPath of handlerSourceRelPaths) {
     const candidate = path.join(rootDir, relPath);

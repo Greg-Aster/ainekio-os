@@ -14,6 +14,7 @@ import { getActiveFacet } from '../identity.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
 import { scanEpisodicMemoryRecords } from '../memory.js';
 import { getProfilePaths } from '../paths.js';
+import { registerForegroundMindHooks } from '../queue/runtime-hooks.js';
 import { storageClient } from '../storage-client.js';
 import type { ExecutionStore } from '../durable-execution/store.js';
 import type { EnvironmentObservation } from '../environment-interface/types.js';
@@ -1407,3 +1408,7 @@ export function resetForegroundMindCache(username?: string): void {
     foregroundMindCache.clear();
   }
 }
+
+registerForegroundMindHooks({
+  recordParkedObjective: recordParkedObjectiveInForegroundMind,
+});

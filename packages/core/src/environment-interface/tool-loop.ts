@@ -1,5 +1,10 @@
 import { getTriggerConfigService } from '../queue/trigger-config-service.js';
-import { eventBus } from '../infrastructure/event-bus/client.js';
+import type { EmbodiedTurnOrigin } from '../infrastructure/conversation-activity.js';
+export {
+  emitConversationLoopActivity,
+  type ConversationLoopActivity,
+  type EmbodiedTurnOrigin,
+} from '../infrastructure/conversation-activity.js';
 import type {
   ProviderMessage,
   ProviderTimings,
@@ -35,8 +40,6 @@ export const EMBODIED_TOOL_NAMES = [
 ] as const;
 
 export type EmbodiedToolName = (typeof EMBODIED_TOOL_NAMES)[number];
-
-export type EmbodiedTurnOrigin = 'human' | 'body_event' | 'autonomy';
 
 /**
  * Exact 6 compact native OpenAI tools matching
@@ -1015,17 +1018,6 @@ export interface EmbodiedToolDispatchState extends EmbodiedToolLoopState {
   stepDeliveryKey?: string;
 }
 
-export interface ConversationLoopActivity {
-  executionId: string;
-  chatSessionId?: string;
-  origin?: EmbodiedTurnOrigin;
-  active: boolean;
-  step?: number;
-  phase?: 'dispatch' | 'model' | 'terminal';
-  message?: string;
-  status?: string;
-}
-
 export function describePendingToolActivity(
   items: readonly PendingToolDispatchItem[],
   stepCount: number,
@@ -1111,28 +1103,4 @@ export function describePendingToolActivity(
     return `Executing step ${stepCount}…`;
   }
   return `${parts.join(' · ')}…`;
-}
-
-export function emitConversationLoopActivity(
-  username: string | undefined,
-  activity: ConversationLoopActivity,
-): void {
-  const user = typeof username === 'string' ? username.trim() : '';
-  if (!user || !activity.executionId) return;
-  try {
-    eventBus.emit(
-      'graph',
-      'conversation.activity',
-      {
-        username: user,
-        activity: {
-          ...activity,
-          timestamp: Date.now(),
-        },
-      },
-      { requestId: activity.executionId },
-    );
-  } catch {
-    // Non-blocking UI telemetry must never interrupt durable execution.
-  }
 }

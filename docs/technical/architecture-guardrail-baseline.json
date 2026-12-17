@@ -3,48 +3,6 @@
   "generatedAt": "manual",
   "violations": [
     {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/execution-engine.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/conversation.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/execution-engine.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/conversation.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/execution-engine.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/tool-loop.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/execution-engine.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/tool-loop.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/nodes/utility/big-brother-tools.node.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/execution-engine.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/nodes/utility/big-brother-tools.node.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/queue-system.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/queue-system.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/queue-system.ts:engine layer imports domain/surface module \"packages/core/src/subconscious-governor/foreground-mind.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/queue-system.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/subconscious-governor/foreground-mind.js\" (runtime)"
-    },
-    {
       "id": "core-root-junk-drawer:packages/core/src/adapters.ts:loose file in packages/core/src/ root; place in a domain subdirectory",
       "rule": "core-root-junk-drawer",
       "file": "packages/core/src/adapters.ts",
@@ -2539,12 +2497,6 @@
       "rule": "max-file-lines",
       "file": "packages/core/src/queue/execution-engine.ts",
       "message": "file exceeds 1000 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/queue/execution-engine.ts:file exceeds 1200 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/queue/execution-engine.ts",
-      "message": "file exceeds 1200 lines"
     },
     {
       "id": "max-file-lines:packages/core/src/queue/execution-engine.ts:file exceeds 600 lines",

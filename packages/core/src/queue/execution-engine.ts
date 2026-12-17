@@ -46,8 +46,9 @@ import { withUserContext } from '../context.js';
 import { deliverDurableWorkReceipt } from '../durable-execution/work-results.js';
 import { ExecutionBusyError, ExecutionCancelledError, ExecutionConflictError } from '../durable-execution/types.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
-import { reconcileEnvironmentDepthDemands } from '../environment-interface/store.js';
 import { executionWorkInput, reconcileTerminatedExecutionWork } from '../durable-execution/coordinator-outbox.js';
+import { getEnvironmentBridgeHooks } from './runtime-hooks.js';
+import { withTaskUserContext } from './task-user-context.js';
 import { canWriteMemory } from '../cognitive-mode.js';
 import type { GraphExecutionState } from '../graph-executor.js';
 import { GraphConfigurationError } from '../graph-streaming.js';
@@ -235,21 +236,6 @@ const AGENT_HANDLERS: Record<string, string> = Object.fromEntries(
     .map(definition => [definition.handler ?? `agent.${definition.id}`, definition.id]),
 );
 
-async function withTaskUserContext<T>(
-  task: QueuedTask,
-  operation: (user: { userId: string; username: string; role: 'owner' | 'standard' | 'guest' }) => Promise<T>,
-  signal?: AbortSignal,
-): Promise<T> {
-  const user = getUserByUsername(task.username);
-  if (!user) throw new Error(`Work item user does not exist: ${task.username}`);
-  const contextUser = { userId: user.id, username: user.username, role: user.role };
-  return withUserContext(
-    contextUser,
-    () => operation(contextUser),
-    signal,
-  );
-}
-
 function configuredSleepTimezone(): string | undefined {
   try {
     return getTriggerConfigService().load().config.globalSettings.timezone;
@@ -327,6 +313,10 @@ export class ExecutionEngine {
     return this.handlers.has(handlerId) || hasDefaultWorkHandler(handlerId);
   }
 
+  getHandler(handlerId: string): WorkHandler | undefined {
+    return this.handlers.get(handlerId) ?? getDefaultWorkHandler(handlerId);
+  }
+
   getHandlerIds(): string[] {
     return [...new Set([...this.handlers.keys(), ...getDefaultWorkHandlerIds()])].sort();
   }
@@ -353,101 +343,6 @@ export class ExecutionEngine {
     }, context.signal));
     // Deadlines use the existing Coordinator's durable notBefore admission.
     this.registerHandler('environment.active-task-deadline', async task => task.input);
-    this.registerHandler('environment.display-feedback', (task) => withTaskUserContext(task, async () => {
-      const { enqueueEnvironmentAction } = await import('../environment-interface/store.js');
-      const feedback = isRecord(task.input.feedback) ? task.input.feedback : {};
-      const release = feedback.operation === 'release';
-      const token = typeof feedback.token === 'string' ? feedback.token.trim() : '';
-      const expression = release
-        ? undefined
-        : (typeof feedback.expression === 'string' && feedback.expression.trim()
-            ? feedback.expression.trim()
-            : feedback.stage === 'error' ? 'confused' : 'thinking');
-      const command = enqueueEnvironmentAction(
-        {
-          type: 'faceExpression',
-          expression,
-          displayToken: token || undefined,
-          displayIfToken: typeof feedback.ifToken === 'string' ? feedback.ifToken : undefined,
-          displayRelease: release,
-          displayTimeoutMs: typeof feedback.timeoutMs === 'number'
-            ? feedback.timeoutMs
-            : (feedback.stage === 'error' ? 5_000 : 60_000),
-          displayBackground: typeof feedback.background === 'boolean'
-            ? feedback.background
-            : feedback.stage !== 'error',
-          sessionId: typeof feedback.sessionId === 'string' && feedback.sessionId.trim()
-            ? feedback.sessionId.trim()
-            : undefined,
-        },
-        {
-          allowedActions: ['faceExpression'],
-          username: task.username,
-          source: 'system',
-          correlationId: task.correlationId ?? task.id,
-        },
-      );
-      return { success: true, commands: [command], token, status: 'coordinated_for_adapter' };
-    }));
-    this.registerHandler('environment.conversation', (task, context) => withTaskUserContext(task, async () => {
-      const { runEnvironmentConversationWork } = await import('../environment-interface/conversation.js');
-      return runEnvironmentConversationWork(task.input as unknown as Parameters<typeof runEnvironmentConversationWork>[0], task.username!, context.signal);
-    }));
-    this.registerHandler('environment.tools', (task, context) => withTaskUserContext(task, async (user) => {
-      if (user.role !== 'owner') {
-        throw new Error('Big Brother tool execution requires owner role');
-      }
-      const { runGraph, requireGraphNodeOutput } = await import('../graph-runtime.js');
-      const { buildBigBrotherChildGraphContext } = await import('../nodes/utility/big-brother-tools.node.js');
-      const rawParentContext = task.input.graphContext && typeof task.input.graphContext === 'object'
-        ? task.input.graphContext as Record<string, any>
-        : {};
-      const sanitizedParent = buildBigBrotherChildGraphContext(rawParentContext);
-      const explicitInReplyTo = typeof task.input.inReplyTo === 'string' && task.input.inReplyTo.trim()
-        ? task.input.inReplyTo.trim()
-        : sanitizedParent.inReplyTo;
-      const workIdentity = task.durable?.effectId || task.id;
-      const targetGraph = task.input.graph
-        ?? (await (await import('../graph-streaming.js')).loadGraphForMode('big-brother-tool', user.username)).graph;
-      const state = await runGraph({
-        graph: targetGraph,
-        signal: context.signal,
-        context: {
-          ...sanitizedParent.graphContext,
-          graphExecution: undefined,
-          idempotencyKey: `big-brother-tools:${workIdentity}`,
-          memoryTimestamp: undefined,
-          pendingInstructionTurns: undefined,
-          environmentConversationResponse: undefined,
-          environmentConversationSpeak: undefined,
-          username: user.username,
-          userId: user.userId,
-          userRole: user.role,
-          environmentToolWork: {
-            ...task.input,
-            ...(explicitInReplyTo ? { inReplyTo: explicitInReplyTo } : {}),
-            taskId: task.id,
-            effectId: task.durable?.effectId,
-          },
-          userMessage: '',
-          userMessageEntry: undefined,
-          environmentConversationMetadata: {
-            source: 'big-brother-tools',
-            taskId: task.id,
-            ...(task.durable?.effectId ? { effectId: task.durable.effectId } : {}),
-            ...(explicitInReplyTo ? { inReplyTo: explicitInReplyTo } : {}),
-            originalRequest: task.input.request,
-            requestedAt: task.input.requestedAt,
-          },
-        },
-      });
-      if (state.status === 'failed') throw state.error ?? new Error('Big Brother tool workflow failed');
-      // The tool result is finite; its workflow still owns independently queued
-      // speech and any later receipts after this worker releases its lane.
-      const result = requireGraphNodeOutput(state, 'big_brother_tool_execution').toolWork;
-      if (result.state === 'failed') throw new Error(result.error || 'Big Brother tool request failed');
-      return result;
-    }));
     this.registerHandler('environment.cancel-owned-work', async task => {
       if (!task.durable) throw new Error('Active task cleanup requires a durable owner');
       const owned = this.queueManager.findTask(candidate => candidate.username === task.username
@@ -479,14 +374,10 @@ export class ExecutionEngine {
       // A request receipt never claims that the body action has terminated.
       return { requested: true };
     });
-    this.registerHandler('environment.identify', (task, context) => withTaskUserContext(task, async () => {
-      const { identifyActiveTaskImage } = await import('../environment-interface/active-task.js');
-      return identifyActiveTaskImage(task.input as Parameters<typeof identifyActiveTaskImage>[0], context.signal);
-    }));
     this.registerHandler('graph.resume', async (task, context) => {
       const { openExecutionStore } = await import('../durable-execution/storage.js');
       const { runGraph } = await import('../graph-runtime.js');
-      const { emitConversationLoopActivity } = await import('../environment-interface/tool-loop.js');
+      const { emitConversationLoopActivity } = await import('../infrastructure/conversation-activity.js');
       const executionId = String(task.input.executionId || '');
       const store = openExecutionStore(task.username);
       let entry;
@@ -780,7 +671,7 @@ export class ExecutionEngine {
         const store = openExecutionStore(task.username);
         try { reconcileTerminatedExecutionWork(store, executionId, this.queueManager); }
         finally { store.close(); }
-      } finally { release(); reconcileEnvironmentDepthDemands(executionId); }
+      } finally { release(); getEnvironmentBridgeHooks().reconcileDepthDemands(executionId); }
     };
   }
 
@@ -1150,7 +1041,7 @@ export class ExecutionEngine {
   }
 
   private resolveHandler(task: QueuedTask): WorkHandler | undefined {
-    const registered = this.handlers.get(task.handler) ?? getDefaultWorkHandler(task.handler);
+    const registered = this.getHandler(task.handler);
     if (registered) return registered;
     if (!task.handler.startsWith('agent.')) return undefined;
     const agentId = task.handler.slice('agent.'.length);

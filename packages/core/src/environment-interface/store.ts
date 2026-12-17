@@ -1,14 +1,25 @@
 import {
   queueEnvironmentBridgeText,
+  reconcileEnvironmentDepthDemands,
   reconcileEnvironmentVisualRead,
 } from './command-stream-bus.js';
+import { summarizeEnvironmentBridgeState } from './session-presence.js';
+import { recordEnvironmentActionResult } from './action-dispatch.js';
 import {
   registerEnvironmentTextStreamSink,
   registerVisualReadReconciler,
 } from '../durable-execution/runtime-hooks.js';
+import { registerEnvironmentBridgeHooks } from '../queue/runtime-hooks.js';
+import { registerEnvironmentInterfaceWorkHandlers } from './work-handlers.js';
 
 registerEnvironmentTextStreamSink(queueEnvironmentBridgeText);
 registerVisualReadReconciler(reconcileEnvironmentVisualRead);
+registerEnvironmentBridgeHooks({
+  reconcileDepthDemands: reconcileEnvironmentDepthDemands,
+  summarizeBridgeState: summarizeEnvironmentBridgeState,
+  recordActionResult: recordEnvironmentActionResult,
+});
+registerEnvironmentInterfaceWorkHandlers();
 
 export {
   getEnvironmentBridgeStatePath,
