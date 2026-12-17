@@ -706,12 +706,14 @@
       "details": [
         "Curator turns memory records into training material.",
         "Environment Training Curator reviews saved robot attempts and proposes corrections for human approval.",
-        "Environment Training Trainer fits adapters from reviewed intent and task examples, evaluates them and exports GGUF LoRA files."
+        "Environment Training Trainer fits adapters from reviewed intent and task examples, evaluates them and exports GGUF LoRA files.",
+        "LoRA Training Agent curates local training banks and runs trust-gated, budget-capped RunPod Serverless LoRA consolidation across specialist adapter slots."
       ],
       "sourcePaths": [
         "brain/agents/curator/",
         "brain/agents/environment-training-curator/",
-        "brain/agents/environment-training-trainer/"
+        "brain/agents/environment-training-trainer/",
+        "brain/agents/lora-trainer/"
       ],
       "sourceLabels": [],
       "class": "engine",

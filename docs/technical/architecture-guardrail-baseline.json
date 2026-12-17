@@ -3,18 +3,6 @@
   "generatedAt": "manual",
   "violations": [
     {
-      "id": "agent-contract:brain/agents/lora-trainer:agent directory must contain core.ts, cli.ts, and index.ts (core=true, cli=true, index=false)",
-      "rule": "agent-contract",
-      "file": "brain/agents/lora-trainer",
-      "message": "agent directory must contain core.ts, cli.ts, and index.ts (core=true, cli=true, index=false)"
-    },
-    {
-      "id": "architecture-map-unmapped-agent:brain/agents/lora-trainer:agent directory \"brain/agents/lora-trainer/\" is not mapped to any specific AGENTS component in apps/site/src/components/architecture-map/architecture.json",
-      "rule": "architecture-map-unmapped-agent",
-      "file": "brain/agents/lora-trainer",
-      "message": "agent directory \"brain/agents/lora-trainer/\" is not mapped to any specific AGENTS component in apps/site/src/components/architecture-map/architecture.json"
-    },
-    {
       "id": "core-internal-layer-inversion:packages/core/src/durable-execution/checkpointer.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)",
       "rule": "core-internal-layer-inversion",
       "file": "packages/core/src/durable-execution/checkpointer.ts",
