@@ -213,7 +213,8 @@ test('reset rejects a live cancelled writer but retires it after its lease expir
   assert.equal(expired.data?.executionsDeleted, 1)
   assert.equal(store.list().length, 0)
   assert.equal(fs.existsSync(path.join(root, f.prefix, f.erased[0])), false)
-  assert.throws(() => store.renew(lease), /Unknown execution/)
+  assert.throws(() => store.renew(lease), /Stale execution writer/)
+  assert.throws(() => store.get(lease.executionId), /Unknown execution/)
 })
 
 test('confirmed reset closes inactive workflows through Work Coordinator even when the work queue is empty', async t => {

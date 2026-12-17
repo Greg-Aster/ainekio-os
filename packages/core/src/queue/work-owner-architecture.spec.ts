@@ -57,9 +57,13 @@ assert.ok(
   'mobile executors must not create a second trigger schedule',
 );
 
+const agentTriggerSource = source('packages/core/src/nodes/thought/agent-trigger.node.ts');
 assert.ok(
-  !fs.existsSync(path.join(ROOT, 'packages/core/src/nodes/thought/agent-trigger.node.ts')),
-  'placeholder agent trigger node must not report success without durable work',
+  agentTriggerSource.includes('submitAgentFollowOn')
+    && !agentTriggerSource.includes('child_process')
+    && !agentTriggerSource.includes('spawn(')
+    && !agentTriggerSource.includes('execFile('),
+  'agent trigger node must delegate follow-on work through durable submitAgentFollowOn rather than ad-hoc process spawning',
 );
 
 assert.ok(
@@ -186,11 +190,14 @@ assert.ok(
   'full vector-index reconciliation must execute behind its canonical coordinator handler',
 );
 
+const vectorIndexSource = source('packages/core/src/vector-index.ts');
 assert.ok(
-  source('packages/core/src/vector-index.ts').includes('callEmbeddings')
-    && !source('packages/core/src/vector-index.ts').includes('embedText(')
-    && source('packages/core/src/vector-index.ts').includes('writeIndexFile'),
-  'the vector index owner must use the configured embedding route without fallback and replace index files atomically',
+  vectorIndexSource.includes('callEmbeddings')
+    && !vectorIndexSource.includes('embedText(')
+    && vectorIndexSource.includes("from 'better-sqlite3'")
+    && vectorIndexSource.includes('function openIndex(')
+    && vectorIndexSource.includes('db.transaction('),
+  'the vector index owner must use the configured embedding route without fallback and persist index state transactionally in SQLite',
 );
 
 for (const indexAdmissionPath of [

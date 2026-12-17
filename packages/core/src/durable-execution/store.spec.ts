@@ -35,19 +35,26 @@ test('node-scoped history selects before decoding and survives reopening and ret
   let decoded = 0
   const codec = { encode: JSON.stringify, decode: (text: string) => { decoded++; return JSON.parse(text) } }
   let store = new ExecutionStore(filename, codec)
-  const controller = { ...definition, nodeVersions: { active_operator_dispatch: 'fixture', robot_autonomy_controller_parser: 'fixture' } }
+  const controllerV1 = { ...definition, graphHash: 'controller-v1', nodeVersions: { active_operator_dispatch: 'fixture', robot_autonomy_controller_parser: 'fixture' } }
+  const controllerV2 = { ...definition, graphHash: 'controller-v2', nodeVersions: { active_operator_dispatch: 'fixture', robot_autonomy_controller_parser: 'fixture' } }
   try {
-    const first = store.create('owner', controller)
-    const second = store.create('owner', controller)
-    store.create('other', controller)
+    const first = store.create('owner', controllerV1)
+    const second = store.create('owner', controllerV2)
+    store.create('other', controllerV1)
     store.db.transaction(() => {
       for (let index = 0; index < 6_000; index++) store.create('owner', definition)
     })()
     decoded = 0
+    assert.deepEqual([...store.iterateNodeExecutions('owner', 'active_operator_dispatch', true)].map(record => record.executionId),
+      [second.executionId, first.executionId])
+    assert.equal(decoded, 0, 'Warm definitionDecodeCache avoids redundant decodes on the existing store')
+    store.close()
+    store = new ExecutionStore(filename, codec)
+    decoded = 0
     const started = performance.now()
     assert.deepEqual([...store.iterateNodeExecutions('owner', 'active_operator_dispatch', true)].map(record => record.executionId),
       [second.executionId, first.executionId])
-    assert.equal(decoded, 2, 'Unrelated retained definitions must not enter decoding')
+    assert.equal(decoded, 2, 'Cold load must decode only matching definitions and never unrelated retained definitions')
     console.log(`node history across 6003 retained executions: ${(performance.now() - started).toFixed(2)} ms`)
     // Opening a pre-index database is a one-time derivation from the retained definitions.
     store.db.exec('DROP TABLE execution_nodes; PRAGMA user_version=0')
@@ -252,14 +259,17 @@ test('physical receipt ownership requires correlated evidence, independently of 
 })
 
 test('active execution context reads only this profile unfinished records and preserves live changes', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-active-context-'))
+  const filename = path.join(directory, 'execution.sqlite')
   let decoded = 0
-  const store = new ExecutionStore(':memory:', {
+  const codec = {
     encode: JSON.stringify,
-    decode: text => { decoded++; return JSON.parse(text) },
-  })
+    decode: (text: string) => { decoded++; return JSON.parse(text) },
+  }
+  const store = new ExecutionStore(filename, codec)
   try {
-    const running = store.create('owner', definition)
-    const waiting = store.create('owner', definition)
+    const running = store.create('owner', { ...definition, graphHash: 'active-running' })
+    const waiting = store.create('owner', { ...definition, graphHash: 'active-waiting' })
     store.db.prepare("UPDATE executions SET status='waiting' WHERE execution_id=?").run(waiting.executionId)
     store.db.prepare('INSERT INTO execution_waits VALUES (?, ?)').run(waiting.executionId, 'user_input')
     store.create('another-owner', definition)
@@ -272,13 +282,28 @@ test('active execution context reads only this profile unfinished records and pr
     const expected = store.list('owner').filter(record => ['running', 'waiting'].includes(record.status))
     decoded = 0
     assert.deepEqual(store.active('owner'), expected)
-    assert.equal(decoded, 2, 'Inactive history and other profiles must never be decoded for active context')
+    assert.equal(decoded, 0, 'Warm definitionDecodeCache avoids redundant decodes on the existing store')
     assert.equal(store.active('owner').find(record => record.executionId === waiting.executionId)?.waitingReason, 'user_input')
+
+    const coldStore = new ExecutionStore(filename, codec)
+    try {
+      decoded = 0
+      assert.deepEqual(coldStore.active('owner'), expected)
+      assert.equal(decoded, 2, 'Cold load decodes only this profile unfinished records, never inactive history or other profiles')
+    } finally { coldStore.close() }
+
     store.db.prepare("UPDATE executions SET status='completed' WHERE execution_id=?").run(running.executionId)
     decoded = 0
     assert.deepEqual(store.active('owner').map(record => record.executionId), [waiting.executionId])
-    assert.equal(decoded, 1, 'The next context read must reflect settlement without a cache or retained list')
-  } finally { store.close() }
+    assert.equal(decoded, 0, 'The next warm context read reflects settlement without re-decoding cached definitions')
+
+    const coldAfterSettlement = new ExecutionStore(filename, codec)
+    try {
+      decoded = 0
+      assert.deepEqual(coldAfterSettlement.active('owner').map(record => record.executionId), [waiting.executionId])
+      assert.equal(decoded, 1, 'Cold context read after settlement decodes only the remaining active record')
+    } finally { coldAfterSettlement.close() }
+  } finally { store.close(); fs.rmSync(directory, { recursive: true, force: true }) }
 })
 
 test('execution listing preserves full records and waits with one database query', () => {
@@ -309,8 +334,8 @@ test('execution listing preserves full records and waits with one database query
     assert.equal(queries, 1, 'queue projection reads optional task state in the same query');
     const old = store.create('first-user', definition);
     const latest = store.create('first-user', definition);
-    prepare("UPDATE executions SET status='completed', updated_at=1 WHERE execution_id=?").run(old.executionId);
-    prepare("UPDATE executions SET status='completed', updated_at=2 WHERE execution_id=?").run(latest.executionId);
+    prepare("UPDATE executions SET status='completed', created_at=?, updated_at=1 WHERE execution_id=?").run(first.createdAt + 1, old.executionId);
+    prepare("UPDATE executions SET status='completed', created_at=?, updated_at=2 WHERE execution_id=?").run(first.createdAt + 2, latest.executionId);
     assert.deepEqual(store.summaries('first-user', 1).map(row => row.executionId), [first.executionId, latest.executionId]);
     assert.deepEqual(store.summaries('first-user', 0).map(row => row.executionId), [first.executionId],
       'the work queue excludes terminal workflows while retaining unfinished work');
@@ -319,10 +344,14 @@ test('execution listing preserves full records and waits with one database query
 });
 
 test('sensor subscription lookup decodes only matching waiting executions', () => {
-  const store = new ExecutionStore(':memory:')
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-sensor-lookup-'))
+  const filename = path.join(directory, 'execution.sqlite')
+  let decoded = 0
+  const codec = { encode: JSON.stringify, decode: (value: string) => { decoded++; return JSON.parse(value) } }
+  const store = new ExecutionStore(filename, codec)
   try {
-    const create = (username: string, status: string, reason: string) => {
-      const execution = store.create(username, definition)
+    const create = (username: string, status: string, reason: string, def = definition) => {
+      const execution = store.create(username, def)
       store.db.prepare('UPDATE executions SET status=? WHERE execution_id=?').run(status, execution.executionId)
       store.db.prepare('INSERT INTO execution_waits VALUES (?, ?)').run(execution.executionId, reason)
       return execution.executionId
@@ -331,20 +360,30 @@ test('sensor subscription lookup decodes only matching waiting executions', () =
     create('other', 'waiting', 'active_task:body:perception')
     create('owner', 'waiting', 'active_task:other-body:perception')
     create('owner', 'running', 'active_task:body:perception')
-    const camera = create('owner', 'waiting', 'active_task:body:perception')
-    const locomotion = create('owner', 'waiting', 'active_task:body:perception:locomotion')
-    const decode = store.codec.decode.bind(store.codec)
-    let decoded = 0
-    store.codec.decode = value => { decoded++; return decode(value) }
+    const camera = create('owner', 'waiting', 'active_task:body:perception', { ...definition, graphHash: 'sensor-camera' })
+    const locomotion = create('owner', 'waiting', 'active_task:body:perception:locomotion', { ...definition, graphHash: 'sensor-locomotion' })
+
+    decoded = 0
     assert.deepEqual(store.waitingFor('owner', ['active_task:body:perception:locomotion']).map(x => x.executionId), [locomotion])
-    assert.equal(decoded, 1)
-    decoded = 0
-    assert.deepEqual(new Set(store.waitingFor('owner', ['active_task:body:perception', 'active_task:body:perception:locomotion']).map(x => x.executionId)), new Set([camera, locomotion]))
-    assert.equal(decoded, 2)
-    decoded = 0
-    assert.deepEqual(store.waitingFor('owner', ['active_task:missing:perception']), [])
-    assert.equal(decoded, 0, 'unrelated historical executions never enter decoding')
-  } finally { store.close() }
+    assert.equal(decoded, 0, 'Warm definitionDecodeCache avoids redundant decodes on the existing store')
+
+    const coldSingle = new ExecutionStore(filename, codec)
+    try {
+      decoded = 0
+      assert.deepEqual(coldSingle.waitingFor('owner', ['active_task:body:perception:locomotion']).map(x => x.executionId), [locomotion])
+      assert.equal(decoded, 1)
+    } finally { coldSingle.close() }
+
+    const coldBoth = new ExecutionStore(filename, codec)
+    try {
+      decoded = 0
+      assert.deepEqual(new Set(coldBoth.waitingFor('owner', ['active_task:body:perception', 'active_task:body:perception:locomotion']).map(x => x.executionId)), new Set([camera, locomotion]))
+      assert.equal(decoded, 2)
+      decoded = 0
+      assert.deepEqual(coldBoth.waitingFor('owner', ['active_task:missing:perception']), [])
+      assert.equal(decoded, 0, 'unrelated historical executions never enter decoding')
+    } finally { coldBoth.close() }
+  } finally { store.close(); fs.rmSync(directory, { recursive: true, force: true }) }
 })
 
 test('event bursts share one pending wake without losing inputs or changing admitted payloads', async () => {
@@ -1476,21 +1515,32 @@ test('child graph snapshots survive reopen and preserve legacy definition-only a
 })
 
 test('latest execution readers decode only consumed records and lookup preserves missing identity', () => {
-  const store = new ExecutionStore(':memory:')
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-latest-reader-'))
+  const filename = path.join(directory, 'execution.sqlite')
+  let decoded = 0
+  const codec = { encode: JSON.stringify, decode: (value: string) => { decoded++; return JSON.parse(value) } }
+  const store = new ExecutionStore(filename, codec)
   try {
-    const older = store.create('fixture', definition)
-    const latest = store.create('fixture', definition)
+    const older = store.create('fixture', { ...definition, graphHash: 'latest-older' })
+    const latest = store.create('fixture', { ...definition, graphHash: 'latest-newest' })
     store.db.prepare('UPDATE executions SET created_at=1 WHERE execution_id=?').run(older.executionId)
     store.db.prepare('UPDATE executions SET created_at=2 WHERE execution_id=?').run(latest.executionId)
-    const decode = store.codec.decode.bind(store.codec)
-    let decoded = 0
-    store.codec.decode = (value: string) => { decoded++; return decode(value) }
+
+    decoded = 0
     for (const record of store.iterate('fixture', true)) { assert.equal(record.executionId, latest.executionId); break }
-    assert.equal(decoded, 1)
-    assert.equal(store.find('not-retained'), null)
-    assert.throws(() => store.get('not-retained'), /Unknown execution not-retained/)
-    assert.deepEqual(store.list('fixture').map(record => record.executionId), [older.executionId, latest.executionId])
-  } finally { store.close() }
+    assert.equal(decoded, 0, 'Warm definitionDecodeCache avoids redundant decodes on the existing store')
+
+    const coldStore = new ExecutionStore(filename, codec)
+    try {
+      decoded = 0
+      for (const record of coldStore.iterate('fixture', true)) { assert.equal(record.executionId, latest.executionId); break }
+      assert.equal(decoded, 1, 'Cold iterate decodes only the consumed latest record')
+      assert.equal(coldStore.find('not-retained'), null)
+      assert.throws(() => coldStore.get('not-retained'), /Unknown execution not-retained/)
+      assert.deepEqual(coldStore.list('fixture').map(record => record.executionId), [older.executionId, latest.executionId])
+      assert.equal(decoded, 2, 'Listing decodes only the previously uncached older record')
+    } finally { coldStore.close() }
+  } finally { store.close(); fs.rmSync(directory, { recursive: true, force: true }) }
 })
 
 
