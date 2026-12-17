@@ -252,13 +252,21 @@ test('configured Inner Buffer history does not fall back to conversation context
 test('the configured History-to-Environment path keeps recent user turns bounded cleanly', async () => {
   const graph = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/cognitive-graphs/environment-mode.json'), 'utf8'));
   const historyProperties = graph.nodes.find((node: any) => node.id === 'conversation-history').data.properties;
+  assert.equal(historyProperties.limit, 24);
+  assert.equal(historyProperties.blockStride, 8);
   const user = { role: 'user', content: 'Keep track of this request while considering the results.' };
+  const seeded = [user, ...Array.from({ length: 30 }, (_, index) => ({ role: 'assistant', content: `Autonomous reply ${index}.` }))];
   const history = await ConversationHistoryNode.execute({}, {
-    conversationHistory: [user, ...Array.from({ length: 12 }, (_, index) => ({ role: 'assistant', content: `Autonomous reply ${index}.` }))],
+    conversationHistory: seeded,
   }, historyProperties);
-  assert.equal(history.history.length, historyProperties.limit);
+  assert.ok(
+    history.history.length <= historyProperties.limit
+      && history.history.length >= historyProperties.limit - historyProperties.blockStride,
+    `Expected block-anchored bounded history within [${historyProperties.limit - historyProperties.blockStride}, ${historyProperties.limit}], got ${history.history.length}`,
+  );
+  assert.ok(history.history.length < seeded.length, 'History window must prune excess turns beyond configured limit');
   assert.equal(history.history[0].content, user.content);
-  assert.equal(history.history.at(-1).content, 'Autonomous reply 11.');
+  assert.equal(history.history.at(-1).content, 'Autonomous reply 29.');
   const result = await robotAutonomyControllerContextNode.execute({
     instruction: 'Choose an activity from current context.',
     conversationHistory: history.history,
@@ -526,11 +534,11 @@ test('Active Operator autonomy controller graph runs zero-LLM Salience Governor 
     ?.data?.properties?.taskIds ?? [];
   assert.deepEqual(configuredTasks, [
     'robot-autonomy-executor',
-    'reflector',
-    'dreamer',
     'curiosity',
+    'inner-curiosity',
+    'daydreamer',
     'train-of-thought',
-    'desire-agent',
+    'reflector',
     'mood',
   ]);
   for (const retired of ['robot-status', 'robot-goal-review', 'boredom-observer', 'boredom-movement', 'boredom-reflection']) {

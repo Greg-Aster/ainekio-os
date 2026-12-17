@@ -154,13 +154,22 @@ test('proposed and aspirational standing goals are delivered but never acknowled
 
 test('recorded attribution survives the actual memory loader into generation and reinforcement without replaying acknowledged evidence', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'desire-attribution-'))
-  const attribution = { role: 'assistant', source: 'conversation', dialogueSource: 'robot-autonomy-controller', cognitiveMode: 'environment', executionId: 'execution-test', correlationId: 'correlation-test' }
+  const autonomyAttribution = { role: 'assistant', source: 'conversation', dialogueSource: 'robot-autonomy-controller', cognitiveMode: 'environment', executionId: 'execution-autonomy', correlationId: 'correlation-autonomy' }
+  const attribution = { role: 'user', source: 'conversation', dialogueSource: 'chat', cognitiveMode: 'environment', executionId: 'execution-test', correlationId: 'correlation-test' }
   const original = { id: 'memory-attribution', content: 'Recorded thought ' + 'complete content '.repeat(300) + 'final suffix', type: 'conversation', timestamp: new Date().toISOString(), tags: [] }
   const originalToken = `memory_pattern:${original.id}:${createHash('sha256').update(JSON.stringify(original)).digest('hex').slice(0, 20)}`
   try {
     memoryFiles = [path.join(directory, 'memory.json')]
-    await fs.writeFile(memoryFiles[0], JSON.stringify({ ...original, metadata: { ...attribution, unrelated: 'not forwarded' } }))
     enabledSources = ['memory_pattern']
+
+    // Self-generated autonomy/assistant memories must be excluded by isSelfGeneratedAutonomyOrAssistantMemory.
+    await fs.writeFile(memoryFiles[0], JSON.stringify({ ...original, metadata: autonomyAttribution }))
+    assert.deepEqual((await gatherInputs('test', ['memory_pattern'])).recentMemories, [], 'robot-autonomy-controller memories must be excluded from desire evidence')
+    const beforeAutonomy = modelCalls
+    await generateDesiresForUser('test')
+    assert.equal(modelCalls, beforeAutonomy, 'excluded autonomy/assistant memory must not trigger desire generation')
+
+    await fs.writeFile(memoryFiles[0], JSON.stringify({ ...original, metadata: { ...attribution, unrelated: 'not forwarded' } }))
     reviewed.add(originalToken)
     const before = modelCalls
     await generateDesiresForUser('test')

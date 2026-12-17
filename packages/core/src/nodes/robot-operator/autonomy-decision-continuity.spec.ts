@@ -201,11 +201,16 @@ test('selected movement receipt and later speech retain their own identities aft
   }
 })
 
-test('terminal history selection never hides older idle linked objectives or turns a failure into success', async () => {
+test('terminal history selection never hides older idle linked objectives or turns a failure into success', async t => {
   const idle = await admitActivity('idle', 'Observe the unresolved target')
   await admitActivity('completed', 'A newer completed activity')
   const failed = await admitActivity('failed', 'A later failed activity')
   evictWork()
+  const backedOff = await robotAutonomyTaskCatalogNode.execute({}, { username: 'fixture' }, { taskIds: ['robot-autonomy-executor'], limit: 1 })
+  assert.equal(backedOff.activationState.governor?.gatedOperations?.['robot-autonomy-executor'], 'failure_backoff')
+  assert.equal(backedOff.activationState.operations.length, 0)
+  const afterBackoffMs = Date.now() + 20_000
+  t.mock.method(Date, 'now', () => afterBackoffMs)
   const result = await robotAutonomyTaskCatalogNode.execute({}, { username: 'fixture' }, { taskIds: ['robot-autonomy-executor'], limit: 1 })
   const records = result.activationState.operations[0].recordedActivity
   assert.ok(records.some((item: any) => item.executionIds.includes(idle.childId)), 'Idle goals remain accessible beyond the terminal selection window')
@@ -283,7 +288,7 @@ test('Desire lifecycle admissions preserve controller selection through the actu
   } finally { store.close() }
 })
 
-test('an explicit continuation retains its existing goal and reports handoff separately from the target outcome', async () => {
+test('an explicit continuation retains its existing goal and reports handoff separately from the target outcome', async t => {
   const target = await admitActivity('idle', 'Observe the selected object')
   const store = new ExecutionStore(filename)
   let parentId: string
@@ -312,6 +317,11 @@ test('an explicit continuation retains its existing goal and reports handoff sep
     store.settle(continued, 'failed'); store.release(continued)
   } finally { store.close() }
   evictWork()
+  const backedOff = await robotAutonomyTaskCatalogNode.execute({}, { username: 'fixture' }, { taskIds: ['robot-autonomy-executor'], limit: 1 })
+  assert.equal(backedOff.activationState.governor?.gatedOperations?.['robot-autonomy-executor'], 'failure_backoff')
+  assert.equal(backedOff.activationState.operations.length, 0)
+  const afterBackoffMs = Date.now() + 20_000
+  t.mock.method(Date, 'now', () => afterBackoffMs)
   const result = await robotAutonomyTaskCatalogNode.execute({}, { username: 'fixture' }, { taskIds: ['robot-autonomy-executor'], limit: 1 })
   const activity = result.activationState.operations[0].recordedActivity[0]
   assert.equal(activity.taskId, undefined)

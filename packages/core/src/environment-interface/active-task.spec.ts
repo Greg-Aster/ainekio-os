@@ -413,8 +413,8 @@ test('native tool loop captures a photo, attaches JPEG in role:tool, speaks once
       const finished = await f.run(started.executionId)
       assert.equal(finished.status, 'completed', finished.error?.stack)
       const step2Messages = calls.at(-1).messages
-      const assistantMsg = step2Messages.find((m: any) => m.role === 'assistant')
-      assert.equal(assistantMsg.reasoning_content, 'I will speak and capture a fresh photo.', 'Verbatim reasoning_content preserved for KV cache')
+      const assistantMsg = step2Messages.findLast((m: any) => m.role === 'assistant' && Array.isArray(m.tool_calls))
+      assert.equal(assistantMsg?.reasoning_content, 'I will speak and capture a fresh photo.', 'Verbatim reasoning_content preserved for KV cache')
       const senseToolMsg = step2Messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'call_sense_1')
       assert.ok(Array.isArray(senseToolMsg.content), 'Multimodal image_url must be attached in role:tool')
       assert.ok(senseToolMsg.content.some((p: any) => p.type === 'image_url' && p.image_url.url === captured.visual.dataUrl))
@@ -438,6 +438,8 @@ test('mid-loop additive user_steering drains into role:tool without appending ro
       const started = await f.run(undefined, { userMessage: 'Look for my mug.' })
       const id = started.executionId!
       assert.equal(started.status, 'waiting')
+      const step1UserCount = calls.at(-1).messages.filter((m: any) => m.role === 'user').length
+      assert.ok(step1UserCount >= 1)
       const [cap1] = f.received.splice(0)
       // Inject additive mid-loop user steering while capture is in flight
       instruction(id, f.observation.sessionId, 'Check near the lamp too.')
@@ -453,7 +455,7 @@ test('mid-loop additive user_steering drains into role:tool without appending ro
       )
       assert.equal((await f.run(id)).status, 'waiting')
       const step2Messages = calls.at(-1).messages
-      assert.equal(step2Messages.filter((m: any) => m.role === 'user').length, 1, 'Additive steering must NOT append role:user (preserves Qwen3.5 KV cache)')
+      assert.equal(step2Messages.filter((m: any) => m.role === 'user').length, step1UserCount, 'Additive steering must NOT append role:user (preserves Qwen3.5 KV cache)')
       const tool1 = step2Messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'call_cap_1')
       const tool1Json = JSON.parse(Array.isArray(tool1.content) ? tool1.content[0].text : tool1.content)
       assert.equal(tool1Json.live_user_steering?.[0]?.text, 'Check near the lamp too.')
@@ -480,7 +482,7 @@ test('mid-loop additive user_steering drains into role:tool without appending ro
       )
       assert.equal((await f.run(id)).status, 'completed')
       const step3Messages = calls.at(-1).messages
-      assert.equal(step3Messages.filter((m: any) => m.role === 'user').length, 2, 'Goal replacement appends a new role:user turn')
+      assert.equal(step3Messages.filter((m: any) => m.role === 'user').length, step1UserCount + 1, 'Goal replacement appends a new role:user turn')
       assert.equal(JSON.stringify(step3Messages).includes('data:image/jpeg;base64,'), false, 'Goal replacement evicts prior raw base64 images to text summaries')
       // Verify factual duplicate metadata on call_cap_2 (ZERO Gate-3 breaker!)
       const tool2 = step3Messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'call_cap_2')

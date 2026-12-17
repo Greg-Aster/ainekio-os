@@ -12,19 +12,17 @@ import {
   parseSlimTriageOutput,
 } from '../llm/orchestrator-llm.node.js'
 
-test('Environment Mode graph enforces unified 2-speed native tool-loop topology with unbounded iterations', () => {
+test('Environment Mode graph enforces unified 14-node direct native tool-loop topology with unbounded iterations', () => {
   const graph = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8'))
   assert.equal(graph.scheduler.maxLoopIterations, 0, 'Gate 3 forbidden: maxLoopIterations must stay 0 (unbounded)')
   const ttsThinkingOut = graph.nodes.find((node: any) => node.id === 'tts-thinking-out')
   const imageOut = graph.nodes.find((node: any) => node.id === 'image-out')
-  assert.equal(graph.nodes.length, 15 + (ttsThinkingOut ? 1 : 0) + (imageOut ? 1 : 0))
+  assert.equal(graph.nodes.length, 12 + (ttsThinkingOut ? 1 : 0) + (imageOut ? 1 : 0))
   const types = new Set(graph.nodes.map((node: any) => node.data.nodeType))
   for (const expected of [
     'environment_event_request',
     'environment_bridge_input',
     'conversation_history',
-    'orchestrator_llm',
-    'memory_router',
     'environment_context_builder',
     'model_router',
     'embodied_tool_dispatch',
@@ -37,6 +35,9 @@ test('Environment Mode graph enforces unified 2-speed native tool-loop topology 
   ]) {
     assert.ok(types.has(expected), `environment-mode.json must include ${expected}`)
   }
+  assert.equal(types.has('orchestrator_llm'), false, 'direct tool-loop omits retired fast-triage orchestrator_llm')
+  assert.equal(types.has('memory_router'), false, 'direct tool-loop omits retired memory_router fast lane')
+  assert.equal(graph.nodes.filter((node: any) => node.data.nodeType === 'model_router').length, 1)
   const ttsNodes = graph.nodes.filter((node: any) => node.data.nodeType === 'tts')
   assert.equal(ttsNodes.length, ttsThinkingOut ? 2 : 1)
   assert.equal(graph.nodes.filter((node: any) => node.data.nodeType === 'robot_status_out').length, 1)

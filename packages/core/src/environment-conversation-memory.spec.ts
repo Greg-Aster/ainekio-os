@@ -58,18 +58,19 @@ const hasEdge = (g: typeof graph, source: string, sourceHandle: string, target: 
     && edge.targetHandle === targetHandle,
   );
 
-// Unified 17-node environment-mode.json ownership contract
+// Unified 14-node direct tool-loop environment-mode.json ownership contract
+assert.equal(graph.nodes.length, 14, 'Environment Mode uses the consolidated 14-node direct tool-loop topology');
 const turnInputId = nodeId(graph, 'environment_event_request');
 assert.equal(graph.nodes.find(node => node.id === turnInputId)?.data?.properties?.saveToBuffer, true);
 assert.equal(graph.nodes.find(node => node.id === turnInputId)?.data?.properties?.saveToLongTermMemory, true);
 const historyId = nodeId(graph, 'conversation_history');
 assert.equal(graph.nodes.find(node => node.id === historyId)?.data?.properties?.includeInnerDialogue, true);
-const triageId = nodeId(graph, 'orchestrator_llm');
-assert.equal(graph.nodes.find(node => node.id === triageId)?.data?.properties?.outputContract, 'slim_triage');
+assert.equal(graph.nodes.some(node => node.data?.nodeType === 'orchestrator_llm'), false, 'Consolidated direct tool-loop omits retired fast-triage orchestrator_llm');
+assert.equal(graph.nodes.some(node => node.data?.nodeType === 'memory_router'), false, 'Consolidated direct tool-loop omits retired memory_router fast lane');
 const bridgeInputId = nodeId(graph, 'environment_bridge_input');
-const memoryRouterId = nodeId(graph, 'memory_router');
 const contextId = nodeId(graph, 'environment_context_builder');
 assert.equal(graph.nodes.find(node => node.id === contextId)?.data?.properties?.purpose, 'tool_loop');
+const reasoningModelId = nodeId(graph, 'model_router');
 const dispatchId = nodeId(graph, 'embodied_tool_dispatch');
 const waitId = nodeId(graph, 'embodied_tool_wait');
 const innerBufferId = nodeId(graph, 'inner_dialogue_buffer');
@@ -82,16 +83,13 @@ const ttsNodes = graph.nodes.filter(node => node.data?.nodeType === 'tts');
 assert.ok(ttsNodes.some(node => node.id === 'tts-out' && node.data?.properties?.defaultMode === 'conversation'));
 
 assert.ok(hasEdge(graph, historyId, 'history', contextId, 'conversationHistory'));
-assert.ok(hasEdge(graph, turnInputId, 'message', triageId, 'message'));
-assert.equal(hasEdge(graph, historyId, 'history', triageId, 'conversationHistory'), false);
-assert.ok(hasEdge(graph, triageId, 'analysis', memoryRouterId, 'orchestratorHints'));
-assert.ok(hasEdge(graph, turnInputId, 'message', memoryRouterId, 'userMessage'));
-assert.ok(hasEdge(graph, memoryRouterId, 'memories', contextId, 'memories'));
 assert.ok(hasEdge(graph, turnInputId, 'memories', contextId, 'memories'));
 assert.ok(hasEdge(graph, turnInputId, 'message', contextId, 'instruction'));
 assert.ok(hasEdge(graph, bridgeInputId, 'observation', contextId, 'observation'));
 assert.ok(hasEdge(graph, bridgeInputId, 'batteryVoltage', contextId, 'batteryVoltage'));
 assert.ok(hasEdge(graph, bridgeInputId, 'bodyState', contextId, 'bodyState'));
+assert.ok(hasEdge(graph, contextId, 'messages', reasoningModelId, 'messages'));
+assert.ok(hasEdge(graph, contextId, 'tools', reasoningModelId, 'tools'));
 assert.ok(hasEdge(graph, dispatchId, 'innerEntries', innerBufferId, 'entries'));
 assert.ok(hasEdge(graph, innerBufferId, 'entries', innerSaverId, 'entries'));
 assert.ok(hasEdge(graph, dispatchId, 'speechText', 'tts-out', 'conversation'));
