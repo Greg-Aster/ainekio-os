@@ -2019,54 +2019,6 @@
       "message": "file exceeds 800 lines"
     },
     {
-      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 1000 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/store.ts",
-      "message": "file exceeds 1000 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 1200 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/store.ts",
-      "message": "file exceeds 1200 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 1400 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/store.ts",
-      "message": "file exceeds 1400 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 1600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/store.ts",
-      "message": "file exceeds 1600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 1800 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/store.ts",
-      "message": "file exceeds 1800 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 2000 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/store.ts",
-      "message": "file exceeds 2000 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/store.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/environment-interface/store.ts:file exceeds 800 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/store.ts",
-      "message": "file exceeds 800 lines"
-    },
-    {
       "id": "max-file-lines:packages/core/src/environment-interface/task-selection.ts:file exceeds 1000 lines",
       "rule": "max-file-lines",
       "file": "packages/core/src/environment-interface/task-selection.ts",
