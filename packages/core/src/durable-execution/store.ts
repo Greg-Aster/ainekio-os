@@ -5,7 +5,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { validateVisualObservation, type ObservationHistoryQuery, type VisualObservationRecord } from '../visual-observation.js'
-import { immutableEnvironmentVisualFrame } from '../environment-interface/timing.js'
+import { immutableEnvironmentVisualFrame } from '../infrastructure/environment-timing.js'
+import type { EnvironmentVisualFrame } from '../types/environment.js'
 import {
   ExecutionCancelledError, ExecutionConflictError, ExecutionBusyError,
   type CheckpointTransition, type DispatchIntent, type DispatchRecord,
@@ -645,7 +646,7 @@ export class ExecutionStore {
     }
   }
 
-  frame(executionId: string, frameId: string): import('../environment-interface/types.js').EnvironmentVisualFrame | null {
+  frame(executionId: string, frameId: string): EnvironmentVisualFrame | null {
     const row = this.db.prepare('SELECT frame FROM execution_frames WHERE execution_id = ? AND frame_id = ?').get(executionId, frameId) as any
     return row ? this.decodeDocument(row.frame) : null
   }
@@ -673,7 +674,7 @@ export class ExecutionStore {
       const saved = this.db.prepare(`SELECT f.frame FROM execution_frames f JOIN execution_observation_refs r USING(execution_id)
         WHERE r.observation_id=? AND f.frame_id=? LIMIT 1`).get(observation.observationId, frame.id) as { frame: string } | undefined
       if (!saved) throw new ExecutionConflictError('Retained observation lost its source frame')
-      return this.decodeDocument(saved.frame) as import('../environment-interface/types.js').EnvironmentVisualFrame
+      return this.decodeDocument(saved.frame) as EnvironmentVisualFrame
     })
   }
 

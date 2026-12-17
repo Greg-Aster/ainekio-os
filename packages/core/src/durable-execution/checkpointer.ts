@@ -322,13 +322,14 @@ export class ExecutionCheckpointer extends SqliteSaver {
   }
 
   /** Read-only view of the existing active behavior checkpoint; never resumes it. */
-  async activeBehaviorSnapshot(sessionId: string) {
+  async activeBehaviorSnapshot<TState = Record<string, any>, TProgram = Record<string, any>>(
+    sessionId: string,
+  ): Promise<{ at: number; state: TState; program: TProgram } | null> {
     if (!['running', 'waiting'].includes(this.store.get(this.lease.executionId).status)) return null
     const heads = this.store.stmt(`SELECT c.checkpoint FROM execution_heads h
       JOIN checkpoints c ON c.thread_id = h.execution_id AND c.checkpoint_ns = h.namespace AND c.checkpoint_id = h.checkpoint_id
       WHERE h.execution_id = ?`).all(this.lease.executionId) as Array<{ checkpoint: Uint8Array }>
-    const candidates: Array<{ at: number; state: import('../environment-interface/active-task.js').ActiveTaskState;
-      program: import('../environment-interface/active-task.js').EnvironmentTaskProgram }> = []
+    const candidates: Array<{ at: number; state: TState; program: TProgram }> = []
     const baseLoads = this.checkpointSerde.loadsTyped.bind(this.checkpointSerde)
     const rawHeads = this.store.withDocumentReadScope(() => {
       const collected: Array<{ program: unknown; nodeEntries: unknown }> = []
@@ -349,7 +350,11 @@ export class ExecutionCheckpointer extends SqliteSaver {
       const values = await reviveJsonPlus(raw, baseLoads)
       for (const [, node] of (values.nodeEntries ?? []) as Array<[string, import('../graph-executor.js').NodeExecutionState]>) {
         if (!['environment_active_task_step', 'environment_active_task_wait'].includes(node.definition?.type ?? '') || !node.outputs?.state) continue
-        candidates.push({ at: node.endTime ?? node.startTime ?? 0, state: node.outputs.state, program: values.program })
+        candidates.push({
+          at: node.endTime ?? node.startTime ?? 0,
+          state: node.outputs.state as TState,
+          program: values.program as TProgram,
+        })
       }
     }
     return candidates.sort((a, b) => b.at - a.at)[0] ?? null

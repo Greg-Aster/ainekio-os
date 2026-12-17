@@ -1,6 +1,10 @@
 import { readEnvironmentBridgeState, summarizeEnvironmentBridgeState } from './environment-interface/store.js'
 import { currentEnvironmentPerception, retainedEnvironmentPerception, type EnvironmentPerception } from './environment-interface/perception.js'
-import { summarizeDepthSpatialClearance } from './environment-interface/active-task.js'
+import {
+  summarizeDepthSpatialClearance,
+  type ActiveTaskState,
+  type EnvironmentTaskProgram,
+} from './environment-interface/active-task.js'
 import { getEnvironmentBridgeDiagnosticsSnapshot } from './environment-interface/diagnostics.js'
 import { getQueueManager } from './queue/index.js'
 import { openExecutionStore } from './durable-execution/storage.js'
@@ -112,7 +116,9 @@ export async function readRobotStatusLive(username: string, requestedSessionId?:
       if (!rec) continue
       const task = store.task(id)
       const reader = new ExecutionCheckpointer(store, { executionId: id, owner: 'status-read', generation: 0 })
-      const saved = session ? await reader.activeBehaviorSnapshot(session.sessionId) : null
+      const saved = session
+        ? await reader.activeBehaviorSnapshot<ActiveTaskState, EnvironmentTaskProgram>(session.sessionId)
+        : null
       const owned = work.filter(item => item.durable?.executionId === id)
       const events = store.events(id)
       const commands = store.dispatches(id).filter(effect => effect.actionId && record(record(effect.payload).input).sessionId === session?.sessionId)

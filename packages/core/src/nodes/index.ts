@@ -11,7 +11,8 @@
  */
 
 import type { NodeDefinition, NodeSchema, NodeExecutor } from './types.js';
-import { extractSchema, isNodeDefinition } from './types.js';
+import { extractSchema, isNodeDefinition, materializeNodeProperties } from './types.js';
+import { registerNodeContractResolver } from '../durable-execution/runtime-hooks.js';
 
 // Re-export types
 export * from './types.js';
@@ -245,6 +246,11 @@ export function hasNode(id: string): boolean {
   const cleanId = stripPrefix(id);
   return nodeRegistry.has(cleanId);
 }
+
+registerNodeContractResolver({
+  getNode,
+  materializeNodeProperties,
+});
 
 
 // ============================================================================

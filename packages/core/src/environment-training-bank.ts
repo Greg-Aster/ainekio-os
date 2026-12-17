@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { SvelteFlowGraph } from './cognitive-graph-schema.js'
 import { executionDefinition } from './durable-execution/graph-contract.js'
+import { getNodeContractResolver } from './durable-execution/runtime-hooks.js'
 import type { ExecutionStore } from './durable-execution/store.js'
 import { openExecutionStore } from './durable-execution/storage.js'
 import type { NodeExecutionState } from './graph-executor.js'
@@ -470,6 +471,7 @@ function candidateFromNode(
 export async function collectEnvironmentTrainingCandidates(
   store: ExecutionStore, username: string, graph: SvelteFlowGraph,
 ): Promise<{ candidates: EnvironmentTrainingCandidate[]; matchingExecutions: number; skippedVersions: number }> {
+  if (!getNodeContractResolver()) await import('./nodes/index.js')
   const current = executionDefinition(graph)
   const nodes = new Map(graph.nodes.map(node => [node.id, node]))
   const decisionNodeIds = graph.nodes.filter(node => node.data.nodeType === 'orchestrator_llm'

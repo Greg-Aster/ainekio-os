@@ -1,5 +1,6 @@
 import { validateSvelteFlowGraph, type SvelteFlowGraph } from '../cognitive-graph-schema.js'
-import { getNode, materializeNodeProperties } from '../nodes/index.js'
+import { getNodeContractResolver } from './runtime-hooks.js'
+import type { EnvironmentVisualFrame } from '../types/environment.js'
 import { contentHash, type ExecutionStore } from './store.js'
 import type { CheckpointTransition, DispatchIntent, ExecutionDefinition, ExecutionLease } from './types.js'
 import type { CheckpointConfig } from './checkpointer.js'
@@ -19,9 +20,13 @@ export function executionAbortError(reason: unknown): Error {
 
 /** Resolve against current executable definitions, never against a saved expected hash. */
 export function executionDefinition(graph: SvelteFlowGraph): ExecutionDefinition {
+  const resolver = getNodeContractResolver()
+  if (!resolver) {
+    throw new Error('Node contract resolver is not registered; load the node registry before resolving execution definitions')
+  }
   const nodeVersions: Record<string, string> = {}
   const nodes = graph.nodes.map(instance => {
-    const node = getNode(instance.data.nodeType)
+    const node = resolver.getNode(instance.data.nodeType)
     if (!node) throw new Error(`Unknown executable node ${instance.data.nodeType}`)
     nodeVersions[node.id] = contentHash({
       version: node.version ?? '1',
@@ -31,7 +36,7 @@ export function executionDefinition(graph: SvelteFlowGraph): ExecutionDefinition
     const outputSchema = { type: instance.data.nodeType, ...instance.data.schema }
     return {
       id: instance.id, nodeType: instance.data.nodeType,
-      properties: materializeNodeProperties(node, instance.data.properties),
+      properties: resolver.materializeNodeProperties(node, instance.data.properties),
       muted: Boolean(instance.data.muted),
       activation: {
         mode: instance.data.activation?.mode ?? node.execution.activation,
@@ -100,8 +105,8 @@ export interface GraphNodeExecution {
   recordTask(task: import('./types.js').ExecutionObjective): void
   events(): import('./types.js').ExecutionEvent[]
   pendingEvents(): import('./types.js').ExecutionEvent[]
-  frame(id: string): import('../environment-interface/types.js').EnvironmentVisualFrame | null
-  recordFrames(frames: import('../environment-interface/types.js').EnvironmentVisualFrame[]): void
+  frame(id: string): EnvironmentVisualFrame | null
+  recordFrames(frames: EnvironmentVisualFrame[]): void
   observationHistory(query: import('../visual-observation.js').ObservationHistoryQuery): import('../visual-observation.js').VisualObservationRecord[]
   recordObservation(observation: import('../visual-observation.js').VisualObservationRecord): void
 }

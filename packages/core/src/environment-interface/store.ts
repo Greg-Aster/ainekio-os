@@ -1,3 +1,15 @@
+import {
+  queueEnvironmentBridgeText,
+  reconcileEnvironmentVisualRead,
+} from './command-stream-bus.js';
+import {
+  registerEnvironmentTextStreamSink,
+  registerVisualReadReconciler,
+} from '../durable-execution/runtime-hooks.js';
+
+registerEnvironmentTextStreamSink(queueEnvironmentBridgeText);
+registerVisualReadReconciler(reconcileEnvironmentVisualRead);
+
 export {
   getEnvironmentBridgeStatePath,
   readEnvironmentBridgeState,

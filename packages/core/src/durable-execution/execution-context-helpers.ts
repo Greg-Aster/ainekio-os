@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { ExecutionEvent } from './types.js'
-import { projectSelectorState } from '../environment-interface/task-selection.js'
+import { projectSelectorState } from '../infrastructure/environment-projection.js'
 
 export const EXECUTION_OBSERVATION_ENCODING = 'First observation is complete; later observationChanges replace or remove the named path relative to the previous observation. Image references retain their recorded time.'
 

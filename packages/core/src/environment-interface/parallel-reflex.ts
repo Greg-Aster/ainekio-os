@@ -251,6 +251,7 @@ async function getConversationEntryTemplate(username: string): Promise<CachedCon
   const [{ loadedGraphSource, loadGraphForMode }, { executionDefinition }] = await Promise.all([
     import('../graph-streaming.js'),
     import('../durable-execution/graph-contract.js'),
+    import('../nodes/index.js'),
   ]);
   const loaded = await loadGraphForMode('environment-conversation', username);
   const graphSource = loadedGraphSource(loaded.graph);

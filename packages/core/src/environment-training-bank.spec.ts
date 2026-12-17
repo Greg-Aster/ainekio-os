@@ -16,6 +16,7 @@ setAuditEnabled(false)
 const { validateSvelteFlowGraph } = await import('./cognitive-graph-schema.js')
 const { ExecutionCheckpointer } = await import('./durable-execution/checkpointer.js')
 const { executionDefinition } = await import('./durable-execution/graph-contract.js')
+await import('./nodes/index.js')
 const { ExecutionStore } = await import('./durable-execution/store.js')
 const {
   collectEnvironmentTrainingCandidates,

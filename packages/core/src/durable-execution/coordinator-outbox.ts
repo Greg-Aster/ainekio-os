@@ -16,7 +16,7 @@ import {
 } from '../conversation-buffer.js'
 import { getAuthenticatedRuntimeId, getCurrentlyActiveUser } from '../sessions.js'
 import { eventBus } from '../infrastructure/event-bus/client.js'
-import { queueEnvironmentBridgeText } from '../environment-interface/store.js'
+import { getEnvironmentTextStreamSink } from './runtime-hooks.js'
 
 /** The same admission contract is used by relay and by an early accepting worker. */
 export function executionWorkInput(store: ExecutionStore, effect: DispatchRecord): TaskInput {
@@ -185,6 +185,10 @@ export async function relayExecutionOutbox(
       continue
     }
     if (effect.kind === 'environment_text_stream') {
+      const sink = getEnvironmentTextStreamSink()
+      if (!sink) {
+        throw new ExecutionDeliveryError('Environment text stream sink is not registered')
+      }
       const request = effect.payload as {
         sessionId?: string
         text: string
@@ -193,7 +197,7 @@ export async function relayExecutionOutbox(
         cognitiveMode?: string
         timestamp?: string
       }
-      queueEnvironmentBridgeText({
+      sink({
         ...request,
         id: effect.effectId,
         executionId,

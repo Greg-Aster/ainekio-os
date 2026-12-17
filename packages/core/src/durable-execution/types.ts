@@ -1,5 +1,6 @@
 import type { Priority } from '../queue/types.js'
 import type { RobotStatusTask } from '../robot-status.js'
+import type { EnvironmentVisualFrame } from '../types/environment.js'
 
 /** Durable execution identity is independent of conversation, jobs and body actions. */
 export interface ExecutionDefinition {
@@ -106,7 +107,7 @@ export interface CheckpointTransition {
   dispatches?: DispatchIntent[]
   status?: ExecutionStatus
   task?: ExecutionObjective
-  frames?: import('../environment-interface/types.js').EnvironmentVisualFrame[]
+  frames?: EnvironmentVisualFrame[]
   observations?: import('../visual-observation.js').VisualObservationRecord[]
   /** History read by this node, retained with its output even if its source is pruned meanwhile. */
   retainedObservations?: import('../visual-observation.js').VisualObservationRecord[]

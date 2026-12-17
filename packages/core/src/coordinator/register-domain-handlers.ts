@@ -8,12 +8,26 @@
  */
 
 import { registerDefaultWorkHandler } from '../queue/work-handler-registry.js';
+import {
+  registerEnvironmentTextStreamSink,
+  registerNodeContractResolver,
+  registerVisualReadReconciler,
+} from '../durable-execution/runtime-hooks.js';
+import { getNode, materializeNodeProperties } from '../nodes/index.js';
+import {
+  queueEnvironmentBridgeText,
+  reconcileEnvironmentVisualRead,
+} from '../environment-interface/store.js';
 
 let domainHandlersRegistered = false;
 
 export function registerDomainWorkHandlers(): void {
   if (domainHandlersRegistered) return;
   domainHandlersRegistered = true;
+
+  registerNodeContractResolver({ getNode, materializeNodeProperties });
+  registerEnvironmentTextStreamSink(queueEnvironmentBridgeText);
+  registerVisualReadReconciler(reconcileEnvironmentVisualRead);
 
   registerDefaultWorkHandler('chat.persona', async (task, context) => {
     const { executeChatWork } = await import('../api/chat-work-handler.js');

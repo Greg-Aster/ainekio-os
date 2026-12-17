@@ -1,3 +1,7 @@
+import type { EnvironmentVisualFrame } from '../types/environment.js';
+
+export type { EnvironmentVisualFrame };
+
 export type EnvironmentActionType =
   | 'move'
   | 'look'
@@ -99,20 +103,6 @@ export interface EnvironmentBridgeTextStreamItem {
   cognitiveMode?: string;
   executionId?: string;
   timestamp: string;
-}
-
-export interface EnvironmentVisualFrame {
-  id: string;
-  timestamp: string;
-  mimeType?: string;
-  url?: string;
-  dataUrl?: string;
-  width?: number;
-  height?: number;
-  altText?: string;
-  source?: string;
-  camera?: Record<string, unknown>;
-  metadata?: Record<string, unknown>;
 }
 
 export interface EnvironmentCoordinate {

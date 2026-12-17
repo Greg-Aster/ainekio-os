@@ -3,60 +3,6 @@
   "generatedAt": "manual",
   "violations": [
     {
-      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/checkpointer.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/durable-execution/checkpointer.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/coordinator-outbox.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/durable-execution/coordinator-outbox.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/execution-context-helpers.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/task-selection.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/durable-execution/execution-context-helpers.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/task-selection.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/graph-contract.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/durable-execution/graph-contract.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/graph-contract.ts:engine layer imports domain/surface module \"packages/core/src/nodes/index.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/durable-execution/graph-contract.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/nodes/index.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/recovery.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/durable-execution/recovery.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/store.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/store.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/timing.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/durable-execution/store.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/timing.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/store.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/durable-execution/store.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/durable-execution/types.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/durable-execution/types.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)"
-    },
-    {
       "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)",
       "rule": "core-internal-layer-inversion",
       "file": "packages/core/src/queue/execution-engine.ts",

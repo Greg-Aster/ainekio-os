@@ -12,7 +12,7 @@ import { ExecutionCheckpointer } from './checkpointer.js'
 import { retireBufferAdmissions } from '../conversation-buffer.js'
 import { isLocked, profileMemoryResetLockName } from '../locks.js'
 import { deliverWorkFailureNotice } from '../queue/failure-notices.js'
-import { reconcileEnvironmentVisualRead } from '../environment-interface/store.js'
+import { getVisualReadReconciler } from './runtime-hooks.js'
 
 const IDLE_SWEEP_RECHECK_MS = 60_000
 
@@ -129,10 +129,11 @@ export async function recoverDurableExecutions(manager: UnifiedQueueManager, ret
   await yieldToIO()
   dispatchReady()
   if (!stillActive()) return
+  const reconcileVisualRead = getVisualReadReconciler()
   for (const task of tasks.filter(task => task.handler === 'environment.visual-read'
     && ['queued', 'leased', 'waiting'].includes(task.state))) {
     if (!stillActive()) return
-    reconcileEnvironmentVisualRead(manager.getTask(task.id) ?? task, manager)
+    reconcileVisualRead?.(manager.getTask(task.id) ?? task, manager)
   }
   for (const task of tasks.filter(task => task.failureNoticePending)) {
     if (!stillActive()) break
