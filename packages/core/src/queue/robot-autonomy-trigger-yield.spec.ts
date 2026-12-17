@@ -26,7 +26,7 @@ mock.module('../users.js', { namedExports: { ...users,
 const streaming = await import('../graph-streaming.js');
 mock.module('../graph-streaming.js', { namedExports: { ...streaming,
   loadGraphForMode: async () => ({ graph: {}, source: 'fixture' }) } });
-const { executeRobotAutonomyTriggerWork } = await import('./robot-autonomy-trigger-handler.js');
+const { executeRobotAutonomyTriggerWork } = await import('../active-operator/robot-autonomy-trigger-handler.js');
 
 test('Controller preserves a yielded execution before its decision node runs', async () => {
   returnedState = { ...returnedState, status: 'waiting', error: undefined,

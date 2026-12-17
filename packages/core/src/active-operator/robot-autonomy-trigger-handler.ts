@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { audit } from '../audit.js'
-import { getOperatorMode } from '../active-operator/mode-controller.js'
+import { getOperatorMode } from './mode-controller.js'
 import { canWriteMemory } from '../cognitive-mode.js'
 import { withUserContext } from '../context.js'
 import {
@@ -11,8 +11,8 @@ import {
   robotOperatorChildGraph,
   type RobotOperatorStimulusAgent,
 } from '../robot-operator.js'
-import type { QueuedTask } from './types.js'
-import type { WorkHandlerContext } from './execution-engine.js'
+import type { QueuedTask } from '../queue/types.js'
+import type { WorkHandlerContext } from '../queue/execution-engine.js'
 import { ExecutionConflictError } from '../durable-execution/types.js'
 import { getUserByUsername } from '../users.js'
 

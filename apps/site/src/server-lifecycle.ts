@@ -7,6 +7,7 @@
  */
 
 import { claimWorkCoordinatorOwnership, ensureQueueSystemStarted, getQueueSystem } from '@metahuman/core/queue';
+import { registerDomainWorkHandlers } from '@metahuman/core/coordinator/register-domain-handlers';
 import { getModeController } from '@metahuman/core/active-operator/mode';
 import { startAuthenticatedModelServices } from '@metahuman/core/llm-backend';
 import { eventBus } from '@metahuman/core/event-bus';
@@ -25,6 +26,7 @@ let unsubscribeModelServices: (() => void) | null = null;
 export function ensureServerLifecycleStarted(): Promise<void> {
   if (bootPromise) return bootPromise;
   claimWorkCoordinatorOwnership();
+  registerDomainWorkHandlers();
   unsubscribeModelServices = startAuthenticatedModelServices();
   const pending = ensureQueueSystemStarted()
     .then(() => {

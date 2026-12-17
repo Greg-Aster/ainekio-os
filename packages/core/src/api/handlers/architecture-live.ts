@@ -544,19 +544,25 @@ function extractRegisteredRoutes(rootDir: string): Array<{ method: string; patte
 
 function extractExecutionHandlers(rootDir: string): string[] {
   const handlers = new Set<string>();
-  const engineFile = path.join(rootDir, 'packages/core/src/queue/execution-engine.ts');
-  const fallbackFile = path.join(MODULE_REPO_ROOT, 'packages/core/src/queue/execution-engine.ts');
-  const target = fs.existsSync(engineFile) ? engineFile : fallbackFile;
-  try {
-    const content = fs.readFileSync(target, 'utf8');
-    for (const match of content.matchAll(/this\.registerHandler\(\s*['"]([^'"]+)['"]/g)) {
-      handlers.add(match[1]);
+  const handlerSourceRelPaths = [
+    'packages/core/src/queue/execution-engine.ts',
+    'packages/core/src/coordinator/register-domain-handlers.ts',
+  ];
+  for (const relPath of handlerSourceRelPaths) {
+    const candidate = path.join(rootDir, relPath);
+    const fallback = path.join(MODULE_REPO_ROOT, relPath);
+    const target = fs.existsSync(candidate) ? candidate : fallback;
+    try {
+      const content = fs.readFileSync(target, 'utf8');
+      for (const match of content.matchAll(/(?:this\.registerHandler|registerDefaultWorkHandler)\(\s*['"]([^'"]+)['"]/g)) {
+        handlers.add(match[1]);
+      }
+      for (const match of content.matchAll(/'(workflow\.robot-[^']+)'/g)) {
+        handlers.add(match[1]);
+      }
+    } catch {
+      // Ignore missing source in isolated environments.
     }
-    for (const match of content.matchAll(/'(workflow\.robot-[^']+)'/g)) {
-      handlers.add(match[1]);
-    }
-  } catch {
-    // Ignore missing source in isolated environments.
   }
   for (const def of Object.values(AGENT_CATALOG_DEFINITIONS)) {
     if (def.lifecycle === 'scheduled-work' && (!def.handler || def.handler.startsWith('agent.'))) {

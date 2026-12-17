@@ -140,7 +140,7 @@ assert.ok(
   'desire owner actions must use the sole Desire Agent admission contract',
 );
 assert.ok(
-  source('packages/core/src/queue/execution-engine.ts').includes("registerHandler('agency.desire-checkin'"),
+  source('packages/core/src/coordinator/register-domain-handlers.ts').includes("registerDefaultWorkHandler('agency.desire-checkin'"),
   'desire check-in work must have one coordinator-owned executor',
 );
 

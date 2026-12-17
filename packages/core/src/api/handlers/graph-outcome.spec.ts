@@ -106,7 +106,7 @@ const streamingMock = mock.module('../../graph-streaming.js', { namedExports: {
 const { handleExecuteGraphStream } = await import('./execute-graph-stream.js');
 const { handlePersonaChat } = await import('./persona-chat.js');
 const { extractResponsePipelineResult, streamResponsePipeline, handleResponsePipelineApi } = await import('./response-pipeline.js');
-const { executeRobotAutonomyTriggerWork } = await import('../../queue/robot-autonomy-trigger-handler.js');
+const { executeRobotAutonomyTriggerWork } = await import('../../active-operator/robot-autonomy-trigger-handler.js');
 // The public chat route requires authentication; its transport establishes this
 // profile context before entering the handler or consuming its response stream.
 const requestUser = { isAuthenticated: true, userId: username, username, role: 'owner' as const };

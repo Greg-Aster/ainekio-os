@@ -2,6 +2,7 @@
 
 import { ensureQueueSystemStarted, getQueueSystem } from '../queue/queue-system.js';
 import { claimWorkCoordinatorOwnership } from '../queue/work-submission.js';
+import { registerDomainWorkHandlers } from '../coordinator/register-domain-handlers.js';
 
 export interface MobileAgentContext {
   username?: string;
@@ -28,6 +29,7 @@ export async function initializeMobileAgents(
   agents: MobileAgentRegistration[] = [],
 ): Promise<void> {
   claimWorkCoordinatorOwnership();
+  registerDomainWorkHandlers();
   const system = await ensureQueueSystemStarted();
   for (const agent of agents) {
     const handlerId = agent.handler || `agent.${agent.id}`;

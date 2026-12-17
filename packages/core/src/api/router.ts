@@ -237,6 +237,9 @@ import {
 import { handleUpdateActiveOperatorConfig, handleActiveOperatorControl } from './handlers/active-operator.js';
 import { handleGetServerInfo } from './handlers/server-info.js';
 import { handleGetArchitectureDiff, handleGetArchitectureLive } from './handlers/architecture-live.js';
+import { registerDomainWorkHandlers } from '../coordinator/register-domain-handlers.js';
+
+registerDomainWorkHandlers();
 
 // ============================================================================
 // Route Registry

@@ -5,9 +5,10 @@ import { ROOT } from '../path-builder.js'
 import { withUserContext } from '../context.js'
 import { getNode } from '../nodes/index.js'
 import { listUsers } from '../users.js'
-import { executeDesireExecutionWork } from '../queue/desire-execution-handler.js'
-import { executeDesireOutcomeReviewWork } from '../queue/desire-outcome-handler.js'
-import { executeDesireCheckinWork } from '../queue/desire-checkin-handler.js'
+import { executeDesireExecutionWork } from './desire-execution-handler.js'
+import { executeDesireOutcomeReviewWork } from './desire-outcome-handler.js'
+import { executeDesireCheckinWork } from './desire-checkin-handler.js'
+import { registerDomainWorkHandlers } from '../coordinator/register-domain-handlers.js'
 import { ExecutionEngine } from '../queue/execution-engine.js'
 import { UnifiedQueueManager } from '../queue/unified-queue-manager.js'
 import { DEFAULT_HANDLERS } from '../queue/types.js'
@@ -23,6 +24,8 @@ import {
 } from './executor.js'
 import { initializeScratchpadSummary, type Desire, type DesireExecution } from './types.js'
 import type { GraphExecutionState } from '../graph-executor.js'
+
+registerDomainWorkHandlers()
 
 function approvedDesire(id = 'desire-1'): Desire {
   return {
@@ -514,9 +517,9 @@ test('desire execution service and queue handlers enforce owner RBAC (C1)', asyn
   }
 
   for (const handlerPath of [
-    'packages/core/src/queue/desire-execution-handler.ts',
-    'packages/core/src/queue/desire-outcome-handler.ts',
-    'packages/core/src/queue/desire-checkin-handler.ts',
+    'packages/core/src/agency/desire-execution-handler.ts',
+    'packages/core/src/agency/desire-outcome-handler.ts',
+    'packages/core/src/agency/desire-checkin-handler.ts',
   ]) {
     const handlerSource = fs.readFileSync(`${ROOT}/${handlerPath}`, 'utf8')
     assert.match(handlerSource, /user\.role !== 'owner'/, `${handlerPath} enforces owner role`)

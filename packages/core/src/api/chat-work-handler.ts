@@ -1,8 +1,8 @@
-import type { UnifiedRequest, UnifiedResponse, UnifiedUser } from '../api/types.js';
+import type { UnifiedRequest, UnifiedResponse, UnifiedUser } from './types.js';
 import { withUserContext } from '../context.js';
 import { getUserByUsername } from '../users.js';
-import type { WorkHandlerContext } from './execution-engine.js';
-import type { QueuedTask } from './types.js';
+import type { WorkHandlerContext } from '../queue/execution-engine.js';
+import type { QueuedTask } from '../queue/types.js';
 
 type ChatKind = 'persona' | 'response-pipeline';
 
@@ -107,9 +107,9 @@ export async function executeChatWork(
     },
     async () => {
       const response = kind === 'response-pipeline'
-        ? await import('../api/handlers/response-pipeline.js').then(({ handleResponsePipelineApi }) =>
+        ? await import('./handlers/response-pipeline.js').then(({ handleResponsePipelineApi }) =>
             handleResponsePipelineApi(request))
-        : await import('../api/handlers/persona-chat.js').then(({ handlePersonaChat }) =>
+        : await import('./handlers/persona-chat.js').then(({ handlePersonaChat }) =>
             handlePersonaChat(request));
 
       return drainResponse(response, context);

@@ -3,12 +3,12 @@ import {
   archiveDesireWork,
   type DesireArchiveResult,
   type DesireOutcomeReviewResult,
-} from '../agency/desire-outcome-service.js'
+} from './desire-outcome-service.js'
 import { withUserContext } from '../context.js'
 import { getUserByUsername } from '../users.js'
-import type { WorkHandlerContext } from './execution-engine.js'
-import type { QueuedTask } from './types.js'
-import { buildDesireAgentTaskInput } from './work-submission.js'
+import type { WorkHandlerContext } from '../queue/execution-engine.js'
+import type { QueuedTask } from '../queue/types.js'
+import { buildDesireAgentTaskInput } from '../queue/work-submission.js'
 
 export async function executeDesireOutcomeReviewWork(
   task: QueuedTask,
@@ -25,7 +25,7 @@ export async function executeDesireOutcomeReviewWork(
 
   if (task.input.operation === 'archive') {
     if (!desireId) throw new Error('Desire archival requires a desire ID')
-    const { getQueueSystem } = await import('./queue-system.js')
+    const { getQueueSystem } = await import('../queue/queue-system.js')
     return withUserContext(
       { userId: user.id, username: user.username, role: user.role },
       () => archiveDesireWork(user.username, desireId,

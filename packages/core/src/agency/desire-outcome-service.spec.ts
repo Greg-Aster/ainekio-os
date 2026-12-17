@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import test from 'node:test'
 import type { GraphExecutionState } from '../graph-executor.js'
 import { ROOT } from '../path-builder.js'
+import { registerDomainWorkHandlers } from '../coordinator/register-domain-handlers.js'
 import { ExecutionEngine } from '../queue/execution-engine.js'
 import { UnifiedQueueManager } from '../queue/unified-queue-manager.js'
 import { DEFAULT_HANDLERS } from '../queue/types.js'
@@ -10,6 +11,8 @@ import { buildDesireAgentTaskInput } from '../queue/work-submission.js'
 import { createDesireOutcomeReviewer } from './desire-outcome-service.js'
 import { evaluateDesireOutcomeReviewGraph } from './executor.js'
 import type { Desire } from './types.js'
+
+registerDomainWorkHandlers()
 
 function desire(status: Desire['status'] = 'awaiting_review'): Desire {
   return {

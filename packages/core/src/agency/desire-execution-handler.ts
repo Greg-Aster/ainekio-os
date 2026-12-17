@@ -1,11 +1,11 @@
 import {
   executeApprovedDesires,
   type ApprovedDesireExecutionResult,
-} from '../agency/desire-execution-service.js'
+} from './desire-execution-service.js'
 import { withUserContext } from '../context.js'
 import { getUserByUsername } from '../users.js'
-import type { WorkHandlerContext } from './execution-engine.js'
-import type { QueuedTask } from './types.js'
+import type { WorkHandlerContext } from '../queue/execution-engine.js'
+import type { QueuedTask } from '../queue/types.js'
 
 function namedSse(event: string, data: Record<string, unknown>): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`

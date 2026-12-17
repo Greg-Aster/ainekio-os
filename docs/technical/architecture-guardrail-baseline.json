@@ -57,42 +57,6 @@
       "message": "engine layer imports domain/surface module \"packages/core/src/environment-interface/types.js\" (runtime)"
     },
     {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/chat-work-handler.ts:engine layer imports domain/surface module \"packages/core/src/api/handlers/persona-chat.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/chat-work-handler.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/api/handlers/persona-chat.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/chat-work-handler.ts:engine layer imports domain/surface module \"packages/core/src/api/handlers/response-pipeline.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/chat-work-handler.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/api/handlers/response-pipeline.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/chat-work-handler.ts:engine layer imports domain/surface module \"packages/core/src/api/types.js\" (type)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/chat-work-handler.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/api/types.js\" (type)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/desire-checkin-handler.ts:engine layer imports domain/surface module \"packages/core/src/agency/desire-checkin.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/desire-checkin-handler.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/agency/desire-checkin.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/desire-execution-handler.ts:engine layer imports domain/surface module \"packages/core/src/agency/desire-execution-service.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/desire-execution-handler.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/agency/desire-execution-service.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/desire-outcome-handler.ts:engine layer imports domain/surface module \"packages/core/src/agency/desire-outcome-service.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/desire-outcome-handler.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/agency/desire-outcome-service.js\" (runtime)"
-    },
-    {
       "id": "core-internal-layer-inversion:packages/core/src/queue/execution-engine.ts:engine layer imports domain/surface module \"packages/core/src/environment-interface/active-task.js\" (runtime)",
       "rule": "core-internal-layer-inversion",
       "file": "packages/core/src/queue/execution-engine.ts",
@@ -133,12 +97,6 @@
       "rule": "core-internal-layer-inversion",
       "file": "packages/core/src/queue/queue-system.ts",
       "message": "engine layer imports domain/surface module \"packages/core/src/subconscious-governor/foreground-mind.js\" (runtime)"
-    },
-    {
-      "id": "core-internal-layer-inversion:packages/core/src/queue/robot-autonomy-trigger-handler.ts:engine layer imports domain/surface module \"packages/core/src/active-operator/mode-controller.js\" (runtime)",
-      "rule": "core-internal-layer-inversion",
-      "file": "packages/core/src/queue/robot-autonomy-trigger-handler.ts",
-      "message": "engine layer imports domain/surface module \"packages/core/src/active-operator/mode-controller.js\" (runtime)"
     },
     {
       "id": "core-root-junk-drawer:packages/core/src/adapters.ts:loose file in packages/core/src/ root; place in a domain subdirectory",

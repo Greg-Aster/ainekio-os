@@ -58,7 +58,7 @@ Core API Handlers (fail-closed 401/403/423 + session-validated SSE heartbeats)
 - `POST /api/internal/work-coordinator/enqueue` enforces loopback-only host/proxy-header validation in both `router.ts` and `unified-queue.ts` even when `MH_EXPOSURE_MODE=shared`.
 
 ### Execution Engine & Finite-Agent Isolation
-- **Owner:** [execution-engine.ts](../../../packages/core/src/queue/execution-engine.ts), [queue-system.ts](../../../packages/core/src/queue/queue-system.ts), [chat-work-handler.ts](../../../packages/core/src/queue/chat-work-handler.ts)
+- **Owner:** [execution-engine.ts](../../../packages/core/src/queue/execution-engine.ts), [queue-system.ts](../../../packages/core/src/queue/queue-system.ts), [chat-work-handler.ts](../../../packages/core/src/api/chat-work-handler.ts)
 - `ExecutionEngine.registerAgentHandler()` and `resolveHandler()` enforce `/^[a-z0-9]+(?:-[a-z0-9]+)*$/`, reject persistent services (`lifecycle === 'service'`), and pass `{ allowService: false }` to `resolveAgentExecutablePath()`. Unsafe dynamic handler registration from `QueueSystem.enqueue()` is removed.
 - Spawned agents receive an allowlisted child environment (`buildSanitizedAgentEnv()`), stripping unrelated host secrets (`MH_ENVIRONMENT_BRIDGE_TOKEN`, `MH_ENVIRONMENT_ADAPTER_TOKEN`, `MH_TERMINAL_VIEWER_TOKEN`, cloud API keys) while retaining required runtime vars and `MH_TASK_PAYLOAD`.
 - `dispatchReady()` attaches `.catch()` so handler or post-handler receipt delivery failures on locked profiles never terminate Node 22 with an unhandled rejection. Post-handler `complete()` persistence failures never re-queue already-completed work.

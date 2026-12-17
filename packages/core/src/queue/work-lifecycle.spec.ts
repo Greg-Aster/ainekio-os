@@ -333,7 +333,7 @@ test('importState runs supersedePendingDisplay in chronological createdAt order 
 test('chat-work-handler buffers split-chunk SSE error frames and enforces authoritative live user resolution', async () => {
   const { spawnSync } = await import('node:child_process');
   const chatRoot = fs.mkdtempSync(path.join(root, 'chat-handler-'));
-  const handlerUrl = JSON.stringify(new URL('./chat-work-handler.ts', import.meta.url).href);
+  const handlerUrl = JSON.stringify(new URL('../api/chat-work-handler.ts', import.meta.url).href);
   const personaChatUrl = JSON.stringify(new URL('../api/handlers/persona-chat.ts', import.meta.url).href);
   const usersUrl = JSON.stringify(new URL('../users.ts', import.meta.url).href);
   try {

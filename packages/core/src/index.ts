@@ -496,6 +496,12 @@ export * from './model-defaults.js';
 export * from './voice-service-manager.js';
 export type { TTSOutputDelivery } from './nodes/output/tts.node.js';
 
+import { registerDomainWorkHandlers } from './coordinator/register-domain-handlers.js';
+
+registerDomainWorkHandlers();
+
+export { registerDomainWorkHandlers } from './coordinator/register-domain-handlers.js';
+
 // Version
 export const VERSION = '0.1.0';
 export const PHASE = 'Phase 1-2: Intelligence & Autonomy (Multi-User)';

@@ -1,8 +1,8 @@
-import { runDesireCheckin, type DesireCheckinResult } from '../agency/desire-checkin.js';
+import { runDesireCheckin, type DesireCheckinResult } from './desire-checkin.js';
 import { withUserContext } from '../context.js';
 import { getUserByUsername } from '../users.js';
-import type { WorkHandlerContext } from './execution-engine.js';
-import type { QueuedTask } from './types.js';
+import type { WorkHandlerContext } from '../queue/execution-engine.js';
+import type { QueuedTask } from '../queue/types.js';
 
 export async function executeDesireCheckinWork(
   task: QueuedTask,

@@ -1,0 +1,42 @@
+/**
+ * Composition root for domain-owned Work Coordinator handlers.
+ *
+ * Registers chat, agency (desire), and robot-autonomy work handlers with the
+ * queue engine's default handler registry via lazy dynamic imports so the
+ * queue engine layer (`packages/core/src/queue/`) has zero imports into
+ * `api/`, `agency/`, or `active-operator/`.
+ */
+
+import { registerDefaultWorkHandler } from '../queue/work-handler-registry.js';
+
+let domainHandlersRegistered = false;
+
+export function registerDomainWorkHandlers(): void {
+  if (domainHandlersRegistered) return;
+  domainHandlersRegistered = true;
+
+  registerDefaultWorkHandler('chat.persona', async (task, context) => {
+    const { executeChatWork } = await import('../api/chat-work-handler.js');
+    return executeChatWork('persona', task, context);
+  });
+  registerDefaultWorkHandler('chat.response-pipeline', async (task, context) => {
+    const { executeChatWork } = await import('../api/chat-work-handler.js');
+    return executeChatWork('response-pipeline', task, context);
+  });
+  registerDefaultWorkHandler('agency.desire-checkin', async (task, context) => {
+    const { executeDesireCheckinWork } = await import('../agency/desire-checkin-handler.js');
+    return executeDesireCheckinWork(task, context);
+  });
+  registerDefaultWorkHandler('agency.desire-execute', async (task, context) => {
+    const { executeDesireExecutionWork } = await import('../agency/desire-execution-handler.js');
+    return executeDesireExecutionWork(task, context);
+  });
+  registerDefaultWorkHandler('agency.desire-outcome-review', async (task, context) => {
+    const { executeDesireOutcomeReviewWork } = await import('../agency/desire-outcome-handler.js');
+    return executeDesireOutcomeReviewWork(task, context);
+  });
+  registerDefaultWorkHandler('workflow.robot-autonomy-controller', async (task, context) => {
+    const { executeRobotAutonomyTriggerWork } = await import('../active-operator/robot-autonomy-trigger-handler.js');
+    return executeRobotAutonomyTriggerWork(task, context);
+  });
+}

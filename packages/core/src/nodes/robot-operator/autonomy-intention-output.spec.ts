@@ -178,6 +178,8 @@ test('live controller and autonomous environment.observation coordinator handler
   const { createUser } = await import('../../users.js')
   const { UnifiedQueueManager } = await import('../../queue/unified-queue-manager.js')
   const { ExecutionEngine } = await import('../../queue/execution-engine.js')
+  const { registerDomainWorkHandlers } = await import('../../coordinator/register-domain-handlers.js')
+  registerDomainWorkHandlers()
 
   const user = createUser('autonomy-mem-owner', 'fixture-pass', 'owner')
   fs.mkdirSync(path.join(root, 'etc/cognitive-graphs'), { recursive: true })

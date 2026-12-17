@@ -11,11 +11,13 @@ const sleepRuntimeFile = path.join(os.tmpdir(), `metahuman-work-coordinator-slee
 process.env.MH_SLEEP_RUNTIME_FILE = sleepRuntimeFile;
 process.on('exit', () => fs.rmSync(sleepRuntimeFile, { force: true }));
 
-const [{ ExecutionEngine }, { SLEEP_WORKFLOW_STAGES }, { TriggerManager }] = await Promise.all([
+const [{ ExecutionEngine }, { SLEEP_WORKFLOW_STAGES }, { TriggerManager }, { registerDomainWorkHandlers }] = await Promise.all([
   import('./execution-engine.js'),
   import('./sleep-workflow.js'),
   import('./trigger-manager.js'),
+  import('../coordinator/register-domain-handlers.js'),
 ]);
+registerDomainWorkHandlers();
 
 async function waitFor(
   predicate: () => boolean,

@@ -16,6 +16,7 @@ export * from './types.js';
 // Core components
 export { UnifiedQueueManager, getQueueManager, resetQueueManager } from './unified-queue-manager.js';
 export { ExecutionEngine } from './execution-engine.js';
+export { registerDefaultWorkHandler } from './work-handler-registry.js';
 export { TriggerManager } from './trigger-manager.js';
 export type {
   TriggerHandlerHealth,

@@ -54,7 +54,7 @@ test('Desire Agent is the sole public trigger and lifecycle admission owner', ()
     'packages/core/src/nodes/response/response-action-router.node.ts',
     'brain/agents/desire-planner/core.ts',
     'packages/core/src/nodes/agency/desire-executor.node.ts',
-    'packages/core/src/queue/desire-outcome-handler.ts',
+    'packages/core/src/agency/desire-outcome-handler.ts',
   ]) {
     const contents = source(caller)
     assert.match(contents, /(?:submit|build)DesireAgent/)

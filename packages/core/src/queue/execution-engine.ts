@@ -6,6 +6,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { UnifiedQueueManager, getQueueManager } from './unified-queue-manager.js';
+import {
+  getDefaultWorkHandler,
+  getDefaultWorkHandlerIds,
+  hasDefaultWorkHandler,
+  subscribeDefaultWorkHandlers,
+} from './work-handler-registry.js';
 import { WorkOutcomeUnknownError, type QueueEvent, type QueuedTask } from './types.js';
 import { audit } from '../audit.js';
 import { ROOT } from '../paths.js';
@@ -284,6 +290,7 @@ export class ExecutionEngine {
   private readonly activeExecutions = new Map<string, Promise<void>>();
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly queueListener: (event: QueueEvent) => void;
+  private readonly unsubscribeDefaultHandlers: () => void;
   private readonly wakeFallbackMs: number;
   private readonly options: ExecutionEngineOptions;
   private shutdownController = new AbortController();
@@ -298,9 +305,11 @@ export class ExecutionEngine {
     this.registerDefaultHandlers();
     this.queueListener = (event) => this.onQueueEvent(event);
     this.queueManager.addEventListener(this.queueListener);
+    this.unsubscribeDefaultHandlers = subscribeDefaultWorkHandlers(() => this.wake());
   }
 
   dispose(): void {
+    this.unsubscribeDefaultHandlers();
     this.queueManager.removeEventListener?.(this.queueListener);
   }
 
@@ -315,11 +324,11 @@ export class ExecutionEngine {
   }
 
   hasHandler(handlerId: string): boolean {
-    return this.handlers.has(handlerId);
+    return this.handlers.has(handlerId) || hasDefaultWorkHandler(handlerId);
   }
 
   getHandlerIds(): string[] {
-    return [...this.handlers.keys()].sort();
+    return [...new Set([...this.handlers.keys(), ...getDefaultWorkHandlerIds()])].sort();
   }
 
   registerAgentHandler(agentId: string, handlerId = agentHandlerId(agentId)): boolean {
@@ -587,26 +596,6 @@ export class ExecutionEngine {
       this.registerHandler(handlerId, (task, context) => this.runAgent(task, agentId, context.signal));
     }
 
-    this.registerHandler('chat.persona', async (task, context) => {
-      const { executeChatWork } = await import('./chat-work-handler.js');
-      return executeChatWork('persona', task, context);
-    });
-    this.registerHandler('chat.response-pipeline', async (task, context) => {
-      const { executeChatWork } = await import('./chat-work-handler.js');
-      return executeChatWork('response-pipeline', task, context);
-    });
-    this.registerHandler('agency.desire-checkin', async (task, context) => {
-      const { executeDesireCheckinWork } = await import('./desire-checkin-handler.js');
-      return executeDesireCheckinWork(task, context);
-    });
-    this.registerHandler('agency.desire-execute', async (task, context) => {
-      const { executeDesireExecutionWork } = await import('./desire-execution-handler.js');
-      return executeDesireExecutionWork(task, context);
-    });
-    this.registerHandler('agency.desire-outcome-review', async (task, context) => {
-      const { executeDesireOutcomeReviewWork } = await import('./desire-outcome-handler.js');
-      return executeDesireOutcomeReviewWork(task, context);
-    });
     this.registerHandler('environment.observation', async (task, context) => {
       const observation = task.input.observation ?? task.input;
       const actionContext = isRecord(task.input.actionContext)
@@ -726,10 +715,6 @@ export class ExecutionEngine {
         robotObserver,
         effect: summarizeEnvironmentGraphEffect(graphState),
       };
-    });
-    this.registerHandler('workflow.robot-autonomy-controller', async (task, context) => {
-      const { executeRobotAutonomyTriggerWork } = await import('./robot-autonomy-trigger-handler.js');
-      return executeRobotAutonomyTriggerWork(task, context);
     });
 
     this.registerHandler('training.personalization', async (task, context) => {
@@ -1165,7 +1150,7 @@ export class ExecutionEngine {
   }
 
   private resolveHandler(task: QueuedTask): WorkHandler | undefined {
-    const registered = this.handlers.get(task.handler);
+    const registered = this.handlers.get(task.handler) ?? getDefaultWorkHandler(task.handler);
     if (registered) return registered;
     if (!task.handler.startsWith('agent.')) return undefined;
     const agentId = task.handler.slice('agent.'.length);

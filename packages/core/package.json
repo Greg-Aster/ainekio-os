@@ -24,6 +24,7 @@
     "./active-operator/mode": "./src/active-operator/mode-controller.ts",
     "./subconscious-governor": "./src/subconscious-governor/index.ts",
     "./queue": "./src/queue/index.ts",
+    "./coordinator/register-domain-handlers": "./src/coordinator/register-domain-handlers.ts",
     "./memory-metrics-cache": "./src/memory-metrics-cache.ts",
     "./memory-policy": "./src/memory-policy.ts",
     "./model-resolver": "./src/model-resolver.ts",

@@ -332,10 +332,12 @@
       ],
       "sourcePaths": [
         "packages/core/src/queue/",
+        "packages/core/src/coordinator/",
         "packages/core/src/durable-execution/"
       ],
       "sourceLabels": [
         "queue/",
+        "coordinator/",
         "durable-execution/"
       ],
       "class": "execution",
