@@ -28,6 +28,7 @@ const files = sourceRoots.flatMap(sourceFiles);
 const relative = (file: string) => path.relative(ROOT, file);
 const storageOwner = 'packages/core/src/conversation-buffer.ts';
 const designatedNodes = new Set([
+  'packages/core/src/api/handlers/terminal.ts',
   'packages/core/src/nodes/output/conversation-buffer.node.ts',
   'packages/core/src/nodes/output/inner-dialogue-buffer.node.ts',
   'packages/core/src/nodes/output/system-buffer.node.ts',
@@ -258,8 +259,19 @@ const settings = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/chat-settings.j
 for (const key of ['conversationBufferLimit', 'innerBufferLimit', 'systemBufferLimit', 'robotBufferLimit']) {
   assert.ok(settings[key], `Canonical retention setting is required: ${key}`);
 }
-for (const key of ['maxHistoryMessages', 'innerDialogHistoryLimit', 'innerDialogHistoryDays']) {
-  assert.equal(settings[key], undefined, `Legacy retention setting must be absent: ${key}`);
+for (const key of [
+  'maxHistoryMessages',
+  'innerDialogHistoryLimit',
+  'innerDialogHistoryDays',
+  'contextInfluence',
+  'historyInfluence',
+  'facetInfluence',
+  'temperature',
+  'semanticSearchThreshold',
+  'maxContextChars',
+  'userInputPriority',
+]) {
+  assert.equal(settings[key], undefined, `Legacy retention/unwired setting must be absent: ${key}`);
 }
 
 const publicCore = fs.readFileSync(path.join(ROOT, 'packages/core/src/index.ts'), 'utf8');

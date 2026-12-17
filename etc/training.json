@@ -1,5 +1,5 @@
 {
-  "base_model": "unsloth/Qwen3.5-4B",
+  "base_model": "unsloth/Qwen4-35B-A3B",
   "num_train_epochs": 1,
   "max_samples": 3000,
   "lora_rank": 16,
@@ -7,7 +7,7 @@
   "learning_rate": 0.0001,
   "per_device_train_batch_size": 1,
   "gradient_accumulation_steps": 16,
-  "max_seq_length": 2048,
+  "max_seq_length": 4096,
   "quantization": "Q4_K_M",
   "skipGguf": false,
   "trainingTarget": "llama-cpp",
@@ -44,6 +44,6 @@
     "seed": "personalization-v2"
   },
   "lora_dropout": 0,
-  "load_in_4bit": false,
-  "load_in_16bit": true
+  "load_in_4bit": true,
+  "load_in_16bit": false
 }

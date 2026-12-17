@@ -85,7 +85,6 @@ test('Unified Curiosity graph owns outward, inner, and research cognition withou
     'agent_trigger',
     'inner_curiosity_complete',
     'curiosity_research',
-    'tts',
   ]) {
     assert.equal(
       graph.nodes.filter(node => node.data.nodeType === nodeType).length,
@@ -93,6 +92,28 @@ test('Unified Curiosity graph owns outward, inner, and research cognition withou
       `curiosity-mode.json must contain exactly one ${nodeType}`,
     )
   }
+
+  // Outward curiosity questions and private inner-curiosity reflections must stay on separate TTS nodes
+  // so inner curiosity stays muted by default without silencing outward curiosity questions.
+  const ttsNodes = graph.nodes.filter(node => node.data.nodeType === 'tts')
+  assert.equal(ttsNodes.length, 2, 'curiosity-mode.json must separate outward and muted inner TTS nodes')
+  const outwardTts = ttsNodes.find(node => node.id === '9')
+  const innerTts = ttsNodes.find(node => node.id === 'inner-tts-out')
+  assert.ok(outwardTts, 'curiosity-mode.json must keep outward TTS node 9')
+  assert.equal(outwardTts.data.properties?.defaultMode, 'conversation')
+  assert.notEqual(outwardTts.data.properties?.muted, true)
+  assert.ok(innerTts, 'curiosity-mode.json must include dedicated muted inner-tts-out node')
+  assert.equal(innerTts.data.properties?.defaultMode, 'inner')
+  assert.equal(innerTts.data.properties?.muted, true)
+  assert.ok(
+    graph.edges.some(edge => edge.source === 'memory' && edge.target === 'inner-tts-out' && edge.targetHandle === 'innerDialogue'),
+    'private inner curiosity reflections must route exclusively to muted inner-tts-out',
+  )
+  assert.equal(
+    graph.edges.some(edge => edge.target === '9' && edge.targetHandle === 'innerDialogue'),
+    false,
+    'unmuted outward TTS node 9 must never receive innerDialogue edges',
+  )
   for (const retiredInGraph of [
     'persona_formatter',
     'curiosity_question_generator',

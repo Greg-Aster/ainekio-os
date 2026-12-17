@@ -113,8 +113,50 @@ function setupAgentRuntimeSymlink() {
   ensureSymlink(target, linkPath);
 }
 
+function stageSileroVadWebAssets() {
+  const siteDir = path.join(rootDir, 'apps/site');
+  const vadDistDir = path.join(siteDir, 'node_modules/@ricky0123/vad-web/dist');
+  const ortDistDir = path.join(siteDir, 'node_modules/onnxruntime-web/dist');
+  const destDir = path.join(siteDir, 'public/vad');
+
+  if (!fs.existsSync(vadDistDir) || !fs.existsSync(ortDistDir)) {
+    return;
+  }
+
+  fs.mkdirSync(destDir, { recursive: true });
+  const assets = [
+    [vadDistDir, 'silero_vad_v5.onnx'],
+    [vadDistDir, 'vad.worklet.bundle.min.js'],
+    [ortDistDir, 'ort-wasm-simd-threaded.mjs'],
+    [ortDistDir, 'ort-wasm-simd-threaded.wasm'],
+    [ortDistDir, 'ort-wasm-simd-threaded.jsep.mjs'],
+    [ortDistDir, 'ort-wasm-simd-threaded.jsep.wasm'],
+  ];
+
+  let copied = 0;
+  for (const [srcDir, filename] of assets) {
+    const src = path.join(srcDir, filename);
+    const dst = path.join(destDir, filename);
+    if (!fs.existsSync(src)) continue;
+    try {
+      const srcStat = fs.statSync(src);
+      const dstStat = fs.existsSync(dst) ? fs.statSync(dst) : null;
+      if (!dstStat || dstStat.size !== srcStat.size) {
+        fs.copyFileSync(src, dst);
+        copied += 1;
+      }
+    } catch (err) {
+      console.warn(`  ⚠ Could not stage ${filename}: ${err.message}`);
+    }
+  }
+  if (copied > 0) {
+    console.log(`Staged ${copied} Silero VAD / ONNX Runtime Web asset(s) to apps/site/public/vad`);
+  }
+}
+
 // Run setup
 console.log('MetaHuman postinstall: Setting up monorepo symlinks\n');
 setupReactNativeSymlinks();
 setupAgentRuntimeSymlink();
+stageSileroVadWebAssets();
 console.log('\nPostinstall complete!');

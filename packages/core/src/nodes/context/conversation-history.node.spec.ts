@@ -102,3 +102,81 @@ test('pruned flag is true only when conversation messages are actually removed',
     conversation.splice(0, conversation.length, ...original)
   }
 })
+
+test('blockStride anchors the conversation prefix across stride consecutive turns and wraps cleanly by stride', async () => {
+  const original = [...conversation]
+  try {
+    const totalAppends = 36
+    const allTurns = Array.from({ length: totalAppends }, (_, seq) => ({
+      role: seq % 2 === 0 ? 'user' : 'assistant',
+      content: `Turn-${seq}`,
+      timestamp: String(seq),
+      meta: { bufferSeq: seq },
+    }))
+
+    const startsBySeq: number[] = []
+    for (let end = 1; end <= totalAppends; end += 1) {
+      // Simulate canonical disk retention of 30 messages while monotonic bufferSeq continues
+      const persistedOnDisk = allTurns.slice(Math.max(0, end - 30), end)
+      conversation.splice(0, conversation.length, ...persistedOnDisk)
+      const result = await ConversationHistoryNode.execute(
+        {},
+        { username: 'fixture' },
+        { limit: 24, blockStride: 8, includeInnerDialogue: false },
+      )
+      assert.ok(result.history.length <= 24, `window length ${result.history.length} must never exceed limit 24`)
+      assert.equal(result.history[0].role, 'user', 'anchored prefix always starts cleanly on a user turn')
+      startsBySeq.push(result.history[0].meta.bufferSeq)
+    }
+
+    // Appends 0..23 (1..24 messages): anchor stays pinned at bufferSeq 0 for 24 consecutive turns
+    assert.deepEqual(startsBySeq.slice(0, 24), Array(24).fill(0))
+    // Appends 24..31 (8 consecutive appends = 4 full back-and-forth turns): anchor stays pinned at bufferSeq 8
+    assert.deepEqual(startsBySeq.slice(24, 32), Array(8).fill(8))
+    // Appends 32..35: anchor wraps once by 8 to bufferSeq 16 and stays pinned there
+    assert.deepEqual(startsBySeq.slice(32, 36), Array(4).fill(16))
+  } finally {
+    conversation.splice(0, conversation.length, ...original)
+  }
+})
+
+test('blockStride anchors immediately on mixed legacy buffers where older entries lack meta.bufferSeq', async () => {
+  const original = [...conversation]
+  try {
+    // Simulate a pre-upgrade 30-message disk buffer where messages 0..29 lack meta.bufferSeq,
+    // followed by new post-upgrade appends stamped with bufferSeq 30..41.
+    const legacy = Array.from({ length: 30 }, (_, idx) => ({
+      role: idx % 2 === 0 ? 'user' : 'assistant',
+      content: `Legacy-${idx}`,
+      timestamp: String(idx),
+    }))
+    const stamped = Array.from({ length: 12 }, (_, offset) => ({
+      role: (30 + offset) % 2 === 0 ? 'user' : 'assistant',
+      content: `Stamped-${30 + offset}`,
+      timestamp: String(30 + offset),
+      meta: { bufferSeq: 30 + offset },
+    }))
+    const fullStream = [...legacy, ...stamped]
+
+    const firstContents: string[] = []
+    for (let end = 33; end <= 42; end += 1) {
+      // Disk retains the newest 30 messages (mix of unstamped legacy + stamped new entries)
+      conversation.splice(0, conversation.length, ...fullStream.slice(end - 30, end))
+      const result = await ConversationHistoryNode.execute(
+        {},
+        { username: 'fixture' },
+        { limit: 24, blockStride: 8, includeInnerDialogue: false },
+      )
+      assert.ok(result.history.length <= 24)
+      assert.equal(result.history[0].role, 'user')
+      firstContents.push(result.history[0].content)
+    }
+
+    // latestSeq = 32..39 (8 consecutive appends): anchor stays pinned on Legacy-16 (virtual seq 16)
+    assert.deepEqual(firstContents.slice(0, 8), Array(8).fill('Legacy-16'))
+    // latestSeq = 40..41: anchor wraps once by 8 to Legacy-24 (virtual seq 24)
+    assert.deepEqual(firstContents.slice(8, 10), ['Legacy-24', 'Legacy-24'])
+  } finally {
+    conversation.splice(0, conversation.length, ...original)
+  }
+})

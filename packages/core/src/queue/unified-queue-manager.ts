@@ -908,6 +908,15 @@ export class UnifiedQueueManager {
     return events;
   }
 
+  hasActiveSpeechWork(username: string): boolean {
+    for (const task of this.tasks.values()) {
+      if (task.username !== username || TERMINAL_STATES.has(task.state) || task.cancellationRequestedAt) continue;
+      if (task.handler === 'tts.robot-speech' && task.input?.mode !== 'inner') return true;
+      if (task.type === 'environment_command' && task.input?.type === 'speak') return true;
+    }
+    return false;
+  }
+
   private reconcileInterruptedSpeech(task: QueuedTask): Omit<QueueEvent, 'timestamp'>[] {
     if (task.type !== 'environment_command' || task.input.type !== 'speak' || task.state !== 'waiting'
       || !task.waitingReason?.startsWith('outcome_unknown')) return [];

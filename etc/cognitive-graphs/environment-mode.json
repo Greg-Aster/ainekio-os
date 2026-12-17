@@ -60,10 +60,11 @@
         "nodeType": "conversation_history",
         "properties": {
           "mode": "conversation",
-          "limit": 6,
+          "limit": 24,
+          "blockStride": 8,
           "includeInnerDialogue": true
         },
-        "comment": "Bounded recent human-assistant dialogue window (<= 6 turns) plus recent inner dialogue thoughts."
+        "comment": "Block-anchored rolling human-assistant dialogue prefix (<= 24 messages, 8-message KV prefix blocks) plus recent inner dialogue thoughts."
       }
     },
     {
@@ -80,7 +81,7 @@
         "properties": {
           "purpose": "tool_loop"
         },
-        "comment": "Runs once per activation. Builds immutable timestamp-free messages[0] + messages[1] + 6 native tools."
+        "comment": "Runs once per activation. Builds immutable timestamp-free messages[0] + block-anchored dialogue prefix + active turn user envelope + 6 native tools."
       }
     },
     {

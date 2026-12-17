@@ -62,8 +62,10 @@ import { readRobotOperatorBodyConnection } from '../robot-operator.js';
 import { resolvePath } from '../storage-client.js';
 import {
   clearForegroundEnvironmentContext,
+  DAYDREAM_RESIDUE_MS,
   evolveHomeostaticAffect,
   observeEnvironmentInForegroundMind,
+  OVERNIGHT_DREAM_RESIDUE_MS,
   readForegroundMindState,
   recordCueRecalledDesires,
   recordParkedObjectiveInForegroundMind,
@@ -106,8 +108,6 @@ const ESCALATION_ACTION_TO_OP: Record<CortexEscalationAction, CanonicalAutonomyO
 
 const CUE_DESIRE_RECALL_THRESHOLD = 0.50;
 const CUE_RECALL_RETENTION_MS = 15 * 60_000;
-const OVERNIGHT_DREAM_RESIDUE_MS = 18 * 3_600_000;
-const DAYDREAM_RESIDUE_MS = 4 * 3_600_000;
 const AFFECT_DISK_PERSIST_INTERVAL_MS = 2_000;
 const GATE_CACHE_TTL_MS = 2_000;
 

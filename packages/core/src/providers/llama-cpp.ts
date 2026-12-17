@@ -421,8 +421,10 @@ export async function callLlamaCpp(
   const message = choice?.message
   const toolCalls = normalizeLlamaCppToolCalls(message?.tool_calls)
   const content = typeof message?.content === 'string' ? message.content : ''
+  const reasoning = typeof message?.reasoning_content === 'string' ? message.reasoning_content.trim() : ''
   if (!content.trim() && toolCalls.length === 0) {
-    throw new Error(`llama.cpp returned no assistant text or tool calls (finish reason: ${choice?.finish_reason || 'missing'})`)
+    const detail = reasoning ? `; thinking-only completion (${reasoning.length} chars)` : ''
+    throw new Error(`llama.cpp returned no assistant text or tool calls (finish reason: ${choice?.finish_reason || 'missing'}${detail})`)
   }
   if (response.model && response.model !== config.model) {
     // Native router presets may canonicalize an identifier (including casing like

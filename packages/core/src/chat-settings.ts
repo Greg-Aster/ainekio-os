@@ -15,17 +15,10 @@ import { audit } from './audit.js';
 import { storageClient } from './storage-client.js';
 
 export interface ChatSettings {
-  contextInfluence: number;
-  historyInfluence: number;
-  facetInfluence: number;
-  temperature: number;
-  semanticSearchThreshold: number;
-  maxContextChars: number;
   conversationBufferLimit: number;
   innerBufferLimit: number;
   systemBufferLimit: number;
   robotBufferLimit: number;
-  userInputPriority: boolean;
   unifiedConsciousness: boolean;
 }
 
@@ -60,19 +53,25 @@ type BooleanSettingSpec = { kind: 'boolean' };
 type SettingSpec = NumericSettingSpec | BooleanSettingSpec;
 
 const CHAT_SETTING_SPECS: Readonly<Record<keyof ChatSettings, SettingSpec>> = Object.freeze({
-  contextInfluence: { kind: 'number', min: 0, max: 1 },
-  historyInfluence: { kind: 'number', min: 0, max: 1 },
-  facetInfluence: { kind: 'number', min: 0, max: 1 },
-  temperature: { kind: 'number', min: 0, max: 1 },
-  semanticSearchThreshold: { kind: 'number', min: 0, max: 1 },
-  maxContextChars: { kind: 'number', min: 200, max: 4000, integer: true },
   conversationBufferLimit: { kind: 'number', min: 5, max: 500, integer: true },
   innerBufferLimit: { kind: 'number', min: 20, max: 500, integer: true },
   systemBufferLimit: { kind: 'number', min: 20, max: 500, integer: true },
   robotBufferLimit: { kind: 'number', min: 20, max: 500, integer: true },
-  userInputPriority: { kind: 'boolean' },
   unifiedConsciousness: { kind: 'boolean' },
 });
+
+const RETIRED_CHAT_SETTING_KEYS = [
+  'maxHistoryMessages',
+  'innerDialogHistoryLimit',
+  'innerDialogHistoryDays',
+  'contextInfluence',
+  'historyInfluence',
+  'facetInfluence',
+  'temperature',
+  'semanticSearchThreshold',
+  'maxContextChars',
+  'userInputPriority',
+] as const;
 
 function getGlobalSettingsPath(): string {
   return path.join(systemPaths.root, 'etc', 'chat-settings.json');
@@ -203,9 +202,9 @@ function hydrateMissingConfigEntries(config: ChatSettingsConfig): ChatSettingsCo
     config.settings.innerBufferLimit.value = legacyInnerLimit;
   }
 
-  delete config.settings.maxHistoryMessages;
-  delete config.settings.innerDialogHistoryLimit;
-  delete config.settings.innerDialogHistoryDays;
+  for (const retiredKey of RETIRED_CHAT_SETTING_KEYS) {
+    delete config.settings[retiredKey];
+  }
 
   for (const [presetName, templatePreset] of Object.entries(template.presets || {})) {
     if (!Object.hasOwn(config.presets, presetName)) continue;
@@ -236,9 +235,9 @@ function hydrateMissingConfigEntries(config: ChatSettingsConfig): ChatSettingsCo
     if (typeof legacyPresetInnerLimit === 'number' && !hadPresetInnerLimit) {
       legacyPreset.innerBufferLimit = legacyPresetInnerLimit;
     }
-    delete legacyPreset.maxHistoryMessages;
-    delete legacyPreset.innerDialogHistoryLimit;
-    delete legacyPreset.innerDialogHistoryDays;
+    for (const retiredKey of RETIRED_CHAT_SETTING_KEYS) {
+      delete legacyPreset[retiredKey];
+    }
   }
 
   return config;
@@ -315,12 +314,6 @@ export function loadChatSettingsForUser(username: string): ChatSettings {
 function extractSettings(config: ChatSettingsConfig): ChatSettings {
   const settings = config.settings || {};
   return {
-    contextInfluence: settings.contextInfluence?.value ?? 0.5,
-    historyInfluence: settings.historyInfluence?.value ?? 0.6,
-    facetInfluence: settings.facetInfluence?.value ?? 0.7,
-    temperature: settings.temperature?.value ?? 0.6,
-    semanticSearchThreshold: settings.semanticSearchThreshold?.value ?? 0.62,
-    maxContextChars: settings.maxContextChars?.value ?? 900,
     conversationBufferLimit: settings.conversationBufferLimit?.value
       ?? settings.maxHistoryMessages?.value
       ?? 30,
@@ -331,7 +324,6 @@ function extractSettings(config: ChatSettingsConfig): ChatSettings {
       ?? settings.maxHistoryMessages?.value
       ?? 100,
     robotBufferLimit: settings.robotBufferLimit?.value ?? 100,
-    userInputPriority: settings.userInputPriority?.value ?? true,
     unifiedConsciousness: settings.unifiedConsciousness?.value ?? false,
   };
 }
@@ -466,17 +458,10 @@ export function applyPreset(
  */
 export function getDefaultSettings(): ChatSettings {
   return {
-    contextInfluence: 0.5,
-    historyInfluence: 0.6,
-    facetInfluence: 0.7,
-    temperature: 0.6,
-    semanticSearchThreshold: 0.62,
-    maxContextChars: 900,
     conversationBufferLimit: 30,
     innerBufferLimit: 80,
     systemBufferLimit: 100,
     robotBufferLimit: 100,
-    userInputPriority: true,
     unifiedConsciousness: false,
   };
 }

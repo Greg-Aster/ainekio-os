@@ -39,6 +39,7 @@ export const NON_STEERABLE_AUTONOMY_OPERATIONS = new Set<string>([
   'desire-agent',
   'mood',
   'sleep-workflow',
+  'lora-trainer',
 ])
 
 /**
@@ -85,6 +86,7 @@ const HANDLER_TO_OPERATION_ID: Record<string, string> = {
   'agency.desire-checkin': 'desire-agent',
   'agent.mood': 'mood',
   'workflow.sleep': 'sleep-workflow',
+  'agent.lora-trainer': 'lora-trainer',
 }
 
 const CONTROLLER_NODE_TYPES = new Set([

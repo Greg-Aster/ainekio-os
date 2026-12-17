@@ -39,6 +39,14 @@ export interface TranscriptionResult {
   language: string;
   language_probability: number;
   duration?: number;
+  turn_complete?: boolean;
+  turn_probability?: number;
+}
+
+export interface ConversationalTurnResult {
+  transcript: string;
+  turnComplete: boolean;
+  turnProbability?: number;
 }
 
 function createAbortError(reason?: unknown): Error {
@@ -75,12 +83,26 @@ export class WhisperService {
     hotwords?: string,
     options?: { signal?: AbortSignal },
   ): Promise<string> {
+    const turn = await this.transcribeTurn(audioBuffer, audioFormat, hotwords, options);
+    return turn.transcript;
+  }
+
+  /**
+   * Evaluate optional Smart Turn v3 endpoint completion and transcribe audio buffer.
+   */
+  async transcribeTurn(
+    audioBuffer: Buffer,
+    audioFormat: AudioFormat = 'wav',
+    hotwords?: string,
+    options?: { signal?: AbortSignal; checkTurn?: boolean },
+  ): Promise<ConversationalTurnResult> {
     assertValidAudioFormat(audioFormat);
     const signal = options?.signal;
     if (signal?.aborted) {
       throw createAbortError(signal.reason);
     }
 
+    const checkTurn = options?.checkTurn === true;
     const requestId = generateRequestId();
     const startTime = Date.now();
     const useServer = this.serverConfig.useServer;
@@ -99,31 +121,35 @@ export class WhisperService {
 
       // Use server mode if configured and enabled
       if (useServer) {
-        result = await this.transcribeViaServer(audioBuffer, audioFormat, hotwords, signal);
+        result = await this.transcribeViaServer(audioBuffer, audioFormat, hotwords, signal, checkTurn);
       } else {
         result = await this.transcribeViaCLI(audioBuffer, audioFormat, hotwords, signal);
       }
 
       const duration = Date.now() - startTime;
+      const turnComplete = result.turn_complete !== false;
 
-      audit({
-        level: 'info',
-        category: 'action',
-        event: 'stt_transcribed',
-        details: {
-          provider: 'whisper',
-          audioSize: audioBuffer.length,
-          audioFormat,
-          textLength: result.text.length,
-          language: result.language,
-          languageProbability: result.language_probability,
-          durationMs: duration,
-          mode: useServer ? 'server' : 'cli',
-          device: this.config.device,
-          model: this.config.model,
-        },
-        actor: 'system',
-      });
+      if (turnComplete) {
+        audit({
+          level: 'info',
+          category: 'action',
+          event: 'stt_transcribed',
+          details: {
+            provider: 'whisper',
+            audioSize: audioBuffer.length,
+            audioFormat,
+            textLength: result.text.length,
+            language: result.language,
+            languageProbability: result.language_probability,
+            durationMs: duration,
+            mode: useServer ? 'server' : 'cli',
+            device: this.config.device,
+            model: this.config.model,
+            ...(typeof result.turn_probability === 'number' ? { turnProbability: result.turn_probability } : {}),
+          },
+          actor: 'system',
+        });
+      }
 
       // Publish transcribe completed event
       eventBus.emit('whisper', EventTypes.WHISPER_TRANSCRIBE_COMPLETED, {
@@ -133,7 +159,11 @@ export class WhisperService {
         model: this.config.model,
       }, { requestId, durationMs: duration });
 
-      return result.text;
+      return {
+        transcript: result.text,
+        turnComplete,
+        ...(typeof result.turn_probability === 'number' ? { turnProbability: result.turn_probability } : {}),
+      };
     } catch (error) {
       audit({
         level: 'error',
@@ -165,6 +195,7 @@ export class WhisperService {
     audioFormat: AudioFormat,
     hotwords?: string,
     signal?: AbortSignal,
+    checkTurn = false,
   ): Promise<TranscriptionResult> {
     if (signal?.aborted) {
       throw createAbortError(signal.reason);
@@ -220,6 +251,7 @@ export class WhisperService {
     });
     formData.append('file', file);
     if (hotwords) formData.append('hotwords', hotwords);
+    if (checkTurn) formData.append('check_turn', 'true');
 
     // Make HTTP request to server with timeout
     const TRANSCRIBE_TIMEOUT_MS = 25000; // 25 seconds server-side timeout

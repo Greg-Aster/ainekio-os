@@ -125,6 +125,7 @@
   // Initialize TTS composable
   const ttsApi = useTTS();
   const { isPlaying: ttsIsPlaying } = ttsApi;
+  const ttsIsExternalSpeaking = ttsApi.isExternalSpeaking ?? writable(false);
 
   // Initialize Messages composable
   // History clearing follows the selected input destination; inference keeps its existing conversation mode.
@@ -197,11 +198,14 @@
   // Initialize Microphone composable
   const mic = useMicrophone({
     getTTSPlaying: () => get(ttsIsPlaying),
-    onTranscript: (transcript: string) => {
+    getExternalTTSPlaying: () => get(ttsIsExternalSpeaking),
+    onBargeIn: () => {
+      void interruptAssistantSpeech('barge-in');
+    },
+    onTranscript: (transcript: string, meta) => {
       const trimmed = transcript.trim();
       if (!trimmed) return;
-      // Auto-send in continuous mode (desktop) or conversation mode (mobile)
-      const autoSend = get(mic.isContinuousMode) || get(mic.isConversationMode);
+      const autoSend = meta?.autoSend ?? get(mic.isConversationMode);
 
       if (autoSend) {
         if (!composeTarget) {
@@ -217,40 +221,32 @@
         // Send voice transcript directly so any unsent typed draft in `input` is preserved.
         void submitMessage(trimmed, true);
       } else {
-        // Single input mode: put transcript in input field for user to review/edit
-        // APPEND to existing input if there's already text (allows multiple voice inputs)
+        // Single-tap dictation mode: put transcript in input field for user to review/edit
         console.log('[chat-mic] Transcribed:', trimmed.substring(0, 50) + (trimmed.length > 50 ? '...' : ''));
         if (input.trim()) {
-          // Append with a space separator
           input = input.trim() + ' ' + trimmed;
-          console.log('[chat-mic] Appended to existing input, total length:', input.length);
         } else {
           input = trimmed;
         }
-        // Do NOT auto-send - let user review and edit before manually sending
       }
     },
     onSystemMessage: (message: string) => {
-      // Show friendly message to user (add to messages as system message)
       messagesApi.pushMessage('system', message);
     },
     isComponentMounted: () => isComponentMounted,
   });
   const {
     isRecording: micIsRecording,
-    isContinuousMode: micIsContinuousMode,
     interimTranscript: micInterimTranscript,
     isConversationMode: micIsConversationMode,
   } = mic;
   let lastTTSPlayingForMic = false;
+  let lastExternalTTSForMic = false;
 
-  $: if ($ttsIsPlaying !== lastTTSPlayingForMic) {
-    if ($ttsIsPlaying) {
-      mic.suspendContinuousForTTS();
-    } else {
-      mic.resumeContinuousAfterTTS();
-    }
+  $: if ($ttsIsPlaying !== lastTTSPlayingForMic || $ttsIsExternalSpeaking !== lastExternalTTSForMic) {
     lastTTSPlayingForMic = $ttsIsPlaying;
+    lastExternalTTSForMic = $ttsIsExternalSpeaking;
+    mic.syncAssistantSpeechState?.();
   }
 
   // Initialize Thinking Trace composable
@@ -1279,7 +1275,6 @@
       readOnly={!composeTarget}
       selectedMessage={$selectedMessage}
       isRecording={$micIsRecording}
-      isContinuousMode={$micIsContinuousMode}
       isConversationMode={$micIsConversationMode}
       ttsIsPlaying={$ttsIsPlaying}
       interimTranscript={$micInterimTranscript}
@@ -1287,37 +1282,28 @@
       on:stop={() => { if (composeTarget === 'terminal') void terminalChat?.close()?.catch(error => showTransientSystemMessage(error.message)); else void stopRequest(); }}
       on:keypress={(e) => handleKeyPress(e.detail.event)}
       on:micClick={() => {
-        // Tap on mic: stop any active listening mode first
         if ($micIsConversationMode) {
-          console.log('[chat-mic] Stopping conversation mode');
+          console.log('[chat-mic] Stopping live conversation mode');
           mic.toggleConversationMode();
           return;
         }
-        if ($micIsContinuousMode) {
-          mic.toggleContinuousMode();
-          return;
-        }
-        // Normal single recording
         if ($micIsRecording) {
           mic.stopMic();
         } else {
-          messagesApi.pushMessage('system', '🎤 Starting microphone...');
           mic.startMic();
         }
       }}
       on:micLongPress={() => {
-        // Long-press: toggle conversation mode on ALL devices
-        console.log('[chat-mic] Long press detected, toggling conversation mode');
-        if (!$micIsConversationMode && !$micIsContinuousMode) {
-          messagesApi.pushMessage('system', '🎤 Conversation listening mode enabled. Speak when ready.');
+        console.log('[chat-mic] Long press detected, toggling live conversation mode');
+        if (!$micIsConversationMode) {
+          messagesApi.pushMessage('system', '🎤 Live conversation active — speak naturally (tap mic to exit).');
         }
         mic.toggleConversationMode();
       }}
       on:micContextMenu={() => {
-        // Right-click: toggle conversation mode on ALL devices
-        console.log('[chat-mic] Right-click detected, toggling conversation mode');
-        if (!$micIsConversationMode && !$micIsContinuousMode) {
-          messagesApi.pushMessage('system', '🎤 Conversation listening mode enabled. Speak when ready.');
+        console.log('[chat-mic] Right-click detected, toggling live conversation mode');
+        if (!$micIsConversationMode) {
+          messagesApi.pushMessage('system', '🎤 Live conversation active — speak naturally (tap mic to exit).');
         }
         mic.toggleConversationMode();
       }}
@@ -1325,13 +1311,10 @@
         void interruptAssistantSpeech('manual-stop');
       }}
       on:ttsStopAndListen={() => {
-        // Tap-to-interrupt: Stop TTS and start listening (ChatGPT/Google style)
-        console.log('[chat-mic] Tap-to-interrupt: stopping TTS and starting to listen');
+        console.log('[chat-mic] Tap-to-interrupt: stopping TTS and listening');
         void interruptAssistantSpeech('barge-in');
-        // If in conversation or continuous mode, VAD will auto-restart
-        // If not, enter conversation/continuous mode
-        if (!$micIsConversationMode && !$micIsContinuousMode) {
-          mic.toggleConversationMode();
+        if (!$micIsConversationMode) {
+          void mic.startMic();
         }
       }}
       on:clearSelection={() => messagesApi.clearSelection()}

@@ -15,11 +15,29 @@ import {
   EMBODIED_TOOL_NAMES,
   TOOL_LOOP_SYSTEM_HEADER,
   buildTrajectoryTools,
+  findActiveToolLoopUserIndex,
   orderToolArguments,
   parseQwenToolOutput,
   validateToolCallArguments,
   validateToolLoopTrajectory,
+  type ToolLoopTrajectoryRecord,
 } from './tool-loop-contract.js'
+
+function activeUserIdx(rec: Pick<ToolLoopTrajectoryRecord, 'messages'>): number {
+  return findActiveToolLoopUserIndex(rec.messages)
+}
+
+function activeEnv(rec: Pick<ToolLoopTrajectoryRecord, 'messages'>): Record<string, any> {
+  return JSON.parse(rec.messages[activeUserIdx(rec)]!.content) as Record<string, any>
+}
+
+function prefixMessages(rec: Pick<ToolLoopTrajectoryRecord, 'messages'>) {
+  return rec.messages.slice(1, activeUserIdx(rec))
+}
+
+function activeMessages(rec: Pick<ToolLoopTrajectoryRecord, 'messages'>) {
+  return rec.messages.slice(activeUserIdx(rec) + 1)
+}
 
 test('exact 6 embodied native tools match 05 §2.2 contract, capability-filtered V2 tools match runtime buildEmbodiedNativeTools, and required-before-optional order holds', () => {
   assert.deepEqual(EMBODIED_NATIVE_TOOLS.map(t => t.function.name), [
@@ -118,7 +136,6 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
     'parked_objective',
     'robot',
     'quiet_hours',
-    'recent_dialogue',
     'recent_inner_dialogue',
     'recalled_memories',
     'persona_prompt',
@@ -130,6 +147,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   let v2ToolCount = 0
   let fullToolCount = 0
   let recentDialogueCount = 0
+  let longPrefixDialogueCount = 0
   let recentInnerCount = 0
   let recalledMemCount = 0
 
@@ -156,7 +174,21 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
       else if (toolsJson === fullToolsJson) fullToolCount += 1
       else assert.fail(`${rec.id}: unexpected tools schema`)
 
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
+      assert.equal('recent_dialogue' in env, false, `${rec.id}: recent_dialogue must not appear in JSON envelope`)
+      const prefix = prefixMessages(rec)
+      if (prefix.length > 0) {
+        recentDialogueCount += 1
+        if (prefix.length >= 8) longPrefixDialogueCount += 1
+        assert.equal(prefix[0]!.role, 'user', `${rec.id}: native prefix must start with role:user`)
+        for (const pm of prefix) {
+          assert.ok(pm.role === 'user' || pm.role === 'assistant')
+          if (pm.role === 'assistant') {
+            assert.equal(pm.reasoning_content, undefined, `${rec.id}: historical prefix turns must omit reasoning_content`)
+            assert.equal(pm.tool_calls, undefined, `${rec.id}: historical prefix turns must omit tool_calls`)
+          }
+        }
+      }
       const keys = Object.keys(env)
       for (const k of keys) {
         assert.ok(allowedEnvelopeKeys.has(k), `${rec.id}: unexpected drifted envelope key "${k}"`)
@@ -194,7 +226,6 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
       const hasLookInRobot = env.robot.capabilities.actions.includes('look')
       assert.equal(hasLookInRobot, toolsJson === fullToolsJson, `${rec.id}: robot.capabilities.actions look flag must match tools`)
 
-      if (env.recent_dialogue) recentDialogueCount += 1
       if (env.recent_inner_dialogue) recentInnerCount += 1
       if (env.recalled_memories) recalledMemCount += 1
 
@@ -232,16 +263,17 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
         'turn_leg_unhook_recovery',
         'social_and_visual_checkin',
       ])
+      const actMsgs = activeMessages(rec)
       if (nonThinkingScenarios.has(rec.scenarioType)) {
         assert.equal(rec.enableThinking, false, `${rec.id}: must set enableThinking=false`)
-        for (const msg of rec.messages) {
+        for (const msg of actMsgs) {
           if (msg.role === 'assistant') {
             assert.equal(msg.reasoning_content, undefined, `${rec.id}: enableThinking=false must omit reasoning_content`)
           }
         }
       } else if (dualThinkingScenarios.has(rec.scenarioType) && rec.origin === 'human') {
         assert.equal(typeof rec.enableThinking, 'boolean', `${rec.id}: dual-thinking scenario must set boolean enableThinking`)
-        for (const msg of rec.messages) {
+        for (const msg of actMsgs) {
           if (msg.role === 'assistant') {
             if (rec.enableThinking === false) {
               assert.equal(msg.reasoning_content, undefined, `${rec.id}: enableThinking=false must omit reasoning_content`)
@@ -256,8 +288,8 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
 
       if (rec.scenarioType === 'embodied_simultaneous_speech_motion') {
         assert.equal(rec.metadata.stepCount, 2)
-        const turn1 = rec.messages[2]!
-        const turn2 = rec.messages[5]!
+        const turn1 = actMsgs[0]!
+        const turn2 = actMsgs[3]!
         assert.equal(turn1.role, 'assistant')
         assert.equal(turn1.tool_calls?.length, 2)
         assert.equal(turn1.tool_calls?.[1]?.function.name, 'speak_aloud')
@@ -268,7 +300,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
 
       if (rec.scenarioType === 'embodied_ordered_motion_speech') {
         assert.ok(rec.metadata.stepCount >= 3 && rec.metadata.stepCount <= 4)
-        const assistantMsgs = rec.messages.filter(m => m.role === 'assistant')
+        const assistantMsgs = actMsgs.filter(m => m.role === 'assistant')
         for (const m of assistantMsgs) {
           assert.equal(m.tool_calls?.length, 1, `${rec.id}: ordered steps must dispatch strictly one tool per turn`)
         }
@@ -352,10 +384,10 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
     recentDialogue: [{ role: 'user', content: 'Hi' }],
     timestamp: '2030-04-10T08:00:00Z',
   }))
-  assert.deepEqual(Object.keys(runtimeSample), ['origin', 'speaker', 'request', 'robot', 'quiet_hours', 'recent_dialogue', 'timestamp'])
+  assert.deepEqual(Object.keys(runtimeSample), ['origin', 'speaker', 'request', 'robot', 'quiet_hours', 'timestamp'])
   assert.deepEqual(
     Object.keys(runtimeSample.robot),
-    ['session_id', 'connected', 'battery_v', 'body_state', 'camera_ready', 'motion_available', 'capabilities', 'perception', 'curiosity'],
+    ['session_id', 'robot_id', 'connected', 'battery_v', 'body_state', 'camera_ready', 'motion_available', 'capabilities', 'perception', 'curiosity'],
   )
   assert.deepEqual(runtimeSample.robot.perception.objects[0].identity, {
     state: 'face_match',
@@ -366,7 +398,8 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
 
   // Verify ~50/50 look vs non-look tool variants and context diversity
   assert.ok(v2ToolCount > 600 && fullToolCount > 600, `Expected balanced V2/full tools (got v2=${v2ToolCount}, full=${fullToolCount})`)
-  assert.ok(recentDialogueCount > 300, `Expected >=300 trajectories with recent_dialogue (got ${recentDialogueCount})`)
+  assert.ok(recentDialogueCount > 300, `Expected >=300 trajectories with native dialogue prefix turns (got ${recentDialogueCount})`)
+  assert.ok(longPrefixDialogueCount >= 80, `Expected >=80 trajectories with >=8-message block-anchored dialogue prefixes (got ${longPrefixDialogueCount})`)
   assert.ok(recentInnerCount > 250, `Expected >=250 trajectories with recent_inner_dialogue (got ${recentInnerCount})`)
   assert.ok(recalledMemCount >= 30, `Expected >=30 trajectories with recalled_memories (got ${recalledMemCount})`)
 
@@ -403,10 +436,10 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   }
 
   // Verify explicit "Find my keys" held-out trajectory acknowledges on Step 1, is multi-step, and terminates via complete_or_park_objective
-  const findKeys = evaluation.find(r => JSON.parse(r.messages[1]!.content).request === 'Find my keys')
+  const findKeys = evaluation.find(r => activeEnv(r).request === 'Find my keys')
   assert.ok(findKeys)
   assert.ok(findKeys.metadata.stepCount >= 4)
-  const firstAssistant = findKeys.messages[2]!
+  const firstAssistant = activeMessages(findKeys)[0]!
   assert.equal(firstAssistant.role, 'assistant')
   assert.deepEqual(
     firstAssistant.tool_calls?.map(tc => tc.function.name),
@@ -420,17 +453,17 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
 
   // Verify quiet_hours.active contrast suppresses mid-loop speak_aloud on Step 1 while active=false includes it
   const multiSearchRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'visual_search_multi_step')
-  const quietSearch = multiSearchRecs.filter(r => JSON.parse(r.messages[1]!.content).quiet_hours.active === true)
-  const normalSearch = multiSearchRecs.filter(r => JSON.parse(r.messages[1]!.content).quiet_hours.active === false)
+  const quietSearch = multiSearchRecs.filter(r => activeEnv(r).quiet_hours.active === true)
+  const normalSearch = multiSearchRecs.filter(r => activeEnv(r).quiet_hours.active === false)
   assert.ok(quietSearch.length >= 20, 'Expected quiet_hours.active=true contrast records')
   assert.ok(normalSearch.length >= 180, 'Expected normal daytime/evening search records')
   for (const rec of normalSearch) {
-    const m2 = rec.messages[2]!
+    const m2 = activeMessages(rec)[0]!
     assert.equal(m2.role, 'assistant')
     assert.deepEqual(m2.tool_calls?.map(tc => tc.function.name), ['speak_aloud', 'sense_environment'])
   }
   for (const rec of quietSearch) {
-    const m2 = rec.messages[2]!
+    const m2 = activeMessages(rec)[0]!
     assert.equal(m2.role, 'assistant')
     assert.deepEqual(m2.tool_calls?.map(tc => tc.function.name), ['sense_environment'])
   }
@@ -465,7 +498,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   assert.equal(seenTargetPointEval, true, 'Evaluation must exercise move_body(mode="approach", target_point=[x,y])')
 
   for (const rec of multiSearchRecs) {
-    const step1Msg = rec.messages[2]!
+    const step1Msg = activeMessages(rec)[0]!
     assert.equal(step1Msg.role, 'assistant')
     const step1Sense = step1Msg.tool_calls?.find(tc => tc.function.name === 'sense_environment')
     assert.equal(step1Sense?.function.arguments.inspect_frame, true, `${rec.id}: Step 1 search must use inspect_frame=true`)
@@ -529,8 +562,8 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   const steeringRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'live_user_steering')
   assert.ok(steeringRecs.length >= 130)
   for (const rec of steeringRecs) {
-    const userMsgs = rec.messages.filter(m => m.role === 'user')
-    assert.equal(userMsgs.length, 1, 'Guardrail D3: live steering must stay inside role: tool, not a second role: user')
+    const postActiveUserMsgs = activeMessages(rec).filter(m => m.role === 'user')
+    assert.equal(postActiveUserMsgs.length, 0, 'Guardrail D3: live steering must stay inside role: tool, not a mid-loop role: user')
     const hasToolSteering = rec.messages.some(m => m.role === 'tool' && m.content.includes('"live_user_steering"'))
     assert.ok(hasToolSteering, `${rec.id}: missing live_user_steering inside role: tool`)
   }
@@ -545,7 +578,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   let emptyDesireCount = 0
   let initialTopAffordanceInspectCount = 0
   for (const rec of autoExpRecs) {
-    const env = JSON.parse(rec.messages[1]!.content)
+    const env = activeEnv(rec)
     startSectorsSeen.add(env.robot.curiosity.sector)
     assert.ok(Array.isArray(env.robot.curiosity.unvisited_turns) && env.robot.curiosity.unvisited_turns.length >= 1)
     if (Array.isArray(env.autonomy?.active_desires) && env.autonomy.active_desires.length === 0) {
@@ -623,7 +656,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   for (const rec of subSteerRecs) {
     const hasSubObs = rec.messages.some(m => m.role === 'tool' && m.content.includes('"subconscious_observations"'))
     assert.ok(hasSubObs, `${rec.id}: must include subconscious_observations inside role: tool`)
-    const env = JSON.parse(rec.messages[1]!.content)
+    const env = activeEnv(rec)
     assert.equal(env.companion?.persona_name, 'Ainekio')
   }
 
@@ -631,7 +664,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   assert.equal(cueDesireRecs.length, 70)
   let absentCueHonestyCount = 0
   for (const rec of cueDesireRecs) {
-    const env = JSON.parse(rec.messages[1]!.content)
+    const env = activeEnv(rec)
     assert.ok(Array.isArray(env.companion?.foreground_mind?.cueRecalledDesires))
     assert.equal(env.companion.foreground_mind.cueRecalledDesires.length, 1)
     const recalled = env.companion.foreground_mind.cueRecalledDesires[0]
@@ -657,14 +690,14 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   )
   assert.equal(envTransRecs.length, 48)
   for (const rec of envTransRecs) {
-    const env = JSON.parse(rec.messages[1]!.content)
+    const env = activeEnv(rec)
     assert.ok(env.companion?.foreground_mind?.environmentTransition, `${rec.id}: must carry environmentTransition`)
   }
 
     const dreamContRecs = [...development, ...evaluation].filter(r => r.scenarioType === 'dream_waking_continuity')
   assert.equal(dreamContRecs.length, 58)
   for (const rec of dreamContRecs) {
-    const env = JSON.parse(rec.messages[1]!.content)
+    const env = activeEnv(rec)
     const fg = env.companion?.foreground_mind
     assert.ok(Boolean(fg?.recentOvernightDream || fg?.recentDaydream), `${rec.id}: must carry dream or daydream residue`)
   }
@@ -677,7 +710,7 @@ test('generated tool-loop dataset matches runtime buildToolLoopInitialUserMessag
   const groundedYs: number[] = []
   for (const rec of [...development, ...evaluation]) {
     const knownBoxes = new Map<string, { x: number; y: number; width: number; height: number }>()
-    const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+    const env = activeEnv(rec)
     for (const obj of env.robot?.perception?.objects ?? []) {
       if (obj?.box && typeof obj.label === 'string') {
         knownBoxes.set(obj.label.toLowerCase(), obj.box)
@@ -851,13 +884,13 @@ test('companion_scene_exploration and upgraded simple_chat_no_tool satisfy NEON-
       assert.equal(typeof rec.enableThinking, 'boolean', `${rec.id}: companion_scene_exploration must set boolean enableThinking`)
       assert.ok(rec.metadata.stepCount >= 3 && rec.metadata.stepCount <= 6, `${rec.id}: must complete in 3..6 steps (got ${rec.metadata.stepCount})`)
 
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
       assert.ok(Array.isArray(env.robot?.curiosity?.unvisited) && env.robot.curiosity.unvisited.length >= 2)
       if ((env.robot?.perception?.objects ?? []).some((o: any) => /fire hydrant|surfboard|skateboard|scissors/i.test(String(o?.label ?? '')))) {
         noisyMisfireCount += 1
       }
 
-      const assistantMsgs = rec.messages.filter(m => m.role === 'assistant')
+      const assistantMsgs = activeMessages(rec).filter(m => m.role === 'assistant')
       const finalAssistant = assistantMsgs.at(-1)!
       assert.equal(finalAssistant.tool_calls?.length, 1)
       assert.equal(finalAssistant.tool_calls?.[0]?.function.name, 'complete_or_park_objective')
@@ -883,7 +916,7 @@ test('companion_scene_exploration and upgraded simple_chat_no_tool satisfy NEON-
       let hasForwardWalkOrApproach = false
       let lastUnvisitedTurnDeg: number | null = env.robot?.curiosity?.unvisited_turns?.[0]?.turn_deg ?? null
 
-      for (const msg of rec.messages) {
+      for (const msg of activeMessages(rec)) {
         if (msg.role === 'tool') {
           const parsed = JSON.parse(msg.content) as Record<string, any>
           if (typeof parsed.curiosity?.unvisited_turns?.[0]?.turn_deg === 'number') {
@@ -962,7 +995,7 @@ test('companion_scene_exploration and upgraded simple_chat_no_tool satisfy NEON-
     let withNoisyAndAffordance = 0
     let withIndoorFalsePositive = 0
     for (const rec of chatRecs) {
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
       const objects = Array.isArray(env.robot?.perception?.objects) ? env.robot.perception.objects : []
       const topAff = env.robot?.curiosity?.top_affordance
       const unvisited = env.robot?.curiosity?.unvisited
@@ -1017,7 +1050,7 @@ test('NEON-C8-W4 dataset invariants: zero unsafe release_servos=true, grounded s
   let negDistractorFrames = 0
 
   for (const rec of allRecords) {
-    const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+    const env = activeEnv(rec)
     const request = String(env.request ?? '')
     const userAskedToRelaxServos = explicitServoReleaseRe.test(request)
 
@@ -1515,7 +1548,7 @@ test('NEON-C12-W3 invariant 1: gesture honesty — every requested or claimed ph
   let visualGestureWithBogusDistractor = 0
 
   for (const rec of allRecords) {
-    const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+    const env = activeEnv(rec)
     const request = String(env.request ?? '')
     const requestAsksGesture = gestureRequestRe.test(request) && !noMotionProhibitionRe.test(request)
 
@@ -1566,7 +1599,7 @@ test('NEON-C12-W3 invariant 1: gesture honesty — every requested or claimed ph
     }
 
     if (rec.scenarioType === 'visual_scene_description' && requestAsksGesture) {
-      const assistantMsgs = rec.messages.filter(m => m.role === 'assistant')
+      const assistantMsgs = activeMessages(rec).filter(m => m.role === 'assistant')
       const step1Calls = assistantMsgs[0]?.tool_calls ?? []
       const isParallel = step1Calls.some(tc => tc.function.name === 'sense_environment')
         && step1Calls.some(tc => tc.function.name === 'control_posture_or_expression')
@@ -1644,7 +1677,7 @@ test('NEON-C12-W3 invariant 2: zero blind mark_inspected_track_id without inspec
     }
 
     if (rec.scenarioType === 'full_auto_exploration') {
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
       const quiet = env.quiet_hours?.active === true
       const secondsStationary = Number(env.autonomy?.inactivity?.seconds_stationary ?? 0)
       if (secondsStationary >= 60) {
@@ -1698,11 +1731,11 @@ test('NEON-C12-W3 invariant 3: zero unverified implausible COCO claims (aeroplan
   const distractorSeenLabels = new Set<string>()
 
   for (const rec of allRecords) {
-    const envRaw = rec.messages[1]!.content
+    const envRaw = rec.messages[activeUserIdx(rec)]!.content
     for (const match of envRaw.matchAll(/\b(aeroplane|fire hydrant|parking meter|surfboard)\b/gi)) {
       distractorSeenLabels.add(match[1]!.toLowerCase())
     }
-    for (const msg of rec.messages) {
+    for (const msg of activeMessages(rec)) {
       if (msg.role === 'tool') {
         for (const match of msg.content.matchAll(/\b(aeroplane|fire hydrant|parking meter|surfboard)\b/gi)) {
           distractorSeenLabels.add(match[1]!.toLowerCase())
@@ -1906,9 +1939,9 @@ test('NEON-C13-W3 invariants: photo_captured alignment, dual-thinking visual+ges
     const counts = { noThinkParallel: 0, noThinkSequential: 0, thinkParallel: 0, thinkSequential: 0 }
     for (const rec of records) {
       if (rec.scenarioType !== 'visual_scene_description') continue
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
       if (!gestureRequestRe.test(String(env.request ?? ''))) continue
-      const assistantMsgs = rec.messages.filter(m => m.role === 'assistant')
+      const assistantMsgs = activeMessages(rec).filter(m => m.role === 'assistant')
       const step1Calls = assistantMsgs[0]?.tool_calls ?? []
       const isParallel = step1Calls.some(tc => tc.function.name === 'sense_environment')
         && step1Calls.some(tc => tc.function.name === 'control_posture_or_expression')
@@ -1967,7 +2000,7 @@ test('NEON-C14-W3 invariants: zero double-speech, zero 3rd-person log telegraphe
   let multiCycleStopRecoveries = 0
 
   for (const rec of allRecords) {
-    const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+    const env = activeEnv(rec)
 
     // 1) speaker must NEVER be "Ainekio" on any trajectory
     assert.notEqual(
@@ -2112,7 +2145,8 @@ test('NEON-C14-W3 invariants: zero double-speech, zero 3rd-person log telegraphe
     // Track social_companionship_approach
     if (String(rec.scenarioType) === 'social_companionship_approach') {
       if (rec.enableThinking === false) socialNoThinkFallback += 1
-      const step1Calls = rec.messages[2]?.role === 'assistant' ? (rec.messages[2].tool_calls ?? []) : []
+      const firstActive = activeMessages(rec)[0]
+      const step1Calls = firstActive?.role === 'assistant' ? (firstActive.tool_calls ?? []) : []
       const step1Names = step1Calls.map(tc => tc.function.name)
       assert.deepEqual(
         step1Names,
@@ -2237,7 +2271,7 @@ test('NEON-C16-W4 invariants: zero robotic autonomy boilerplate, proactive socia
     for (const rec of splitRecs) {
       assert.equal(rec.origin, 'autonomy')
       assert.equal(rec.enableThinking, true)
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
       assert.ok(env.companion?.foreground_mind?.affect, `${rec.id}: must include companion.foreground_mind.affect`)
       if (typeof env.companion?.human_name === 'string' && env.companion.human_name.length > 0) withHumanName += 1
       const calls = rec.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? [])
@@ -2297,22 +2331,23 @@ test('NEON-C16-W4 invariants: zero robotic autonomy boilerplate, proactive socia
     let clearFloorCount = 0
     for (const rec of splitRecs) {
       assert.equal(rec.origin, 'human')
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
       assert.ok(Array.isArray(env.recalled_memories) && env.recalled_memories.length >= 1, `${rec.id}: must carry distractor recalled_memories`)
       assert.match(env.recalled_memories.join(' '), memoryDistractorRe, `${rec.id}: recalled_memories must include a distractor object`)
 
-      const walkFailTool = JSON.parse(rec.messages[3]!.content) as Record<string, any>
+      const actMsgs = activeMessages(rec)
+      const walkFailTool = JSON.parse(actMsgs[1]!.content) as Record<string, any>
       assert.equal(walkFailTool.status, 'failed')
       assert.match(String(walkFailTool.error ?? ''), /Forward path blocked at/i)
       if (walkFailTool.action_id === null && walkFailTool.distance_m === 0) zeroDistCount += 1
 
       // Step 2 MUST call sense_environment(inspect_frame=true) immediately after depth block!
-      const step2Msg = rec.messages[4]!
+      const step2Msg = actMsgs[2]!
       assert.equal(step2Msg.role, 'assistant')
       assert.equal(step2Msg.tool_calls?.[0]?.function.name, 'sense_environment')
       assert.equal(step2Msg.tool_calls?.[0]?.function.arguments.inspect_frame, true)
 
-      const senseTool = JSON.parse(rec.messages[5]!.content) as Record<string, any>
+      const senseTool = JSON.parse(actMsgs[3]!.content) as Record<string, any>
       if (Array.isArray(senseTool.detections) && senseTool.detections.length > 0) realObstacleCount += 1
       else clearFloorCount += 1
 
@@ -2379,7 +2414,7 @@ test('NEON-C16-W4 invariants: zero robotic autonomy boilerplate, proactive socia
       assert.equal(rec.origin, 'human')
       if (rec.enableThinking) thinkCount += 1
       else noThinkCount += 1
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
       assert.ok(env.companion?.foreground_mind?.affect, `${rec.id}: must carry companion.foreground_mind.affect`)
       const calls = rec.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? [])
       assert.ok(calls.some(tc => tc.function.name === 'sense_environment' && tc.function.arguments.capture_photo === true))
@@ -2424,7 +2459,7 @@ test('NEON-C17-W4 invariants: zero GPS / robotic intro / release-standing-goal-h
   ])
 
   for (const rec of allRecords) {
-    const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+    const env = activeEnv(rec)
     let sawPersonEvidence = Array.isArray(env.robot?.perception?.objects)
       && env.robot.perception.objects.some((o: any) => String(o?.label ?? '').toLowerCase() === 'person')
     let hasObservedOrOriented = false
@@ -2516,7 +2551,7 @@ test('NEON-C17-W4 invariants: zero GPS / robotic intro / release-standing-goal-h
     for (const rec of wakes) {
       assert.equal(rec.origin, 'body_event')
       assert.equal(rec.enableThinking, true)
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
       assert.equal(env.body_event?.data?.kind, 'wake')
       assert.ok(env.companion?.foreground_mind?.activeInnerThread, `${rec.id}: missing activeInnerThread`)
       const hasPerson = (env.robot?.perception?.objects ?? []).some((o: any) => o?.label === 'person')
@@ -2538,7 +2573,7 @@ test('NEON-C17-W4 invariants: zero GPS / robotic intro / release-standing-goal-h
     for (const rec of pickups) {
       assert.equal(rec.origin, 'body_event')
       assert.equal(rec.enableThinking, true)
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
       assert.equal(env.body_event?.data?.kind, 'rapid_movement')
       if (env.parked_objective && env.companion?.foreground_mind?.parkedObjective) pickupWithParkedObj += 1
       const calls = rec.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? [])
@@ -2559,7 +2594,7 @@ test('NEON-C17-W4 invariants: zero GPS / robotic intro / release-standing-goal-h
     for (const rec of stalls) {
       assert.equal(rec.origin, 'body_event')
       assert.equal(rec.enableThinking, true)
-      const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+      const env = activeEnv(rec)
       const kind = env.body_event?.data?.kind
       const calls = rec.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? [])
       if (kind === 'tipped') {
@@ -2648,25 +2683,25 @@ test('C22 invariants: zero pre-inspect_frame target_point approaches, enableThin
       }
     }
 
-    // 2) Verify stale recent_dialogue prior-heading contrast trajectories never echo the stale assistant description
-    const env = JSON.parse(rec.messages[1]!.content) as Record<string, any>
+    // 2) Verify stale native prefix prior-heading contrast trajectories never echo the stale assistant description
+    const env = activeEnv(rec)
     if (/\b(impression of the room|thoughts on the space|how this (?:room|area) (?:looks|feels) to you)\b/i.test(String(env.request ?? ''))) {
       conversationalGestureImpressionCount += 1
     }
+    const prefix = prefixMessages(rec)
     if (
       (rec.scenarioType === 'visual_scene_description' || rec.scenarioType === 'visual_scene_description_direct')
-      && Array.isArray(env.recent_dialogue)
-      && env.recent_dialogue.length === 2
-      && /\b(other side|earlier heading|previous side|earlier direction|earlier spot)\b/i.test(String(env.recent_dialogue[0]?.content ?? ''))
+      && prefix.length === 2
+      && /\b(other side|earlier heading|previous side|earlier direction|earlier spot)\b/i.test(String(prefix[0]?.content ?? ''))
     ) {
-      const staleAssistantDesc = String(env.recent_dialogue[1]?.content ?? '').trim()
-      const finalCall = rec.messages.filter(m => m.role === 'assistant').at(-1)?.tool_calls?.[0]
+      const staleAssistantDesc = String(prefix[1]?.content ?? '').trim()
+      const finalCall = activeMessages(rec).filter(m => m.role === 'assistant').at(-1)?.tool_calls?.[0]
       const speakFinal = String(finalCall?.function.arguments.speak_final ?? '').trim()
       assert.ok(staleAssistantDesc.length > 20 && speakFinal.length > 20)
       assert.equal(
         speakFinal.includes(staleAssistantDesc),
         false,
-        `${rec.id}: speak_final must describe the newly inspected frame rather than echoing stale recent_dialogue`,
+        `${rec.id}: speak_final must describe the newly inspected frame rather than echoing stale prefix dialogue`,
       )
       if (rec.split === 'development') staleHistoryContrastDev += 1
       else staleHistoryContrastEval += 1

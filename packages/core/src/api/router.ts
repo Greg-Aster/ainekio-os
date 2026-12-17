@@ -120,7 +120,7 @@ import {
   handleQueueControl,
   handleTriggerAgent,
 } from './handlers/unified-queue.js';
-import { handleGetRunpodConfig } from './handlers/runpod-config.js';
+import { handleGetRunpodConfig, handleUpdateRunpodConfig } from './handlers/runpod-config.js';
 import { handleValidateRunpodKey } from './handlers/runpod-validate.js';
 import { handleGetTrainingModels } from './handlers/training-models.js';
 import { handleGetVoiceModels } from './handlers/voice-models.js';
@@ -149,7 +149,11 @@ import { handleGetTrainingConsoleLogs } from './handlers/training-console-logs.j
 import { handleGetTrainingRunning } from './handlers/training-running.js';
 import { handleGetTrainingDatasetStats } from './handlers/training-dataset-stats.js';
 import {
+  handleCurateLoraData,
   handleGetAutomaticTraining,
+  handleGetLoraOverview,
+  handleLoraTrainingAction,
+  handleSaveTrainingStorage,
   handleUpdateAutomaticTraining,
 } from './handlers/training-automation.js';
 import { handleGetTrainingLogs } from './handlers/training-logs.js';
@@ -500,6 +504,7 @@ const routes: RouteDefinition[] = [
 
   // RunPod
   { method: 'GET', pattern: '/api/runpod/config', handler: handleGetRunpodConfig, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/runpod/config', handler: handleUpdateRunpodConfig, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/runpod/validate', handler: handleValidateRunpodKey, requiresAuth: true, guard: 'owner' },
 
   // Training Models
@@ -586,6 +591,10 @@ const routes: RouteDefinition[] = [
   { method: 'GET', pattern: '/api/training/dataset-stats', handler: handleGetTrainingDatasetStats, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/training/automatic', handler: handleGetAutomaticTraining, requiresAuth: true, guard: 'owner' },
   { method: 'POST', pattern: '/api/training/automatic', handler: handleUpdateAutomaticTraining, requiresAuth: true, guard: 'owner' },
+  { method: 'GET', pattern: '/api/training/lora-overview', handler: handleGetLoraOverview, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/training/curate', handler: handleCurateLoraData, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/training/lora-action', handler: handleLoraTrainingAction, requiresAuth: true, guard: 'owner' },
+  { method: 'POST', pattern: '/api/training/storage', handler: handleSaveTrainingStorage, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/training/logs', handler: handleGetTrainingLogs, requiresAuth: true, guard: 'owner' },
   { method: 'GET', pattern: '/api/training/stream', handler: handleTrainingStream, requiresAuth: true, guard: 'owner' },
 

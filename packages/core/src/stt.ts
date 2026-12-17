@@ -10,13 +10,14 @@ import { storageClient } from './storage-client.js';
 import {
   WhisperService,
   type AudioFormat,
+  type ConversationalTurnResult,
   type WhisperConfig,
 } from './stt/providers/whisper-service.js';
 import { getVoiceServiceConfig } from './voice-service-manager.js';
 import { getUserContext } from './context.js';
 import { getCurrentlyActiveUser } from './sessions.js';
 
-export type { AudioFormat, WhisperConfig };
+export type { AudioFormat, ConversationalTurnResult, WhisperConfig };
 
 export interface STTConfig {
   provider: 'whisper';
@@ -111,6 +112,29 @@ function buildWhisperConfig(username?: string): WhisperConfig {
   };
 }
 
+function resolvePersonaHotwords(username?: string): string | undefined {
+  if (!username) return undefined;
+  try {
+    const read = storageClient.readSync({
+      username,
+      category: 'config',
+      subcategory: 'persona',
+      relativePath: 'core.json',
+      encoding: 'utf8',
+    });
+    if (read.success && typeof read.data === 'string' && read.data.trim()) {
+      const parsed = JSON.parse(read.data) as { identity?: { name?: unknown } };
+      const name = parsed?.identity?.name;
+      if (typeof name === 'string' && name.trim()) {
+        return name.trim();
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 /**
  * Transcribe audio buffer to text using Whisper
  */
@@ -121,34 +145,36 @@ export async function transcribeAudio(
 ): Promise<string> {
   const username = resolveActiveUsername(options?.username);
   const service = new WhisperService(buildWhisperConfig(username));
-
-  let hotwords: string | undefined;
-  if (username) {
-    try {
-      const read = storageClient.readSync({
-        username,
-        category: 'config',
-        subcategory: 'persona',
-        relativePath: 'core.json',
-        encoding: 'utf8',
-      });
-      if (read.success && typeof read.data === 'string' && read.data.trim()) {
-        const parsed = JSON.parse(read.data) as { identity?: { name?: unknown } };
-        const name = parsed?.identity?.name;
-        if (typeof name === 'string' && name.trim()) {
-          hotwords = name.trim();
-        }
-      }
-    } catch {
-      hotwords = undefined;
-    }
-  }
+  const hotwords = resolvePersonaHotwords(username);
 
   return service.transcribe(
     audioBuffer,
     audioFormat,
     hotwords,
     options?.signal ? { signal: options.signal } : undefined,
+  );
+}
+
+/**
+ * Evaluate Smart Turn v3 completion and transcribe audio buffer when complete.
+ */
+export async function transcribeConversationalTurn(
+  audioBuffer: Buffer,
+  audioFormat: AudioFormat = 'wav',
+  options?: { username?: string; signal?: AbortSignal; checkTurn?: boolean },
+): Promise<ConversationalTurnResult> {
+  const username = resolveActiveUsername(options?.username);
+  const service = new WhisperService(buildWhisperConfig(username));
+  const hotwords = resolvePersonaHotwords(username);
+
+  return service.transcribeTurn(
+    audioBuffer,
+    audioFormat,
+    hotwords,
+    {
+      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(options?.checkTurn !== undefined ? { checkTurn: options.checkTurn } : {}),
+    },
   );
 }
 

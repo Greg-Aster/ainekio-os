@@ -27,8 +27,7 @@
 
   export let selectedMessage: ChatMessage | null = null;
   export let isRecording: boolean = false;
-  export let isContinuousMode: boolean = false;
-  export let isConversationMode: boolean = false; // Conversation mode active (mobile long-press)
+  export let isConversationMode: boolean = false;
   export let ttsIsPlaying: boolean = false;
   export let interimTranscript: string = ''; // Real-time transcript preview
 
@@ -44,9 +43,10 @@
     clearSelection: void;
   }>();
 
-  // Long-press detection for conversation mode
-  const LONG_PRESS_DURATION = 500; // 500ms for long press
+  // Long-press detection (500ms hold on desktop mouse or mobile touch) for live conversation mode
+  const LONG_PRESS_DURATION = 500;
   let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+  let suppressNextClick = false;
 
   function handleKeyPress(e: KeyboardEvent) {
     if (readOnly) return;
@@ -63,33 +63,51 @@
   }
 
   function handleMicClick() {
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
     if (readOnly) return;
-    // If TTS is playing, tap to interrupt and start listening (tap-to-interrupt feature)
     if (ttsIsPlaying) {
       dispatch('ttsStopAndListen');
       return;
     }
-
     dispatch('micClick');
   }
 
   function handleMicContextMenu(e: MouseEvent) {
     e.preventDefault();
+    cancelMicTouch();
     if (readOnly) return;
     dispatch('micContextMenu');
   }
 
-  // Touch event handlers for long-press detection (enter conversation mode)
+  function handleMicMouseDown(e: MouseEvent) {
+    if (e.button !== 0 || readOnly) return;
+    suppressNextClick = false;
+    cancelMicTouch();
+    longPressTimer = setTimeout(() => {
+      longPressTimer = null;
+      if (readOnly) return;
+      suppressNextClick = true;
+      dispatch('micLongPress');
+    }, LONG_PRESS_DURATION);
+  }
+
+  function handleMicMouseUp() {
+    cancelMicTouch();
+  }
+
+  // Touch event handlers for mobile long-press detection
   let touchStartX = 0;
   let touchStartY = 0;
-  const TOUCH_MOVE_THRESHOLD = 10; // pixels - allow some finger movement
+  const TOUCH_MOVE_THRESHOLD = 10;
 
   function handleMicTouchStart(e: TouchEvent) {
-    // Prevent browser's default long-press behavior (context menu, text selection, etc.)
     e.preventDefault();
+    suppressNextClick = false;
     cancelMicTouch();
     if (readOnly) return;
-    // Store initial touch position for movement threshold
     if (e.touches.length > 0) {
       touchStartX = e.touches[0].clientX;
       touchStartY = e.touches[0].clientY;
@@ -97,7 +115,6 @@
     longPressTimer = setTimeout(() => {
       longPressTimer = null;
       if (readOnly) return;
-      // Vibrate on mobile if supported (haptic feedback)
       if (navigator.vibrate) {
         navigator.vibrate(50);
       }
@@ -115,14 +132,12 @@
       cancelMicTouch();
       handleMicClick();
     }
-    // Always prevent since we're handling everything in touch events
     e.preventDefault();
   }
 
   $: if (readOnly) cancelMicTouch();
 
   function handleMicTouchMove(e: TouchEvent) {
-    // Cancel long press only if user moves finger significantly
     if (longPressTimer && e.touches.length > 0) {
       const dx = Math.abs(e.touches[0].clientX - touchStartX);
       const dy = Math.abs(e.touches[0].clientY - touchStartY);
@@ -227,17 +242,20 @@
       {/if}
       <button
         disabled={readOnly}
-        class="mic-btn {isRecording ? 'recording' : ''} {isContinuousMode ? 'continuous' : ''} {isConversationMode ? 'conversation' : ''} {ttsIsPlaying ? 'interrupt-ready' : ''} {loading ? 'queuing' : ''}"
-        title={loading ? 'Voice input will be queued' : ttsIsPlaying ? 'Tap to interrupt and speak' : isConversationMode ? (isRecording ? 'Listening…' : 'Conversation mode - just talk!') : isContinuousMode ? (isRecording ? 'Listening continuously…' : 'Continuous mode active') : (isRecording ? 'Listening… tap to stop' : 'Tap to speak, hold for conversation')}
+        class="mic-btn {isRecording ? 'recording' : ''} {isConversationMode ? 'conversation' : ''} {ttsIsPlaying ? 'interrupt-ready' : ''} {loading ? 'queuing' : ''}"
+        title={loading ? 'Voice input will be queued' : ttsIsPlaying ? 'Tap to interrupt speech' : isConversationMode ? (isRecording ? 'Live conversation — listening to you (tap to exit)' : 'Live conversation active — speak anytime (tap to exit)') : (isRecording ? 'Dictating — tap to finish' : 'Click to dictate · Hold or right-click for Live Conversation')}
         on:click={handleMicClick}
+        on:mousedown={handleMicMouseDown}
+        on:mouseup={handleMicMouseUp}
+        on:mouseleave={handleMicMouseUp}
         on:contextmenu={handleMicContextMenu}
         on:touchstart={handleMicTouchStart}
         on:touchend={handleMicTouchEnd}
         on:touchmove={handleMicTouchMove}
         on:touchcancel={cancelMicTouch}
       >
-        {#if isConversationMode && isRecording}
-          <!-- Conversation mode recording: Waveform icon (green) -->
+        {#if isRecording}
+          <!-- Active speech capture: Waveform icon -->
           <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" class="recording-icon">
             <rect x="2" y="8" width="2" height="8" rx="1"/>
             <rect x="6" y="4" width="2" height="16" rx="1"/>
@@ -246,26 +264,12 @@
             <rect x="18" y="9" width="2" height="6" rx="1"/>
           </svg>
         {:else if isConversationMode}
-          <!-- Conversation mode waiting: Chat bubble icon -->
+          <!-- Live conversation ready: Chat bubble icon -->
           <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" class="conversation-icon">
             <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H6l-2 2V4h16v12z"/>
           </svg>
-        {:else if isContinuousMode && isRecording}
-          <!-- Recording: Waveform icon -->
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" class="recording-icon">
-            <rect x="2" y="8" width="2" height="8" rx="1"/>
-            <rect x="6" y="4" width="2" height="16" rx="1"/>
-            <rect x="10" y="10" width="2" height="4" rx="1"/>
-            <rect x="14" y="6" width="2" height="12" rx="1"/>
-            <rect x="18" y="9" width="2" height="6" rx="1"/>
-          </svg>
-        {:else if isContinuousMode}
-          <!-- Waiting: Sound waves icon -->
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="waiting-icon">
-            <path d="M9 9c-.5-.5-1.5-1-3-1M9 15c-.5.5-1.5 1-3 1M15 9c.5-.5 1.5-1 3-1M15 15c.5.5 1.5 1 3 1M12 12v.01"/>
-          </svg>
         {:else}
-          <!-- Normal: Microphone icon -->
+          <!-- Idle: Microphone icon -->
           <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
             <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/>
           </svg>
@@ -414,20 +418,6 @@
     }
   }
 
-  .mic-btn.continuous:not(.recording) {
-    animation: breathe 2s ease-in-out infinite;
-  }
-
-  @keyframes breathe {
-    0%, 100% {
-      opacity: 0.6;
-    }
-
-    50% {
-      opacity: 1;
-    }
-  }
-
   .recording-icon {
     color: #ef4444 !important;
     animation: recordingBounce 0.8s ease-in-out infinite;
@@ -448,20 +438,6 @@
 
     75% {
       transform: scaleY(1.1);
-    }
-  }
-
-  .waiting-icon {
-    animation: soundWave 2s ease-in-out infinite;
-  }
-
-  @keyframes soundWave {
-    0%, 100% {
-      opacity: 0.4;
-    }
-
-    50% {
-      opacity: 1;
     }
   }
 
@@ -500,11 +476,6 @@
     border-radius: 0.375rem;
     margin-bottom: 0.5rem;
     font-size: 0.875rem;
-  }
-
-  .mic-btn.continuous {
-    background: rgba(59, 130, 246, 0.2) !important;
-    border-color: rgba(59, 130, 246, 0.6) !important;
   }
 
   .input-actions {

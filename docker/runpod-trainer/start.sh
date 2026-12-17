@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# RunPod Serverless mode: when deployed on a RunPod Serverless endpoint (or explicitly
+# opted in via RUNPOD_SERVERLESS=1), run the serverless worker directly instead of sshd.
+if [[ "${RUNPOD_SERVERLESS:-0}" == "1" || -n "${RUNPOD_ENDPOINT_ID:-}" ]]; then
+  echo "[start] Launching MetaHuman RunPod Serverless LoRA handler..."
+  exec "${VENV_DIR:-/workspace/unsloth-venv}/bin/python" -u /workspace/serverless_handler.py
+fi
+
 echo "[start] Configuring SSH for ${SSH_USER:-root}"
 
 USER_NAME="${SSH_USER:-root}"

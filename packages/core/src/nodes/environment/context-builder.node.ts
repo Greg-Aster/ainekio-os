@@ -37,6 +37,7 @@ import {
 import {
   TOOL_LOOP_SYSTEM_HEADER,
   buildEmbodiedNativeTools,
+  buildToolLoopDialoguePrefixMessages,
   buildToolLoopInitialUserMessage,
   buildToolLoopSystemPrompt,
   compactInnerDialogueProjection,
@@ -299,9 +300,13 @@ function buildCompactToolLoopCompanionContext(params: {
     robotId: resolveObservationRobotId(params.observation),
   };
 
+  const refNowMs = typeof params.referenceTime === 'string' && Number.isFinite(Date.parse(params.referenceTime))
+    ? Date.parse(params.referenceTime)
+    : Date.now();
+
   const subCtx = owner ? (() => {
     try {
-      return buildSubconsciousCompanionContext(owner, currentScope);
+      return buildSubconsciousCompanionContext(owner, currentScope, refNowMs);
     } catch {
       return null;
     }
@@ -341,9 +346,6 @@ function buildCompactToolLoopCompanionContext(params: {
     ),
   );
 
-  const refNowMs = typeof params.referenceTime === 'string' && Number.isFinite(Date.parse(params.referenceTime))
-    ? Date.parse(params.referenceTime)
-    : Date.now();
   const envCtx = subCtx?.environmentContext ?? null;
   const recentEnvTransition = (() => {
     if (!envCtx?.transitionedAt) return null;
@@ -988,8 +990,10 @@ export const environmentContextBuilderNode = defineNode({
         ];
       }
 
+      const dialoguePrefix = buildToolLoopDialoguePrefixMessages(recentDialogue);
       const loopMessages: ProviderMessage[] = [
         { role: 'system', content: systemContent },
+        ...dialoguePrefix,
         { role: 'user', content: initialUserContent },
       ];
 
@@ -1013,7 +1017,7 @@ export const environmentContextBuilderNode = defineNode({
           supportsImages,
           modelRole,
           memoryCount: memoryItems.length,
-          recentDialogueCount: recentDialogue.length,
+          recentDialogueCount: dialoguePrefix.length,
           recentInnerDialogueCount: recentInnerDialogue.length,
         },
       };

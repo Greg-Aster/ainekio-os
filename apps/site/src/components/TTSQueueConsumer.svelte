@@ -45,6 +45,7 @@
     authBlocked = true;
     queueStream?.close();
     queueStream = null;
+    ttsApi.setExternalSpeechActive?.(false);
     removeAudioUnlockListeners();
     cancelPreparations();
     if (activeDeliveryId) {
@@ -227,6 +228,10 @@
           return;
         }
         if (data.type === 'heartbeat') return;
+        if (data.type === 'robot_speech') {
+          ttsApi.setExternalSpeechActive?.(Boolean(data.active));
+          return;
+        }
         if (data.type === 'prepare') {
           prepareItems(data.items ?? []);
           return;

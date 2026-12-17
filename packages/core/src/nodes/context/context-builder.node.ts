@@ -182,9 +182,36 @@ export const ContextBuilderNode: NodeDefinition = defineNode({
           .filter(Boolean)
       : [];
 
+    const innerThoughtLines = Array.isArray(conversationHistory)
+      ? conversationHistory
+          .filter((msg: any) => (
+            msg?.meta?.isInnerDialogue === true
+            && typeof (msg?.content ?? msg?.message) === 'string'
+          ))
+          .map((msg: any) => {
+            const rawText = String(msg.content ?? msg.message)
+              .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+              .replace(/<\/?think>/gi, ' ')
+              .replace(/^\[Inner thought(?:\s*-\s*[^\]]+)?\]:\s*/i, '')
+              .replace(/\s+/g, ' ')
+              .trim();
+            if (!rawText) return '';
+            const roleLabel = typeof msg.meta?.originalRole === 'string' && msg.meta.originalRole.trim()
+              ? msg.meta.originalRole.trim()
+              : 'thought';
+            const compact = rawText.length > 240 ? `${rawText.slice(0, 237).trimEnd()}...` : rawText;
+            return `- (${roleLabel}) ${compact}`;
+          })
+          .filter(Boolean)
+          .slice(-6)
+      : [];
+
     const userSections: string[] = [];
     if (memoryLines.length > 0) {
       userSections.push(`Relevant memories:\n${memoryLines.join('\n')}`);
+    }
+    if (innerThoughtLines.length > 0) {
+      userSections.push(`Recent inner thoughts:\n${innerThoughtLines.join('\n')}`);
     }
     if (toolWork) {
       const workState = typeof toolWork.state === 'string' ? toolWork.state : 'submitted';

@@ -14,9 +14,8 @@ const scriptText = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
 const script = ts.createSourceFile('ChatSettings.ts', scriptText, ts.ScriptTarget.Latest, true);
 const transpile = (code: string) => ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const componentRequire = createRequire(import.meta.url);
-const defaults = { contextInfluence: 0.5, historyInfluence: 0.6, facetInfluence: 0.7, temperature: 0.6,
-  semanticSearchThreshold: 0.62, maxContextChars: 900, conversationBufferLimit: 30, innerBufferLimit: 80,
-  systemBufferLimit: 100, robotBufferLimit: 100, userInputPriority: true, unifiedConsciousness: false };
+const defaults = { conversationBufferLimit: 30, innerBufferLimit: 80,
+  systemBufferLimit: 100, robotBufferLimit: 100, unifiedConsciousness: false };
 const globalScope = { scope: 'global', hasUserOverride: false };
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
 type Call = { method: 'GET' | 'PUT' | 'POST'; body?: any };

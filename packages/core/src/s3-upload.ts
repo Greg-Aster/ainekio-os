@@ -3,10 +3,13 @@
  * Uploads training models to S3 to avoid keeping expensive GPU pods running during download
  */
 
-import { S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectsCommand, GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
-import fs, { createReadStream } from 'node:fs';
+import { createHmac, createHash } from 'node:crypto';
+import fs, { createReadStream, createWriteStream } from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { storageClient } from './storage-client.js';
 
 export interface S3Config {
   accessKeyId: string;
@@ -271,4 +274,255 @@ function getAllFiles(dirPath: string, excludePatterns: string[] = []): string[] 
 
   walk(dirPath);
   return files;
+}
+
+function hmacSha256(key: string | Buffer, data: string): Buffer {
+  return createHmac('sha256', key).update(data, 'utf8').digest();
+}
+
+function sha256Hex(data: string): string {
+  return createHash('sha256').update(data, 'utf8').digest('hex');
+}
+
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function encodeS3ObjectKey(key: string): string {
+  return key.split('/').map(encodeRfc3986).join('/');
+}
+
+/**
+ * Generate an AWS SigV4 presigned GET or PUT URL for Cloudflare R2 / S3 / RunPod S3
+ * using path-style addressing and UNSIGNED-PAYLOAD so zero credentials enter remote workers.
+ */
+export function createPresignedS3Url(
+  config: S3Config,
+  rawKey: string,
+  method: 'GET' | 'PUT',
+  expiresSeconds = 3600,
+  now = new Date(),
+): string {
+  const endpoint = validateS3Endpoint(config.endpoint);
+  const key = normalizeS3Path(rawKey, 's3Key');
+  const bucket = config.bucket.trim();
+  if (!bucket || bucket.includes('/') || bucket.includes('..')) {
+    throw new Error('Invalid S3 bucket name');
+  }
+  const expires = Math.max(60, Math.min(86400, Math.floor(expiresSeconds)));
+  const region = (config.region || 'auto').trim() || 'auto';
+  const parsed = new URL(endpoint);
+  const host = parsed.host;
+
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
+  const canonicalUri = `/${encodeRfc3986(bucket)}/${encodeS3ObjectKey(key)}`;
+
+  const queryParams: Array<[string, string]> = [
+    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+    ['X-Amz-Credential', `${config.accessKeyId}/${credentialScope}`],
+    ['X-Amz-Date', amzDate],
+    ['X-Amz-Expires', String(expires)],
+    ['X-Amz-SignedHeaders', 'host'],
+  ];
+  queryParams.sort((a, b) => a[0].localeCompare(b[0]));
+  const canonicalQuery = queryParams.map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`).join('&');
+  const canonicalHeaders = `host:${host}\n`;
+  const canonicalRequest = [
+    method,
+    canonicalUri,
+    canonicalQuery,
+    canonicalHeaders,
+    'host',
+    'UNSIGNED-PAYLOAD',
+  ].join('\n');
+
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join('\n');
+
+  const kDate = hmacSha256(`AWS4${config.secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, region);
+  const kService = hmacSha256(kRegion, 's3');
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+
+  return `${endpoint}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+export async function uploadFileToS3(
+  localFile: string,
+  s3Key: string,
+  config: S3Config,
+  signal?: AbortSignal,
+): Promise<{ s3Key: string; uploadedBytes: number }> {
+  signal?.throwIfAborted();
+  const normalizedEndpoint = validateS3Endpoint(config.endpoint);
+  const normalizedKey = normalizeS3Path(s3Key, 's3Key');
+  const stat = fs.lstatSync(localFile);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error('Local upload path must be a regular file');
+  }
+  const client = createS3Client({ ...config, endpoint: normalizedEndpoint, region: config.region || 'auto' });
+  const fileStream = createReadStream(localFile);
+  try {
+    const upload = new Upload({
+      client,
+      params: { Bucket: config.bucket.trim(), Key: normalizedKey, Body: fileStream },
+      queueSize: 4,
+      partSize: 10 * 1024 * 1024,
+    });
+    const onAbort = () => {
+      fileStream.destroy(signal?.reason instanceof Error ? signal.reason : new Error('S3 upload aborted'));
+      void upload.abort().catch(() => {});
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      await upload.done();
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+    return { s3Key: normalizedKey, uploadedBytes: stat.size };
+  } finally {
+    client.destroy();
+  }
+}
+
+export async function downloadFileFromS3(
+  s3Key: string,
+  localDest: string,
+  config: S3Config,
+  signal?: AbortSignal,
+): Promise<{ downloadedBytes: number }> {
+  signal?.throwIfAborted();
+  const normalizedEndpoint = validateS3Endpoint(config.endpoint);
+  const normalizedKey = normalizeS3Path(s3Key, 's3Key');
+  const client = createS3Client({ ...config, endpoint: normalizedEndpoint, region: config.region || 'auto' });
+  try {
+    const response = await client.send(
+      new GetObjectCommand({ Bucket: config.bucket.trim(), Key: normalizedKey }),
+      { abortSignal: signal },
+    );
+    if (!response.Body) {
+      throw new Error(`S3 object ${normalizedKey} returned empty body`);
+    }
+    fs.mkdirSync(path.dirname(localDest), { recursive: true, mode: 0o700 });
+    const tmpDest = `${localDest}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      await pipeline(response.Body as NodeJS.ReadableStream, createWriteStream(tmpDest, { mode: 0o600 }));
+      fs.renameSync(tmpDest, localDest);
+      return { downloadedBytes: fs.statSync(localDest).size };
+    } catch (error) {
+      try { fs.unlinkSync(tmpDest); } catch {}
+      throw error;
+    }
+  } finally {
+    client.destroy();
+  }
+}
+
+export async function deleteS3Objects(
+  s3Keys: readonly string[],
+  config: S3Config,
+): Promise<number> {
+  const keys = s3Keys.map(k => normalizeS3Path(k, 's3Key')).filter(Boolean);
+  if (keys.length === 0) return 0;
+  const normalizedEndpoint = validateS3Endpoint(config.endpoint);
+  const client = createS3Client({ ...config, endpoint: normalizedEndpoint, region: config.region || 'auto' });
+  try {
+    await client.send(new DeleteObjectsCommand({
+      Bucket: config.bucket.trim(),
+      Delete: { Objects: keys.map(Key => ({ Key })), Quiet: true },
+    }));
+    return keys.length;
+  } finally {
+    client.destroy();
+  }
+}
+
+/**
+ * Load profile-scoped Cloudflare R2 / S3 storage credentials (`etc/r2-storage.json`,
+ * encrypted at rest via `storageClient`) with fallback to R2_* / RUNPOD_S3_* env vars.
+ */
+export function loadProfileS3Config(username: string): S3Config | null {
+  const trimmed = typeof username === 'string' ? username.trim() : '';
+  if (trimmed && trimmed !== 'guest' && trimmed !== 'anonymous') {
+    const read = storageClient.readSync({
+      username: trimmed,
+      category: 'config',
+      subcategory: 'etc',
+      relativePath: 'r2-storage.json',
+      encoding: 'utf8',
+    });
+    if (read.success && typeof read.data === 'string') {
+      try {
+        const parsed = JSON.parse(read.data) as Partial<S3Config>;
+        if (parsed.accessKeyId && parsed.secretAccessKey && parsed.endpoint && parsed.bucket) {
+          return {
+            accessKeyId: String(parsed.accessKeyId).trim(),
+            secretAccessKey: String(parsed.secretAccessKey).trim(),
+            endpoint: validateS3Endpoint(String(parsed.endpoint).trim()),
+            bucket: String(parsed.bucket).trim(),
+            region: String(parsed.region || 'auto').trim() || 'auto',
+          };
+        }
+      } catch {
+        // Ignore malformed config and fall through to env check.
+      }
+    }
+  }
+
+  const r2Access = process.env.R2_ACCESS_KEY_ID?.trim();
+  const r2Secret = process.env.R2_SECRET_ACCESS_KEY?.trim();
+  const r2Endpoint = process.env.R2_ENDPOINT?.trim();
+  const r2Bucket = process.env.R2_BUCKET?.trim();
+  if (r2Access && r2Secret && r2Endpoint && r2Bucket) {
+    try {
+      return {
+        accessKeyId: r2Access,
+        secretAccessKey: r2Secret,
+        endpoint: validateS3Endpoint(r2Endpoint),
+        bucket: r2Bucket,
+        region: process.env.R2_REGION?.trim() || 'auto',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return loadS3ConfigFromEnv();
+}
+
+export function saveProfileS3Config(username: string, config: S3Config): S3Config {
+  const trimmed = typeof username === 'string' ? username.trim() : '';
+  if (!trimmed || trimmed === 'guest' || trimmed === 'anonymous') {
+    throw new Error('Cannot save R2/S3 storage configuration for guest or anonymous profile');
+  }
+  const normalized: S3Config = {
+    accessKeyId: config.accessKeyId.trim(),
+    secretAccessKey: config.secretAccessKey.trim(),
+    endpoint: validateS3Endpoint(config.endpoint),
+    bucket: config.bucket.trim(),
+    region: (config.region || 'auto').trim() || 'auto',
+  };
+  if (!normalized.accessKeyId || !normalized.secretAccessKey || !normalized.bucket) {
+    throw new Error('R2/S3 accessKeyId, secretAccessKey, endpoint, and bucket are required');
+  }
+  const write = storageClient.writeSync({
+    username: trimmed,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'r2-storage.json',
+    data: `${JSON.stringify(normalized, null, 2)}\n`,
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  if (!write.success) {
+    throw new Error(write.error || 'Failed to persist R2/S3 storage configuration');
+  }
+  return normalized;
 }

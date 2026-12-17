@@ -17,7 +17,14 @@ type TranscribeAudioFn = (
   options?: { username?: string; signal?: AbortSignal },
 ) => Promise<string>;
 
+type TranscribeConversationalTurnFn = (
+  buf: Buffer,
+  format: AudioFormat,
+  options?: { username?: string; signal?: AbortSignal; checkTurn?: boolean },
+) => Promise<{ transcript: string; turnComplete: boolean; turnProbability?: number }>;
+
 let transcribeAudio: TranscribeAudioFn | null = null;
+let transcribeConversationalTurn: TranscribeConversationalTurnFn | null = null;
 
 async function ensureImports(): Promise<boolean> {
   if (transcribeAudio !== null) return true;
@@ -25,6 +32,8 @@ async function ensureImports(): Promise<boolean> {
   try {
     const sttModule = await import('../../stt.js');
     transcribeAudio = sttModule.transcribeAudio as TranscribeAudioFn;
+    transcribeConversationalTurn =
+      (sttModule.transcribeConversationalTurn as TranscribeConversationalTurnFn | undefined) ?? null;
     return true;
   } catch {
     return false;
@@ -34,8 +43,8 @@ async function ensureImports(): Promise<boolean> {
 /**
  * POST /api/stt
  * Body: raw binary audio (e.g., audio/webm or audio/wav)
- * Query: ?format=webm|wav|mp3 (default: webm)
- * Returns: { transcript }
+ * Query: ?format=webm|wav|mp3&checkTurn=0|1 (default: webm)
+ * Returns: { transcript, turnComplete?, turnProbability? }
  */
 export async function handleStt(req: UnifiedRequest): Promise<UnifiedResponse> {
   if (!req?.user?.isAuthenticated) {
@@ -55,12 +64,22 @@ export async function handleStt(req: UnifiedRequest): Promise<UnifiedResponse> {
       return { status: 400, error: 'Invalid audio format. Supported formats: wav, webm, mp3' };
     }
     const format = normalizedFormat as AudioFormat;
+    const checkTurn = req.query?.checkTurn === '1' || req.query?.checkTurn === 'true';
 
     // Body should be raw binary buffer
     const buf = req.rawBody;
 
     if (!buf || buf.length === 0) {
       return { status: 400, error: 'Empty audio body' };
+    }
+
+    if (checkTurn && transcribeConversationalTurn) {
+      const turn = await transcribeConversationalTurn(buf, format, {
+        username: req.user.username,
+        signal: req.signal,
+        checkTurn: true,
+      });
+      return successResponse(turn);
     }
 
     const transcript = await transcribeAudio!(buf, format, {

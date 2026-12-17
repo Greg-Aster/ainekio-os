@@ -54,6 +54,8 @@ export type ConversationBuffer = {
   messages: ConversationMessage[];
   lastUpdated: string;
   userMessageCount?: number;
+  /** Monotonic sequence counter assigned to appended entries (`meta.bufferSeq`) for block-anchored prefix caching. */
+  nextMessageSeq?: number;
   /** Admission receipts outlive the visible window until every referencing execution retires. */
   executionAdmissions?: Record<string, { executionIds: string[] }>;
   /** Bounded staging map when Image Output executes ahead of Conversation Buffer for the same idempotencyKey. */
@@ -152,7 +154,23 @@ function createEmptyBuffer(): ConversationBuffer {
     messages: [],
     lastUpdated: new Date().toISOString(),
     userMessageCount: 0,
+    nextMessageSeq: 0,
   };
+}
+
+function resolveNextMessageSeq(value: unknown, messages: ConversationMessage[]): number {
+  let maxExistingSeq = -1;
+  for (const message of messages) {
+    const seq = message?.meta?.bufferSeq;
+    if (Number.isInteger(seq) && Number(seq) > maxExistingSeq) {
+      maxExistingSeq = Number(seq);
+    }
+  }
+  const minRequired = maxExistingSeq >= 0 ? maxExistingSeq + 1 : messages.length;
+  if (Number.isInteger(value) && Number(value) >= minRequired) {
+    return Number(value);
+  }
+  return minRequired;
 }
 
 function parseBufferDocument(raw: string): ConversationBuffer {
@@ -168,6 +186,7 @@ function parseBufferDocument(raw: string): ConversationBuffer {
     messages,
     lastUpdated: typeof parsed.lastUpdated === 'string' ? parsed.lastUpdated : new Date().toISOString(),
     userMessageCount: resolveUserMessageCount(parsed.userMessageCount, messages),
+    nextMessageSeq: resolveNextMessageSeq(parsed.nextMessageSeq, messages),
     executionAdmissions: normalizeExecutionAdmissions(parsed.executionAdmissions),
     ...(parsed.pendingCameraObservations && typeof parsed.pendingCameraObservations === 'object' && !Array.isArray(parsed.pendingCameraObservations)
       ? { pendingCameraObservations: parsed.pendingCameraObservations }
@@ -395,6 +414,7 @@ export async function clearBufferForUser(username: string, mode: CanonicalBuffer
     const emptyBuffer = createEmptyBuffer();
     const current = readBufferForWriteLocked(resolvedUsername, mode);
     emptyBuffer.executionAdmissions = current.executionAdmissions;
+    emptyBuffer.nextMessageSeq = resolveNextMessageSeq(current.nextMessageSeq, current.messages);
     if (mode === 'conversation') {
       emptyBuffer.userMessageCount = resolveUserMessageCount(current.userMessageCount, current.messages);
     }
@@ -403,6 +423,33 @@ export async function clearBufferForUser(username: string, mode: CanonicalBuffer
     return true;
   });
   return result === true;
+}
+
+function pruneCanonicalBufferMessages(
+  mode: CanonicalBufferMode,
+  messages: ConversationMessage[],
+  maxMessages: number,
+): ConversationMessage[] {
+  let retained = messages;
+  if (mode === 'inner') {
+    const maxReasoning = Math.min(16, Math.max(4, Math.floor(maxMessages * 0.25)));
+    let reasoningTotal = 0;
+    for (const msg of retained) {
+      if (msg.role === 'reasoning') reasoningTotal += 1;
+    }
+    if (reasoningTotal > maxReasoning) {
+      let dropRemaining = reasoningTotal - maxReasoning;
+      retained = retained.filter(msg => {
+        if (msg.role !== 'reasoning' || dropRemaining <= 0) return true;
+        dropRemaining -= 1;
+        return false;
+      });
+    }
+  }
+  if (retained.length > maxMessages) {
+    retained = retained.slice(-maxMessages);
+  }
+  return retained;
 }
 
 /**
@@ -451,17 +498,22 @@ export async function writeBufferEntry(
         return true;
       }
 
-      // Add message with timestamp
-      let mergedMeta = message.meta ? { ...message.meta } : undefined;
+      // Add message with timestamp and monotonic bufferSeq
+      const bufferSeq = resolveNextMessageSeq(buffer.nextMessageSeq, buffer.messages);
+      buffer.nextMessageSeq = bufferSeq + 1;
+      let mergedMeta: Record<string, unknown> = {
+        ...(message.meta ? message.meta : {}),
+        bufferSeq,
+      };
       if (idempotencyKey && message.role === 'assistant' && buffer.pendingCameraObservations?.[idempotencyKey]) {
         const staged = buffer.pendingCameraObservations[idempotencyKey]!;
         const restPending = { ...buffer.pendingCameraObservations };
         delete restPending[idempotencyKey];
         buffer.pendingCameraObservations = Object.keys(restPending).length > 0 ? restPending : undefined;
         mergedMeta = {
-          ...(mergedMeta ?? {}),
+          ...mergedMeta,
           cameraObservations: mergeCameraObservations(
-            mergedMeta?.cameraObservations as CameraObservationAttachment[] | undefined,
+            mergedMeta.cameraObservations as CameraObservationAttachment[] | undefined,
             staged,
             executionId,
           ),
@@ -492,9 +544,7 @@ export async function writeBufferEntry(
       // Keep pruning policy in the canonical buffer owner so graph nodes and
       // API handlers cannot drift into competing limits or settings paths.
       const maxMessages = getConversationBufferLimit(usernameForBuffer, mode);
-      if (buffer.messages.length > maxMessages) {
-        buffer.messages = buffer.messages.slice(-maxMessages);
-      }
+      buffer.messages = pruneCanonicalBufferMessages(mode, buffer.messages, maxMessages);
 
       // Save atomically via storageClient
       buffer.lastUpdated = new Date().toISOString();

@@ -328,7 +328,7 @@ test('node-schemas and chat-settings fail closed on missing/anonymous usernames,
     { ...ownerUser, username: 'anonymous' },
   ]) {
     assert.equal((await handleGetChatSettings({ method: 'GET', path: '/api/chat-settings', user: badUser })).status, 401);
-    assert.equal((await handleUpdateChatSettings({ method: 'PUT', path: '/api/chat-settings', body: { temperature: 0.7 }, user: badUser })).status, 401);
+    assert.equal((await handleUpdateChatSettings({ method: 'PUT', path: '/api/chat-settings', body: { updates: { conversationBufferLimit: 40 } }, user: badUser })).status, 401);
     assert.equal((await handleApplyChatPreset({ method: 'POST', path: '/api/chat-settings', body: { preset: 'focused' }, user: badUser })).status, 401);
   }
 
@@ -337,7 +337,7 @@ test('node-schemas and chat-settings fail closed on missing/anonymous usernames,
   const putRes = await handleUpdateChatSettings({
     method: 'PUT',
     path: '/api/chat-settings',
-    body: { updates: { temperature: 0.7 } },
+    body: { updates: { conversationBufferLimit: 40 } },
     user: ownerUser,
   });
   assert.equal(putRes.status, 200);

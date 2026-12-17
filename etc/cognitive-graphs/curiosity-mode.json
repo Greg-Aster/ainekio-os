@@ -239,15 +239,34 @@
     {
       "id": "9",
       "type": "outputNode",
-      "position": { "x": 2450, "y": -40 },
-      "width": 190,
+      "position": { "x": 2050, "y": -140 },
+      "width": 220,
       "height": 90,
       "data": {
-        "label": "TTS Output",
+        "label": "Outward TTS Output",
         "nodeType": "tts",
         "properties": {
           "source": "curiosity",
           "defaultMode": "conversation"
+        },
+        "activation": {
+          "mode": "any-input"
+        }
+      }
+    },
+    {
+      "id": "inner-tts-out",
+      "type": "outputNode",
+      "position": { "x": 2450, "y": 40 },
+      "width": 260,
+      "height": 90,
+      "data": {
+        "label": "Speak Inner Curiosity (Dev) TTS Output",
+        "nodeType": "tts",
+        "properties": {
+          "source": "inner-curiosity",
+          "defaultMode": "inner",
+          "muted": true
         },
         "activation": {
           "mode": "any-input"
@@ -473,10 +492,10 @@
     {
       "id": "e-memory-tts-inner-dialogue",
       "source": "memory",
-      "target": "9",
+      "target": "inner-tts-out",
       "sourceHandle": "text",
       "targetHandle": "innerDialogue",
-      "data": { "type": "string", "comment": "Voice only the durably saved inner curiosity reflection" }
+      "data": { "type": "string", "comment": "Route durably saved inner curiosity reflection to muted dev TTS output (toggle muted=false in Flow Editor to voice)" }
     },
     {
       "id": "e-sample-complete-no-memories",

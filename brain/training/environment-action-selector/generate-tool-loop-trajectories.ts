@@ -143,6 +143,26 @@ const DEV_DIALOGUE_SNIPPETS: ReadonlyArray<ReadonlyArray<{ role: 'user' | 'assis
   [
     { role: 'user', content: 'Nice stretch a moment ago.' },
   ],
+  [
+    { role: 'user', content: 'Hey Ainekio, I rearranged a couple of boxes near the workbench.' },
+    { role: 'assistant', content: 'Good to know—I will keep an eye out for the new layout as I move.' },
+    { role: 'user', content: 'Did your battery finish topping off on the bench?' },
+    { role: 'assistant', content: 'Yep, voltage looks solid and all twelve servos are warmed up.' },
+    { role: 'user', content: 'How does the floor traction feel on the mat?' },
+    { role: 'assistant', content: 'Footing feels steady right here on the mat.' },
+    { role: 'user', content: 'Cool, one more thing while we are hanging out.' },
+    { role: 'assistant', content: 'Sure thing—what is up?' },
+  ],
+  [
+    { role: 'user', content: 'Quiet afternoon in the lab today.' },
+    { role: 'assistant', content: 'Yeah, it feels peaceful in here right now.' },
+    { role: 'user', content: 'I might reorganize the cable bin later.' },
+    { role: 'assistant', content: 'Count me in as moral support whenever you start.' },
+    { role: 'user', content: 'Have you been daydreaming again?' },
+    { role: 'assistant', content: 'Maybe a little—mostly thinking about exploring the corners of the room.' },
+    { role: 'user', content: 'Fair enough, let us do something fun.' },
+    { role: 'assistant', content: 'I am ready!' },
+  ],
 ]
 
 const EVAL_DIALOGUE_SNIPPETS: ReadonlyArray<ReadonlyArray<{ role: 'user' | 'assistant'; content: string }>> = [
@@ -162,6 +182,16 @@ const EVAL_DIALOGUE_SNIPPETS: ReadonlyArray<ReadonlyArray<{ role: 'user' | 'assi
   ],
   [
     { role: 'user', content: 'Quick check before we continue.' },
+  ],
+  [
+    { role: 'user', content: 'Hey buddy, I moved a chair slightly while tidying.' },
+    { role: 'assistant', content: 'Thanks for the heads-up—I will check live clearance as I go.' },
+    { role: 'user', content: 'Are your legs feeling steady after the firmware update?' },
+    { role: 'assistant', content: 'Very steady, standing balanced right now.' },
+    { role: 'user', content: 'Nice, we have been making good progress today.' },
+    { role: 'assistant', content: 'Feels great hanging out and testing together.' },
+    { role: 'user', content: 'Alright, try this next.' },
+    { role: 'assistant', content: 'On it—tell me what you need.' },
   ],
 ]
 
@@ -16439,10 +16469,52 @@ export function generateToolLoopDataset(): {
   for (let i = 0; i < 10; i++) evaluation.push(buildBodyEventPickedUpOrMovedTrajectory(evalRng, 'evaluation', i))
   for (let i = 0; i < 10; i++) evaluation.push(buildBodyEventTippedOrStalledTrajectory(evalRng, 'evaluation', i))
 
+function hoistRecentDialogueToNativePrefix(records: ToolLoopTrajectoryRecord[]): void {
+  for (const rec of records) {
+    const firstUser = rec.messages[1]
+    if (!firstUser || firstUser.role !== 'user') continue
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(firstUser.content) as Record<string, unknown>
+    } catch {
+      continue
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+    const rawDialogue = Array.isArray(parsed.recent_dialogue) ? parsed.recent_dialogue : []
+    delete parsed.recent_dialogue
+
+    const prefixMessages: ToolLoopMessage[] = []
+    for (const entry of rawDialogue) {
+      if (!entry || typeof entry !== 'object') continue
+      const item = entry as { role?: unknown; content?: unknown }
+      const text = typeof item.content === 'string' ? item.content.trim() : ''
+      if (!text) continue
+      prefixMessages.push({
+        role: item.role === 'assistant' ? 'assistant' : 'user',
+        content: text,
+      })
+    }
+    const firstPrefixUserIdx = prefixMessages.findIndex(m => m.role === 'user')
+    const validPrefix = firstPrefixUserIdx >= 0 ? prefixMessages.slice(firstPrefixUserIdx) : []
+    const updatedActiveEnvelope: ToolLoopMessage = {
+      role: 'user',
+      content: JSON.stringify(parsed),
+    }
+    rec.messages = [
+      rec.messages[0]!,
+      ...validPrefix,
+      updatedActiveEnvelope,
+      ...rec.messages.slice(2),
+    ]
+  }
+}
+
   sanitizeTrajectoryReasoning(development)
   sanitizeTrajectoryReasoning(evaluation)
   alignPhotoCapturedReceipts(development)
   alignPhotoCapturedReceipts(evaluation)
+  hoistRecentDialogueToNativePrefix(development)
+  hoistRecentDialogueToNativePrefix(evaluation)
 
   return { development, evaluation }
 }
@@ -16471,7 +16543,7 @@ export async function main(): Promise<void> {
     thinkingDisabled: list.filter(r => r.enableThinking === false).length,
   })
   const manifest = {
-    version: 6,
+    version: 7,
     owner: 'environment-action-selector',
     specialist: 'tool-loop',
     systemHeader: TOOL_LOOP_SYSTEM_HEADER,

@@ -199,6 +199,8 @@ const MAX_RECENT_SHORT_TERM_OUTCOMES = 6;
 const MAX_SUMMARY_CHARS = 480;
 export const DEFAULT_SOCIAL_GREETING_COOLDOWN_MS = 180_000;
 export const ENVIRONMENT_TRANSITION_WINDOW_MS = 300_000;
+export const OVERNIGHT_DREAM_RESIDUE_MS = 18 * 3_600_000;
+export const DAYDREAM_RESIDUE_MS = 4 * 3_600_000;
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -1298,9 +1300,29 @@ export function recordShortTermGoalOutcomeInForegroundMind(
  * companion's ongoing working mind for `Environment Mode` `messages[1]`,
  * `Reflector`, and `Desire Agent`.
  */
+function isFreshResidueTimestamp(
+  recordedAt: string | undefined,
+  referenceNowMs: number | undefined,
+  maxAgeMs: number,
+): boolean {
+  if (typeof referenceNowMs !== 'number' || !Number.isFinite(referenceNowMs)) {
+    return true;
+  }
+  if (typeof recordedAt !== 'string' || !recordedAt.trim()) {
+    return false;
+  }
+  const recordedMs = Date.parse(recordedAt);
+  if (!Number.isFinite(recordedMs)) {
+    return false;
+  }
+  const ageMs = referenceNowMs - recordedMs;
+  return ageMs >= -60_000 && ageMs <= maxAgeMs;
+}
+
 export function buildSubconsciousCompanionContext(
   username: string,
   currentScope?: EmbodiedExecutionScope,
+  referenceNowMs?: number,
 ): SubconsciousCompanionContextSummary {
   const state = readForegroundMindState(username);
   const scopedParked = state.parkedObjectiveSummary
@@ -1318,6 +1340,14 @@ export function buildSubconsciousCompanionContext(
     !currentScope
     || matchesEmbodiedScope({ sessionId: item.sessionId, robotId: item.robotId }, currentScope),
   );
+  const freshOvernightDream = state.recentOvernightDream
+    && isFreshResidueTimestamp(state.recentOvernightDream.recordedAt, referenceNowMs, OVERNIGHT_DREAM_RESIDUE_MS)
+    ? state.recentOvernightDream
+    : null;
+  const freshDaydream = state.recentDaydream
+    && isFreshResidueTimestamp(state.recentDaydream.recordedAt, referenceNowMs, DAYDREAM_RESIDUE_MS)
+    ? state.recentDaydream
+    : null;
   return {
     activeInnerThread: state.activeInnerThread,
     affect: {
@@ -1329,8 +1359,8 @@ export function buildSubconsciousCompanionContext(
       cognitiveLoad: Number(state.affect.cognitiveLoad.toFixed(3)),
     },
     activeFacet: state.activeFacet,
-    recentOvernightDream: state.recentOvernightDream,
-    recentDaydream: state.recentDaydream,
+    recentOvernightDream: freshOvernightDream,
+    recentDaydream: freshDaydream,
     cueRecalledDesires: state.cueRecalledDesires.map(d => ({
       ...d,
       resonanceScore: Number(d.resonanceScore.toFixed(3)),

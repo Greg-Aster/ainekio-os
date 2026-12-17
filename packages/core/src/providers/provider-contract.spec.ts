@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import test from 'node:test';
+import { callLlamaCpp } from './llama-cpp.js';
 import { callRemoteProvider } from './remote.js';
 import { RunPodServerlessProvider } from './runpod.js';
 
@@ -102,6 +103,47 @@ test('direct Gemini API sends x-goog-api-key header, preserves system instructio
     assert.equal(capturedBody.generationConfig.thinkingConfig, undefined);
     assert.equal(response.provider, 'gemini');
     assert.equal(response.content, '{"kind":"none","done":true}');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('llama.cpp surfaces thinking-only empty completions distinctly without leaking reasoning as content', async () => {
+  const server = createServer(async (_req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({
+      model: 'test-model',
+      choices: [{
+        finish_reason: 'stop',
+        message: {
+          role: 'assistant',
+          content: '',
+          reasoning_content: 'Internal reasoning tokens that stopped before producing a reply.',
+        },
+      }],
+    }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = (server.address() as import('node:net').AddressInfo).port;
+  try {
+    await assert.rejects(
+      callLlamaCpp(
+        {
+          endpoint: `http://127.0.0.1:${port}`,
+          model: 'test-model',
+          contextWindow: 4096,
+          maxTokens: 512,
+          temperature: 0.7,
+          topP: 0.9,
+          enableThinking: true,
+          capabilities: ['text'],
+        },
+        [{ role: 'user', content: 'Inspect surroundings.' }],
+      ),
+      /thinking-only completion \(64 chars\)/,
+    );
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));

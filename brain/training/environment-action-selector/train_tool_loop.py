@@ -130,12 +130,17 @@ def tokenize_trajectory(tokenizer: Any, row: dict[str, Any]) -> dict[str, list[i
     if "\nTrue\n</parameter>" in full_text or "\nFalse\n</parameter>" in full_text:
         raise ValueError(f"{row.get('id')}: non-JSON boolean found in rendered template")
 
+    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if not user_indices:
+        raise ValueError(f"{row.get('id')}: trajectory has no user turns")
+    active_user_idx = user_indices[-1]
+
     full_ids = tokenizer(full_text, add_special_tokens=False)["input_ids"]
     labels = [-100] * len(full_ids)
     supervised_turns = 0
 
     for idx, msg in enumerate(messages):
-        if msg.get("role") != "assistant":
+        if idx <= active_user_idx or msg.get("role") != "assistant":
             continue
         prefix_text = tokenizer.apply_chat_template(
             messages[:idx],

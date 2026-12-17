@@ -1337,3 +1337,259 @@ Executed all 7 companion scenarios end-to-end against `ainekio-v2-sim` on local 
    - *Root cause:* On multi-step turns (e.g., `f1fa19a8` and Test 1B `89226d40`), when Step 1 speaks via `speak_aloud` alongside a quick `faceExpression`/`inspect_frame` and Step 2 wraps up via `complete_or_park_objective(speak_final: ...)`, Ainekio speaks two nearly identical full responses back-to-back; and on `wake` (`0437e391`), `body_event` turns still expose `delegate_operator(big_brother_tool)` so background `wake` re-triggered an old chat file task into an empty room.
 5. **Short Conversational Continuity Window (`limit: 6` messages = 3 turns in `environment-mode.json`) & Memory Search Recency:**
    - *Root cause:* `Recent Conversation` in `environment-mode.json` only keeps `limit: 6` messages (3 user-assistant exchanges), evicting shared room nicknames (`"Mars overlook"`) after just 3–4 minutes of active interaction, while `semantic_search` (`limit: 5`) ranks across all historical months without recency weighting—leading the model to confabulate `"the dark corner of mystery"` when top-5 hits come from October.
+
+
+---
+
+## 37. Cycle 27 — `MoGe-2` Multi-GPU VRAM Placement & CPU Fallback, Freestyle `Q8_0` Restoration, Bounded Budget, Canonical Named-Posture Routing & Training Data Audit (`2026-12-16`)
+
+### 37.1 Scope & Owner Constraints
+- Owner authorized Cycle 27 repairs strictly scoped to:
+  1. `MoGe-2` VRAM-aware GPU placement (picking `GPU 1` when `GPU 0` is full) with clean CPU fallback in `Ainekio/Master/gateway/depth_motion_worker.py`, restoring metric `walk` odometry and `< 0.30 m` obstacle clearance alongside `Qwen4-35B-A3B`.
+  2. Freestyle latency, built-in canonical posture routing (`bow`, `stretch`, and named body postures executing immediately without `64 s` `0.8B` length timeouts), bounded generation budget, and a root-cause audit of the recently reworked Freestyle system & training data.
+- **Explicit exclusions honored:** Zero changes to TTS (`curiosity-mode.json`, `tts.node.ts`), memory recall (`environment-mode.json`, `memory_search`), or model-visible prompts. No model training launched. Pre-edit backups saved in `scratch/cycle27-pre-20261216/`.
+
+### 37.2 `MoGe-2` Best-Fit VRAM Placement & Runtime CPU Fallback (`Ainekio`)
+- **Root cause:** `Estimator.__init__()` in [`Ainekio/Master/gateway/depth_motion_worker.py`](../../../Ainekio/Master/gateway/depth_motion_worker.py) imported ComfyUI's `MoGeModel` directly on `cuda:0` (`RTX 4080`), where `Qwen4-35B-A3B` holds `15,854 / 16,376 MiB` (`< 500 MiB` free), causing immediate `cudaErrorMemoryAllocation` on every depth/odometry request.
+- **Repair implemented (`Ainekio/Master/gateway/depth_motion_worker.py` + `tests/test_depth_motion.py`):**
+  - Added `configure_worker_cuda_visibility()` running **before** importing `torch` or `comfy` (avoiding any primary CUDA context allocation on an already-full `GPU 0`). Queries live per-GPU free VRAM via `nvidia-smi`, honors explicit `AINEKIO_DEPTH_DEVICE=cpu` or pinned `CUDA_VISIBLE_DEVICES`, applies **best-fit placement** across qualifying GPUs (`free_mib >= AINEKIO_DEPTH_MIN_FREE_VRAM_MIB`, default `1200 MiB`) so the `~1.1 GiB` `MoGe-2` worker prefers `GPU 1` (`RTX 2070 SUPER`) even when `GPU 0` is temporarily idle between `Qwen4-35B-A3B` wake-ups, and cleanly selects `cpu` (`CUDA_VISIBLE_DEVICES=""`, `comfy.cli_args.args.cpu = True`, `float32`) when no GPU has `>= 1200 MiB` free.
+  - Added runtime CUDA OOM fallback in `Estimator.depth()`: catches `OutOfMemoryError` / `cudaErrorMemoryAllocation`, unloads CUDA cache (`comfy.model_management.unload_all_models()`, `torch.cuda.empty_cache()`), transitions `MoGeModel` to `cpu` (`float32`), and completes the frame without failing odometry or depth clearance.
+- **Verification:**
+  - `pytest tests/test_depth_motion.py tests/test_navbench_and_dense_depth.py`: **`48 passed, 7 skipped, 9 subtests passed`**.
+  - Live dual-GPU test (both GPUs idle / `GPU 1` `>= 1200 MiB` free): selected **`cuda:1` (`RTX 2070 SUPER`)**, **`0.489 s` warm depth**, `available=True`, `depthAvailable=True`.
+  - Live concurrent test with `Qwen4-35B-A3B` loaded (`GPU 0` full + Blender/Xorg crowding `GPU 1` below `1200 MiB`): auto-selected **`cpu` (`float32`)**, **`available=True, depthAvailable=True`**, **`0` CUDA OOM errors**.
+
+### 37.3 Freestyle Rework Audit, `Q8_0` Restoration, Bounded Budget & Named-Posture Routing (`Ainekio`)
+- **Four Root Causes Identified in the Reworked Freestyle System (`freestyle-curriculum-20261201-studya`):**
+  1. **`Q4_K_M` 4-bit merge quantization corruption + `ctx-size = 2048` truncation (Primary Root Cause of Test 3 failure & broken `"Take a bow."`):**
+     - `freestyle-curriculum-studya-adapter.F16.gguf` was trained in `BF16` at `max_seq_length = 3280` (`after_loss = 0.0306` on `98` held-out examples), then offline-merged and quantized to 4-bit `Q4_K_M` (`freestyle-studya-merged.Q4_K_M.gguf`, `505 MiB`) with `ctx-size = 2048`.
+     - Direct A/B proof on live simulator observations: `Q4_K_M` collapsed `"Take a bow."` to a 1-step standing pose (`[0, -5.46, -62.08] * 4`) and looped infinitely (`823` tokens / `63.6 s` → `IncompleteProgram: length`) on Test 3's `"stretch with bow motion to demonstrate cleaned up Body Control"`. Re-exporting from `base.BF16.gguf + adapter.F16.gguf` to **`Q8_0`** (`freestyle-studya-merged.Q8_0.gguf`, `775 MiB`, `ctx-size = 3280`) immediately restored the exact 6-op `freestyle_polite_bow` (`['face','pose','pose','hold','pose','face']`) AND made Test 3's compound stretch+bow finish cleanly in 8 ops (`['face','pose','pose','hold','pose','hold','pose','face']`, `0` repetition loop).
+  2. **Unbounded generation budget in `generator.py`:** `Generator` omitted `max_tokens`, allowing pathological loops to run to `ctx-size`. Added optional `max_tokens` (`--max-tokens`, `FREESTYLE_MAX_TOKENS="768"` in `~/.config/ainekio/freestyle.env` + `ainekio-freestyle-api.service`) while preserving `max_tokens=None` default for unit contract tests.
+  3. **Canonical named postures paying `12–64 s` CPU LLM latency:** Added `MotionLibrary.resolve_named_posture()` in [`Ainekio/experiments/freestyle/motion_library.py`](../../../Ainekio/experiments/freestyle/motion_library.py) and wired `named_posture_resolver` into [`Ainekio/experiments/freestyle/bridge.py`](../../../Ainekio/experiments/freestyle/bridge.py) via [`Ainekio/Master/gateway/dashboard/server.py`](../../../Ainekio/Master/gateway/dashboard/server.py). Exact canonical postures (`bow`, `stretch`, `sit`, `stand`, `crouch`, `rest`, `lay_down`, `wave`, `nod`, `celebrate`, `shrug`, `shake`, `dance`, `pushup`, `dead`, `cute`, `point`, `upright`) now resolve in **`4.93 ms` avg** (`19/19` verified) from owner-editable `motion-library.sqlite` directly into `NeuralPose` (`motionSystem: "freestyle"`, preferring owner edits and `freestyle_*` over `natural_legacy_*`), while compound/novel choreography still runs through `/generate` and failed generation still reports failure without silent fallback.
+  4. **Training Data & Prompt-Overhead Findings (No Training Launched — Reported for Owner Decision):**
+     - **Conflicting targets in `train.jsonl` (`1,748` rows):** Identical prompts (`"Take a bow."`, `"Please bow."`) appear under both `natural_legacy_bow` (`16` ops) and `freestyle_polite_bow` (`5–6` ops).
+     - **Scope overlap (`218` `walk_locomotion` rows = `12.5%`):** Freestyle dataset still contains 218 locomotion rows even though `Microduck` owns walking/turning.
+     - **Severe memorization (`4` epochs to `train_loss = 0.0072`, final step `0.0007`):** High-confidence logits make novel compound phrasings brittle unless kept at `Q8_0`+.
+     - **Prompt size & CPU latency (`~1,225` prompt tokens, `0` KV reuse):** Sending a `~2,900`-char per-joint observation JSON (and simulator PCA9685 `pulse_max_us = 19986` producing `feedback_range_deg: [-158, 1640]`) causes open-ended `Q8_0` CPU calls to take `~30 s` (`302–363` completion tokens). Compressing the observation header + cleaning duplicate/locomotion rows in a future owner-approved Freestyle retrain would cut open-ended CPU generation from `~30 s` to `~3–5 s`.
+
+### 37.4 Verification Summary
+- **Python Test Suites (`Ainekio`, `249/249` passed):**
+  - `test_depth_motion.py`, `test_navbench_and_dense_depth.py`, `test_environment_motion_request.py`, `experiments/freestyle/test_generator.py`, `experiments/freestyle/test_motion_library.py`, `experiments/freestyle/test_program.py`: **`157 passed, 7 skipped, 19 subtests passed`**.
+  - `test_environment_adapter.py`, `test_environment_speech.py`: **`92 passed, 7 subtests passed`**.
+- **Live Services & Runtime Checks:**
+  - `llama-cpp.service` (`active`, `freestyle-studya-merged.Q8_0.gguf`, `ctx-size = 3280`) and `ainekio-freestyle-api.service` (`active`, `:8794/health` reporting `max_tokens: 768`).
+  - Note: Manually launched Body Control (`~/Ainekio/Master$ ./start.sh`) should be restarted by the owner when ready so its in-memory `DashboardHttpServer` picks up the new `named_posture_resolver` and spawns fresh `depth_motion_worker.py` with best-fit GPU/CPU placement.
+
+
+---
+
+## 38. Cycle 28 — End-to-End Live Simulator Verification, `MoGe-2` GPU-1 Threshold & Livelock Fixes, and Freestyle `motion-targets-v2` Dataset Cleanup (`2026-12-16`)
+
+### 38.1 Scope & Owner Constraints
+- Owner authorized Cycle 28 to:
+  1. Re-run Test 3 (`stretch`/`bow`), a metric `walk`, and a `Full Auto` check on the live local simulator (`ainekio-v2-sim`) to verify Cycle 27 fixes end-to-end.
+  2. Clean up the Freestyle training dataset (`Ainekio/experiments/freestyle/training-data/`) by removing duplicate conflicting `natural_legacy_*` rows and `freestyle_walk_locomotion` rows, and compacting the `~1,239`-token observation header for a faster future retrain.
+- **Explicit exclusions honored:** Zero changes to TTS, memory recall, or `metahuman` runtime/prompts; no model training launched; no auto-start enabled for `ainekio-gateway.service`. Pre-edit backups saved in `scratch/cycle28-pre-freestyle-dataset/`.
+
+### 38.2 End-to-End Live Simulator Verification & Two Live `MoGe-2` Findings Fixed
+- **Live Simulator Suite (`scratch/run_cycle28_verify.py`, Body Control restarted at `14:24`):**
+  1. **Test 3A (`"Hey Ainekio, can you give me a quick bow?"`):** **PASS (`2.908 s` body execution, `15.15 s` full turn including TTS)** — `requestMotion(description: "bow")` resolved instantaneously through `MotionLibrary.resolve_named_posture()` directly into `NeuralPose` (`freestyle_polite_bow`, 5 ops: `face(bow) -> pose -> hold(1.0s) -> pose -> face(stand)`), `0` LLM length timeouts, `0` stalls (vs `63.6 s` `IncompleteProgram: length` failure in Cycle 26).
+  2. **Test 3B (`"stretch or bow"` right after Test 3A in same chat session):** Completed in `29.83 s` with warm, grounded conversational reply (no repetition loop or timeout); skipped a second physical bow because it had just completed one `15 s` earlier in the same session.
+  3. **Check 3 (Metric `walk`) & Check 4 (`Full Auto` 90 s hands-off + clean `-> Reactive` exit):**
+     - `0` `Desire Generator` calls and `0` `CUDA error: out of memory` errors; `Active Operator` woke cleanly in `Full Auto` and switched cleanly back to `Reactive`.
+     - **Exposed two real `MoGe-2` runtime bugs under live load (`GPU 0 = 185 MiB free`, `GPU 1 = 813 MiB free` alongside loaded `Qwen4-35B-A3B`):**
+       - **Overly conservative `1200 MiB` VRAM threshold:** `moge-2-vits-normal` (`fp16`) only uses **`~655 MiB`** total on `GPU 1` (`RTX 2070 SUPER`, `0.43–0.44 s` warm inference, `158 MiB` still free, `0` OOM). Because `813 < 1200`, the worker needlessly fell back to CPU (`9.36 s` warm inference — `21×` slower).
+       - **CPU-fallback `depthDemand` livelock in `Ainekio/Master/gateway/plugins.py`:** Whenever inference exceeded `max_frame_age_s` (`2.5 s`, which happens on every CPU frame at `9.36 s`), `_run_metrics()` marked `expired_during_inference = True` and re-queued the next frame indefinitely without ever resolving `self._metric_ready`, causing `Full Auto`'s `environment.visual-read (depthDemand)` to wait until cancellation (`72 s`).
+     - **Parallel Session Note (Metahuman):** A separate concurrent session edited `metahuman/etc/cognitive-graphs/environment-mode.json` (`blockStride` on `conversation_history`) mid-verification while the older compiled release (`3eb3419f`) was running, causing subsequent `chat.persona` turns to fail graph validation until rebuilt; we left all `metahuman` runtime files untouched and verified `MoGe-2` directly after applying the two `Ainekio` fixes.
+- **Root-Cause Repairs Applied (`Ainekio`):**
+  - [`Ainekio/Master/gateway/depth_motion_worker.py`](../../../Ainekio/Master/gateway/depth_motion_worker.py): Lowered `DEFAULT_MIN_FREE_VRAM_MIB` from `1200.0` to **`700.0`** (matching measured `~655 MiB` `fp16` footprint while keeping runtime OOM fallback to CPU as safety net). Verified live alongside loaded `Qwen4-35B-A3B`: **`MoGe-2 initialized on cuda:1`**, `cold = 8.67 s`, **`warm = 0.43 s`**, `depthAvail = True`, `err = None`.
+  - [`Ainekio/Master/gateway/plugins.py`](../../../Ainekio/Master/gateway/plugins.py): Added `_metric_expired_retries` in `CameraFramePlugin._run_metrics()` bounding `expired_during_inference` retries to **1** (preserving cold-start warmup retry while guaranteeing `depthDemand` never livelocks on genuine CPU-only hosts). Added regression test in [`Ainekio/tests/test_depth_motion.py`](../../../Ainekio/tests/test_depth_motion.py).
+
+### 38.3 Freestyle Dataset Cleanup & Versioned Compact Observation Header (`motion-targets-v2`)
+- **Single-Owner Architecture (100% Backward Compatible with Live `motion-targets-v1` `Q8_0` Serving):**
+  - [`Ainekio/experiments/freestyle/compact_wire.py`](../../../Ainekio/experiments/freestyle/compact_wire.py): Added `COMPACT_FORMAT = 'motion-targets-v2'`, `SUPPORTED_FORMATS`, and `compact_observation()` while preserving `motion-targets-v1` and `motion-arrays-v1` verbatim for the currently deployed `freestyle-studya-merged.Q8_0.gguf` model (`ainekio-freestyle-api.service`).
+    - For ordinary one-shot choreography under `motion-targets-v2`, `model_query()` emits only `{"request": ..., "observation": {"pose_deg": [12 rounded ints], "tilt_deg": [roll, pitch]}}` (omitting 27 feature flags, 14 verbose per-joint arrays, raw feedback diagnostics, null `event`/`[]` `history`, and `feedback_range_deg`—eliminating simulator `[-158, 1640]` PCA9685 range drift). Full `recovery_state()` remains intact if a `RECOVERY_EVENTS` event is ever passed.
+  - [`Ainekio/experiments/freestyle/generator.py`](../../../Ainekio/experiments/freestyle/generator.py) & [`Ainekio/experiments/freestyle/motion_library.py`](../../../Ainekio/experiments/freestyle/motion_library.py): Wired `wire.json`'s `format` dynamically through `Generator` and `MotionLibrary` (`import_dataset` + `export`); also expanded `_CANONICAL_SEARCH_TITLES['shake']` so all **18/18** canonical postures resolve cleanly from the cleaned `v2` dataset.
+  - [`Ainekio/experiments/freestyle/freestyle_curriculum.py`](../../../Ainekio/experiments/freestyle/freestyle_curriculum.py): Removed `walk_locomotion` (locomotion is owned by `Microduck` via `move_body`), defined `SUPERSEDED_LEGACY_MOTIONS` (15 duplicate legacy gestures replaced by `freestyle_*` families) vs `UNIQUE_LEGACY_MOTIONS` (9 unique legacy gestures with no `freestyle_*` replacement: `celebrate`, `cute`, `freaky`, `sad`, `shake`, `shrug`, `swim`, `upright`, `worm`), and added deterministic `rebuild_training_dataset()` verifying every program through `compile_motion` 4-bar IK/FK, V2 operating margins, and `ProgramEncoding` schema.
+- **Exact Before vs. After Dataset Metrics (`experiments/freestyle/training-data/`):**
+
+| Metric | Before (`motion-targets-v1`) | After (`motion-targets-v2`) | Change |
+|---|---:|---:|---:|
+| Train / Eval rows | `1,748` / `98` (`1,846`) | **`1,482` / `95` (`1,577`)** | `-219` `walk_locomotion`, `-48` duplicate legacy, `+27` unique legacy kept |
+| Dataset disk size (`train.jsonl` / `evaluation.jsonl`) | `6.53 MB` / `394.3 KB` | **`1.96 MB` / `128.3 KB`** | **-70%** |
+| Cross-family prompt collisions | `14` | **`0`** | **Eliminated** |
+| Obs-bearing query chars (avg / max) | `2,794` / `6,101` | **`135` / `206`** | **20.7× smaller** |
+| Exact `Qwen3.5-0.8B` query tokens (avg / max, 20-row obs sample) | `1,239` / `1,275` | **`57` / `64`** | **21.7× fewer prompt tokens** |
+| Est. total tokens / epoch (`train`) | `~2.76M` | **`~0.69M`** | **~4.0× fewer tokens/epoch (~5–8× faster attention/prefill)** |
+
+### 38.4 Verification Summary
+- **Python Test Suites (`Ainekio`, `277/277` passed, `0` failures):**
+  - `test_depth_motion.py`, `test_environment_motion_request.py`, `test_compact_wire.py`, `test_generator.py`, `test_motion_library.py`, `test_program.py`, `test_recordings.py`, `test_recovery_context.py`, `test_semantic_teachers.py`: **`185 passed, 6 skipped, 19 subtests passed`**.
+  - `test_environment_adapter.py`, `test_environment_speech.py`: **`92 passed, 7 subtests passed`**.
+- **JavaScript Test Suites (`2/2` passed):** `test_body_control.js`, `test_motion_library_ui.js`.
+- **Live Backward-Compatibility & Posture Checks:**
+  - `ainekio-freestyle-api.service` (`:8794/health` + `:8794/generate` for `"Take a bow."`): confirmed 100% compatible with deployed `motion-targets-v1` `Q8_0` model.
+  - Fresh `MotionLibrary` imported from cleaned `v2` `training-data/`: **`1,482/1,482` rows imported**, **`18/18` canonical named postures resolved**.
+  - Live `DepthMotion` worker with default `700 MiB` threshold alongside loaded `Qwen4-35B-A3B`: **`cuda:1` (`0.43 s` warm, `depthAvail=True`, `0` OOM)**.
+  - **Post-Restart Live End-to-End Verification (`14:48–14:51`, Body Control PID `2262691` / `gatewayInstance: 48e4eaf5` + fresh simulator + Ainekio OS release `c8739f66`, `scratch/cycle28_live_recheck.json`) — ALL 3 PASSED:**
+    1. **Open-ended Stretch (`"Stretch for Greg — full-body arm and back stretch"`):** `Q8_0` Freestyle generated an exact 8-op two-stage stretch (`face(stretch) -> pose -> pose -> hold(1.5s) -> pose -> hold(1.5s) -> pose -> face(stand)`, `22.35 s` generation / `1,606` total tokens including `v1` header, `28.43 s` total motion), executed cleanly in `NeuralPose` (`0` length timeout, `0` stall) + `faceExpression(happy)` + warm spoken reply.
+    2. **Metric `0.5 m` Forward Walk (`move_body` + `MoGe-2` on `GPU 1`):** `depthDemand` completed cleanly with `0` CUDA OOM; closed-loop visual odometry drove `locomotionGoal: {kind: "distance", direction: "forward", metres: 0.5, tolerance: 0.1}` across 4 closed-loop updates (`5.26 s`) and stopped cleanly at `0.5 m` (`first_reply_s = 19.08 s`).
+    3. **`Full Auto` (`75 s` hands-off) + Clean `-> Reactive` Exit:** `0` `Desire Generator` calls, `0` CUDA OOM errors. `Active Operator` ran `Train of Thought Workflow` (`20.8 s`), then autonomously launched `Environment Mode`, executed a closed-loop `-47°` relative turn (`7.06 s`, 11 revisions, `completed`), spawned `MoGe-2` on **`GPU 1` (`RTX 2070 SUPER`, `5,988 → 7,050 MiB`, leaving `~700 MiB` free while `GPU 0` stayed uncontended)**, achieved live **`pos_avail = True`** odometry, and returned cleanly to `Reactive`.
+  - No Freestyle training was launched.
+
+
+---
+
+## 39. Cycle 29 — `$0.00` Local Freestyle `motion-targets-v2` LoRA Retrain, `Q8_0` Export & Live Serving Verification (`2026-12-16`)
+
+### 39.1 Scope & Training Summary (`$0.00` Local on RTX 4080)
+- Owner approved pausing `llama-cpp.service` briefly so `RTX 4080` (`GPU 0`, native `BF16`) could train the cleaned `motion-targets-v2` Freestyle LoRA locally using the authoritative [`experiments/freestyle/continue_training.py`](../../../Ainekio/experiments/freestyle/continue_training.py) + [`train_unsloth.py`](../../docker/runpod-trainer/train_unsloth.py) pipeline, then automatically restarting `llama-cpp.service`, exporting `Q8_0`, and verifying live.
+- **Frozen Training Artifact:** `Ainekio/experiments/freestyle/artifacts/freestyle-v2-20261216/` (`dataset/`, `qwen-data/`, `adapter-v2/`, `freestyle-v2-adapter.F16.gguf`, `train-v2.log`, plus pre-deployment backups `models-before-deployment.ini` and `freestyle-before-deployment.env`).
+- **Training Metrics (vs. Study-A Baseline):**
+
+| Metric | Study-A (`motion-targets-v1`) | **Cycle 29 `v2` (`motion-targets-v2`)** | Delta |
+|---|---:|---:|---:|
+| Train / Eval rows | `1,748` / `98` | **`1,482` / `95`** | `-219` walk, `-48` dup legacy, `0` collisions |
+| `max_seq_length` (0 truncated) | `3,280` | **`2,100`** | **-36%** |
+| Epochs / Optimizer steps | `4` / `844` | **`3` / `558`** | Avoids `0.0007` 4-epoch overfit |
+| Wall time on RTX 4080 (`$0.00`) | `33m 17s` (`1,997 s`) | **`16m 32s` (`992.5 s`)** | **2.0× faster** |
+| Peak VRAM (`RTX 4080`) | `4.60 GiB` | `5.15 GiB` | Clean `BF16` fit |
+| Train loss (final step / mean) | `0.0007` / `0.0072` | `0.0121` / `0.0888` | Healthy calibration |
+| **Held-out eval loss (`95` unseen)** | `0.03056` (`98` eval) | **`0.02797`** (`before: 1.1942`) | **-8.5% lower eval loss** |
+
+### 39.2 `Q8_0` Export & Deployment
+- Converted `adapter-v2` → `freestyle-v2-adapter.F16.gguf` (`21 MiB`, SHA `2ff86c32...`), merged into `Qwen3.5-0.8B/base.BF16.gguf` via `llama-export-lora`, and quantized to `Q8_0` → `/home/greggles/metahuman/models/llama-cpp/Qwen3.5-0.8B/freestyle-v2-merged.Q8_0.gguf` (`775 MiB`, SHA `418b3874...`).
+- Updated `/home/greggles/.config/llama.cpp/models.ini` (`[environment-0.8b-base]` → `freestyle-v2-merged.Q8_0.gguf`, `ctx-size = 2240`), `/home/greggles/.config/ainekio/freestyle.env` (`FREESTYLE_CONTRACT` → `freestyle-v2-20261216/dataset`, `FREESTYLE_MODEL_FILE` → `freestyle-v2-merged.Q8_0.gguf`), and [`Ainekio/experiments/freestyle/README.md`](../../../Ainekio/experiments/freestyle/README.md).
+- Restarted `llama-cpp.service` and `ainekio-freestyle-api.service`; `:8794/health` confirms `format: "motion-targets-v2"`, `max_tokens: 768`, and `v2` `Q8_0` SHA.
+
+### 39.3 Live Latency, Kinematic & End-to-End Simulator Verification
+- **8-Prompt Live `:8794/generate` Benchmark (with full simulator observation including `feedback_range_deg: [-158.13, 1640.34]`):**
+  - **Prompt prefill time (`prompt eval`):** dropped **~24×** from `~9,000 ms` (`1,239` tokens) → **`377 ms`** (`61–74` tokens, `196.4 tok/s`).
+  - **8/8** valid JSON stops (**0** length timeouts, **0** repetition loops); **7/8** passed strict V2 4-bar IK/FK + servo operating bounds (`kin_ok=True`):
+    - `"Raise the right front leg."`: **`5.76 s`** (`ptok=63, ctok=105`, 7 ops, `kin_ok=True`).
+    - `"Take a bow."`: **`12.29 s`** cold (`ptok=61, ctok=206`, 5 ops, `kin_ok=True`; exact `"bow"` still executes in `2.91 s` via `< 5 ms` `MotionLibrary`).
+    - `"Stretch for Greg — full-body arm and back stretch"`: **`14.26 s`** (down from **`22.35 s`** on `v1` — **36% faster**; `ptok=68, ctok=260`, 6 ops, `kin_ok=True`).
+    - `"Act like a playful puppy doing a play-bow and wagging its tail!"`: **`13.87 s`** (`ptok=74, ctok=257`, 13 ops, `kin_ok=True`).
+    - `"Perform a whole-body stretch."`: `15.57 s` (`ptok=63, ctok=267`, 7 ops, `kin_ok=True`); `"Do the sprinkler dance!"`: `35.91 s` (`ptok=64, ctok=665`, 23 ops, `kin_ok=True`); `"stretch with bow motion..."`: `39.18 s` (`ptok=68, ctok=723`, 19 ops, `kin_ok=True`).
+    - `"Shrug your shoulders."` (legacy 3-row family): `22.23 s`, `kin_ok=False` (RR IK residual `4.6 mm`; direct `"shrug"` resolves cleanly via `MotionLibrary`).
+  - **Honest CPU Latency Bottleneck:** Prompt prefill is now essentially instant (`0.38 s`). Remaining latency is 100% CPU decode throughput (`19.0 tok/s` × output token count on 8 CPU threads at `Q8_0`). Short `feet`/`body` gestures run in **`~5.8 s`**; verbose multi-`pose` arrays (`260–700` output tokens) take `14–39 s` purely due to JSON output verbosity.
+- **Live End-to-End Simulator Turn (`ainekio-v2-sim`, episode `43e24125-ab67-4b0c-8a31-3a24d8d83aee`):**
+  - Prompt: `"Do a playful puppy play-bow and wag your tail for me!"`
+  - Robot first checked clearance via `captureImage` + `MoGe-2` on `GPU 1` (`inferenceMs = 517.4 ms`, `181` matches / `168` inliers, `0` OOM), then executed a **13-op puppy play-bow + 3 wag cycles** generated by `v2` (`326` total tokens vs `1,606` on `v1`, `18.68 s` generation, `23.12 s` total), with **`stalled_joints_mask: 0`**, **`servo_stall_released: false`**, **`net_turn_deg: 0.3°`**, and a warm spoken reply.
+
+
+---
+
+## 40. Cycle 30 — Physical V2 Floor Qualification (`ainekio-p4-e6ebe5`) & GPU-0 Vision/LLM VRAM Isolation Fix (`2026-12-16`)
+
+### 40.1 GPU-0 VRAM Collision Caught & Permanently Fixed Before Floor Testing
+- **Root Cause:** When Body Control started at `19:30` while `qwen4-35b-a3b` was asleep (`sleep-idle-seconds = 900`), `AINEKIO_VISION_DETECTOR_DEVICE=cuda` in [`Ainekio/.env`](../../../Ainekio/.env) defaulted `rtdetrv2_r18vd_640.onnx` (`ONNXRuntime CUDAExecutionProvider`) to **`GPU 0` (`RTX 4080`, `494 MiB`)**. When `qwen4-35b-a3b` woke up (`tensor-split = 14.0,4.6`), `mmproj-F16.gguf` (`857.6 MiB`) ran `293 MiB` short on `GPU 0` and aborted (`GGML_ASSERT(buffer) failed` inside `mtmd_init_from_file()`), failing all initial turns.
+- **Permanent Dual Fix:**
+  1. [`/home/greggles/.config/llama.cpp/models.ini`](../../../.config/llama.cpp/models.ini): Rebalanced `[qwen4-35b-a3b]` `tensor-split` from `14.0,4.6` → **`13.2,5.4`** and restarted `llama-cpp.service` (`qwen4-35b-a3b` + `mmproj` loaded cleanly with `464 MiB` free on `GPU 0` and `1,091 MiB` free on `GPU 1`).
+  2. [`Ainekio/.env`](../../../Ainekio/.env): Changed `AINEKIO_VISION_DETECTOR_DEVICE=cuda` and `AINEKIO_VISION_OPEN_VOCAB_DEVICE=cuda` → **`cuda:1`** (`RTX 2070 SUPER`) so Body Control never steals VRAM from `GPU 0` on any future `./start.sh` launch.
+
+### 40.2 Live Physical V2 Floor Results (`ainekio-p4-e6ebe5`, `ota_1`, `scratch/cycle30_physical_floor_results.json`)
+- **Hardware & Body Control Verdict — 100% CLEAN (`0` stalls, `0` thermal releases, `0` CUDA OOMs across all 5 floor tests):**
+  1. **Floor Test 1 — Fresh-Camera Vision (`e7ae2652`):** **PASS** — `captureImage` (`1.31 s`) + `depthDemand` completed cleanly; cross-checked captured physical photo (`scratch/c26-e7ae2652-e5-1-470.jpg`) against Ainekio's VLM reply (*carpeted floor stretching ahead, dark furniture on metal poles on the left, wooden beams/framing with warm overhead lights ahead*) — 100% grounded, accurate physical room vision.
+  2. **Floor Test 3 — Open-Ended `Freestyle v2` Choreography on Real 12 Servos (`4af04749`):** **PASS** — `"playful puppy play-bow and tail wag for Greg"` generated in **`10.46 s`** across **`327` total tokens** (down from `1,606` on `v1`), executed on physical servos via `NeuralPose` in `20.99 s` total with **`stalls=0`**, **`servo_stall_released=False`**, **`net_turn_deg=-1.59°`** (stayed centered on carpet), and warm spoken reply.
+  3. **Floor Test 5 — `60 s` Hands-Off `Full Auto` + Clean `-> Reactive` Exit (`af6ff59b`, `e9fa00f8`):** **PASS** — **`0` `Desire Generator` calls**, **`0` CUDA OOMs**. `Active Operator` woke with grounded spatial curiosity (*"sectors 1–4 are unvisited. Curiosity drive is 0.516... Depth clearance is 0.68m ahead"*), spawned **`MoGe-2` on `GPU 1`** (`6,791 → 7,371 MiB`, `408 MiB` still free on `GPU 1`), achieved live **`pos_avail = True`** visual odometry, executed two pure in-place turns on real carpet via `microduck-v22-pure-turn-p4` (`-67°` → `-37.4°`, then **`-69°` → `-68.16°` actual IMU turn in `4.95 s`, `0.84°` error, `stalls=0`, `rel=False`**), captured a fresh photo (`2.31 s`) of the newly explored sector, ran `Unified Curiosity Workflow` (`9.36 s`), cleanly unloaded `MoGe-2`, and restored `Reactive`.
+- **Two Mind-Layer (`metahuman` release `a3479366`) Regressions Exposed on Floor Tests 2 & 4 (Zero Hardware/Body Control Faults):**
+  1. **Floor Test 2 (`"Give me a quick polite bow!"`, `42a56a96`):** `Qwen4-35B-A3B` spoke *"I've completed Greg's request with a nice polite bow!"* **without emitting a `request_motion` tool call** (ungrounded action narration).
+  2. **Floor Test 4 (`"Walk forward about 35 centimeters and stop safely."`, `0d0aa05a`):** Called `freshPerception` + `depthDemand` (clean carpet clear ahead in `scratch/c26-0d0aa05a-e5-1-592.jpg`), then **repeated Floor Test 1's room-description reply verbatim** without calling `move_body`. (Likely tied to today's parallel `metahuman` `conversation-history` `blockStride` / `tool-loop.ts` changes in release `a3479366`.)
+
+
+---
+
+## 38. Cycle 28 — Rolling Buffer Hygiene, Legacy `ChatSettings` Cleanup & Block-Anchored Cross-Turn KV Prefix Architecture (`2026-12-16`)
+
+### 38.1 Owner Inquiry & Authorized Scope (Phase A + Phase B Together)
+- Owner audited the rolling conversation/inner buffer system and `llama.cpp` KV caching and authorized executing **Phase A + Phase B together** in strict compliance with `AGENTS.md` (single-owner responsibility, zero prompt-wording changes, zero compensating managers/timers, full deletion of dead legacy settings/fields in the same pass).
+- Pre-cycle clean working-tree snapshot saved under `scratch/cycle23-pre-20261216/` (`0` prior uncommitted diffs).
+
+### 38.2 Phase A — Buffer Hygiene, Dream Freshness, Dead `ChatSettings` Deletion & `Dual Mode` `unifiedConsciousness` Fix
+1. **Inner Buffer Raw `<think>` Reasoning Cap & Monotonic `meta.bufferSeq` (`packages/core/src/conversation-buffer.ts` & `.spec.ts`):**
+   - Added monotonic `nextMessageSeq` on `ConversationBuffer` (preserved across pruning and `clearBufferForUser`) and stamped `meta.bufferSeq` on every admitted buffer entry.
+   - Added `pruneCanonicalBufferMessages`: in `mode === 'inner'` (`conversation-buffer-inner.json`), raw `role === 'reasoning'` (`<think>`) entries are bounded to `<= 25%` (`4..16` entries, i.e. `16` of `80`), preventing high-frequency embodied tool-loop `<think>` scratchpads from evicting genuine `thought`, `reflection`, `dream`, and `daydream` entries (`conversation-buffer.spec.ts` verified `60` appended `reasoning` traces retain `16` and leave `30` earlier reflections/dreams/thoughts `100%` intact).
+   - Verified `executionAdmissions` lifecycle (`checkpointer.ts` -> `retireBufferAdmissions`) remains untouched and authoritative.
+2. **Dream & Daydream Residue Freshness + `ForegroundMindState` Deduplication (`foreground-mind.ts`, `live-runtime.ts`, `tool-loop.ts`, `nodes/environment/context-builder.node.ts`):**
+   - Exported canonical `OVERNIGHT_DREAM_RESIDUE_MS` (`18h`) and `DAYDREAM_RESIDUE_MS` (`4h`) from [`foreground-mind.ts`](../../packages/core/src/subconscious-governor/foreground-mind.ts) (shared with [`live-runtime.ts`](../../packages/core/src/subconscious-governor/live-runtime.ts)) and enforced them in `buildSubconsciousCompanionContext(username, currentScope, referenceNowMs)` on every live `Environment Mode` turn so multi-day dreams no longer repeat in `companion.foreground_mind`.
+   - Deduplicated `recent_inner_dialogue` in [`tool-loop.ts`](../../packages/core/src/environment-interface/tool-loop.ts) against normalized summaries already present in `companion.foreground_mind` (`activeInnerThread`, `recentOvernightDream`, `recentDaydream`, `daydreamDesireSeed`, `recentReflection`).
+3. **Deleted 7 Unwired Legacy `ChatSettings` Fields (`chat-settings.ts`, `etc/chat-settings.json`, `profiles/Ainekio/etc/chat-settings.json`, `profile.ts`, & Specs):**
+   - Removed `contextInfluence`, `historyInfluence`, `facetInfluence`, `temperature`, `semanticSearchThreshold`, `maxContextChars`, and `userInputPriority` (which had zero execution consumers), leaving the 5 real settings (`conversationBufferLimit`, `innerBufferLimit`, `systemBufferLimit`, `robotBufferLimit`, `unifiedConsciousness`) and migrating legacy profile files cleanly in `hydrateMissingConfigEntries` (preserving `Ainekio`'s `unifiedConsciousness: true`).
+4. **`Dual Mode` `ContextBuilderNode` Unified Consciousness Fix (`packages/core/src/nodes/context/context-builder.node.ts` & `tests/dual-mode-graph.spec.ts`):**
+   - Previously `ContextBuilderNode` filtered `conversationHistory` strictly to `role === 'user' || role === 'assistant'`, silently dropping `ConversationHistoryNode`'s `meta.isInnerDialogue === true` (`role: 'system'`) entries. Extracted and compacted `isInnerDialogue` entries (stripping `<think>` tags) into the active `user` message (`Recent inner thoughts:`) while keeping `[system, ...historyMessages]` a pure `user`/`assistant` prefix for `llama-server` prompt-cache reuse across `semantic-triage`.
+
+### 38.3 Phase B — Block-Anchored Cross-Turn KV Prefix Layout & `tool-loop` v17 Schema Alignment
+1. **Block-Anchored Conversation Windowing (`packages/core/src/nodes/context/conversation-history.node.ts`, `.spec.ts`, `environment-mode.json`, `dual-mode.json`):**
+   - Added `blockStride` (default `0` for exact-slice callers) and `selectBlockAnchoredConversationWindow`: when `blockStride > 0` (`limit: 24, blockStride: 8` in both [`environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json) and [`dual-mode.json`](../../etc/cognitive-graphs/dual-mode.json)), the rolling dialogue memory expands **`4×`** (`6 -> 24` messages, directly resolving Cycle 26 Section 36.3 Issue #5 where shared room nicknames like `"Mars overlook"` evicted after 3 exchanges) while pinning the start anchor to `8`-message `meta.bufferSeq` boundaries (`17..24` messages retained, advancing cleanly on user-turn boundaries once every `8` appends instead of shifting every message index by `-1` on every turn).
+2. **Native Multi-Turn Prefix Messages in `Environment Mode` (`tool-loop.ts` & `nodes/environment/context-builder.node.ts`):**
+   - Added `buildToolLoopDialoguePrefixMessages` and emitted `[system, ...priorUserAssistantTurns, activeTurnUserEnvelope]` in `Loop Context Init` (`purpose: "tool_loop"`), **removing `recent_dialogue`** from the active turn's JSON envelope so volatile robot telemetry, `recent_inner_dialogue`, `companion`, and `timestamp` sit exclusively at the tail while `[system, <tools>, ...dialoguePrefix]` hits `llama-server`'s KV cache across turns.
+   - Zero words of `DEFAULT_TOOL_LOOP_SYSTEM_PROMPT`, `TOOL_LOOP_SYSTEM_HEADER`, `EMBODIED_NATIVE_TOOLS`, or `basePersonaSystemPrompt` were altered (`AGENTS.md` Rule #3).
+3. **Continual `tool-loop` Contract, ReST^EM Receipt Verifier, Corpus (`version: 7`) & Trainer Alignment (`environment-training-bank.ts`, `tool-loop-contract.ts`, `generate-tool-loop-trajectories.ts`, `tool-loop.spec.ts`, `train_tool_loop.py`):**
+   - Updated `verifyToolLoopTrajectoryReceipts`, `validateToolLoopTrajectory`, `generate-tool-loop-trajectories.ts` (including `8`-message multi-exchange prefix trajectories), and `train_tool_loop.py` (`tokenize_trajectory` masking historical prefix turns `idx <= active_user_idx` with `labels = -100` and supervising strictly active-turn `assistant` steps).
+   - Validated `3,034` development trajectories against Qwen4's native Jinja + BPE tokenizer (`train_tool_loop.py --validate-only`): `100%` BPE prefix boundary parity and **`1,035,570` exact active-turn supervised tokens** (`0` historical prefix loss leakage). Consistent with Cycle 23's retirement of `promptDistilled` synthetic `tool-loop` SFT overrides (`MODELS_AND_LEARNING.md`), live `profiles/Ainekio/etc/models.json` remains on native `Qwen4-35B-A3B` + Stage-3 Persona LoRA (`llama-cpp-lora.3b1feb3278e6c206`).
+
+### 38.4 Verification Gates, Live `:8080` KV Prefix Benchmark & Release Deployment (`c8739f66-8111-4b20-b0a0-8032319b9fc8`)
+- **All Verification Gates Green:**
+  - `./bin/audit check`: **`0` architecture violations**
+  - `pnpm validate:graphs`: **`21/21` cognitive graphs valid**
+  - `pnpm typecheck`: **`0` errors across all `8` workspace packages** (`core`, `brain`, `cli`, `agent-runtime`, `scripts`, `tests`, `mobile`, `site`)
+  - `pnpm test:environment-graph`: **`185/185` tests passed**
+  - `pnpm validate:environment-action-selector`: **`119/119` tests passed** (`15/15` in `tool-loop.spec.ts` across `3,490` dev+eval trajectories)
+  - Buffer, security, settings, causal-companion & training-automation suites: **`conversation-buffer.spec.ts`**, **`buffer-ownership.spec.ts`**, **`buffers-settings-security.spec.ts` + UI/API specs (`31/31`)**, **`tests/dual-mode-graph.spec.ts`**, **`causal-companion-pathways.spec.ts` (`5/5`)**, **`subconscious-token-bus.spec.ts` (`8/8`)**, **`training-automation.spec.ts` (`18/18`)** — all `100%` green
+  - `pnpm test:qualification`: **`4/4` Golden Gates passed**
+  - Atomic site release **`c8739f66-8111-4b20-b0a0-8032319b9fc8`** built, **`test:compiled-agents` `4/4` passed**, and `:4321` hot-restarted.
+- **Live 3-Turn Cross-Turn KV Prefix Reuse on `:8080` (`Qwen4-35B-A3B` + Stage-3 Persona LoRA):**
+  - **Turn 1 (`4` prefix messages):** `cache_n = 1,455` cached tokens, `prompt_n = 152` new tokens (`288 ms` prompt eval), **`532 ms` total round-trip** (`58.9 tok/s`) — recalled `"You called it the Mars overlook."`
+  - **Turn 2 (`6` prefix messages):** `cache_n = 1,537` cached tokens (`+82` dialogue tokens reused from Turn 1!), `prompt_n = 100` new tokens (`93.9%` KV hit, `246 ms` prompt eval), **`399 ms` total round-trip** (`62.4 tok/s`).
+  - **Turn 3 (`8` prefix messages — past the old `limit: 6` eviction cliff):** `cache_n = 1,570` cached tokens (`+33` dialogue tokens reused from Turn 2!), `prompt_n = 106` new tokens (`93.7%` KV hit, `318 ms` prompt eval), **`542 ms` total round-trip** (`64.9 tok/s`) — recalled `"The nickname for that spot by the workbench is the Mars overlook."`
+
+### 38.5 Follow-Up Live 10-Turn Continuity Verification, Mixed-Buffer Backfill & `curiosity-mode.json` Inner-TTS Isolation (`874e8307-dd27-4e8c-a4b2-ef5bbdfcb185`)
+1. **Mixed Legacy/Stamped `meta.bufferSeq` Backfill (`conversation-history.node.ts` & `.spec.ts`):**
+   - Live inspection of `profiles/Ainekio/state/conversation-buffer-inner.json` confirmed the `<think>` cap was already actively enforcing `reasoning: 16` while preserving `reflection: 17` and `thought: 1`; inspecting `conversation-buffer-conversation.json` exposed a transition edge case where `26` pre-upgrade messages lacked `meta.bufferSeq` alongside `4` newly stamped entries (`30..33`).
+   - Updated `selectBlockAnchoredConversationWindow` in [`conversation-history.node.ts`](../../packages/core/src/nodes/context/conversation-history.node.ts) to backfill virtual sequence numbers backwards from the first stamped entry (`firstSeq - (firstStampedIdx - i)`), giving existing profiles immediate Turn-1 block-anchored KV reuse without waiting 26 turns for legacy messages to roll out (verified by a dedicated mixed-buffer unit test in [`conversation-history.node.spec.ts`](../../packages/core/src/nodes/context/conversation-history.node.spec.ts)).
+2. **Resolved Cycle 26 Section 36.3 Issue #3 (`curiosity-mode.json` Inner-Curiosity TTS Leak):**
+   - Audited all 21 cognitive graphs and confirmed [`etc/cognitive-graphs/curiosity-mode.json`](../../etc/cognitive-graphs/curiosity-mode.json) was the sole remaining graph routing `innerDialogue` into an unmuted `defaultMode: "conversation"` TTS node (`"9"`).
+   - Split node `"9"` (`Outward TTS Output`, `defaultMode: "conversation"`, wired strictly to `8.response -> 9.conversation`) from new node `"inner-tts-out"` (`Speak Inner Curiosity (Dev) TTS Output`, `defaultMode: "inner"`, `"muted": true`, wired to `memory.text -> inner-tts-out.innerDialogue`), matching `environment-mode.json` and `train-of-thought.json` so private inner-curiosity reflections stay silent by default and can be toggled non-destructively in the Flow Editor. Updated [`train-of-thought-contract.spec.ts`](../../packages/core/src/nodes/thought/train-of-thought-contract.spec.ts) to enforce this separation (`43/43` curiosity/history specs passing).
+3. **Live 10-Turn (`20`-Message) Continuity, Inner-Thought Survival & KV-Prefix Benchmark (`:8080`, `Qwen4-35B-A3B` + Stage-3 Persona LoRA):**
+   - Verified end-to-end across real `ConversationBuffer` → `ConversationHistoryNode (limit: 24, blockStride: 8)` → `environmentContextBuilderNode` → `:8080` (`temperature: 0.7`, `repeat_penalty: 1.05`):
+     - `35` raw `<think>` reasoning entries capped cleanly at `16` while all `3` seeded reflections/daydreams/thoughts survived.
+     - `3`-day-old overnight dream (`clockwork whales`) expired (`undefined`), while `1`-hour daydream (`studio floor mats`) remained fresh in `companion.foreground_mind` and deduplicated out of `recent_inner_dialogue`.
+     - Turn 8 (`14` prefix messages / `7` full exchanges later — `2.3×` past the old `limit: 6` cliff) recalled `"the Mars overlook"`, `"Earl Grey"`, and the surviving private reflection about the `"blue ceramic mug"` with zero memory search and zero confabulation.
+     - `cache_n` climbed monotonically every turn (`1,455 → 1,589 → 1,657 → 1,758 → 1,826 → 1,896 → 2,013 → 2,097 → 2,206` tokens; `73.9% → 81.7%` KV hit; flat `409–461 ms` prompt eval; `1.01–1.98 s` total round-trip latency at `57–59 tok/s`).
+   - Note: `Ainekio/experiments/freestyle/training-data/manifest.json` (`motion-targets-v2`, `1,482` rows, `walk_locomotion` retired) was already cleaned in `/home/greggles/Ainekio`, so no Freestyle files were modified.
+   - Final gates: `./bin/audit check` (`0` violations), `pnpm validate:graphs` (`21/21`), `pnpm typecheck` (`0` errors across all `8` packages), `pnpm test:qualification` (`4/4`), `pnpm test:environment-graph` (`186/186`), `test:compiled-agents` (`4/4`), deployed in release **`874e8307-dd27-4e8c-a4b2-ef5bbdfcb185`** (`http://127.0.0.1:4321` `HTTP 200`).
+
+
+---
+
+## 41. Cycle 31 — Physical Floor Error Forensics & Single-Owner Walk-Finishing Lifecycle Fix (`2026-12-16`)
+
+### 41.1 Root Causes Established from Live Evidence (`operations.jsonl.1`, `executions.sqlite`, `llama-cpp.service`)
+1. **Body Control Walk NAK (`code="limit"`, `"Motion mapping failed or pulse exceeds PWM timer capacity"`) + HTTP `409` Storm (`"Host Walk is already finishing"`, `"walk update does not identify an active walk"`):**
+   - **Verified wire trace (`Ainekio/build/gateway/physical/operations.jsonl.1` `L4354..L4982`):**
+     - `L4497`: Walk `seq=8684` (`forward=28, turn=-31`) started; `L4504`: updated (`seq=8686` → `ack`); **`L4507`**: release sent Finish (`seq=8687`, `steps=1, speed=0, update=8684` → `L4509` `ack`); **`L4514`**: `0.5 s` later, while `8684` was still settling (`22 ms` before `L4517` `done`), dashboard sent `seq=8688` (`speed=100, forward=0, turn=-100, update=8684`) → **`L4516` `nak` `code="limit" msg="Motion mapping failed or pulse exceeds PWM timer capacity"`**.
+     - There was **no** servo or PWM timer limit failure: firmware `ainekio_v2_walk_update` ([`Slave/software/models/v2-12servo/motion.c:369`](../../../Ainekio/Slave/software/models/v2-12servo/motion.c#L369)) and `ainekio_v2_walk_accept` ([`motion.c:750`](../../../Ainekio/Slave/software/models/v2-12servo/motion.c#L750)) intentionally reject non-zero updates after `speed=0` (*"A stopped command is never resurrected"*), which [`body.c:1046`](../../../Ainekio/Slave/firmware/esp32p4-wifi6/main/body.c#L1046) maps to `ESP_ERR_INVALID_ARG` and [`controller_motion.c:57`](../../../Ainekio/Slave/firmware/esp32p4-wifi6/main/controller_motion.c#L57) formats with that generic message.
+     - **Single-owner lifecycle break in `service.py` + `dashboard.js`:** `PendingCommand` did not track `finishing`, `/api/status` kept advertising a finishing walk as `active_walk_sequence` without flagging `active_walk_finishing`, and `dashboard.js:applyWalking(true)` never cleared `activeWalkSequence`. Consequently, releasing a joystick/key and immediately steering again sent `params.update = <finishing seq>` instead of starting a fresh walk (causing the native walk `nak` on `seq=8688`, HTTP `409 "Host Walk is already finishing"` on `L4354/L4487/L4763/L4903/L4982`, and HTTP `409 "walk update does not identify an active walk"` on `L4551`).
+2. **Ainekio OS `20:51:13` LLM Error (`llama.cpp returned no assistant text or tool calls (finish reason: stop)`):**
+   - **Verified trace (`executions.sqlite` `2099b7a7` + `llama-cpp.service` `task 5852`):** During `body_event` (`rapid_movement`, `enableThinking = true`), iteration 5 generated **`301` tokens** (`5,522 ms`, `finish_reason: "stop"`) strictly inside `message.reasoning_content` (`<think>...</think>`) with empty `content` and `0` `tool_calls`. `UnifiedQueueManager` automatically retried the failed `graph.resume` task `0.5 s` later (`task 6157`, `783` tokens, `LCP similarity = 1.000`), which succeeded and completed `2099b7a7` cleanly at `20:52:38`.
+   - `callLlamaCpp` correctly refused to fabricate output or leak `reasoning_content` as outward text, but omitted the diagnostic fact that `reasoning_content` was non-empty.
+3. **Ainekio OS Floor Tests 2 (`42a56a96`, ungrounded bow narration) & 4 (`0d0aa05a`, verbatim Test-1 room-description echo):**
+   - **Verified trace (`executions.sqlite` `writes`/`nodeEntries`):** Caused by the uncommitted `14:31` cross-turn KV-prefix diff (`environment-mode.json`, `tool-loop.ts`, `conversation-history.node.ts`, `context-builder.node.ts`) from the parallel session (Section 38 above), which expanded `conversation-history` to `limit: 24, blockStride: 8` and projected prior dialogue into `messages[1..K]` as raw `user`/`assistant` chat turns (`buildToolLoopDialoguePrefixMessages`):
+     - **Defect A (Broken role alternation & orphaned OOM-crashed `user` turns):** `42a56a96` (`msg[14..22]`) contained **2 consecutive `assistant` turns** followed by **6 consecutive unanswered `user` turns** (from the pre-fix GPU-0 OOM failures), and `0d0aa05a` (`msg[8..13]`) stacked **6 consecutive `user` turns** directly placing `"Walk forward about 35 centimeters..."` right ahead of `"Take a fresh look around..." → "Greg! I'm taking a fresh look around..."`.
+     - **Defect B (10-shot tool-less reply priming with `enableThinking = false`):** All prior `assistant` turns in `messages[1..22]` claimed completed physical motions (*"Here is the bow gesture I executed..."*, *"There you go Greg — full stretch"*, *"Greg, I've walked forward half a meter"*, *"I've completed a playful puppy play-bow..."*) with **zero `tool_calls`**. On `enableThinking = false` interactive turns, `Qwen4-35B-A3B` imitated that tool-less pattern on Test 2 (narrating a bow without calling `control_posture_or_expression`) and copied Test 1's reply verbatim on Test 4 after `sense_environment`.
+   - **Per `metahuman/AGENTS.md` Rules #3 & #6 (Worktree Hygiene + Model-Visible Representation Approval):** Left the parallel session's uncommitted `tool-loop.ts` / `environment-mode.json` / `context-builder.node.ts` edits untouched and reported concrete options to the owner for explicit decision.
+
+### 41.2 Clean Single-Owner Fixes Applied & Verified
+1. **Body Control Gateway ([`Ainekio/Master/gateway/server/service.py`](../../../Ainekio/Master/gateway/server/service.py)):**
+   - Added `finishing: bool = False` to `PendingCommand`; marked target walks `finishing = True` on `speed == 0` finish updates (with rollback on send failure) and on `_cancel_neural_walk()`.
+   - Enforced finishing-walk admission (`"Walk is already finishing"` for native walks, preserving `"Host Walk is already finishing"` for host walks) before sequence allocation or sending a doomed packet to P4 firmware.
+   - Exposed `"active_walk_finishing"` in `/api/status` alongside `"active_walk"` (preserving `spatial_curiosity`'s active-motion stall attribution).
+2. **Body Control Dashboard ([`Ainekio/Master/gateway/dashboard/static/dashboard.js`](../../../Ainekio/Master/gateway/dashboard/static/dashboard.js)):**
+   - Cleared `activeWalkSequence` / `activeWalkProfile` upon successful `applyWalking(true)` (Finish) and guarded `updateWalkingStatus()` against re-adopting any walk with `active_walk_finishing === true`.
+   - Tracked `walkApplyUpdateOnly` so an active steering press queued while Finish is in flight starts a fresh replacement walk (`params.update === undefined`) as soon as Finish resolves, while passive slider changes (`updateOnly = true`) during Finish remain safely ignored.
+3. **MetaHuman `llama.cpp` Transport Diagnostics ([`packages/core/src/providers/llama-cpp.ts`](../../packages/core/src/providers/llama-cpp.ts)):**
+   - Updated the empty-completion error to report `thinking-only completion (<N> chars)` when `message.reasoning_content` is non-empty, without masking the error, adding hidden retries, or leaking `<think>` text as outward content.
+4. **Regression Tests & Gates:**
+   - Added [`tests/test_variable_walk.py`](../../../Ainekio/tests/test_variable_walk.py) (`test_finishing_walk_rejects_nonzero_updates_and_advertises_finishing_state`), [`tests/test_dashboard_motion_races.js`](../../../Ainekio/tests/test_dashboard_motion_races.js) (finishing-walk lifecycle, status re-adoption guard, in-flight steer replacement, passive slider suppression), and [`packages/core/src/providers/provider-contract.spec.ts`](../../packages/core/src/providers/provider-contract.spec.ts) (`thinking-only completion` test).
+   - **Verified Green:** `175/175` Ainekio Python tests (`test_variable_walk.py`, `test_gateway_service.py`, `test_spatial_curiosity.py`, `test_neural_gait.py`, `49` skipped for optional hardware/compiled CLI), **all `tests/test_dashboard_*.js`**, `15/15` MetaHuman provider contract & security specs, `./bin/audit check` (**`0` violations**), and `git diff --check` clean.

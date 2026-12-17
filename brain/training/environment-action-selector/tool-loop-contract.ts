@@ -365,6 +365,15 @@ export function validateToolCallArguments(
   return errors
 }
 
+export function findActiveToolLoopUserIndex(messages: readonly ToolLoopMessage[]): number {
+  for (let idx = messages.length - 1; idx >= 1; idx -= 1) {
+    if (messages[idx]?.role === 'user') {
+      return idx
+    }
+  }
+  return -1
+}
+
 export function validateToolLoopTrajectory(record: ToolLoopTrajectoryRecord): string[] {
   const errors: string[] = []
   if (!Array.isArray(record.messages) || record.messages.length < 3) {
@@ -377,6 +386,43 @@ export function validateToolLoopTrajectory(record: ToolLoopTrajectoryRecord): st
   if (firstUser?.role !== 'user' || !firstUser.content.trim()) {
     errors.push(`${record.id}: messages[1] must be non-empty user turn`)
   }
+  const activeUserIdx = findActiveToolLoopUserIndex(record.messages)
+  if (activeUserIdx < 1 || activeUserIdx >= record.messages.length - 1) {
+    errors.push(`${record.id}: missing active user turn followed by assistant turn`)
+    return errors
+  }
+  for (let p = 1; p < activeUserIdx; p += 1) {
+    const prefixMsg = record.messages[p]!
+    if (prefixMsg.role !== 'user' && prefixMsg.role !== 'assistant') {
+      errors.push(`${record.id}: prefix message at index ${p} must be user or assistant, got ${prefixMsg.role}`)
+    }
+    if (!prefixMsg.content.trim()) {
+      errors.push(`${record.id}: prefix message at index ${p} must have non-empty plain-text content`)
+    }
+    if (prefixMsg.role === 'assistant') {
+      if (prefixMsg.tool_calls && prefixMsg.tool_calls.length > 0) {
+        errors.push(`${record.id}: prefix message at index ${p} must not contain tool_calls`)
+      }
+      if (typeof prefixMsg.reasoning_content === 'string' && prefixMsg.reasoning_content.trim().length > 0) {
+        errors.push(`${record.id}: prefix message at index ${p} must not contain reasoning_content`)
+      }
+    }
+  }
+  const activeUserMsg = record.messages[activeUserIdx]!
+  if (!activeUserMsg.content.trim()) {
+    errors.push(`${record.id}: active user envelope at index ${activeUserIdx} must be non-empty`)
+  } else {
+    try {
+      const parsedEnvelope = JSON.parse(activeUserMsg.content) as Record<string, unknown>
+      if (!parsedEnvelope || typeof parsedEnvelope !== 'object' || Array.isArray(parsedEnvelope)) {
+        errors.push(`${record.id}: active user envelope at index ${activeUserIdx} must be a JSON object`)
+      } else if ('recent_dialogue' in parsedEnvelope) {
+        errors.push(`${record.id}: active user envelope must not embed recent_dialogue (prior dialogue belongs in prefix messages)`)
+      }
+    } catch {
+      errors.push(`${record.id}: active user envelope at index ${activeUserIdx} must be valid JSON`)
+    }
+  }
   const serializedTools = JSON.stringify(record.tools)
   const fullToolsJson = JSON.stringify(buildTrajectoryTools(true))
   const v2ToolsJson = JSON.stringify(buildTrajectoryTools(false))
@@ -385,7 +431,7 @@ export function validateToolLoopTrajectory(record: ToolLoopTrajectoryRecord): st
     errors.push(`${record.id}: tools list must match either full EMBODIED_NATIVE_TOOLS or capability-filtered V2 tools (without head_pan_tilt)`)
   }
 
-  let i = 2
+  let i = activeUserIdx + 1
   let assistantTurns = 0
   let terminated = false
   while (i < record.messages.length) {

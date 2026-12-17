@@ -1204,7 +1204,7 @@ test('rendered chat starts with Conversation alone and shows routing choices for
     },
     '../lib/client/assistant-speech-preference': speech,
     '../lib/client/composables/useTTS': { useTTS: () => ({ isPlaying: writable(false), isLoading: writable(false) }) },
-    '../lib/client/composables/useMicrophone': { useMicrophone: () => ({ isRecording: writable(false), isContinuousMode: writable(false),
+    '../lib/client/composables/useMicrophone': { useMicrophone: () => ({ isRecording: writable(false),
       interimTranscript: writable(''), isNativeMode: writable(false), isConversationMode: writable(false) }) },
     '../lib/client/composables/useThinkingTrace': { useThinkingTrace: () => ({ trace: writable(''), statusLabel: writable(''),
       active: writable(false), steps: writable(''), showIndicator: writable(false) }) },
@@ -2189,6 +2189,13 @@ test('input touch gestures emit one action and release timers on movement, cance
   assert.equal(timers.size, 0); assert.equal(ui.events.length, 0);
   gesture('handleMicTouchStart'); ui.run('cancelMicTouch()'); gesture('handleMicTouchEnd');
   assert.equal(timers.size, 0); assert.equal(ui.events.length, 0);
+  ui.run('ttsIsPlaying = false');
+  ui.run('handleMicMouseDown({ button: 0 })');
+  assert.equal([...timers.values()][0].delay, 500);
+  const mouseTimer = [...timers.values()][0]; timers.clear(); mouseTimer.callback();
+  ui.run('handleMicMouseUp(); handleMicClick()');
+  assert.deepEqual(ui.events.map(event => event.name), ['micLongPress'], 'desktop mouse long-press must not immediately self-cancel via trailing click');
+  ui.events.length = 0;
   gesture('handleMicTouchStart'); ui.unmount();
   assert.equal(timers.size, 0);
   assert.equal(ui.requests.length, 0);
@@ -2655,7 +2662,7 @@ test('ChatInterface renders read-only System empty state cleanly and hides owner
     },
     '../lib/client/assistant-speech-preference': speech,
     '../lib/client/composables/useTTS': { useTTS: () => ({ isPlaying: writable(false), isLoading: writable(false), cleanup() {} }) },
-    '../lib/client/composables/useMicrophone': { useMicrophone: () => ({ isRecording: writable(false), isContinuousMode: writable(false),
+    '../lib/client/composables/useMicrophone': { useMicrophone: () => ({ isRecording: writable(false),
       interimTranscript: writable(''), isNativeMode: writable(false), isConversationMode: writable(false) }) },
     '../lib/client/composables/useThinkingTrace': { useThinkingTrace: () => ({ trace: writable([]), statusLabel: writable(''),
       active: writable(false), steps: writable(''), showIndicator: writable(false) }) },

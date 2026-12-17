@@ -38,7 +38,7 @@ mock.module('./voice-service-manager.js', { namedExports: {
   ensureVoiceServiceRunning: (...args: any[]) => ensureFixture(...args),
   getVoiceServiceStatus: async () => { throw new Error('Unexpected duplicate readiness polling'); },
 } });
-const { getSTTStatus, transcribeAudio } = await import('./stt.js');
+const { getSTTStatus, transcribeAudio, transcribeConversationalTurn } = await import('./stt.js');
 const { WhisperService } = await import('./stt/providers/whisper-service.js');
 const originalFetch = globalThis.fetch;
 const requests: FormData[] = [];
@@ -413,4 +413,28 @@ test('auto-start uses the readiness result from the service owner and forwards A
   } finally {
     ensureFixture = async () => { throw new Error('Unexpected service startup in STT fixture'); };
   }
+});
+
+test('transcribeConversationalTurn forwards check_turn=true and reports incomplete vs complete turns', async () => {
+  let turnCompleteFlag = false;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/health')) return Response.json({ status: 'ready', smart_turn_ready: true });
+    requests.push(init!.body as FormData);
+    return Response.json({
+      text: turnCompleteFlag ? 'Walk forward.' : '',
+      language: 'en',
+      language_probability: 1,
+      turn_complete: turnCompleteFlag,
+      turn_probability: turnCompleteFlag ? 0.91 : 0.19,
+    });
+  };
+
+  const incomplete = await transcribeConversationalTurn(Buffer.from('audio-1'), 'wav', { checkTurn: true });
+  assert.equal(requests[0].get('check_turn'), 'true');
+  assert.deepEqual(incomplete, { transcript: '', turnComplete: false, turnProbability: 0.19 });
+
+  turnCompleteFlag = true;
+  const complete = await transcribeConversationalTurn(Buffer.from('audio-2'), 'wav', { checkTurn: true });
+  assert.equal(requests[1].get('check_turn'), 'true');
+  assert.deepEqual(complete, { transcript: 'Walk forward.', turnComplete: true, turnProbability: 0.91 });
 });

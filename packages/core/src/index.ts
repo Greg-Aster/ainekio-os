@@ -22,9 +22,56 @@ export {
   readEnvironmentTrainingProposal, saveEnvironmentTrainingProposal,
   hasEnvironmentTrainingExecution,
   readEnvironmentTrainingEvidenceForProfile,
+  extractVerifiedToolLoopTrajectories,
+  readVerifiedToolLoopTrajectories,
 } from './environment-training-bank';
 export type { EnvironmentTrainingCandidate,
   EnvironmentTrainingReview, EnvironmentTrainingProposal } from './environment-training-bank';
+export {
+  CANONICAL_QWEN_CODE_TOOL_NAMES,
+  VERIFIED_CODING_EPISODES_FILE,
+  detectPrimaryRepoForPath,
+  extractVerifiedCodingEpisodesFromQwenJsonl,
+  findSurvivingCodingSecrets,
+  harvestVerifiedCodingTrajectories,
+  readVerifiedCodingTrajectories,
+  scrubCodingSecrets,
+} from './coding-training-bank';
+export type {
+  CodingExtractionResult,
+  CodingHarvestOptions,
+  CodingHarvestResult,
+  CodingWireMessage,
+  CodingWireToolCall,
+  VerifiedCodingEpisode,
+} from './coding-training-bank';
+export {
+  DEFAULT_COOLDOWN_HOURS,
+  DEFAULT_MAX_RUN_COST_USD,
+  DEFAULT_MIN_NEW_SAMPLES,
+  DEFAULT_MONTHLY_BUDGET_USD,
+  evaluateLoraTrainingOverview,
+  listPendingTrainingApprovals,
+  readMonthlyTrainingSpend,
+  readTrainingBudgetCaps,
+  recordMonthlyTrainingSpend,
+  requestTrainingApproval,
+  resolveTrainingApproval,
+  resolveTrainingTrustDecision,
+  runServerlessLoraConsolidation,
+} from './lora-training-orchestrator';
+export type {
+  LoraReadinessStatus,
+  LoraSlotReadiness,
+  LoraTrainingOverview,
+  LoraTrainingSlot,
+  MonthlySpendSummary,
+  PendingTrainingApproval,
+  ServerlessLoraTrainOutput,
+  ServerlessLoraTrainRequest,
+  TrainingSpendRecord,
+  TrainingTrustDecision,
+} from './lora-training-orchestrator';
 export * from './memory-content-filter';  // Content mode filtering for agent reflections
 export * from './persona-learning';
 export * from './persona-insights';

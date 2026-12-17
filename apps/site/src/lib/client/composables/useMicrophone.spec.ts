@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { get } from 'svelte/store';
+import type { FrameProcessorOptions, RealTimeVADOptions } from '@ricky0123/vad-web';
 import { calculateVoiceVolume } from '../utils/audio-utils.js';
 
-// Verify calculateVoiceVolume excludes DC bin 0 and honors analyser.context.sampleRate.
+// 1. Verify calculateVoiceVolume (used by VoiceSettings test meter) excludes DC bin 0 and honors sampleRate.
 {
   const dcOnlyAnalyser = {
     fftSize: 256,
@@ -10,13 +11,11 @@ import { calculateVoiceVolume } from '../utils/audio-utils.js';
     context: { sampleRate: 48000 },
     getByteFrequencyData(data: Uint8Array) {
       data.fill(0);
-      data[0] = 255; // DC bin 0 only
+      data[0] = 255;
     },
   } as unknown as AnalyserNode;
   assert.equal(calculateVoiceVolume(dcOnlyAnalyser, 150), 0, 'DC bin 0 must never be averaged into voice volume');
 
-  // At 16kHz with fftSize=256, binSize=62.5Hz -> voice bins are [1..48] (up to 3000Hz).
-  // Put energy only at bin 40 (~2500Hz at 16kHz, but ~7500Hz > 3000Hz at 48kHz!).
   const bin40Only = (sampleRate: number) => ({
     fftSize: 256,
     frequencyBinCount: 128,
@@ -26,310 +25,399 @@ import { calculateVoiceVolume } from '../utils/audio-utils.js';
       data[40] = 255;
     },
   } as unknown as AnalyserNode);
-  assert.ok(calculateVoiceVolume(bin40Only(16000), 150) > 0, '16kHz sampleRate must include 2500Hz bin 40 in voice range');
-  assert.equal(calculateVoiceVolume(bin40Only(48000), 150), 0, '48kHz sampleRate must exclude 7500Hz bin 40 from voice range');
+  assert.ok(calculateVoiceVolume(bin40Only(16000), 150) > 0);
+  assert.equal(calculateVoiceVolume(bin40Only(48000), 150), 0);
 }
 
-// Actual microphone lifecycle, controlled browser event delivery and transport.
-// No microphone, audio playback, transcription service or model is invoked.
+// 2. Controlled Silero MicVAD + browser transport fixture (no microphone, playback, or WASM model invoked).
 let now = 1_000;
-let volume = 255;
 let playing = false;
-let nextRafId = 0;
-const animationFrames = new Map<number, FrameRequestCallback>();
-const cancelledFrames: number[] = [];
-const stoppedRecorders: Recorder[] = [];
-const requests: { url: URL; bytes: Uint8Array; signal?: AbortSignal | null }[] = [];
-const recorders: Recorder[] = [];
+let externalPlaying = false;
 let tracksStopped = 0;
-let contextsClosed = 0;
-let throwOnMediaRecorder = false;
 let getUserMediaCalls = 0;
-let getUserMediaOverride: (() => Promise<any>) | null = null;
+let throwOnCreateVad = false;
+let getUserMediaOverride: ((constraints?: MediaStreamConstraints) => Promise<any>) | null = null;
+let enumerateDevicesOverride: (() => Promise<MediaDeviceInfo[]>) | null = null;
 let fetchOverride: ((url: string, options?: RequestInit) => Promise<Response>) | null = null;
-const originalGlobals = new Map([
-  'window', 'document', 'navigator', 'MediaRecorder', 'AudioContext',
-  'requestAnimationFrame', 'cancelAnimationFrame', 'fetch', 'Audio', 'MediaMetadata',
-].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
-const originalNow = Date.now;
-class Recorder {
-  static isTypeSupported() { return true; }
-  state = 'inactive';
-  mimeType = 'audio/webm';
-  ondataavailable: ((event: { data: Blob }) => void) | null = null;
-  onstop: (() => void) | null = null;
-  data = new Uint8Array([1, 2, 3]);
-  constructor(_stream: unknown, _options: unknown) {
-    if (throwOnMediaRecorder) throw new Error('Simulated MediaRecorder failure');
-    recorders.push(this);
-  }
-  start() { this.state = 'recording'; }
-  stop() { this.state = 'inactive'; stoppedRecorders.push(this); }
-  finish() {
-    this.ondataavailable?.({ data: new Blob([this.data]) });
-    this.onstop?.();
-  }
-}
-class Context {
-  sampleRate = 48000;
-  createMediaStreamSource() { return { connect() {} }; }
-  createAnalyser() {
-    return {
-      fftSize: 256,
-      frequencyBinCount: 128,
-      context: this,
-      getByteFrequencyData(data: Uint8Array) { data.fill(volume); },
+const requests: { url: URL; bytes: Uint8Array; signal?: AbortSignal | null }[] = [];
+
+class FakeVad {
+  started = false;
+  paused = false;
+  destroyed = false;
+  frameOptions: Partial<FrameProcessorOptions>;
+
+  constructor(public opts: Partial<RealTimeVADOptions>) {
+    this.frameOptions = {
+      positiveSpeechThreshold: opts.positiveSpeechThreshold,
+      negativeSpeechThreshold: opts.negativeSpeechThreshold,
+      minSpeechMs: opts.minSpeechMs,
     };
   }
-  async close() { contextsClosed += 1; }
+
+  async start() {
+    if (this.opts.getStream) {
+      await this.opts.getStream();
+    }
+    this.started = true;
+    this.paused = false;
+  }
+
+  async pause() {
+    this.paused = true;
+    if (this.opts.pauseStream) {
+      await this.opts.pauseStream({} as MediaStream);
+    }
+  }
+
+  async destroy() {
+    this.destroyed = true;
+    this.started = false;
+  }
+
+  setOptions(update: Partial<FrameProcessorOptions>) {
+    this.frameOptions = { ...this.frameOptions, ...update };
+  }
+
+  emitSpeechStart() {
+    void this.opts.onSpeechStart?.();
+  }
+
+  emitSpeechRealStart() {
+    void this.opts.onSpeechRealStart?.();
+  }
+
+  emitMisfire() {
+    void this.opts.onVADMisfire?.();
+  }
+
+  emitSpeechEnd(samples: Float32Array) {
+    void this.opts.onSpeechEnd?.(samples);
+  }
 }
+
+const createdVads: FakeVad[] = [];
+
+const originalGlobals = new Map(
+  ['window', 'document', 'navigator', 'fetch', 'Audio', 'MediaMetadata'].map((key) => [
+    key,
+    Object.getOwnPropertyDescriptor(globalThis, key),
+  ]),
+);
+const originalNow = Date.now;
+
 function setGlobal(key: string, value: unknown) {
   Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
 }
+
 async function settle(condition: () => boolean) {
-  for (let turn = 0; turn < 50; turn++) {
+  for (let turn = 0; turn < 60; turn += 1) {
     if (condition()) return;
-    await new Promise<void>(resolve => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
-  assert.fail('Expected browser lifecycle handoff did not arrive');
+  assert.fail('Expected lifecycle handoff did not arrive');
 }
-function tick() {
-  const entries = [...animationFrames.entries()];
-  animationFrames.clear();
-  for (const [, callback] of entries) callback(now);
-}
+
 const defaultWindow = Object.assign(new EventTarget(), {
   isSecureContext: true,
-  location: { origin: 'http://127.0.0.1:4322' },
+  location: { origin: 'http://127.0.0.1:4321' },
   setTimeout,
   clearTimeout,
 });
-setGlobal('window', defaultWindow);
-setGlobal('document', new EventTarget());
-setGlobal('navigator', {
-  mediaDevices: {
-    async getUserMedia() {
-      getUserMediaCalls += 1;
-      if (getUserMediaOverride) return getUserMediaOverride();
-      return { getTracks: () => [{ stop() { tracksStopped += 1; } }] };
-    },
+const mockDocument = Object.assign(new EventTarget(), {
+  visibilityState: 'visible' as DocumentVisibilityState,
+});
+const mockMediaDevices = Object.assign(new EventTarget(), {
+  async getUserMedia(constraints?: MediaStreamConstraints) {
+    getUserMediaCalls += 1;
+    if (getUserMediaOverride) return getUserMediaOverride(constraints);
+    return {
+      getAudioTracks: () => [{ label: 'Handy Recorder stereo mix Analog Stereo' }],
+      getTracks: () => [{ stop() { tracksStopped += 1; } }],
+    };
+  },
+  async enumerateDevices() {
+    if (enumerateDevicesOverride) return enumerateDevicesOverride();
+    return [];
   },
 });
-setGlobal('MediaRecorder', Recorder);
-setGlobal('AudioContext', Context);
-setGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
-  const id = ++nextRafId;
-  animationFrames.set(id, callback);
-  return id;
-});
-setGlobal('cancelAnimationFrame', (id: number) => {
-  cancelledFrames.push(id);
-  animationFrames.delete(id);
+setGlobal('window', defaultWindow);
+setGlobal('document', mockDocument);
+setGlobal('navigator', {
+  mediaDevices: mockMediaDevices,
 });
 setGlobal('fetch', async (url: string, options?: RequestInit) => {
   if (fetchOverride) return fetchOverride(url, options);
   if (url === '/api/activity-ping') return Response.json({});
   const target = new URL(url, 'http://fixture.invalid');
   assert.equal(target.pathname, '/api/stt');
-  assert.equal(target.searchParams.has('collect'), false);
-  requests.push({ url: target, bytes: new Uint8Array(options!.body as ArrayBuffer), signal: options?.signal });
-  return Response.json({ transcript: '' });
+  assert.equal(target.searchParams.get('format'), 'wav');
+  requests.push({
+    url: target,
+    bytes: new Uint8Array(options!.body as ArrayBuffer),
+    signal: options?.signal,
+  });
+  return Response.json({ transcript: 'Yes', turnComplete: true });
 });
 Date.now = () => now;
-const { useMicrophone } = await import('./useMicrophone.js');
-const mic = useMicrophone({ getTTSPlaying: () => playing, onTranscript() {}, onSystemMessage() {}, isComponentMounted: () => true });
+
+const {
+  concatFloat32Segments,
+  encodePcm16Wav,
+  isHeadsetAudioLabel,
+  isVirtualMonitorAudioLabel,
+  useMicrophone,
+} = await import('./useMicrophone.js');
+
+const createVad = async (opts: Partial<RealTimeVADOptions>) => {
+  if (throwOnCreateVad) throw new Error('Simulated VAD init failure');
+  const inst = new FakeVad(opts);
+  createdVads.push(inst);
+  return inst;
+};
+
+// Pure helper checks: WAV framing, segment concatenation, and PulseAudio monitor bypass.
+{
+  assert.equal(isVirtualMonitorAudioLabel('Monitor of Built-in Audio Analog Stereo'), true);
+  assert.equal(isVirtualMonitorAudioLabel('alsa_output.pci.monitor'), true);
+  assert.equal(isVirtualMonitorAudioLabel('Handy Recorder stereo mix Analog Stereo'), false);
+
+  assert.equal(isHeadsetAudioLabel("Greg's AirPods Pro"), true);
+  assert.equal(isHeadsetAudioLabel('Bluetooth headset (Hands-Free)'), true);
+  assert.equal(isHeadsetAudioLabel('bluez_input.AC_80_0A.0'), true);
+  assert.equal(isHeadsetAudioLabel('Monitor of AirPods Pro'), false, 'speaker monitor must never match headset input');
+  assert.equal(isHeadsetAudioLabel('iPhone Microphone'), false);
+  assert.equal(isHeadsetAudioLabel('Handy Recorder stereo mix Analog Stereo'), false);
+
+  const merged = concatFloat32Segments([new Float32Array([0.1, 0.2]), new Float32Array([0.3])]);
+  assert.equal(merged.length, 3);
+
+  const wav = new Uint8Array(encodePcm16Wav(new Float32Array(8000), 16000));
+  assert.equal(Buffer.from(wav.subarray(0, 4)).toString('ascii'), 'RIFF');
+  assert.equal(Buffer.from(wav.subarray(8, 12)).toString('ascii'), 'WAVE');
+  assert.equal(wav.byteLength, 44 + 16000);
+}
+
+const delivered: { text: string; autoSend: boolean }[] = [];
+const systemNotices: string[] = [];
+let bargeIns = 0;
+
+const mic = useMicrophone({
+  getTTSPlaying: () => playing,
+  getExternalTTSPlaying: () => externalPlaying,
+  onBargeIn: () => {
+    bargeIns += 1;
+    playing = false;
+  },
+  onTranscript: (text, meta) => {
+    delivered.push({ text, autoSend: Boolean(meta?.autoSend) });
+  },
+  onSystemMessage: (msg) => {
+    systemNotices.push(msg);
+  },
+  isComponentMounted: () => true,
+  createVad,
+});
 
 try {
-  // Dead browser-native SpeechRecognition exports must be removed.
-  for (const deadKey of ['setSTTBackend', 'getSTTBackend', 'isNativeSpeechAvailable', 'queuedMessage', 'whisperStatus']) {
-    assert.equal(deadKey in mic, false, `dead export ${deadKey} must be removed`);
+  // Superseded split-brain & dead exports must remain absent.
+  for (const deadKey of [
+    'isContinuousMode',
+    'toggleContinuousMode',
+    'suspendContinuousForTTS',
+    'resumeContinuousAfterTTS',
+    'setSTTBackend',
+    'getSTTBackend',
+    'isNativeSpeechAvailable',
+    'queuedMessage',
+    'whisperStatus',
+  ]) {
+    assert.equal(deadKey in mic, false, `superseded export ${deadKey} must be removed`);
   }
 
-  // RFT020: stop changes state synchronously; final data and stop arrive later.
-  mic.toggleContinuousMode();
-  await settle(() => recorders.length === 1);
-  tick();
+  // 3. Single-tap dictation: captures 16 kHz WAV with autoSend=false and releases stream tracks on completion.
+  const tracksBeforeDictation = tracksStopped;
+  await mic.startMic();
   assert.equal(get(mic.isRecording), true);
-  assert.equal(animationFrames.size, 1, 'exactly one VAD rAF loop runs');
-  const continuous = recorders.at(-1)!;
-  now += 13_634;
-  mic.toggleContinuousMode();
-  assert.equal(get(mic.isContinuousMode), false);
+  const dictationVad = createdVads.at(-1)!;
+  dictationVad.emitSpeechEnd(new Float32Array(8000)); // 500 ms @ 16 kHz
+  await settle(() => delivered.length === 1);
+  assert.deepEqual(delivered[0], { text: 'Yes', autoSend: false });
+  assert.equal(requests[0]!.url.searchParams.get('checkTurn'), null);
+  assert.equal(dictationVad.destroyed, true);
+  assert.equal(tracksStopped, tracksBeforeDictation + 1);
   assert.equal(get(mic.isRecording), false);
-  assert.ok(stoppedRecorders.includes(continuous));
-  continuous.finish();
-  await settle(() => requests.length === 1);
-  assert.deepEqual(requests[0]!.bytes, continuous.data);
-  await settle(() => !get(mic.isRecording));
 
-  // Existing single-stop case keeps the final audio bytes.
+  // Short noise below minDurationMs is ignored without uploading to /api/stt.
+  const reqBeforeShort = requests.length;
   await mic.startMic();
-  const single = recorders.at(-1)!;
-  now += 2_000;
-  mic.stopMic();
-  single.finish();
-  await settle(() => requests.length === 2);
-  assert.deepEqual(requests[1]!.bytes, single.data);
+  createdVads.at(-1)!.emitSpeechEnd(new Float32Array(1600)); // 100 ms < 220 ms
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(requests.length, reqBeforeShort);
 
-  // TTS-driven stop still finalizes the original recording.
-  await mic.startMic();
-  const tts = recorders.at(-1)!;
-  now += 1_500;
+  // 4. Live Conversation mode + Smart Turn v3 semantic endpointing + 1-word answers ("Yes").
+  let turnResponses: Array<{ transcript: string; turnComplete: boolean }> = [
+    { transcript: '', turnComplete: false }, // mid-thought pause ("Walk over to the...")
+    { transcript: 'Yes', turnComplete: true }, // completed thought (even 1-word answer!)
+  ];
+  fetchOverride = async (url, options) => {
+    if (url === '/api/activity-ping') return Response.json({});
+    const target = new URL(url, 'http://fixture.invalid');
+    requests.push({
+      url: target,
+      bytes: new Uint8Array(options!.body as ArrayBuffer),
+      signal: options?.signal,
+    });
+    const next = turnResponses.shift() ?? { transcript: 'Fallback', turnComplete: true };
+    return Response.json(next);
+  };
+
+  const gumBeforeConv = getUserMediaCalls;
+  mic.toggleConversationMode();
+  await settle(() => createdVads.length === 3 && createdVads.at(-1)!.started);
+  assert.equal(get(mic.isConversationMode), true);
+  assert.equal(getUserMediaCalls, gumBeforeConv + 1);
+  const convVad = createdVads.at(-1)!;
+
+  // First segment pauses mid-thought -> Smart Turn returns turnComplete=false -> holds audio without delivering
+  convVad.emitSpeechStart();
+  assert.equal(get(mic.isRecording), true);
+  convVad.emitSpeechEnd(new Float32Array(6400)); // 400 ms
+  await settle(() => requests.length === reqBeforeShort + 1);
+  assert.equal(requests.at(-1)!.url.searchParams.get('checkTurn'), '1');
+  assert.equal(delivered.length, 1, 'incomplete mid-thought pause must wait for user continuation');
+
+  // User continues speaking -> second segment merges with first (400ms + 400ms = 800ms = 25644 WAV bytes) and delivers 1-word "Yes"!
+  convVad.emitSpeechStart();
+  convVad.emitSpeechEnd(new Float32Array(6400));
+  await settle(() => delivered.length === 2);
+  assert.equal(requests.at(-1)!.bytes.byteLength, 44 + 12800 * 2, 'continuation must merge held + new PCM segments');
+  assert.deepEqual(delivered[1], { text: 'Yes', autoSend: true });
+  assert.equal(getUserMediaCalls, gumBeforeConv + 1, 'Live Conversation must keep stream open without getUserMedia thrashing');
+
+  // 5. Hands-free Voice Barge-In during local browser TTS!
   playing = true;
-  tick();
-  assert.equal(tts.state, 'inactive');
+  externalPlaying = false;
+  mic.syncAssistantSpeechState();
+  assert.equal(convVad.frameOptions.positiveSpeechThreshold, 0.8, 'browser TTS raises Silero threshold for clean barge-in');
+  assert.equal(get(mic.conversationState), 'assistant_speaking');
+
+  // Brief <260ms speaker transient (onSpeechStart + onVADMisfire without onSpeechRealStart) does NOT false-barge-in
+  convVad.emitSpeechStart();
+  assert.equal(bargeIns, 0);
+  convVad.emitMisfire();
+  assert.equal(bargeIns, 0);
+
+  // Sustained human interruption triggers onSpeechRealStart -> fires onBargeIn() immediately and transcribes interruption!
+  turnResponses = [{ transcript: 'Hold on, look left instead.', turnComplete: true }];
+  convVad.emitSpeechStart();
+  convVad.emitSpeechRealStart();
+  assert.equal(bargeIns, 1, 'sustained human voice must interrupt browser TTS immediately');
+  assert.equal(convVad.frameOptions.positiveSpeechThreshold, 0.5, 'barge-in restores normal listening sensitivity');
+  convVad.emitSpeechEnd(new Float32Array(8000));
+  await settle(() => delivered.length === 3);
+  assert.deepEqual(delivered[2], { text: 'Hold on, look left instead.', autoSend: true });
+
+  // 6. External Body Control robot speech suppresses room self-echo WITHOUT tearing down MediaStream!
+  playing = true;
+  externalPlaying = true;
+  mic.syncAssistantSpeechState();
+  const reqBeforeRobotEcho = requests.length;
+  convVad.emitSpeechStart();
+  convVad.emitSpeechRealStart();
+  convVad.emitSpeechEnd(new Float32Array(9600));
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(requests.length, reqBeforeRobotEcho, 'external robot speaker audio must never be transcribed as user speech');
+  assert.equal(getUserMediaCalls, gumBeforeConv + 1, 'external speech gating must not tear down MediaStream');
+
+  // Exit Live Conversation mode after reverb tail
   playing = false;
-  tts.finish();
-  await settle(() => requests.length === 3);
+  externalPlaying = false;
+  now += 500;
+  mic.syncAssistantSpeechState();
+  mic.toggleConversationMode();
+  assert.equal(get(mic.isConversationMode), false);
+  assert.equal(convVad.destroyed, true);
+  fetchOverride = null;
 
-  // The existing short/empty checks remain; no clamp or lowered threshold.
+  // 7. PipeWire/PulseAudio "Monitor of ..." virtual loopback bypasses to real hardware mic.
+  const monitorIntercepted: string[] = [];
+  getUserMediaOverride = async (constraints) => {
+    const exactId = (constraints?.audio as any)?.deviceId?.exact;
+    if (!exactId) {
+      return {
+        getAudioTracks: () => [{ label: 'Monitor of Built-in Audio Analog Stereo' }],
+        getTracks: () => [{ stop() { monitorIntercepted.push('monitor'); tracksStopped += 1; } }],
+      };
+    }
+    return {
+      getAudioTracks: () => [{ label: 'Handy Recorder stereo mix Analog Stereo' }],
+      getTracks: () => [{ stop() { tracksStopped += 1; } }],
+    };
+  };
+  enumerateDevicesOverride = async () => [
+    { kind: 'audioinput', deviceId: 'mon0', label: 'Monitor of Built-in Audio Analog Stereo', groupId: 'g0', toJSON: () => ({}) },
+    { kind: 'audioinput', deviceId: 'zoom-h4', label: 'Handy Recorder stereo mix Analog Stereo', groupId: 'g1', toJSON: () => ({}) },
+  ];
   await mic.startMic();
-  const short = recorders.at(-1)!;
-  now += 100;
+  assert.deepEqual(monitorIntercepted, ['monitor'], 'virtual speaker monitor track must be rejected in favor of hardware mic');
   mic.stopMic();
-  short.finish();
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(requests.length, 3);
-  await mic.startMic();
-  const empty = recorders.at(-1)!;
-  empty.data = new Uint8Array();
-  now += 1_500;
-  mic.stopMic();
-  empty.finish();
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(requests.length, 3);
+  await new Promise<void>((r) => setImmediate(r));
+  getUserMediaOverride = null;
+  enumerateDevicesOverride = null;
 
-  // A late finalizer cannot clear a newer recorder's timing, chunks or UI state.
-  mic.toggleContinuousMode();
-  const beforeContinuous = recorders.length;
-  await settle(() => recorders.length > beforeContinuous);
-  tick();
-  const older = recorders.at(-1)!;
-  now += 1_500;
-  mic.toggleContinuousMode();
-  await mic.startMic();
-  const newer = recorders.at(-1)!;
-  newer.data = new Uint8Array([8, 9]);
-  older.finish();
-  await settle(() => requests.length === 4);
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(get(mic.isRecording), true, 'old finalization leaves the newer recorder active');
-  now += 2_000;
-  mic.stopMic();
-  newer.finish();
-  await settle(() => requests.length === 5);
-  assert.deepEqual(requests[3]!.bytes, older.data);
-  assert.deepEqual(requests[4]!.bytes, newer.data);
-
-  // Continuous mode must never compound rAF loops across multiple utterances.
-  mic.toggleContinuousMode();
-  const beforeMulti = recorders.length;
-  await settle(() => recorders.length > beforeMulti);
-  for (let round = 0; round < 3; round++) {
-    volume = 255;
-    tick();
-    const rec = recorders.at(-1)!;
-    assert.equal(animationFrames.size, 1, `round ${round}: must have exactly 1 active VAD rAF loop`);
-    now += 1_500;
-    mic.stopMic();
-    const beforeReq = requests.length;
-    rec.finish();
-    await settle(() => requests.length === beforeReq + 1);
-    await new Promise<void>(resolve => setImmediate(resolve));
-    assert.equal(animationFrames.size, 1, `round ${round}: finalizeMic restart must not compound rAF loops`);
-  }
-  mic.toggleContinuousMode();
-  assert.equal(animationFrames.size, 0, 'stopping continuous mode cancels the VAD rAF loop');
-
-  // Explicit TTS suspension still discards an interrupted continuous capture.
-  mic.toggleContinuousMode();
-  const beforeSuspension = recorders.length;
-  await settle(() => recorders.length > beforeSuspension);
-  tick();
-  const suspended = recorders.at(-1)!;
-  now += 1_500;
-  mic.suspendContinuousForTTS();
-  suspended.finish();
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(requests.length, 8);
-  mic.toggleContinuousMode();
-
-  // Guard concurrent startMic calls and release stream + AudioContext if MediaRecorder throws.
+  // 8. Concurrent startMic guard + cleanup on VAD initialization failure.
   let resolveMicPermission!: (stream: any) => void;
   const beforeGumCalls = getUserMediaCalls;
-  getUserMediaOverride = () => new Promise(resolve => { resolveMicPermission = resolve; });
+  getUserMediaOverride = () => new Promise((resolve) => { resolveMicPermission = resolve; });
   const startA = mic.startMic();
   const startB = mic.startMic();
   assert.equal(getUserMediaCalls, beforeGumCalls + 1, 'concurrent startMic must not call getUserMedia twice');
-  const tracksBefore = tracksStopped;
-  const ctxBefore = contextsClosed;
-  throwOnMediaRecorder = true;
-  resolveMicPermission({ getTracks: () => [{ stop() { tracksStopped += 1; } }] });
+  const tracksBeforeFail = tracksStopped;
+  throwOnCreateVad = true;
+  resolveMicPermission({
+    getAudioTracks: () => [{ label: 'Mic' }],
+    getTracks: () => [{ stop() { tracksStopped += 1; } }],
+  });
   await Promise.all([startA, startB]);
-  throwOnMediaRecorder = false;
+  throwOnCreateVad = false;
   getUserMediaOverride = null;
-  assert.equal(tracksStopped, tracksBefore + 1, 'stream tracks must be stopped when MediaRecorder constructor throws');
-  assert.equal(contextsClosed, ctxBefore + 1, 'AudioContext must be closed when MediaRecorder constructor throws');
+  assert.equal(tracksStopped, tracksBeforeFail + 1, 'stream tracks must be stopped if VAD creation throws');
 
-  // Late getUserMedia resolution after cleanup must immediately release tracks without leaking.
+  // 9. Late getUserMedia resolution after cleanup() releases tracks immediately & aborts in-flight STT fetches.
   let resolveLateStream!: (stream: any) => void;
   let mounted2 = true;
-  const transcripts2: string[] = [];
-  const messages2: string[] = [];
   const mic2 = useMicrophone({
     getTTSPlaying: () => false,
-    onTranscript: (t) => transcripts2.push(t),
-    onSystemMessage: (m) => messages2.push(m),
+    onTranscript() {},
+    onSystemMessage() {},
     isComponentMounted: () => mounted2,
+    createVad,
   });
-  getUserMediaOverride = () => new Promise(resolve => { resolveLateStream = resolve; });
+  getUserMediaOverride = () => new Promise((resolve) => { resolveLateStream = resolve; });
   const pendingStart = mic2.startMic();
   const tracksBeforeLate = tracksStopped;
-  const ctxBeforeLate = contextsClosed;
   mounted2 = false;
   mic2.cleanup();
-  resolveLateStream({ getTracks: () => [{ stop() { tracksStopped += 1; } }] });
+  resolveLateStream({
+    getAudioTracks: () => [{ label: 'Mic' }],
+    getTracks: () => [{ stop() { tracksStopped += 1; } }],
+  });
   await pendingStart;
   getUserMediaOverride = null;
-  assert.equal(tracksStopped, tracksBeforeLate + 1, 'late getUserMedia after cleanup must release its tracks');
-  assert.equal(contextsClosed, ctxBeforeLate, 'late getUserMedia after cleanup must not open an AudioContext');
+  assert.equal(tracksStopped, tracksBeforeLate + 1, 'late getUserMedia after cleanup must release tracks');
 
-  // cleanup() must null recorder.onstop before stopping tracks (no post-unmount /api/stt upload)
-  // AND abort any in-flight /api/stt fetch without invoking callbacks after unmount.
-  let mounted3 = true;
-  const transcripts3: string[] = [];
-  const messages3: string[] = [];
-  const mic3 = useMicrophone({
-    getTTSPlaying: () => false,
-    onTranscript: (t) => transcripts3.push(t),
-    onSystemMessage: (m) => messages3.push(m),
-    isComponentMounted: () => mounted3,
-  });
-  await mic3.startMic();
-  const activeOnUnmount = recorders.at(-1)!;
-  now += 2_000;
-  const reqBeforeUnmount = requests.length;
-  mounted3 = false;
-  mic3.cleanup();
-  activeOnUnmount.finish(); // simulates browser firing onstop asynchronously after stop()
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(requests.length, reqBeforeUnmount, 'cleanup must prevent post-unmount /api/stt uploads');
-  assert.equal(transcripts3.length, 0);
-
-  // In-flight STT fetch must be aborted on cleanup().
   let mounted4 = true;
   let sttSignal: AbortSignal | undefined;
   const transcripts4: string[] = [];
-  const messages4: string[] = [];
   const mic4 = useMicrophone({
     getTTSPlaying: () => false,
     onTranscript: (t) => transcripts4.push(t),
-    onSystemMessage: (m) => messages4.push(m),
+    onSystemMessage() {},
     isComponentMounted: () => mounted4,
+    createVad,
   });
   await mic4.startMic();
-  const rec4 = recorders.at(-1)!;
-  now += 2_000;
   fetchOverride = (url, opts) => {
     if (url === '/api/activity-ping') return Promise.resolve(Response.json({}));
     sttSignal = opts?.signal ?? undefined;
@@ -337,17 +425,15 @@ try {
       opts?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
     });
   };
-  mic4.stopMic();
-  rec4.finish();
+  createdVads.at(-1)!.emitSpeechEnd(new Float32Array(8000));
   await settle(() => Boolean(sttSignal));
   mounted4 = false;
   mic4.cleanup();
   fetchOverride = null;
   assert.equal(sttSignal?.aborted, true, 'cleanup must abort in-flight /api/stt fetch');
-  await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(transcripts4.length, 0);
 
-  // Media Session silentAudio must be paused and released in disableMediaSession() and cleanup().
+  // 10. MediaSession silentAudio lifecycle & React Native WebView bridge security + turn restart.
   const createdAudios: FakeAudio[] = [];
   class FakeAudio {
     src = '';
@@ -376,19 +462,18 @@ try {
     onTranscript() {},
     onSystemMessage() {},
     isComponentMounted: () => true,
+    createVad,
   });
   micMedia.setupMediaSession();
-  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(createdAudios.length, 1);
   assert.equal(createdAudios[0]!.paused, false);
-  assert.ok(createdAudios[0]!.src.length > 0);
   micMedia.disableMediaSession();
-  assert.equal(createdAudios[0]!.paused, true, 'disableMediaSession must pause silentAudio');
-  assert.equal(createdAudios[0]!.src, '', 'disableMediaSession must clear silentAudio src');
+  assert.equal(createdAudios[0]!.paused, true);
+  assert.equal(createdAudios[0]!.src, '');
   assert.equal(handlers.play, null);
   micMedia.cleanup();
 
-  // Mobile WebView bridge: origin/source validation, conversation restart -> startMobileSpeech(), and cleanup timer cancellation.
   const postedToRN: any[] = [];
   const originalSetTimeout = globalThis.setTimeout;
   const originalClearTimeout = globalThis.clearTimeout;
@@ -413,67 +498,231 @@ try {
       setTimeout: globalThis.setTimeout,
       clearTimeout: globalThis.clearTimeout,
     });
-    const mobileDocument = new EventTarget();
     setGlobal('window', mobileWindow);
-    setGlobal('document', mobileDocument);
-    const mobileTranscripts: string[] = [];
+    setGlobal('document', new EventTarget());
+    const mobileTranscripts: { text: string; autoSend: boolean }[] = [];
     const mobileMic = useMicrophone({
       getTTSPlaying: () => false,
-      onTranscript: (t) => mobileTranscripts.push(t),
+      onTranscript: (t, m) => mobileTranscripts.push({ text: t, autoSend: Boolean(m?.autoSend) }),
       onSystemMessage() {},
       isComponentMounted: () => true,
+      createVad,
     });
     assert.equal(mobileMic.isMobileDevice(), true);
     mobileMic.toggleConversationMode();
     assert.deepEqual(postedToRN, [{ type: 'speech-start' }]);
 
-    // Untrusted cross-origin message must be ignored.
-    const evilEvent = Object.assign(new Event('message'), {
-      origin: 'https://evil.example',
-      source: {} as Window,
-      data: JSON.stringify({ type: 'speech-result', transcript: 'injected', isFinal: true }),
-    });
-    mobileWindow.dispatchEvent(evilEvent);
-    assert.deepEqual(mobileTranscripts, [], 'untrusted origin messages must be rejected');
+    // Untrusted cross-origin message rejected
+    mobileWindow.dispatchEvent(
+      Object.assign(new Event('message'), {
+        origin: 'https://evil.example',
+        source: {} as Window,
+        data: JSON.stringify({ type: 'speech-result', transcript: 'injected', isFinal: true }),
+      }),
+    );
+    assert.deepEqual(mobileTranscripts, []);
 
-    // Trusted WebView message (empty origin, null source) delivers transcript and restarts via startMobileSpeech().
+    // Trusted WebView message delivers transcript and restarts after cooldown
     const gumBeforeMobile = getUserMediaCalls;
-    const trustedEvent = Object.assign(new Event('message'), {
-      origin: '',
-      source: null,
-      data: JSON.stringify({ type: 'speech-result', transcript: 'hello mobile', isFinal: true }),
-    });
-    mobileWindow.dispatchEvent(trustedEvent);
-    assert.deepEqual(mobileTranscripts, ['hello mobile']);
+    mobileWindow.dispatchEvent(
+      Object.assign(new Event('message'), {
+        origin: '',
+        source: null,
+        data: JSON.stringify({ type: 'speech-result', transcript: 'hello mobile', isFinal: true }),
+      }),
+    );
+    assert.deepEqual(mobileTranscripts, [{ text: 'hello mobile', autoSend: true }]);
 
-    // Drive conversation restart timers through PROCESSING -> COOLDOWN -> startMobileSpeech()
     const runNextRestartTimer = () => {
       const entry = [...scheduledTimers.entries()].find(([, t]) => t.delay <= 2000);
-      assert.ok(entry, 'expected conversation restart timer');
+      assert.ok(entry, 'expected mobile restart timer');
       scheduledTimers.delete(entry[0]);
       now += entry[1].delay;
       entry[1].fn();
     };
-    now += 1_000;
-    runNextRestartTimer(); // PROCESSING -> COOLDOWN
-    runNextRestartTimer(); // COOLDOWN -> READY -> LISTENING -> startMobileSpeech()
-    assert.equal(
-      postedToRN.filter(m => m.type === 'speech-start').length,
-      2,
-      'mobile conversation restart must invoke startMobileSpeech() via ReactNativeWebView bridge',
-    );
-    assert.equal(getUserMediaCalls, gumBeforeMobile, 'mobile conversation restart must not invoke desktop VAD getUserMedia');
+    runNextRestartTimer();
+    runNextRestartTimer();
+    assert.equal(postedToRN.filter((m) => m.type === 'speech-start').length, 2);
+    assert.equal(getUserMediaCalls, gumBeforeMobile);
 
-    // cleanup() must cancel ALL tracked timers (including the 30s conversation timeout).
-    assert.ok(scheduledTimers.size > 0);
     mobileMic.cleanup();
-    assert.equal(scheduledTimers.size, 0, 'cleanup() must clear every tracked setTimeout timer');
+    assert.equal(scheduledTimers.size, 0, 'cleanup() must clear all tracked timers');
   } finally {
     setGlobal('setTimeout', originalSetTimeout);
     setGlobal('clearTimeout', originalClearTimeout);
   }
 
-  console.log('useMicrophone.spec.ts: audio-utils, rAF isolation, concurrency, cleanup, MediaSession and mobile bridge passed');
+  // 11. Bluetooth headset preference, mid-session attach/remove hot-swap, and Screen WakeLock lifecycle.
+  setGlobal('window', defaultWindow);
+  setGlobal('document', mockDocument);
+  mockDocument.visibilityState = 'visible';
+
+  class FakeWakeLockSentinel extends EventTarget {
+    released = false;
+    async release() {
+      if (!this.released) {
+        this.released = true;
+        this.dispatchEvent(new Event('release'));
+      }
+    }
+  }
+  const acquiredSentinels: FakeWakeLockSentinel[] = [];
+  (globalThis.navigator as any).wakeLock = {
+    async request(type: string) {
+      assert.equal(type, 'screen');
+      const sentinel = new FakeWakeLockSentinel();
+      acquiredSentinels.push(sentinel);
+      return sentinel;
+    },
+  };
+
+  class FakeAudioTrack extends EventTarget {
+    readyState: MediaStreamTrackState = 'live';
+    constructor(
+      public label: string,
+      public deviceId: string,
+    ) {
+      super();
+    }
+    getSettings() {
+      return { deviceId: this.deviceId };
+    }
+    stop() {
+      this.readyState = 'ended';
+      tracksStopped += 1;
+    }
+  }
+
+  let availableDevices: MediaDeviceInfo[] = [
+    { kind: 'audioinput', deviceId: 'builtin-mic', label: 'Built-in Microphone', groupId: 'g1', toJSON: () => ({}) },
+  ];
+  let permissionGrantedForLabels = false;
+  const activeTracksOpened: FakeAudioTrack[] = [];
+
+  enumerateDevicesOverride = async () =>
+    permissionGrantedForLabels
+      ? availableDevices
+      : availableDevices.map((d) => ({ ...d, label: '' }));
+
+  getUserMediaOverride = async (constraints) => {
+    permissionGrantedForLabels = true;
+    const exactId = (constraints?.audio as any)?.deviceId?.exact as string | undefined;
+    const chosen = exactId
+      ? availableDevices.find((d) => d.deviceId === exactId) ?? availableDevices[0]!
+      : availableDevices[0]!; // Simulates iOS Safari returning Built-in Mic on unconstrained getUserMedia
+    const track = new FakeAudioTrack(chosen.label, chosen.deviceId);
+    activeTracksOpened.push(track);
+    return {
+      getAudioTracks: () => [track],
+      getTracks: () => [track],
+    };
+  };
+
+  // 11a. First-grant iOS Safari scenario: AirPods already connected before mic permission granted -> upgrades to AirPods!
+  availableDevices = [
+    { kind: 'audioinput', deviceId: 'iphone-mic', label: 'iPhone Microphone', groupId: 'g1', toJSON: () => ({}) },
+    { kind: 'audioinput', deviceId: 'airpods-bt', label: "Greg's AirPods Pro", groupId: 'g2', toJSON: () => ({}) },
+  ];
+  permissionGrantedForLabels = false;
+
+  const btTranscripts: { text: string; autoSend: boolean }[] = [];
+  const micBt = useMicrophone({
+    getTTSPlaying: () => false,
+    onTranscript: (t, m) => btTranscripts.push({ text: t, autoSend: Boolean(m?.autoSend) }),
+    onSystemMessage() {},
+    isComponentMounted: () => true,
+    createVad,
+  });
+
+  await micBt.startMic();
+  assert.equal(activeTracksOpened.at(-1)?.deviceId, 'airpods-bt', 'post-grant enumeration must upgrade from iPhone Mic to AirPods');
+  assert.equal(activeTracksOpened[0]?.readyState, 'ended', 'temporary built-in track must be stopped on headset upgrade');
+  micBt.stopMic();
+  await new Promise<void>((r) => setImmediate(r));
+
+  // 11b. Live Conversation starts on Built-in Mic -> WakeLock acquired -> user pauses mid-thought -> attaches Bluetooth earbuds -> hot-swaps!
+  activeTracksOpened.length = 0;
+  availableDevices = [
+    { kind: 'audioinput', deviceId: 'builtin-mic', label: 'Built-in Microphone', groupId: 'g1', toJSON: () => ({}) },
+  ];
+  permissionGrantedForLabels = true;
+
+  let hotSwapTurnResponses: Array<{ transcript: string; turnComplete: boolean }> = [
+    { transcript: '', turnComplete: false },
+    { transcript: 'Switch to earbuds seamlessly', turnComplete: true },
+  ];
+  fetchOverride = async (url, options) => {
+    if (url === '/api/activity-ping') return Response.json({});
+    const target = new URL(url, 'http://fixture.invalid');
+    requests.push({
+      url: target,
+      bytes: new Uint8Array(options!.body as ArrayBuffer),
+      signal: options?.signal,
+    });
+    return Response.json(hotSwapTurnResponses.shift() ?? { transcript: 'Done', turnComplete: true });
+  };
+
+  const vadsBeforeBtConv = createdVads.length;
+  micBt.toggleConversationMode();
+  await settle(() => createdVads.length === vadsBeforeBtConv + 1 && createdVads.at(-1)!.started);
+  assert.equal(activeTracksOpened.at(-1)?.deviceId, 'builtin-mic');
+  assert.equal(acquiredSentinels.length, 1, 'Screen WakeLock must be acquired when Live Conversation starts');
+  assert.equal(acquiredSentinels[0]!.released, false);
+
+  // Tab backgrounded -> browser auto-releases sentinel -> tab becomes visible again -> WakeLock automatically re-acquired!
+  mockDocument.visibilityState = 'hidden';
+  await acquiredSentinels[0]!.release();
+  mockDocument.visibilityState = 'visible';
+  mockDocument.dispatchEvent(new Event('visibilitychange'));
+  await settle(() => acquiredSentinels.length === 2);
+  assert.equal(acquiredSentinels[1]!.released, false, 'WakeLock must re-acquire when returning to visible tab');
+
+  // User starts a thought on Built-in Mic (400 ms held with turnComplete=false)
+  createdVads.at(-1)!.emitSpeechStart();
+  createdVads.at(-1)!.emitSpeechEnd(new Float32Array(6400));
+  await settle(() => hotSwapTurnResponses.length === 1);
+
+  // Now user attaches Bluetooth earbuds mid-session -> devicechange fires!
+  availableDevices = [
+    { kind: 'audioinput', deviceId: 'builtin-mic', label: 'Built-in Microphone', groupId: 'g1', toJSON: () => ({}) },
+    { kind: 'audioinput', deviceId: 'earbuds-bt', label: 'Bluetooth Earbuds Hands-Free', groupId: 'g2', toJSON: () => ({}) },
+  ];
+  mockMediaDevices.dispatchEvent(new Event('devicechange'));
+  await new Promise<void>((r) => setTimeout(r, 360));
+  await settle(() => createdVads.length === vadsBeforeBtConv + 2 && createdVads.at(-1)!.started);
+  assert.equal(get(micBt.isConversationMode), true, 'Live Conversation must stay active across Bluetooth hot-swap');
+  assert.equal(activeTracksOpened.at(-1)?.deviceId, 'earbuds-bt', 'devicechange must hot-swap to newly connected Bluetooth earbuds');
+
+  // User finishes their thought on Bluetooth earbuds -> buffered pre-swap + post-swap PCM segments merge cleanly!
+  createdVads.at(-1)!.emitSpeechStart();
+  createdVads.at(-1)!.emitSpeechEnd(new Float32Array(6400));
+  await settle(() => btTranscripts.length === 1);
+  assert.deepEqual(btTranscripts[0], { text: 'Switch to earbuds seamlessly', autoSend: true });
+  assert.equal(requests.at(-1)!.bytes.byteLength, 44 + 12800 * 2, 'mid-thought audio must survive Bluetooth hot-swap');
+
+  // 11c. User puts Bluetooth earbuds back in charging case -> active track fires 'ended' -> falls back to Built-in Mic!
+  const btTrack = activeTracksOpened.at(-1)!;
+  availableDevices = [
+    { kind: 'audioinput', deviceId: 'builtin-mic', label: 'Built-in Microphone', groupId: 'g1', toJSON: () => ({}) },
+  ];
+  btTrack.readyState = 'ended';
+  btTrack.dispatchEvent(new Event('ended'));
+  await new Promise<void>((r) => setTimeout(r, 280));
+  await settle(() => createdVads.length === vadsBeforeBtConv + 3 && createdVads.at(-1)!.started);
+  assert.equal(get(micBt.isConversationMode), true, 'Live Conversation must stay active when earbuds disconnect');
+  assert.equal(activeTracksOpened.at(-1)?.deviceId, 'builtin-mic', 'track ended must fall back to Built-in Microphone');
+
+  // Exiting Live Conversation releases Screen WakeLock and stops hardware mic tracks.
+  micBt.toggleConversationMode();
+  assert.equal(get(micBt.isConversationMode), false);
+  assert.equal(acquiredSentinels.at(-1)!.released, true, 'exiting Live Conversation must release Screen WakeLock');
+  assert.equal(activeTracksOpened.at(-1)!.readyState, 'ended');
+  micBt.cleanup();
+  fetchOverride = null;
+  getUserMediaOverride = null;
+  enumerateDevicesOverride = null;
+
+  console.log('useMicrophone.spec.ts: Silero VAD, Smart Turn v3, voice barge-in, robot echo gating, Bluetooth hot-swap, WakeLock, cleanup, MediaSession, and mobile bridge passed');
 } finally {
   mic.cleanup();
   Date.now = originalNow;

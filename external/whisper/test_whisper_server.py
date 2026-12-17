@@ -267,5 +267,57 @@ class WhisperStartupAndCliTest(unittest.TestCase):
         self.assertIn("RuntimeError", whisper_server.model_error)
 
 
+class SmartTurnEndpointTest(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _make_16khz_wav(samples_count: int = 8000) -> bytes:
+        import wave
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x10\x00" * samples_count)
+        return buf.getvalue()
+
+    async def test_check_turn_incomplete_skips_whisper_and_complete_transcribes(self):
+        wav_bytes = self._make_16khz_wav(8000)
+        model = Mock()
+        model.transcribe.return_value = (
+            iter([SimpleNamespace(text="Turn left now.")]),
+            SimpleNamespace(language="en", language_probability=1.0, duration=0.5),
+        )
+        with patch.object(whisper_server, "model", model), \
+             patch.object(whisper_server, "model_ready", True), \
+             patch.object(whisper_server, "smart_turn_ready", True), \
+             patch.object(whisper_server, "predict_smart_turn_endpoint", return_value=(False, 0.21)):
+            incomplete = await whisper_server.transcribe(
+                UploadFile(io.BytesIO(wav_bytes), filename="turn.wav"),
+                language="en",
+                hotwords=None,
+                check_turn=True,
+            )
+        incomplete_body = json.loads(incomplete.body)
+        self.assertFalse(incomplete_body["turn_complete"])
+        self.assertAlmostEqual(incomplete_body["turn_probability"], 0.21)
+        self.assertEqual(incomplete_body["text"], "")
+        model.transcribe.assert_not_called()
+
+        with patch.object(whisper_server, "model", model), \
+             patch.object(whisper_server, "model_ready", True), \
+             patch.object(whisper_server, "smart_turn_ready", True), \
+             patch.object(whisper_server, "predict_smart_turn_endpoint", return_value=(True, 0.89)):
+            complete = await whisper_server.transcribe(
+                UploadFile(io.BytesIO(wav_bytes), filename="turn.wav"),
+                language="en",
+                hotwords=None,
+                check_turn=True,
+            )
+        complete_body = json.loads(complete.body)
+        self.assertTrue(complete_body["turn_complete"])
+        self.assertAlmostEqual(complete_body["turn_probability"], 0.89)
+        self.assertEqual(complete_body["text"], "Turn left now.")
+        model.transcribe.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

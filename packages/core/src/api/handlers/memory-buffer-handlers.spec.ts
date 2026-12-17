@@ -723,15 +723,15 @@ test('chat-settings handlers enforce auth/guest denial, validation 400, lock 423
   const fallbackAcct = createTestAccount('settings-ro-user', 'standard', { fallbackReadonly: true });
 
   assert.equal((await handleGetChatSettings({ method: 'GET', path: '/api/chat-settings', user: unauthUser })).status, 401);
-  assert.equal((await handleUpdateChatSettings({ method: 'PUT', path: '/api/chat-settings', body: { updates: { temperature: 0.7 } }, user: unauthUser })).status, 401);
+  assert.equal((await handleUpdateChatSettings({ method: 'PUT', path: '/api/chat-settings', body: { updates: { conversationBufferLimit: 40 } }, user: unauthUser })).status, 401);
   assert.equal((await handleApplyChatPreset({ method: 'POST', path: '/api/chat-settings', body: { preset: 'focused' }, user: unauthUser })).status, 401);
 
-  assert.equal((await handleUpdateChatSettings({ method: 'PUT', path: '/api/chat-settings', body: { updates: { temperature: 0.7 } }, user: guestAccount.auth })).status, 403);
+  assert.equal((await handleUpdateChatSettings({ method: 'PUT', path: '/api/chat-settings', body: { updates: { conversationBufferLimit: 40 } }, user: guestAccount.auth })).status, 403);
   assert.equal((await handleApplyChatPreset({ method: 'POST', path: '/api/chat-settings', body: { preset: 'focused' }, user: guestAccount.auth })).status, 403);
 
   // Validation errors map to 400
   assert.equal((await handleUpdateChatSettings({ method: 'PUT', path: '/api/chat-settings', body: { updates: { unknownKey: 1 } }, user: acct.auth })).status, 400);
-  assert.equal((await handleUpdateChatSettings({ method: 'PUT', path: '/api/chat-settings', body: { updates: { temperature: 99 } }, user: acct.auth })).status, 400);
+  assert.equal((await handleUpdateChatSettings({ method: 'PUT', path: '/api/chat-settings', body: { updates: { conversationBufferLimit: 9999 } }, user: acct.auth })).status, 400);
   assert.equal((await handleApplyChatPreset({ method: 'POST', path: '/api/chat-settings', body: { preset: 'toString' }, user: acct.auth })).status, 400);
 
   // GET / PUT / POST work explicitly by req.user.username (no ambient withUserContext) and NEVER leak scope.path

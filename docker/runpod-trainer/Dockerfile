@@ -45,11 +45,16 @@ RUN python3 -m venv ${VENV_DIR} && \
     grep -v -E '^(transformers|huggingface_hub|datasets|tokenizers|safetensors|regex|kernels)==' /workspace/requirements.txt > /tmp/base-requirements.txt && \
     ${VENV_DIR}/bin/pip install --no-cache-dir -r /tmp/base-requirements.txt && \
     ${VENV_DIR}/bin/pip install --no-cache-dir $(grep -E '^(transformers|huggingface_hub|datasets|tokenizers|safetensors|regex|kernels)==' /workspace/requirements.txt) && \
+    ${VENV_DIR}/bin/pip install --no-cache-dir --no-deps flash-linear-attention==0.6.1 fla-core==0.6.1 && \
+    ${VENV_DIR}/bin/pip install --no-cache-dir --no-deps "https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.7.0/causal_conv1d-1.7.0%2Bcu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl" && \
+    ${VENV_DIR}/bin/pip install --no-cache-dir runpod==1.7.13 && \
     rm -f /tmp/base-requirements.txt
 
-# Training script & build-time import smoke verification
+# Training scripts, Serverless handler, & build-time import smoke verification
 COPY train_unsloth.py /workspace/train_unsloth.py
-RUN ${VENV_DIR}/bin/python -c "import transformers, unsloth, peft, gguf; from transformers.models.qwen4_moe import Qwen4MoeConfig; print('Verified Qwen4Moe trainer stack:', transformers.__version__, unsloth.__version__)"
+COPY train_coding_loop.py /workspace/train_coding_loop.py
+COPY serverless_handler.py /workspace/serverless_handler.py
+RUN ${VENV_DIR}/bin/python -c "import transformers, unsloth, peft, gguf, runpod; from transformers.models.qwen4_moe import Qwen4MoeConfig; print('Verified Qwen4Moe serverless trainer stack:', transformers.__version__, unsloth.__version__)"
 
 # Startup script for SSH key injection and daemon
 COPY start.sh /usr/local/bin/start.sh

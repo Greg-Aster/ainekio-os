@@ -293,6 +293,15 @@ def validate_config(cfg):
         type(cfg["save_total_limit"]) is not int or not 1 <= cfg["save_total_limit"] <= 100
     ):
         raise ValueError("save_total_limit must be an integer from 1 through 100")
+    if "max_steps" in cfg and cfg["max_steps"] is not None:
+        if type(cfg["max_steps"]) is not int or not (-1 == cfg["max_steps"] or 1 <= cfg["max_steps"] <= 100000):
+            raise ValueError("max_steps must be -1 or an integer from 1 through 100000")
+    if "resume_adapter_path" in cfg and cfg["resume_adapter_path"] is not None:
+        resume_val = cfg["resume_adapter_path"]
+        if not isinstance(resume_val, str) or not resume_val.strip() or CONTROL_CHARS_RE.search(resume_val) or ".." in Path(resume_val).parts:
+            raise ValueError("resume_adapter_path must be a safe non-empty path")
+        if mode != "lora":
+            raise ValueError("resume_adapter_path requires LoRA training mode")
     if "seed" in cfg and (type(cfg["seed"]) is not int or not 0 <= cfg["seed"] <= 2**31 - 1):
         raise ValueError("seed must be a non-negative 32-bit integer")
     if "optimizer" in cfg and cfg["optimizer"] not in ALLOWED_OPTIMIZERS:
@@ -603,14 +612,27 @@ def load_runtime(cfg, model_path=None, training=False):
             if qwen4_gguf_adapter
             else {}
         )
-        model = FastModel.get_peft_model(
-            model, r=cfg["lora_rank"], lora_alpha=cfg["lora_alpha"],
-            lora_dropout=cfg.get("lora_dropout", 0),
-            finetune_vision_layers=False, finetune_language_layers=True,
-            finetune_attention_modules=True, finetune_mlp_modules=True,
-            use_gradient_checkpointing="unsloth", random_state=cfg.get("seed", 42),
-            **peft_extra,
-        )
+        resume_adapter = cfg.get("resume_adapter_path")
+        if resume_adapter:
+            from peft import PeftModel
+            resume_path = Path(resume_adapter).resolve()
+            if not (resume_path / "adapter_config.json").is_file() or not (resume_path / "adapter_model.safetensors").is_file():
+                raise FileNotFoundError(
+                    f"resume_adapter_path must contain adapter_config.json and adapter_model.safetensors: {resume_path}"
+                )
+            log("RESUME_ADAPTER", f"Loading trainable incumbent LoRA weights from {resume_path}")
+            model = PeftModel.from_pretrained(model, str(resume_path), is_trainable=True)
+            if hasattr(model, "enable_input_require_grads"):
+                model.enable_input_require_grads()
+        else:
+            model = FastModel.get_peft_model(
+                model, r=cfg["lora_rank"], lora_alpha=cfg["lora_alpha"],
+                lora_dropout=cfg.get("lora_dropout", 0),
+                finetune_vision_layers=False, finetune_language_layers=True,
+                finetune_attention_modules=True, finetune_mlp_modules=True,
+                use_gradient_checkpointing="unsloth", random_state=cfg.get("seed", 42),
+                **peft_extra,
+            )
     if cfg.get("base_model_revision") and training and cfg.get("training_mode", "lora") == "lora":
         model.peft_config["default"].revision = cfg["base_model_revision"]
     ensure_chat_template(tokenizer, cfg, model_path=model_path, local_only=local_only)
@@ -627,6 +649,7 @@ def make_trainer(model, tokenizer, cfg, output, training, evaluation):
     arguments = TrainingArguments(
         output_dir=str(output),
         num_train_epochs=cfg["num_train_epochs"],
+        max_steps=cfg["max_steps"] if isinstance(cfg.get("max_steps"), int) and cfg["max_steps"] > 0 else -1,
         per_device_train_batch_size=cfg["per_device_train_batch_size"],
         per_device_eval_batch_size=cfg.get("per_device_eval_batch_size", 1),
         gradient_accumulation_steps=cfg["gradient_accumulation_steps"],

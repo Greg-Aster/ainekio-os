@@ -513,17 +513,27 @@ changes.
    escalations in `Full`) all enter the unified 14-node
    [`environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)
    at `Turn Input` (`environment_event_request`).
-2. `Conversation History` loads bounded recent turns with `includeInnerDialogue: true`
-   for continuity of thought, and `Loop Context Init` enters directly without a
-   `0.8B` pre-triage or separate `0.8B` 1-shot LLM call (`enableThinking: false`
-   on interactive human iteration 1 for low-latency response; `enableThinking: true`
-   on `body_event` and `autonomy` turns). `Loop Context Init` selects `modelRole`
-   (`persona` for human and body-event turns, `autonomy` for autonomous turns) and injects bootstrap
-   `messages[1].persona_prompt` when `includePersonaSummary: true` (Stages 1–2,
+2. `Conversation History` loads block-anchored recent dialogue (`limit: 24, blockStride: 8`,
+   using monotonic `meta.bufferSeq` in `conversation-buffer.ts` so the start anchor
+   stays fixed across `8` consecutive appends for cross-turn `llama.cpp` KV prefix
+   reuse, while `conversation-buffer-inner.json` bounds raw `role: "reasoning"`
+   `<think>` traces to `<= 25%` so reflections, dreams, and thoughts survive) with
+   `includeInnerDialogue: true` for continuity of thought, and `Loop Context Init`
+   enters directly without a `0.8B` pre-triage or separate `0.8B` 1-shot LLM call
+   (`enableThinking: false` on interactive human iteration 1 for low-latency
+   response; `enableThinking: true` on `body_event` and `autonomy` turns).
+   `Loop Context Init` emits `[system, ...priorUserAssistantTurns, activeTurnUserEnvelope]`
+   so prior dialogue turns form a native KV-cacheable prefix while volatile robot
+   state, deduplicated `recent_inner_dialogue`, freshness-bounded `ForegroundMindState`
+   dream/daydream residue (`18h` / `4h`), and `timestamp` sit exclusively in the
+   final `user` envelope; it selects `modelRole` (`persona` for human and body-event
+   turns, `autonomy` for autonomous turns) and injects bootstrap `persona_prompt`
+   in the active `user` envelope when `includePersonaSummary: true` (Stages 1–2,
    suppressed once Stage 3 activates the Persona LoRA and sets
-   `includePersonaSummary: false`), while `Embodied Reasoning Loop` co-loads
-   `personaAdapter` (`scale: 1`) alongside `toolLoopAdapter` (`scale: 1` on
-   tool-calling turns, `scale: 0` on non-tool turns) per request on `Qwen4-35B-A3B`.
+   `includePersonaSummary: false`), while `Embodied Reasoning Loop` attaches the
+   graduated Stage-3/4 `Qwen4-35B-A3B` Persona LoRA per request (with optional
+   `tool-loop` co-loading via `composeRequestLoraAdapters` when an evaluated
+   specialist adapter is configured).
    All conversational, silent one-shot physical, multi-step, body-event, and autonomous turns share the KV-cached
    native tool loop (`model_router` → `embodied_tool_dispatch` → `embodied_tool_wait`
    back-edge) exposing 6 compact tools (`sense_environment`, `move_body`,

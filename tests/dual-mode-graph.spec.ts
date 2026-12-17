@@ -225,12 +225,48 @@ function validateLoopScheduling(): void {
   assert.deepEqual(acceptedQueue, [...outputPath, 'unrelated'])
 }
 
+async function validateUnifiedConsciousnessContextBuilder(): Promise<void> {
+  const contextBuilder = getNodeExecutor('context_builder')!
+  const out = await contextBuilder(
+    {
+      query: 'How are you feeling right now?',
+      conversationHistory: [
+        {
+          role: 'system',
+          content: '[Inner thought - reflection]: <think>internal</think>I noticed the afternoon sun warming the studio rug.',
+          meta: { isInnerDialogue: true, originalRole: 'reflection' },
+        },
+        { role: 'user', content: 'Morning Ainekio!' },
+        { role: 'assistant', content: 'Morning! Good to see you.' },
+      ],
+    },
+    { cognitiveMode: 'dual' },
+    {},
+  )
+
+  assert.equal(out.messages.length, 4, 'system + 2 pure dialogue prefix messages + 1 active user message')
+  assert.equal(out.messages[0].role, 'system')
+  assert.deepEqual(
+    out.messages.slice(1, 3),
+    [
+      { role: 'user', content: 'Morning Ainekio!' },
+      { role: 'assistant', content: 'Morning! Good to see you.' },
+    ],
+    'Prefix dialogue history must remain pure user/assistant turns for KV cache reuse',
+  )
+  assert.equal(out.messages[3].role, 'user')
+  assert.match(out.messages[3].content, /Recent inner thoughts:\n- \(reflection\) I noticed the afternoon sun warming the studio rug\./)
+  assert.doesNotMatch(out.messages[3].content, /<think>/)
+  assert.match(out.messages[3].content, /How are you feeling right now\?$/)
+}
+
 async function main(): Promise<void> {
   const graph = await loadGraph()
   validateContracts(graph)
   validateWorkflowShape(graph)
   validateRetiredNodesAndGraphs()
   await validateSemanticRoutingAndModeGating()
+  await validateUnifiedConsciousnessContextBuilder()
   validateLoopScheduling()
   console.log('Dual-mode graph contract validation passed')
 }

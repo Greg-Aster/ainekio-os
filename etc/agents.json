@@ -82,6 +82,20 @@
       "allowedModes": ["reactive", "semi", "full"],
       "startupPolicy": "skip"
     },
+    "lora-trainer": {
+      "id": "lora-trainer",
+      "enabled": true,
+      "type": "manual",
+      "priority": "low",
+      "agentPath": "lora-trainer/cli.ts",
+      "usesLLM": false,
+      "maxRetries": 0,
+      "comment": "Canonical LoRA Training Agent for local curation and trust-gated RunPod Serverless consolidation (Persona, Tool-Loop, Coding).",
+      "lifecycle": "scheduled-work",
+      "handler": "agent.lora-trainer",
+      "allowedModes": ["reactive", "semi", "full"],
+      "startupPolicy": "skip"
+    },
     "sleep-workflow": {
       "id": "sleep-workflow",
       "enabled": true,

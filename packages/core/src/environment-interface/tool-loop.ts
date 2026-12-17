@@ -642,11 +642,74 @@ export function compactInnerDialogueProjection(
 }
 
 /**
- * Builds `messages[1]` (`role: "user"`) with provenance, compact robot +
- * 8-sector curiosity baseline, factual quiet-hours state, bounded recent
- * dialogue (`<= 6`), bounded recent inner dialogue (`<= 6`, each `<= 320`
- * chars), optional recalled memories (`<= 3`), and timestamp at the VERY END
- * so `messages[0]` + `<tools>` stay 100% KV-cacheable.
+ * Projects prior human-assistant dialogue turns as native `user`/`assistant`
+ * prefix messages (`messages[1 .. K]`) ahead of the active turn's user envelope,
+ * enabling block-anchored cross-turn KV cache reuse in `llama.cpp`.
+ */
+export function buildToolLoopDialoguePrefixMessages(
+  recentDialogue?: ReadonlyArray<{ role: string; content: string }>,
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  if (!Array.isArray(recentDialogue) || recentDialogue.length === 0) {
+    return [];
+  }
+  const normalized: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  for (const item of recentDialogue) {
+    if (!item || typeof item.content !== 'string') continue;
+    const text = item.content.trim();
+    if (!text) continue;
+    normalized.push({
+      role: item.role === 'assistant' ? 'assistant' : 'user',
+      content: text,
+    });
+  }
+  const firstUserIdx = normalized.findIndex(m => m.role === 'user');
+  if (firstUserIdx < 0) {
+    return [];
+  }
+  return normalized.slice(firstUserIdx);
+}
+
+function normalizeInnerDedupeKey(raw: string): string {
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<\/?think>/gi, ' ')
+    .replace(/^\[Inner thought(?:\s*-\s*[^\]]+)?\]:\s*/i, '')
+    .replace(/\.{3}$/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function collectForegroundMindSummaryStems(companionContext?: Record<string, unknown> | null): string[] {
+  if (!isRecord(companionContext) || !isRecord(companionContext.foreground_mind)) {
+    return [];
+  }
+  const fg = companionContext.foreground_mind;
+  const rawFields = [
+    fg.activeInnerThread,
+    fg.recentOvernightDream,
+    fg.recentDaydream,
+    fg.daydreamDesireSeed,
+    fg.recentReflection,
+  ];
+  const stems: string[] = [];
+  for (const val of rawFields) {
+    if (typeof val !== 'string') continue;
+    const norm = normalizeInnerDedupeKey(val);
+    if (norm.length >= 16) {
+      stems.push(norm);
+    }
+  }
+  return stems;
+}
+
+/**
+ * Builds the active turn's `role: "user"` JSON envelope (`messages[activeUserIdx]`)
+ * with provenance, compact robot + 8-sector curiosity baseline, factual quiet-hours
+ * state, deduplicated recent inner dialogue (`<= 320` chars each), optional recalled
+ * memories, companion working-mind state, and timestamp at the VERY END.
+ * Prior human-assistant dialogue turns are emitted separately as native prefix
+ * messages via `buildToolLoopDialoguePrefixMessages` (`messages[1 .. activeUserIdx - 1]`).
  */
 export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeInput): string {
   const parsedTurnMs = Date.parse(input.timestamp);
@@ -656,10 +719,8 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
     input.bodyState,
     Number.isFinite(parsedTurnMs) ? parsedTurnMs : undefined,
   );
-  const recent = (input.recentDialogue ?? []).map(m => ({
-    role: m.role === 'assistant' ? 'assistant' : 'user',
-    content: m.content,
-  }));
+  const foregroundStems = collectForegroundMindSummaryStems(input.companionContext);
+  const seenInnerNorms = new Set<string>();
   const innerThoughts = (input.recentInnerDialogue ?? [])
     .filter(entry => {
       const rawContent = typeof entry.content === 'string' ? entry.content : '';
@@ -677,7 +738,20 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
       ...(typeof entry.source === 'string' && entry.source ? { source: entry.source } : {}),
       ...(typeof entry.timestamp === 'string' && entry.timestamp ? { timestamp: entry.timestamp } : {}),
     }))
-    .filter(entry => entry.content.length > 0);
+    .filter(entry => {
+      if (entry.content.length === 0) return false;
+      const norm = normalizeInnerDedupeKey(entry.content);
+      if (!norm) return false;
+      if (seenInnerNorms.has(norm)) return false;
+      if (
+        norm.length >= 16
+        && foregroundStems.some(stem => norm.startsWith(stem) || stem.startsWith(norm) || norm.includes(stem))
+      ) {
+        return false;
+      }
+      seenInnerNorms.add(norm);
+      return true;
+    });
   const memories = input.recalledMemories ?? [];
   const hasCompanion = Boolean(
     input.companionContext
@@ -695,7 +769,6 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
     ...(input.activeObjective ? { parked_objective: input.activeObjective } : {}),
     ...(robot ? { robot } : {}),
     ...(input.quietHours ? { quiet_hours: input.quietHours } : {}),
-    ...(recent.length ? { recent_dialogue: recent } : {}),
     ...(innerThoughts.length ? { recent_inner_dialogue: innerThoughts } : {}),
     ...(memories.length ? { recalled_memories: memories } : {}),
     ...(typeof input.personaPrompt === 'string' && input.personaPrompt.trim()

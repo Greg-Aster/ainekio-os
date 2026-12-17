@@ -13,6 +13,8 @@ import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { validateSession } from '../../sessions.js';
 import { storageClient } from '../../storage-client.js';
+import { getQueueManager } from '../../queue/unified-queue-manager.js';
+import type { QueueEventListener } from '../../queue/types.js';
 import {
   claimNextTTS,
   getTTSNotificationPath,
@@ -142,6 +144,10 @@ async function* ttsQueueEvents(
       // Always finish stream teardown even if watcher close throws.
     }
     watcher = null;
+    if (queueSpeechListener) {
+      getQueueManager().removeEventListener(queueSpeechListener);
+      queueSpeechListener = null;
+    }
     unregister();
     if (wake) {
       wake();
@@ -171,6 +177,16 @@ async function* ttsQueueEvents(
   );
 
   let checkQueue = (): void => {};
+  let lastRobotSpeechActive: boolean | null = null;
+  let queueSpeechListener: QueueEventListener | null = null;
+  const syncRobotSpeechState = (): void => {
+    if (closed || !isActiveOwner()) return;
+    const active = getQueueManager().hasActiveSpeechWork(username);
+    if (active !== lastRobotSpeechActive) {
+      lastRobotSpeechActive = active;
+      push(data('robot_speech', { active }));
+    }
+  };
   const scheduleQueueCheck = (at: number | null): void => {
     if (leaseTimer) clearTimeout(leaseTimer);
     leaseTimer = null;
@@ -187,6 +203,7 @@ async function* ttsQueueEvents(
       return;
     }
     try {
+      syncRobotSpeechState();
       const state = getTTSQueueState(username);
       if (state.interruptionRevision > observedInterruptionRevision) {
         observedInterruptionRevision = state.interruptionRevision;
@@ -296,6 +313,12 @@ async function* ttsQueueEvents(
         console.error('[tts-queue-stream] Watcher error:', error);
         push(data('error', { error: 'TTS queue watcher failed' }));
       });
+
+      queueSpeechListener = (event) => {
+        if (closed || !isActiveOwner() || event.type === 'task_output') return;
+        syncRobotSpeechState();
+      };
+      getQueueManager().addEventListener(queueSpeechListener);
 
       push(data('connected', {
         username,

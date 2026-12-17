@@ -1,5 +1,5 @@
 {
-  "version": 6,
+  "version": 7,
   "owner": "environment-action-selector",
   "specialist": "tool-loop",
   "systemHeader": "Role: embodied_tool_loop_specialist",
@@ -87,7 +87,7 @@
     "body_event_picked_up_or_moved": 10,
     "body_event_tipped_or_stalled": 10
   },
-  "developmentDigest": "a997089d63debcc2ce815b2c0b91aaf03dc3b66c6a3d09df2d8576f8d614adf4",
-  "evaluationDigest": "fc18493d299d256e8a68b4ba4232b232bb14427145acc9b7b65f7e17b675fb23",
+  "developmentDigest": "adb442468701b2c38658e24c023d32428003f2c95dfd52a5f9d457a561ef71bd",
+  "evaluationDigest": "991cbf78f0e87dd45cdbeaba34a285945a21cd918ade3ccb7a876c80261b1fe4",
   "profileDataUsed": false
 }

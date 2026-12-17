@@ -192,9 +192,23 @@ function createTTS() {
 
   // Svelte stores for reactive state
   const isPlaying = writable(false);
+  const isExternalSpeaking = writable(false);
   const isLoading = writable(false);
   const isStreaming = writable(false);
   const streamProgress = writable({ current: 0, total: 0 });
+  let localPlaying = false;
+  let externalSpeaking = false;
+
+  function setLocalPlaying(active: boolean): void {
+    localPlaying = active;
+    isPlaying.set(localPlaying || externalSpeaking);
+  }
+
+  function setExternalSpeechActive(active: boolean): void {
+    externalSpeaking = active;
+    isExternalSpeaking.set(active);
+    isPlaying.set(localPlaying || externalSpeaking);
+  }
 
   // Streaming state
   let audioQueue: AudioChunk[] = [];
@@ -241,7 +255,7 @@ function createTTS() {
       webAudioSource = null;
     }
 
-    isPlaying.set(false);
+    setLocalPlaying(false);
 
     // Also stop streaming if active
     stopStreaming();
@@ -268,7 +282,7 @@ function createTTS() {
     streamSources.clear();
 
     streamReportedSpeaking = false;
-    isPlaying.set(false);
+    setLocalPlaying(false);
 
     // Reset streaming state and release decoded AudioBuffer references
     for (const chunk of audioQueue) {
@@ -299,6 +313,7 @@ function createTTS() {
 
   function interruptPlayback(reason: TTSStopReason = 'interrupted'): void {
     playbackRequests.interruptActive();
+    setExternalSpeechActive(false);
     stopActiveAudio(reason);
     cancelInFlightTts(reason);
   }
@@ -607,14 +622,14 @@ function createTTS() {
       source.buffer = audioBuffer;
       source.connect(audioCtx.destination);
 
-      isPlaying.set(true);
+      setLocalPlaying(true);
       console.log('[useTTS] Playing via Web Audio API (no media session steal)');
 
       await new Promise<void>((resolve) => {
         source.onended = () => {
           if (!playbackWasStopped(token)) {
             console.log('[useTTS] Web Audio playback ended');
-            isPlaying.set(false);
+            setLocalPlaying(false);
           }
           if (webAudioSource === source) webAudioSource = null;
           resolve();
@@ -631,7 +646,7 @@ function createTTS() {
         return finishPlayback(token, false);
       }
       console.warn('[useTTS] speakText failed:', e);
-      isPlaying.set(false);
+      setLocalPlaying(false);
       return finishPlayback(token, false);
     } finally {
       if (prepared) controller.signal.removeEventListener('abort', prepared.cancel);
@@ -852,7 +867,7 @@ function createTTS() {
     }
     audioQueue = [];
     currentChunkIndex = 0;
-    isPlaying.set(false);
+    setLocalPlaying(false);
     streamReportedSpeaking = false;
     if (streamPlaybackCompletion?.token === token) {
       streamPlaybackCompletion.resolve(!streamPlaybackFailed);
@@ -896,7 +911,7 @@ function createTTS() {
       if (!streamReportedSpeaking) {
         streamReportedSpeaking = true;
         isLoading.set(false);
-        isPlaying.set(true);
+        setLocalPlaying(true);
         console.log(
           `[useTTS] First playback scheduled after ${Math.round(performance.now() - streamStartedAt)}ms`,
         );
@@ -908,6 +923,7 @@ function createTTS() {
    * Cleanup function to call on component unmount
    */
   function cleanup() {
+    setExternalSpeechActive(false);
     cancelInFlightTts('cleanup');
     stopActiveAudio('cleanup');
     stopStreaming();
@@ -995,6 +1011,7 @@ function createTTS() {
   return {
     // Stores
     isPlaying,
+    isExternalSpeaking,
     isLoading,
     isStreaming,
     streamProgress,
@@ -1004,6 +1021,7 @@ function createTTS() {
     speak,              // Select provider-appropriate playback
     speakText,          // Force server TTS (batch)
     speakTextStreaming, // Force server TTS (streaming)
+    setExternalSpeechActive,
     stopActiveAudio,
     stopStreaming,
     cancelInFlightTts,

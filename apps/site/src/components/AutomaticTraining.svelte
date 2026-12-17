@@ -3,6 +3,7 @@
 
   import { apiFetch, readJsonSafe } from '../lib/client/api-config'
   import { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL } from '@metahuman/core/model-defaults'
+  import LoraReadinessPanel from './LoraReadinessPanel.svelte'
   import TrainingDataControls from './TrainingDataControls.svelte'
   import { parseTrainingDataSettings, type TrainingDataSettings, type TrainingTarget } from '@metahuman/core/training-schema'
 
@@ -33,6 +34,8 @@
     runpodTemplateId: string
     runpodGpuType: string
     enableS3Upload: boolean
+    monthlyBudgetUsd?: number
+    maxRunCostUsd?: number
     updatedAt?: string
   }
 
@@ -296,6 +299,8 @@
     </button>
   </div>
 
+  <LoraReadinessPanel showCloudSetup={true} />
+
   {#if loading && !config}
     <div class="flex items-center justify-center p-12 text-sm text-gray-400 animate-pulse">
       Loading automatic training settings...
@@ -383,7 +388,17 @@
           <div class="form-group">
             <label class="form-label" for="cooldown-hours">Cooldown (hours)</label>
             <input id="cooldown-hours" class="input-field" type="number" min="1" max="8760" bind:value={config.cooldownHours} />
-            <small class="mt-2 block text-sm text-gray-500">168 hours is one week.</small>
+            <small class="mt-2 block text-sm text-gray-500">96 hours (4 days) minimum prevents overtraining; 168 hours is one week.</small>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="monthly-budget-usd">Monthly RunPod budget cap (USD)</label>
+            <input id="monthly-budget-usd" class="input-field" type="number" min="0" max="500" step="0.5" bind:value={config.monthlyBudgetUsd} />
+            <small class="mt-2 block text-sm text-gray-500">Hard ceiling across Persona, Tool-Loop, and Coding Serverless runs ($5.00 default).</small>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="max-run-cost-usd">Max cost per run (USD)</label>
+            <input id="max-run-cost-usd" class="input-field" type="number" min="0.05" max="50" step="0.05" bind:value={config.maxRunCostUsd} />
+            <small class="mt-2 block text-sm text-gray-500">Serverless cached runs average ~$0.21–$0.42 ($0.75 default ceiling).</small>
           </div>
         </div>
       </section>

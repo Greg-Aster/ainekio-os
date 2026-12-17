@@ -48,7 +48,8 @@
         "nodeType": "conversation_history",
         "properties": {
           "mode": "conversation",
-          "limit": 20
+          "limit": 24,
+          "blockStride": 8
         },
         "activation": {
           "when": [

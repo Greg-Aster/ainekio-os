@@ -524,3 +524,153 @@ export class RunPodServerlessProvider {
     });
   }
 }
+
+export interface RunpodServerlessTrainingJobInput {
+  apiKey: string;
+  endpointId: string;
+  input: Record<string, unknown>;
+  executionTimeoutMs?: number;
+  pollIntervalMs?: number;
+  usdPerSecond?: number;
+  signal?: AbortSignal;
+  fetch?: typeof fetch;
+}
+
+export interface RunpodServerlessTrainingJobResult {
+  jobId: string;
+  status: 'COMPLETED';
+  output: Record<string, unknown>;
+  executionTimeMs: number;
+  delayTimeMs: number;
+  estimatedCostUsd: number;
+}
+
+/**
+ * Submit, poll, and cleanly cancel (on abort/wake) a RunPod Serverless LoRA training job.
+ * Uses RunPod's per-second billing and configurable executionTimeout policy.
+ */
+export async function runRunpodServerlessTrainingJob(
+  params: RunpodServerlessTrainingJobInput,
+): Promise<RunpodServerlessTrainingJobResult> {
+  const apiKey = params.apiKey.trim();
+  const endpointId = params.endpointId.trim();
+  if (!apiKey) throw new Error('RunPod API key is required');
+  if (!RUNPOD_ID_PATTERN.test(endpointId)) {
+    throw new Error(`Invalid RunPod serverless endpoint ID: ${endpointId}`);
+  }
+
+  const fetchImpl = params.fetch ?? fetch;
+  const executionTimeoutMs = Math.max(60_000, Math.min(24 * 3_600_000, params.executionTimeoutMs ?? 3_600_000));
+  const pollIntervalMs = Math.max(250, params.pollIntervalMs ?? 5_000);
+  const usdPerSecond = params.usdPerSecond ?? 0.00067; // Conservative A100 80GB Flex rate (~$2.41/hr)
+  const baseUrl = `${DEFAULT_RUNPOD_BASE_URL}/${endpointId}`;
+  const headers = {
+    Authorization: `Bearer ${apiKey}`,
+    'Content-Type': 'application/json',
+  };
+
+  params.signal?.throwIfAborted();
+  const submitRes = await fetchImpl(`${baseUrl}/run`, {
+    method: 'POST',
+    redirect: 'error',
+    headers,
+    body: JSON.stringify({
+      input: params.input,
+      policy: {
+        executionTimeout: executionTimeoutMs,
+        ttl: executionTimeoutMs + 1_800_000,
+      },
+    }),
+    signal: params.signal
+      ? AbortSignal.any([params.signal, AbortSignal.timeout(60_000)])
+      : AbortSignal.timeout(60_000),
+  });
+  if (!submitRes.ok) {
+    const bodyText = await submitRes.text().catch(() => '');
+    throw new Error(`RunPod serverless /run failed with HTTP ${submitRes.status}: ${bodyText.slice(0, 300)}`);
+  }
+  const submitted = await submitRes.json() as { id?: string; status?: string };
+  const jobId = typeof submitted.id === 'string' ? submitted.id.trim() : '';
+  if (!jobId) {
+    throw new Error('RunPod serverless /run returned no job ID');
+  }
+
+  const cancelRemote = async () => {
+    try {
+      await fetchImpl(`${baseUrl}/cancel/${jobId}`, {
+        method: 'POST',
+        redirect: 'error',
+        headers,
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      // Best-effort remote cancellation.
+    }
+  };
+
+  const deadline = Date.now() + executionTimeoutMs + 1_800_000;
+  try {
+    while (Date.now() < deadline) {
+      if (params.signal?.aborted) {
+        await cancelRemote();
+        params.signal.throwIfAborted();
+      }
+
+      const statusRes = await fetchImpl(`${baseUrl}/status/${jobId}`, {
+        method: 'GET',
+        redirect: 'error',
+        headers,
+        signal: params.signal
+          ? AbortSignal.any([params.signal, AbortSignal.timeout(30_000)])
+          : AbortSignal.timeout(30_000),
+      });
+      if (!statusRes.ok) {
+        const errText = await statusRes.text().catch(() => '');
+        throw new Error(`RunPod serverless /status failed with HTTP ${statusRes.status}: ${errText.slice(0, 300)}`);
+      }
+      const statusPayload = await statusRes.json() as {
+        status?: string;
+        output?: unknown;
+        error?: string;
+        executionTime?: number;
+        delayTime?: number;
+      };
+      const jobStatus = statusPayload.status;
+      if (jobStatus === 'COMPLETED') {
+        const executionTimeMs = typeof statusPayload.executionTime === 'number' && Number.isFinite(statusPayload.executionTime)
+          ? Math.max(0, statusPayload.executionTime)
+          : 0;
+        const delayTimeMs = typeof statusPayload.delayTime === 'number' && Number.isFinite(statusPayload.delayTime)
+          ? Math.max(0, statusPayload.delayTime)
+          : 0;
+        const outputObj = statusPayload.output && typeof statusPayload.output === 'object' && !Array.isArray(statusPayload.output)
+          ? (statusPayload.output as Record<string, unknown>)
+          : { result: statusPayload.output };
+        const durationSec = executionTimeMs > 0
+          ? executionTimeMs / 1000
+          : (typeof outputObj.durationSeconds === 'number' ? outputObj.durationSeconds : 0);
+        return {
+          jobId,
+          status: 'COMPLETED',
+          output: outputObj,
+          executionTimeMs,
+          delayTimeMs,
+          estimatedCostUsd: Number((durationSec * usdPerSecond).toFixed(4)),
+        };
+      }
+      if (jobStatus === 'FAILED' || jobStatus === 'CANCELLED' || jobStatus === 'TIMED_OUT') {
+        throw new Error(
+          `RunPod serverless training job ${jobId} ${jobStatus}: ${statusPayload.error || JSON.stringify(statusPayload.output ?? '')}`,
+        );
+      }
+      await delay(pollIntervalMs, undefined, { signal: params.signal });
+    }
+    await cancelRemote();
+    throw new Error(`RunPod serverless training job ${jobId} exceeded local polling deadline`);
+  } catch (error) {
+    if (params.signal?.aborted) {
+      await cancelRemote();
+    }
+    throw error;
+  }
+}

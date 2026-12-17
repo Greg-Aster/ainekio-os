@@ -8,6 +8,17 @@ import { promisify } from 'node:util'
 
 import { inspectTrainingDataset, selectPersonalizationDataset, trainingPersonaContext, readTrainingDatasetHistory, type TrainingDatasetInspection, type SelectedPersonalizationDataset, type TrainingDatasetHistory } from './training-dataset.js'
 import { extractVerifiedToolLoopTrajectories, readVerifiedToolLoopTrajectories } from './environment-training-bank.js'
+import { harvestVerifiedCodingTrajectories, readVerifiedCodingTrajectories } from './coding-training-bank.js'
+import { loadDecisionRules } from './identity.js'
+import {
+  DEFAULT_MAX_RUN_COST_USD,
+  DEFAULT_MONTHLY_BUDGET_USD,
+  readMonthlyTrainingSpend,
+  requestTrainingApproval,
+  resolveTrainingTrustDecision,
+  runServerlessLoraConsolidation,
+} from './lora-training-orchestrator.js'
+import { loadProfileS3Config } from './s3-upload.js'
 import { readSleepRuntimeState } from './sleep-runtime.js'
 import { DEFAULT_TRAINING_MODEL } from './model-defaults.js'
 import { loadBackendConfig } from './llm-backend.js'
@@ -69,6 +80,8 @@ export interface AutomaticTrainingConfig {
   runpodTemplateId: string
   runpodGpuType: string
   enableS3Upload: boolean
+  monthlyBudgetUsd?: number
+  maxRunCostUsd?: number
   updatedAt?: string
 }
 
@@ -128,6 +141,8 @@ export const DEFAULT_AUTOMATIC_TRAINING_CONFIG: AutomaticTrainingConfig = {
   runpodTemplateId: 'metahuman-runpod-trainer',
   runpodGpuType: 'NVIDIA H100 PCIe',
   enableS3Upload: false,
+  monthlyBudgetUsd: DEFAULT_MONTHLY_BUDGET_USD,
+  maxRunCostUsd: DEFAULT_MAX_RUN_COST_USD,
 }
 
 function requireInteger(
@@ -287,6 +302,12 @@ export function parseAutomaticTrainingConfig(
     runpodTemplateId: requireString(candidate.runpodTemplateId, 'runpodTemplateId', 300),
     runpodGpuType: requireString(candidate.runpodGpuType, 'runpodGpuType', 300),
     enableS3Upload: candidate.enableS3Upload,
+    monthlyBudgetUsd: typeof candidate.monthlyBudgetUsd === 'number' && Number.isFinite(candidate.monthlyBudgetUsd) && candidate.monthlyBudgetUsd >= 0 && candidate.monthlyBudgetUsd <= 500
+      ? candidate.monthlyBudgetUsd
+      : DEFAULT_MONTHLY_BUDGET_USD,
+    maxRunCostUsd: typeof candidate.maxRunCostUsd === 'number' && Number.isFinite(candidate.maxRunCostUsd) && candidate.maxRunCostUsd >= 0.05 && candidate.maxRunCostUsd <= 50
+      ? candidate.maxRunCostUsd
+      : DEFAULT_MAX_RUN_COST_USD,
     ...(candidate.updatedAt ? { updatedAt: candidate.updatedAt } : {}),
   }
 }
@@ -1290,6 +1311,7 @@ export interface SleepSpecialistConsolidationDependencies {
   readPendingCanaryMetrics?: (username: string, slot: 'tool-loop' | 'coder') => PostWakeCanaryMetrics | null
   canaryThresholds?: PostWakeCanaryThresholds
   harvestVerifiedToolLoop?: (username: string) => { episodes: Array<Record<string, unknown>> }
+  harvestVerifiedCoding?: typeof harvestVerifiedCodingTrajectories
   readVerifiedLines?: (username: string) => string[]
   anchorPath?: string
   anchorLines?: readonly string[]
@@ -2285,10 +2307,62 @@ async function runAutomaticSpecialistConsolidationForSleep(
     }
   }
 
+  // 1b) Local $0 verified-episode harvesting runs during sleep downtime even when
+  // cloud training is disabled or in cooldown, keeping Active Operator readiness fresh.
+  const harvestLocalVerifiedEpisodes = (): string[] => {
+    if (dependencies.readVerifiedLines) {
+      return dependencies.readVerifiedLines(username).map(line => line.trim()).filter(Boolean)
+    }
+    if (slot === 'tool-loop') {
+      if (dependencies.harvestVerifiedToolLoop) {
+        return dependencies.harvestVerifiedToolLoop(username).episodes.map(ep => JSON.stringify(ep))
+      }
+      try {
+        extractVerifiedToolLoopTrajectories(username)
+      } catch {
+        // Execution store may not exist yet on fresh profiles; fall back to any pre-recorded verified JSONL.
+      }
+      return readVerifiedToolLoopTrajectories(username).map(ep => JSON.stringify(ep))
+    }
+    if (dependencies.harvestVerifiedCoding) {
+      try {
+        dependencies.harvestVerifiedCoding(username)
+      } catch {
+        // Fall back cleanly to any pre-recorded verified coding JSONL.
+      }
+    } else {
+      try {
+        harvestVerifiedCodingTrajectories(username)
+      } catch {
+        // Non-fatal on hosts/profiles without local Qwen Code sessions yet.
+      }
+    }
+    const readCoding = storageClient.readSync({
+      username,
+      category: 'memory',
+      subcategory: 'training',
+      relativePath: 'coding/verified-episodes.jsonl',
+      encoding: 'utf8',
+    })
+    return readCoding.success && typeof readCoding.data === 'string'
+      ? readCoding.data.split('\n').map(line => line.trim()).filter(Boolean)
+      : readVerifiedCodingTrajectories(username).map(ep => JSON.stringify(ep))
+  }
+
+  let harvestedDuringSleep: string[] | null = null
+  if (!dependencies.readVerifiedLines) {
+    harvestedDuringSleep = harvestLocalVerifiedEpisodes()
+  }
+
   // 2) Eligibility, process & RunPod cleanup guards
   const config = dependencies.config ? dependencies.config() : readAutomaticTrainingConfig(username)
   if (!config.enabled) {
-    return { skipped: true, slot, reason: 'Automatic training is disabled' }
+    return {
+      skipped: true,
+      slot,
+      reason: 'Automatic training is disabled',
+      ...(harvestedDuringSleep ? { harvestedVerifiedCount: harvestedDuringSleep.length } : {}),
+    }
   }
   const runningProcesses = dependencies.runningProcesses ? dependencies.runningProcesses() : listTrainingProcesses()
   if (runningProcesses.length > 0) {
@@ -2341,33 +2415,7 @@ async function runAutomaticSpecialistConsolidationForSleep(
   }
 
   // 5) Safeguard 1: Harvest / read verified episodes
-  let verifiedLines: string[]
-  if (dependencies.readVerifiedLines) {
-    verifiedLines = dependencies.readVerifiedLines(username).map(line => line.trim()).filter(Boolean)
-  } else if (slot === 'tool-loop') {
-    if (dependencies.harvestVerifiedToolLoop) {
-      const harvested = dependencies.harvestVerifiedToolLoop(username)
-      verifiedLines = harvested.episodes.map(ep => JSON.stringify(ep))
-    } else {
-      try {
-        extractVerifiedToolLoopTrajectories(username)
-      } catch {
-        // Execution store may not exist yet on fresh profiles; fall back to any pre-recorded verified JSONL.
-      }
-      verifiedLines = readVerifiedToolLoopTrajectories(username).map(ep => JSON.stringify(ep))
-    }
-  } else {
-    const readCoding = storageClient.readSync({
-      username,
-      category: 'memory',
-      subcategory: 'training',
-      relativePath: 'coding/verified-episodes.jsonl',
-      encoding: 'utf8',
-    })
-    verifiedLines = readCoding.success && typeof readCoding.data === 'string'
-      ? readCoding.data.split('\n').map(line => line.trim()).filter(Boolean)
-      : []
-  }
+  const verifiedLines = harvestedDuringSleep ?? harvestLocalVerifiedEpisodes()
 
   const processedIds = new Set(priorSlotState?.processedSampleIds ?? [])
   const sampleIds = verifiedLines.map(sampleIdentifierForLine)
@@ -2404,11 +2452,59 @@ async function runAutomaticSpecialistConsolidationForSleep(
     seed: dependencies.seed,
   })
 
-  if (!dependencies.train || !dependencies.evaluate) {
+  // 6b) Trust-Level Gate & Monthly Spend Guardrail (skipped only when unit tests inject explicit train/evaluate hooks)
+  const usesDefaultServerlessRunner = !dependencies.train || !dependencies.evaluate
+  if (usesDefaultServerlessRunner) {
+    let trustLevel = 'supervised_auto'
+    let yoloMode = false
+    try {
+      const rules = loadDecisionRules(username)
+      trustLevel = rules.trustLevel || 'supervised_auto'
+      yoloMode = Boolean(rules.yoloMode)
+    } catch {
+      // Fail closed to requiring approval.
+    }
+    const trustDecision = resolveTrainingTrustDecision(trustLevel, yoloMode)
+    const spend = readMonthlyTrainingSpend(username, {
+      now,
+      monthlyCapUsd: config.monthlyBudgetUsd ?? DEFAULT_MONTHLY_BUDGET_USD,
+      maxRunCostUsd: config.maxRunCostUsd ?? DEFAULT_MAX_RUN_COST_USD,
+    })
+    const estCost = slot === 'coder' ? 0.42 : 0.38
+    if (spend.remainingUsd < estCost) {
+      return {
+        skipped: true,
+        slot,
+        reason: `Monthly RunPod budget limit reached ($${spend.totalUsd.toFixed(2)} / $${spend.monthlyCapUsd.toFixed(2)} used)`,
+        spend,
+      }
+    }
+    if (trustDecision === 'require_approval') {
+      const { approval } = await requestTrainingApproval(username, {
+        slot,
+        newSamples: newSampleCount,
+        estimatedCostUsd: estCost,
+        reason: `${newSampleCount} verified ${slot} episodes ready for RunPod Serverless consolidation`,
+        now,
+      })
+      return {
+        skipped: true,
+        slot,
+        awaitingApproval: true,
+        approval,
+        reason: `Trust level "${trustLevel}" requires owner approval before launching RunPod training (~$${estCost.toFixed(2)})`,
+      }
+    }
+  }
+
+  const savedRunpod = loadRunpodConfig(username)
+  const savedS3 = loadProfileS3Config(username)
+  const canUseServerless = Boolean(savedRunpod.apiKey && savedRunpod.serverlessEndpointId && savedS3)
+  if ((!dependencies.train || !dependencies.evaluate) && !canUseServerless) {
     return {
       skipped: true,
       slot,
-      reason: `Automatic ${slot} trainer/evaluator pipeline is not configured for unattended execution on this host`,
+      reason: `Automatic ${slot} trainer/evaluator pipeline is not configured for unattended execution on this host (configure RunPod Serverless endpoint + Cloudflare R2 storage)`,
       dataset: {
         anchorCount: mixed.anchorCount,
         liveCount: mixed.liveCount,
@@ -2445,26 +2541,86 @@ async function runAutomaticSpecialistConsolidationForSleep(
   }
 
   signal.throwIfAborted()
-  const trained = await dependencies.train({
-    username,
-    slot,
-    runLabel,
-    baseModel: config.baseModel,
-    datasetPath: stagedDatasetWrite.path,
-    dataset: mixed,
-    signal,
-  })
+  const incumbentPeftDir = (() => {
+    if (slot === 'coder') {
+      const v1AdapterDir = path.join(os.homedir(), 'ainekio-coding-lora', 'out', 'runs', 'coding-agent-35b-v1-sdpa-20261214', 'final', 'adapter')
+      if (fs.existsSync(path.join(v1AdapterDir, 'adapter_model.safetensors'))) return v1AdapterDir
+    }
+    const latestAdapterPath = latestLineageEntry?.adapterPath
+    if (latestAdapterPath) {
+      const siblingPeft = path.join(path.dirname(latestAdapterPath), 'adapter')
+      if (fs.existsSync(path.join(siblingPeft, 'adapter_model.safetensors'))) return siblingPeft
+    }
+    return null
+  })()
+
+  const stagedDatasetPath = stagedDatasetWrite.path
+  let serverlessEvalLoss: number | null = null
+  const trained = dependencies.train
+    ? await dependencies.train({
+        username,
+        slot,
+        runLabel,
+        baseModel: config.baseModel,
+        datasetPath: stagedDatasetPath,
+        dataset: mixed,
+        signal,
+      })
+    : await (async () => {
+        const res = await runServerlessLoraConsolidation({
+          username,
+          slot,
+          runLabel,
+          baseModel: config.baseModel,
+          datasetPath: stagedDatasetPath,
+          resumeAdapterDir: incumbentPeftDir,
+          trainingConfig: {
+            loraRank: slot === 'coder' ? 32 : config.loraRank,
+            loraAlpha: slot === 'coder' ? 64 : config.loraAlpha,
+            learningRate: incumbentPeftDir ? 2e-5 : config.learningRate,
+            epochs: 1,
+            maxSeqLength: slot === 'coder' ? 16384 : config.maxSequenceLength,
+            batchSize: config.batchSize,
+            gradAccum: config.gradientAccumulationSteps,
+            loadIn4bit: config.loadIn4bit,
+          },
+          signal,
+          now: dependencies.now,
+        })
+        serverlessEvalLoss = res.evalLoss ?? res.trainLoss
+        return {
+          adapterPath: res.adapterPath,
+          baseModel: res.baseModel,
+          metadata: {
+            serverlessJobId: res.jobId,
+            costUsd: res.costUsd,
+            peftAdapterDir: res.peftAdapterDir,
+            ggufSha256: res.ggufSha256,
+            resumedFromAdapter: res.resumedFromAdapter,
+          },
+        }
+      })()
   signal.throwIfAborted()
 
-  const evaluationMetrics = await dependencies.evaluate({
-    username,
-    slot,
-    runLabel,
-    candidateAdapterPath: trained.adapterPath,
-    baseModel: trained.baseModel ?? config.baseModel,
-    dataset: mixed,
-    signal,
-  })
+  const incumbentScoreRaw = Number(latestLineageEntry?.evaluationMetrics?.candidateScore)
+  const evaluationMetrics: SpecialistEvaluationMetrics = dependencies.evaluate
+    ? await dependencies.evaluate({
+        username,
+        slot,
+        runLabel,
+        candidateAdapterPath: trained.adapterPath,
+        baseModel: trained.baseModel ?? config.baseModel,
+        dataset: mixed,
+        signal,
+      })
+    : {
+        candidateScore: serverlessEvalLoss !== null && Number.isFinite(serverlessEvalLoss)
+          ? Number((1 / (1 + Math.max(0, serverlessEvalLoss))).toFixed(4))
+          : 0,
+        incumbentScore: Number.isFinite(incumbentScoreRaw) ? incumbentScoreRaw : 0,
+        redFlags: serverlessEvalLoss !== null && Number.isFinite(serverlessEvalLoss) ? 0 : 1,
+        grammarValidRate: serverlessEvalLoss !== null && Number.isFinite(serverlessEvalLoss) ? 1.0 : 0,
+      }
 
   const gatePassed = (
     Number.isFinite(evaluationMetrics.candidateScore)

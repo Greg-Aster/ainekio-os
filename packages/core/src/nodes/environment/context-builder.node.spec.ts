@@ -1186,7 +1186,7 @@ test('tool_loop purpose builds immutable timestamp-free messages[0], 6 compact t
   assert.equal(t1.messages[0].content, t2.messages[0].content, 'messages[0] must be byte-identical across timestamps for KV prefix caching')
   assert.equal(String(t1.messages[0].content).includes('2026-11-27'), false, 'messages[0] must contain zero timestamps')
   assert.equal(String(t1.messages[0].content).includes('programSteps'), false)
-  assert.equal(String(t1.messages[1].content).includes('programSteps'), false)
+  assert.equal(String(t1.messages.at(-1)?.content).includes('programSteps'), false)
 
   assert.equal(t1.tools.length, 6)
   assert.deepEqual(
@@ -1203,13 +1203,19 @@ test('tool_loop purpose builds immutable timestamp-free messages[0], 6 compact t
   const moveParams = t1.tools.find((t: any) => t.function.name === 'move_body').function.parameters
   assert.equal(moveParams.properties.mode.enum.includes('head_pan_tilt'), false, 'V2 without look capability omits head_pan_tilt')
 
-  const userPayload = JSON.parse(String(t1.messages[1].content))
+  assert.equal(t1.messages.length, 12, 'system + 10 native dialogue prefix turns + 1 active turn user envelope')
+  assert.deepEqual(
+    t1.messages.slice(1, 11),
+    Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `turn-${i}` })),
+    'Tool loop emits prior dialogue turns as native KV-cacheable user/assistant prefix messages',
+  )
+  const userPayload = JSON.parse(String(t1.messages[11].content))
   assert.equal(userPayload.origin, 'human')
-  assert.equal(userPayload.recent_dialogue.length, 10, 'Tool loop preserves all dialogue turns supplied by Conversation History without silent truncation')
-  assert.equal(userPayload.recent_inner_dialogue.length, 8, 'Tool loop preserves all inner dialogue entries supplied by Conversation History without silent truncation')
+  assert.equal('recent_dialogue' in userPayload, false, 'recent_dialogue JSON field is removed in favor of native prefix turns')
+  assert.equal(userPayload.recent_inner_dialogue.length, 8, 'Tool loop preserves all non-duplicate inner dialogue entries supplied by Conversation History')
   assert.equal(userPayload.recent_inner_dialogue[0].content, '[Inner thought - reasoning]: thought-0')
   assert.equal(userPayload.recent_inner_dialogue[7].content, '[Inner thought - reasoning]: thought-7')
-  assert.equal(Object.keys(userPayload).at(-1), 'timestamp', 'Mutable timestamp stays at the tail of messages[1]')
+  assert.equal(Object.keys(userPayload).at(-1), 'timestamp', 'Mutable timestamp stays at the tail of the active user envelope')
   assert.equal(typeof userPayload.quiet_hours?.active, 'boolean', 'Quiet hours is exposed factually without silent suppression')
 
   const longDesireDescription = 'D'.repeat(260)
@@ -1519,20 +1525,26 @@ test('C3-2: filters operational Agency/controller inner entries and projects fac
   assert.deepEqual(payload.robot.imu, { roll_deg: 1.2, pitch_deg: -3.7, yaw_deg: 42.3 })
   assert.equal(payload.robot.outputs_released, true)
 
-  // Direct buildToolLoopInitialUserMessage also filters operational entries by meta and text
+  // Direct buildToolLoopInitialUserMessage also filters operational entries and deduplicates foreground_mind summaries
   const directPayload = JSON.parse(buildToolLoopInitialUserMessage({
     origin: 'human',
     request: 'Status check',
     observation: imuObs,
+    companionContext: {
+      foreground_mind: {
+        recentOvernightDream: 'Dreamed of silver lanterns drifting across a quiet canal...',
+      },
+    },
     recentInnerDialogue: [
       { content: 'Desire Agent reviewed 3 new evidence items: unchanged.' },
       { content: 'Tagged controller note', meta: { agentId: 'robot-autonomy-controller' } },
       { content: 'Source-tagged agency note', source: 'agency-system' },
+      { type: 'dream', content: 'Dreamed of silver lanterns drifting across a quiet canal at dawn.', source: 'dreamer' },
       { type: 'dream', content: 'Dreamed of rain on copper roofs.', source: 'dreamer' },
     ],
     timestamp: '2026-12-08T10:05:00Z',
   }))
-  assert.equal(directPayload.recent_inner_dialogue.length, 1)
+  assert.equal(directPayload.recent_inner_dialogue.length, 1, 'foreground_mind duplicate dream is deduplicated from recent_inner_dialogue')
   assert.equal(directPayload.recent_inner_dialogue[0].content, 'Dreamed of rain on copper roofs.')
 
   // Unavailable yaw does not invent yaw_deg, and absence of imu/outputs_released omits both keys

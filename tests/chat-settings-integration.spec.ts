@@ -55,8 +55,8 @@ test('a single-field UI save reaches the canonical profile owner without rewriti
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true });
   fs.copyFileSync(new URL('../etc/chat-settings.json', import.meta.url), path.join(root, 'etc', 'chat-settings.json'));
   const profileConfig = JSON.parse(fs.readFileSync(path.join(root, 'etc', 'chat-settings.json'), 'utf8'));
-  profileConfig.settings.contextInfluence.value = 0.37;
-  profileConfig.settings.temperature.value = 0.23;
+  profileConfig.settings.innerBufferLimit.value = 115;
+  profileConfig.settings.systemBufferLimit.value = 140;
   fs.writeFileSync(path.join(profile, 'etc', 'chat-settings.json'), JSON.stringify(profileConfig));
   const user = { isAuthenticated: true, userId: username, username, role: 'owner' as const };
   try {
@@ -73,8 +73,8 @@ test('a single-field UI save reaches the canonical profile owner without rewriti
     assert.deepEqual(f.calls[1].body, { updates: { conversationBufferLimit: 45 } });
     const saved = JSON.parse(fs.readFileSync(path.join(profile, 'etc', 'chat-settings.json'), 'utf8'));
     assert.equal(saved.settings.conversationBufferLimit.value, 45);
-    assert.equal(saved.settings.contextInfluence.value, 0.37);
-    assert.equal(saved.settings.temperature.value, 0.23);
+    assert.equal(saved.settings.innerBufferLimit.value, 115);
+    assert.equal(saved.settings.systemBufferLimit.value, 140);
     assert.equal(f.snapshot('scope.hasUserOverride'), true);
     for (const preset of ['focused', 'balanced', 'immersive', 'minimal']) await f.run(`applyPreset('${preset}')`);
     assert.deepEqual(f.calls.slice(2).map(call => call.body.preset), ['focused', 'balanced', 'immersive', 'minimal']);

@@ -830,22 +830,53 @@ export function verifyToolLoopTrajectoryReceipts(
     }
   }
 
-  // Gather user text to determine whether servo release was explicitly requested by the human.
-  const userTextParts: string[] = []
-  let hasUserTurn = false
-  for (const msg of messages) {
-    if (msg?.role !== 'user') continue
-    hasUserTurn = true
-    const rawText = extractMessageText(msg.content)
-    if (!rawText) continue
-    userTextParts.push(rawText)
-    const parsedEnvelope = parseJsonObjectLoose(rawText)
-    if (parsedEnvelope && typeof parsedEnvelope.request === 'string') {
-      userTextParts.push(parsedEnvelope.request)
+  // Locate the active turn's user message (the final role:"user" entry; messages[1..activeUserIdx-1] are plain-text prefix history).
+  let activeUserIdx = -1
+  for (let idx = 0; idx < messages.length; idx += 1) {
+    if (messages[idx]?.role === 'user') {
+      activeUserIdx = idx
     }
   }
-  if (!hasUserTurn) {
+  if (activeUserIdx < 0) {
     addReason('missing_user_turn')
+  }
+
+  for (let idx = 1; idx < activeUserIdx; idx += 1) {
+    const prefixMsg = messages[idx]
+    if (!prefixMsg || typeof prefixMsg !== 'object' || (prefixMsg.role !== 'user' && prefixMsg.role !== 'assistant')) {
+      addReason(`invalid_prefix_message_entry:${idx}`)
+      continue
+    }
+    if (Array.isArray(prefixMsg.tool_calls) && prefixMsg.tool_calls.length > 0) {
+      addReason(`unexpected_prefix_tool_calls:${idx}`)
+    }
+  }
+
+  // Gather active-turn user text (plus any post-activeUserIdx live_user_steering tool payload) to check explicit servo release.
+  const userTextParts: string[] = []
+  if (activeUserIdx >= 0) {
+    const activeUserMsg = messages[activeUserIdx]
+    const rawText = extractMessageText(activeUserMsg?.content)
+    if (rawText) {
+      const parsedEnvelope = parseJsonObjectLoose(rawText)
+      if (parsedEnvelope && typeof parsedEnvelope.request === 'string') {
+        userTextParts.push(parsedEnvelope.request)
+      } else {
+        userTextParts.push(rawText)
+      }
+    }
+  }
+  for (let idx = Math.max(0, activeUserIdx + 1); idx < messages.length; idx += 1) {
+    const msg = messages[idx]
+    if (msg?.role !== 'tool') continue
+    const parsedTool = parseJsonObjectLoose(msg.content)
+    if (parsedTool && Array.isArray(parsedTool.live_user_steering)) {
+      for (const steer of parsedTool.live_user_steering) {
+        if (isPlainObject(steer) && typeof steer.text === 'string' && steer.text.trim()) {
+          userTextParts.push(steer.text)
+        }
+      }
+    }
   }
   const userAskedToRelaxServos = EXPLICIT_SERVO_RELEASE_RE.test(userTextParts.join('\n'))
 
@@ -869,7 +900,7 @@ export function verifyToolLoopTrajectoryReceipts(
     }
   }
 
-  for (let index = 0; index < messages.length; index += 1) {
+  for (let index = Math.max(0, activeUserIdx + 1); index < messages.length; index += 1) {
     const msg = messages[index]
     if (!msg || typeof msg !== 'object') {
       addReason(`invalid_message_entry:${index}`)

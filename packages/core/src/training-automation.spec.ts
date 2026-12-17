@@ -1453,6 +1453,22 @@ test('Safeguard 1 (ReST^EM): verifyToolLoopTrajectoryReceipts and extractVerifie
   }
   assert.equal(verifyToolLoopTrajectoryReceipts(requestedRelease, { status: 'completed' }).verified, true)
 
+  // Stale historical prefix turn asking to relax servos must NOT excuse unrequested release_servos on the active turn
+  const stalePrefixRelease = {
+    executionId: 'exec-stale-prefix-release',
+    messages: [
+      { role: 'system', content: 'Role: embodied_tool_loop_specialist' },
+      { role: 'user', content: 'Please relax and release your servos earlier.' },
+      { role: 'assistant', content: 'Okay, I relaxed my servos earlier.' },
+      { role: 'user', content: JSON.stringify({ origin: 'human', request: 'Stand still for a moment.', timestamp: '2026-12-16T00:00:00Z' }) },
+      ...unrequestedRelease.messages.slice(1),
+    ],
+  }
+  const stalePrefixVerdict = verifyToolLoopTrajectoryReceipts(stalePrefixRelease, { status: 'completed' })
+  assert.equal(stalePrefixVerdict.verified, false)
+  assert.ok(stalePrefixVerdict.reasons.includes('red_flag:unrequested_release_servos'))
+  assert.equal(stalePrefixVerdict.assistantTurnCount, 2, 'Historical prefix assistant turns are excluded from active assistantTurnCount')
+
   // "GPS" text leak and "Hello, I am Ainekio" kiosk self-intro MUST be rejected
   const gpsLeak = {
     executionId: 'exec-gps-01',

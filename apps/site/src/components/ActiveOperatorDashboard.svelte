@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import ActiveOperatorSettings from './ActiveOperatorSettings.svelte';
+  import LoraReadinessPanel from './LoraReadinessPanel.svelte';
   import { isOwner } from '../stores/security-policy';
   import { coordinatorSnapshot, coordinatorConnection, coordinatorError, useWorkCoordinator } from '../lib/stores/work-coordinator';
 
@@ -204,6 +205,8 @@
         </div>
       {/if}
     </section>
+
+    <LoraReadinessPanel showCloudSetup={false} />
 
     <section class="rounded border border-gray-200 dark:border-gray-800">
       <div class="border-b border-gray-200 p-3 font-semibold text-gray-900 dark:border-gray-800 dark:text-gray-100">Coordinator work</div>

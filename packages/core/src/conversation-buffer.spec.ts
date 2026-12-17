@@ -186,6 +186,35 @@ try {
   assert.deepEqual(loadBufferForUser(username, 'conversation').messages, [], 'Clearing the feed does not replay an old execution');
   await retireBufferAdmissions(username, 'another-execution');
   assert.deepEqual(loadBufferForUser(username, 'conversation').executionAdmissions, {});
+
+  // Monotonic bufferSeq survives pruning and clearBufferForUser
+  const seqBeforeClear = loadBufferForUser(username, 'conversation').nextMessageSeq ?? 0;
+  assert.ok(seqBeforeClear > 0, 'nextMessageSeq tracks appended sequence numbers');
+  await writeBufferEntry(username, 'conversation', { role: 'user', content: 'seq-after-clear-1' });
+  await writeBufferEntry(username, 'conversation', { role: 'assistant', content: 'seq-after-clear-2' });
+  const seqCheckBuffer = loadBufferForUser(username, 'conversation');
+  assert.equal(seqCheckBuffer.messages[0]?.meta?.bufferSeq, seqBeforeClear);
+  assert.equal(seqCheckBuffer.messages[1]?.meta?.bufferSeq, seqBeforeClear + 1);
+  assert.equal(seqCheckBuffer.nextMessageSeq, seqBeforeClear + 2);
+
+  // Inner buffer caps raw 'reasoning' (<think>) entries at <= 25% (4..16) so thoughts/dreams/reflections survive
+  globalConfig.settings.innerBufferLimit.value = 80;
+  fs.writeFileSync(path.join(root, 'etc/chat-settings.json'), JSON.stringify(globalConfig, null, 2));
+  await clearBufferForUser(username, 'inner');
+  for (let i = 0; i < 30; i += 1) {
+    const role = i % 3 === 0 ? 'reflection' : i % 3 === 1 ? 'dream' : 'thought';
+    await writeBufferEntry(username, 'inner', { role, content: `meaningful-${i}` });
+  }
+  for (let i = 0; i < 60; i += 1) {
+    await writeBufferEntry(username, 'inner', { role: 'reasoning', content: `raw-think-${i}` });
+  }
+  const innerAfterBurst = loadBufferForUser(username, 'inner');
+  const retainedReasoning = innerAfterBurst.messages.filter(m => m.role === 'reasoning');
+  const retainedMeaningful = innerAfterBurst.messages.filter(m => m.role !== 'reasoning');
+  assert.equal(retainedReasoning.length, 16, 'inner buffer bounds raw reasoning entries to 16 in an 80-slot buffer');
+  assert.equal(retainedReasoning[0]?.content, 'raw-think-44');
+  assert.equal(retainedReasoning.at(-1)?.content, 'raw-think-59');
+  assert.equal(retainedMeaningful.length, 30, '60 raw reasoning traces must never crowd out 30 reflections/dreams/thoughts');
   console.log('conversation-buffer.spec.ts: all assertions passed');
 } finally {
   eventBus.disconnect();

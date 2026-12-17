@@ -12,6 +12,7 @@ __pycache__/
 dist/
 /apps/site/dist
 apps/site/dist-static/
+/apps/site/public/vad/
 build/
 
 # ============================================

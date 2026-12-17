@@ -7,6 +7,7 @@ export interface RunpodConfig {
   apiKey: string | null
   templateId: string | null
   gpuType: string | null
+  serverlessEndpointId?: string | null
 }
 
 function optionalString(value: unknown, field: string): string | null {
@@ -69,6 +70,10 @@ export function loadStoredRunpodConfig(username: string): RunpodConfig {
     apiKey: optionalString(Object.hasOwn(profileConfig, 'apiKey') ? profileConfig.apiKey : null, 'API key'),
     templateId: optionalString(Object.hasOwn(profileConfig, 'templateId') ? profileConfig.templateId : null, 'template ID'),
     gpuType: optionalString(Object.hasOwn(profileConfig, 'gpuType') ? profileConfig.gpuType : null, 'GPU type'),
+    serverlessEndpointId: optionalString(
+      Object.hasOwn(profileConfig, 'serverlessEndpointId') ? profileConfig.serverlessEndpointId : null,
+      'serverless endpoint ID',
+    ),
   }
 }
 
@@ -82,11 +87,15 @@ export function saveRunpodConfig(username: string, updates: Partial<RunpodConfig
     apiKey: Object.hasOwn(updates, 'apiKey') ? optionalString(updates.apiKey, 'API key') : existing.apiKey,
     templateId: Object.hasOwn(updates, 'templateId') ? optionalString(updates.templateId, 'template ID') : existing.templateId,
     gpuType: Object.hasOwn(updates, 'gpuType') ? optionalString(updates.gpuType, 'GPU type') : existing.gpuType,
+    serverlessEndpointId: Object.hasOwn(updates, 'serverlessEndpointId')
+      ? optionalString(updates.serverlessEndpointId, 'serverless endpoint ID')
+      : (existing.serverlessEndpointId ?? null),
   }
   const payload: Record<string, string> = {}
   if (next.apiKey) payload.apiKey = next.apiKey
   if (next.templateId) payload.templateId = next.templateId
   if (next.gpuType) payload.gpuType = next.gpuType
+  if (next.serverlessEndpointId) payload.serverlessEndpointId = next.serverlessEndpointId
 
   const writeResult = storageClient.writeSync({
     username: trimmedUsername,
@@ -119,6 +128,8 @@ export function loadRunpodConfig(username: string): RunpodConfig {
       || (allowEnvFallback ? optionalString(process.env.RUNPOD_TEMPLATE_ID, 'template ID') : null),
     gpuType: stored.gpuType
       || (allowEnvFallback ? optionalString(process.env.RUNPOD_GPU_TYPE, 'GPU type') : null),
+    serverlessEndpointId: stored.serverlessEndpointId
+      || (allowEnvFallback ? optionalString(process.env.RUNPOD_SERVERLESS_TRAINING_ENDPOINT_ID, 'serverless endpoint ID') : null),
   }
 }
 

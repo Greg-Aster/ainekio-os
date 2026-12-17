@@ -389,7 +389,7 @@ test('chat-settings routes through storageClient, blocks global overwrite/locked
 
   // Without user context, writes fail closed and never touch global chat-settings.json
   assert.throws(
-    () => chatSettings.saveChatSettings({ temperature: 0.7 }, 'attacker'),
+    () => chatSettings.saveChatSettings({ conversationBufferLimit: 40 }, 'attacker'),
     /requires an authenticated user profile/,
   );
   assert.throws(
@@ -401,10 +401,10 @@ test('chat-settings routes through storageClient, blocks global overwrite/locked
   await withUserContext(ctxUser, async () => {
     // ENOENT on user settings falls back to global template cleanly
     const initialConfig = chatSettings.getChatSettingsConfig();
-    assert.equal(initialConfig.settings.temperature.value, 0.6);
+    assert.equal(initialConfig.settings.conversationBufferLimit.value, 30);
     assert.equal(chatSettings.getChatSettingsScope().hasUserOverride, false);
 
-    // H6: Prototype pollution, arrays, unknown keys, wrong types, out-of-range numbers rejected
+    // H6: Prototype pollution, arrays, unknown/retired keys, wrong types, out-of-range numbers rejected
     const protoPayload = JSON.parse('{"__proto__":{"polluted":true}}');
     assert.throws(
       () => chatSettings.saveChatSettings(protoPayload, user.username),
@@ -415,14 +415,19 @@ test('chat-settings routes through storageClient, blocks global overwrite/locked
     for (const badUpdates of [
       null,
       [],
-      ['temperature'],
+      ['conversationBufferLimit'],
       { constructor: { polluted: true } },
       { toString: 'bad' },
       { unknownSetting: 1 },
-      { temperature: '0.5' },
-      { temperature: Number.NaN },
-      { temperature: 1.5 },
-      { temperature: -0.1 },
+      { temperature: 0.5 },
+      { contextInfluence: 0.5 },
+      { historyInfluence: 0.6 },
+      { facetInfluence: 0.7 },
+      { semanticSearchThreshold: 0.62 },
+      { maxContextChars: 900 },
+      { userInputPriority: true },
+      { conversationBufferLimit: '30' },
+      { conversationBufferLimit: Number.NaN },
       { conversationBufferLimit: 4 },
       { conversationBufferLimit: 501 },
       { conversationBufferLimit: 10.5 },
@@ -445,15 +450,15 @@ test('chat-settings routes through storageClient, blocks global overwrite/locked
     }
 
     // Valid write encrypts user etc/chat-settings.json.enc at rest and leaves global file untouched
-    chatSettings.saveChatSettings({ temperature: 0.85, conversationBufferLimit: 40, unifiedConsciousness: true }, user.username);
+    chatSettings.saveChatSettings({ innerBufferLimit: 137, conversationBufferLimit: 40, unifiedConsciousness: true }, user.username);
     const encSettingsPath = path.join(profileDir, 'etc', 'chat-settings.json.enc');
     assert.equal(fs.existsSync(encSettingsPath), true);
     assert.equal(fs.existsSync(path.join(profileDir, 'etc', 'chat-settings.json')), false);
-    assert.equal(fs.readFileSync(encSettingsPath, 'utf8').includes('0.85'), false);
+    assert.equal(fs.readFileSync(encSettingsPath, 'utf8').includes('137'), false);
     assert.equal(fs.readFileSync(globalPath, 'utf8'), originalGlobalRaw);
 
     const loaded = chatSettings.loadChatSettings();
-    assert.equal(loaded.temperature, 0.85);
+    assert.equal(loaded.innerBufferLimit, 137);
     assert.equal(loaded.conversationBufferLimit, 40);
     assert.equal(loaded.unifiedConsciousness, true);
     assert.equal(chatSettings.getChatSettingsScope().scope, 'user');
@@ -469,7 +474,7 @@ test('chat-settings routes through storageClient, blocks global overwrite/locked
     assert.throws(() => chatSettings.loadChatSettingsForUser(user.username), /Profile is locked/);
     assert.throws(() => chatSettings.getChatSettingsConfig(), /Profile is locked/);
     assert.throws(() => chatSettings.getChatSettingsScope(), /Profile is locked/);
-    assert.throws(() => chatSettings.saveChatSettings({ temperature: 0.4 }, user.username), /Profile is locked/);
+    assert.throws(() => chatSettings.saveChatSettings({ conversationBufferLimit: 25 }, user.username), /Profile is locked/);
     assert.throws(() => chatSettings.applyPreset('balanced', user.username), /Profile is locked/);
     assert.equal(fs.readFileSync(globalPath, 'utf8'), originalGlobalRaw, 'Locked profile writes must never overwrite global settings');
 
@@ -486,7 +491,7 @@ test('chat-settings routes through storageClient, blocks global overwrite/locked
   try {
     await withUserContext({ userId: fallbackUser, username: fallbackUser, role: 'owner' }, async () => {
       assert.throws(
-        () => chatSettings.saveChatSettings({ temperature: 0.5 }, fallbackUser),
+        () => chatSettings.saveChatSettings({ conversationBufferLimit: 25 }, fallbackUser),
         /read-only fallback mode/,
       );
       assert.throws(

@@ -432,8 +432,18 @@ test('multi-step Find my keys loop fires mid-loop TTS immediately, preserves KV 
       'Interactive human turns start with enableThinking=false across direct loop steps',
     )
     assert.equal(personaCalls[0].messages[0].content, personaCalls[3].messages[0].content, 'messages[0] stays byte-identical across all loop turns')
+    const initialUserMsgCount = personaCalls[0].messages.filter((m: any) => m.role === 'user').length
     const step4Messages = personaCalls[3].messages
-    assert.equal(step4Messages.filter((m: any) => m.role === 'user').length, 1, 'Guardrail D3: additive steering must not append a second role:user message')
+    assert.equal(
+      step4Messages.filter((m: any) => m.role === 'user').length,
+      initialUserMsgCount,
+      'Guardrail D3: additive steering must not append a mid-loop role:user message',
+    )
+    assert.deepEqual(
+      step4Messages.slice(0, personaCalls[0].messages.length),
+      personaCalls[0].messages,
+      'Prefix messages (system + dialogue prefix + active turn envelope) stay byte-identical across all 4 steps',
+    )
     const captureToolMsg = step4Messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'tc_3')
     assert.ok(captureToolMsg)
     const toolText = typeof captureToolMsg.content === 'string'
@@ -700,7 +710,9 @@ test('selective enableThinking disables thinking on interactive human turns whil
     const chatReasoningCalls = chatRes.recordedCalls.filter(c => c.role === 'persona')
     assert.equal(chatReasoningCalls.length, 1)
     assert.equal(chatReasoningCalls[0].options.enableThinking, false, 'Interactive human turn must invoke reasoning-model with enableThinking === false')
-    const chatUserEnvelope = JSON.parse(chatReasoningCalls[0].messages[1].content)
+    assert.deepEqual(chatReasoningCalls[0].messages[1], { role: 'user', content: 'Hello there!' })
+    const chatUserEnvelope = JSON.parse(String(chatReasoningCalls[0].messages.at(-1)?.content))
+    assert.equal('recent_dialogue' in chatUserEnvelope, false)
     assert.equal(chatUserEnvelope.recent_inner_dialogue.length, 1)
     assert.ok(
       chatUserEnvelope.recent_inner_dialogue[0].content.length <= 320,
