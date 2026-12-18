@@ -1,26 +1,59 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { ROOT } from '../path-builder.js';
-import {
+import { fileURLToPath } from 'node:url';
+import type { ProviderMessage } from './types.js';
+
+const REPO_ROOT = fileURLToPath(new URL('../../../..', import.meta.url));
+
+const specUsername = 'multimodal-spec';
+const specRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-multimodal-spec-'));
+process.on('exit', () => fs.rmSync(specRoot, { recursive: true, force: true }));
+process.env.METAHUMAN_ROOT = specRoot;
+fs.mkdirSync(path.join(specRoot, 'persona'), { recursive: true });
+fs.writeFileSync(path.join(specRoot, 'persona', 'users.json'), JSON.stringify({
+  users: [{
+    id: 'multimodal-spec-user',
+    username: specUsername,
+    role: 'owner',
+  }],
+}));
+fs.mkdirSync(path.join(specRoot, 'profiles', specUsername, 'etc'), { recursive: true });
+fs.writeFileSync(path.join(specRoot, 'profiles', specUsername, 'etc', 'models.json'), JSON.stringify({
+  version: '1.0.0',
+  description: 'multimodal-spec fixture',
+  defaults: { persona: 'multimodal-spec-persona' },
+  models: {
+    'multimodal-spec-persona': {
+      provider: 'mock',
+      model: 'multimodal-spec-model',
+      roles: ['persona'],
+    },
+  },
+  cognitiveModeMappings: {
+    environment: { persona: 'multimodal-spec-persona' },
+  },
+}));
+
+const {
   buildOllamaChatMessages,
   buildOllamaChatRequest,
   normalizeOllamaChatResponse,
   resolveOllamaThinkingMode,
-} from '../ollama.js';
-import { environmentImageInputNode } from '../nodes/environment/image-input.node.js';
-import { environmentContextBuilderNode } from '../nodes/environment/context-builder.node.js';
-import { resolveModelForCognitiveMode } from '../model-resolver.js';
-import { normalizeProviderReasoningResponse } from '../model-router.js';
-import { assertAdapterPreservesImageInput, callProvider } from './bridge.js';
-import {
+} = await import('../ollama.js');
+const { environmentImageInputNode } = await import('../nodes/environment/image-input.node.js');
+const { environmentContextBuilderNode } = await import('../nodes/environment/context-builder.node.js');
+const { resolveModelForCognitiveMode } = await import('../model-resolver.js');
+const { normalizeProviderReasoningResponse } = await import('../model-router.js');
+const { assertAdapterPreservesImageInput, callProvider } = await import('./bridge.js');
+const {
   ProviderInputError,
   inspectProviderMessages,
   parseProviderImageDataUrl,
   providerImagePolicyFromOptions,
   providerMessagesContainImages,
-  type ProviderMessage,
-} from './types.js';
+} = await import('./types.js');
 
 const dataUrl = 'data:image/jpeg;base64,/9j/2Q==';
 const environmentDataUrl = `data:image/jpeg;base64,${fs.readFileSync(new URL(
@@ -164,6 +197,7 @@ const contextOutput = await environmentContextBuilderNode.execute({
   observation,
   instruction: 'Inspect the environment in front of the robot.',
   images: imageOutput.images,
+  routingAnalysis: { needsVision: true },
 }, {} as never, {});
 const currentTaskContent = contextOutput.messages.at(-1)?.content;
 assert.equal(Array.isArray(currentTaskContent), true);
@@ -175,28 +209,29 @@ assert.doesNotMatch(JSON.stringify(JSON.parse(String(contextOutput.message))), /
 
 // Message modality is deliberately absent from model resolution. Text and
 // image calls therefore enter the provider bridge with the same normal target.
-const textTarget = resolveModelForCognitiveMode('environment', 'persona', 'test');
-const imageTarget = resolveModelForCognitiveMode('environment', 'persona', 'test');
+const textTarget = resolveModelForCognitiveMode('environment', 'persona', specUsername);
+const imageTarget = resolveModelForCognitiveMode('environment', 'persona', specUsername);
 assert.deepEqual(
   { id: imageTarget.id, provider: imageTarget.provider, model: imageTarget.model },
   { id: textTarget.id, provider: textTarget.provider, model: textTarget.model },
 );
 
-const backendConfig = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc', 'llm-backend.json'), 'utf8'));
+const backendConfig = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'etc', 'llm-backend.json'), 'utf8'));
 assert.equal(Object.prototype.hasOwnProperty.call(backendConfig, 'vision'), false);
 
-const graph = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc', 'cognitive-graphs', 'environment-mode.json'), 'utf8'));
-assert.ok(graph.edges.some((edge: Record<string, unknown>) => edge.source === '11'
-  && edge.target === '3'
-  && edge.sourceHandle === 'images'
-  && edge.targetHandle === 'images'));
+const graph = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'etc', 'cognitive-graphs', 'environment-mode.json'), 'utf8')) as {
+  nodes: Array<{ data?: { nodeType?: string; properties?: { purpose?: string } } }>;
+};
+assert.ok(graph.nodes.some(node =>
+  node.data?.nodeType === 'environment_context_builder'
+  && node.data?.properties?.purpose === 'tool_loop'));
 
 for (const relativePath of [
   'packages/core/src/providers/bridge.ts',
   'packages/core/src/model-router.ts',
   'packages/core/src/llm-backend.ts',
 ]) {
-  const source = fs.readFileSync(path.join(ROOT, relativePath), 'utf8');
+  const source = fs.readFileSync(path.join(REPO_ROOT, relativePath), 'utf8');
   for (const forbiddenSymbol of [
     `resolve${'Vision'}ModelRoute`,
     `get${'Vision'}ModelStatus`,
@@ -208,7 +243,7 @@ for (const relativePath of [
   }
 }
 
-const smokeSource = fs.readFileSync(path.join(ROOT, 'scripts', 'smoke-vision.ts'), 'utf8');
+const smokeSource = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'smoke-vision.ts'), 'utf8');
 assert.match(smokeSource, /callLLM\(/);
 assert.match(smokeSource, /cognitiveMode: 'environment'/);
 assert.doesNotMatch(smokeSource, /callProvider\(|qwen|ollama\.chat|vllm\.chat/i);
