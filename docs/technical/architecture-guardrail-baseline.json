@@ -1833,18 +1833,6 @@
       "message": "file exceeds 800 lines"
     },
     {
-      "id": "max-file-lines:packages/core/src/environment-interface/active-task.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/active-task.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/environment-interface/active-task.ts:file exceeds 800 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/active-task.ts",
-      "message": "file exceeds 800 lines"
-    },
-    {
       "id": "max-file-lines:packages/core/src/environment-interface/parallel-reflex.ts:file exceeds 1000 lines",
       "rule": "max-file-lines",
       "file": "packages/core/src/environment-interface/parallel-reflex.ts",
