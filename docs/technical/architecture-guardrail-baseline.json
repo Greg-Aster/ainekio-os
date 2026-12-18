@@ -1299,30 +1299,6 @@
       "message": "file exceeds 800 lines"
     },
     {
-      "id": "max-file-lines:brain/agents/environment-bridge/core.ts:file exceeds 1000 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/environment-bridge/core.ts",
-      "message": "file exceeds 1000 lines"
-    },
-    {
-      "id": "max-file-lines:brain/agents/environment-bridge/core.ts:file exceeds 1200 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/environment-bridge/core.ts",
-      "message": "file exceeds 1200 lines"
-    },
-    {
-      "id": "max-file-lines:brain/agents/environment-bridge/core.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/environment-bridge/core.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:brain/agents/environment-bridge/core.ts:file exceeds 800 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/environment-bridge/core.ts",
-      "message": "file exceeds 800 lines"
-    },
-    {
       "id": "max-file-lines:brain/agents/ingestor/core.ts:file exceeds 600 lines",
       "rule": "max-file-lines",
       "file": "brain/agents/ingestor/core.ts",

@@ -2,10 +2,7 @@ import fs from 'node:fs';
 import { attachSocketHeartbeat, runBodyConnection } from './connections.js';
 import path from 'node:path';
 import WebSocket, { type RawData } from 'ws';
-import {
-  acquireLock,
-  transcribeAudio,
-} from '@metahuman/core';
+import { acquireLock } from '@metahuman/core';
 import {
   normalizeEnvironmentPerception,
   type EnvironmentFeedback,
@@ -13,23 +10,17 @@ import {
 } from '@metahuman/core/environment-interface';
 import { ROOT } from '@metahuman/core/paths';
 import {
-  parseAudioUtteranceMessage,
-  transcribeAudioUtterance,
-  type AudioUtteranceMetadata,
-  type ParsedAudioUtterance,
-} from './audio-transport.js';
-import {
   createCoalescedTaskRunner,
   createSerialTaskQueue,
   type SerialTaskQueue,
 } from './async-control.js';
 import { createBridgeActionDispatcher } from './bridge-action-dispatch.js';
+import { createBridgeAudioQueue, type BridgeAudioQueue } from './bridge-audio-queue.js';
 import { createBridgeDiagnostics } from './bridge-diagnostics.js';
 import { attachCorrelatedFeedback } from './feedback-correlation.js';
 import {
   consumeActionStream,
   environmentObservation,
-  postDiagnosticAudio,
   postJson,
   rawDataBuffer,
   validateBridgeUrl,
@@ -45,7 +36,6 @@ export {
 
 const LOG_PREFIX = '[environment-bridge]';
 const PROTOCOL_VERSION = 1;
-const MAX_PENDING_AUDIO_UTTERANCES = 2;
 const CONTROL_SOCKET_MAX_PAYLOAD = 16 * 1024 * 1024;
 const MAX_PENDING_FEEDBACK = 64;
 
@@ -120,13 +110,13 @@ async function connectOnce(
   let cancelActiveContinuousMovesOnShutdown: (() => Promise<void>) | undefined;
   let shutdownFlushPromise: Promise<void> | undefined;
   let latestObservation: EnvironmentObservation | undefined;
-  let pendingAudioUtterances = 0;
+  let bridgeAudioQueue: BridgeAudioQueue | undefined;
   const bridgeDiagnostics = createBridgeDiagnostics({
     config,
     logPrefix: LOG_PREFIX,
     signal,
     shutdownSignal,
-    getPendingAudioUtterances: () => pendingAudioUtterances,
+    getPendingAudioUtterances: () => bridgeAudioQueue?.getPendingCount() ?? 0,
     getLatestObservation: () => latestObservation,
     setLatestObservation: (observation) => { latestObservation = observation; },
   });
@@ -165,9 +155,7 @@ async function connectOnce(
     detachHeartbeat = attachSocketHeartbeat(websocket);
     let actionStream: Promise<void> | undefined;
     const pendingFeedbackByAction = new Map<string, EnvironmentFeedback>();
-    let audioQueue = Promise.resolve();
     let connectionFailure: unknown;
-    const mediaUploads = new Set<Promise<void>>();
     let pendingSensorState: Record<string, unknown> | undefined;
     let observedSensorFlush: Promise<void> | undefined;
     const flushSensorState = createCoalescedTaskRunner(async () => {
@@ -219,6 +207,19 @@ async function connectOnce(
     });
     cancelActiveContinuousMovesOnShutdown = actionDispatcher.cancelActiveContinuousMovesOnShutdown;
 
+    const audioUtteranceQueue = createBridgeAudioQueue({
+      config,
+      logPrefix: LOG_PREFIX,
+      protocolVersion: PROTOCOL_VERSION,
+      localAbortSignal: localAbort.signal,
+      diagnostics,
+      recordEvent: diagnosticEvent,
+      setSessionId: (sessionId) => bridgeDiagnostics.setSessionId(sessionId),
+      getLatestObservation: () => latestObservation,
+      sendMessage,
+    });
+    bridgeAudioQueue = audioUtteranceQueue;
+
     bridgeDiagnostics.start();
 
     sendMessage({
@@ -226,154 +227,6 @@ async function connectOnce(
       version: PROTOCOL_VERSION,
       token: config.adapterToken,
     });
-
-    const sendAudioResult = (
-      metadata: Pick<AudioUtteranceMetadata, 'utteranceId'>,
-      status: 'completed' | 'ignored' | 'failed',
-      message: string,
-      transcript?: string,
-    ) => {
-      sendMessage({
-        type: 'audio.utterance.result',
-        version: PROTOCOL_VERSION,
-        utteranceId: metadata.utteranceId,
-        status,
-        message: message.slice(0, 256),
-        ...(typeof transcript === 'string' && transcript.trim() ? { transcript: transcript.trim() } : {}),
-        timestamp: new Date().toISOString(),
-      });
-    };
-
-    const enqueueAudioUtterance = (raw: Buffer) => {
-      let utterance: ParsedAudioUtterance;
-      try {
-        utterance = parseAudioUtteranceMessage(raw);
-      } catch (error) {
-        console.error(`${LOG_PREFIX} rejected audio utterance: ${(error as Error).message}`);
-        return;
-      }
-      if (!latestObservation) {
-        sendAudioResult(utterance.metadata, 'failed', 'Environment observation is not ready');
-        return;
-      }
-      if (utterance.metadata.sessionId !== latestObservation.sessionId) {
-        sendAudioResult(utterance.metadata, 'failed', 'Audio utterance session does not match the connected environment');
-        return;
-      }
-      const sourceObservation = latestObservation;
-      bridgeDiagnostics.setSessionId(sourceObservation.sessionId);
-      if (pendingAudioUtterances >= MAX_PENDING_AUDIO_UTTERANCES) {
-        sendAudioResult(utterance.metadata, 'failed', 'Transcription queue is full');
-        return;
-      }
-      pendingAudioUtterances += 1;
-      const displayEnabled = sourceObservation.capabilities.expressionFeedback === true;
-      const displayUpdate = async (stage: 'processing' | 'ignored' | 'failed') => {
-        if (!displayEnabled) return;
-        try {
-          await postJson(config, '/api/environment-bridge/telemetry', {
-            sessionId: utterance.metadata.sessionId,
-            displayLifecycle: { utteranceId: utterance.metadata.utteranceId, stage },
-          }, localAbort.signal);
-        } catch (error) {
-          console.error(`${LOG_PREFIX} display feedback ${stage} was not admitted: ${(error as Error).message}`);
-        }
-      };
-      // Display admission and transcription proceed in parallel. Only this
-      // utterance's terminal indication follows its own start admission.
-      const displayStarted = displayUpdate('processing');
-      const finishAudio = (status: 'completed' | 'ignored' | 'failed', message: string, transcript?: string) => {
-        sendAudioResult(utterance.metadata, status, message, transcript);
-        if (status !== 'completed') void displayStarted.then(() => displayUpdate(status));
-      };
-      diagnostics.robotId = utterance.metadata.robotId;
-      diagnostics.audioUtterances += 1;
-      diagnostics.audioBytes += raw.length;
-      diagnosticEvent({
-        timestamp: utterance.metadata.endedAt,
-        kind: 'audio.utterance',
-        bytes: raw.length,
-        status: utterance.metadata.truncated ? 'truncated' : 'complete',
-        message: utterance.metadata.utteranceId,
-      });
-      if (utterance.metadata.format === 'wav') {
-        const mediaUpload = postDiagnosticAudio(config, utterance, localAbort.signal).catch(error => {
-          diagnosticEvent({
-            timestamp: new Date().toISOString(),
-            kind: 'audio.monitor.failed',
-            status: 'failed',
-            message: (error as Error).message,
-          });
-        });
-        mediaUploads.add(mediaUpload);
-        void mediaUpload.finally(() => mediaUploads.delete(mediaUpload));
-      }
-      const processUtterance = async () => {
-        try {
-          if (localAbort.signal.aborted) return;
-          diagnostics.transcriptionStatus = 'transcribing';
-          const observation = await transcribeAudioUtterance(
-            utterance,
-            sourceObservation,
-            transcribeAudio,
-            undefined,
-            localAbort.signal,
-          );
-          if (!observation) {
-            diagnostics.transcriptionStatus = 'ignored';
-            finishAudio('ignored', 'No speech was transcribed');
-            return;
-          }
-          if (localAbort.signal.aborted) return;
-          const admission = await postJson(
-            config,
-            '/api/environment-bridge/observation',
-            observation as unknown as Record<string, unknown>,
-            localAbort.signal,
-          );
-          if (admission?.graphQueued === false) {
-            const reason = typeof admission.reason === 'string' ? admission.reason : 'not_admitted';
-            throw new Error(
-              reason === 'no_active_authorized_user'
-                ? 'Sign in to MetaHuman as the owner to process spoken input'
-                : `Utterance was not admitted (${reason})`,
-            );
-          }
-          diagnostics.transcriptionStatus = 'completed';
-          diagnostics.transcript = observation.text?.[0]?.text;
-          diagnosticEvent({
-            timestamp: observation.timestamp,
-            kind: 'audio.transcription',
-            status: 'completed',
-            message: diagnostics.transcript,
-          });
-          finishAudio('completed', 'Utterance transcribed', diagnostics.transcript);
-          console.log(
-            `${LOG_PREFIX} transcribed utterance=${utterance.metadata.utteranceId}`
-            + ` durationMs=${utterance.metadata.durationMs}`,
-          );
-        } catch (error) {
-          if (localAbort.signal.aborted || (error as Error)?.name === 'AbortError') {
-            return;
-          }
-          const message = (error as Error).message;
-          diagnostics.transcriptionStatus = 'failed';
-          diagnosticEvent({
-            timestamp: new Date().toISOString(),
-            kind: 'audio.transcription',
-            status: 'failed',
-            message,
-          });
-          console.error(
-            `${LOG_PREFIX} transcription failed utterance=${utterance.metadata.utteranceId}: ${message}`,
-          );
-          finishAudio('failed', message);
-        } finally {
-          pendingAudioUtterances -= 1;
-        }
-      };
-      audioQueue = audioQueue.then(processUtterance, processUtterance);
-    };
 
     let inboundMessages: SerialTaskQueue | undefined;
     let connectionReady: Promise<void> | undefined;
@@ -384,7 +237,7 @@ async function connectOnce(
         diagnostics.inboundBytes += incoming.length;
         diagnostics.inboundMessages += 1;
         if (websocketMessageIsBinary(raw, isBinary)) {
-          enqueueAudioUtterance(incoming);
+          audioUtteranceQueue.enqueue(incoming);
           return;
         }
         let message: Record<string, unknown>;
@@ -588,8 +441,7 @@ async function connectOnce(
     if (!shutdownSignal.aborted) await inboundMessages?.drain();
     await actionDispatcher.drainOnDisconnect();
     bridgeDiagnostics.stop();
-    await audioQueue;
-    await Promise.allSettled(mediaUploads);
+    await bridgeAudioQueue?.drain();
     await bridgeDiagnostics.flushFinal();
     await actionStream;
     if (connectionFailure) throw connectionFailure;
